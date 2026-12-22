@@ -69,13 +69,7 @@
 //! An input event is an event given to the engine, each event of a batch
 //! included, or a result that time gives: what a time window or a session
 //! holds when time closes it, or the matches a pattern's absences complete
-//! at once. Each session that a sweep of the wall clock finds expired runs
-//! through the stream on its own, as an input event of its own. Each starts
-//! with a whole budget. On the asynchronous path, the budget an
-//! input event has left goes with its handling across each point where it
-//! waits, on whichever thread it resumes: the future that handles it
-//! carries its meter and lends it on each poll, and no guard of a meter
-//! lives across an `.await`.
+//! at once. Each starts with a whole budget.
 
 use std::cell::Cell;
 
@@ -317,10 +311,6 @@ pub(crate) struct Inputs {
 pub(crate) type InputId = usize;
 
 impl Inputs {
-    /// Not an index: the input event whose meter is in force already.
-    #[cfg(feature = "async-runtime")]
-    pub(crate) const CURRENT: InputId = InputId::MAX;
-
     /// No input event yet; each one added starts with a whole `budget`.
     pub(crate) fn new(budget: EvalBudget, capacity: usize) -> Self {
         Self {
@@ -342,102 +332,12 @@ impl Inputs {
     pub(crate) fn lend(&mut self, id: InputId) -> Option<Lent<'_>> {
         self.meters.get_mut(id).map(Lent::new)
     }
-
-    /// The meter of input `id`, for a future that lends it on each poll
-    /// (see [`lending`]); `None` for [`Self::CURRENT`].
-    #[cfg(feature = "async-runtime")]
-    #[inline]
-    pub(crate) fn meter(&mut self, id: InputId) -> Option<&mut Meter> {
-        self.meters.get_mut(id)
-    }
-}
-
-/// `future`, run with `budget` in force on whichever thread polls it, and
-/// with `input` as what the input event it handles has left: an
-/// asynchronous entry point may resume on another thread at each `.await`,
-/// and what it spent goes with it. The future stays where its caller
-/// pinned it: an entry point's future is large, and is not copied.
-#[cfg(feature = "async-runtime")]
-pub(crate) const fn scoped<F: std::future::Future>(
-    budget: EvalBudget,
-    input: Meter,
-    future: std::pin::Pin<&mut F>,
-) -> Scoped<'_, F> {
-    Scoped {
-        budget,
-        input,
-        future,
-    }
-}
-
-/// A future that enters its budget, and lends its input event's meter,
-/// each time it is polled.
-#[cfg(feature = "async-runtime")]
-pub(crate) struct Scoped<'f, F> {
-    budget: EvalBudget,
-    input: Meter,
-    future: std::pin::Pin<&'f mut F>,
-}
-
-#[cfg(feature = "async-runtime")]
-impl<F: std::future::Future> std::future::Future for Scoped<'_, F> {
-    type Output = F::Output;
-
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<F::Output> {
-        let Self {
-            budget,
-            input,
-            future,
-        } = self.get_mut();
-        let _budget = enter(*budget);
-        let _input = Lent::new(input);
-        future.as_mut().poll(cx)
-    }
-}
-
-/// `future`, with `meter` lent to the evaluations on whichever thread polls
-/// it, from the start of each poll to its end (see [`Lent`]); with `None`,
-/// under the meter in force. No guard of the meter lives across an
-/// `.await`: a future dropped between two polls leaves the thread's meter
-/// as it found it, and `meter` holds what was spent until then.
-#[cfg(feature = "async-runtime")]
-pub(crate) const fn lending<'a, F: std::future::Future>(
-    meter: Option<&'a mut Meter>,
-    future: std::pin::Pin<&'a mut F>,
-) -> Lending<'a, F> {
-    Lending { meter, future }
-}
-
-/// A future that lends its input event's meter each time it is polled
-/// (see [`lending`]).
-#[cfg(feature = "async-runtime")]
-pub(crate) struct Lending<'a, F> {
-    meter: Option<&'a mut Meter>,
-    future: std::pin::Pin<&'a mut F>,
-}
-
-#[cfg(feature = "async-runtime")]
-impl<F: std::future::Future> std::future::Future for Lending<'_, F> {
-    type Output = F::Output;
-
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<F::Output> {
-        let Self { meter, future } = self.get_mut();
-        let _input = meter.as_deref_mut().map(Lent::new);
-        future.as_mut().poll(cx)
-    }
 }
 
 /// Handle what follows, while the guard lives, as an input event with a
 /// whole `budget` of its own, or, with `None`, outside any input event,
 /// where each evaluation has its own budget alone. Dropped, it puts back
-/// the input event before. A synchronous entry point holds it; no guard of
-/// a meter lives across an `.await` (see [`lending`]).
+/// the input event before.
 pub(crate) fn begin_input(budget: Option<EvalBudget>) -> Begun {
     let meter = budget.map_or(Meter::NONE, Meter::full);
     Begun {

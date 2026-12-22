@@ -2,7 +2,7 @@
 //!
 //! A batch gives what its events give one at a time: after each event, the
 //! windows and absences its clocks close go before the next event runs
-//! ([`Engine::process_batch_sync`], `Engine::dispatch_batch`). A pass that
+//! ([`Engine::process_batch_sync`]). A pass that
 //! closes nothing gives nothing, so a batch leaves one out until a clock
 //! reaches the earliest time anything held can close ([`CloseGate`]).
 //!
@@ -63,10 +63,8 @@
 //!   above holds a stream back to its earliest deadline, and the event's
 //!   type, which feeds the pattern, holds it back at least as far, from a
 //!   clock no later than the event: so the close time does not go down;
-//! - a watermark a host gives (`Engine::advance_external_watermark`) comes
-//!   in a call of its own, which ends with a pass, as a batch does;
-//! - a restore or a reload comes between batches, and the next batch works
-//!   out its gate anew;
+//! - a restore comes between batches, and the next batch works out its gate
+//!   anew;
 //! - with an idle grace, the wall clock moves the clocks between events,
 //!   and a pass follows every event ([`Engine::batch_gate`]).
 //!

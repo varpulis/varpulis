@@ -723,26 +723,15 @@ impl SessionWindow {
         self.clock = latest(self.clock, wm);
     }
 
-    /// Close the sessions whose last event is more than the gap before the
-    /// wall clock `now`, for a live host that sweeps its sessions (see
-    /// `Engine::flush_expired_sessions`), their events one after the other.
-    /// The wall clock does not become the clock later events are judged
-    /// late by.
+    /// Close the sessions whose last event is more than the gap before `now`,
+    /// their events one after the other. `now` does not become the clock
+    /// later events are judged late by.
     pub fn check_expired(&mut self, now: DateTime<Utc>) -> Option<Vec<SharedEvent>> {
         let mut closed: Vec<SharedEvent> = Vec::new();
         while let Some(events) = self.close_next(now) {
             closed.extend(events);
         }
         (!closed.is_empty()).then_some(closed)
-    }
-
-    /// [`Self::check_expired`], each session apart with where it closes,
-    /// earliest first.
-    pub fn check_expired_dated(
-        &mut self,
-        now: DateTime<Utc>,
-    ) -> Vec<(WindowEnd, Vec<SharedEvent>)> {
-        std::iter::from_fn(|| self.close_next_dated(now)).collect()
     }
 
     /// Every session, closed now (the end of a bounded input, a shutdown).
@@ -999,83 +988,6 @@ impl PartitionedSessionWindow {
     pub fn check_expired(&mut self, now: DateTime<Utc>) -> Vec<(PartitionKey, Vec<SharedEvent>)> {
         self.close_with(now, false, |key, _, events| (key, events))
     }
-
-    /// [`Self::check_expired`], each session with where it closes: the
-    /// earliest first, and by key when two end together.
-    pub fn check_expired_dated(
-        &mut self,
-        now: DateTime<Utc>,
-    ) -> Vec<(PartitionKey, WindowEnd, Vec<SharedEvent>)> {
-        self.close_with(now, false, |key, end, events| (key, end, events))
-    }
-
-    /// [`Self::check_expired_dated`] without the keys, which the engine's
-    /// sweep does not read.
-    #[cfg(feature = "async-runtime")]
-    pub(crate) fn check_expired_unkeyed(
-        &mut self,
-        now: DateTime<Utc>,
-    ) -> Vec<(WindowEnd, Vec<SharedEvent>)> {
-        self.close_with(now, false, |_, end, events| (end, events))
-    }
-
-    /// [`Self::check_expired_unkeyed`] of the keys due past `after`, where
-    /// the engine's sweep last stopped in these windows: each key due by
-    /// then holds a window that holds nothing, which the sweep keeps
-    /// (`Engine::flush_expired_sessions`). `None` takes every key.
-    #[cfg(feature = "async-runtime")]
-    pub(crate) fn check_expired_unkeyed_after(
-        &mut self,
-        after: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
-    ) -> Vec<(WindowEnd, Vec<SharedEvent>)> {
-        let Some(after) = after else {
-            return self.check_expired_unkeyed(now);
-        };
-        let from = past(after);
-        let mut closed = Vec::new();
-        let mut kept = Vec::new();
-        while let Some((at, key)) = self
-            .due
-            .range(from.clone()..)
-            .next()
-            .filter(|(at, _)| *at <= now)
-            .cloned()
-        {
-            self.due.remove(&(at, key.clone()));
-            let Some(window) = self.windows.get_mut(&key) else {
-                continue;
-            };
-            let events = window.close_next_dated(now);
-            match window.wake_at() {
-                // Its next session: taken again in this loop if `now` has
-                // expired it too.
-                Some(at) if !window.is_empty() || at > now => {
-                    self.due.insert((at, key));
-                }
-                // A sweep by the wall clock drops no key.
-                Some(at) => kept.push((at, key)),
-                None => {
-                    self.windows.remove(&key);
-                }
-            }
-            if let Some((end, events)) = events {
-                closed.push((end, events));
-            }
-        }
-        self.due.extend(kept);
-        closed
-    }
-}
-
-/// The first entry of a due list past `after`: the least key at the
-/// nanosecond after it.
-#[cfg(feature = "async-runtime")]
-fn past(after: DateTime<Utc>) -> (DateTime<Utc>, PartitionKey) {
-    (
-        time_range::add(after, Duration::nanoseconds(1)),
-        PartitionKey::of(&varpulis_core::Value::Null),
-    )
 }
 
 impl<W: EventTimeWindow> Partitioned<W> {
@@ -1256,16 +1168,6 @@ impl<W: EventTimeWindow> Partitioned<W> {
     /// ([`EventTimeWindow::wake_at`]). `None` while it holds no key.
     pub(crate) fn next_close(&self) -> Option<DateTime<Utc>> {
         self.due.first().map(|(at, _)| *at)
-    }
-
-    /// [`Self::next_close`] past `after`, where the engine's sweep last
-    /// stopped in these windows ([`Partitioned::check_expired_unkeyed_after`]).
-    #[cfg(feature = "async-runtime")]
-    pub(crate) fn next_close_after(&self, after: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
-        match after {
-            Some(after) => self.due.range(past(after)..).next().map(|(at, _)| *at),
-            None => self.next_close(),
-        }
     }
 
     /// What a close at `wm` does when nothing is due by then: move the
@@ -3069,10 +2971,10 @@ mod tests {
             dated(&session.close_through_dated(at(7.0) + ns)),
             [(at(7.0), 2)]
         );
-        // The sweep of a live host closes each session apart, with its own.
+        // A later close gives each session apart, with its own.
         session.add(ev(12.0));
         assert_eq!(
-            dated(&session.check_expired_dated(at(100.0))),
+            dated(&session.close_through_dated(at(100.0))),
             [(at(17.0), 2)]
         );
     }
@@ -3151,7 +3053,7 @@ mod tests {
             [(k("a"), at(6.0), 1), (k("z"), at(8.0), 2)]
         );
         assert_eq!(
-            keyed_dated(&session.check_expired_dated(at(100.0))),
+            keyed_dated(&session.close_through_dated(at(100.0))),
             [(k("b"), at(9.0), 1)]
         );
     }

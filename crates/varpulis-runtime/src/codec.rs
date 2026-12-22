@@ -10,15 +10,14 @@
 //!
 //! A checkpoint is read no deeper than the deepest of its type
 //! ([`Snapshot`]), and one nested deeper is refused. A JSON checkpoint
-//! nested past 203 levels (205 for a [`Checkpoint`]) is refused with `a
-//! document nested deeper than 203 levels`. Otherwise, in either format, a
-//! value nested past 64 levels is refused with `a list or a map nested
-//! deeper than 64 levels`.
+//! nested past 203 levels is refused with `a document nested deeper than
+//! 203 levels`. Otherwise, in either format, a value nested past 64 levels
+//! is refused with `a list or a map nested deeper than 64 levels`.
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use crate::persistence::{Checkpoint, EngineCheckpoint, StoreError};
+use crate::persistence::{EngineCheckpoint, StoreError};
 use crate::MAX_VALUE_DEPTH;
 
 /// Serialization format for checkpoint data.
@@ -78,12 +77,6 @@ impl Snapshot for EngineCheckpoint {
     const STRUCT_LEVELS: usize = 10;
 }
 
-/// An `EngineCheckpoint`'s levels and two more, the `Checkpoint` and its
-/// `context_states`: its JSON nests at most 205 levels.
-impl Snapshot for Checkpoint {
-    const STRUCT_LEVELS: usize = EngineCheckpoint::STRUCT_LEVELS + 2;
-}
-
 /// Serialize a value using the specified format.
 pub fn serialize<T: Serialize>(value: &T, format: CheckpointFormat) -> Result<Vec<u8>, StoreError> {
     match format {
@@ -105,9 +98,9 @@ pub fn serialize<T: Serialize>(value: &T, format: CheckpointFormat) -> Result<Ve
 ///
 /// A checkpoint nested deeper than `T`'s deepest ([`Snapshot::JSON_DEPTH`],
 /// [`Snapshot::MSGPACK_DEPTH`]) is refused. A JSON one is refused with `a
-/// document nested deeper than 203 levels` (205 for a [`Checkpoint`]). A
-/// MessagePack one holds a value nested past 64 levels, and is refused with
-/// `a list or a map nested deeper than 64 levels`.
+/// document nested deeper than 203 levels`. A MessagePack one holds a value
+/// nested past 64 levels, and is refused with `a list or a map nested
+/// deeper than 64 levels`.
 pub fn deserialize<T: Snapshot>(data: &[u8]) -> Result<T, StoreError> {
     if data.is_empty() {
         return Err(StoreError::SerializationError(
@@ -290,24 +283,7 @@ mod tests {
     #[cfg(feature = "binary-codec")]
     #[test]
     fn test_msgpack_smaller_than_json() {
-        use std::collections::HashMap;
-
-        use crate::persistence::Checkpoint;
-
-        let cp = Checkpoint {
-            id: 1,
-            timestamp_ms: 1700000000000,
-            events_processed: 100_000,
-            window_states: HashMap::new(),
-            pattern_states: HashMap::new(),
-            metadata: {
-                let mut m = HashMap::new();
-                m.insert("stream".to_string(), "TestStream".to_string());
-                m.insert("tenant".to_string(), "test-tenant-id".to_string());
-                m
-            },
-            context_states: HashMap::new(),
-        };
+        let cp: EngineCheckpoint = deserialize(variable_document(2).as_bytes()).unwrap();
 
         let json_data = serialize(&cp, CheckpointFormat::Json).unwrap();
         let msgpack_data = serialize(&cp, CheckpointFormat::MessagePack).unwrap();
@@ -413,9 +389,7 @@ mod tests {
     #[test]
     fn the_deepest_document_of_each_checkpoint() {
         assert_eq!(EngineCheckpoint::JSON_DEPTH, 203);
-        assert_eq!(Checkpoint::JSON_DEPTH, 205);
         assert_eq!(EngineCheckpoint::MSGPACK_DEPTH, 138);
-        assert_eq!(Checkpoint::MSGPACK_DEPTH, 140);
         // The deepest struct holding a value nested as deep as a value
         // goes: 203 levels.
         let doc = deepest_document(MAX_VALUE_DEPTH);
@@ -479,12 +453,12 @@ mod tests {
                 err.to_string(),
                 "Serialization error: a document nested deeper than 203 levels"
             );
-            let mut doc = "[".repeat(206);
-            doc.push_str(&"]".repeat(206));
-            let err = deserialize::<Checkpoint>(doc.as_bytes()).unwrap_err();
+            let mut doc = "[".repeat(204);
+            doc.push_str(&"]".repeat(204));
+            let err = deserialize::<EngineCheckpoint>(doc.as_bytes()).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "Serialization error: a document nested deeper than 205 levels"
+                "Serialization error: a document nested deeper than 203 levels"
             );
         });
     }

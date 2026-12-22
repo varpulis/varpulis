@@ -1370,25 +1370,6 @@ mod tests {
         assert!(err.contains("2:5: error[E020]"), "{err}");
     }
 
-    #[cfg(feature = "async-runtime")]
-    #[tokio::test]
-    async fn a_reload_refuses_what_check_refuses_and_keeps_the_program() {
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let mut engine = crate::engine::Engine::new(tx);
-        let kept =
-            varpulis_parser::parse("stream T = A\n    .where(x > 0)\n    .emit(x: x)\n").unwrap();
-        engine.load(&kept).unwrap();
-        let refused = varpulis_parser::parse(crate::engine::REFUSED_BY_CHECK).unwrap();
-        let err = engine.reload(&refused).unwrap_err().to_string();
-        assert!(err.contains("error[E020]"), "{err}");
-        let err = engine
-            .reload_with_source(crate::engine::REFUSED_BY_CHECK, &refused)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("2:5: error[E020]"), "{err}");
-        assert_eq!(engine.stream_names(), ["T"]);
-    }
-
     #[test]
     fn a_where_before_the_arrow_becomes_the_first_step_condition() {
         let (source, ops) = parse("stream S = A.where(x > 5) -> B as b\n    .emit(x: b.x)\n");

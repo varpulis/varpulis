@@ -86,11 +86,6 @@ type Emitted = (SharedEvent, InputId);
 /// stream's clock stays ([`WindowCloser::held_at`]).
 type HeldAt = Box<[(usize, Duration)]>;
 
-/// The room the list of queued events of `dispatch_batch` starts with: an
-/// input event and a few events the streams make of it, without growing
-/// the list.
-const CHAIN_ROOM: usize = 4;
-
 /// The events of a time window that closed, with where it ends.
 pub(super) type DatedEvents = (WindowEnd, Vec<SharedEvent>);
 
@@ -330,31 +325,20 @@ pub(crate) struct Ahead {
 /// Where a pass of several streams stands with the patterns that time
 /// completes, which hold what the cleanup of an event the pass gives them
 /// completes ([`crate::sase::SaseEngine::set_in_pass`]).
-///
-/// A call on the async runtime stops only at a wait, and every wait of a
-/// pass comes in a close that runs something, after
-/// `Engine::hold_in_pass` (`Engine::close_collected_async`), or as the
-/// pass gives what the patterns hold (`Engine::give_held_async`): a call
-/// the host drops in a pass leaves the hold `Off` or `On`, never
-/// `Pending`. One dropped at the end of the input leaves it `On`.
+/// Between calls the hold is `Off`: a pass, or the end of the input, ends
+/// the hold it started, whether it failed or not ([`Engine::end_hold`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PassHold {
-    /// No pass of several streams is under way, and none left the patterns
-    /// holding.
+    /// No pass of several streams is under way.
     #[default]
     Off,
     /// A pass of several streams is under way and none of its closes has
     /// run anything: no pattern has taken anything from it, and none holds
-    /// a match. A pass starts `Pending` only from `Off`: after a call
-    /// dropped in a pass, which left the patterns holding, it starts `On`
-    /// ([`Engine::begin_hold`]).
+    /// a match.
     Pending,
     /// The patterns hold what the pass gives them, from the first close of
-    /// the pass that ran something ([`Engine::hold_in_pass`]), or from its
-    /// start when a call dropped in an earlier pass left them holding
-    /// ([`Engine::begin_hold`]); or what the end of the input gives them,
-    /// from its start (`drain`). Between calls the hold is `On` only after
-    /// a dropped call.
+    /// the pass that ran something ([`Engine::hold_in_pass`]); or what the
+    /// end of the input gives them, from its start (`drain`).
     On,
 }
 
@@ -595,267 +579,9 @@ impl Engine {
         }
     }
 
-    /// [`Self::place`] a shared input event, copied only when it moves.
-    /// Returns whether its time was usable.
-    #[cfg(feature = "async-runtime")]
-    #[inline]
-    fn note_time_shared(&mut self, event: &mut SharedEvent) -> bool {
-        if Self::outside_the_clocks(event) {
-            Self::mark_outside_the_clocks(Arc::make_mut(event));
-        }
-        match self.place(event) {
-            Placed::AtItsTime => true,
-            Placed::Unreadable(at) => {
-                if let Some(at) = at {
-                    Arc::make_mut(event).timestamp = at;
-                }
-                false
-            }
-        }
-    }
-
-    /// Process an incoming event (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    #[tracing::instrument(level = "trace", skip(self))]
-    pub async fn process(&mut self, mut event: Event) -> Result<(), super::error::EngineError> {
-        // A fenced engine has lost ownership of its partition: refuse before
-        // anything is emitted, mutated or acknowledged. See `Engine::fence`.
-        if self.is_fenced() {
-            return Err(super::error::EngineError::Fenced);
-        }
-        self.events_processed += 1;
-        let readable = self.note_time(&mut event);
-        self.observe_pause_on_ingest(1);
-        let budget = self.eval_budget;
-        let input = super::budget::Meter::full(self.event_budget);
-        let inner = std::pin::pin!(self.process_inner(Arc::new(event), readable));
-        super::budget::scoped(budget, input, inner).await
-    }
-
-    /// Process a pre-wrapped SharedEvent (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    #[tracing::instrument(level = "trace", skip(self))]
-    pub async fn process_shared(
-        &mut self,
-        mut event: SharedEvent,
-    ) -> Result<(), super::error::EngineError> {
-        // A fenced engine has lost ownership of its partition: refuse before
-        // anything is emitted, mutated or acknowledged. See `Engine::fence`.
-        if self.is_fenced() {
-            return Err(super::error::EngineError::Fenced);
-        }
-        self.events_processed += 1;
-        let readable = self.note_time_shared(&mut event);
-        self.observe_pause_on_ingest(1);
-        let budget = self.eval_budget;
-        let input = super::budget::Meter::full(self.event_budget);
-        let inner = std::pin::pin!(self.process_inner(event, readable));
-        super::budget::scoped(budget, input, inner).await
-    }
-
-    /// Hot-path check for the source pause flag.
-    ///
-    /// Single relaxed atomic load on the not-paused fast path (compiles to a
-    /// plain load on x86/aarch64). When the flag is set, increments
-    /// `events_ingested_while_paused` so operators and tests can verify the
-    /// pause signal reached the connectors. Does NOT refuse the batch — the
-    /// in-flight events must drain so the next checkpoint snapshot is
-    /// coherent; refusing connector input mid-flight is the connector's job
-    /// (it cooperates by checking [`source_pause_handle`] before polling
-    /// upstream).
-    #[inline]
-    pub(super) fn observe_pause_on_ingest(&mut self, batch_size: usize) {
-        if self
-            .source_paused
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            self.events_ingested_while_paused = self
-                .events_ingested_while_paused
-                .saturating_add(batch_size as u64);
-        }
-    }
-
-    /// Internal processing logic shared by process() and process_shared() (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    #[tracing::instrument(level = "trace", skip(self))]
-    async fn process_inner(
-        &mut self,
-        event: SharedEvent,
-        readable: bool,
-    ) -> Result<(), super::error::EngineError> {
-        // Record incoming event in Prometheus
-        if let Some(ref m) = self.metrics {
-            m.record_event(&event.event_type);
-        }
-
-        // Lateness, the watermark and the clock of its type, shared with the
-        // batch dispatch paths: the streams of its type that the event came
-        // too late for skip it.
-        let Lateness::Read(late_for) = self.pre_dispatch_watermark(&event, readable) else {
-            return Ok(());
-        };
-
-        // The event runs at once: the list holds what the streams make.
-        self.run_async_chain(Some((event, 0, late_for, Inputs::CURRENT)), VecDeque::new())
-            .await?;
-
-        // Then the windows the event moved the clocks past close.
-        self.flush_watermark().await?;
-
-        // Update active streams gauge
-        if let Some(ref m) = self.metrics {
-            m.set_stream_count(self.streams.len());
-        }
-
-        Ok(())
-    }
-
-    /// Run events through the streams that read their type, and what those
-    /// streams output through the streams below, in order (async-runtime
-    /// only), all under the input event's meter in force: `first`, then
-    /// `pending_events`. Each event carries how many streams it has passed
-    /// through. What the streams emit goes out once they have all run, as a
-    /// batch sends it ([`Self::send_emitted_async`]): moved, so the output
-    /// copies only an event that a stream below still holds.
-    #[cfg(feature = "async-runtime")]
-    async fn run_async_chain(
-        &mut self,
-        mut first: Option<Queued>,
-        mut pending_events: VecDeque<Queued>,
-    ) -> Result<(), super::error::EngineError> {
-        // A chain with no circle passes its event on whatever its length;
-        // see `max_chain_depth`. SharedEvent avoids cloning.
-        let max_chain_depth = self.max_chain_depth();
-        // What the streams emit, with what a `.process()` or `.to()` stream
-        // that emits nothing outputs. With no output channel, it is counted
-        // alone.
-        let mut emitted: smallvec::SmallVec<[SharedEvent; 4]> = smallvec::SmallVec::new();
-        let mut ran = Ok(());
-
-        // Process events iteratively, feeding output to dependent streams
-        'chain: while let Some((current_event, depth, late_for, _)) =
-            first.take().or_else(|| pending_events.pop_front())
-        {
-            if depth >= max_chain_depth {
-                warn!(
-                    "an event of type {} went round a circle of streams the load could not see; \
-                     stopped after {max_chain_depth} streams",
-                    current_event.event_type
-                );
-                continue;
-            }
-
-            // Collect stream names to avoid borrowing issues
-            // PERF: Arc<[String]> clone is O(1) - just atomic increment, not deep copy
-            let stream_names: Arc<[String]> = self
-                .router
-                .get_routes(&current_event.event_type)
-                .cloned()
-                .unwrap_or_else(|| Arc::from([]));
-
-            for stream_name in stream_names.iter() {
-                if came_late_for(late_for.as_deref(), stream_name) {
-                    continue;
-                }
-                if let Some(stream) = self.streams.get_mut(stream_name) {
-                    // Record trace: event routed to stream
-                    if self.trace_collector.is_enabled() {
-                        self.trace_collector.record(TraceEntry::StreamMatched {
-                            stream_name: stream_name.clone(),
-                            event_type: current_event.event_type.to_string(),
-                        });
-                    }
-
-                    let start = std::time::Instant::now();
-                    let result = match Self::process_stream_with_functions(
-                        stream,
-                        Arc::clone(&current_event),
-                        &self.functions,
-                        self.sinks.cache(),
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(e) => {
-                            // What the streams emitted before goes out.
-                            ran = Err(e);
-                            break 'chain;
-                        }
-                    };
-
-                    // Record trace: pipeline result
-                    if self.trace_collector.is_enabled() {
-                        Self::record_trace_for_result(
-                            &mut self.trace_collector,
-                            stream_name,
-                            stream,
-                            &result,
-                        );
-                    }
-
-                    // Record per-stream processing metrics
-                    if let Some(ref m) = self.metrics {
-                        m.record_processing(stream_name, start.elapsed().as_secs_f64());
-                    }
-
-                    // Check if we need to send output_events to the output channel.
-                    // This is true when there are no .emit() events AND the stream has
-                    // a .process() UDF or a .to() sink (so sink events appear in the
-                    // live event stream / WebSocket relay).
-                    let send_outputs = result.emitted_events.is_empty() && stream.forwards_outputs;
-
-                    // What the stream emits goes out once the streams below
-                    // have run.
-                    if self.output_channel.is_some() {
-                        for event in result.emitted_events {
-                            self.output_events_emitted += 1;
-                            if let Some(ref m) = self.metrics {
-                                m.record_output_event("pipeline", &event.event_type);
-                            }
-                            emitted.push(event);
-                        }
-                        if send_outputs {
-                            for output in &result.output_events {
-                                self.output_events_emitted += 1;
-                                if let Some(ref m) = self.metrics {
-                                    m.record_output_event("pipeline", &output.event_type);
-                                }
-                                emitted.push(Arc::clone(output));
-                            }
-                        }
-                    } else {
-                        // Benchmark mode: just count, don't send
-                        self.output_events_emitted += result.emitted_events.len() as u64;
-                        if send_outputs {
-                            self.output_events_emitted += result.output_events.len() as u64;
-                        }
-                    }
-
-                    // Count events sent to connector sinks via .to() operations.
-                    // Skip if already counted via output_events above (avoids double-counting).
-                    if !send_outputs {
-                        self.output_events_emitted += result.sink_events_sent;
-                    }
-
-                    // Queue output events for processing by dependent streams
-                    for output_event in result.output_events {
-                        pending_events.push_back((output_event, depth + 1, None, Inputs::CURRENT));
-                    }
-                }
-            }
-        }
-        if !emitted.is_empty() {
-            for event in emitted {
-                self.send_output_shared_async(event).await;
-            }
-        }
-        ran
-    }
-
     /// Lateness, the watermark and the clock of an input event's type,
-    /// before any stream reads the event. Shared by every dispatch path, and
-    /// synchronous so that the sync batch path calls it too, event by
-    /// event: a batch drops what its events drop one by one.
+    /// before any stream reads the event: a batch drops what its events drop
+    /// one by one.
     ///
     /// A stream that declares `.allowed_lateness()` drops an event stamped
     /// before its clock less that lateness (see [`Self::lateness_clock`]).
@@ -1062,377 +788,16 @@ impl Engine {
     }
 
     /// Effective event-time watermark across all sources, if watermark tracking
-    /// is enabled. Exposed for CLI/host loops and tests that need to observe
-    /// event-time progress. (Fully-qualified return type: this method is also
-    /// part of the sync path, available without `async-runtime`.)
+    /// is enabled, for hosts and tests that observe event-time progress.
     pub fn effective_watermark(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         self.watermark_tracker
             .as_ref()
             .and_then(|t| t.effective_watermark())
     }
 
-    /// Process a batch of events for improved throughput (async-runtime only).
-    ///
-    /// A batch gives what its events give one at a time
-    /// (`Self::dispatch_batch`). Consecutive events of one type that a
-    /// single stream reads, with no stream below it, go through its
-    /// pipeline in one `execute_pipeline` call when it is batch-safe (see
-    /// `stream_is_batch_safe`): this amortizes the per-event dispatch cost
-    /// and lets `.to()` hand such a run to its sink connector in one call
-    /// instead of one event at a time.
-    #[cfg(feature = "async-runtime")]
-    #[tracing::instrument(level = "trace", skip(self))]
-    pub async fn process_batch(
-        &mut self,
-        events: Vec<Event>,
-    ) -> Result<(), super::error::EngineError> {
-        let budget = self.eval_budget;
-        let inner = std::pin::pin!(self.process_batch_unscoped(events));
-        super::budget::scoped(budget, super::budget::Meter::NONE, inner).await
-    }
-
-    /// [`Self::process_batch`], under the budget its caller entered.
-    #[cfg(feature = "async-runtime")]
-    async fn process_batch_unscoped(
-        &mut self,
-        events: Vec<Event>,
-    ) -> Result<(), super::error::EngineError> {
-        // A fenced engine has lost ownership of its partition: refuse before
-        // anything is emitted, mutated or acknowledged. See `Engine::fence`.
-        if self.is_fenced() {
-            return Err(super::error::EngineError::Fenced);
-        }
-        if events.is_empty() {
-            return Ok(());
-        }
-
-        let batch_size = events.len();
-        self.events_processed += batch_size as u64;
-        let mut readable = Vec::with_capacity(batch_size);
-        let events: Vec<SharedEvent> = events
-            .into_iter()
-            .map(|mut event| {
-                readable.push(self.note_time(&mut event));
-                Arc::new(event)
-            })
-            .collect();
-        self.observe_pause_on_ingest(batch_size);
-        self.dispatch_batch(events, readable).await
-    }
-
-    /// Run a batch of input events, `readable` telling for each whether its
-    /// time was usable, as one event at a time runs them (async-runtime
-    /// only). Each event runs in turn: its lateness, its clock, the streams
-    /// that read it and the streams below; what they emitted goes out; then
-    /// the close its clocks call for; then the next event. A close that can
-    /// close nothing is left out (see [`CloseGate`]).
-    ///
-    /// Consecutive events of one type, each at or after the clocks, that a
-    /// single stream reads ([`Self::runs_as_one`]), run through it as one
-    /// run: what that stream gives reaches no other stream, and their
-    /// clocks move no window's, so they give what they give one at a time.
-    /// Within what one event makes, consecutive events of one type at one
-    /// depth that a single batch-safe stream reads run through it as one
-    /// run too. With several target streams, a run would reach them stream
-    /// after stream ([S,S,T,T]) where events one by one reach them in turn
-    /// ([S,T,S,T]), and a stream below that reads both would see another
-    /// order.
-    #[cfg(feature = "async-runtime")]
-    async fn dispatch_batch(
-        &mut self,
-        events: Vec<SharedEvent>,
-        readable: Vec<bool>,
-    ) -> Result<(), super::error::EngineError> {
-        // Update Prometheus metrics
-        if let Some(ref m) = self.metrics {
-            for event in &events {
-                m.record_event(&event.event_type);
-            }
-        }
-
-        // Each event of the batch is an input event with a budget of its own.
-        let mut inputs = Inputs::new(self.event_budget, events.len());
-        // Input events and what the streams make of them, in FIFO order
-        // (critical for sequence patterns!).
-        let mut pending: VecDeque<Queued> = VecDeque::with_capacity(CHAIN_ROOM);
-        // What they emitted, each with its input event.
-        let mut emitted: Vec<Emitted> = Vec::new();
-        let mut gate = self.batch_gate(events.len());
-        // Whether the events of the last type asked run as one.
-        let mut one_reader: Option<(Arc<str>, bool)> = None;
-        let mut events = events.into_iter().zip(readable).peekable();
-
-        while let Some((event, readable)) = events.next() {
-            let at = event.timestamp;
-            // A pass left out goes before an event behind the clocks, which
-            // the clocks it moves judge, and before an event that starts the
-            // clock of a type feeding a stream's (see `CloseGate`).
-            if gate
-                .as_mut()
-                .is_some_and(|gate| gate.owed_before(at, &event.event_type, readable))
-            {
-                self.close_after_event_async(gate.as_mut()).await?;
-            }
-            // The pass every dispatch path shares drops a late event, or
-            // sends it to a side output, and moves the clock of its type
-            // (see `pre_dispatch_watermark`).
-            let input = inputs.add();
-            let Lateness::Read(late_for) =
-                self.pre_dispatch_input(&event, readable, &mut inputs, input)
-            else {
-                let due = events.peek().is_none()
-                    || gate
-                        .as_mut()
-                        .is_none_or(|gate| gate.due_after(at, readable, false));
-                if due {
-                    self.close_after_event_async(gate.as_mut()).await?;
-                } else {
-                    self.pass_left_out(gate.as_ref());
-                }
-                continue;
-            };
-            let mut due = gate
-                .as_mut()
-                .is_none_or(|gate| gate.due_after(at, readable, true));
-            let event_type = Arc::clone(&event.event_type);
-            pending.push_back((event, 0, late_for, input));
-            if self.runs_as_one(&event_type, &mut one_reader) {
-                while events.peek().is_some_and(|(next, _)| {
-                    next.event_type == event_type
-                        && gate
-                            .as_ref()
-                            .is_none_or(|gate| !gate.behind(next.timestamp))
-                }) {
-                    let Some((next, readable)) = events.next() else {
-                        break;
-                    };
-                    let at = next.timestamp;
-                    let input = inputs.add();
-                    // Judged in its turn, it moves its type's clock, which
-                    // no window waits for; its stream has no lateness.
-                    if let Lateness::Read(late_for) =
-                        self.pre_dispatch_input(&next, readable, &mut inputs, input)
-                    {
-                        pending.push_back((next, 0, late_for, input));
-                    }
-                    if let Some(gate) = gate.as_mut() {
-                        due |= gate.due_after(at, readable, true);
-                    }
-                }
-            }
-            self.run_batch_chain(&mut pending, &mut inputs, &mut emitted)
-                .await?;
-            if !emitted.is_empty() {
-                self.send_emitted_async(&mut emitted, &mut inputs).await;
-            }
-            if due || events.peek().is_none() {
-                self.close_after_event_async(gate.as_mut()).await?;
-            } else {
-                self.pass_left_out(gate.as_ref());
-            }
-        }
-
-        if let Some(ref m) = self.metrics {
-            m.set_stream_count(self.streams.len());
-        }
-        Ok(())
-    }
-
-    /// Whether the input events of `event_type` run through their stream as
-    /// one run ([`Self::dispatch_batch`]): a single stream reads them, it
-    /// declares no `.allowed_lateness()`, every op of it treats a batch as
-    /// events one by one ([`Self::stream_is_batch_safe`]), and no stream
-    /// reads what it gives. Then no window waits for their clock: it feeds
-    /// no stream but that one. `memo` keeps the answer for the last type
-    /// asked (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    fn runs_as_one(&self, event_type: &Arc<str>, memo: &mut Option<(Arc<str>, bool)>) -> bool {
-        if let Some((known, answer)) = memo {
-            if Arc::ptr_eq(known, event_type) || **known == **event_type {
-                return *answer;
-            }
-        }
-        let answer = self.router.get_routes(event_type).is_some_and(|names| {
-            let [name] = &names[..] else {
-                return false;
-            };
-            !self.late_data_configs.contains_key(name)
-                && self.streams.get(name).is_some_and(|stream| {
-                    Self::stream_is_batch_safe(stream) && !output_routed(&self.router, stream)
-                })
-        });
-        *memo = Some((Arc::clone(event_type), answer));
-        answer
-    }
-
-    /// Run `pending`, input events and what the streams make of them,
-    /// through the streams that read them, in FIFO order, each under its
-    /// input event's meter, collecting what they emit into `emitted`
-    /// (async-runtime only). Consecutive events of one type at one depth
-    /// that a single batch-safe stream reads go through it in one pass
-    /// (see [`Self::dispatch_batch`]).
-    #[cfg(feature = "async-runtime")]
-    async fn run_batch_chain(
-        &mut self,
-        pending: &mut VecDeque<Queued>,
-        inputs: &mut Inputs,
-        emitted: &mut Vec<Emitted>,
-    ) -> Result<(), super::error::EngineError> {
-        let max_chain_depth = self.max_chain_depth();
-        while let Some((current_event, depth, late_for, input)) = pending.pop_front() {
-            if depth >= max_chain_depth {
-                warn!(
-                    "an event of type {} went round a circle of streams the load could not see; \
-                     stopped after {max_chain_depth} streams",
-                    current_event.event_type
-                );
-                continue;
-            }
-
-            // Get stream names for this event type (Arc clone is O(1)).
-            let stream_names: Arc<[String]> = self
-                .router
-                .get_routes(&current_event.event_type)
-                .cloned()
-                .unwrap_or_else(|| Arc::from([]));
-
-            // Gather a run of consecutive pending events of the same type and
-            // depth, when the type routes to a single stream (see
-            // `dispatch_batch`). Each event keeps its input event.
-            let mut run: smallvec::SmallVec<[SharedEvent; 1]> = smallvec::smallvec![current_event];
-            let mut owners: smallvec::SmallVec<[InputId; 1]> = smallvec::smallvec![input];
-            if stream_names.len() == 1 && late_for.is_none() {
-                while let Some((next, next_depth, next_late_for, _)) = pending.front() {
-                    if *next_depth == depth
-                        && next_late_for.is_none()
-                        && next.event_type == run[0].event_type
-                    {
-                        let (event, _, _, owner) =
-                            pending.pop_front().expect("front() just returned Some");
-                        run.push(event);
-                        owners.push(owner);
-                    } else {
-                        break;
-                    }
-                }
-            }
-
-            for stream_name in stream_names.iter() {
-                if came_late_for(late_for.as_deref(), stream_name) {
-                    continue;
-                }
-                if let Some(stream) = self.streams.get_mut(stream_name) {
-                    // Record trace: event routed to stream
-                    if self.trace_collector.is_enabled() {
-                        self.trace_collector.record(TraceEntry::StreamMatched {
-                            stream_name: stream_name.clone(),
-                            event_type: run[0].event_type.to_string(),
-                        });
-                    }
-
-                    // Timed only for the metrics.
-                    let start = self.metrics.is_some().then(std::time::Instant::now);
-
-                    if run.len() > 1 && Self::stream_is_batch_safe(stream) {
-                        // Stateless run: one pipeline pass over the whole run,
-                        // each event under its input event's meter.
-                        let mut run_owners = owners.to_vec();
-                        let mut emitted_owners = Vec::new();
-                        let result = Self::process_stream_run(
-                            stream,
-                            run.to_vec(),
-                            &mut run_owners,
-                            &mut emitted_owners,
-                            inputs,
-                            &self.functions,
-                            self.sinks.cache(),
-                        )
-                        .await?;
-                        Self::fold_stream_result(
-                            stream,
-                            stream_name,
-                            result,
-                            &mut self.trace_collector,
-                            &mut self.output_events_emitted,
-                            emitted,
-                            pending,
-                            depth,
-                            |i| emitted_owners[i],
-                            |i| run_owners[i],
-                        );
-                    } else {
-                        // Stateful/order-sensitive stream: per-event, each
-                        // under its input event's meter, lent on each poll.
-                        for (event, &owner) in run.iter().zip(&owners) {
-                            let result = {
-                                let handled = std::pin::pin!(Self::process_stream_with_functions(
-                                    stream,
-                                    Arc::clone(event),
-                                    &self.functions,
-                                    self.sinks.cache(),
-                                ));
-                                super::budget::lending(inputs.meter(owner), handled).await?
-                            };
-                            Self::fold_stream_result(
-                                stream,
-                                stream_name,
-                                result,
-                                &mut self.trace_collector,
-                                &mut self.output_events_emitted,
-                                emitted,
-                                pending,
-                                depth,
-                                |_| owner,
-                                |_| owner,
-                            );
-                        }
-                    }
-
-                    // Record per-stream processing in Prometheus
-                    if let (Some(m), Some(start)) = (&self.metrics, start) {
-                        m.record_processing(stream_name, start.elapsed().as_secs_f64());
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Send what an input event and the close after it emitted, each event
-    /// moved out of the list under its input event's meter: a copy the
-    /// output takes comes off its bytes (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    async fn send_emitted_async(&mut self, emitted: &mut Vec<Emitted>, inputs: &mut Inputs) {
-        if let Some(ref m) = self.metrics {
-            for (event, _) in emitted.iter() {
-                m.record_output_event("pipeline", &event.event_type);
-            }
-        }
-        for (event, owner) in emitted.drain(..) {
-            let send = std::pin::pin!(self.send_output_shared_async(event));
-            super::budget::lending(inputs.meter(owner), send).await;
-        }
-    }
-
-    /// The close an input event's clocks call for, as one event at a time
-    /// runs it ([`Self::flush_watermark`]); then what `gate` waits for
-    /// (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    async fn close_after_event_async(
-        &mut self,
-        gate: Option<&mut CloseGate>,
-    ) -> Result<(), super::error::EngineError> {
-        let closes = self.pass_closes;
-        self.flush_watermark().await?;
-        if let Some(gate) = gate {
-            self.note_pass(gate, self.pass_closes != closes);
-        }
-        Ok(())
-    }
-
-    /// Synchronous batch processing for maximum throughput.
-    /// Use this when no .to() sink operations are in the pipeline (e.g., benchmark mode).
-    /// Avoids async runtime overhead completely.
+    /// Process a batch of events. What it emits is collected
+    /// ([`Self::take_collected_outputs`]): the engine sends nothing to what a
+    /// `.to()` names, its host does ([`Self::sink_bindings`]).
     ///
     /// A batch gives what its events give one at a time. Each event runs in
     /// turn: its lateness, its clock, the streams that read it and the
@@ -1445,18 +810,12 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         let _budget = super::budget::enter(self.eval_budget);
         let _outside = super::budget::begin_input(None);
-        // A fenced engine has lost ownership of its partition: refuse before
-        // anything is emitted, mutated or acknowledged. See `Engine::fence`.
-        if self.is_fenced() {
-            return Err(super::error::EngineError::Fenced);
-        }
         if events.is_empty() {
             return Ok(());
         }
 
         let batch_size = events.len();
         self.events_processed += batch_size as u64;
-        self.observe_pause_on_ingest(batch_size);
 
         // Each event of the batch is an input event with a budget of its own.
         let mut inputs = Inputs::new(self.event_budget, batch_size);
@@ -1486,9 +845,8 @@ impl Engine {
             {
                 self.close_after_event(&mut inputs, &mut emitted, gate.as_mut())?;
             }
-            // The pass every dispatch path shares drops a late event, or
-            // sends it to a side output, and moves the clock of its type
-            // (see `pre_dispatch_watermark`).
+            // A late event is dropped, or goes to a side output, and the
+            // clock of its type moves (see `pre_dispatch_watermark`).
             let input = inputs.add();
             let ran = match self.pre_dispatch_input(&event, readable, &mut inputs, input) {
                 Lateness::Read(late_for) => {
@@ -1582,9 +940,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Send what was emitted (non-blocking, to avoid async overhead), each
-    /// event moved out of the list under its input event's meter: a copy
-    /// the output takes comes off that input event's bytes.
+    /// Collect what was emitted, each event moved out of the list under its
+    /// input event's meter: a copy the output takes comes off that input
+    /// event's bytes.
     fn send_emitted(&mut self, emitted: &mut Vec<Emitted>, inputs: &mut Inputs) {
         for (event, input) in emitted.drain(..) {
             let _input = inputs.lend(input);
@@ -2146,11 +1504,10 @@ impl Engine {
         }
         self.read_pass_clocks();
         // The patterns that time completes hold what the pass gives them
-        // from its first close that runs something (`hold_in_pass`), or
-        // from its start after a dropped call (`begin_hold`); with none,
-        // nothing is held.
+        // from its first close that runs something (`hold_in_pass`); with
+        // none, nothing is held.
         if self.pass_patterns {
-            self.begin_hold();
+            self.pass_hold = PassHold::Pending;
         }
         let closed = self.close_several_into(&order, at, inputs, emitted_batch);
         if self.pass_hold != PassHold::On {
@@ -2170,29 +1527,11 @@ impl Engine {
         }
     }
 
-    /// As a pass of several streams starts, with a pattern that time
-    /// completes in the close order: the patterns hold what the pass gives
-    /// them from its first close that runs something
-    /// ([`Self::hold_in_pass`]). After a call dropped in a pass, which left
-    /// them holding ([`PassHold::On`]), the pass holds from its start, with
-    /// every pattern of its close order, one that a reload since brought in
-    /// included: it gives what they hold, each at its time, and ends the
-    /// hold.
-    #[inline]
-    fn begin_hold(&mut self) {
-        if self.pass_hold == PassHold::On {
-            self.start_holding();
-        } else {
-            self.pass_hold = PassHold::Pending;
-        }
-    }
-
     /// Before a close of a pass of several streams runs anything: from then
     /// on, the patterns that time completes hold what the cleanup of an
     /// event the pass gives them completes ([`Self::set_in_pass`]). Until a
     /// close runs something, none has taken anything from the pass, and
-    /// none holds a match ([`PassHold::Pending`]); a pass that a dropped
-    /// call left holding holds from its start ([`Self::begin_hold`]).
+    /// none holds a match ([`PassHold::Pending`]).
     /// Outside a pass of several streams the hold is never `Pending`
     /// ([`PassHold`]), so the close of a stream alone, which calls this
     /// too, starts no hold.
@@ -2204,8 +1543,7 @@ impl Engine {
     }
 
     /// [`Self::hold_in_pass`] at the first close of the pass that runs
-    /// something, [`Self::begin_hold`] after a dropped call, and the end of
-    /// the input as it starts (`drain`).
+    /// something, and the end of the input as it starts (`drain`).
     #[inline(never)]
     fn start_holding(&mut self) {
         self.pass_hold = PassHold::On;
@@ -2320,9 +1658,8 @@ impl Engine {
     }
 
     /// A nanosecond past the latest match the pattern of `closer` holds in
-    /// a pass ([`pass::held_through`]), those a dropped call left included
-    /// ([`Self::begin_hold`]); `None` when it holds none, as while the hold
-    /// is `Pending` ([`PassHold`]).
+    /// a pass ([`pass::held_through`]); `None` when it holds none, as while
+    /// the hold is `Pending` ([`PassHold`]).
     #[inline]
     fn held_through(&self, closer: &WindowCloser) -> Option<DateTime<Utc>> {
         if !closer.absences || self.pass_hold != PassHold::On {
@@ -2691,330 +2028,6 @@ impl Engine {
         Some((wm, absences_at))
     }
 
-    /// [`Self::close_windows_into`] on the async runtime: what a close takes
-    /// runs through the rest of its stream's pipeline with its `.to()` and
-    /// `.enrich()`, and on through the streams below (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    pub(super) async fn close_windows_async(
-        &mut self,
-        at: CloseAt,
-    ) -> Result<(), super::error::EngineError> {
-        if at == CloseAt::EndOfInput {
-            return self.drain_end_of_input_async().await;
-        }
-        let order = self.window_close_order();
-        if let [closer] = &order[..] {
-            if let Some((wm, absences_at)) = self.close_times::<false>(closer, at) {
-                let collected = self.collect_closed(closer, absences_at, wm);
-                self.close_collected_async(closer, wm, collected).await?;
-            }
-            return Ok(());
-        }
-        self.read_pass_clocks();
-        // As `close_windows_into` holds the patterns.
-        if self.pass_patterns {
-            self.begin_hold();
-        }
-        let closed = self.close_several_async(&order, at).await;
-        if self.pass_hold != PassHold::On {
-            self.pass_hold = PassHold::Off;
-            return closed;
-        }
-        self.end_hold_async(&order, closed).await
-    }
-
-    /// [`Self::end_hold`] on the async runtime (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    async fn end_hold_async(
-        &mut self,
-        order: &[WindowCloser],
-        ran: Result<(), super::error::EngineError>,
-    ) -> Result<(), super::error::EngineError> {
-        debug_assert!(
-            ran.is_err() || self.earliest_held(order).is_none(),
-            "a pass left a match held"
-        );
-        let given = self.give_held_async(order).await;
-        self.set_in_pass(order, false);
-        self.pass_hold = PassHold::Off;
-        ran.and(given)
-    }
-
-    /// [`Self::give_held`] on the async runtime (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    async fn give_held_async(
-        &mut self,
-        order: &[WindowCloser],
-    ) -> Result<(), super::error::EngineError> {
-        while let Some((idx, at)) = self.earliest_held(order) {
-            let stream_name = &order[idx].stream;
-            let through = time_range::add(at, Duration::nanoseconds(1));
-            let collected = self
-                .streams
-                .get_mut(stream_name)
-                .and_then(|stream| Self::collect_absences(stream, None, through));
-            let Some((sequence_idx, matches)) = collected else {
-                self.drop_held(order);
-                break;
-            };
-            self.pass_closes += 1;
-            let mut input = super::budget::Meter::full(self.event_budget);
-            let ran = {
-                let run = std::pin::pin!(self.run_closed_async(
-                    stream_name,
-                    matches,
-                    sequence_idx + 1,
-                    pipeline::SkipFlags::none(),
-                    None,
-                ));
-                super::budget::lending(Some(&mut input), run).await
-            };
-            if ran.is_err() {
-                self.drop_held(order);
-                return ran;
-            }
-        }
-        Ok(())
-    }
-
-    /// [`Self::close_windows_async`] when it has several streams to close
-    /// (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    async fn close_several_async(
-        &mut self,
-        order: &[WindowCloser],
-        at: CloseAt,
-    ) -> Result<(), super::error::EngineError> {
-        // As `close_windows_into` takes the streams.
-        let mut waiting = None;
-        let mut ahead_of = None;
-        for (idx, closer) in order.iter().enumerate() {
-            let ahead = (ahead_of.is_some_and(|ahead| idx > ahead) && closer.steady())
-                .then(|| self.pass_times[idx]);
-            let times = match ahead {
-                Some(ahead) => ahead.times,
-                None => self.close_times::<true>(closer, at),
-            };
-            let Some((wm, absences_at)) = times else {
-                continue;
-            };
-            if ahead.is_some_and(|ahead| ahead.quiet) {
-                self.move_clock(closer, wm);
-                continue;
-            }
-            let due = match self.settle(closer, (wm, absences_at)) {
-                Settle::Quiet => continue,
-                Settle::Close(collected) => {
-                    self.close_collected_async(closer, wm, collected).await?;
-                    continue;
-                }
-                Settle::Due(due) => due,
-            };
-            if waiting.is_some() {
-                return self.close_in_order_async(order, at).await;
-            }
-            if closer.below.is_empty() {
-                waiting = Some((idx, wm, absences_at));
-                continue;
-            }
-            // The matches its pattern holds are due too, however far.
-            let limit = absences_at.map_or(wm, |at| at.max(wm));
-            let limit = match self.held_through(closer) {
-                Some(held) => held.max(limit),
-                None => limit,
-            };
-            let through = self.alone_through(order, idx, due, limit, at, &mut ahead_of);
-            if through < due {
-                return self.close_in_order_async(order, at).await;
-            }
-            let collected =
-                self.collect_closed(closer, absences_at.map(|at| at.min(through)), through);
-            self.close_collected_async(closer, wm.min(through), collected)
-                .await?;
-            if through < limit {
-                match self.settle(closer, (wm, absences_at)) {
-                    Settle::Quiet => {}
-                    Settle::Close(collected) => {
-                        self.close_collected_async(closer, wm, collected).await?;
-                    }
-                    Settle::Due(_) => return self.close_in_order_async(order, at).await,
-                }
-            }
-        }
-        if let Some((idx, wm, absences_at)) = waiting {
-            let all = DateTime::<Utc>::MAX_UTC;
-            let collected = self.collect_closed(&order[idx], absences_at, all);
-            self.close_collected_async(&order[idx], wm, collected)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// [`Self::close_in_order`] on the async runtime (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    async fn close_in_order_async(
-        &mut self,
-        order: &[WindowCloser],
-        at: CloseAt,
-    ) -> Result<(), super::error::EngineError> {
-        let mut pass = self.pass_order(order, at);
-        while let Some(step) = pass.next_step(order) {
-            let closer = &order[step.idx];
-            let (wm, absences_at) = (step.windows_at, step.absences_at);
-            let collected = self.collect_closed(closer, absences_at, step.held_at);
-            self.close_collected_async(closer, wm, collected).await?;
-            if !self.after_pass_step(order, &mut pass, step, at) {
-                break;
-            }
-        }
-        for closer in order {
-            if let Some((wm, absences_at)) = self.close_times::<true>(closer, at) {
-                let all = DateTime::<Utc>::MAX_UTC;
-                let collected = self.collect_closed(closer, absences_at, all);
-                self.close_collected_async(closer, wm, collected).await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The first part of a close of the stream of `closer` on the async
-    /// runtime ([`Self::close_stream`]): what its pattern completes by
-    /// `absences_at`, with the matches it holds in a pass dated before
-    /// `held_at` ([`Self::collect_absences`]). The caller awaits the rest,
-    /// [`Self::close_collected_async`], where what a close takes runs
-    /// through the rest of its stream's pipeline with its `.to()` and
-    /// `.enrich()`, and on through the streams below (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    fn collect_closed(
-        &mut self,
-        closer: &WindowCloser,
-        absences_at: Option<DateTime<Utc>>,
-        held_at: DateTime<Utc>,
-    ) -> Option<(usize, Vec<SharedEvent>)> {
-        if !closer.absences {
-            return None;
-        }
-        let stream = self.streams.get_mut(&closer.stream)?;
-        Self::collect_absences(stream, absences_at, held_at)
-    }
-
-    /// [`Self::close_collected`] on the async runtime (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    async fn close_collected_async(
-        &mut self,
-        closer: &WindowCloser,
-        wm: DateTime<Utc>,
-        collected: Option<(usize, Vec<SharedEvent>)>,
-    ) -> Result<(), super::error::EngineError> {
-        let stream_name = &closer.stream;
-        if let Some((sequence_idx, matches)) = collected {
-            self.pass_closes += 1;
-            self.hold_in_pass();
-            // The matches completed at once are one input event, whose
-            // meter is lent on each poll.
-            let mut input = super::budget::Meter::full(self.event_budget);
-            let run = std::pin::pin!(self.run_closed_async(
-                stream_name,
-                matches,
-                sequence_idx + 1,
-                pipeline::SkipFlags::none(),
-                None,
-            ));
-            super::budget::lending(Some(&mut input), run).await?;
-        }
-        if !closer.windows {
-            return Ok(());
-        }
-        // The windows close a few at a time, each an input event whose meter
-        // is lent on each poll, and what each gives is dated at its last
-        // instant.
-        let mut closed = false;
-        while let Some(stream) = self.streams.get_mut(stream_name) {
-            let Some(window_idx) = Self::collect_clock_closes(stream, wm, &mut self.closes) else {
-                break;
-            };
-            closed = true;
-            self.hold_in_pass();
-            let mut closes = std::mem::take(&mut self.closes);
-            let more = closes.len() == CLOSES_AT_ONCE;
-            // `drain` keeps the list's room for the next close.
-            #[allow(clippy::iter_with_drain)]
-            for (ended, expired) in closes.drain(..) {
-                let mut input = super::budget::Meter::full(self.event_budget);
-                let run = std::pin::pin!(self.run_closed_async(
-                    stream_name,
-                    expired,
-                    window_idx + 1,
-                    pipeline::SkipFlags::for_post_window(),
-                    Some(ended),
-                ));
-                super::budget::lending(Some(&mut input), run).await?;
-            }
-            self.closes = closes;
-            if !more {
-                break;
-            }
-        }
-        self.pass_closes += u64::from(closed);
-        Ok(())
-    }
-
-    /// [`Self::run_closed`] on the async runtime.
-    #[cfg(feature = "async-runtime")]
-    async fn run_closed_async(
-        &mut self,
-        stream_name: &str,
-        events: Vec<SharedEvent>,
-        start_idx: usize,
-        skip_flags: pipeline::SkipFlags,
-        ended: Option<WindowEnd>,
-    ) -> Result<(), super::error::EngineError> {
-        let Some(stream) = self.streams.get_mut(stream_name) else {
-            return Ok(());
-        };
-        let forwards = stream.forwards_outputs;
-        let dated = date_aggregates(stream, start_idx, ended);
-        let result = pipeline::execute_pipeline(
-            stream,
-            events,
-            start_idx,
-            skip_flags,
-            &self.functions,
-            self.sinks.cache(),
-        )
-        .await;
-        if let Some(from) = dated {
-            undate_aggregates(stream, from);
-        }
-        let result = result?;
-        let forward_outputs = result.emitted_events.is_empty() && forwards;
-        // The output events, run through the streams below, hold each
-        // emitted event: it is lent, and the Owned channel takes a copy.
-        for emitted in &result.emitted_events {
-            self.output_events_emitted += 1;
-            self.send_output_shared_async(emitted).await;
-        }
-        if forward_outputs {
-            for output in &result.output_events {
-                self.output_events_emitted += 1;
-                self.send_output_shared_async(output).await;
-            }
-        } else {
-            self.output_events_emitted += result.sink_events_sent;
-        }
-        // What the close gives runs through the streams below, its first
-        // event at once: the list holds the others.
-        let mut below = result
-            .output_events
-            .into_iter()
-            .map(|e| (e, 1, None, Inputs::CURRENT));
-        let Some(first) = below.next() else {
-            return Ok(());
-        };
-        let downstream: VecDeque<Queued> = below.collect();
-        self.run_async_chain(Some(first), downstream).await
-    }
-
     /// Run what a close took from a stream through the rest of its pipeline,
     /// from `start_idx`: send what it emits, and pass what it outputs to the
     /// streams below, all under the meter in force of its input event,
@@ -3053,15 +2066,13 @@ impl Engine {
         self.output_events_emitted += result.emitted_events.len() as u64;
         let has_emitted = !result.emitted_events.is_empty();
         emitted_batch.extend(result.emitted_events.into_iter().map(|e| (e, input)));
-        // Outputs reach the output channel as on the dispatch path: from a
+        // Outputs reach the output as when an event runs: from a
         // `.process()` or `.to()` stream without an `.emit()`. A stream with
         // none of the three outputs nothing, whatever closes its window.
         let forward_outputs = !has_emitted && forwards;
         if forward_outputs {
             self.output_events_emitted += result.output_events.len() as u64;
             emitted_batch.extend(result.output_events.iter().map(|e| (Arc::clone(e), input)));
-        } else {
-            self.output_events_emitted += result.sink_events_sent;
         }
         if routed {
             let mut downstream: VecDeque<Queued> = result
@@ -3259,18 +2270,13 @@ impl Engine {
                 let has_emitted = !result.emitted_events.is_empty();
                 emitted_batch.extend(result.emitted_events.into_iter().map(|e| (e, input)));
 
-                // If .process() or .to() was used but no .emit(), send output_events
-                // to the output channel so they appear in the live event stream.
+                // A stream with a `.process()` or a `.to()` that emits nothing
+                // gives the output its results.
                 let forward_outputs = !has_emitted && stream.forwards_outputs;
                 if forward_outputs {
                     self.output_events_emitted += result.output_events.len() as u64;
                     emitted_batch
                         .extend(result.output_events.iter().map(|e| (Arc::clone(e), input)));
-                }
-
-                // Count sink events only when not already counted via forwarded outputs
-                if !forward_outputs {
-                    self.output_events_emitted += result.sink_events_sent;
                 }
 
                 // Queue output events for downstream routing, when a
@@ -3285,9 +2291,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Synchronous stream processing - no async operations.
-    /// Skips .to() sink operations (which are the only async parts).
-    /// `unread`: no stream reads the stream's results
+    /// Run one event through a stream: past the filter of its source in a
+    /// merge, matched with what the other sources gave in a join, then
+    /// through its pipeline. `unread`: no stream reads the stream's results
     /// ([`pipeline::execute_pipeline_sync`]).
     fn process_stream_sync(
         stream: &mut StreamDefinition,
@@ -3334,7 +2340,6 @@ impl Engine {
                 return Ok(StreamProcessResult {
                     emitted_events: vec![],
                     output_events: vec![],
-                    sink_events_sent: 0,
                 });
             }
         }
@@ -3354,7 +2359,6 @@ impl Engine {
                 return Ok(StreamProcessResult {
                     emitted_events: vec![],
                     output_events: vec![],
-                    sink_events_sent: 0,
                 });
             };
             return pipeline::execute_pipeline_sync(
@@ -3367,7 +2371,6 @@ impl Engine {
             );
         }
 
-        // Use synchronous pipeline execution
         pipeline::execute_pipeline_sync(
             stream,
             vec![event],
@@ -3378,488 +2381,9 @@ impl Engine {
         )
     }
 
-    /// Process a batch of pre-wrapped SharedEvents (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    #[tracing::instrument(level = "trace", skip(self))]
-    pub async fn process_batch_shared(
-        &mut self,
-        events: Vec<SharedEvent>,
-    ) -> Result<(), super::error::EngineError> {
-        let budget = self.eval_budget;
-        let inner = std::pin::pin!(self.process_batch_shared_unscoped(events));
-        super::budget::scoped(budget, super::budget::Meter::NONE, inner).await
-    }
-
-    /// [`Self::process_batch_shared`], under the budget its caller entered.
-    #[cfg(feature = "async-runtime")]
-    async fn process_batch_shared_unscoped(
-        &mut self,
-        mut events: Vec<SharedEvent>,
-    ) -> Result<(), super::error::EngineError> {
-        // A fenced engine has lost ownership of its partition: refuse before
-        // anything is emitted, mutated or acknowledged. See `Engine::fence`.
-        if self.is_fenced() {
-            return Err(super::error::EngineError::Fenced);
-        }
-        if events.is_empty() {
-            return Ok(());
-        }
-
-        let batch_size = events.len();
-        self.events_processed += batch_size as u64;
-        let readable: Vec<bool> = events
-            .iter_mut()
-            .map(|event| self.note_time_shared(event))
-            .collect();
-        self.observe_pause_on_ingest(batch_size);
-        self.dispatch_batch(events, readable).await
-    }
-
-    /// Whether a whole same-type run of events can be pushed through this
-    /// stream's pipeline in one `execute_pipeline` call without changing
-    /// semantics.
-    ///
-    /// True only when every operator treats a batch exactly like a sequence
-    /// of single events, each under its input event's meter: filters
-    /// (`retain`), projections (per-event map), sinks and logging (see
-    /// `pipeline::treats_events_one_by_one`). Stateful operators whose
-    /// output depends on call granularity (aggregations fire once per call,
-    /// `Pattern` matches over the current set, `Forecast` samples the first
-    /// event of the call, windows/sequences interleave with derived events)
-    /// keep the per-event path.
-    #[cfg(feature = "async-runtime")]
-    fn stream_is_batch_safe(stream: &StreamDefinition) -> bool {
-        if matches!(
-            stream.source,
-            RuntimeSource::Join(_) | RuntimeSource::Timer(_)
-        ) {
-            return false;
-        }
-        stream
-            .operations
-            .iter()
-            .all(super::pipeline::treats_events_one_by_one)
-    }
-
-    /// Run a whole same-type event run through a batch-safe stream, each
-    /// event under the meter of its input event, `owners` holding the input
-    /// event of each, then of each output event, and `emitted` that of each
-    /// event emitted.
-    ///
-    /// Mirrors [`Self::process_stream_with_functions`] minus the join
-    /// handling (join streams are never batch-safe).
-    #[cfg(feature = "async-runtime")]
-    #[allow(clippy::too_many_arguments)]
-    async fn process_stream_run(
-        stream: &mut StreamDefinition,
-        mut events: Vec<SharedEvent>,
-        owners: &mut Vec<InputId>,
-        emitted: &mut Vec<InputId>,
-        inputs: &mut Inputs,
-        functions: &FxHashMap<String, UserFunction>,
-        sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
-    ) -> Result<StreamProcessResult, super::error::EngineError> {
-        if let RuntimeSource::Merge(ref sources) = stream.source {
-            let mut without_value = 0u64;
-            let cuts = evaluator::calls_cut();
-            let left_out = evaluator::values_left_out();
-            let statements = evaluator::statements_without_value();
-            let mut owner = owners.iter();
-            let mut kept = Vec::with_capacity(owners.len());
-            events.retain(|event| {
-                let input = *owner.next().expect("an input event for each event");
-                let _input = inputs.lend(input);
-                let mut dropped_without_value = false;
-                let keep = sources.iter().any(|ms| {
-                    ms.event_type == *event.event_type
-                        && ms.filter.as_ref().is_none_or(|filter| {
-                            let ctx = SequenceContext::new();
-                            let (keep, no_value) = evaluator::filter_verdict(
-                                filter,
-                                event,
-                                &ctx,
-                                functions,
-                                &FxHashMap::default(),
-                            );
-                            dropped_without_value |= no_value;
-                            keep
-                        })
-                });
-                if !keep && dropped_without_value {
-                    without_value += 1;
-                }
-                if keep {
-                    kept.push(input);
-                }
-                keep
-            });
-            *owners = kept;
-            stream.filters_without_value += without_value;
-            stream.calls_cut += evaluator::calls_cut() - cuts;
-            stream.values_left_out += evaluator::values_left_out() - left_out;
-            stream.statements_without_value += evaluator::statements_without_value() - statements;
-            if events.is_empty() {
-                return Ok(StreamProcessResult {
-                    emitted_events: vec![],
-                    output_events: vec![],
-                    sink_events_sent: 0,
-                });
-            }
-        }
-
-        pipeline::execute_run(stream, events, owners, emitted, inputs, functions, sinks).await
-    }
-
-    /// Fold one pipeline result into the batch accumulator state: trace
-    /// entries, emitted/output counters, the emitted batch, and the pending
-    /// queue for downstream streams, each emitted event with its input
-    /// event, `emitted_owner` of its index, and each output event with its
-    /// own, `owner` of its index. Shared by the batched and per-event
-    /// dispatch paths so their bookkeeping cannot drift.
-    #[cfg(feature = "async-runtime")]
-    #[allow(clippy::too_many_arguments)]
-    fn fold_stream_result(
-        stream: &StreamDefinition,
-        stream_name: &str,
-        result: StreamProcessResult,
-        trace_collector: &mut super::trace::TraceCollector,
-        output_events_emitted: &mut u64,
-        emitted_batch: &mut Vec<Emitted>,
-        pending_events: &mut VecDeque<Queued>,
-        depth: usize,
-        emitted_owner: impl Fn(usize) -> InputId,
-        owner: impl Fn(usize) -> InputId,
-    ) {
-        // Record trace: pipeline result
-        if trace_collector.is_enabled() {
-            Self::record_trace_for_result(trace_collector, stream_name, stream, &result);
-        }
-
-        // Collect emitted events for batch sending
-        *output_events_emitted += result.emitted_events.len() as u64;
-        let has_emitted = !result.emitted_events.is_empty();
-        emitted_batch.extend(
-            result
-                .emitted_events
-                .into_iter()
-                .enumerate()
-                .map(|(i, e)| (e, emitted_owner(i))),
-        );
-
-        // If .process() or .to() was used but no .emit(), send output_events
-        // to the output channel so they appear in the live event stream.
-        let forward_outputs = !has_emitted && stream.forwards_outputs;
-        if forward_outputs {
-            *output_events_emitted += result.output_events.len() as u64;
-            emitted_batch.extend(
-                result
-                    .output_events
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| (Arc::clone(e), owner(i))),
-            );
-        }
-
-        // Count sink events only when not already counted via forwarded outputs
-        if !forward_outputs {
-            *output_events_emitted += result.sink_events_sent;
-        }
-
-        // Queue output events (push_back to maintain order)
-        for (i, output_event) in result.output_events.into_iter().enumerate() {
-            pending_events.push_back((output_event, depth + 1, None, owner(i)));
-        }
-    }
-
-    #[cfg(feature = "async-runtime")]
-    async fn process_stream_with_functions(
-        stream: &mut StreamDefinition,
-        event: SharedEvent,
-        functions: &FxHashMap<String, UserFunction>,
-        sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
-    ) -> Result<StreamProcessResult, super::error::EngineError> {
-        // For merge sources, check if the event passes the appropriate filter
-        if let RuntimeSource::Merge(ref sources) = stream.source {
-            let mut passes_filter = false;
-            let mut dropped_without_value = false;
-            let mut matched_source_name = None;
-            let cuts = evaluator::calls_cut();
-            let left_out = evaluator::values_left_out();
-            let statements = evaluator::statements_without_value();
-            for ms in sources {
-                if ms.event_type == *event.event_type {
-                    if let Some(ref filter) = ms.filter {
-                        let ctx = SequenceContext::new();
-                        let (keep, no_value) = evaluator::filter_verdict(
-                            filter,
-                            &event,
-                            &ctx,
-                            functions,
-                            &FxHashMap::default(),
-                        );
-                        if keep {
-                            passes_filter = true;
-                            matched_source_name = Some(&ms.name);
-                            break;
-                        }
-                        dropped_without_value |= no_value;
-                    } else {
-                        // No filter means it passes
-                        passes_filter = true;
-                        matched_source_name = Some(&ms.name);
-                        break;
-                    }
-                }
-            }
-            stream.calls_cut += evaluator::calls_cut() - cuts;
-            stream.values_left_out += evaluator::values_left_out() - left_out;
-            stream.statements_without_value += evaluator::statements_without_value() - statements;
-            if !passes_filter {
-                if dropped_without_value {
-                    stream.filters_without_value += 1;
-                }
-                return Ok(StreamProcessResult {
-                    emitted_events: vec![],
-                    output_events: vec![],
-                    sink_events_sent: 0,
-                });
-            }
-            // Log which merge source matched (uses ms.name)
-            if let Some(source_name) = matched_source_name {
-                tracing::trace!("Event matched merge source: {}", source_name);
-            }
-        }
-
-        // For join sources, route through the JoinBuffer for correlation
-        if let RuntimeSource::Join(ref _sources) = stream.source {
-            if let Some(ref mut join_buffer) = stream.join_buffer {
-                // Determine which source this event came from using the event_type_to_source mapping
-                // This maps event types (e.g., "MarketATick") to source names (e.g., "MarketA")
-                let source_name = stream
-                    .event_type_to_source
-                    .get(&*event.event_type)
-                    .cloned()
-                    .unwrap_or_else(|| event.event_type.to_string());
-
-                tracing::debug!(
-                    "Join stream {}: Adding event from source '{}' (event_type: {})",
-                    stream.name,
-                    source_name,
-                    event.event_type
-                );
-
-                // Add event to join buffer and try to correlate (join still needs owned Event)
-                match join_buffer.add_event(&source_name, (*event).clone()) {
-                    Some(correlated_event) => {
-                        tracing::debug!(
-                            "Join stream {}: Correlated event with {} fields",
-                            stream.name,
-                            correlated_event.data.len()
-                        );
-                        // Continue processing with the correlated event
-                        return Self::process_join_result(
-                            stream,
-                            Arc::new(correlated_event),
-                            functions,
-                            sinks,
-                        )
-                        .await;
-                    }
-                    None => {
-                        // No correlation yet - need events from all sources
-                        tracing::debug!(
-                            "Join stream {}: No correlation yet, waiting for more events (buffer stats: {:?})",
-                            stream.name,
-                            join_buffer.stats()
-                        );
-                        return Ok(StreamProcessResult {
-                            emitted_events: vec![],
-                            output_events: vec![],
-                            sink_events_sent: 0,
-                        });
-                    }
-                }
-            }
-            tracing::warn!("Join stream {} has no JoinBuffer configured", stream.name);
-            return Ok(StreamProcessResult {
-                emitted_events: vec![],
-                output_events: vec![],
-                sink_events_sent: 0,
-            });
-        }
-
-        // Delegate to unified pipeline execution
-        pipeline::execute_pipeline(
-            stream,
-            vec![event],
-            0,
-            pipeline::SkipFlags::none(),
-            functions,
-            sinks,
-        )
-        .await
-    }
-
-    /// Process a join result (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    async fn process_join_result(
-        stream: &mut StreamDefinition,
-        correlated_event: SharedEvent,
-        functions: &FxHashMap<String, UserFunction>,
-        sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
-    ) -> Result<StreamProcessResult, super::error::EngineError> {
-        // Delegate to unified pipeline with join-specific skip flags
-        pipeline::execute_pipeline(
-            stream,
-            vec![correlated_event],
-            0,
-            pipeline::SkipFlags::for_join(),
-            functions,
-            sinks,
-        )
-        .await
-    }
-
     // =========================================================================
     // Session Window Sweep
     // =========================================================================
-
-    /// Close the sessions the wall clock has expired, those whose last
-    /// event is more than the gap before it, in each session window. Each
-    /// runs below its window as a session the clock closes does: through
-    /// the rest of its stream, then through the streams below. The sessions
-    /// of several streams come in time order, as a pass takes the closes of
-    /// several streams (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    #[tracing::instrument(skip(self))]
-    pub async fn flush_expired_sessions(&mut self) -> Result<(), super::error::EngineError> {
-        let budget = self.eval_budget;
-        let inner = std::pin::pin!(self.flush_expired_sessions_unscoped());
-        super::budget::scoped(budget, super::budget::Meter::NONE, inner).await
-    }
-
-    /// [`Self::flush_expired_sessions`], under the budget its caller entered.
-    ///
-    /// The sessions come in the order a pass takes closes (`pass`): the
-    /// earliest last instant first, upstream first at one instant, and what
-    /// each gives runs through the streams below before the next.
-    #[cfg(feature = "async-runtime")]
-    async fn flush_expired_sessions_unscoped(&mut self) -> Result<(), super::error::EngineError> {
-        let now = chrono::Utc::now();
-        let order = self.window_close_order();
-        // What the sweep takes from several streams goes in time order, as
-        // a pass takes what it closes (see `pass`): the earliest last
-        // instant first, upstream first at one instant, what each session
-        // gives through the streams below before the next.
-        if order.len() > 1 {
-            let mut due: Vec<Option<DateTime<Utc>>> = vec![None; order.len()];
-            for (idx, closer) in order.iter().enumerate() {
-                let bound = pass::reach(closer, &due).map_or(now, |cap| cap.min(now));
-                due[idx] = self.session_due(closer, bound, None);
-            }
-            if pass::needs_order(&order, &due) {
-                // Where each stream's last step stopped: what it holds up
-                // to there is only keys whose windows hold nothing.
-                let mut after: Vec<Option<DateTime<Utc>>> = vec![None; order.len()];
-                while let Some((idx, through)) = pass::next_due(&order, &due) {
-                    let closer = &order[idx];
-                    let bound = pass::reach(closer, &due).map_or(now, |cap| cap.min(now));
-                    let to = bound.min(through);
-                    self.sweep_stream(closer, to, after[idx]).await?;
-                    after[idx] = Some(to);
-                    let was = due[idx];
-                    for j in std::iter::once(idx).chain(closer.below.iter().copied()) {
-                        let below = &order[j];
-                        let bound = pass::reach(below, &due).map_or(now, |cap| cap.min(now));
-                        due[j] = self.session_due(below, bound, after[j]);
-                    }
-                    // A step takes what is due through its bound, and the
-                    // next is due past it; one that took nothing ends the
-                    // order, and the rest closes stream after stream below.
-                    if due[idx] == was {
-                        debug_assert!(false, "a sweep of {} took nothing", closer.stream);
-                        break;
-                    }
-                }
-                for (idx, closer) in order.iter().enumerate() {
-                    self.sweep_stream(closer, now, after[idx]).await?;
-                }
-                return Ok(());
-            }
-        }
-        for closer in order.iter() {
-            self.sweep_stream(closer, now, None).await?;
-        }
-        Ok(())
-    }
-
-    /// The sessions the wall clock `now` has expired in the stream of
-    /// `closer`, each run below its window; for sessions per key, those
-    /// past `after`, where the sweep's last step of the stream stopped
-    /// (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    async fn sweep_stream(
-        &mut self,
-        closer: &WindowCloser,
-        now: DateTime<Utc>,
-        after: Option<DateTime<Utc>>,
-    ) -> Result<(), super::error::EngineError> {
-        let stream_name = &closer.stream;
-        // The first session window of the stream, and the sessions the wall
-        // clock has expired in it, each with where it closes, its last
-        // instant: the earliest first, and by key at one instant.
-        let Some((window_idx, expired)) = self
-            .streams
-            .get_mut(stream_name)
-            .and_then(|stream| Self::collect_expired_sessions(stream, now, after))
-        else {
-            return Ok(());
-        };
-        // Each session runs below its window as a window the clock closes
-        // does: through the rest of the stream's pipeline, its result dated
-        // at its last instant, and on through the streams below, as an input
-        // event of its own whose meter is lent on each poll.
-        for (ended, events) in expired {
-            let mut input = super::budget::Meter::full(self.event_budget);
-            let run = std::pin::pin!(self.run_closed_async(
-                stream_name,
-                events,
-                window_idx + 1,
-                pipeline::SkipFlags::for_post_window(),
-                Some(ended),
-            ));
-            super::budget::lending(Some(&mut input), run).await?;
-        }
-        Ok(())
-    }
-
-    /// The sessions of a stream's first session window that the wall clock
-    /// `now` has expired, each with where it closes, its last instant, the
-    /// earliest first and by key at one instant, and the index of the window
-    /// op; for sessions per key, those due past `after`. `None` when it
-    /// expired none (async-runtime only).
-    #[cfg(feature = "async-runtime")]
-    fn collect_expired_sessions(
-        stream: &mut StreamDefinition,
-        now: DateTime<Utc>,
-        after: Option<DateTime<Utc>>,
-    ) -> Option<(usize, Vec<DatedEvents>)> {
-        let (idx, expired) =
-            stream
-                .operations
-                .iter_mut()
-                .enumerate()
-                .find_map(|(idx, op)| match op {
-                    RuntimeOp::Window(WindowType::Session(w)) => {
-                        Some((idx, w.check_expired_dated(now)))
-                    }
-                    RuntimeOp::Window(WindowType::PartitionedSession(w)) => {
-                        Some((idx, w.check_expired_unkeyed_after(after, now)))
-                    }
-                    _ => None,
-                })?;
-        (!expired.is_empty()).then_some((idx, expired))
-    }
 
     /// Record trace entries for a pipeline result.
     ///

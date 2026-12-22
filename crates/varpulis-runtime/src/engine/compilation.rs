@@ -69,17 +69,6 @@ impl Engine {
         ops: &[StreamOp],
         results: &varpulis_core::validate::results::Results<'_>,
     ) -> Result<(), super::error::EngineError> {
-        let declared = super::types::Declared {
-            source: source.clone(),
-            ops: ops.to_vec(),
-            pattern: match source {
-                StreamSource::Ident(pattern) => self
-                    .patterns
-                    .get(pattern)
-                    .map(|p| (p.expr.clone(), p.within.clone(), p.partition_by.clone())),
-                _ => None,
-            },
-        };
         // Every argument read at load evaluated, or the load refused; a
         // `.where()` before the first `->` made the first step's condition.
         let (source, mut ops) = super::at_load::resolve(name, source, ops)?;
@@ -93,30 +82,8 @@ impl Engine {
             _ => None,
         };
         let (source, ops) = (&source, ops.as_slice());
-        // Extract context assignments from stream ops
-        #[allow(unused_variables)]
-        for (emit_idx, op) in ops.iter().enumerate() {
+        for op in ops {
             match op {
-                #[cfg(feature = "async-runtime")]
-                StreamOp::Context(ctx_name) => {
-                    self.context_map
-                        .assign_stream(name.to_string(), ctx_name.clone());
-                }
-                #[cfg(not(feature = "async-runtime"))]
-                StreamOp::Context(_) => {
-                    // Context assignments require async-runtime
-                }
-                #[cfg(feature = "async-runtime")]
-                StreamOp::Emit {
-                    target_context: Some(ctx),
-                    ..
-                } => {
-                    self.context_map.add_cross_context_emit(
-                        name.to_string(),
-                        emit_idx,
-                        ctx.clone(),
-                    );
-                }
                 StreamOp::Watermark(args) => {
                     // Configure per-source watermark tracking for this stream
                     self.enable_watermark_tracking();
@@ -423,45 +390,6 @@ impl Engine {
         // Log source description before moving
         let source_desc = runtime_source.describe();
 
-        // Build enrichment provider if any .enrich() ops reference a connector (async-runtime only)
-        #[cfg(feature = "async-runtime")]
-        let enrichment = {
-            let enrich_op = runtime_ops.iter().find_map(|op| {
-                if let RuntimeOp::Enrich(config) = op {
-                    Some(config)
-                } else {
-                    None
-                }
-            });
-            if let Some(config) = enrich_op {
-                if let Some(conn_config) = self.connectors.get(&config.connector_name) {
-                    let provider =
-                        crate::enrichment::create_provider(conn_config).map_err(|e| {
-                            super::error::EngineError::Compilation(format!(
-                                "Failed to create enrichment provider: {e}"
-                            ))
-                        })?;
-                    let cache_ttl = config.cache_ttl_ns.map_or(
-                        std::time::Duration::from_mins(5),
-                        std::time::Duration::from_nanos,
-                    );
-                    let cache = crate::enrichment::EnrichmentCache::new(cache_ttl);
-                    Some((
-                        Arc::from(provider) as Arc<dyn crate::enrichment::EnrichmentProvider>,
-                        Arc::new(cache),
-                    ))
-                } else {
-                    warn!(
-                        "Connector '{}' not found for .enrich() in stream '{}'",
-                        config.connector_name, name
-                    );
-                    None
-                }
-            } else {
-                None
-            }
-        };
-
         self.forget_what_clocks_wait_for();
         let forwards_outputs = runtime_ops
             .iter()
@@ -486,11 +414,6 @@ impl Engine {
             calls_cut: 0,
             values_left_out: 0,
             statements_without_value: 0,
-            #[cfg(feature = "async-runtime")]
-            enrichment,
-            #[cfg(feature = "async-runtime")]
-            buffer_config: None,
-            declared,
         };
         stream.place_aggregates();
         self.streams.insert(name.to_string(), stream);
@@ -1247,30 +1170,24 @@ impl Engine {
                     params,
                 } => {
                     let topic_param = params.iter().find(|p| p.name == "topic");
-                    let (topic_spec, sink_key) = if let Some(tp) = topic_param {
+                    let topic_spec = if let Some(tp) = topic_param {
                         match &tp.value {
-                            // Static string topic — current behavior
+                            // Static string topic
                             varpulis_core::ast::ConfigValue::Str(s) => {
-                                let key = format!("{connector_name}::{s}");
-                                (Some(super::types::TopicSpec::Static(s.clone())), key)
+                                Some(super::types::TopicSpec::Static(s.clone()))
                             }
                             // Bare identifier — dynamic field reference
-                            varpulis_core::ast::ConfigValue::Ident(field) => (
-                                Some(super::types::TopicSpec::Dynamic(Expr::Ident(field.clone()))),
-                                connector_name.clone(),
-                            ),
+                            varpulis_core::ast::ConfigValue::Ident(field) => {
+                                Some(super::types::TopicSpec::Dynamic(Expr::Ident(field.clone())))
+                            }
                             // Concatenation — dynamic expression
                             varpulis_core::ast::ConfigValue::Concat(parts) => {
-                                let expr = build_concat_expr(parts);
-                                (
-                                    Some(super::types::TopicSpec::Dynamic(expr)),
-                                    connector_name.clone(),
-                                )
+                                Some(super::types::TopicSpec::Dynamic(build_concat_expr(parts)))
                             }
-                            _ => (None, connector_name.clone()),
+                            _ => None,
                         }
                     } else {
-                        (None, connector_name.clone())
+                        None
                     };
                     let extra_params: HashMap<String, String> = params
                         .iter()
@@ -1290,7 +1207,6 @@ impl Engine {
                     runtime_ops.push(RuntimeOp::To(ToConfig {
                         connector_name: connector_name.clone(),
                         topic: topic_spec,
-                        sink_key,
                         extra_params,
                     }));
                 }
@@ -2432,7 +2348,7 @@ mod topic_routing_tests {
             connector Broker = kafka(brokers: "localhost:9092")
             stream Out = Input.to(Broker, topic: "events")
         "#;
-        let mut engine = Engine::builder().build();
+        let mut engine = Engine::new_sync();
         let program = varpulis_parser::parse(source).expect("parse");
         engine.load(&program).expect("load");
         let stream = engine.streams.values().next().expect("stream");
@@ -2449,7 +2365,6 @@ mod topic_routing_tests {
             .expect("To op");
 
         assert!(matches!(&to_config.topic, Some(TopicSpec::Static(s)) if s == "events"));
-        assert_eq!(to_config.sink_key, "Broker::events");
         assert_eq!(to_config.connector_name, "Broker");
     }
 
@@ -2459,7 +2374,7 @@ mod topic_routing_tests {
             connector Broker = kafka(brokers: "localhost:9092")
             stream Out = Input.to(Broker, topic: category)
         "#;
-        let mut engine = Engine::builder().build();
+        let mut engine = Engine::new_sync();
         let program = varpulis_parser::parse(source).expect("parse");
         engine.load(&program).expect("load");
         let stream = engine.streams.values().next().expect("stream");
@@ -2481,7 +2396,6 @@ mod topic_routing_tests {
             }
             other => panic!("Expected Dynamic(Ident), got {:?}", other.is_some()),
         }
-        assert_eq!(to_config.sink_key, "Broker");
     }
 
     #[test]
@@ -2490,7 +2404,7 @@ mod topic_routing_tests {
             connector Broker = kafka(brokers: "localhost:9092")
             stream Out = Input.to(Broker, topic: "events-" + region)
         "#;
-        let mut engine = Engine::builder().build();
+        let mut engine = Engine::new_sync();
         let program = varpulis_parser::parse(source).expect("parse");
         engine.load(&program).expect("load");
         let stream = engine.streams.values().next().expect("stream");
@@ -2514,7 +2428,6 @@ mod topic_routing_tests {
             }
             other => panic!("Expected Dynamic(Binary), got {:?}", other.is_some()),
         }
-        assert_eq!(to_config.sink_key, "Broker");
     }
 
     #[test]
@@ -2523,7 +2436,7 @@ mod topic_routing_tests {
             connector Broker = kafka(brokers: "localhost:9092")
             stream Out = Input.to(Broker, topic: "tenant." + tenant_id + ".events")
         "#;
-        let mut engine = Engine::builder().build();
+        let mut engine = Engine::new_sync();
         let program = varpulis_parser::parse(source).expect("parse");
         engine.load(&program).expect("load");
         let stream = engine.streams.values().next().expect("stream");
@@ -2567,7 +2480,7 @@ mod topic_routing_tests {
             connector out = console()
             stream Out = Input.to(out)
         ";
-        let mut engine = Engine::builder().build();
+        let mut engine = Engine::new_sync();
         let program = varpulis_parser::parse(source).expect("parse");
         engine.load(&program).expect("load");
         let stream = engine.streams.values().next().expect("stream");
@@ -2593,7 +2506,7 @@ mod topic_routing_tests {
             connector Broker = kafka(brokers: "localhost:9092")
             stream Out = Input.to(Broker, topic: category, client_id: "myapp")
         "#;
-        let mut engine = Engine::builder().build();
+        let mut engine = Engine::new_sync();
         let program = varpulis_parser::parse(source).expect("parse");
         engine.load(&program).expect("load");
         let stream = engine.streams.values().next().expect("stream");

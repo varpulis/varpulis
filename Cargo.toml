@@ -4,9 +4,6 @@ exclude = [
     "tree-sitter-varpulis",
 ]
 members = [
-    "crates/varpulis-connector-api",
-    "crates/varpulis-connector-http",
-    "crates/varpulis-connectors",
     "crates/varpulis-core",
     "crates/varpulis-cli",
     "crates/varpulis-parser",
@@ -17,9 +14,7 @@ members = [
     "crates/varpulis-wasm",
     "crates/varpulis-pst",
     "crates/varpulis-hamlet",
-    "crates/varpulis-enrichment",
     "crates/varpulis-simd",
-    "crates/varpulis-dead-letter",
     "crates/varpulis-engine",
     "crates/varpulis-engine-wasm",
 ]
@@ -66,52 +61,14 @@ clap = { version = "4.5", features = ["derive", "env"] }
 
 # Collections
 indexmap = { version = "2.1", features = ["serde"] }
-inventory = "0.3"
 smallvec = "1.13"
 rustc-hash = "2"
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }
 
-# Metrics
-prometheus = { version = "0.14", default-features = false }
-
-# OpenTelemetry (opt-in via "otel" feature)
-opentelemetry = { version = "0.31", default-features = false, features = ["trace"] }
-opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
-# `grpc-tonic`, not `tonic`: the latter is the optional dependency's name,
-# and enabling it compiles the crate without the gRPC exporter API, so
-# `SpanExporter::builder().with_tonic()` does not exist.
-opentelemetry-otlp = { version = "0.31", features = ["grpc-tonic"] }
-tracing-opentelemetry = "0.32"
-
-# Random
-rand = "0.10"
-
-# HTTP client
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
-
-# Web framework
-axum = { version = "0.8", features = ["ws", "json", "macros"] }
-axum-extra = "0.10"
-tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "limit", "trace"] }
-axum-server = { version = "0.8", features = ["tls-rustls"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-futures-util = "0.3"
-
-# Actor framework
-
-# OAuth & JWT
-jsonwebtoken = { version = "10", features = ["rust_crypto"] }
-
 # Secrets
 zeroize = { version = "1.8", features = ["derive"] }
-
-# Crypto (HMAC for Stripe webhooks)
-hmac = "0.13"
-sha2 = "0.11"
-hex = "0.4"
 
 # Testing
 pretty_assertions = "1.4"
@@ -121,15 +78,9 @@ iai-callgrind = "0.16"
 # ---------------------------------------------------------------------------
 # Duplicate dependency note
 # ---------------------------------------------------------------------------
-# `cargo deny check bans` reports duplicate entries. Root causes:
-#
-# 1. lsp-types 0.94 pins bitflags 1.x (everything else uses 2.x).
-#
-# 2. pulsar 6.7 brings in async-std (unmaintained). Feature-gated.
-#
-# 3. (Resolved) Production and dev-deps now both use rand 0.9.
-#
-# These are all transitive and cannot be resolved without major crate migrations.
+# `cargo deny check bans` reports duplicate entries. Root cause: lsp-types 0.94
+# pins bitflags 1.x (everything else uses 2.x). It is transitive and cannot be
+# resolved without a major crate migration.
 
 # ---------------------------------------------------------------------------
 # Workspace-wide lint configuration

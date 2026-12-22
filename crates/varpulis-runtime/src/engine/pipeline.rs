@@ -1,6 +1,6 @@
 //! Unified pipeline execution for the Varpulis engine
 //!
-//! `execute_pipeline` runs a stream's operations from a given one: an
+//! [`execute_pipeline_sync`] runs a stream's operations from a given one: an
 //! event from the first, a join's result, and what a window closes from
 //! the operation after the window.
 
@@ -11,7 +11,6 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use tracing::warn;
 use varpulis_core::Value;
 
-use super::budget::{InputId, Inputs};
 use super::evaluator;
 use super::types::*;
 use crate::event::{Event, SharedEvent};
@@ -252,223 +251,6 @@ impl SkipFlags {
     }
 }
 
-/// Execute operations `stream.operations[start_idx..]` on the given events (async version).
-///
-/// The one pipeline its callers share:
-/// - `process_stream_with_functions` (start_idx = 0, SkipFlags::none())
-/// - `process_join_result` (start_idx = 0, SkipFlags::for_join())
-/// - `run_closed_async`, for what a window closes, on the clock or by a
-///   sweep (start_idx = window_idx + 1, SkipFlags::for_post_window())
-///
-/// Requires async-runtime for `.to()` and `.enrich()` operations.
-#[cfg(feature = "async-runtime")]
-pub async fn execute_pipeline(
-    stream: &mut StreamDefinition,
-    initial_events: Vec<SharedEvent>,
-    start_idx: usize,
-    skip_flags: SkipFlags,
-    functions: &FxHashMap<String, UserFunction>,
-    sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
-) -> Result<StreamProcessResult, super::error::EngineError> {
-    execute_pipeline_by(
-        stream,
-        initial_events,
-        None,
-        start_idx,
-        skip_flags,
-        functions,
-        sinks,
-    )
-    .await
-}
-
-/// [`execute_pipeline`] over a run of events of a batch-safe stream that
-/// several input events caused: `owners` holds the input event of each
-/// event, an index in `inputs`. Each op runs once on the run, and handles
-/// each event under the meter of its input event (see
-/// [`treats_events_one_by_one`]). A `.to()` sends the run as one batch. On
-/// return, `owners` holds the input event of each output event, and
-/// `emitted` that of each emitted event.
-#[cfg(feature = "async-runtime")]
-pub async fn execute_run(
-    stream: &mut StreamDefinition,
-    events: Vec<SharedEvent>,
-    owners: &mut Vec<InputId>,
-    emitted: &mut Vec<InputId>,
-    inputs: &mut Inputs,
-    functions: &FxHashMap<String, UserFunction>,
-    sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
-) -> Result<StreamProcessResult, super::error::EngineError> {
-    execute_pipeline_by(
-        stream,
-        events,
-        Some(RunOwners {
-            owners,
-            emitted,
-            inputs,
-        }),
-        0,
-        SkipFlags::none(),
-        functions,
-        sinks,
-    )
-    .await
-}
-
-/// The input events of a run's events (see [`execute_run`]).
-#[cfg(feature = "async-runtime")]
-struct RunOwners<'a> {
-    owners: &'a mut Vec<InputId>,
-    emitted: &'a mut Vec<InputId>,
-    inputs: &'a mut Inputs,
-}
-
-#[cfg(feature = "async-runtime")]
-impl RunOwners<'_> {
-    /// The meters of the run's events, for one op.
-    fn meters(&mut self) -> Meters<'_> {
-        Meters::ByEvent {
-            owners: self.owners,
-            emitted: self.emitted,
-            inputs: self.inputs,
-        }
-    }
-}
-
-/// [`execute_pipeline`], with the input event of each event when they are
-/// several (see [`execute_run`]).
-#[cfg(feature = "async-runtime")]
-async fn execute_pipeline_by(
-    stream: &mut StreamDefinition,
-    initial_events: Vec<SharedEvent>,
-    mut by_input: Option<RunOwners<'_>>,
-    start_idx: usize,
-    skip_flags: SkipFlags,
-    functions: &FxHashMap<String, UserFunction>,
-    sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
-) -> Result<StreamProcessResult, super::error::EngineError> {
-    // Store the raw event for the Forecast op (it needs to learn from every
-    // event, even when the Sequence op clears current_events on non-match).
-    if stream.pst_forecaster.is_some() {
-        stream.last_raw_event = initial_events.first().cloned();
-    }
-
-    let mut current_events = initial_events;
-    let mut emitted_events: Vec<SharedEvent> = Vec::new();
-    let mut sink_events_sent: u64 = 0;
-    let has_forecast = stream.pst_forecaster.is_some();
-    // The time of the event that filled the count window `current_events`
-    // came from, which the `.aggregate()` after it gives its result.
-    let mut filled_at = None;
-
-    // Iterate operations starting from start_idx
-    for (idx, op) in (start_idx..).zip(&mut stream.operations[start_idx..]) {
-        // Check skip flags
-        if should_skip_op(op, skip_flags) {
-            continue;
-        }
-
-        if current_events.len() > 1 && op.takes_one_at_a_time() {
-            debug_assert!(by_input.is_none(), "a run reaches no such op");
-            let mut all = StreamProcessResult {
-                emitted_events,
-                output_events: vec![],
-                sink_events_sent,
-            };
-            for event in current_events {
-                let one = execute_pipeline(stream, vec![event], idx, skip_flags, functions, sinks);
-                all.take(Box::pin(one).await?);
-            }
-            return Ok(all);
-        }
-
-        // Every op but `.to()` and `.enrich()` runs without suspending, so
-        // on this thread: count the evaluations it had cut, the values it
-        // left out and the statements without a value it ran, whatever it
-        // evaluated. Those two count their own, around each evaluation,
-        // never across an `.await`: a topic runs no statement, a key may.
-        let on_this_thread = !matches!(op, RuntimeOp::To(_) | RuntimeOp::Enrich(_));
-        let cuts = evaluator::calls_cut();
-        let left_out = evaluator::values_left_out();
-        let statements = evaluator::statements_without_value();
-        let mut meters = match &mut by_input {
-            None => Meters::InForce,
-            Some(run) => {
-                debug_assert!(
-                    treats_events_one_by_one(op),
-                    "a run reaches only ops that treat its events one by one"
-                );
-                run.meters()
-            }
-        };
-        execute_op(
-            op,
-            &stream.name_arc,
-            &mut stream.sase_engine,
-            &mut stream.hamlet_aggregator,
-            &stream.shared_hamlet_ref,
-            &mut stream.pst_forecaster,
-            &stream.last_raw_event,
-            &stream.enrichment,
-            &mut current_events,
-            &mut emitted_events,
-            functions,
-            sinks,
-            &mut sink_events_sent,
-            &mut stream.filters_without_value,
-            &mut stream.values_left_out,
-            &mut stream.statements_without_value,
-            &mut stream.calls_cut,
-            &mut meters,
-            &mut filled_at,
-        )
-        .await?;
-        if on_this_thread {
-            stream.calls_cut += evaluator::calls_cut().saturating_sub(cuts);
-            stream.values_left_out += evaluator::values_left_out().saturating_sub(left_out);
-            stream.statements_without_value +=
-                evaluator::statements_without_value().saturating_sub(statements);
-        }
-
-        // Don't exit early if the Forecast op hasn't run yet — it needs to
-        // learn from every event even when Sequence produces no match.
-        if current_events.is_empty() && !(has_forecast && matches!(op, RuntimeOp::Sequence(_))) {
-            return Ok(StreamProcessResult {
-                emitted_events,
-                output_events: vec![],
-                sink_events_sent,
-            });
-        }
-    }
-
-    // Rename event_type to stream name for downstream routing. The events
-    // a `.process()` made keep the types their `emit` names.
-    //
-    // PERF: When emitted_events is non-empty, the dispatch loop
-    // ignores output_events entirely (only emitted_events go to the
-    // output channel, and output_events are NOT re-routed). The
-    // rename does Arc::try_unwrap which deep-clones when refcount > 1
-    // (always true after EmitExpr's `emitted_events.extend(Arc::clone)`).
-    // Skipping it avoids one full Event clone per emitted event.
-    let output_events = if !emitted_events.is_empty() || stream.keeps_types {
-        // Caller ignores these — pass through without cloning.
-        current_events
-    } else {
-        // Each copy comes off the bytes of its event's input event.
-        let cuts = evaluator::calls_cut();
-        let mut meters = by_input.as_mut().map_or(Meters::InForce, RunOwners::meters);
-        let renamed = meters.filter_map_into(current_events, |e| renamed(e, &stream.name_arc));
-        stream.calls_cut += evaluator::calls_cut() - cuts;
-        renamed
-    };
-
-    Ok(StreamProcessResult {
-        emitted_events,
-        output_events,
-        sink_events_sent,
-    })
-}
-
 /// `event` passed on under the name of the stream, `name`: taken out of its
 /// `Arc` when nothing else holds it, and copied otherwise, the copy held
 /// until its input event is done (see [`evaluator::hold_copy`]). `None`
@@ -490,14 +272,11 @@ pub(super) fn copied(event: &Event) -> Option<Event> {
     evaluator::hold_copy(event).then(|| event.clone())
 }
 
-/// A copy of `event` with the fields of `added`, as an `.enrich()` or a
-/// `.score()` passes it on, held until its input event is done (see
+/// A copy of `event` with the fields of `added`, as a `.score()` passes it
+/// on, held until its input event is done (see
 /// [`evaluator::hold_copy_with`]): `None`, counted in `calls_cut`, past the
 /// bytes that input event has left.
-#[cfg_attr(
-    not(any(feature = "async-runtime", feature = "onnx")),
-    allow(dead_code)
-)]
+#[cfg(feature = "onnx")]
 fn copied_with(event: &Event, added: Vec<(Arc<str>, Value)>) -> Option<Event> {
     if !evaluator::hold_copy_with(event, &added) {
         return None;
@@ -516,154 +295,6 @@ fn scores(predictions: Vec<(String, f64)>) -> Vec<(Arc<str>, Value)> {
         .into_iter()
         .map(|(field, value)| (Arc::from(field), Value::Float(value)))
         .collect()
-}
-
-/// The fields an `.enrich()` adds to its event: those it looked up (or
-/// its fallback for each), then its status and how long the lookup took.
-#[cfg(feature = "async-runtime")]
-fn enriched_fields<'n>(
-    fields: impl Iterator<Item = (&'n String, Value)>,
-    status: &str,
-    latency_ms: i64,
-) -> Vec<(Arc<str>, Value)> {
-    let mut added: Vec<(Arc<str>, Value)> = fields
-        .map(|(name, value)| (Arc::<str>::from(name.as_str()), value))
-        .collect();
-    added.push((Arc::from("enrich_status"), Value::str(status)));
-    added.push((Arc::from("enrich_latency_ms"), Value::Int(latency_ms)));
-    added
-}
-
-/// Whether `op` treats a batch exactly as a sequence of single events, each
-/// under the meter of its input event: filters, projections, sinks and
-/// logging. A stream whose ops all do takes a run of events that several
-/// input events caused in one pass (see [`execute_run`]).
-#[cfg(feature = "async-runtime")]
-pub(crate) const fn treats_events_one_by_one(op: &RuntimeOp) -> bool {
-    matches!(
-        op,
-        RuntimeOp::WhereExpr(_)
-            | RuntimeOp::WhereClosure(_)
-            | RuntimeOp::Emit(_)
-            | RuntimeOp::EmitExpr(_)
-            | RuntimeOp::Select(_)
-            | RuntimeOp::To(_)
-            | RuntimeOp::Print(_)
-            | RuntimeOp::Log(_)
-            | RuntimeOp::Alert(_)
-    )
-}
-
-/// The meter each event an op handles is handled under: the one in force,
-/// for the events of one input event, or, in a run that several input
-/// events caused, the meter of each event's input event. `owners` holds the
-/// input event of each event, an index in `inputs`, and follows the events
-/// the op passes on; `emitted` holds that of each event emitted.
-enum Meters<'a> {
-    InForce,
-    #[cfg_attr(not(feature = "async-runtime"), allow(dead_code))]
-    ByEvent {
-        owners: &'a mut Vec<InputId>,
-        emitted: &'a mut Vec<InputId>,
-        inputs: &'a mut Inputs,
-    },
-}
-
-impl Meters<'_> {
-    /// Handle the event at `index` under its input event's meter while the
-    /// guard returned lives.
-    fn lend(&mut self, index: usize) -> Option<super::budget::Lent<'_>> {
-        match self {
-            Self::InForce => None,
-            Self::ByEvent { owners, inputs, .. } => inputs.lend(owners[index]),
-        }
-    }
-
-    /// The events an op passes on are emitted too: their input events are
-    /// those of the emitted events after the ones before.
-    fn emit(&mut self) {
-        if let Self::ByEvent {
-            owners, emitted, ..
-        } = self
-        {
-            emitted.extend_from_slice(owners);
-        }
-    }
-
-    /// Keep the events that `keep` holds for, each judged under its meter.
-    fn retain(
-        &mut self,
-        events: &mut Vec<SharedEvent>,
-        mut keep: impl FnMut(&SharedEvent) -> bool,
-    ) {
-        match self {
-            Self::InForce => events.retain(|event| keep(event)),
-            Self::ByEvent { owners, inputs, .. } => {
-                let mut kept = Vec::with_capacity(owners.len());
-                let mut ids = owners.iter();
-                events.retain(|event| {
-                    let id = *ids.next().expect("an input event for each event");
-                    let _input = inputs.lend(id);
-                    let keeps = keep(event);
-                    if keeps {
-                        kept.push(id);
-                    }
-                    keeps
-                });
-                **owners = kept;
-            }
-        }
-    }
-
-    /// What `make` makes of each event, under its meter. An event it makes
-    /// nothing of goes no further.
-    fn filter_map(
-        &mut self,
-        events: &[SharedEvent],
-        mut make: impl FnMut(&SharedEvent) -> Option<SharedEvent>,
-    ) -> Vec<SharedEvent> {
-        let mut made = Vec::with_capacity(events.len());
-        match self {
-            Self::InForce => made.extend(events.iter().filter_map(make)),
-            Self::ByEvent { owners, inputs, .. } => {
-                let mut kept = Vec::with_capacity(owners.len());
-                for (event, &id) in events.iter().zip(owners.iter()) {
-                    let _input = inputs.lend(id);
-                    if let Some(event) = make(event) {
-                        made.push(event);
-                        kept.push(id);
-                    }
-                }
-                **owners = kept;
-            }
-        }
-        made
-    }
-
-    /// [`Self::filter_map`], taking each event.
-    #[cfg(feature = "async-runtime")]
-    fn filter_map_into(
-        &mut self,
-        events: Vec<SharedEvent>,
-        mut make: impl FnMut(SharedEvent) -> Option<SharedEvent>,
-    ) -> Vec<SharedEvent> {
-        match self {
-            Self::InForce => events.into_iter().filter_map(make).collect(),
-            Self::ByEvent { owners, inputs, .. } => {
-                let mut made = Vec::with_capacity(events.len());
-                let mut kept = Vec::with_capacity(owners.len());
-                for (event, &id) in events.into_iter().zip(owners.iter()) {
-                    let _input = inputs.lend(id);
-                    if let Some(event) = make(event) {
-                        made.push(event);
-                        kept.push(id);
-                    }
-                }
-                **owners = kept;
-                made
-            }
-        }
-    }
 }
 
 /// Check if an operation should be skipped based on flags
@@ -690,311 +321,6 @@ const fn should_skip_op(op: &RuntimeOp, flags: SkipFlags) -> bool {
         // Other ops are never skipped by flags
         _ => false,
     }
-}
-
-/// Execute a single RuntimeOp on the current event batch (async version).
-///
-/// Handles `RuntimeOp::To` and `RuntimeOp::Enrich` (which require `.await`),
-/// then delegates all other ops to [`execute_op_common`].
-#[cfg(feature = "async-runtime")]
-#[allow(clippy::too_many_arguments)]
-async fn execute_op(
-    op: &mut RuntimeOp,
-    stream_name: &Arc<str>,
-    sase_engine: &mut Option<crate::sase::SaseEngine>,
-    hamlet_aggregator: &mut Option<crate::hamlet::HamletAggregator>,
-    shared_hamlet_ref: &Option<Arc<std::sync::Mutex<crate::hamlet::HamletAggregator>>>,
-    pst_forecaster: &mut Option<crate::pst::PatternMarkovChain>,
-    last_raw_event: &Option<SharedEvent>,
-    enrichment: &Option<(
-        Arc<dyn crate::enrichment::EnrichmentProvider>,
-        Arc<crate::enrichment::EnrichmentCache>,
-    )>,
-    current_events: &mut Vec<SharedEvent>,
-    emitted_events: &mut Vec<SharedEvent>,
-    functions: &FxHashMap<String, UserFunction>,
-    sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
-    sink_sent: &mut u64,
-    filters_without_value: &mut u64,
-    values_left_out: &mut u64,
-    statements_without_value: &mut u64,
-    calls_cut: &mut u64,
-    meters: &mut Meters<'_>,
-    filled_at: &mut Option<chrono::DateTime<chrono::Utc>>,
-) -> Result<(), super::error::EngineError> {
-    // Handle async-requiring ops here; everything else is sync.
-    if let RuntimeOp::To(config) = op {
-        if let Some(sink) = sinks.get(&config.sink_key) {
-            match &config.topic {
-                None | Some(super::types::TopicSpec::Static(_)) => {
-                    // Static topic or no topic override — use send_batch (current path)
-                    let batch_size = current_events.len() as u64;
-                    let output = varpulis_core::event_time::output_batch(current_events);
-                    let batch = output.as_deref().unwrap_or(current_events.as_slice());
-                    if let Err(e) = sink.send_batch(batch).await {
-                        warn!(
-                            "Failed to send batch to connector '{}': {}",
-                            config.connector_name, e
-                        );
-                    } else {
-                        *sink_sent += batch_size;
-                    }
-                }
-                Some(super::types::TopicSpec::Dynamic(expr)) => {
-                    // Dynamic topic — evaluate expr per event, group by topic, send per-group
-                    let mut groups: rustc_hash::FxHashMap<String, Vec<SharedEvent>> =
-                        rustc_hash::FxHashMap::default();
-                    let mut sent = 0u64;
-                    for (i, event) in current_events.iter().enumerate() {
-                        // Each topic is computed under its event's input
-                        // event's meter.
-                        let _input = meters.lend(i);
-                        // A topic cut short, or without a value, is no
-                        // topic: the event is not sent to this connector,
-                        // and goes on down the stream. A topic is text: a
-                        // string, or a number or a boolean as `to_string`
-                        // writes it. Null, a list, a map, a timestamp and a
-                        // duration give none, and are a topic without a
-                        // value. The values the evaluation left out are
-                        // counted here, on the thread that evaluated it,
-                        // and so is a topic without a value, in
-                        // `values_left_out`; a cut counts in `calls_cut`. A
-                        // topic is a field or a concatenation of strings and
-                        // fields: it calls no function, and runs no
-                        // statement.
-                        let left_out = evaluator::values_left_out();
-                        let topic = evaluator::eval_unless_cut(
-                            expr,
-                            event.as_ref(),
-                            SequenceContext::empty(),
-                            functions,
-                            empty_vars(),
-                        );
-                        *values_left_out += evaluator::values_left_out() - left_out;
-                        let Ok(topic_val) = topic else {
-                            *calls_cut += 1;
-                            continue;
-                        };
-                        let Some(topic) = topic_val.as_ref().and_then(Value::key_text) else {
-                            *values_left_out += 1;
-                            continue;
-                        };
-                        sent += 1;
-                        groups.entry(topic.into_owned()).or_default().push(
-                            varpulis_core::event_time::output_copy(event)
-                                .unwrap_or_else(|| Arc::clone(event)),
-                        );
-                    }
-                    let total = sent;
-                    let mut all_ok = true;
-                    for (topic, events) in &groups {
-                        if let Err(e) = sink.send_batch_to_topic(events, topic).await {
-                            warn!(
-                                "Failed to send batch to connector '{}' topic '{}': {}",
-                                config.connector_name, topic, e
-                            );
-                            all_ok = false;
-                        }
-                    }
-                    if all_ok {
-                        *sink_sent += total;
-                    }
-                }
-            }
-        } else {
-            warn!("Connector '{}' not found for .to()", config.connector_name);
-        }
-        return Ok(());
-    }
-
-    if let RuntimeOp::Enrich(config) = op {
-        if let Some((provider, cache)) = enrichment {
-            let timeout_duration = std::time::Duration::from_nanos(config.timeout_ns);
-            let mut enriched = Vec::new();
-
-            for event in current_events.drain(..) {
-                let start = std::time::Instant::now();
-
-                // Evaluate key expression. A key cut short is no key: the
-                // event is dropped. The values the evaluation left out and
-                // the statements without a value it ran are counted here,
-                // on the thread that evaluated it.
-                let left_out = evaluator::values_left_out();
-                let statements = evaluator::statements_without_value();
-                let key = evaluator::eval_unless_cut(
-                    &config.key_expr,
-                    event.as_ref(),
-                    SequenceContext::empty(),
-                    functions,
-                    empty_vars(),
-                );
-                *values_left_out += evaluator::values_left_out() - left_out;
-                *statements_without_value += evaluator::statements_without_value() - statements;
-                let Ok(key_value) = key else {
-                    *calls_cut += 1;
-                    continue;
-                };
-
-                // Each event an `.enrich()` passes on is a copy of its own,
-                // held until its input event is done: past the bytes that
-                // input event has left, it goes no further, counted in
-                // `calls_cut`.
-                let mut pass_on = |added: Vec<(Arc<str>, Value)>| match copied_with(&event, added) {
-                    Some(enriched_event) => enriched.push(Arc::new(enriched_event)),
-                    None => *calls_cut += 1,
-                };
-
-                // A key without a value is no key either: nothing is looked
-                // up or cached, and the event goes on as after a failed
-                // lookup, with the fallback or not at all. A key is text, as
-                // a topic is: null, a list, a map, a timestamp and a
-                // duration give none, and are a key without a value. The
-                // key counts in `values_left_out`.
-                let key = key_value
-                    .as_ref()
-                    .and_then(|value| Some((value, value.key_text()?)));
-                let Some((key_value, key_text)) = key else {
-                    *values_left_out += 1;
-                    if let Some(ref fallback) = config.fallback {
-                        pass_on(enriched_fields(
-                            config.fields.iter().map(|name| (name, fallback.clone())),
-                            "error",
-                            0,
-                        ));
-                    }
-                    continue;
-                };
-
-                // The key is its text: two values that give the same text
-                // are one key, looked up and cached once.
-                let cache_key = format!("{}:{key_text}", config.connector_name);
-
-                // Check cache first
-                if let Some(cached_fields) = cache.get(&cache_key) {
-                    pass_on(enriched_fields(
-                        cached_fields
-                            .iter()
-                            .map(|(name, value)| (name, value.clone())),
-                        "cached",
-                        0,
-                    ));
-                    continue;
-                }
-
-                // Perform async lookup with timeout
-                let lookup_result = tokio::time::timeout(
-                    timeout_duration,
-                    provider.lookup(key_value, &config.fields),
-                )
-                .await;
-
-                let elapsed_ms = start.elapsed().as_millis() as i64;
-
-                match lookup_result {
-                    Ok(Ok(result)) => {
-                        // Cache the result
-                        cache.insert(cache_key, result.fields.clone());
-
-                        pass_on(enriched_fields(
-                            result
-                                .fields
-                                .iter()
-                                .map(|(name, value)| (name, value.clone())),
-                            "ok",
-                            elapsed_ms,
-                        ));
-                    }
-                    Ok(Err(e)) => {
-                        // Lookup failed — apply fallback or skip
-                        if let Some(ref fallback) = config.fallback {
-                            pass_on(enriched_fields(
-                                config.fields.iter().map(|name| (name, fallback.clone())),
-                                "error",
-                                elapsed_ms,
-                            ));
-                        } else {
-                            warn!(
-                                "Enrichment failed for stream '{}': {} (event skipped)",
-                                stream_name, e
-                            );
-                        }
-                    }
-                    Err(_timeout) => {
-                        // Timeout — apply fallback or skip
-                        if let Some(ref fallback) = config.fallback {
-                            pass_on(enriched_fields(
-                                config.fields.iter().map(|name| (name, fallback.clone())),
-                                "timeout",
-                                elapsed_ms,
-                            ));
-                        } else {
-                            warn!(
-                                "Enrichment timeout for stream '{}' after {}ms (event skipped)",
-                                stream_name, elapsed_ms
-                            );
-                        }
-                    }
-                }
-            }
-            *current_events = enriched;
-        } else {
-            warn!(
-                "No enrichment provider configured for stream '{}'",
-                stream_name
-            );
-        }
-        return Ok(());
-    }
-
-    // Handle alert webhook (async fire-and-forget)
-    if let RuntimeOp::Alert(config) = op {
-        for (i, event) in current_events.iter().enumerate() {
-            let _input = meters.lend(i);
-            // A message cut is not sent, and counts in `calls_cut`.
-            let Some(message) = evaluator::alert_message(config.message_template.as_deref(), event)
-            else {
-                continue;
-            };
-
-            if let Some(ref url) = config.webhook_url {
-                let url = url.clone();
-                let msg = message.clone();
-                let stream = stream_name.to_string();
-                tokio::spawn(async move {
-                    let client = reqwest::Client::new();
-                    let payload = serde_json::json!({
-                        "text": msg,
-                        "event_type": "alert",
-                        "stream": stream,
-                    });
-                    if let Err(e) = client.post(&url).json(&payload).send().await {
-                        tracing::warn!("Alert webhook failed: {e}");
-                    }
-                });
-            } else {
-                tracing::info!(stream = %stream_name, "Alert: {message}");
-            }
-        }
-        // Events continue downstream (not consumed)
-        return Ok(());
-    }
-
-    execute_op_common(
-        op,
-        stream_name,
-        sase_engine,
-        hamlet_aggregator,
-        shared_hamlet_ref,
-        pst_forecaster,
-        last_raw_event,
-        current_events,
-        emitted_events,
-        functions,
-        filters_without_value,
-        values_left_out,
-        meters,
-        filled_at,
-    )
 }
 
 /// The event a completed match becomes. `timestamp` is the time of the
@@ -1315,11 +641,20 @@ pub(super) fn sequence_match_event(
     Arc::new(seq_event)
 }
 
-/// Shared implementation of all RuntimeOps except `To` (which requires async).
-///
-/// Used by both the async [`execute_op`] and the sync [`execute_op_sync`].
+/// What `make` makes of each event. An event it makes nothing of goes no
+/// further.
+fn made_of(
+    events: &[SharedEvent],
+    make: impl FnMut(&SharedEvent) -> Option<SharedEvent>,
+) -> Vec<SharedEvent> {
+    let mut made = Vec::with_capacity(events.len());
+    made.extend(events.iter().filter_map(make));
+    made
+}
+
+/// Run one operation on the events that reach it.
 #[allow(clippy::too_many_arguments)]
-fn execute_op_common(
+fn execute_op_sync(
     op: &mut RuntimeOp,
     stream_name: &Arc<str>,
     sase_engine: &mut Option<crate::sase::SaseEngine>,
@@ -1332,19 +667,18 @@ fn execute_op_common(
     functions: &FxHashMap<String, UserFunction>,
     filters_without_value: &mut u64,
     values_left_out: &mut u64,
-    meters: &mut Meters<'_>,
     filled_at: &mut Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<(), super::error::EngineError> {
     match op {
         RuntimeOp::WhereClosure(predicate) => {
-            meters.retain(current_events, |e| predicate(e));
+            current_events.retain(|e| predicate(e));
         }
 
         // A `.having()` filters the aggregate's results as a `.where()` does,
         // and counts a condition without a value the same way.
         RuntimeOp::WhereExpr(expr) | RuntimeOp::Having(expr) => {
             let mut without_value = 0u64;
-            meters.retain(current_events, |e| {
+            current_events.retain(|e| {
                 let (keep, no_value) = evaluator::filter_verdict(
                     expr,
                     e.as_ref(),
@@ -1497,7 +831,7 @@ fn execute_op_common(
         }
 
         RuntimeOp::Select(config) => {
-            *current_events = meters.filter_map(current_events, |event| {
+            *current_events = made_of(current_events, |event| {
                 let mut new_event = Event::with_capacity_at(
                     event.event_type.clone(),
                     config.fields.len(),
@@ -1542,7 +876,7 @@ fn execute_op_common(
             );
             let shell =
                 evaluator::emitted_size(config.fields.len(), names).saturating_add(literals);
-            let emitted = meters.filter_map(current_events, |event| {
+            let emitted = made_of(current_events, |event| {
                 let mut held = evaluator::Held::start(shell)?;
                 let mut new_event = Event::with_capacity_at(
                     Arc::clone(&event_type),
@@ -1582,14 +916,13 @@ fn execute_op_common(
                 Some(Arc::new(new_event))
             });
             emitted_events.extend(emitted.iter().map(Arc::clone));
-            meters.emit();
             *current_events = emitted;
         }
 
         RuntimeOp::EmitExpr(config) => {
             // An `.emit()` of field names and literals alone compiles to
             // `RuntimeOp::Emit`, so this op always has a field to compute.
-            let emitted = meters.filter_map(current_events, |event| {
+            let emitted = made_of(current_events, |event| {
                 let mut new_event = Event::with_capacity_at(
                     config
                         .event_type
@@ -1611,13 +944,11 @@ fn execute_op_common(
                 Some(Arc::new(new_event))
             });
             emitted_events.extend(emitted.iter().map(Arc::clone));
-            meters.emit();
             *current_events = emitted;
         }
 
         RuntimeOp::Print(config) => {
-            for (i, event) in current_events.iter().enumerate() {
-                let _input = meters.lend(i);
+            for event in current_events.iter() {
                 println!(
                     "[PRINT] {}",
                     evaluator::print_line(&config.exprs, stream_name, event)
@@ -1626,8 +957,7 @@ fn execute_op_common(
         }
 
         RuntimeOp::Log(config) => {
-            for (i, event) in current_events.iter().enumerate() {
-                let _input = meters.lend(i);
+            for event in current_events.iter() {
                 let fallback;
                 let msg = if let Some(ref m) = config.message {
                     m.as_str()
@@ -2026,10 +1356,10 @@ fn execute_op_common(
 
         RuntimeOp::Alert(config) => {
             // Side-effect operator: log the alert message, don't consume events.
-            // Webhook HTTP POST is handled by the async execute_op path only.
+            // An alert with a webhook, which the engine's hosts refuse at load
+            // (E104), is not logged.
             if config.webhook_url.is_none() {
-                for (i, event) in current_events.iter().enumerate() {
-                    let _input = meters.lend(i);
+                for event in current_events.iter() {
                     // A message cut is not logged, and counts in `calls_cut`.
                     if let Some(message) =
                         evaluator::alert_message(config.message_template.as_deref(), event)
@@ -2041,25 +1371,23 @@ fn execute_op_common(
             // Events continue downstream (not consumed)
         }
 
-        RuntimeOp::To(_) => {
-            // No-op in common path; handled by async execute_op only.
-        }
-
-        RuntimeOp::Enrich(_) => {
-            // No-op in common path; handled by async execute_op only.
-        }
+        // `execute_pipeline_sync` leaves them out.
+        RuntimeOp::To(_) | RuntimeOp::Enrich(_) => {}
     }
 
     Ok(())
 }
 
-/// Synchronous pipeline execution - for maximum throughput when no .to() sinks are used.
-/// Skips all async operations (.to() sink sends).
+/// Run the operations of `stream` from the one at `start_idx` on
+/// `initial_events`, leaving out those `skip_flags` names. A `.to()` and an
+/// `.enrich()` pass on the events they take: the host sends what the stream
+/// outputs, and an `.enrich()` is refused at load (E103) by the hosts of
+/// this engine, which makes no lookup.
 ///
 /// `unread`: no stream reads the stream's results. They then pass through
 /// without the copy that gives them the stream's name, unless the stream
 /// forwards them to the output ([`StreamDefinition::forwards_outputs`]),
-/// where they carry its name as they do on every path. The events a
+/// where they carry its name. The events a
 /// `.process()` made keep the types their `emit` names.
 pub fn execute_pipeline_sync(
     stream: &mut StreamDefinition,
@@ -2077,7 +1405,6 @@ pub fn execute_pipeline_sync(
     let mut current_events = initial_events;
     let mut emitted_events: Vec<SharedEvent> = Vec::new();
     let has_forecast = stream.pst_forecaster.is_some();
-    // As in `execute_pipeline_by`.
     let mut filled_at = None;
 
     // Iterate operations starting from start_idx
@@ -2087,12 +1414,12 @@ pub fn execute_pipeline_sync(
             continue;
         }
 
-        // As in `execute_pipeline_by`.
+        // They go on one at a time, each through what follows before the
+        // next.
         if current_events.len() > 1 && op.takes_one_at_a_time() {
             let mut all = StreamProcessResult {
                 emitted_events,
                 output_events: vec![],
-                sink_events_sent: 0,
             };
             for event in current_events {
                 all.take(execute_pipeline_sync(
@@ -2107,7 +1434,7 @@ pub fn execute_pipeline_sync(
             return Ok(all);
         }
 
-        // Skip .to() and .enrich() operations in sync mode (they require async)
+        // They pass on the events they take.
         if matches!(op, RuntimeOp::To(_) | RuntimeOp::Enrich(_)) {
             continue;
         }
@@ -2141,7 +1468,6 @@ pub fn execute_pipeline_sync(
             return Ok(StreamProcessResult {
                 emitted_events,
                 output_events: vec![],
-                sink_events_sent: 0,
             });
         }
     }
@@ -2170,43 +1496,7 @@ pub fn execute_pipeline_sync(
     Ok(StreamProcessResult {
         emitted_events,
         output_events,
-        sink_events_sent: 0,
     })
-}
-
-/// Synchronous operation execution — delegates to [`execute_op_common`].
-#[allow(clippy::too_many_arguments)]
-fn execute_op_sync(
-    op: &mut RuntimeOp,
-    stream_name: &Arc<str>,
-    sase_engine: &mut Option<crate::sase::SaseEngine>,
-    hamlet_aggregator: &mut Option<crate::hamlet::HamletAggregator>,
-    shared_hamlet_ref: &Option<Arc<std::sync::Mutex<crate::hamlet::HamletAggregator>>>,
-    pst_forecaster: &mut Option<crate::pst::PatternMarkovChain>,
-    last_raw_event: &Option<SharedEvent>,
-    current_events: &mut Vec<SharedEvent>,
-    emitted_events: &mut Vec<SharedEvent>,
-    functions: &FxHashMap<String, UserFunction>,
-    filters_without_value: &mut u64,
-    values_left_out: &mut u64,
-    filled_at: &mut Option<chrono::DateTime<chrono::Utc>>,
-) -> Result<(), super::error::EngineError> {
-    execute_op_common(
-        op,
-        stream_name,
-        sase_engine,
-        hamlet_aggregator,
-        shared_hamlet_ref,
-        pst_forecaster,
-        last_raw_event,
-        current_events,
-        emitted_events,
-        functions,
-        filters_without_value,
-        values_left_out,
-        &mut Meters::InForce,
-        filled_at,
-    )
 }
 
 #[cfg(test)]

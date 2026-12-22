@@ -296,15 +296,8 @@ pub struct LossCounters {
     /// windows of two streams let go of counts at each of them. A late
     /// event routed to a side output is not counted.
     pub late_events: u64,
-    /// Streams that [`crate::Engine::reload`] started over, dropping what
-    /// their window, pattern, join, trend aggregate or forecast held, as
-    /// the new program declares them otherwise. A change to the `.emit()`
-    /// that shapes a stream's output alone keeps what it holds. Each such
-    /// stream also gets a warning that names it, logged and in the
-    /// [`ReloadReport`]. Counted once per stream at each reload, whether or
-    /// not it held anything then; a stream that holds nothing across
-    /// events (a filter) is not counted. `varpulis-engine`'s `Program` does
-    /// not reload and leaves it at 0.
+    /// Streams started over when a program replaced the one loaded. Always
+    /// 0: an engine keeps the program it loaded.
     pub streams_reset: u64,
     /// Events a sequence's open run did not take because they are stamped
     /// before the latest event the run had taken, when the run could have
@@ -404,31 +397,6 @@ impl LossCounters {
     }
 }
 
-/// Report from a hot reload operation
-#[derive(Debug, Clone, Default)]
-pub struct ReloadReport {
-    /// Streams that were added
-    pub streams_added: Vec<String>,
-    /// Streams that were removed
-    pub streams_removed: Vec<String>,
-    /// Streams that were updated (definition changed)
-    pub streams_updated: Vec<String>,
-    /// Streams whose state was preserved (windows, aggregators)
-    pub state_preserved: Vec<String>,
-    /// Streams whose state had to be reset
-    pub state_reset: Vec<String>,
-    /// Non-fatal warnings during reload
-    pub warnings: Vec<String>,
-}
-
-impl ReloadReport {
-    pub const fn is_empty(&self) -> bool {
-        self.streams_added.is_empty()
-            && self.streams_removed.is_empty()
-            && self.streams_updated.is_empty()
-    }
-}
-
 /// Source connector binding from .from() declarations
 #[derive(Debug, Clone)]
 pub struct SourceBinding {
@@ -482,16 +450,14 @@ pub struct StreamDefinition {
     /// The types its results carry, in name order: its name, the type of
     /// its `.emit as`, or each type an `emit` names in the functions its
     /// last `.process()` calls ([`varpulis_core::validate::results`]). The
-    /// streams below it read them. Set at load, and again by a reload,
-    /// whose functions may emit other types.
+    /// streams below it read them. Set at load.
     pub carries: Box<[Arc<str>]>,
     /// Whether its results are the events its last `.process()` makes,
     /// which keep the types their `emit` names: the end of its pipeline
     /// passes them on without giving them its name.
     pub keeps_types: bool,
     /// Whether its results reach the output when it emits nothing: it has
-    /// a `.process()` or a `.to()`. Set at load from its operators, whose
-    /// kinds a reload that keeps the stream keeps.
+    /// a `.process()` or a `.to()`. Set at load from its operators.
     pub forwards_outputs: bool,
     pub source: RuntimeSource,
     /// What the stream runs. A path that changes them places its
@@ -531,25 +497,11 @@ pub struct StreamDefinition {
     /// decided on a value they lacked (see
     /// [`LossCounters::statements_without_value`]).
     pub statements_without_value: u64,
-    /// Enrichment provider + cache (when .enrich() is used, async-runtime only)
-    #[cfg(feature = "async-runtime")]
-    pub enrichment: Option<(
-        Arc<dyn crate::enrichment::EnrichmentProvider>,
-        Arc<crate::enrichment::EnrichmentCache>,
-    )>,
-    /// Optional backpressure buffer configuration for this stream's input channel (async-runtime only)
-    #[cfg(feature = "async-runtime")]
-    #[allow(dead_code)]
-    pub buffer_config: Option<crate::backpressure::StageBufferConfig>,
-    /// What the program declared: a reload keeps this stream's state only
-    /// when the new program declares it the same.
-    pub declared: Declared,
 }
 
 impl StreamDefinition {
     /// Place its `.aggregate()`s from its operations. Every path that
-    /// changes `operations` calls it: the load, `Engine::add_filter`, and a
-    /// reload that gives the stream the new program's output operators.
+    /// changes `operations` calls it: the load and `Engine::add_filter`.
     pub fn place_aggregates(&mut self) {
         self.aggregates = aggregates_among(&self.operations).collect();
     }
@@ -573,38 +525,6 @@ fn aggregates_among(ops: &[RuntimeOp]) -> impl Iterator<Item = usize> + '_ {
             )
         })
         .map(|(i, _)| i)
-}
-
-/// A stream as its program declares it: its source, its operators, and the
-/// named pattern it reads, constants substituted. Two streams declared the
-/// same run the same.
-#[derive(Debug, PartialEq)]
-pub struct Declared {
-    pub source: varpulis_core::ast::StreamSource,
-    pub ops: Vec<varpulis_core::ast::StreamOp>,
-    /// The expression, `within` and key of the named pattern it reads.
-    pub pattern: Option<(SasePatternExpr, Option<Expr>, Option<Expr>)>,
-}
-
-#[cfg(feature = "async-runtime")]
-impl Declared {
-    /// Whether `new` declares the stream as this does but for its
-    /// `.emit()`: the same source, named pattern and operators, an
-    /// `.emit()` in the same place. An `.emit()` only shapes the output:
-    /// the load refuses it before `->` (E022), and after it any operator
-    /// but `.to()`, `.print()`, `.log()`, `.alert()` and the settings that
-    /// hold wherever they are written (E023).
-    pub fn differs_in_output_only(&self, new: &Self) -> bool {
-        use varpulis_core::ast::StreamOp;
-        self.source == new.source
-            && self.pattern == new.pattern
-            && self.ops.len() == new.ops.len()
-            && self.ops.iter().zip(&new.ops).all(|(old, new)| {
-                old == new
-                    || (matches!(old, StreamOp::Emit { .. })
-                        && matches!(new, StreamOp::Emit { .. }))
-            })
-    }
 }
 
 /// Source of events for a stream
@@ -897,8 +817,6 @@ pub struct ToConfig {
     pub connector_name: String,
     /// Topic specification: static string, dynamic expression, or None (use connector default)
     pub topic: Option<TopicSpec>,
-    /// Cache key for sink lookup (connector_name or connector_name::topic)
-    pub sink_key: String,
     /// Extra parameters from .to() (e.g., client_id, qos) — excludes topic
     #[allow(dead_code)]
     pub extra_params: HashMap<String, String>,
@@ -912,12 +830,10 @@ pub struct SelectConfig {
 
 /// Result of processing a stream
 pub struct StreamProcessResult {
-    /// Events produced by .emit() — sent to output channel AND downstream
+    /// Events produced by `.emit()`, for the output and the streams below
     pub emitted_events: Vec<SharedEvent>,
     /// Output events to feed to dependent streams (with stream name as event_type)
     pub output_events: Vec<SharedEvent>,
-    /// Number of events sent to connector sinks via .to() operations
-    pub sink_events_sent: u64,
 }
 
 impl StreamProcessResult {
@@ -925,7 +841,6 @@ impl StreamProcessResult {
     pub(super) fn take(&mut self, next: Self) {
         self.emitted_events.extend(next.emitted_events);
         self.output_events.extend(next.output_events);
-        self.sink_events_sent += next.sink_events_sent;
     }
 }
 
