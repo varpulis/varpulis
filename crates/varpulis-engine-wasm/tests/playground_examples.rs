@@ -1,7 +1,10 @@
-//! The browser playground runs `simulate`; this pins it to the examples'
-//! golden detections and controls, the same ones
+//! The browser playground runs `simulate`, and another page the class
+//! `WasmEngine`; this pins both to the examples' golden detections and
+//! controls, the same ones
 //! `crates/varpulis-engine/tests/playground_examples.rs` pins on the CLI's
 //! run. So the page cannot show something the engine's own test does not.
+
+mod common;
 
 use std::path::{Path, PathBuf};
 
@@ -25,9 +28,14 @@ fn check(id: &str, what: &str, vpl: &str, evt: &str, entry: &Value) {
         "{id} ({what}): {:?}",
         out.notes
     );
-    // The counters the entry lists, the others at 0.
+    assert_eq!(out.losses, losses(entry), "{id} ({what})");
+    assert_eq!(&Value::Array(out.emits), want, "{id} ({what})");
+}
+
+/// The counters `entry` lists, the others at 0.
+fn losses(entry: &Value) -> Losses {
     let listed = |key: &str| entry["losses"][key].as_u64().unwrap_or(0);
-    let losses = Losses {
+    Losses {
         runs_dropped: listed("runs_dropped"),
         runs_evicted: listed("runs_evicted"),
         join_events_evicted: listed("join_events_evicted"),
@@ -41,9 +49,7 @@ fn check(id: &str, what: &str, vpl: &str, evt: &str, entry: &Value) {
         late_events: listed("late_events"),
         sequence_steps_out_of_order: listed("sequence_steps_out_of_order"),
         inputs_cut: listed("inputs_cut"),
-    };
-    assert_eq!(out.losses, losses, "{id} ({what})");
-    assert_eq!(&Value::Array(out.emits), want, "{id} ({what})");
+    }
 }
 
 fn edit(text: &str, edits: &[Value]) -> String {
@@ -56,8 +62,8 @@ fn edit(text: &str, edits: &[Value]) -> String {
     out
 }
 
-#[test]
-fn simulate_gives_every_example_and_control_its_detections() {
+/// Runs `check` on every example, as it ships and under each of its controls.
+fn each_case(check: impl Fn(&str, &str, &str, &str, &Value)) {
     let manifest: Vec<Value> = serde_json::from_str(&read("examples.json")).unwrap();
     for entry in &manifest {
         let id = entry["id"].as_str().unwrap();
@@ -73,4 +79,26 @@ fn simulate_gives_every_example_and_control_its_detections() {
             check(id, c["what"].as_str().unwrap(), &v, &e, c);
         }
     }
+}
+
+#[test]
+fn simulate_gives_every_example_and_control_its_detections() {
+    each_case(check);
+}
+
+/// The class gives them too, its events given one at a time or in one array.
+#[test]
+fn the_class_gives_every_example_and_control_its_detections() {
+    each_case(|id, what, vpl, evt, entry| {
+        let events = common::payloads(evt);
+        let sent_to = serde_json::to_value(run(vpl, evt).sent_to).unwrap();
+        for in_a_batch in [false, true] {
+            let page = common::run(vpl, &events, in_a_batch);
+            let what = format!("{id} ({what}), in a batch: {in_a_batch}");
+            assert_eq!(Value::Array(page.emits), entry["expect"], "{what}");
+            assert_eq!(Value::Array(page.sent_to), sent_to, "{what}");
+            let losses = serde_json::to_value(losses(entry)).unwrap();
+            assert_eq!(page.losses, losses, "{what}");
+        }
+    });
 }

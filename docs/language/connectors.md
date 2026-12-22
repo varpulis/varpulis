@@ -99,9 +99,9 @@ A parameter that a warning is about is given like the others. So is a
 credential, where the program writes one: a host keeps these parameters out of
 its logs.
 
-In the browser build, each output of `processEvent` and `processBatch` names
-the connector and the topic it goes to under `connector` and `topic`, and
-neither when it goes by no `.to()`.
+In the browser build, each output of `processEvent`, `processBatch` and
+`finish` names the connector and the topic it goes to under `connector` and
+`topic`, and neither when it goes by no `.to()`.
 
 ## Messages in and out
 
@@ -142,6 +142,12 @@ function's `emit` gives an event in a `.process()` (see
 [What a `.process()` gives](syntax.md#what-a-process-gives)), or the value
 of an `event_type` field the `.emit()` names. Each key is written once (see
 [The names of output fields](syntax.md#the-names-of-output-fields)).
+
+In the browser build, `processEvent` and `processBatch` read a message as
+`Program::feed_json` does. A page gives no type with it: without an
+`event_type`, the type is the one a line of an event file has
+([JSON lines](../reference/cli-reference.md#json-lines)), and a message that
+says none is an error.
 
 ## Several connectors
 

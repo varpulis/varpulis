@@ -15,7 +15,8 @@ categories = ["science", "development-tools", "data-structures"]
 #
 #   enum_marked_non_exhaustive
 #       `EngineError` was marked `#[non_exhaustive]`, so that adding an engine
-#       failure mode is not a breaking change again.
+#       failure mode is not a breaking change again. `TraceEntry` too: a trace
+#       can then say one more kind of thing without breaking a host.
 #
 #   feature_missing
 #       The platform is retired (ADR-008) and the crate has one engine, the
@@ -67,11 +68,10 @@ categories = ["science", "development-tools", "data-structures"]
 #       `advance_watermark` and `close_past` of `SessionWindow`,
 #       `evaluator::EvalContext` and `eval_expr_ctx`.
 #
-#       Nothing that ships calls what went. The `varpulis` command and Vejas
-#       run `varpulis-engine`, and the browser build runs this crate's
-#       `Engine`, each without the default features. Of what
-#       `varpulis-engine` shows its hosts, one thing went: the variant
-#       `EngineError::Fenced`.
+#       Nothing that ships calls what went. The `varpulis` command, Vejas and
+#       the browser build run `varpulis-engine`, each without the default
+#       features. Of what `varpulis-engine` shows its hosts, one thing went:
+#       the variant `EngineError::Fenced`.
 #
 #   struct_marked_non_exhaustive
 #       `LossCounters` gained `timer_periods_skipped` and was marked

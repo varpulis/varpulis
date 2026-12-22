@@ -77,7 +77,11 @@ pub use varpulis_core::decode::EventDecoder;
 pub use varpulis_core::event_time::{TimeHint, TimeTaken};
 use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 pub use varpulis_core::{Event, Value};
+use varpulis_runtime::engine::graph::program_to_graph;
+pub use varpulis_runtime::engine::graph::{GraphEdge, GraphNode, PipelineGraph};
+pub use varpulis_runtime::engine::trace::TraceEntry;
 use varpulis_runtime::engine::Output;
+use varpulis_runtime::event_file::{other_event_type, NO_EVENT_TYPE_ERROR};
 use varpulis_runtime::Engine;
 pub use varpulis_runtime::{EngineError, EvalBudget, LossCounters, SinkBinding, SourceBinding};
 
@@ -180,6 +184,7 @@ impl CompileOptions {
 /// owns its input.
 pub struct Program {
     engine: Engine,
+    streams: Vec<String>,
     connectors: Vec<Connector>,
     sources: Vec<SourceBinding>,
     sinks: Vec<SinkBinding>,
@@ -313,13 +318,7 @@ impl Program {
     /// [`Program::fire_due`]); one whose period or initial delay is not a
     /// duration literal, or whose period is zero, is still refused (E102).
     pub fn compile_with(vpl: &str, options: &CompileOptions) -> Result<Self, Error> {
-        // With its hint, which says what to write where the message may not.
-        let program = varpulis_parser::parse(vpl).map_err(|e| {
-            Error::Parse(match e.hint() {
-                Some(hint) => format!("{e}\n  hint: {hint}"),
-                None => e.to_string(),
-            })
-        })?;
+        let program = parse(vpl)?;
         let support = if options.timer_clock.is_some() {
             EngineSupport::WITH_TIMERS
         } else {
@@ -355,6 +354,7 @@ impl Program {
         }
         engine.load(&program)?;
         let warnings = validation.format(vpl).lines().map(str::to_string).collect();
+        let streams = program.statements.iter().filter_map(stream_name).collect();
         let connectors = program.statements.iter().filter_map(declared).collect();
         let sources = engine.source_bindings().to_vec();
         let sinks = engine.sink_bindings();
@@ -362,6 +362,7 @@ impl Program {
             timers::Timers::new(engine.get_timers(), options.timer_clock.unwrap_or_default());
         Ok(Self {
             engine,
+            streams,
             connectors,
             sources,
             sinks,
@@ -404,6 +405,20 @@ impl Program {
     /// [`Program::compile`], whose verdict and message it gives.
     pub fn check_with_warnings(vpl: &str) -> Result<Vec<String>, Error> {
         Self::check_with(vpl, &CompileOptions::default())
+    }
+
+    /// The streams the program declares, in the order written.
+    pub fn streams(&self) -> &[String] {
+        &self.streams
+    }
+
+    /// The program as a graph, for a host that draws it: a node for the
+    /// source and for each operator of each stream, in the order written, and
+    /// an edge from each to the one after it. The parameters of a `.from()`
+    /// and a `.to()` are there by name, and the topic alone with its value:
+    /// what is secret in them is not drawn.
+    pub fn graph(&self) -> Result<PipelineGraph, Error> {
+        parse(&self.source_text).map(|program| program_to_graph(&program))
     }
 
     /// The connectors the program declares, in the order written: the
@@ -681,6 +696,40 @@ impl Program {
         self.feed(event)
     }
 
+    /// Decode a JSON payload that says its own type, without feeding it: for
+    /// a host that has no type to give [`Program::feed_json`], or that feeds
+    /// several payloads together ([`Program::feed_batch`]).
+    ///
+    /// The type is the text under `event_type`. Without one it is the text
+    /// under `type`, or the name of a Windows event, which its `EventID` and
+    /// its `Channel` give, as in a line of an event file
+    /// ([`varpulis_runtime::event_file`]); these stay fields of the event. A
+    /// payload that says none is an error, and so is one that is not a JSON
+    /// object. The rest is read as [`Program::feed_json`] reads it, the
+    /// event's time and the limits of an event included: one that a limit
+    /// cuts counts in [`LossCounters::inputs_cut`] when it is read, whether
+    /// the host then feeds it or not.
+    ///
+    /// ```
+    /// use varpulis_engine::Program;
+    ///
+    /// let mut program = Program::compile(
+    ///     "event Login:\n    user: str\n\nstream Logins = Login\n    .emit(user: user)\n",
+    /// )
+    /// .unwrap();
+    /// let event = program.read_json(br#"{"event_type": "Login", "user": "ana"}"#).unwrap();
+    /// assert_eq!(program.feed(event).unwrap().len(), 1);
+    /// assert!(program.read_json(br#"{"user": "ana"}"#).is_err());
+    /// ```
+    pub fn read_json(&mut self, json: &[u8]) -> Result<Event, Error> {
+        let read = self
+            .decoder
+            .decode_typed_by(json, TimeHint::None, other_event_type)
+            .map_err(|e| Error::Event(e.to_string()))?;
+        let (event, _) = read.ok_or_else(|| Error::Event(NO_EVENT_TYPE_ERROR.to_string()))?;
+        Ok(event)
+    }
+
     /// [`Program::feed_json`], with a time the host knows for the event:
     /// when the log it reads wrote the payload, or a time it read from a
     /// field its operator named. The hint costs no second reading.
@@ -741,6 +790,24 @@ impl Program {
             self.times_unreadable_replaced += 1;
         }
         self.feed(event)
+    }
+
+    /// Keep a trace of each event from now on, or stop: each stream that
+    /// reads it, whether the stream gave a result, said at each of its
+    /// filters, windows and aggregates, how many runs its pattern holds open,
+    /// and the fields of what its `.emit()` made. A program is compiled
+    /// without one.
+    ///
+    /// [`Program::take_trace`] gives the entries, which are kept until then,
+    /// however many they are.
+    pub fn set_trace(&mut self, on: bool) {
+        self.engine.set_trace_enabled(on);
+    }
+
+    /// The entries of the trace since the last call, in order (see
+    /// [`Program::set_trace`]).
+    pub fn take_trace(&mut self) -> Vec<TraceEntry> {
+        self.engine.drain_trace()
     }
 
     /// For a live host: once an event type has sent nothing for `grace` of
@@ -860,6 +927,25 @@ impl Program {
             self.timers.restore(checkpoint.timers.as_ref());
         }
         restored
+    }
+}
+
+/// The program `vpl` writes, or what does not parse in it, with the hint that
+/// says what to write where the message may not.
+fn parse(vpl: &str) -> Result<varpulis_core::Program, Error> {
+    varpulis_parser::parse(vpl).map_err(|e| {
+        Error::Parse(match e.hint() {
+            Some(hint) => format!("{e}\n  hint: {hint}"),
+            None => e.to_string(),
+        })
+    })
+}
+
+/// The name of the stream `stmt` declares, if it is a `stream`.
+fn stream_name(stmt: &varpulis_core::span::Spanned<varpulis_core::Stmt>) -> Option<String> {
+    match &stmt.node {
+        varpulis_core::Stmt::StreamDecl { name, .. } => Some(name.clone()),
+        _ => None,
     }
 }
 
@@ -1022,7 +1108,7 @@ mod tests {
         };
         let program = varpulis_parser::parse("stream Beat = timer(5s)\n").unwrap();
         assert!(check_sync_engine_support(&program).diagnostics.is_empty());
-        let refused = check_engine_support(&program, EngineSupport::WITHOUT_TIMERS);
+        let refused = check_engine_support(&program, EngineSupport::WITHOUT_TIMER_CLOCK);
         assert_eq!(refused.diagnostics.len(), 1);
         assert_eq!(refused.diagnostics[0].code, Some("E102"));
     }
@@ -1275,6 +1361,71 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// Three streams, in an order that is not the one of their names.
+    const THREE: &str = "event A:\n    v: int\n\n\
+                         stream Zeta = A\n    .where(v > 0)\n    .emit(v: v)\n\n\
+                         connector Out = console()\n\n\
+                         stream Alpha = A\n    .to(Out)\n\n\
+                         stream Mid = Alpha\n    .emit(v: v)\n";
+
+    #[test]
+    fn the_streams_are_the_ones_the_engine_runs_in_the_order_written() {
+        let program = Program::compile(THREE).unwrap();
+        assert_eq!(program.streams(), ["Zeta", "Alpha", "Mid"]);
+        let mut runs = program.engine.stream_names();
+        runs.sort_unstable();
+        assert_eq!(runs, ["Alpha", "Mid", "Zeta"]);
+        assert!(Program::compile(ORDER).unwrap().streams().is_empty());
+    }
+
+    #[test]
+    fn the_graph_has_a_node_for_each_source_and_each_operator() {
+        let graph = Program::compile(THREE).unwrap().graph().unwrap();
+        let nodes: Vec<_> = graph.nodes.iter().map(|n| n.node_type.as_str()).collect();
+        assert_eq!(
+            nodes,
+            ["source", "filter", "emit", "source", "sink", "source", "emit"]
+        );
+        let edge = |e: &GraphEdge| format!("{} {}", e.source, e.target);
+        let edges: Vec<_> = graph.edges.iter().map(edge).collect();
+        assert_eq!(edges, ["n0 n1", "n1 n2", "n3 n4", "n5 n6"]);
+    }
+
+    /// A trace starts when the host asks for it, gives each entry once, and
+    /// stops when the host says so.
+    #[test]
+    fn a_trace_is_kept_from_when_it_is_asked_for_until_it_is_taken() {
+        let mut program = Program::compile(THREE).unwrap();
+        let feed = |program: &mut Program, v: i64| {
+            let event = Event::new("A").with_field("v", v);
+            program.feed(event).unwrap();
+            program.take_trace()
+        };
+        assert!(
+            feed(&mut program, 1).is_empty(),
+            "no trace unless asked for"
+        );
+        program.set_trace(true);
+        for (v, passes) in [(1, true), (-1, false)] {
+            let entries = feed(&mut program, v);
+            let matched: Vec<_> = (entries.iter())
+                .filter_map(|e| match e {
+                    TraceEntry::StreamMatched { stream_name, .. } => Some(stream_name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(matched, ["Zeta", "Alpha", "Mid"], "{entries:?}");
+            let filter = entries.iter().find_map(|e| match e {
+                TraceEntry::OperatorResult { passed, .. } => Some(*passed),
+                _ => None,
+            });
+            assert_eq!(filter, Some(passes), "{entries:?}");
+            assert!(program.take_trace().is_empty());
+        }
+        program.set_trace(false);
+        assert!(feed(&mut program, 1).is_empty());
     }
 
     #[test]

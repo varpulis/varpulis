@@ -21,10 +21,10 @@ use crate::source_map::SourceMap;
 
 /// A line that starts with a sign and would continue a statement that
 /// starts on an earlier line.
-#[derive(Debug, Clone)]
-pub(crate) struct JoinedLine {
+#[derive(Debug)]
+struct JoinedLine {
     /// Where the sign is, in the caller's source.
-    pub(crate) position: usize,
+    position: usize,
     /// The sign as written: `(`, `[`, `-`, or a loop's variable, `{i}`.
     sign: String,
     /// The loop variable's value that makes it a sign.
@@ -62,9 +62,8 @@ enum Place {
 }
 
 impl JoinedLine {
-    /// The error for this line, at its sign. [`crate::pest_parser`] gives
-    /// it its line and column.
-    pub(crate) fn error(&self) -> ParseError {
+    /// The error for this line of `source`, at its sign.
+    fn error(&self, source: &str) -> ParseError {
         let Self {
             sign,
             statement_line: n,
@@ -108,19 +107,13 @@ impl JoinedLine {
                  begin it otherwise: {start}"
             ),
         };
-        ParseError::Located {
-            line: 0,
-            column: 0,
-            position: self.position,
-            message,
-            hint: Some(hint),
-        }
+        ParseError::at_location(source, self.position, message, Some(hint))
     }
 }
 
-/// The line, first in the caller's source, that starts with `(`, `[` or
-/// `-` (not `->`) and would continue a statement that starts on an earlier
-/// line, outside the brackets that statement opened, where either:
+/// The error for the line, first in the caller's source, that starts with
+/// `(`, `[` or `-` (not `->`) and would continue a statement that starts on an
+/// earlier line, outside the brackets that statement opened, where either:
 ///
 /// - it is indented no further than the line where the statement starts,
 ///   and the statement could end without it: the line is a call's
@@ -148,7 +141,7 @@ pub(crate) fn first_joined_line(
     text: &str,
     source: &str,
     map: &SourceMap,
-) -> Option<JoinedLine> {
+) -> Option<ParseError> {
     if !might_hold_one(source) {
         return None;
     }
@@ -173,7 +166,7 @@ pub(crate) fn first_joined_line(
             break;
         }
     }
-    walk.found
+    walk.found.map(|line| line.error(source))
 }
 
 /// Whether some line of `source` can start with a sign: its first code is
@@ -473,6 +466,8 @@ fn could_end_before(text: &str, statement: Statement, pos: usize, last: usize) -
     let Some(prefix) = text.get(statement.start..pos) else {
         return false;
     };
+    #[cfg(test)]
+    tests::PARSED_AGAIN.set(tests::PARSED_AGAIN.get() + 1);
     VarpulisParser::parse(statement.rule, prefix)
         .ok()
         .and_then(|mut pairs| pairs.next())
@@ -491,7 +486,7 @@ impl<'s> Lines<'s> {
             lines(source)
                 .map(|line| {
                     if !line.content {
-                        blanks = line.blanks();
+                        blanks = line.blanks;
                     }
                     (line.start, blanks)
                 })
@@ -503,5 +498,34 @@ impl<'s> Lines<'s> {
     fn indentation(&self, position: usize) -> &'s str {
         // The first line starts at 0: at least one line starts at or before `position`.
         self.0[self.0.partition_point(|&(start, _)| start <= position) - 1].1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use crate::pest_parser::parse_inner;
+
+    thread_local! {
+        /// How many statements this thread parsed again.
+        pub(super) static PARSED_AGAIN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Each operation of a stream can start a line with its bracket, as
+    /// `.emit as A` then `(x: 1)`, 128 times in one stream: as many as the
+    /// depth bound lets one statement hold. The statement is parsed again for
+    /// the first of them only, and not at all with those lines indented
+    /// further.
+    #[test]
+    fn a_statement_is_parsed_again_once() {
+        for (streams, indent, again) in [(4, "", 4), (16, "", 16), (16, "    ", 0)] {
+            let operations = format!(".emit as A\n{indent}(x: 1)\n").repeat(128);
+            let source = format!("stream S = T\n{operations}").repeat(streams);
+            let before = PARSED_AGAIN.get();
+            let parsed = parse_inner(&source);
+            assert!(parsed.is_ok(), "{parsed:?}");
+            assert_eq!(PARSED_AGAIN.get() - before, again, "{streams}, {indent:?}");
+        }
     }
 }
