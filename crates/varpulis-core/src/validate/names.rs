@@ -680,7 +680,8 @@ pub(super) fn check_stream(
         }
     }
     check_alias_prefixes(v, &aliases, span);
-    let named = matches!(source, StreamSource::Ident(name) if v.symbols.patterns.contains_key(name));
+    let named =
+        matches!(source, StreamSource::Ident(name) if v.symbols.patterns.contains_key(name));
     if !named {
         check_alias_again(v, &sequence.steps);
     }
@@ -1009,7 +1010,8 @@ fn check_alias_again(v: &mut Validator, steps: &[Step<'_>]) {
         let first = steps[..i].iter().rev().find(|before| before.binds(alias));
         let (Some(first), false) = (
             first,
-            step.filter.is_some_and(|filter| filter.mentions_name(alias)),
+            step.filter
+                .is_some_and(|filter| filter.mentions_name(alias)),
         ) else {
             continue;
         };
@@ -1326,27 +1328,6 @@ pub(super) fn stream_reads(program: &Program) -> StreamReads<'_> {
         outputs.insert(name, out);
     }
     (reads, outputs)
-}
-
-/// The types the results of streams carry in place of their names, each
-/// with the stream that gives it.
-///
-/// These are the type of an `.emit as T`, and each type an `emit` names in
-/// the functions a stream's `.process()` calls, when those events are its
-/// results ([`stream_results`]). A result of type `T` came from that
-/// stream: the validator refuses a type two streams give, and one that is
-/// another stream's name, so each type has one stream.
-pub fn emitted_types(program: &Program) -> std::collections::BTreeMap<String, String> {
-    let mut types = std::collections::BTreeMap::new();
-    for (stream, results) in stream_results(program) {
-        if results == Results::Name {
-            continue;
-        }
-        for ty in results.types(stream) {
-            types.insert(ty.to_string(), stream.to_string());
-        }
-    }
-    types
 }
 
 /// The types the results of streams carry in place of their names

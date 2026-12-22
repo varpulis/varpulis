@@ -10,6 +10,9 @@
 //! on no event (E062): `b.timestamp - a.timestamp <= 5s` orders a number and
 //! a duration.
 //!
+//! `not` of a value that is missing is true: `not len(xs)` keeps the events
+//! without `xs`, and no other. It is warned about (W060).
+//!
 //! [`Kinds`] is the set of the kinds of value an expression can have ([`of`]).
 //! A field can have any of them, and so can what a function of the program
 //! gives, and `null`, which a constant holds to say that there is no value:
@@ -34,6 +37,9 @@ use crate::types::Type;
 /// A condition, or an operand of `and`, `or` or `not`, that is neither true
 /// nor false on any event.
 const NO_TRUTH: &str = "E060";
+/// `not` of a value that is neither true nor false: it holds where there is
+/// none.
+const NOT_OF_A_VALUE: &str = "W060";
 /// A field alone as a condition: it holds on `true` alone.
 const BARE_FIELD: &str = "W061";
 
@@ -327,8 +333,7 @@ fn is_a(ty: &Type, types: &[Type]) -> bool {
 /// (`a or b or c`): one that is never true nor false is read as false.
 pub(super) fn operands(v: &mut Validator, e: &Expr, op: BinOp, at: At<'_, '_>, span: Span) {
     // An operand of a chain is judged with the whole.
-    let of_a_chain =
-        matches!(at.held, Some((Expr::Binary { op: outer, .. }, _)) if *outer == op);
+    let of_a_chain = matches!(at.held, Some((Expr::Binary { op: outer, .. }, _)) if *outer == op);
     if of_a_chain || !at.judged() {
         return;
     }
@@ -366,13 +371,27 @@ fn flatten<'e>(e: &'e Expr, op: BinOp, chain: &mut Vec<&'e Expr>) {
     }
 }
 
-/// The operand `e` of a `not`.
+/// The operand `e` of a `not`: refused when it is there on every event, and
+/// warned about when the event may not carry what it reads.
 pub(super) fn negated(v: &mut Validator, e: &Expr, within: At<'_, '_>, span: Span) {
     let kinds = of(v, e, within);
-    if within.judged() && tests_nothing(e, kinds) {
-        let hint = test_of(e, kinds);
-        no_truth(v, e, kinds, "`not` of it has no value".into(), hint, span);
+    if !within.judged() || !tests_nothing(e, kinds) {
+        return;
     }
+    let hint = test_of(e, kinds);
+    if reads_nothing(v, e, &mut false) {
+        no_truth(v, e, kinds, "`not` of it has no value".into(), hint, span);
+        return;
+    }
+    let written = quoted(e);
+    let not = quoted(&Expr::Unary {
+        op: UnaryOp::Not,
+        expr: Box::new(e.clone()),
+    });
+    let message = format!(
+        "{not} is true where {written} has no value, and has none itself on every other event"
+    );
+    v.emit_with_hint(Severity::Warning, span, NOT_OF_A_VALUE, message, hint);
 }
 
 fn binary(op: BinOp, left: Expr, right: Expr) -> Expr {
@@ -571,8 +590,9 @@ pub(super) fn operation(
     let known = known.join(" and ");
     let written = quoted(e);
     let message = if equality {
-        let always = op == BinOp::NotEq;
-        format!("{written} is {always} on every event: {known}")
+        // For an event without what it reads, it has no value.
+        let never = op == BinOp::Eq;
+        format!("{written} is {never} on no event: {known}")
     } else {
         format!("{written} has no value: {known}, where {}", taken_by(op))
     };
@@ -903,10 +923,7 @@ fn reads_nothing(v: &Validator, e: &Expr, found: &mut bool) -> bool {
         },
         _ => None,
     };
-    let mut nothing = !matches!(
-        e,
-        Expr::Ident(_) | Expr::Lambda { .. } | Expr::Block { .. }
-    );
+    let mut nothing = !matches!(e, Expr::Ident(_) | Expr::Lambda { .. } | Expr::Block { .. });
     e.each_child(&mut |child| {
         if !built_in.is_some_and(|name| std::ptr::eq(name, child)) {
             nothing &= reads_nothing(v, child, found);
@@ -975,8 +992,7 @@ mod tests {
                 for (_, right) in samples() {
                     let of = |kind: Kinds| {
                         let all = samples().into_iter();
-                        all.filter(move |(_, k)| *k == kind)
-                            .map(|(value, _)| value)
+                        all.filter(move |(_, k)| *k == kind).map(|(value, _)| value)
                     };
                     let given = of(left)
                         .flat_map(|l| of(right).map(move |r| (l.clone(), r)))

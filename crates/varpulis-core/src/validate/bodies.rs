@@ -247,8 +247,9 @@ impl<'p> Body<'p> {
     /// E019 on a `break` or a `continue` that no loop holds.
     fn leaves_a_loop(&self, v: &mut Validator, word: &str, span: Span) {
         if !self.in_a_loop {
-            let message =
-                format!("`{word}` is in no loop: it ends the call, and the function gives no value");
+            let message = format!(
+                "`{word}` is in no loop: it ends the call, and the function gives no value"
+            );
             let hint = format!(
                 "`return x` ends the call and gives `x`; a `for` or a `while` reads a `{word}`"
             );

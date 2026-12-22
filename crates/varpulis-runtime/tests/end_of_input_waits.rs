@@ -2336,7 +2336,8 @@ stream Tally = Sold
 /// At the end of the input, the stream below reads the sales at 6 s, 13 s
 /// and 20 s, and before each it closes its windows that end by then: the
 /// count of the window from 13 s, at 17.999 s, comes before the sale at 20
-/// s, so what the end of the input gives comes in time order.
+/// s, so what the end of the input gives comes in time order. Its first
+/// `.to()` takes each sale as it reads it, under its own name.
 #[test]
 fn at_the_end_a_stream_closes_its_windows_before_it_reads_past_them() {
     let input = [
@@ -2346,10 +2347,13 @@ fn at_the_end_a_stream_closes_its_windows_before_it_reads_past_them() {
     ];
     let wanted = [
         "Sold@6000ms g=\"a\"",
+        "Tally@6000ms g=\"a\"",
         "Tally@10999ms n=1",
         "Sold@13000ms g=\"a\"",
+        "Tally@13000ms g=\"a\"",
         "Tally@17999ms n=1",
         "Sold@20000ms g=\"a\"",
+        "Tally@20000ms g=\"a\"",
         "Tally@24999ms n=1",
     ];
     assert_eq!(

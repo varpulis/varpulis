@@ -3,9 +3,9 @@
 //! A stream's results carry its name; after `.emit as T(...)`, `T`; and
 //! when they are the events the functions its last `.process()` calls build
 //! with `emit X(...)`, the type each `emit` names. A stream reads another's
-//! results by the types they carry, and a host finds the stream a result
-//! came from by its type. The validator, the engine's load, its graph of
-//! streams and the hosts take these types from [`stream_results`].
+//! results by the types they carry; a host is told the stream each of its
+//! outputs comes from, whatever its type. The validator, the engine's load
+//! and its graph of streams take these types from [`stream_results`].
 //!
 //! The types a `.process()` may give are those the `emit` statements name
 //! in the functions its expression calls by name, and in the functions

@@ -962,7 +962,9 @@ impl<'p> Shapes<'p> {
                 | StreamOp::Alert(_)
                 | StreamOp::Process(_)
                 // The key; what else it takes is a literal.
-                | StreamOp::Enrich(_) => on_event(),
+                | StreamOp::Enrich(_)
+                // The names of its topic.
+                | StreamOp::To { .. } => on_event(),
                 // The matcher reads the events of the window through its
                 // parameter, and nothing of the event the window gives. One
                 // that is no lambda is refused as such (E014).
@@ -982,7 +984,6 @@ impl<'p> Shapes<'p> {
                 | StreamOp::Distinct(_)
                 | StreamOp::Map(_)
                 | StreamOp::Filter(_)
-                | StreamOp::To { .. }
                 | StreamOp::ToExpr(_)
                 | StreamOp::Concurrent(_)
                 | StreamOp::OnError(_)
@@ -1068,7 +1069,10 @@ impl<'p> Shapes<'p> {
                 event.fields = Fields::Unknown;
                 event.names = Names::Open;
                 event.branches = Rc::from([]);
-                event.joined = clauses.iter().flat_map(|c| [&*c.name, &*c.source]).collect();
+                event.joined = clauses
+                    .iter()
+                    .flat_map(|c| [&*c.name, &*c.source])
+                    .collect();
                 joined
             }
             StreamSource::Timer(_) => Rc::new(Shape::given(Vec::new(), By::Timer)),

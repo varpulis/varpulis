@@ -173,6 +173,7 @@ fn statement(
                             }
                         }
                     }
+                    StreamOp::To { params, .. } => given::check_topic(v, params, at, op_span),
                     _ => {}
                 }
             }

@@ -16,8 +16,11 @@
 //! name that is still a name after the parser substituted the constants (a
 //! `var`, whose value can change at run time, or an event field), a value
 //! below zero or past what the engine holds, and anything else.
+//!
+//! A topic is read there too, by [`topic_parts`], for the validator and for
+//! the engine.
 
-use crate::ast::{Arg, BinOp, Expr, StreamSource, UnaryOp};
+use crate::ast::{Arg, BinOp, ConfigValue, Expr, StreamSource, UnaryOp};
 
 /// The longest duration the engine holds, in nanoseconds: an `i64`, about
 /// 292 years. Several places compute with signed nanoseconds.
@@ -180,6 +183,69 @@ fn eval(expr: &Expr) -> Result<Quantity, NotADuration> {
             }
         }
         _ => Err(NotADuration::NotConstant),
+    }
+}
+
+/// The parameter of a `connector`, a `.from()` or a `.to()` that names a
+/// topic.
+pub const TOPIC: &str = "topic";
+
+/// A part of the topic a program writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopicPart {
+    /// A text of the program: a string, or a number or a boolean that is the
+    /// whole topic.
+    Text(Box<str>),
+    /// A name: a field of the event in a `.to()`, and its own text in a
+    /// `connector` and a `.from()`.
+    Name(Box<str>),
+}
+
+/// The topic `value` writes, as the parts it joins: a string, a number or a
+/// boolean, a name, or strings and names joined by `+`.
+///
+/// `Err`, with what is wrong, for a value that is the topic of no event:
+/// `null`, a duration, a list or a map, and in a concatenation anything but
+/// a string or a name.
+pub fn topic_parts(value: &ConfigValue) -> Result<Vec<TopicPart>, String> {
+    let part = |value: &ConfigValue| match value {
+        ConfigValue::Str(text) => Ok(TopicPart::Text(text.as_str().into())),
+        ConfigValue::Ident(name) if name != NULL => Ok(TopicPart::Name(name.as_str().into())),
+        other => Err(format!(
+            "`+` joins strings, and `{}` is not one",
+            render_config(other)
+        )),
+    };
+    let not = |what: &str| Err(format!("{what} is not a topic"));
+    let read = match value {
+        ConfigValue::Concat(parts) => parts.iter().map(part).collect(),
+        ConfigValue::Int(_) | ConfigValue::Float(_) | ConfigValue::Bool(_) => {
+            Ok(vec![TopicPart::Text(value.to_text().into())])
+        }
+        ConfigValue::Duration(_) => not("a duration"),
+        ConfigValue::Array(_) => not("a list"),
+        ConfigValue::Map(_) => not("a map"),
+        ConfigValue::Ident(name) if name == NULL => not(NULL),
+        ConfigValue::Str(_) | ConfigValue::Ident(_) => part(value).map(|part| vec![part]),
+    };
+    read.map_err(|why| format!("`topic: {}`: {why}", render_config(value)))
+}
+
+/// The word for a null, which the value of a parameter holds as a name.
+pub(super) const NULL: &str = "null";
+
+/// The value of a parameter as a program writes it, with the value of each
+/// constant in place of its name.
+pub(super) fn render_config(value: &ConfigValue) -> String {
+    let all = |values: &[ConfigValue], between: &str| {
+        let written: Vec<String> = values.iter().map(render_config).collect();
+        written.join(between)
+    };
+    match value {
+        ConfigValue::Str(s) => string_literal(s),
+        ConfigValue::Array(items) => format!("[{}]", all(items, ", ")),
+        ConfigValue::Concat(parts) => all(parts, " + "),
+        _ => value.to_text(),
     }
 }
 
@@ -499,6 +565,53 @@ mod tests {
     }
 
     const S: u64 = 1_000_000_000;
+
+    /// A topic is the parts it joins: the texts of the program, a number and a
+    /// boolean among them when alone, and names. A value that is the topic of
+    /// no event says why.
+    #[test]
+    fn a_topic_is_read_as_the_parts_it_joins() {
+        use ConfigValue::{Array, Bool, Concat, Duration, Float, Ident, Int, Map, Str};
+        let (text, name) = (|s: &str| Str(s.into()), |s: &str| Ident(s.into()));
+        let of_text = |s: &str| TopicPart::Text(s.into());
+        let of_name = |s: &str| TopicPart::Name(s.into());
+        for (value, parts) in [
+            (text("a.b"), vec![of_text("a.b")]),
+            (text(""), vec![of_text("")]),
+            (Int(-7), vec![of_text("-7")]),
+            (Float(2.5), vec![of_text("2.5")]),
+            (Bool(true), vec![of_text("true")]),
+            (name("region"), vec![of_name("region")]),
+            (
+                Concat(vec![text("a."), name("region"), text(".b")]),
+                vec![of_text("a."), of_name("region"), of_text(".b")],
+            ),
+        ] {
+            assert_eq!(topic_parts(&value), Ok(parts), "{value:?}");
+        }
+        for (value, why) in [
+            (name("null"), "`topic: null`: null is not a topic"),
+            (Duration(5 * S), "`topic: 5s`: a duration is not a topic"),
+            (
+                Array(vec![text("a"), Int(1)]),
+                "`topic: [\"a\", 1]`: a list is not a topic",
+            ),
+            (
+                Map(vec![("a".into(), Int(1))]),
+                "`topic: {\"a\": 1}`: a map is not a topic",
+            ),
+            (
+                Concat(vec![text("x-"), Int(5)]),
+                "`topic: \"x-\" + 5`: `+` joins strings, and `5` is not one",
+            ),
+            (
+                Concat(vec![name("null"), text("-x")]),
+                "`topic: null + \"-x\"`: `+` joins strings, and `null` is not one",
+            ),
+        ] {
+            assert_eq!(topic_parts(&value), Err(why.to_string()));
+        }
+    }
 
     #[test]
     fn literals_constants_and_their_arithmetic_are_durations() {

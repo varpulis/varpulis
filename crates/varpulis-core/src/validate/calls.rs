@@ -414,11 +414,7 @@ impl<'a, 'p> At<'a, 'p> {
 
     /// The step whose event `e` is, by its alias: `b`, the last it took,
     /// and `b[0]`, `first(b)` or `last(b)`.
-    fn event_of_a_step<'e>(
-        self,
-        v: &Validator,
-        e: &'e Expr,
-    ) -> Option<(&'e str, &'a Taken<'p>)> {
+    fn event_of_a_step<'e>(self, v: &Validator, e: &'e Expr) -> Option<(&'e str, &'a Taken<'p>)> {
         let Expr::Ident(alias) = element_of(v, e).unwrap_or(e) else {
             return None;
         };
@@ -430,11 +426,7 @@ impl<'a, 'p> At<'a, 'p> {
 
     /// The field that `e` reads and the event it reads it of: `x`, `a.x`,
     /// `b[0].x`.
-    pub(super) fn field<'e>(
-        self,
-        v: &Validator,
-        e: &'e Expr,
-    ) -> Option<(&'a Shape<'p>, &'e str)> {
+    pub(super) fn field<'e>(self, v: &Validator, e: &'e Expr) -> Option<(&'a Shape<'p>, &'e str)> {
         match e {
             Expr::Ident(name) if !self.binds(name) => match self.names(name, false) {
                 Names::None | Names::Unknown => Some((self.event()?, name)),
@@ -443,8 +435,8 @@ impl<'a, 'p> At<'a, 'p> {
             Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
                 if let Some((_, step)) = self.event_of_a_step(v, expr) {
                     // `first(b)` and `b[0]` are refused in a step (E054).
-                    let refused = !matches!(**expr, Expr::Ident(_))
-                        && matches!(self.mode, Mode::Step(_));
+                    let refused =
+                        !matches!(**expr, Expr::Ident(_)) && matches!(self.mode, Mode::Step(_));
                     return (!refused).then_some((&*step.event, member));
                 }
                 match expr.as_ref() {
@@ -1691,10 +1683,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
 
 /// The values a call gives its function, in order: the one before the dot
 /// of a method, then the arguments.
-pub(super) fn values_given<'e>(
-    func: &'e Expr,
-    args: &'e [Arg],
-) -> impl Iterator<Item = &'e Expr> {
+pub(super) fn values_given<'e>(func: &'e Expr, args: &'e [Arg]) -> impl Iterator<Item = &'e Expr> {
     let receiver = match func {
         Expr::Member { expr, .. } => Some(&**expr),
         _ => None,

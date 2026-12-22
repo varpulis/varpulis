@@ -192,10 +192,20 @@ struct Validator {
     /// The names of the parameters of each function of the program, in
     /// order.
     parameters: HashMap<String, Vec<String>>,
-    /// The `let`s and the `const`s of the program that hold a literal, each
-    /// with its declaration. The parser puts the value in the place of the
-    /// name, but where a result has that name.
-    constants: HashMap<String, Span>,
+    /// The `let`s and the `const`s of the program that hold a literal. The
+    /// parser puts the value in the place of the name, but where a result has
+    /// that name.
+    constants: HashMap<String, Constant>,
+}
+
+/// A `let` or a `const` that holds a literal.
+#[derive(Debug, Clone, Copy)]
+struct Constant {
+    /// Its declaration.
+    span: Span,
+    /// Whether a parameter of a connector can hold its value: not null nor a
+    /// timestamp, nor a list or a map of them.
+    fits_a_parameter: bool,
 }
 
 impl Validator {

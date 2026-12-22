@@ -19,7 +19,8 @@
 //!
 //! The same holds in a function's body, in the branches of a merge, in a
 //! join's `on`, and in every operator (`.select()`, `.pattern()`, `.fork()`
-//! paths, ...). A function's parameters and the names its body assigns are its
+//! paths, ...), and in the parameters of a `connector`, of a `.from()` and of
+//! a `.to()`. A function's parameters and the names its body assigns are its
 //! own; a merge branch's and a join source's name are the stream's. These read
 //! the constant's name as a field before, so
 //! `fn f(v) return v + T` had no value, and a merge branch `.where(x > T)`
@@ -438,7 +439,8 @@ fn given(op: &StreamOp, held: &Held, sub: &Substitution) -> Option<Held> {
     })
 }
 
-/// Whether the expressions of `op` are read on the event it gets.
+/// Whether the expressions of `op`, and the topic of a `.to()`, are read on
+/// the event it gets.
 fn reads_the_event(op: &StreamOp) -> bool {
     matches!(
         op,
@@ -452,6 +454,7 @@ fn reads_the_event(op: &StreamOp) -> bool {
             | StreamOp::Log(_)
             | StreamOp::Tap(_)
             | StreamOp::Alert(_)
+            | StreamOp::To { .. }
     )
 }
 
@@ -544,8 +547,92 @@ fn stmt(node: Stmt, sub: &Substitution, results: &Results) -> Stmt {
                 body: block(body, sub, &bound.into(), 1),
             }
         }
+        Stmt::ConnectorDecl {
+            name,
+            connector_type,
+            params,
+        } => Stmt::ConnectorDecl {
+            name,
+            connector_type,
+            params: connector_params(params, sub, &Bound::default()),
+        },
         other => other,
     }
+}
+
+/// The parameters of a connector, a `.from()` or a `.to()`, each constant
+/// they name replaced by its value.
+fn connector_params(
+    params: Vec<ConnectorParam>,
+    sub: &Substitution,
+    bound: &Bound<'_>,
+) -> Vec<ConnectorParam> {
+    params
+        .into_iter()
+        .map(|param| ConnectorParam {
+            name: param.name,
+            value: config_value(param.value, sub, bound, 1),
+        })
+        .collect()
+}
+
+/// [`expr`] for the value of a parameter.
+fn config_value(
+    value: ConfigValue,
+    sub: &Substitution,
+    bound: &Bound<'_>,
+    depth: usize,
+) -> ConfigValue {
+    let all = |values: Vec<ConfigValue>| {
+        values
+            .into_iter()
+            .map(|value| config_value(value, sub, bound, depth + 1))
+            .collect()
+    };
+    match value {
+        ConfigValue::Ident(name) if !bound.contains(&name) => {
+            let constant = sub.value(&name, depth).and_then(config_literal);
+            constant.unwrap_or(ConfigValue::Ident(name))
+        }
+        ConfigValue::Array(items) => ConfigValue::Array(all(items)),
+        ConfigValue::Concat(parts) => ConfigValue::Concat(all(parts)),
+        other => other,
+    }
+}
+
+/// A constant's literal as the value of a parameter, or `None` for `null`
+/// and a timestamp, which a parameter cannot hold: the name then stays, and
+/// the validator refuses it (E061), as the name of a constant that is no
+/// literal.
+fn config_literal(literal: Expr) -> Option<ConfigValue> {
+    Some(match literal {
+        Expr::Bool(b) => ConfigValue::Bool(b),
+        Expr::Int(n) => ConfigValue::Int(n),
+        Expr::Float(f) => ConfigValue::Float(f),
+        Expr::Str(s) => ConfigValue::Str(s),
+        Expr::Duration(ns) => ConfigValue::Duration(ns),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => match *expr {
+            Expr::Int(n) => ConfigValue::Int(n.checked_neg()?),
+            Expr::Float(f) => ConfigValue::Float(-f),
+            _ => return None,
+        },
+        Expr::Array(items) => ConfigValue::Array(
+            items
+                .into_iter()
+                .map(config_literal)
+                .collect::<Option<_>>()?,
+        ),
+        Expr::Map(entries) => ConfigValue::Map(
+            entries
+                .into_iter()
+                .map(|(key, value)| Some((key, config_literal(value)?)))
+                .collect::<Option<_>>()?,
+        ),
+        _ => return None,
+    })
 }
 
 /// The names a function body binds: its variables, its loop variables, and
@@ -784,6 +871,15 @@ fn stream_source(
                 })
                 .collect(),
         ),
+        StreamSource::FromConnector {
+            event_type,
+            connector_name,
+            params,
+        } => StreamSource::FromConnector {
+            event_type,
+            connector_name,
+            params: connector_params(params, sub, bound),
+        },
         other => other,
     }
 }
@@ -904,10 +1000,15 @@ fn stream_op(op: StreamOp, sub: &Substitution, bound: &Bound<'_>) -> StreamOp {
             timeout: spec.timeout.map(e),
             fallback: spec.fallback.map(e),
         }),
-        // No expression: `.to()` names a connector and literal parameters,
-        // the others are settings.
-        other @ (StreamOp::To { .. }
-        | StreamOp::Collect
+        StreamOp::To {
+            connector_name,
+            params,
+        } => StreamOp::To {
+            connector_name,
+            params: connector_params(params, sub, bound),
+        },
+        // No expression: settings.
+        other @ (StreamOp::Collect
         | StreamOp::Any(_)
         | StreamOp::All
         | StreamOp::First

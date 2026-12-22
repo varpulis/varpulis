@@ -144,16 +144,6 @@ fn an_operand_is_true_or_false() {
                 ],
                 json!(5.0),
             ),
-            (
-                WHERE,
-                "not len(xs)",
-                "2:5",
-                &[
-                    "`len(xs)` is a number, neither true nor false: `not` of it has no value",
-                    "hint: write a test of it: `len(xs) > 0`",
-                ],
-                json!(5.0),
-            ),
         ],
     );
     // A value, where another stands in for one that is missing.
@@ -170,6 +160,33 @@ fn an_operand_is_true_or_false() {
             json!("unknown"),
         )],
     );
+}
+
+/// `not` of a value that is always there has none. Of one that an event may
+/// not carry, it is true on those events, and a warning says so.
+#[test]
+fn a_not_is_of_a_condition() {
+    check_refused(
+        &WHERE.replace('@', "not \"abc\""),
+        "2:5",
+        NO_TRUTH,
+        &["`\"abc\"` is a string, neither true nor false: `not` of it has no value"],
+    );
+    let missing = WHERE.replace('@', "not len(zs)");
+    check_warned(
+        &missing,
+        "2:5",
+        "W060",
+        &[
+            "`not len(zs)` is true where `len(zs)` has no value, and has none itself on every \
+             other event",
+            "hint: write a test of it: `len(zs) > 0`",
+        ],
+    );
+    check_gives(&missing, &json!(5.0));
+    let there = WHERE.replace('@', "not len(xs)");
+    assert_eq!(results(&there, EVENTS).len(), 3, "the events without `xs`");
+    check_fair(&WHERE.replace('@', "not (len(xs) > 9)"), &json!(1.0));
 }
 
 /// The `where` of a source, of a `->` and of a `.not()` takes no list: the
@@ -580,18 +597,18 @@ fn a_time_is_not_compared_with_a_duration() {
         NO_VALUE,
         &["`C.timestamp - A.timestamp <= 5000`"],
     );
-    // An equality is false or true of the two whatever the event.
+    // An equality is true of the two on no event, or false on none.
     check_refused(
         &WHERE.replace('@', "timestamp == 5s"),
         "2:5",
         NO_VALUE,
-        &["`timestamp == 5s` is false on every event: `timestamp` is a number and `5s` is a duration"],
+        &["`timestamp == 5s` is true on no event: `timestamp` is a number and `5s` is a duration"],
     );
     check_refused(
         &WHERE.replace('@', "len(xs) != 5s"),
         "2:5",
         NO_VALUE,
-        &["`len(xs) != 5s` is true on every event", "a number has no unit"],
+        &["`len(xs) != 5s` is false on no event", "a number has no unit"],
     );
 }
 
