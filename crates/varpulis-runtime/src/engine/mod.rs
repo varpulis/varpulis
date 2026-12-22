@@ -3103,10 +3103,12 @@ impl Engine {
     /// or through others, has given everything it will give before that
     /// result's time, whatever path the result takes. The streams below a
     /// pattern read its matches before any result dated after them, as on the
-    /// event clock. What the end gives goes out in time order, upstream first
-    /// at one instant, then in the order the streams give it. What a stream
-    /// sends through `.to()`, or does through `.process()`, with what it reads
-    /// at the end happens as it reads, stream by stream, each in time order.
+    /// event clock. What the end gives goes out in time order too, and at one
+    /// instant, the streams read it and the output takes it in the order the
+    /// clock gives it: one close after another, upstream first, and what each
+    /// gives breadth first through the streams below. What a stream sends
+    /// through `.to()`, or does through `.process()`, with what it reads at the
+    /// end happens as it reads, stream by stream, each in time order.
     /// Unbounded runs (`varpulis run`) must NOT call this: there, a window
     /// that has not closed is simply still filling.
     #[cfg(feature = "async-runtime")]

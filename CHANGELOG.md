@@ -1179,10 +1179,12 @@ does not keep the state of a `.forecast()` (above).
   window, a filter, a `.process()`, or a type the match has nothing to do
   with. A window below the pattern counts such a match with the results of
   its time.
-- What the end of the input gives comes out in time order, upstream first
-  at one instant, then in the order the streams give it. What a stream
-  sends through `.to()`, or does through `.process()`, with what it reads
-  at the end happens as it reads, stream by stream, each in time order.
+- What the end of the input gives comes out in time order, and at one
+  instant in the order the clock gives it: one close after another,
+  upstream first, and what each gives breadth first through the streams
+  below. The streams read it in that order too. What a stream sends through
+  `.to()`, or does through `.process()`, with what it reads at the end
+  happens as it reads, stream by stream, each in time order.
 - The same on both engines, fed one event at a time or in batches, and
   after a restore.
 

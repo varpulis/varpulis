@@ -2,18 +2,16 @@
 //!
 //! At the end of the input nothing more comes, so a stream can read all it
 //! will ever read at the end before it gives anything. The end takes the
-//! streams upstream first ([`Engine::drain_order`]): the streams that read
-//! the types a stream's results carry come after it
-//! ([`StreamDefinition::carries`]), and the load refuses a circle among them
-//! (E042). The streams that read no other stream come in the order the pass
-//! closes them, and the streams below them breadth first ([`breadth_first`]),
-//! as the results of a close reach them on the clock. Each stream in turn:
+//! streams upstream first ([`Engine::upstream_first`]), as a pass closes
+//! them: the streams that read the types a stream's results carry come after
+//! it ([`StreamDefinition::carries`]), and the load refuses a circle among
+//! them (E042). Each stream in turn:
 //!
-//! - reads what the streams above it gave at the end, in time order, upstream
-//!   first at one instant, then in the order they gave it; before each
-//!   result, it closes what it has due before that result's time: the waits
-//!   of its pattern whose deadline that time has passed, then its windows
-//!   that end by it, as the clock at that time would;
+//! - reads what the streams above it gave at the end, in time order, and at
+//!   one instant in the order the clock would give it ([`Turn`]); before
+//!   each result, it closes what it has due before that result's time: the
+//!   waits of its pattern whose deadline that time has passed, then its
+//!   windows that end by it, as the clock at that time would;
 //! - then closes everything the end of the input closes in it
 //!   ([`Engine::close_times`]): every window, and every wait whose deadline
 //!   the latest time its stream read has passed, the results it read at the
@@ -24,24 +22,24 @@
 //! every stream it reads, directly or through others, has given everything
 //! it will give before that result's time, whatever path the result takes. A
 //! wait that stays open holds nothing back. The output takes what the end
-//! gives in time order, upstream first at one instant, then in the order the
-//! streams gave it. What a stream sends through `.to()` or a `.process()`
+//! gives in the same order. What a stream sends through `.to()` or a `.process()`
 //! makes of what it reads happens as it reads, stream by stream, each in time
 //! order. Nothing outlives the call: what the streams hold for one another
 //! lives only while the end runs, and no snapshot takes it.
 
-use std::collections::VecDeque;
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 #[cfg(feature = "async-runtime")]
 use tracing::warn;
 
 use super::super::budget::{InputId, Inputs};
 use super::super::pipeline;
 use super::super::trace::TraceEntry;
-use super::super::types::{StreamDefinition, StreamProcessResult};
+use super::super::types::StreamProcessResult;
 #[cfg(feature = "async-runtime")]
 use super::super::{OutputChannel, ToOutput};
 use super::{
@@ -51,14 +49,40 @@ use super::{
 use crate::event::SharedEvent;
 use crate::window::WindowEnd;
 
+/// Where a result comes among those of its instant, as the clock gives them:
+/// one close after another, upstream first, and what a close gives breadth
+/// first through the streams below.
+#[derive(Clone, PartialEq, Eq)]
+struct Turn {
+    /// The close it comes from: the place of its stream, and its number in
+    /// what the end does. A result dated at another instant than the one
+    /// its stream read to give it counts as a close of that stream.
+    close: (usize, u64),
+    /// The way it took from there: its place in what the close gave, then
+    /// for each stream it passed through, the stream's place among those
+    /// that read the same type and its own in what that stream gave.
+    way: SmallVec<[(usize, usize); 2]>,
+}
+
+impl Ord for Turn {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.close, self.way.len(), &self.way).cmp(&(other.close, other.way.len(), &other.way))
+    }
+}
+
+impl PartialOrd for Turn {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// A result the end of the input gives, on its way to a stream that reads
 /// it or to the output.
 struct Given {
     event: SharedEvent,
-    /// The place in drain order of the stream that gave it.
-    from: usize,
-    /// When the end gave it: the end counts what it gives.
-    seq: u64,
+    turn: Turn,
+    /// The place of the stream it goes to among those that read its type.
+    reader: usize,
     /// How many streams it has passed through ([`Engine::max_chain_depth`]).
     depth: usize,
     /// The input event it comes from: the close that gave it, or what gave
@@ -68,11 +92,34 @@ struct Given {
 
 impl Given {
     /// The order a stream reads what it was given in, and the output takes
-    /// it: by time, upstream first at one instant, then as given.
+    /// it.
     #[inline]
-    fn key(&self) -> (DateTime<Utc>, usize, u64) {
-        (self.event.timestamp, self.from, self.seq)
+    fn order(&self, other: &Self) -> Ordering {
+        (self.event.timestamp.cmp(&other.event.timestamp)).then_with(|| self.turn.cmp(&other.turn))
     }
+
+    /// What a stream gives as it reads this comes from it.
+    fn source(&self) -> Source {
+        Source {
+            read: Some(self.event.timestamp),
+            turn: self.turn.clone(),
+            reader: self.reader,
+            depth: self.depth,
+            input: self.input,
+        }
+    }
+}
+
+/// What a stream gives results from: a close, or a result it reads.
+struct Source {
+    /// The time of the result read, `None` for a close.
+    read: Option<DateTime<Utc>>,
+    /// Its turn; a close's own way is empty.
+    turn: Turn,
+    /// The place of the stream among those that read the result.
+    reader: usize,
+    depth: usize,
+    input: InputId,
 }
 
 /// The streams in the order the end of the input takes them, and what they
@@ -90,8 +137,8 @@ pub(super) struct Drain {
     inboxes: Vec<Vec<Given>>,
     /// What goes out.
     out: Vec<Given>,
-    /// How many results the end has given.
-    seq: u64,
+    /// How many closes the end has counted ([`Turn::close`]).
+    closes: u64,
     /// The place of the stream reading now.
     now: usize,
     /// The place of the earliest stream given something once its turn has
@@ -101,51 +148,80 @@ pub(super) struct Drain {
 }
 
 impl Drain {
-    /// `event`, which the stream at `from` gave, to every stream that reads
-    /// its type.
-    fn give(&mut self, event: SharedEvent, from: usize, depth: usize, input: InputId) {
-        let Some(readers) = self.readers.get(&*event.event_type) else {
+    /// The next close of the stream whose turn it is, as an input event of
+    /// its own, `input`.
+    fn close(&mut self, input: InputId) -> Source {
+        Source {
+            read: None,
+            turn: self.next_close(),
+            reader: 0,
+            depth: 0,
+            input,
+        }
+    }
+
+    fn next_close(&mut self) -> Turn {
+        self.closes += 1;
+        Turn {
+            close: (self.now, self.closes),
+            way: SmallVec::new(),
+        }
+    }
+
+    /// The turn of `event`, the result at `index` of those `source` gave.
+    fn turn_of(&mut self, event: &SharedEvent, index: usize, source: &Source) -> Turn {
+        if source.read.is_some_and(|at| at != event.timestamp) {
+            return self.next_close();
+        }
+        let mut turn = source.turn.clone();
+        turn.way.push((source.reader, index));
+        turn
+    }
+
+    /// `event`, the result at `index` of those `source` gave, to every
+    /// stream that reads its type.
+    fn give(&mut self, event: SharedEvent, index: usize, source: &Source) {
+        if !self.readers.contains_key(&*event.event_type) {
             return;
-        };
-        let seq = self.seq;
-        self.seq += 1;
-        for &place in readers {
+        }
+        let turn = self.turn_of(&event, index, source);
+        let readers = &self.readers[&*event.event_type];
+        for (reader, &place) in readers.iter().enumerate() {
             if place <= self.now {
                 self.behind = Some(self.behind.map_or(place, |was| was.min(place)));
             }
             self.inboxes[place].push(Given {
                 event: Arc::clone(&event),
-                from,
-                seq,
-                depth,
-                input,
+                turn: turn.clone(),
+                reader,
+                depth: source.depth + 1,
+                input: source.input,
             });
         }
     }
 
-    /// `event`, which the stream at `from` gave, to the output.
-    fn emit(&mut self, event: SharedEvent, from: usize, input: InputId) {
-        let seq = self.seq;
-        self.seq += 1;
+    /// `event`, the result at `index` of those `source` gave, to the output.
+    fn emit(&mut self, event: SharedEvent, index: usize, source: &Source) {
+        let turn = self.turn_of(&event, index, source);
         self.out.push(Given {
             event,
-            from,
-            seq,
+            turn,
+            reader: 0,
             depth: 0,
-            input,
+            input: source.input,
         });
     }
 
     /// What goes out, in order.
     fn output(&mut self) -> impl Iterator<Item = Emitted> + '_ {
-        self.out.sort_by_key(Given::key);
+        self.out.sort_by(Given::order);
         self.out.drain(..).map(|given| (given.event, given.input))
     }
 
     /// What the stream at `place` has to read, in order.
     fn take_inbox(&mut self, place: usize) -> Vec<Given> {
         let mut items = std::mem::take(&mut self.inboxes[place]);
-        items.sort_by_key(Given::key);
+        items.sort_by(Given::order);
         items
     }
 }
@@ -160,72 +236,13 @@ enum Due {
     End,
 }
 
-/// The streams of `upstream_first` (the order the pass closes them in) as
-/// the results of a close reach the streams below it: each stream that reads
-/// no other stream, in that order, then the streams below it breadth first,
-/// the readers of each type in the order the program loads them, each once
-/// every stream it reads comes before it. A circle the load could not see
-/// keeps the order of `upstream_first`, after the rest.
-fn breadth_first<'a>(
-    upstream_first: &[&'a str],
-    streams: &'a FxHashMap<String, StreamDefinition>,
-    routes: &'a FxHashMap<String, Arc<[String]>>,
-) -> Vec<&'a str> {
-    // The streams that read what `name` gives.
-    let below = |name: &'a str| -> Vec<&'a str> {
-        let carried = streams
-            .get(name)
-            .map_or(&[][..], |stream| &stream.carries[..]);
-        carried
-            .iter()
-            .filter_map(|ty| routes.get(&**ty))
-            .flat_map(|readers| readers.iter().map(String::as_str))
-            .filter(|child| *child != name)
-            .collect()
-    };
-    let mut above: FxHashMap<&'a str, usize> = FxHashMap::default();
-    for &name in upstream_first {
-        for child in below(name) {
-            *above.entry(child).or_default() += 1;
-        }
-    }
-    let mut laid: FxHashSet<&'a str> = FxHashSet::default();
-    let mut order = Vec::with_capacity(upstream_first.len());
-    let mut queue = VecDeque::new();
-    for &name in upstream_first {
-        if above.get(name).is_some_and(|&left| left > 0) || !laid.insert(name) {
-            continue;
-        }
-        queue.push_back(name);
-        while let Some(next) = queue.pop_front() {
-            order.push(next);
-            for child in below(next) {
-                if let Some(left) = above.get_mut(child) {
-                    *left -= 1;
-                    if *left == 0 && laid.insert(child) {
-                        queue.push_back(child);
-                    }
-                }
-            }
-        }
-    }
-    for &name in upstream_first {
-        if laid.insert(name) {
-            order.push(name);
-        }
-    }
-    order
-}
-
 impl Engine {
-    /// The streams in the order the end of the input takes them: upstream
-    /// first, the streams that read the types a stream's results carry after
-    /// it, as the results of a close reach them ([`breadth_first`]). With
-    /// what each stream's close is in `closers`, and the readers of each
-    /// type.
+    /// The streams in the order the end of the input takes them
+    /// ([`Self::upstream_first`]), with what each stream's close is in
+    /// `closers`, and the readers of each type.
     fn drain_order(&self, closers: &[WindowCloser]) -> Drain {
         let routes = self.router.all_routes();
-        let order = breadth_first(&self.upstream_first(), &self.streams, routes);
+        let order = self.upstream_first();
         let place: FxHashMap<&str, usize> = order
             .iter()
             .enumerate()
@@ -255,7 +272,7 @@ impl Engine {
             readers,
             inboxes: order.iter().map(|_| Vec::new()).collect(),
             out: Vec::new(),
-            seq: 0,
+            closes: 0,
             now: 0,
             behind: None,
         }
@@ -345,13 +362,13 @@ impl Engine {
                 let at = given.event.timestamp;
                 if !given.event.time_unreadable() && closed_before.is_none_or(|last| last < at) {
                     closed_before = Some(at);
-                    self.drain_close(closer, place, Due::Before(at), drain, inputs)?;
+                    self.drain_close(closer, Due::Before(at), drain, inputs)?;
                 }
             }
-            self.drain_read(place, given, drain, inputs)?;
+            self.drain_read(given, drain, inputs)?;
         }
         if let Some(closer) = closer {
-            self.drain_close(closer, place, Due::End, drain, inputs)?;
+            self.drain_close(closer, Due::End, drain, inputs)?;
         }
         Ok(())
     }
@@ -372,13 +389,12 @@ impl Engine {
         }
     }
 
-    /// Close in the stream of `closer`, at `place`, what `due` calls for:
-    /// its pattern's matches, then its windows, each an input event of
+    /// Close in the stream of `closer`, whose turn it is, what `due` calls
+    /// for: its pattern's matches, then its windows, each an input event of
     /// `inputs`.
     fn drain_close(
         &mut self,
         closer: &WindowCloser,
-        place: usize,
         due: Due,
         drain: &mut Drain,
         inputs: &mut Inputs,
@@ -398,7 +414,7 @@ impl Engine {
                 let _input = inputs.lend(input);
                 let skip = pipeline::SkipFlags::none();
                 let run = (matches, sequence_idx + 1, skip, None);
-                self.drain_closed(place, name, run, input, drain)?;
+                self.drain_closed(name, run, input, drain)?;
             }
         }
         if !closer.windows {
@@ -419,7 +435,7 @@ impl Engine {
                 let _input = inputs.lend(input);
                 let skip = pipeline::SkipFlags::for_post_window();
                 let run = (expired, window_idx + 1, skip, Some(ended));
-                self.drain_closed(place, name, run, input, drain)?;
+                self.drain_closed(name, run, input, drain)?;
             }
             self.closes = closes;
             if !more {
@@ -430,11 +446,11 @@ impl Engine {
         Ok(())
     }
 
-    /// Run what a close took from the stream `name`, at `place`, through the
-    /// rest of its pipeline, under the meter of its input event, `input`.
+    /// Run what a close took from the stream `name`, whose turn it is,
+    /// through the rest of its pipeline, under the meter of its input event,
+    /// `input`.
     fn drain_closed(
         &mut self,
-        place: usize,
         name: &str,
         (events, start_idx, skip_flags, ended): Closed,
         input: InputId,
@@ -458,21 +474,22 @@ impl Engine {
             undate_aggregates(stream, from);
         }
         let result = result?;
-        self.give_result(result, routed, forwards, place, 1, input, drain);
+        let source = drain.close(input);
+        self.give_result(result, routed, forwards, &source, drain);
         Ok(())
     }
 
-    /// The stream at `place` reads `given`, under the meter of its input
-    /// event, as it reads an input event.
+    /// The stream whose turn it is reads `given`, under the meter of its
+    /// input event, as it reads an input event.
     fn drain_read(
         &mut self,
-        place: usize,
         given: Given,
         drain: &mut Drain,
         inputs: &mut Inputs,
     ) -> Result<(), super::super::error::EngineError> {
         let _input = inputs.lend(given.input);
-        let name = drain.names[place].as_str();
+        let source = given.source();
+        let name = drain.names[drain.now].as_str();
         let Some(stream) = self.streams.get_mut(name) else {
             return Ok(());
         };
@@ -488,42 +505,38 @@ impl Engine {
             Self::record_trace_for_result(&mut self.trace_collector, name, stream, &result);
         }
         let forwards = stream.forwards_outputs;
-        let depth = given.depth + 1;
-        self.give_result(result, routed, forwards, place, depth, given.input, drain);
+        self.give_result(result, routed, forwards, &source, drain);
         Ok(())
     }
 
-    /// What a stream at `place` gave on the synchronous path: what it emits
-    /// to the output, with what a `.process()` or `.to()` stream that emits
-    /// nothing outputs; and when a stream reads them (`routed`), its results
-    /// to the streams that read them.
-    #[allow(clippy::too_many_arguments)]
+    /// What a stream gave from `source` on the synchronous path: what it
+    /// emits to the output, with what a `.process()` or `.to()` stream that
+    /// emits nothing outputs; and when a stream reads them (`routed`), its
+    /// results to the streams that read them.
     fn give_result(
         &mut self,
         result: StreamProcessResult,
         routed: bool,
         forwards: bool,
-        place: usize,
-        depth: usize,
-        input: InputId,
+        source: &Source,
         drain: &mut Drain,
     ) {
         self.output_events_emitted += result.emitted_events.len() as u64;
         let has_emitted = !result.emitted_events.is_empty();
-        for event in result.emitted_events {
-            drain.emit(event, place, input);
+        for (i, event) in result.emitted_events.into_iter().enumerate() {
+            drain.emit(event, i, source);
         }
         if !has_emitted && forwards {
             self.output_events_emitted += result.output_events.len() as u64;
-            for event in &result.output_events {
-                drain.emit(Arc::clone(event), place, input);
+            for (i, event) in result.output_events.iter().enumerate() {
+                drain.emit(Arc::clone(event), i, source);
             }
         } else {
             self.output_events_emitted += result.sink_events_sent;
         }
         if routed {
-            for event in result.output_events {
-                drain.give(event, place, depth, input);
+            for (i, event) in result.output_events.into_iter().enumerate() {
+                drain.give(event, i, source);
             }
         }
     }
@@ -614,16 +627,16 @@ impl Engine {
                 let at = given.event.timestamp;
                 if !given.event.time_unreadable() && closed_before.is_none_or(|last| last < at) {
                     closed_before = Some(at);
-                    self.drain_close_async(closer, place, Due::Before(at), drain, inputs)
+                    self.drain_close_async(closer, Due::Before(at), drain, inputs)
                         .await?;
                 }
             }
             let input = given.input;
-            let read = std::pin::pin!(self.drain_read_async(place, given, drain));
+            let read = std::pin::pin!(self.drain_read_async(given, drain));
             super::super::budget::lending(inputs.meter(input), read).await?;
         }
         if let Some(closer) = closer {
-            self.drain_close_async(closer, place, Due::End, drain, inputs)
+            self.drain_close_async(closer, Due::End, drain, inputs)
                 .await?;
         }
         Ok(())
@@ -634,7 +647,6 @@ impl Engine {
     async fn drain_close_async(
         &mut self,
         closer: &WindowCloser,
-        place: usize,
         due: Due,
         drain: &mut Drain,
         inputs: &mut Inputs,
@@ -653,8 +665,7 @@ impl Engine {
                 let input = inputs.add();
                 let skip = pipeline::SkipFlags::none();
                 let run = (matches, sequence_idx + 1, skip, None);
-                let closed =
-                    std::pin::pin!(self.drain_closed_async(place, name, run, input, drain));
+                let closed = std::pin::pin!(self.drain_closed_async(name, run, input, drain));
                 super::super::budget::lending(inputs.meter(input), closed).await?;
             }
         }
@@ -675,7 +686,7 @@ impl Engine {
                 let input = inputs.add();
                 let skip = pipeline::SkipFlags::for_post_window();
                 let run = (expired, window_idx + 1, skip, Some(ended));
-                let ran = std::pin::pin!(self.drain_closed_async(place, name, run, input, drain));
+                let ran = std::pin::pin!(self.drain_closed_async(name, run, input, drain));
                 super::super::budget::lending(inputs.meter(input), ran).await?;
             }
             self.closes = closes;
@@ -691,7 +702,6 @@ impl Engine {
     /// and `.enrich()` (async-runtime only).
     async fn drain_closed_async(
         &mut self,
-        place: usize,
         name: &str,
         (events, start_idx, skip_flags, ended): Closed,
         input: InputId,
@@ -715,28 +725,29 @@ impl Engine {
             undate_aggregates(stream, from);
         }
         let result = result?;
+        let source = drain.close(input);
         let forward_outputs = result.emitted_events.is_empty() && forwards;
         // What a close emits takes its output form at once, under the
         // close's meter, as a close on the clock sends it: the copy it
         // needs while the streams below hold the event is paid now.
-        for event in &result.emitted_events {
+        for (i, event) in result.emitted_events.iter().enumerate() {
             self.output_events_emitted += 1;
             if let Some(output) = self.output_form(event) {
-                drain.emit(output, place, input);
+                drain.emit(output, i, &source);
             }
         }
         if forward_outputs {
-            for output in &result.output_events {
+            for (i, output) in result.output_events.iter().enumerate() {
                 self.output_events_emitted += 1;
                 if let Some(output) = self.output_form(output) {
-                    drain.emit(output, place, input);
+                    drain.emit(output, i, &source);
                 }
             }
         } else {
             self.output_events_emitted += result.sink_events_sent;
         }
-        for event in result.output_events {
-            drain.give(event, place, 1, input);
+        for (i, event) in result.output_events.into_iter().enumerate() {
+            drain.give(event, i, &source);
         }
         Ok(())
     }
@@ -761,11 +772,11 @@ impl Engine {
     /// event runs a stream, under the meter in force (async-runtime only).
     async fn drain_read_async(
         &mut self,
-        place: usize,
         given: Given,
         drain: &mut Drain,
     ) -> Result<(), super::super::error::EngineError> {
-        let name = drain.names[place].as_str();
+        let source = given.source();
+        let name = drain.names[drain.now].as_str();
         let Some(stream) = self.streams.get_mut(name) else {
             return Ok(());
         };
@@ -791,20 +802,20 @@ impl Engine {
         }
         let send_outputs = result.emitted_events.is_empty() && stream.forwards_outputs;
         if self.output_channel.is_some() {
-            for event in result.emitted_events {
+            for (i, event) in result.emitted_events.into_iter().enumerate() {
                 self.output_events_emitted += 1;
                 if let Some(ref m) = self.metrics {
                     m.record_output_event("pipeline", &event.event_type);
                 }
-                drain.emit(event, place, given.input);
+                drain.emit(event, i, &source);
             }
             if send_outputs {
-                for output in &result.output_events {
+                for (i, output) in result.output_events.iter().enumerate() {
                     self.output_events_emitted += 1;
                     if let Some(ref m) = self.metrics {
                         m.record_output_event("pipeline", &output.event_type);
                     }
-                    drain.emit(Arc::clone(output), place, given.input);
+                    drain.emit(Arc::clone(output), i, &source);
                 }
             }
         } else {
@@ -817,8 +828,8 @@ impl Engine {
         if !send_outputs {
             self.output_events_emitted += result.sink_events_sent;
         }
-        for event in result.output_events {
-            drain.give(event, place, given.depth + 1, given.input);
+        for (i, event) in result.output_events.into_iter().enumerate() {
+            drain.give(event, i, &source);
         }
         Ok(())
     }
