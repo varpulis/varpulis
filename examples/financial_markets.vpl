@@ -244,10 +244,12 @@ stream BollingerBands = OHLCV
     )
     .emit(
         symbol: symbol,
-        middle: middle_band,
-        upper: upper_band,
-        lower: lower_band,
+        close: close,
+        middle_band: middle_band,
+        upper_band: upper_band,
+        lower_band: lower_band,
         bandwidth: bandwidth,
+        percent_b: percent_b,
         ts: ts
     )
 

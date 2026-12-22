@@ -1282,24 +1282,20 @@ fn a_step_whose_event_lacks_the_partition_key_is_warned_about() {
 }
 
 /// N4: after the last step, a bare name reads the match, which carries no
-/// field of an event: warned about (W034), as `q.x` is.
+/// field of an event: refused (E055), as `q.x` is.
 #[test]
-fn a_bare_name_after_the_steps_is_warned_about() {
+fn a_bare_name_after_the_steps_is_refused() {
     let vpl = "stream S = A as a -> B as b\n    .within(10s)\n    .where(x > 1)\n    \
                .emit(ax: a.x, n: match_count)\n";
-    let program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}"));
-    let warned = program.warnings();
+    let refused = Program::check(vpl).unwrap_err().to_string();
     assert!(
-        warned.iter().any(|w| w.starts_with("3:5: warning[W034]")
-            && w.contains(
-                "`.where()` after the last step reads `x`, which the match does not carry"
-            )),
-        "{warned:?}"
+        refused.contains("3:5: error[E055] `x` has no value here: the match does not carry it"),
+        "{refused}"
     );
     assert_eq!(
-        warned.iter().filter(|w| w.contains("warning[")).count(),
+        refused.matches("error[").count(),
         1,
-        "match_count is the match's own: {warned:?}"
+        "match_count is the match's own: {refused}"
     );
 }
 
@@ -1446,15 +1442,20 @@ fn an_emit_as_a_type_emits_that_type() {
 /// diamonds, each level doubled the paths the search walked: eighteen
 /// levels took a minute to load. This one has twenty-four, so a search
 /// that walks the paths of one start alone takes minutes too. A circle
-/// through the whole ladder is still found.
+/// through the whole ladder is still found. With its event declared or not:
+/// what a merge knows of its events is no longer than the program.
 #[test]
 fn a_ladder_of_diamonds_loads_at_once() {
-    let ladder = |closed: bool| {
-        let mut vpl = String::from(if closed {
+    let ladder = |declared: bool, closed: bool| {
+        let mut vpl = String::new();
+        if declared {
+            vpl += "event A:\n    x: int\n";
+        }
+        vpl += if closed {
             "stream S0 = merge(A, Out)\n    .where(x > 0)\n"
         } else {
             "stream S0 = A\n    .where(x > 0)\n"
-        });
+        };
         for level in 1..=24 {
             let below = level - 1;
             vpl += &format!(
@@ -1466,51 +1467,42 @@ fn a_ladder_of_diamonds_loads_at_once() {
     };
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let check = |vpl: &str| Program::check(vpl).map_err(|e| e.to_string());
-        let _ = sent.send((check(&ladder(false)), check(&ladder(true))));
+        for declared in [false, true] {
+            let check =
+                |closed| Program::check(&ladder(declared, closed)).map_err(|e| e.to_string());
+            let _ = sent.send((check(false), check(true)));
+        }
     });
-    let (open, closed) = received
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("checking the ladder took more than ten seconds");
-    assert_eq!(open, Ok(()));
-    let closed = closed.unwrap_err();
-    assert!(
-        closed.contains("streams read each other in a circle: ")
-            && closed.contains("S24 -> Out -> S0"),
-        "{closed}"
-    );
+    for _ in 0..2 {
+        let (open, closed) = received
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("checking the ladder took more than ten seconds");
+        assert_eq!(open, Ok(()));
+        let closed = closed.unwrap_err();
+        assert!(
+            closed.contains("streams read each other in a circle: ")
+                && closed.contains("S24 -> Out -> S0"),
+            "{closed}"
+        );
+    }
 }
 
-/// M2: `q.k` where no step is `q` reads nothing in a `.not()` clause and
-/// after the steps: the match carries no field of its own. Warned about
-/// (W034), as in a step's `where`: `q` may be a map field `C` carries.
+/// M2: `q.k` where no step is `q`. After the steps it reads nothing, as the
+/// match carries no field of its own: refused (E055). In a `.not()` clause,
+/// as in a step's `where`, `q` may be a map field `C` carries: warned about
+/// (W034).
 #[test]
-fn a_name_no_step_binds_is_warned_about_in_a_not_and_after_the_steps() {
+fn a_name_no_step_binds_is_refused_after_the_steps_and_warned_about_in_a_not() {
     let vpl = "event A:\n    k: str\nevent B:\n    k: str\nevent C:\n    k: str\n\
                stream S = A as a\n    -> B where k == a.k as b\n    .not(C where k == q.k)\n    \
                .within(10s)\n    .where(q.x > 1)\n    .emit(ak: a.k, qx: q.x)\n";
-    let program = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}"));
-    let warned = program.warnings();
-    for (at, what) in [
-        (
-            "9:5:",
-            "the `where` of `.not(C)` reads `q.`: no step before it is named `q`",
-        ),
-        (
-            "11:5:",
-            "`.where()` after the last step reads `q.`: no step is named `q`",
-        ),
-        (
-            "12:5:",
-            "`.emit()` after the last step reads `q.`: no step is named `q`",
-        ),
+    let refused = Program::check(vpl).unwrap_err().to_string();
+    for said in [
+        "9:5: warning[W034] the `where` of `.not(C)` reads `q.`: no step before it is named `q`",
+        "11:5: error[E055] `q.x` has no value here: the match does not carry it",
+        "12:5: error[E055] `q.x` has no value here: the match does not carry it",
     ] {
-        assert!(
-            warned
-                .iter()
-                .any(|w| w.starts_with(&format!("{at} warning[W034]")) && w.contains(what)),
-            "{at} {what}\n{warned:?}"
-        );
+        assert!(refused.contains(said), "{said}\n{refused}");
     }
 }
 

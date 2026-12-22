@@ -1,13 +1,13 @@
 //! Semantic check implementations for Pass 1 and Pass 2.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use super::builtins::{
     self, ParamContext, AGGREGATE_FUNCTIONS, AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS,
     ALERT_PARAMS, LOG_PARAMS, WATERMARK_PARAMS,
 };
 use super::scope::*;
-use super::suggest::{did_you_mean, suggest};
+use super::suggest::did_you_mean;
 use super::{RelatedSpan, Severity, Validator};
 use crate::ast::*;
 use crate::span::Span;
@@ -83,6 +83,8 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
                             param_count: params.len(),
                         },
                     );
+                    let parameters = params.iter().map(|p| p.name.clone()).collect();
+                    v.parameters.insert(name.clone(), parameters);
                 }
             }
             Stmt::ConnectorDecl {
@@ -259,13 +261,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
                     );
                 }
             }
-            Stmt::Assignment { name, value } => {
-                check_assignment(v, name, span);
-                check_expr_functions(v, value, span);
-            }
-            Stmt::VarDecl { value, .. } | Stmt::ConstDecl { value, .. } => {
-                check_expr_functions(v, value, span);
-            }
+            Stmt::Assignment { name, .. } => check_assignment(v, name, span),
             _ => {}
         }
     }
@@ -468,13 +464,12 @@ fn check_stream_ops(
     }
 
     // Collect valid bare field names from all source event types
+    let events: BTreeSet<&String> = alias_to_event.values().collect();
     let mut bare_fields: Vec<String> = Vec::new();
-    for event_name in alias_to_event.values() {
-        if let Some(fields) = v.symbols.event_field_names(event_name) {
-            for f in fields {
-                if !bare_fields.contains(f) {
-                    bare_fields.push(f.clone());
-                }
+    for event_name in events {
+        for field in v.declared.names(event_name) {
+            if !bare_fields.iter().any(|f| f == field) {
+                bare_fields.push(field.to_string());
             }
         }
     }
@@ -482,20 +477,14 @@ fn check_stream_ops(
     // Track which built-in variables are available based on ops
     let mut has_enrich = ops.iter().any(|op| matches!(op, StreamOp::Enrich(_)));
 
-    if let StreamSource::IdentWithFilterAndAlias { filter, .. } = source {
-        check_regex_literals(v, filter, span);
-        check_expr_functions(v, filter, span);
-    }
+    // The operators up to the first of these read the fields of the source's
+    // event; those after it, the names it gives ([`super::given`]).
+    let names_given = |op: &StreamOp| matches!(op, StreamOp::Select(_) | StreamOp::Aggregate(_));
+    let of_the_source = ops.iter().position(names_given).unwrap_or(ops.len());
 
     for (op_idx, op) in ops.iter().enumerate() {
         // Use per-operation op_span if available, fall back to stream declaration op_span
         let op_span = op_spans.get(op_idx).copied().unwrap_or(span);
-        for expr in op_expressions(op) {
-            check_regex_literals(v, expr, op_span);
-            // A function the engine does not know answers nothing: the rule
-            // would load, run and never fire (E050).
-            check_expr_functions(v, expr, op_span);
-        }
         match op {
             // --- Unimplemented operations (E090) ---
             StreamOp::Map(_) => {
@@ -693,7 +682,6 @@ fn check_stream_ops(
                     );
                 }
                 check_boolean_expr(v, expr, ".having()", op_span);
-                check_expr_field_refs(v, expr, &alias_to_event, op_span);
             }
             StreamOp::Aggregate(items) => {
                 if seen_aggregate {
@@ -804,15 +792,17 @@ fn check_stream_ops(
                             .to_string(),
                     );
                 }
-                check_bare_ident_refs(
-                    v,
-                    expr,
-                    &bare_fields,
-                    &alias_to_event,
-                    has_enrich,
-                    ".partition_by()",
-                    op_span,
-                );
+                if op_idx <= of_the_source {
+                    check_bare_ident_refs(
+                        v,
+                        expr,
+                        &bare_fields,
+                        &alias_to_event,
+                        has_enrich,
+                        ".partition_by()",
+                        op_span,
+                    );
+                }
             }
             StreamOp::Within(expr) => {
                 if let StreamSource::Ident(pattern) = source {
@@ -944,16 +934,18 @@ fn check_stream_ops(
             // --- Expression type checks ---
             StreamOp::Where(expr) => {
                 check_boolean_expr(v, expr, ".where()", op_span);
-                check_expr_field_refs(v, expr, &alias_to_event, op_span);
-                check_bare_ident_refs(
-                    v,
-                    expr,
-                    &bare_fields,
-                    &alias_to_event,
-                    has_enrich,
-                    ".where()",
-                    op_span,
-                );
+                if op_idx <= of_the_source {
+                    check_expr_field_refs(v, expr, &alias_to_event, op_span);
+                    check_bare_ident_refs(
+                        v,
+                        expr,
+                        &bare_fields,
+                        &alias_to_event,
+                        has_enrich,
+                        ".where()",
+                        op_span,
+                    );
+                }
             }
             StreamOp::AllowedLateness(expr) => {
                 super::at_load::duration(v, expr, ".allowed_lateness({})", op_span);
@@ -965,8 +957,10 @@ fn check_stream_ops(
                 fields,
                 ..
             } => {
-                for field in fields {
-                    check_expr_field_refs(v, &field.value, &alias_to_event, op_span);
+                if op_idx <= of_the_source {
+                    for field in fields {
+                        check_expr_field_refs(v, &field.value, &alias_to_event, op_span);
+                    }
                 }
                 if let Some(type_name) = output_type {
                     if let Some(event_info) = v.symbols.events.get(type_name) {
@@ -1136,6 +1130,26 @@ fn collect_member_chain(expr: &Expr) -> Option<(String, Vec<String>)> {
     }
 }
 
+/// W034 on a field that `event`, which declares some, is not declared with.
+fn check_declared_field(v: &mut Validator, event: &str, field: &str, span: Span) {
+    if v.declared.field(event, field).is_some() {
+        return;
+    }
+    let fields = v.declared.names(event);
+    if fields.is_empty() {
+        return;
+    }
+    let suggestion = did_you_mean(field, &fields);
+    let declared = fields.join(", ");
+    v.emit_with_hint(
+        Severity::Warning,
+        span,
+        "W034",
+        format!("reference to undeclared field '{field}' on event '{event}'"),
+        format!("declared fields: {declared}{suggestion}"),
+    );
+}
+
 /// Walk an expression tree and warn about references to undeclared fields on known events.
 fn check_expr_field_refs(
     v: &mut Validator,
@@ -1155,28 +1169,7 @@ fn check_expr_field_refs(
                     // Skip `LEN` which is a special accessor for Kleene-bound
                     // aliases (returns the count of captured events).
                     if chain[0] != "LEN" {
-                        if let Some(fields) = v.symbols.event_field_names(event_name) {
-                            if !fields.is_empty() && !fields.iter().any(|f| f == &chain[0]) {
-                                let suggestion = did_you_mean(
-                                    &chain[0],
-                                    &fields.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                                );
-                                v.emit_with_hint(
-                                    Severity::Warning,
-                                    span,
-                                    "W034",
-                                    format!(
-                                        "reference to undeclared field '{}' on event '{event_name}'",
-                                        chain[0]
-                                    ),
-                                    format!(
-                                        "declared fields: {}{}",
-                                        fields.join(", "),
-                                        suggestion
-                                    ),
-                                );
-                            }
-                        }
+                        check_declared_field(v, event_name, &chain[0], span);
                     }
 
                     // Validate deeper fields through struct type chain
@@ -1254,23 +1247,7 @@ fn check_expr_field_refs(
             } else if let Expr::Ident(name) = inner.as_ref() {
                 // Simple one-level access (fallback for non-chain expressions)
                 if let Some(event_name) = alias_to_event.get(name) {
-                    if let Some(fields) = v.symbols.event_field_names(event_name) {
-                        if !fields.is_empty() && !fields.iter().any(|f| f == member) {
-                            let suggestion = did_you_mean(
-                                member,
-                                &fields.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                            );
-                            v.emit_with_hint(
-                                Severity::Warning,
-                                span,
-                                "W034",
-                                format!(
-                                    "reference to undeclared field '{member}' on event '{event_name}'"
-                                ),
-                                format!("declared fields: {}{}", fields.join(", "), suggestion),
-                            );
-                        }
-                    }
+                    check_declared_field(v, event_name, member, span);
                 }
             }
             // Also recurse into inner expression for nested checks
@@ -1742,86 +1719,77 @@ fn check_named_params(
 
 fn check_aggregate_items(v: &mut Validator, items: &[AggItem], span: Span) {
     for item in items {
-        match &item.expr {
-            Expr::Call { func, args } => {
-                if let Some(func_name) = extract_ident(func) {
-                    if !builtins::is_aggregate_function(&func_name)
-                        && !v.host.knows_aggregate(&func_name)
-                    {
-                        let suggestion = did_you_mean(&func_name, AGGREGATE_FUNCTIONS);
-                        v.emit_with_hint(
-                            Severity::Error,
-                            span,
-                            "E070",
-                            format!(
-                                "unknown aggregate function '{}' in alias '{}'",
-                                func_name, item.alias
-                            ),
-                            format!(
-                                "known aggregate functions: {}{}",
-                                AGGREGATE_FUNCTIONS.join(", "),
-                                suggestion
-                            ),
-                        );
-                        continue;
-                    }
-
-                    // Check functions that require a field argument
-                    if AGGREGATE_REQUIRES_FIELD.contains(&func_name.as_str()) && args.is_empty() {
-                        v.emit_with_hint(
-                            Severity::Error,
-                            span,
-                            "E071",
-                            format!("aggregate function '{func_name}' requires a field argument"),
-                            format!("usage: {func_name}(field_name)"),
-                        );
-                    }
-
-                    // Check functions that require two arguments
-                    if AGGREGATE_REQUIRES_TWO_ARGS.contains(&func_name.as_str()) && args.len() < 2 {
-                        let (second, usage) = if func_name == "percentile" {
-                            ("a quantile from 0 to 1", "percentile(x, 0.95)")
-                        } else {
-                            ("a period of events", "ema(x, 12)")
-                        };
-                        v.emit_with_hint(
-                            Severity::Error,
-                            span,
-                            "E072",
-                            format!(
-                                "aggregate function '{func_name}' requires two arguments: a value \
-                                 and {second}"
-                            ),
-                            format!("usage: {usage}"),
-                        );
-                    }
-                }
-            }
-            Expr::Ident(name) => {
-                // Bare field reference without aggregate function
+        if let Expr::Ident(name) = &item.expr {
+            // Bare field reference without aggregate function
+            v.emit_with_hint(
+                Severity::Error,
+                span,
+                "E073",
+                format!("bare field reference '{name}' in aggregate without an aggregate function"),
+                format!(
+                    "wrap in an aggregate function, e.g. last({name}), first({name}), or sum({name})"
+                ),
+            );
+            continue;
+        }
+        let item_call = matches!(item.expr, Expr::Call { .. });
+        let mut calls = Vec::new();
+        super::at_load::aggregate_calls(&item.expr, &mut calls);
+        for (func_name, args) in calls {
+            if !builtins::is_aggregate_function(func_name) && !v.host.knows_aggregate(func_name) {
+                let suggestion = did_you_mean(func_name, AGGREGATE_FUNCTIONS);
                 v.emit_with_hint(
                     Severity::Error,
                     span,
-                    "E073",
+                    "E070",
                     format!(
-                        "bare field reference '{name}' in aggregate without an aggregate function"
+                        "unknown aggregate function '{}' in alias '{}'",
+                        func_name, item.alias
                     ),
                     format!(
-                        "wrap in an aggregate function, e.g. last({name}), first({name}), or sum({name})"
+                        "known aggregate functions: {}{}",
+                        AGGREGATE_FUNCTIONS.join(", "),
+                        suggestion
                     ),
                 );
+                continue;
             }
-            _ => {
-                // Complex expressions in aggregate are allowed (e.g. arithmetic)
+            // A call short of its arguments in an arithmetic is refused with
+            // the count it takes (E080).
+            if !item_call {
+                continue;
+            }
+
+            // Check functions that require a field argument
+            if AGGREGATE_REQUIRES_FIELD.contains(&func_name) && args.is_empty() {
+                v.emit_with_hint(
+                    Severity::Error,
+                    span,
+                    "E071",
+                    format!("aggregate function '{func_name}' requires a field argument"),
+                    format!("usage: {func_name}(field_name)"),
+                );
+            }
+
+            // Check functions that require two arguments
+            if AGGREGATE_REQUIRES_TWO_ARGS.contains(&func_name) && args.len() < 2 {
+                let (second, usage) = if func_name == "percentile" {
+                    ("a quantile from 0 to 1", "percentile(x, 0.95)")
+                } else {
+                    ("a period of events", "ema(x, 12)")
+                };
+                v.emit_with_hint(
+                    Severity::Error,
+                    span,
+                    "E072",
+                    format!(
+                        "aggregate function '{func_name}' requires two arguments: a value and \
+                         {second}"
+                    ),
+                    format!("usage: {usage}"),
+                );
             }
         }
-    }
-}
-
-fn extract_ident(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Ident(name) => Some(name.clone()),
-        _ => None,
     }
 }
 
@@ -2196,240 +2164,4 @@ fn check_where_joins_event(v: &mut Validator, expr: &SasePatternExpr, span: Span
             );
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Function call checks (for expressions)
-// ---------------------------------------------------------------------------
-
-fn check_function_call(v: &mut Validator, name: &str, args_len: usize, span: Span) {
-    // Check user-declared functions first (with arity)
-    if let Some(func_info) = v.symbols.functions.get(name) {
-        if args_len != func_info.param_count {
-            v.emit_with_related(
-                Severity::Error,
-                span,
-                "E051",
-                format!(
-                    "function '{}' expects {} argument(s), but {} provided",
-                    name, func_info.param_count, args_len
-                ),
-                vec![RelatedSpan {
-                    span: func_info.span,
-                    message: "function declared here".to_string(),
-                }],
-            );
-        }
-        return;
-    }
-
-    // Check builtins
-    if builtins::is_known_function(name) {
-        return;
-    }
-
-    // Unknown function
-    let mut candidates: Vec<&str> = builtins::BUILTIN_FUNCTIONS.to_vec();
-    candidates.extend(builtins::AGGREGATE_FUNCTIONS);
-    candidates.extend(v.symbols.function_names());
-    let suggestion = suggest(name, &candidates);
-    let hint = match suggestion {
-        Some(s) => format!("did you mean '{s}'?"),
-        None => "check the function name or declare it with fn".to_string(),
-    };
-    v.emit_with_hint(
-        Severity::Error,
-        span,
-        "E050",
-        format!("unknown function '{name}'"),
-        hint,
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Regular expressions — a pattern the engine cannot compile never matches
-// ---------------------------------------------------------------------------
-
-/// The expressions an operation evaluates against events.
-fn op_expressions(op: &StreamOp) -> Vec<&Expr> {
-    match op {
-        StreamOp::Where(e) | StreamOp::Having(e) | StreamOp::Filter(e) => vec![e],
-        StreamOp::Emit { fields, .. } | StreamOp::Tap(fields) | StreamOp::Log(fields) => {
-            fields.iter().map(|f| &f.value).collect()
-        }
-        StreamOp::Select(items) => items
-            .iter()
-            .filter_map(|item| match item {
-                SelectItem::Alias(_, e) => Some(e),
-                SelectItem::Field(_) => None,
-            })
-            .collect(),
-        StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => clause.filter.iter().collect(),
-        StreamOp::Pattern(def) => vec![&def.matcher],
-        _ => Vec::new(),
-    }
-}
-
-/// Report a `regex_match` whose pattern is a literal the engine cannot
-/// compile (E052). At run time such a pattern makes every call answer "no
-/// value", so the rule would load, run and never fire. The engine is Rust's
-/// `regex` (linear time, no backtracking): look-around and back-references,
-/// common in PCRE rules, are the usual reason.
-fn check_regex_literals(v: &mut Validator, expr: &Expr, span: Span) {
-    match expr {
-        Expr::Call { func, args } => {
-            let pattern = match (func.as_ref(), args.as_slice()) {
-                (Expr::Ident(name), [_, Arg::Positional(Expr::Str(p))])
-                    if name == "regex_match" =>
-                {
-                    Some(p)
-                }
-                (Expr::Member { member, .. }, [Arg::Positional(Expr::Str(p))])
-                    if member == "regex_match" =>
-                {
-                    Some(p)
-                }
-                _ => None,
-            };
-            if let Some(pattern) = pattern {
-                if let Err(e) = regex::Regex::new(pattern) {
-                    // The regex crate's message ends with the reason on its
-                    // own line, after the pattern and a caret under it.
-                    let text = e.to_string();
-                    let last = text.lines().last().unwrap_or(&text).trim();
-                    let reason = last.strip_prefix("error: ").unwrap_or(last).to_string();
-                    v.emit_with_hint(
-                        Severity::Error,
-                        span,
-                        "E052",
-                        format!("regex_match pattern does not compile: {reason}"),
-                        "the engine is Rust's regex crate: no look-around, no back-references"
-                            .to_string(),
-                    );
-                }
-            }
-            check_regex_literals(v, func, span);
-            for arg in args {
-                match arg {
-                    Arg::Positional(e) | Arg::Named(_, e) => check_regex_literals(v, e, span),
-                }
-            }
-        }
-        Expr::Binary { left, right, .. } => {
-            check_regex_literals(v, left, span);
-            check_regex_literals(v, right, span);
-        }
-        Expr::Unary { expr: inner, .. }
-        | Expr::Member { expr: inner, .. }
-        | Expr::OptionalMember { expr: inner, .. } => check_regex_literals(v, inner, span),
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            check_regex_literals(v, cond, span);
-            check_regex_literals(v, then_branch, span);
-            check_regex_literals(v, else_branch, span);
-        }
-        _ => {}
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Expression walking — validates function calls within expressions
-// ---------------------------------------------------------------------------
-
-/// Recursively walk an expression to validate function calls.
-pub fn check_expr_functions(v: &mut Validator, expr: &Expr, span: Span) {
-    match expr {
-        Expr::Call { func, args } => {
-            if let Some(name) = extract_ident(func) {
-                check_function_call(v, &name, count_positional_args(args), span);
-            }
-            // Walk arguments
-            for arg in args {
-                match arg {
-                    Arg::Positional(e) | Arg::Named(_, e) => check_expr_functions(v, e, span),
-                }
-            }
-        }
-        Expr::Binary { left, right, .. } => {
-            check_expr_functions(v, left, span);
-            check_expr_functions(v, right, span);
-        }
-        Expr::Unary { expr: inner, .. } => {
-            check_expr_functions(v, inner, span);
-        }
-        Expr::Member { expr: inner, .. } | Expr::OptionalMember { expr: inner, .. } => {
-            check_expr_functions(v, inner, span);
-        }
-        Expr::Index { expr: e, index } => {
-            check_expr_functions(v, e, span);
-            check_expr_functions(v, index, span);
-        }
-        Expr::Slice {
-            expr: e,
-            start,
-            end,
-        } => {
-            check_expr_functions(v, e, span);
-            if let Some(s) = start {
-                check_expr_functions(v, s, span);
-            }
-            if let Some(e) = end {
-                check_expr_functions(v, e, span);
-            }
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            check_expr_functions(v, cond, span);
-            check_expr_functions(v, then_branch, span);
-            check_expr_functions(v, else_branch, span);
-        }
-        Expr::Coalesce { expr: e, default } => {
-            check_expr_functions(v, e, span);
-            check_expr_functions(v, default, span);
-        }
-        Expr::Array(elems) => {
-            for e in elems {
-                check_expr_functions(v, e, span);
-            }
-        }
-        Expr::Map(entries) => {
-            for (_, e) in entries {
-                check_expr_functions(v, e, span);
-            }
-        }
-        Expr::Lambda { body, .. } => {
-            check_expr_functions(v, body, span);
-        }
-        Expr::Range { start, end, .. } => {
-            check_expr_functions(v, start, span);
-            check_expr_functions(v, end, span);
-        }
-        Expr::Block { stmts, result } => {
-            for (_, _, val, _) in stmts {
-                check_expr_functions(v, val, span);
-            }
-            check_expr_functions(v, result, span);
-        }
-        // Leaves — no recursion needed
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Int(_)
-        | Expr::Float(_)
-        | Expr::Str(_)
-        | Expr::Duration(_)
-        | Expr::Timestamp(_)
-        | Expr::Ident(_) => {}
-    }
-}
-
-fn count_positional_args(args: &[Arg]) -> usize {
-    args.iter()
-        .filter(|a| matches!(a, Arg::Positional(_)))
-        .count()
 }

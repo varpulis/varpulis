@@ -68,6 +68,74 @@ expect:
 WebShellProbe { client: "10.0.0.5", query: "f=/up.aspx&CMD=whoami" }
 LoginThenProbe { user: "alice", query: "f=/up.aspx&CMD=whoami" }
 
+example: stream Failures = Login
+says: The names an event holds: "After an operator that gives names, the event
+  holds those and no other"; an `.emit()` gives its fields to "the streams that
+  read this one", here `user` and `host`. ann and bob fail to log in, ann on
+  db1; cam logs in.
+events:
+@0s Login { user: "ann", host: "db1", ok: false }
+@1s Login { user: "bob", host: "web1", ok: false }
+@2s Login { user: "cam", host: "db1", ok: true }
+expect:
+Failures { user: "ann", host: "db1" }
+Failures { user: "bob", host: "web1" }
+OnDatabase { user: "ann" }
+
+statement: a field of one branch of a merge, read by the name of the branch
+program:
+stream Failed = Login
+    .where(ok == false)
+    .emit(user: user, reason: reason)
+
+stream Locked = Lockout
+    .emit(user: user, by: admin)
+
+stream Blocked = merge(Failed, Locked)
+    .emit(user: user, reason: Failed.reason, by: Locked.by)
+says: The names an event holds: "A bare name is read of whichever branch
+  gives it, and `Failed.reason` of the events that come from the branch
+  `Failed`: it has no value on the others". An `.emit()` leaves out a field
+  without a value, and counts it.
+events:
+@0s Login { user: "ann", ok: false, reason: "password" }
+@1s Lockout { user: "bob", admin: "root" }
+expect:
+Failed { user: "ann", reason: "password" }
+Blocked { user: "ann", reason: "password" }
+Locked { user: "bob", by: "root" }
+Blocked { user: "bob", by: "root" }
+losses: values_left_out 2
+
+statement: an event of a sequence read whole, where a step may take none
+program:
+pattern Contact = Call as p or Mail as m within 1m
+
+stream Contacts = Contact
+    .emit(by_mail: first(p) is null)
+says: The names an event holds: "after a sequence read an event whole as
+  `first(p)`: `first(p) is null` holds when the step `p` took none".
+events:
+@0s Call { id: 1 }
+@1s Mail { id: 2 }
+expect:
+Contacts { by_mail: false }
+Contacts { by_mail: true }
+
+statement: a declared field with the name of its event's alias
+program:
+event Sale:
+    amount: float
+
+stream Sales = Sale as amount
+    .emit(total: amount)
+says: The names an event holds: "An event from outside may carry a field with
+  the name of its alias: declare it to read it so".
+events:
+@0s Sale { amount: 2.5 }
+expect:
+Sales { total: 2.5 }
+
 example: stream EnrichedOrders = join(OrderEvent, CustomerEvent)
 says: Joins: "The result gives
   each field under its source." joins.md, Writing a Join: "When an event
@@ -264,6 +332,43 @@ Sorted { sensor: "a", value: 120.0 }
 Sorted { sensor: "b" }
 Alerts { sensor: "a", value: 120.0 }
 
+example: stream ValidOrders = OrderEvent as o
+says: Functions: "A function takes the fields it reads, each a parameter ...
+  It is called by its name, with as many arguments as it has parameters". 4 at
+  2.5 are 10.0, and the second order has a quantity of 0.
+events:
+@0s OrderEvent { id: 1, price: 2.5, quantity: 4 }
+@1s OrderEvent { id: 2, price: 3.0, quantity: 0 }
+expect:
+ValidOrders { id: 1, total: 10.0 }
+
+statement: the arguments of a function, each with the name of its parameter
+program:
+fn calculate_total(price: float, quantity: int) -> float:
+    return price * quantity
+
+stream Totals = Sale
+    .emit(named: calculate_total(price: cost, quantity: 3), bare: calculate_total(cost, 3))
+says: Functions: "An argument may carry the name of the parameter at its
+  place, `calculate_total(price: cost, quantity: 3)`: arguments are read in
+  order, whatever their names". 2.5 times 3 is 7.5.
+events:
+@0s Sale { cost: 2.5 }
+expect:
+Totals { named: 7.5, bare: 7.5 }
+
+example: stream Report = Job
+says: Loops: "A job of `steps: [20.0, 30.5, 40.0, 5.0]` and `tries: 3` gives
+  `used: 50.5`, `waited: 60` and `halvings: 6`". 20.0 and 30.5 fit in 60.0,
+  40.0 more does not and the loop stops there; 10, 20 and 30 are 60; 50.5
+  halved six times is 0.79. A job of no step and no try runs no pass.
+events:
+@0s Job { steps: [20.0, 30.5, 40.0, 5.0], tries: 3 }
+@1s Job { steps: [], tries: 0 }
+expect:
+Report { used: 50.5, waited: 60, halvings: 6 }
+Report { used: 0.0, waited: 0, halvings: 0 }
+
 example: stream Hot{i} = Reading
 says: Declaration loops: "its body is copied once for each value, with the
   value written for each `{i}`"; "`START..=END` to take `END` as well"; "This
@@ -288,3 +393,13 @@ events:
 expect:
 Hot { sensor: "s1" }
 losses: none
+
+example: stream Alerts = Detection
+says: Output Routing: "Use `.to()` to route stream output to declared
+  connectors"; "it gives what the stream outputs to its host, with the
+  connector and the topic of its `.to()`, and the host sends it". The time of
+  an event: "`timestamp` reads it, in epoch milliseconds".
+events:
+@5s Detection { host: "ws-1" }
+expect:
+Alerts { severity: "high", host: "ws-1", detected_at: 5000 }

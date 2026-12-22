@@ -776,8 +776,8 @@ fn get_expression_completions() -> Vec<CompletionItem> {
     ];
 
     // The aggregate functions (`p50`, `median`, `stddev`, ...) are offered
-    // inside `.aggregate()` only: anywhere else they are unknown functions
-    // (E050).
+    // inside `.aggregate()` only: anywhere else they take a field of a step's
+    // alias, `stddev(b.x)`, and are refused with anything else (E053).
     items.extend([
         completion_item(
             "min",

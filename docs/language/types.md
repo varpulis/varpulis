@@ -139,6 +139,9 @@ event OrderEvent extends BaseEvent:
     total: float
 ```
 
+An event has the fields of the one it extends, those of the one above it
+among them, wherever in the program each is declared.
+
 ### What one JSON event may hold
 
 An event read from JSON, by a host or in an event file, holds at most:
@@ -190,15 +193,22 @@ stream Result = Input
 
 ## Type Conversions
 
-```varpulis
-# Explicit conversions
-let i: int = int("42")
-let f: float = float(42)
-let s: str = str(3.14)
+`to_int`, `to_float` and `to_string` give a value in another type:
 
-# Parse with error handling
-let maybe_int: int? = try_int("not a number")  # null
+```vpl
+event Reading:
+    raw: str
+    count: int
+
+stream Typed = Reading
+    .emit(whole: to_int(raw), exact: to_float(count), text: to_string(count))
 ```
+
+A reading of `{ raw: "42", count: 7 }` gives `whole: 42`, `exact: 7.0` and
+`text: "7"`. A text that is no such number, as `"4 cm"`, or `"4.5"` for
+`to_int`, gives no value, and the `.emit()` leaves its field out: write
+`coalesce(to_int(raw), 0)` for a value in its place. See
+[Type Functions](builtins.md#type-functions-implemented).
 
 ## Type Aliases
 
@@ -319,9 +329,10 @@ stream AdminAfterFailure = LoginFailed as f
 ```
 
 Such a condition ends where an operator of the stream starts, on its line or
-on the next. A name that is also an operator's, such as `log`, `first` or
-`filter`, is the operator's there: write the function, `log(a.v)`, or put the
-condition between parentheses, `(a.v.log() > 1)`. A `.log()` without an
-argument on the line of the condition is refused; on a line of its own, it is
-the operator that logs the stream. A name that is neither a built-in
-function's nor an operator's is refused too.
+on the next. A name that is also an operator's, such as `log`, `map` or
+`filter`, is the operator's there: put the condition between parentheses,
+`(b.items.filter(i => i.active).len() > 0)`, or call the function by its name
+where there is one, `log(a.v)`. A `.log()` without an argument on the line of
+the condition is refused; on a line of its own, it is the operator that logs
+the stream. A name that is neither a built-in function's nor an operator's is
+refused too.
