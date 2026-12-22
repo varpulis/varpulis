@@ -1293,11 +1293,9 @@ copy a `.score()` adds its fields to, the copy of a late event a side output
 takes. So does the text of the topic a `.to()` computes, which goes out with
 its event. Every event emitted counts once until the input event is done,
 even if a later operator drops it; the events of an evaluation that is cut
-are not emitted and do not count. An `emit` statement emits only in a
-`.process()` call: elsewhere it builds its event under the evaluation's
-budget alone, and drops it. An input event is an event given to the engine,
-a window or a session that time closes, or the matches a pattern's absences
-complete at one deadline: 128 000 000 steps and 256 MiB by default.
+are not emitted and do not count. An input event is an event given to the
+engine, a window or a session that time closes, or the matches a pattern's
+absences complete at one deadline: 128 000 000 steps and 256 MiB by default.
 An evaluation starts with the lesser of its own budget and what its input
 event has left.
 
