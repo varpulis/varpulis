@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use common::{loaded, outputs, read, run};
@@ -31,7 +32,7 @@ const PAIRS: &str = "stream S = A\n    .window(2)\n    .aggregate(n: count())\n 
 // Events
 // ---------------------------------------------------------------------------
 
-/// A list, an object, an integer that 64 bits do not hold and a time are
+/// A list, an object, an integer past the signed 64-bit ones and a time are
 /// what they are for a host.
 #[test]
 fn an_event_is_read_as_a_host_reads_it() {
@@ -356,26 +357,36 @@ fn a_refused_array_counts_no_loss() {
     assert_eq!(read(&engine.losses())["inputs_cut"], 1, "a new program");
 }
 
-/// A page reads every counter of the engine by its name, but two that stay
+/// A page reads every counter of the engine under its name, but two that stay
 /// at 0 for it: it gives an event no time but the one the event carries, and
 /// no stream starts over.
 #[test]
-fn every_counter_of_the_engine_is_there() {
-    let losses = read(&WasmEngine::new().losses());
-    let mut names: Vec<&str> = losses
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
+fn every_counter_of_the_engine_comes_out_under_its_name() {
+    let mut counters = LossCounters::default();
+    let each = [
+        &mut counters.runs_dropped,
+        &mut counters.runs_evicted,
+        &mut counters.join_events_evicted,
+        &mut counters.filters_without_value,
+        &mut counters.timer_periods_skipped,
+        &mut counters.calls_cut,
+        &mut counters.values_left_out,
+        &mut counters.outputs_without_topic,
+        &mut counters.statements_without_value,
+        &mut counters.times_unreadable,
+        &mut counters.late_events,
+        &mut counters.sequence_steps_out_of_order,
+        &mut counters.inputs_cut,
+    ];
+    for (counter, n) in each.into_iter().zip(1..) {
+        *counter = n;
+    }
+    let want: BTreeMap<&str, u64> = (counters.iter())
+        .filter(|(name, _)| !["streams_reset", "times_unreadable_replaced"].contains(name))
         .collect();
-    names.extend(["streams_reset", "times_unreadable_replaced"]);
-    names.sort_unstable();
-    let mut all: Vec<&str> = LossCounters::default()
-        .iter()
-        .map(|(name, _)| name)
-        .collect();
-    all.sort_unstable();
-    assert_eq!(names, all);
+    assert!(want.values().all(|n| *n > 0), "one is not set: {want:?}");
+    let given = serde_json::to_value(simulate::Losses::from(counters)).unwrap();
+    assert_eq!(given, json!(want));
 }
 
 // ---------------------------------------------------------------------------
