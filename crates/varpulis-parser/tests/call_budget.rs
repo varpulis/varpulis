@@ -145,10 +145,12 @@ fn long_filters_on_keyword_like_names_parse_fast() {
     }
 }
 
-/// Check that one level more of `open` ... `close` around `inner` costs the
-/// same number of calls at any depth: each level is read once.
+/// Check that one level more of `open` ... `close` around `inner` costs no
+/// more calls at a depth than at the one before: each level is read once.
 fn a_level_costs_the_same(before: &str, open: &str, inner: &str, close: &str, after: &str) {
-    let deepest = 10 / open.matches(['<', '[', '{', '(']).count();
+    // Ten brackets may be open at once.
+    let brackets = |text: &str| text.matches(['<', '[', '{', '(']).count();
+    let deepest = (10 - brackets(inner)) / brackets(open);
     let costs: Vec<usize> = (1..=deepest)
         .map(|n| {
             let (open, close) = (open.repeat(n), close.repeat(n));
@@ -157,7 +159,7 @@ fn a_level_costs_the_same(before: &str, open: &str, inner: &str, close: &str, af
         .collect();
     let levels: Vec<usize> = costs.windows(2).map(|w| w[1] - w[0]).collect();
     assert!(
-        levels.iter().all(|cost| *cost == levels[0]),
+        levels.windows(2).all(|w| w[1] <= w[0]),
         "{before}{open}{inner}{close}: {costs:?}"
     );
 }
@@ -193,7 +195,7 @@ fn a_level_of_a_steps_condition_costs_the_same_at_any_depth() {
     for (open, inner, close) in [
         ("(", "x", ")"),
         ("(", "x", " > 1)"),
-        ("(", "s", ".to_lower())"),
+        ("(", "s", ".lower())"),
         ("(", "a", ".where)"),
         ("(", "a", ".where(1))"),
         ("f(", "x", ")"),

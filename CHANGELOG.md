@@ -47,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `{str: int}?`, `Stream<Reading>?`. The type of a field `tags: [str]?` is
   `Type::Optional`, as that of `name: str?` is.
 - `() => x` is a lambda without parameters.
+- The condition of a step of `sequence(...)` is read whole, an `or` in it
+  included.
 - A `.log()` on a line of its own after the condition of a source or of a step
   logs the stream, with a comment before it or not.
 - A diagnostic on the last statement of a declaration loop's body covers that

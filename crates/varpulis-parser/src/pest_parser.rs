@@ -1850,7 +1850,7 @@ fn parse_sequence_step(pair: pest::iterators::Pair<Rule>) -> ParseResult<Sequenc
 
     for p in inner {
         match p.as_rule() {
-            Rule::or_expr => filter = Some(parse_expr(p)?),
+            Rule::or_expr => filter = Some(parse_or_expr(p)?),
             Rule::within_suffix => {
                 let expr = p.into_inner().expect_next("within duration")?;
                 timeout = Some(Box::new(parse_expr(expr)?));

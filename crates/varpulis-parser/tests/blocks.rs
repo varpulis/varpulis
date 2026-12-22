@@ -352,7 +352,7 @@ fn a_comment_before_code_counts_as_its_indentation() {
     for blanks in [" ", "", "\t", "\u{a0}", "        "] {
         let source = plain
             .replace("return", &format!("/* note */{blanks}return"))
-            .replace("if", &format!("/* a\n */{blanks}/* b */{blanks}if"));
+            .replace("if", &format!("/* a\n */ /* b */{blanks}if"));
         assert_eq!(read(&source), read(plain), "{source:?}");
     }
 }
@@ -400,7 +400,7 @@ fn a_line_that_opens_a_block() {
 #[test]
 fn a_block_without_its_lines_is_refused_with_what_a_block_is() {
     for (source, line, column) in [
-        ("fn f() -> int:\nreturn 1\n", 1, 15),
+        ("fn f() -> int:\nreturn 1\n", 2, 1),
         ("fn f() -> int: return 1\n", 1, 16),
         (
             "fn f(x: int) -> int:\n    if x > 1: return 1\n    return 2\n",

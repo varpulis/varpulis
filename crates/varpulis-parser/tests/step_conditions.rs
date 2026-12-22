@@ -45,44 +45,64 @@ const FORMS: [&str; 10] = [
     "stream S = A as a -> B.increasing(x) where ~ as b\n    .emit as T (x: 1)\n",
 ];
 
+/// Conditions of every kind.
+const CONDITIONS: [&str; 24] = [
+    "s.starts_with(\"a\")",
+    "starts_with(s, \"a\")",
+    "b.s.starts_with(\"a\")",
+    "not s.starts_with(\"a\")",
+    "s.starts_with(\"a\") and x > 1",
+    "x > 1 or s.len() > 2 and s.contains(\"b\")",
+    "s.lower().starts_with(prefix)",
+    "\"abc\".contains(s)",
+    "`cs-uri`.contains(\"a\")",
+    "tags[0].starts_with(\"a\")",
+    "f(x).contains(\"a\")",
+    "a?.b.contains(\"x\")",
+    "s\n        .starts_with(\"a\")",
+    "s . starts_with (\"a\")",
+    // A field may have any name, that of an operator included.
+    "a.emit > 1",
+    "a.emit",
+    "a.where > b.within",
+    "a.log == 1 and a.`if` > 1",
+    // Between parentheses stands a whole expression.
+    "(s.starts_with(\"a\"))",
+    "(s.starts_with(\"a\") or x in [1, 2]) and y > 2",
+    "(x & 1) == 1",
+    "(x ** 2) > (y in z)",
+    "(if x > 1 then y else z) > 2",
+    // There a name after a dot is a member's, whatever it is.
+    "(s.where(\"a\") and t.first() > 1) or (x.log() > 1)",
+];
+
+/// `text` as `.where()` reads it.
+fn in_where(text: &str) -> Expr {
+    let (_, ops) = stream(&format!("stream S = A\n    .where({text})\n"));
+    match ops.into_iter().next() {
+        Some(StreamOp::Where(condition)) => condition,
+        other => panic!("{text}: {other:?}"),
+    }
+}
+
 #[test]
 fn a_condition_reads_as_in_where() {
-    for text in [
-        "s.starts_with(\"a\")",
-        "starts_with(s, \"a\")",
-        "b.s.starts_with(\"a\")",
-        "not s.starts_with(\"a\")",
-        "s.starts_with(\"a\") and x > 1",
-        "x > 1 or s.len() > 2 and s.contains(\"b\")",
-        "s.to_lower().starts_with(prefix)",
-        "\"abc\".contains(s)",
-        "`cs-uri`.contains(\"a\")",
-        "tags[0].starts_with(\"a\")",
-        "f(x).contains(\"a\")",
-        "a?.b.contains(\"x\")",
-        "s\n        .starts_with(\"a\")",
-        "s . starts_with (\"a\")",
-        // A field may have any name, that of an operator included.
-        "a.emit > 1",
-        "a.emit",
-        "a.where > b.within",
-        "a.log == 1 and a.`if` > 1",
-        // Between parentheses stands a whole expression.
-        "(s.starts_with(\"a\"))",
-        "(s.starts_with(\"a\") or x in [1, 2]) and y > 2",
-        "(x & 1) == 1",
-        "(x ** 2) > (y in z)",
-        "(if x > 1 then y else z) > 2",
-        // There a name after a dot is a member's, whatever it is.
-        "(s.where(\"a\") and t.first() > 1) or (x.log() > 1)",
-    ] {
-        let (_, ops) = stream(&format!("stream S = A\n    .where({text})\n"));
-        let [StreamOp::Where(expected)] = &ops[..] else {
-            panic!("{text}: {ops:?}");
-        };
+    for text in CONDITIONS {
+        let expected = in_where(text);
         for form in FORMS {
             let source = form.replace('~', text);
-            assert_eq!(condition(&source), *expected, "{source}");
+            assert_eq!(condition(&source), expected, "{source}");
+        }
+        // The other places a step is written in.
+        for form in [
+            "pattern P = A as a -> B where ~ as b within 5m\n",
+            "stream S = sequence(a: A, b: B where ~)\n",
+            "stream S = A as a -> C as c\n    .not(B where ~)\n    .within(5m)\n",
+        ] {
+            let source = form.replace('~', text);
+            let program = parse(&source).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+            let tree = format!("{program:?}");
+            assert!(tree.contains(&format!("{expected:?}")), "{source}\n{tree}");
         }
     }
 }
@@ -157,7 +177,7 @@ fn a_condition_ends_where_an_operator_starts() {
     let with = source("stream S = A where ~\n", ".emit as T (x: x)");
     let (_, ops) = stream(&with);
     assert!(
-        matches!(&ops[..], [StreamOp::Emit { output_type: Some(output), .. }] if output.name == "T"),
+        matches!(&ops[..], [StreamOp::Emit { output_type: Some(output), .. }] if output == "T"),
         "{ops:?}"
     );
 }
@@ -186,7 +206,7 @@ fn the_names_that_end_a_condition_are_the_operators() {
         .collect();
     let listed: BTreeSet<String> = strings(rule("operator_name")).into_iter().collect();
     assert_eq!(listed, operators);
-    let tested = OPERATORS.iter().map(|(name, _)| name.to_string());
+    let tested = OPERATORS.iter().map(|(name, _)| (*name).to_string());
     assert_eq!(tested.collect::<BTreeSet<_>>(), operators);
 }
 
@@ -211,10 +231,7 @@ fn a_name_that_is_neither_a_method_nor_an_operator_is_refused() {
     for form in FORMS {
         for (text, before) in [
             ("s.frobnicate(\"a\")", "s."),
-            (
-                "x > 1 and s.to_lower().frobnicate()",
-                "x > 1 and s.to_lower().",
-            ),
+            ("x > 1 and s.lower().frobnicate()", "x > 1 and s.lower()."),
             ("x > 1 .frobnicate(y)", "x > 1 ."),
         ] {
             let source = form.replace('~', text);
@@ -264,7 +281,7 @@ fn the_operators_a_hint_names_are_accepted() {
     assert!(named.len() > 20, "{named:?}");
     for name in named {
         let sequence = "A as a -> B as b\n    .within(5m)";
-        let operations = match name {
+        let operations: &str = match name {
             "where" => "A\n    .where(x > 1)",
             "select" => "A\n    .select(x)",
             "emit" => "A\n    .emit(x: x)",

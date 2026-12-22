@@ -376,6 +376,7 @@ fn the_last_statement_of_a_copy_stops_where_the_copy_does() {
         let texts = statement_texts(&nest);
         assert_eq!(texts[0].trim_end(), "stream S{i}{j} = E", "{first:?}");
         assert_eq!(texts[2].trim_end(), "stream T{i} = E", "{first:?}");
-        assert_eq!(texts, [&texts[..3], &texts[..3]].concat(), "{first:?}");
+        assert_eq!(texts[0], texts[1], "{first:?}");
+        assert_eq!(texts[3..], texts[..3], "{first:?}");
     }
 }
