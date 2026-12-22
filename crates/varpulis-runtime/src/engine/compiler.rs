@@ -21,7 +21,7 @@ use crate::sequence::SequenceContext;
 pub type Functions = std::sync::Arc<rustc_hash::FxHashMap<String, super::UserFunction>>;
 
 /// Compile an aggregate expression into an AggregateFunc, with no user
-/// function: [`compile_aggregate`] gives it the program's.
+/// function: `compile_aggregate` gives it the program's.
 pub fn compile_agg_expr(
     expr: &varpulis_core::ast::Expr,
 ) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
