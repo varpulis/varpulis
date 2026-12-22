@@ -381,10 +381,13 @@ impl Engine {
 
             // The times of the sources' events, for `Source.timestamp`: built
             // when an operator of the join reads one, or calls a function,
-            // whose body may, or when its matches go on as they are to
-            // streams that may.
+            // whose body may, or when its matches go on as they are, with no
+            // `.select()` nor `.emit()`, to streams that may.
             let read = super::sequence_analysis::analyze_downstream_alias_needs(&runtime_ops);
-            let source_times = read.all_timestamps
+            let selected = runtime_ops
+                .iter()
+                .any(|op| matches!(op, RuntimeOp::Select(_)));
+            let source_times = (read.all_timestamps && !selected)
                 || !read.timestamp_aliases.is_empty()
                 || !self.functions.is_empty();
             let join = JoinBuffer::new(join_sources, join_keys, window_duration)

@@ -682,6 +682,12 @@ impl JoinBuffer {
         &self.join_keys
     }
 
+    /// Whether a result carries the times of the events it holds.
+    #[cfg(test)]
+    pub(crate) const fn carries_source_times(&self) -> bool {
+        self.source_times
+    }
+
     /// The window and the lag.
     #[cfg(test)]
     pub(crate) const fn window_and_lag(&self) -> (Duration, Duration) {

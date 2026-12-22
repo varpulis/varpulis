@@ -89,7 +89,7 @@ stream Slow = join(Order, Payment)
 - A side with no event, in an outer join, has no time:
   `Payment.timestamp is null` holds.
 - They are no fields of the result: an output carries one only where an
-  `.emit()` names it.
+  `.emit()` or a `.select()` names it.
 - An event whose time fields hold no time has none here either, and a match
   that holds one carries `"@time_unreadable": true`
   ([The time of an event](../language/syntax.md#the-time-of-an-event)).

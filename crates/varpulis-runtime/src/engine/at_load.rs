@@ -1316,6 +1316,45 @@ mod tests {
         }
     }
 
+    /// A join's result carries the times of its sources' events where
+    /// something may read `A.timestamp`: an operator of the join, a function
+    /// it calls, or, with neither `.select()` nor `.emit()`, a stream below.
+    #[test]
+    fn a_join_carries_the_times_of_its_sources_where_something_may_read_them() {
+        const JOIN: &str = "stream J = join(A, B)\n    .on(A.k == B.k)\n    .window(1m)\n";
+        const WAIT: &str = "fn wait():\n    return B.timestamp - A.timestamp\n\n";
+        for (before, ops, carried) in [
+            ("", "", true),
+            ("", "    .where(A.v > 1)\n", true),
+            ("", "    .emit(k: A.k)\n", false),
+            ("", "    .select(k: A.k)\n", false),
+            ("", "    .select(k: A.k)\n    .emit(k: k)\n", false),
+            ("", "    .select(k: A.k, at: B.timestamp)\n", true),
+            ("", "    .emit(k: A.k, at: B.timestamp)\n", true),
+            (
+                "",
+                "    .where(B.timestamp > A.timestamp)\n    .emit(k: A.k)\n",
+                true,
+            ),
+            (WAIT, "    .select(k: A.k, ms: wait())\n", true),
+            (WAIT, "    .emit(k: A.k, ms: wait())\n", true),
+        ] {
+            let vpl = format!("{before}{JOIN}{ops}");
+            let program = varpulis_parser::parse(&vpl).unwrap();
+            assert!(
+                crate::engine::Engine::validate(None, &program).is_ok(),
+                "{vpl}"
+            );
+            let mut engine = crate::engine::Engine::new_sync();
+            engine.load_unchecked(&program).unwrap();
+            let join = engine.streams["J"]
+                .join_buffer
+                .as_ref()
+                .expect("a join buffer");
+            assert_eq!(join.carries_source_times(), carried, "{vpl}");
+        }
+    }
+
     /// The engine's own guard, behind the validator (E045): a closure that
     /// ends the pattern under `.longest()` with no `.within()` never emits.
     #[test]
