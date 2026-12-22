@@ -3059,22 +3059,25 @@ impl SaseEngine {
 
     /// Whether the partition `key` (the engine, without one) holds a run,
     /// listed or parked, that no `.not()` clause cancelled and whose
-    /// `within` `event` falls in. A run stays past its `within` while the
-    /// clock is behind its deadline (`.watermark()`, or a type of the
-    /// pattern whose clock lags), for the events that come late: it takes
-    /// no event past it, so such an event opens the next run.
+    /// `within`, from its first event, `event` falls in. A run stays past
+    /// its `within` while the clock is behind its deadline (`.watermark()`,
+    /// or a type of the pattern whose clock lags), for the events that come
+    /// late: it takes no event past it, so such an event opens the next
+    /// run. An event that comes late, stamped before the run's first, opens
+    /// its own; one whose time could not be read counts at the time it was
+    /// placed at, as for the run that would take it.
     fn holds_a_run_for(&self, key: Option<&PartitionKey>, event: &SharedEvent) -> bool {
         let ordered = self.time_semantics == TimeSemantics::EventTime && !event.time_unreadable();
-        let takes = |r: &Run| {
-            let past = ordered && r.event_time_excludes(event.timestamp);
-            !r.invalidated && !past
+        let at = event.timestamp;
+        let covers = |r: &Run| {
+            !(r.invalidated || r.event_time_excludes(at) || (ordered && r.began_after(at)))
         };
         // The latest run first: it is the one that still takes events.
         match key {
             Some(key) => self.partitioned_runs.get(key).is_some_and(|partition| {
-                partition.runs.iter().rev().any(takes) || partition.parked_runs().any(takes)
+                partition.runs.iter().rev().any(covers) || partition.parked_runs().any(covers)
             }),
-            None => self.runs.iter().rev().any(takes) || self.parked_runs().any(takes),
+            None => self.runs.iter().rev().any(covers) || self.parked_runs().any(covers),
         }
     }
 

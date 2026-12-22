@@ -1345,6 +1345,8 @@ is refused on its closing brace, and so is `x => {}`: braces right after
   waits for (`.not(B)`) lags. So the pattern gives the same matches with a
   watermark as without, for events in time order. Expect more matches from
   such a pattern.
+- An event that comes late, stamped before the open run's first event and
+  past the one before it, opens a run of its own.
 
 ### Fixed: a trend has one run per group, from the last event before its rise
 
