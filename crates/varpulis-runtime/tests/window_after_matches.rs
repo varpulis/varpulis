@@ -12,7 +12,6 @@
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone, Utc};
-use tokio::sync::mpsc;
 use varpulis_runtime::{Engine, Event};
 
 const BASE: i64 = 1_600_010_000;
@@ -55,56 +54,36 @@ fn shown(e: &Event) -> String {
 }
 
 /// What the stream `name` of `src` gives over `input`, then the end of the
-/// input, in order: the same on both engines, one event at a time and in
-/// one batch. Nothing comes late.
-async fn results(src: &str, name: &str, input: &[Event]) -> Vec<Event> {
+/// input, in order: the same one event at a time and in one batch. Nothing
+/// comes late.
+fn results(src: &str, name: &str, input: &[Event]) -> Vec<Event> {
     let program = varpulis_parser::parse(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
-    let mut runs: Vec<Vec<Event>> = Vec::new();
-    for (batch, sync) in [(false, true), (true, true), (false, false), (true, false)] {
-        let (tx, mut rx) = mpsc::channel(1 << 16);
-        let mut engine = Engine::new(tx);
+    let [first, batched] = [false, true].map(|batch| {
+        let mut engine = Engine::new_sync();
         engine
             .load_with_source(src, &program)
             .unwrap_or_else(|e| panic!("{e}\n{src}"));
-        match (batch, sync) {
-            (true, true) => engine.process_batch_sync(input.to_vec()).unwrap(),
-            (true, false) => engine.process_batch(input.to_vec()).await.unwrap(),
-            (false, true) => {
-                for e in input {
-                    engine.process_batch_sync(vec![e.clone()]).unwrap();
-                }
-            }
-            (false, false) => {
-                for e in input {
-                    engine.process(e.clone()).await.unwrap();
-                }
-            }
-        }
-        if sync {
-            engine.flush_end_of_input_sync().unwrap();
+        if batch {
+            engine.process_batch_sync(input.to_vec()).unwrap();
         } else {
-            engine.flush_end_of_input().await.unwrap();
-        }
-        assert_eq!(engine.loss_counters().late_events, 0, "{src}");
-        let mut out = Vec::new();
-        while let Ok(e) = rx.try_recv() {
-            if &*e.event_type == name {
-                out.push(e);
+            for e in input {
+                engine.process_batch_sync(vec![e.clone()]).unwrap();
             }
         }
-        runs.push(out);
-    }
-    let first = runs.swap_remove(0);
-    for run in &runs {
-        let run: Vec<String> = run.iter().map(shown).collect();
-        assert_eq!(run, first.iter().map(shown).collect::<Vec<_>>(), "{src}");
-    }
+        engine.flush_end_of_input_sync().unwrap();
+        assert_eq!(engine.loss_counters().late_events, 0, "{src}");
+        let mut out = engine.take_collected_outputs();
+        out.retain(|e| &*e.event_type == name);
+        out
+    });
+    let text = |out: &[Event]| out.iter().map(shown).collect::<Vec<_>>();
+    assert_eq!(text(&batched), text(&first), "{src}");
     first
 }
 
 /// [`results`], as text.
-async fn given(src: &str, name: &str, input: &[Event]) -> Vec<String> {
-    results(src, name, input).await.iter().map(shown).collect()
+fn given(src: &str, name: &str, input: &[Event]) -> Vec<String> {
+    results(src, name, input).iter().map(shown).collect()
 }
 
 /// `B` completes a match with each `A` before it.
@@ -133,8 +112,8 @@ const SUMMED: &str = "
 
 /// One event completes four matches: a count window of two gives two
 /// results, one that slides by one three, one per key two per key.
-#[tokio::test]
-async fn a_count_window_gives_one_result_per_window_however_many_matches_come_at_once() {
+#[test]
+fn a_count_window_gives_one_result_per_window_however_many_matches_come_at_once() {
     let mut input: Vec<Event> = (0..4).map(|n| event("A", "k", n + 1, n)).collect();
     input.push(event("B", "k", 0, 9));
     let twos = [
@@ -153,15 +132,15 @@ async fn a_count_window_gives_one_result_per_window_however_many_matches_come_at
         (true, "2, sliding: 1", &slides[..]),
     ] {
         for src in both(PAIRS, partition, window, SUMMED) {
-            assert_eq!(given(&src, "S", &input).await, wanted, "{src}");
+            assert_eq!(given(&src, "S", &input), wanted, "{src}");
         }
     }
 }
 
 /// One event passes the deadlines of four absences: each result is of one
 /// window, dated at the match that fills it.
-#[tokio::test]
-async fn a_count_window_after_absences_is_dated_at_the_one_that_fills_it() {
+#[test]
+fn a_count_window_after_absences_is_dated_at_the_one_that_fills_it() {
     let mut input = vec![event("C", "other", 0, 0)];
     input.extend((0..4).map(|n| event("A", "k", n + 1, n)));
     input.push(event("A", "other", 9, 50));
@@ -171,14 +150,14 @@ async fn a_count_window_after_absences_is_dated_at_the_one_that_fills_it() {
         "first=3 last=4 n=2 sum=7 at 9000 ms",
     ];
     for src in both("Late", false, "2", SUMMED) {
-        assert_eq!(given(&src, "S", &input).await, wanted, "{src}");
+        assert_eq!(given(&src, "S", &input), wanted, "{src}");
     }
 }
 
 /// `C` is not read before the end, which completes the absences: the time
 /// windows they go into have waited for them.
-#[tokio::test]
-async fn a_time_window_waits_for_the_matches_its_pattern_holds() {
+#[test]
+fn a_time_window_waits_for_the_matches_its_pattern_holds() {
     let input: Vec<Event> = [0, 3, 30, 60, 90]
         .map(|secs| event("A", "k", secs, secs))
         .to_vec();
@@ -202,7 +181,7 @@ async fn a_time_window_waits_for_the_matches_its_pattern_holds() {
     ] {
         for partition in [false, true] {
             for src in both("Late", partition, window, SUMMED) {
-                assert_eq!(given(&src, "S", &input).await, wanted, "{src}");
+                assert_eq!(given(&src, "S", &input), wanted, "{src}");
             }
         }
     }
@@ -227,8 +206,8 @@ impl Rng {
 /// Over generated inputs in time order, a window in the pattern's stream
 /// gives what the same window gives in a stream below it, and so does the
 /// stream that reads it.
-#[tokio::test]
-async fn a_window_in_the_stream_of_a_pattern_is_one_in_a_stream_below_it() {
+#[test]
+fn a_window_in_the_stream_of_a_pattern_is_one_in_a_stream_below_it() {
     let mut rng = Rng(0x2026_1222);
     let mut results = 0;
     for _ in 0..100 {
@@ -264,9 +243,9 @@ async fn a_window_in_the_stream_of_a_pattern_is_one_in_a_stream_below_it() {
         let partition = rng.below(2) == 0;
         let [one, two] = both(pattern, partition, window, then).map(|src| src + below);
         for name in ["S", "U"] {
-            let wanted = given(&two, name, &input).await;
+            let wanted = given(&two, name, &input);
             results += wanted.len();
-            assert_eq!(given(&one, name, &input).await, wanted, "{one}");
+            assert_eq!(given(&one, name, &input), wanted, "{one}");
         }
     }
     assert!(results > 500, "{results} results");
@@ -336,8 +315,8 @@ fn an_idle_grace_moves_the_windows_of_a_pattern_as_those_of_a_stream_below_it() 
 /// together. The windows of more than two events are told apart by an
 /// `.aggregate()`: each holds the events of its key from its first to its
 /// last, which `v` numbers.
-#[tokio::test]
-async fn a_matcher_sees_the_events_of_its_window() {
+#[test]
+fn a_matcher_sees_the_events_of_its_window() {
     let mut rng = Rng(0x2026_1222);
     let mut passed = 0;
     for _ in 0..60 {
@@ -371,7 +350,7 @@ async fn a_matcher_sees_the_events_of_its_window() {
 "
                 );
                 let mut wanted = Vec::new();
-                for w in results(&told, "S", &input).await {
+                for w in results(&told, "S", &input) {
                     let (first, last) = (w.get_int("first").unwrap(), w.get_int("last").unwrap());
                     for e in &input[first as usize..=last as usize] {
                         if by.is_empty() || e.get("g") == w.get("g") {
@@ -380,7 +359,7 @@ async fn a_matcher_sees_the_events_of_its_window() {
                     }
                 }
                 passed += wanted.len();
-                let got = results(&matched, "S", &input).await;
+                let got = results(&matched, "S", &input);
                 let mut got: Vec<i64> = got.iter().map(|e| e.get_int("v").unwrap()).collect();
                 // Each window's events keep their times, so what several
                 // windows give at the end of the input comes out mingled.
@@ -395,8 +374,8 @@ async fn a_matcher_sees_the_events_of_its_window() {
 
 /// With no window before it, a matcher sees each event alone, those that
 /// come at once too.
-#[tokio::test]
-async fn a_matcher_with_no_window_sees_each_match_alone() {
+#[test]
+fn a_matcher_with_no_window_sees_each_match_alone() {
     let mut input: Vec<Event> = (0..4).map(|n| event("A", "k", n + 1, n)).collect();
     input.push(event("B", "k", 0, 9));
     let src = format!(
@@ -407,5 +386,5 @@ async fn a_matcher_with_no_window_sees_each_match_alone() {
 "
     );
     let wanted = ["v=3 at 9000 ms", "v=4 at 9000 ms"];
-    assert_eq!(given(&src, "S", &input).await, wanted);
+    assert_eq!(given(&src, "S", &input), wanted);
 }

@@ -33,10 +33,10 @@
 //! nor the time a result carries. Each stream closes on its own close times
 //! ([`Engine::close_times`]); a close takes a stream's windows and pattern
 //! no further than the order lets it, and no further than what the streams
-//! above still have due can reach it ([`Engine::step_reach`], and [`reach`]
-//! in the sweep), so nothing those give comes behind the clock it leaves.
-//! At the end of the pass every stream stands at its close times, as when
-//! the streams closed one after another.
+//! above still have due can reach it ([`Engine::step_reach`]), so nothing
+//! those give comes behind the clock it leaves. At the end of the pass every
+//! stream stands at its close times, as when the streams closed one after
+//! another.
 //!
 //! What a close gives reaches a stream below at the close's instant or
 //! later, less the span of each window on the way whose events go on
@@ -94,9 +94,6 @@
 //! result it gives the pattern past that deadline. The pass gives every
 //! match it holds before it ends.
 //!
-//! The sweep of session windows (`Engine::flush_expired_sessions`) takes
-//! the sessions of several streams in the same order, by the wall clock.
-//!
 //! The end of the input takes no pass: it takes the streams one after
 //! another, upstream first, each once the streams above have given all
 //! they give at the end, and its patterns hold as in a pass (`drain`).
@@ -117,7 +114,8 @@ pub(super) struct PassOrder {
     /// types feeding it has been read.
     times: Vec<Option<CloseTimes>>,
     /// The times a step may take it to: its close times, no later than
-    /// what the streams above it have due can reach it ([`reach`]).
+    /// what the streams above it have due can reach it
+    /// ([`Engine::step_reach`]).
     capped: Vec<Option<CloseTimes>>,
     /// How far what the streams above it have due lets a step take it
     /// ([`Engine::step_reach`]): the matches its pattern holds go no
@@ -215,24 +213,6 @@ pub(super) fn next_due(
         .min()
         .unwrap_or(DateTime::<Utc>::MAX_UTC);
     Some((idx, through))
-}
-
-/// How far a step may take the stream of `closer` while the streams above
-/// it have closes `due`: no later than the earliest time what those closes
-/// give can reach it at, the last instant of each less how far before it
-/// what it gives can reach this stream ([`WindowCloser::above`]). `None`
-/// when none of them has anything due.
-pub(super) fn reach(closer: &WindowCloser, due: &[Option<DateTime<Utc>>]) -> Option<DateTime<Utc>> {
-    closer
-        .above
-        .iter()
-        .filter_map(|&(above, behind)| {
-            let due = due.get(above).copied().flatten()?;
-            Some(behind.map_or(DateTime::<Utc>::MIN_UTC, |behind| {
-                before(time_range::just_before(due), behind)
-            }))
-        })
-        .min()
 }
 
 /// The earliest a close that what a close at `due` gives makes due below
@@ -596,27 +576,6 @@ impl Engine {
             due = pattern_due(stream, due, absences_at, holding.then_some(held_by));
         }
         due
-    }
-
-    /// The clock at which the sweep takes the next session of the stream of
-    /// `closer` that the wall clock `now` has expired; for sessions per
-    /// key, the next key past `after`, where the sweep's last step of the
-    /// stream stopped, which may hold a window that holds nothing.
-    /// `None` when nothing is due.
-    #[cfg(feature = "async-runtime")]
-    pub(super) fn session_due(
-        &self,
-        closer: &WindowCloser,
-        now: DateTime<Utc>,
-        after: Option<DateTime<Utc>>,
-    ) -> Option<DateTime<Utc>> {
-        let stream = self.streams.get(&closer.stream)?;
-        let due = stream.operations.iter().find_map(|op| match op {
-            RuntimeOp::Window(WindowType::Session(w)) => Some(held(w)),
-            RuntimeOp::Window(WindowType::PartitionedSession(w)) => Some(w.next_close_after(after)),
-            _ => None,
-        })?;
-        due.filter(|due| *due <= now)
     }
 }
 

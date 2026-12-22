@@ -314,10 +314,7 @@ static KAFKA_PARAMS: &[ConnectorParamDef] = &[
     },
 ];
 
-// `url`, not `base_url`. The sink factory reads `url` and refuses to build
-// without it ("HTTP connector 'X' has no URL configured"), so the previous
-// list warned about the parameter that works and blessed the one that does
-// not — steering a reader from a working configuration to a broken one.
+// `url`, not `base_url`: `url` is the one a host reads.
 static HTTP_PARAMS: &[ConnectorParamDef] = &[
     ConnectorParamDef {
         name: "url",

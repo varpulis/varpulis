@@ -1,28 +1,23 @@
 //! Streaming JSON → [`Event`] decoder with field-name interning.
 //!
-//! Lives here, with [`Event`] and [`Value`], so an embedding host that carries
-//! no connector SDK (and no async runtime) decodes payloads exactly the way
-//! the connectors do. The SDK re-exports it under its old path.
+//! Lives here, with [`Event`] and [`Value`], so that every host of the engine
+//! decodes a payload the same way.
 //!
-//! The connector SDK's `json_to_event` helper first parses the
-//! payload into an intermediate `serde_json::Value` tree, then walks that tree
-//! allocating a second copy of every key and string. At connector throughput
-//! (100k+ events/sec) that intermediate tree is the single largest source of
-//! allocations on the ingest path.
-//!
-//! [`EventDecoder`] instead deserializes the payload **directly** into an
-//! [`Event`] via [`serde::de::DeserializeSeed`]:
+//! [`EventDecoder`] deserializes the payload **directly** into an [`Event`]
+//! via [`serde::de::DeserializeSeed`], with no `serde_json::Value` tree in
+//! between, whose second copy of every key and string is the largest source
+//! of allocations as events come in:
 //!
 //! - Field names and event types are interned in per-decoder caches, so a
 //!   steady-state stream (same schema on every record) performs zero key
 //!   allocations — each key is an `Arc<str>` clone of the cached entry.
 //! - String values are copied once, straight from the deserializer's borrowed
 //!   slice into the `Box<str>` the [`Value`] keeps.
-//! - The same resource limits as `json_to_event` are enforced
+//! - The resource limits are enforced as it reads
 //!   ([`limits::MAX_FIELDS_PER_EVENT`], [`limits::MAX_STRING_VALUE_BYTES`],
-//!   [`limits::MAX_JSON_DEPTH`], [`limits::MAX_ARRAY_ELEMENTS`]), and the
-//!   event time is read by the same function ([`crate::event_time`]). An
-//!   event that one of them cut is counted ([`EventDecoder::inputs_cut`]).
+//!   [`limits::MAX_JSON_DEPTH`], [`limits::MAX_ARRAY_ELEMENTS`]), and
+//!   [`crate::event_time`] gives the event's time. An event that one of the
+//!   limits cut is counted ([`EventDecoder::inputs_cut`]).
 //!
 //! # The form of an event
 //!
@@ -31,8 +26,8 @@
 //! included. An integer that no `i64` holds is read as its digits, a string,
 //! so that two ids that differ stay two ids.
 //!
-//! The decoder is intentionally `&mut self` and cache-carrying: create one per
-//! connector consume task and reuse it for every record.
+//! The decoder is intentionally `&mut self` and cache-carrying: create one for
+//! each source and reuse it for every record.
 
 use std::fmt;
 use std::sync::Arc;
@@ -134,13 +129,14 @@ impl fmt::Display for Cut {
     }
 }
 
-/// Reusable JSON → [`Event`] decoder. One instance per consume task; the
+/// Reusable JSON → [`Event`] decoder. One instance for each source; the
 /// interning caches make steady-state decoding key-allocation-free.
 #[derive(Debug)]
 pub struct EventDecoder {
     /// Field-name cache (all nesting levels share it).
     keys: FxHashMap<Box<str>, (Arc<str>, KeyTag)>,
-    /// Event-type cache (`event_type` payload values and connector defaults).
+    /// Event-type cache (`event_type` payload values and the default types
+    /// the host gives).
     types: FxHashMap<Box<str>, Arc<str>>,
     /// Field count of the last decoded event — used to pre-size the next
     /// event's map, since streams overwhelmingly carry a fixed schema.
@@ -424,8 +420,7 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
         f.write_str("a JSON value")
     }
 
-    // Non-object payloads decode to an empty event with the default type,
-    // matching `json_to_event`'s `as_object() else Event::new(..)` fallback.
+    // Non-object payloads decode to an empty event with the default type.
     fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
         Ok(self.empty_event())
     }
@@ -879,6 +874,32 @@ mod tests {
             r#"99999999999999999999 "v""#,
         ] {
             assert!(dec.decode("T", payload.as_bytes()).is_err(), "{payload}");
+        }
+    }
+
+    /// A value in a list or a map is the one the payload writes there, a null
+    /// too, and a payload that is no object is an event without fields.
+    #[test]
+    fn a_payload_is_read_value_by_value() {
+        let e = decode(r#"{"in": {"a": 1, "l": [1, 2.5, "x", null, true], "n": null}, "n": null}"#);
+        let Some(Value::Map(map)) = e.data.get("in") else {
+            panic!("{e:?}");
+        };
+        let list = vec![
+            Value::Int(1),
+            Value::Float(2.5),
+            Value::str("x"),
+            Value::Null,
+            Value::Bool(true),
+        ];
+        assert_eq!(map.get("a"), Some(&Value::Int(1)));
+        assert_eq!(map.get("l"), Some(&Value::array(list)));
+        assert_eq!(map.get("n"), Some(&Value::Null));
+        assert_eq!(e.data.get("n"), Some(&Value::Null));
+        for payload in ["{}", "[1, 2, 3]", r#""text""#, "42", "-4.5", "true", "null"] {
+            let e = decode(payload);
+            assert_eq!(&*e.event_type, "KafkaEvent", "{payload}");
+            assert!(e.data.is_empty(), "{payload}: {e:?}");
         }
     }
 

@@ -1,44 +1,19 @@
 //! An event leaving the engine says whether its time fields gave a usable
-//! time: the output channel and a sink receive `@time_unreadable: true` for
-//! an event that had none, only then. An event that comes in with that
-//! field set to `true` has none either.
+//! time: it carries `@time_unreadable: true` when they gave none, only then.
+//! An event that comes in with that field set to `true` has none either.
 
-use std::sync::{Arc, Mutex};
+mod common;
 
-use async_trait::async_trait;
-use tokio::sync::mpsc;
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_core::event_time::{stamp, EventTime, TIME_UNREADABLE_FIELD};
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
-use varpulis_runtime::sink::{Sink, SinkError};
 
-#[derive(Debug, Default)]
-struct Capture(Mutex<Vec<Event>>);
-
-#[async_trait]
-impl Sink for Capture {
-    fn name(&self) -> &str {
-        "capture"
-    }
-
-    async fn send(&self, event: &Event) -> Result<(), SinkError> {
-        self.0.lock().unwrap().push(event.clone());
-        Ok(())
-    }
-
-    async fn flush(&self) -> Result<(), SinkError> {
-        Ok(())
-    }
-
-    async fn close(&self) -> Result<(), SinkError> {
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn the_output_channel_and_a_sink_get_the_output_field() {
+#[test]
+fn an_output_says_whether_its_event_had_a_usable_time() {
     let program = parse(
         "
 connector Out = console()
@@ -52,11 +27,9 @@ stream P = Input
 ",
     )
     .expect("parse");
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
-    let sink = Arc::new(Capture::default());
-    engine.inject_sink("Out", sink.clone() as Arc<dyn Sink>);
 
     // No usable time as the engine reads it; none as another engine read
     // it; and a usable one, with another value in the reserved field.
@@ -68,31 +41,24 @@ stream P = Input
     let readable = Event::new("Input")
         .with_field("x", 3i64)
         .with_field(TIME_UNREADABLE_FIELD, "yes");
-    engine.process(unreadable).await.unwrap();
-    engine.process(flagged).await.unwrap();
-    engine.process(readable).await.unwrap();
+    engine.process(unreadable).unwrap();
+    engine.process(flagged).unwrap();
+    engine.process(readable).unwrap();
 
-    let channel = [
-        rx.try_recv().expect("an output"),
-        rx.try_recv().expect("an output"),
-        rx.try_recv().expect("an output"),
-    ];
-    let sent = sink.0.lock().unwrap().clone();
-    assert_eq!(sent.len(), 3);
-    for outputs in [&channel[..], &sent[..]] {
-        for out in &outputs[..2] {
-            assert_eq!(
-                out.data.get(TIME_UNREADABLE_FIELD),
-                Some(&Value::Bool(true)),
-                "{out:?}"
-            );
-        }
-        assert!(
-            !outputs[2].data.contains_key(TIME_UNREADABLE_FIELD),
-            "{:?}",
-            outputs[2]
+    let outputs: Vec<Event> = rx.try_iter().collect();
+    assert_eq!(outputs.len(), 3);
+    for out in &outputs[..2] {
+        assert_eq!(
+            out.data.get(TIME_UNREADABLE_FIELD),
+            Some(&Value::Bool(true)),
+            "{out:?}"
         );
     }
+    assert!(
+        !outputs[2].data.contains_key(TIME_UNREADABLE_FIELD),
+        "{:?}",
+        outputs[2]
+    );
     assert_eq!(engine.loss_counters().times_unreadable, 2);
 }
 
@@ -130,7 +96,7 @@ fn no_time(event_type: &str, k: &str) -> Event {
 }
 
 /// The time the output of the input `k` was placed at.
-fn placed(rx: &mut mpsc::Receiver<Event>, k: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+fn placed(rx: &mpsc::Receiver<Event>, k: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let mut found = None;
     while let Ok(out) = rx.try_recv() {
         if out.get_str("k") == Some(k) {
@@ -142,8 +108,8 @@ fn placed(rx: &mut mpsc::Receiver<Event>, k: &str) -> Option<chrono::DateTime<ch
 
 /// Every way into the engine places an event with no usable time at the
 /// latest time read of its own type, not at the later time of another.
-#[tokio::test]
-async fn every_way_in_places_an_unreadable_time_at_its_types_time() {
+#[test]
+fn every_way_in_places_an_unreadable_time_at_its_types_time() {
     let program = parse(A_AND_B).expect("parse");
     let events = || {
         vec![
@@ -152,48 +118,31 @@ async fn every_way_in_places_an_unreadable_time_at_its_types_time() {
             no_time("B", "u"),
         ]
     };
-    for way in [
-        "process",
-        "process_shared",
-        "process_batch",
-        "process_batch_shared",
-        "process_batch_sync",
-    ] {
-        let (tx, mut rx) = mpsc::channel(16);
+    for size in [1, events().len()] {
+        let (tx, rx) = mpsc::channel();
         let mut engine = Engine::new(tx);
         engine.load(&program).expect("load");
-        match way {
-            "process" => {
-                for event in events() {
-                    engine.process(event).await.unwrap();
-                }
-            }
-            "process_shared" => {
-                for event in events() {
-                    engine.process_shared(Arc::new(event)).await.unwrap();
-                }
-            }
-            "process_batch" => engine.process_batch(events()).await.unwrap(),
-            "process_batch_shared" => engine
-                .process_batch_shared(events().into_iter().map(Arc::new).collect())
-                .await
-                .unwrap(),
-            _ => engine.process_batch_sync(events()).unwrap(),
+        for batch in events().chunks(size) {
+            engine.process_batch(batch.to_vec()).unwrap();
         }
         assert_eq!(
-            placed(&mut rx, "u"),
+            placed(&rx, "u"),
             Some(at("2026-11-29T10:00:00Z")),
-            "{way}"
+            "batches of {size}"
         );
-        assert_eq!(engine.loss_counters().times_unreadable, 1, "{way}");
+        assert_eq!(
+            engine.loss_counters().times_unreadable,
+            1,
+            "batches of {size}"
+        );
     }
 }
 
 /// An event with no usable time moves no clock, on every way in. Placed at
 /// another type's later time, it would close its own type's windows there,
 /// and its type's next events would come too late for theirs.
-#[tokio::test]
-async fn every_way_in_files_an_unreadable_time_without_moving_a_clock() {
+#[test]
+fn every_way_in_files_an_unreadable_time_without_moving_a_clock() {
     let program = parse(
         "
 event A:
@@ -222,33 +171,12 @@ stream WB = B
             read("B", "b3", "2026-11-29T10:02:00Z"),
         ]
     };
-    for way in [
-        "process",
-        "process_shared",
-        "process_batch",
-        "process_batch_shared",
-        "process_batch_sync",
-    ] {
-        let (tx, mut rx) = mpsc::channel(16);
+    for size in [1, events().len()] {
+        let (tx, rx) = mpsc::channel();
         let mut engine = Engine::new(tx);
         engine.load(&program).expect("load");
-        match way {
-            "process" => {
-                for event in events() {
-                    engine.process(event).await.unwrap();
-                }
-            }
-            "process_shared" => {
-                for event in events() {
-                    engine.process_shared(Arc::new(event)).await.unwrap();
-                }
-            }
-            "process_batch" => engine.process_batch(events()).await.unwrap(),
-            "process_batch_shared" => engine
-                .process_batch_shared(events().into_iter().map(Arc::new).collect())
-                .await
-                .unwrap(),
-            _ => engine.process_batch_sync(events()).unwrap(),
+        for batch in events().chunks(size) {
+            engine.process_batch(batch.to_vec()).unwrap();
         }
         // B's clock reached 10:02: the minute from 10:00 gave its two
         // events. The B at 12:00 waits for B's clock.
@@ -258,14 +186,14 @@ stream WB = B
                 counts.push(n);
             }
         }
-        assert_eq!(counts, vec![2], "{way}");
-        assert_eq!(engine.loss_counters().late_events, 0, "{way}");
+        assert_eq!(counts, vec![2], "batches of {size}");
+        assert_eq!(engine.loss_counters().late_events, 0, "batches of {size}");
     }
 }
 
-/// A type the program no longer reads, after a reload or in a snapshot
-/// taken before one, gives it no time: an event of that type stamped
-/// hours ahead would set where an event with no usable time goes.
+/// A type that a snapshot's program read and this one does not gives it no
+/// time: an event of that type stamped hours ahead would set where an event
+/// with no usable time goes.
 #[test]
 fn a_type_the_program_stops_reading_gives_no_time() {
     let only_a = "
@@ -278,47 +206,35 @@ event B:
 stream SA = A
     .emit(k: k)
 ";
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&parse(A_AND_B).expect("parse")).expect("load");
     engine
-        .process_batch_sync(vec![read("B", "b", "2026-11-29T10:00:00Z")])
+        .process_batch(vec![read("B", "b", "2026-11-29T10:00:00Z")])
         .unwrap();
     let snapshot = engine.create_checkpoint();
 
-    // Reloaded.
-    engine
-        .reload(&parse(only_a).expect("parse"))
-        .expect("reload");
-    engine
-        .process_batch_sync(vec![
-            read("B", "late", "2026-11-29T23:00:00Z"),
-            no_time("A", "u"),
-        ])
-        .unwrap();
-    assert_eq!(placed(&mut rx, "u"), Some(at("2026-11-29T10:00:00Z")));
-
     // Restored.
-    let (tx, mut rx) = mpsc::channel(16);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&parse(only_a).expect("parse")).expect("load");
     engine.restore_checkpoint(&snapshot).unwrap();
     engine
-        .process_batch_sync(vec![
+        .process_batch(vec![
             read("B", "late", "2026-11-29T23:00:00Z"),
             no_time("A", "u"),
         ])
         .unwrap();
-    assert_eq!(placed(&mut rx, "u"), Some(at("2026-11-29T10:00:00Z")));
+    assert_eq!(placed(&rx, "u"), Some(at("2026-11-29T10:00:00Z")));
 }
 
 /// The outputs of `program` over `events`, fed one batch each.
 fn outputs(program: &str, events: Vec<Event>) -> Vec<Event> {
-    let (tx, mut rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&parse(program).expect("parse")).expect("load");
     for event in events {
-        engine.process_batch_sync(vec![event]).unwrap();
+        engine.process_batch(vec![event]).unwrap();
     }
     let mut out = Vec::new();
     while let Ok(event) = rx.try_recv() {

@@ -2,18 +2,21 @@
 //! These test the full pipeline: VPL parse → engine → output events.
 #![allow(clippy::needless_raw_string_hashes)]
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 
 fn run_sync(code: &str, events: Vec<Event>) -> Vec<Event> {
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
-    engine.process_batch_sync(events).unwrap();
+    engine.process_batch(events).unwrap();
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
         out.push(e);

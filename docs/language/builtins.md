@@ -74,9 +74,9 @@ Windows are specified as stream operators, not functions.
 
 ## Join Operations
 
-Joins run on the asynchronous engine, `varpulis-runtime`'s `Engine`. The
-synchronous path (`Program`, `varpulis check`, `varpulis simulate`, a Vejas
-detect unit) refuses them at load (E105). See the
+`Program`, and with it `varpulis check`, `varpulis simulate`, a Vejas detect
+unit and the browser build, refuses a join at load (E105);
+`varpulis-runtime`'s own `Engine` runs it. See the
 [Joins Reference](../reference/joins.md) for what a join takes and refuses.
 
 | Function | Description | Example |
@@ -473,30 +473,6 @@ stream FraudForecast = Transaction as t1
 ```
 
 See [Forecasting Tutorial](../tutorials/forecasting-tutorial.md) and [Forecasting Architecture](../architecture/forecasting.md) for details.
-
----
-
-## Enrichment Built-in Variables (Implemented)
-
-These variables are available after `.enrich()`:
-
-| Variable | Type | Description | Status |
-|----------|------|-------------|--------|
-| `enrich_status` | str | `"ok"`, `"error"`, `"cached"`, or `"timeout"` | Implemented |
-| `enrich_latency_ms` | int | Lookup latency in ms (0 for cache hits, and for a key without a value) | Implemented |
-
-### Enrichment Example
-
-```varpulis
-connector WeatherAPI = http(url: "https://api.weather.com/v1")
-
-stream Enriched = Temperature as t
-    .enrich(WeatherAPI, key: t.city, fields: [forecast, humidity], cache_ttl: 5m)
-    .where(enrich_status == "ok" and forecast == "rain")
-    .emit(city: t.city, forecast: forecast, latency: enrich_latency_ms)
-```
-
-Enrichment calls out to a provider the host supplies; the engine only sees the values that come back.
 
 ---
 

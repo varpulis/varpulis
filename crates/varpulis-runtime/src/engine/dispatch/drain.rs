@@ -25,10 +25,10 @@
 //! every stream it reads, directly or through others, has given everything
 //! it will give before that result's time, whatever path the result takes. A
 //! wait that stays open holds nothing back. The output takes what the end
-//! gives in the same order. What a stream sends through `.to()` or a `.process()`
-//! makes of what it reads happens as it reads, stream by stream, each in time
-//! order. Nothing outlives the call: what the streams hold for one another
-//! lives only while the end runs, and no snapshot takes it.
+//! gives in the same order. What a `.process()` makes of what a stream reads
+//! happens as it reads, stream by stream, each in time order. Nothing outlives
+//! the call: what the streams hold for one another lives only while the end
+//! runs, and no snapshot takes it.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -36,15 +36,11 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-#[cfg(feature = "async-runtime")]
-use tracing::warn;
 
 use super::super::budget::{InputId, Inputs};
 use super::super::pipeline;
 use super::super::trace::TraceEntry;
 use super::super::types::StreamProcessResult;
-#[cfg(feature = "async-runtime")]
-use super::super::{OutputChannel, ToOutput};
 use super::{
     date_aggregates, output_routed, undate_aggregates, CloseAt, CloseTimes, Emitted, Engine,
     WindowCloser, CLOSES_AT_ONCE,
@@ -330,8 +326,8 @@ impl Engine {
         back
     }
 
-    /// The end of the input on the synchronous path: drain the streams in
-    /// order (see the module's comment), and collect what goes out into
+    /// The end of the input: drain the streams in order (see the module's
+    /// comment), and collect what goes out into
     /// `emitted`, in order. Each close is an input event of `inputs`.
     pub(super) fn drain_end_of_input(
         &mut self,
@@ -340,8 +336,6 @@ impl Engine {
     ) -> Result<(), super::super::error::EngineError> {
         let closers = self.window_close_order();
         let mut drain = self.drain_order(&closers);
-        // What a call dropped in a pass left the patterns holding comes at
-        // its time too.
         self.start_holding();
         let ran = self.drain_streams(&closers, &mut drain, inputs);
         emitted.extend(drain.output());
@@ -537,7 +531,7 @@ impl Engine {
         Ok(())
     }
 
-    /// What a stream gave from `source` on the synchronous path: what it
+    /// What a stream gave from `source`: what it
     /// emits to the output, with what a `.process()` or `.to()` stream that
     /// emits nothing outputs; and when a stream reads them (`routed`), its
     /// results to the streams that read them.
@@ -559,8 +553,6 @@ impl Engine {
             for (i, event) in result.output_events.iter().enumerate() {
                 drain.emit(Arc::clone(event), i, source);
             }
-        } else {
-            self.output_events_emitted += result.sink_events_sent;
         }
         if routed {
             for (i, event) in result.output_events.into_iter().enumerate() {
@@ -579,278 +571,3 @@ type Closed = (
     pipeline::SkipFlags,
     Option<WindowEnd>,
 );
-
-#[cfg(feature = "async-runtime")]
-impl Engine {
-    /// [`Self::drain_end_of_input`] on the async runtime: what a stream
-    /// reads and closes runs with its `.to()` and `.enrich()`, and what
-    /// goes out is sent once every stream has had its turn, in order, each
-    /// event under its input event's meter; also when a stream fails, as
-    /// far as the end went (async-runtime only).
-    pub(super) async fn drain_end_of_input_async(
-        &mut self,
-    ) -> Result<(), super::super::error::EngineError> {
-        let closers = self.window_close_order();
-        let mut drain = self.drain_order(&closers);
-        self.start_holding();
-        let mut inputs = Inputs::new(self.event_budget, 0);
-        let ran = self
-            .drain_streams_async(&closers, &mut drain, &mut inputs)
-            .await;
-        for (event, input) in drain.output() {
-            let send = std::pin::pin!(self.send_output_shared_async(event));
-            super::super::budget::lending(inputs.meter(input), send).await;
-        }
-        self.end_hold_async(&closers, ran).await
-    }
-
-    /// [`Self::drain_streams`] on the async runtime (async-runtime only).
-    async fn drain_streams_async(
-        &mut self,
-        closers: &[WindowCloser],
-        drain: &mut Drain,
-        inputs: &mut Inputs,
-    ) -> Result<(), super::super::error::EngineError> {
-        let count = drain.names.len();
-        let mut taken = vec![false; count];
-        let mut rounds = 0;
-        let mut place = 0;
-        while place < count {
-            if !taken[place] || !drain.inboxes[place].is_empty() {
-                taken[place] = true;
-                drain.now = place;
-                self.drain_stream_async(closers, drain, place, inputs)
-                    .await?;
-            }
-            place = self.next_turn(drain, place, &mut rounds);
-        }
-        Ok(())
-    }
-
-    /// [`Self::drain_stream`] on the async runtime (async-runtime only).
-    async fn drain_stream_async(
-        &mut self,
-        closers: &[WindowCloser],
-        drain: &mut Drain,
-        place: usize,
-        inputs: &mut Inputs,
-    ) -> Result<(), super::super::error::EngineError> {
-        let max_chain_depth = self.max_chain_depth();
-        let closer = drain.closers[place].map(|idx| &closers[idx]);
-        let mut closed_before: Option<DateTime<Utc>> = None;
-        for given in drain.take_inbox(place) {
-            if given.depth >= max_chain_depth {
-                warn!(
-                    "an event of type {} went round a circle of streams the load could not see; \
-                     stopped after {max_chain_depth} streams",
-                    given.event.event_type
-                );
-                continue;
-            }
-            if let Some(closer) = closer {
-                let at = given.event.timestamp;
-                if !given.event.time_unreadable() && closed_before.is_none_or(|last| last < at) {
-                    closed_before = Some(at);
-                    self.drain_close_async(closer, Due::Before(at), drain, inputs)
-                        .await?;
-                }
-            }
-            let input = given.input;
-            let read = std::pin::pin!(self.drain_read_async(given, drain));
-            super::super::budget::lending(inputs.meter(input), read).await?;
-        }
-        if let Some(closer) = closer {
-            self.drain_close_async(closer, Due::End, drain, inputs)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// [`Self::drain_close`] on the async runtime: each close an input event
-    /// of `inputs`, whose meter is lent on each poll (async-runtime only).
-    async fn drain_close_async(
-        &mut self,
-        closer: &WindowCloser,
-        due: Due,
-        drain: &mut Drain,
-        inputs: &mut Inputs,
-    ) -> Result<(), super::super::error::EngineError> {
-        let Some(((wm, absences_at), held_at)) = self.due_times(closer, due) else {
-            return Ok(());
-        };
-        let name = closer.stream.as_str();
-        if closer.absences {
-            let collected = self
-                .streams
-                .get_mut(name)
-                .and_then(|stream| Self::collect_absences(stream, absences_at, held_at));
-            if let Some((sequence_idx, matches)) = collected {
-                self.pass_closes += 1;
-                let input = inputs.add();
-                let skip = pipeline::SkipFlags::none();
-                let run = (matches, sequence_idx + 1, skip, None);
-                let closed = std::pin::pin!(self.drain_closed_async(name, run, input, drain));
-                super::super::budget::lending(inputs.meter(input), closed).await?;
-            }
-        }
-        if !closer.windows {
-            return Ok(());
-        }
-        let mut closed = false;
-        while let Some(stream) = self.streams.get_mut(name) {
-            let Some(window_idx) = Self::collect_clock_closes(stream, wm, &mut self.closes) else {
-                break;
-            };
-            closed = true;
-            let mut closes = std::mem::take(&mut self.closes);
-            let more = closes.len() == CLOSES_AT_ONCE;
-            // `drain` keeps the list's room for the next close.
-            #[allow(clippy::iter_with_drain)]
-            for (ended, expired) in closes.drain(..) {
-                let input = inputs.add();
-                let skip = pipeline::SkipFlags::for_post_window();
-                let run = (expired, window_idx + 1, skip, Some(ended));
-                let ran = std::pin::pin!(self.drain_closed_async(name, run, input, drain));
-                super::super::budget::lending(inputs.meter(input), ran).await?;
-            }
-            self.closes = closes;
-            if !more {
-                break;
-            }
-        }
-        self.pass_closes += u64::from(closed);
-        Ok(())
-    }
-
-    /// [`Self::drain_closed`] on the async runtime, with the stream's `.to()`
-    /// and `.enrich()` (async-runtime only).
-    async fn drain_closed_async(
-        &mut self,
-        name: &str,
-        (events, start_idx, skip_flags, ended): Closed,
-        input: InputId,
-        drain: &mut Drain,
-    ) -> Result<(), super::super::error::EngineError> {
-        let Some(stream) = self.streams.get_mut(name) else {
-            return Ok(());
-        };
-        let forwards = stream.forwards_outputs;
-        let dated = date_aggregates(stream, start_idx, ended);
-        let result = pipeline::execute_pipeline(
-            stream,
-            events,
-            start_idx,
-            skip_flags,
-            &self.functions,
-            self.sinks.cache(),
-        )
-        .await;
-        if let Some(from) = dated {
-            undate_aggregates(stream, from);
-        }
-        let result = result?;
-        let source = drain.close(ended, input);
-        let forward_outputs = result.emitted_events.is_empty() && forwards;
-        // What a close emits takes its output form at once, under the
-        // close's meter, as a close on the clock sends it: the copy it
-        // needs while the streams below hold the event is paid now.
-        for (i, event) in result.emitted_events.iter().enumerate() {
-            self.output_events_emitted += 1;
-            if let Some(output) = self.output_form(event) {
-                drain.emit(output, i, &source);
-            }
-        }
-        if forward_outputs {
-            for (i, output) in result.output_events.iter().enumerate() {
-                self.output_events_emitted += 1;
-                if let Some(output) = self.output_form(output) {
-                    drain.emit(output, i, &source);
-                }
-            }
-        } else {
-            self.output_events_emitted += result.sink_events_sent;
-        }
-        for (i, event) in result.output_events.into_iter().enumerate() {
-            drain.give(event, i, &source);
-        }
-        Ok(())
-    }
-
-    /// `event` in the form the output channel takes, under the meter in
-    /// force: a copy when the channel takes events of its own, which counts
-    /// in `calls_cut` and is `None` past the bytes the input event has left
-    /// (async-runtime only).
-    fn output_form(&mut self, event: &SharedEvent) -> Option<SharedEvent> {
-        let output = match &self.output_channel {
-            Some(OutputChannel::Discard) => return Some(Arc::clone(event)),
-            Some(OutputChannel::Shared(_)) => event.shared(),
-            Some(OutputChannel::Owned(_)) | None => event.owned().map(Arc::new),
-        };
-        if output.is_none() {
-            self.copies_cut += 1;
-        }
-        output
-    }
-
-    /// [`Self::drain_read`] on the async runtime, as the chain of an input
-    /// event runs a stream, under the meter in force (async-runtime only).
-    async fn drain_read_async(
-        &mut self,
-        given: Given,
-        drain: &mut Drain,
-    ) -> Result<(), super::super::error::EngineError> {
-        let (event, source) = drain.read(given);
-        let name = drain.names[drain.now].as_str();
-        let Some(stream) = self.streams.get_mut(name) else {
-            return Ok(());
-        };
-        if self.trace_collector.is_enabled() {
-            self.trace_collector.record(TraceEntry::StreamMatched {
-                stream_name: name.to_string(),
-                event_type: event.event_type.to_string(),
-            });
-        }
-        let start = std::time::Instant::now();
-        let result =
-            Self::process_stream_with_functions(stream, event, &self.functions, self.sinks.cache())
-                .await?;
-        if self.trace_collector.is_enabled() {
-            Self::record_trace_for_result(&mut self.trace_collector, name, stream, &result);
-        }
-        if let Some(ref m) = self.metrics {
-            m.record_processing(name, start.elapsed().as_secs_f64());
-        }
-        let send_outputs = result.emitted_events.is_empty() && stream.forwards_outputs;
-        if self.output_channel.is_some() {
-            for (i, event) in result.emitted_events.into_iter().enumerate() {
-                self.output_events_emitted += 1;
-                if let Some(ref m) = self.metrics {
-                    m.record_output_event("pipeline", &event.event_type);
-                }
-                drain.emit(event, i, &source);
-            }
-            if send_outputs {
-                for (i, output) in result.output_events.iter().enumerate() {
-                    self.output_events_emitted += 1;
-                    if let Some(ref m) = self.metrics {
-                        m.record_output_event("pipeline", &output.event_type);
-                    }
-                    drain.emit(Arc::clone(output), i, &source);
-                }
-            }
-        } else {
-            // No output channel: counted, not sent.
-            self.output_events_emitted += result.emitted_events.len() as u64;
-            if send_outputs {
-                self.output_events_emitted += result.output_events.len() as u64;
-            }
-        }
-        if !send_outputs {
-            self.output_events_emitted += result.sink_events_sent;
-        }
-        for (i, event) in result.output_events.into_iter().enumerate() {
-            drain.give(event, i, &source);
-        }
-        Ok(())
-    }
-}

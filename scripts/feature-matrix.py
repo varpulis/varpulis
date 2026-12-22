@@ -47,7 +47,6 @@ SKIP = {
     # On by default, so every ordinary check/test/clippy job already has it on.
     # Listed rather than auto-detected: a feature leaving `default` should
     # force a visible edit here, not silently drop out of CI.
-    "async-runtime": "in varpulis-runtime's default set",
     "arrow": "in varpulis-runtime's default set",
 }
 

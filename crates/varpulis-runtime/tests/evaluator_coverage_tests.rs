@@ -4,19 +4,22 @@
 //! string builtins, math builtins, array operations, user-defined functions,
 //! nested calls, and edge cases.
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 
 /// Helper: parse + load + send one event + collect all output.
-async fn run(code: &str, event: Event) -> Vec<Event> {
+fn run(code: &str, event: Event) -> Vec<Event> {
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(1000);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
-    engine.process(event).await.unwrap();
+    engine.process(event).unwrap();
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
         out.push(e);
@@ -28,8 +31,8 @@ async fn run(code: &str, event: Event) -> Vec<Event> {
 // For-loop with break
 // =============================================================================
 
-#[tokio::test]
-async fn for_loop_with_break() {
+#[test]
+fn for_loop_with_break() {
     let code = r"
         fn gen():
             var result = 0
@@ -42,13 +45,13 @@ async fn for_loop_with_break() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("count"), Some(&Value::Int(3)));
 }
 
-#[tokio::test]
-async fn for_loop_with_continue() {
+#[test]
+fn for_loop_with_continue() {
     let code = r"
         fn gen():
             var total = 0
@@ -61,7 +64,7 @@ async fn for_loop_with_continue() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     // Odd numbers 1 + 3 + 5 = 9
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(9)));
@@ -71,8 +74,8 @@ async fn for_loop_with_continue() {
 // While-loop with return
 // =============================================================================
 
-#[tokio::test]
-async fn while_loop_with_return() {
+#[test]
+fn while_loop_with_return() {
     let code = r"
         fn find_first_over(threshold: int) -> int:
             var i = 0
@@ -88,7 +91,7 @@ async fn while_loop_with_return() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(43)));
 }
@@ -97,8 +100,8 @@ async fn while_loop_with_return() {
 // String functions
 // =============================================================================
 
-#[tokio::test]
-async fn string_split_and_join() {
+#[test]
+fn string_split_and_join() {
     let code = r#"
         fn gen():
             let arr = split("a,b,c", ",")
@@ -111,7 +114,7 @@ async fn string_split_and_join() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     let parts = out[0].data.get("parts").unwrap();
     assert_eq!(
@@ -124,8 +127,8 @@ async fn string_split_and_join() {
     assert!(matches!(rejoined, Value::Str(_)));
 }
 
-#[tokio::test]
-async fn string_contains_and_replace() {
+#[test]
+fn string_contains_and_replace() {
     let code = r#"
         fn gen():
             emit R(
@@ -136,14 +139,14 @@ async fn string_contains_and_replace() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("has"), Some(&Value::Bool(true)));
     assert_eq!(out[0].data.get("replaced"), Some(&Value::str("bazbar")));
 }
 
-#[tokio::test]
-async fn string_case_and_trim() {
+#[test]
+fn string_case_and_trim() {
     let code = r#"
         fn gen():
             emit R(
@@ -155,15 +158,15 @@ async fn string_case_and_trim() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("up"), Some(&Value::str("HELLO")));
     assert_eq!(out[0].data.get("lo"), Some(&Value::str("world")));
     assert_eq!(out[0].data.get("trimmed"), Some(&Value::str("hi")));
 }
 
-#[tokio::test]
-async fn string_starts_ends_with() {
+#[test]
+fn string_starts_ends_with() {
     let code = r#"
         fn gen():
             emit R(
@@ -174,14 +177,14 @@ async fn string_starts_ends_with() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("sw"), Some(&Value::Bool(true)));
     assert_eq!(out[0].data.get("ew"), Some(&Value::Bool(false)));
 }
 
-#[tokio::test]
-async fn string_substring() {
+#[test]
+fn string_substring() {
     let code = r#"
         fn gen():
             emit R(
@@ -191,7 +194,7 @@ async fn string_substring() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("sub"), Some(&Value::str("world")));
 }
@@ -200,8 +203,8 @@ async fn string_substring() {
 // Math builtins
 // =============================================================================
 
-#[tokio::test]
-async fn math_sqrt_pow_abs() {
+#[test]
+fn math_sqrt_pow_abs() {
     let code = r"
         fn gen():
             emit R(
@@ -213,15 +216,15 @@ async fn math_sqrt_pow_abs() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("sq"), Some(&Value::Float(4.0)));
     assert_eq!(out[0].data.get("pw"), Some(&Value::Float(1024.0)));
     assert_eq!(out[0].data.get("ab"), Some(&Value::Int(42)));
 }
 
-#[tokio::test]
-async fn math_ceil_floor_round() {
+#[test]
+fn math_ceil_floor_round() {
     let code = r"
         fn gen():
             emit R(
@@ -233,15 +236,15 @@ async fn math_ceil_floor_round() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("c"), Some(&Value::Int(4)));
     assert_eq!(out[0].data.get("f"), Some(&Value::Int(3)));
     assert_eq!(out[0].data.get("r"), Some(&Value::Int(4)));
 }
 
-#[tokio::test]
-async fn math_log_exp() {
+#[test]
+fn math_log_exp() {
     let code = r"
         fn gen():
             emit R(
@@ -253,15 +256,15 @@ async fn math_log_exp() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("ln"), Some(&Value::Float(0.0)));
     assert_eq!(out[0].data.get("ex"), Some(&Value::Float(1.0)));
     assert_eq!(out[0].data.get("l10"), Some(&Value::Float(2.0)));
 }
 
-#[tokio::test]
-async fn math_sin_cos_tan() {
+#[test]
+fn math_sin_cos_tan() {
     let code = r"
         fn gen():
             emit R(
@@ -273,15 +276,15 @@ async fn math_sin_cos_tan() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("s"), Some(&Value::Float(0.0)));
     assert_eq!(out[0].data.get("c"), Some(&Value::Float(1.0)));
     assert_eq!(out[0].data.get("t"), Some(&Value::Float(0.0)));
 }
 
-#[tokio::test]
-async fn math_min_max() {
+#[test]
+fn math_min_max() {
     let code = r"
         fn gen():
             emit R(
@@ -292,7 +295,7 @@ async fn math_min_max() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("mn"), Some(&Value::Int(3)));
     assert_eq!(out[0].data.get("mx"), Some(&Value::Float(3.5)));
@@ -302,8 +305,8 @@ async fn math_min_max() {
 // Array operations
 // =============================================================================
 
-#[tokio::test]
-async fn array_reverse_first_last() {
+#[test]
+fn array_reverse_first_last() {
     let code = r"
         fn gen():
             let arr = [10, 20, 30]
@@ -316,7 +319,7 @@ async fn array_reverse_first_last() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(
         out[0].data.get("rev"),
@@ -330,8 +333,8 @@ async fn array_reverse_first_last() {
     assert_eq!(out[0].data.get("lst"), Some(&Value::Int(30)));
 }
 
-#[tokio::test]
-async fn array_push_and_length() {
+#[test]
+fn array_push_and_length() {
     let code = r"
         fn gen():
             let arr = [1, 2]
@@ -344,13 +347,13 @@ async fn array_push_and_length() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("l"), Some(&Value::Int(3)));
 }
 
-#[tokio::test]
-async fn array_sort() {
+#[test]
+fn array_sort() {
     let code = r"
         fn gen():
             let arr = [3, 1, 4, 1, 5, 9, 2, 6]
@@ -359,7 +362,7 @@ async fn array_sort() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(
         out[0].data.get("sorted"),
@@ -376,8 +379,8 @@ async fn array_sort() {
     );
 }
 
-#[tokio::test]
-async fn array_sum_avg() {
+#[test]
+fn array_sum_avg() {
     let code = r"
         fn gen():
             let arr = [10, 20, 30]
@@ -386,7 +389,7 @@ async fn array_sum_avg() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     // sum and avg return floats from array operations
     if let Some(Value::Float(s)) = out[0].data.get("s") {
@@ -402,8 +405,8 @@ async fn array_sum_avg() {
 // User-defined function calls
 // =============================================================================
 
-#[tokio::test]
-async fn user_function_with_params() {
+#[test]
+fn user_function_with_params() {
     let code = r"
         fn add(a: int, b: int) -> int:
             return a + b
@@ -417,14 +420,14 @@ async fn user_function_with_params() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     // double(3) = 6, add(6, 4) = 10
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(10)));
 }
 
-#[tokio::test]
-async fn nested_function_calls() {
+#[test]
+fn nested_function_calls() {
     let code = r"
         fn square(x: int) -> int:
             return x * x
@@ -438,7 +441,7 @@ async fn nested_function_calls() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     if let Some(Value::Float(v)) = out[0].data.get("val") {
         assert!((*v - 5.0).abs() < 0.001, "Expected ~5.0, got {v}");
@@ -451,8 +454,8 @@ async fn nested_function_calls() {
 // Type checking and conversion builtins
 // =============================================================================
 
-#[tokio::test]
-async fn type_checking_builtins() {
+#[test]
+fn type_checking_builtins() {
     let code = r#"
         fn gen():
             emit R(
@@ -470,7 +473,7 @@ async fn type_checking_builtins() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("t1"), Some(&Value::str("int")));
     assert_eq!(out[0].data.get("t2"), Some(&Value::str("string")));
@@ -483,8 +486,8 @@ async fn type_checking_builtins() {
     assert_eq!(out[0].data.get("b"), Some(&Value::Bool(true)));
 }
 
-#[tokio::test]
-async fn conversion_builtins() {
+#[test]
+fn conversion_builtins() {
     let code = r#"
         fn gen():
             emit R(
@@ -496,7 +499,7 @@ async fn conversion_builtins() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("str"), Some(&Value::str("42")));
     assert_eq!(out[0].data.get("int"), Some(&Value::Int(123)));
@@ -511,8 +514,8 @@ async fn conversion_builtins() {
 // Map operations
 // =============================================================================
 
-#[tokio::test]
-async fn map_keys_values_len() {
+#[test]
+fn map_keys_values_len() {
     let code = r#"
         fn gen():
             let m = { "a": 1, "b": 2, "c": 3 }
@@ -525,7 +528,7 @@ async fn map_keys_values_len() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("k"), Some(&Value::Int(3)));
     assert_eq!(out[0].data.get("v"), Some(&Value::Int(3)));
@@ -536,8 +539,8 @@ async fn map_keys_values_len() {
 // Division by zero
 // =============================================================================
 
-#[tokio::test]
-async fn division_by_zero_returns_null() {
+#[test]
+fn division_by_zero_returns_null() {
     // A division by zero has no value, so the field is left out. On two
     // literals, `10 / 0`, it is refused when the program loads (E062).
     let code = r"
@@ -548,13 +551,13 @@ async fn division_by_zero_returns_null() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), None);
     assert_eq!(out[0].data.get("rest"), None);
     assert_eq!(out[0].data.get("ok"), Some(&Value::Int(1)));
     let refused = parse("stream S = Trigger\n    .emit(val: 10 / 0)\n").expect("parse");
-    let (tx, _rx) = mpsc::channel(10);
+    let (tx, _rx) = mpsc::channel();
     let error = Engine::new(tx).load(&refused).expect_err("E062");
     assert!(error.to_string().contains("E062"), "{error}");
 }
@@ -563,8 +566,8 @@ async fn division_by_zero_returns_null() {
 // Range iteration
 // =============================================================================
 
-#[tokio::test]
-async fn range_inclusive_iteration() {
+#[test]
+fn range_inclusive_iteration() {
     let code = r"
         fn gen():
             var total = 0
@@ -575,7 +578,7 @@ async fn range_inclusive_iteration() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     // 1+2+3+4+5 = 15
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(15)));
@@ -585,8 +588,8 @@ async fn range_inclusive_iteration() {
 // Coalesce operator
 // =============================================================================
 
-#[tokio::test]
-async fn coalesce_operator() {
+#[test]
+fn coalesce_operator() {
     let code = r#"
         fn gen():
             var val = null
@@ -597,7 +600,7 @@ async fn coalesce_operator() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::str("default")));
 }
@@ -606,8 +609,8 @@ async fn coalesce_operator() {
 // Array index and negative indexing
 // =============================================================================
 
-#[tokio::test]
-async fn array_negative_indexing() {
+#[test]
+fn array_negative_indexing() {
     let code = r"
         fn gen():
             let arr = [10, 20, 30, 40]
@@ -619,7 +622,7 @@ async fn array_negative_indexing() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("last"), Some(&Value::Int(40)));
     assert_eq!(out[0].data.get("second_last"), Some(&Value::Int(30)));
@@ -629,8 +632,8 @@ async fn array_negative_indexing() {
 // If/elif/else expression
 // =============================================================================
 
-#[tokio::test]
-async fn if_elif_else() {
+#[test]
+fn if_elif_else() {
     let code = r#"
         fn classify(x: int) -> str:
             if x > 100:
@@ -650,7 +653,7 @@ async fn if_elif_else() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("a"), Some(&Value::str("high")));
     assert_eq!(out[0].data.get("b"), Some(&Value::str("medium")));
@@ -661,8 +664,8 @@ async fn if_elif_else() {
 // For loop over array
 // =============================================================================
 
-#[tokio::test]
-async fn for_loop_over_array() {
+#[test]
+fn for_loop_over_array() {
     let code = r"
         fn gen():
             let items = [10, 20, 30]
@@ -674,7 +677,7 @@ async fn for_loop_over_array() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(60)));
 }
@@ -683,8 +686,8 @@ async fn for_loop_over_array() {
 // String length
 // =============================================================================
 
-#[tokio::test]
-async fn string_length() {
+#[test]
+fn string_length() {
     let code = r#"
         fn gen():
             emit R(l: len("hello"))
@@ -692,7 +695,7 @@ async fn string_length() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("l"), Some(&Value::Int(5)));
 }
@@ -701,8 +704,8 @@ async fn string_length() {
 // Boolean and/or/xor in expressions
 // =============================================================================
 
-#[tokio::test]
-async fn boolean_logic_operators() {
+#[test]
+fn boolean_logic_operators() {
     let code = r"
         fn gen():
             emit R(
@@ -714,7 +717,7 @@ async fn boolean_logic_operators() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("a"), Some(&Value::Bool(false)));
     assert_eq!(out[0].data.get("o"), Some(&Value::Bool(true)));
@@ -725,8 +728,8 @@ async fn boolean_logic_operators() {
 // Mixed type arithmetic (int + float coercion)
 // =============================================================================
 
-#[tokio::test]
-async fn mixed_type_arithmetic() {
+#[test]
+fn mixed_type_arithmetic() {
     let code = r"
         fn gen():
             emit R(
@@ -738,7 +741,7 @@ async fn mixed_type_arithmetic() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     if let Some(Value::Float(v)) = out[0].data.get("val") {
         assert!((*v - 5.5).abs() < 0.001);
@@ -752,8 +755,8 @@ async fn mixed_type_arithmetic() {
 // Emit inside loops
 // =============================================================================
 
-#[tokio::test]
-async fn emit_inside_for_loop() {
+#[test]
+fn emit_inside_for_loop() {
     let code = r"
         fn gen():
             for i in 0..3:
@@ -762,7 +765,7 @@ async fn emit_inside_for_loop() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 3);
     for (i, e) in out.iter().enumerate() {
         assert_eq!(e.data.get("idx"), Some(&Value::Int(i as i64)));
@@ -773,8 +776,8 @@ async fn emit_inside_for_loop() {
 // String concatenation via +
 // =============================================================================
 
-#[tokio::test]
-async fn string_concatenation() {
+#[test]
+fn string_concatenation() {
     let code = r#"
         fn gen():
             emit R(val: "hello" + " " + "world")
@@ -782,7 +785,7 @@ async fn string_concatenation() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::str("hello world")));
 }
@@ -791,8 +794,8 @@ async fn string_concatenation() {
 // Modulo operator
 // =============================================================================
 
-#[tokio::test]
-async fn modulo_operator() {
+#[test]
+fn modulo_operator() {
     let code = r"
         fn gen():
             emit R(val: 17 % 5)
@@ -800,7 +803,7 @@ async fn modulo_operator() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(2)));
 }
@@ -809,8 +812,8 @@ async fn modulo_operator() {
 // Array get and set
 // =============================================================================
 
-#[tokio::test]
-async fn array_get_and_set() {
+#[test]
+fn array_get_and_set() {
     let code = r"
         fn gen():
             let arr = [1, 2, 3]
@@ -823,7 +826,7 @@ async fn array_get_and_set() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("got"), Some(&Value::Int(1)));
     assert_eq!(out[0].data.get("modified"), Some(&Value::Int(99)));
@@ -833,8 +836,8 @@ async fn array_get_and_set() {
 // Range function
 // =============================================================================
 
-#[tokio::test]
-async fn range_builtin_function() {
+#[test]
+fn range_builtin_function() {
     let code = r"
         fn gen():
             let r = range(5)
@@ -843,7 +846,7 @@ async fn range_builtin_function() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("l"), Some(&Value::Int(5)));
     assert_eq!(out[0].data.get("fst"), Some(&Value::Int(0)));
@@ -854,8 +857,8 @@ async fn range_builtin_function() {
 // Reverse on string
 // =============================================================================
 
-#[tokio::test]
-async fn reverse_string() {
+#[test]
+fn reverse_string() {
     let code = r#"
         fn gen():
             emit R(val: reverse("hello"))
@@ -863,7 +866,7 @@ async fn reverse_string() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::str("olleh")));
 }
@@ -872,8 +875,8 @@ async fn reverse_string() {
 // Pop array
 // =============================================================================
 
-#[tokio::test]
-async fn array_pop() {
+#[test]
+fn array_pop() {
     let code = r"
         fn gen():
             let arr = [1, 2, 3]
@@ -883,7 +886,7 @@ async fn array_pop() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("l"), Some(&Value::Int(2)));
 }
@@ -892,8 +895,8 @@ async fn array_pop() {
 // Contains on array
 // =============================================================================
 
-#[tokio::test]
-async fn array_contains() {
+#[test]
+fn array_contains() {
     let code = r#"
         fn gen():
             let arr = ["a", "b", "c"]
@@ -905,7 +908,7 @@ async fn array_contains() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("has_b"), Some(&Value::Bool(true)));
     assert_eq!(out[0].data.get("has_z"), Some(&Value::Bool(false)));
@@ -915,8 +918,8 @@ async fn array_contains() {
 // In / Not In operators
 // =============================================================================
 
-#[tokio::test]
-async fn in_not_in_operators() {
+#[test]
+fn in_not_in_operators() {
     let code = r"
         fn gen():
             let arr = [1, 2, 3]
@@ -928,7 +931,7 @@ async fn in_not_in_operators() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("yes"), Some(&Value::Bool(true)));
     assert_eq!(out[0].data.get("no"), Some(&Value::Bool(true)));
@@ -938,8 +941,8 @@ async fn in_not_in_operators() {
 // Ternary if expression
 // =============================================================================
 
-#[tokio::test]
-async fn ternary_if_expression() {
+#[test]
+fn ternary_if_expression() {
     let code = r#"
         fn gen():
             emit R(val: if true then "yes" else "no")
@@ -947,7 +950,7 @@ async fn ternary_if_expression() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::str("yes")));
 }
@@ -956,8 +959,8 @@ async fn ternary_if_expression() {
 // Nested for loops
 // =============================================================================
 
-#[tokio::test]
-async fn nested_for_loops() {
+#[test]
+fn nested_for_loops() {
     let code = r"
         fn gen():
             var count = 0
@@ -969,7 +972,7 @@ async fn nested_for_loops() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(9)));
 }
@@ -978,8 +981,8 @@ async fn nested_for_loops() {
 // Unary negation
 // =============================================================================
 
-#[tokio::test]
-async fn unary_negation() {
+#[test]
+fn unary_negation() {
     let code = r"
         fn gen():
             emit R(
@@ -990,7 +993,7 @@ async fn unary_negation() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("ni"), Some(&Value::Int(-42)));
     if let Some(Value::Float(f)) = out[0].data.get("nf") {
@@ -1002,8 +1005,8 @@ async fn unary_negation() {
 // Map access via member/index
 // =============================================================================
 
-#[tokio::test]
-async fn map_get_by_key() {
+#[test]
+fn map_get_by_key() {
     let code = r#"
         fn gen():
             let m = { "x": 10, "y": 20 }
@@ -1012,7 +1015,7 @@ async fn map_get_by_key() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("x"), Some(&Value::Int(10)));
     assert_eq!(out[0].data.get("y"), Some(&Value::Int(20)));
@@ -1022,8 +1025,8 @@ async fn map_get_by_key() {
 // is_array and is_map type checks
 // =============================================================================
 
-#[tokio::test]
-async fn is_array_is_map_type_checks() {
+#[test]
+fn is_array_is_map_type_checks() {
     let code = r#"
         fn gen():
             let arr = [1, 2]
@@ -1038,7 +1041,7 @@ async fn is_array_is_map_type_checks() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("ia"), Some(&Value::Bool(true)));
     assert_eq!(out[0].data.get("im"), Some(&Value::Bool(true)));
@@ -1050,8 +1053,8 @@ async fn is_array_is_map_type_checks() {
 // Power operator **
 // =============================================================================
 
-#[tokio::test]
-async fn power_operator_int_int() {
+#[test]
+fn power_operator_int_int() {
     let code = r"
         fn gen():
             emit R(val: 2 ** 10)
@@ -1059,13 +1062,13 @@ async fn power_operator_int_int() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(1024)));
 }
 
-#[tokio::test]
-async fn power_operator_float_int() {
+#[test]
+fn power_operator_float_int() {
     let code = r"
         fn gen():
             emit R(val: 2.5 ** 3)
@@ -1073,7 +1076,7 @@ async fn power_operator_float_int() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     if let Some(Value::Float(v)) = out[0].data.get("val") {
         assert!((*v - 15.625).abs() < 0.001);
@@ -1082,8 +1085,8 @@ async fn power_operator_float_int() {
     }
 }
 
-#[tokio::test]
-async fn power_operator_int_float() {
+#[test]
+fn power_operator_int_float() {
     let code = r"
         fn gen():
             emit R(val: 4 ** 0.5)
@@ -1091,7 +1094,7 @@ async fn power_operator_int_float() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     if let Some(Value::Float(v)) = out[0].data.get("val") {
         assert!((*v - 2.0).abs() < 0.001);
@@ -1104,8 +1107,8 @@ async fn power_operator_int_float() {
 // In / NotIn on maps and strings
 // =============================================================================
 
-#[tokio::test]
-async fn in_operator_on_map() {
+#[test]
+fn in_operator_on_map() {
     let code = r#"
         fn gen():
             let m = { "a": 1, "b": 2 }
@@ -1117,14 +1120,14 @@ async fn in_operator_on_map() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("has"), Some(&Value::Bool(true)));
     assert_eq!(out[0].data.get("nope"), Some(&Value::Bool(false)));
 }
 
-#[tokio::test]
-async fn not_in_operator_on_map() {
+#[test]
+fn not_in_operator_on_map() {
     let code = r#"
         fn gen():
             let m = { "x": 10 }
@@ -1133,13 +1136,13 @@ async fn not_in_operator_on_map() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::Bool(true)));
 }
 
-#[tokio::test]
-async fn in_operator_on_string() {
+#[test]
+fn in_operator_on_string() {
     let code = r#"
         fn gen():
             emit R(
@@ -1150,14 +1153,14 @@ async fn in_operator_on_string() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("yes"), Some(&Value::Bool(true)));
     assert_eq!(out[0].data.get("no"), Some(&Value::Bool(false)));
 }
 
-#[tokio::test]
-async fn not_in_operator_on_string() {
+#[test]
+fn not_in_operator_on_string() {
     let code = r#"
         fn gen():
             emit R(val: "xyz" not in "hello")
@@ -1165,7 +1168,7 @@ async fn not_in_operator_on_string() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::Bool(true)));
 }
@@ -1174,8 +1177,8 @@ async fn not_in_operator_on_string() {
 // Mixed-type modulo
 // =============================================================================
 
-#[tokio::test]
-async fn modulo_float_int() {
+#[test]
+fn modulo_float_int() {
     let code = r"
         fn gen():
             emit R(val: 10.5 % 3)
@@ -1183,15 +1186,15 @@ async fn modulo_float_int() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     if let Some(Value::Float(v)) = out[0].data.get("val") {
         assert!((*v - 1.5).abs() < 0.001);
     }
 }
 
-#[tokio::test]
-async fn modulo_int_float() {
+#[test]
+fn modulo_int_float() {
     let code = r"
         fn gen():
             emit R(val: 10 % 3.0)
@@ -1199,7 +1202,7 @@ async fn modulo_int_float() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     if let Some(Value::Float(v)) = out[0].data.get("val") {
         assert!((*v - 1.0).abs() < 0.001);
@@ -1210,8 +1213,8 @@ async fn modulo_int_float() {
 // For-loop over map
 // =============================================================================
 
-#[tokio::test]
-async fn for_loop_over_map() {
+#[test]
+fn for_loop_over_map() {
     let code = r#"
         fn gen():
             let m = { "a": 1, "b": 2, "c": 3 }
@@ -1223,7 +1226,7 @@ async fn for_loop_over_map() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     // Sum of values: 1 + 2 + 3 = 6
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(6)));
@@ -1233,8 +1236,8 @@ async fn for_loop_over_map() {
 // Slice access
 // =============================================================================
 
-#[tokio::test]
-async fn array_slice() {
+#[test]
+fn array_slice() {
     let code = r"
         fn gen():
             let arr = [10, 20, 30, 40, 50]
@@ -1247,7 +1250,7 @@ async fn array_slice() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(
         out[0].data.get("mid"),
@@ -1255,8 +1258,8 @@ async fn array_slice() {
     );
 }
 
-#[tokio::test]
-async fn string_slice() {
+#[test]
+fn string_slice() {
     let code = r#"
         fn gen():
             let s = "hello world"
@@ -1265,7 +1268,7 @@ async fn string_slice() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::str("hello")));
 }
@@ -1274,8 +1277,8 @@ async fn string_slice() {
 // Not operator (UnaryOp::Not)
 // =============================================================================
 
-#[tokio::test]
-async fn not_operator() {
+#[test]
+fn not_operator() {
     let code = r"
         fn gen():
             emit R(
@@ -1286,7 +1289,7 @@ async fn not_operator() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     // `not` may be handled at parse level differently
     // Just ensure event is emitted
@@ -1297,8 +1300,8 @@ async fn not_operator() {
 // Float division by zero
 // =============================================================================
 
-#[tokio::test]
-async fn float_division_by_zero() {
+#[test]
+fn float_division_by_zero() {
     let code = r"
         fn gen():
             var zero = 0.0
@@ -1307,7 +1310,7 @@ async fn float_division_by_zero() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), None);
     assert_eq!(out[0].data.get("ok"), Some(&Value::Int(1)));
@@ -1317,8 +1320,8 @@ async fn float_division_by_zero() {
 // Mixed-type comparisons
 // =============================================================================
 
-#[tokio::test]
-async fn mixed_type_comparisons() {
+#[test]
+fn mixed_type_comparisons() {
     let code = r"
         fn gen():
             emit R(
@@ -1331,7 +1334,7 @@ async fn mixed_type_comparisons() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("gt"), Some(&Value::Bool(true)));
     assert_eq!(out[0].data.get("lt"), Some(&Value::Bool(true)));
@@ -1343,8 +1346,8 @@ async fn mixed_type_comparisons() {
 // Mixed-type arithmetic (more variants)
 // =============================================================================
 
-#[tokio::test]
-async fn int_float_division() {
+#[test]
+fn int_float_division() {
     let code = r"
         fn gen():
             emit R(
@@ -1355,7 +1358,7 @@ async fn int_float_division() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     if let Some(Value::Float(v)) = out[0].data.get("a") {
         assert!((*v - 3.333).abs() < 0.01);
@@ -1369,8 +1372,8 @@ async fn int_float_division() {
 // While loop max iterations
 // =============================================================================
 
-#[tokio::test]
-async fn while_loop_basic() {
+#[test]
+fn while_loop_basic() {
     let code = r"
         fn gen():
             var i = 0
@@ -1383,7 +1386,7 @@ async fn while_loop_basic() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     // 0+1+2+3+4 = 10
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(10)));
@@ -1393,8 +1396,8 @@ async fn while_loop_basic() {
 // Const declaration
 // =============================================================================
 
-#[tokio::test]
-async fn const_declaration() {
+#[test]
+fn const_declaration() {
     let code = r"
         fn gen():
             let PI = 3
@@ -1403,7 +1406,7 @@ async fn const_declaration() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(6)));
 }
@@ -1412,8 +1415,8 @@ async fn const_declaration() {
 // Nested if-else as expression
 // =============================================================================
 
-#[tokio::test]
-async fn nested_ternary() {
+#[test]
+fn nested_ternary() {
     let code = r#"
         fn gen():
             let x = 5
@@ -1422,7 +1425,7 @@ async fn nested_ternary() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::str("mid")));
 }
@@ -1431,8 +1434,8 @@ async fn nested_ternary() {
 // Map merge / set / has_key
 // =============================================================================
 
-#[tokio::test]
-async fn map_in_and_set() {
+#[test]
+fn map_in_and_set() {
     let code = r#"
         fn gen():
             let m = { "a": 1, "b": 2 }
@@ -1446,7 +1449,7 @@ async fn map_in_and_set() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("has"), Some(&Value::Bool(true)));
     assert_eq!(out[0].data.get("nope"), Some(&Value::Bool(false)));
@@ -1457,8 +1460,8 @@ async fn map_in_and_set() {
 // Filter on array with index
 // =============================================================================
 
-#[tokio::test]
-async fn filter_array_builtin() {
+#[test]
+fn filter_array_builtin() {
     let code = r"
         fn gen():
             let arr = [1, 2, 3, 4, 5, 6]
@@ -1468,7 +1471,7 @@ async fn filter_array_builtin() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     // filter might not work as expected with int arg, just ensure no crash
     assert_eq!(out.len(), 1);
 }
@@ -1477,8 +1480,8 @@ async fn filter_array_builtin() {
 // Flat map / zip / enumerate
 // =============================================================================
 
-#[tokio::test]
-async fn array_flatten() {
+#[test]
+fn array_flatten() {
     let code = r"
         fn gen():
             let nested = [[1, 2], [3, 4], [5]]
@@ -1491,7 +1494,7 @@ async fn array_flatten() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     // 1+2+3+4+5 = 15
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(15)));
@@ -1501,8 +1504,8 @@ async fn array_flatten() {
 // String repeat, pad
 // =============================================================================
 
-#[tokio::test]
-async fn string_index_access() {
+#[test]
+fn string_index_access() {
     let code = r#"
         fn gen():
             let s = "hello"
@@ -1511,7 +1514,7 @@ async fn string_index_access() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("l"), Some(&Value::Int(5)));
     assert_eq!(out[0].data.get("c"), Some(&Value::str("e")));
@@ -1521,8 +1524,8 @@ async fn string_index_access() {
 // Null handling
 // =============================================================================
 
-#[tokio::test]
-async fn null_comparisons() {
+#[test]
+fn null_comparisons() {
     let code = r"
         fn gen():
             emit R(
@@ -1533,7 +1536,7 @@ async fn null_comparisons() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("n"), Some(&Value::Bool(true)));
     assert_eq!(out[0].data.get("nn"), Some(&Value::Bool(false)));
@@ -1543,8 +1546,8 @@ async fn null_comparisons() {
 // Deeply nested expressions
 // =============================================================================
 
-#[tokio::test]
-async fn deeply_nested_expression() {
+#[test]
+fn deeply_nested_expression() {
     let code = r"
         fn gen():
             emit R(val: abs(min(max(1, 2), 5) - 10))
@@ -1552,7 +1555,7 @@ async fn deeply_nested_expression() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     // max(1,2)=2, min(2,5)=2, 2-10=-8, abs(-8)=8
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(8)));
@@ -1562,8 +1565,8 @@ async fn deeply_nested_expression() {
 // Multi-emit function
 // =============================================================================
 
-#[tokio::test]
-async fn multi_emit_function() {
+#[test]
+fn multi_emit_function() {
     let code = r"
         fn gen():
             emit A(x: 1)
@@ -1573,7 +1576,7 @@ async fn multi_emit_function() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 3);
     assert_eq!(out[0].data.get("x"), Some(&Value::Int(1)));
     assert_eq!(out[1].data.get("x"), Some(&Value::Int(2)));
@@ -1584,8 +1587,8 @@ async fn multi_emit_function() {
 // Recursive-like computation
 // =============================================================================
 
-#[tokio::test]
-async fn factorial_via_loop() {
+#[test]
+fn factorial_via_loop() {
     let code = r"
         fn factorial(n: int) -> int:
             var result = 1
@@ -1599,7 +1602,7 @@ async fn factorial_via_loop() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     // 6! = 720
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(720)));
@@ -1609,8 +1612,8 @@ async fn factorial_via_loop() {
 // Event field access
 // =============================================================================
 
-#[tokio::test]
-async fn event_field_access_in_process() {
+#[test]
+fn event_field_access_in_process() {
     let code = r"
         fn gen():
             emit R(doubled: value * 2)
@@ -1619,7 +1622,7 @@ async fn event_field_access_in_process() {
             .process(gen())
     ";
     let event = Event::new("Sensor").with_field("value", Value::Int(21));
-    let out = run(code, event).await;
+    let out = run(code, event);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("doubled"), Some(&Value::Int(42)));
 }
@@ -1628,8 +1631,8 @@ async fn event_field_access_in_process() {
 // Multiple conditional branches
 // =============================================================================
 
-#[tokio::test]
-async fn multiple_if_branches() {
+#[test]
+fn multiple_if_branches() {
     let code = r#"
         fn categorize(temp: int) -> str:
             if temp > 100:
@@ -1655,7 +1658,7 @@ async fn multiple_if_branches() {
         stream S = Trigger
             .process(gen())
     "#;
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("a"), Some(&Value::str("boiling")));
     assert_eq!(out[0].data.get("b"), Some(&Value::str("hot")));
@@ -1668,8 +1671,8 @@ async fn multiple_if_branches() {
 // String formatting / to_string of different types
 // =============================================================================
 
-#[tokio::test]
-async fn to_string_various_types() {
+#[test]
+fn to_string_various_types() {
     let code = r"
         fn gen():
             emit R(
@@ -1682,7 +1685,7 @@ async fn to_string_various_types() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("i"), Some(&Value::str("42")));
     assert_eq!(out[0].data.get("b"), Some(&Value::str("true")));
@@ -1692,8 +1695,8 @@ async fn to_string_various_types() {
 // Complex loop patterns
 // =============================================================================
 
-#[tokio::test]
-async fn while_with_break() {
+#[test]
+fn while_with_break() {
     let code = r"
         fn gen():
             var i = 0
@@ -1706,13 +1709,13 @@ async fn while_with_break() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(5)));
 }
 
-#[tokio::test]
-async fn for_with_nested_break() {
+#[test]
+fn for_with_nested_break() {
     let code = r"
         fn gen():
             var found = -1
@@ -1727,7 +1730,7 @@ async fn for_with_nested_break() {
         stream S = Trigger
             .process(gen())
     ";
-    let out = run(code, Event::new("Trigger")).await;
+    let out = run(code, Event::new("Trigger"));
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("val"), Some(&Value::Int(4)));
 }
@@ -1736,8 +1739,8 @@ async fn for_with_nested_break() {
 // Method calls on values
 // =============================================================================
 
-#[tokio::test]
-async fn method_call_string_to_upper() {
+#[test]
+fn method_call_string_to_upper() {
     let code = r"
         event Msg:
             text: str
@@ -1746,13 +1749,13 @@ async fn method_call_string_to_upper() {
             .emit(result: text.upper())
     ";
     let evt = Event::new("Msg").with_field("text", Value::Str("hello".into()));
-    let out = run(code, evt).await;
+    let out = run(code, evt);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("result"), Some(&Value::Str("HELLO".into())));
 }
 
-#[tokio::test]
-async fn method_call_string_contains() {
+#[test]
+fn method_call_string_contains() {
     let code = r#"
         event Msg:
             text: str
@@ -1762,16 +1765,16 @@ async fn method_call_string_contains() {
             .emit(matched: text)
     "#;
     let evt = Event::new("Msg").with_field("text", Value::Str("hello world".into()));
-    let out = run(code, evt).await;
+    let out = run(code, evt);
     assert_eq!(out.len(), 1);
 
     let evt2 = Event::new("Msg").with_field("text", Value::Str("nope".into()));
-    let out2 = run(code, evt2).await;
+    let out2 = run(code, evt2);
     assert_eq!(out2.len(), 0);
 }
 
-#[tokio::test]
-async fn method_call_array_len() {
+#[test]
+fn method_call_array_len() {
     let code = r"
         event Data:
             items: [int]
@@ -1783,13 +1786,13 @@ async fn method_call_array_len() {
         "items",
         Value::array(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
     );
-    let out = run(code, evt).await;
+    let out = run(code, evt);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("count"), Some(&Value::Int(3)));
 }
 
-#[tokio::test]
-async fn method_call_string_trim() {
+#[test]
+fn method_call_string_trim() {
     let code = r"
         event Msg:
             text: str
@@ -1798,13 +1801,13 @@ async fn method_call_string_trim() {
             .emit(result: text.trim())
     ";
     let evt = Event::new("Msg").with_field("text", Value::Str("  hello  ".into()));
-    let out = run(code, evt).await;
+    let out = run(code, evt);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("result"), Some(&Value::Str("hello".into())));
 }
 
-#[tokio::test]
-async fn method_call_nested_field_access() {
+#[test]
+fn method_call_nested_field_access() {
     // Simulate nested object via Value::Map
     use std::sync::Arc;
 
@@ -1826,7 +1829,7 @@ async fn method_call_nested_field_access() {
             .emit(city: customer.address.city)
     ";
     let evt = Event::new("Order").with_field("customer", Value::map(cust_map));
-    let out = run(code, evt).await;
+    let out = run(code, evt);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("city"), Some(&Value::Str("NYC".into())));
 }
@@ -1840,8 +1843,8 @@ async fn method_call_nested_field_access() {
 // arms, so the same threshold with `>` vs `>=` gave opposite results.
 // =============================================================================
 
-#[tokio::test]
-async fn where_ge_int_field_vs_float_threshold_keeps_event() {
+#[test]
+fn where_ge_int_field_vs_float_threshold_keeps_event() {
     let code = r"
         stream S = Reading
             .where(temperature >= 98.6)
@@ -1849,25 +1852,25 @@ async fn where_ge_int_field_vs_float_threshold_keeps_event() {
     ";
     // Integer temperature that satisfies the float threshold.
     let evt = Event::new("Reading").with_field("temperature", 99i64);
-    let out = run(code, evt).await;
+    let out = run(code, evt);
     assert_eq!(out.len(), 1, "int >= float threshold must keep the event");
     assert_eq!(out[0].data.get("t"), Some(&Value::Int(99)));
 }
 
-#[tokio::test]
-async fn where_le_int_field_vs_float_threshold_keeps_event() {
+#[test]
+fn where_le_int_field_vs_float_threshold_keeps_event() {
     let code = r"
         stream S = Reading
             .where(temperature <= 50.5)
             .emit(t: temperature)
     ";
     let evt = Event::new("Reading").with_field("temperature", 50i64);
-    let out = run(code, evt).await;
+    let out = run(code, evt);
     assert_eq!(out.len(), 1, "int <= float threshold must keep the event");
 }
 
-#[tokio::test]
-async fn where_ge_int_field_below_float_threshold_drops_event() {
+#[test]
+fn where_ge_int_field_below_float_threshold_drops_event() {
     // Correctness the other direction: a value that genuinely fails the
     // comparison is still filtered out (the fix must not pass everything).
     let code = r"
@@ -1876,7 +1879,7 @@ async fn where_ge_int_field_below_float_threshold_drops_event() {
             .emit(t: temperature)
     ";
     let evt = Event::new("Reading").with_field("temperature", 98i64);
-    let out = run(code, evt).await;
+    let out = run(code, evt);
     assert_eq!(out.len(), 0, "98 >= 98.6 is false; event must be dropped");
 }
 
@@ -1884,8 +1887,8 @@ async fn where_ge_int_field_below_float_threshold_drops_event() {
 // Integer arithmetic overflow is checked, not panicking (audit Phase 1)
 // =============================================================================
 
-#[tokio::test]
-async fn int_add_overflow_does_not_panic() {
+#[test]
+fn int_add_overflow_does_not_panic() {
     // `x + 1` with x == i64::MAX previously panicked in overflow-checked builds
     // (a worker-crashing DoS reachable from event data). Now the overflow
     // yields None, the filter treats it as false and drops the event, and no
@@ -1896,7 +1899,7 @@ async fn int_add_overflow_does_not_panic() {
             .emit(v: x)
     ";
     let evt = Event::new("E").with_field("x", Value::Int(i64::MAX));
-    let out = run(code, evt).await;
+    let out = run(code, evt);
     assert_eq!(
         out.len(),
         0,
@@ -1904,8 +1907,8 @@ async fn int_add_overflow_does_not_panic() {
     );
 }
 
-#[tokio::test]
-async fn int_arithmetic_still_works_without_overflow() {
+#[test]
+fn int_arithmetic_still_works_without_overflow() {
     let code = r"
         stream S = E
             .emit(sum: x + y, prod: x * y)
@@ -1913,7 +1916,7 @@ async fn int_arithmetic_still_works_without_overflow() {
     let evt = Event::new("E")
         .with_field("x", Value::Int(6))
         .with_field("y", Value::Int(7));
-    let out = run(code, evt).await;
+    let out = run(code, evt);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].data.get("sum"), Some(&Value::Int(13)));
     assert_eq!(out[0].data.get("prod"), Some(&Value::Int(42)));

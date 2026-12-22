@@ -1,8 +1,8 @@
 //! Audit C2b — full event-time windowing matrix.
 //!
 //! Covers, per the C2b design: (b) late-within-lateness admission,
-//! (c) beyond-lateness drop / side-output routing, (f) end-of-input drain
-//! and idle-source heartbeat, (g) no double-emit, (h) multi-source
+//! (c) beyond-lateness drop / side-output routing, (f) end-of-input drain,
+//! (g) no double-emit, (h) multi-source
 //! min-watermark, (i) checkpoint/restore of binned mode, plus the sliding /
 //! session / partitioned window variants and (j) a property test asserting
 //! order-independence of emissions for events within `out_of_order`.
@@ -10,11 +10,15 @@
 //! (The fail-before/pass-after core cases (a)/(d)/(e) live in
 //! `event_time_core.rs`, which compiles against pre-C2b code.)
 
+mod common;
+
+use std::sync::mpsc;
+
 use chrono::{DateTime, Utc};
+use common::Engine;
 use proptest::prelude::*;
-use tokio::sync::mpsc;
 use varpulis_parser::parse;
-use varpulis_runtime::{Engine, Event};
+use varpulis_runtime::Event;
 
 /// Epoch-aligned event-time base (multiple of 1s and 10s window grids).
 const BASE_MS: i64 = 1_700_000_000_000;
@@ -31,7 +35,7 @@ fn ev(offset_ms: i64, value: i64) -> Event {
 
 fn engine_with(code: &str) -> (Engine, mpsc::Receiver<Event>) {
     let program = parse(code).expect("parse");
-    let (tx, rx) = mpsc::channel::<Event>(1000);
+    let (tx, rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
     (engine, rx)
@@ -45,7 +49,7 @@ fn num(event: &Event, field: &str) -> i64 {
     }
 }
 
-fn drain_n_s(rx: &mut mpsc::Receiver<Event>) -> Vec<(i64, i64)> {
+fn drain_n_s(rx: &mpsc::Receiver<Event>) -> Vec<(i64, i64)> {
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
         out.push((num(&e, "n"), num(&e, "s")));
@@ -59,7 +63,7 @@ fn drain_n_s(rx: &mut mpsc::Receiver<Event>) -> Vec<(i64, i64)> {
 
 #[test]
 fn late_within_lateness_admitted_but_window_not_reemitted() {
-    let (mut engine, mut rx) = engine_with(
+    let (mut engine, rx) = engine_with(
         r"
         stream W = SensorEvent
             .watermark(out_of_order: 0s)
@@ -72,29 +76,25 @@ fn late_within_lateness_admitted_but_window_not_reemitted() {
 
     // Watermark reaches 2s: window [0s,1s) graduates with two events.
     engine
-        .process_batch_sync(vec![ev(0, 1), ev(500, 2), ev(2_000, 3)])
+        .process_batch(vec![ev(0, 1), ev(500, 2), ev(2_000, 3)])
         .expect("process");
-    assert_eq!(drain_n_s(&mut rx), vec![(2, 3)]);
+    assert_eq!(drain_n_s(&rx), vec![(2, 3)]);
 
     // ts=0.7s is behind the watermark (2s) but within allowed_lateness (2s):
     // it passes the late-data gate and is admitted into the resident bin.
     // v1 semantics: the already-graduated window is NOT re-emitted.
-    engine
-        .process_batch_sync(vec![ev(700, 50)])
-        .expect("process");
+    engine.process_batch(vec![ev(700, 50)]).expect("process");
     assert_eq!(
-        drain_n_s(&mut rx),
+        drain_n_s(&rx),
         Vec::<(i64, i64)>::new(),
         "graduated windows never re-emit (v1: accumulate, emit once)"
     );
 
     // Later windows must not contain the late event either.
-    engine
-        .process_batch_sync(vec![ev(3_500, 4)])
-        .expect("process");
-    engine.flush_final_watermark_sync().expect("drain");
+    engine.process_batch(vec![ev(3_500, 4)]).expect("process");
+    engine.flush_final_watermark().expect("drain");
     assert_eq!(
-        drain_n_s(&mut rx),
+        drain_n_s(&rx),
         vec![(1, 3), (1, 4)],
         "the admitted-late value 50 must not leak into any later window"
     );
@@ -106,7 +106,7 @@ fn late_within_lateness_admitted_but_window_not_reemitted() {
 
 #[test]
 fn beyond_lateness_routed_to_side_output_within_lateness_admitted() {
-    let (mut engine, mut rx) = engine_with(
+    let (mut engine, rx) = engine_with(
         r"
         stream W = SensorEvent
             .watermark(out_of_order: 0s)
@@ -121,14 +121,12 @@ fn beyond_lateness_routed_to_side_output_within_lateness_admitted() {
     engine.set_late_data_side_output("W", "LateEvents");
 
     engine
-        .process_batch_sync(vec![ev(0, 1), ev(2_000, 2)])
+        .process_batch(vec![ev(0, 1), ev(2_000, 2)])
         .expect("process");
-    assert_eq!(drain_n_s(&mut rx), vec![(1, 1)]);
+    assert_eq!(drain_n_s(&rx), vec![(1, 1)]);
 
     // ts=0.5s < watermark(2s) − lateness(1s): beyond lateness → side-output.
-    engine
-        .process_batch_sync(vec![ev(500, 77)])
-        .expect("process");
+    engine.process_batch(vec![ev(500, 77)]).expect("process");
     let side: Vec<Event> = {
         let mut out = Vec::new();
         while let Ok(e) = rx.try_recv() {
@@ -149,9 +147,7 @@ fn beyond_lateness_routed_to_side_output_within_lateness_admitted() {
     // ts=1.5s ≥ watermark − lateness: within lateness → admitted. No window
     // that has given its result holds it, and the clock (2 s) has not passed
     // the end of the window it opens, [1.5 s, 2.5 s), with the event at 2 s.
-    engine
-        .process_batch_sync(vec![ev(1_500, 3)])
-        .expect("process");
+    engine.process_batch(vec![ev(1_500, 3)]).expect("process");
     assert!(
         rx.try_recv().is_err(),
         "within-lateness event must not side-output"
@@ -159,8 +155,8 @@ fn beyond_lateness_routed_to_side_output_within_lateness_admitted() {
     assert_eq!(engine.loss_counters().late_events, 0);
 
     // The final drain shows the side-output event contaminated no window.
-    engine.flush_final_watermark_sync().expect("drain");
-    assert_eq!(drain_n_s(&mut rx), vec![(2, 5)]);
+    engine.flush_final_watermark().expect("drain");
+    assert_eq!(drain_n_s(&rx), vec![(2, 5)]);
 }
 
 // =============================================================================
@@ -185,23 +181,21 @@ fn a_streams_lateness_drops_an_event_for_that_stream_only() {
             .emit(v: value)
         ";
     for batched in [false, true] {
-        let (mut engine, mut rx) = engine_with(PROGRAM);
+        let (mut engine, rx) = engine_with(PROGRAM);
         let events = vec![ev(0, 1), ev(2_000, 2), ev(500, 3)];
         if batched {
-            engine.process_batch_sync(events).expect("process");
+            engine.process_batch(events).expect("process");
         } else {
             for event in events {
-                engine.process_batch_sync(vec![event]).expect("process");
+                engine.process_batch(vec![event]).expect("process");
             }
         }
         // 0.5 s, behind W's clock (2 s), no lateness allowed: W drops it,
         // V reads it.
         assert_eq!(engine.loss_counters().late_events, 1, "batched: {batched}");
-        engine
-            .process_batch_sync(vec![ev(2_500, 4)])
-            .expect("process");
+        engine.process_batch(vec![ev(2_500, 4)]).expect("process");
         assert_eq!(engine.loss_counters().late_events, 1, "batched: {batched}");
-        engine.flush_final_watermark_sync().expect("drain");
+        engine.flush_final_watermark().expect("drain");
         let (mut read_by_v, mut windows) = (Vec::new(), Vec::new());
         while let Ok(e) = rx.try_recv() {
             if e.data.contains_key("v") {
@@ -220,7 +214,7 @@ fn a_streams_lateness_drops_an_event_for_that_stream_only() {
 /// of the types feeding it.
 #[test]
 fn a_streams_lateness_is_judged_on_the_types_feeding_it() {
-    let (mut engine, mut rx) = engine_with(
+    let (mut engine, rx) = engine_with(
         r"
         stream W = Reading
             .watermark(out_of_order: 0s)
@@ -238,11 +232,11 @@ fn a_streams_lateness_is_judged_on_the_types_feeding_it() {
             .with_timestamp(ts(offset_ms))
     };
     engine
-        .process_batch_sync(vec![ev(10_000, 1), reading(2_000, 2)])
+        .process_batch(vec![ev(10_000, 1), reading(2_000, 2)])
         .expect("process");
     // Before, a SensorEvent at 10 s made the Reading at 2 s late.
     engine
-        .process_batch_sync(vec![
+        .process_batch(vec![
             reading(5_000, 3),
             reading(4_500, 4),
             reading(3_000, 5),
@@ -263,7 +257,7 @@ fn a_streams_lateness_is_judged_on_the_types_feeding_it() {
 /// stream of its type drops reaches none of them.
 #[test]
 fn each_stream_that_drops_a_late_event_counts_it() {
-    let (mut engine, mut rx) = engine_with(
+    let (mut engine, rx) = engine_with(
         r"
         stream W1 = SensorEvent
             .watermark(out_of_order: 0s)
@@ -277,7 +271,7 @@ fn each_stream_that_drops_a_late_event_counts_it() {
         ",
     );
     engine
-        .process_batch_sync(vec![ev(2_000, 1), ev(1_500, 2), ev(500, 3)])
+        .process_batch(vec![ev(2_000, 1), ev(1_500, 2), ev(500, 3)])
         .expect("process");
     let mut read = Vec::new();
     while let Ok(e) = rx.try_recv() {
@@ -292,10 +286,10 @@ fn each_stream_that_drops_a_late_event_counts_it() {
     assert_eq!(engine.loss_counters().late_events, 3);
 }
 
-/// The asynchronous paths drop a late event for the streams it is late
-/// for only, as the synchronous one.
-#[tokio::test]
-async fn the_async_paths_drop_a_late_event_for_its_streams_only() {
+/// A late event is dropped for the streams it is late for only, one event at
+/// a time and in one batch.
+#[test]
+fn a_late_event_is_dropped_only_for_the_streams_it_is_late_for() {
     const PROGRAM: &str = r"
         stream W = SensorEvent
             .watermark(out_of_order: 0s)
@@ -306,7 +300,7 @@ async fn the_async_paths_drop_a_late_event_for_its_streams_only() {
             .where(value > 0)
             .emit(v: value)
         ";
-    let fields = |rx: &mut mpsc::Receiver<Event>| -> Vec<(String, i64)> {
+    let fields = |rx: &mpsc::Receiver<Event>| -> Vec<(String, i64)> {
         let mut out = Vec::new();
         while let Ok(e) = rx.try_recv() {
             for field in ["w", "v"] {
@@ -325,36 +319,14 @@ async fn the_async_paths_drop_a_late_event_for_its_streams_only() {
         ("w".into(), 1),
         ("w".into(), 2),
     ];
-    for way in [
-        "process",
-        "process_shared",
-        "process_batch",
-        "process_batch_shared",
-    ] {
-        let (mut engine, mut rx) = engine_with(PROGRAM);
-        let events = vec![ev(0, 1), ev(2_000, 2), ev(500, 3)];
-        match way {
-            "process" => {
-                for event in events {
-                    engine.process(event).await.expect("process");
-                }
-            }
-            "process_shared" => {
-                for event in events {
-                    engine
-                        .process_shared(std::sync::Arc::new(event))
-                        .await
-                        .expect("process");
-                }
-            }
-            "process_batch" => engine.process_batch(events).await.expect("process"),
-            _ => engine
-                .process_batch_shared(events.into_iter().map(std::sync::Arc::new).collect())
-                .await
-                .expect("process"),
+    let events = [ev(0, 1), ev(2_000, 2), ev(500, 3)];
+    for size in [1, 3] {
+        let (mut engine, rx) = engine_with(PROGRAM);
+        for batch in events.chunks(size) {
+            engine.process_batch(batch.to_vec()).expect("process");
         }
-        assert_eq!(fields(&mut rx), expected, "{way}");
-        assert_eq!(engine.loss_counters().late_events, 1, "{way}");
+        assert_eq!(fields(&rx), expected, "batches of {size}");
+        assert_eq!(engine.loss_counters().late_events, 1, "batches of {size}");
     }
 }
 
@@ -364,7 +336,7 @@ async fn the_async_paths_drop_a_late_event_for_its_streams_only() {
 #[test]
 fn a_window_drops_and_counts_an_event_for_a_bin_it_gave() {
     for partition in ["", ".partition_by(zone)"] {
-        let (mut engine, mut rx) = engine_with(&format!(
+        let (mut engine, rx) = engine_with(&format!(
             r"
             stream W = SensorEvent
                 {partition}
@@ -375,16 +347,12 @@ fn a_window_drops_and_counts_an_event_for_a_bin_it_gave() {
         ));
         let ev = |offset_ms: i64, value: i64| ev(offset_ms, value).with_field("zone", "a");
         engine
-            .process_batch_sync(vec![ev(0, 1), ev(2_000, 2)])
+            .process_batch(vec![ev(0, 1), ev(2_000, 2)])
             .expect("process");
-        assert_eq!(drain_n_s(&mut rx), vec![(1, 1)], "{partition}");
-        engine
-            .process_batch_sync(vec![ev(500, 3)])
-            .expect("process");
+        assert_eq!(drain_n_s(&rx), vec![(1, 1)], "{partition}");
+        engine.process_batch(vec![ev(500, 3)]).expect("process");
         assert_eq!(engine.loss_counters().late_events, 1, "{partition}");
-        engine
-            .process_batch_sync(vec![ev(2_500, 4)])
-            .expect("process");
+        engine.process_batch(vec![ev(2_500, 4)]).expect("process");
         assert_eq!(engine.loss_counters().late_events, 1, "{partition}");
     }
 }
@@ -393,7 +361,7 @@ fn a_window_drops_and_counts_an_event_for_a_bin_it_gave() {
 /// within the lateness whose window has given its result.
 #[test]
 fn a_partitioned_watermark_window_counts_a_late_event_it_keeps() {
-    let (mut engine, mut rx) = engine_with(
+    let (mut engine, rx) = engine_with(
         r"
         stream W = SensorEvent
             .watermark(out_of_order: 0s)
@@ -406,14 +374,12 @@ fn a_partitioned_watermark_window_counts_a_late_event_it_keeps() {
     );
     let ev = |offset_ms: i64, value: i64| ev(offset_ms, value).with_field("zone", "a");
     engine
-        .process_batch_sync(vec![ev(0, 1), ev(2_000, 2)])
+        .process_batch(vec![ev(0, 1), ev(2_000, 2)])
         .expect("process");
-    assert_eq!(drain_n_s(&mut rx), vec![(1, 1)]);
+    assert_eq!(drain_n_s(&rx), vec![(1, 1)]);
     assert_eq!(engine.loss_counters().late_events, 0);
     // 0.5 s: within the lateness, its window [0 s, 1 s) already given.
-    engine
-        .process_batch_sync(vec![ev(500, 3)])
-        .expect("process");
+    engine.process_batch(vec![ev(500, 3)]).expect("process");
     assert_eq!(engine.loss_counters().late_events, 1);
 }
 
@@ -432,17 +398,17 @@ fn a_sliding_window_without_watermark_counts_no_late_event() {
     let events = (0..6)
         .flat_map(|i| [ev(i * 1_000, 1), ev(i * 1_000 + 500, 1)])
         .collect();
-    engine.process_batch_sync(events).expect("process");
+    engine.process_batch(events).expect("process");
     assert_eq!(engine.loss_counters().late_events, 0);
 }
 
 // =============================================================================
-// (f) Bounded-stream drain and idle-source heartbeat
+// (f) Bounded-stream drain
 // =============================================================================
 
 #[test]
 fn final_drain_graduates_open_windows_sync() {
-    let (mut engine, mut rx) = engine_with(
+    let (mut engine, rx) = engine_with(
         r"
         stream W = SensorEvent
             .watermark(out_of_order: 2s)
@@ -452,71 +418,20 @@ fn final_drain_graduates_open_windows_sync() {
         ",
     );
     engine
-        .process_batch_sync(vec![ev(0, 1), ev(500, 2)])
+        .process_batch(vec![ev(0, 1), ev(500, 2)])
         .expect("process");
-    assert_eq!(drain_n_s(&mut rx), Vec::<(i64, i64)>::new());
+    assert_eq!(drain_n_s(&rx), Vec::<(i64, i64)>::new());
 
-    engine.flush_final_watermark_sync().expect("drain");
+    engine.flush_final_watermark().expect("drain");
     assert_eq!(
-        drain_n_s(&mut rx),
+        drain_n_s(&rx),
         vec![(2, 3)],
         "end-of-input drain must graduate the still-open window"
     );
 
     // Idempotent: nothing left to drain.
-    engine.flush_final_watermark_sync().expect("drain");
-    assert_eq!(drain_n_s(&mut rx), Vec::<(i64, i64)>::new());
-}
-
-#[tokio::test]
-async fn final_drain_graduates_open_windows_async() {
-    let (mut engine, mut rx) = engine_with(
-        r"
-        stream W = SensorEvent
-            .watermark(out_of_order: 2s)
-            .window(1s)
-            .aggregate(n: count(), s: sum(value))
-            .emit(n: n, s: s)
-        ",
-    );
-    engine
-        .process_batch(vec![ev(0, 1), ev(500, 2)])
-        .await
-        .expect("process");
-    assert_eq!(drain_n_s(&mut rx), Vec::<(i64, i64)>::new());
-
-    engine.flush_final_watermark().await.expect("drain");
-    assert_eq!(drain_n_s(&mut rx), vec![(2, 3)]);
-}
-
-/// An idle-source heartbeat (external watermark advance) must close a
-/// stalled window with no further events — the G4 case.
-#[tokio::test]
-async fn external_heartbeat_closes_stalled_window() {
-    let (mut engine, mut rx) = engine_with(
-        r"
-        stream W = SensorEvent
-            .watermark(out_of_order: 0s)
-            .window(1s)
-            .aggregate(n: count(), s: sum(value))
-            .emit(n: n, s: s)
-        ",
-    );
-    engine
-        .process_batch(vec![ev(0, 1), ev(500, 2)])
-        .await
-        .expect("process");
-    assert_eq!(drain_n_s(&mut rx), Vec::<(i64, i64)>::new());
-
-    engine
-        .advance_external_watermark("SensorEvent", BASE_MS + 5_000)
-        .await
-        .expect("heartbeat");
-    assert_eq!(
-        drain_n_s(&mut rx),
-        vec![(2, 3)],
-        "idle-source heartbeat must graduate the stalled window"
-    );
+    engine.flush_final_watermark().expect("drain");
+    assert_eq!(drain_n_s(&rx), Vec::<(i64, i64)>::new());
 }
 
 // =============================================================================
@@ -525,7 +440,7 @@ async fn external_heartbeat_closes_stalled_window() {
 
 #[test]
 fn no_double_emit_across_flush_drivers() {
-    let (mut engine, mut rx) = engine_with(
+    let (mut engine, rx) = engine_with(
         r"
         stream W = SensorEvent
             .watermark(out_of_order: 0s)
@@ -535,31 +450,23 @@ fn no_double_emit_across_flush_drivers() {
         ",
     );
     engine
-        .process_batch_sync(vec![ev(0, 1), ev(1_000, 2)])
+        .process_batch(vec![ev(0, 1), ev(1_000, 2)])
         .expect("process");
     // Redundant explicit flushes must not re-emit (monotonic gate).
-    engine.flush_watermark_sync().expect("flush");
-    engine.flush_watermark_sync().expect("flush");
-    assert_eq!(
-        drain_n_s(&mut rx),
-        vec![(1, 1)],
-        "[0s,1s) emits exactly once"
-    );
+    engine.flush_watermark().expect("flush");
+    engine.flush_watermark().expect("flush");
+    assert_eq!(drain_n_s(&rx), vec![(1, 1)], "[0s,1s) emits exactly once");
 
-    engine.flush_final_watermark_sync().expect("drain");
-    engine.flush_final_watermark_sync().expect("drain");
-    assert_eq!(
-        drain_n_s(&mut rx),
-        vec![(1, 2)],
-        "[1s,2s) emits exactly once"
-    );
+    engine.flush_final_watermark().expect("drain");
+    engine.flush_final_watermark().expect("drain");
+    assert_eq!(drain_n_s(&rx), vec![(1, 2)], "[1s,2s) emits exactly once");
 }
 
 // =============================================================================
 // (h) Several sources: a window waits for the sources that feed it
 // =============================================================================
 
-fn collect_counts(rx: &mut mpsc::Receiver<Event>, fields: &[&str]) -> Vec<(String, i64)> {
+fn collect_counts(rx: &mpsc::Receiver<Event>, fields: &[&str]) -> Vec<(String, i64)> {
     let mut got: Vec<(String, i64)> = Vec::new();
     while let Ok(e) = rx.try_recv() {
         for field in fields {
@@ -602,7 +509,7 @@ fn a_window_waits_for_the_sources_that_feed_it_and_no_other() {
         ",
     )
     .expect("parse");
-    let (tx, mut rx) = mpsc::channel::<Event>(1000);
+    let (tx, rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -620,21 +527,19 @@ fn a_window_waits_for_the_sources_that_feed_it_and_no_other() {
     // EvA races ahead to 5s, EvB sits at 0.5s. A is fed by EvA alone: its
     // [0s,1s) window closes. B, and the window fed by both, wait for EvB.
     engine
-        .process_batch_sync(vec![evb(500), eva(200), eva(800), eva(5_000)])
+        .process_batch(vec![evb(500), eva(200), eva(800), eva(5_000)])
         .expect("process");
     assert_eq!(
-        collect_counts(&mut rx, &["na", "nb", "nab"]),
+        collect_counts(&rx, &["na", "nb", "nab"]),
         vec![("na".to_string(), 2)],
         "only the window EvB does not feed may close"
     );
 
     // EvB advances to 2s: B's [0s,1s) window closes, and so does the window
     // fed by both, holding EvB's 0.5s and EvA's 0.2s and 0.8s.
-    engine
-        .process_batch_sync(vec![evb(2_000)])
-        .expect("process");
+    engine.process_batch(vec![evb(2_000)]).expect("process");
     assert_eq!(
-        collect_counts(&mut rx, &["na", "nb", "nab"]),
+        collect_counts(&rx, &["na", "nb", "nab"]),
         vec![("nab".to_string(), 3), ("nb".to_string(), 1)],
         "EvB's passage closes the windows it feeds"
     );
@@ -653,30 +558,28 @@ fn checkpoint_restore_mid_window_preserves_event_time_state() {
             .aggregate(n: count(), s: sum(value))
             .emit(n: n, s: s)
     ";
-    let (mut engine1, mut rx1) = engine_with(code);
+    let (mut engine1, rx1) = engine_with(code);
     engine1
-        .process_batch_sync(vec![ev(0, 1), ev(1_000, 2)])
+        .process_batch(vec![ev(0, 1), ev(1_000, 2)])
         .expect("process");
     assert_eq!(
-        drain_n_s(&mut rx1),
+        drain_n_s(&rx1),
         Vec::<(i64, i64)>::new(),
         "nothing graduated yet"
     );
 
     // Snapshot mid-window, restore into a fresh engine.
     let cp = engine1.create_checkpoint();
-    let (mut engine2, mut rx2) = engine_with(code);
+    let (mut engine2, rx2) = engine_with(code);
     engine2.restore_checkpoint(&cp).expect("restore");
 
     // Feed the remainder to both engines; outputs must be identical.
     for engine in [&mut engine1, &mut engine2] {
-        engine
-            .process_batch_sync(vec![ev(3_500, 3)])
-            .expect("process");
-        engine.flush_final_watermark_sync().expect("drain");
+        engine.process_batch(vec![ev(3_500, 3)]).expect("process");
+        engine.flush_final_watermark().expect("drain");
     }
-    let out1 = drain_n_s(&mut rx1);
-    let out2 = drain_n_s(&mut rx2);
+    let out1 = drain_n_s(&rx1);
+    let out2 = drain_n_s(&rx2);
     assert_eq!(out1, out2, "restored engine must emit identically");
     assert_eq!(
         out1,
@@ -692,7 +595,7 @@ fn checkpoint_restore_mid_window_preserves_event_time_state() {
 /// Overlapping 2s windows a slide of 1s apart, from the first event.
 #[test]
 fn sliding_event_time_windows_overlap_correctly() {
-    let (mut engine, mut rx) = engine_with(
+    let (mut engine, rx) = engine_with(
         r"
         stream W = SensorEvent
             .watermark(out_of_order: 0s)
@@ -702,22 +605,22 @@ fn sliding_event_time_windows_overlap_correctly() {
         ",
     );
     engine
-        .process_batch_sync(vec![ev(500, 1), ev(1_500, 2), ev(3_500, 3)])
+        .process_batch(vec![ev(500, 1), ev(1_500, 2), ev(3_500, 3)])
         .expect("process");
     // wm=3.5s → [0.5s,2.5s) and [1.5s,3.5s) close. The event at 3.5s is
     // after both: it opens a new series.
-    assert_eq!(drain_n_s(&mut rx), vec![(2, 3), (1, 2)]);
+    assert_eq!(drain_n_s(&rx), vec![(2, 3), (1, 2)]);
 
-    engine.flush_final_watermark_sync().expect("drain");
+    engine.flush_final_watermark().expect("drain");
     // [3.5s,5.5s) holds it; the next window, [4.5s,6.5s), holds nothing.
-    assert_eq!(drain_n_s(&mut rx), vec![(1, 3)]);
+    assert_eq!(drain_n_s(&rx), vec![(1, 3)]);
 }
 
 /// Event-time sessions: out-of-order arrivals build the correct session set
 /// (the arrival-driven session would mis-split and mis-merge these).
 #[test]
 fn session_event_time_out_of_order_sessions() {
-    let (mut engine, mut rx) = engine_with(
+    let (mut engine, rx) = engine_with(
         r"
         stream W = SensorEvent
             .watermark(out_of_order: 10s)
@@ -730,13 +633,13 @@ fn session_event_time_out_of_order_sessions() {
     // {0s,1s}, {3s}, {5s}. out_of_order=10s keeps the watermark behind, so
     // everything graduates on the final drain, in session-start order.
     engine
-        .process_batch_sync(vec![ev(0, 1), ev(5_000, 2), ev(1_000, 3), ev(3_000, 4)])
+        .process_batch(vec![ev(0, 1), ev(5_000, 2), ev(1_000, 3), ev(3_000, 4)])
         .expect("process");
-    assert_eq!(drain_n_s(&mut rx), Vec::<(i64, i64)>::new());
+    assert_eq!(drain_n_s(&rx), Vec::<(i64, i64)>::new());
 
-    engine.flush_final_watermark_sync().expect("drain");
+    engine.flush_final_watermark().expect("drain");
     assert_eq!(
-        drain_n_s(&mut rx),
+        drain_n_s(&rx),
         vec![(2, 4), (1, 4), (1, 2)],
         "sessions must be {{0,1}}, {{3}}, {{5}} regardless of arrival order"
     );
@@ -746,7 +649,7 @@ fn session_event_time_out_of_order_sessions() {
 /// arrival of a later event.
 #[test]
 fn session_event_time_closes_on_watermark() {
-    let (mut engine, mut rx) = engine_with(
+    let (mut engine, rx) = engine_with(
         r"
         stream W = SensorEvent
             .watermark(out_of_order: 1s)
@@ -758,17 +661,15 @@ fn session_event_time_closes_on_watermark() {
     // ts=10s does NOT close session {0,1} on arrival; watermark is 9s which
     // does pass 1s+2s → the session graduates in the same batch's flush.
     engine
-        .process_batch_sync(vec![ev(0, 1), ev(1_000, 2)])
+        .process_batch(vec![ev(0, 1), ev(1_000, 2)])
         .expect("process");
-    assert_eq!(drain_n_s(&mut rx), Vec::<(i64, i64)>::new());
+    assert_eq!(drain_n_s(&rx), Vec::<(i64, i64)>::new());
 
-    engine
-        .process_batch_sync(vec![ev(10_000, 3)])
-        .expect("process");
-    assert_eq!(drain_n_s(&mut rx), vec![(2, 3)]);
+    engine.process_batch(vec![ev(10_000, 3)]).expect("process");
+    assert_eq!(drain_n_s(&rx), vec![(2, 3)]);
 
-    engine.flush_final_watermark_sync().expect("drain");
-    assert_eq!(drain_n_s(&mut rx), vec![(1, 3)]);
+    engine.flush_final_watermark().expect("drain");
+    assert_eq!(drain_n_s(&rx), vec![(1, 3)]);
 }
 
 /// Partitioned event-time tumbling: per-key windows graduate separately and
@@ -786,7 +687,7 @@ fn partitioned_event_time_windows_graduate_per_key() {
         ",
     )
     .expect("parse");
-    let (tx, mut rx) = mpsc::channel::<Event>(1000);
+    let (tx, rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -798,7 +699,7 @@ fn partitioned_event_time_windows_graduate_per_key() {
     };
     // Key "a" gets an out-of-order event: 0.6s arrives after a's 5s.
     engine
-        .process_batch_sync(vec![
+        .process_batch(vec![
             pev(0, 1, "a"),
             pev(300, 2, "b"),
             pev(5_000, 99, "a"),
@@ -808,14 +709,14 @@ fn partitioned_event_time_windows_graduate_per_key() {
     // wm=5s → [0s,1s)×a and [0s,1s)×b graduate after a's 5s, ordered
     // (window, key); a's 0.6s, after it, is late, as one event at a time.
     assert_eq!(
-        drain_n_s(&mut rx),
+        drain_n_s(&rx),
         vec![(1, 1), (1, 2)],
         "per-key windows must graduate separately, keyed by event time"
     );
     assert_eq!(engine.loss_counters().late_events, 1);
 
-    engine.flush_final_watermark_sync().expect("drain");
-    assert_eq!(drain_n_s(&mut rx), vec![(1, 99)]);
+    engine.flush_final_watermark().expect("drain");
+    assert_eq!(drain_n_s(&rx), vec![(1, 99)]);
 }
 
 /// Partitioned event-time sessions.
@@ -832,7 +733,7 @@ fn partitioned_event_time_sessions() {
         ",
     )
     .expect("parse");
-    let (tx, mut rx) = mpsc::channel::<Event>(1000);
+    let (tx, rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -844,16 +745,16 @@ fn partitioned_event_time_sessions() {
     };
     // a: {0, 0.5}, {3}; b: {0.2} — interleaved arrival, one out-of-order.
     engine
-        .process_batch_sync(vec![
+        .process_batch(vec![
             pev(0, 1, "a"),
             pev(200, 2, "b"),
             pev(3_000, 3, "a"),
             pev(500, 4, "a"),
         ])
         .expect("process");
-    engine.flush_final_watermark_sync().expect("drain");
+    engine.flush_final_watermark().expect("drain");
     assert_eq!(
-        drain_n_s(&mut rx),
+        drain_n_s(&rx),
         vec![(1, 2), (2, 5), (1, 3)],
         "sessions in the order they close: b@0.2s+1s, a@0.5s+1s, a@3s+1s"
     );
@@ -864,7 +765,7 @@ fn partitioned_event_time_sessions() {
 /// result.
 #[test]
 fn high_ratio_sliding_event_time_grid() {
-    let (mut engine, mut rx) = engine_with(
+    let (mut engine, rx) = engine_with(
         r"
         stream W = SensorEvent
             .watermark(out_of_order: 0s)
@@ -874,17 +775,17 @@ fn high_ratio_sliding_event_time_grid() {
         ",
     );
     engine
-        .process_batch_sync(vec![ev(1_000, 1), ev(21_000, 2)])
+        .process_batch(vec![ev(1_000, 1), ev(21_000, 2)])
         .expect("process");
     // wm=21s → [1s,21s) closes with the event at 1s. The next window,
     // [3s,23s), would hold only the event at 21s, after every window given:
     // that event opens a new series.
-    assert_eq!(drain_n_s(&mut rx), vec![(1, 1)]);
+    assert_eq!(drain_n_s(&rx), vec![(1, 1)]);
 
-    engine.flush_final_watermark_sync().expect("drain");
+    engine.flush_final_watermark().expect("drain");
     // [21s,41s) holds it (the events are exactly 20s apart, so no half-open
     // 20s window holds both).
-    assert_eq!(drain_n_s(&mut rx), vec![(1, 2)]);
+    assert_eq!(drain_n_s(&rx), vec![(1, 2)]);
 }
 
 // =============================================================================
@@ -924,11 +825,11 @@ proptest! {
                 .emit(n: n, s: s)
         ";
         let run = |feed: &[i64]| -> Vec<(i64, i64)> {
-            let (mut engine, mut rx) = engine_with(code);
+            let (mut engine, rx) = engine_with(code);
             let events: Vec<Event> = feed.iter().map(|&off| ev(off, off)).collect();
-            engine.process_batch_sync(events).expect("process");
-            engine.flush_final_watermark_sync().expect("drain");
-            drain_n_s(&mut rx)
+            engine.process_batch(events).expect("process");
+            engine.flush_final_watermark().expect("drain");
+            drain_n_s(&rx)
         };
 
         prop_assert_eq!(run(&arrival), run(&sorted));

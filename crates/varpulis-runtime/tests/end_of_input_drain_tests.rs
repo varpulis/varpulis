@@ -7,16 +7,19 @@
 //! every window on a stream with an `.emit()` after its aggregate went out
 //! twice.
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_core::{Event, Value};
-use varpulis_runtime::engine::Engine;
 
 /// Three 5-second tumbling windows over six events, with an `.emit()` after
 /// the aggregate — the shape of the shipped `05_tumbling_window` example.
 ///
 /// Fail-before: the final window is emitted twice, so this returns 4.
-#[tokio::test]
-async fn each_window_is_emitted_exactly_once_at_end_of_input() {
+#[test]
+fn each_window_is_emitted_exactly_once_at_end_of_input() {
     let program = varpulis_parser::parse(
         r"event SensorReading:
     temperature: float
@@ -29,7 +32,7 @@ stream AvgTemperature = SensorReading
     )
     .expect("program must parse");
 
-    let (tx, mut rx) = mpsc::channel::<Event>(256);
+    let (tx, rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("program must load");
 
@@ -51,15 +54,12 @@ stream AvgTemperature = SensorReading
     })
     .collect();
 
-    engine.process_batch(batch).await.expect("processing");
-    engine
-        .flush_end_of_input()
-        .await
-        .expect("end-of-input drain");
+    engine.process_batch(batch).expect("processing");
+    engine.flush_end_of_input().expect("end-of-input drain");
     drop(engine);
 
     let mut out = Vec::new();
-    while let Some(e) = rx.recv().await {
+    while let Ok(e) = rx.recv() {
         out.push(e);
     }
 
@@ -87,8 +87,8 @@ stream AvgTemperature = SensorReading
 /// whatever closes its window: the clock or the end of the input. Its
 /// results still reach the streams that read it, at the end of the input
 /// too.
-#[tokio::test]
-async fn a_terminal_aggregate_without_emit_outputs_nothing_at_the_end_either() {
+#[test]
+fn a_terminal_aggregate_without_emit_outputs_nothing_at_the_end_either() {
     let program = varpulis_parser::parse(
         r"event E:
     v: int
@@ -103,7 +103,7 @@ stream R = W
     )
     .expect("program must parse");
 
-    let (tx, mut rx) = mpsc::channel::<Event>(64);
+    let (tx, rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("program must load");
 
@@ -116,15 +116,12 @@ stream R = W
         })
         .collect();
 
-    engine.process_batch(batch).await.expect("processing");
-    engine
-        .flush_end_of_input()
-        .await
-        .expect("end-of-input drain");
+    engine.process_batch(batch).expect("processing");
+    engine.flush_end_of_input().expect("end-of-input drain");
     drop(engine);
 
     let mut out = Vec::new();
-    while let Some(e) = rx.recv().await {
+    while let Ok(e) = rx.recv() {
         out.push(e);
     }
 

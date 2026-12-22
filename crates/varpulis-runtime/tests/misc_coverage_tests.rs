@@ -50,37 +50,6 @@ mod watermark_tests {
     }
 
     #[test]
-    fn test_advance_watermark_does_not_recede() {
-        let mut tracker = PerSourceWatermarkTracker::new();
-        tracker.register_source("s1", chrono::Duration::seconds(0));
-
-        let base = Utc::now();
-        tracker.advance_source_watermark("s1", base + chrono::Duration::seconds(10));
-        assert_eq!(
-            tracker.effective_watermark(),
-            Some(base + chrono::Duration::seconds(10))
-        );
-
-        // Attempt to advance to an earlier time — should not recede
-        tracker.advance_source_watermark("s1", base + chrono::Duration::seconds(5));
-        assert_eq!(
-            tracker.effective_watermark(),
-            Some(base + chrono::Duration::seconds(10))
-        );
-    }
-
-    #[test]
-    fn test_advance_unknown_source_is_noop() {
-        let mut tracker = PerSourceWatermarkTracker::new();
-        tracker.register_source("s1", chrono::Duration::seconds(0));
-        let ts = Utc::now();
-
-        // Advance a non-existent source — should have no effect
-        tracker.advance_source_watermark("nonexistent", ts);
-        assert!(tracker.effective_watermark().is_none());
-    }
-
-    #[test]
     fn test_effective_watermark_with_uninitialized_source() {
         let mut tracker = PerSourceWatermarkTracker::new();
         tracker.register_source("fast", chrono::Duration::seconds(0));
@@ -124,92 +93,6 @@ mod watermark_tests {
         tracker.observe_event("s1", base + chrono::Duration::seconds(3));
         let wm2 = tracker.effective_watermark().unwrap();
         assert_eq!(wm1, wm2);
-    }
-}
-
-// ===========================================================================
-// Module 2: worker_pool.rs — PoolBackpressureError, WorkerPoolConfig
-// ===========================================================================
-
-mod worker_pool_tests {
-    use varpulis_runtime::worker_pool::{
-        BackpressureStrategy, PoolBackpressureError, WorkerPoolConfig, WorkerState,
-    };
-
-    #[test]
-    fn test_backpressure_error_display() {
-        let err = PoolBackpressureError {
-            pool_name: "mypool".to_string(),
-            queue_depth: 42,
-        };
-        let msg = format!("{err}");
-        assert!(msg.contains("mypool"));
-        assert!(msg.contains("42"));
-    }
-
-    #[test]
-    fn test_backpressure_error_is_std_error() {
-        let err = PoolBackpressureError {
-            pool_name: "test".to_string(),
-            queue_depth: 10,
-        };
-        // Ensure std::error::Error is implemented
-        let _: &dyn std::error::Error = &err;
-    }
-
-    #[test]
-    fn test_worker_pool_config_default() {
-        let config = WorkerPoolConfig::default();
-        assert_eq!(config.name, "default");
-        assert_eq!(config.workers, 4);
-        assert_eq!(config.queue_size, 1000);
-        assert_eq!(config.backpressure, BackpressureStrategy::Block);
-    }
-
-    #[test]
-    fn test_backpressure_strategy_eq() {
-        assert_eq!(BackpressureStrategy::Block, BackpressureStrategy::Block);
-        assert_ne!(
-            BackpressureStrategy::Block,
-            BackpressureStrategy::DropOldest
-        );
-        assert_ne!(
-            BackpressureStrategy::DropNewest,
-            BackpressureStrategy::Error
-        );
-    }
-
-    #[test]
-    fn test_worker_state_eq() {
-        assert_eq!(WorkerState::Idle, WorkerState::Idle);
-        assert_ne!(WorkerState::Idle, WorkerState::Processing);
-        assert_ne!(WorkerState::Processing, WorkerState::Draining);
-        assert_ne!(WorkerState::Draining, WorkerState::Stopped);
-    }
-
-    #[test]
-    fn test_worker_pool_config_clone() {
-        let config = WorkerPoolConfig {
-            name: "clone_test".to_string(),
-            workers: 8,
-            queue_size: 500,
-            backpressure: BackpressureStrategy::DropOldest,
-        };
-        let cloned = config;
-        assert_eq!(cloned.name, "clone_test");
-        assert_eq!(cloned.workers, 8);
-        assert_eq!(cloned.backpressure, BackpressureStrategy::DropOldest);
-    }
-
-    #[test]
-    fn test_backpressure_error_clone() {
-        let err = PoolBackpressureError {
-            pool_name: "pool1".to_string(),
-            queue_depth: 100,
-        };
-        let cloned = err;
-        assert_eq!(cloned.pool_name, "pool1");
-        assert_eq!(cloned.queue_depth, 100);
     }
 }
 

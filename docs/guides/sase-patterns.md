@@ -928,7 +928,7 @@ pattern PerUser =
 ```
 
 **Benefits:**
-- Parallel processing across partitions
+- Less work per event, which visits the runs of its own partition only
 - Memory isolation (one partition doesn't affect others)
 - Natural grouping for user/device/session patterns
 

@@ -110,7 +110,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.os }}
-      - name: Check and test (exclude connectors needing system libs)
+      - name: Check and test
         run: |
           cargo check --workspace
           cargo test --workspace
@@ -218,10 +218,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # varpulis-engine is the part of Varpulis that embeds in a process with no
-    # async runtime (Vejas ADR-0031). A dependency on tokio, a broker client or
-    # a server stack sneaking into its tree would compile without a word and
-    # undo that. `cargo tree` resolves the lockfile without building, so this
-    # needs no system libraries.
+    # async runtime (Vejas ADR-0031), and varpulis-runtime is what it runs. A
+    # dependency on tokio, a broker client or a server stack sneaking into
+    # either tree would compile without a word and undo that. `cargo tree`
+    # resolves the lockfile without building, so this needs no system libraries.
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -273,7 +273,7 @@ jobs:
     timeout-minutes: 90
     # PR-only: needs the PR base commit as its semver baseline. Stays on the
     # fast path because it is the cheapest place to catch an accidental public
-    # API break, and it is scoped to the four externally-consumed crates.
+    # API break, and it is scoped to the three externally-consumed crates.
     if: github.event_name == 'pull_request'
     steps:
       - uses: actions/checkout@v7
@@ -293,17 +293,14 @@ jobs:
       - name: Install cargo-semver-checks
         run: cargo install cargo-semver-checks --locked
       # Scoped to the crates external consumers depend on: the engine
-      # surface (core/runtime/parser) and the connector SDK. A full
-      # --workspace pass rustdoc-builds all ~35 crates twice and blew
-      # through 90 minutes on a hosted runner; the internal crates it
-      # would add are not a public contract.
+      # surface (core/runtime/parser). The internal crates a --workspace
+      # pass would add are not a public contract.
       - name: Check semver compliance
         run: >-
           cargo semver-checks
           --package varpulis-core
           --package varpulis-runtime
           --package varpulis-parser
-          --package varpulis-connector-api
           --baseline-rev ${{ github.event.pull_request.base.sha }}
 
   feature-matrix:
@@ -394,9 +391,9 @@ jobs:
       # varpulis-engine-wasm is the crate that actually compiles the engine to
       # wasm: it takes varpulis-runtime with `default-features = false,
       # features = ["wasm"]`. A workspace build never produces that
-      # configuration — feature unification hands it the async-enabled runtime
-      # that some other member asked for — so it has to be built on its own,
-      # which is what `-p` does here. varpulis-wasm above depends on
+      # configuration — feature unification hands it the runtime with the
+      # features that the other members asked for — so it has to be built on its
+      # own, which is what `-p` does here. varpulis-wasm above depends on
       # varpulis-core and varpulis-parser only, and so checks none of this.
       - name: Check the engine compiled to WASM
         run: cargo check -p varpulis-engine-wasm --target wasm32-unknown-unknown

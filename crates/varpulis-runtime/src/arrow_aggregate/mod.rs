@@ -19,7 +19,7 @@
 //! ## What stays row-oriented
 //!
 //! CEP operators (`Sequence`, `Pattern`, `TrendAggregate`, `Forecast`,
-//! `Enrich`, `Process`, WASM UDFs, `JoinBuffer`) are NOT touched. This
+//! `Process`, WASM UDFs, `JoinBuffer`) are NOT touched. This
 //! module is strictly for the "windowed group-by" shape:
 //! `[partition_by →] window → aggregate [→ having]`.
 //!
