@@ -19,9 +19,8 @@ use crate::ast::{Arg, Expr, Program, Stmt, StreamOp};
 /// What the results of a stream carry ([`stream_results`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Results<'a> {
-    /// The stream's name: the events of its `.emit()`, its `.aggregate()`,
-    /// its `.forecast()` or its sequence, or the events it reads, passed
-    /// on under its name.
+    /// The stream's name: the events of its `.emit()`, its `.aggregate()`
+    /// or its sequence, or the events it reads, passed on under its name.
     Name,
     /// The type its `.emit as T(...)` names.
     Emitted(&'a str),
@@ -137,8 +136,7 @@ fn read_results(
                 StreamOp::Emit {
                     output_type: None, ..
                 }
-                | StreamOp::Aggregate(_)
-                | StreamOp::Forecast(_) => results = Results::Name,
+                | StreamOp::Aggregate(_) => results = Results::Name,
                 StreamOp::Process(expr) => {
                     results = Results::Made(BTreeMap::new());
                     process = Some(expr);

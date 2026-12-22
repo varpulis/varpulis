@@ -35,6 +35,7 @@ import AnimatedEdge from './edges/AnimatedEdge';
 import Toolbar from './components/Toolbar';
 import { generateVpl } from './utils/vplGenerator';
 import { parseVpl } from './utils/vplParser';
+import { readFlowFile } from './utils/flowFile';
 
 // VS Code API type
 interface VsCodeApi {
@@ -199,7 +200,7 @@ function Flow() {
       switch (message.type) {
         case 'load':
           try {
-            const state = JSON.parse(message.data);
+            const state = readFlowFile(message.data);
             if (state.nodes) setNodes(state.nodes);
             if (state.edges) setEdges(state.edges);
           } catch {

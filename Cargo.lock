@@ -3274,16 +3274,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "varpulis-pst"
-version = "0.11.0"
-dependencies = [
- "hashlink",
- "proptest",
- "rustc-hash",
- "smallvec",
-]
-
-[[package]]
 name = "varpulis-runtime"
 version = "0.11.0"
 dependencies = [
@@ -3308,7 +3298,6 @@ dependencies = [
  "varpulis-core",
  "varpulis-hamlet",
  "varpulis-parser",
- "varpulis-pst",
  "varpulis-sase",
  "varpulis-simd",
  "varpulis-wasm",

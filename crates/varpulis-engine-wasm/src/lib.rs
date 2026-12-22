@@ -532,6 +532,13 @@ mod tests {
         let error = json["error"].as_str().unwrap();
         assert!(error.contains("2:5: error[E020] `.not(B)`"), "{error}");
         assert!(!engine.is_loaded());
+        let result =
+            engine.load("stream S = A as a -> B as b\n    .forecast()\n    .emit(x: b.x)\n");
+        let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(json["ok"], false);
+        let error = json["error"].as_str().unwrap();
+        assert!(error.contains("2:5: error[E090] .forecast()"), "{error}");
+        assert!(!engine.is_loaded());
     }
 
     #[test]

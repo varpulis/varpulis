@@ -44,14 +44,8 @@ const nodeCategories: { title: string; items: SidebarItem[] }[] = [
       { type: 'event', label: 'Event Type', icon: '📋', description: 'Define event structure' },
     ],
   },
-  {
-    title: 'Advanced',
-    items: [
-      { type: 'stream', subtype: 'forecast', label: 'Forecast', icon: '🔮', description: 'Predictive pattern forecasting' },
-      // No trend aggregation: `.trend_aggregate()` is refused at load
-      // (E090) until it is rewritten.
-    ],
-  },
+  // Nothing here offers `.forecast()` or `.trend_aggregate()`: both are
+  // refused at load (E090) until they are rewritten.
 ];
 
 const Sidebar: React.FC = () => {

@@ -645,59 +645,6 @@ fn a_duration_divided_by_an_integer_is_exact() {
 }
 
 // ---------------------------------------------------------------------------
-// Forecasts
-// ---------------------------------------------------------------------------
-
-/// A forecast's `forecast_time` is its expected wait in nanoseconds, an
-/// integer: a wait past the 64-bit integers has none. Here the events come
-/// about 150 years apart. The first forecast, with no time between events
-/// yet, waits 0; the three after it wait past the integers, and each
-/// leaves `forecast_time` out, counted where the forecast leaves it out and
-/// again where the `.emit()` reads it. The match of the first user's
-/// pattern carries no forecast, and the `.emit()` leaves out `p` and `t`.
-#[test]
-fn a_forecast_wait_past_the_integers_has_no_value() {
-    let vpl = "event Login:\n    user_id: str\n\nevent PasswordChange:\n    user_id: str\n\n\
-               event Transaction:\n    user_id: str\n    amount: float\n\n\
-               stream P = Login as login\n    \
-               -> PasswordChange where user_id == login.user_id as pwd\n    \
-               -> Transaction where user_id == login.user_id as tx\n    \
-               .within(100000d)\n    \
-               .forecast(confidence: 0.0, horizon: 1d, warmup: 1)\n    \
-               .emit(p: forecast_probability, t: forecast_time)\n";
-    let mut program = compile(vpl);
-    let at = |ms: i64| varpulis_engine::DateTime::from_timestamp_millis(ms).unwrap();
-    let user = |ty: &str, id: &str, ms: i64| {
-        varpulis_engine::Event::new_at(ty, at(ms)).with_field("user_id", Value::str(id))
-    };
-    let events = [
-        user("Login", "u1", 0),
-        user("PasswordChange", "u1", 4_730_000_000_000),
-        user("Transaction", "u1", 4_730_000_000_001).with_field("amount", Value::Float(1.0)),
-        user("Login", "u2", 4_730_000_000_002),
-        user("PasswordChange", "u2", 4_730_000_000_003),
-    ];
-    let mut got = Vec::new();
-    for event in events {
-        for emit in program.feed(event).unwrap() {
-            let json = emit.to_json();
-            got.push((json.get("p").is_some(), json.get("t").cloned()));
-        }
-    }
-    assert_eq!(
-        got,
-        [
-            (true, Some(serde_json::json!(0))),
-            (true, None),
-            (false, None),
-            (true, None),
-            (true, None),
-        ]
-    );
-    assert_eq!(program.losses().values_left_out, 3 * 2 + 2);
-}
-
-// ---------------------------------------------------------------------------
 // Slices and positions
 // ---------------------------------------------------------------------------
 

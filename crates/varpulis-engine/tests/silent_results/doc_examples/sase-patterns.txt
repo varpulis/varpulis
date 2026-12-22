@@ -1041,12 +1041,6 @@ events:
 @130s Heartbeat { device_id: "d2" }
 end
 
-example: stream FraudForecast = Transaction as t1
-states nothing: the output is a forecast from a model learned online ("The
-  PST learns online from the event stream", Pattern Forecasting), filtered
-  on `forecast_probability > 0.8`; no page fixes that probability, nor
-  whether a completed match passes through the stream.
-
 example: stream LoginThenTransfer = Login as l
 says: Sequence, In time order: "A transfer stamped 10:02 that arrives after
   a login stamped 10:05 is not that login's transfer: nothing matches, and

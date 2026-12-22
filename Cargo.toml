@@ -12,7 +12,6 @@ members = [
     "crates/varpulis-zdd",
     "crates/varpulis-lsp",
     "crates/varpulis-wasm",
-    "crates/varpulis-pst",
     "crates/varpulis-hamlet",
     "crates/varpulis-simd",
     "crates/varpulis-engine",
