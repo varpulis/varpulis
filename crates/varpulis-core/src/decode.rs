@@ -54,6 +54,10 @@ const MAX_INTERNED_ENTRIES: usize = 4_096;
 /// Keys longer than this are never interned (unlikely to repeat).
 const MAX_INTERNED_KEY_LEN: usize = 128;
 
+/// The type of an event whose payload names none, up to where
+/// [`EventDecoder::decode_typed_by`] gives it one.
+const NO_EVENT_TYPE: &str = "(no event_type)";
+
 /// How a top-level key participates in event-time extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyTag {
@@ -211,6 +215,39 @@ impl EventDecoder {
         payload: &[u8],
         hint: TimeHint,
     ) -> Result<(Event, TimeTaken), serde_json::Error> {
+        let decoded = self.read_exact(default_event_type, payload, hint)?;
+        self.count_cut(&decoded.0);
+        Ok(decoded)
+    }
+
+    /// [`EventDecoder::decode_with_time`], for an input that has no type to
+    /// give, as a file: `type_of` names the type of an event whose payload
+    /// has no string `event_type` field, from its other fields. `None` when
+    /// it names none.
+    pub fn decode_typed_by(
+        &mut self,
+        payload: &[u8],
+        hint: TimeHint,
+        type_of: impl FnOnce(&Event) -> Option<Arc<str>>,
+    ) -> Result<Option<(Event, TimeTaken)>, serde_json::Error> {
+        let (mut event, taken) = self.read_exact(NO_EVENT_TYPE, payload, hint)?;
+        if &*event.event_type == NO_EVENT_TYPE {
+            let Some(event_type) = type_of(&event) else {
+                return Ok(None);
+            };
+            event.event_type = event_type;
+        }
+        self.count_cut(&event);
+        Ok(Some((event, taken)))
+    }
+
+    /// The event of `payload`, each of its integers with all its digits.
+    fn read_exact(
+        &mut self,
+        default_event_type: &str,
+        payload: &[u8],
+        hint: TimeHint,
+    ) -> Result<(Event, TimeTaken), serde_json::Error> {
         let mut decoded = self.read(default_event_type, payload, hint);
         // The JSON reader gives an integer that no `u64` holds as a float,
         // which has lost its last digits, and refuses one past the floats.
@@ -219,18 +256,21 @@ impl EventDecoder {
                 decoded = self.read(default_event_type, &payload, hint).or(decoded);
             }
         }
-        let decoded = decoded?;
-        if let Some(cut) = self.cut {
-            self.inputs_cut += 1;
-            if self.inputs_cut.is_power_of_two() {
-                warn!(
-                    event_type = %decoded.0.event_type,
-                    inputs_cut = self.inputs_cut,
-                    "an event was cut to the limits of an input: {cut}"
-                );
-            }
+        decoded
+    }
+
+    /// Count `event`, the one just read, if a limit cut something from it.
+    /// Its type is a text of the payload: the log has it in quotes, escaped.
+    fn count_cut(&mut self, event: &Event) {
+        let Some(cut) = self.cut else { return };
+        self.inputs_cut += 1;
+        if self.inputs_cut.is_power_of_two() {
+            warn!(
+                event_type = ?event.event_type,
+                inputs_cut = self.inputs_cut,
+                "an event was cut to the limits of an input: {cut}"
+            );
         }
-        Ok(decoded)
     }
 
     /// One reading of `payload`.
@@ -1140,6 +1180,58 @@ mod tests {
         assert_eq!(cut(&all), 1);
         assert_eq!(cut(r#"{"id": 1}"#), 0);
         assert_eq!(dec.inputs_cut(), 6);
+    }
+
+    /// What an event holds of what a limit cut: a list one level too deep is
+    /// there, empty, and a field given again once the event is full keeps
+    /// its first value.
+    #[test]
+    fn what_a_cut_leaves() {
+        let mut dec = EventDecoder::new();
+        // The event is the first level, and the list around the 1 the 33rd.
+        let lists = limits::MAX_JSON_DEPTH;
+        let deep = format!(r#"{{"v": {}1{}}}"#, "[".repeat(lists), "]".repeat(lists));
+        let event = dec.decode("T", deep.as_bytes()).unwrap();
+        let mut value = event.get("v");
+        let mut found = 0;
+        while let Some(Value::Array(items)) = value {
+            found += 1;
+            value = items.first();
+        }
+        assert_eq!((found, value), (lists, None));
+
+        let fields: Vec<String> = (0..limits::MAX_FIELDS_PER_EVENT)
+            .map(|i| format!(r#""k{i}": {i}"#))
+            .collect();
+        let again = format!(r#"{{{}, "k7": "again"}}"#, fields.join(", "));
+        let event = dec.decode("T", again.as_bytes()).unwrap();
+        assert_eq!(event.get_int("k7"), Some(7));
+        assert_eq!(dec.inputs_cut(), 2);
+    }
+
+    /// An input that has no type to give names an event from its fields when
+    /// its payload does not, and gives none when they do not either.
+    #[test]
+    fn an_event_typed_by_its_fields() {
+        let mut dec = EventDecoder::new();
+        let long = "x".repeat(limits::MAX_STRING_VALUE_BYTES + 1);
+        for (fields, event_type) in [
+            (r#""event_type": "A", "kind": "B""#, Some("A")),
+            (r#""kind": "B", "event_type": 5"#, Some("B")),
+            (r#""kind": "B""#, Some("B")),
+            (r#""kind": 5"#, None),
+        ] {
+            let payload = format!(r#"{{{fields}, "ts": 1000, "v": "{long}"}}"#);
+            let kind = |event: &Event| event.get_str("kind").map(Arc::from);
+            let read = dec
+                .decode_typed_by(payload.as_bytes(), TimeHint::None, kind)
+                .unwrap()
+                .map(|(event, _)| (event.event_type.to_string(), event.time_millis()));
+            let named = event_type.map(|t| (t.to_string(), Some(1000)));
+            assert_eq!(read, named, "{fields}");
+        }
+        // The events it gave.
+        assert_eq!(dec.inputs_cut(), 3);
     }
 
     #[test]

@@ -141,10 +141,10 @@ An event read from JSON, by a host or in an event file, holds at most:
 
 | Limit | What is left out past it |
 |-------|--------------------------|
-| 1,024 fields in the event, and in each object in it | the fields that come after the first 1,024 |
+| 1,024 fields in the event, and in each object in it | the fields that come after the first 1,024; one of these given again after them keeps its first value |
 | 10,000 elements in a list | the elements that come after them |
 | 262,144 bytes in a string | the end of the string |
-| 32 levels of objects and lists, the event being the first | the values nested deeper |
+| 32 levels of objects and lists, the event being the first | what a list or an object nested deeper holds: it comes in empty |
 
 The event comes in without the rest. It counts in the `inputs_cut` loss
 counter, once whatever was left out of it, and the engine's log says what

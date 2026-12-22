@@ -956,6 +956,7 @@ async fn execute_op(
                     }
                 });
             } else {
+                let message = evaluator::OneLine(message);
                 tracing::info!(target: PROGRAM_LOG_TARGET, stream = %stream_name, "Alert: {message}");
             }
         }
@@ -1623,6 +1624,7 @@ fn execute_op_common(
                 // reads `null`, as a value cut short does.
                 let data = evaluator::log_text(event, config.data_field.as_deref())
                     .unwrap_or_else(|| evaluator::CUT_TEXT.to_string());
+                let msg = evaluator::OneLine(msg);
 
                 match config.level.as_str() {
                     "error" => {
@@ -2018,6 +2020,7 @@ fn execute_op_common(
                     if let Some(message) =
                         evaluator::alert_message(config.message_template.as_deref(), event)
                     {
+                        let message = evaluator::OneLine(message);
                         tracing::info!(target: PROGRAM_LOG_TARGET, stream = %stream_name, "Alert: {message}");
                     }
                 }
@@ -2269,6 +2272,29 @@ mod tests {
             line.capacity(),
             budget.bytes()
         );
+    }
+
+    /// A line break, or another control character, in a text is written as
+    /// its escape, and paid for at the length it is written.
+    #[test]
+    fn a_text_is_printed_and_logged_on_one_line() {
+        let text = "a\nb\r\u{1b}[2K\t\u{7f}\u{85}\u{2028}\u{e9} \\n";
+        let written = "\"a\\nb\\r\\u{1b}[2K\\t\\u{7f}\\u{85}\\u{2028}\u{e9} \\n\"";
+        let event = Event::new("T")
+            .with_field("s", text)
+            .with_field("l", Value::array(vec![Value::Str(text.into())]));
+        for (field, line) in [("s", written.to_string()), ("l", format!("[{written}]"))] {
+            let exprs = [Expr::Ident(field.to_string())];
+            assert_eq!(print_line(&exprs, "S", &event), line);
+            assert_eq!(evaluator::log_text(&event, Some(field)), Some(line));
+        }
+        // A thousand line breaks take 2 002 bytes, the quotes among them.
+        let event = Event::new("T").with_field("s", "\n".repeat(1000));
+        for (bytes, len) in [(1500, None), (2500, Some(2002))] {
+            let _budget = super::super::budget::enter(EvalBudget::new(1_000_000, bytes));
+            let logged = evaluator::log_text(&event, Some("s"));
+            assert_eq!(logged.map(|text| text.len()), len);
+        }
     }
 
     fn tick(price: f64) -> Event {

@@ -243,6 +243,16 @@ A JSON event that holds more than an event can (a text of more than
 rest, and counts once in `inputs_cut`. See
 [What one JSON event may hold](types.md#what-one-json-event-may-hold).
 
+A pattern holds at most 10,000 open runs, for each key with
+`.partition_by()`, unless its host sets another number. Past it, each run
+it does not open counts in `runs_dropped`: the match that run would have
+led to is not found. A `timer()` whose clock jumps over several of its
+deadlines fires once, for the latest, and each of the others counts in
+`timer_periods_skipped`. Two counters stay at 0 under `varpulis simulate`
+and in a host of `Program`: `runs_evicted`, the open runs closed early to
+make room for others, and `streams_reset`, the streams a reload starts
+over.
+
 An expression without a value outside a condition leaves its value out,
 and counts in `values_left_out`: each field an `.emit()`, a `.select()` or
 an `emit` statement leaves out, a field the event does not carry
@@ -1269,6 +1279,10 @@ among them.
 `warn`, `info` (without one), `debug` or `trace`. `varpulis simulate` shows
 every level, on standard error. A host that embeds the engine receives them
 through `tracing`, under the target `varpulis_runtime::program`.
+
+Both write an event on one line, whatever text it holds: a line break or
+another control character is written as its escape, `\n` or `\u{1b}`. So
+does an `.alert()` without a `webhook`.
 
 ---
 

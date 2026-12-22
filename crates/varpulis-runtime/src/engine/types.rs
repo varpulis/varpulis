@@ -730,7 +730,7 @@ pub enum RuntimeOp {
     Emit(EmitConfig),
     /// Emit with expression evaluation for computed fields
     EmitExpr(EmitExprConfig),
-    /// Print to stdout
+    /// Print a line for each event on standard error
     Print(PrintConfig),
     /// Log with level
     Log(LogConfig),

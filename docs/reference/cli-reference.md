@@ -89,13 +89,14 @@ it. After the closing brace comes a comment or nothing.
 | `2.5`, `1e3` | a float |
 | `"..."`, `'...'` | the string a program reads between the same quotes ([Strings](../language/types.md#strings)): a backslash is a backslash, and between single quotes `''` stands for one |
 | `[1, "a"]` | a list |
-| anything else | the text as written, up to the comma or the closing bracket after it |
+| anything else | the text as written, up to the comma or the closing bracket after it. Those between brackets of its own are part of it: `f(a, b)` and `{a: 1, b: 2}` are each one text |
 
 A string in quotes is a string whatever it holds: `"007"` is not 7. A
 number is finite: text that reads as a float past the floats or not a
 number (`inf`, `nan`, `Infinity`, `1e400`), or as an integer past the
-64-bit integers, is that text, a string. A text that holds a comma, a
-bracket without its pair, or a `:` and a space is written in quotes.
+64-bit integers, is that text, a string. A text that holds a quote, a
+comma, a bracket without its pair, or a `:` and a space is written between
+quotes: `'27", curved'`, `"a, b"`.
 
 ### JSON lines
 

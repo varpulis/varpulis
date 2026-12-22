@@ -85,6 +85,9 @@ impl Said {
             .lines()
             .filter_map(|line| {
                 let (counter, rest) = line.split_once(": ")?;
+                if counter.contains(|c: char| !c.is_ascii_lowercase() && c != '_') {
+                    return None;
+                }
                 let (n, words) = rest.split_once(" (")?;
                 assert!(words.len() > 5 && words.ends_with(')'), "{line}");
                 Some((counter, n.parse().ok()?))
@@ -137,6 +140,67 @@ stream Seen = Reading
     assert_eq!(dir.simulate(program, events), said);
 }
 
+/// What a program writes of an event is one line, whatever text the event
+/// holds: no event can write a line of its own, one that gives a loss among
+/// them.
+#[test]
+fn an_event_is_printed_on_one_line() {
+    let dir = Dir::new("one-line");
+    let program = r#"
+connector Out = console()
+
+stream S = A
+    .print()
+    .print(s)
+    .print(l)
+    .log()
+    .log(data: s)
+    .log(data: l)
+    .alert(message: "{s}")
+    .emit(s: s)
+    .to(Out)
+"#;
+    let text = "x\nlate_events: 9 (events dropped for coming too late)\n\r\u{1b}[2K\t\u{85}";
+    let written = r"x\nlate_events: 9 (events dropped for coming too late)\n\r\u{1b}[2K\t\u{85}";
+    let event = json!({"event_type": "A", "s": text, "l": [text]});
+    let said = dir.simulate(program, format!("{event}\n"));
+    assert_eq!(said.results()[0]["s"], text);
+    assert!(said.losses().is_empty(), "{said:?}");
+    let lines: Vec<&str> = said.stderr.lines().collect();
+    assert_eq!(lines.len(), 8, "{lines:#?}");
+    for line in &lines[..7] {
+        assert!(line.contains(written), "{line}");
+    }
+    let breaks = |c: char| c.is_control() && c != '\n';
+    assert!(!said.stderr.contains(breaks), "{:?}", said.stderr);
+}
+
+/// The warning of an event cut to the limits of an input names its type,
+/// whatever gives it, on one line.
+#[test]
+fn the_warning_of_a_cut_names_the_type() {
+    let dir = Dir::new("cut");
+    let long = vec![1; 10_001];
+    let channel = "Microsoft-Windows-Sysmon/Operational";
+    for (event, event_type) in [
+        (json!({"event_type": "A", "l": long}), r#""A""#),
+        (json!({"type": "A", "l": long}), r#""A""#),
+        (json!({"type": "A\nB", "l": long}), r#""A\nB""#),
+        (
+            json!({"EventID": 1, "Channel": channel, "l": long}),
+            r#""SysmonProcessCreate""#,
+        ),
+    ] {
+        let said = dir.simulate("stream S = A\n    .emit(n: 1)\n", format!("{event}\n"));
+        assert_eq!(said.losses(), [("inputs_cut", 1)], "{}", said.stderr);
+        let warning = said.stderr.lines().find(|l| l.contains(" was cut "));
+        let warning = warning.unwrap_or_else(|| panic!("{}", said.stderr));
+        assert!(warning.contains("a list of more than 10000"), "{warning}");
+        let named = format!("event_type={event_type} ");
+        assert!(warning.contains(&named), "{warning}");
+    }
+}
+
 /// Each kind of loss a replay can have, on a program that has that one: a
 /// line on stderr names its counter, says how many and what it counts. A run
 /// that lost nothing says nothing of it.
@@ -145,8 +209,13 @@ fn what_a_run_lost_is_said() {
     let dir = Dir::new("losses");
     let step = |ms: usize, event: &str| format!("@{ms}ms {event}\n");
     let long_list = vec!["1"; 10_001].join(",");
-    let many: String = (0..10_002).map(|ms| step(ms, "A { v: 1 }")).collect();
     let sequence = "stream S = A as a\n    -> B as b\n    .within(1h)\n    .emit(v: b.v)\n";
+    // Two runs past the 10,000 a pattern holds. Each waits for a key of its
+    // own, so that an event visits none of the others.
+    let keyed = sequence.replace("B as b", "B where k == a.k as b");
+    let keys: String = (0..10_002)
+        .map(|k| step(k, &format!("A {{ k: {k} }}")))
+        .collect();
     for (program, events, loss) in [
         ("stream S = A\n    .emit(v: v)\n", "A { v: 1 }\n", None),
         (
@@ -185,7 +254,7 @@ fn what_a_run_lost_is_said() {
             "@10s A { v: 1 }\n@5s B { v: 1 }\n",
             Some(("sequence_steps_out_of_order", 1)),
         ),
-        (sequence, many.as_str(), Some(("runs_dropped", 2))),
+        (&keyed, &keys, Some(("runs_dropped", 2))),
         (
             "stream Beat = timer(1s)\n    .emit(at: timestamp)\n",
             "@1s A { v: 1 }\n@5s A { v: 1 }\n",

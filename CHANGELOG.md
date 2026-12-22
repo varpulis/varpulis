@@ -35,7 +35,9 @@ what it prints and the files it reads.
 - Standard output holds one JSON object per emit and nothing else. Standard
   error has the lines of `.print()`, `.log()` and `.alert(message: ...)`,
   the engine's warnings, and at the end a line for each loss counter that
-  is not zero.
+  is not zero. An event is one line of `.print()`, `.log()` or `.alert()`: a
+  line break or another control character in a text is written as its
+  escape, `\n` or `\u{1b}`.
 - `varpulis check` and `varpulis simulate` create no file and read no
   credentials profile. An engine that sends nothing (`Engine::new_sync`)
   builds no sink, opens no dead letter queue and leaves a connector's
@@ -53,8 +55,9 @@ What a file or a program writes:
 - `to_int(port) == 445` where the data holds the number in a string;
 - `Reading { id: 1, v: 2 }`, a name for each field, and nothing but a
   comment after the brace;
-- quotes around a text that holds a comma, a bracket without its pair, or a
-  `:` and a space;
+- quotes around a text that holds a quote, a comma, a bracket without its
+  pair, or a `:` and a space: `'27", curved'`. A comma between brackets of
+  the text's own needs none: `f(a, b)`;
 - one backslash for one, in quotes as well: `"C:\Windows\cmd.exe"`.
 
 ### Changed (breaking): `timestamp` comes before `ts`, and an integer past 64 bits is its digits
@@ -77,11 +80,14 @@ What a file or a program writes:
   event can: 1,024 fields, in the event and in each object in it, 262,144
   bytes in a text, 10,000 elements in a list, 32 levels. The event comes in
   without the rest, which is what comes last in the payload, and counts
-  once, whatever was left out of it. The log says what was, for the first
-  such event, the second, the fourth, and so on.
+  once, whatever was left out of it. The log says what was, and the type of
+  the event, for the first such event, the second, the fourth, and so on.
 - `EventDecoder::inputs_cut` gives the count of one decoder, and
   `StreamingEventReader::inputs_cut` that of one event file. See
   [What one JSON event may hold](docs/language/types.md#what-one-json-event-may-hold).
+- `EventDecoder::decode_typed_by` decodes for an input that has no type to
+  give: a function names the type of an event without an `event_type`, from
+  its other fields.
 
 ### Changed (breaking): a stream that closes on the clock reads no count window whose events go on
 

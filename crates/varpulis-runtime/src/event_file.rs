@@ -24,7 +24,8 @@
 //!
 //! A value is `true`, `false`, `null` (or `nil`), an integer, a float, a
 //! list `[...]`, a string in quotes, or else the text as written, up to the
-//! comma or the closing bracket after it. A string in quotes is read as a
+//! comma or the closing bracket after it: `f(a, b)` is one text, its comma
+//! being between brackets of its own. A string in quotes is read as a
 //! program reads one: between double quotes a backslash and the character
 //! after it both stay, between single quotes `''` stands for one quote, and
 //! nothing else is an escape. An integer that no `i64` holds, and a number
@@ -271,21 +272,14 @@ impl LineReader {
     /// The event of a JSON line, as a host reads it, and where its time came
     /// from.
     fn json_event(&mut self, line: &str, hint: TimeHint) -> Result<(Event, TimeTaken), String> {
-        let (mut event, taken) = self
-            .decoder
-            .decode_with_time(NO_EVENT_TYPE, line.as_bytes(), hint)
-            .map_err(|e| format!("Invalid JSON: {e}"))?;
-        if &*event.event_type == NO_EVENT_TYPE {
-            event.event_type = other_event_type(&event)
-                .ok_or("Missing event_type field (or a text under 'type', or an 'EventID')")?;
-        }
-        Ok((event, taken))
+        self.decoder
+            .decode_typed_by(line.as_bytes(), hint, other_event_type)
+            .map_err(|e| format!("Invalid JSON: {e}"))?
+            .ok_or_else(|| {
+                "Missing event_type field (or a text under 'type', or an 'EventID')".to_string()
+            })
     }
 }
-
-/// The type the decoder gives the event of a line that names none under
-/// `event_type`, where a host gives the type its source is bound to.
-const NO_EVENT_TYPE: &str = "(no event_type)";
 
 /// The event of a line in the file's own form, and where its time came from:
 /// `hint` and its fields are weighed as a decoder weighs them.
@@ -1154,25 +1148,27 @@ mod tests {
         }
     }
 
+    /// The number `n` and the time of each event of a file, `None` for no
+    /// usable time.
+    fn times(source: &str) -> Vec<(i64, Option<i64>)> {
+        let events = EventFileParser::parse(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        let read: Vec<_> = events
+            .iter()
+            .map(|t| (t.event.get_int("n").unwrap(), t.event.time_millis()))
+            .collect();
+        // One event at a time gives the same ones.
+        let mut one_by_one = StreamingEventReader::new(source.as_bytes());
+        let again: Vec<Event> = one_by_one.by_ref().map(Result::unwrap).collect();
+        let events: Vec<Event> = events.into_iter().map(|t| t.event).collect();
+        assert_eq!(format!("{again:?}"), format!("{events:?}"));
+        assert_eq!(one_by_one.events_read(), events.len());
+        read
+    }
+
     /// The clock of a file: each event with its number and its time, one line
     /// after the other.
     #[test]
     fn a_line_without_a_time_is_at_the_time_of_the_last_one() {
-        /// The number and the time of each event, `None` for no usable time.
-        fn times(source: &str) -> Vec<(i64, Option<i64>)> {
-            let events = EventFileParser::parse(source).unwrap_or_else(|e| panic!("{source}: {e}"));
-            let read: Vec<_> = events
-                .iter()
-                .map(|t| (t.event.get_int("n").unwrap(), t.event.time_millis()))
-                .collect();
-            // One event at a time gives the same ones.
-            let mut one_by_one = StreamingEventReader::new(source.as_bytes());
-            let again: Vec<Event> = one_by_one.by_ref().map(Result::unwrap).collect();
-            let events: Vec<Event> = events.into_iter().map(|t| t.event).collect();
-            assert_eq!(format!("{again:?}"), format!("{events:?}"));
-            assert_eq!(one_by_one.events_read(), events.len());
-            read
-        }
         let at = |n: i64, ms: i64| (n, Some(ms));
 
         // The epoch, until a line has a time.
@@ -1239,6 +1235,39 @@ mod tests {
         assert_eq!(times(source), [at(1, 2000), (2, None), at(3, 2000)]);
         let events = EventFileParser::parse(source).unwrap();
         assert_eq!(events[1].event.timestamp.timestamp_millis(), 2000);
+    }
+
+    /// After an `@` time outside the range of the clocks, an event with a
+    /// good time of its own puts the file's clock there: it has a time, and
+    /// so has the line after it.
+    #[test]
+    fn a_time_of_its_own_ends_a_time_out_of_range() {
+        for (second, third) in [
+            ("A { n: 2, ts: 1000 }", "A { n: 3 }"),
+            (r#"{"type": "A", "n": 2, "ts": 1000}"#, "A { n: 3 }"),
+            ("A { n: 2, ts: 1000 }", r#"{"type": "A", "n": 3}"#),
+        ] {
+            assert_eq!(
+                times(&format!("@9223372036855 A {{ n: 1 }}\n{second}\n{third}\n")),
+                [(1, None), (2, Some(1000)), (3, Some(1000))],
+                "{second} {third}"
+            );
+        }
+    }
+
+    /// An event that an `@` or a `BATCH` times has that time, and not the
+    /// mark of having none, though the file writes it.
+    #[test]
+    fn a_mark_of_no_time_goes_where_the_file_gives_one() {
+        for event in [
+            "A { n: 1, @time_unreadable: true }",
+            r#"{"type": "A", "n": 1, "@time_unreadable": true}"#,
+        ] {
+            assert_eq!(times(event), [(1, None)]);
+            for timed in [format!("@5s {event}"), format!("BATCH 5000\n{event}")] {
+                assert_eq!(times(&timed), [(1, Some(5000))], "{timed}");
+            }
+        }
     }
 
     /// The player waits for the `@` and the `BATCH` of a file, not for the
