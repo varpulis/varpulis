@@ -1,19 +1,22 @@
 name: Free disk space
 description: >
-  Reclaim disk on GitHub-hosted ubuntu-latest runners before a heavy build.
-  The runner ships with only ~14 GB free on /, which the full-workspace
-  all-targets build plus nextest/coverage test binaries can exhaust
-  ("No space left on device"). This deletes preinstalled language toolchains
-  that a Rust build never uses (~20-25 GB). Self-contained — no third-party
-  action, so nothing new enters the supply chain.
+  Make room on a GitHub-hosted ubuntu-latest runner for a heavy build. Where
+  less than 40 GB are free on /, this deletes preinstalled language toolchains
+  that a Rust build never uses: about 28 GB, in two minutes. A runner that
+  comes with the room does nothing. Self-contained: no third-party action, so
+  nothing new enters the supply chain.
 runs:
   using: composite
   steps:
     - name: Free disk space
       shell: bash
       run: |
-        echo "Disk before cleanup:"
         df -h /
+        free=$(df --output=avail --block-size=1G / | tail -n 1)
+        if [ "$free" -ge 40 ]; then
+          echo "$free GB free: nothing to delete"
+          exit 0
+        fi
         # Toolchains that are definitively unused by this Rust workspace.
         # `|| true` so a missing path on a future runner image is not fatal.
         sudo rm -rf \
@@ -28,5 +31,4 @@ runs:
           /usr/share/swift \
           /usr/local/share/chromium \
           /usr/local/lib/node_modules || true
-        echo "Disk after cleanup:"
         df -h /

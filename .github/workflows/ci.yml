@@ -81,6 +81,14 @@ jobs:
     needs: [gate]
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # The model and differential tests run thousands of programs each. This
+      # job builds the workspace's crates lightly optimised and without debug
+      # information; debug assertions and overflow checks stay on. The MSRV
+      # and the cross-platform jobs run the same tests as a plain `cargo test`
+      # builds them.
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/free-disk-space
@@ -164,8 +172,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install cargo-deny
-        run: cargo install cargo-deny --locked --version 0.18.6
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.18.6
       - name: Run verify.sh (deny only)
         run: bash scripts/verify.sh
         env:
@@ -184,8 +193,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
       - name: Run verify.sh (audit only)
         run: bash scripts/verify.sh
         env:
@@ -204,8 +214,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install cargo-machete
-        run: cargo install cargo-machete --locked --version 0.9.2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-machete@0.9.2
       - run: cargo machete
 
   engine-runtime-free:
@@ -267,9 +278,9 @@ jobs:
     needs: [gate]
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    # PR-only: needs the PR base commit as its semver baseline. Stays on the
-    # fast path because it is the cheapest place to catch an accidental public
-    # API break, and it is scoped to the three externally-consumed crates.
+    # PR-only: a PR's public API is compared with that of its base. Stays on
+    # the fast path because it is the cheapest place to catch an accidental
+    # public API break.
     if: github.event_name == 'pull_request'
     steps:
       - uses: actions/checkout@v7
@@ -279,25 +290,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: semver
-      # semver-checks rustdoc-builds both sides with --all-features. This
-      # side no longer reaches rdkafka-sys or pulsar — the connectors are
-      # gone (ADR-008) — but the BASELINE still does, and a baseline that
-      # cannot build is a job that passes without comparing anything. These
-      # headers stay until no reachable baseline carries the connectors.
-      - name: Install connector system dependencies (for the baseline)
-        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libssl-dev protobuf-compiler zlib1g-dev
-      - name: Install cargo-semver-checks
-        run: cargo install cargo-semver-checks --locked
-      # Scoped to the crates external consumers depend on: the engine
-      # surface (core/runtime/parser). The internal crates a --workspace
-      # pass would add are not a public contract.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+      # Scoped to the crates external consumers depend on: the engine a host
+      # embeds, and the three it is made of. The internal crates a --workspace
+      # pass would add are not a public contract. The commit checked out is
+      # the merge of the PR into its base, and its first parent is that base:
+      # a PR answers for its own changes, not for what was merged since it
+      # was opened.
       - name: Check semver compliance
         run: >-
           cargo semver-checks
           --package varpulis-core
           --package varpulis-runtime
           --package varpulis-parser
-          --baseline-rev ${{ github.event.pull_request.base.sha }}
+          --package varpulis-engine
+          --baseline-rev "$(git rev-parse HEAD^1)"
 
   feature-matrix:
     name: Feature Matrix
