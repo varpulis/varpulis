@@ -413,17 +413,17 @@ Sessions { user: 2 }
 
 example: stream Unconfirmed = UnconfirmedOrder
 says: Negation: "Orders o1 at 10:00 and o2 at 10:05, a confirmation for o2
-  at 10:10, then another order at 11:30: the alert for o1 comes out [...],
-  nothing comes out for o2, and nothing for the 11:30 order either, whose
-  hour has not passed when the input ends." 10:00 is @0m. Not timed: when
-  the o1 alert comes is where this page and operators.md differ.
+  at 10:10, another order at 11:30, then its confirmation at 11:31: the
+  alert for o1 comes out with that 11:31 event, and nothing comes out for
+  the two others." 10:00 is @0m.
 events:
 @0m OrderPlaced { order_id: 1 }
 @5m OrderPlaced { order_id: 2 }
 @10m OrderConfirmed { order_id: 2 }
 @90m OrderPlaced { order_id: 3 }
-expect:
-Unconfirmed { order: 1 }
+@91m OrderConfirmed { order_id: 3 }
+=> Unconfirmed { order: 1 }
+end
 
 example: stream Unconfirmed = UnconfirmedOrder
 says: operators.md, Absence: "It waits for the clock of the type that can

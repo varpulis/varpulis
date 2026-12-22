@@ -1343,11 +1343,12 @@ fn an_absence_has_a_within() {
         ],
     );
     once(&absence(""));
-    // The third is past the second of the first.
+    // The `D` comes past the second of the first `A`, and within that of the
+    // other.
     let later: Events<'_> = &[
         ("A", r#""v": 5.0"#),
         ("A", r#""v": 6.0"#),
-        ("A", r#""v": 7.0"#),
+        ("D", r#""v": 7.0"#),
     ];
     let bounded = absence(" within 1s");
     assert!(warnings(&bounded).is_empty(), "{:?}", warnings(&bounded));

@@ -1,10 +1,11 @@
 //! At the end of a bounded input, the results of one instant come in the
 //! order the clock gives them: one close after another, the one due first
-//! before the others, upstream first among those due together, and what a
-//! close gives breadth first through the streams below it. So what the end
-//! of the input closes gives the same as what a later event closes, in the
-//! same order, whatever the streams are called and whatever else the program
-//! holds. (The waits the end completes are in `end_of_input_waits.rs`.)
+//! before the others, among those due together upstream first, then as the
+//! program declares the streams, and what a close gives breadth first through
+//! the streams below it. So what the end of the input closes gives the same
+//! as what a later event closes, in the same order, whatever the streams are
+//! called and whatever else the program holds. (The waits the end completes
+//! are in `end_of_input_waits.rs`.)
 
 use chrono::{DateTime, TimeZone, Utc};
 use varpulis_runtime::{Engine, Event};
@@ -269,8 +270,8 @@ stream {name} = Both
 
 /// The batch of 0 to 10 s, held open, completes a match with the sale read
 /// at 35 s, when a session ends too. The match comes from the close due at
-/// 10 s: it comes before what the close due at 35 s gives, whichever of the
-/// two streams comes first by name.
+/// 10 s: it comes before what the close due at 35 s gives, whatever the
+/// names of the two streams.
 #[test]
 fn a_result_dated_later_than_its_close_comes_before_what_closes_at_its_time() {
     for s in ["B1", "S"] {
@@ -343,28 +344,26 @@ fn pairs_of(src: &str, input: &[Event]) -> Vec<Vec<String>> {
 }
 
 /// A window without an `.aggregate()` passes each batch on at the batch's
-/// time, once it ends: after what closed at that time, whatever the names of
-/// the streams. A count window passes them on as it reads the batch that
-/// fills it: among what closes then, the streams come in close order.
+/// time, once it ends: after what closed at that time, wherever the streams
+/// are declared. A count window passes them on as it reads the batch that
+/// fills it: among what closes then, the streams come as they are declared,
+/// whatever their names.
 #[test]
 fn what_a_window_passes_on_comes_after_what_closed_at_its_time() {
     let (a, b) = (r#"P@9999ms x="a" y="a""#, r#"P@29999ms x="b" y="b""#);
-    for ([w, c, other], counted) in [
-        (["W", "C", "B"], &[a][..]),
-        (["W", "C", "Z"], &[a, b]),
-        (["K", "M", "L"], &[a, b]),
-    ] {
-        for (size, wanted) in [("100s", &[a, b][..]), ("2", counted)] {
-            let src = [
-                TYPES,
-                &window(w, "A", 10),
-                &format!("stream {c} = {w}\n    .window({size})\n    .emit(g: g, n: n)\n\n"),
-                &window(other, "A", 10),
-                &pair("P", other, c),
-            ]
-            .concat();
-            for got in pairs_of(&src, &[sale("a", 0), sale("b", 20)]) {
-                assert_eq!(got, wanted, "{src}");
+    for [w, other] in [["W", "K"], ["K", "W"]] {
+        for (other_first, counted) in [(false, &[a][..]), (true, &[a, b])] {
+            for (size, wanted) in [("100s", &[a, b][..]), ("2", counted)] {
+                let passed_on =
+                    format!("stream C = {w}\n    .window({size})\n    .emit(g: g, n: n)\n\n");
+                let mut windows = [window(w, "A", 10) + &passed_on, window(other, "A", 10)];
+                if other_first {
+                    windows.reverse();
+                }
+                let src = [TYPES, &windows.concat(), &pair("P", other, "C")].concat();
+                for got in pairs_of(&src, &[sale("a", 0), sale("b", 20)]) {
+                    assert_eq!(got, wanted, "{src}");
+                }
             }
         }
     }
@@ -373,19 +372,22 @@ fn what_a_window_passes_on_comes_after_what_closed_at_its_time() {
 /// The batches of three groups each start a wait, whose deadline the clock
 /// has passed when the pattern reads the next. The three matches come
 /// together at that deadline: all before the batches that close then, or all
-/// after them, as the streams close, and all before what the stream below
-/// makes of them.
+/// after them, as the program declares the streams, and all before what the
+/// stream below makes of them.
 #[test]
 fn waits_that_a_read_completes_come_together_at_their_deadline() {
-    for ([c, z], waits_first) in [(["C", "Z"], false), (["Y", "B"], true)] {
-        let program = [
-            TYPES,
-            &held("W", "A", 10),
-            &wait(c, "W", 10),
-            &held(z, "A", 20),
-            &copy("X", c),
-        ]
-        .concat();
+    for ([c, z], waits_first) in [
+        (["C", "Z"], false),
+        (["C", "Z"], true),
+        (["Y", "B"], false),
+        (["Y", "B"], true),
+    ] {
+        let mut closes = [wait(c, "W", 10), held(z, "A", 20)];
+        if !waits_first {
+            closes.reverse();
+        }
+        let closes = closes.concat();
+        let program = [TYPES, &held("W", "A", 10), &closes, &copy("X", c)].concat();
         let input = [
             quiet(0),
             sale("a", 0),

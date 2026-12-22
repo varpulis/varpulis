@@ -1,15 +1,12 @@
 //! A pass of several streams closes each on the close times it has at its
 //! turn.
 //!
-//! No clock moves in a pass: a pass reads the clocks of the types feeding
-//! its streams once, as it starts, and the next pass reads them again,
-//! wherever the input, the idle clock or a restore has taken them since.
-//! What does move in a pass is what a pattern waits for: a pattern that
-//! has not read a type that holds its waits back holds them all, and the
-//! first result of that type the pass gives it releases them there. Once a
-//! pattern has read every such type it has until a restore takes it back
-//! to before it read one. A pass holds what it gives the patterns from its
-//! first close that runs something, a window's or a pattern's.
+//! No clock of an input type moves in a pass: a pass reads the clocks of the
+//! types feeding its streams once, as it starts, and the next pass reads
+//! them again, wherever the input, the idle clock or a restore has taken
+//! them since. What does move in a pass is the clock of an absence below
+//! another one: it waits for the earliest deadline of the one above, until
+//! the pass has given its match.
 
 use chrono::{DateTime, Utc};
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
@@ -136,9 +133,8 @@ fn each_pass_of_several_streams_closes_on_the_clock_its_event_moved() {
 }
 
 /// `G` waits 25 s after each result of `Y` for a result of `X` in its
-/// group, and `X` holds those waits back until `G` has read it. Every clock
-/// is held back ten minutes.
-const FIRST_READ: &str = "stream X = A
+/// group. Every clock is held back ten minutes.
+const TWO_ABOVE: &str = "stream X = A
     .watermark(out_of_order: 10m)
     .window(1m)
     .aggregate(g: last(g), n: count())
@@ -161,61 +157,57 @@ stream Q = G
 
 /// `A` every five seconds for two and a half minutes, then once at 2,000 s,
 /// which closes every window in one pass.
-fn first_read_input() -> Vec<Event> {
+fn two_above_input() -> Vec<Event> {
     let mut input: Vec<Event> = (0..30).map(|i| ev("A", 1 + i * 5)).collect();
     input.push(ev("A", 2000));
     input
 }
 
 /// What the pass of the event at 2,000 s gives first: the windows of `Y`
-/// up to 61 s start waits; the first result of `X`, at 61 s, is the first
-/// `G` reads, and from it on the waits whose ends the clocks have passed
-/// are due. Their matches, at 36 s, 46 s and 56 s, come right after it,
-/// before the windows of `Y` that close later; the waits that end after
-/// 61 s end there, which that result cancels.
-const RELEASED: [&str; 11] = [
+/// and the waits their results start, each at its time. The first result of
+/// `X`, at 61 s, cancels the waits that end after it. It comes before the one
+/// `Y` gives at that instant, as the program declares them.
+const IN_ORDER: [&str; 11] = [
     "Y@10999999999 g=\"k\" n=2",
     "Y@20999999999 g=\"k\" n=2",
     "Y@30999999999 g=\"k\" n=2",
-    "Y@40999999999 g=\"k\" n=2",
-    "Y@50999999999 g=\"k\" n=2",
-    "Y@60999999999 g=\"k\" n=2",
-    "X@60999999999 g=\"k\" n=12",
     "Q@35999999999 g=\"k\" n=2",
+    "Y@40999999999 g=\"k\" n=2",
     "Q@45999999999 g=\"k\" n=2",
+    "Y@50999999999 g=\"k\" n=2",
     "Q@55999999999 g=\"k\" n=2",
+    "X@60999999999 g=\"k\" n=12",
+    "Y@60999999999 g=\"k\" n=2",
     "Y@70999999999 g=\"k\" n=2",
 ];
 
-/// The first result of a type that holds a pattern's waits back, given in
-/// the middle of a pass, releases them there: the pass works out again
-/// when the pattern below it has something due, and gives the matches
-/// right after that result, one event at a time and in one batch.
+/// The waits below two windows end at their deadlines, between the closes
+/// of those windows, before `X` has given anything: what feeds it has been
+/// read past them. One event at a time and in one batch.
 #[test]
-fn waits_a_first_result_releases_in_the_middle_of_a_pass_complete_right_after_it() {
-    let src = format!("{A}{FIRST_READ}");
-    let input = first_read_input();
+fn the_waits_below_two_windows_end_between_their_closes() {
+    let src = format!("{A}{TWO_ABOVE}");
+    let input = two_above_input();
     for feed in FEEDS {
         let calls = run_sync(&src, &input, feed);
         let pass = &calls[calls.len() - 2];
         let got = of(pass, &["X", "Y", "Q"]);
-        assert_eq!(got[..RELEASED.len()], RELEASED, "{feed:?}: {got:?}");
+        assert_eq!(got[..IN_ORDER.len()], IN_ORDER, "{feed:?}: {got:?}");
     }
 }
 
-/// A snapshot taken before `G` read `X`, restored into the engine that has
-/// read it since, takes `G` back to waiting for `X`: the pass of the event
-/// at 2,000 s, fed again, gives what it gives with no restore, the matches
-/// right after the first result of `X`; and so does the end of the input.
-/// The same snapshot restored into a fresh engine gives the same.
+/// A snapshot taken before the event at 2,000 s, restored into the engine
+/// that has read it since, takes the clocks back: the pass of that event,
+/// fed again, gives what it gives with no restore, and so does the end of
+/// the input. The same snapshot restored into a fresh engine gives the same.
 #[test]
-fn a_restore_to_before_a_pattern_read_a_type_holds_its_waits_back_again() {
-    let src = format!("{A}{FIRST_READ}");
-    let input = first_read_input();
+fn a_restore_to_before_a_pass_gives_it_again() {
+    let src = format!("{A}{TWO_ABOVE}");
+    let input = two_above_input();
     let (before, jump) = input.split_at(input.len() - 1);
     let wanted = shown_calls(&run_sync(&src, &input, Feed::Each), &["X", "Y", "Q"]);
     let wanted = &wanted[wanted.len() - 2..];
-    assert_eq!(wanted[0][..RELEASED.len()], RELEASED);
+    assert_eq!(wanted[0][..IN_ORDER.len()], IN_ORDER);
 
     let mut engine = Engine::new_sync();
     load(&mut engine, &src);
@@ -224,7 +216,7 @@ fn a_restore_to_before_a_pattern_read_a_type_holds_its_waits_back_again() {
     }
     let bytes = serialize(&engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
     let passed = engine.process_batch_sync_collect(jump.to_vec()).unwrap();
-    assert_eq!(of(&passed, &["X", "Y", "Q"])[..RELEASED.len()], RELEASED);
+    assert_eq!(of(&passed, &["X", "Y", "Q"])[..IN_ORDER.len()], IN_ORDER);
     let mut fresh = Engine::new_sync();
     load(&mut fresh, &src);
     for (how, engine) in [("rolled back", &mut engine), ("fresh", &mut fresh)] {
@@ -241,9 +233,8 @@ fn a_restore_to_before_a_pattern_read_a_type_holds_its_waits_back_again() {
     }
 }
 
-/// `X`, a window over `A`, holds every wait of `G` until its first result,
-/// which reaches the pattern past all of them; `Q` takes the matches by
-/// group.
+/// `G` waits five seconds after each `B` for a result of `X`, a window over
+/// `A`; `Q` takes the matches by group.
 const ENDED_TOGETHER: &str = "event A:
     u: str
     g: str
@@ -267,34 +258,33 @@ stream Q = G
     .emit(u: y.u)
 ";
 
-/// Waits of two groups, whose ends take turns, then `A` at 30 s and at
-/// 100 s: the pass of the event at 100 s gives the first result of `X`,
-/// which ends every wait as it reaches `G`.
+/// `A` at 5 s, waits of two groups, whose ends take turns, then `A` at
+/// 100 s, whose pass ends them all.
 fn ended_together_input() -> Vec<Event> {
     vec![
+        ev_of("A", "z", "z", 5),
         ev_of("B", "a1", "ka", 10),
         ev_of("B", "b1", "kb", 15),
         ev_of("B", "a2", "ka", 20),
-        ev_of("A", "z", "z", 30),
         ev_of("A", "z", "z", 100),
     ]
 }
 
-/// What the pass of the event at 100 s gives: the first result of `X`,
-/// then the matches of the waits it ends, in time order, which the pass
-/// holds as `G` ends its runs group after group.
+/// What the pass of the event at 100 s gives: the matches of the waits, by
+/// their deadlines and not group after group, then the result of `X`, which
+/// ends later.
 const ENDED: [&str; 4] = [
-    "X@89999999999 g=\"z\" n=1",
     "Q@15000000000 u=\"a1\"",
     "Q@20000000000 u=\"b1\"",
     "Q@25000000000 u=\"a2\"",
+    "X@64999999999 g=\"z\" n=1",
 ];
 
-/// The first result of `X`, a window's, ends every wait of `G` in the pass
-/// that gives it: their matches come right after it, in time order, one
-/// event at a time and in one batch.
+/// The waits of several groups that one pass ends come in time order, and in
+/// time order with the window above them, one event at a time and in one
+/// batch.
 #[test]
-fn the_waits_the_first_result_of_a_window_ends_in_a_pass_come_in_time_order() {
+fn the_waits_a_pass_ends_come_in_time_order_whatever_their_group() {
     let input = ended_together_input();
     for feed in FEEDS {
         let calls = shown_calls(&run_sync(ENDED_TOGETHER, &input, feed), &["X", "Q"]);
@@ -305,11 +295,11 @@ fn the_waits_the_first_result_of_a_window_ends_in_a_pass_come_in_time_order() {
     }
 }
 
-/// `X`, the matches of `P`, holds every wait of `G` until its first result,
-/// which reaches the pattern past all of them; `Q` takes the matches by
-/// group. `P` reads `A` and `C` through `A2` and `C2`, which drop the events
-/// that only move the clocks: no event reaches `P` once its wait has begun,
-/// and a pass completes it.
+/// `G` waits five seconds after each `B` for a result of `X`, the matches of
+/// `P`; `Q` takes the matches by group. `P` reads `A` and `C` through `A2`
+/// and `C2`, which drop the events that only move the clocks. They give what
+/// they keep under their own names (`EMIT`), or only filter, and `P` reads
+/// `A` and `C` themselves.
 const PATTERN_ABOVE: &str = "event A:
     u: str
     g: str
@@ -323,10 +313,10 @@ event C:
     g: str
 
 stream A2 = A
-    .where(u == \"z\")
+    .where(u == \"z\")EMIT
 
 stream C2 = C
-    .where(u == \"x\")
+    .where(u == \"x\")EMIT
 
 pattern P =
     A2 as a
@@ -346,48 +336,52 @@ stream Q = G
     .emit(u: y.u)
 ";
 
-/// `C` in a group of its own, which `P` reads first; waits of `G` in two
-/// groups, whose ends take turns; `A` at 30 s, which starts the wait of
-/// `P`; then `C` and `A` at 100 s, which `P` does not read and which move
-/// the clocks past the end of that wait.
+/// `A` at 8 s, which starts the wait of `P`, up to 68 s; waits of `G` in
+/// three groups, two of which begin around that end; then `A` and `C` at
+/// 100 s, which `P` does not read and which move the clocks past them all.
 fn pattern_above_input() -> Vec<Event> {
     vec![
         ev_of("C", "x", "zx", 5),
+        ev_of("A", "z", "z", 8),
         ev_of("B", "a1", "ka", 10),
         ev_of("B", "b1", "kb", 15),
         ev_of("B", "a2", "ka", 20),
-        ev_of("C", "c", "zc", 30),
-        ev_of("A", "z", "z", 30),
-        ev_of("C", "c", "zc", 100),
+        ev_of("B", "z1", "z", 66),
+        ev_of("B", "b2", "kb", 70),
         ev_of("A", "s", "zs", 100),
+        ev_of("C", "c", "zc", 100),
     ]
 }
 
-/// What the pass of the event at 100 s gives: the match of `P`, the first
-/// result of `X`, then the matches of the waits of `G` it ends, in time
-/// order.
-const PATTERN_ENDED: [&str; 4] = [
-    "X@90000000000 g=\"z\"",
+/// What the pass of the last event gives: the matches of the waits of `G`
+/// that end before the wait of `P`, then the match of `P`, which cancels the
+/// wait of its group, then the match of the wait that ends after it.
+const PATTERN_ENDED: [&str; 5] = [
     "Q@15000000000 u=\"a1\"",
     "Q@20000000000 u=\"b1\"",
     "Q@25000000000 u=\"a2\"",
+    "X@68000000000 g=\"z\"",
+    "Q@75000000000 u=\"b2\"",
 ];
 
-/// A pass whose first close that runs something completes a pattern's wait
-/// holds from there what it gives the patterns below: the first result of
-/// `X` ends every wait of `G`, and their matches come right after it, in
-/// time order, one event at a time and in one batch.
+/// The waits below an absence end at their deadlines as the pass goes, none
+/// past the earliest deadline of the absence above before it has given its
+/// match, which cancels the wait it falls in. One event at a time and in one
+/// batch.
 #[test]
-fn the_waits_the_first_match_of_a_pattern_ends_in_a_pass_come_in_time_order() {
+fn the_waits_below_an_absence_end_around_its_match_in_time_order() {
     let input = pattern_above_input();
-    for feed in FEEDS {
-        let calls = run_sync(PATTERN_ABOVE, &input, feed);
-        let shown = shown_calls(&calls, &["X", "Q"]);
-        let (pass, rest) = shown[..shown.len() - 1].split_last().unwrap();
-        assert_eq!(pass, &PATTERN_ENDED, "{feed:?}: {shown:?}");
-        assert!(
-            rest.iter().chain(shown.last()).all(Vec::is_empty),
-            "{feed:?}: {shown:?}"
-        );
+    for emit in ["\n    .emit(g: g)", ""] {
+        let src = PATTERN_ABOVE.replace("EMIT", emit);
+        for feed in FEEDS {
+            let calls = run_sync(&src, &input, feed);
+            let shown = shown_calls(&calls, &["X", "Q"]);
+            let (pass, rest) = shown[..shown.len() - 1].split_last().unwrap();
+            assert_eq!(pass, &PATTERN_ENDED, "{emit} {feed:?}: {shown:?}");
+            assert!(
+                rest.iter().chain(shown.last()).all(Vec::is_empty),
+                "{emit} {feed:?}: {shown:?}"
+            );
+        }
     }
 }
