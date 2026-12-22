@@ -2513,35 +2513,9 @@ impl SaseEngine {
             .any(|n| n.event_type == event_type)
     }
 
-    /// Expose the compiled NFA for PMC construction (pattern forecasting).
+    /// The NFA the pattern compiled to.
     pub fn nfa(&self) -> &Nfa {
         &self.nfa
-    }
-
-    /// Get lightweight snapshots of active partial match runs.
-    /// Used by PST forecasting to assess current pattern progress.
-    pub fn active_run_snapshots(&self) -> Vec<super::types::RunSnapshot> {
-        let mut snapshots = Vec::new();
-        for run in self.runs.iter().chain(self.parked_runs()) {
-            snapshots.push(super::types::RunSnapshot {
-                current_state: run.current_state,
-                started_at_ns: run
-                    .event_time_started_at
-                    .map_or(0, varpulis_core::time_range::nanos),
-            });
-        }
-        // Also include partitioned runs
-        for partition in self.partitioned_runs.values() {
-            for run in partition.all_runs() {
-                snapshots.push(super::types::RunSnapshot {
-                    current_state: run.current_state,
-                    started_at_ns: run
-                        .event_time_started_at
-                        .map_or(0, varpulis_core::time_range::nanos),
-                });
-            }
-        }
-        snapshots
     }
 
     /// Enable SASEXT partition optimization

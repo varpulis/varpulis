@@ -28,7 +28,6 @@ mod at_load;
 mod differential;
 mod doc_examples;
 mod engine;
-mod forecast;
 mod gen;
 mod metamorphic;
 mod model;

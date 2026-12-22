@@ -257,16 +257,6 @@ stream S = A
         false,
     ),
     (
-        "forecast",
-        "stream S = A as a
-    -> B where u == a.u as b
-    .within(5m)
-    .forecast(confidence: 0.0, horizon: 1h, warmup: 1)
-    {EMIT}(u: u, n: 1, v: 0)
-",
-        false,
-    ),
-    (
         "filter",
         "stream S = A
     .where(v > 0)

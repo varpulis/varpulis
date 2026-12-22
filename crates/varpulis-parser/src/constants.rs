@@ -19,9 +19,9 @@
 //!
 //! The same holds in a function's body, in the branches of a merge, in a
 //! join's `on`, and in every operator (`.select()`, `.pattern()`, `.fork()`
-//! paths, `.forecast()`, ...). A function's parameters and the names its body
-//! assigns are its own; a merge branch's and a join source's name are the
-//! stream's. These read the constant's name as a field before, so
+//! paths, ...). A function's parameters and the names its body assigns are its
+//! own; a merge branch's and a join source's name are the stream's. These read
+//! the constant's name as a field before, so
 //! `fn f(v) return v + T` had no value, and a merge branch `.where(x > T)`
 //! dropped every event.
 
@@ -640,15 +640,6 @@ fn stream_op(op: StreamOp, sub: &Substitution, bound: &HashSet<String>) -> Strea
                 })
                 .collect(),
         ),
-        StreamOp::Forecast(spec) => StreamOp::Forecast(ForecastSpec {
-            confidence: spec.confidence.map(e),
-            horizon: spec.horizon.map(e),
-            warmup: spec.warmup.map(e),
-            max_depth: spec.max_depth.map(e),
-            hawkes: spec.hawkes.map(e),
-            conformal: spec.conformal.map(e),
-            mode: spec.mode.map(e),
-        }),
         StreamOp::Enrich(spec) => StreamOp::Enrich(EnrichSpec {
             connector_name: spec.connector_name,
             key_expr: Box::new(e(*spec.key_expr)),
@@ -666,6 +657,7 @@ fn stream_op(op: StreamOp, sub: &Substitution, bound: &HashSet<String>) -> Strea
         | StreamOp::First
         | StreamOp::Context(_)
         | StreamOp::Score(_)
+        | StreamOp::Forecast
         | StreamOp::SelectionMode(_)
         | StreamOp::EmissionMode(_)) => other,
     }

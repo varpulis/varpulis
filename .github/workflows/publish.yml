@@ -14,7 +14,6 @@ on:
           - all
           - varpulis-core
           - varpulis-zdd
-          - varpulis-pst
           - varpulis-parser
           - varpulis-simd
           - varpulis-hamlet
@@ -85,7 +84,6 @@ jobs:
           CRATES=(
             "varpulis-core"
             "varpulis-zdd"
-            "varpulis-pst"
             "varpulis-parser"
             "varpulis-simd"
             "varpulis-hamlet"

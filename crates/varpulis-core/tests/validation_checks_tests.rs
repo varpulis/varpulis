@@ -3,7 +3,7 @@
 //! Each test constructs a VPL program string, parses it, and runs validation
 //! to verify that the correct diagnostic codes are emitted.
 
-use varpulis_core::validate::{validate, Severity};
+use varpulis_core::validate::{diagnostic_position, validate, Severity};
 use varpulis_parser::parse;
 
 // =============================================================================
@@ -813,6 +813,155 @@ fn e090_all_not_implemented() {
     );
 }
 
+/// Programs whose operators are written one a line, between them every
+/// operator that runs: on a stream that filters and windows, on a sequence,
+/// on a named pattern, on a join, on a merge, on a timer, after a
+/// `.process()` and after a matcher.
+const ONE_OPERATOR_A_LINE: [&str; 8] = [
+    r#"connector Out = console()
+
+stream S = A
+    .watermark(out_of_order: 1s)
+    .allowed_lateness(1s)
+    .partition_by(k)
+    .where(x > 0)
+    .print(x)
+    .log(message: "read")
+    .window(1m)
+    .aggregate(k: last(k), n: count(), s: sum(x))
+    .having(n > 1)
+    .where(s > 2)
+    .select(k: k, n: n)
+    .emit(k: k, n: n)
+    .print("sent", n)
+    .log(message: "sent")
+    .alert(message: "{k}: {n}")
+    .to(Out)
+"#,
+    r"stream S = A as a
+    -> B where k == a.k as b
+    -> all C where k == a.k as c
+    .within(10m)
+    .not(D where k == a.k)
+    .partition_by(k)
+    .stnm()
+    .longest()
+    .where(b.x > a.x)
+    .emit(k: a.k, n: count(c))
+",
+    r"pattern P = A as a -> B where k == a.k as b within 10m
+
+stream S = P
+    .where(b.x > 1)
+    .emit(k: a.k)
+",
+    r"stream J = join(A, B)
+    .on(A.k == B.k)
+    .window(1m)
+    .where(A.x > 0)
+    .select(k: A.k, x: B.x)
+    .emit(k: k, x: x)
+",
+    r"stream M = merge(stream M1 = A, stream M2 = B)
+    .where(x > 0)
+    .emit(k: k)
+",
+    r#"stream T = timer(5s)
+    .emit(kind: "beat")
+"#,
+    r"fn tag(k: str, x: int):
+    emit Tagged(k: k, x: x)
+
+stream S = A
+    .process(tag(k, x))
+    .where(x > 0)
+    .emit(k: k)
+",
+    r"stream S = A
+    .window(5)
+    .pattern(burst: events => len(events) > 2)
+    .emit(k: k)
+",
+];
+
+/// `.forecast()` is refused at its line (E090), after each operator and
+/// before each, and that is all that is said of it: the rest of the program
+/// is checked as if it were not there.
+#[test]
+fn e090_forecast_is_refused_alone_wherever_it_stands() {
+    // Each diagnostic: its line, its code and what it says.
+    let said = |vpl: &str| -> Vec<(usize, Option<&'static str>, String)> {
+        let program = parse(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+        validate(vpl, &program)
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let (line, _) = diagnostic_position(vpl, d.span.start);
+                (line, d.code, d.message.clone())
+            })
+            .collect()
+    };
+    let types = ["A", "B", "C", "D"]
+        .map(|name| format!("event {name}:\n    k: str\n    x: int\n\n"))
+        .concat();
+    let mut places = 0;
+    let mut failures = Vec::new();
+    for body in ONE_OPERATOR_A_LINE {
+        let vpl = format!("{types}{body}");
+        let without = said(&vpl);
+        assert!(
+            without.iter().all(|(_, code, _)| *code == Some("W003")),
+            "{without:?}\n{vpl}"
+        );
+        let lines: Vec<&str> = vpl.lines().collect();
+        let stream = lines
+            .iter()
+            .rposition(|line| line.starts_with("stream "))
+            .unwrap();
+        for after in stream + 1..=lines.len() {
+            let mut with = lines.clone();
+            with.insert(after, "    .forecast(confidence: 0.7, horizon: 2m)");
+            let with = with.join("\n");
+            let at = after + 1;
+            let (forecast, rest): (Vec<_>, Vec<_>) =
+                said(&with).into_iter().partition(|(line, ..)| *line == at);
+            let moved: Vec<_> = without
+                .iter()
+                .cloned()
+                .map(|(line, code, message)| (line + usize::from(line >= at), code, message))
+                .collect();
+            let refused = matches!(
+                forecast.as_slice(),
+                [(_, Some("E090"), message)] if message.starts_with(".forecast() is not available")
+            );
+            if !refused || rest != moved {
+                failures.push(format!("{forecast:?}, {rest:?} for {moved:?}\n{with}"));
+            }
+            places += 1;
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+    assert_eq!(places, 49);
+}
+
+/// A name that nothing declares is not called unknown (W035) after a
+/// `.forecast()`, which would have given it; it is before one.
+#[test]
+fn what_follows_a_forecast_may_read_its_fields() {
+    let read = |before: &str, after: &str| {
+        validate_vpl(&format!(
+            "event A:\n    x: int\n\nstream S = A\n{before}    .forecast(confidence: 0.7)\n{after}    \
+             .emit(x: x)\n"
+        ))
+    };
+    let filter = "    .where(forecast_probability > 0.8)\n";
+    let diags = read("", filter);
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(has_error(&diags, "E090"), "{diags:?}");
+    let diags = read(filter, "");
+    assert!(has_warning(&diags, "W035"), "{diags:?}");
+}
+
 #[test]
 fn e091_concurrent_unknown_param() {
     let diags = validate_vpl("event A:\n    x: int\n\nstream S = A\n    .concurrent(bogus: 4)");
@@ -975,26 +1124,6 @@ fn an_aggregate_after_a_window_loads() {
     ",
     );
     assert!(!has_code(&diags, "E093"), "Should have no E093: {diags:?}");
-}
-
-// =============================================================================
-// E094: Forecast after a window or a matcher
-// =============================================================================
-
-#[test]
-fn e094_forecast_after_a_window_or_a_matcher() {
-    let forecast = |before: &str, after: &str| {
-        validate_vpl(&format!(
-            "stream S = A as a\n    -> B as b\n    .within(1m){before}\n    .forecast(horizon: 1m){after}"
-        ))
-    };
-    let matcher = "\n    .pattern(many: events => len(events) > 2)";
-    for op in ["\n    .window(10s)", "\n    .window(2)", matcher] {
-        let diags = forecast(op, "");
-        assert!(has_error(&diags, "E094"), "Expected E094: {diags:?}");
-        let diags = forecast("", op);
-        assert!(!has_code(&diags, "E094"), "Should have no E094: {diags:?}");
-    }
 }
 
 // =============================================================================
@@ -2268,10 +2397,6 @@ fn a_join_is_keyed_as_the_engine_reads_it_or_refused() {
         (
             join("L, R", "    .on(L.k == R.k)\n    .partition_by(k)\n"),
             "`.partition_by()` on a join",
-        ),
-        (
-            join("L, R", "    .on(L.k == R.k)\n    .forecast(confidence: 0.5)\n"),
-            "`.forecast()` on a join",
         ),
         (
             join(
