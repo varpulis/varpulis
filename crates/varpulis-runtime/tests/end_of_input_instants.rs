@@ -352,7 +352,7 @@ fn generated(rng: &mut Rng) -> String {
         0 => "",
         _ => "\n    .partition_by(g)",
     };
-    for i in 0..1 + rng.below(3) {
+    for i in 0..=rng.below(3) {
         let stream = name(rng);
         let over = match i {
             0 => "A".to_string(),
@@ -421,7 +421,7 @@ stream {stream} = Both
         );
         streams.push(stream);
     }
-    for _ in 0..1 + rng.below(3) {
+    for _ in 0..=rng.below(3) {
         let stream = name(rng);
         let (first, then) = (rng.pick(&streams).clone(), rng.pick(&streams).clone());
         src += &pair(&stream, &first, &then);
