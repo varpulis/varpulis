@@ -1,10 +1,11 @@
-//! A parse that runs out of pest's call budget stops with an error.
+//! A parse that runs out of pest's call budget stops with an error, and what
+//! a construct costs is counted in the same rule calls.
 //!
 //! The call budget is what stops the parser thread. Alone in its binary:
 //! pest's limit is process-wide.
 
 use std::num::NonZeroUsize;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, Once, PoisonError};
 
 use varpulis_parser::parse;
 
@@ -16,7 +17,8 @@ static LIMIT: Mutex<()> = Mutex::new(());
 fn limited<T>(calls: usize, with: impl FnOnce() -> T) -> T {
     // The first parse of the process sets its budget: this is one, or comes
     // after it.
-    let _ = parse("");
+    static FIRST: Once = Once::new();
+    FIRST.call_once(|| assert!(parse("").is_ok()));
     pest::set_call_limit(NonZeroUsize::new(calls));
     let result = with();
     pest::set_call_limit(None);
@@ -35,30 +37,65 @@ fn a_parse_out_of_budget_stops_with_an_error() {
     assert!(parse(&source).is_ok());
 }
 
+/// The fewest rule calls that give the answer for `source`.
+fn calls(source: &str) -> usize {
+    let answered = |calls: usize| match limited(calls, || parse(source)) {
+        Ok(_) => true,
+        Err(error) => !error.to_string().contains("gave up after"),
+    };
+    let (mut short, mut enough) = (0, 1 << 10);
+    while !answered(enough) {
+        assert!(enough < 1 << 20, "{source}");
+        (short, enough) = (enough, 2 * enough);
+    }
+    while enough - short > 1 {
+        let middle = usize::midpoint(short, enough);
+        if answered(middle) {
+            enough = middle;
+        } else {
+            short = middle;
+        }
+    }
+    enough
+}
+
+/// A name that starts with a keyword is read once: one alternative more in a
+/// filter costs the same number of calls, the third as the thirtieth. (The
+/// second costs one more: it is the first of the grammar's repetition.)
+#[test]
+fn long_filters_on_keyword_like_names_parse_fast() {
+    let _one = LIMIT.lock().unwrap_or_else(PoisonError::into_inner);
+    for field in [
+        "ifName",
+        "ifIndex",
+        "ifInOctets",
+        "order_id",
+        "inbound",
+        "isUp",
+    ] {
+        let filter = |n: usize| {
+            let alternatives = vec![format!("{field} == \"v\""); n].join(" or ");
+            format!(
+                "event Port:\n    {field}: str\n\nstream S = Port\n    .where({alternatives})\n    .emit(v: {field})\n"
+            )
+        };
+        let [two, three, most, all] = [2, 3, 29, 30].map(|n| calls(&filter(n)));
+        assert_eq!(
+            all - most,
+            three - two,
+            "{field}: {two}, {three}, {most}, {all}"
+        );
+        let long = parse(&filter(30));
+        assert!(long.is_ok(), "{field}: {:?}", long.err());
+    }
+}
+
 /// Each level of a type is read once, whether the type is one or fails at
 /// its innermost level: one level more costs the same number of calls at any
 /// depth.
 #[test]
 fn a_level_of_a_type_costs_the_same_at_any_depth() {
     let _one = LIMIT.lock().unwrap_or_else(PoisonError::into_inner);
-    // The fewest calls that give the answer for `source`.
-    let calls = |source: &str| {
-        let answered = |calls: usize| match limited(calls, || parse(source)) {
-            Ok(_) => true,
-            Err(error) => !error.to_string().contains("gave up after"),
-        };
-        let (mut short, mut enough) = (0, 1 << 17);
-        assert!(answered(enough), "{source}");
-        while enough - short > 1 {
-            let middle = usize::midpoint(short, enough);
-            if answered(middle) {
-                enough = middle;
-            } else {
-                short = middle;
-            }
-        }
-        enough
-    };
     for (open, inner, close) in [
         ("Stream<", "int", ">"),
         ("Stream<", "int?", ">"),
