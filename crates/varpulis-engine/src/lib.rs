@@ -716,9 +716,23 @@ impl Program {
     /// Close every open window as if no further event will ever arrive, and
     /// return what that emits.
     ///
+    /// Every absence, and every closure that ends its pattern under
+    /// `.longest()` or `.subsets()`, completes where the latest time read of
+    /// the types feeding the pattern, or of the events and results the pattern
+    /// reads, has passed its deadline, the results this call gives included,
+    /// whatever `.watermark()` sits above or below the pattern. A wait whose
+    /// deadline is later stays open. The streams take the end one after
+    /// another, upstream first, so each reads what the streams above give it
+    /// in time order: the streams below a pattern read its matches before any
+    /// result dated after them, whatever path that result takes. What this
+    /// call returns comes in time order.
+    ///
     /// For bounded input — a replay, a fixture, a test. A live unit never
-    /// calls it: its windows close on event time as events keep coming.
-    /// Timers do not fire here: past the last event, no deadline is reached.
+    /// calls it: its windows close on event time as events keep coming. It is
+    /// the last call of an input: the windows it closes may forget what they
+    /// gave, and take an event fed after it that would have come late.
+    /// Timers do not fire here: past the last event, no timer's deadline is
+    /// reached.
     pub fn end_of_input(&mut self) -> Result<Vec<Emit>, Error> {
         self.engine.flush_end_of_input_sync()?;
         let out = self.engine.take_collected_outputs();

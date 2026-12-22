@@ -282,7 +282,10 @@ async fn one_sweep_closes_a_session_window_and_the_one_below_it() {
 /// whole budget, the streams below included, as each session the clock
 /// closes is. Under budgets too small for a result below, and under
 /// budgets that hold one session's results below and not fifty sessions',
-/// the sweep gives what the clock gives, the results it cuts included.
+/// the sweep gives what the clock gives, stream by stream, the results it
+/// cuts included: the end of the input gives the results of one instant
+/// upstream first, and a sweep each session's through the streams below
+/// before the next.
 #[tokio::test]
 async fn each_session_a_sweep_closes_has_its_whole_budget_below_its_window() {
     let src = "
@@ -321,8 +324,8 @@ stream B = S
         let clock = clock.end().await;
         let below = |out: &[String]| out.iter().filter(|r| r.starts_with("B@")).count();
         assert_eq!(
-            (&out, losses, emitted),
-            (&clock.0, clock.1, clock.2),
+            (by_stream(&out), losses, emitted),
+            (by_stream(&clock.0), clock.1, clock.2),
             "{bytes} bytes: the sweep gave {} below and cut {}, the clock {} and {}",
             below(&out),
             losses.calls_cut,

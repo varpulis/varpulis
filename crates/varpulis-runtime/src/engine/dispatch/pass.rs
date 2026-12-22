@@ -2,10 +2,9 @@
 //!
 //! A pass closes, in every stream that holds a time window or an absence,
 //! what the clocks of the types feeding it have passed: after an event, at
-//! a watermark a host gives, at an idle tick, and at the end of the input.
-//! One pass can close the windows of several streams: when one type feeds
-//! them all, when the clock jumps, when the end of the input releases a
-//! quiet type. It takes their closes in one order:
+//! a watermark a host gives, and at an idle tick. One pass can close the
+//! windows of several streams: when one type feeds them all, when the clock
+//! jumps. It takes their closes in one order:
 //!
 //! - the earliest last instant first, an absence at its deadline, the time
 //!   its match carries;
@@ -97,6 +96,10 @@
 //!
 //! The sweep of session windows (`Engine::flush_expired_sessions`) takes
 //! the sessions of several streams in the same order, by the wall clock.
+//!
+//! The end of the input takes no pass: it takes the streams one after
+//! another, upstream first, each once the streams above have given all
+//! they give at the end, and its patterns hold as in a pass (`drain`).
 
 use std::cmp::Ordering;
 

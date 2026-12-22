@@ -1113,15 +1113,16 @@ does not keep the state of a `.forecast()` (above).
 
 - When one pass closes the windows and absences of several streams, after
   an event that moves the clocks far, at a watermark a host gives
-  (`Engine::advance_external_watermark`), at an idle tick or at the end of
-  the input, it takes their closes in time order: the earliest last
-  instant first, and at one instant a stream before the streams that read
-  it. An absence takes its place at its deadline, or, when a later result
-  makes it due, right after that result. A wait that a result behind the
-  pattern's own clock starts takes its place at its deadline too, as does
-  a match that such a result completes as it reaches the pattern. What
-  each close gives reaches the streams below, and the output, before the
-  next close.
+  (`Engine::advance_external_watermark`) or at an idle tick, it takes their
+  closes in time order: the earliest last instant first, and at one instant
+  a stream before the streams that read it. An absence takes its place at
+  its deadline, or, when a later result makes it due, right after that
+  result. A wait that a result behind the pattern's own clock starts takes
+  its place at its deadline too, as does a match that such a result
+  completes as it reaches the pattern. What each close gives reaches the
+  streams below, and the output, before the next close. The end of the
+  input takes the streams one after another instead (see "the end of the
+  input completes every wait its results pass").
 - So one pass gives the results of `.aggregate()`s and the matches of
   absences in time order, but for two things that come after their time.
   The absences that a later result makes due come right after that
@@ -1135,8 +1136,10 @@ does not keep the state of a `.forecast()` (above).
   but for those two things. A result behind the clock its type has reached
   is late, and the lateness rules apply to it as to an input event.
 - The end of the input completes every absence whose deadline the latest
-  event of the types its pattern reads has passed, a wait that an event
-  behind the pattern's own clock started included.
+  time read of the types feeding its pattern, or of the events and results
+  the pattern reads, has passed, a wait that an event behind the pattern's
+  own clock started included (see "the end of the input completes every
+  wait its results pass").
 - A sweep of the wall clock (`Engine::flush_expired_sessions`) takes the
   sessions of several streams in the same order.
 - A wait that an event behind the clocks starts, and that the clocks have
@@ -1148,6 +1151,43 @@ does not keep the state of a `.forecast()` (above).
   pattern's stream reads have passed the wait's deadline; otherwise in the
   call of the next event the pattern takes, and at the end of the input at
   the latest.
+
+### Fixed: the end of the input completes every wait its results pass
+
+- At the end of a bounded input (`Engine::flush_end_of_input`,
+  `Program::end_of_input`, `varpulis simulate`), every absence, and every
+  closure that ends its pattern under `.longest()` or `.subsets()`,
+  completes once the latest time read of the types feeding its pattern, or
+  of the events and results the pattern reads, has passed its deadline.
+  Those times include the results the end of the input gives: a window it
+  closes gives a result past the deadline, of any type the pattern reads,
+  and the wait completes, dated at its deadline, before the pattern reads
+  that result. A result before the deadline that the wait forbids cancels
+  it, as on the clock, when the pattern reads it after the event that
+  starts the wait. A wait whose deadline is later stays open, and holds
+  nothing back.
+- No `.watermark()` holds that back, on the stream that reads the pattern
+  or on a stream above it: nothing comes after the end of the input.
+- At the end of the input, each stream reads its inputs in time order: it
+  reads a result only once every stream it reads, directly or through
+  others, has given everything it will give before that result's time. The
+  end takes the streams one after another, upstream first; each reads what
+  the streams above give it in time order, closing before each result what
+  it has due before that result's time, then closes what the end closes in
+  it. So the streams below a pattern read its matches before any result
+  dated after them, whatever path that result takes: the same stream, a
+  window, a filter, a `.process()`, or a type the match has nothing to do
+  with. A window below the pattern counts such a match with the results of
+  its time.
+- What the end of the input gives comes out in time order, and at one
+  instant in the order the clock gives it: one close after another, the one
+  due first before the others, upstream first among those due together, and
+  what each gives breadth first through the streams below. The streams read
+  it in that order too. What a stream sends through `.to()`, or does through
+  `.process()`, with what it reads at the end happens as it reads, stream by
+  stream, each in time order.
+- The same on both engines, fed one event at a time or in batches, and
+  after a restore.
 
 ### Fixed: a snapshot of v0.11.0 restores the runs of its patterns
 
@@ -1187,7 +1227,8 @@ does not keep the state of a `.forecast()` (above).
 - A snapshot of v0.11.0 holds no clocks. The end of the input after its
   restore raises each absence whose deadline the latest time read of the
   events the pattern's restored runs hold has passed, as it does for one
-  that the events fed since have passed.
+  that the events fed since, or the results the end of the input gives,
+  have passed.
 - A run that a snapshot of v0.11.0 holds at the step before a negated
   step waits out the absence from the restore on, as a run that takes
   that step does: it raises its alert at its deadline, and the forbidden

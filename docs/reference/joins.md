@@ -330,9 +330,10 @@ the 12 windows of each side, 9 while the input runs and 3 at its end, and
 drops none as late. Fed in batches, it gives the same: a batch gives what
 its events give one at a time, each event's windows closing before the
 next event of the batch runs. When one pass closes the windows of several
-streams, at the end of the input or after the clock jumps, it takes them in
-time order, the earliest last instant first, whatever stream holds them,
-and each result reaches the join before the next window closes. Within
+streams after the clock jumps, it takes them in time order, the earliest
+last instant first, whatever stream holds them, and each result reaches the
+join before the next window closes. At the end of the input, the join reads
+every result the streams above it give in time order. Within
 the pass, a join below two windowed streams takes their results as it
 takes the same results fed in time order after what the earlier passes
 gave it: none comes late for it behind a later result of the other stream

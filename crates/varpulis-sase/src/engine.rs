@@ -1,7 +1,7 @@
 //! SASE+ Engine
 
 use std::borrow::Borrow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -173,7 +173,7 @@ pub struct SaseEngine {
     /// In a pass, the matches the cleanup of an event completed that are
     /// dated after that event, in time order: the pass gives each at its
     /// deadline ([`Self::take_held_before`]). Empty outside a pass.
-    held: Vec<MatchResult>,
+    held: VecDeque<MatchResult>,
     /// Maximum out-of-orderness tolerance for watermark generation
     max_out_of_orderness: Duration,
     /// Maximum observed event timestamp (for watermark generation)
@@ -1166,7 +1166,7 @@ impl SaseEngine {
             watermark: None,
             behind_from: None,
             in_pass: false,
-            held: Vec::new(),
+            held: VecDeque::new(),
             max_out_of_orderness: Duration::from_secs(0),
             max_timestamp: None,
             type_clocks: FxHashMap::default(),
@@ -1692,13 +1692,13 @@ impl SaseEngine {
     /// The time of the earliest match a pass holds, `None` when it holds
     /// none.
     pub fn earliest_held(&self) -> Option<DateTime<Utc>> {
-        self.held.first().and_then(|held| held.completed_at)
+        self.held.front().and_then(|held| held.completed_at)
     }
 
     /// The time of the latest match a pass holds, `None` when it holds
     /// none.
     pub fn latest_held(&self) -> Option<DateTime<Utc>> {
-        self.held.last().and_then(|held| held.completed_at)
+        self.held.back().and_then(|held| held.completed_at)
     }
 
     /// Manually advance the watermark (useful for testing or external control)
@@ -1783,13 +1783,13 @@ impl SaseEngine {
         held
     }
 
-    /// Whether a pass of the host gives the pattern, from now on, what the
-    /// closes above it give, in time order. While it does, the cleanup an
-    /// event starts with returns what it completes in time order, and a
-    /// match it completes dated after that event is held: the host gives it
-    /// at its deadline in the pass ([`Self::take_held_before`],
-    /// [`Self::complete_through`]). A pass gives every match it holds
-    /// before it ends.
+    /// Whether a pass of the host, or the end of its input, gives the
+    /// pattern, from now on, what the closes above it give, in time order.
+    /// While it does, the cleanup an event starts with returns what it
+    /// completes in time order, and a match it completes dated after that
+    /// event is held: the host gives it at its deadline in the pass
+    /// ([`Self::take_held_before`], [`Self::complete_through`]). A pass
+    /// gives every match it holds before it ends.
     pub fn set_in_pass(&mut self, in_pass: bool) {
         debug_assert!(
             in_pass || self.held.is_empty(),

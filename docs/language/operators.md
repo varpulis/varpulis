@@ -308,17 +308,22 @@ seconds longer, so a lag within that bound still cancels.
   no `Ack` ever comes each alert is raised about a grace after its deadline.
   Without a grace (`varpulis simulate`, a replay) only events move time.
 - The end of a replayed file releases the quiet types, and those not read
-  yet, to the latest time read of the types feeding the pattern: an absence
-  whose deadline that time has passed is raised, one whose deadline is later
-  is not. Where a log stops says nothing about what came after, so an order
-  placed in the file's last four hours raises no alert, and one placed
-  earlier is raised even when no acknowledgement came after its four hours.
-  A replay with no `Ack` at all raises its alerts there, at its end.
+  yet, to the latest time read of the types feeding the pattern, or of the
+  events and results the pattern reads, those of the windows the end of the
+  file closes included, whatever `.watermark()` sits above or below the
+  pattern: an absence whose deadline that time has passed is raised, one
+  whose deadline is later is not. Where a log stops says nothing about what
+  came after, so an order placed in the file's last four hours raises no
+  alert, and one placed earlier is raised even when no acknowledgement came
+  after its four hours. A replay with no `Ack` at all raises its alerts
+  there, at its end.
 - A program restored from its snapshot keeps the absences it was waiting
   out: its acknowledgement still cancels one, its deadline still raises it.
   A snapshot of v0.11.0 holds no clock: after its restore, the end of the
-  input raises each absence whose deadline the latest time read of the
-  events its runs hold has passed.
+  input raises each absence whose deadline is passed by the latest time
+  read of the events its runs hold, or, since the restore, of the types
+  feeding the pattern or of the events and results the pattern reads,
+  those the end of the input gives included.
 
 #### Between two steps: `A -> NOT B -> C`
 
