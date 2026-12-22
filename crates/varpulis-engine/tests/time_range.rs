@@ -265,28 +265,6 @@ fn constructs() -> Vec<Construct> {
                 ),
             ],
         },
-        Construct {
-            name: "a forecast",
-            vpl: "event A:\n    k: str\nevent B:\n    k: str\nevent C:\n    k: str\n\n\
-                  stream F = A as a\n    -> B as b\n    -> C as c\n    .within(1m)\n    \
-                  .forecast(mode: \"fast\", confidence: 0.5, warmup: 1, max_depth: 3)\n    \
-                  .emit(p: forecast_probability)\n\n\
-                  stream Seen = A\n    .emit(k: k)\n",
-            timers: false,
-            kind: "A",
-            before: (0..4)
-                .flat_map(|round| {
-                    let s = round * 10;
-                    [
-                        ("A", stamped("a", &t(s))),
-                        ("B", stamped("a", &t(s + 1))),
-                        ("C", stamped("a", &t(s + 2))),
-                    ]
-                })
-                .collect(),
-            // What the forecast gives is not fixed; its sequence is.
-            after: vec![],
-        },
     ]
 }
 

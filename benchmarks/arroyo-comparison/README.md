@@ -1,8 +1,7 @@
 # Varpulis vs Arroyo — benchmark suite
 
 Reproducible head-to-head benchmark of Varpulis and Arroyo on identical
-workloads. The numbers cited in [`docs/comparisons/varpulis-vs-arroyo.md`](../../docs/comparisons/varpulis-vs-arroyo.md)
-come from this suite.
+workloads.
 
 ## Methodology
 
@@ -89,7 +88,7 @@ plus readiness-based timing brought it to 160.6k eps. See
   parallel `event_time` ISO string field. The Arroyo SQL is written
   (`scenarios/02_aggregation/arroyo.sql`); only the data generator update
   is needed.
-- **Native pattern detection workloads** (sequence, Kleene closure,
-  forecasting): Arroyo has no native implementation, so the only
+- **Native pattern detection workloads** (sequence, Kleene closure):
+  Arroyo has no native implementation, so the only
   comparison would be Varpulis's NFA vs a hand-coded Rust UDAF — that's
   not engine-vs-engine, it's "Varpulis vs UDAF effort".

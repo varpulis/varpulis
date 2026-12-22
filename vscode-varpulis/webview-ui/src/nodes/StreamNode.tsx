@@ -54,7 +54,7 @@ const renderOperation = (op: StreamOperation, index: number) => {
       value = `${op.joinType || 'inner'} on ${op.joinOn || '...'}`;
       break;
     case 'forecast':
-      value = [op.forecastConfidence, op.forecastHorizon].filter(Boolean).join(', ');
+      value = op.forecastArgs || '';
       break;
     case 'trend_aggregate':
       value = op.trendAggregations || '';

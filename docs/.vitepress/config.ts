@@ -76,7 +76,6 @@ export default defineConfig({
       { text: 'Getting Started', link: '/tutorials/getting-started' },
       { text: 'Language', link: '/language/overview' },
       { text: 'Scenarios', link: '/scenarios/' },
-      { text: 'Comparisons', link: '/comparisons/varpulis-vs-flink' },
       { text: 'GitHub', link: 'https://github.com/varpulis/varpulis' }
     ],
 
@@ -99,7 +98,6 @@ export default defineConfig({
           text: 'Advanced',
           items: [
             { text: 'Trend Aggregation', link: '/tutorials/trend-aggregation-tutorial' },
-            { text: 'Forecasting', link: '/tutorials/forecasting-tutorial' },
           ]
         },
       ],
@@ -125,7 +123,6 @@ export default defineConfig({
           text: 'Advanced Engines',
           items: [
             { text: 'Trend Aggregation', link: '/architecture/trend-aggregation' },
-            { text: 'Forecasting', link: '/architecture/forecasting' },
           ]
         },
       ],
@@ -211,19 +208,6 @@ export default defineConfig({
           text: 'Development',
           items: [
             { text: 'MSRV Policy', link: '/development/MSRV_POLICY' },
-          ]
-        },
-      ],
-
-      '/comparisons/': [
-        {
-          text: 'Comparisons',
-          items: [
-            { text: 'Varpulis vs Apache Flink', link: '/comparisons/varpulis-vs-flink' },
-            { text: 'Varpulis vs Timeplus Proton', link: '/comparisons/varpulis-vs-proton' },
-            { text: 'Varpulis vs Arroyo', link: '/comparisons/varpulis-vs-arroyo' },
-            { text: 'Varpulis vs Kafka Streams', link: '/comparisons/varpulis-vs-kafka-streams' },
-            { text: 'Varpulis vs Esper (legacy)', link: '/comparisons/varpulis-vs-esper' },
           ]
         },
       ],

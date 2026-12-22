@@ -245,7 +245,7 @@
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "lint": "eslint src --ext ts",
-    "test": "node ./out/test/runTest.js",
+    "test": "cd webview-ui && npm install && npm test",
     "build:webview": "cd webview-ui && npm install && npm run build",
     "package": "npm run build:webview && vsce package"
   },

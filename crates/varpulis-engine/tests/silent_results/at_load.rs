@@ -677,64 +677,6 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "Line 2, column 17:",
         "month 13 is not one of the 12",
     ),
-    // `.forecast()` fell back to its mode's default on a value it could not
-    // read, and dropped a name it does not know.
-    (
-        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(confidence: \"high\")\n    \
-         .emit(p: forecast_probability)\n",
-        "3:5:",
-        "`.forecast(confidence: \"high\")`: the engine does not read this value",
-    ),
-    (
-        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(confidence: 1.5)\n    \
-         .emit(p: forecast_probability)\n",
-        "3:5:",
-        "`.forecast(confidence: 1.5)`",
-    ),
-    (
-        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(horizon: 5)\n    \
-         .emit(p: forecast_probability)\n",
-        "3:5:",
-        "`.forecast(horizon: 5)`",
-    ),
-    (
-        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(mode: \"fastest\")\n    \
-         .emit(p: forecast_probability)\n",
-        "3:5:",
-        "`.forecast(mode: \"fastest\")`",
-    ),
-    (
-        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(max_depth: -1)\n    \
-         .emit(p: forecast_probability)\n",
-        "3:5:",
-        "`.forecast(max_depth: -1)`",
-    ),
-    // The forecaster allocated its context by the depth: `check` and the
-    // load aborted the process.
-    (
-        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(max_depth: 33)\n    \
-         .emit(p: forecast_probability)\n",
-        "3:5:",
-        "`.forecast(max_depth: 33)`",
-    ),
-    (
-        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(hawkes: 1)\n    \
-         .emit(p: forecast_probability)\n",
-        "3:5:",
-        "`.forecast(hawkes: 1)`",
-    ),
-    (
-        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(depth: 3)\n    \
-         .emit(p: forecast_probability)\n",
-        "Line 3, column 15:",
-        ".forecast() does not read `depth:`",
-    ),
-    (
-        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(warmup: 10, warmup: 20)\n    \
-         .emit(p: forecast_probability)\n",
-        "Line 3, column 27:",
-        ".forecast() is given `warmup:` twice",
-    ),
 ];
 
 #[test]
@@ -961,15 +903,6 @@ fn the_working_forms_of_what_pr_5_refuses_load() {
         // A sequence of input events may drop the late ones.
         "stream S = A as a -> B as b\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: b.x)\n",
         "stream S = A\n    .where(ts > @2024-02-29T23:59:59+05:30)\n    .emit(x: x)\n",
-        "const H = 2m\nstream S = A as a -> B as b\n    .within(5m)\n    \
-         .forecast(confidence: 1, horizon: H, warmup: 0, max_depth: 1, hawkes: false, \
-         conformal: true, mode: \"fast\")\n    .emit(p: forecast_probability)\n",
-        // A depth of 0 reads no context, a model of order zero; 32 is the
-        // deepest.
-        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(max_depth: 0)\n    \
-         .emit(p: forecast_probability)\n",
-        "stream S = A as a -> B as b\n    .within(5m)\n    .forecast(max_depth: 32)\n    \
-         .emit(p: forecast_probability)\n",
     ] {
         if let Err(e) = Program::compile_with(vpl, &options) {
             panic!("{e}\n{vpl}");
@@ -1021,7 +954,6 @@ fn every_operator_that_computes_is_refused_after_emit() {
         (".aggregate(n: count())", ".aggregate()"),
         (".having(p > 1)", ".having()"),
         (".process(f(p))", ".process()"),
-        (".forecast(confidence: 0.5, horizon: 1m)", ".forecast()"),
         (".pattern(burst: events => events.len() > 5)", ".pattern()"),
         (".on(A.x == B.x)", ".on()"),
         (".partition_by(k)", ".partition_by()"),
@@ -1791,6 +1723,53 @@ fn a_trend_aggregate_is_refused_and_still_reads_a_step_by_its_alias_or_type() {
             qualifier == "q",
             "{err}"
         );
+    }
+}
+
+/// `.forecast()` is refused until it is rewritten (E090), at its line, and
+/// that is all `check` and the load say of the program, whatever the
+/// arguments: none, each one it takes, a value none takes, a name it does
+/// not know, one given twice, an expression, or lines of them.
+#[test]
+fn a_forecast_is_refused_at_its_line_whatever_its_arguments() {
+    let refused = "4:5: error[E090] .forecast() is not available: it is refused until it is \
+                   rewritten\n  hint: to be warned before a pattern ends, write a stream on its \
+                   first steps: `A as a -> B as b` warns before the `C` of \
+                   `A as a -> B as b -> C as c`";
+    for args in [
+        "",
+        "mode: \"accurate\"",
+        "confidence: 0.8",
+        "horizon: 2m",
+        "warmup: 500",
+        "max_depth: 5",
+        "hawkes: false",
+        "conformal: true",
+        "mode: \"fast\", confidence: 0.8, horizon: 2m, warmup: 0, max_depth: 0, hawkes: true, \
+         conformal: false",
+        "mode: \"fastest\"",
+        "confidence: \"high\"",
+        "confidence: 1.5",
+        "horizon: 5",
+        "max_depth: -1",
+        "warmup: 9223372036854775807 + 1",
+        "depth: 3",
+        "warmup: 10, warmup: 20",
+        "0.8",
+        "nosuchfn(z.y), [x, 1, {\"k\": null}]",
+        "\n        confidence: 0.8,\n        horizon: 2m\n    ",
+    ] {
+        let vpl = format!(
+            "stream S = A as a\n    -> B as b\n    .within(5m)\n    .forecast({args})\n    \
+             .where(forecast_probability > 0.8)\n    .emit(p: forecast_probability)\n"
+        );
+        for (who, said) in [
+            ("`check`", Program::check(&vpl)),
+            ("the load", Program::compile(&vpl).map(|_| ())),
+        ] {
+            let said = said.unwrap_err().to_string();
+            assert_eq!(said, refused, "{who}:\n{vpl}");
+        }
     }
 }
 

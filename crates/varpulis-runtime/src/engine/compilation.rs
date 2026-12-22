@@ -1,8 +1,8 @@
 //! Program compilation: stream registration, operator compilation, and join key extraction.
 //!
 //! This module contains the `impl Engine` methods that compile VPL stream declarations
-//! into runtime stream definitions, including SASE+ pattern compilation, Hamlet
-//! aggregator setup, and PST forecaster construction.
+//! into runtime stream definitions, including SASE+ pattern compilation and Hamlet
+//! aggregator setup.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,8 +13,8 @@ use tracing::{debug, info, warn};
 use varpulis_core::ast::{Expr, StreamOp, StreamSource};
 
 use super::types::{
-    AlertConfig, EmitConfig, EmitExprConfig, EmitSource, FieldAggregateInfo, ForecastConfig,
-    LogConfig, MergeSource, PartitionedAggregatorState, PartitionedSlidingCountWindowState,
+    AlertConfig, EmitConfig, EmitExprConfig, EmitSource, FieldAggregateInfo, LogConfig,
+    MergeSource, PartitionedAggregatorState, PartitionedSlidingCountWindowState,
     PartitionedWindowState, PatternConfig, PrintConfig, RuntimeOp, RuntimeSource, SelectConfig,
     SourceBinding, StreamDefinition, TimerConfig, ToConfig, TrendAggregateConfig, WindowType,
 };
@@ -142,7 +142,7 @@ impl Engine {
         }
 
         // Check if we have sequence operations and build SASE+ engine
-        let (runtime_ops, mut sase_engine, sequence_event_types, hamlet_aggregator, pst_forecaster) =
+        let (runtime_ops, mut sase_engine, sequence_event_types, hamlet_aggregator) =
             self.compile_ops_with_sequences(source, completed.as_ref(), ops)?;
         // The engine knows what feeds each type the pattern reads: it gives
         // it its clock (`dispatch::PatternClock`).
@@ -426,8 +426,6 @@ impl Engine {
             event_type_to_source,
             hamlet_aggregator,
             shared_hamlet_ref: None,
-            pst_forecaster,
-            last_raw_event: None,
             filters_without_value: 0,
             calls_cut: 0,
             values_left_out: 0,
@@ -452,7 +450,6 @@ impl Engine {
             Option<SaseEngine>,
             Vec<String>,
             Option<crate::hamlet::HamletAggregator>,
-            Option<crate::pst::PatternMarkovChain>,
         ),
         super::error::EngineError,
     > {
@@ -479,10 +476,6 @@ impl Engine {
         // For Hamlet trend aggregation
         let mut trend_agg_items: Option<Vec<varpulis_core::ast::TrendAggItem>> = None;
         let mut within_expr_for_hamlet: Option<varpulis_core::ast::Expr> = None;
-
-        // For PST forecasting
-        let mut forecast_spec: Option<varpulis_core::ast::ForecastSpec> = None;
-        let mut forecast_insert_idx: Option<usize> = None;
 
         // For SASE+ explicit selection / emission mode operators
         let mut selection_mode_override: Option<varpulis_core::ast::SelectionMode> = None;
@@ -643,13 +636,6 @@ impl Engine {
                 }
                 StreamOp::TrendAggregate(items) => {
                     trend_agg_items = Some(items.clone());
-                    continue;
-                }
-                StreamOp::Forecast(spec) => {
-                    forecast_spec = Some(spec.clone());
-                    // Record current position so Forecast op is inserted here,
-                    // BEFORE any subsequent .emit()/.where() ops.
-                    forecast_insert_idx = Some(runtime_ops.len());
                     continue;
                 }
                 StreamOp::SelectionMode(mode) => {
@@ -1258,11 +1244,6 @@ impl Engine {
             );
         }
 
-        // === Forecast Mode (PST + SASE) ===
-        // If .forecast() is present, we need a sequence pattern (SASE engine)
-        // and must not have .trend_aggregate()
-        let mut pst_forecaster = None;
-
         // === Detection Mode (SASE) ===
         let sase_engine = self.compile_sase_detection(
             source,
@@ -1278,31 +1259,13 @@ impl Engine {
             sase_time,
         )?;
 
-        // === Build PST Forecaster if .forecast() specified ===
-        if let Some(spec) = forecast_spec {
-            pst_forecaster = self.compile_pst_forecaster(
-                &spec,
-                &sase_engine,
-                global_within,
-                &sequence_event_types,
-                forecast_insert_idx,
-                &mut runtime_ops,
-            )?;
-        }
-
-        Ok((
-            runtime_ops,
-            sase_engine,
-            sequence_event_types,
-            None,
-            pst_forecaster,
-        ))
+        Ok((runtime_ops, sase_engine, sequence_event_types, None))
     }
 
     /// Compile Hamlet trend aggregation mode.
     ///
     /// Builds a `HamletAggregator` and `TrendAggregateConfig` from the parsed
-    /// sequence pattern and `.trend_aggregate()` items. Returns the full 5-tuple
+    /// sequence pattern and `.trend_aggregate()` items. Returns the full 4-tuple
     /// so the caller can `return` it directly.
     #[allow(clippy::type_complexity)]
     fn compile_hamlet_mode(
@@ -1319,7 +1282,6 @@ impl Engine {
             Option<SaseEngine>,
             Vec<String>,
             Option<crate::hamlet::HamletAggregator>,
-            Option<crate::pst::PatternMarkovChain>,
         ),
         super::error::EngineError,
     > {
@@ -1552,13 +1514,7 @@ impl Engine {
             kleene_info.len()
         );
 
-        Ok((
-            runtime_ops,
-            None,
-            sequence_event_types,
-            Some(aggregator),
-            None,
-        ))
+        Ok((runtime_ops, None, sequence_event_types, Some(aggregator)))
     }
 
     /// The streams that only filter among those that a stream's `source`,
@@ -1766,215 +1722,6 @@ impl Engine {
         } else {
             Ok(None)
         }
-    }
-
-    /// Build the PST Pattern Markov Chain forecaster from a `.forecast()` spec.
-    ///
-    /// Requires that a SASE engine was already compiled (sequence pattern must exist).
-    /// Returns `Ok(Some(PatternMarkovChain))` on success, or an error if no SASE engine
-    /// is available.
-    fn compile_pst_forecaster(
-        &self,
-        spec: &varpulis_core::ast::ForecastSpec,
-        sase_engine: &Option<SaseEngine>,
-        global_within: Option<std::time::Duration>,
-        sequence_event_types: &[String],
-        forecast_insert_idx: Option<usize>,
-        runtime_ops: &mut Vec<RuntimeOp>,
-    ) -> Result<Option<crate::pst::PatternMarkovChain>, super::error::EngineError> {
-        if sase_engine.is_none() {
-            return Err(super::error::EngineError::Compilation(
-                ".forecast() requires a sequence pattern (use -> followed-by operators)".into(),
-            ));
-        }
-
-        // Each argument is read as written or the load is refused, as the
-        // validator refuses it: one the engine could not read fell back to
-        // the mode's default.
-        use varpulis_core::ast::Expr;
-        use varpulis_core::validate::args::{
-            duration_ns, literal, render, whole_number, FORECAST_MAX_DEPTH,
-        };
-        let refuse = |written: String, takes: &str| {
-            super::error::EngineError::Compilation(format!(
-                "`.forecast({written})`: the engine does not read this value; it takes {takes}"
-            ))
-        };
-        let mode_str = match &spec.mode {
-            None => None,
-            Some(Expr::Str(s)) if matches!(s.as_str(), "fast" | "balanced" | "accurate") => {
-                Some(s.as_str())
-            }
-            Some(e) => {
-                return Err(refuse(
-                    format!("mode: {}", render(e)),
-                    "\"fast\", \"balanced\" or \"accurate\"",
-                ))
-            }
-        };
-
-        // Mode presets: defaults that can be overridden by explicit params
-        let (
-            mode_confidence,
-            mode_warmup,
-            mode_max_depth,
-            mode_hawkes,
-            mode_conformal,
-            mode_adaptive,
-        ) = match mode_str {
-            Some("fast") => (0.5, 50u64, 3usize, false, false, false),
-            Some("accurate") => (0.5, 200, 5, true, true, true),
-            // "balanced" or default
-            _ => (0.5, 100, 3, true, true, true),
-        };
-
-        // Explicit params override the mode's defaults.
-        let confidence = match &spec.confidence {
-            None => mode_confidence,
-            Some(e) => match literal(e) {
-                Some(Expr::Float(f)) if (0.0..=1.0).contains(&f) => f,
-                Some(Expr::Int(n @ 0..=1)) => n as f64,
-                _ => {
-                    return Err(refuse(
-                        format!("confidence: {}", render(e)),
-                        "a probability from 0 to 1",
-                    ))
-                }
-            },
-        };
-        let horizon_ns = match &spec.horizon {
-            None => global_within.map_or(300_000_000_000, |d| d.as_nanos() as u64),
-            Some(e) => match duration_ns(e) {
-                Ok(ns) if ns > 0 => ns,
-                _ => {
-                    return Err(refuse(
-                        format!("horizon: {}", render(e)),
-                        "a duration above zero",
-                    ))
-                }
-            },
-        };
-        let whole = |name: &str, e: &Option<Expr>, takes: std::ops::RangeInclusive<i64>| match e {
-            None => Ok(None),
-            Some(e) => match literal(e) {
-                Some(Expr::Int(n)) if takes.contains(&n) => Ok(Some(n)),
-                _ => Err(refuse(
-                    format!("{name}: {}", render(e)),
-                    &whole_number(&takes),
-                )),
-            },
-        };
-        let warmup = whole("warmup", &spec.warmup, 0..=i64::MAX)?.map_or(mode_warmup, |n| n as u64);
-        // A depth of 0 reads no context: the forecast is the frequency of
-        // each next event, a model of order zero. The forecaster allocates
-        // its context by the depth, so the bound keeps it a size the engine
-        // sets.
-        let max_depth = whole("max_depth", &spec.max_depth, 0..=FORECAST_MAX_DEPTH)?
-            .map_or(mode_max_depth, |n| usize::try_from(n).unwrap_or(usize::MAX));
-        let flag = |name: &str, e: &Option<Expr>, default: bool| match e {
-            None => Ok(default),
-            Some(Expr::Bool(b)) => Ok(*b),
-            Some(e) => Err(refuse(
-                format!("{name}: {}", render(e)),
-                "`true` or `false`",
-            )),
-        };
-        let hawkes = flag("hawkes", &spec.hawkes, mode_hawkes)?;
-        let conformal = flag("conformal", &spec.conformal, mode_conformal)?;
-        let adaptive_warmup = mode_adaptive && spec.warmup.is_none();
-
-        // Build NFA transition map from SASE engine
-        let sase = sase_engine.as_ref().unwrap();
-        let nfa = sase.nfa();
-        let num_states = nfa.states.len();
-        let accept_states = nfa.accept_states.clone();
-
-        // Collect event types and build transition map
-        let pst_config = crate::pst::PSTConfig {
-            max_depth,
-            smoothing: 0.01,
-            ..Default::default()
-        };
-        let pmc_config = crate::pst::PMCConfig {
-            confidence_threshold: confidence,
-            horizon_ns,
-            warmup_events: warmup,
-            max_simulation_steps: 1000,
-            hawkes_enabled: hawkes,
-            conformal_enabled: conformal,
-            adaptive_warmup,
-            ..Default::default()
-        };
-
-        // Build NFA transitions: for each state, map symbol_id -> next_state
-        let mut nfa_transitions = vec![rustc_hash::FxHashMap::default(); num_states];
-        let mut nfa_event_types: Vec<String> = Vec::new();
-
-        // Register event types and build symbol map
-        let mut temp_pst = crate::pst::PredictionSuffixTree::new(crate::pst::PSTConfig {
-            max_depth,
-            smoothing: 0.01,
-            ..Default::default()
-        });
-        for et in sequence_event_types {
-            temp_pst.register_symbol(et);
-            if !nfa_event_types.contains(et) {
-                nfa_event_types.push(et.clone());
-            }
-        }
-
-        // Extract transitions from NFA states.
-        // SASE run current_state means "this state's event was already matched".
-        // The transition label is the NEXT state's event_type (what's needed
-        // to advance from current_state to the next state).
-        for state in &nfa.states {
-            for &next in &state.transitions {
-                let next_state = &nfa.states[next];
-                if let Some(ref next_event_type) = next_state.event_type {
-                    if let Some(sym_id) = temp_pst.symbol_id(next_event_type) {
-                        nfa_transitions[state.id].insert(sym_id, next);
-                    }
-                }
-            }
-        }
-
-        let pmc = crate::pst::PatternMarkovChain::new(
-            &nfa_event_types,
-            nfa_transitions,
-            accept_states,
-            num_states,
-            pst_config,
-            pmc_config,
-        );
-
-        // Insert Forecast op at the position where .forecast() appeared in the
-        // VPL source (after Sequence but BEFORE any downstream .where()/.emit()).
-        // It reads the raw event from `last_raw_event` (set before pipeline
-        // execution) so it can learn from every event even when Sequence
-        // clears current_events.
-        let forecast_config = ForecastConfig {
-            confidence_threshold: confidence,
-            horizon_ns,
-            warmup_events: warmup,
-            max_depth,
-            hawkes,
-            conformal,
-        };
-        // Sequence was inserted at position 0 after forecast_insert_idx was
-        // recorded, shifting all indices by 1.  Account for that offset.
-        let insert_pos = forecast_insert_idx.map_or(runtime_ops.len(), |i| i + 1);
-        runtime_ops.insert(insert_pos, RuntimeOp::Forecast(forecast_config));
-
-        info!(
-            "Created PST forecaster for pattern forecasting ({} event types, max_depth={}, warmup={}, mode={}, adaptive={})",
-            nfa_event_types.len(),
-            max_depth,
-            warmup,
-            mode_str.unwrap_or("balanced"),
-            adaptive_warmup
-        );
-
-        Ok(Some(pmc))
     }
 
     /// The field each source of a join is keyed by, read as `check` reads
@@ -2215,7 +1962,7 @@ pub(super) const fn stream_op_name(op: &StreamOp) -> &'static str {
         StreamOp::AllowedLateness(_) => ".allowed_lateness()",
         StreamOp::TrendAggregate(_) => ".trend_aggregate()",
         StreamOp::Score(_) => ".score()",
-        StreamOp::Forecast(_) => ".forecast()",
+        StreamOp::Forecast => ".forecast()",
         StreamOp::Enrich(_) => ".enrich()",
         StreamOp::Alert(_) => ".alert()",
         StreamOp::SelectionMode(_) => ".selection_mode()",

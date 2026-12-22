@@ -188,19 +188,7 @@ function generatePatternDecl(node: FlowNode): string {
   let pattern = `stream ${data.label} = ${eventStrs.join('\n    -> ')}`;
   if (data.within) pattern += `\n    .within(${data.within})`;
   if (data.partitionBy) pattern += `\n    .partition_by(${data.partitionBy})`;
-
-  // Add .forecast() if configured
-  if (data.forecast) {
-    const fParams: string[] = [];
-    if (data.forecast.mode) fParams.push(`mode: "${data.forecast.mode}"`);
-    if (data.forecast.confidence) fParams.push(`confidence: ${data.forecast.confidence}`);
-    if (data.forecast.horizon) fParams.push(`horizon: ${data.forecast.horizon}`);
-    if (data.forecast.warmup) fParams.push(`warmup: ${data.forecast.warmup}`);
-    if (data.forecast.maxDepth) fParams.push(`max_depth: ${data.forecast.maxDepth}`);
-    if (fParams.length > 0) {
-      pattern += `\n    .forecast(${fParams.join(', ')})`;
-    }
-  }
+  if (data.forecast) pattern += `\n    ${data.forecast}`;
 
   return pattern;
 }
@@ -288,15 +276,7 @@ function generateStreamFromSource(
         });
         streamExpr = eventStrs.join('\n    -> ');
         if (patternData.within) streamExpr += `\n    .within(${patternData.within})`;
-        if (patternData.forecast) {
-          const fParams: string[] = [];
-          if (patternData.forecast.mode) fParams.push(`mode: "${patternData.forecast.mode}"`);
-          if (patternData.forecast.confidence) fParams.push(`confidence: ${patternData.forecast.confidence}`);
-          if (patternData.forecast.horizon) fParams.push(`horizon: ${patternData.forecast.horizon}`);
-          if (patternData.forecast.warmup) fParams.push(`warmup: ${patternData.forecast.warmup}`);
-          if (patternData.forecast.maxDepth) fParams.push(`max_depth: ${patternData.forecast.maxDepth}`);
-          if (fParams.length > 0) streamExpr += `\n    .forecast(${fParams.join(', ')})`;
-        }
+        if (patternData.forecast) streamExpr += `\n    ${patternData.forecast}`;
       }
     }
 
@@ -359,16 +339,9 @@ function generateStreamOperations(data: StreamNodeData): string {
       case 'filter':
         if (op.condition) ops += `\n    .filter(${op.condition})`;
         break;
-      case 'forecast': {
-        const fParams: string[] = [];
-        if (op.forecastMode) fParams.push(`mode: "${op.forecastMode}"`);
-        if (op.forecastConfidence) fParams.push(`confidence: ${op.forecastConfidence}`);
-        if (op.forecastHorizon) fParams.push(`horizon: ${op.forecastHorizon}`);
-        if (op.forecastWarmup) fParams.push(`warmup: ${op.forecastWarmup}`);
-        if (op.forecastMaxDepth) fParams.push(`max_depth: ${op.forecastMaxDepth}`);
-        if (fParams.length > 0) ops += `\n    .forecast(${fParams.join(', ')})`;
+      case 'forecast':
+        ops += `\n    .forecast(${op.forecastArgs || ''})`;
         break;
-      }
       case 'trend_aggregate':
         if (op.trendAggregations) ops += `\n    .trend_aggregate(${op.trendAggregations})`;
         break;
