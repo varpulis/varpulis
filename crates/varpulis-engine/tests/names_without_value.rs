@@ -1452,9 +1452,12 @@ fn a_name_an_operator_gives_is_not_warned_about() {
 const OF_TYPES: &str = "join(A, B)\n    .on(A.k == B.k)\n    .window(1m)\n";
 const OF_STREAMS: &str = "join(Low, High)\n    .on(Low.k == High.k)\n    .window(1m)\n";
 
-/// The warnings of a program that loads.
+/// The warnings of a program that loads, without their hints.
 fn warnings(program: &str) -> Vec<String> {
-    Program::check_with_warnings(program).unwrap_or_else(|e| panic!("{program}\n{e}"))
+    let said = Program::check_with_warnings(program);
+    let mut said = said.unwrap_or_else(|e| panic!("{program}\n{e}"));
+    said.retain(|line| line.contains("warning["));
+    said
 }
 
 /// The match of a join gives a field under the name of its source, and under

@@ -1029,9 +1029,7 @@ fn convert_pest_error(e: pest::error::Error<Rule>, text: &str) -> ParseError {
                             .to_string(),
                     ),
                 )
-            } else if let Some((message, hint)) =
-                takes_one_name(&text[position..]).filter(|_| is_stream_op_error(positives))
-            {
+            } else if let Some((message, hint)) = takes_one_name(positives, text, position) {
                 (message, Some(hint))
             } else if is_stream_op_error(positives) {
                 // All positives are stream operations — produce a concise error
@@ -1111,43 +1109,72 @@ fn is_top_level_for(positives: &[Rule], rest: &str) -> bool {
             .any(|rule| matches!(rule, Rule::program | Rule::top_level_statement))
 }
 
-/// What is wrong with the operator that `rest` starts with, and what to
-/// write, where it takes the name of a field and is given two:
-/// `.select(Payment.id)`, `.increasing(Payment.id)`.
-fn takes_one_name(rest: &str) -> Option<(String, String)> {
-    let (op, list) = rest.split_once('(')?;
-    let op = op.trim_end();
-    if !matches!(op, "select" | "increasing" | "decreasing") {
-        return None;
-    }
-    // Its items, up to the `)` that ends it.
-    let mut depth = 0_i32;
-    let items = list.split(|c| {
-        if depth >= 0 {
-            depth += i32::from("([{".contains(c)) - i32::from(")]}".contains(c));
-        }
-        depth < 0 || (depth == 0 && c == ',')
-    });
+/// What is wrong, and what to write, where an operator that takes the name of
+/// a field is given more: `.select(id, Payment.region)`,
+/// `.increasing(Payment.amount)`. The grammar stops at the operator, at that
+/// item, or after the value of an item before it.
+fn takes_one_name(positives: &[Rule], text: &str, position: usize) -> Option<(String, String)> {
+    let nesting = |c| i32::from("([{".contains(c)) - i32::from(")]}".contains(c));
+    let (before, rest) = text.split_at(position);
+    let (op, list) = if before.ends_with('.') {
+        let list = |op| rest.strip_prefix(op)?.trim_start().strip_prefix('(');
+        let mut ops = ["select", "increasing", "decreasing"].into_iter();
+        ops.find_map(|op| Some((op, list(op)?)))?
+    } else {
+        let rest = rest.trim_start();
+        let list = if positives.contains(&Rule::postfix_suffix) {
+            rest.strip_prefix(',')?
+        } else {
+            before.trim_end().ends_with(['(', ',']).then_some(rest)?
+        };
+        // The list is that of the last `(` still open.
+        let mut depth = 0;
+        let (open, _) = before.char_indices().rev().find(|(_, c)| {
+            depth += nesting(*c);
+            depth > 0
+        })?;
+        let op = before[..open].trim_end().strip_suffix("select")?;
+        op.ends_with('.').then_some(("select", list))?
+    };
     let is_a_name = |name: &str| {
         name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     };
-    let (read, field) = items.map(str::trim).find_map(|item| {
-        let (of, field) = item.split_once('.')?;
-        (is_a_name(of) && is_a_name(field)).then_some((item, field))
-    })?;
+    // The first item that is no name, up to the `)` that ends the list.
+    let mut depth = 0;
+    let mut items = list.split(|c| {
+        if depth >= 0 {
+            depth += nesting(c);
+        }
+        depth < 0 || (depth == 0 && c == ',')
+    });
+    let read = items.find(|item| !is_a_name(item.trim()))?.trim();
+    // `Payment.region`, `m.Order.id`, m.`Order.id`.
+    let mut names = read.split('.').map(|name| name.trim_matches('`'));
+    if !names.clone().all(is_a_name) {
+        return None;
+    }
+    let field = names.next_back()?;
+    let quoted = |written: String| {
+        if written.contains('`') {
+            written
+        } else {
+            format!("`{written}`")
+        }
+    };
+    let given = quoted(read.to_string());
     Some(if op == "select" {
         (
-            format!("`.select()` takes the name of a field, or a name and a value, not `{read}`"),
-            format!("write `{field}: {read}`"),
+            format!("`.select()` takes the name of a field, or a name and a value, not {given}"),
+            format!("write {}", quoted(format!("{field}: {read}"))),
         )
     } else {
         (
-            format!("`.{op}()` takes the name of a field, not `{read}`"),
+            format!("`.{op}()` takes the name of a field, not {given}"),
             format!(
                 "write `.{op}({field})` for a field of the step's event; give a field of a \
-                 join's source a name first, in the stream the step reads: \
-                 `.select({field}: {read}, ...)`"
+                 join's source a name first, in the stream the step reads: {}",
+                quoted(format!(".select({field}: {read}, ...)"))
             ),
         )
     })

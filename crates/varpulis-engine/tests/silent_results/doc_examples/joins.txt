@@ -142,24 +142,25 @@ events:
 => Sent { "Order.order_id": "o1", "Order.amount": 10.0, "Order.Payment": ?, "Payments.order_id": "o1", "Payments.amount": 9.0, "Payments.method": "card", "Payment.order_id": "o1", "Payment.amount": 9.0, "Payment.method": "card", order_id: "o1", amount: 10.0, method: "card" }
 end
 
-statement: a step of a sequence below reads the bare fields of a match
+statement: a step reads the field of a source in one name
 program:
 stream Matches = join(Order, Payment)
     .on(Order.order_id == Payment.order_id)
     .window(5m)
-stream Refunded = Matches as m -> Refund as r
+stream Refunded = Matches as m
+    -> Refund as r
     .within(1h)
-    .emit(order: m.order_id, amount: m.amount, by_source: m.Payment.amount)
+    .emit(order: m.order_id, ordered: m.amount, paid: m.`Payment.amount`)
 says: A Match as It Is: "A step of a sequence below reads the bare fields of a
-  match, `m.amount` in `Matches as m -> Refund as r`, and not
-  `m.Payment.amount`".
+  match, `m.amount` in `Matches as m -> Refund as r`, and those of a source in
+  one name between backquotes, ``m.`Payment.amount` ``": both events have an
+  `amount`, and the bare one is the order's.
 events:
-@1s Order { order_id: "o1", amount: 10.0 }
-@2s Payment { order_id: "o1", amount: 9.0 }
-@3s Refund { order_id: "o1" }
-=> Refunded { order: "o1", amount: 10.0 }
-end
-losses: values_left_out 1
+@0s Order { order_id: "o1", amount: 50.0 }
+@10s Payment { order_id: "o1", amount: 45.0 }
+@20s Refund { order_id: "o1" }
+expect:
+Refunded { order: "o1", ordered: 50.0, paid: 45.0 }
 
 example: stream Slow = join(Order, Payment)
 says: The Times of a Match: "`Order.timestamp` reads the time of the order,
@@ -816,26 +817,6 @@ events:
 @21s Payment { order_id: "o2" }
 end
 losses: late_events 2
-
-statement: a step reads the field of a source in one name
-program:
-stream Matches = join(Order, Payment)
-    .on(Order.order_id == Payment.order_id)
-    .window(5m)
-stream Refunded = Matches as m
-    -> Refund as r
-    .within(1h)
-    .emit(order: m.order_id, ordered: m.amount, paid: m.`Payment.amount`)
-says: A Match as It Is: "A step of a sequence below reads the bare fields of a
-  match, `m.amount` in `Matches as m -> Refund as r`, and those of a source in
-  one name between backquotes, ``m.`Payment.amount` ``": both events have an
-  `amount`, and the bare one is the order's.
-events:
-@0s Order { order_id: "o1", amount: 50.0 }
-@10s Payment { order_id: "o1", amount: 45.0 }
-@20s Refund { order_id: "o1" }
-expect:
-Refunded { order: "o1", ordered: 50.0, paid: 45.0 }
 
 example: stream ByRegion = Paid
 says: Names a Match Does Not Hold: "A key of `.partition_by()` is one name, and
