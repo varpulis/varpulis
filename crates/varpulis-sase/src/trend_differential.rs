@@ -620,7 +620,7 @@ struct Options {
     kleene: u32,
     indexable: bool,
     reads_only: bool,
-    in_pass: bool,
+    host_clock: bool,
 }
 
 impl Options {
@@ -659,7 +659,7 @@ impl Options {
             kleene: 2 + rng.below(4) as u32,
             indexable: rng.chance(50),
             reads_only: rng.chance(50),
-            in_pass: rng.chance(15),
+            host_clock: rng.chance(15),
         }
     }
 
@@ -943,9 +943,9 @@ fn run(seed: u64, met: &mut Met) {
     let (mut engine, calls) = options.engine(&pattern);
     let (mut plain, plain_calls) = options.engine(&pattern);
     plain.make_plain();
-    if options.in_pass {
-        engine.set_in_pass(true);
-        plain.set_in_pass(true);
+    if options.host_clock {
+        engine.follow_host_clock();
+        plain.follow_host_clock();
     }
     let context = || format!("seed {seed}\n{pattern:?}\n{options:?}");
     for (at, event) in events.iter().enumerate() {

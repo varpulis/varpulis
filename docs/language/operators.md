@@ -277,34 +277,40 @@ sequence's; with `partition by`, an event cancels the runs of its own
 partition only (a `Cancel` for `o-1` leaves `o-2` open).
 
 **The deadline is judged in event time**, the time the events carry, as a
-window's end is (see [When windows close](../reference/windows-aggregations.md#when-windows-close)).
-It waits for the clock of the type that can cancel it, `Ack` in the
-example: the alert comes with the first event that takes that type's event
-time past the deadline. A faster type does not decide it, nor the type that
-starts the run, so an `Ack` that comes late, but stamped inside the
-`within`, still cancels the run. A type not read yet holds the deadline too,
-since its first event may still come stamped inside the `within`. A `.not()`
-clause holds the deadline the same way, on the clock of the type it reads,
-and an event of that type stamped past the deadline cancels nothing, nor
-does one stamped before the run's earliest event, unless the run then takes
-an event stamped at or before it.
-A trailing `-> NOT B` is not cancelled by a B stamped before the step it
-follows. In `A -> NOT B -> NOT C`, the clocks of
-B and C both hold it. The alert is dated at the deadline, whichever event
-moved the clock past it.
+window's end is (see [When windows
+close](../reference/windows-aggregations.md#when-windows-close)). It waits
+for the clock of the type that can cancel it, `Ack` in the example: the
+alert comes with the first event that takes that type's event time past the
+deadline. A faster type does not decide it, nor the type that starts the
+run, so an `Ack` that comes late, but stamped inside the `within`, still
+cancels the run. A type not read yet holds the deadline too, since its first
+event may still come stamped inside the `within`. A `.not()` clause holds
+the deadline the same way, on the clock of the type it reads, and an event
+of that type stamped past the deadline cancels nothing, nor does one stamped
+before the run's earliest event, unless the run then takes an event stamped
+at or before it. A trailing `-> NOT B` is not cancelled by a B stamped
+before the step it follows. In `A -> NOT B -> NOT C`, the clocks of B and C
+both hold it, and in `A -> all B -> NOT C` too: the run takes the Bs that
+come before its deadline. The alert is dated at the deadline, whichever
+event moved the clock past it.
 
 A step that reads a stream waits for the input types feeding that stream,
-through any chain of streams, and not for the stream to give something. So a
-rule raises its alerts at the same events wherever its filter is written: in
-the step (`-> NOT Ack where id == o.id and ok == true`), in a stream (`stream
-Good = Ack.where(ok == true)`, then `-> NOT Good where id == o.id`), or in
-one behind a `merge()`. The acks that the filter drops move the clock of
-`Ack` as the others do. Below a `merge()`, the deadline waits for the slowest
-of its sources, and for one that has not been read yet, which the idle grace
-or the end of the input releases as it does a type (below). What the streams
+through any chain of streams, and not for the stream to give something. So
+the same event passes a deadline whether the filter is in the step (`-> NOT
+Ack where id == o.id and ok == true`) or in a stream (`stream Good =
+Ack.where(ok == true)`, then `-> NOT Good where id == o.id`): the acks that
+the filter drops move the clock of `Ack` as the others do. What the streams
 on the way hold back holds the deadline too: a `.watermark()`, the length of
-a window whose events go on
-([When windows close](../reference/windows-aggregations.md#when-windows-close)).
+a window whose events go on ([When windows
+close](../reference/windows-aggregations.md#when-windows-close)).
+
+Below a `merge()`, the deadline waits for the slowest of its sources, and
+for one that has not been read yet, which the idle grace or the end of the
+input releases as it does a type (below). In a replay that lacks one of the
+sources, every wait below the merge lasts until the end of the input, and
+its open run counts against the maximum of
+[10,000](syntax.md#conditions-without-a-value): declare `partition by`,
+which gives each key its own maximum, or leave that source out of the merge.
 
 A type's clock is the latest time read of that type, across all keys and
 partitions. Where one key's events lag behind another's, an `Ack` of the
@@ -316,11 +322,13 @@ seconds longer, so a lag within that bound still cancels.
 - On a live stream that goes silent after the trigger, the alert comes all
   the same where the host sets an idle grace (a Vejas detect unit does, 60
   seconds by default): a quiet type's event time then moves on with the wall
-  clock, less the grace, and "no acknowledgement within 4h" is raised about a
-  grace after the four hours, with nothing arriving at all. A type not read
-  yet moves on the same way from the first event the program read, so where
-  no `Ack` ever comes each alert is raised about a grace after its deadline.
-  Without a grace (`varpulis simulate`, a replay) only events move time.
+  clock, less the grace, and "no acknowledgement within 4h" is raised about
+  a grace after the four hours, with nothing arriving at all. A type not
+  read yet moves on the same way from the first event the program read, so
+  where no `Ack` ever comes each alert is raised about a grace after its
+  deadline, and later still by how far behind the program was when it read
+  that first event, on a backlog for example. Without a grace (`varpulis
+  simulate`, a replay) only events move time.
 - The end of a replayed file releases the quiet types, and those not read
   yet, to the latest time read of the types feeding the pattern, or of the
   events and results the pattern reads, those of the windows the end of the

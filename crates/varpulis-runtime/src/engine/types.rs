@@ -450,6 +450,10 @@ pub struct NamedPattern {
 #[allow(dead_code)]
 pub struct StreamDefinition {
     pub name: String,
+    /// Its place among the streams of the program, in the order they are
+    /// declared: what decides between two streams at one instant when
+    /// neither reads what the other gives (`Engine::upstream_first`).
+    pub declared: usize,
     /// Cached `Arc<str>` of the stream name — avoids repeated `String→Arc<str>` conversions
     /// in the hot path (output event renaming, emit/sequence event construction).
     pub name_arc: Arc<str>,
@@ -476,10 +480,6 @@ pub struct StreamDefinition {
     pub aggregates: Box<[usize]>,
     /// SASE+ pattern matching engine (NFA-based, primary engine for sequences)
     pub sase_engine: Option<SaseEngine>,
-    /// The clock its pattern is told as it reads an event, when time
-    /// completes matches of it (`dispatch::PatternClock`): worked out with
-    /// the order the streams close in (`Engine::window_close_order`).
-    pub pattern_clock: Option<Arc<super::dispatch::PatternClock>>,
     /// The streams that only filter among those its source, its steps and
     /// its `.not()`s name. A step reads such a stream at the stream's own
     /// source, held back by its `.watermark()`

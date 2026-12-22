@@ -1,14 +1,14 @@
 //! The clock that ends a pattern's runs under event time: its own, the latest
 //! time read less its tolerance, or its host's (`follow_host_clock`), which
-//! says with an event, or between two, what time has passed. The matches that
-//! one time completes come in time order; those of one deadline by partition
-//! key, then in the order the waits started.
+//! says between two events what time has passed. The matches that one time
+//! completes come in time order; those of one deadline by partition key, then
+//! in the order the waits started.
 
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use varpulis_core::Event;
-use varpulis_sase::{MatchResult, SaseEngine, SasePattern};
+use varpulis_sase::{EventTimeConfig, MatchResult, SaseEngine, SasePattern};
 
 fn at(secs: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(1_700_000_000 + secs, 0).unwrap()
@@ -68,24 +68,20 @@ fn on_its_own_clock_a_pattern_goes_by_the_latest_time_read() {
     assert_eq!(shown(&engine.process(&ev("A", "a3", 16))), ["a1@10"]);
 }
 
-/// On its host's, no event it reads completes anything by itself: it
-/// completes what the time told with an event has passed, before it takes
-/// that event, and what the host completes between two.
+/// On its host's, no event it reads completes anything by its time: the
+/// host completes between two what its clock has passed.
 #[test]
-fn on_its_hosts_clock_a_pattern_completes_what_it_is_told() {
+fn on_its_hosts_clock_a_pattern_completes_what_its_host_says() {
     let mut engine = a_then_no_b();
     engine.follow_host_clock();
     assert!(engine.follows_host_clock());
     assert!(engine.process(&ev("A", "a1", 0)).is_empty());
     assert!(engine.process(&ev("A", "a2", 100)).is_empty());
     // Not past the deadline yet.
-    engine.tell(Some(at(10)));
+    assert!(engine.complete_through(at(10)).is_empty());
     assert!(engine.process(&ev("A", "a3", 101)).is_empty());
-    engine.tell(Some(at(11)));
-    assert_eq!(shown(&engine.process(&ev("A", "a4", 102))), ["a1@10"]);
-    // A time told goes with one event, and none says nothing.
-    engine.tell(None);
-    assert!(engine.process(&ev("A", "a5", 500)).is_empty());
+    assert_eq!(shown(&engine.complete_through(at(11))), ["a1@10"]);
+    assert!(engine.process(&ev("A", "a4", 500)).is_empty());
     assert!(engine.process(&ev("B", "b", 501)).is_empty());
     assert_eq!(
         shown(&engine.complete_through(at(112))),
@@ -93,10 +89,61 @@ fn on_its_hosts_clock_a_pattern_completes_what_it_is_told() {
     );
 }
 
-/// The wait of a late event, whose deadline its host's clock has passed
-/// already, completes with the host's next word, at the same time.
+/// So do the calls that measure what they do, with an event-time manager,
+/// which gives a pattern on its own clock its watermark, and without one.
 #[test]
-fn a_wait_behind_its_hosts_clock_completes_with_the_next_word() {
+fn a_measured_call_leaves_the_clock_to_the_host() {
+    for managed in [true, false] {
+        let mut engine = if managed {
+            a_then_no_b().with_event_time_config(EventTimeConfig::default())
+        } else {
+            a_then_no_b()
+        };
+        engine.follow_host_clock();
+        assert!(engine.process_instrumented(&ev("A", "a1", 0)).is_empty());
+        assert!(engine.process_instrumented(&ev("A", "a2", 100)).is_empty());
+        assert_eq!(
+            shown(&engine.complete_through(at(50))),
+            ["a1@10"],
+            "with a manager: {managed}"
+        );
+    }
+}
+
+/// A closure that an absence follows takes its events while the run waits:
+/// its type holds the deadline, as the forbidden one does. The first type
+/// does not, nor a closure that another step follows.
+#[test]
+fn the_type_of_a_closure_an_absence_follows_holds_the_deadline() {
+    let step = |event_type: &str| SasePattern::Event {
+        event_type: event_type.into(),
+        predicate: None,
+        alias: Some(event_type.to_lowercase()),
+    };
+    let all_b = || SasePattern::KleenePlus(Box::new(step("B")));
+    let no_c = || SasePattern::Not(Box::new(step("C")));
+    let holding = |steps: Vec<SasePattern>| -> Vec<String> {
+        let pattern =
+            SasePattern::Within(Box::new(SasePattern::Seq(steps)), Duration::from_secs(10));
+        let engine = SaseEngine::new(pattern).with_event_time();
+        let mut types: Vec<String> = engine
+            .holding_types()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        types.sort();
+        types
+    };
+    assert_eq!(holding(vec![step("A"), all_b(), no_c()]), ["B", "C"]);
+    assert_eq!(holding(vec![step("A"), step("B"), no_c()]), ["C"]);
+    assert_eq!(holding(vec![step("A"), all_b(), step("D"), no_c()]), ["C"]);
+    assert!(holding(vec![step("A"), all_b(), no_c(), step("D")]).is_empty());
+}
+
+/// The wait of a late event, whose deadline its host's clock has passed
+/// already, completes the next time the host says it, at the same time.
+#[test]
+fn a_wait_behind_its_hosts_clock_completes_when_it_is_said_again() {
     let mut engine = a_then_no_b();
     engine.follow_host_clock();
     assert!(engine.complete_through(at(112)).is_empty());
@@ -120,7 +167,6 @@ fn a_pattern_that_time_does_not_complete_keeps_its_own_clock() {
     ))
     .with_event_time();
     engine.follow_host_clock();
-    engine.tell(Some(at(5)));
     assert!(!engine.follows_host_clock());
     let _ = engine.process(&ev("A", "a1", 0));
     let _ = engine.process(&ev("A", "a2", 11));

@@ -446,13 +446,13 @@ stream Seen = Beat.emit(k: k)
         [
             "0: Seen a @0",
             "2: Seen b @2",
-            "4: Seen c @4",
             "4: Alert a @3",
-            "5.5: Seen d @5.5",
+            "4: Seen c @4",
             "5.5: Alert b @5",
+            "5.5: Seen d @5.5",
             "6: Seen e @6",
-            "8: Seen f @8",
             "8: Alert c @7",
+            "8: Seen f @8",
         ]
     );
 }
@@ -842,28 +842,303 @@ stream Alert = NoAck.emit(id: o.id, n: o.n)
 
 /// A beat with no other within five seconds, ten beats long, with room for
 /// one open wait: each beat past the deadline completes the wait before it
-/// takes its room.
+/// takes its room. A window over the beats, or an absence, changes nothing.
 #[test]
 fn a_beat_completes_the_wait_it_passes_before_it_starts_its_own() {
-    let mut program = compile(
-        "event Beat:\n    n: int\n
+    for beside in [
+        "",
+        "stream Load = Beat.window(7s).aggregate(n: count()).emit(n: n)",
+        "pattern Still = Beat as b -> NOT Beat within 3s\n\nstream Load = Still.emit(n: b.n)",
+    ] {
+        let mut program = compile(&format!(
+            "event Beat:\n    n: int\n
+{beside}
+
 pattern Alone = Beat as b -> NOT Beat within 5s
 
 stream Alert = Alone.emit(n: b.n)
-",
-    );
-    program.set_max_runs(1);
-    for n in 0..10 {
-        let beat = event(&("Beat", f64::from(n * 10), &format!("n:{n}")));
-        let alert = (n > 0).then(|| format!("Alert {} @{}", n - 1, n * 10 - 5));
-        assert_eq!(shown(&program.feed(beat).unwrap()), Vec::from_iter(alert));
+"
+        ));
+        program.set_max_runs(1);
+        for n in 0..10 {
+            let beat = event(&("Beat", f64::from(n * 10), &format!("n:{n}")));
+            let mut given = shown(&program.feed(beat).unwrap());
+            given.retain(|result| result.starts_with("Alert"));
+            let alert = (n > 0).then(|| format!("Alert {} @{}", n - 1, n * 10 - 5));
+            assert_eq!(given, Vec::from_iter(alert), "{beside}");
+        }
+        assert_eq!(program.losses().runs_dropped, 0, "{beside}");
     }
-    assert_eq!(program.losses().runs_dropped, 0);
+}
+
+/// One type feeds a stream that closes on the clock and a wait, and rules
+/// below read both. The login at 90 s ends the two: the rules read what
+/// `Load` gives first, dated before the deadline of the wait, wherever the
+/// filter of the wait is written, and whichever of the two streams the
+/// program declares first. `Both` finds its pair, and `Fine` has its first
+/// wait cancelled.
+#[test]
+fn one_event_ends_what_it_passes_in_the_order_of_its_times() {
+    let input = [
+        ("Order", 60.0, "k:1"),
+        ("Login", 65.0, "k:7 ok:true"),
+        ("Login", 90.0, "k:8 ok:false"),
+        ("Login", 200.0, "k:9 ok:false"),
+        ("Login", 201.0, "k:9 ok:true"),
+    ];
+    let window = "stream Load = Login.window(3s).aggregate(n: count()).emit(n: n)";
+    let absence = "pattern Quiet = Login as l -> NOT Login within 3s\n\n\
+                   stream Load = Quiet.emit(n: 1)";
+    let good = "stream Good = Login.where(ok == true)";
+    let bad = "stream Bad = Login.where(ok == false)";
+    for (load, at) in [
+        (window, ["67.999999999", "102.999999999"]),
+        (absence, ["68", "103"]),
+    ] {
+        for (filters, forbidden, clause) in [
+            (good.to_string(), "Good where k == o.k", ""),
+            (format!("{good}.emit(k: k)"), "Good where k == o.k", ""),
+            (String::new(), "Login where k == o.k and ok == true", ""),
+            (String::new(), "Login where k == o.k", ""),
+            (
+                format!("{good}\n\n{bad}"),
+                "Good where k == o.k",
+                ".not(Bad where k == o.k)",
+            ),
+        ] {
+            let missed = format!(
+                "pattern Unseen = Order as o -> NOT {forbidden} within 10s\n\n\
+                 stream Missed = Unseen{clause}.emit(k: o.k)"
+            );
+            for [first, second] in [[load, missed.as_str()], [missed.as_str(), load]] {
+                let src = format!(
+                    "event Order:\n    k: int\n\nevent Login:\n    k: int\n    ok: bool\n
+{filters}
+
+{first}
+
+{second}
+
+stream Both = Load as l -> Missed as m
+    .within(1m)
+    .emit(k: m.k, n: l.n)
+
+pattern Calm = Load as l -> NOT Missed within 10s
+
+stream Fine = Calm.emit(n: l.n)
+"
+                );
+                assert_eq!(
+                    given(&src, &input, &["Load", "Missed", "Both", "Fine"])[..5],
+                    [
+                        format!("90: Load 1 @{}", at[0]),
+                        "90: Missed 1 @70".to_string(),
+                        "90: Both 1 1 @70".to_string(),
+                        format!(
+                            "200: Load 1 @{}",
+                            if at[0] == "68" { "93" } else { "92.999999999" }
+                        ),
+                        format!("end: Fine 1 @{}", at[1]),
+                    ],
+                    "{src}"
+                );
+            }
+        }
+    }
+}
+
+/// An event is read once what its clock has passed has closed: what that
+/// gives comes before it, for a rule below. An order with no ack within five
+/// seconds warns, and the ack that ends that wait cancels the page the
+/// warning would bring; one that comes later pairs with the alert it ended;
+/// and the login that ends a window is after the window's result.
+#[test]
+fn an_event_comes_after_what_its_clock_ends() {
+    let orders = "event Order:\n    id: int\n\nevent Ack:\n    id: int\n
+pattern Late = Order as o -> NOT Ack where id == o.id within 5s
+
+stream Warn = Late.emit(id: o.id)
+";
+    let page = format!(
+        "{orders}
+pattern Later = Warn as w -> NOT Ack where id == w.id within 10s
+
+stream Page = Later.emit(id: w.id)
+"
+    );
+    let input = [
+        ("Order", 0.0, "id:1"),
+        ("Ack", 7.0, "id:1"),
+        ("Ack", 20.0, "id:9"),
+        ("Order", 30.0, "id:8"),
+        ("Ack", 60.0, "id:9"),
+    ];
+    assert_eq!(
+        given(&page, &input, &["Warn", "Page"]),
+        ["7: Warn 1 @5", "60: Warn 8 @35", "60: Page 8 @45"]
+    );
+
+    let late = format!(
+        "{orders}
+stream LateAck = Warn as w -> Ack where id == w.id as a
+    .within(1h)
+    .emit(id: a.id)
+"
+    );
+    let input = [
+        ("Ack", 0.0, "id:9"),
+        ("Order", 1.0, "id:1"),
+        ("Ack", 30.0, "id:1"),
+    ];
+    assert_eq!(
+        given(&late, &input, &["Warn", "LateAck"]),
+        ["30: Warn 1 @6", "30: LateAck 1 @30"]
+    );
+
+    let window = "event Login:\n    k: int\n
+stream Load = Login.window(10s).aggregate(n: count()).emit(n: n)
+
+stream After = Load as l -> Login as x
+    .within(1m)
+    .emit(k: x.k, n: l.n)
+
+pattern Last = Load as l -> NOT Login within 5s
+
+stream Over = Last.emit(n: l.n)
+";
+    let input = [
+        ("Login", 0.0, "k:1"),
+        ("Login", 5.0, "k:2"),
+        ("Login", 12.0, "k:3"),
+        ("Login", 40.0, "k:4"),
+    ];
+    assert_eq!(
+        given(window, &input, &["Load", "After", "Over"]),
+        [
+            "12: Load 2 @9.999999999",
+            "12: After 3 2 @12",
+            "40: Load 1 @21.999999999",
+            "40: Over 1 @26.999999999",
+            "40: After 4 1 @40",
+            "end: Load 1 @49.999999999",
+        ]
+    );
+}
+
+/// A closure that an absence follows takes its events while the run waits:
+/// one read after the forbidden type has passed the deadline still joins the
+/// match, as when the two types come in time order.
+#[test]
+fn a_closure_an_absence_follows_takes_what_comes_before_the_deadline() {
+    let in_order = [
+        ("A", 0.0, "k:1"),
+        ("C", 2.0, "k:1 v:2"),
+        ("C", 5.0, "k:1 v:3"),
+        ("B", 30.0, "k:1"),
+        ("C", 31.0, "k:9 v:0"),
+        ("B", 60.0, "k:9"),
+    ];
+    let mut behind = in_order;
+    behind.swap(2, 3);
+    for (mode, wanted) in [("", "31: R 1 2 3 @10"), (".longest()", "31: R 1 2 3 @10")] {
+        let src = format!(
+            "event A:\n    k: int\n\nevent B:\n    k: int\n\nevent C:\n    k: int\n    v: int\n
+pattern Run = A as a -> all C where k == a.k as c -> NOT B where k == a.k within 10s
+
+stream R = Run{mode}.emit(k: a.k, n: count(c), v: c.v)
+"
+        );
+        for input in [in_order, behind] {
+            assert_eq!(given(&src, &input, &["R"]), [wanted], "{mode}, {input:?}");
+        }
+    }
+}
+
+/// A step reads a stream that only filters at its source, and the
+/// `.watermark()` of that stream holds back what the pattern's matches go
+/// into too: a window of the pattern's own stream, and one of a stream below.
+/// The match at 11 s, read four seconds after an event stamped later, is
+/// counted with the one at 10 s.
+#[test]
+fn the_tolerance_of_a_filter_in_a_step_holds_the_windows_its_matches_reach() {
+    let window = ".window(2s).aggregate(n: count()).emit(n: n)";
+    let pair = "stream Pair = A as a -> Good where k == a.k as g\n    .within(60s)\n    ";
+    for streams in [
+        format!("{pair}.emit(k: a.k)\n\nstream W = Pair{window}\n"),
+        format!("{pair}{window}\n").replace("stream Pair", "stream W"),
+    ] {
+        let src = format!(
+            "event A:\n    k: int\n\nevent B:\n    k: int\n    v: int\n
+stream Good = B.where(v > 2).watermark(out_of_order: 5s)
+
+{streams}"
+        );
+        let input = [
+            ("A", 0.0, "k:1"),
+            ("A", 0.5, "k:2"),
+            ("B", 10.0, "k:1 v:9"),
+            ("A", 30.0, "k:7"),
+            ("B", 14.0, "k:9 v:9"),
+            ("B", 11.0, "k:2 v:9"),
+            ("B", 40.0, "k:8 v:9"),
+        ];
+        assert_eq!(
+            given(&src, &input, &["W"]),
+            ["40: W 2 @11.999999999"],
+            "{src}"
+        );
+    }
+}
+
+/// The end of the input after a restore of a snapshot that holds no clock,
+/// one written before the engine kept them: the pattern has read past the
+/// deadline an event that its step filters, and that says the wait is over.
+#[test]
+fn the_end_of_the_input_goes_by_what_a_pattern_has_read() {
+    use varpulis_runtime::Engine;
+    let program = varpulis_parser::parse(&format!(
+        "{ORDERS}
+pattern NoAck = Order where id != \"no\" as o -> NOT Ack where id == o.id within 10s
+
+stream Alert = NoAck.emit(id: o.id)
+"
+    ))
+    .unwrap();
+    let mut engine = Engine::new_sync();
+    engine.load(&program).unwrap();
+    let input = [
+        ("Order", 0.0, "id:o1"),
+        ("Ack", 5.0, "id:zz ok:true"),
+        ("Order", 20.0, "id:no"),
+    ];
+    engine
+        .process_batch_sync(input.iter().map(event).collect())
+        .unwrap();
+    let mut checkpoint = engine.create_checkpoint();
+    checkpoint.source_clocks.clear();
+    for clocks in ["kept", "none"] {
+        if clocks == "none" {
+            engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            engine.restore_checkpoint(&checkpoint).unwrap();
+        }
+        engine.flush_end_of_input_sync().unwrap();
+        let times: Vec<DateTime<Utc>> = engine
+            .take_collected_outputs()
+            .iter()
+            .map(|alert| alert.timestamp)
+            .collect();
+        assert_eq!(
+            times,
+            [midnight() + TimeDelta::seconds(10)],
+            "clocks {clocks}"
+        );
+    }
 }
 
 /// Only the types that a stream reads have a clock: ten thousand others take
-/// no room in the snapshot, and a restore leaves out the clock a snapshot
-/// holds of one.
+/// no room in the snapshot, with an idle grace set or not, and a restore
+/// leaves out the clock a snapshot holds of one.
 #[test]
 fn a_type_no_stream_reads_has_no_clock() {
     use varpulis_runtime::Engine;
@@ -886,7 +1161,12 @@ stream Alert = NoAck.emit(id: o.id)
     for i in 0..10_000 {
         let unread = event(&(&format!("Unread{i}"), 3.0, "id:u"));
         engine.process_batch_sync(vec![unread]).unwrap();
+        if i == 5_000 {
+            engine.set_idle_grace(Some(Duration::from_secs(5)));
+        }
     }
+    let later = std::time::Instant::now() + Duration::from_mins(1);
+    engine.tick_sync_at(later).unwrap();
     let clocks = |engine: &Engine| {
         let mut types: Vec<String> = engine
             .create_checkpoint()

@@ -8,7 +8,7 @@ mod drain;
 mod gate;
 mod pass;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -37,9 +37,11 @@ use crate::window::WindowEnd;
 /// the types that can cancel it has passed its deadline ([`PatternClock`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CloseAt {
-    /// After an input event: every window the clocks of its sources have
-    /// passed, with the stream's declared out-of-orderness, and every absence
-    /// whose deadline they have passed.
+    /// The clocks as they stand: every window the clocks of its sources
+    /// have passed, with the stream's declared out-of-orderness, and every
+    /// absence whose deadline they have passed. An input event moves the
+    /// clock of its type, and they close before any stream reads it
+    /// ([`Engine::process_batch_sync`]).
     Clock,
     /// The end of a bounded input: every window, as far as it goes. The
     /// quiet types are released to the latest time read of the types
@@ -89,10 +91,10 @@ type Reached = Vec<(usize, Option<Duration>)>;
 /// The clock of a pattern that time completes matches of: what can still
 /// cancel or extend one of its waits, an absence, or a closure that ends it
 /// under `.longest()` or `.subsets()`. A wait completes once this clock has
-/// passed its deadline ([`Self::slowest`]). The type that starts the pattern
-/// is not in it, nor a faster one: neither can change a wait.
-#[derive(Debug, Default)]
-pub struct PatternClock {
+/// passed its deadline ([`Self::slowest`]), in the pass that finds it has
+/// ([`pass`]). The type that starts the pattern is not in it, nor a faster
+/// one: neither can change a wait.
+struct PatternClock {
     /// Each input event type feeding a type that can cancel or extend a
     /// wait ([`crate::sase::SaseEngine::holding_types`]), with how far
     /// behind that type's clock this one stays: as far as the streams in
@@ -106,13 +108,6 @@ pub struct PatternClock {
     /// clock of a window ([`WindowCloser::held_by`]), which goes on without
     /// a type not read yet.
     types: Box<[(String, Duration)]>,
-    /// The types among [`Self::types`] whose events tell the pattern its
-    /// clock, as it reads what they bring: those that feed no stream above
-    /// the pattern that closes on the clock (a window, a wait). An event of
-    /// any other can make such a stream close, in the pass that follows:
-    /// what that close has still to give is dated before the clock, so the
-    /// pass completes the waits, in time order with it ([`pass`]).
-    told_by: Box<[String]>,
 }
 
 impl PatternClock {
@@ -277,14 +272,13 @@ pub(crate) struct WindowCloser {
     /// pattern whose negation comes before its last step gives a match with
     /// an event only: it has none, and its close moves it to the clock the
     /// stream's windows close on.
-    pattern_clock: Option<Arc<PatternClock>>,
+    pattern_clock: Option<PatternClock>,
     /// It holds a time window. A stream that holds none has only its
     /// pattern to close.
     windows: bool,
-    /// Its first time window is a session window per key: a key it opens
-    /// takes its bound from the clock the window was last closed at, which
-    /// moves after an event whose pass a batch leaves out
-    /// (`Engine::pass_left_out`).
+    /// Its first time window is a session window per key: a key an event
+    /// opens takes its bound from the clock before the event, so that clock
+    /// moves once the event is read ([`Engine::move_session_clocks`]).
     keyed_sessions: bool,
     /// Its own `.watermark(out_of_order: ...)`, which holds its windows
     /// that much behind the clock they close on.
@@ -337,12 +331,18 @@ impl WindowCloser {
     pub(super) fn steady(&self) -> bool {
         !self.absences && self.held_by.is_empty()
     }
+}
 
-    /// Whether a close of its stream on the clock gives something: a window,
-    /// or a wait.
-    fn gives(&self) -> bool {
-        self.windows || self.pattern_clock.is_some()
-    }
+/// The matches of one deadline at a time, of `matches` in time order: each
+/// a close, and an input event. What it gives runs through the streams below
+/// before the next.
+fn by_deadline(mut matches: Vec<SharedEvent>) -> impl Iterator<Item = Vec<SharedEvent>> {
+    std::iter::from_fn(move || {
+        let deadline = matches.first()?.timestamp;
+        let later = matches.partition_point(|m| m.timestamp <= deadline);
+        let later = matches.split_off(later);
+        Some(std::mem::replace(&mut matches, later))
+    })
 }
 
 /// The event time a stream's windows close at, and the time its absences
@@ -868,10 +868,14 @@ impl Engine {
     /// `.to()` names, its host does ([`Self::sink_bindings`]).
     ///
     /// A batch gives what its events give one at a time. Each event runs in
-    /// turn: its lateness, its clock, the streams that read it and the
-    /// streams below; then the close its clocks call for; then what they
-    /// emitted goes out, and the next event runs. A close that can close
-    /// nothing is left out (see `CloseGate`).
+    /// turn. Its lateness is judged on the clocks as they are, and the clock
+    /// of its type moves. Then a pass closes what the clocks have passed, in
+    /// time order: all of it ended before the event, which is in none of it.
+    /// Then the streams that read the event run, and the streams below. Then
+    /// what the event itself made due closes, if it made any
+    /// (`GateShape`): a wait it started behind the clocks. What they emitted
+    /// goes out in that order, and the next event runs. A pass that can
+    /// close nothing is left out (`CloseGate`).
     pub fn process_batch_sync(
         &mut self,
         events: Vec<Event>,
@@ -891,11 +895,14 @@ impl Engine {
         // for sequence patterns!). The input event runs at once, so the list
         // takes no room until a stream reads what another makes.
         let mut pending: VecDeque<Queued> = VecDeque::new();
-        // What an input event and the close after it emitted, each with its
-        // input event.
+        // What an input event and the closes around it emitted, each with
+        // its input event.
         let mut emitted: Vec<Emitted> = Vec::new();
         let max_chain_depth = self.max_chain_depth();
-        let mut gate = self.batch_gate(batch_size);
+        // Worked out once: a type first read in the batch only holds the
+        // clocks below it further back, and lets go the waits it held.
+        let shape = self.gate_shape();
+        let mut gate = self.batch_gate(batch_size, shape);
         let last = batch_size - 1;
 
         for (i, mut event) in events.into_iter().enumerate() {
@@ -911,37 +918,48 @@ impl Engine {
                 .as_mut()
                 .is_some_and(|gate| gate.owed_before(at, &event.event_type, readable))
             {
-                self.close_after_event(&mut inputs, &mut emitted, gate.as_mut())?;
+                self.close_passed(&mut inputs, &mut emitted, gate.as_mut())?;
             }
             // A late event is dropped, or goes to a side output, and the
             // clock of its type moves (see `pre_dispatch_watermark`).
             let input = inputs.add();
-            let ran = match self.pre_dispatch_input(&event, readable, &mut inputs, input) {
-                Lateness::Read(late_for) => {
-                    let first = (event, 0, late_for, input);
-                    self.run_sync_chain(
-                        first,
-                        &mut pending,
-                        &mut inputs,
-                        &mut emitted,
-                        max_chain_depth,
-                    )?;
-                    true
-                }
-                Lateness::Dropped => false,
-            };
-            // Then every window its clocks have passed closes, upstream
-            // first, whichever stream or partition its last event belonged
-            // to. A pass follows the last event of the batch, due or not.
-            let due = i == last
-                || gate
-                    .as_mut()
-                    .is_none_or(|gate| gate.due_after(at, readable, ran));
-            if due {
-                self.close_after_event(&mut inputs, &mut emitted, gate.as_mut())?;
-            } else {
-                self.pass_left_out(gate.as_ref());
+            let lateness = self.pre_dispatch_input(&event, readable, &mut inputs, input);
+            // Then every window and wait the clocks have passed closes, in
+            // time order, whichever stream or partition it belongs to:
+            // before the last event of the batch, due or not.
+            let due = gate
+                .as_mut()
+                .is_none_or(|gate| gate.due_before(at, readable));
+            if due || i == last {
+                self.close_passed(&mut inputs, &mut emitted, gate.as_mut())?;
             }
+            // Then the event runs, and what it made due itself closes.
+            let mut due = if let Lateness::Read(late_for) = lateness {
+                let first = (event, 0, late_for, input);
+                self.run_sync_chain(
+                    first,
+                    &mut pending,
+                    &mut inputs,
+                    &mut emitted,
+                    max_chain_depth,
+                )?;
+                self.made_due(shape, at, gate.as_mut())
+            } else {
+                false
+            };
+            // With an idle grace, a type gone quiet moves on with the wall
+            // clock, once the event is read: before it, what moved so would
+            // make an event out of order late.
+            if self.idle_grace.is_some() {
+                due |= self.advance_quiet_sources(std::time::Instant::now());
+            }
+            if due {
+                self.close_passed(&mut inputs, &mut emitted, gate.as_mut())?;
+            }
+            if shape.sessions {
+                self.move_session_clocks();
+            }
+            debug_assert!(self.nothing_due(), "a pass left something due");
             if !emitted.is_empty() {
                 self.send_emitted(&mut emitted, &mut inputs);
             }
@@ -962,11 +980,6 @@ impl Engine {
         emitted: &mut Vec<Emitted>,
         max_chain_depth: usize,
     ) -> Result<(), super::error::EngineError> {
-        // The patterns take their clocks with what this event brings them.
-        if self.window_close_order.is_none() {
-            self.window_close_order();
-        }
-        let input_type = Arc::clone(&first.0.event_type);
         let mut first = Some(first);
         while let Some((current_event, depth, late_for, input)) =
             first.take().or_else(|| pending.pop_front())
@@ -984,7 +997,6 @@ impl Engine {
                 current_event,
                 depth,
                 late_for.as_deref(),
-                Some(&input_type),
                 input,
                 pending,
                 emitted,
@@ -993,19 +1005,14 @@ impl Engine {
         Ok(())
     }
 
-    /// The close an input event's clocks call for, as one event at a time
-    /// runs it: every window they have passed, with an idle grace a type
-    /// gone quiet having moved on too, collected into `emitted`. Then what
-    /// `gate` waits for.
-    fn close_after_event(
+    /// A pass: what the clocks have passed closes, collected into
+    /// `emitted`. Then what `gate` waits for.
+    fn close_passed(
         &mut self,
         inputs: &mut Inputs,
         emitted: &mut Vec<Emitted>,
         gate: Option<&mut CloseGate>,
     ) -> Result<(), super::error::EngineError> {
-        if self.idle_grace.is_some() {
-            self.advance_quiet_sources(std::time::Instant::now());
-        }
         let closes = self.pass_closes;
         self.close_windows_into(CloseAt::Clock, inputs, emitted)?;
         if let Some(gate) = gate {
@@ -1067,12 +1074,14 @@ impl Engine {
 
     /// Start the clock of `event_type` at `at`: at its first input event
     /// with a usable time, even one that every stream of its type drops for
-    /// coming too late ([`Self::pre_dispatch_watermark`]), or at the first
-    /// watermark a host gives of it. Until then the clocks leave out a type
-    /// that streams make ([`Graph::input_of`]): they are worked out again,
-    /// with it.
+    /// coming too late ([`Self::pre_dispatch_watermark`]). Until then the
+    /// clocks leave out a type that streams make ([`Graph::input_of`]): they
+    /// are worked out again, with it. So is what an event can make due
+    /// ([`gate::GateShape`]): a wait that no longer waits for a type not
+    /// read yet holds no window back.
     pub(super) fn start_clock(&mut self, event_type: &str, at: DateTime<Utc>) {
         self.source_clocks.insert(event_type.to_string(), at);
+        self.batch_gate_shape = None;
         if !self.made_unclocked.is_empty() && self.made_unclocked.contains(event_type) {
             self.forget_what_clocks_wait_for();
         }
@@ -1120,10 +1129,12 @@ impl Engine {
 
     /// Move the clock of every type that has been quiet past the grace to
     /// its latest event time plus the silence beyond the grace, as of `now`.
-    pub(super) fn advance_quiet_sources(&mut self, now: std::time::Instant) {
+    /// Whether one moved that something can wait for.
+    pub(super) fn advance_quiet_sources(&mut self, now: std::time::Instant) -> bool {
         let Some(grace) = self.idle_grace else {
-            return;
+            return false;
         };
+        let mut any_moved = false;
         for (source, (latest, seen_at)) in &self.source_seen {
             let silent = now.saturating_duration_since(*seen_at);
             let Some(beyond) = silent.checked_sub(grace) else {
@@ -1134,10 +1145,12 @@ impl Engine {
                 Some(clock) => {
                     if moved > *clock {
                         *clock = moved;
+                        any_moved = true;
                     }
                 }
                 None => {
                     self.source_clocks.insert(source.clone(), moved);
+                    any_moved = true;
                 }
             }
         }
@@ -1146,6 +1159,7 @@ impl Engine {
             let beyond = now.saturating_duration_since(read_at).checked_sub(grace)?;
             Some(time_range::add_std(first, beyond))
         });
+        any_moved || (self.unread_clock.is_some() && self.gate_shape().unread)
     }
 
     /// Close, as of `now`, the windows that time has closed while nothing
@@ -1164,42 +1178,54 @@ impl Engine {
         self.close_windows_sync(CloseAt::Clock)
     }
 
-    /// Every stream, upstream first: the streams below a stream, which read
-    /// the types its results carry ([`StreamDefinition::carries`]), come
-    /// after it. The names order the rest.
+    /// Every stream, upstream first: a stream comes after those that give
+    /// what it reads, the types their results carry
+    /// ([`StreamDefinition::carries`]), then in the order the program
+    /// declares them, as an input event runs those that read it: each time,
+    /// the first declared of those with every stream above them placed.
     fn upstream_first(&self) -> Vec<&str> {
-        /// Each stream below `name`, then `name`.
-        fn downstream_first<'a>(
-            name: &'a str,
-            streams: &'a FxHashMap<String, StreamDefinition>,
-            routes: &'a FxHashMap<String, Arc<[String]>>,
-            seen: &mut rustc_hash::FxHashSet<&'a str>,
-            post: &mut Vec<&'a str>,
-        ) {
-            if !seen.insert(name) {
-                return;
+        fn place(stream: &StreamDefinition) -> (usize, &str) {
+            (stream.declared, &stream.name)
+        }
+        // How many of the types each stream reads come from a stream not
+        // placed yet, each counted once per stream it comes from.
+        let mut awaits: FxHashMap<&str, usize> = FxHashMap::default();
+        for reader in self.streams.values().flat_map(|s| self.readers_of(s)) {
+            *awaits.entry(&reader.name).or_default() += 1;
+        }
+        let mut left: BTreeSet<_> = self.streams.values().map(place).collect();
+        let mut ready = left.clone();
+        ready.retain(|(_, name)| !awaits.contains_key(name));
+        let mut order = Vec::with_capacity(left.len());
+        // On a circle, which the load refuses (E042), the first one left.
+        while let Some(next) = ready.pop_first().or_else(|| left.first().copied()) {
+            if !left.remove(&next) {
+                continue;
             }
-            let carried = streams
-                .get(name)
-                .map_or(&[][..], |stream| &stream.carries[..]);
-            for ty in carried {
-                for child in routes.get(&**ty).into_iter().flat_map(|c| c.iter()) {
-                    downstream_first(child, streams, routes, seen, post);
+            order.push(next.1);
+            for reader in self.readers_of(&self.streams[next.1]) {
+                if let Some(awaits) = awaits.get_mut(reader.name.as_str()) {
+                    *awaits -= 1;
+                    if *awaits == 0 {
+                        ready.insert(place(reader));
+                    }
                 }
             }
-            post.push(name);
         }
+        order
+    }
 
-        let routes = self.router.all_routes();
-        let mut names: Vec<&str> = self.streams.keys().map(String::as_str).collect();
-        names.sort_unstable();
-        let mut seen = rustc_hash::FxHashSet::default();
-        let mut post = Vec::with_capacity(names.len());
-        for name in names {
-            downstream_first(name, &self.streams, routes, &mut seen, &mut post);
-        }
-        post.reverse();
-        post
+    /// The streams that read what `stream` gives, each once per type of it
+    /// that it reads.
+    fn readers_of<'a>(
+        &'a self,
+        stream: &'a StreamDefinition,
+    ) -> impl Iterator<Item = &'a StreamDefinition> {
+        let types = stream.carries.iter();
+        types
+            .filter_map(|ty| self.router.get_routes(ty))
+            .flat_map(|names| names.iter())
+            .filter_map(|name| self.streams.get(name))
     }
 
     /// The streams holding a time window or an absence, upstream first
@@ -1214,7 +1240,6 @@ impl Engine {
         }
         let upstream_first = self.upstream_first();
         let mut graph = self.graph();
-        let mut patterns: Vec<Option<Vec<(String, Duration)>>> = Vec::new();
         let mut closers: Vec<WindowCloser> = upstream_first
             .into_iter()
             .filter_map(|name| {
@@ -1236,7 +1261,6 @@ impl Engine {
                     .unwrap_or(Duration::MAX);
                 let pattern = graph.pattern_input(name);
                 let pattern_lag = pattern.as_deref().map(least_behind);
-                patterns.push(pattern);
                 WindowCloser {
                     stream: name.to_string(),
                     lag: pattern_lag.map_or(windows_lag, |lag| lag.min(windows_lag)),
@@ -1244,7 +1268,9 @@ impl Engine {
                     clocks: Box::default(),
                     held_by: upstream.held_by.into_boxed_slice(),
                     absences,
-                    pattern_clock: None,
+                    pattern_clock: pattern.map(|types| PatternClock {
+                        types: types.into_boxed_slice(),
+                    }),
                     windows,
                     keyed_sessions,
                     out_of_order,
@@ -1322,49 +1348,10 @@ impl Engine {
             closer.below = below.into_boxed_slice();
             closer.above = above.into_boxed_slice();
         }
-        self.give_pattern_clocks(&mut closers, patterns);
         let order: Arc<[WindowCloser]> = closers.into();
         self.made_unclocked.extend(unclocked);
         self.window_close_order = Some(Arc::clone(&order));
         order
-    }
-
-    /// Give the stream of each of `closers` whose pattern time completes
-    /// matches of its clock, which waits for what `patterns` holds at its
-    /// place.
-    fn give_pattern_clocks(
-        &mut self,
-        closers: &mut [WindowCloser],
-        patterns: Vec<Option<Vec<(String, Duration)>>>,
-    ) {
-        for (idx, types) in patterns.into_iter().enumerate() {
-            let Some(types) = types else {
-                continue;
-            };
-            // Upstream first: each stream above has its clock already.
-            let feeds_a_close = |ty: &str| {
-                closers[idx]
-                    .above
-                    .iter()
-                    .map(|&(above, _)| &closers[above])
-                    .any(|above| above.gives() && above.sources.iter().any(|(t, _)| t == ty))
-            };
-            let told_by = types
-                .iter()
-                .map(|(ty, _)| ty)
-                .filter(|ty| !feeds_a_close(ty))
-                .cloned()
-                .collect();
-            let clock = Arc::new(PatternClock {
-                types: types.into_boxed_slice(),
-                told_by,
-            });
-            let closer = &mut closers[idx];
-            closer.pattern_clock = Some(Arc::clone(&clock));
-            if let Some(stream) = self.streams.get_mut(&closer.stream) {
-                stream.pattern_clock = Some(clock);
-            }
-        }
     }
 
     /// The streams below `name` that hold a time window or an absence, by
@@ -1543,6 +1530,9 @@ impl Engine {
         let mut inputs = Inputs::new(self.event_budget, 0);
         let mut emitted_batch = Vec::new();
         self.close_windows_into(at, &mut inputs, &mut emitted_batch)?;
+        if at == CloseAt::Clock && self.gate_shape().sessions {
+            self.move_session_clocks();
+        }
         self.send_emitted(&mut emitted_batch, &mut inputs);
         Ok(())
     }
@@ -1560,6 +1550,10 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         if at == CloseAt::EndOfInput {
             return self.drain_end_of_input(inputs, emitted_batch);
+        }
+        // Nothing closes on the clock.
+        if (self.window_close_order.as_ref()).is_some_and(|order| order.is_empty()) {
+            return Ok(());
         }
         let order = self.window_close_order();
         if let [closer] = &order[..] {
@@ -1721,18 +1715,19 @@ impl Engine {
         let stream_name = &closer.stream;
         if let Some((sequence_idx, matches)) = collected {
             self.pass_closes += 1;
-            // The matches completed at once are one input event.
-            let input = inputs.add();
-            let _input = inputs.lend(input);
-            self.run_closed(
-                stream_name,
-                matches,
-                sequence_idx + 1,
-                pipeline::SkipFlags::none(),
-                None,
-                input,
-                emitted_batch,
-            )?;
+            for matches in by_deadline(matches) {
+                let input = inputs.add();
+                let _input = inputs.lend(input);
+                self.run_closed(
+                    stream_name,
+                    matches,
+                    sequence_idx + 1,
+                    pipeline::SkipFlags::none(),
+                    None,
+                    input,
+                    emitted_batch,
+                )?;
+            }
         }
         if !closer.windows {
             return Ok(());
@@ -1741,7 +1736,9 @@ impl Engine {
         // each gives is dated at its last instant.
         let mut closed = false;
         while let Some(stream) = self.streams.get_mut(stream_name) {
-            let Some(window_idx) = Self::collect_clock_closes(stream, wm, &mut self.closes) else {
+            let Some(window_idx) =
+                Self::collect_clock_closes(stream, wm, CloseAt::Clock, &mut self.closes)
+            else {
                 break;
             };
             closed = true;
@@ -1825,18 +1822,6 @@ impl Engine {
             })
             .min();
         Some(held.map_or(slowest, |held| held.min(slowest)))
-    }
-
-    /// The event time a stream's windows close at on the clocks, as
-    /// [`Self::close_times`] gives it: the slowest clock of the types
-    /// feeding it ([`Self::slowest_clock`]), its own `.watermark()` behind.
-    /// `None` when none of those types has been read.
-    fn clock_close_time(&self, closer: &WindowCloser) -> Option<DateTime<Utc>> {
-        let clock = self.slowest_clock(&closer.sources, &closer.held_by)?;
-        Some(match closer.out_of_order {
-            Some(out_of_order) => before(clock, out_of_order),
-            None => clock,
-        })
     }
 
     /// When `at` closes a stream: the event time its windows close at, and
@@ -1930,6 +1915,10 @@ impl Engine {
             undate_aggregates(stream, from);
         }
         let result = result?;
+        if self.trace_collector.is_enabled() {
+            let closed = Some(start_idx - 1);
+            Self::record_trace_for_result(&mut self.trace_collector, stream, &result, closed);
+        }
         self.output_events_emitted += result.emitted_events.len() as u64;
         let has_emitted = !result.emitted_events.is_empty();
         emitted_batch.extend(result.emitted_events.into_iter().map(|e| (e, input)));
@@ -1954,7 +1943,6 @@ impl Engine {
                 self.dispatch_sync_event(
                     event,
                     depth,
-                    None,
                     None,
                     input,
                     &mut downstream,
@@ -2013,15 +2001,13 @@ impl Engine {
                     _ => None,
                 })?;
         let left_out = &mut stream.values_left_out;
-        let mut matches: Vec<SharedEvent> = completed
+        let matches: Vec<SharedEvent> = completed
             .iter()
             .map(|m| {
                 pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false, left_out)
             })
             .collect();
-        // The pattern ends its runs in the order it started them; each match
-        // takes its place at its deadline, the time it carries.
-        matches.sort_by_key(|e| e.timestamp);
+        debug_assert!(matches.is_sorted_by_key(|e| e.timestamp));
         Some((sequence_idx, matches))
     }
 
@@ -2029,33 +2015,29 @@ impl Engine {
     /// time `wm` has closed, [`CLOSES_AT_ONCE`] at most, onto `closes`, which
     /// is empty: one emission per window and partition, each with where the
     /// window ends, the earliest first and by key at one end. The index of
-    /// the window op, when it closed one.
+    /// the window op, when it closed one. The clock the window was last
+    /// closed at moves to `wm`, but for a session window per key in a pass,
+    /// which takes it once the event is read
+    /// ([`Self::move_session_clocks`]).
     fn collect_clock_closes(
         stream: &mut StreamDefinition,
         wm: DateTime<Utc>,
+        at: CloseAt,
         closes: &mut Vec<DatedEvents>,
     ) -> Option<usize> {
-        Self::clock_closes_onto(stream, wm, closes, CLOSES_AT_ONCE)
-    }
-
-    /// [`Self::collect_clock_closes`], `most` windows at most: with none,
-    /// what a close does when nothing is due by `wm`, which moves the clock
-    /// the window was last closed at.
-    pub(super) fn clock_closes_onto(
-        stream: &mut StreamDefinition,
-        wm: DateTime<Utc>,
-        closes: &mut Vec<DatedEvents>,
-        most: usize,
-    ) -> Option<usize> {
+        const MOST: usize = CLOSES_AT_ONCE;
         for (idx, op) in stream.operations.iter_mut().enumerate() {
             match op {
                 RuntimeOp::Window(window) => match window {
-                    WindowType::Tumbling(w) => w.close_onto(wm, closes, most),
-                    WindowType::Sliding(w) => w.close_onto(wm, closes, most),
-                    WindowType::Session(w) => w.close_onto(wm, closes, most),
-                    WindowType::PartitionedTumbling(w) => w.close_onto(wm, closes, most),
-                    WindowType::PartitionedSliding(w) => w.close_onto(wm, closes, most),
-                    WindowType::PartitionedSession(w) => w.close_onto(wm, closes, most),
+                    WindowType::Tumbling(w) => w.close_onto(wm, closes, MOST),
+                    WindowType::Sliding(w) => w.close_onto(wm, closes, MOST),
+                    WindowType::Session(w) => w.close_onto(wm, closes, MOST),
+                    WindowType::PartitionedTumbling(w) => w.close_onto(wm, closes, MOST),
+                    WindowType::PartitionedSliding(w) => w.close_onto(wm, closes, MOST),
+                    WindowType::PartitionedSession(w) if at == CloseAt::Clock => {
+                        w.take_closed_onto(wm, closes, MOST);
+                    }
+                    WindowType::PartitionedSession(w) => w.close_onto(wm, closes, MOST),
                     WindowType::Count(_) | WindowType::SlidingCount(_) => continue,
                 },
                 _ => continue,
@@ -2067,19 +2049,13 @@ impl Engine {
 
     /// Route one event to the streams that read its type, except those it
     /// came too late for, run each of them, and queue what they output for
-    /// the streams below, as caused by the same input event, `input`, of
-    /// type `input_type`. A pattern that this type tells its clock
-    /// ([`PatternClock::told_by`]) is given it with the event: it completes
-    /// the waits the clock has passed, then takes the event. `None` for what
-    /// a close gives: the pass completes the waits of the streams below, in
-    /// time order ([`pass`]).
-    #[allow(clippy::too_many_arguments)]
+    /// the streams below, as caused by the same input event, `input`. It
+    /// completes no wait by its time: a pass does ([`pass`]).
     fn dispatch_sync_event(
         &mut self,
         current_event: SharedEvent,
         depth: usize,
         late_for: Option<&[String]>,
-        input_type: Option<&str>,
         input: InputId,
         pending_events: &mut VecDeque<Queued>,
         emitted_batch: &mut Vec<Emitted>,
@@ -2110,14 +2086,6 @@ impl Engine {
                 // not queued for the streams below, where they would loop
                 // back to the same streams.
                 let routed = output_routed(&self.router, stream);
-                if let (Some(input_type), Some(clock)) = (input_type, &stream.pattern_clock) {
-                    if clock.told_by.iter().any(|ty| ty == input_type) {
-                        let told = clock.slowest(&self.source_clocks, self.unread_clock);
-                        if let Some(sase) = &mut stream.sase_engine {
-                            sase.tell(told);
-                        }
-                    }
-                }
                 let result = Self::process_stream_sync(
                     stream,
                     Arc::clone(&current_event),
@@ -2127,12 +2095,7 @@ impl Engine {
 
                 // Record trace: pipeline result
                 if self.trace_collector.is_enabled() {
-                    Self::record_trace_for_result(
-                        &mut self.trace_collector,
-                        stream_name,
-                        stream,
-                        &result,
-                    );
+                    Self::record_trace_for_result(&mut self.trace_collector, stream, &result, None);
                 }
 
                 // Collect emitted events for batch sending
@@ -2258,15 +2221,21 @@ impl Engine {
     /// Record trace entries for a pipeline result.
     ///
     /// Inspects the stream's operations and the result to produce per-operator
-    /// trace entries and, for SASE streams, pattern-state entries.
+    /// trace entries and, for SASE streams, pattern-state entries. `closed`:
+    /// the op a close of the clocks took it from, a window or a pattern. The
+    /// ops before that one did not run, and it gave what it held.
     fn record_trace_for_result(
         trace: &mut super::trace::TraceCollector,
-        stream_name: &str,
         stream: &StreamDefinition,
         result: &StreamProcessResult,
+        closed: Option<usize>,
     ) {
+        let stream_name = stream.name.as_str();
         // Record per-operator summary based on the stream's operations
-        for op in &stream.operations {
+        for (idx, op) in stream.operations.iter().enumerate() {
+            if closed.is_some_and(|closed| idx < closed) {
+                continue;
+            }
             let op_name = op.summary_name();
             match op {
                 RuntimeOp::WhereExpr(_) | RuntimeOp::WhereClosure(_) | RuntimeOp::Having(_) => {
@@ -2293,8 +2262,9 @@ impl Engine {
                 RuntimeOp::Window(_)
                 | RuntimeOp::PartitionedWindow(_)
                 | RuntimeOp::PartitionedSlidingCountWindow(_) => {
-                    let passed =
-                        !result.output_events.is_empty() || !result.emitted_events.is_empty();
+                    let passed = closed == Some(idx)
+                        || !result.output_events.is_empty()
+                        || !result.emitted_events.is_empty();
                     trace.record(TraceEntry::OperatorResult {
                         stream_name: stream_name.to_string(),
                         op_name: op_name.to_string(),
@@ -2573,6 +2543,31 @@ mod tests {
             "{:#?}",
             passes[keys]
         );
+    }
+
+    /// The streams come upstream first, then as the program declares them,
+    /// whatever their names, those declared before a stream they read too.
+    #[test]
+    fn the_streams_come_upstream_first_then_as_declared() {
+        for [a, b, c, d, e] in [["A", "B", "C", "D", "E"], ["E", "C", "D", "A", "B"]] {
+            let program = varpulis_parser::parse(&format!(
+                "event R:\n    v: int\n
+stream {a} = merge({c}, {e}).emit(v: v)
+
+stream {b} = R.emit(v: v)
+
+stream {c} = {e}.emit(v: v)
+
+stream {d} = R.emit(v: v)
+
+stream {e} = R.emit(v: v)
+"
+            ))
+            .unwrap();
+            let mut engine = Engine::new_sync();
+            engine.load(&program).unwrap();
+            assert_eq!(engine.upstream_first(), [b, d, e, c, a]);
+        }
     }
 
     /// A type that streams make, read below by the stream's name or as the

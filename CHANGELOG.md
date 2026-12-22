@@ -771,9 +771,9 @@ evaluations it causes.
   drops it. An evaluation starts with the lesser of its own budget and what
   the input event has left. An input event is an event given to the engine,
   each event of a batch included, each window or session that time closes,
-  and the matches a pattern's absences complete at once; each session that a
-  sweep of the wall clock finds expired is one too. The defaults are
-  128 000 000 steps and 256 MiB per input event
+  and the matches a pattern's absences complete at one deadline; each
+  session that a sweep of the wall clock finds expired is one too. The
+  defaults are 128 000 000 steps and 256 MiB per input event
   (`EvalBudget::EVENT_DEFAULT`). Over the repository's tests, examples and
   documented programs, the most one input event took is 1 004 500 steps and
   237 140 bytes of emitted events and of the copies it held, their values
@@ -1311,11 +1311,11 @@ does not keep the state of a `.forecast()` (above).
 
 - A batch gives what its events give fed one at a time, in
   `Engine::process_batch_sync` and in the hosts that feed batches, such as
-  `Program::feed_batch` and the WASM build's `processBatch`. After each
-  event, the windows and absences its clocks close give their results, which
-  reach the streams below and the output before the next event of the batch
-  runs. Each stream gives the same results, at the same times and in the
-  same order, and the same counts.
+  `Program::feed_batch` and the WASM build's `processBatch`. The windows and
+  absences that each event ends give their results, which reach the streams
+  below and the output before the next event of the batch runs. Each stream
+  gives the same results, at the same times and in the same order, and the
+  same counts.
 - An event stamped before another of its batch is late once that one has
   closed its window, as fed one at a time. `.watermark(out_of_order: ...)`
   holds the windows for it.
@@ -1336,15 +1336,14 @@ does not keep the state of a `.forecast()` (above).
 
 ### Fixed: one pass takes its closes in time order
 
-- When one pass closes the windows and absences of several streams, after
-  an event that moves the clocks far, at a watermark a host gives
-  (`Engine::advance_external_watermark`) or at an idle tick, it takes their
-  closes in time order: the earliest last instant first, and at one instant
-  a stream before the streams that read it. An absence takes its place at
-  its deadline. What each close gives reaches the streams below, and the
-  output, before the next close. The end of the input takes the streams one
-  after another instead (see "the end of the input completes every wait its
-  results pass").
+- When one pass closes the windows and absences of several streams, for an
+  event that moves the clocks far or at an idle tick, it takes their closes
+  in time order: the earliest last instant first, and at one instant a
+  stream before the streams that read it. An absence takes its place at its
+  deadline. What each close gives reaches the streams below, and the output,
+  before the next close. The end of the input takes the streams one after
+  another instead (see "the end of the input completes every wait its results
+  pass").
 - So one pass gives the results of `.aggregate()`s and the matches of
   absences in time order, but for two things that come after their time.
   A window that a `.watermark()` keeps behind an absence above it closes
@@ -1400,6 +1399,37 @@ does not keep the state of a `.forecast()` (above).
   stream, each in time order.
 - The same fed one event at a time or in batches, and after a restore.
 
+### Changed (breaking): what ended before an event comes before it
+
+- An event moves the clock of its type, every window and absence the clocks
+  have passed closes, in time order, then the streams read the event. Last
+  completes a wait that the event itself started behind the clocks, its
+  deadline passed already. The order is the same in every program, whatever
+  its other streams are, one event at a time and in batches.
+- What a window or an absence gives so comes before the event that ended it,
+  for the output and for a stream that reads both. In
+
+  ```vpl
+  stream Load = Login
+      .window(10s)
+      .aggregate(n: count())
+
+  stream After = Load as l
+      -> Login as x
+      .within(1m)
+      .emit(user: x.user, n: l.n)
+  ```
+
+  the login that ends a window pairs with its count. A rule that needs the
+  first login after that one asks for it: `Load as l -> Login as x -> Login
+  as y`.
+- A rule that reads what a window or an absence gives and the type that ends
+  it can so give other matches, and a call can give its results in another
+  order: those of the windows and absences first, then those of the event.
+- At one instant, a stream comes after those it reads, then in the order the
+  program declares them: when several streams read one event, when a pass
+  closes several, and at the end of the input. Their names decide nothing.
+
 ### Changed (breaking): an absence waits for what feeds the type it forbids
 
 - An absence (`-> NOT B within 4h`), and a closure that ends its pattern
@@ -1409,16 +1439,17 @@ does not keep the state of a `.forecast()` (above).
   types feeding those steps, through any chain of streams. Each is held
   back as for a window below the same streams: by the `.watermark()` of a
   stream on the way, and by the length of a window whose events go on.
-  Neither the type that starts the run nor a faster one decides it. A type
-  that streams make counts as read once the input types feeding it are,
-  whether or not a stream has given anything.
-- So a rule raises its alerts at the same events wherever its filter is
-  written: in the step, in a stream that the step names, or in one behind a
-  `merge()`. Below a `merge()`, an absence waits for the slowest source,
-  and for one that has not been read yet, which the idle grace or the end
-  of the input releases, as for a type not read yet. An absence of what
-  another absence gives waits for the input types feeding that one, the
-  type that starts its runs included.
+  Neither the type that starts the run nor a faster one decides it. An
+  absence that follows a closure (`-> all B -> NOT C`) waits for the
+  closure's type too, whose events the run still takes. A type that streams
+  make counts as read once the input types feeding it are, whether or not a
+  stream has given anything.
+- So the same event passes a deadline whether the filter of what cancels the
+  wait is in the step or in a stream that the step names. Below a `merge()`,
+  an absence waits for the slowest source, and for one that has not been read
+  yet, which the idle grace or the end of the input releases, as for a type
+  not read yet. An absence of what another absence gives waits for the input
+  types feeding that one, the type that starts its runs included.
 - A step written in a stream, or a `.not()`, that names a stream which only
   filters reads that stream's source, and the `.watermark()` of that stream
   holds that type back for the stream that has the step: for its pattern,
@@ -1426,15 +1457,17 @@ does not keep the state of a `.forecast()` (above).
   the longest of them holds it.
 - The matches that one clock completes come in the order of their
   deadlines, one key or several; those of one deadline by partition key,
-  then in the order their runs started. The order is the same after an
-  event, in a batch, at a tick, at the end of the input and after a
-  restore.
+  then in the order their runs started. The order is the same for an event,
+  in a batch, at a tick, at the end of the input and after a restore.
 - A program keeps a clock for each input type that a stream reads, and a
   snapshot holds those.
+- With the trace on, what the clocks close leaves its entries as what an
+  event gives does: the window or the pattern, the operators after it, and
+  what the stream emits.
 - `SaseEngine` alone (`varpulis-sase`) goes by its own clock, the latest
   time read of any type less its tolerance. A host that knows what feeds
-  each type calls `follow_host_clock`, then gives the pattern its clock
-  with an event (`tell`) or between two (`complete_through`).
+  each type calls `follow_host_clock`, then says what its clock has passed
+  (`complete_through`).
 
 ### Fixed: a snapshot of v0.11.0 restores the runs of its patterns
 

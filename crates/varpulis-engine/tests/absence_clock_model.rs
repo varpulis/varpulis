@@ -3,12 +3,13 @@
 //! absence over what a chain of filters, merges, windows and patterns gives,
 //! from three sources read at different paces, each in time order.
 //!
-//! The model takes what each absence read, in order, from the results of the
-//! streams above it: a forbidden event of the key, read after the start and
-//! stamped inside the `within`, cancels the wait. A wait left completes in
-//! the first call after which nothing that would cancel it can still come
-//! before its deadline: [`Model::floor`] is the docs' clock, a few lines
-//! with no engine in it.
+//! The model takes what each absence read from the results of the streams
+//! above it, in the order of the docs: what the clocks have ended comes
+//! before the event that moved them. A forbidden event of the key, read
+//! after the start and stamped inside the `within`, cancels the wait. A wait
+//! left completes in the first call after which nothing that would cancel it
+//! can still come before its deadline: [`Model::floor`] is the docs' clock, a
+//! few lines with no engine in it.
 
 use std::collections::BTreeMap;
 
@@ -318,6 +319,10 @@ impl<'a> Model<'a> {
         if let Some(event) = event {
             self.clocks[event.of] = self.clocks[event.of].max(Some(event.at));
         }
+        let ended = |item: &&Item| event.is_none_or(|event| item.at < event.at);
+        let before = results.iter().filter(ended);
+        let after = results.iter().filter(|item| !ended(item));
+        let read_in_order: Vec<&Item> = before.chain(event).chain(after).collect();
         let mut wanted = Vec::new();
         for (i, stream) in self.streams.iter().enumerate() {
             let Op::Absence(other, secs, clause) = stream.op else {
@@ -325,7 +330,7 @@ impl<'a> Model<'a> {
             };
             let (excluded, filtered) = clause.map_or((other, false), |clause| self.read_as(clause));
             let read = [stream.from, other, clause.unwrap_or(other)].map(|i| self.read_as(i).0);
-            for item in event.into_iter().chain(results) {
+            for &item in &read_in_order {
                 if item.of == other || item.of == excluded && !(filtered && item.n % 3 == 0) {
                     self.open[i].retain(|wait| {
                         wait.k != item.k || item.at < wait.since || item.at > wait.deadline
@@ -426,15 +431,10 @@ fn an_absence_gives_an_alert_once_nothing_can_still_cancel_it() {
                 log(&events, &one_by_one)
             );
             if in_step {
-                // What the event itself gives comes first, then what its
-                // clock closes, in time order.
-                let read = events.get(call).map(|event| event.at);
-                let sorted = |i: usize| {
-                    let of = |r: &&Item| r.of == RAW.len() + i && Some(r.at) != read;
-                    results.iter().filter(of).is_sorted_by_key(|r| r.at)
-                };
+                // All the streams together: what the clocks have ended, then
+                // what the event itself gives.
                 assert!(
-                    (0..streams.len()).all(sorted),
+                    results.is_sorted_by_key(|r| r.at),
                     "seed {seed}, call {call}: out of time order\n{src}{}",
                     log(&events, &one_by_one)
                 );

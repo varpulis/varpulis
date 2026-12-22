@@ -165,7 +165,8 @@ fn two_above_input() -> Vec<Event> {
 
 /// What the pass of the event at 2,000 s gives first: the windows of `Y`
 /// and the waits their results start, each at its time. The first result of
-/// `X`, at 61 s, cancels the waits that end after it.
+/// `X`, at 61 s, cancels the waits that end after it. It comes before the one
+/// `Y` gives at that instant, as the program declares them.
 const IN_ORDER: [&str; 11] = [
     "Y@10999999999 g=\"k\" n=2",
     "Y@20999999999 g=\"k\" n=2",
@@ -175,8 +176,8 @@ const IN_ORDER: [&str; 11] = [
     "Q@45999999999 g=\"k\" n=2",
     "Y@50999999999 g=\"k\" n=2",
     "Q@55999999999 g=\"k\" n=2",
-    "Y@60999999999 g=\"k\" n=2",
     "X@60999999999 g=\"k\" n=12",
+    "Y@60999999999 g=\"k\" n=2",
     "Y@70999999999 g=\"k\" n=2",
 ];
 
@@ -296,8 +297,9 @@ fn the_waits_a_pass_ends_come_in_time_order_whatever_their_group() {
 
 /// `G` waits five seconds after each `B` for a result of `X`, the matches of
 /// `P`; `Q` takes the matches by group. `P` reads `A` and `C` through `A2`
-/// and `C2`, which drop the events that only move the clocks: no event
-/// reaches `P` once its wait has begun, and a pass completes it.
+/// and `C2`, which drop the events that only move the clocks. They give what
+/// they keep under their own names (`EMIT`), or only filter, and `P` reads
+/// `A` and `C` themselves.
 const PATTERN_ABOVE: &str = "event A:
     u: str
     g: str
@@ -311,12 +313,10 @@ event C:
     g: str
 
 stream A2 = A
-    .where(u == \"z\")
-    .emit(g: g)
+    .where(u == \"z\")EMIT
 
 stream C2 = C
-    .where(u == \"x\")
-    .emit(g: g)
+    .where(u == \"x\")EMIT
 
 pattern P =
     A2 as a
@@ -371,14 +371,17 @@ const PATTERN_ENDED: [&str; 5] = [
 #[test]
 fn the_waits_below_an_absence_end_around_its_match_in_time_order() {
     let input = pattern_above_input();
-    for feed in FEEDS {
-        let calls = run_sync(PATTERN_ABOVE, &input, feed);
-        let shown = shown_calls(&calls, &["X", "Q"]);
-        let (pass, rest) = shown[..shown.len() - 1].split_last().unwrap();
-        assert_eq!(pass, &PATTERN_ENDED, "{feed:?}: {shown:?}");
-        assert!(
-            rest.iter().chain(shown.last()).all(Vec::is_empty),
-            "{feed:?}: {shown:?}"
-        );
+    for emit in ["\n    .emit(g: g)", ""] {
+        let src = PATTERN_ABOVE.replace("EMIT", emit);
+        for feed in FEEDS {
+            let calls = run_sync(&src, &input, feed);
+            let shown = shown_calls(&calls, &["X", "Q"]);
+            let (pass, rest) = shown[..shown.len() - 1].split_last().unwrap();
+            assert_eq!(pass, &PATTERN_ENDED, "{emit} {feed:?}: {shown:?}");
+            assert!(
+                rest.iter().chain(shown.last()).all(Vec::is_empty),
+                "{emit} {feed:?}: {shown:?}"
+            );
+        }
     }
 }

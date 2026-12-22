@@ -146,6 +146,102 @@ fn test_trace_records_sequence_pattern_state() {
     assert!(emitted, "should have EventEmitted after sequence completes");
 }
 
+/// What each entry says, in a few words.
+fn said(entries: &[TraceEntry]) -> Vec<String> {
+    let entry = |entry: &TraceEntry| match entry {
+        TraceEntry::StreamMatched {
+            stream_name,
+            event_type,
+        } => format!("{stream_name} reads {event_type}"),
+        TraceEntry::OperatorResult {
+            stream_name,
+            op_name,
+            passed,
+            detail,
+        } => {
+            let detail = detail
+                .as_deref()
+                .map_or(String::new(), |d| format!(": {d}"));
+            format!("{stream_name} {op_name} {passed}{detail}")
+        }
+        TraceEntry::PatternState {
+            stream_name,
+            active_runs,
+            completed,
+        } => format!("{stream_name} {active_runs} open, {completed} complete"),
+        TraceEntry::EventEmitted {
+            stream_name,
+            fields,
+        } => format!("{stream_name} gives {fields:?}"),
+    };
+    entries.iter().map(entry).collect()
+}
+
+/// What the clocks close leaves its entries too, a window and an absence,
+/// before those of the event that moved them, and at the end of the input:
+/// from the operator that closed on, which gave what it held.
+#[test]
+fn what_the_clocks_close_leaves_entries() {
+    let program = parse_program(
+        "event Login:\n    k: int\n
+stream Load = Login
+    .where(k > 0)
+    .window(10s)
+    .aggregate(n: count())
+    .having(n > 1)
+    .emit(n: n)
+
+pattern Alone = Login as l -> NOT Login within 5s
+
+stream Quiet = Alone.emit(k: l.k)
+",
+    );
+    let (tx, _rx) = mpsc::channel();
+    let mut engine = Engine::new(tx);
+    engine.load(&program).unwrap();
+    engine.set_trace_enabled(true);
+    let at = |secs: i64| chrono::DateTime::from_timestamp(1_600_000_000 + secs, 0).unwrap();
+    let mut feed = |k: i64, secs: i64| {
+        let login = Event::new("Login")
+            .with_field("k", k)
+            .with_timestamp(at(secs));
+        engine.process(login).unwrap();
+        said(&engine.drain_trace())
+    };
+    let reads = |open: usize| {
+        [
+            "Load reads Login".to_string(),
+            "Load Filter false".to_string(),
+            "Load Window false: window not yet full".to_string(),
+            "Load Aggregate false".to_string(),
+            "Load Having false".to_string(),
+            "Quiet reads Login".to_string(),
+            format!("Quiet {open} open, 0 complete"),
+        ]
+    };
+    assert_eq!(feed(1, 0), reads(1));
+    assert_eq!(feed(2, 3), reads(1));
+    let mut closed = vec![
+        "Quiet 0 open, 1 complete".to_string(),
+        "Quiet gives [(\"k\", \"2\")]".to_string(),
+        "Load Window true".to_string(),
+        "Load Aggregate true".to_string(),
+        "Load Having true".to_string(),
+        "Load gives [(\"n\", \"2\")]".to_string(),
+    ];
+    closed.extend(reads(1));
+    assert_eq!(feed(3, 20), closed);
+    engine.flush_end_of_input().unwrap();
+    assert_eq!(
+        said(&engine.drain_trace()),
+        [
+            "Load Window true",
+            "Load Aggregate false",
+            "Load Having false"
+        ]
+    );
+}
+
 #[test]
 fn test_trace_disabled_produces_no_entries() {
     let source = r"

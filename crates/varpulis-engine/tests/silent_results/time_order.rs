@@ -10,9 +10,10 @@
 //!   read of that type. A stream's clock is the slowest clock of the types
 //!   feeding it ..., less its `.watermark(out_of_order: ...)`." One type
 //!   here, so the stream's clock is the latest time read less the watermark.
-//! - "Windows close after each event, whether the events come one at a
-//!   time ... or in batches": an event is judged on the clock before it,
-//!   then the clock moves, then the windows it reached close.
+//! - "The event moves its type's clock, every window and absence the clocks
+//!   have passed closes, then the streams read the event": an event is
+//!   judged on the clock before it. It is in no window its clock closes, so
+//!   the oracle files it first, then closes those.
 //! - Tumbling: "A window opens at the time of its earliest event and lasts
 //!   `<duration>` of event time: `[start, start + duration)`"; "It closes
 //!   once its stream's clock reaches its end"; "The first event at or after

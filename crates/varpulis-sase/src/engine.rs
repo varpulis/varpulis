@@ -125,9 +125,8 @@ static EMPTY_CAPTURED: LazyLock<FxHashMap<String, SharedEvent>> = LazyLock::new(
 enum Clock {
     /// Its own: the latest time read, less its tolerance.
     Own,
-    /// Its host's ([`SaseEngine::follow_host_clock`]), with the time the
-    /// host gave for the next event, if any ([`SaseEngine::tell`]).
-    Host(Option<DateTime<Utc>>),
+    /// Its host's, which ends them ([`SaseEngine::follow_host_clock`]).
+    Host,
 }
 
 /// The SASE+ pattern matching engine.
@@ -1486,8 +1485,9 @@ impl SaseEngine {
 
     /// The event types whose clock holds back the deadlines time completes:
     /// the type an absence waits not to see, the type of a closure that ends
-    /// the pattern under `.longest()` or `.subsets()`, and the types of the
-    /// `.not()` clauses. An event of one of them that comes late, but inside
+    /// the pattern under `.longest()` or `.subsets()`, or that an absence
+    /// follows (the run takes its events while it waits), and the types of
+    /// the `.not()` clauses. An event of one of them that comes late, but inside
     /// a run's `within`, cancels or extends the run; so a run that time
     /// completes is complete once each of their clocks has passed its
     /// deadline, and a faster type, the one that opened the run say, does
@@ -1512,7 +1512,8 @@ impl SaseEngine {
                     Some(info.forbidden_type.as_str())
                 }
                 (StateType::Kleene, _)
-                    if closure_extends && state.self_loop && state.has_epsilon_to_accept =>
+                    if (closure_extends && state.self_loop && state.has_epsilon_to_accept)
+                        || super::advance::absence_follows_closure(&self.nfa, state) =>
                 {
                     state.event_type.as_deref()
                 }
@@ -1535,31 +1536,21 @@ impl SaseEngine {
     /// Go by the clock of a host that knows what feeds each type the
     /// pattern reads, in place of the times of the events it reads, when
     /// time completes matches of the pattern ([`Self::holding_types`]). Time
-    /// ends a run then only where the host says so: as it gives the pattern
-    /// an event ([`Self::tell`]), or between two
-    /// ([`Self::complete_through`]). A pattern whose every match comes with
-    /// an event keeps its own clock, which only drops its runs. The host
-    /// sets it once the pattern has its modes and its `.not()`s.
+    /// ends a run then only where the host says so, between two events
+    /// ([`Self::complete_through`]): an event the pattern reads ends none by
+    /// its time. A pattern whose every match comes with an event keeps its
+    /// own clock, which only drops its runs. The host sets it once the
+    /// pattern has its modes and its `.not()`s.
     pub fn follow_host_clock(&mut self) {
         if self.time_semantics == TimeSemantics::EventTime && !self.holding_types().is_empty() {
-            self.clock = Clock::Host(None);
+            self.clock = Clock::Host;
         }
     }
 
     /// Whether its host gives the pattern its clock
     /// ([`Self::follow_host_clock`]).
     pub fn follows_host_clock(&self) -> bool {
-        matches!(self.clock, Clock::Host(_))
-    }
-
-    /// The host's clock as it gives the pattern its next event: the pattern
-    /// first completes what that clock has passed, then takes the event.
-    /// Without it, or with `None`, the event completes nothing before it is
-    /// taken. A pattern on its own clock does not heed it.
-    pub fn tell(&mut self, clock: Option<DateTime<Utc>>) {
-        if let Clock::Host(told) = &mut self.clock {
-            *told = clock;
-        }
+        matches!(self.clock, Clock::Host)
     }
 
     /// Whether a closure ends this pattern that nothing ends: no `within`,
@@ -1817,17 +1808,14 @@ impl SaseEngine {
         self.watermark.is_none_or(|own| own < at) || self.behind_from.is_some_and(|from| from < at)
     }
 
-    /// The cleanup an event starts with, before it runs: end the runs whose
-    /// deadline the clock has passed, the pattern's own, or its host's as
-    /// the host gave it with the event ([`Self::tell`]), and return the
-    /// matches that completes, in time order.
+    /// The cleanup an event starts with, before it runs: on its own clock,
+    /// the pattern ends the runs whose deadline it has passed, and returns
+    /// the matches that completes, in time order. On its host's, the host
+    /// ends them ([`Self::complete_through`]).
     fn cleanup_before(&mut self, event: &varpulis_core::Event) -> Vec<MatchResult> {
-        let completed = match &mut self.clock {
+        let completed = match self.clock {
             Clock::Own => self.cleanup_timeouts(),
-            Clock::Host(told) => match told.take() {
-                Some(at) => self.complete_through(at),
-                None => Vec::new(),
-            },
+            Clock::Host => Vec::new(),
         };
         self.note_behind(event.timestamp);
         completed
@@ -2488,7 +2476,9 @@ impl SaseEngine {
                     EventTimeResult::OnTime => {}
                 }
                 // Update watermark from manager
-                self.watermark = etm.watermark();
+                if matches!(self.clock, Clock::Own) {
+                    self.watermark = etm.watermark();
+                }
                 if let Some(wm) = self.watermark {
                     self.metrics.update_watermark(wm);
                 }

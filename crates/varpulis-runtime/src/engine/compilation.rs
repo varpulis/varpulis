@@ -412,6 +412,7 @@ impl Engine {
             .any(|op| matches!(op, RuntimeOp::Process(_) | RuntimeOp::To(_)));
         let mut stream = StreamDefinition {
             name: name.to_string(),
+            declared: self.streams.len(),
             name_arc: Arc::from(name),
             carries: results.types(name).into_iter().map(Arc::from).collect(),
             keeps_types: results.made(),
@@ -420,7 +421,6 @@ impl Engine {
             operations: runtime_ops,
             aggregates: Box::default(),
             sase_engine,
-            pattern_clock: None,
             filters_read: self.filters_read(source, ops),
             join_buffer,
             event_type_to_source,
@@ -1564,13 +1564,12 @@ impl Engine {
     /// The streams that only filter among those that a stream's `source`,
     /// its steps and its `.not()`s name ([`StreamDefinition::filters_read`]).
     fn filters_read(&self, source: &StreamSource, ops: &[StreamOp]) -> Box<[String]> {
-        let first: Vec<&String> = match source {
+        let first = match source {
             StreamSource::Ident(name)
             | StreamSource::IdentWithAlias { name, .. }
             | StreamSource::IdentWithFilterAndAlias { name, .. }
-            | StreamSource::AllWithAlias { name, .. } => vec![name],
-            StreamSource::Sequence(decl) => decl.steps.iter().map(|s| &s.event_type).collect(),
-            _ => Vec::new(),
+            | StreamSource::AllWithAlias { name, .. } => Some(name),
+            _ => None,
         };
         let next = ops.iter().filter_map(|op| match op {
             StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => Some(&clause.event_type),

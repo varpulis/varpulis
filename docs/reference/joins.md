@@ -326,8 +326,8 @@ readings of three zones, a temperature and a humidity of each zone every
 minute, 10 s apart, fed in time order one event at a time, the join pairs
 the 12 windows of each side, 9 while the input runs and 3 at its end, and
 drops none as late. Fed in batches, it gives the same: a batch gives what
-its events give one at a time, each event's windows closing before the
-next event of the batch runs. When one pass closes the windows of several
+its events give one at a time, the windows that an event ends closing
+before the streams read it. When one pass closes the windows of several
 streams after the clock jumps, it takes them in time order, the earliest
 last instant first, whatever stream holds them, and each result reaches the
 join before the next window closes. At the end of the input, the join reads

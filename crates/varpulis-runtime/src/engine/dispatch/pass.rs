@@ -1,16 +1,18 @@
 //! The order in which one pass closes what the clocks have passed.
 //!
 //! A pass closes, in every stream that holds a time window or an absence,
-//! what the clocks of the types feeding it have passed: after an event, at
-//! a watermark a host gives, and at an idle tick. One pass can close the
+//! what the clocks of the types feeding it have passed: once an input event
+//! has moved the clock of its type and before any stream reads the event,
+//! once more after it when it made something due itself ([`super::gate`]),
+//! when the host says so, and at an idle tick. One pass can close the
 //! windows of several streams: when one type feeds them all, when the clock
 //! jumps. It takes their closes in one order:
 //!
 //! - the earliest last instant first, an absence at its deadline, the time
 //!   its match carries;
-//! - at one instant, upstream first, in close order
-//!   ([`Engine::window_close_order`]); within a stream, its absences before
-//!   its windows, and its windows by key;
+//! - at one instant, upstream first, then as the program declares the
+//!   streams, in close order ([`Engine::window_close_order`]); within a
+//!   stream, its absences before its windows, and its windows by key;
 //! - what a close gives runs through the streams below before the next
 //!   close, so each stream below, and the output, take what the pass gives
 //!   in that order;
@@ -79,15 +81,10 @@
 //!
 //! A wait completes once the clock of what can still cancel or extend it
 //! ([`super::PatternClock`]) has passed its deadline: its pattern keeps no
-//! clock of its own. A pass completes the waits, as its other closes, and a
-//! result it gives the pattern completes none: it only starts, cancels or
-//! extends them. An event completes them too, before the pattern takes it,
-//! when its type feeds one of those that can cancel or extend a wait and no
-//! stream above the pattern that closes on the clock (a window, a wait).
-//! With such a stream above, the pass that follows in the same call
-//! completes them: what a close above has still to give is dated before the
-//! clock. A wait that an event starts with a deadline the clock has passed
-//! already completes in the same call.
+//! clock of its own. Passes alone complete the waits, as their other
+//! closes. An event, or a result a pass gives the pattern, completes none:
+//! it only starts, cancels or extends them. A wait that an event starts
+//! with a deadline the clock has passed already completes in the same call.
 //!
 //! The end of the input takes no pass: it takes the streams one after
 //! another, upstream first, each once the streams above have given all
@@ -518,10 +515,9 @@ impl Engine {
     }
 
     /// The clock at which a stream's earliest close due by `times` comes
-    /// due: its first time window's next window, or the next key whose
-    /// window it closes or drops; or a nanosecond past the earliest
-    /// deadline of its pattern, when time completes it. `None` when nothing
-    /// is due.
+    /// due: its first time window's next window, or its next key's; or a
+    /// nanosecond past the earliest deadline of its pattern, when time
+    /// completes it. `None` when nothing is due.
     #[inline]
     fn due_by(
         &self,
@@ -538,6 +534,17 @@ impl Engine {
             due = pattern_due(stream, due, absences_at);
         }
         due
+    }
+
+    /// Whether no stream holds anything the clocks have passed, as a pass
+    /// leaves them. A call checks it in a debug build once it is done with
+    /// an event.
+    pub(super) fn nothing_due(&self) -> bool {
+        let order = self.window_close_order.iter();
+        order.flat_map(|order| order.iter()).all(|closer| {
+            self.close_times::<false>(closer, CloseAt::Clock)
+                .is_none_or(|times| self.due_by(closer, times).is_none())
+        })
     }
 }
 

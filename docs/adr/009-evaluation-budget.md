@@ -147,8 +147,9 @@ An input event is an event given to the engine (each event of a batch, each
 event a `Program` is fed, each event a timer fires), or a result that time
 gives: each window or session closed, by the clock, a flush or the end of
 the input, is an input event of its own, however many close at once, and so
-are the matches a pattern's absences complete at once. Each starts with its
-whole budget; two engines on one thread each handle theirs under their own.
+are the matches a pattern's absences complete at one deadline. Each starts
+with its whole budget; two engines on one thread each handle theirs under
+their own.
 
 The defaults are 128 000 000 steps and 256 MiB per input event
 (`EvalBudget::EVENT_DEFAULT`), more than a hundred times what an input

@@ -40,18 +40,18 @@ use super::super::pipeline;
 use super::super::trace::TraceEntry;
 use super::super::types::StreamProcessResult;
 use super::{
-    date_aggregates, output_routed, undate_aggregates, CloseAt, CloseTimes, Emitted, Engine,
-    WindowCloser, CLOSES_AT_ONCE,
+    by_deadline, date_aggregates, output_routed, undate_aggregates, CloseAt, CloseTimes, Emitted,
+    Engine, WindowCloser, CLOSES_AT_ONCE,
 };
 use crate::event::SharedEvent;
 use crate::window::WindowEnd;
 
 /// Where a result comes among those of its instant, as the clock gives them:
-/// one close after another, the earliest due first, upstream first among
-/// those due together, and what a close gives breadth first through the
-/// streams below. A close comes no earlier than what its stream read for
-/// it: what a window passes on, and what the streams below make of it,
-/// comes once the window closes.
+/// one close after another, the earliest due first, among those due together
+/// upstream first, then as the program declares the streams, and what a close
+/// gives breadth first through the streams below. A close comes no earlier
+/// than what its stream read for it: what a window passes on, and what the
+/// streams below make of it, comes once the window closes.
 #[derive(Clone, PartialEq, Eq)]
 struct Turn {
     /// When the close it comes from is due: the last instant of the window,
@@ -421,11 +421,13 @@ impl Engine {
                 .and_then(|stream| Self::collect_absences(stream, absences_at));
             if let Some((sequence_idx, matches)) = collected {
                 self.pass_closes += 1;
-                let input = inputs.add();
-                let _input = inputs.lend(input);
-                let skip = pipeline::SkipFlags::none();
-                let run = (matches, sequence_idx + 1, skip, None);
-                self.drain_closed(name, run, input, drain)?;
+                for matches in by_deadline(matches) {
+                    let input = inputs.add();
+                    let _input = inputs.lend(input);
+                    let skip = pipeline::SkipFlags::none();
+                    let run = (matches, sequence_idx + 1, skip, None);
+                    self.drain_closed(name, run, input, drain)?;
+                }
             }
         }
         if !closer.windows {
@@ -433,7 +435,9 @@ impl Engine {
         }
         let mut closed = false;
         while let Some(stream) = self.streams.get_mut(name) {
-            let Some(window_idx) = Self::collect_clock_closes(stream, wm, &mut self.closes) else {
+            let at = CloseAt::EndOfInput;
+            let Some(window_idx) = Self::collect_clock_closes(stream, wm, at, &mut self.closes)
+            else {
                 break;
             };
             closed = true;
@@ -485,6 +489,10 @@ impl Engine {
             undate_aggregates(stream, from);
         }
         let result = result?;
+        if self.trace_collector.is_enabled() {
+            let closed = Some(start_idx - 1);
+            Self::record_trace_for_result(&mut self.trace_collector, stream, &result, closed);
+        }
         let source = drain.close(ended, input);
         self.give_result(result, routed, forwards, &source, drain);
         Ok(())
@@ -513,7 +521,7 @@ impl Engine {
         let routed = output_routed(&self.router, stream);
         let result = Self::process_stream_sync(stream, event, &self.functions, !routed)?;
         if self.trace_collector.is_enabled() {
-            Self::record_trace_for_result(&mut self.trace_collector, name, stream, &result);
+            Self::record_trace_for_result(&mut self.trace_collector, stream, &result, None);
         }
         let forwards = stream.forwards_outputs;
         self.give_result(result, routed, forwards, &source, drain);

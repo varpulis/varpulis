@@ -168,9 +168,9 @@ pub struct Engine {
     /// a clock (`made_unclocked`). An input type is in it before it has a
     /// clock, and holds nothing back until then.
     pub(super) lateness_sources: Option<Arc<FxHashMap<String, dispatch::Upstream>>>,
-    /// Whether a batch may leave out the passes after its events that close
-    /// nothing (`dispatch::GateShape`), worked out with `window_close_order`
-    /// and forgotten with it.
+    /// What an event can make due itself, and which passes a batch may leave
+    /// out (`dispatch::GateShape`): worked out with `window_close_order`, and
+    /// forgotten with it and once a type is first read.
     pub(super) batch_gate_shape: Option<dispatch::GateShape>,
     /// The types that streams make, that a stream reads, and that
     /// `window_close_order` or `lateness_sources` left out for having no
@@ -1091,7 +1091,7 @@ impl Engine {
     /// left is cut, and counts in [`LossCounters::calls_cut`]. Each event
     /// given to the engine is an input event, as is each result time gives:
     /// a time window or a session it closes, the matches a pattern's
-    /// absences complete at once.
+    /// absences complete at one deadline.
     pub fn set_event_budget(&mut self, budget: EvalBudget) {
         self.event_budget = budget;
     }
@@ -1580,7 +1580,7 @@ impl Engine {
     }
 
     /// Close every window and absence the clocks of the event types feeding
-    /// it have passed, as [`Self::process_batch_sync`] does after each event:
+    /// it have passed, as [`Self::process_batch_sync`] does before each event:
     /// with an idle grace set, a quiet type's clock has moved on too. What is
     /// emitted is collected like the output of a batch.
     pub fn flush_watermark_sync(&mut self) -> Result<(), error::EngineError> {
@@ -1626,9 +1626,10 @@ impl Engine {
     /// event clock. What the end gives goes out in time order too, and at one
     /// instant, the streams read it and the output takes it in the order the
     /// clock gives it: one close after another, the one due first before the
-    /// others, upstream first among those due together, and what each gives
-    /// breadth first through the streams below; but below a time window whose
-    /// events go on, two closes of one instant can come the other way round.
+    /// others, among those due together upstream first, then as the program
+    /// declares the streams, and what each gives breadth first through the
+    /// streams below; but below a time window whose events go on, two closes
+    /// of one instant can come the other way round.
     /// What a stream does through `.process()` with what it reads at the end
     /// happens as it reads, stream by stream, each in time order.
     ///
