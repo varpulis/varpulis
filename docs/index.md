@@ -73,7 +73,6 @@ On a bus, the same file under `detects/` in Vejas is a running unit. The
 - [The language](/language/overview) — events, streams, operators, built-ins.
 - [SASE+ semantics](/adr/004-sase-plus-semantics) — what a sequence means, exactly.
 - [Scenarios](/scenarios/) — kill chains, fraud, insider trading, patient safety.
-- [Comparisons](/comparisons/varpulis-vs-flink) — against Flink, Esper, Arroyo, Proton and Kafka Streams.
 - [The changelog](https://github.com/varpulis/varpulis/blob/main/CHANGELOG.md).
 
 Working on detection for a SOC? [www.varpulis-cep.com](https://www.varpulis-cep.com)

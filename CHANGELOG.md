@@ -44,6 +44,12 @@ No result changes. A user of the crates changes this:
   `varpulis-core` (`varpulis-simd`); `get_node_from_ref`,
   `try_get_node_from_ref` and `try_get_node` (`varpulis-zdd`).
 
+### Removed: the comparison pages
+
+`docs/comparisons/` is gone. Its pages compared other products with a platform
+this repository no longer holds
+([ADR-008](docs/adr/008-engine-only-platform-retired.md)).
+
 ### Changed (breaking): a declaration loop keeps its body, and what bounds a parse is counted
 
 - A declaration loop (`for i in 0..3:` at the top level) copies its body
@@ -3719,13 +3725,6 @@ runtime performance optimizations. A live public demo is available at
 | 5 | 2.8 M/s | 398 K/s | 7x |
 | 10 | 2.1 M/s | 122 K/s | 17x |
 | 50 | 0.95 M/s | 9 K/s | 100x |
-
-#### Varpulis vs Apama (CLI, 100K events)
-| Scenario | Varpulis | Apama | RAM (V / A) |
-|----------|----------|-------|-------------|
-| Filter | 234 K/s | 199 K/s | 54 / 166 MB |
-| Kleene | 97 K/s | 195 K/s | 58 / 190 MB |
-| Sequence | 256 K/s | 221 K/s | 36 / 185 MB |
 
 ## [0.1.0] - 2026-02-02
 
