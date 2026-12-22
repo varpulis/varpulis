@@ -334,6 +334,72 @@ async fn a_result_of_the_end_before_the_deadline_cancels_the_wait() {
     }
 }
 
+/// A shipment waits 8 seconds for a visit of its group, the visits being
+/// sessions of clicks 10 seconds apart; `below` sits in the stream that reads
+/// the pattern.
+fn unvisited(below: &str) -> String {
+    format!(
+        "{SALE_SHIP}event Click:
+    u: str
+    g: str
+    v: int
+
+stream Visit = Click
+    .window(session: 10s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+pattern Unvisited =
+    Ship as s
+    -> NOT Visit where g == s.g
+    within 8s
+
+stream Alert = Unvisited{below}
+    .emit(g: s.g)
+"
+    )
+}
+
+/// The sweep of the wall clock closes a visit of another group during the
+/// input: its result, at 12 s, is past the shipment's deadline, 9 s, and past
+/// every event read, the last at 2 s. The pattern has read it, so the wait
+/// completes, dated at its deadline: at the end of the input at the latest,
+/// under a watermark that holds the pattern's clock back until then.
+#[tokio::test]
+async fn a_result_the_pattern_read_during_the_input_passes_its_deadline() {
+    let input = [ev("Ship", "u1", "east", 1), ev("Click", "u2", "west", 2)];
+    for (below, held) in [("", false), (HOLD, true)] {
+        let src = unvisited(below);
+        let (tx, mut rx) = mpsc::channel(1 << 16);
+        let mut engine = Engine::new(tx);
+        load(&mut engine, &src);
+        for e in &input {
+            engine.process(e.clone()).await.unwrap();
+        }
+        engine.flush_expired_sessions().await.unwrap();
+        let mut swept = Vec::new();
+        drain(&mut rx, &mut swept);
+        engine.flush_end_of_input().await.unwrap();
+        let mut ended = Vec::new();
+        drain(&mut rx, &mut ended);
+        let types = ["Visit", "Alert"];
+        let visit = "Visit@12000ms g=\"west\" n=1";
+        let alert = "Alert@9000ms g=\"east\"";
+        println!(
+            "{below:?}: {:?} then {:?}",
+            of(&swept, &types),
+            of(&ended, &types)
+        );
+        if held {
+            assert_eq!(of(&swept, &types), [visit], "{src}");
+            assert_eq!(of(&ended, &types), [alert], "{src}");
+        } else {
+            assert_eq!(of(&swept, &types), [visit, alert], "{src}");
+            assert!(ended.is_empty(), "{src}");
+        }
+    }
+}
+
 /// The batches of a shipment's group within 25 seconds after it, taken by
 /// a closure that ends the pattern: its match comes out when the 25 seconds
 /// pass. The batches come from a 20-second window over the sales, keyed by
