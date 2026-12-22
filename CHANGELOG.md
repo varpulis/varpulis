@@ -10,17 +10,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed (breaking): a line of code is in a block above it, or is refused
 
 - The lines of a block (`fn`, `if`, `elif`, `else`, `for`, `while`, `event`,
-  `config`, the body of a declaration loop) are the lines of code under it
-  that begin with the same blanks as the first of them, tab for tab and space
-  for space. A line that begins with the same blanks as the line that opened a
+  `type`, `config`, the body of a declaration loop) are the lines of code under
+  it that begin with the same blanks as the first of them, tab for tab and
+  space for space. The first is indented further than the line that opens the
+  block. A line that begins with the same blanks as the line that opened a
   block, or as the lines of a block further out, closes the blocks between.
 - A line of code whose indentation is that of no block above is refused: give
   it the indentation of the block it belongs to. The error gives the line, its
-  indentation, the block it is nearest to and what to write. The rule and an
-  example are in docs/language/syntax.md, under "Blocks".
+  indentation, the block it is nearest to and what to write; what the grammar
+  refuses further up is said in its place. The rule and an example are in
+  docs/language/syntax.md, under "Blocks".
+- A statement of a block, a field of an `event` or of a `type` and an item of a
+  `config:` begin with the blanks of their block and no more, or are refused
+  with the indentation to give them. A line that goes on with the one above it
+  may be indented further.
+- A statement is whole in one copy of a declaration loop's body, or outside the
+  loop. A line after the loop that would go on with a statement of the body is
+  refused, whatever it starts with (`+ 10`, `.where(...)`, `-> B`, `)`): indent
+  it further than that statement, to be in each copy. A line of the body that
+  would go on with the statement above the loop is refused too: write it above
+  the loop.
 - Blank lines and lines that hold only a comment may be indented in any way. A
-  line of blanks is a blank line, whichever they are, and the blanks between a
-  comment and the code after it may be of any kind too.
+  line of blanks is a blank line, whichever they are. The blanks right before
+  the code of a line, after a comment, may be of any kind; between two
+  comments, a blank is a space or a tab.
 - `else :`, `if(x > 1):` and `if x > 1 /* why */ :` open a block.
 - In a function, a line that starts with `for`, `while` or `elif` ends with a
   colon, or is refused with the form to write.
@@ -38,7 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also an operator's (`.log(`, `.first(`, `.within(`) is the operator's, unless
   it stands between parentheses. A name that is neither a built-in function's
   nor an operator's is refused, and the hint lists the operators a program
-  loads with.
+  loads with. Where a condition needs the parentheses, the hint of its error
+  says so.
 - `.emit as T (...)` may follow such a condition on its line.
 
 ### Fixed: types, lambdas and spans read as written
@@ -50,11 +64,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The condition of a step of `sequence(...)` is read whole, an `or` in it
   included.
 - A `.log()` on a line of its own after the condition of a source or of a step
-  logs the stream, with a comment before it or not.
+  logs the stream, with a comment before it or not. On the line of the
+  condition it is refused, whatever the condition ends with.
 - A diagnostic on the last statement of a declaration loop's body covers that
   statement alone.
 - A block without its lines, and a program that takes more rule calls than the
   parser makes, are refused with what to do.
+- The editor's columns count characters: it underlines what is refused, and
+  completes, on a line that holds an accent, a no-break space or an emoji.
 - The editor colours a comment, a string and a name between backticks over all
   their lines, and the code before a comment as code. Its outline, its
   references, its completions and its hovers read no word of a comment or of a

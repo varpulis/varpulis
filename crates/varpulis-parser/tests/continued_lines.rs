@@ -5,7 +5,8 @@
 //! block, with how to write either reading: a call's arguments, an index, a
 //! subtraction, or another part of the statement, such as `timer`'s
 //! duration or a `return`'s value. A line in the body of a declaration loop
-//! continues no statement from outside the body. The error is the first in
+//! continues no statement from outside the body, nor one after the loop a
+//! statement of the body, whatever the line starts with. The error is the first in
 //! source order. Inside a bracket its statement opened, a line goes on as
 //! written, and so does a line that starts with `->` or with a sign that
 //! cannot start a statement, and a line its statement cannot end without.
@@ -486,6 +487,100 @@ fn f_loop_body_does_not_join_the_statement_above_the_loop() {
     ] {
         statements(src);
     }
+}
+
+/// A statement is whole in one copy of a declaration loop's body, or outside
+/// the loop. No line goes on across the edge of what a loop writes, whatever
+/// it starts with: neither in the body with a statement that starts above the
+/// loop or in the copy before, nor after the loop with a statement of its body.
+/// It is the same between a loop and one in its body.
+#[test]
+fn no_statement_goes_on_across_the_edge_of_a_loop() {
+    let above = "write it above the loop to continue that statement: a line in the body of a \
+                 `for` loop continues only a statement that starts in the body, for the same value \
+                 of the loop's variable";
+    let refused_across = |src: &str, line: &str, from: usize, edge: &str| {
+        let (refused, hint, _) = refusal(src, line_start_of(src, line));
+        assert_eq!(
+            refused,
+            format!(
+                "this line would continue the statement on line {from}, and a `for` loop {edge} \
+                 between them"
+            ),
+            "{src}"
+        );
+        let expected = match edge {
+            "starts" => above.to_string(),
+            _ => format!(
+                "indent it further than line {from} to continue the statement in each copy of the \
+                 body"
+            ),
+        };
+        assert_eq!(hint, expected, "{src}");
+    };
+
+    // The line, and the statement it would go on with. Of one that cannot end
+    // without the line, the loop writes a single copy.
+    let lines = [
+        ("+ 10", "let a{i} = 1", "0..2"),
+        ("* 10", "let a{i} = 1 +\n        2", "0..2"),
+        ("and x", "let a{i} = y", "0..2"),
+        (")", "let a{i} = g(\n        1", "0..1"),
+        ("x)", "let a{i} = g(1,", "0..1"),
+        ("2", "let a{i} = 1 +", "0..1"),
+        (".where(x > 1)", "stream S{i} = A", "0..2"),
+        (
+            ".emit(x: x)",
+            "stream S{i} = A\n        .where(x > 1)",
+            "0..2",
+        ),
+        ("-> B as b", "stream S{i} = A as a", "0..2"),
+        ("as a", "stream S{i} = A", "0..2"),
+        ("}", "config C{i} {\n        a: 1", "0..1"),
+    ];
+    for (line, statement, values) in lines {
+        // After the loop, at the margin, whatever stands between them.
+        for between in ["", "\n    # note\n# note\n"] {
+            let src = format!("for i in {values}:\n    {statement}\n{between}{line}\n");
+            refused_across(&src, line, 2, "ends");
+            refused_across(&format!("{src}let c = 2\n"), line, 2, "ends");
+        }
+        // In the body, with the statement above the loop.
+        let above_the_loop = statement.replace("{i}", "").replace("        ", "    ");
+        let src = format!("{above_the_loop}\nfor i in 0..1:\n    {line}\nlet c = 2\n");
+        refused_across(&src, line, 1, "starts");
+        // After a loop that writes nothing.
+        let src = format!("{above_the_loop}\nfor i in 0..0:\n    let b{{i}} = 1\n{line}\n");
+        refused_across(&src, line, 1, "starts");
+        // Between a loop and the one in its body, both ways.
+        let src = format!(
+            "for i in 0..2:\n    {statement}\n    for j in 0..1:\n        {line}\n    let c{{i}} = 2\n"
+        );
+        refused_across(&src, line, 2, "starts");
+        let src = format!(
+            "for r in 0..2:\n    for i in {values}:\n        {}\n    {line}\n    let c{{r}} = 2\n",
+            statement.replace('\n', "\n    ")
+        );
+        refused_across(&src, line, 3, "ends");
+        // From the last loop of the body to after all of them.
+        let src = format!(
+            "for r in {values}:\n    for i in {values}:\n        {}\n{line}\n",
+            statement.replace('\n', "\n    ")
+        );
+        refused_across(&src, line, 3, "ends");
+        // Further in than the statement, the line goes on with it, in each copy.
+        let src = format!("for i in 0..2:\n    {statement}\n        {line}\nlet c = 2\n");
+        assert_eq!(statements(&src).len(), 3, "{src}");
+    }
+
+    // The line's code is where it is refused, past a comment before it.
+    let src = "for i in 0..2:\n    let a{i} = 1\n/* note */ + 10\n";
+    let (_, _, place) = refusal(src, src.find("+ 10").unwrap());
+    assert_eq!(place, (3, 12));
+    // What a loop writes begins and ends anywhere between two statements.
+    let src = "let a = 1 # note\n# note\nfor i in 0..2:\n\n    # note\n    let b{i} = 1 # note\n\n    \
+               # note\n    let c{i} = 2\n    # note\n\n# note\nfor i in 0..0:\n    let d = 1\nlet e = 3\n";
+    assert_eq!(statements(src).len(), 6);
 }
 
 /// Indentation is compared by its blanks: a line is indented further when

@@ -328,11 +328,25 @@ stream AdminAfterFailure = LoginFailed as f
     .emit(user: ok.user)
 ```
 
-Such a condition ends where an operator of the stream starts, on its line or
-on the next. A name that is also an operator's, such as `log`, `map` or
-`filter`, is the operator's there: put the condition between parentheses,
-`(b.items.filter(i => i.active).len() > 0)`, or call the function by its name
-where there is one, `log(a.v)`. A `.log()` without an argument on the line of
-the condition is refused; on a line of its own, it is the operator that logs
-the stream. A name that is neither a built-in function's nor an operator's is
-refused too.
+Between parentheses such a condition holds any expression: a list, a slice,
+the call of a `filter`. This one matches an order from France or Belgium that
+has a tag other than `test`:
+
+```vpl
+stream OrderAfterFailure = PaymentFailed as f
+    -> Order where (country in ["FR", "BE"] and tags.filter(t => t != "test").len() > 0) as o
+    .within(5m)
+    .emit(order: o.id)
+```
+
+The fields of the step itself are written bare, `tags`, and those of an
+earlier step after its alias, `f.amount`.
+
+Without parentheses, the condition ends where an operator of the stream starts,
+on its line or on the next. A name that is also an operator's, such as `first`,
+`log`, `map` or `filter`, is the operator's there: put the condition between
+parentheses, `(items.filter(i => i.active).len() > 0)`, or call the function by
+its name where there is one, `log(f.amount)`. A `.log()` without an argument on
+the line of the condition is refused; on a line of its own, it is the operator
+that logs the stream. A name that is neither a built-in function's nor an
+operator's is refused too.

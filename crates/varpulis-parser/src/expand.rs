@@ -2,13 +2,14 @@ use std::borrow::Cow;
 use std::iter::Peekable;
 use std::ops::Range;
 
+use pest::iterators::Pairs;
 use pest::Parser;
 
 use crate::error::{ParseError, ParseResult};
-use crate::indent::{Blocks, Step};
+use crate::indent::{mark_blocks, Blocks, Step, DEDENT, INDENT};
 use crate::opaque::{lines, Kind, Line};
 use crate::pest_parser::{does_not_fit, Rule, VarpulisParser};
-use crate::source_map::{OffsetMap, SourceMap};
+use crate::source_map::{LoopEdge, OffsetMap, SourceMap};
 
 /// The most values one loop takes.
 const MAX_LOOP_VALUES: i128 = 10_000;
@@ -45,9 +46,14 @@ const MAX_EXPANSION: usize = 1_500_000;
 /// write past the bounds, or that has a loop that cannot be expanded, is
 /// refused with an error that gives the line.
 pub fn expand_declaration_loops(source: &str) -> Result<String, String> {
-    expand_declaration_loops_mapped(source)
-        .map(|(expanded, _)| expanded.into_owned())
-        .map_err(|error| error.to_string())
+    let misplaced = mark_blocks(source)
+        .err()
+        .map(|line| line.error(source, &SourceMap::default()));
+    let above = &source[..misplaced.as_ref().map_or(source.len(), ParseError::place)];
+    match (expand(above, misplaced.is_some()), misplaced) {
+        (Ok((expanded, _)), None) => Ok(expanded.into_owned()),
+        (Err(error), _) | (Ok(_), Some(error)) => Err(error.to_string()),
+    }
 }
 
 /// [`expand_declaration_loops`], with the maps from its output back to
@@ -57,16 +63,19 @@ pub fn expand_declaration_loops(source: &str) -> Result<String, String> {
 /// `{VAR}` it replaced, so a position in an expanded copy of a loop body
 /// lands in the body the user wrote. Each map records where each copy of a
 /// body sits in its output ([`SourceMap::pass_holds`]).
-pub(crate) fn expand_declaration_loops_mapped(
-    source: &str,
-) -> ParseResult<(Cow<'_, str>, SourceMap)> {
-    expand_within(source, MAX_EXPANSION)
+///
+/// `cut` is for a `source` that ends above a line in no block. The body of a
+/// loop that goes on there may have no line of code yet, and it is copied for
+/// one value, so that a statement it leaves unfinished is the last.
+pub(crate) fn expand(source: &str, cut: bool) -> ParseResult<(Cow<'_, str>, SourceMap)> {
+    expand_within(source, cut, MAX_EXPANSION)
 }
 
 /// Expand the loops of `source`, which write at most `cap` bytes in all.
-fn expand_within(source: &str, cap: usize) -> ParseResult<(Cow<'_, str>, SourceMap)> {
+fn expand_within(source: &str, cut: bool, cap: usize) -> ParseResult<(Cow<'_, str>, SourceMap)> {
     let mut expansion = Expansion {
         source,
+        cut,
         map: SourceMap::default(),
         levels: 0,
         cap,
@@ -84,6 +93,8 @@ fn expand_within(source: &str, cap: usize) -> ParseResult<(Cow<'_, str>, SourceM
 /// An expansion under way.
 struct Expansion<'s> {
     source: &'s str,
+    /// See [`expand`].
+    cut: bool,
     /// From the text the levels expanded so far wrote back to `source`.
     map: SourceMap,
     /// How many levels of loops are expanded.
@@ -140,6 +151,11 @@ impl Expansion<'_> {
                 .values()
                 .map_err(|(message, hint)| self.refuse(at, message, hint))?;
             let (body, after) = self.read_body(&line, at, &mut lines)?;
+            let values = if self.cut && lines.peek().is_none() {
+                values.start..values.end.min(values.start.saturating_add(1))
+            } else {
+                values
+            };
             let wrote = out.size();
             body.copy(
                 header.var,
@@ -196,10 +212,8 @@ impl Expansion<'_> {
             if !line.content {
                 at_margin = line.blanks.is_empty();
             }
-            let step = blocks
-                .step(&line)
-                .map_err(|line| line.error(self.source, &self.map))?;
-            if step == Step::Opens {
+            // The text has no line in no block: it ends above the first.
+            if blocks.step(&line).is_ok_and(|step| step == Step::Opens) {
                 indentation = line.indentation;
             }
             if line.code.is_some() && blocks.depth() == 0 {
@@ -228,7 +242,8 @@ impl Expansion<'_> {
                 Some(format!("close it with `{mark}`")),
             ));
         }
-        let Some(indentation) = indentation else {
+        let goes_on = self.cut && lines.peek().is_none();
+        let Some(indentation) = indentation.or(goes_on.then_some("")) else {
             return Err(self.refuse(
                 at,
                 "this `for` loop has no line of code in its body".to_string(),
@@ -334,6 +349,7 @@ impl<'t> Body<'t> {
         let pattern = format!("{{{var}}}");
         // What each copy takes of a line, so that it reads what it writes.
         let kept: Vec<&str> = self.lines.iter().map(|line| self.kept(line)).collect();
+        let mut copied = false;
         for value in values {
             let value = value.to_string();
             let start = out.text.len();
@@ -354,12 +370,87 @@ impl<'t> Body<'t> {
                 out.end_line(line);
             }
             out.map.pass_from(start);
+            copied = true;
+        }
+        if !copied {
+            // Of a loop without a value, where it would write.
+            out.map.pass_from(out.text.len());
         }
         if out.size() > limit {
             return Err(Full);
         }
         Ok(())
     }
+}
+
+/// The error for the first line that goes on with a statement across the edge
+/// of what a declaration loop writes: the statement starts above the loop and
+/// the line is in its body, or the statement starts in a copy of the body and
+/// the line is after the loop. A statement is whole in one copy, or outside
+/// them all.
+///
+/// `program` is what the grammar read, and `map` leads from it back to
+/// `source`.
+pub(crate) fn first_line_across_a_loop(
+    program: Pairs<'_, Rule>,
+    source: &str,
+    map: &SourceMap,
+) -> Option<ParseError> {
+    if !map.has_loops() {
+        return None;
+    }
+    let statements = program
+        .flat_map(|program| program.into_inner())
+        .filter(|pair| pair.as_rule() == Rule::top_level_statement);
+    for statement in statements {
+        let span = statement.as_span();
+        // A statement goes on to the next one, past the blanks and the
+        // comments between them, so it takes more to be across.
+        if map.loop_between(span.start(), span.end()).is_none() {
+            continue;
+        }
+        let across = lines(statement.as_str()).find_map(|line| {
+            let mut code = line.code_text();
+            // A block marker is no code of the line it is on.
+            while let Some(rest) = [DEDENT, INDENT].iter().find_map(|m| code.strip_prefix(m)) {
+                code = rest.trim_start();
+            }
+            let (_, end) = line.code.filter(|_| !code.is_empty())?;
+            let at = span.start() + line.start + end - code.len();
+            Some((at, map.loop_between(span.start(), at)?))
+        });
+        let Some((at, edge)) = across else {
+            continue;
+        };
+        let first = map.position(span.start());
+        let (first, _) = varpulis_core::validate::diagnostic_position(source, first);
+        let (edge, hint) = match edge {
+            LoopEdge::Starts => (
+                "starts",
+                "write it above the loop to continue that statement: a line in the body of a \
+                 `for` loop continues only a statement that starts in the body, for the same \
+                 value of the loop's variable"
+                    .to_string(),
+            ),
+            LoopEdge::Ends => (
+                "ends",
+                format!(
+                    "indent it further than line {first} to continue the statement in each copy \
+                     of the body"
+                ),
+            ),
+        };
+        return Some(ParseError::at_location(
+            source,
+            map.position(at),
+            format!(
+                "this line would continue the statement on line {first}, and a `for` loop {edge} \
+                 between them"
+            ),
+            Some(hint),
+        ));
+    }
+    None
 }
 
 /// The first line of a declaration loop, `for VAR in START..END:` or
@@ -769,10 +860,10 @@ mod tests {
     /// accepts it.
     fn written(source: &str) -> usize {
         let (mut refused, mut accepted) = (0, 1 << 20);
-        assert!(expand_within(source, accepted).is_ok(), "{source}");
+        assert!(expand_within(source, false, accepted).is_ok(), "{source}");
         while accepted - refused > 1 {
             let cap = usize::midpoint(accepted, refused);
-            if expand_within(source, cap).is_ok() {
+            if expand_within(source, false, cap).is_ok() {
                 accepted = cap;
             } else {
                 refused = cap;
@@ -783,7 +874,7 @@ mod tests {
 
     /// The line an error gives, and its message.
     fn refusal(source: &str, cap: usize) -> (usize, String) {
-        match expand_within(source, cap) {
+        match expand_within(source, false, cap) {
             Err(ParseError::Located { line, message, .. }) => (line, message),
             other => panic!("{other:?} for {source}"),
         }
@@ -833,12 +924,12 @@ mod tests {
         };
         let one = "context c0\n".len() + 3 * PIECE + COPY;
         let source = "for i in 0..3:\n    context c{i}\n";
-        assert!(expand_within(source, 3 * one).is_ok());
+        assert!(expand_within(source, false, 3 * one).is_ok());
         let cap = 3 * one - 1;
         assert_eq!(refusal(source, cap), (1, past(cap)));
         // The loops share it: the second goes past it.
         let two = format!("{source}let a = 1\nfor i in 0..1:\n    context d{{i}}\n");
-        assert!(expand_within(&two, 4 * one).is_ok());
+        assert!(expand_within(&two, false, 4 * one).is_ok());
         let cap = 4 * one - 1;
         assert_eq!(refusal(&two, cap), (4, past(cap)));
         // Loops in loops share it too: the outer one leaves the others less.
@@ -846,7 +937,7 @@ mod tests {
         for (cap, line) in [(1 << 10, 2), (1 << 11, 3), (1 << 13, 4)] {
             assert_eq!(refusal(nest, cap), (line, past(cap)));
         }
-        assert!(expand_within(nest, 1 << 14).is_ok());
+        assert!(expand_within(nest, false, 1 << 14).is_ok());
         // A body of many lines.
         let wide = format!("for i in 0..20:\n{}", "    let a = 1\n".repeat(20));
         assert_eq!(refusal(&wide, 1 << 12), (1, past(1 << 12)));
@@ -889,7 +980,7 @@ mod tests {
             "fn f():\r\n    for i in 0..3:\r\n        g(i)\r\n",
             "for i in items:\n    f(i)\n",
         ] {
-            let (expanded, map) = expand_within(source, 0).unwrap();
+            let (expanded, map) = expand_within(source, false, 0).unwrap();
             assert_eq!(expanded, source);
             assert_eq!(map.position(source.len()), source.len());
         }

@@ -11,13 +11,14 @@ use varpulis_core::ast::{EmissionMode as AstEmissionMode, *};
 use varpulis_core::span::{Span, Spanned};
 use varpulis_core::types::Type;
 
-use crate::continuation::JoinedLine;
 use crate::error::{ParseError, ParseResult};
+use crate::expand::{expand, first_line_across_a_loop};
 use crate::helpers::{parse_duration, timestamp_literal};
 use crate::indent::{
-    opens_block, preprocess_indentation_mapped, DEDENT as DEDENT_MARKER, INDENT as INDENT_MARKER,
+    first_further_in, mark_blocks, opens_block, starts_an_item, Marked, Misplaced,
+    DEDENT as DEDENT_MARKER, INDENT as INDENT_MARKER,
 };
-use crate::opaque::{lines, opaque_at, Kind};
+use crate::opaque::{code_only, lines, opaque_at, Kind, Line};
 use crate::source_map::SourceMap;
 
 thread_local! {
@@ -823,11 +824,29 @@ fn check_nesting_depth(source: &str) -> ParseResult<()> {
 }
 
 pub(crate) fn parse_inner(source: &str) -> ParseResult<Program> {
+    // Write the block markers. The first line that is in no block above it
+    // refuses the program. What stands above it is read all the same: an error
+    // there is the one to give, and may be why the line is in none.
+    let mut above = source;
+    let mut misplaced = None;
+    let Marked {
+        text: mut preprocessed,
+        map: mut indent_map,
+        further_in,
+    } = mark_blocks(source)
+        .or_else(|line| {
+            let line = misplaced.insert(line.error(source, &SourceMap::default()));
+            above = &source[..line.place()];
+            mark_blocks(above)
+        })
+        .map_err(|line| line.error(source, &SourceMap::default()))?;
     // Expand compile-time declaration loops (top-level for with {var} interpolation)
-    let (expanded, mut map) = crate::expand::expand_declaration_loops_mapped(source)?;
-    // Preprocess to add INDENT/DEDENT markers
-    let (preprocessed, indent_map) =
-        preprocess_indentation_mapped(&expanded).map_err(|line| line.error(source, &map))?;
+    let (expanded, mut map) = expand(above, misplaced.is_some())?;
+    if map.has_loops() {
+        // The markers of the copies of their bodies
+        let marked = mark_blocks(&expanded).map_err(|line| line.error(source, &map))?;
+        (preprocessed, indent_map) = (marked.text, marked.map);
+    }
     map.then(indent_map);
 
     // Reject deeply nested input before pest parsing to prevent stack overflow
@@ -837,6 +856,10 @@ pub(crate) fn parse_inner(source: &str) -> ParseResult<Program> {
     let pairs = VarpulisParser::parse(Rule::program, &preprocessed).map_err(|e| {
         if matches!(&e.variant, pest::error::ErrorVariant::CustomError { message } if message == "call limit reached")
         {
+            // This one is at no place of the program.
+            if let Some(misplaced) = misplaced.clone() {
+                return misplaced;
+            }
             return ParseError::at_location(
                 source,
                 0,
@@ -852,15 +875,29 @@ pub(crate) fn parse_inner(source: &str) -> ParseResult<Program> {
                 ),
             );
         }
-        locate_error(convert_pest_error(e, &preprocessed), source, &map)
+        let error = locate_error(convert_pest_error(e, &preprocessed), source, &map);
+        // One at the end of what is read may be for want of the rest.
+        match &misplaced {
+            Some(line) if line.place() <= error.place() => line.clone(),
+            _ => error,
+        }
     })?;
 
-    // A line refused for the statement it would continue (`continuation`).
-    // Its error is weighed against the builder's and the constants pass's
-    // (`first_error`); an error the grammar or the checks before it find
-    // comes alone, since the walk needs the whole parse.
+    // The first line refused for its indentation, or for the statement it
+    // would continue (`continuation`, `first_line_across_a_loop`). Its error is
+    // weighed against the builder's and the constants pass's (`first_error`);
+    // but for a line in no block, an error the grammar or the checks before it
+    // find comes alone, since the others need the whole parse.
+    let further_in = first_further_in(pairs.clone(), &further_in, &map)
+        .and_then(|at| Misplaced::further_in(source, at))
+        .map(|line| line.error(source, &SourceMap::default()));
     let joined = crate::continuation::first_joined_line(pairs.clone(), &preprocessed, source, &map);
-    let joined = joined.as_ref();
+    let across = first_line_across_a_loop(pairs.clone(), source, &map);
+    // Of two for one line, the first here.
+    let refused = [misplaced, further_in, joined, across]
+        .into_iter()
+        .flatten()
+        .min_by_key(ParseError::place);
 
     // Spans made while building the AST go through the map; positions in
     // errors raised while building it come from those spans.
@@ -874,7 +911,8 @@ pub(crate) fn parse_inner(source: &str) -> ParseResult<Program> {
                     let span = source_span(&inner);
                     statements.push(
                         parse_top_level_statement(inner)
-                            .map_err(|e| line_of(first_error(e, Some(span), joined), source))?,
+                            .map_err(|e| first_error(e, Some(span), refused.as_ref()))
+                            .map_err(|e| line_of(e, source))?,
                     );
                 }
             }
@@ -899,37 +937,38 @@ pub(crate) fn parse_inner(source: &str) -> ParseResult<Program> {
             }
             other => other,
         };
-        line_of(first_error(e, None, joined), source)
+        line_of(first_error(e, None, refused.as_ref()), source)
     })?;
-    if let Some(line) = joined {
-        return Err(line_of(line.error(), source));
+    match refused {
+        Some(refused) => Err(refused),
+        None => Ok(crate::optimize::fold_program(program)),
     }
-    Ok(crate::optimize::fold_program(program))
 }
 
-/// The first in source order of `error` and the error for the `joined`
-/// line. An error with a position in the caller's source, a `Located` one
-/// past position 0 as the constants pass's are, comes first when that
-/// position is before the line's. An error without one, such as a number
-/// too large for its type, was raised while building the top-level
-/// statement whose span is `raised_in`: it comes first when that statement
-/// ends before the line, and after the line when the statement holds it.
+/// The first in source order of `error` and `refused`, the error for a line.
+/// An error with a position in the caller's source, a `Located` one past
+/// position 0 as the constants pass's are, comes first when that position is
+/// before the line's. An error without one, such as a number too large for its
+/// type, was raised while building the top-level statement whose span is
+/// `raised_in`: it comes first when that statement ends before the line, and
+/// after the line when the statement holds it.
 fn first_error(
     error: ParseError,
     raised_in: Option<Span>,
-    joined: Option<&JoinedLine>,
+    refused: Option<&ParseError>,
 ) -> ParseError {
-    let Some(line) = joined else {
+    let Some(refused) = refused else {
         return error;
     };
+    let line = refused.place();
     let error_first = match &error {
-        ParseError::Located { position, .. } if *position > 0 => *position < line.position,
-        _ => raised_in.is_some_and(|span| span.end <= line.position),
+        ParseError::Located { position, .. } if *position > 0 => *position < line,
+        _ => raised_in.is_some_and(|span| span.end <= line),
     };
     if error_first {
         error
     } else {
-        line.error()
+        refused.clone()
     }
 }
 
@@ -1008,9 +1047,13 @@ fn locate_error(error: ParseError, source: &str, map: &SourceMap) -> ParseError 
 /// The operators of a stream that a program can load with, for a hint. The
 /// grammar reads more: the validator or the engine says why it refuses each.
 const STREAM_OPERATORS: &str = ".where(), .select(), .emit(), .window(), .aggregate(), \
-     .partition_by(), .within(), .having(), .to(), .not(), .process(), .pattern(), .log(), \
+     .partition_by(), .on(), .within(), .having(), .to(), .not(), .process(), .pattern(), .log(), \
      .print(), .alert(), .watermark(), .allowed_lateness(), .strict(), .stnm(), .stam(), \
      .each(), .longest(), .subsets()";
+
+/// What a block is, for a hint where one is missing.
+const BLOCK_HINT: &str = "a block is the lines under the one that opens it, indented further than \
+     it; the one that opens it is a single line, from its first word to its colon";
 
 /// The error of the grammar on `text`, in words.
 fn convert_pest_error(e: pest::error::Error<Rule>, text: &str) -> ParseError {
@@ -1049,21 +1092,31 @@ fn convert_pest_error(e: pest::error::Error<Rule>, text: &str) -> ParseError {
                 // All positives are stream operations — produce a concise error
                 (
                     "unknown stream operation".to_string(),
-                    Some(format!("valid operations: {STREAM_OPERATORS}")),
+                    hint_of_a_condition(text, position)
+                        .or_else(|| Some(format!("valid operations: {STREAM_OPERATORS}"))),
+                )
+            } else if positives.contains(&Rule::INDENT)
+                && word_above(&text[..position]) == Some("config")
+                && !starts_an_item(&text[position..])
+            {
+                // The line under `config:` is none of its items, so it opened
+                // no block ([`crate::indent`]).
+                (
+                    format!("Expected {}", format_rule_name(&Rule::config_item)),
+                    Some("an item of `config:` is written `name: value`".to_string()),
                 )
             } else {
                 let expected: Vec<String> = positives.iter().map(format_rule_name).collect();
-                if expected.len() == 1 {
-                    let hint = (positives[0] == Rule::INDENT).then(|| {
-                        "a block is the lines under the one that opens it, indented further than \
-                         it; the one that opens it is a single line, from its first word to its \
-                         colon"
-                            .to_string()
-                    });
-                    (format!("Expected {}", expected[0]), hint)
+                let message = match expected.as_slice() {
+                    [one] => format!("Expected {one}"),
+                    several => format!("Expected one of: {}", several.join(", ")),
+                };
+                let hint = if positives.contains(&Rule::INDENT) {
+                    Some(BLOCK_HINT.to_string())
                 } else {
-                    (format!("Expected one of: {}", expected.join(", ")), None)
-                }
+                    hint_of_a_condition(text, position)
+                };
+                (message, hint)
             }
         }
         pest::error::ErrorVariant::CustomError { message } => (message.clone(), None),
@@ -1076,6 +1129,72 @@ fn convert_pest_error(e: pest::error::Error<Rule>, text: &str) -> ParseError {
         message,
         hint,
     }
+}
+
+/// The word that the last line of code in `text` opens a block with.
+fn word_above(text: &str) -> Option<&str> {
+    let line = lines(text).filter(|line| line.code.is_some()).last()?;
+    opens_block(line.code_text())
+}
+
+/// What to write when the condition of a step or a source, after the last
+/// `where` before `position`, stops before the error there and between
+/// parentheses would not.
+///
+/// Such a condition is less than an expression: it holds no list, no `**`, no
+/// slice, and it ends where an operator of the stream starts, `.first(` as well
+/// as `.emit(`.
+fn hint_of_a_condition(text: &str, position: usize) -> Option<String> {
+    let code = code_only(text);
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let (at, word) = code[..position]
+        .rmatch_indices("where")
+        .find(|(at, word)| {
+            !code[..*at].ends_with(is_name) && !code[at + word.len()..].starts_with(is_name)
+        })?;
+    if code[..at].trim_end().ends_with('.') {
+        return None;
+    }
+    // From its first code on.
+    let from = code.len() - code[at + word.len()..].trim_start().len();
+    let condition = &text[from..];
+    let position = position.checked_sub(from)?;
+    let read = |rule| VarpulisParser::parse(rule, condition).ok()?.next();
+    if read(Rule::expr)?.as_span().end() <= position {
+        return None;
+    }
+    let part = read(Rule::filter_expr);
+    let end = part.as_ref().map_or(0, |part| part.as_span().end());
+    // What it stops at.
+    let next = code[from + end..].trim_start();
+    let Some(operator) = next.strip_prefix('.') else {
+        return Some(
+            "the condition of a step or a source stops before this; between parentheses, \
+             `where (...)`, it is any expression"
+                .to_string(),
+        );
+    };
+    // Of the operators, those that a value has too. One on a line of its own is
+    // the stream's.
+    let operator = operator.trim_start();
+    let name = &operator[..operator
+        .find(|c: char| !is_name(c))
+        .unwrap_or(operator.len())];
+    let is_function = varpulis_core::validate::builtins::is_known_function(name);
+    let dot = condition.len() - next.len();
+    let term = last_term(part?, dot)?;
+    let on_its_line = !condition.get(dot..position)?.contains('\n');
+    if !(on_its_line && (is_function || matches!(name, "filter" | "map"))) {
+        return None;
+    }
+    let mut hint = format!(
+        "`.{name}(` after a condition is the operator of the stream: put the condition between \
+         parentheses to call the method"
+    );
+    if is_function {
+        hint += &format!(", or write `{name}({term})`");
+    }
+    Some(hint)
 }
 
 /// Convert pest Rule names to human-readable format
@@ -1441,31 +1560,15 @@ fn refuse_log_cut_from_a_condition(
     if !is_bare_log {
         return Ok(());
     }
-    let at = op.as_span().start();
-    let receiver = previous
-        .clone()
-        .into_inner()
-        .flatten()
-        .find(|p| p.as_rule() == Rule::filter_postfix_expr && p.as_span().end() == at);
-    let Some(receiver) = receiver else {
+    // The condition, when it is what the step or the source ends with.
+    let step = previous.clone().into_inner().next();
+    let last = step.and_then(|step| step.into_inner().last());
+    let Some(term) = last
+        .filter(|last| last.as_rule() == Rule::filter_expr)
+        .and_then(|condition| last_term(condition, op.as_span().start()))
+    else {
         return Ok(());
     };
-    // The condition's last term spans the blanks and the comments between it
-    // and the operator, which is on a line of its own when a line ends
-    // between them, outside any comment.
-    let text = receiver.as_str();
-    let mut term = "";
-    let mut on_its_own_line = false;
-    for line in lines(text) {
-        if let Some((_, end)) = line.code {
-            term = &text[..line.start + end];
-            on_its_own_line = false;
-        }
-        on_its_own_line |= line.terminator > 0 && line.open.is_none();
-    }
-    if on_its_own_line {
-        return Ok(());
-    }
     Err(ParseError::Located {
         line: 0,
         column: 0,
@@ -1479,6 +1582,30 @@ fn refuse_log_cut_from_a_condition(
              for the operator, put `.log()` on a line of its own"
         )),
     })
+}
+
+/// The last term of `condition`, a step's or a source's, told on one line:
+/// `b.c` in `a > b.c`. `None` when the operator after it, at `operator`, is on a
+/// line of its own: a line of code ends between them.
+fn last_term(condition: pest::iterators::Pair<Rule>, operator: usize) -> Option<String> {
+    let term = condition
+        .into_inner()
+        .flatten()
+        .rfind(|p| p.as_rule() == Rule::filter_postfix_expr)?;
+    let span = term.as_span();
+    let mut term = String::new();
+    let mut gap = "";
+    let mut on_its_own_line = false;
+    for line in lines(&span.get_input()[span.start()..operator]) {
+        if line.code.is_some() {
+            term.push_str(gap);
+            term.push_str(line.code_text());
+            gap = if line.ends_in_string() { "\n" } else { " " };
+            on_its_own_line = false;
+        }
+        on_its_own_line |= ends_a_line(&line);
+    }
+    (!on_its_own_line).then_some(term)
 }
 
 // ============================================================================
@@ -2525,6 +2652,7 @@ fn parse_named_arg(pair: pest::iterators::Pair<Rule>) -> ParseResult<NamedArg> {
 }
 
 fn parse_event_decl(pair: pest::iterators::Pair<Rule>) -> ParseResult<Stmt> {
+    refuse_fields_that_are_not_indented(&pair)?;
     let mut inner = pair.into_inner();
     let name = inner.expect_next("event name")?.as_str().to_string();
 
@@ -2559,29 +2687,52 @@ fn parse_field(pair: pest::iterators::Pair<Rule>) -> ParseResult<Field> {
 }
 
 fn parse_type_decl(pair: pest::iterators::Pair<Rule>) -> ParseResult<Stmt> {
+    refuse_fields_that_are_not_indented(&pair)?;
     let mut inner = pair.into_inner();
     let name = inner.expect_next("type name")?.as_str().to_string();
-    let next = inner.expect_next("type body")?;
-    match next.as_rule() {
-        Rule::field => {
-            let mut fields = vec![parse_field(next)?];
-            for p in inner {
-                if p.as_rule() == Rule::field {
-                    fields.push(parse_field(p)?);
-                }
-            }
-            Ok(Stmt::TypeDecl {
-                name,
-                ty: None,
-                fields,
-            })
+
+    let mut ty = None;
+    let mut fields = Vec::new();
+
+    for p in inner {
+        match p.as_rule() {
+            Rule::type_expr => ty = Some(parse_type(p)?),
+            Rule::field => fields.push(parse_field(p)?),
+            _ => {}
         }
-        _ => Ok(Stmt::TypeDecl {
-            name,
-            ty: Some(parse_type(next)?),
-            fields: vec![],
-        }),
     }
+
+    Ok(Stmt::TypeDecl { name, ty, fields })
+}
+
+/// Refuse the fields of an event or a type that are on the lines under it and
+/// are no block: the first is not indented further than the line that opens
+/// it. Fields may also start on that line, after the colon.
+fn refuse_fields_that_are_not_indented(pair: &pest::iterators::Pair<Rule>) -> ParseResult<()> {
+    let first = pair
+        .clone()
+        .into_inner()
+        .find(|p| matches!(p.as_rule(), Rule::INDENT | Rule::field));
+    let Some(field) = first.filter(|p| p.as_rule() == Rule::field) else {
+        return Ok(());
+    };
+    let at = field.as_span().start() - pair.as_span().start();
+    let mut from_the_colon =
+        lines(&pair.as_str()[..at]).skip_while(|line| !line.code_text().ends_with(':'));
+    if from_the_colon.any(|line| ends_a_line(&line)) {
+        return Err(refused_at(
+            source_span(&field).start,
+            format!("Expected {}", format_rule_name(&Rule::INDENT)),
+            BLOCK_HINT,
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a line of code ends where `line` does, which it does not inside a
+/// comment or a string.
+fn ends_a_line(line: &Line) -> bool {
+    line.terminator > 0 && line.open.is_none()
 }
 
 fn parse_type(pair: pest::iterators::Pair<Rule>) -> ParseResult<Type> {

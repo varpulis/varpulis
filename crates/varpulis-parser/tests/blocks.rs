@@ -3,9 +3,11 @@
 //! first line of code. A line that begins with the blanks of the line that
 //! opened a block, or of the lines of a block further out, closes the blocks
 //! between. Any other line of code is refused, with its indentation and that
-//! of the block it is nearest to.
+//! of the block it is nearest to, and so is a statement that begins further in
+//! than its block. What is wrong further up is said first.
 
 use varpulis_core::validate::diagnostic_position;
+use varpulis_parser::indent::preprocess_indentation;
 use varpulis_parser::{parse, ParseError};
 
 /// Every kind of block, in each other where the grammar allows it, and
@@ -13,6 +15,9 @@ use varpulis_parser::{parse, ParseError};
 const PROGRAM: &str = r#"event E:
 ~a: int
 ~b: str
+type T:
+~a: int
+~b: [int]
 config:
 ~max: 10
 ~name: "x"
@@ -109,6 +114,17 @@ fn misplaced(source: &str, (line, column): (usize, usize), has: &str, hint: &str
     }
 }
 
+/// `source` is refused at `line` and `column` for its indentation.
+fn misplaced_at(source: &str, (line, column): (usize, usize)) {
+    let refused = refusal(source);
+    assert_eq!((refused.0, refused.1), (line, column), "{source}");
+    assert!(
+        refused.2.ends_with("is that of no block above it"),
+        "{}",
+        refused.2
+    );
+}
+
 /// A level is any blanks after those of the level around it, and the program is
 /// the same.
 #[test]
@@ -166,51 +182,59 @@ fn a_line_indented_as_the_opener_closes_its_block() {
         assert_eq!(read(&format!("{whole}{end}")), expected, "{end:?}");
     }
 
-    // The `if` goes on at the indentation of no block: the function's lines
-    // have four spaces, and it has eight.
-    let further =
-        "fn f(x: int) -> int:\n    let a = x\n        if x > 1:\n            return 2\n        \
-                   return a\n    return 1\n";
-    let program =
-        "fn f(x: int) -> int:\n~let a = x\n~if x > 1:\n~~return 2\n~return a\n~return 1\n";
-    assert_eq!(read(further), read(&plain(program)));
-    misplaced(
-        &further.replace("        return a", "          return a"),
-        (5, 11),
-        "10 spaces",
-        "indent it with 12 spaces to be in the block of the `if` on line 3, or with 8 spaces to be \
-         after it",
-    );
+    // A line at the margin is after all of them.
+    let whole =
+        "    event E:\n        a: int\n    fn f(x: int) -> int:\n        if x > 1:\n            \
+                 return 2\nstream S = E\n";
+    let program = "event E:\n~a: int\nfn f(x: int) -> int:\n~if x > 1:\n~~return 2\nstream S = E\n";
+    assert_eq!(read(whole), read(&plain(program)));
 }
 
-/// The same where the block is on a line of an operation's argument: a lambda's
-/// block holds no `if`, which is what is said of it once its own block is
-/// closed.
+/// The same where the block is on a line of an argument: it is closed by a line
+/// indented as the line that opened it, or as the lines of a block around it.
+/// The markers of the blocks tell how many it closes: a lambda's block holds no
+/// `if`, which is what is said of a program whose lines are all in a block.
 #[test]
 fn a_block_opened_in_an_argument_is_closed_the_same_way() {
     let source = |closing: &str| {
         format!(
-            "stream S = E\n    .process(e => {{\n        if e.a > 1:\n            \
-             e.a\n{closing}}})\n    .emit(a: 1)\n"
+            "fn f(x: int) -> int:\n    return g(e => {{\n            if e.a > 1:\n                \
+             e.a\n{closing}}})\n"
         )
     };
-    let (line, column, message, _) = refusal(&source("        "));
-    assert_eq!((line, column), (3, 9), "{message}");
-    assert!(
-        message.starts_with("an `if` block in a lambda's block"),
-        "{message}"
-    );
-    for closing in ["    ", "          ", "\t"] {
-        let has = match closing {
-            "\t" => "1 tab".to_string(),
-            blanks => format!("{} spaces", blanks.len()),
-        };
-        misplaced(
-            &source(closing),
-            (5, 1 + closing.len()),
-            &has,
-            "indent it with 12 spaces to be in the block of the `if` on line 3, or with 8 spaces \
-             to be after it",
+    let blanks = |n| " ".repeat(n);
+    for (closing, closed) in [(blanks(12), 1), (blanks(4), 1), (blanks(0), 2)] {
+        let marked = preprocess_indentation(&source(&closing)).unwrap();
+        let line = marked.lines().nth(4).unwrap();
+        assert_eq!(line, format!("{}}})", "\u{ab}DEDENT\u{bb}".repeat(closed)));
+    }
+    for closing in [blanks(12), blanks(4)] {
+        let (line, column, message, _) = refusal(&source(&closing));
+        assert_eq!((line, column), (3, 13), "{message}");
+        assert!(
+            message.starts_with("an `if` block in a lambda's block"),
+            "{message}"
+        );
+    }
+    for (closing, has) in [
+        (blanks(8), "8 spaces"),
+        (blanks(14), "14 spaces"),
+        (blanks(2), "2 spaces"),
+        ("\t".to_string(), "1 tab"),
+    ] {
+        let (line, column, message, _) = refusal(&source(&closing));
+        assert_eq!(
+            (line, column, message.as_str()),
+            (
+                5,
+                1 + closing.len(),
+                format!("the indentation of this line, {has}, is that of no block above it")
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            preprocess_indentation(&source(&closing)),
+            Err(format!("Line {line}, column {column}: {message}"))
         );
     }
 }
@@ -315,6 +339,241 @@ fn a_line_with_the_indentation_of_no_block_is_refused() {
     );
 }
 
+/// A statement of a block begins with the blanks of the block's lines and no
+/// more, and so do a field of an event or a type and an item of a `config:`. A
+/// line that goes on with the one above it is indented as one likes.
+#[test]
+fn a_statement_further_in_than_its_block_is_refused() {
+    let mut refused = vec![
+        // Under a block that is closed.
+        (
+            "fn f(x: int) -> int:\n    var a = 0\n    if x > 1:\n        if x > 2:\n            a := \
+             2\n        a := a + 1\n            a := a + 5\n    return a\n"
+                .to_string(),
+            (7, 13),
+            ("12 spaces", "8 spaces"),
+            ("if", 3),
+        ),
+        // The line that opens a block.
+        (
+            "fn f(x: int) -> int:\n    let a = x\n        if x > 1:\n            return 2\n        \
+             return a\n    return 1\n"
+                .to_string(),
+            (3, 9),
+            ("8 spaces", "4 spaces"),
+            ("fn", 1),
+        ),
+        (
+            "fn f() -> int:\n\tlet a = 1\n\t return a\n".to_string(),
+            (3, 3),
+            ("1 tab and 1 space", "1 tab"),
+            ("fn", 1),
+        ),
+        // Code after a comment is indented as the comment.
+        (
+            "fn f() -> int:\n    let a = 1\n      /* note */ return a\n".to_string(),
+            (3, 7),
+            ("6 spaces", "4 spaces"),
+            ("fn", 1),
+        ),
+        // In the body of a declaration loop, which is a block, and in a block
+        // of its body.
+        (
+            "for i in 0..2:\n    let a{i} = 1\n      let b{i} = 2\n".to_string(),
+            (3, 7),
+            ("6 spaces", "4 spaces"),
+            ("for", 1),
+        ),
+        (
+            "for i in 0..2:\n    for j in 0..2:\n        let a{i}{j} = 1\n    let b{i} = 2\n        \
+             let c{i} = 3\n"
+                .to_string(),
+            (5, 9),
+            ("8 spaces", "4 spaces"),
+            ("for", 1),
+        ),
+        (
+            "for i in 0..2:\n    fn f{i}() -> int:\n        let a = 1\n          return a\n"
+                .to_string(),
+            (4, 11),
+            ("10 spaces", "8 spaces"),
+            ("fn", 2),
+        ),
+    ];
+    for header in [
+        "if x > 1:",
+        "elif x > 1:",
+        "else:",
+        "for i in 0..3:",
+        "while x > 1:",
+    ] {
+        refused.push((
+            format!(
+                "fn f(x: int) -> int:\n    if x > 9:\n        return 9\n    {header}\n        \
+                 g(x)\n          h(x)\n    return 1\n"
+            ),
+            (6, 11),
+            ("10 spaces", "8 spaces"),
+            (header.split([' ', ':']).next().unwrap(), 4),
+        ));
+    }
+    for (header, line) in [
+        ("event E:", "a: int"),
+        ("type T:", "a: int"),
+        ("config:", "a: 1"),
+    ] {
+        refused.push((
+            format!("let x = 1\n{header}\n    {line}\n      {line}\n"),
+            (4, 7),
+            ("6 spaces", "4 spaces"),
+            (header.split([' ', ':']).next().unwrap(), 2),
+        ));
+    }
+    for (source, (line, column), (own, within), (word, opener)) in refused {
+        for end in ["\n", "\r\n"] {
+            let source = source.replace('\n', end);
+            assert_eq!(
+                refusal(&source),
+                (
+                    line,
+                    column,
+                    format!(
+                        "the indentation of this line, {own}, is further than that of its block, \
+                         {within}"
+                    ),
+                    format!(
+                        "indent it with {within} to be in the block of the `{word}` on line \
+                         {opener}; only a line that goes on with the one above it may be indented \
+                         further"
+                    )
+                ),
+                "{source:?}"
+            );
+        }
+    }
+
+    // What the lines below hold is in the statement above them: the statements
+    // of a lambda's block, the items between braces, the fields that begin on
+    // the line of their event.
+    for (source, program) in [
+        (
+            "fn f(x: int) -> int:\n    let g = e => {\n            let a = 1\n          let b = \
+             2\n        a + b }\n    return 1\n",
+            "fn f(x: int) -> int:\n~let g = e => {\nlet a = 1\nlet b = 2\na + b }\n~return 1\n"
+                .replace("\nlet", " let")
+                .replace("\na +", " a +"),
+        ),
+        (
+            "for i in 0..2:\n    config C{i} {\n        a: 1\n          b: 2\n    }\n",
+            "config C0 { a: 1 b: 2 }\nconfig C1 { a: 1 b: 2 }\n".to_string(),
+        ),
+        (
+            "for i in 0..2:\n    event E{i}: a: int\n        b: int\n",
+            "event E0:\n~a: int\n~b: int\nevent E1:\n~a: int\n~b: int\n".to_string(),
+        ),
+        // The program's own statements are in no block.
+        (
+            "let a = 1\n    let b = 2\n  let c = 3\n",
+            "let a = 1\nlet b = 2\nlet c = 3\n".to_string(),
+        ),
+    ] {
+        assert_eq!(read(source), read(&plain(&program)), "{source}");
+    }
+}
+
+/// A line in no block refuses the program, which is read up to it: what is
+/// wrong further up is said in its place, and may be why it is in none. Nothing
+/// below the line changes what is said.
+#[test]
+fn what_is_wrong_further_up_is_said_first() {
+    // The statement at the margin closed the function and the `if`.
+    let at_the_margin =
+        "fn f(x: int) -> int:\n    if x > 1:\nlet a = 3\n        if a > 2:\n            \
+                         return a\n    return 2\n";
+    let (line, column, message, _) = refusal(at_the_margin);
+    assert_eq!(
+        (line, column, message.as_str()),
+        (3, 1, "Expected indented block")
+    );
+
+    let faults = [
+        // Refused by the grammar, before it and after it.
+        "let a = = 1\n".to_string(),
+        "stream S = A\n    .frobnicate()\n".to_string(),
+        format!("let a = {}1{}\n", "(".repeat(200), ")".repeat(200)),
+        "event E:\n    a: int??\n".to_string(),
+        "let a = 99999999999999999999\n".to_string(),
+        "fn g(x: int) -> int:\n    while x > 1\n    return 1\n".to_string(),
+        // For how they are indented.
+        "let a = b\n(1)\n".to_string(),
+        "let a = 1\nfor i in 0..2:\n    + {i}\n".to_string(),
+        "fn g() -> int:\n    let a = 1\n      return a\n".to_string(),
+        "fn g() -> int:\n    let a = 1\n   return a\n".to_string(),
+    ];
+    let misplaced = [
+        "fn f() -> int:\n    let a = 1\n  return a\n",
+        "for i in 0..2:\n    fn f{i}() -> int:\n        let a = 1\n      return a\n",
+        // The line begins with a comment over lines.
+        "fn f() -> int:\n    let a = 1\n  /* a\n */ return a\n",
+    ];
+    let below = [
+        // Blocks past the levels a program may nest.
+        (3..300).fold(String::new(), |text, n| {
+            text + &" ".repeat(n) + "if x > 1:\n"
+        }),
+        "for i in 9..0:\n    let a = 1\n".to_string(),
+        "let s = \"\n/*\n".to_string(),
+    ];
+    let said = |source: &str| format!("{:?}", parse(source).expect_err(source));
+    for fault in &faults {
+        for misplaced in misplaced {
+            for (first, second) in [(fault.as_str(), misplaced), (misplaced, fault.as_str())] {
+                let source = format!("{first}{second}");
+                assert_eq!(said(&source), said(first), "{source}");
+            }
+            for below in &below {
+                let source = format!("{fault}{misplaced}{below}");
+                assert_eq!(said(&source), said(fault), "{source}");
+                let source = format!("{misplaced}{below}");
+                assert_eq!(said(&source), said(misplaced), "{source}");
+            }
+        }
+    }
+
+    // A statement that the lines above only begin is whole.
+    for (source, place) in [
+        (
+            "fn f(x: int) -> int:\n    let a = if x > 1 then 2\n  else 3\n    return a\n",
+            (3, 3),
+        ),
+        (
+            "fn f() -> int:\n    let a = g(1,\n  2\n    return a\n",
+            (3, 3),
+        ),
+        ("fn f() -> int:\n    let a =\n  1\n    return a\n", (3, 3)),
+        ("fn f() -> int:\n    if x > 1:\n  return 1\n", (3, 3)),
+        // The same in a loop's body, whatever the values.
+        ("for i in 0..2:\n    let a{i} = 1 +\n  2\n", (3, 3)),
+        (
+            "for i in 0..2:\n    fn f{i}() -> int:\n        return 1 +\n      2\n",
+            (4, 7),
+        ),
+        (
+            "for i in 0..2:\n    fn f{i}() -> int:\n  return 1\n",
+            (3, 3),
+        ),
+        ("for i in 0..2:\n    for j in 0..2:\n  let a = 1\n", (3, 3)),
+        (
+            "for i in 0..2:\n    for j in 0..2:\n        # note\n  /* a\n */ let a = 1\n    let b \
+             = 1\n",
+            (4, 3),
+        ),
+        ("for i in 0..0:\n    let a = 1\n  let b = 1\n", (3, 3)),
+    ] {
+        misplaced_at(source, place);
+    }
+}
+
 /// Blank lines and comments may be indented in any way, and so may the lines of
 /// a string.
 #[test]
@@ -394,6 +653,96 @@ fn a_line_that_opens_a_block() {
     ] {
         assert_eq!(read(source), read(plain), "{source}");
     }
+    for word in ["fn", "elif", "for", "while", "event", "type", "config"] {
+        let plain = format!("fn f(x: int) -> int:\n    return g({word}: x, a: 1)\n");
+        for blanks in ["            ", "        ", "    "] {
+            let source = format!(
+                "fn f(x: int) -> int:\n    return g(\n        {word}:\n{blanks}x,\n        a: 1)\n"
+            );
+            assert_eq!(read(&source), read(&plain), "{source}");
+        }
+    }
+}
+
+/// `config:` opens a block over an item, a name and its colon. Over anything
+/// else it is a name with its value under it, wherever a name may be.
+#[test]
+fn config_opens_a_block_over_its_items() {
+    for (written, plain) in [
+        ("config :", "config:"),
+        ("config /* note */ : # note", "config:"),
+        ("config:\n\n    # note\n", "config:"),
+    ] {
+        let items = "    max: 10\n    name /* note */ : \"x\"\n";
+        assert_eq!(
+            read(&format!("{written}\n{items}")),
+            read(&format!("{plain}\n{items}")),
+            "{written}"
+        );
+    }
+
+    for (around, value) in [
+        ("stream S = A\n    .emit(\n        ~\n            x)\n", "x"),
+        (
+            "stream S = A\n    .emit(\n        ~\n            \"a: b\")\n",
+            "\"a: b\"",
+        ),
+        ("let m = {\n    ~\n        1,\n    b: 2\n}\n", "1"),
+        (
+            "fn f() -> int:\n    let m = {\n        ~\n            [1, 2]\n    }\n    return 1\n",
+            "[1, 2]",
+        ),
+        ("event E:\n    ~\n        int\n    b: int\n", "int"),
+        ("config:\n    ~\n        1\n    b: 2\n", "1"),
+        ("config C {\n    ~\n        1,\n    b: 2\n}\n", "1"),
+        (
+            "connector C = kafka (\n    ~\n        \"a\",\n    b: \"c\"\n)\n",
+            "\"a\"",
+        ),
+        ("stream S = sequence(\n    ~\n        A,\n    b: B)\n", "A"),
+    ] {
+        for name in [
+            "config:",
+            "config :",
+            "config /* note */ :",
+            "config\t: # note",
+        ] {
+            let source = around.replace('~', name);
+            let (before, after) = around.split_once('~').unwrap();
+            let after = after.trim_start().strip_prefix(value).unwrap();
+            let on_a_line = format!("{before}config: {value}{after}");
+            assert_eq!(read(&source), read(&on_a_line), "{source}");
+        }
+    }
+
+    // A loop's variable may stand in the name.
+    assert_eq!(
+        read("for i in 0..2:\n    config:\n        port{i}: {i}\n        host: \"a\"\n"),
+        read("config:\n    port0: 0\n    host: \"a\"\nconfig:\n    port1: 1\n    host: \"a\"\n")
+    );
+    assert_eq!(
+        read("let m = {\n    config:\n        {a: 1},\n    b: 2\n}\n"),
+        read("let m = {config: {a: 1}, b: 2}\n")
+    );
+
+    // What is under it is told to be no item.
+    for source in [
+        "config:\n    log-level: 1\n",
+        "config:\n    {a: 1}: 2\n",
+        "config:\n    1\n",
+        "config :\nlet a = 1\n",
+    ] {
+        let (line, _, message, hint) = refusal(source);
+        assert_eq!(
+            (line, message.as_str(), hint.as_str()),
+            (
+                2,
+                "Expected config item",
+                "an item of `config:` is written `name: value`"
+            ),
+            "{source}"
+        );
+    }
 }
 
 /// The line that opens a block is whole, and its lines are under it.
@@ -413,6 +762,17 @@ fn a_block_without_its_lines_is_refused_with_what_a_block_is() {
             9,
         ),
         ("fn f(x: int) -> int:\n    if x > 1:\n    return 1\n", 3, 5),
+        ("config:\nmax: 10\n", 2, 1),
+        // The fields of an event and of a type.
+        ("event E:\na: int\n    b: int\n", 2, 1),
+        ("type T:\na: int\nb: int\n", 2, 1),
+        (
+            "    event E extends B : # note\n\n    # note\n    a: int\n",
+            4,
+            5,
+        ),
+        ("event E\n    :\n    a: int\n", 3, 5),
+        ("for i in 0..2:\n    type T{i}:\n    a: int\n", 3, 5),
         // Further than the lines of the block around, and not than the `if`.
         (
             "fn f(x: int) -> int:\n    let a = x\n        if x > 1:\n      return 2\n",
@@ -432,6 +792,37 @@ fn a_block_without_its_lines_is_refused_with_what_a_block_is() {
             ),
             "{source}"
         );
+    }
+    // An event or a type may begin its fields on its line, after the colon, so
+    // where it has none there are two things to write.
+    for source in [
+        "event E:\nstream S = E\n",
+        "type T:\n    # note\n",
+        "event E: 1\n",
+    ] {
+        let (_, _, message, hint) = refusal(source);
+        assert!(
+            message.starts_with("Expected one of: indented block, "),
+            "{source}{message}"
+        );
+        assert!(
+            hint.starts_with("a block is the lines under the one that opens it"),
+            "{hint}"
+        );
+    }
+    let fields = "event E:\n    a: int\n    b: int\n";
+    for source in [
+        "event E: a: int b: int\n",
+        "event E: a: int\n    b: int\n",
+        "event E: /* over\n lines */ a: int\nb: int\n",
+        "event E\n    : a: int\n    b: int\n",
+    ] {
+        assert_eq!(read(source), read(fields), "{source}");
+        let (source, fields) = (
+            source.replace("event", "type"),
+            fields.replace("event", "type"),
+        );
+        assert_eq!(read(&source), read(&fields), "{source}");
     }
 }
 

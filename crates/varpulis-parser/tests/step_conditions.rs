@@ -261,6 +261,84 @@ fn a_name_that_is_neither_a_method_nor_an_operator_is_refused() {
     }
 }
 
+/// A condition of a source or of a step is less than an expression. Where it
+/// stops before what is refused, and between parentheses would not, the hint
+/// names them, and the operator of the stream it stops at, if any.
+#[test]
+fn a_condition_that_needs_parentheses_is_told_so() {
+    let between = "the condition of a step or a source stops before this; between parentheses, \
+                   `where (...)`, it is any expression";
+    let operator = |name: &str, call: &str| {
+        let hint = format!(
+            "`.{name}(` after a condition is the operator of the stream: put the condition between \
+             parentheses to call the method"
+        );
+        if call.is_empty() {
+            hint
+        } else {
+            format!("{hint}, or write `{call}`")
+        }
+    };
+    for (text, expected) in [
+        ("v in [1.0, 2.0]", between.to_string()),
+        ("not v in [1.0]", between.to_string()),
+        ("s == \"a\" and v ** 2.0 > 1.0", between.to_string()),
+        ("items[0:2].len() > 1", between.to_string()),
+        ("v & 1 == 1", between.to_string()),
+        ("if v > 1 then a else b", between.to_string()),
+        ("[1, 2].contains(v)", between.to_string()),
+        ("tags.first() == \"x\"", operator("first", "first(tags)")),
+        ("v > 1 and a.v.log() < 2", operator("log", "log(a.v)")),
+        (
+            "items.collect() /* c */ .len() > 1",
+            operator("collect", "collect(items)"),
+        ),
+        (
+            "b.items.filter(i => i.active).len() > 0",
+            operator("filter", ""),
+        ),
+        ("items.map(i => i.sku).contains(\"x\")", operator("map", "")),
+    ] {
+        for form in FORMS {
+            let source = form.replace('~', text);
+            let (_, _, message, hint) = refusal(&source);
+            assert_eq!(hint, expected, "{source}{message}");
+            // It is read there, as in `.where()`.
+            assert_eq!(
+                condition(&form.replace('~', &format!("({text})"))),
+                in_where(text),
+                "{source}"
+            );
+        }
+    }
+    // Parentheses would change nothing to these.
+    for source in [
+        "stream S = A where v > > 1\n",
+        "stream S = A where v > 1\nlet a = = 1\n",
+        "stream S = A where v > 1\n    .emit(x: = 1)\n",
+        "stream S = A where tags.first()\n    .emit(x: = 1)\n",
+        "stream S = A\n    .where(v in [1) > 1)\n",
+        "stream S = A as a\n    -> B where v > 1 as b c\n",
+        "let where_v = 1 1\n",
+    ] {
+        let (_, _, _, hint) = refusal(source);
+        assert!(!hint.contains("parenthes"), "{source}{hint}");
+    }
+    for source in [
+        "stream S = A where v > 1\n    .log()\n    .frobnicate()\n",
+        "stream S = A where v > 1\n    .first() .frobnicate()\n",
+        "stream S = A where v > 1 .emit(x: v) .frobnicate()\n",
+        "stream S = A\n    .where(v in [1])\n    .frobnicate()\n",
+    ] {
+        let (_, _, message, hint) = refusal(source);
+        assert_eq!(message, "unknown stream operation");
+        assert!(
+            hint.starts_with("valid operations: .where(), "),
+            "{source}{hint}"
+        );
+    }
+}
+
 /// The operators a hint names are those a program loads with.
 #[test]
 fn the_operators_a_hint_names_are_accepted() {
@@ -288,6 +366,7 @@ fn the_operators_a_hint_names_are_accepted() {
             "window" | "aggregate" => "A\n    .window(5m)\n    .aggregate(n: count())",
             "having" => "A\n    .window(5m)\n    .aggregate(n: count())\n    .having(n > 1)",
             "partition_by" => "A\n    .partition_by(x)\n    .window(2)\n    .aggregate(n: count())",
+            "on" => "join(A, B)\n    .on(A.x == B.x)\n    .window(5m)",
             "within" => sequence,
             "to" => "A\n    .to(Out)",
             "not" => "A as a -> B as b\n    .not(C)\n    .within(5m)",

@@ -438,7 +438,7 @@ fn code_after_a_comment_is_indented_as_the_comment() {
             "for i in 0..2:\n  /* a~*/ context c{i}\n  context d{i}\n/* b~*/ context last\n",
             "for i in 0..2:\n\tcontext c{i} /* a~*/ context d{i}\n/* b~*/ context last\n",
             "for i in 0..2:\n    context c{i}\n# one\n    /* a~*/ context d{i}\ncontext last\n",
-            "for i in 0..2:\n  context c{i}\n      /* a~*/ context d{i}\ncontext last\n",
+            "for i in 0..2:\n  context c{i}\n  /* a~*/ context d{i}\ncontext last\n",
         ] {
             for line_end in ["", "\n", "\r\n"] {
                 let source = program(source, line_end);
@@ -449,15 +449,25 @@ fn code_after_a_comment_is_indented_as_the_comment() {
                 );
             }
         }
-        // The comment is indented less than the body, or with other blanks.
-        for (source, has) in [
+        // The comment is indented less than the body, or with other blanks, or
+        // further.
+        let in_none = "is that of no block above it";
+        let further = "is further than that of its block, 2 spaces";
+        for (source, has, refused) in [
             (
                 "for i in 0..2:\n    context c{i}\n  /* a~*/ context d{i}\n",
                 "2 spaces",
+                in_none,
             ),
             (
                 "for i in 0..2:\n    /* a */ context c{i}\n\t/* b~*/ context d{i}\n",
                 "1 tab",
+                in_none,
+            ),
+            (
+                "for i in 0..2:\n  context c{i}\n      /* a~*/ context d{i}\ncontext last\n",
+                "6 spaces",
+                further,
             ),
         ] {
             for line_end in ["", "\n", "\r\n"] {
@@ -472,7 +482,7 @@ fn code_after_a_comment_is_indented_as_the_comment() {
                 assert_eq!(line, 3, "{message}");
                 assert_eq!(
                     message,
-                    format!("the indentation of this line, {has}, is that of no block above it")
+                    format!("the indentation of this line, {has}, {refused}")
                 );
             }
         }

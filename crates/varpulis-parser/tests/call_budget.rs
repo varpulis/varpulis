@@ -42,6 +42,17 @@ fn a_parse_out_of_budget_stops_with_an_error() {
     let hint = error.hint().unwrap_or_default();
     assert!(hint.contains("split this one into several"), "{hint}");
     assert!(parse(&source).is_ok());
+    // It is at no place of the text: a line refused before the parse is said.
+    let misplaced = format!("{source}fn f() -> int:\n    let a = 1\n  return a\n");
+    let error = limited(1_000, || parse(&misplaced)).expect_err("a line is in no block");
+    assert_eq!(
+        error.to_string(),
+        parse(&misplaced).unwrap_err().to_string()
+    );
+    assert!(
+        error.to_string().starts_with("Line 103, column 3: "),
+        "{error}"
+    );
 }
 
 /// Many open brackets, many `if`s and a deep tree are refused by a scan of the

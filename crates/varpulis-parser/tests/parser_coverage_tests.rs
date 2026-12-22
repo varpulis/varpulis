@@ -4040,6 +4040,83 @@ fn a_log_call_on_the_line_of_a_where_condition_is_refused() {
     }
 }
 
+/// It is so whatever the condition's last term ends with, and whatever stands
+/// between the term and the dot.
+#[test]
+fn a_log_call_after_any_term_of_a_condition_is_refused() {
+    let gaps = [
+        // On the line of the condition.
+        ("", false),
+        (" ", false),
+        ("\t", false),
+        (" /* c */ ", false),
+        (" /* a\n b */ ", false),
+        (" /* c */ /* a\n b */", false),
+        // On a line of its own.
+        ("\n", true),
+        ("\n    ", true),
+        ("\r\n    ", true),
+        ("\n\n    ", true),
+        (" # c .log()\n    ", true),
+        ("\n    # c\n    ", true),
+        (" /* c */\n    ", true),
+        ("\n    /* c */ ", true),
+        ("\n    /* a\n b */ ", true),
+        (" /* a\n b */\n    ", true),
+        ("\n  /* c */ # d\n    ", true),
+    ];
+    for (before, term) in [
+        ("v > ", "a.v"),
+        ("v > ", "a.v.w"),
+        ("v > ", "1"),
+        ("", "(v > 1)"),
+        ("v > ", "len(xs)"),
+        ("v > ", "s.len()"),
+        ("v > ", "s.trim().len()"),
+        ("v > ", "xs[0]"),
+        ("v > ", "a?.b"),
+        ("not ", "v"),
+        ("s == ", "\"x\""),
+        ("v > 1 and w > ", "`v`"),
+        // A term over two lines, told on one.
+        ("v > ", "a\n        .v"),
+        ("v > ", "max(a.v,\n        1)"),
+    ] {
+        let told = term.replace("\n        ", " ");
+        for (gap, on_its_own_line) in gaps {
+            for form in [
+                "stream S = A where ~\n    .emit(x: 1)\n",
+                "stream S = A as a\n    -> B where ~\n    .emit(x: 1)\n",
+            ] {
+                let source = form.replace('~', &format!("{before}{term}{gap}.log()"));
+                let parsed = parse(&source);
+                if on_its_own_line {
+                    assert!(parsed.is_ok(), "{source}: {:?}", parsed.err());
+                    continue;
+                }
+                let error = parsed.expect_err(&source);
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("the condition stops at `{told}`, and `.log()`")),
+                    "{source}: {error}"
+                );
+                assert_eq!(
+                    error.hint(),
+                    Some(
+                        format!(
+                            "for the function, write `log({told})`; for the operator, put `.log()` \
+                             on a line of its own"
+                        )
+                        .as_str()
+                    ),
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
 /// An output field named `if`, `then` or `else` is refused bare, since the
 /// three are keywords; `.emit()` takes it between backticks, as an
 /// expression reads it, and so any name, `c-ip` included. A `context`

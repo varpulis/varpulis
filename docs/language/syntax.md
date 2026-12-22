@@ -65,17 +65,19 @@ at any indentation: after `=`, an operator, or a keyword such as `and` or
 that starts with a sign no statement starts with, such as `.`, `+` or `->`.
 
 The body of a [declaration loop](#declaration-loops) (`for i in 0..3:` at
-the top level) is copied once for each value, and a line in it that starts
-with `(`, `[` or `-` continues only a statement of its own copy, whatever
-its indentation.
-A loop's variable at the start of a line counts as its value, `-1` for
-`{i}` when `i` is -1.
+the top level) is copied once for each value, and a statement is whole in
+one copy or whole outside the loop. A line of the body continues only a
+statement of its own copy, whatever the line starts with, and a line after
+the loop continues none of the body's. A line that goes on with a statement
+in each copy is indented further than that statement. A loop's variable at
+the start of a line counts as its value, `-1` for `{i}` when `i` is -1.
 
 ## Blocks
 
-A line that starts with `fn`, `if`, `elif`, `else`, `for`, `while`, `event`
-or `config` and ends with a colon opens a block. It is one line, from that
-word to its colon:
+A line that starts with `fn`, `if`, `elif`, `else`, `for`, `while`, `event`,
+`type` or `config` and ends with a colon opens a block. It is one line, from
+that word to its colon, with what the word needs between them: a name, a
+condition, or nothing for `else` and `config`.
 
 ```vpl
 fn level(score: int) -> str:
@@ -86,12 +88,14 @@ fn level(score: int) -> str:
 
 The lines of the block are the lines of code under it that begin with the
 same blanks as the first of them, tab for tab and space for space; the first
-is indented further than the line that opens the block, and a line that goes
-on with the statement above it may be indented further than the first. A line
-that begins with the same blanks as the line that opened a block, or as the
-lines of a block further out, closes the blocks between. Any other line of
-code is refused by the parser, so by `varpulis check` and at load, with its
-indentation and that of the block it is nearest to.
+is indented further than the line that opens the block. A statement of the
+block begins with those blanks and no more, and so does a field of an `event`
+or of a `type` and an item of a `config:`; a line that goes on with the one
+above it may be indented further. A line that begins with the same blanks as
+the line that opened a block, or as the lines of a block further out, closes
+the blocks between. Any other line of code is refused by the parser, so by
+`varpulis check` and at load, with its indentation and that of the block it is
+in or nearest to.
 
 Here the last line, with six spaces, is in no block above it:
 
@@ -103,9 +107,15 @@ fn level(score: int) -> str:
 ```
 
 With eight spaces it is in the block of the `if`, and with four, as the `if`
-is, it is after that block.
+is, it is after that block. With ten it is refused as well: the statements of
+that block begin with eight.
 
-A blank line and a line that holds only a comment may be indented in any way.
+A blank line and a line that holds only a comment may be indented in any way,
+and so may a statement of the program itself, which is in no block.
+
+Where the word is a name, it opens no block: that of an argument, `event:` or
+`while:` alone on a line with its value under it. `config:` opens one when the
+line under it is an item, `name: value`.
 
 ## Variable Declaration
 
