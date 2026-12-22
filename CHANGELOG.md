@@ -1453,6 +1453,18 @@ is refused on its closing brace, and so is `x => {}`: braces right after
 - the declarations at the top level of the program;
 - `x => null` for `x => {}`, or `x => ({})` for an empty map.
 
+### Fixed: the first event past a lone closure's `within` opens the next run
+
+- A pattern that is one closure, without a trend (`all A as a within 5s`),
+  has one run at a time per partition. The first event past the run's
+  `within` opens the next one, also while the run stays open for events
+  that come late: under a `.watermark()`, or while another type the pattern
+  waits for (`.not(B)`) lags. So the pattern gives the same matches with a
+  watermark as without, for events in time order. Expect more matches from
+  such a pattern.
+- An event that comes late, stamped before the open run's first event and
+  past the one before it, opens a run of its own.
+
 ### Fixed: a trend has one run per group, from the last event before its rise
 
 - A trend (`.increasing()`, `.decreasing()`, a `where` that reads the
