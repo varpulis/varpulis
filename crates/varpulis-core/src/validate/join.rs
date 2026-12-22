@@ -514,6 +514,7 @@ pub(super) fn keys_by_name(
 /// window or a merge passes on the matches it reads. A stream that makes
 /// events of its own, with an `.emit()`, a `.select()`, an `.aggregate()` or
 /// a `.process()`, gives none.
+#[doc(hidden)]
 pub fn carried_names(program: &Program) -> impl Fn(&str) -> BTreeSet<String> + '_ {
     let passing_on = std::cell::OnceCell::new();
     move |source| {
