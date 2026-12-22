@@ -310,9 +310,9 @@ the replay and the live run disagree.
 
 `regex_match(s, pattern)` searches `s` for `pattern` and is true on the first
 match; anchor with `^` and `$` to match the whole value. The syntax is Rust's
-[`regex`](https://docs.rs/regex/latest/regex/#syntax): matching takes linear
-time whatever the pattern and input, which is why look-around (`(?=`, `(?!`,
-`(?<=`, `(?<!`) and back-references (`\1`) are not available. Flags go inline:
+[`regex`](https://docs.rs/regex/latest/regex/#syntax): a search goes through
+the text once, forward, which is why look-around (`(?=`, `(?!`, `(?<=`,
+`(?<!`) and back-references (`\1`) are not available. Flags go inline:
 `(?i)` ignores case, `(?s)` lets `.` match a newline, `(?m)` makes `^` and `$`
 match at line breaks. Write the pattern in single quotes, so every backslash
 reaches the regex engine as written:
@@ -324,8 +324,38 @@ stream EncodedPowershell = SysmonProcessCreate
 ```
 
 A literal pattern the engine cannot compile is an error in `varpulis check`
-(**E052**), not a rule that loads and never fires. Each distinct pattern is
-compiled once per thread.
+(**E052**), not a rule that loads and never fires.
+
+A search is paid for by the [evaluation](syntax.md#what-an-evaluation-may-spend)
+that runs it, in steps: one for each byte it reads, and more for the work the
+pattern makes of it. On a command line of a few hundred characters, a usual
+pattern takes from a few steps to a few thousand, of the million an evaluation
+has.
+
+A pattern that the program writes costs an evaluation its searches alone. It
+may be an argument, a constant, or an element of a list:
+
+```vpl
+const TOOLS = ['(?i)\\certutil\.exe', '(?i)\\bitsadmin\.exe', '\s-enc\s']
+
+stream Tools = SysmonProcessCreate
+    .where(TOOLS.filter(p => regex_match(CommandLine, p)).len() > 0)
+    .emit(host: Hostname, cmd: CommandLine)
+```
+
+A pattern that comes from an event, or that the program builds (`'^' + name`),
+is compiled for each evaluation that takes it, which pays for it: 4 096 steps,
+256 for each byte of the pattern, and more for its classes and its repetitions.
+An evaluation that takes too many of them, or a large one, is cut: write the
+patterns in the program, or give the engine a larger budget.
+
+A pattern takes 64 KiB at most, and its compiled form 10 MiB (128 KiB for one
+that the program does not write). `\w` alone takes 17 KB of it, and `\w{100}` a
+hundred times as much: `[a-zA-Z0-9_]` is smaller. The patterns of a program
+have a limit together too: when a `regex_match` takes its pattern from a value,
+every text of the program counts, since any may be that pattern. Past a limit,
+a pattern that the program writes is an E052, as one that does not compile is,
+and any other has no value.
 
 ### Fields the event does not carry
 

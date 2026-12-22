@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): an evaluation pays for its regular expressions
+
+`regex_match` pays for its search in steps of the
+[evaluation's budget](docs/language/syntax.md#what-an-evaluation-may-spend):
+one for each byte it reads, and more for the work its pattern makes of it. Its
+answers are the same, and a search takes the same steps each time it runs. On
+a command line of a few hundred characters, a usual pattern takes from a few
+steps to a few thousand, of the million an evaluation has.
+
+A pattern that the program writes, as an argument, as a constant or in a list,
+is compiled once, and costs an evaluation its searches alone. One that comes
+from an event, or that the program builds, costs its compile too to each
+evaluation that takes it. A program changes this:
+
+- An evaluation that takes many patterns from an event, or builds them, may be
+  cut and count in `calls_cut`: write the patterns in the program, or give the
+  engine a larger budget (`CompileOptions::eval_budget`). The compiled form of
+  such a pattern takes 128 KiB at most: `\w{6}` is within it, `\w{10}` past it,
+  and `[a-z0-9]{100}` far below.
+- A pattern longer than 64 KiB is refused (E052). So is a program whose
+  patterns cost more than 2 147 483 648 steps to compile together: more than a
+  hundred times what the 228 patterns of 2 398 detection rules cost.
+- E052 leaves alone the calls of a function that the program itself declares
+  under the name `regex_match`.
+
+[ADR-009](docs/adr/009-evaluation-budget.md#a-regular-expression-pays-for-its-search)
+gives what each part of a search and of a compile costs, and the limits.
+
 ### Changed (breaking): a field declared `float` holds a float
 
 An integer that comes where a program declares a `float` is a float from there

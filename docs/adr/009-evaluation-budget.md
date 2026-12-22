@@ -2,7 +2,8 @@
 
 **Status:** Accepted
 **Date:** 2026-12-11
-**Amended:** 2026-12-12, a budget per input event
+**Amended:** 2026-12-12, a budget per input event; 2026-12-23, what a
+regular expression pays
 **Authors:** Varpulis Team
 
 ## Context
@@ -54,8 +55,9 @@ makes) share:
   reads at once, as a call does for its arguments. `filter`, `map`,
   `unique`, `sort`, `range`, `replace`, `split`, `join`, `to_string`,
   `contains`, `==` on lists, and the others all pay for the elements they go
-  through. The one exception is matching a regular expression, which a later
-  change prices.
+  through. `regex_match` pays for its search, and for the compile of a
+  pattern the program does not write
+  ([below](#a-regular-expression-pays-for-its-search)).
 - **Bytes.** Each value the evaluation builds pays what it allocates, before
   it is allocated: a string its bytes, a list its own allocation and a slot
   per element (the size of a `Value`, 24 bytes on 64-bit targets), a map its
@@ -255,6 +257,83 @@ loads, and one that holds no `float` costs nothing. That of a `let` or a `var`
 in a lambda's block is read each time the block runs, a step for each type
 written in it: one for `[float]`, two for `{str: int}`.
 
+### A regular expression pays for its search
+
+`regex_match` compiles its pattern to an NFA and walks it over the text, a
+byte at a time. The bytes read so far put the walk in a *state*, the NFA
+states they lead to; the next byte takes it to another, a *step of the walk*.
+A table keeps the steps of the walk that the searches of a pattern took, so
+that a later search finds them instead of walking them again. The answer is
+the one the `regex` crate gives.
+
+**What a search pays is a function of its pattern and its text.** A step of
+the walk that the table has costs what finding it costs, so a search pays the
+same whatever the searches before it left there: the first and the
+thousandth, on any thread, on any processor, after a restore. An evaluation
+cut once is cut every time.
+
+| a search pays | steps |
+|---|---:|
+| to start, whatever it reads | 8, and 1 for each 16 bytes of the pattern |
+| for each byte it reads | 1 |
+| for each step of the walk, the first time it takes it | 40, and 1 for each NFA state and edge it looks at, and for each 16 bytes the table keeps of it |
+| for each byte it walks without the table | 8, and 1 for each NFA state and edge it looks at |
+| to come back to the table after that | 32, and 1 for each 16 bytes the table keeps of the state it is in |
+| for each jump to where a match may start, when a few literals start them all | 4, and 1 for each 16 bytes jumped over |
+
+A search walks without its table once it has paid 65 536 steps for what the
+table keeps, about a megabyte, and beside a character that is not ASCII when
+the pattern has a Unicode word boundary (`\b`). Between two searches, a table
+keeps at most 64 KiB; one that holds more at the end of a search is given back
+whole.
+
+**A pattern the program writes is compiled once, and costs no evaluation its
+compile**, wherever the program writes it: an argument of `regex_match`, a
+constant, a list that `.filter()` or a `for` goes through, a value given to a
+function. The load compiles those written as an argument, and refuses the
+program for one that does not compile. When a call takes its pattern from a
+value, any text of the program may be that pattern: each is compiled the first
+time a call takes it.
+
+**A pattern that comes from an event, or that the program builds, costs its
+compile to each evaluation that takes it**, once, whether the thread has the
+compiled form at hand or not. A thread keeps 4 MiB of those forms and their
+tables, the last used, beside those that the evaluation under way has paid
+for.
+
+| a compile pays | steps |
+|---|---:|
+| to start, whatever the pattern | 4 096 |
+| for each byte of the pattern | 256 |
+| for each class by name (`\w`, `\d`, `\pL`) | 4 096 |
+| for each class by name and value (`\p{script=Greek}`) | 65 536 |
+| for each class that `(?i)` folds | 1 for each character it lists, and 32 for each range |
+| for each `\p{…}` or `[…]` inside such a class | 1 114 112, as many as there are characters |
+| for each `&&`, `--` or `~~` inside such a class | 2 228 224 |
+| for each byte of the compiled form | 8 |
+
+The bytes of a compiled form are counted as a 64-bit machine holds them,
+whatever runs the engine: 24 for each state of the NFA, and beside them 8 for
+each range of bytes in a state that has several, 4 for each branch in one that
+has more than two.
+
+The limits of a pattern:
+
+| | written by the program | from an event, or built |
+|---|---:|---:|
+| its length | 64 KiB | 64 KiB |
+| the nesting of its groups and classes | 250 | 250 |
+| its compiled form | 10 MiB | 128 KiB |
+| the compile of all of them together | 2³¹ steps | the evaluation's budget |
+
+Past one of the first column, the program is refused (E052). Past one of the
+second, the pattern has no value, as one that does not compile; and one that
+costs more than the evaluation has left cuts it. When a call takes its pattern
+from a value, the limit of all together counts every text the program writes.
+The limit of a compiled form is on what its compiler holds as it builds it: a
+little more than the form, and less in the browser, whose pointers are half as
+large.
+
 ### Alert messages
 
 `.alert(message: "... {field} ...")` puts each field's text in place of its
@@ -298,6 +377,16 @@ fields, paid for the same way.
   evaluations bound the work, whatever causes it.
 - **A budget per stream, or per stage.** The sum over the streams, the
   stages and the runs is what grows with the program and its input.
+- **The price of a search at its worst case**, the size of the pattern times
+  that of the text. Of the patterns of 2 398 detection rules, half have more
+  than 40 NFA states and one in ten more than 130. On a command line of 4 KiB,
+  their worst case is a sixth of an evaluation's steps, and more than half,
+  where a search takes less than a hundredth of them on average.
+- **The `regex` crate's own search, priced by what its cache builds.** What it
+  builds depends on what the searches before it left there, so an evaluation
+  could be cut after a restore and not before it. The library gives neither
+  the size of a state nor the work of building one, which a budget has to
+  bound.
 
 ## Consequences
 
@@ -317,7 +406,7 @@ fields, paid for the same way.
   cost a step or two each, whatever the size of `xs`. `filter`, `map` and
   `unique` take time in proportion to their list.
 - The work of one step is bounded by a constant, so the step budget bounds
-  the time of an evaluation, regular expressions apart.
+  the time of an evaluation, regular expressions included.
 
 ### Negative
 
@@ -338,8 +427,10 @@ fields, paid for the same way.
   pays a step for each element of each copy: under the default budget it
   is cut near 1 400 elements.
 - Steps bound time without measuring it: a step that hashes 256 bytes
-  takes longer than one that adds two numbers. Matching a regular
-  expression is not bounded by a step yet.
+  takes longer than one that adds two numbers.
+- An evaluation that takes many patterns from an event, or builds them, pays
+  for each compile, and is cut past its budget. A program that writes those
+  patterns pays for their searches alone.
 - A host's scalar function pays a step for its call and one for each
   argument; the work it does inside is the host's to bound.
 - Every node, statement, pass and call decrements a thread-local counter.
@@ -352,8 +443,14 @@ fields, paid for the same way.
   `MAX_VALUE_DEPTH`, the meters and the log line.
 - `crates/varpulis-runtime/src/engine/evaluator.rs`: where steps and bytes
   are paid.
+- `crates/varpulis-runtime/src/engine/evaluator/regex.rs`: the search of a
+  regular expression, its table and what it pays;
+  `crates/varpulis-core/src/regexes.rs`: what a pattern costs to compile, its
+  limits, and the patterns a program writes.
 - `crates/varpulis-engine/tests/eval_budget.rs`: the budget, the nesting
   limit and the refused top-level variable, on a 2 MB thread.
+- `crates/varpulis-engine/tests/regex_match.rs`: the answers and the steps of
+  `regex_match`, on the first event, after others, after a restore.
 - `crates/varpulis-engine/tests/event_budget.rs` and
   `crates/varpulis-runtime/tests/event_budget_async.rs`: the input event's
   budget, across chained stages, open runs, windows closed at once, the

@@ -16,8 +16,8 @@
 //!   function or the nesting check works through (an element of a list or a
 //!   map, a part `split` makes, a match `replace` replaces, a comparison
 //!   `unique` makes), or 256 bytes read, hashed, compared or copied (the
-//!   pattern of a search each time it is searched for). Matching a regular
-//!   expression is the one exception;
+//!   pattern of a search each time it is searched for). What a regular
+//!   expression pays is in `evaluator/regex.rs`;
 //! - **bytes**: what every value the evaluation builds allocates, paid
 //!   before it is allocated: a string's bytes, a list's own allocation and
 //!   its slots, a map's own allocation, its table and its entries, an
@@ -84,9 +84,9 @@ use std::cell::Cell;
 /// a unit of work bounded by a constant: a node of an expression, a
 /// statement run, a condition of an `if` or of an `elif`, a loop pass, a
 /// user-function call, an element a built-in function or the nesting check
-/// works through, or 256 bytes read, hashed, compared or copied (matching a
-/// regular expression is the one exception). The bytes are what each value
-/// it builds allocates, paid before the value is allocated. An evaluation
+/// works through, 256 bytes read, hashed, compared or copied, or a byte that
+/// `regex_match` searches. The bytes are what each value it builds
+/// allocates, paid before the value is allocated. An evaluation
 /// that goes past either is cut: it has no value, and it counts in
 /// [`LossCounters::calls_cut`](crate::LossCounters::calls_cut).
 ///
@@ -223,6 +223,8 @@ struct Start {
     steps: u64,
     steps_by_input: bool,
     bytes_by_input: bool,
+    /// Which evaluation of the thread it is.
+    number: u64,
 }
 
 thread_local! {
@@ -241,6 +243,7 @@ thread_local! {
             steps: EvalBudget::DEFAULT.steps,
             steps_by_input: false,
             bytes_by_input: false,
+            number: 0,
         })
     };
     /// The steps it had left when it was cut: those before were taken.
@@ -380,6 +383,7 @@ pub(super) fn refill() {
         steps: budget.steps.min(input.steps),
         steps_by_input: input.steps < budget.steps,
         bytes_by_input: input.bytes < budget.bytes,
+        number: evaluation() + 1,
     };
     STEPS.with(|s| s.set(start.steps));
     BYTES.with(|b| b.set(budget.bytes.min(input.bytes)));
@@ -402,6 +406,19 @@ pub(super) fn settle() {
         input.steps = input.steps.saturating_sub(taken);
         i.set(input);
     });
+}
+
+/// Which evaluation of the thread is under way: each outermost one has its
+/// own number.
+#[inline]
+pub(super) fn evaluation() -> u64 {
+    START.with(Cell::get).number
+}
+
+/// The steps the evaluation under way has left.
+#[inline]
+pub(super) fn steps_left() -> u64 {
+    STEPS.with(Cell::get)
 }
 
 /// Take `n` steps, or none and `false` when fewer are left.

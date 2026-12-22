@@ -3198,7 +3198,8 @@ dependencies = [
  "chrono",
  "indexmap",
  "miette",
- "regex",
+ "regex-automata",
+ "regex-syntax",
  "rustc-hash",
  "serde",
  "serde_json",
@@ -3211,6 +3212,7 @@ name = "varpulis-engine"
 version = "0.11.0"
 dependencies = [
  "chrono",
+ "regex",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -3286,6 +3288,8 @@ dependencies = [
  "pprof",
  "proptest",
  "regex",
+ "regex-automata",
+ "regex-syntax",
  "rmp-serde",
  "rustc-hash",
  "serde",
