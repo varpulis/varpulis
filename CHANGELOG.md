@@ -522,13 +522,12 @@ What a program gave before, and what it gives now, as the docs say.
   .watermark(out_of_order: 30s)` over A at 0 s, C at 12 s, then B at 5 s
   now matches: the C, past the ten seconds, cancels nothing.
 - Absences, and closures that end the pattern under `.longest()` or
-  `.subsets()`, of several partitions that one watermark passes complete
-  partition by partition, in the order of the earliest deadline each
-  partition's runs hold, and each partition's in the order the engine
-  created its runs. A run that completed or was cancelled before its
-  deadline holds none, and a window below the pattern does not wait for
-  it. A sequence restored from a snapshot completes them in the same
-  order.
+  `.subsets()`, that one watermark passes complete in the order of their
+  deadlines, one partition or several: those of one deadline by partition
+  key, and those of one key in the order the engine created their runs. A
+  run that completed or was cancelled before its deadline holds none, and a
+  window below the pattern does not wait for it. A sequence restored from a
+  snapshot completes them in the same order.
 
 Results unchanged, now warned about: a bare name in an operator after the
 last step (`.where(x > 1)`), which reads the match and has no value
@@ -998,13 +997,12 @@ An operation has a value or none. An expression without a value makes a
   that follow, its warm-up first; in one that ran, it keeps what it
   learned.
 - A snapshot keeps a pattern's times to the nanosecond: its watermark, its
-  latest time, its clock per event type, and each run's start and
-  deadline, in `_ns` fields beside the millisecond ones, which stay. Each
-  event a snapshot holds keeps its time in `timestamp_ns` beside
-  `timestamp_ms`, when that time is between the years 1677 and 2262, so
-  `match_duration_ms` and `match_rate` read the same after a restore. A
-  restore reads the nanosecond fields when present. Windows and joins keep
-  theirs to the nanosecond too (below).
+  latest time, and each run's start and deadline, in `_ns` fields beside
+  the millisecond ones, which stay. Each event a snapshot holds keeps its
+  time in `timestamp_ns` beside `timestamp_ms`, when that time is between
+  the years 1677 and 2262, so `match_duration_ms` and `match_rate` read the
+  same after a restore. A restore reads the nanosecond fields when present.
+  Windows and joins keep theirs to the nanosecond too (below).
 - Under processing time (`VARPULIS_SASE_TIME=processing`), deadlines
   follow the wall clock, which goes on while a program is stopped: a
   restore can give other matches there.
@@ -1249,17 +1247,14 @@ does not keep the state of a `.forecast()` (above).
   (`Engine::advance_external_watermark`) or at an idle tick, it takes their
   closes in time order: the earliest last instant first, and at one instant
   a stream before the streams that read it. An absence takes its place at
-  its deadline, or, when a later result makes it due, right after that
-  result. A wait that a result behind the pattern's own clock starts takes
-  its place at its deadline too, as does a match that such a result
-  completes as it reaches the pattern. What each close gives reaches the
-  streams below, and the output, before the next close. The end of the
-  input takes the streams one after another instead (see "the end of the
-  input completes every wait its results pass").
+  its deadline. What each close gives reaches the streams below, and the
+  output, before the next close. The end of the input takes the streams one
+  after another instead (see "the end of the input completes every wait its
+  results pass").
 - So one pass gives the results of `.aggregate()`s and the matches of
   absences in time order, but for two things that come after their time.
-  The absences that a later result makes due come right after that
-  result, in time order, before the windows that wait for them. A window
+  A window that a `.watermark()` keeps behind an absence above it closes
+  right after the match or the cancellation that lets it. A window
   whose events go on gives them at their own times when it closes, and
   what they start or feed comes then.
 - Within the pass, a join, a sequence or an absence below two windowed
@@ -1270,20 +1265,10 @@ does not keep the state of a `.forecast()` (above).
   is late, and the lateness rules apply to it as to an input event.
 - The end of the input completes every absence whose deadline the latest
   time read of the types feeding its pattern, or of the events and results
-  the pattern reads, has passed, a wait that an event behind the pattern's
-  own clock started included (see "the end of the input completes every
+  the pattern reads, has passed (see "the end of the input completes every
   wait its results pass").
 - A sweep of the wall clock (`Engine::flush_expired_sessions`) takes the
   sessions of several streams in the same order.
-- A wait that an event behind the clocks starts, and that the clocks have
-  passed already, ends before the next event of its batch runs, as fed one
-  event at a time.
-- A host that feeds one event at a time (`varpulis simulate`, a Vejas
-  detect unit) gets the match of a wait that an event behind the pattern's
-  own clock starts in that event's call, when the clocks of the types the
-  pattern's stream reads have passed the wait's deadline; otherwise in the
-  call of the next event the pattern takes, and at the end of the input at
-  the latest.
 
 ### Fixed: the end of the input completes every wait its results pass
 
@@ -1320,6 +1305,42 @@ does not keep the state of a `.forecast()` (above).
   `.process()`, with what it reads at the end happens as it reads, stream by
   stream, each in time order.
 - The same fed one event at a time or in batches, and after a restore.
+
+### Changed (breaking): an absence waits for what feeds the type it forbids
+
+- An absence (`-> NOT B within 4h`), and a closure that ends its pattern
+  under `.longest()` or `.subsets()`, completes once every input type that
+  can still bring what would cancel or extend it, its `.not()` clauses
+  included, has passed its deadline: on the slowest clock of the input
+  types feeding those steps, through any chain of streams. Each is held
+  back as for a window below the same streams: by the `.watermark()` of a
+  stream on the way, and by the length of a window whose events go on.
+  Neither the type that starts the run nor a faster one decides it. A type
+  that streams make counts as read once the input types feeding it are,
+  whether or not a stream has given anything.
+- So a rule raises its alerts at the same events wherever its filter is
+  written: in the step, in a stream that the step names, or in one behind a
+  `merge()`. Below a `merge()`, an absence waits for the slowest source,
+  and for one that has not been read yet, which the idle grace or the end
+  of the input releases, as for a type not read yet. An absence of what
+  another absence gives waits for the input types feeding that one, the
+  type that starts its runs included.
+- A step written in a stream, or a `.not()`, that names a stream which only
+  filters reads that stream's source, and the `.watermark()` of that stream
+  holds that type back for the stream that has the step: for its pattern,
+  its windows and the streams below. Where several steps read one type so,
+  the longest of them holds it.
+- The matches that one clock completes come in the order of their
+  deadlines, one key or several; those of one deadline by partition key,
+  then in the order their runs started. The order is the same after an
+  event, in a batch, at a tick, at the end of the input and after a
+  restore.
+- A program keeps a clock for each input type that a stream reads, and a
+  snapshot holds those.
+- `SaseEngine` alone (`varpulis-sase`) goes by its own clock, the latest
+  time read of any type less its tolerance. A host that knows what feeds
+  each type calls `follow_host_clock`, then gives the pattern its clock
+  with an event (`tell`) or between two (`complete_through`).
 
 ### Fixed: a snapshot of v0.11.0 restores the runs of its patterns
 

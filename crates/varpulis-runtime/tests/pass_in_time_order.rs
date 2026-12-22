@@ -447,8 +447,8 @@ stream W = G
 ";
 
 /// `a` every twenty seconds for two minutes, then `z` twenty minutes on;
-/// `B` at the start, when `with_b`. The pattern's own clock waits for
-/// `B`'s: its events complete no absence, and the absences wait for a pass.
+/// `B` at the start, when `with_b`: the absences wait for its clock, which
+/// the events of `A` do not move.
 fn gap_input(with_b: bool) -> Vec<Event> {
     let mut input: Vec<Event> = (0..7).map(|i| ev("A", "a", "k", i * 20)).collect();
     if with_b {
@@ -615,8 +615,8 @@ stream W = Q
     .emit(c: c)
 ";
 
-/// An event behind the pattern's own clock, which the results of `X` have
-/// taken past 900 s, starts a wait that ends at 600 s: the pass after it
+/// The waits go by the clock of `A`, which feeds `X`. An event behind that
+/// clock, at 1,000 s, starts a wait that ends at 600 s: the pass after it
 /// completes the wait at its end, its match dated at 600 s. The window
 /// below, whose clock an earlier pass took past 600 s, takes the match as
 /// late, as `X` takes the event that started it.
@@ -690,12 +690,12 @@ stream J = join(T1, QW)
     .emit(g: T1.g, n: T1.n, c: QW.c)
 ";
 
-/// The sessions of `U2` take the pattern's own clock to 630 s; then one
-/// event half an hour on closes both windows of `U1`. Each result starts a
-/// wait behind that clock, which ends 40 s on: the pass completes it there,
-/// and the window below takes its match and closes before the next window
-/// of `U1`. The join below both windows takes their results in time order
-/// and drops none as late, one event at a time and in one batch.
+/// One event half an hour on closes both windows of `U1`, held back ten
+/// minutes. Each result starts a wait behind the clock of `A`, which the
+/// waits go by, and which ends 40 s on: the pass completes it there, and
+/// the window below takes its match and closes before the next window of
+/// `U1`. The join below both windows takes their results in time order and
+/// drops none as late, one event at a time and in one batch.
 #[test]
 fn a_join_below_a_window_that_an_absence_holds_back_takes_the_pass_in_time_order() {
     let src = format!("{AB}{HELD_BY_AN_ABSENCE}");
@@ -762,12 +762,12 @@ fn counted(run: &Run) -> i64 {
         .sum()
 }
 
-/// The events of `Y` take the pattern's own clock to 500 s while `B` goes
-/// quiet; then the end of the input, or an event of `B` half an hour on,
-/// closes both windows of `X`. Their results start waits behind the
-/// pattern's clock, which end at 100 s and 170 s: the pass completes each
-/// at its end, and the window below takes both matches before it closes
-/// the window they fall in, one event at a time and in one batch.
+/// The clock of `A`, which the waits go by, moves on while `B` is quiet;
+/// then the end of the input, or an event of `B` half an hour on, closes
+/// both windows of `X`. Their results start waits behind the pattern's
+/// clock, which end at 100 s and 170 s: the pass completes each at its
+/// end, and the window below takes both matches before it closes the
+/// window they fall in, one event at a time and in one batch.
 #[test]
 fn the_waits_a_pass_starts_behind_the_patterns_clock_reach_the_window_below_in_time() {
     let src = format!("{AB}{WAITS_BELOW_B}");
@@ -801,10 +801,9 @@ fn waits_below_a() -> String {
 }
 
 /// The end of the input completes every wait whose end the clocks have
-/// passed: the clock of `A`, and the pattern's own, are at 500 s, and the
-/// results of `X` that the end closes start waits behind them, which end
-/// at 100 s and 170 s. The window below takes both matches, one event at a
-/// time and in one batch.
+/// passed: the clock of `A` is at 500 s, and the results of `X` that the
+/// end closes start waits behind it, which end at 100 s and 170 s. The
+/// window below takes both matches, one event at a time and in one batch.
 #[test]
 fn the_end_of_the_input_completes_the_waits_it_starts_behind_the_patterns_clock() {
     let src = waits_below_a();
@@ -820,18 +819,26 @@ fn the_end_of_the_input_completes_the_waits_it_starts_behind_the_patterns_clock(
     }
 }
 
-/// The events of `Y` take the pattern's own clock to 1,000 s, and the clock
-/// of `B` moves on by events of no user: at 670 s it closes the first
-/// window of `X`, whose result starts a wait behind the pattern's clock,
-/// ending at 100 s; at 720 s the clocks pass that end, and the pass
-/// completes the wait. A snapshot restored after any event gives what the
-/// engine gives without one: the match in the same call, the rest the same.
+/// The clock of `B` moves on by events of no user: at 670 s and 730 s it
+/// closes the windows of `X`, whose results start waits that end at 100 s
+/// and 170 s. They go by the clock of `A`, which passes those ends at 110 s
+/// and at 200 s. A snapshot restored after any event gives what the engine
+/// gives without one: each match in the same call, the rest the same.
 #[test]
-fn a_wait_behind_the_patterns_clock_completes_after_a_restore_as_without_one() {
+fn a_wait_completes_after_a_restore_as_without_one() {
     let src = format!("{AB}{WAITS_BELOW_B}");
-    let mut input = vec![ev("B", "a", "k", 0), ev("B", "a", "k", 70)];
-    input.extend((2..=10).map(|i| ev("A", "c", "m", i * 100)));
-    input.extend([670, 720, 800, 900].map(|secs| ev("B", "z", "k", secs)));
+    let input = [
+        ev("B", "a", "k", 0),
+        ev("B", "a", "k", 70),
+        ev("A", "c", "m", 20),
+        ev("B", "z", "k", 670),
+        ev("A", "c", "m", 80),
+        ev("A", "c", "m", 110),
+        ev("B", "z", "k", 730),
+        ev("A", "c", "m", 150),
+        ev("A", "c", "m", 200),
+        ev("B", "z", "k", 900),
+    ];
     let whole = run_sync(&src, &input, Feed::Each);
     let calls = |run: &Run| -> Vec<Vec<String>> {
         let mut from = 0;
@@ -845,12 +852,15 @@ fn a_wait_behind_the_patterns_clock_completes_after_a_restore_as_without_one() {
             .collect()
     };
     let wanted = calls(&whole);
-    let ends = wanted.len() - 1;
-    assert_eq!(
-        wanted[ends - 3],
-        ["Q@99999999999 g=\"k\" n=1"],
-        "{wanted:?}"
-    );
+    let given = [
+        (3, "XE@59999999999 g=\"k\" n=1"),
+        (5, "Q@99999999999 g=\"k\" n=1"),
+        (6, "XE@129999999999 g=\"k\" n=1"),
+        (8, "Q@169999999999 g=\"k\" n=1"),
+    ];
+    for (call, result) in given {
+        assert_eq!(wanted[call], [result], "{wanted:?}");
+    }
     for cut in 1..input.len() {
         let mut engine = Engine::new_sync();
         load(&mut engine, &src);
@@ -945,12 +955,11 @@ stream Q = G
     .emit(u: x.u)
 ";
 
-/// One stream, one event at a time: `B` takes the pattern's own clock to
-/// 500 s, and `A` at 700 s takes the clocks of the types feeding it at
-/// least as far. An event of `A` at 300 s, behind both, starts a wait that
-/// ends at 310 s, which the clocks have passed: the pass after the event
-/// completes it, and its match comes in that event's call. One batch gives
-/// the same matches.
+/// One stream, one event at a time: `B` takes the clock the waits go by to
+/// 500 s. An event of `A` at 300 s, read after one at 700 s, starts a wait
+/// that ends at 310 s, which that clock has passed: the pass after the
+/// event completes it, and its match comes in that event's call. One batch
+/// gives the same matches.
 #[test]
 fn a_wait_an_event_behind_the_patterns_clock_starts_completes_in_its_call() {
     let src = format!("{AB}{ONE_STREAM_WAIT}");
@@ -969,11 +978,10 @@ fn a_wait_an_event_behind_the_patterns_clock_starts_completes_in_its_call() {
     assert_eq!(run.of(&["Q"]), one_by_one.of(&["Q"]));
 }
 
-/// `X`, over `A` alone, takes the pattern's own clock past 239 s while `B`
-/// goes quiet after its first event; the end of the input closes every
-/// window of `Y`, each result starting a wait behind that clock, which ends
-/// 25 s on, before the next two results. A join below the matches and
-/// `Y`.
+/// The waits go by the clock of `A`, which feeds `X`, while `B` is quiet
+/// after its first event; the end of the input closes every window of `Y`,
+/// each result starting a wait behind that clock, which ends 25 s on,
+/// after the next two results. A join below the matches and `Y`.
 const WAITS_CLOSE_TOGETHER: &str = "stream X = A
     .window(1m)
     .aggregate(g: last(g), n: count())
@@ -1056,10 +1064,10 @@ fn the_waits_a_pass_starts_behind_the_patterns_clock_end_at_their_end() {
     }
 }
 
-/// Two windows feed what an absence waits not to see: one over `C`, far
-/// on, which takes the pattern's own clock past 1,000 s while the input
-/// runs, and one over `B`, quiet after its first event. The end of the
-/// input closes the windows of `Y` and the one of `XB`.
+/// Two windows feed what an absence waits not to see: one over `C`, which
+/// gives its first result, at 1,010 s, while the input runs, and one over
+/// `B`, quiet after its first event. The end of the input closes the
+/// windows of `Y` and the one of `XB`.
 const ENDED_BEHIND: &str = "event C:
     u: str
     g: str
@@ -1070,7 +1078,7 @@ stream XC = C
     .emit(g: g, n: n)
 
 stream XB = B
-    .window(10s)
+    .window(8s)
     .aggregate(g: last(g), n: count())
     .emit(g: g, n: n)
 
@@ -1108,30 +1116,30 @@ fn result_of(event_type: &str, of: &Event, secs: i64) -> String {
     shown(&result)
 }
 
-/// In the pass at the end of the input, the first result of `Y`, at 5 s,
-/// starts a wait behind the pattern's clock that ends at 30 s. The result
-/// of `XB` at 10 s comes after the clock of `XT` has passed that end: it
-/// is late, and cancels nothing. Each result of `Y` gives its match 25 s
-/// on, that one too, and the pass gives each match at its place, in time
-/// order among the results of `Y` and `XT`, one event at a time and in one
-/// batch.
+/// The waits go by the slower source of `XT`, `B`, and stand until the end
+/// of the input. There, the first result of `Y`, at 5 s, starts a wait that
+/// ends at 30 s, and the result of `XB` at 8 s, though it comes after that
+/// of `XC` at 1,010 s, cancels it. Each later result of `Y` gives its match
+/// 25 s on, in time order among the results of `Y` and `XT`, one event at a
+/// time and in one batch.
 #[test]
-fn a_late_result_cancels_no_wait_and_the_pass_gives_each_match_at_its_end() {
+fn a_result_of_the_slower_source_cancels_the_wait_it_falls_in_at_the_end() {
     let src = format!("{AB}{ENDED_BEHIND}");
     let input = ended_behind_input();
     for feed in FEEDS {
         let run = run_sync(&src, &input, feed);
         let end = of(run.end(), &["Y", "XT", "Q"]);
         let what = format!("{feed:?}: {end:?}");
-        let mut got = run.of(&["Q"]);
         assert!(
-            got.iter().any(|q| q.starts_with("Q@29999999999 ")),
+            end.iter().any(|x| x.starts_with("XT@7999999999 ")),
             "{what}"
         );
+        let mut got = run.of(&["Q"]);
         let mut wanted: Vec<String> = run
             .out
             .iter()
             .filter(|e| e.event_type.as_ref() == "Y")
+            .skip(1)
             .map(|y| result_of("Q", y, 25))
             .collect();
         got.sort();
@@ -1345,19 +1353,19 @@ fn calls_giving(n: usize, given: &[(usize, &str)]) -> Vec<Vec<String>> {
     calls
 }
 
-/// One event at a time, raw events only: `B` at 500 s takes the clock of
-/// `B` past the end of the wait that `A` at 0 s starts, so `B` at 5 s,
-/// which arrives after, is late. It cancels nothing, and its call
-/// completes the wait, with its match at 10 s. The same with the pattern
-/// partitioned, and below the stream's own `.watermark()`.
+/// One event at a time, raw events only: `B` at 500 s passes the end of
+/// the wait that `A` at 0 s starts, and its call completes it, with its
+/// match at 10 s. `B` at 5 s, which arrives after, is late, and cancels
+/// nothing. The same with the pattern partitioned, and below the stream's
+/// own `.watermark()`.
 #[test]
-fn one_event_at_a_time_a_late_event_cancels_no_wait_and_its_call_completes_it() {
+fn one_event_at_a_time_a_late_event_cancels_no_wait_that_has_completed() {
     let input = [
-        ev("B", "z", "k", 500),
         ev("A", "a", "k", 0),
+        ev("B", "z", "k", 500),
         ev("B", "a", "k", 5),
     ];
-    let wanted = calls_giving(4, &[(2, "Q@10000000000 u=\"a\"")]);
+    let wanted = calls_giving(4, &[(1, "Q@10000000000 u=\"a\"")]);
     for on_the_stream in [
         "",
         "\n    .partition_by(u)",
@@ -1369,8 +1377,8 @@ fn one_event_at_a_time_a_late_event_cancels_no_wait_and_its_call_completes_it() 
     }
 }
 
-/// The same with a `.not()` clause: `C` at 5 s, after `C` at 500 s, is
-/// late for it, cancels nothing, and its call completes the wait.
+/// The same with a `.not()` clause, whose type passes the end last: `C` at
+/// 500 s completes the wait, and `C` at 5 s, after it, cancels nothing.
 #[test]
 fn one_event_at_a_time_a_late_event_of_a_not_clause_cancels_nothing() {
     let src = format!(
@@ -1382,39 +1390,28 @@ fn one_event_at_a_time_a_late_event_of_a_not_clause_cancels_nothing() {
         ONE_STREAM_WAIT.replace("stream Q = G", "stream Q = G\n    .not(C where u == x.u)")
     );
     let input = [
+        ev("A", "a", "k", 0),
         ev("B", "z", "k", 500),
         ev("C", "z", "k", 500),
-        ev("A", "a", "k", 0),
         ev("C", "a", "k", 5),
     ];
-    let wanted = calls_giving(5, &[(3, "Q@10000000000 u=\"a\"")]);
+    let wanted = calls_giving(5, &[(2, "Q@10000000000 u=\"a\"")]);
     assert_eq!(calls_one_by_one(&src, &input, &["Q"]), wanted);
 }
 
-/// The clock of `A` behind the end of a wait that `A` at 0 s starts behind
-/// the pattern's clock: the next event the pattern takes completes it, and
-/// the end of the input the last one.
+/// `A` starts the waits, and its clock, at 3 s, does not hold them: `B` at
+/// 500 s passes both ends, and its call completes the two.
 #[test]
-fn one_event_at_a_time_a_wait_the_clocks_have_not_passed_completes_with_the_next_event() {
+fn one_event_at_a_time_the_type_that_starts_the_waits_does_not_hold_them() {
     let src = format!("{AB}{ONE_STREAM_WAIT}");
-    let mut input = vec![
-        ev("B", "z", "k", 500),
+    let input = [
         ev("A", "a", "k", 0),
         ev("A", "b", "k", 3),
+        ev("B", "z", "k", 500),
     ];
     let wanted = calls_giving(
         4,
-        &[(2, "Q@10000000000 u=\"a\""), (3, "Q@13000000000 u=\"b\"")],
-    );
-    assert_eq!(calls_one_by_one(&src, &input, &["Q"]), wanted);
-    input.push(ev("A", "c", "k", 20));
-    let wanted = calls_giving(
-        5,
-        &[
-            (2, "Q@10000000000 u=\"a\""),
-            (3, "Q@13000000000 u=\"b\""),
-            (4, "Q@30000000000 u=\"c\""),
-        ],
+        &[(2, "Q@10000000000 u=\"a\""), (2, "Q@13000000000 u=\"b\"")],
     );
     assert_eq!(calls_one_by_one(&src, &input, &["Q"]), wanted);
 }
@@ -1678,8 +1675,8 @@ fn a_window_below_one_whose_events_go_on_closes_right_after_it_gives_them() {
     }
 }
 
-/// `X`, a window over `A`, holds every wait of `G` until its first result,
-/// which reaches the pattern past all of them.
+/// The waits of `G` go by the clock of `A`, which feeds `X`, whether `X` has
+/// given a result or not.
 const ENDED_TOGETHER: &str = "stream X = A
     .window(1m)
     .aggregate(g: last(g), n: count())
@@ -1692,14 +1689,12 @@ pattern G =
 
 ";
 
-/// The first result of `X`, in the pass after `A` at 100 s, ends every
-/// wait of `G` as it reaches the pattern, which ends its runs in the order
-/// it started them, and a partitioned pattern's partition after partition:
-/// two keys whose waits end in turn, and starts out of order. The pass
-/// gives the matches right after that result, in time order, one event at
-/// a time and in one batch.
+/// `A` at 30 s ends every wait of `G` at once, before `X` has given
+/// anything: two keys whose waits end in turn, and starts out of order. Its
+/// call gives the matches in time order, whatever their key and the order
+/// they started in, one event at a time and in one batch.
 #[test]
-fn the_waits_one_result_ends_come_in_time_order() {
+fn the_waits_one_event_ends_come_in_time_order() {
     let cases: [(&str, &str, Vec<Event>, &[&str]); 2] = [
         (
             "partitioned",
@@ -1726,14 +1721,11 @@ fn the_waits_one_result_ends_come_in_time_order() {
         let src = format!("{AB}{ENDED_TOGETHER}{below}");
         let mut input = starts;
         input.push(ev("A", "z", "z", 30));
-        input.push(ev("A", "z", "z", 100));
         for feed in FEEDS {
             let run = run_sync(&src, &input, feed);
-            let pass = of(run.last_call(), &["X", "Q"]);
-            let what = format!("{kind} {feed:?}: {pass:?}");
-            let (first, matches) = pass.split_first().expect(&what);
-            assert_eq!(first, "X@89999999999 g=\"z\" n=1", "{what}");
-            assert_eq!(matches, wanted, "{what}");
+            let ended = of(run.last_call(), &["X", "Q"]);
+            let what = format!("{kind} {feed:?}: {ended:?}");
+            assert_eq!(ended, wanted, "{what}");
             assert_eq!(run.late, 0, "{what}");
         }
     }

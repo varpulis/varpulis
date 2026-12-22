@@ -1,7 +1,7 @@
 //! SASE+ Engine
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -119,14 +119,14 @@ fn release_deadline(
 /// PERF: Static empty captured map to avoid allocations in try_start_run
 static EMPTY_CAPTURED: LazyLock<FxHashMap<String, SharedEvent>> = LazyLock::new(FxHashMap::default);
 
-/// What holds back the deadlines time completes ([`SaseEngine::held_clock`]).
-enum Held {
-    /// No type holds them: the latest time read passes them.
-    Nothing,
-    /// The slowest clock of the types that hold them.
-    At(DateTime<Utc>),
-    /// A type that holds them has not been read.
-    Unread,
+/// The clock that ends a pattern's runs, under event time.
+#[derive(Clone, Copy, Debug)]
+enum Clock {
+    /// Its own: the latest time read, less its tolerance.
+    Own,
+    /// Its host's ([`SaseEngine::follow_host_clock`]), with the time the
+    /// host gave for the next event, if any ([`SaseEngine::tell`]).
+    Host(Option<DateTime<Utc>>),
 }
 
 /// The SASE+ pattern matching engine.
@@ -159,34 +159,23 @@ pub struct SaseEngine {
     global_negations: Vec<GlobalNegation>,
     /// Time semantics (processing time vs event time)
     time_semantics: TimeSemantics,
-    /// Current watermark (for event-time processing)
+    /// Whose clock ends its runs.
+    clock: Clock,
+    /// The event time its clock had reached when it last ended runs: every
+    /// run whose deadline is before it has ended, but for those
+    /// `behind_from` speaks of.
     pub watermark: Option<DateTime<Utc>>,
     /// The earliest deadline a run can hold that the watermark has passed:
     /// an event behind the watermark can start or move a run to one, which
-    /// ends at the next cleanup, or earlier when the host completes it
-    /// ([`Self::complete_through`]). No deadline before it is passed;
-    /// `None` when none is.
+    /// ends the next time the clock ends runs. No deadline before it is
+    /// passed; `None` when none is.
     behind_from: Option<DateTime<Utc>>,
-    /// Set while a pass of the host gives the pattern, in time order, what
-    /// the closes above it give ([`Self::set_in_pass`]).
-    in_pass: bool,
-    /// In a pass, the matches the cleanup of an event completed that are
-    /// dated after that event, in time order: the pass gives each at its
-    /// deadline ([`Self::take_held_before`]). Empty outside a pass.
-    held: VecDeque<MatchResult>,
     /// Maximum out-of-orderness tolerance for watermark generation
     max_out_of_orderness: Duration,
     /// Maximum observed event timestamp (for watermark generation)
     pub max_timestamp: Option<DateTime<Utc>>,
-    /// The latest time read of each type whose clock holds back the
-    /// deadlines time completes: an absence's, a final closure's under
-    /// `.longest()` or `.subsets()`, a `.not()` clause's. Those deadlines
-    /// wait for the slowest of them.
-    pub type_clocks: FxHashMap<Arc<str>, DateTime<Utc>>,
     /// [`Self::held_at_restore`].
     held_at_restore: Option<DateTime<Utc>>,
-    /// [`Self::holding_types`], worked out on the first event.
-    holding: Option<Box<[Arc<str>]>>,
     /// BP-01: Backpressure strategy
     backpressure: BackpressureStrategy,
     /// Cumulative count of runs dropped due to backpressure.
@@ -582,6 +571,15 @@ fn in_parent_order(mut forks: Vec<(Run, u64)>) -> Vec<(Run, u64)> {
 fn in_creation_order(mut keyed: Vec<(u64, MatchResult)>) -> Vec<MatchResult> {
     keyed.sort_by_key(|(seq, _)| *seq);
     keyed.into_iter().map(|(_, m)| m).collect()
+}
+
+/// The matches of several partitions, `by_key`, in the order of their keys,
+/// as windows that close at one instant come.
+fn in_key_order(
+    mut by_key: Vec<(PartitionKey, Vec<MatchResult>)>,
+) -> impl Iterator<Item = MatchResult> {
+    by_key.sort_by(|(a, _), (b, _)| a.cmp(b));
+    by_key.into_iter().flat_map(|(_, matches)| matches)
 }
 
 /// Put `runs` back in the order the engine created them (`seq`), the
@@ -1163,15 +1161,12 @@ impl SaseEngine {
             // what makes `.within()` mean anything on a replayed log; opt back
             // out with `with_processing_time()`.
             time_semantics: TimeSemantics::EventTime,
+            clock: Clock::Own,
             watermark: None,
             behind_from: None,
-            in_pass: false,
-            held: VecDeque::new(),
             max_out_of_orderness: Duration::from_secs(0),
             max_timestamp: None,
-            type_clocks: FxHashMap::default(),
             held_at_restore: None,
-            holding: None,
             backpressure: BackpressureStrategy::default(),
             total_runs_dropped: 0,
             total_runs_evicted: 0,
@@ -1398,7 +1393,6 @@ impl SaseEngine {
     /// use `Longest`, all others use `Each` (one emit per Kleene event).
     pub fn with_emission_mode(mut self, mode: EmissionMode) -> Self {
         self.emission_mode_override = Some(mode);
-        self.holding = None;
         self
     }
 
@@ -1417,7 +1411,10 @@ impl SaseEngine {
     /// a run's `within`, cancels or extends the run; so a run that time
     /// completes is complete once each of their clocks has passed its
     /// deadline, and a faster type, the one that opened the run say, does
-    /// not decide it. Empty when time completes nothing.
+    /// not decide it. A host that knows those clocks gives the pattern the
+    /// slowest of them ([`Self::follow_host_clock`]); on its own clock, the
+    /// pattern goes by the latest time read of any type, and its tolerance
+    /// covers what comes later. Empty when time completes nothing.
     pub fn holding_types(&self) -> Box<[Arc<str>]> {
         let closure_extends = self.resolved_emission_mode() != EmissionMode::Each;
         // A negated step with a step after it completes nothing: that step
@@ -1455,47 +1452,34 @@ impl SaseEngine {
         types.into_boxed_slice()
     }
 
-    /// Give each type that holds the deadlines back and has no clock yet
-    /// the time `clock_of` says the program read of it last: for a snapshot
-    /// written before the engine kept those clocks.
-    pub fn seed_type_clocks(&mut self, clock_of: impl Fn(&str) -> Option<DateTime<Utc>>) {
-        if self.holding.is_none() {
-            self.holding = Some(self.holding_types());
-        }
-        for ty in self.holding.iter().flatten() {
-            if self.type_clocks.contains_key(ty) {
-                continue;
-            }
-            if let Some(clock) = clock_of(ty) {
-                self.type_clocks.insert(Arc::clone(ty), clock);
-            }
+    /// Go by the clock of a host that knows what feeds each type the
+    /// pattern reads, in place of the times of the events it reads, when
+    /// time completes matches of the pattern ([`Self::holding_types`]). Time
+    /// ends a run then only where the host says so: as it gives the pattern
+    /// an event ([`Self::tell`]), or between two
+    /// ([`Self::complete_through`]). A pattern whose every match comes with
+    /// an event keeps its own clock, which only drops its runs. The host
+    /// sets it once the pattern has its modes and its `.not()`s.
+    pub fn follow_host_clock(&mut self) {
+        if self.time_semantics == TimeSemantics::EventTime && !self.holding_types().is_empty() {
+            self.clock = Clock::Host(None);
         }
     }
 
-    /// What holds back the deadlines time completes: the slowest clock of
-    /// the types that hold them. A type of them not read yet holds them all:
-    /// its first event may still cancel or extend a run. The host releases
-    /// them then, through [`Self::advance_watermark`]: live once a grace has
-    /// passed with nothing of that type, in a replay at the end of the
-    /// input.
-    fn held_clock(&self) -> Held {
-        let mut slowest: Option<DateTime<Utc>> = None;
-        for ty in self.holding.iter().flatten() {
-            match self.type_clocks.get(ty) {
-                Some(&clock) => slowest = Some(slowest.map_or(clock, |s| s.min(clock))),
-                None => return Held::Unread,
-            }
-        }
-        slowest.map_or(Held::Nothing, Held::At)
+    /// Whether its host gives the pattern its clock
+    /// ([`Self::follow_host_clock`]).
+    pub fn follows_host_clock(&self) -> bool {
+        matches!(self.clock, Clock::Host(_))
     }
 
-    /// Whether a type that holds back the deadlines time completes has not
-    /// been read: until it is, only the host releases them.
-    pub fn awaits_an_unread_type(&mut self) -> bool {
-        if self.holding.is_none() {
-            self.holding = Some(self.holding_types());
+    /// The host's clock as it gives the pattern its next event: the pattern
+    /// first completes what that clock has passed, then takes the event.
+    /// Without it, or with `None`, the event completes nothing before it is
+    /// taken. A pattern on its own clock does not heed it.
+    pub fn tell(&mut self, clock: Option<DateTime<Utc>>) {
+        if let Clock::Host(told) = &mut self.clock {
+            *told = clock;
         }
-        matches!(self.held_clock(), Held::Unread)
     }
 
     /// Whether a closure ends this pattern that nothing ends: no `within`,
@@ -1670,8 +1654,7 @@ impl SaseEngine {
         self.watermark
     }
 
-    /// The earliest event-time deadline of the runs held, and of the
-    /// matches a pass holds ([`Self::set_in_pass`]): a match that time
+    /// The earliest event-time deadline of the runs held: a match that time
     /// completes from now on is dated at its deadline
     /// ([`MatchResult::completed_at`]), so none is dated before it. `None`
     /// when no run has a deadline.
@@ -1685,7 +1668,6 @@ impl SaseEngine {
             .chain(self.parked_runs())
             .filter_map(|run| run.event_time_deadline)
             .chain(partitioned)
-            .chain(self.earliest_held())
             .min()
     }
 
@@ -1702,21 +1684,8 @@ impl SaseEngine {
             .chain(self.parked_runs())
             .filter_map(|run| run.event_time_deadline)
             .chain(partitioned)
-            .chain(self.held.iter().filter_map(|held| held.completed_at))
             .filter(|deadline| *deadline >= at)
             .min()
-    }
-
-    /// The time of the earliest match a pass holds, `None` when it holds
-    /// none.
-    pub fn earliest_held(&self) -> Option<DateTime<Utc>> {
-        self.held.front().and_then(|held| held.completed_at)
-    }
-
-    /// The time of the latest match a pass holds, `None` when it holds
-    /// none.
-    pub fn latest_held(&self) -> Option<DateTime<Utc>> {
-        self.held.back().and_then(|held| held.completed_at)
     }
 
     /// Manually advance the watermark (useful for testing or external control)
@@ -1744,117 +1713,43 @@ impl SaseEngine {
     /// `at`. Otherwise the watermark stays where it is, and only the runs
     /// whose deadline is before `at` end: those that an event behind the
     /// watermark started or moved to a deadline it had passed already.
-    /// Unless the host ends them first, the next event the pattern takes
-    /// ends them, before it runs, as every run the watermark has passed. In
-    /// a pass ([`Self::set_in_pass`]), the pattern holds a match so
-    /// completed that is dated after that event.
-    ///
-    /// In a pass, it gives with the runs it ends, in time order, the
-    /// matches the pass holds that are dated before `at`.
     #[must_use = "completing what time has passed can complete a negated pattern; \
                   dropping the result loses those matches"]
     pub fn complete_through(&mut self, at: DateTime<Utc>) -> Vec<MatchResult> {
-        let mut completed = match self.watermark {
+        match self.watermark {
             Some(own) if own >= at => {
                 if self.behind_from.is_none_or(|from| from >= at) {
-                    Vec::new()
-                } else {
-                    let completed = self.end_runs_passed_by(at);
-                    // Those left behind the watermark end after `at`.
-                    self.behind_from = (at < own).then_some(at);
-                    completed
+                    return Vec::new();
                 }
+                let completed = self.end_runs_passed_by(at);
+                // Those left behind the watermark end after `at`.
+                self.behind_from = (at < own).then_some(at);
+                completed
             }
             _ => self.advance_watermark(at),
-        };
-        self.give_held_before(at, &mut completed);
-        completed
-    }
-
-    /// Move the matches the pass holds that are dated before `at` onto
-    /// `completed`, all in time order.
-    fn give_held_before(&mut self, at: DateTime<Utc>, completed: &mut Vec<MatchResult>) {
-        let due = self
-            .held
-            .partition_point(|held| held.completed_at.is_some_and(|time| time < at));
-        if due > 0 {
-            completed.extend(self.held.drain(..due));
-            completed.sort_by_key(|completed| completed.completed_at);
         }
     }
 
-    /// Whether [`Self::complete_through`] `at` can end a run or give a
-    /// match: the watermark is behind `at`, a run that an event behind the
-    /// watermark started can have a deadline before `at`, or the pass holds
-    /// a match dated before `at`.
+    /// Whether [`Self::complete_through`] `at` can end a run: the watermark
+    /// is behind `at`, or a run that an event behind the watermark started
+    /// can have a deadline before `at`.
     pub fn may_end_runs_by(&self, at: DateTime<Utc>) -> bool {
-        self.watermark.is_none_or(|own| own < at)
-            || self.behind_from.is_some_and(|from| from < at)
-            || self.earliest_held().is_some_and(|time| time < at)
-    }
-
-    /// The matches the pass holds that are dated before `at`, in time
-    /// order: a close of the pass that goes past them gives them.
-    pub fn take_held_before(&mut self, at: DateTime<Utc>) -> Vec<MatchResult> {
-        let mut held = Vec::new();
-        self.give_held_before(at, &mut held);
-        held
-    }
-
-    /// Whether a pass of the host, or the end of its input, gives the
-    /// pattern, from now on, what the closes above it give, in time order.
-    /// While it does, the cleanup an event starts with returns what it
-    /// completes in time order, and a match it completes dated after that
-    /// event is held: the host gives it at its deadline in the pass
-    /// ([`Self::take_held_before`], [`Self::complete_through`]). A pass
-    /// gives every match it holds before it ends.
-    pub fn set_in_pass(&mut self, in_pass: bool) {
-        debug_assert!(
-            in_pass || self.held.is_empty(),
-            "a pass ended with matches held"
-        );
-        self.in_pass = in_pass;
-    }
-
-    /// Whether the pass holds a match: never outside a pass, so a snapshot
-    /// never takes one.
-    pub fn holds_matches(&self) -> bool {
-        !self.held.is_empty()
+        self.watermark.is_none_or(|own| own < at) || self.behind_from.is_some_and(|from| from < at)
     }
 
     /// The cleanup an event starts with, before it runs: end the runs whose
-    /// deadline the watermark has passed, and return the matches that
-    /// completes, in the order it ends the runs: the order the pattern
-    /// started them, and a partitioned pattern's partition after partition.
-    /// In a pass ([`Self::set_in_pass`]), under event time, it returns them
-    /// in time order, as a close gives them, and a match dated after the
-    /// event, which an event behind the watermark can complete, is held
-    /// instead: the pass gives it at its deadline, in time order with what
-    /// it closes, and before the first event it gives the pattern past that
-    /// deadline.
+    /// deadline the clock has passed, the pattern's own, or its host's as
+    /// the host gave it with the event ([`Self::tell`]), and return the
+    /// matches that completes, in time order.
     fn cleanup_before(&mut self, event: &varpulis_core::Event) -> Vec<MatchResult> {
-        let at = event.timestamp;
-        let mut completed = self.cleanup_timeouts();
-        if self.in_pass && self.time_semantics == TimeSemantics::EventTime {
-            let later = |done: &MatchResult| done.completed_at.is_some_and(|time| time > at);
-            let holds = completed.iter().any(later);
-            let gives = self.earliest_held().is_some_and(|time| time < at);
-            if (holds || gives) && !event.time_unreadable() {
-                if holds {
-                    let (later, now): (Vec<_>, Vec<_>) = completed.into_iter().partition(later);
-                    for held in later {
-                        let time = held.completed_at;
-                        let place = self.held.partition_point(|was| was.completed_at <= time);
-                        self.held.insert(place, held);
-                    }
-                    completed = now;
-                }
-                self.give_held_before(at, &mut completed);
-            }
-            // In time order, as a close gives them.
-            completed.sort_by_key(|done| done.completed_at);
-        }
-        self.note_behind(at);
+        let completed = match &mut self.clock {
+            Clock::Own => self.cleanup_timeouts(),
+            Clock::Host(told) => match told.take() {
+                Some(at) => self.complete_through(at),
+                None => Vec::new(),
+            },
+        };
+        self.note_behind(event.timestamp);
         completed
     }
 
@@ -2396,7 +2291,6 @@ impl SaseEngine {
             event_type,
             predicate: predicate.map(|p| in_reading_order(p, step)),
         });
-        self.holding = None;
         self.parts = EventParts::new(&self.nfa, &self.global_negations, self.evaluator.as_deref());
     }
 
@@ -4443,13 +4337,17 @@ impl SaseEngine {
         }
         let mut out = in_creation_order(keyed);
         // Each partition's in creation order too.
-        for partition in self.partitioned_runs.values_mut() {
+        let mut by_key = Vec::new();
+        for (key, partition) in &mut self.partitioned_runs {
             let mut keyed = Vec::new();
             for run in &mut partition.runs {
                 end(run, &mut keyed);
             }
-            out.extend(in_creation_order(keyed));
+            if !keyed.is_empty() {
+                by_key.push((key.clone(), in_creation_order(keyed)));
+            }
         }
+        out.extend(in_key_order(by_key));
         out
     }
 
@@ -4490,7 +4388,8 @@ impl SaseEngine {
     }
 
     /// End every run whose deadline `watermark` has passed, and return the
-    /// matches that completes.
+    /// matches that completes, in time order; those of one deadline in key
+    /// order, and those of one key in the order the runs were created.
     fn end_runs_passed_by(&mut self, watermark: DateTime<Utc>) -> Vec<MatchResult> {
         // NEG-01: Confirm negations based on watermark.
         //
@@ -4521,14 +4420,15 @@ impl SaseEngine {
         }
 
         // Partitioned runs: only the partitions holding a run whose deadline
-        // the watermark has passed, in the order of those deadlines, so an
-        // event visits a partition only to end runs there, however many
-        // keys are open (orders awaiting an acknowledgement under an
-        // absence). A partition is visited for the first of its pairs the
-        // watermark has passed. The visit ends every run of the partition
-        // the watermark has passed: those that hold that pair, taken out
-        // before the visit, and the others, whose deadlines it releases.
+        // the watermark has passed, so an event visits a partition only to
+        // end runs there, however many keys are open (orders awaiting an
+        // acknowledgement under an absence). A partition is visited for the
+        // first of its pairs the watermark has passed. The visit ends every
+        // run of the partition the watermark has passed: those that hold
+        // that pair, taken out before the visit, and the others, whose
+        // deadlines it releases.
         let deadlines = &mut self.partition_deadlines;
+        let mut by_key = Vec::new();
         let mut visited = false;
         while deadlines
             .first_key_value()
@@ -4549,12 +4449,11 @@ impl SaseEngine {
                     release_deadline(deadlines, deadline, &key);
                 }
             };
+            let mut keyed = Vec::new();
             if let Some(partition) = self.partitioned_runs.get_mut(&key) {
-                let mut keyed = Vec::new();
                 for run in &mut partition.runs {
                     ending.end(run, &mut keyed);
                 }
-                completed.extend(in_creation_order(keyed));
                 partition.runs.retain(|r| {
                     let kept = !r.is_timed_out_event_time(watermark) && !r.invalidated;
                     if !kept {
@@ -4574,10 +4473,15 @@ impl SaseEngine {
                 }
             }
             debug_assert_eq!(ended, held, "the runs that held the pair swept");
+            if !keyed.is_empty() {
+                by_key.push((key, in_creation_order(keyed)));
+            }
         }
         if visited {
             self.check_partition_deadlines();
         }
+        completed.extend(in_key_order(by_key));
+        completed.sort_by_key(|completed| completed.completed_at);
         completed
     }
 
@@ -4616,7 +4520,8 @@ impl SaseEngine {
         completed
     }
 
-    /// Update watermark based on incoming event timestamp.
+    /// Take in the time of an incoming event: the latest time read, and with
+    /// it the watermark of a pattern on its own clock.
     ///
     /// An event with no usable time ([`varpulis_core::Event::time_unreadable`])
     /// moves nothing: its time was given to it, a time already read or its
@@ -4626,57 +4531,15 @@ impl SaseEngine {
         if event.time_unreadable() {
             return;
         }
-        let event_ts = event.timestamp;
-
-        // Track maximum observed timestamp
-        match self.max_timestamp {
-            Some(max_ts) if event_ts > max_ts => {
-                self.max_timestamp = Some(event_ts);
-            }
-            None => {
-                self.max_timestamp = Some(event_ts);
-            }
-            _ => {}
-        }
-
-        // The clock of a type that holds back the deadlines time completes.
-        // The types are worked out once: they read the pattern and its
-        // modes, which no event changes.
-        if self.holding.is_none() {
-            self.holding = Some(self.holding_types());
-        }
-        if self
-            .holding
-            .iter()
-            .flatten()
-            .any(|ty| **ty == *event.event_type)
-        {
-            match self.type_clocks.get_mut(&*event.event_type) {
-                Some(clock) => {
-                    if event_ts > *clock {
-                        *clock = event_ts;
-                    }
-                }
-                None => {
-                    self.type_clocks
-                        .insert(Arc::clone(&event.event_type), event_ts);
-                }
-            }
-        }
-
-        // Update watermark: max_timestamp - max_out_of_orderness, held back
-        // to the slowest clock of the types that can still cancel or extend
-        // a run that time completes. While one of them has not been read,
-        // the events move it no further.
-        if let Some(max_ts) = self.max_timestamp {
-            let clock = match self.held_clock() {
-                Held::Nothing => max_ts,
-                Held::At(clock) => clock,
-                Held::Unread => return,
-            };
-            let new_watermark =
-                varpulis_core::time_range::sub_std(clock, self.max_out_of_orderness);
-            self.watermark = Some(new_watermark);
+        let latest = self
+            .max_timestamp
+            .map_or(event.timestamp, |latest| latest.max(event.timestamp));
+        self.max_timestamp = Some(latest);
+        if matches!(self.clock, Clock::Own) {
+            self.watermark = Some(varpulis_core::time_range::sub_std(
+                latest,
+                self.max_out_of_orderness,
+            ));
         }
     }
 

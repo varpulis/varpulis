@@ -44,6 +44,19 @@ fn filters_only(stream: &StreamDefinition) -> bool {
     matches!(stream.operations.as_slice(), [] | [RuntimeOp::WhereExpr(_)])
 }
 
+/// The type a sequence step naming `stream` reads in its place, its source,
+/// when the stream only filters ([`filters_only`]); `None` when the step
+/// reads what the stream outputs, under its name.
+pub(super) fn filtered_source(stream: &StreamDefinition) -> Option<&str> {
+    if !filters_only(stream) {
+        return None;
+    }
+    match &stream.source {
+        RuntimeSource::EventType(source) | RuntimeSource::Stream(source) => Some(source),
+        _ => None,
+    }
+}
+
 /// A duration of the program, in nanoseconds, as a span, exact however
 /// long: `as i64` turned one past 292 years into a negative span.
 fn span(ns: u64) -> Duration {
@@ -129,8 +142,13 @@ impl Engine {
         }
 
         // Check if we have sequence operations and build SASE+ engine
-        let (runtime_ops, sase_engine, sequence_event_types, hamlet_aggregator, pst_forecaster) =
+        let (runtime_ops, mut sase_engine, sequence_event_types, hamlet_aggregator, pst_forecaster) =
             self.compile_ops_with_sequences(source, completed.as_ref(), ops)?;
+        // The engine knows what feeds each type the pattern reads: it gives
+        // it its clock (`dispatch::PatternClock`).
+        if let Some(sase) = &mut sase_engine {
+            sase.follow_host_clock();
+        }
 
         // Mapping from event_type to source name (for join streams)
         let mut event_type_to_source: FxHashMap<String, String> = FxHashMap::default();
@@ -403,6 +421,8 @@ impl Engine {
             operations: runtime_ops,
             aggregates: Box::default(),
             sase_engine,
+            pattern_clock: None,
+            filters_read: self.filters_read(source, ops),
             join_buffer,
             event_type_to_source,
             hamlet_aggregator,
@@ -487,18 +507,11 @@ impl Engine {
 
         // Helper closure to resolve a stream/event name to the underlying event type
         let resolve_event_type = |name: &str| -> String {
-            match self.streams.get(name) {
-                // A stream that only filters is read at its source, its
-                // filter becoming the step's predicate.
-                Some(stream_def) if filters_only(stream_def) => match &stream_def.source {
-                    RuntimeSource::EventType(et) => et.clone(),
-                    RuntimeSource::Stream(s) => s.clone(),
-                    _ => name.to_string(),
-                },
-                // Any other stream is read by what it outputs, under its own
-                // name; an event type is itself.
-                _ => name.to_string(),
-            }
+            // A stream that only filters is read at its source, its filter
+            // becoming the step's predicate. Any other stream is read by
+            // what it outputs, under its own name; an event type is itself.
+            let source = self.streams.get(name).and_then(filtered_source);
+            source.unwrap_or(name).to_string()
         };
 
         // Collect sequence event types from source (with stream resolution)
@@ -1553,6 +1566,29 @@ impl Engine {
         ))
     }
 
+    /// The streams that only filter among those that a stream's `source`,
+    /// its steps and its `.not()`s name ([`StreamDefinition::filters_read`]).
+    fn filters_read(&self, source: &StreamSource, ops: &[StreamOp]) -> Box<[String]> {
+        let first: Vec<&String> = match source {
+            StreamSource::Ident(name)
+            | StreamSource::IdentWithAlias { name, .. }
+            | StreamSource::IdentWithFilterAndAlias { name, .. }
+            | StreamSource::AllWithAlias { name, .. } => vec![name],
+            StreamSource::Sequence(decl) => decl.steps.iter().map(|s| &s.event_type).collect(),
+            _ => Vec::new(),
+        };
+        let next = ops.iter().filter_map(|op| match op {
+            StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => Some(&clause.event_type),
+            _ => None,
+        });
+        first
+            .into_iter()
+            .chain(next)
+            .filter(|name| self.streams.get(*name).is_some_and(filters_only))
+            .cloned()
+            .collect()
+    }
+
     /// Build the SASE+ detection engine from sequence patterns or named pattern references.
     ///
     /// Returns `Some(SaseEngine)` when the stream has followed-by clauses, a Sequence source,
@@ -1582,17 +1618,9 @@ impl Engine {
             let stream_def = self.streams.get(name)?;
             // Only a stream that does nothing but filter can be read at
             // its source; any other (a window, an aggregate, a second
-            // filter...) is read by what it outputs, under its own name.
-            if !filters_only(stream_def) {
-                return None;
-            }
-
-            // Extract event type from the stream source
-            let event_type = match &stream_def.source {
-                RuntimeSource::EventType(et) => et.clone(),
-                RuntimeSource::Stream(s) => s.clone(),
-                _ => return None, // Join/Merge sources not supported as derived streams
-            };
+            // filter, a merge...) is read by what it outputs, under its own
+            // name.
+            let event_type = filtered_source(stream_def)?.to_string();
 
             // Find the first WhereExpr in operations (the stream's filter)
             let filter = stream_def.operations.iter().find_map(|op| {

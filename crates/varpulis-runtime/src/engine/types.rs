@@ -476,6 +476,15 @@ pub struct StreamDefinition {
     pub aggregates: Box<[usize]>,
     /// SASE+ pattern matching engine (NFA-based, primary engine for sequences)
     pub sase_engine: Option<SaseEngine>,
+    /// The clock its pattern is told as it reads an event, when time
+    /// completes matches of it (`dispatch::PatternClock`): worked out with
+    /// the order the streams close in (`Engine::window_close_order`).
+    pub pattern_clock: Option<Arc<super::dispatch::PatternClock>>,
+    /// The streams that only filter among those its source, its steps and
+    /// its `.not()`s name. A step reads such a stream at the stream's own
+    /// source, held back by its `.watermark()`
+    /// (`dispatch::Graph::steps_behind`).
+    pub filters_read: Box<[String]>,
     /// Join buffer for correlating events from multiple sources
     pub join_buffer: Option<JoinBuffer>,
     /// Mapping from event type to join source name (for join streams)

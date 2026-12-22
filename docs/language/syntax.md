@@ -400,7 +400,10 @@ functions included. A step that names a stream which only filters
 (`stream Failed = Auth.where(status in ["failed", "locked"])`, then
 `Failed as f -> ...`) applies that stream's `.where()` to the events of its
 source type, and leaves the count of that `.where()` to the stream, which
-judges the same events.
+judges the same events. The `.watermark()` of such a stream holds that type
+back in the clock of the stream that has the step, the deadlines of its
+pattern included; where several steps read one type so, the longest of them
+holds it.
 
 A closure reads its first event once (`all B where v > x.v as x`, before
 the closure gives `x` a value). When the event the step before took

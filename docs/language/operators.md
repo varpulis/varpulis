@@ -280,17 +280,31 @@ partition only (a `Cancel` for `o-1` leaves `o-2` open).
 window's end is (see [When windows close](../reference/windows-aggregations.md#when-windows-close)).
 It waits for the clock of the type that can cancel it, `Ack` in the
 example: the alert comes with the first event that takes that type's event
-time past the deadline. A faster type does not decide it, so an `Ack` that
-comes late, but stamped inside the `within`, still cancels the run. A type
-not read yet holds the deadline too, since its first event may still come
-stamped inside the `within`. A `.not()` clause holds the deadline the same
-way, on the clock of the type it reads, and an event of that type stamped
-past the deadline cancels nothing, nor does one stamped before the run's
-earliest event, unless the run then takes an event stamped at or before it.
+time past the deadline. A faster type does not decide it, nor the type that
+starts the run, so an `Ack` that comes late, but stamped inside the
+`within`, still cancels the run. A type not read yet holds the deadline too,
+since its first event may still come stamped inside the `within`. A `.not()`
+clause holds the deadline the same way, on the clock of the type it reads,
+and an event of that type stamped past the deadline cancels nothing, nor
+does one stamped before the run's earliest event, unless the run then takes
+an event stamped at or before it.
 A trailing `-> NOT B` is not cancelled by a B stamped before the step it
 follows. In `A -> NOT B -> NOT C`, the clocks of
 B and C both hold it. The alert is dated at the deadline, whichever event
 moved the clock past it.
+
+A step that reads a stream waits for the input types feeding that stream,
+through any chain of streams, and not for the stream to give something. So a
+rule raises its alerts at the same events wherever its filter is written: in
+the step (`-> NOT Ack where id == o.id and ok == true`), in a stream (`stream
+Good = Ack.where(ok == true)`, then `-> NOT Good where id == o.id`), or in
+one behind a `merge()`. The acks that the filter drops move the clock of
+`Ack` as the others do. Below a `merge()`, the deadline waits for the slowest
+of its sources, and for one that has not been read yet, which the idle grace
+or the end of the input releases as it does a type (below). What the streams
+on the way hold back holds the deadline too: a `.watermark()`, the length of
+a window whose events go on
+([When windows close](../reference/windows-aggregations.md#when-windows-close)).
 
 A type's clock is the latest time read of that type, across all keys and
 partitions. Where one key's events lag behind another's, an `Ack` of the

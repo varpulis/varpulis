@@ -59,16 +59,13 @@ may never happen.
   event, at a watermark a host gives, at an idle tick. When it closes the
   windows and absences of several streams, it takes them in time order, the
   earliest last instant first, and at one instant a stream before the
-  streams that read it; an absence takes its place at its deadline, or,
-  when a later result makes it due, right after that result. A wait that a
-  result behind the pattern's own clock starts takes its place at its
-  deadline too, as does a match that such a result completes as it reaches
-  the pattern. What each close gives reaches the streams below, and the
-  output, before the next close. So one pass gives the results of
-  `.aggregate()`s and the matches of absences in time order, but for two
-  things that come after their time. The absences that a later result makes
-  due come right after that result, in time order, before the windows that
-  wait for them. A window whose events go on gives them at their own times
+  streams that read it; an absence takes its place at its deadline. What
+  each close gives reaches the streams below, and the output, before the
+  next close. So one pass gives the results of `.aggregate()`s and the
+  matches of absences in time order, but for two things that come after
+  their time. A window that a `.watermark()` keeps behind an absence above
+  it closes right after the match or the cancellation that lets it. A
+  window whose events go on gives them at their own times
   when it closes (below), and what they start or feed comes then. Within the
   pass, a join, a sequence or an absence below two windowed streams takes
   their results as it takes the same results fed in time order after what
@@ -243,9 +240,12 @@ comes late, but stamped inside the four hours, still cancels the run,
 however far the other types' clocks have gone. A closure that ends its
 pattern under `.longest()` or `.subsets()` waits likewise for the clock of
 its own type, whose late events still extend it, and both wait for the type
-of each `.not()` clause. A type not read yet holds them too, since its first
-event may still come stamped before a deadline. A type's clock is the latest
-time read of it across all keys: where keys lag differently,
+of each `.not()` clause. When a stream makes that type, they wait for the
+slowest clock of the input types feeding it, held back as the clock of a
+window below it is: by the `.watermark()` of each stream on the way, and by
+the length of a window whose events go on. A type not read yet holds them
+too, since its first event may still come stamped before a deadline. A type's
+clock is the latest time read of it across all keys: where keys lag differently,
 `.watermark(out_of_order: 30s)` holds each deadline 30 seconds longer. The
 idle grace releases a quiet type live, and a type not read yet from the
 first event the program read. The end of the input releases the quiet types,

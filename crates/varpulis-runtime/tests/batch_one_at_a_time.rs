@@ -1060,10 +1060,9 @@ stream Q = Gap
 ";
 
 /// An event behind the clocks can open what they have passed already: the
-/// event at 300 s starts a wait that ends at 600 s, which the clock of `A`
-/// has passed, and the pattern's own clock, held to the results of `X`,
-/// has not. One event at a time closes it after that event; so does a
-/// batch, before its next event runs.
+/// event at 300 s starts a wait that ends at 600 s, which the clock of
+/// `A`, the one it goes by through `X`, has passed. One event at a time
+/// closes it after that event; so does a batch, before its next event runs.
 #[test]
 fn a_wait_an_event_behind_the_clocks_starts_and_they_passed_ends_before_the_next_event() {
     let src = format!("{EVENTS}{ABSENT_RESULT}");
