@@ -43,8 +43,9 @@ serves the people who write for it:
   the WebAssembly parser and engine;
 - a small `varpulis` command: `check`, `parse`, `simulate` over `.evt`
   files, for authors and for the documentation's own checks;
-- the language reference, the semantics, the benchmarks and comparisons,
-  the scenarios, the SIEM evasion lab, the engine's decision records.
+- the language reference, the semantics, the benchmarks and comparisons (the
+  comparison pages were removed on 2026-12-22), the scenarios, the SIEM
+  evasion lab, the engine's decision records.
 
 It removes the platform:
 
