@@ -29,9 +29,6 @@
 //! makes of what it reads happens as it reads, stream by stream, each in time
 //! order. Nothing outlives the call: what the streams hold for one another
 //! lives only while the end runs, and no snapshot takes it.
-//!
-//! The streams that share one trend aggregator read as one: each result in
-//! turn, by every one of them that reads its type, one after another.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -60,13 +57,8 @@ struct Given {
     event: SharedEvent,
     /// The place in drain order of the stream that gave it.
     from: usize,
-    /// When the end gave it: the end counts what it gives, and a result its
-    /// readers each take keeps one count.
+    /// When the end gave it: the end counts what it gives.
     seq: u64,
-    /// Its reader's place among the readers of its type, in route order.
-    rank: u32,
-    /// The place of the stream that reads it.
-    to: usize,
     /// How many streams it has passed through ([`Engine::max_chain_depth`]).
     depth: usize,
     /// The input event it comes from: the close that gave it, or what gave
@@ -76,11 +68,10 @@ struct Given {
 
 impl Given {
     /// The order a stream reads what it was given in, and the output takes
-    /// it: by time, upstream first at one instant, then as given; a result
-    /// several streams read as one, by its readers in route order.
+    /// it: by time, upstream first at one instant, then as given.
     #[inline]
-    fn key(&self) -> (DateTime<Utc>, usize, u64, u32) {
-        (self.event.timestamp, self.from, self.seq, self.rank)
+    fn key(&self) -> (DateTime<Utc>, usize, u64) {
+        (self.event.timestamp, self.from, self.seq)
     }
 }
 
@@ -93,11 +84,6 @@ pub(super) struct Drain {
     /// ([`Engine::window_close_order`]), for a stream that holds a time
     /// window or an absence.
     closers: Box<[Option<usize>]>,
-    /// The first place of the streams each stream reads as one with
-    /// ([`Self::unit_end`]): its own, unless it shares a trend aggregator.
-    unit_start: Box<[usize]>,
-    /// Where those streams end, at the first place of each.
-    unit_end: Box<[usize]>,
     /// The places of the streams that read each type, in route order.
     readers: FxHashMap<String, Box<[usize]>>,
     /// What each stream has to read, by its place.
@@ -106,12 +92,11 @@ pub(super) struct Drain {
     out: Vec<Given>,
     /// How many results the end has given.
     seq: u64,
-    /// The first place after the streams reading now.
-    next: usize,
-    /// The first place of the earliest streams that were given something
-    /// after their turn: a type their results carry that the load did not
-    /// see, a circle it did not see, or a shared trend aggregator above
-    /// another of its streams. Their turn comes again.
+    /// The place of the stream reading now.
+    now: usize,
+    /// The place of the earliest stream given something once its turn has
+    /// come: by a type the load did not see a stream's results carry, or by
+    /// a circle it did not see. Its turn comes again.
     behind: Option<usize>,
 }
 
@@ -124,17 +109,14 @@ impl Drain {
         };
         let seq = self.seq;
         self.seq += 1;
-        for (rank, &place) in readers.iter().enumerate() {
-            if place < self.next {
-                let start = self.unit_start[place];
-                self.behind = Some(self.behind.map_or(start, |was| was.min(start)));
+        for &place in readers {
+            if place <= self.now {
+                self.behind = Some(self.behind.map_or(place, |was| was.min(place)));
             }
             self.inboxes[place].push(Given {
                 event: Arc::clone(&event),
                 from,
                 seq,
-                rank: u32::try_from(rank).unwrap_or(u32::MAX),
-                to: place,
                 depth,
                 input,
             });
@@ -149,8 +131,6 @@ impl Drain {
             event,
             from,
             seq,
-            rank: 0,
-            to: from,
             depth: 0,
             input,
         });
@@ -162,22 +142,11 @@ impl Drain {
         self.out.drain(..).map(|given| (given.event, given.input))
     }
 
-    /// What the streams from `start` to `end` have to read, in order.
-    fn take_inboxes(&mut self, start: usize, end: usize) -> Vec<Given> {
-        let mut items = std::mem::take(&mut self.inboxes[start]);
-        for place in start + 1..end {
-            let mut more = std::mem::take(&mut self.inboxes[place]);
-            items.append(&mut more);
-        }
+    /// What the stream at `place` has to read, in order.
+    fn take_inbox(&mut self, place: usize) -> Vec<Given> {
+        let mut items = std::mem::take(&mut self.inboxes[place]);
         items.sort_by_key(Given::key);
         items
-    }
-
-    /// Whether the streams from `start` to `end` have anything to read.
-    fn has_items(&self, start: usize, end: usize) -> bool {
-        self.inboxes[start..end]
-            .iter()
-            .any(|inbox| !inbox.is_empty())
     }
 }
 
@@ -191,91 +160,45 @@ enum Due {
     End,
 }
 
-/// Each stream below `name` (the streams that read the types its results
-/// carry), then `name`, with the streams it reads as one with (`units`),
-/// in reverse.
-fn downstream_first<'a>(
-    name: &'a str,
-    streams: &'a FxHashMap<String, StreamDefinition>,
-    routes: &'a FxHashMap<String, Arc<[String]>>,
-    units: &FxHashMap<&'a str, Vec<&'a str>>,
-    seen: &mut FxHashSet<&'a str>,
-    post: &mut Vec<&'a str>,
-) {
-    if !seen.insert(name) {
-        return;
-    }
-    let alone = [name];
-    let unit: &[&'a str] = units.get(name).map_or(&alone[..], Vec::as_slice);
-    for member in unit {
-        seen.insert(*member);
-    }
-    for member in unit {
-        let carried = streams
-            .get(*member)
-            .map_or(&[][..], |stream| &stream.carries[..]);
-        for ty in carried {
-            for child in routes.get(&**ty).into_iter().flat_map(|c| c.iter()) {
-                downstream_first(child, streams, routes, units, seen, post);
-            }
-        }
-    }
-    post.extend(unit.iter().rev());
-}
-
-/// The streams of `close_order` (upstream first, the order the pass closes
-/// them in) as the results of a close reach the streams below it: each
-/// stream that reads no other stream, in that order, then the streams below
-/// it breadth first, the readers of each type in the order the program
-/// loads them, each once every stream it reads comes before it. A circle
-/// the load could not see keeps the order of `close_order`, after the rest.
+/// The streams of `upstream_first` (the order the pass closes them in) as
+/// the results of a close reach the streams below it: each stream that reads
+/// no other stream, in that order, then the streams below it breadth first,
+/// the readers of each type in the order the program loads them, each once
+/// every stream it reads comes before it. A circle the load could not see
+/// keeps the order of `upstream_first`, after the rest.
 fn breadth_first<'a>(
-    close_order: &[&'a str],
+    upstream_first: &[&'a str],
     streams: &'a FxHashMap<String, StreamDefinition>,
     routes: &'a FxHashMap<String, Arc<[String]>>,
-    units: &FxHashMap<&'a str, Vec<&'a str>>,
 ) -> Vec<&'a str> {
-    let unit_of = |name: &'a str| -> Vec<&'a str> {
-        units.get(name).map_or_else(|| vec![name], Clone::clone)
-    };
-    let lead = |name: &'a str| -> &'a str { units.get(name).map_or(name, |unit| unit[0]) };
-    // The units that read what each unit gives, by their first stream.
+    // The streams that read what `name` gives.
     let below = |name: &'a str| -> Vec<&'a str> {
-        let mut below = Vec::new();
-        for member in unit_of(name) {
-            let carried = streams
-                .get(member)
-                .map_or(&[][..], |stream| &stream.carries[..]);
-            for ty in carried {
-                for child in routes.get(&**ty).into_iter().flat_map(|c| c.iter()) {
-                    let child = lead(child.as_str());
-                    if child != name {
-                        below.push(child);
-                    }
-                }
-            }
-        }
-        below
+        let carried = streams
+            .get(name)
+            .map_or(&[][..], |stream| &stream.carries[..]);
+        carried
+            .iter()
+            .filter_map(|ty| routes.get(&**ty))
+            .flat_map(|readers| readers.iter().map(String::as_str))
+            .filter(|child| *child != name)
+            .collect()
     };
     let mut above: FxHashMap<&'a str, usize> = FxHashMap::default();
-    for &name in close_order {
-        if lead(name) == name {
-            for child in below(name) {
-                *above.entry(child).or_default() += 1;
-            }
+    for &name in upstream_first {
+        for child in below(name) {
+            *above.entry(child).or_default() += 1;
         }
     }
     let mut laid: FxHashSet<&'a str> = FxHashSet::default();
-    let mut order = Vec::with_capacity(close_order.len());
+    let mut order = Vec::with_capacity(upstream_first.len());
     let mut queue = VecDeque::new();
-    for &name in close_order {
-        let name = lead(name);
+    for &name in upstream_first {
         if above.get(name).is_some_and(|&left| left > 0) || !laid.insert(name) {
             continue;
         }
         queue.push_back(name);
         while let Some(next) = queue.pop_front() {
-            order.extend(unit_of(next));
+            order.push(next);
             for child in below(next) {
                 if let Some(left) = above.get_mut(child) {
                     *left -= 1;
@@ -286,10 +209,9 @@ fn breadth_first<'a>(
             }
         }
     }
-    for &name in close_order {
-        let name = lead(name);
+    for &name in upstream_first {
         if laid.insert(name) {
-            order.extend(unit_of(name));
+            order.push(name);
         }
     }
     order
@@ -298,36 +220,12 @@ fn breadth_first<'a>(
 impl Engine {
     /// The streams in the order the end of the input takes them: upstream
     /// first, the streams that read the types a stream's results carry after
-    /// it, as the results of a close reach them ([`breadth_first`]), and the
-    /// streams that share a trend aggregator side by side, read as one. With
+    /// it, as the results of a close reach them ([`breadth_first`]). With
     /// what each stream's close is in `closers`, and the readers of each
     /// type.
     fn drain_order(&self, closers: &[WindowCloser]) -> Drain {
         let routes = self.router.all_routes();
-        // The streams that share each trend aggregator, by name.
-        let mut shared: FxHashMap<usize, Vec<&str>> = FxHashMap::default();
-        for (name, stream) in &self.streams {
-            if let Some(aggregator) = &stream.shared_hamlet_ref {
-                let at = Arc::as_ptr(aggregator) as *const () as usize;
-                shared.entry(at).or_default().push(name.as_str());
-            }
-        }
-        let mut units: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
-        for mut unit in shared.into_values().filter(|unit| unit.len() > 1) {
-            unit.sort_unstable();
-            for name in &unit {
-                units.insert(*name, unit.clone());
-            }
-        }
-        let mut names: Vec<&str> = self.streams.keys().map(String::as_str).collect();
-        names.sort_unstable();
-        let mut seen = FxHashSet::default();
-        let mut post = Vec::with_capacity(names.len());
-        for name in names {
-            downstream_first(name, &self.streams, routes, &units, &mut seen, &mut post);
-        }
-        post.reverse();
-        let order = breadth_first(&post, &self.streams, routes, &units);
+        let order = breadth_first(&self.upstream_first(), &self.streams, routes);
         let place: FxHashMap<&str, usize> = order
             .iter()
             .enumerate()
@@ -338,19 +236,6 @@ impl Engine {
             .enumerate()
             .map(|(idx, closer)| (closer.stream.as_str(), idx))
             .collect();
-        let count = order.len();
-        let mut unit_start: Vec<usize> = (0..count).collect();
-        let mut unit_end: Vec<usize> = (1..=count).collect();
-        let mut start = 0;
-        while start < count {
-            let size = units.get(order[start]).map_or(1, Vec::len);
-            let end = (start + size).min(count);
-            unit_end[start] = end;
-            for at in &mut unit_start[start..end] {
-                *at = start;
-            }
-            start = end;
-        }
         let readers = routes
             .iter()
             .map(|(key, streams)| {
@@ -367,25 +252,22 @@ impl Engine {
                 .iter()
                 .map(|name| closer_at.get(name).copied())
                 .collect(),
-            unit_start: unit_start.into_boxed_slice(),
-            unit_end: unit_end.into_boxed_slice(),
             readers,
-            inboxes: (0..count).map(|_| Vec::new()).collect(),
+            inboxes: order.iter().map(|_| Vec::new()).collect(),
             out: Vec::new(),
             seq: 0,
-            next: 0,
+            now: 0,
             behind: None,
         }
     }
 
-    /// The first place of the next streams the end of the input takes,
-    /// after those from `start`: the earliest given something after their
-    /// turn, which then take their turn again, while a result can still
-    /// pass through more streams; else the next in order. `rounds` counts
-    /// the turns taken again.
-    fn next_turn(&self, drain: &mut Drain, end: usize, rounds: &mut usize) -> usize {
+    /// The place of the stream whose turn comes after the one at `place`:
+    /// the earliest given something once its turn has come, which then takes
+    /// its turn again, while a result can still pass through more streams;
+    /// else the next in order. `rounds` counts the turns taken again.
+    fn next_turn(&self, drain: &mut Drain, place: usize, rounds: &mut usize) -> usize {
         let Some(back) = drain.behind.take() else {
-            return end;
+            return place + 1;
         };
         *rounds += 1;
         if *rounds > self.max_chain_depth() {
@@ -431,51 +313,45 @@ impl Engine {
         let count = drain.names.len();
         let mut taken = vec![false; count];
         let mut rounds = 0;
-        let mut start = 0;
-        while start < count {
-            let end = drain.unit_end[start];
-            if !taken[start] || drain.has_items(start, end) {
-                taken[start] = true;
-                drain.next = end;
-                self.drain_unit(closers, drain, start, end, inputs)?;
+        let mut place = 0;
+        while place < count {
+            if !taken[place] || !drain.inboxes[place].is_empty() {
+                taken[place] = true;
+                drain.now = place;
+                self.drain_stream(closers, drain, place, inputs)?;
             }
-            start = self.next_turn(drain, end, &mut rounds);
+            place = self.next_turn(drain, place, &mut rounds);
         }
         Ok(())
     }
 
-    /// The turn of the streams from `start` to `end`, which read as one:
-    /// what each reads, in order, with what it has due before each, then
-    /// what the end of the input closes in each.
-    fn drain_unit(
+    /// The turn of the stream at `place`: what it reads, in order, with what
+    /// it has due before each, then what the end of the input closes in it.
+    fn drain_stream(
         &mut self,
         closers: &[WindowCloser],
         drain: &mut Drain,
-        start: usize,
-        end: usize,
+        place: usize,
         inputs: &mut Inputs,
     ) -> Result<(), super::super::error::EngineError> {
         let max_chain_depth = self.max_chain_depth();
-        let mut closed_before: Vec<Option<DateTime<Utc>>> = vec![None; end - start];
-        for given in drain.take_inboxes(start, end) {
-            let place = given.to;
+        let closer = drain.closers[place].map(|idx| &closers[idx]);
+        let mut closed_before: Option<DateTime<Utc>> = None;
+        for given in drain.take_inbox(place) {
             if given.depth >= max_chain_depth {
                 continue;
             }
-            if let Some(idx) = drain.closers[place] {
+            if let Some(closer) = closer {
                 let at = given.event.timestamp;
-                let last = &mut closed_before[place - start];
-                if !given.event.time_unreadable() && last.is_none_or(|last| last < at) {
-                    *last = Some(at);
-                    self.drain_close(&closers[idx], place, Due::Before(at), drain, inputs)?;
+                if !given.event.time_unreadable() && closed_before.is_none_or(|last| last < at) {
+                    closed_before = Some(at);
+                    self.drain_close(closer, place, Due::Before(at), drain, inputs)?;
                 }
             }
             self.drain_read(place, given, drain, inputs)?;
         }
-        for place in start..end {
-            if let Some(idx) = drain.closers[place] {
-                self.drain_close(&closers[idx], place, Due::End, drain, inputs)?;
-            }
+        if let Some(closer) = closer {
+            self.drain_close(closer, place, Due::End, drain, inputs)?;
         }
         Ok(())
     }
@@ -702,33 +578,31 @@ impl Engine {
         let count = drain.names.len();
         let mut taken = vec![false; count];
         let mut rounds = 0;
-        let mut start = 0;
-        while start < count {
-            let end = drain.unit_end[start];
-            if !taken[start] || drain.has_items(start, end) {
-                taken[start] = true;
-                drain.next = end;
-                self.drain_unit_async(closers, drain, start, end, inputs)
+        let mut place = 0;
+        while place < count {
+            if !taken[place] || !drain.inboxes[place].is_empty() {
+                taken[place] = true;
+                drain.now = place;
+                self.drain_stream_async(closers, drain, place, inputs)
                     .await?;
             }
-            start = self.next_turn(drain, end, &mut rounds);
+            place = self.next_turn(drain, place, &mut rounds);
         }
         Ok(())
     }
 
-    /// [`Self::drain_unit`] on the async runtime (async-runtime only).
-    async fn drain_unit_async(
+    /// [`Self::drain_stream`] on the async runtime (async-runtime only).
+    async fn drain_stream_async(
         &mut self,
         closers: &[WindowCloser],
         drain: &mut Drain,
-        start: usize,
-        end: usize,
+        place: usize,
         inputs: &mut Inputs,
     ) -> Result<(), super::super::error::EngineError> {
         let max_chain_depth = self.max_chain_depth();
-        let mut closed_before: Vec<Option<DateTime<Utc>>> = vec![None; end - start];
-        for given in drain.take_inboxes(start, end) {
-            let place = given.to;
+        let closer = drain.closers[place].map(|idx| &closers[idx]);
+        let mut closed_before: Option<DateTime<Utc>> = None;
+        for given in drain.take_inbox(place) {
             if given.depth >= max_chain_depth {
                 warn!(
                     "an event of type {} went round a circle of streams the load could not see; \
@@ -737,12 +611,11 @@ impl Engine {
                 );
                 continue;
             }
-            if let Some(idx) = drain.closers[place] {
+            if let Some(closer) = closer {
                 let at = given.event.timestamp;
-                let last = &mut closed_before[place - start];
-                if !given.event.time_unreadable() && last.is_none_or(|last| last < at) {
-                    *last = Some(at);
-                    self.drain_close_async(&closers[idx], place, Due::Before(at), drain, inputs)
+                if !given.event.time_unreadable() && closed_before.is_none_or(|last| last < at) {
+                    closed_before = Some(at);
+                    self.drain_close_async(closer, place, Due::Before(at), drain, inputs)
                         .await?;
                 }
             }
@@ -750,11 +623,9 @@ impl Engine {
             let read = std::pin::pin!(self.drain_read_async(place, given, drain));
             super::super::budget::lending(inputs.meter(input), read).await?;
         }
-        for place in start..end {
-            if let Some(idx) = drain.closers[place] {
-                self.drain_close_async(&closers[idx], place, Due::End, drain, inputs)
-                    .await?;
-            }
+        if let Some(closer) = closer {
+            self.drain_close_async(closer, place, Due::End, drain, inputs)
+                .await?;
         }
         Ok(())
     }

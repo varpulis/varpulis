@@ -1704,22 +1704,11 @@ impl Engine {
         self.close_windows_sync(CloseAt::Clock)
     }
 
-    /// The streams holding a time window or an absence, upstream first, so
-    /// that at one instant a pass closes a stream before the streams below
-    /// it (`pass`), each with what its clock waits for and the streams
-    /// above and below it (see [`WindowCloser`]). The
-    /// streams below a stream read the types its results carry
-    /// ([`StreamDefinition::carries`]). Worked out once per set
-    /// of streams, and again when a type that streams make first comes from
-    /// outside ([`Self::start_clock`]).
-    fn window_close_order(&mut self) -> Arc<[WindowCloser]> {
-        if let Some(order) = &self.window_close_order {
-            return Arc::clone(order);
-        }
-        let routes = self.router.all_routes();
-
-        /// Each stream below `name` (the streams that read the types its
-        /// results carry), then `name`.
+    /// Every stream, upstream first: the streams below a stream, which read
+    /// the types its results carry ([`StreamDefinition::carries`]), come
+    /// after it. The names order the rest.
+    fn upstream_first(&self) -> Vec<&str> {
+        /// Each stream below `name`, then `name`.
         fn downstream_first<'a>(
             name: &'a str,
             streams: &'a FxHashMap<String, StreamDefinition>,
@@ -1741,6 +1730,7 @@ impl Engine {
             post.push(name);
         }
 
+        let routes = self.router.all_routes();
         let mut names: Vec<&str> = self.streams.keys().map(String::as_str).collect();
         names.sort_unstable();
         let mut seen = rustc_hash::FxHashSet::default();
@@ -1748,10 +1738,24 @@ impl Engine {
         for name in names {
             downstream_first(name, &self.streams, routes, &mut seen, &mut post);
         }
+        post.reverse();
+        post
+    }
+
+    /// The streams holding a time window or an absence, upstream first
+    /// ([`Self::upstream_first`]), so that at one instant a pass closes a
+    /// stream before the streams below it (`pass`), each with what its clock
+    /// waits for and the streams above and below it (see [`WindowCloser`]).
+    /// Worked out once per set of streams, and again when a type that streams
+    /// make first comes from outside ([`Self::start_clock`]).
+    fn window_close_order(&mut self) -> Arc<[WindowCloser]> {
+        if let Some(order) = &self.window_close_order {
+            return Arc::clone(order);
+        }
+        let upstream_first = self.upstream_first();
         let mut graph = self.graph();
-        let mut closers: Vec<WindowCloser> = post
+        let mut closers: Vec<WindowCloser> = upstream_first
             .into_iter()
-            .rev()
             .filter_map(|name| {
                 let stream = self.streams.get(name)?;
                 let absences = Self::completes_on_time(stream);
@@ -1815,6 +1819,7 @@ impl Engine {
             self.patterns_read.resize(closers.len(), false);
         }
         let (reached, held_at): (Vec<Reached>, Vec<HeldAt>) = {
+            let routes = self.router.all_routes();
             let place: FxHashMap<&str, usize> = closers
                 .iter()
                 .enumerate()
