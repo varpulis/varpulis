@@ -44,6 +44,12 @@ No result changes. A user of the crates changes this:
   `varpulis-core` (`varpulis-simd`); `get_node_from_ref`,
   `try_get_node_from_ref` and `try_get_node` (`varpulis-zdd`).
 
+### Removed: the comparison pages
+
+`docs/comparisons/` is gone. Its pages compared other products with a platform
+this repository no longer holds
+([ADR-008](docs/adr/008-engine-only-platform-retired.md)).
+
 ### Changed (breaking): a declaration loop keeps its body, and what bounds a parse is counted
 
 - A declaration loop (`for i in 0..3:` at the top level) copies its body
@@ -1728,10 +1734,23 @@ is refused on its closing brace, and so is `x => {}`: braces right after
   the end of the `within`; a run waiting for its trend, or a trend
   followed by a step, is dropped and counted as expired. The event may
   then open the group's next run.
-- Each run is offered each event of its partition: without
-  `.partition_by()`, an event is offered to the run of every group, and
-  `.partition_by()` on the key's field routes each event to its group's
-  run when every event the pattern reads carries that field.
+- Each event passes every run of its partition: without `.partition_by()`,
+  the run of every group, so the cost of an event grows with the groups.
+  The engine tells the run of another group apart by a hash of its keys,
+  without reading the trend's condition, when the keys compare a field with
+  the same field of an earlier event, the event's side first
+  (`sensor_id == first.sensor_id`), and no other `==` with an earlier event
+  is written before them. `.partition_by()` on the key's field routes each
+  event to its group's run when every event the pattern reads carries that
+  field: it is the way to have many groups.
+- `varpulis_sase::Run` has a `fingerprint`, the hash of the run's keys,
+  which the engine fills: `Fingerprint::default()` in a run built by hand.
+  `Run::new_with_event_time` and `with_event_time_deadline`, which nothing
+  calls, are gone.
+- A trend's match that goes out whole, by `.print()` or by a `.to()`
+  without an `.emit()`, may list its fields in another order. No order is
+  promised there; the fields of an `.emit()` keep the order it names them
+  in.
 - An event that starts a pattern ahead of its trend's anchor, the `Start` of
   `Start -> TempReading as first -> all TempReading.increasing(temperature)
   as rising`, opens a run whatever runs are open, as under the default
@@ -3697,13 +3716,6 @@ runtime performance optimizations. A live public demo is available at
 | 5 | 2.8 M/s | 398 K/s | 7x |
 | 10 | 2.1 M/s | 122 K/s | 17x |
 | 50 | 0.95 M/s | 9 K/s | 100x |
-
-#### Varpulis vs Apama (CLI, 100K events)
-| Scenario | Varpulis | Apama | RAM (V / A) |
-|----------|----------|-------|-------------|
-| Filter | 234 K/s | 199 K/s | 54 / 166 MB |
-| Kleene | 97 K/s | 195 K/s | 58 / 190 MB |
-| Sequence | 256 K/s | 221 K/s | 36 / 185 MB |
 
 ## [0.1.0] - 2026-02-02
 

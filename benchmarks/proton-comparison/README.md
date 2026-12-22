@@ -1,8 +1,7 @@
 # Varpulis vs Timeplus Proton — benchmark suite
 
 Reproducible head-to-head benchmark of Varpulis and Timeplus Proton on identical
-workloads. The numbers cited in [`docs/comparisons/varpulis-vs-proton.md`](../../docs/comparisons/varpulis-vs-proton.md)
-come from this suite.
+workloads.
 
 ## Methodology
 

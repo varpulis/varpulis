@@ -36,13 +36,10 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # Programs that do NOT check, each kept here with the reason.
 #
-# The list can only shrink. A block named here that starts passing fails this
-# script, and so does one that is no longer checked at all (it moved, became a
-# sketch or was deleted), so a fix cannot leave a stale exemption behind. It
-# went from eight entries to one: five webMethods blocks needed
-# absence-with-timeout, which now works, and two comparison blocks used
-# `left_join` as an operator when it is a stream source. The last one, an
-# article outline's sketch, ends in `.emit(...)` and is skipped as a sketch.
+# The list can only shrink, and it is empty. A block named here that starts
+# passing fails this script, and so does one that is no longer checked at all
+# (it moved, became a sketch or was deleted), so a fix cannot leave a stale
+# exemption behind.
 KNOWN_BROKEN: dict[str, str] = {}
 
 DECLARATION = re.compile(r"^(stream|pattern|event)\s+\w+", re.M)
