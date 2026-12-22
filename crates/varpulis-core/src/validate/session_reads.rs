@@ -80,33 +80,15 @@ pub struct UnboundedRead {
     pub window: String,
     /// The window.
     pub kind: Unbounded,
-    /// Whether the window's stream has an `.aggregate()` before the window:
-    /// a stream has one at most (E011), so the message asks for none after
-    /// it.
-    pub aggregate_before: bool,
 }
 
 impl UnboundedRead {
-    /// What the validator and the engine say of it: an `.aggregate()` after
-    /// the window, where its stream has none, or else the streams that may
-    /// read the window itself in the reader's place.
+    /// What the validator and the engine say of it.
     pub fn message(&self) -> String {
         let (reader, window, kind) = (&self.reader, &self.window, self.kind.name());
-        let instead = if self.aggregate_before {
-            let readers = match self.kind {
-                Unbounded::Session => "a join, a count window or a stream that only emits",
-                Unbounded::Count | Unbounded::SlidingCount => {
-                    "a join, a pattern that time does not complete, a count window or a \
-                     stream that only emits"
-                }
-            };
-            format!("in place of stream '{reader}', read the {kind} itself with {readers}")
-        } else {
-            format!("add an `.aggregate()` after that {kind}")
-        };
         format!(
             "stream '{reader}' closes on the clock and reads the {kind} of stream \
-             '{window}', whose events go on: {instead}"
+             '{window}', whose events go on: add an `.aggregate()` after that {kind}"
         )
     }
 
@@ -125,12 +107,6 @@ impl UnboundedRead {
                  them"
             ),
         };
-        if self.aggregate_before {
-            return format!(
-                "{why}. Stream '{window}' has its `.aggregate()` before the {kind}, and a \
-                 stream has one at most (E011)"
-            );
-        }
         match self.kind {
             Unbounded::Session => format!(
                 "{why}; with an `.aggregate()`, each session gives one result, at its last \
@@ -173,14 +149,12 @@ pub fn session_reads(program: &Program) -> Vec<(String, String)> {
 }
 
 /// What the validator and the engine say of a stream [`session_reads`]
-/// found, where the session window's stream has no `.aggregate()` before
-/// the window; [`UnboundedRead::message`] gives each read's.
+/// found, as [`UnboundedRead::message`] does.
 pub fn session_read_message(reader: &str, session: &str) -> String {
     UnboundedRead {
         reader: reader.to_string(),
         window: session.to_string(),
         kind: Unbounded::Session,
-        aggregate_before: false,
     }
     .message()
 }
@@ -252,16 +226,10 @@ fn reads_of(program: &Program, keep: fn(Unbounded) -> bool) -> Vec<UnboundedRead
         let Some(kind) = windows[window] else {
             continue;
         };
-        // No `.aggregate()` follows the window, so any comes before it.
-        let aggregate_before = streams[names[window]]
-            .1
-            .iter()
-            .any(|op| matches!(op, StreamOp::Aggregate(_)));
         found.push(UnboundedRead {
             reader: reader.to_string(),
             window: names[window].to_string(),
             kind,
-            aggregate_before,
         });
     }
     found

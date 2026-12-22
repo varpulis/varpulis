@@ -1689,6 +1689,24 @@ impl SaseEngine {
             .min()
     }
 
+    /// What [`Self::earliest_deadline`] gives once time has completed the
+    /// pattern by `at` ([`Self::complete_through`]): the earliest deadline
+    /// at `at` or later.
+    pub fn earliest_deadline_from(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        // No key comes before a null.
+        let first = (at, PartitionKey::of(&varpulis_core::Value::Null));
+        let mut partitioned = self.partition_deadlines.range(first..);
+        let partitioned = partitioned.next().map(|((deadline, _), _)| *deadline);
+        self.runs
+            .iter()
+            .chain(self.parked_runs())
+            .filter_map(|run| run.event_time_deadline)
+            .chain(partitioned)
+            .chain(self.held.iter().filter_map(|held| held.completed_at))
+            .filter(|deadline| *deadline >= at)
+            .min()
+    }
+
     /// The time of the earliest match a pass holds, `None` when it holds
     /// none.
     pub fn earliest_held(&self) -> Option<DateTime<Utc>> {

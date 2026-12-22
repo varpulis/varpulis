@@ -114,14 +114,13 @@ may never happen.
     the clock they lie either. A stream that closes on the clock cannot read
     one through any chain of streams, as for a session window (E017). With
     an `.aggregate()` after the count window, each result is one event, at
-    the time of the event that filled the window; a stream has one
-    `.aggregate()` at most (E011). In place of a stream that closes on the
-    clock, a join, a pattern that time does not complete, a count window or
-    a stream that only emits may read a count window whose events go on,
-    and takes its events in the order they arrive. The chain runs through
-    them, so a stream that closes on the clock below one of them is refused
-    too. A count window of one event gives each event on as it comes and
-    holds none: any stream may read it.
+    the time of the event that filled the window. In place of a stream that
+    closes on the clock, a join, a pattern that time does not complete, a
+    count window or a stream that only emits may read a count window whose
+    events go on, and takes its events in the order they arrive. The chain
+    runs through them, so a stream that closes on the clock below one of
+    them is refused too. A count window of one event gives each event on as
+    it comes and holds none: any stream may read it.
   - A join dates each match at the latest event of its pair, so a window
     below a join waits for the clocks of the join's sources and no longer:
     the join's `.window()` is how far apart the events of a match can be,
@@ -140,6 +139,10 @@ may never happen.
   `sequence_steps_out_of_order`.
 - `.watermark(out_of_order: 30s)` on a stream holds its windows 30 seconds
   longer, for events that arrive late.
+- A window in the stream of a pattern reads the pattern's matches as a
+  window in a stream below it does: a time window waits for the matches the
+  pattern holds back, such as the absences of a type that has not been read
+  yet.
 - At the end of a bounded input (`varpulis simulate`), every window closes.
   Every absence, and every closure that ends its pattern under
   `.longest()` or `.subsets()`, completes as well where the latest time
@@ -157,11 +160,14 @@ may never happen.
   time order too. At one instant, the streams read it, and the output takes
   it, in the order the clock gives it: one close after another, the one due
   first before the others, upstream first among those due together, and
-  what each gives breadth first through the streams below. What a stream
-  sends through `.to()`, or does through `.process()`, with what it reads at
-  the end happens as it reads, stream by stream. A result the end gives that
-  is dated before an event or a result its reader took during the input
-  reaches that reader after it, as an event that comes late does.
+  what each gives breadth first through the streams below. Only below a time
+  window whose events go on can two closes of one instant come the other way
+  round: the clock gives what the first one lets go before the second
+  closes. What a stream sends through `.to()`, or does through
+  `.process()`, with what it reads at the end happens as it reads, stream by
+  stream. A result the end gives that is dated before an event or a result
+  its reader took during the input reaches that reader after it, as an event
+  that comes late does.
 - An event that comes too late is dropped and counted in `late_events`: one
   stamped before the end of a window that has given its result (for a
   session window, within the gap of a session that has given its result),
@@ -363,6 +369,9 @@ stream Name = EventType
 - Collects exactly N events
 - Emits when count is reached
 - Resets to empty after emission
+- Takes its events one at a time, those that come to it at once too, such as
+  the matches one event completes: each result is of the N events of one
+  window
 - With no `.aggregate()` after it, the window passes each event it holds on
   at its own time when it fills, and a window that does not fill holds its
   events for as long as the input goes on. A stream that closes on the
@@ -425,6 +434,8 @@ stream Name = EventType
 - `<slide>`: Slide size in events
 
 **Behavior:**
+- Takes its events one at a time, as a count window does: each result is of
+  the events of one window.
 - With no `.aggregate()` after it, each result passes on every event the
   window holds, at its own time, as a count window does, and a stream that
   closes on the clock cannot read it through any chain of streams (E017),
@@ -578,7 +589,8 @@ stream PerDeviceStats = SensorReading
 
 ## Aggregation Functions
 
-All aggregations operate on events within a window.
+All aggregations operate on events within a window: a stream has a
+`.window()` before its `.aggregate()`, and is refused without one (E093).
 
 `sum`, `avg`, `min`, `max`, `stddev`, `ema` and the percentiles read the
 numbers of their field. An event without the field, or with it `null`, is

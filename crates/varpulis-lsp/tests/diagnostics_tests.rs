@@ -491,8 +491,8 @@ fn diagnostics_semantic_error_severity() {
 
 #[test]
 fn diagnostics_semantic_warning_severity() {
-    // .aggregate() without .window() produces Severity::Warning → DiagnosticSeverity::WARNING
-    let code = "stream S = A\n    .aggregate(c: count())";
+    // A stream whose results go nowhere produces Severity::Warning → DiagnosticSeverity::WARNING
+    let code = "stream S = A\n    .where(x > 1)";
     let diags = get_diagnostics(code);
     let warnings: Vec<_> = diags
         .iter()

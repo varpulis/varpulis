@@ -3105,10 +3105,13 @@ impl Engine {
     /// pattern read its matches before any result dated after them, as on the
     /// event clock. What the end gives goes out in time order too, and at one
     /// instant, the streams read it and the output takes it in the order the
-    /// clock gives it: one close after another, upstream first, and what each
-    /// gives breadth first through the streams below. What a stream sends
-    /// through `.to()`, or does through `.process()`, with what it reads at the
-    /// end happens as it reads, stream by stream, each in time order.
+    /// clock gives it: one close after another, the one due first before the
+    /// others, upstream first among those due together, and what each gives
+    /// breadth first through the streams below; but below a time window whose
+    /// events go on, two closes of one instant can come the other way round.
+    /// What a stream sends through `.to()`, or does through `.process()`, with
+    /// what it reads at the end happens as it reads, stream by stream, each in
+    /// time order.
     /// Unbounded runs (`varpulis run`) must NOT call this: there, a window
     /// that has not closed is simply still filling. It is the last call of an
     /// input: the windows it closes may forget what they gave, and take an

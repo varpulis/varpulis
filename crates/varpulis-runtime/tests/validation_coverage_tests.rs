@@ -249,11 +249,11 @@ fn bare_field_in_aggregate() {
 }
 
 // =============================================================================
-// Aggregate without window (warning)
+// Aggregate without window
 // =============================================================================
 
 #[test]
-fn aggregate_without_window_warning() {
+fn aggregate_without_window() {
     let diags = validate_vpl(
         r"
         stream S = A
@@ -261,8 +261,8 @@ fn aggregate_without_window_warning() {
     ",
     );
     assert!(
-        has_warning(&diags, "W001"),
-        "Aggregate without window warning: {diags:?}"
+        has_error(&diags, "E093"),
+        "Aggregate without window: {diags:?}"
     );
 }
 

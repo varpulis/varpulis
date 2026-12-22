@@ -406,6 +406,7 @@ fn check_stream_ops(
 ) {
     let mut seen_aggregate = false;
     let mut seen_window = false;
+    let mut seen_matcher = false;
     let mut in_sequence = is_sequence_source(source);
     // Build alias → event type mapping for field reference validation
     let mut alias_to_event: HashMap<String, String> = HashMap::new();
@@ -708,12 +709,21 @@ fn check_stream_ops(
                     );
                 }
                 if !seen_window {
+                    let follows = ops
+                        .iter()
+                        .any(|op| matches!(op, StreamOp::Window(_)));
+                    let hint = if follows {
+                        "write it after the window"
+                    } else {
+                        "add a window before it: `.window(5m)`, or `.window(100)` for a count"
+                    };
                     v.emit_with_hint(
-                        Severity::Warning,
+                        Severity::Error,
                         op_span,
-                        "W001",
-                        ".aggregate() without a prior .window()".to_string(),
-                        "results will accumulate indefinitely; add .window() for bounded aggregation".to_string(),
+                        "E093",
+                        ".aggregate() without a prior .window(): it is over the events of a window"
+                            .to_string(),
+                        hint.to_string(),
                     );
                 }
                 seen_aggregate = true;
@@ -1053,6 +1063,7 @@ fn check_stream_ops(
             // `.pattern(p: A -> B)` parses, and nothing evaluates it: the
             // engine refuses it at load, and the editor says so here.
             StreamOp::Pattern(def) => {
+                seen_matcher = true;
                 if !matches!(def.matcher, Expr::Lambda { .. }) {
                     v.emit_with_hint(
                         Severity::Error,
@@ -1068,6 +1079,19 @@ fn check_stream_ops(
                             .to_string(),
                     );
                 }
+            }
+
+            StreamOp::Forecast(_) if seen_window || seen_matcher => {
+                let before = if seen_window { ".window()" } else { ".pattern()" };
+                v.emit_with_hint(
+                    Severity::Error,
+                    op_span,
+                    "E094",
+                    format!(
+                        ".forecast() after a {before}: it forecasts on each event its pattern reads"
+                    ),
+                    format!("write it before the `{before}`, which then sees the forecasts"),
+                );
             }
 
             // --- Operations that need no extra validation ---

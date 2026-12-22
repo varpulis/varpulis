@@ -27,10 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not complete, a count window or a stream that only emits, each of which
   takes its events in the order they arrive. The check follows the chain
   through those, so a stream that closes on the clock below one of them is
-  refused too. A stream has one `.aggregate()` at most (E011): where the
-  window's stream has one before the window, for a session window as for a
-  count window, the message names the streams that may read the window
-  itself and asks for no `.aggregate()`.
+  refused too.
 - A count window of one event (`.window(1)`, sliding or by key) gives each
   event on as it comes, so a stream below one closes, within each call, as
   it does with that window taken out, in time order with the streams above
@@ -39,11 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and so does what a snapshot taken between two calls holds.
 - `varpulis_core::validate::session_reads::unbounded_reads` gives each read
   E017 refuses, of a session window or a count window, as an
-  `UnboundedRead` (the reader, the window's stream, the window, and whether
-  that stream has an `.aggregate()` before the window) whose `message()` is
-  the error's; `Unbounded`, the kind of window, is non-exhaustive.
-  `session_reads` and `session_read_message` give the session windows'
-  reads alone.
+  `UnboundedRead` (the reader, the window's stream and the window) whose
+  `message()` is the error's; `Unbounded`, the kind of window, is
+  non-exhaustive. `session_reads` and `session_read_message` give the
+  session windows' reads alone.
 
 ### Changed (breaking): what is read at load is honoured as written or refused
 
@@ -263,6 +259,12 @@ at load, with the line, the construct as written and what is accepted.
   `.emit(timestamp: a.ts, y: x)` published the event's time. E048, with a
   hint: name the field otherwise, `event_time` for example, or for
   `.select(timestamp)`, which reads the event's time, leave it out.
+- An `.aggregate()` with no `.window()` before it in its stream, which has no
+  window to be over: write it after the window, or add one. E093, which
+  takes the place of the warning W001.
+- A `.forecast()` after a `.window()` or a `.pattern()`: it forecasts on each
+  event its pattern reads, not on those of a window. E094: write it before
+  them.
 - Two output fields of one list with one name: `.emit(y: x, y: 7)` gave
   `y` 7. E049, with the place of both.
 
@@ -1278,6 +1280,28 @@ does not keep the state of a `.forecast()` (above).
   window whose events the filter all drops gives no result. The streams
   below take the result at that time, fed one event at a time as in a
   batch.
+
+### Fixed: a window in the stream of a pattern reads its matches as a window below it does
+
+- A count window takes the matches of its stream's pattern one at a time,
+  those that come at once too, as the ones a single event completes, or
+  the absences a single moment completes. Each result is of the events of
+  one window, and carries the time of the last. So it takes what a
+  `.process()` before it emits. Expect more results from a stream that has
+  one.
+- A time window waits for the matches its stream's pattern holds back until
+  a type the pattern waits for is read, as the forbidden type of an
+  absence, and takes each of them. Expect more results there too.
+
+### Fixed: a `.pattern()` matcher decides on the events of its window
+
+- A `.pattern(name: events => condition)` after a time window, tumbling,
+  sliding or session, per key or not, reads the window's events as one list
+  when the window closes, and lets them through or drops them together, as
+  it does after a count window. Expect fewer events from a stream that has
+  one after a time window: those of the windows its condition holds for.
+- With no window before it in its stream, it sees each event alone, the
+  matches that come at once from a pattern too.
 
 ### Changed (breaking): what a `.process()` gives carries the type its function emits
 

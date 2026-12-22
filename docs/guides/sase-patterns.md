@@ -1252,6 +1252,8 @@ stream FraudForecast = Transaction as t1
 
 **Built-in variables** (available after `.forecast()`): `forecast_probability`, `forecast_time`, `forecast_state`, `forecast_context_depth`
 
+A forecast is worked out on each event the pattern reads, so a `.window()` or a `.pattern()` comes after `.forecast()`, and reads the forecasts; before it, it is refused (E094).
+
 The PST learns online from the event stream — no pre-training required. See [Forecasting Tutorial](../tutorials/forecasting-tutorial.md) and [Forecasting Architecture](../architecture/forecasting.md) for details.
 
 ---
