@@ -45,6 +45,19 @@ pub(super) fn read_whole(program: &Program) -> FxHashSet<&str> {
     names
 }
 
+/// Add to `names` the name of which `expr` may be the events: `b`, or `s.b`
+/// by the alias `s` of a source.
+fn insert<'e>(expr: &'e Expr, names: &mut FxHashSet<&'e str>) {
+    match expr {
+        Expr::Member { expr: of, member } | Expr::OptionalMember { expr: of, member }
+            if matches!(**of, Expr::Ident(_)) =>
+        {
+            names.insert(member);
+        }
+        _ => walk(expr, names),
+    }
+}
+
 /// Add to `names` each name that `expr` reads otherwise than as `b.x`,
 /// `count(b)`, `first(b)` or `last(b)`.
 fn walk<'e>(expr: &'e Expr, names: &mut FxHashSet<&'e str>) {
@@ -54,6 +67,10 @@ fn walk<'e>(expr: &'e Expr, names: &mut FxHashSet<&'e str>) {
         }
         Expr::Member { expr: of, .. } | Expr::OptionalMember { expr: of, .. }
             if matches!(**of, Expr::Ident(_)) => {}
+        Expr::Index { expr: of, index } => {
+            insert(of, names);
+            walk(index, names);
+        }
         Expr::Call { func, args } => {
             let function = match func.as_ref() {
                 Expr::Ident(function) => function.as_str(),
@@ -66,10 +83,12 @@ fn walk<'e>(expr: &'e Expr, names: &mut FxHashSet<&'e str>) {
                 match arg {
                     Expr::Ident(_)
                         if matches!(function, "count" | "first" | "last") && args.len() == 1 => {}
+                    // Of `s.b`, the step is `s` or `b`.
                     Expr::Member { expr: of, .. } | Expr::OptionalMember { expr: of, .. }
                         if i == 0 && reads_every_event(function) =>
                     {
-                        walk(of, names);
+                        insert(of, names);
+                        insert(arg, names);
                     }
                     _ => walk(arg, names),
                 }
@@ -108,6 +127,9 @@ mod tests {
             "f(b.x)",
             "[b.x, count(b)]",
             "a.x",
+            "m.b.x",
+            "count(m.b)",
+            "first(m.b).x",
         ] {
             assert!(!whole(&emitted(expr)), "{expr}");
         }
@@ -135,6 +157,10 @@ mod tests {
             "a.xs.map(x => sum(b.x))",
             "if a.x > 1 then b[0].x else 0",
             "first(b[0])",
+            // By the alias of the source of a stream that reads the matches.
+            "m.b[1].x",
+            "collect(m.b)",
+            "sum(m.b.x)",
             // Read as an event of the step, or not: a name too many costs
             // nothing but memory.
             "b",

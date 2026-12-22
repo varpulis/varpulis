@@ -574,6 +574,19 @@ fn a_hint_reads_what_the_stream_holds() {
         ("b.b_v", json!(7.0)),
     )]);
     check_gives(&same.replace('@', "b.b.v"), &json!(7.0));
+    // Another alias of the source: the step has its own name.
+    check(vec![row(
+        same.replace("M as b", "M as m"),
+        (
+            "count(m.b)",
+            "4:5",
+            [
+                "`m.b` has no value here: the matches of `M` do not carry it",
+                "`b` is a step of the match: write `count(b)`, `b.x`",
+            ],
+        ),
+        ("count(b)", json!(1)),
+    )]);
 }
 
 /// An event taken out of a list holds what the events of the step do, and so

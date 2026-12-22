@@ -53,6 +53,12 @@ pub struct SequenceContext {
     /// names the event at hand.
     #[doc(hidden)]
     pub source: Option<std::sync::Arc<str>>,
+    /// The context that has that alias, for what reads it as the program
+    /// writes it: the body of a function called here, the text of an alert.
+    /// An operator reads the event in its place from the load on, so that a
+    /// name in it is one of the event's, that of the alias too.
+    #[doc(hidden)]
+    pub as_written: Option<std::sync::Arc<Self>>,
 }
 
 /// PERF: Static empty context for read-only operations (avoids allocation)
@@ -98,6 +104,13 @@ impl SequenceContext {
     #[inline]
     pub(crate) fn names_the_event(&self, name: &str) -> bool {
         self.source.as_deref() == Some(name)
+    }
+
+    /// The context of what reads the program as it is written
+    /// ([`Self::as_written`]).
+    #[inline]
+    pub(crate) fn written(&self) -> &Self {
+        self.as_written.as_deref().unwrap_or(self)
     }
 }
 

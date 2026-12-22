@@ -227,6 +227,7 @@ impl Event {
     /// the other as an expression reads them: one alone as
     /// [`read`](Self::read) does, the first two as [`member`](Self::member)
     /// does, and each after them in the map read so far.
+    #[doc(hidden)]
     pub fn path<'n>(&self, mut names: impl Iterator<Item = &'n str>) -> Option<Cow<'_, Value>> {
         let first = names.next()?;
         let Some(member) = names.next() else {

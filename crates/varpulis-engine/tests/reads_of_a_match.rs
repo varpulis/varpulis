@@ -699,6 +699,76 @@ fn a_side_without_an_event_has_its_key_and_no_value() {
     }
 }
 
+/// A stream that reads the matches of another under an alias reads through
+/// it what it reads without, in its operators and in the functions they call,
+/// when a step of the match has that alias too.
+#[test]
+fn a_match_is_read_through_the_alias_of_its_source() {
+    let anywhere = [
+        ("@.a.v", json!(7)),
+        ("@.b.v", json!(3)),
+        ("@.b?.v", json!(3)),
+        ("@.b.one is null", json!(true)),
+        ("@.b.LEN", json!(3)),
+        ("@.b.timestamp - @.a.timestamp", json!(4000)),
+        ("@.b.event_type", json!("B")),
+        ("sum(@.b.v)", json!(9.0)),
+        ("max(@.b.v)", json!(4.0)),
+        ("@.b_v", json!(3)),
+        ("@.k", json!("x")),
+        ("@.timestamp", json!(6000)),
+        ("@.event_type", json!("M")),
+    ];
+    // `check` asks an operator for the name of the step alone, `count(b)`.
+    let in_a_function = [
+        ("count(@.b)", json!(3)),
+        ("first(@.b).v", json!(2)),
+        ("@.b[1].v", json!(4)),
+        ("collect(@.b).map(@ => @.v)", json!([2, 4, 3])),
+    ];
+    let mut programs = Vec::new();
+    for alias in ["m", "b"] {
+        let of = |above: &str, ops: &str| {
+            format!("stream M = {MATCH}\n\n{above}stream S = M as {alias}\n{ops}")
+        };
+        for (read, gives) in &anywhere {
+            let read = read.replace('@', alias);
+            programs.extend([
+                (of("", &format!("    .emit(x: {read})\n")), gives),
+                (
+                    of(
+                        "",
+                        &format!(
+                            "    .where(({read}) == {gives})\n    .select(y: {read})\n    \
+                             .emit(x: y)\n"
+                        ),
+                    ),
+                    gives,
+                ),
+                (
+                    of(
+                        "",
+                        &format!(
+                            "    .window(1)\n    .aggregate(y: last({read}))\n    .emit(x: y)\n"
+                        ),
+                    ),
+                    gives,
+                ),
+            ]);
+        }
+        for (read, gives) in anywhere.iter().chain(&in_a_function) {
+            let body = format!(
+                "fn f() -> any:\n    return {}\n\n",
+                read.replace('@', alias)
+            );
+            programs.push((of(&body, "    .emit(x: f())\n"), gives));
+        }
+    }
+    on_threads(&programs, |(vpl, gives)| {
+        check_given(vpl, &events(), &[json!({ "x": gives })]);
+    });
+}
+
 /// A match that a step took is read as any event: its fields under the
 /// step's name, and as a value, the fields it goes out with, its time and its
 /// type.
@@ -809,7 +879,8 @@ fn the_time_of_a_step_is_that_of_its_event() {
         ("first(a).timestamp", &times),
         ("a[0].timestamp", &times),
         ("get(last(a), \"timestamp\")", &times),
-        ("len(first(a))", &[json!(2), json!(2), json!(1)]),
+        // The field `@timestamp` of the first, the time and the type.
+        ("len(first(a))", &[json!(3), json!(2), json!(1)]),
     ] {
         let vpl = format!("stream S = {pattern}    .emit(x: coalesce({read}, \"none\"))\n");
         let mut expected = gives.each_ref().map(|x| json!({ "x": x }));

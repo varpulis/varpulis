@@ -1541,7 +1541,8 @@ pub fn call_user_function(
 }
 
 /// A call of `func`: a step, and one for each parameter and each 256 bytes
-/// of their names; a level; then its body. Each argument the evaluation
+/// of their names; a level; then its body, which reads the program as it is
+/// written ([`SequenceContext::as_written`]). Each argument the evaluation
 /// reads is copied, and paid for, as its parameter takes it.
 fn call_user_function_inner<'v>(
     func: &UserFunction,
@@ -1571,7 +1572,7 @@ fn call_user_function_inner<'v>(
         cut(Cut::Calls);
         return None;
     };
-    on_enough_stack(|| call_body(func, args, event, ctx, functions))
+    on_enough_stack(|| call_body(func, args, event, ctx.written(), functions))
 }
 
 fn call_body<'v>(
@@ -2186,6 +2187,7 @@ pub(crate) fn alert_message(
     ctx: &SequenceContext,
 ) -> Option<String> {
     use std::fmt::Write as _;
+    let ctx = ctx.written();
     evaluation(None, || {
         let Some(template) = template else {
             event.data.values().try_for_each(writable)?;
@@ -3967,14 +3969,33 @@ fn eval_inner(
     }
 }
 
+/// The name of the event at hand that `expr` reads by the alias of its
+/// source: `b` for `s.b`. `None` for anything else, and when the program
+/// binds `s`.
+fn read_by_the_alias<'e>(
+    expr: &'e Expr,
+    ctx: &SequenceContext,
+    bindings: &FxHashMap<String, Value>,
+) -> Option<&'e str> {
+    let alias = ctx.source.as_deref()?;
+    match expr {
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
+            matches!(&**expr, Expr::Ident(name) if name == alias && !bindings.contains_key(alias))
+                .then_some(member.as_str())
+        }
+        _ => None,
+    }
+}
+
 /// `object.member`. A name `object` is, in this order: one the program binds
 /// (a parameter, a variable), an entry of whose map is read; the alias of the
-/// stream's source, which names the event at hand; in the condition of a step, an alias of the pattern, which reads the event a run
-/// holds under it, and has no value before it holds one
-/// ([`SequenceContext::aliases`]); and what the event at hand has under it
-/// ([`Event::member`]). The first that has the name decides, whether it has
-/// a `member` or not.
+/// stream's source, which names the event at hand; in the condition of a
+/// step, an alias of the pattern, which reads the event a run holds under it,
+/// and has no value before it holds one ([`SequenceContext::aliases`]); and
+/// what the event at hand has under it ([`Event::member`]). The first that
+/// has the name decides, whether it has a `member` or not.
 ///
+/// `s.b.x`, by the alias `s` of the source, is `b.x` of the event at hand.
 /// `first(b).x`, `last(b).x` and `b[0].x` read that event of the step `b`.
 /// Any other object is evaluated, and an entry of its map is read. A step,
 /// and one for each 256 bytes of the names looked up.
@@ -3988,6 +4009,10 @@ fn member_of(
 ) -> Option<Value> {
     pay_steps(1)?;
     pay_walk(member.len())?;
+    if let Some(name) = read_by_the_alias(object, ctx, bindings) {
+        pay_walk(name.len())?;
+        return own(event.member_with(name, member, type_text)?);
+    }
     let bound;
     let of = match object {
         Expr::Ident(name) => {
@@ -4475,9 +4500,8 @@ impl ProgramExprEvaluator {
                 .iter()
                 .map(|(k, v)| (k.clone(), (**v).clone()))
                 .collect(),
-            previous: None,
             aliases: self.before.aliases.clone(),
-            source: None,
+            ..SequenceContext::default()
         })
     }
 }
@@ -4823,6 +4847,7 @@ mod tests {
             ("{b.event_type} at {b.timestamp}", "\"B\" at 8000"),
             ("{meta.site.city} {J.Order.id}", "\"Lyon\" 3"),
             ("{s.meta.site.city} {s.timestamp} {s}", "\"Lyon\" 9000 {s}"),
+            ("{s.b.v} of {s.b.LEN}", "8 of 2"),
             (
                 "{b} {b.w} {meta.site.x} {b.v.x}",
                 "{b} {b.w} {meta.site.x} {b.v.x}",

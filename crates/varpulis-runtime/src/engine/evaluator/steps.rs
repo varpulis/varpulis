@@ -20,30 +20,36 @@ use super::*;
 static TIME_AND_TYPE: LazyLock<[Arc<str>; 2]> =
     LazyLock::new(|| ["timestamp".into(), TYPE_KEY.into()]);
 
-/// The step of the match `event` that `expr` names, and how many events it
-/// took. `None` when it is no name, when the program binds the name (a
-/// parameter, a variable), which comes first, and when the name is an alias
-/// of the pattern whose condition is read: `event` is then judged for it, not
-/// yet a match of it. The alias of the stream's source names `event` whole.
-/// A source of a join is no step.
+/// The step of the match `event` that `expr` names, `b`, or `s.b` by the
+/// alias of the stream's source, and how many events it took. `None` when it
+/// is no name, when the program binds the name (a parameter, a variable),
+/// which comes first, and when the name is an alias of the pattern whose
+/// condition is read: `event` is then judged for it, not yet a match of it.
+/// The alias of the source alone names `event` whole. A source of a join is
+/// no step.
 fn step<'e>(
     expr: &Expr,
     event: &'e Event,
     ctx: &SequenceContext,
     bindings: &FxHashMap<String, Value>,
 ) -> Option<(&'e Part, usize)> {
-    let Expr::Ident(name) = expr else {
-        return None;
-    };
     if event.parts().is_empty() {
         return None;
     }
+    let by_the_alias = read_by_the_alias(expr, ctx, bindings);
+    let name = match (by_the_alias, expr) {
+        (Some(name), _) => name,
+        (None, Expr::Ident(name)) => name,
+        _ => return None,
+    };
     pay_walk(name.len())?;
-    if bindings.contains_key(name)
-        || ctx.names_the_event(name)
-        || ctx.get(name).is_some()
-        || ctx.is_alias(name)
-    {
+    let is_another = || {
+        bindings.contains_key(name)
+            || ctx.names_the_event(name)
+            || ctx.get(name).is_some()
+            || ctx.is_alias(name)
+    };
+    if by_the_alias.is_none() && is_another() {
         return None;
     }
     let part = event.part(name)?;
@@ -110,7 +116,9 @@ pub(super) fn call(
         return None;
     }
     let (of, field) = match of {
-        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member }
+            if read_by_the_alias(of, ctx, bindings).is_none() =>
+        {
             (expr.as_ref(), Some(member.as_str()))
         }
         _ => (of, None),

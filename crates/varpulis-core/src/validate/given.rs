@@ -131,7 +131,12 @@ fn around<'e>(v: &Validator, at: At<'e, '_>, name: &str) -> Around<'e> {
         Use::Given(Some(given)) if given == name => Around::Field,
         Use::Given(_) => Around::Value,
     };
-    let of_a_step = || matches!(at.mode, Mode::Event(event) if event.step(name).is_some());
+    let of_a_step = || match at.mode {
+        // The step judged may take a match, whose steps have names too.
+        Mode::Step(reads) => reads.alias(name).is_none() && reads.event.step(name).is_some(),
+        Mode::Event(event) => event.step(name).is_some(),
+        Mode::Item(_) | Mode::AtLoad => false,
+    };
     let Some((held, refused)) = at.held else {
         return by_itself();
     };
@@ -217,7 +222,10 @@ fn stands_for<'a, 'p>(at: At<'a, 'p>, name: &str) -> Option<Stood<'a, 'p>> {
         return None;
     }
     let listed = event.listed();
+    // In the condition of a step, one of the pattern, or of the match that
+    // the step judged takes.
     let aliased = steps.iter().find(|step| step.alias == Some(name));
+    let aliased = aliased.or_else(|| event.step(name));
     let by_type = || {
         let mut steps = steps.iter().filter(|_| listed);
         steps.find(|step| step.event_type == name)
@@ -310,10 +318,10 @@ fn alone(
     }
     // On the match, the events of a step are read whole too.
     let alias = stood.step.and_then(|step| step.alias);
-    let whole = match at.mode {
-        Mode::Event(_) => alias.map(|alias| format!("first({alias})")),
-        _ => None,
-    };
+    let of_the_match = event.matched.iter();
+    let whole = of_the_match
+        .filter(|step| stood.step.is_some_and(|stood| std::ptr::eq(stood, *step)))
+        .find_map(|step| Some(format!("first({})", step.alias?)));
     let mut hint = match (around, &whole) {
         _ if stood.step.is_some() && alias.is_none() && !stood.judged => {
             format!("end that step with `as x` and read its fields: `{field}`")
@@ -368,6 +376,8 @@ fn check_own_field(v: &mut Validator, alias: &str, member: &str, event: &Shape<'
     let read = format!("{alias}.{member}");
     let mut hint = if event.step(alias).is_some() {
         through(alias, member, event)
+    } else if event.step(member).is_some() {
+        format!("`{member}` is a step of the match: write `count({member})`, `{member}.x`")
     } else {
         how_to_read(&read, None, member, event, given)
     };
@@ -390,7 +400,9 @@ fn check_member(v: &mut Validator, object: &str, member: &str, at: At<'_, '_>, s
     let read = format!("{object}.{member}");
     let (event, step) = match at.mode {
         Mode::Step(reads) => {
+            // A step of the pattern, or of the match that this one takes.
             let step = reads.alias(object).map(|(_, step)| step);
+            let step = step.or_else(|| reads.event.step(object));
             // A step read by the type of its event, or by an alias that is
             // not bound yet, is refused as such (E039, E022).
             let by_type = || reads.steps.iter().any(|step| step.event_type == object);

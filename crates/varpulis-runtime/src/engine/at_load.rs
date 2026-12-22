@@ -7,6 +7,8 @@
 //! validator's rule ([`duration_ns`]) or the load is refused. None falls back
 //! to a default, as five minutes, one minute or zero used to.
 
+use std::sync::Arc;
+
 use varpulis_core::ast::{
     Arg, BinOp, Expr, NamedArg, SasePatternExpr, SasePatternItem, StreamOp, StreamSource,
     WindowArgs,
@@ -102,11 +104,16 @@ fn plain_alias<'a>(source: &'a StreamSource, ops: &[StreamOp]) -> Option<&'a str
     }
 }
 
-/// What the expressions of a stream are evaluated in. A function they call,
-/// and the text of an `.alert()`, read the alias of its source.
+/// What the expressions of a stream are evaluated in, once it is resolved.
+/// A function they call, and the text of an `.alert()`, read the alias of its
+/// source.
 pub(super) fn context(source: &StreamSource, ops: &[StreamOp]) -> SequenceContext {
+    let written = |alias: &str| SequenceContext {
+        source: Some(alias.into()),
+        ..SequenceContext::default()
+    };
     SequenceContext {
-        source: plain_alias(source, ops).map(Into::into),
+        as_written: plain_alias(source, ops).map(|alias| Arc::new(written(alias))),
         ..SequenceContext::default()
     }
 }

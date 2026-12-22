@@ -492,7 +492,7 @@ events:
 @2s B { v: 7.0 }
 @3s C { n: 4 }
 expect:
-S { first: {v: 5.0, timestamp: 1000, event_type: "B"}, kinds: ["B", "B"], n: 2, of_each: [5.0, 7.0] }
+{"event_type": "S", "first": {"v": 5.0, "timestamp": 1000, "event_type": "B"}, "kinds": ["B", "B"], "n": 2, "of_each": [5.0, 7.0]}
 losses: none
 
 example: stream TooHot = Reading

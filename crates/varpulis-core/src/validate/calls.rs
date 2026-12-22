@@ -476,16 +476,6 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             return Names::Unknown;
         };
         let bound = self.at.binds(name);
-        // The alias of the source is before a `.` the event, also when a step
-        // of the match has that alias.
-        let of_the_source = field && event.alias == Some(name);
-        if let Some(step) = event.step(name).filter(|_| !of_the_source) {
-            return if bound {
-                Names::Unknown
-            } else {
-                Names::Match(step)
-            };
-        }
         if let (Mode::Step(reads), false) = (self.at.mode, event.holds(name)) {
             if let Some((_, step)) = reads.alias(name) {
                 return if bound {
@@ -496,6 +486,16 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                     Names::Step(step)
                 };
             }
+        }
+        // The alias of the source is before a `.` the event, also when a step
+        // of the match has that alias.
+        let of_the_source = field && event.alias == Some(name);
+        if let Some(step) = event.step(name).filter(|_| !of_the_source) {
+            return if bound {
+                Names::Unknown
+            } else {
+                Names::Match(step)
+            };
         }
         if !event.known {
             Names::Unknown
