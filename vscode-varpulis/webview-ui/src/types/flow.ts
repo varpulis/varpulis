@@ -150,7 +150,7 @@ export interface PatternNodeData {
   within?: string;
   partitionBy?: string;
   skipTillMatch?: 'strict' | 'skip_till_next' | 'skip_till_any';
-  // The arguments of its .forecast(), as written
+  // Its .forecast(...), as written; empty, it has none
   forecast?: string;
   [key: string]: unknown;
 }

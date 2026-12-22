@@ -469,6 +469,8 @@ function parseSequenceStream(
     if (parsed) patternEvents.push(parsed);
   }
 
+  const forecastAt = opsPart.search(/\.forecast\s*\(/);
+
   // Create pattern node
   const patternId = nextId('pattern');
   const patternData: PatternNodeData = {
@@ -476,7 +478,9 @@ function parseSequenceStream(
     patternType: 'SEQ',
     events: patternEvents,
     within,
-    forecast: opsPart.match(/\.forecast\s*\(([^)]*)\)/)?.[1],
+    forecast: forecastAt < 0
+      ? undefined
+      : opsPart.slice(forecastAt, findMatchingParen(opsPart, opsPart.indexOf('(', forecastAt)) + 1),
   };
 
   nodes.push({

@@ -188,7 +188,7 @@ function generatePatternDecl(node: FlowNode): string {
   let pattern = `stream ${data.label} = ${eventStrs.join('\n    -> ')}`;
   if (data.within) pattern += `\n    .within(${data.within})`;
   if (data.partitionBy) pattern += `\n    .partition_by(${data.partitionBy})`;
-  if (data.forecast !== undefined) pattern += `\n    .forecast(${data.forecast})`;
+  if (data.forecast) pattern += `\n    ${data.forecast}`;
 
   return pattern;
 }
@@ -276,7 +276,7 @@ function generateStreamFromSource(
         });
         streamExpr = eventStrs.join('\n    -> ');
         if (patternData.within) streamExpr += `\n    .within(${patternData.within})`;
-        if (patternData.forecast !== undefined) streamExpr += `\n    .forecast(${patternData.forecast})`;
+        if (patternData.forecast) streamExpr += `\n    ${patternData.forecast}`;
       }
     }
 

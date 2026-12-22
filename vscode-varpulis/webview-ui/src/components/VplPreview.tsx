@@ -195,7 +195,7 @@ const SourceEditor: React.FC<{
 // The operations the editor offers to add. `.order_by()`, `.limit()`,
 // `.distinct()`, `.trend_aggregate()` and `.forecast()` are refused at load
 // (E090), so a program built with them would not run; one read from a file
-// keeps them.
+// keeps them, each under its name, until they are removed.
 const opTypes: OperationType[] = [
   'where', 'window', 'aggregate', 'partition_by', 'select',
 ];
@@ -230,7 +230,7 @@ const StreamEditor: React.FC<{
         <div key={idx} className="editor-op-item">
           <div className="editor-op-header">
             <select value={op.type} onChange={(e) => updateOp(idx, { type: e.target.value as OperationType })}>
-              {opTypes.map((t) => <option key={t} value={t}>{t}</option>)}
+              {(opTypes.includes(op.type) ? opTypes : [op.type, ...opTypes]).map((t) => <option key={t} value={t}>{t}</option>)}
             </select>
             <button className="btn-remove" onClick={() => removeOp(idx)}>x</button>
           </div>
@@ -306,10 +306,10 @@ const PatternEditor: React.FC<{
           <input type="text" value={evt.condition || ''} onChange={(e) => updateEvent(idx, { condition: e.target.value })} placeholder="where condition" />
         </div>
       ))}
-      {data.forecast !== undefined && (
+      {data.forecast && (
         <div className="editor-field">
-          <label>Forecast:</label>
-          <input type="text" value={data.forecast} onChange={(e) => onUpdate({ forecast: e.target.value })} placeholder="refused at load (E090)" />
+          <label>Forecast (refused at load, empty it to remove it):</label>
+          <input type="text" value={data.forecast} onChange={(e) => onUpdate({ forecast: e.target.value })} />
         </div>
       )}
     </>
