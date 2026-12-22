@@ -1693,10 +1693,23 @@ is refused on its closing brace, and so is `x => {}`: braces right after
   the end of the `within`; a run waiting for its trend, or a trend
   followed by a step, is dropped and counted as expired. The event may
   then open the group's next run.
-- Each run is offered each event of its partition: without
-  `.partition_by()`, an event is offered to the run of every group, and
-  `.partition_by()` on the key's field routes each event to its group's
-  run when every event the pattern reads carries that field.
+- Each event passes every run of its partition: without `.partition_by()`,
+  the run of every group, so the cost of an event grows with the groups.
+  The engine tells the run of another group apart by a hash of its keys,
+  without reading the trend's condition, when the keys compare a field with
+  the same field of an earlier event, the event's side first
+  (`sensor_id == first.sensor_id`), and no other `==` with an earlier event
+  is written before them. `.partition_by()` on the key's field routes each
+  event to its group's run when every event the pattern reads carries that
+  field: it is the way to have many groups.
+- `varpulis_sase::Run` has a `fingerprint`, the hash of the run's keys,
+  which the engine fills: `Fingerprint::default()` in a run built by hand.
+  `Run::new_with_event_time` and `with_event_time_deadline`, which nothing
+  calls, are gone.
+- A trend's match that goes out whole, by `.print()` or by a `.to()`
+  without an `.emit()`, may list its fields in another order. No order is
+  promised there; the fields of an `.emit()` keep the order it names them
+  in.
 - An event that starts a pattern ahead of its trend's anchor, the `Start` of
   `Start -> TempReading as first -> all TempReading.increasing(temperature)
   as rising`, opens a run whatever runs are open, as under the default

@@ -6,13 +6,16 @@
 //! - `compile_sase_pattern_expr`: SasePatternExpr to SasePattern compilation
 //! - `extract_event_types_from_pattern_expr`: event type extraction from patterns
 //! - `compile_to_sase_pattern_with_resolver`: full SASE pattern compilation with stream resolution
+//! - the keys of a trend that a hash tells apart
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use varpulis_core::ast::*;
-use varpulis_core::Value;
+use varpulis_core::{Event, Value};
 use varpulis_runtime::engine::compiler::*;
-use varpulis_runtime::sase::{CompareOp, Predicate, SasePattern};
+use varpulis_runtime::engine::evaluator::RuntimeExprEvaluator;
+use varpulis_runtime::sase::{CompareOp, Fingerprint, Predicate, SaseEngine, SasePattern};
 
 // =============================================================================
 // Helper functions
@@ -1285,5 +1288,64 @@ fn resolver_sequence_with_filter_on_step() {
             assert!(predicate.is_some());
         }
         _ => panic!("Expected SasePattern::Event for single-step sequence"),
+    }
+}
+
+// =============================================================================
+// The keys of a trend that a hash tells apart
+// =============================================================================
+
+/// Which keys of a trend the engine compares by a hash, as
+/// docs/guides/sase-patterns.md says: a field and the same field of an
+/// earlier event, the event's side first, with no other `==` with an
+/// earlier event before them. The runs of two sensors wait for their trend;
+/// the reading of a third asks each for its fingerprint, or reads the
+/// condition in each. Either way it leaves them, and opens a run.
+#[test]
+fn the_trend_keys_that_a_hash_tells_apart() {
+    let reading = |sensor: &str, temperature: i64| {
+        let site = [(Arc::<str>::from("site"), Value::str(sensor))];
+        Event::new("TempReading")
+            .with_field("sensor_id", Value::str(sensor))
+            .with_field("meta", Value::map(site.into_iter().collect()))
+            .with_field("unit", 1_i64)
+            .with_field("scale", 1_i64)
+            .with_field("temperature", temperature)
+    };
+    for (condition, hashed) in [
+        ("sensor_id == first.sensor_id", true),
+        ("sensor_id == rising.sensor_id", true),
+        ("temperature > 0 and sensor_id == first.sensor_id", true),
+        ("sensor_id == first.sensor_id and unit == first.scale", true),
+        (
+            "unit == first.scale and sensor_id == first.sensor_id",
+            false,
+        ),
+        ("first.sensor_id == sensor_id", false),
+        ("meta.site == first.meta.site", false),
+    ] {
+        let src = format!(
+            "pattern Rise = TempReading as first \
+             -> all TempReading.increasing(temperature) where {condition} as rising"
+        );
+        let program = varpulis_parser::parse(&src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        let expr = program
+            .statements
+            .into_iter()
+            .find_map(|s| match s.node {
+                Stmt::PatternDecl { expr, .. } => Some(expr),
+                _ => None,
+            })
+            .expect("a pattern declaration");
+        let pattern = compile_sase_pattern_expr(&expr, None).expect("compiles");
+        let mut engine = SaseEngine::new(pattern).with_processing_time();
+        engine.set_evaluator(Arc::new(RuntimeExprEvaluator));
+        for sensor in ["a", "b", "c"] {
+            engine.process(&reading(sensor, 20));
+        }
+        assert_eq!(engine.runs.len(), 3, "{condition}: one run per sensor");
+        let none = Fingerprint::default();
+        let taken = engine.runs.iter().filter(|r| r.fingerprint != none);
+        assert_eq!(taken.count(), if hashed { 2 } else { 0 }, "{condition}");
     }
 }
