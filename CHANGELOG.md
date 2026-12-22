@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): the browser build's class reads events as a host does
+
+`WasmEngine` runs a program as `varpulis simulate` and a host of
+`varpulis-engine` do: the same events give the same results, but for the last
+digits of a float, the sign of a zero, and calls that nest deep. The last
+digits may differ where `exp`, `log`, `log10`, `pow`, `**`, `sin`, `cos` or
+`tan` computes the float. Calls of functions nest
+[64 deep in the browser](docs/language/syntax.md#functions) and 256 in the
+command: an expression that goes deeper has no value, and a program that
+computes one as it loads is refused. A page that uses the class changes this:
+
+- Make an engine for each program: a second `load()` takes the place of the
+  first program, which used to run beside it.
+- Load a program before the first event: with none, `processEvent` and
+  `processBatch` answer
+  `{"ok":false,"outputs":[],"error":"no program is loaded"}`.
+- Read an output's `timestamp` as RFC 3339 that ends in `Z`
+  (`2026-01-01T00:00:00Z`), and the fields of its `event` by name: they come
+  in the order the program writes them, a list or an object as it is.
+- Give each event its time in one of its fields
+  ([The time of an event](docs/language/syntax.md#the-time-of-an-event)):
+  windows, joins, `.within()` and `timer()` go by it. An event without one
+  has the time at which the page gives it.
+- Call `finish()` after the last event: the time windows still open give
+  their results.
+- Match an error of `load()` or `validate()` on the text that `varpulis
+  check` prints. A program that is refused leaves the one loaded before it as
+  it was.
+- Expect `validate()` to refuse what `load()` refuses, and to give `warnings`.
+- Give `processBatch` an array of events only: with an element that is not
+  one, the program takes none of them, and `error` names the element, then
+  says what is wrong with it (`events[2]: event: ...`).
+- Match an error of `processEvent` on the same text, as in
+  `event: Missing event_type field (or a text under 'type', or an 'EventID')`.
+- Expect an event without `event_type` to be read by its `type`, or by its
+  `EventID` and its `Channel`.
+- Read an integer past the signed 64-bit ones as the text of its digits, such
+  as `"9223372036854775808"`.
+- Read the parameters of a `.from()` and a `.to()` by name in `getTopology()`:
+  the topic alone comes with its value.
+
+`losses()` gives the counters of `simulate`, and `lastPanic()` the message of
+a panic in any method. For a host, `Program` has `read_json`, `streams`,
+`graph`, `set_trace` and `take_trace`.
+
+A user of `varpulis-runtime` changes this: a `match` on `TraceEntry` takes a
+`_` arm, and a node that `program_to_graph` gives has the names of a
+connector's parameters, and the value of the topic alone.
+
+### Changed: a float `sum` or `avg` is the same on every machine
+
+A machine without AVX2 (an ARM server, the browser) adds the numbers of a
+`sum` or an `avg` in the order that one with AVX2 does. There, the last digits
+of a float `sum` or `avg` change; on a machine with AVX2, nothing does.
+
 ### Changed (breaking): a line of code is in a block above it, or is refused
 
 - The lines of a block (`fn`, `if`, `elif`, `else`, `for`, `while`, `event`,
@@ -338,8 +393,6 @@ A stream gives its host each event a `.to()` takes, as it is where that
   gives it, and `simulate` reports it.
 - A key in an `.on()` that the declared type of its source does not have gets
   a warning (W035), as one in a `.partition_by()` does.
-- In the browser build, `simulate` reads the times the events carry, and
-  `WasmEngine` dates an event when it is given.
 - `Order.timestamp` in a join, and `a.timestamp` in a sequence, are no longer
   told undeclared (W034) when the type declares its fields.
 - `examples/hvac_demo.vpl` and `examples/financial_markets.vpl` come with
@@ -2893,12 +2946,12 @@ and of `Emit::to_payload` and `Emit::to_json`.
   timers' clock to its time when later, and a timer due at or before an
   event's time fires before that event, so a replay, or one batch against
   the same events fed one by one, fires the same timers in the same places.
-  `varpulis check` and `varpulis simulate` use `EventTime`.
+  `varpulis check`, `varpulis simulate` and the browser build use
+  `EventTime`.
 - `Program::compile` without a clock still refuses a `timer()` with E102,
   whose hint says how to name one: a timer nothing calls `fire_due` for
   would compile and never fire. The editor shows the verdict of a host that
-  drives its timers (`check_sync_engine_support`); the WASM build, which has
-  no clock, refuses every `timer()` (`EngineSupport::WITHOUT_TIMERS`).
+  drives its timers (`check_sync_engine_support`).
 - A clock that jumps over several deadlines of a timer fires it once,
   stamped with the latest deadline reached, and counts the others in the new
   `LossCounters::timer_periods_skipped`. The next deadline stays on the
