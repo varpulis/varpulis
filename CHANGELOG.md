@@ -1515,11 +1515,11 @@ the snapshot. This holds for the snapshots this version writes.
 ### Changed (breaking): what ended before an event comes before it
 
 - An event moves the clock of its type, every window and absence the clocks
-  have passed closes, in time order, then the streams read the event. Last
-  completes a wait that the event itself started behind the clocks, its
+  have passed closes, in time order, then the streams read the event. Last, a
+  wait that the event itself started behind the clocks completes, its
   deadline passed already. The order is the same in every program, whatever
   its other streams are, one event at a time and in batches.
-- What a window or an absence gives so comes before the event that ended it,
+- So what a window or an absence gives comes before the event that ended it,
   for the output and for a stream that reads both. In
 
   ```vpl
@@ -1536,8 +1536,8 @@ the snapshot. This holds for the snapshots this version writes.
   the login that ends a window pairs with its count. A rule that needs the
   first login after that one asks for it: `Load as l -> Login as x -> Login
   as y`.
-- A rule that reads what a window or an absence gives and the type that ends
-  it can so give other matches, and a call can give its results in another
+- So a rule that reads what a window or an absence gives and the type that
+  ends it can give other matches, and a call can give its results in another
   order: those of the windows and absences first, then those of the event.
 - At one instant, a stream comes after those it reads, then in the order the
   program declares them: when several streams read one event, when a pass
