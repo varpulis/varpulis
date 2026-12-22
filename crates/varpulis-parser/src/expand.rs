@@ -5,6 +5,7 @@ use std::ops::Range;
 use pest::Parser;
 
 use crate::error::{ParseError, ParseResult};
+use crate::indent::{Blocks, Step};
 use crate::opaque::{lines, Kind, Line};
 use crate::pest_parser::{does_not_fit, Rule, VarpulisParser};
 use crate::source_map::{OffsetMap, SourceMap};
@@ -32,13 +33,13 @@ const MAX_EXPANSION: usize = 1_500_000;
 ///
 /// A `for VAR in START..END:` at the start of a line (or `START..=END`) is
 /// replaced by its body, copied once for each integer of the range, with the
-/// value written for each `{VAR}`. The body is the indented lines after it,
-/// up to the first line of code that is not indented, and a copy leaves out
-/// the indentation of the body's first line of code, which every line of
-/// code in it must begin with. A line that begins inside a string or a
-/// `/* */` comment is content: it is copied whole, and its code is indented
-/// as the line where the comment begins. A line that holds only a comment and
-/// is not indented as the code is, is copied whole too.
+/// value written for each `{VAR}`. The body is a block, as [`Blocks`] reads
+/// one: the lines after it that begin with the indentation of the first line
+/// of code, up to the first line of code that is not indented. A copy leaves
+/// that indentation out. A line that begins inside a string or a `/* */`
+/// comment is content: it is copied whole, and its code is indented as the
+/// line where the comment begins. A line that holds only a comment and is not
+/// indented as the code is, is copied whole too.
 ///
 /// A loop in a loop's body is expanded in its turn. A program whose loops
 /// write past the bounds, or that has a loop that cannot be expanded, is
@@ -92,7 +93,7 @@ struct Expansion<'s> {
     left: usize,
 }
 
-impl<'s> Expansion<'s> {
+impl Expansion<'_> {
     /// Expand the loops that no other loop holds in `text`, or give `None`
     /// when it has none.
     fn expand_level(&mut self, text: &str) -> ParseResult<Option<(String, OffsetMap)>> {
@@ -138,7 +139,7 @@ impl<'s> Expansion<'s> {
             let values = header
                 .values()
                 .map_err(|(message, hint)| self.refuse(at, message, hint))?;
-            let (body, after) = self.read_body(&line, &mut lines)?;
+            let (body, after) = self.read_body(&line, at, &mut lines)?;
             let wrote = out.size();
             body.copy(
                 header.var,
@@ -170,42 +171,39 @@ impl<'s> Expansion<'s> {
     }
 
     /// The body of the loop at `header`, read from the lines after it, and
-    /// the lines read past it, which hold no code.
+    /// the lines read past it, which hold no code. The loop's `for` is at
+    /// `at`.
     ///
-    /// The first line of code that is not indented ends the body, and each
-    /// line of code in it begins with the indentation of the first. A line
-    /// that begins inside a string or a comment goes with the line that
-    /// opened it, whose indentation is the one that counts. A comment that is
-    /// not indented is in the body when code of the body comes after it.
+    /// The body is the block that the loop's line opens: the first line of
+    /// code that is not indented ends it. A comment that is not indented is in
+    /// the body when code of the body comes after it.
     fn read_body<'t>(
         &self,
         header: &Line<'t>,
+        at: usize,
         lines: &mut Peekable<impl Iterator<Item = Line<'t>>>,
     ) -> ParseResult<(Body<'t>, Vec<Line<'t>>)> {
         let mut read: Vec<Line<'t>> = Vec::new();
         // How many of the lines read are in the body.
         let mut held = 0;
-        // The body's first line of code, or the one the comment before it
-        // begins.
-        let mut first: Option<Line<'t>> = None;
+        let mut blocks = Blocks::default();
+        blocks.may_open(header);
+        let mut indentation = None;
         // The last line read that is not content, which the content goes
-        // with, and whether it is not indented.
-        let mut begins = *header;
+        // with, is not indented.
         let mut at_margin = true;
         while let Some(&line) = lines.peek() {
             if !line.content {
-                begins = line;
                 at_margin = line.blanks().is_empty();
             }
-            // The first code of the line, or of the ones its comment runs on.
-            if let Some(blanks) = line.indentation {
-                if at_margin {
-                    break;
-                }
-                let first = first.get_or_insert(begins);
-                if !blanks.starts_with(first.blanks()) {
-                    return Err(self.refuse_indentation(header, first, &begins));
-                }
+            let step = blocks
+                .step(&line)
+                .map_err(|line| line.error(self.source, &self.map))?;
+            if step == Step::Opens {
+                indentation = line.indentation;
+            }
+            if line.code.is_some() && blocks.depth() == 0 {
+                break;
             }
             let follows = held == read.len();
             if line.code.is_some() || (follows && (!at_margin || line.text.is_empty())) {
@@ -230,41 +228,24 @@ impl<'s> Expansion<'s> {
                 Some(format!("close it with `{mark}`")),
             ));
         }
+        let Some(indentation) = indentation else {
+            return Err(self.refuse(
+                at,
+                "this `for` loop has no line of code in its body".to_string(),
+                Some(
+                    "the body is the lines of code after the `for` line that are indented further \
+                     than it"
+                        .to_string(),
+                ),
+            ));
+        };
         Ok((
             Body {
                 lines: read,
-                indentation: first.map_or("", |line| line.blanks()),
+                indentation,
             },
             after,
         ))
-    }
-
-    /// `line`, in the body of the loop at `header`, begins with other blanks
-    /// than the body's `first` line of code.
-    fn refuse_indentation(&self, header: &Line, first: &Line, line: &Line) -> ParseError {
-        let want = blanks_in_words(self.blanks(first));
-        let has = blanks_in_words(self.blanks(line));
-        self.refuse(
-            line.start + line.blanks().len(),
-            format!(
-                "in the body of the `for` loop on line {}, a line begins with the indentation \
-                 of the first, line {}: {want}; this one begins with {has}",
-                self.line(header.start),
-                self.line(first.start),
-            ),
-            Some(format!(
-                "indent it with {want}, then more if it needs it; a line that is not indented \
-                 is after the loop"
-            )),
-        )
-    }
-
-    /// The blanks `line`, one of the text being read, begins with in the
-    /// source: an outer loop's copy leaves out its own.
-    fn blanks(&self, line: &Line) -> &'s str {
-        let end = self.map.position(line.start + line.blanks().len());
-        let start = self.source[..end].rfind('\n').map_or(0, |n| n + 1);
-        &self.source[start..end]
     }
 
     /// The line of the source that holds `at`, a position in the text being
@@ -350,9 +331,6 @@ impl<'t> Body<'t> {
         out: &mut Output,
         limit: usize,
     ) -> Result<(), Full> {
-        if self.lines.is_empty() {
-            return Ok(());
-        }
         let pattern = format!("{{{var}}}");
         // What each copy takes of a line, so that it reads what it writes.
         let kept: Vec<&str> = self.lines.iter().map(|line| self.kept(line)).collect();
@@ -490,29 +468,6 @@ fn value_count(start: i64, end: i64) -> i128 {
 fn is_identifier(text: &str) -> bool {
     VarpulisParser::parse(Rule::identifier, text)
         .is_ok_and(|mut pairs| pairs.next().is_some_and(|pair| pair.as_str() == text))
-}
-
-/// An indentation in words: `4 spaces`, `1 tab and 2 spaces`. Of one that
-/// changes blanks many times, the first few.
-fn blanks_in_words(blanks: &str) -> String {
-    let mut words: Vec<String> = Vec::new();
-    let mut rest = blanks;
-    while let Some(blank) = rest.chars().next() {
-        if words.len() == 4 {
-            words.push("more".to_string());
-            break;
-        }
-        let after = rest.trim_start_matches(blank);
-        let n = rest[..rest.len() - after.len()].chars().count();
-        let name = match blank {
-            ' ' => "space",
-            '\t' => "tab",
-            _ => "other blank",
-        };
-        words.push(format!("{n} {name}{}", if n == 1 { "" } else { "s" }));
-        rest = after;
-    }
-    words.join(" and ")
 }
 
 #[cfg(test)]
@@ -899,7 +854,10 @@ mod tests {
         let long = format!("for i in 0..2:\n    f({})\n", "{i},".repeat(100));
         assert_eq!(refusal(&long, 1 << 10), (1, past(1 << 10)));
         // Copies of a body that writes the least.
-        assert_eq!(refusal("for i in 0..100:\n\n", 1 << 10), (1, past(1 << 10)));
+        assert_eq!(
+            refusal("for i in 0..100:\n a\n", 1 << 10),
+            (1, past(1 << 10))
+        );
     }
 
     /// The copying stops where it goes past the cap: past it by a piece at
@@ -956,23 +914,5 @@ mod tests {
                 "declaration loops nest at most 9 levels deep".to_string()
             )
         );
-    }
-
-    #[test]
-    fn an_indentation_is_told_in_words() {
-        for (blanks, words) in [
-            (" ", "1 space"),
-            ("    ", "4 spaces"),
-            ("\t", "1 tab"),
-            ("\t\t  ", "2 tabs and 2 spaces"),
-            (" \t ", "1 space and 1 tab and 1 space"),
-            ("\u{a0}\u{a0}", "2 other blanks"),
-            (
-                " \t \t  ",
-                "1 space and 1 tab and 1 space and 1 tab and more",
-            ),
-        ] {
-            assert_eq!(blanks_in_words(blanks), words);
-        }
     }
 }

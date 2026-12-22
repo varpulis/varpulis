@@ -7,95 +7,21 @@
 //! later, in folding, validation, compilation, evaluation or `Drop`; nested
 //! `for`/`while`/`fn` blocks did both. Each is generated here from 10 to a
 //! million levels: the parse must succeed or say why it refused, with the
-//! position of the construct in the caller's source, and stay fast.
+//! position of the construct in the caller's source. `call_budget.rs` counts
+//! what a refusal costs.
 
-use std::time::{Duration, Instant};
+mod deep;
 
+use deep::{constructs, emit, HEAD};
 use varpulis_core::ast::Stmt;
 use varpulis_core::types::Type;
 use varpulis_parser::{parse, ParseError};
-
-const HEAD: &str = "event Order:\n    x: float\n    c: bool\n\n";
-
-fn emit(expr: &str) -> String {
-    format!("{HEAD}stream S = Order\n    .where(x > 0.0)\n    .emit(v: {expr})\n")
-}
-
-/// Nested blocks, one space of indentation each, so the source stays
-/// quadratic only in small depths.
-fn blocks(header: &str, n: usize) -> String {
-    let mut out = format!("{HEAD}fn f() -> int:\n");
-    for depth in 1..=n {
-        out.push_str(&" ".repeat(depth));
-        out.push_str(header);
-        out.push('\n');
-    }
-    out.push_str(&" ".repeat(n + 1));
-    out.push_str("return 1\n return 1\n");
-    out
-}
-
-/// Every construct, its source at depth `n`, and the text the error must
-/// point at when it is refused (alternatives split by `|`).
-fn constructs(n: usize) -> Vec<(&'static str, String, &'static str)> {
-    let mut all = vec![
-        ("else if", emit(&format!("{}1", "if c then 1 else ".repeat(n))), "if"),
-        ("**", emit(&format!("{}2", "2 ** ".repeat(n))), "**"),
-        ("=>", emit(&format!("{}1", "a => ".repeat(n))), "=>"),
-        ("+", emit(&format!("{}x", "x + ".repeat(n))), "+"),
-        ("or", emit(&format!("{}x", "x or ".repeat(n))), "or"),
-        (
-            "== or",
-            emit(&format!("{}c", "x == 1.0 or ".repeat(n))),
-            "or|==",
-        ),
-        (".member", emit(&format!("x{}", ".a".repeat(n))), "."),
-        ("call", emit(&format!("x{}", "()".repeat(n))), "("),
-        ("index", emit(&format!("x{}", "[0]".repeat(n))), "["),
-        (
-            "where",
-            format!("{HEAD}stream S = Order as a\n    -> Order where {}x > 0.0 as b\n    .within(10s)\n    .emit(v: a.x)\n", "x + ".repeat(n)),
-            "+",
-        ),
-        (
-            "->",
-            format!("{HEAD}pattern P = {}Order within 10s\n", "Order -> ".repeat(n)),
-            "->",
-        ),
-        // A newline does not end an expression.
-        (
-            "multiline +",
-            format!("{HEAD}const k = 1\n{}", "+ 1\n".repeat(n)),
-            "+",
-        ),
-        // A timestamp's `-` belongs to it; the ones after it do not.
-        (
-            "timestamp -",
-            emit(&format!("@2026-01-01{}", "-x".repeat(n))),
-            "-",
-        ),
-    ];
-    // Blocks are quadratic in source size.
-    if n <= 3000 {
-        all.push(("for", blocks("for i in [1]:", n), "for|in|["));
-        all.push(("while", blocks("while false:", n), "while"));
-        all.push(("fn", blocks("fn g() -> int:", n), "fn|(|->|int"));
-    }
-    all
-}
 
 #[test]
 fn deep_constructs_are_refused_with_their_position() {
     for n in [10, 100, 1_000, 10_000, 100_000, 1_000_000] {
         for (name, source, at) in constructs(n) {
-            let started = Instant::now();
-            let result = parse(&source);
-            let elapsed = started.elapsed();
-            assert!(
-                elapsed < Duration::from_secs(10),
-                "{name} at {n}: {elapsed:?}"
-            );
-            let Err(error) = result else {
+            let Err(error) = parse(&source) else {
                 assert!(n <= 100, "{name} at {n} was accepted");
                 continue;
             };

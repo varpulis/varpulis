@@ -5,9 +5,12 @@ use tower_lsp::lsp_types::{
     Position,
 };
 use varpulis_core::validate::builtins::{self, ParamContext, ParamType};
+use varpulis_parser::opaque::code_only;
 
 /// Get completion items for a position in the document
 pub fn get_completions(text: &str, position: Position) -> Vec<CompletionItem> {
+    // What a comment or a string holds is neither a declaration nor a call.
+    let text = &code_only(text);
     let context = get_completion_context(text, position);
 
     match context {
@@ -1107,12 +1110,9 @@ fn collect_event_fields(text: &str, event_types: Option<&[String]>) -> Vec<(Stri
             };
             continue;
         }
-        if in_event {
-            if trimmed.is_empty()
-                || (!trimmed.starts_with(char::is_whitespace)
-                    && !line.starts_with(' ')
-                    && !line.starts_with('\t'))
-            {
+        // A line without code is in the block as well.
+        if in_event && !trimmed.is_empty() {
+            if !line.starts_with([' ', '\t']) {
                 in_event = false;
                 current_event_matches = false;
             } else if current_event_matches {
@@ -1726,6 +1726,25 @@ mod tests {
         assert!(
             !labels.contains(&"name"),
             "Should NOT suggest 'name' from event B, got: {labels:?}"
+        );
+    }
+
+    /// An event's fields are read past its comments and its blank lines, and a
+    /// comment declares nothing.
+    #[test]
+    fn test_fields_come_from_the_code() {
+        let text = "/*\nevent A:\n    old: str\n*/\nevent A: # event A:\n    # the key: str\n\n    id: str # id: int\n\nstream S = A\n    .where(";
+        let position = Position {
+            line: 10,
+            character: 11,
+        };
+        let completions = get_completions(text, position);
+        let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
+        assert!(labels.contains(&"id"), "{labels:?}");
+        assert!(!labels.contains(&"old"), "{labels:?}");
+        assert_eq!(
+            collect_event_fields(&code_only(text), None),
+            [("id".to_string(), "str".to_string())]
         );
     }
 

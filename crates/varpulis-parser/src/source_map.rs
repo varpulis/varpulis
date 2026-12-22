@@ -224,12 +224,24 @@ impl SourceMap {
     }
 
     /// A span of the final rewritten text, as a span of the original source.
+    ///
+    /// The span of a statement goes on to the next one, past the blanks and
+    /// the comments between them. That of the last statement in a copy of a
+    /// loop's body stops where the copy does: what the next copy begins with
+    /// is above the statement in the source.
     pub(crate) fn span(&self, span: Span) -> Span {
-        let start = self.position(span.start);
-        if span.end <= span.start {
-            return Span::new(start, start);
+        let (mut start, mut end) = (span.start, span.end.max(span.start));
+        if start == end {
+            let at = self.position(start);
+            return Span::new(at, at);
         }
-        let end = self.stages.iter().fold(span.end, |p, m| m.end(p));
+        for m in &self.stages {
+            if let Some((_, copy_end)) = m.pass_holding(start) {
+                end = end.min(copy_end);
+            }
+            start = m.start(start);
+            end = m.end(end);
+        }
         Span::new(start, end.max(start))
     }
 }

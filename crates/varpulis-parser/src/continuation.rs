@@ -473,6 +473,8 @@ fn could_end_before(text: &str, statement: Statement, pos: usize, last: usize) -
     let Some(prefix) = text.get(statement.start..pos) else {
         return false;
     };
+    #[cfg(test)]
+    tests::PARSED_AGAIN.set(tests::PARSED_AGAIN.get() + 1);
     VarpulisParser::parse(statement.rule, prefix)
         .ok()
         .and_then(|mut pairs| pairs.next())
@@ -503,5 +505,34 @@ impl<'s> Lines<'s> {
     fn indentation(&self, position: usize) -> &'s str {
         // The first line starts at 0: at least one line starts at or before `position`.
         self.0[self.0.partition_point(|&(start, _)| start <= position) - 1].1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use crate::pest_parser::parse_inner;
+
+    thread_local! {
+        /// How many statements this thread parsed again.
+        pub(super) static PARSED_AGAIN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Each operation of a stream can start a line with its bracket, as
+    /// `.emit as A` then `(x: 1)`, 128 times in one stream: as many as the
+    /// depth bound lets one statement hold. The statement is parsed again for
+    /// the first of them only, and not at all with those lines indented
+    /// further.
+    #[test]
+    fn a_statement_is_parsed_again_once() {
+        for (streams, indent, again) in [(4, "", 4), (16, "", 16), (16, "    ", 0)] {
+            let operations = format!(".emit as A\n{indent}(x: 1)\n").repeat(128);
+            let source = format!("stream S = T\n{operations}").repeat(streams);
+            let before = PARSED_AGAIN.get();
+            let parsed = parse_inner(&source);
+            assert!(parsed.is_ok(), "{parsed:?}");
+            assert_eq!(PARSED_AGAIN.get() - before, again, "{streams}, {indent:?}");
+        }
     }
 }

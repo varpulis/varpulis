@@ -186,8 +186,10 @@ subsets_op = { "subsets" ~ "(" ~ ")" }
 match_all_keyword = { &kw_all ~ "all" }
 followed_by_op = { "->" ~ match_all_keyword? ~ identifier ~ monotonic_op? ~ (&kw_where ~ "where" ~ filter_expr)? ~ (&kw_as ~ "as" ~ identifier)? }
 
-// Filter expression that stops before stream operation keywords
-// This prevents .emit(), .where() etc from being parsed as part of the filter
+// The condition of a source or of a step. It stops where an operator of the
+// stream starts, `.emit(` or `.where(`, on its line or on the next. Between
+// parentheses it is a whole expression, where any name after a dot is a
+// member's.
 filter_expr = { filter_or_expr }
 filter_or_expr = { filter_and_expr ~ (&kw_or ~ "or" ~ filter_and_expr)* }
 filter_and_expr = { filter_not_expr ~ (&kw_and ~ "and" ~ filter_not_expr)* }
@@ -198,14 +200,29 @@ filter_multiplicative_expr = { filter_unary_expr ~ (multiplicative_op ~ filter_u
 filter_unary_op = { "-" | "~" }
 filter_unary_expr = { filter_unary_op? ~ filter_postfix_expr }
 filter_postfix_expr = { filter_primary_expr ~ filter_postfix_suffix* }
-filter_postfix_suffix = { 
-    // Member access only if not followed by "(" (which would make it a stream op call)
-    ("." ~ (identifier | quoted_identifier) ~ !("("))
-    | optional_member_access 
-    | index_access 
-    | call_args 
+filter_postfix_suffix = {
+    // A field
+    ("." ~ (!kw_emit ~ identifier | quoted_identifier) ~ !"(")
+    // A method, whose arguments are the next suffix; or the field `emit`
+    | (!operator_start ~ "." ~ (identifier | quoted_identifier))
+    | optional_member_access
+    | index_access
+    | call_args
 }
-filter_primary_expr = { literal | identifier | quoted_identifier | "(" ~ filter_expr ~ ")" }
+filter_primary_expr = { literal | identifier | quoted_identifier | "(" ~ expr ~ ")" }
+
+// Where a `dot_op` starts: its name, then its parenthesis.
+operator_start = _{ "." ~ (operator_name ~ "(" | &kw_emit ~ "emit" ~ emit_type_cast ~ "(") }
+// The names of `dot_op`. Where one starts another, the longer comes first.
+operator_name = @{
+    ( "aggregate" | "alert" | "allowed_lateness" | "all" | "any" | "collect"
+    | "concurrent" | "context" | "distinct" | "each" | "emit" | "enrich"
+    | "filter" | "first" | "forecast" | "fork" | "having" | "limit" | "log"
+    | "longest" | "map" | "not" | "on_error" | "on" | "order_by"
+    | "partition_by" | "pattern" | "print" | "process" | "score" | "select"
+    | "stam" | "stnm" | "strict" | "subsets" | "tap" | "to"
+    | "trend_aggregate" | "watermark" | "where" | "window" | "within" ) ~ !IDENT_CHAR
+}
 
 context_op = { "context" ~ "(" ~ identifier ~ ")" }
 where_op = { "where" ~ "(" ~ expr ~ ")" }
@@ -368,7 +385,7 @@ sase_alias_clause = { &kw_as ~ "as" ~ identifier }
 // ============================================================================
 
 event_decl = { &kw_event ~ "event" ~ identifier ~ (&kw_extends ~ "extends" ~ identifier)? ~ ":" ~ (INDENT ~ field+ ~ DEDENT | field+) }
-field = { identifier ~ ":" ~ type_expr ~ "?"? }
+field = { identifier ~ ":" ~ type_expr }
 
 // ============================================================================
 // Type Declaration
@@ -378,25 +395,20 @@ type_decl = { &kw_type ~ "type" ~ identifier ~ ("=" ~ type_expr | ":" ~ (INDENT 
 
 type_annotation = { ":" ~ type_expr }
 
-// Each level of a type is read once: `optional_type` tries only the types no
-// alternative before it reads. A `?` after an array, a map or a stream is
-// read by `field`, and nowhere else.
+// A type, then a `?` when its value may be null. The mark is read after the
+// type, whatever the type is, so each level of it is read once; the parser
+// refuses a second one.
 type_expr = {
-    array_type
-    | map_type
-    | tuple_type
-    | stream_type
-    | optional_type
-    | primitive_type
-    | named_type
+    (array_type | map_type | tuple_type | stream_type | primitive_type | named_type)
+    ~ (&"?" ~ optional_mark)*
 }
+optional_mark = { "?" }
 
 primitive_type = { (&kw_int ~ "int") | (&kw_float ~ "float") | (&kw_bool ~ "bool") | (&kw_str ~ "str") | (&kw_timestamp ~ "timestamp") | (&kw_duration ~ "duration") }
 array_type = { "[" ~ type_expr ~ "]" }
 map_type = { "{" ~ type_expr ~ ":" ~ type_expr ~ "}" }
 tuple_type = { "(" ~ type_expr ~ ("," ~ type_expr)+ ~ ")" }
 stream_type = { "Stream" ~ "<" ~ type_expr ~ ">" }
-optional_type = { (primitive_type | named_type) ~ "?" }
 named_type = { identifier }
 
 // ============================================================================

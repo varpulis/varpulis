@@ -97,6 +97,7 @@ let record: (str, int, bool) = ("alice", 30, true)
 
 ```varpulis
 let maybe_value: int? = null
+let maybe_values: [int]? = null   # any type takes a `?`, once
 let definitely: int = 42
 
 # Coalesce operator
@@ -308,8 +309,19 @@ items.filter(i => i.active).map(i => i.name).join(", ")
 ```
 
 In the `where` of a step (`-> B where ...`) or of a source (`A where ...`),
-a method call is refused when the program loads: write the function there,
-`log(a.v)`, not `a.v.log()`. A `.log()` at the end of such a condition, on
-its line, glued or after a space, was read as the operator that logs the
-stream, and the condition lost its call. On a line of its own, `.log()` is
-that operator.
+a method call reads as in `.where()`:
+
+```varpulis
+stream AdminAfterFailure = LoginFailed as f
+    -> LoginOk where user.starts_with("adm") as ok
+    .within(5m)
+    .emit(user: ok.user)
+```
+
+Such a condition ends where an operator of the stream starts, on its line or
+on the next. A name that is also an operator's, such as `log`, `first` or
+`filter`, is the operator's there: write the function, `log(a.v)`, or put the
+condition between parentheses, `(a.v.log() > 1)`. A `.log()` without an
+argument on the line of the condition is refused; on a line of its own, it is
+the operator that logs the stream. A name that is neither a built-in
+function's nor an operator's is refused too.

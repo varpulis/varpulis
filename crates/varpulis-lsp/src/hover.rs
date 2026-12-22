@@ -7,10 +7,12 @@
 //! `now()`, an event declared with braces, a function body in braces).
 
 use tower_lsp::lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position};
+use varpulis_parser::opaque::code_only;
 
-/// Get hover documentation for a position in the document
+/// Get hover documentation for a position in the document: none for a word in
+/// a comment or in a string.
 pub fn get_hover(text: &str, position: Position) -> Option<Hover> {
-    let word = get_word_at_position(text, position)?;
+    let word = get_word_at_position(&code_only(text), position)?;
 
     let docs = get_documentation(&word)?;
 
@@ -974,6 +976,18 @@ mod tests {
             },
         );
         assert!(hover.is_some());
+    }
+
+    /// A word in a comment, in a string or in a name between backticks is no
+    /// word of the language.
+    #[test]
+    fn a_word_that_is_no_code_has_no_hover() {
+        let text = "stream /* stream */ S = E # stream\n    .emit(x: \"stream\", y: `stream`)\n";
+        let hovered = |line, character| get_hover(text, Position { line, character }).is_some();
+        assert!(hovered(0, 2));
+        for (line, character) in [(0, 12), (0, 30), (1, 16), (1, 28)] {
+            assert!(!hovered(line, character), "{line}, {character}");
+        }
     }
 
     /// The ```vpl blocks of a hover text.

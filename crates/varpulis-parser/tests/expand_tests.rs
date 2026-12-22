@@ -257,11 +257,9 @@ fn a_body_line_that_does_not_begin_as_the_first_does_is_refused() {
         (
             4,
             5,
-            "in the body of the `for` loop on line 2, a line begins with the indentation of the \
-             first, line 3: 8 spaces; this one begins with 4 spaces"
-                .to_string(),
-            "indent it with 8 spaces, then more if it needs it; a line that is not indented is \
-             after the loop"
+            "the indentation of this line, 4 spaces, is that of no block above it".to_string(),
+            "indent it with 8 spaces to be in the block of the `for` on line 2, or not at all to \
+             be after it"
                 .to_string()
         )
     );
@@ -277,14 +275,18 @@ fn a_body_line_that_does_not_begin_as_the_first_does_is_refused() {
         ("  \t", "  ", "2 spaces and 1 tab", "2 spaces"),
     ] {
         let source = format!("for i in 0..2:\n{first}let a{{i}} = 1\n{other}let b{{i}} = 2\n");
-        let (line, column, message, _) = refusal(&source);
-        assert_eq!((line, column), (3, 1 + other.len()), "{source:?}");
         assert_eq!(
-            message,
-            format!(
-                "in the body of the `for` loop on line 1, a line begins with the indentation of \
-                 the first, line 2: {want}; this one begins with {has}"
-            )
+            refusal(&source),
+            (
+                3,
+                1 + other.len(),
+                format!("the indentation of this line, {has}, is that of no block above it"),
+                format!(
+                    "indent it with {want} to be in the block of the `for` on line 1, or not at \
+                     all to be after it"
+                )
+            ),
+            "{source:?}"
         );
     }
     // It is refused whatever the loop writes, nothing included.
@@ -292,6 +294,42 @@ fn a_body_line_that_does_not_begin_as_the_first_does_is_refused() {
     // With `\r\n` line ends as well.
     let source = "for i in 0..2:\r\n    let a{i} = 1\r\n  let b{i} = 2\r\n";
     assert_eq!(refusal(source).0, 3);
+}
+
+/// A loop writes nothing when no line of code is under it, whatever its range,
+/// and is refused at its `for`.
+#[test]
+fn a_loop_without_a_line_of_code_in_its_body_is_refused() {
+    for (source, line, column) in [
+        ("for i in 0..2:\n", 1, 1),
+        ("for i in 0..2:", 1, 1),
+        ("for i in 0..0:\n\ncontext a\n", 1, 1),
+        (
+            "let a = 1\nfor i in 0..2: # the body\n    # note\ncontext a\n",
+            2,
+            1,
+        ),
+        ("for i in 0..2:\n    /* a\n */\n", 1, 1),
+        ("/* a */ for i in 0..2:\ncontext a{i}\n", 1, 9),
+        (
+            "for i in 0..2:\n    context a{i}\n    for j in 0..2:\n    context b{i}\n",
+            3,
+            5,
+        ),
+    ] {
+        assert_eq!(
+            refusal(source),
+            (
+                line,
+                column,
+                "this `for` loop has no line of code in its body".to_string(),
+                "the body is the lines of code after the `for` line that are indented further \
+                 than it"
+                    .to_string()
+            ),
+            "{source:?}"
+        );
+    }
 }
 
 /// The lines of a loop in a loop's body are told as the source has them:
@@ -305,12 +343,16 @@ fn a_nested_loops_body_is_read_as_any_other() {
          context a10\ncontext b10\ncontext a11\ncontext b11\ncontext c1\n"
     );
     let source = "let a = 1\nfor i in 0..2:\n    for j in 0..2:\n        context a{i}{j}\n      context b{i}{j}\n";
-    let (line, column, message, _) = refusal(source);
-    assert_eq!((line, column), (5, 7));
     assert_eq!(
-        message,
-        "in the body of the `for` loop on line 3, a line begins with the indentation of the \
-         first, line 4: 8 spaces; this one begins with 6 spaces"
+        refusal(source),
+        (
+            5,
+            7,
+            "the indentation of this line, 6 spaces, is that of no block above it".to_string(),
+            "indent it with 8 spaces to be in the block of the `for` on line 3, or with 4 spaces \
+             to be after it"
+                .to_string()
+        )
     );
 }
 
@@ -408,37 +450,29 @@ fn code_after_a_comment_is_indented_as_the_comment() {
             }
         }
         // The comment is indented less than the body, or with other blanks.
-        for (source, first, line, has) in [
+        for (source, has) in [
             (
                 "for i in 0..2:\n    context c{i}\n  /* a~*/ context d{i}\n",
-                2,
-                3,
                 "2 spaces",
             ),
             (
                 "for i in 0..2:\n    /* a */ context c{i}\n\t/* b~*/ context d{i}\n",
-                2,
-                3,
                 "1 tab",
             ),
         ] {
             for line_end in ["", "\n", "\r\n"] {
                 let source = program(source, line_end);
-                let (at_line, column, message, _) = refusal(&source);
+                let (line, column, message, _) = refusal(&source);
                 // At the comment.
                 assert_eq!(
-                    (at_line, column),
+                    (line, column),
                     diagnostic_position(&source, source.rfind("/*").unwrap()),
                     "{message}"
                 );
-                assert_eq!(at_line, line, "{message}");
+                assert_eq!(line, 3, "{message}");
                 assert_eq!(
                     message,
-                    format!(
-                        "in the body of the `for` loop on line 1, a line begins with the \
-                         indentation of the first, line {first}: 4 spaces; this one begins with \
-                         {has}"
-                    )
+                    format!("the indentation of this line, {has}, is that of no block above it")
                 );
             }
         }

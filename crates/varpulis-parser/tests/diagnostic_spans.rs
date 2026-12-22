@@ -275,6 +275,15 @@ fn block_spans_end_at_their_last_code() {
     let src = "event E:\n    a: int \u{a0}\t\u{b}\u{3000}\nstream S = E\n";
     assert_eq!(statement_texts(src)[0], "event E:\n    a: int");
 
+    // The last code may go on after a comment or a string over lines.
+    for block in [
+        "fn f() -> int:\n    return 1 /* c\n */ + 2",
+        "fn f() -> str:\n    return \"a\n b\"",
+    ] {
+        let src = format!("{block}  \n\n# c\nstream S = E\n");
+        assert_eq!(statement_texts(&src)[0], block);
+    }
+
     // Nested blocks closing on the same line, and blocks closed by the end
     // of the file.
     let src = "fn f(x: int) -> int:\n    if x > 1:\n        return x\n\n    # done\n\nfn g() -> str:\n    return \"#\" # tail\n\n# end\n";
@@ -334,4 +343,39 @@ fn a_statement_of_a_loops_body_ends_where_the_body_has_its_end() {
     let body = "fn f{i}() -> int:\n        return {i}";
     let src = format!("for i in 0..2:\n    {body}  # c\n");
     assert_eq!(statement_texts(&src), [body; 2]);
+}
+
+/// The last statement of a copy stops where the copy does, whatever the next
+/// one begins with, so every copy of a statement is the same text of the body.
+#[test]
+fn the_last_statement_of_a_copy_stops_where_the_copy_does() {
+    for first in [
+        "",
+        "# note\n",
+        "  \n",
+        "    /* a\n b */\n",
+        "  # note\n\n\t# more\n",
+    ] {
+        let body = |from: &str| {
+            format!(
+                "for i in {from}:\n{first}    stream S{{i}} = E\n    stream T{{i}} = E\nstream U = E\n"
+            )
+        };
+        let (once, thrice) = (body("0..1"), body("0..3"));
+        let [s, t, u] = statement_texts(&once)[..] else {
+            panic!("{once}");
+        };
+        assert_eq!(t.trim_end(), "stream T{i} = E", "{first:?}");
+        assert_eq!(statement_texts(&thrice), [s, t, s, t, s, t, u], "{first:?}");
+
+        // In a loop in a loop's body too.
+        let nest = format!(
+            "for i in 0..2:\n{first}    for j in 0..2:\n{first}        stream S{{i}}{{j}} = E\n    \
+             stream T{{i}} = E\n"
+        );
+        let texts = statement_texts(&nest);
+        assert_eq!(texts[0].trim_end(), "stream S{i}{j} = E", "{first:?}");
+        assert_eq!(texts[2].trim_end(), "stream T{i} = E", "{first:?}");
+        assert_eq!(texts, [&texts[..3], &texts[..3]].concat(), "{first:?}");
+    }
 }
