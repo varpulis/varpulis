@@ -137,6 +137,9 @@ pub enum LogicalOp {
     Within(Expr),
     /// Trend aggregation: `.trend_aggregate(...)`
     TrendAggregate(Vec<TrendAggItem>),
+    /// `.forecast(...)`, which the engine refuses at load (E090) until it is
+    /// rewritten
+    Forecast,
     /// External enrichment: `.enrich(...)`
     Enrich(EnrichSpec),
     /// Deduplication: `.distinct(expr?)`
@@ -354,6 +357,7 @@ fn describe_op(op: &LogicalOp) -> String {
         LogicalOp::Not(clause) => format!("Not({})", clause.event_type),
         LogicalOp::Within(_) => "Within".to_string(),
         LogicalOp::TrendAggregate(items) => format!("TrendAggregate({} fields)", items.len()),
+        LogicalOp::Forecast => "Forecast".to_string(),
         LogicalOp::Enrich(spec) => format!("Enrich({})", spec.connector_name),
         LogicalOp::Distinct(_) => "Distinct".to_string(),
         LogicalOp::Limit(_) => "Limit".to_string(),

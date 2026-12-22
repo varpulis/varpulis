@@ -25,10 +25,10 @@ Varpulis 0.11.0 and older load it. A forecast there counts the types of the
 events and not the conditions of the steps: do not act on one.
 
 A user of the crates changes this: the crate `varpulis-pst` is gone, and with
-it `varpulis_runtime::pst`, `ast::ForecastSpec`, `plan::LogicalOp::Forecast`
-and `validate::builtins::FORECAST_BUILTIN_VARS` of `varpulis-core`, and
+it `varpulis_runtime::pst`, `ast::ForecastSpec` and
+`validate::builtins::FORECAST_BUILTIN_VARS` of `varpulis-core`, and
 `RunSnapshot` and `SaseEngine::active_run_snapshots` of `varpulis-sase`.
-`ast::StreamOp::Forecast` holds no arguments.
+`ast::StreamOp::Forecast` and `plan::LogicalOp::Forecast` hold no arguments.
 
 ### Removed (breaking): the columnar path, and what nothing calls
 
