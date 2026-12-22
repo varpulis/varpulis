@@ -106,18 +106,23 @@ pub fn simulate(vpl: &str, events: &str) -> String {
     json(&simulate::run(vpl, events))
 }
 
-/// The last panic's message, kept by [`simulate`]'s panic hook: in
+/// The last panic's message, kept by the hook of [`capture_panics`]: in
 /// WebAssembly a panic aborts as a bare `unreachable` trap, and this is what
 /// the page can say about it instead.
 static LAST_PANIC: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+/// Keep the message of a panic from now on, and report it as it was. Called
+/// by [`simulate`] and by the constructor of [`WasmEngine`], through which a
+/// page comes to every method.
 fn capture_panics() {
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
-        std::panic::set_hook(Box::new(|info| {
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
             if let Ok(mut last) = LAST_PANIC.lock() {
                 *last = info.to_string();
             }
+            report(info);
         }));
     });
 }
@@ -136,6 +141,9 @@ pub fn last_panic() -> String {
 pub struct WasmEngine {
     /// The program loaded, with all that it holds.
     program: Option<Program>,
+    /// The events cut to the limits of an event in the arrays the program
+    /// took none of. It counts an event as it reads it.
+    cut_in_refused: u64,
     /// What `setTrace` said: it stands for the programs loaded after it too.
     trace: bool,
 }
@@ -204,6 +212,7 @@ impl WasmEngine {
     /// An engine with no program.
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
+        capture_panics();
         Self::default()
     }
 
@@ -222,6 +231,7 @@ impl WasmEngine {
         match compile(vpl) {
             Ok(mut program) => {
                 program.set_trace(self.trace);
+                self.cut_in_refused = 0;
                 let program = self.program.insert(program);
                 json(&Checked {
                     ok: true,
@@ -267,19 +277,26 @@ impl WasmEngine {
     /// from 0) and what is wrong with it.
     #[wasm_bindgen(js_name = "processBatch")]
     pub fn process_batch(&mut self, events_json: &str) -> String {
-        self.outputs(|program| {
+        let mut cut_in_refused = 0;
+        let answer = self.outputs(|program| {
             // Each element as it is written: the program reads it as it reads
             // an event that comes alone.
             let elements: Vec<&RawValue> = serde_json::from_str(events_json)
                 .map_err(|e| format!("Invalid JSON array: {e}"))?;
+            let cut = program.losses().inputs_cut;
             let events: Result<Vec<_>, _> = (elements.iter().enumerate())
                 .map(|(i, element)| {
                     let event = program.read_json(element.get().as_bytes());
                     event.map_err(|e| format!("events[{i}]: {e}"))
                 })
                 .collect();
+            if events.is_err() {
+                cut_in_refused = program.losses().inputs_cut - cut;
+            }
             program.feed_batch(events?).map_err(|e| e.to_string())
-        })
+        });
+        self.cut_in_refused += cut_in_refused;
+        answer
     }
 
     /// End the input, as at the end of the file that `varpulis simulate`
@@ -296,14 +313,19 @@ impl WasmEngine {
     }
 
     /// What the program let go of without an error since it was loaded, as
-    /// JSON: every counter of `simulate`'s `losses`, zeros included.
+    /// JSON: every counter of `simulate`'s `losses`, zeros included. An array
+    /// that `processBatch` refuses counts nothing.
     pub fn losses(&self) -> String {
         let losses = self.program.as_ref().map(Program::losses);
-        json(&simulate::Losses::from(losses.unwrap_or_default()))
+        let mut losses = losses.unwrap_or_default();
+        losses.inputs_cut -= self.cut_in_refused;
+        json(&simulate::Losses::from(losses))
     }
 
     /// The program's streams and their operators as a graph, in JSON:
-    /// `{ nodes, edges }`, both empty when no program is loaded.
+    /// `{ nodes, edges }`, both empty when no program is loaded. The
+    /// parameters of a `.from()` and a `.to()` are there by name, and the
+    /// topic alone with its value.
     #[wasm_bindgen(js_name = "getTopology")]
     pub fn get_topology(&self) -> String {
         let graph = self.program.as_ref().map(Program::graph).transpose();

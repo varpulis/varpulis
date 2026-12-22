@@ -414,7 +414,9 @@ impl Program {
 
     /// The program as a graph, for a host that draws it: a node for the
     /// source and for each operator of each stream, in the order written, and
-    /// an edge from each to the one after it.
+    /// an edge from each to the one after it. The parameters of a `.from()`
+    /// and a `.to()` are there by name, and the topic alone with its value:
+    /// what is secret in them is not drawn.
     pub fn graph(&self) -> Result<PipelineGraph, Error> {
         parse(&self.source_text).map(|program| program_to_graph(&program))
     }

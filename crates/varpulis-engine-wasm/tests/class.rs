@@ -333,6 +333,29 @@ fn losses_count_what_was_left_out() {
     assert_eq!(read(&engine.losses()), none, "a new program");
 }
 
+/// An array that is refused counts nothing: what a limit cuts from an event
+/// counts when the program takes the event.
+#[test]
+fn a_refused_array_counts_no_loss() {
+    let vpl = "stream S = A\n    .emit(v: v)\n";
+    let list = vec!["1"; limits::MAX_ARRAY_ELEMENTS + 1].join(",");
+    let cut = format!(r#"{{"event_type": "A", "v": 1, "l": [{list}]}}"#);
+    let refused = format!(r#"[{cut}, {{"v": 2}}]"#);
+    let mended = format!(r#"[{cut}, {{"event_type": "A", "v": 2}}]"#);
+    let mut engine = loaded(vpl);
+    let mut lost = |given: &str, ok: bool| {
+        assert_eq!(read(&engine.process_batch(given))["ok"], ok);
+        read(&engine.losses())["inputs_cut"].clone()
+    };
+    assert_eq!(lost(&refused, false), 0);
+    assert_eq!(lost(&mended, true), 1);
+    assert_eq!(lost(&refused, false), 1);
+    assert_eq!(lost(&mended, true), 2);
+    engine.load(vpl);
+    outputs(&engine.process_event(&cut));
+    assert_eq!(read(&engine.losses())["inputs_cut"], 1, "a new program");
+}
+
 /// A page reads every counter of the engine by its name, but two that stay
 /// at 0 for it: it gives an event no time but the one the event carries, and
 /// no stream starts over.

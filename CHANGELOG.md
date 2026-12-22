@@ -45,9 +45,16 @@ computes one as it loads is refused. A page that uses the class changes this:
   `EventID` and its `Channel`.
 - Read an integer past the signed 64-bit ones as the text of its digits, such
   as `"9223372036854775808"`.
+- Read the parameters of a `.from()` and a `.to()` by name in `getTopology()`:
+  the topic alone comes with its value.
 
-`losses()` gives the counters of `simulate`. For a host, `Program` has
-`read_json`, `streams`, `graph`, `set_trace` and `take_trace`.
+`losses()` gives the counters of `simulate`, and `lastPanic()` the message of
+a panic in any method. For a host, `Program` has `read_json`, `streams`,
+`graph`, `set_trace` and `take_trace`.
+
+A user of `varpulis-runtime` changes this: a `match` on `TraceEntry` takes a
+`_` arm, and a node that `program_to_graph` gives has the names of a
+connector's parameters, and the value of the topic alone.
 
 ### Changed: a float `sum` or `avg` is the same on every machine
 
