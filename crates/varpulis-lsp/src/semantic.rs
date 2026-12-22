@@ -4,6 +4,7 @@ use tower_lsp::lsp_types::{
     Location, Position, Range, SemanticToken, SemanticTokenModifier, SemanticTokenType,
     SemanticTokensLegend, SymbolInformation, SymbolKind, Url,
 };
+use varpulis_parser::opaque::{lines, opaque_at, Kind, Opaque};
 
 /// Semantic token types used by the LSP
 pub static SEMANTIC_TOKEN_TYPES: std::sync::LazyLock<Vec<SemanticTokenType>> =
@@ -47,101 +48,69 @@ const TOKEN_COMMENT: u32 = 7;
 const TOKEN_CLASS: u32 = 8;
 
 /// Get semantic tokens for a document
+///
+/// A comment, a string and a name between backticks are read whole, and give a
+/// token on each line they are on.
 pub fn get_semantic_tokens(text: &str) -> Vec<SemanticToken> {
     let mut tokens = Vec::new();
     let mut prev_line = 0u32;
     let mut prev_char = 0u32;
+    // The string or the comment the line begins inside.
+    let mut open: Option<Opaque> = None;
 
-    for (line_num, line) in text.lines().enumerate() {
+    for (line_num, line) in lines(text).enumerate() {
         let line_num = line_num as u32;
-
-        // Build char indices for safe slicing
-        let char_indices: Vec<(usize, char)> = line.char_indices().collect();
-        let mut char_pos = 0usize; // Position in char_indices
-
-        // Handle comments - find the character position of #
-        if let Some(comment_char_pos) = char_indices.iter().position(|(_, c)| *c == '#') {
-            let _comment_byte_start = char_indices[comment_char_pos].0;
-            let comment_char_len = char_indices.len() - comment_char_pos;
-
-            let delta_line = line_num - prev_line;
-            let delta_start = if delta_line == 0 {
-                comment_char_pos as u32 - prev_char
-            } else {
-                comment_char_pos as u32
-            };
-
-            tokens.push(SemanticToken {
-                delta_line,
-                delta_start,
-                length: comment_char_len as u32,
-                token_type: TOKEN_COMMENT,
-                token_modifiers_bitset: 0,
-            });
-
-            prev_line = line_num;
-            prev_char = comment_char_pos as u32;
-
-            // Skip the rest of the line (it's a comment)
-            continue;
-        }
-
-        // Tokenize the line using character positions
+        let line_end = line.start + line.text.len();
+        let mut at = line.start;
+        let mut char_pos = 0u32;
         let mut prev_was_dot = false;
-        while char_pos < char_indices.len() {
-            let (byte_offset, current_char) = char_indices[char_pos];
 
-            // Skip whitespace
-            if current_char.is_whitespace() {
+        while at < line_end {
+            let rest = &text[at..line_end];
+            let matched = match open.take().or_else(|| opaque_at(text, at)) {
+                Some(whole) => {
+                    let token_type = match whole.kind {
+                        Kind::Comment => TOKEN_COMMENT,
+                        Kind::String => TOKEN_STRING,
+                        Kind::Name => TOKEN_VARIABLE,
+                    };
+                    Some((whole.end.min(line_end) - at, token_type))
+                }
+                None if rest.starts_with(char::is_whitespace) => None,
+                None => match_token_ctx(rest, prev_was_dot),
+            };
+            let Some((byte_len, token_type)) = matched else {
+                // A dot tells a stream's operation from a name, but in `..`;
+                // blanks between the two do not count.
+                let current_char = rest.chars().next().unwrap_or(' ');
+                if !current_char.is_whitespace() {
+                    prev_was_dot = current_char == '.';
+                }
+                at += current_char.len_utf8();
                 char_pos += 1;
                 continue;
-            }
+            };
+            prev_was_dot = false;
 
-            // Track dots for context-aware tokenization
-            if current_char == '.' {
-                // Check for .. or ..= range operators
-                let next = char_indices.get(char_pos + 1).map(|(_, c)| *c);
-                if next == Some('.') {
-                    prev_was_dot = false;
+            let char_len = rest[..byte_len].chars().count() as u32;
+            let delta_line = line_num - prev_line;
+            tokens.push(SemanticToken {
+                delta_line,
+                delta_start: if delta_line == 0 {
+                    char_pos - prev_char
                 } else {
-                    prev_was_dot = true;
-                    char_pos += 1;
-                    continue;
-                }
-            }
-
-            // Get remaining string safely from byte offset
-            let remaining = &line[byte_offset..];
-
-            // Try to match patterns
-            if let Some((byte_len, token_type)) = match_token_ctx(remaining, prev_was_dot) {
-                prev_was_dot = false;
-                // Calculate character length from byte length
-                let char_len = remaining[..byte_len].chars().count();
-
-                let delta_line = line_num - prev_line;
-                let delta_start = if delta_line == 0 {
-                    char_pos as u32 - prev_char
-                } else {
-                    char_pos as u32
-                };
-
-                tokens.push(SemanticToken {
-                    delta_line,
-                    delta_start,
-                    length: char_len as u32,
-                    token_type,
-                    token_modifiers_bitset: 0,
-                });
-
-                prev_line = line_num;
-                prev_char = char_pos as u32;
-                char_pos += char_len;
-            } else {
-                prev_was_dot = false;
-                char_pos += 1;
-            }
+                    char_pos
+                },
+                length: char_len,
+                token_type,
+                token_modifiers_bitset: 0,
+            });
+            prev_line = line_num;
+            prev_char = char_pos;
+            at += byte_len;
+            char_pos += char_len;
         }
+        open = line.open;
     }
 
     tokens
@@ -342,25 +311,6 @@ fn match_token_ctx(s: &str, after_dot: bool) -> Option<(usize, u32)> {
         }
     }
 
-    // A backticked field name (`cs-uri-query`) is a variable, backticks included
-    if let Some(rest) = s.strip_prefix('`') {
-        if let Some(end) = rest.find(['`', '\n']) {
-            if rest.as_bytes()[end] == b'`' {
-                return Some((end + 2, TOKEN_VARIABLE));
-            }
-        }
-    }
-
-    // Strings
-    if let Some(rest) = s.strip_prefix('"') {
-        let end = rest.find('"').map_or(s.len(), |i| i + 2);
-        return Some((end, TOKEN_STRING));
-    }
-    if let Some(rest) = s.strip_prefix('\'') {
-        let end = rest.find('\'').map_or(s.len(), |i| i + 2);
-        return Some((end, TOKEN_STRING));
-    }
-
     // Numbers (including durations)
     if s.starts_with(|c: char| c.is_ascii_digit()) {
         let mut len = 0;
@@ -456,8 +406,14 @@ pub fn get_document_symbols(text: &str) -> Vec<SymbolInformation> {
     // Create a dummy URI - the actual URI will be provided by the caller
     let uri = Url::parse("file:///dummy").unwrap();
 
-    for (line_num, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
+    for (line_num, line) in lines(text).enumerate() {
+        // A line that goes on with a string or with the code above begins no
+        // declaration.
+        if line.indentation.is_none() {
+            continue;
+        }
+        let trimmed = line.code_text();
+        let line = line.text;
 
         // Stream declarations
         if trimmed.starts_with("stream ") {
@@ -697,5 +653,81 @@ fn process(x: int) -> int { x * 2 }
 "#;
         let symbols = get_document_symbols(text);
         assert_eq!(symbols.len(), 4);
+    }
+
+    /// The text of each token and its type, line ends apart.
+    fn coloured(text: &str) -> Vec<(String, u32)> {
+        let lines: Vec<Vec<char>> = text.lines().map(|l| l.chars().collect()).collect();
+        let (mut line, mut start) = (0, 0);
+        get_semantic_tokens(text)
+            .iter()
+            .map(|token| {
+                if token.delta_line > 0 {
+                    start = 0;
+                }
+                line += token.delta_line as usize;
+                start += token.delta_start as usize;
+                let text = lines[line][start..start + token.length as usize].iter();
+                (text.collect(), token.token_type)
+            })
+            .collect()
+    }
+
+    fn token(text: &str, token_type: u32) -> (String, u32) {
+        (text.to_string(), token_type)
+    }
+
+    /// The code before a comment has its colours, and a `#` in a string or in a
+    /// name between backticks begins none.
+    #[test]
+    fn a_comment_is_coloured_from_where_it_begins() {
+        assert_eq!(
+            coloured("let a = \"#1 \\\" é\" # b\nlet c = `d#e`\n"),
+            [
+                token("let", TOKEN_KEYWORD),
+                token("a", TOKEN_VARIABLE),
+                token("\"#1 \\\" é\"", TOKEN_STRING),
+                token("# b", TOKEN_COMMENT),
+                token("let", TOKEN_KEYWORD),
+                token("c", TOKEN_VARIABLE),
+                token("`d#e`", TOKEN_VARIABLE),
+            ]
+        );
+    }
+
+    /// A comment and a string over lines have a token on each, with either line
+    /// end.
+    #[test]
+    fn what_goes_on_over_lines_is_coloured_on_each() {
+        for end in ["\n", "\r\n"] {
+            let text = ["/* let a", "", "stream */ let b = 'x", "let c", "' # d"].join(end);
+            assert_eq!(
+                coloured(&text),
+                [
+                    token("/* let a", TOKEN_COMMENT),
+                    token("stream */", TOKEN_COMMENT),
+                    token("let", TOKEN_KEYWORD),
+                    token("b", TOKEN_VARIABLE),
+                    token("'x", TOKEN_STRING),
+                    token("let c", TOKEN_STRING),
+                    token("'", TOKEN_STRING),
+                    token("# d", TOKEN_COMMENT),
+                ],
+                "{text:?}"
+            );
+        }
+    }
+
+    /// A line in a comment or in a string is no declaration; one after a comment
+    /// is.
+    #[test]
+    fn the_outline_lists_the_declarations_of_the_code() {
+        let text = "/*\nstream A = B\n*/ event C:\n    # event D:\n    x: str\n\
+                    let e = \"\nstream F = G\n\"\n/* note */ stream H = C\n";
+        let names: Vec<String> = get_document_symbols(text)
+            .into_iter()
+            .map(|symbol| symbol.name)
+            .collect();
+        assert_eq!(names, ["C", "e", "H"]);
     }
 }
