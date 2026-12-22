@@ -23,9 +23,9 @@
 
 use super::calls::{self, At, Use};
 use super::shapes::{Reads, Shapes};
-use super::{args, given, Severity, Validator};
+use super::{args, called, given, Severity, Validator};
 use crate::ast::{
-    Arg, BinOp, Expr, FollowedByClause, Program, SelectItem, Stmt, StreamOp, StreamSource, UnaryOp,
+    Arg, BinOp, Expr, FollowedByClause, Program, SelectItem, Stmt, StreamOp, UnaryOp,
 };
 use crate::span::Span;
 use crate::{arith, Value};
@@ -40,39 +40,44 @@ const COMPARED_WITH_NULL: &str = "E064";
 /// The checks of every expression of `program`.
 pub(super) fn check_program(v: &mut Validator, program: &Program) {
     let shapes = Shapes::of(program, &v.declared);
+    let called = called::for_events(program, &shapes);
+    // A statement of the program is read for no event, and a function may be
+    // called for any: what a name of theirs holds is not looked at, but in
+    // the body of a function called for the matches of a join.
+    let anywhere = Reads::anywhere();
+    let at = At::of(&anywhere);
     for stmt in &program.statements {
-        if let Stmt::StreamDecl {
-            source: StreamSource::Join(clauses),
-            ops,
-            ..
-        } = &stmt.node
-        {
-            v.join_keys = super::join::keys_by_name(program, clauses, ops);
+        match &stmt.node {
+            Stmt::FnDecl {
+                name, params, body, ..
+            } if called.contains_key(name.as_str()) => {
+                let names = at.names(called::bound(params, body).into_iter());
+                let at = at.called_for(&called[name.as_str()]);
+                block(v, &shapes, body, at.binding(&names));
+            }
+            node => statement(v, &shapes, node, stmt.span, at),
         }
-        statement(v, &shapes, &stmt.node, stmt.span);
-        v.join_keys.clear();
     }
 }
 
-fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
-    // A function is called for any event, and a statement of the program
-    // for none: what a name of theirs holds is not looked at.
-    let anywhere = Reads::anywhere();
-    let at = At::of(&anywhere);
+/// The checks of `stmt`, whose expressions are read where `at` says, but for
+/// those of a stream or a pattern.
+fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span, at: At<'_, '_>) {
+    let given = |name| at.using(Use::Given(name));
     match stmt {
         Stmt::VarDecl { value, .. }
         | Stmt::ConstDecl { value, .. }
         | Stmt::Assignment { value, .. }
         | Stmt::Expr(value)
-        | Stmt::Return(Some(value)) => expr(v, value, at, span),
-        Stmt::FnDecl { body, .. } => block(v, shapes, body),
+        | Stmt::Return(Some(value)) => expr(v, value, given(None), span),
+        Stmt::FnDecl { body, .. } => block(v, shapes, body, at),
         Stmt::While { cond, body } => {
             expr(v, cond, at, span);
-            block(v, shapes, body);
+            block(v, shapes, body, at);
         }
         Stmt::For { iter, body, .. } => {
             expr(v, iter, at, span);
-            block(v, shapes, body);
+            block(v, shapes, body, at);
         }
         Stmt::If {
             cond,
@@ -84,17 +89,17 @@ fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
             for (c, _) in elif_branches {
                 expr(v, c, at, span);
             }
-            block(v, shapes, then_branch);
+            block(v, shapes, then_branch, at);
             for (_, branch) in elif_branches {
-                block(v, shapes, branch);
+                block(v, shapes, branch, at);
             }
             if let Some(branch) = else_branch {
-                block(v, shapes, branch);
+                block(v, shapes, branch, at);
             }
         }
         Stmt::Emit { fields, .. } => {
             for field in fields {
-                expr(v, &field.value, at, span);
+                expr(v, &field.value, given(Some(&field.name)), span);
             }
         }
         Stmt::StreamDecl {
@@ -199,9 +204,14 @@ fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
     }
 }
 
-fn block(v: &mut Validator, shapes: &Shapes<'_>, body: &[crate::span::Spanned<Stmt>]) {
+fn block(
+    v: &mut Validator,
+    shapes: &Shapes<'_>,
+    body: &[crate::span::Spanned<Stmt>],
+    at: At<'_, '_>,
+) {
     for s in body {
-        statement(v, shapes, &s.node, s.span);
+        statement(v, shapes, &s.node, s.span, at);
     }
 }
 
@@ -325,22 +335,15 @@ fn is_takes_null(v: &mut Validator, e: &Expr, span: Span) {
     );
 }
 
-/// What to write in place of a comparison of `tested` with `null`. A source
-/// of a join has no value on its own: its key says whether the match has an
-/// event of it.
-fn is_null(v: &Validator, tested: &Expr, is: &str) -> String {
-    let key = match tested {
-        Expr::Ident(source) => v.join_keys.iter().find(|(name, _)| name == source),
-        _ => None,
-    };
-    if let Some((source, key)) = key {
-        let field = args::render(&Expr::Member {
-            expr: Box::new(Expr::Ident(source.clone())),
-            member: key.clone(),
-        });
+/// What to write in place of a comparison of `tested` with `null`, where
+/// `at` says. A source of a join has no value on its own: its key says
+/// whether the match has an event of it.
+fn is_null(v: &Validator, tested: &Expr, is: &str, at: At<'_, '_>) -> String {
+    if let Some((source, key)) = given::key_of_a_source(v, tested, at) {
         return format!(
-            "write `{field} {is} null`: `{source}` is a source of the join, and its key is null \
-             where the match has no event of it"
+            "write {}: `{source}` is a source of the join, and its key is null where the match \
+             has no event of it",
+            given::quoted(&format!("{key} {is} null"))
         );
     }
     let written = args::render(tested);
@@ -395,7 +398,7 @@ fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
                          `null` have no value, and a `.where()` drops the event",
                         args::render(e)
                     ),
-                    is_null(v, tested, is),
+                    is_null(v, tested, is, at),
                 );
             }
             if *op == BinOp::Is && !matches!(**right, Expr::Null) {

@@ -1029,6 +1029,10 @@ fn convert_pest_error(e: pest::error::Error<Rule>, text: &str) -> ParseError {
                             .to_string(),
                     ),
                 )
+            } else if let Some((message, hint)) =
+                takes_one_name(&text[position..]).filter(|_| is_stream_op_error(positives))
+            {
+                (message, Some(hint))
             } else if is_stream_op_error(positives) {
                 // All positives are stream operations — produce a concise error
                 (
@@ -1105,6 +1109,48 @@ fn is_top_level_for(positives: &[Rule], rest: &str) -> bool {
         && positives
             .iter()
             .any(|rule| matches!(rule, Rule::program | Rule::top_level_statement))
+}
+
+/// What is wrong with the operator that `rest` starts with, and what to
+/// write, where it takes the name of a field and is given two:
+/// `.select(Payment.id)`, `.increasing(Payment.id)`.
+fn takes_one_name(rest: &str) -> Option<(String, String)> {
+    let (op, list) = rest.split_once('(')?;
+    let op = op.trim_end();
+    if !matches!(op, "select" | "increasing" | "decreasing") {
+        return None;
+    }
+    // Its items, up to the `)` that ends it.
+    let mut depth = 0_i32;
+    let items = list.split(|c| {
+        if depth >= 0 {
+            depth += i32::from("([{".contains(c)) - i32::from(")]}".contains(c));
+        }
+        depth < 0 || (depth == 0 && c == ',')
+    });
+    let is_a_name = |name: &str| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let (read, field) = items.map(str::trim).find_map(|item| {
+        let (of, field) = item.split_once('.')?;
+        (is_a_name(of) && is_a_name(field)).then_some((item, field))
+    })?;
+    Some(if op == "select" {
+        (
+            format!("`.select()` takes the name of a field, or a name and a value, not `{read}`"),
+            format!("write `{field}: {read}`"),
+        )
+    } else {
+        (
+            format!("`.{op}()` takes the name of a field, not `{read}`"),
+            format!(
+                "write `.{op}({field})` for a field of the step's event; give a field of a \
+                 join's source a name first, in the stream the step reads: \
+                 `.select({field}: {read}, ...)`"
+            ),
+        )
+    })
 }
 
 /// Returns true when all positives look like stream operation rules.

@@ -119,8 +119,48 @@ name of the source that carries it alone, `Order.Payment`. A `.select()` or
 an `.emit()` gives the fields it names, and nothing else.
 
 A step of a sequence below reads the bare fields of a match, `m.amount` in
-`Matches as m -> Refund as r`, and not `m.Payment.amount`: name the fields it
-needs in an `.emit()` of the join.
+`Matches as m -> Refund as r`, and those of a source in one name between
+backquotes, ``m.`Payment.amount` ``. An `.emit()` of the join gives the fields
+it needs names of their own.
+
+### Names a Match Does Not Hold
+
+A name that no match of a join can give a value is refused when the program
+loads (E055): in the operators of the join, in the streams that read its
+matches as they are, and in the functions they call.
+
+| Written | Why it has no value | Write instead |
+|---|---|---|
+| `Payment is null`, `is_null(Payment)`, `.emit(p: Payment)` | alone, the name of a source stands for an event, which is read by its fields | its key, `Payment.order_id is null`, or the field you mean |
+| `Paymnt.amount` | no source has that name | `Payment.amount` |
+| `Payment.amount` where two sources read `Payment`, in a stream below the join | each source's fields are under its own name | `Refunds.amount` or `Charges.amount` |
+| `Order.timestamp` after `.select(id: Order.id)` | the `.select()` gives `id` and nothing else | `.select(id: Order.id, at: Order.timestamp)`, then `at` |
+| `m.Payment.amount` in a step, `Matches as m` | the match gives the field under one name | ``m.`Payment.amount` `` |
+
+A source that is a stream with a `.select()`, an `.aggregate()` or an
+`.emit()` gives the names of that operator and no other: `Paid.region` is
+refused when `Paid` ends in `.emit(id: id)`. An event type may carry any field,
+and `Payment.region` loads: `varpulis check` warns about it where the
+type is declared without it (W034). Such an event may also carry an object
+`Paymnt`, whose fields a bare `Paymnt.amount` reads. So where a source is an
+event type, `Paymnt.amount` loads with a warning (W055), and so does a source's
+name as a number or a text, `payment > 100`.
+
+A key of `.partition_by()` is one name, and `region` below a join is that of
+the first source that carries it. To partition by another's, name it first:
+
+```vpl
+stream Paid = join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(5m)
+    .select(region: Payment.region, amount: Payment.amount)
+
+stream ByRegion = Paid
+    .partition_by(region)
+    .window(1h)
+    .aggregate(total: sum(amount))
+    .emit(region: region, total: total)
+```
 
 ### What a join refuses
 

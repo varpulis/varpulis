@@ -816,3 +816,38 @@ events:
 @21s Payment { order_id: "o2" }
 end
 losses: late_events 2
+
+statement: a step reads the field of a source in one name
+program:
+stream Matches = join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(5m)
+stream Refunded = Matches as m
+    -> Refund as r
+    .within(1h)
+    .emit(order: m.order_id, ordered: m.amount, paid: m.`Payment.amount`)
+says: A Match as It Is: "A step of a sequence below reads the bare fields of a
+  match, `m.amount` in `Matches as m -> Refund as r`, and those of a source in
+  one name between backquotes, ``m.`Payment.amount` ``": both events have an
+  `amount`, and the bare one is the order's.
+events:
+@0s Order { order_id: "o1", amount: 50.0 }
+@10s Payment { order_id: "o1", amount: 45.0 }
+@20s Refund { order_id: "o1" }
+expect:
+Refunded { order: "o1", ordered: 50.0, paid: 45.0 }
+
+example: stream ByRegion = Paid
+says: Names a Match Does Not Hold: "A key of `.partition_by()` is one name, and
+  `region` below a join is that of the first source that carries it. To
+  partition by another's, name it first": the regions are the payments'.
+events:
+@0s Order { order_id: "o1", region: "eu" }
+@10s Payment { order_id: "o1", region: "us", amount: 10.0 }
+@20s Order { order_id: "o2", region: "eu" }
+@30s Payment { order_id: "o2", region: "asia", amount: 5.0 }
+@40s Order { order_id: "o3", region: "eu" }
+@50s Payment { order_id: "o3", region: "us", amount: 7.0 }
+expect:
+ByRegion { region: "us", total: 17.0 }
+ByRegion { region: "asia", total: 5.0 }

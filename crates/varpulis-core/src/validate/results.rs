@@ -60,11 +60,11 @@ impl<'a> Results<'a> {
 
 /// What a function's body builds and calls.
 #[derive(Default)]
-struct Body<'a> {
+pub(super) struct Body<'a> {
     /// The types its `emit` statements name, in order.
     emits: Vec<&'a str>,
     /// The functions of the program it calls by name, in order.
-    calls: Vec<&'a str>,
+    pub(super) calls: Vec<&'a str>,
     /// A type it may give through some chain of calls, with the function
     /// whose `emit` names it; `None` when no `emit` is reached.
     gives: Option<(&'a str, &'a str)>,
@@ -242,7 +242,7 @@ fn reached_from<'a>(
 }
 
 /// Each function's body, by name: a name declared twice reads both.
-fn function_bodies(program: &Program) -> BTreeMap<&str, Body<'_>> {
+pub(super) fn function_bodies(program: &Program) -> BTreeMap<&str, Body<'_>> {
     let mut bodies: BTreeMap<&str, Body<'_>> = BTreeMap::new();
     for stmt in &program.statements {
         if let Stmt::FnDecl { name, body, .. } = &stmt.node {
@@ -348,7 +348,7 @@ fn statement<'a>(stmt: &'a Stmt, body: &mut Body<'a>) {
 
 /// Push on `out` each name `expr` calls as a function, `f(...)`, at any
 /// depth, lambdas' bodies included.
-fn calls<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+pub(super) fn calls<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
     match expr {
         Expr::Null
         | Expr::Bool(_)

@@ -30,6 +30,7 @@ use super::args::render;
 use super::builtins::{
     self, Gives, Signature, AGGREGATE_FUNCTIONS, BUILTIN_FUNCTIONS, OVER_A_STEP,
 };
+use super::called::Events;
 use super::shapes::{Reads, Shape, StepReads, Taken, MATCH_NUMBERS};
 use super::suggest::{suggest, usual_name};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
@@ -80,6 +81,9 @@ const OF_NUMBERS: &[&str] = &[
 #[derive(Clone, Copy)]
 pub(super) struct At<'a, 'p> {
     pub(super) mode: Mode<'a, 'p>,
+    /// In the body of a function, the events it is called for, whose fields
+    /// it reads ([`super::called`]): `mode` tells nothing of them.
+    pub(super) called: Option<&'a Events<'p>>,
     /// The expression that holds it, and whether the checks of its calls
     /// refused it.
     pub(super) held: Option<(&'a Expr, bool)>,
@@ -139,6 +143,7 @@ impl<'a, 'p> At<'a, 'p> {
                 Reads::Item(shape) => Mode::Item(shape),
                 Reads::AtLoad => Mode::AtLoad,
             },
+            called: None,
             held: None,
             used: Use::Read,
             bound: None,
@@ -191,6 +196,23 @@ impl<'a, 'p> At<'a, 'p> {
     /// The same place, for a value used so.
     pub(super) fn using(self, used: Use<'a>) -> Self {
         Self { used, ..self }
+    }
+
+    /// In the body of a function called for `events`.
+    pub(super) fn called_for(self, events: &'a Events<'p>) -> Self {
+        Self {
+            called: Some(events),
+            ..self
+        }
+    }
+
+    /// The same place, read on `event`.
+    pub(super) fn on(self, event: &'a Shape<'p>) -> Self {
+        Self {
+            mode: Mode::Event(event),
+            called: None,
+            ..self
+        }
     }
 
     /// The names of `names`, bound in what is walked next.

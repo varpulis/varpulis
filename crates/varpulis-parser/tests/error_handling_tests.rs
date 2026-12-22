@@ -594,3 +594,40 @@ fn a_slice_starts_with_an_arithmetic_expression() {
         assert!(read(&format!("{start}:")).is_ok(), "{start}");
     }
 }
+
+/// An operator that takes the name of a field, given a name in two: what to
+/// write is said.
+#[test]
+fn a_name_in_two_where_an_operator_takes_one() {
+    let said = |op: &str| {
+        let err = parse(&format!("stream K = J\n    {op}\n")).unwrap_err();
+        let varpulis_parser::ParseError::Located { message, hint, .. } = err else {
+            panic!("{op}: {err}");
+        };
+        (message, hint.unwrap())
+    };
+    for select in [
+        ".select(Payment.region)",
+        ".select(id, total: max(a, b), Payment.region)",
+    ] {
+        let (message, hint) = said(select);
+        assert!(message.ends_with("not `Payment.region`"), "{message}");
+        assert_eq!(hint, "write `region: Payment.region`");
+    }
+    let (message, hint) = said("-> all Tick.increasing(Payment.amount) as t");
+    assert!(message.ends_with("not `Payment.amount`"), "{message}");
+    assert!(hint.contains("`.increasing(amount)`"), "{hint}");
+    assert!(
+        hint.contains("`.select(amount: Payment.amount, ...)`"),
+        "{hint}"
+    );
+    // Where the name is not what is wrong.
+    for other in [
+        ".select(x: 1 +) .emit(a.b)",
+        ".select(x: f(a, b.c, d) e)",
+        ".shuffle(Payment.region)",
+    ] {
+        let (message, _) = said(other);
+        assert_eq!(message, "unknown stream operation", "{other}");
+    }
+}
