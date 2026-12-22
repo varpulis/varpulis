@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): a field declared `float` holds a float
+
+An integer that comes where a program declares a `float` is a float from there
+on ([An Integer in a `float`](docs/language/types.md#an-integer-in-a-float)).
+With `price: float`, the event `{"price": 5}` holds 5.0, and a rule on a rise
+of 5 %, `price / a.price > 1.05`, reads whole prices as it reads decimal ones.
+
+- It is so in a field of an event, one from outside or one the program makes,
+  in a parameter and the result of a function, and in a `let`, a `const` or a
+  `var`, each `:=` included. The type may hold the `float` further in:
+  `float?`, `[float]`, `{str: float}`, a tuple, an alias, a struct, a field of
+  the event that another extends.
+- Where whole numbers come in such a field, an output writes `5.0`, and `/`
+  gives a decimal quotient: write `to_int(price) / 2` for a whole one, or
+  declare the field `int`.
+- An integer past 2^53 in such a field is the nearest float: declare an id
+  `int` or `str`. One past the 64-bit integers, which comes as the string of
+  its digits, is the nearest float too. Any other value stays as it comes.
+- An index, `range()` and what else reads an integer takes no float: a constant
+  or a field declared `float` that is read there is refused at load (E062,
+  below). Declare it `int`.
+- A stream that only filters gives the events of its source as they come. A
+  `float` that the `event` of its name declares is refused there (E024), unless
+  the `event` of its source declares it too.
+- The key of a window's result is as the first event of the window holds it,
+  7.0 when a 7.0 comes first. `7` and `7.0` stay one key.
+- A snapshot of an earlier version restores. The events that its windows,
+  sequences and joins hold stay as they were saved.
+
+In `varpulis-runtime`, `PartitionedAggregatorState::apply` gives each key as a
+`Value`, and `Engine::get_function` the types of a function as its calls read
+them: `Any`, or none, for one that holds no `float`.
+
 ### Changed (breaking): `.forecast()` is refused until it is rewritten
 
 `varpulis check`, `varpulis simulate` and every load refuse `.forecast()` at
@@ -715,9 +748,10 @@ at load, with the line, the construct as written and what is accepted.
 - A float where an integer is read (E062): an index, `xs[2.0]`, the bounds of
   `range()`, the decimals of `round(x, n)`, the positions of `substring()`,
   `get()` and `set()`, what a `for` counts to, and the operands of `&`, `|`,
-  `^`, `~`, `<<` and `>>`. It has no value there. A field declared `float`
-  is refused there too, `xs[rank]` with `rank: float`, and so is arithmetic on
-  one, `xs[rank + 1]`: declare it `int`, or write `to_int(rank)`.
+  `^`, `~`, `<<` and `>>`. It has no value there. A constant and a field
+  declared `float` are refused there too, `xs[rank]` with `rank: float`, and
+  so is arithmetic on one, `xs[rank + 1]`: declare such a number `int`, or
+  write `to_int(rank)`.
 - An event that extends itself, by way of others or not, or more than 32 events
   one above the other (E021).
 

@@ -26,10 +26,11 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use tracing::debug;
 use varpulis_core::arith::finite;
 use varpulis_core::ast::Expr;
+use varpulis_core::floats::Floats;
 use varpulis_core::span::Spanned;
 use varpulis_core::validate::args::TopicPart;
 use varpulis_core::value::FxIndexMap;
-use varpulis_core::{Stmt, Value};
+use varpulis_core::{Stmt, Type, Value};
 
 use super::budget::{self, Cut, MAX_VALUE_DEPTH};
 use super::UserFunction;
@@ -103,6 +104,54 @@ fn collect_emitted_event(event: Event) {
             v.push(event);
         }
     });
+}
+
+// =============================================================================
+// What the program declares `float`
+// =============================================================================
+
+thread_local! {
+    /// The types that hold a `float`, among those the program of the engine
+    /// that runs on this thread names.
+    static FLOATS: RefCell<Arc<Floats>> = RefCell::default();
+}
+
+/// Make `floats` the types the evaluations on this thread read, until the
+/// guard returned is dropped, which puts back those before. One empty table
+/// in the place of another costs their test.
+pub(super) fn enter_types(floats: &Arc<Floats>) -> EnteredTypes {
+    let none = floats.is_empty() && FLOATS.with_borrow(|before| before.is_empty());
+    EnteredTypes((!none).then(|| FLOATS.replace(Arc::clone(floats))))
+}
+
+/// The types of an engine's entry point (see [`enter_types`]).
+#[must_use]
+pub(super) struct EnteredTypes(Option<Arc<Floats>>);
+
+impl Drop for EnteredTypes {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            FLOATS.set(before);
+        }
+    }
+}
+
+/// `value`, bound to what is declared with `ty` or given by it: a float for
+/// an integer where `ty` says `float` (see [`varpulis_core::floats`]).
+#[inline]
+fn as_declared(mut value: Value, ty: Option<&Type>) -> Option<Value> {
+    use Type::{Array, Float, Map, Named, Optional, Tuple};
+    if let Some(ty @ (Float | Optional(_) | Array(_) | Map(..) | Tuple(_) | Named(_))) = ty {
+        pay_steps(FLOATS.with_borrow(|floats| floats.hold(&mut value, ty)))?;
+    }
+    Some(value)
+}
+
+/// Hold the fields of `event`, which a stream or a function has just given
+/// its type, to what that type declares.
+#[inline]
+pub(super) fn as_its_type(event: &mut Event) {
+    FLOATS.with_borrow(|floats| floats.hold_event(event));
 }
 
 // =============================================================================
@@ -203,52 +252,26 @@ fn eval_stmt_inner(
             (StmtResult::Continue, value)
         }
 
-        // Variable declaration. A value it lacks binds nothing: the name
-        // keeps what it held (a parameter, an earlier pass of a loop), or
-        // reads the event's field of that name. Counted.
-        Stmt::VarDecl {
-            mutable: _,
-            name,
-            ty: _,
-            value,
-        } => {
+        // A variable or a constant declared, and an assignment, which the
+        // load makes a declaration when its variable's type holds a `float`
+        // (`Floats::declare_again`). A value it lacks binds nothing: the
+        // name keeps what it held (a parameter, an earlier value), or reads
+        // the event's field of that name. Counted.
+        Stmt::VarDecl { name, value, .. }
+        | Stmt::ConstDecl { name, value, .. }
+        | Stmt::Assignment { name, value } => {
             if pay_walk(name.len()).is_none() {
                 return (StmtResult::Continue, None);
             }
-            let val = eval_inner(value, event, ctx, functions, bindings);
-            match val {
+            let ty = match stmt {
+                Stmt::VarDecl { ty, .. } | Stmt::ConstDecl { ty, .. } => ty.as_ref(),
+                _ => None,
+            };
+            match eval_inner(value, event, ctx, functions, bindings) {
                 Some(v) => {
-                    bindings.insert(name.clone(), v);
-                }
-                None => count_statement_without_value(),
-            }
-            (StmtResult::Continue, None)
-        }
-
-        // Constant declaration (treated as immutable variable), as `var`.
-        Stmt::ConstDecl { name, ty: _, value } => {
-            if pay_walk(name.len()).is_none() {
-                return (StmtResult::Continue, None);
-            }
-            let val = eval_inner(value, event, ctx, functions, bindings);
-            match val {
-                Some(v) => {
-                    bindings.insert(name.clone(), v);
-                }
-                None => count_statement_without_value(),
-            }
-            (StmtResult::Continue, None)
-        }
-
-        // Variable assignment. A value it lacks keeps the variable's.
-        // Counted.
-        Stmt::Assignment { name, value } => {
-            if pay_walk(name.len()).is_none() {
-                return (StmtResult::Continue, None);
-            }
-            let val = eval_inner(value, event, ctx, functions, bindings);
-            match val {
-                Some(v) => {
+                    let Some(v) = as_declared(v, ty) else {
+                        return (StmtResult::Continue, None);
+                    };
                     if let Some(existing) = bindings.get_mut(name) {
                         *existing = v;
                     } else {
@@ -443,6 +466,7 @@ fn eval_stmt_inner(
                 return (StmtResult::Continue, None);
             }
             if collected {
+                as_its_type(&mut new_event);
                 collect_emitted_event(new_event);
             }
             (StmtResult::Continue, None)
@@ -1592,18 +1616,19 @@ fn call_body<'v>(
     // Bind parameters to argument values (pre-allocate for params + local vars)
     let mut bindings =
         FxHashMap::with_capacity_and_hasher(func.params.len() + 8, Default::default());
-    for ((param_name, _), val) in func.params.iter().zip(args) {
-        bindings.insert(param_name.clone(), own(val)?);
+    for ((param_name, ty), val) in func.params.iter().zip(args) {
+        bindings.insert(param_name.clone(), as_declared(own(val)?, Some(ty))?);
     }
 
     // Execute function body
     let (result, last_value) = eval_stmts_inner(&func.body, event, ctx, functions, &mut bindings);
 
     // Return value from explicit return or last expression
-    match result {
+    let value = match result {
         StmtResult::Return(v) => v,
         _ => last_value,
-    }
+    };
+    as_declared(value?, func.return_type.as_ref())
 }
 
 /// Evaluate a filter expression at runtime.
@@ -4176,10 +4201,10 @@ fn eval_inner(
         Expr::Block { stmts, result } => {
             pay_steps(1u64.saturating_add(stmts.len() as u64))?;
             let mut local = mentioned_bindings(expr, bindings, &[])?;
-            for (name, _ty, value, _mutable) in stmts {
+            for (name, ty, value, _mutable) in stmts {
                 pay_walk(name.len())?;
                 if let Some(v) = eval_inner(value, event, ctx, functions, &local) {
-                    local.insert(name.clone(), v);
+                    local.insert(name.clone(), as_declared(v, ty.as_ref())?);
                 } else if is_cut() {
                     return None;
                 } else {

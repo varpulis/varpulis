@@ -543,10 +543,9 @@ window and an unpartitioned pattern engine. Derive the value into a field with
   the time it carries ([Window Results](joins.md#window-results))
 - Each result of `.aggregate()` carries its key under the key field's
   name, so `.emit(device: device_id)` reads it, and under `_partition`.
-  The key comes out as the key's value: since `7` and `7.0` are one key,
-  an integral float comes out as the int, `7`. An aggregate of the key
-  field's name takes the key's place, so `k: last(k)` in `.aggregate()`
-  gives the event's own value, `7.0`
+  `7` and `7.0` are one key, which comes out as the first event of the
+  window holds it. An aggregate of the key field's name takes the key's
+  place, as `k: last(k)`, which gives it as the last one does
 - A key whose windows hold nothing is dropped once the clock has gone a
   window's length past the last one it gave, so memory scales with the
   keys of the open windows

@@ -255,6 +255,7 @@ fn renamed(event: SharedEvent, name: &Arc<str>) -> Option<SharedEvent> {
         Err(shared) => copied(&shared)?,
     };
     owned.event_type = Arc::clone(name);
+    evaluator::as_its_type(&mut owned);
     Some(Arc::new(owned))
 }
 
@@ -801,7 +802,7 @@ fn execute_op_sync(
             let key_field = Arc::clone(&state.key_field);
             *current_events = results
                 .into_iter()
-                .map(|(partition_key, result)| {
+                .map(|(key, result)| {
                     // `+ 2` for the key fields injected below.
                     let cap = result.len() + 2;
                     let mut agg_event = match ts {
@@ -810,7 +811,6 @@ fn execute_op_sync(
                         }
                         None => Event::with_capacity(AGGREGATION_RESULT_TYPE.clone(), cap),
                     };
-                    let key = partition_key.into_value();
                     agg_event
                         .data
                         .insert(PARTITION_FIELD_KEY.clone(), key.clone());
@@ -906,6 +906,7 @@ fn execute_op_sync(
                     }
                 }
                 evaluator::count_left_out(left_out);
+                evaluator::as_its_type(&mut new_event);
                 Some(Arc::new(new_event))
             });
         }
@@ -932,6 +933,7 @@ fn execute_op_sync(
                     empty_vars(),
                     &mut new_event,
                 )?;
+                evaluator::as_its_type(&mut new_event);
                 Some(Arc::new(new_event))
             });
         }

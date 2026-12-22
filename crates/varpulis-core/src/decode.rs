@@ -386,7 +386,7 @@ fn long_integers_as_text(payload: &[u8]) -> Option<Vec<u8>> {
 
 /// Whether `number` is an integer as JSON writes one, with no zero in front,
 /// that no `i64` holds.
-fn is_long_integer(number: &[u8]) -> bool {
+pub(crate) fn is_long_integer(number: &[u8]) -> bool {
     let digits = number.strip_prefix(b"-").unwrap_or(number);
     matches!(digits, [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
         && std::str::from_utf8(number).is_ok_and(|n| n.parse::<i64>().is_err())

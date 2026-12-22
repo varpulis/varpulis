@@ -166,7 +166,9 @@ A float has no value where an integer is read, 2.0 as well as 2.5:
 - as what a `for` counts to, `for i in n:`.
 
 A float that the program writes there is refused when it loads (E062). So are a
-field that it declares `float` and arithmetic on one:
+constant and a field that it
+[declares `float`](types.md#an-integer-in-a-float), whether they are given a
+whole number or not, and arithmetic on one:
 
 ```vpl
 const LAST: int = 2
@@ -179,9 +181,10 @@ stream Picked = Reading
     .emit(last: samples[LAST], ranked: samples[rank])
 ```
 
-`samples[2.0]` is refused, and so are `samples[rank]` and `samples[rank + 1]`
-with `rank: float`: declare such a number `int`, or write `to_int(rank)`. The
-bounds of a slice and of `a..b` take a float, truncated.
+With `const LAST: float = 2`, `samples[LAST]` is refused, and so are
+`samples[rank]` and `samples[rank + 1]` with `rank: float`: declare such a
+number `int`, or write `to_int(rank)`. The bounds of a slice and of `a..b` take
+a float, truncated.
 
 ## Lambda Operators
 

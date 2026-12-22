@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use super::{Severity, Validator};
 use crate::ast::{Program, Stmt};
+use crate::floats::Floats;
 use crate::span::Span;
 use crate::types::Type;
 
@@ -23,6 +24,8 @@ pub(super) struct Declared {
     events: Vec<Event>,
     /// The place of each in `events`, by its name.
     places: HashMap<String, usize>,
+    /// The types that hold a `float`.
+    pub(super) floats: Floats,
 }
 
 #[derive(Debug)]
@@ -36,6 +39,7 @@ struct Event {
 impl Declared {
     pub(super) fn of(program: &Program) -> Self {
         let mut declared = Self::default();
+        declared.floats.add(program);
         for stmt in &program.statements {
             let Stmt::EventDecl {
                 name,

@@ -8,6 +8,8 @@
 //! with what the engine accepts; `Program::compile` runs this validator, so
 //! the engine refuses the same program with the same message.
 
+use std::rc::Rc;
+
 use super::args::{self, NotADuration};
 use super::builtins::{AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS};
 use super::session_reads::{Closure, Compiled};
@@ -38,7 +40,7 @@ const OUT_OF_RANGE: &str = "E081";
 const NOT_OUTPUT: &str = "W004";
 /// A closure whose match nothing brings.
 const NEVER_ENDS: &str = "E045";
-/// An operator that would act on nothing the stream reads.
+/// An operator or a type that would act on nothing the stream reads.
 const NOT_APPLIED: &str = "E024";
 
 /// What a duration argument accepts, for a hint.
@@ -144,6 +146,7 @@ pub(super) fn check_stream(
     {
         lateness_on_events(v, program, source, ops, span, span_of(i));
     }
+    floats_of_a_filter(v, name, source, ops, span);
 
     // `all A as a` with no `->` is not a pattern: the stream read each `A`
     // as a plain stream does, and `count(a)` or `a.x` had no value.
@@ -1116,33 +1119,79 @@ fn only_filters<'p>(
         if declared != name || s.span.start >= stream_at.start {
             return None;
         }
-        let (from, mut filters) = match source {
-            StreamSource::Ident(from)
-            | StreamSource::IdentWithAlias { name: from, .. }
-            | StreamSource::FromConnector {
-                event_type: from, ..
-            } => (from, 0),
-            StreamSource::IdentWithFilterAndAlias { name: from, .. } => (from, 1),
-            _ => return None,
-        };
-        for op in ops {
-            match op {
-                StreamOp::Where(_) => filters += 1,
-                // Settings, which the engine compiles to no operator of
-                // the stream. `.partition_by()` is one where nothing after
-                // it reads its key: only a window, an aggregate or a
-                // sequence does, and each of those returns None here (N1
-                // of the recheck of #333).
-                StreamOp::Context(_)
-                | StreamOp::Watermark(_)
-                | StreamOp::AllowedLateness(_)
-                | StreamOp::PartitionBy(_) => {}
-                _ => return None,
-            }
-        }
-        (filters <= 1 && !v.symbols.patterns.contains_key(from.as_str()))
-            .then_some((from.as_str(), filters == 1))
+        filter_of(v, source, ops)
     })
+}
+
+/// [`only_filters`], of a stream by its `source` and its `ops`.
+fn filter_of<'p>(
+    v: &Validator,
+    source: &'p StreamSource,
+    ops: &[StreamOp],
+) -> Option<(&'p str, bool)> {
+    let (from, mut filters) = match source {
+        StreamSource::Ident(from)
+        | StreamSource::IdentWithAlias { name: from, .. }
+        | StreamSource::FromConnector {
+            event_type: from, ..
+        } => (from, 0),
+        StreamSource::IdentWithFilterAndAlias { name: from, .. } => (from, 1),
+        _ => return None,
+    };
+    for op in ops {
+        match op {
+            StreamOp::Where(_) => filters += 1,
+            // Settings, which the engine compiles to no operator of
+            // the stream. `.partition_by()` is one where nothing after
+            // it reads its key: only a window, an aggregate or a
+            // sequence does, and each of those returns None here (N1
+            // of the recheck of #333).
+            StreamOp::Context(_)
+            | StreamOp::Watermark(_)
+            | StreamOp::AllowedLateness(_)
+            | StreamOp::PartitionBy(_) => {}
+            _ => return None,
+        }
+    }
+    (filters <= 1 && !v.symbols.patterns.contains_key(from.as_str()))
+        .then_some((from.as_str(), filters == 1))
+}
+
+/// A stream that only filters gives the events of its source as they come:
+/// a step of a sequence and a join read them at that source. A `float` of
+/// the `event` that has the stream's name would not apply to them, so it is
+/// refused (E024), unless the `event` of the source declares it too.
+fn floats_of_a_filter(
+    v: &mut Validator,
+    name: &str,
+    source: &StreamSource,
+    ops: &[StreamOp],
+    span: Span,
+) {
+    let declared = Rc::clone(&v.declared);
+    if !declared.contains(name) {
+        return;
+    }
+    let Some((from, _)) = filter_of(v, source, ops) else {
+        return;
+    };
+    let not_held = declared.names(name).into_iter().find_map(|field| {
+        let ty = declared.field(name, field)?;
+        (declared.floats.in_type(ty) && declared.field(from, field) != Some(ty))
+            .then(|| format!("{field}: {ty}"))
+    });
+    if let Some(field) = not_held {
+        v.emit_with_hint(
+            Severity::Error,
+            span,
+            NOT_APPLIED,
+            format!(
+                "`{field}` of `event {name}` would not apply to the stream `{name}`, which \
+                 gives the events of `{from}` as they come"
+            ),
+            format!("declare `{field}` in `event {from}` too"),
+        );
+    }
 }
 
 /// A window's size, slide and session gap, and a join's lag, which the

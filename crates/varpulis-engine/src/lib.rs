@@ -553,6 +553,9 @@ impl Program {
     /// 2262) has no usable time, as a payload whose time is there has none:
     /// it is marked `@time_unreadable`, counted in
     /// [`LossCounters::times_unreadable`] and placed by the engine.
+    ///
+    /// An integer in a field that the program declares `float` is taken as
+    /// the float: `price / 2` is 2.5 on a price of 5.
     pub fn feed(&mut self, event: Event) -> Result<Vec<Emit>, Error> {
         self.feed_batch(vec![event])
     }

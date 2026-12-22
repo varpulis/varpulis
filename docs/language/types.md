@@ -28,7 +28,8 @@ digits, a string, whether the event is JSON or a line of an event file: the
 id 18446744073709551615 is `"18446744073709551615"`. Two ids that differ
 stay different, and a rule compares one with a string
 (`id == "18446744073709551615"`). To compute with such a number,
-`to_float(id)` gives the nearest float.
+`to_float(id)` gives the nearest float, and so does a field
+[declared `float`](#an-integer-in-a-float).
 
 A timestamp literal is `@YYYY-MM-DD`, or `@YYYY-MM-DDTHH:MM:SS`, which is
 UTC, or followed by `Z` or an offset `+HH:MM` / `-HH:MM`, from
@@ -142,6 +143,57 @@ An event has the fields of the one it extends, those of the one above it
 among them, wherever in the program each is declared. It extends 32 events at
 most, one above the other, and never itself: any other is refused when the
 program loads (E021).
+
+### An Integer in a `float`
+
+JSON writes a price of 5.0 as `5` or as `5.0`. An integer that comes where the
+program declares a `float` is a float from there on: with `price: float`, the
+event `{"price": 5}` holds 5.0, and `price / 2` is 2.5.
+
+```vpl
+event Quote:
+    symbol: str
+    price: float
+
+stream Rise = Quote as a
+    -> Quote where symbol == a.symbol and price / a.price > 1.05 as b
+    .emit(symbol: a.symbol, low: a.price, rise: b.price / a.price)
+```
+
+A quote of 100, then one of 108, give `low: 100.0` and `rise: 1.08`, however
+the two prices are written. In a program that declares no `Quote`, 100 and 108
+stay integers, and `/` of two integers gives an integer
+([Arithmetic Operators](operators.md#arithmetic-operators)).
+
+It is so in:
+
+- a field of an event, one that comes from outside or one that the program
+  makes: by `.emit as T(...)`, by `emit T(...)` in a function, or by a stream
+  that has the name of an `event`;
+- a parameter and the result of a function: `fn half(x: float) -> float`;
+- a `let`, a `const` or a `var` with its type, `var total: float = 0`, and each
+  `:=` that gives it another value.
+
+A stream that only filters gives the events of its source as they come. A
+`float` that the `event` of its name declares is refused there (E024), unless
+the `event` of its source declares it too.
+
+The type may hold the `float` further in: `float?`, `[float]`, `{str: float}`,
+`(str, float)`, an [alias](#type-aliases), a [struct](#struct-types), or a field
+that the event has from the one it extends.
+
+Any other value stays as it comes: a string, a boolean, a `null`. An integer
+past 9007199254740992 (2^53) becomes the nearest float, which may be another
+integer, so declare an id `int` or `str`. One past the 64-bit integers, which
+comes as the string of its digits, becomes the nearest float too. `timestamp`
+is the time of the event, an integer, whatever its declaration says.
+
+A float is no index, nor anything else that is read as an integer
+([Operators](operators.md#where-an-integer-is-read)): declare a count or a
+position `int`.
+
+A window, a sequence or a join that goes on from a snapshot keeps the events of
+the snapshot as they were saved.
 
 ### What one JSON event may hold
 

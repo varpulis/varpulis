@@ -48,9 +48,10 @@ pub use types::{
 // Re-export internal types for use within the engine module
 use types::{RuntimeOp, RuntimeSource, StreamDefinition, WindowType};
 use varpulis_core::ast::{ConfigItem, Program, Stmt};
+use varpulis_core::floats::Floats;
 use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 use varpulis_core::validate::ValidationResult;
-use varpulis_core::{time_range, Value};
+use varpulis_core::{time_range, Type, Value};
 
 use crate::event::{Event, SharedEvent};
 use crate::sase_persistence::SaseCheckpointExt;
@@ -84,6 +85,9 @@ pub struct Engine {
     pub(super) variables: FxHashMap<String, Value>,
     /// Tracks which variables are declared as mutable (var vs let)
     pub(super) mutable_vars: FxHashSet<String>,
+    /// The types the program names that hold a `float`: what comes in, and
+    /// what the program makes, is held to them.
+    pub(super) floats: Arc<Floats>,
     /// What each evaluation of the program's expressions may spend.
     pub(super) eval_budget: EvalBudget,
     /// What each input event may spend across the evaluations it causes.
@@ -227,6 +231,7 @@ impl Engine {
             configs: FxHashMap::default(),
             variables: FxHashMap::default(),
             mutable_vars: FxHashSet::default(),
+            floats: Arc::default(),
             eval_budget: EvalBudget::DEFAULT,
             event_budget: EvalBudget::EVENT_DEFAULT,
             source_bindings: Vec::new(),
@@ -583,8 +588,15 @@ impl Engine {
         // its stream compiles, so one declared below would have no value
         // there (H38).
         let mut declared = output::DeclaredTopics::default();
+        let mut floats = Floats::clone(&self.floats);
+        floats.add(program);
+        // The type of each top-level variable, in order.
+        let mut typed = Vec::new();
         for stmt in &program.statements {
             match &stmt.node {
+                Stmt::VarDecl { ty, .. } => {
+                    typed.push(ty.as_ref().and_then(|ty| floats.name(ty)));
+                }
                 Stmt::PatternDecl {
                     name,
                     expr,
@@ -599,7 +611,7 @@ impl Engine {
                     ret,
                     body,
                 } => {
-                    let user_fn = UserFunction {
+                    let mut user_fn = UserFunction {
                         name: name.clone(),
                         params: params
                             .iter()
@@ -608,6 +620,8 @@ impl Engine {
                         return_type: ret.clone(),
                         body: body.clone(),
                     };
+                    let f = &mut user_fn;
+                    floats.name_function(&mut f.params, &mut f.return_type, &mut f.body);
                     info!(
                         "Registered function: {}({} params)",
                         name,
@@ -630,6 +644,10 @@ impl Engine {
                 _ => {}
             }
         }
+        self.floats = Arc::new(floats);
+        let _floats = evaluator::enter_types(&self.floats);
+        let mut typed = typed.into_iter();
+        let mut types: FxHashMap<&str, Option<Type>> = FxHashMap::default();
         // The types each stream's results carry, as the validator reads
         // them.
         let results = varpulis_core::validate::results::stream_results(program);
@@ -747,7 +765,7 @@ impl Engine {
                 } => {
                     let dummy_event = Event::new("__init__");
                     let empty_ctx = SequenceContext::new();
-                    let initial_value = evaluator::eval_expr_with_functions(
+                    let mut initial_value = evaluator::eval_expr_with_functions(
                         value,
                         &dummy_event,
                         &empty_ctx,
@@ -765,6 +783,11 @@ impl Engine {
                             }
                         })
                     })?;
+                    let ty = typed.next().flatten();
+                    if let Some(ty) = &ty {
+                        self.floats.hold(&mut initial_value, ty);
+                    }
+                    types.insert(name, ty);
 
                     info!(
                         "Registered {} variable: {} = {:?}",
@@ -781,7 +804,7 @@ impl Engine {
                 Stmt::Assignment { name, value } => {
                     let dummy_event = Event::new("__assign__");
                     let empty_ctx = SequenceContext::new();
-                    let new_value = evaluator::eval_expr_with_functions(
+                    let mut new_value = evaluator::eval_expr_with_functions(
                         value,
                         &dummy_event,
                         &empty_ctx,
@@ -797,6 +820,9 @@ impl Engine {
                             None => format!("Failed to evaluate assignment value for '{name}'"),
                         })
                     })?;
+                    if let Some(Some(ty)) = types.get(name.as_str()) {
+                        self.floats.hold(&mut new_value, ty);
+                    }
 
                     if self.variables.contains_key(name) && !self.mutable_vars.contains(name) {
                         return Err(error::EngineError::Compilation(format!(
@@ -1592,6 +1618,7 @@ impl Engine {
     /// emitted is collected like the output of a batch.
     pub fn flush_watermark_sync(&mut self) -> Result<(), error::EngineError> {
         let _budget = budget::enter(self.eval_budget);
+        let _floats = evaluator::enter_types(&self.floats);
         let _outside = budget::begin_input(None);
         if self.idle_grace.is_some() {
             self.advance_quiet_sources(std::time::Instant::now());
@@ -1646,6 +1673,7 @@ impl Engine {
     /// after it that would have come late.
     pub fn flush_end_of_input_sync(&mut self) -> Result<(), error::EngineError> {
         let _budget = budget::enter(self.eval_budget);
+        let _floats = evaluator::enter_types(&self.floats);
         let _outside = budget::begin_input(None);
         self.close_windows_sync(dispatch::CloseAt::EndOfInput)
     }
