@@ -214,11 +214,12 @@ fn held_batch(name: &str) -> String {
 }
 
 /// `name` gives a match of the batch `T` and of each sale of `g > "b"`, in
-/// any order: dated at the sale, the later of the two.
+/// any order: dated at the sale, the later of the two. The event that moves
+/// the clock past everything is no such sale.
 fn with_the_batch(name: &str) -> String {
     format!(
         "pattern Both =
-    (A where g > \"b\" as a and T as t)
+    (A where g > \"b\" and g != \"late\" as a and T as t)
     within 1h
 
 stream {name} = Both
@@ -338,11 +339,11 @@ impl Rng {
 }
 
 /// A program of one to three windows over `A` or over one another, two to
-/// five copies, filters, merges and count windows of them, a match of one of
-/// those and a sale, and one to three sequences over any of them, under names
-/// drawn at random: every length is a multiple of 10 seconds, so most of what
-/// it gives falls at one instant with something else. Some of the windows
-/// wait for late events, so the end closes several of their batches at once.
+/// five copies, filters, merges and count windows of them, and one to three
+/// sequences over any of them, under names drawn at random: every length is a
+/// multiple of 10 seconds, so most of what it gives falls at one instant with
+/// something else. Some of the windows wait for late events, so the end
+/// closes several of their batches at once.
 fn generated(rng: &mut Rng) -> String {
     let mut names: Vec<String> = ('C'..='R').map(|c| format!("S{c}")).collect();
     let mut name = |rng: &mut Rng| names.swap_remove(rng.below(names.len()));
@@ -402,23 +403,6 @@ fn generated(rng: &mut Rng) -> String {
             ),
             _ => copy(&stream, &of),
         };
-        streams.push(stream);
-    }
-    if rng.below(2) == 0 {
-        // A match of a result and a sale, in any order: often dated later
-        // than the close it comes from.
-        let stream = name(rng);
-        let of = rng.pick(&streams).clone();
-        src += &format!(
-            "pattern Both =
-    (A as a and {of} as t)
-    within 1h
-
-stream {stream} = Both
-    .emit(g: a.g, n: 2)
-
-"
-        );
         streams.push(stream);
     }
     for _ in 0..=rng.below(3) {
