@@ -3,14 +3,17 @@
 //! Extends the 3 existing `.not()` tests in integration_scenarios.rs with
 //! partition-awareness, multi-cancel, combined patterns, and position variants.
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 use varpulis_runtime::event_file::EventFileParser;
 
-async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
-    let (tx, mut rx) = mpsc::channel::<Event>(1000);
+fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
+    let (tx, rx) = mpsc::channel::<Event>();
 
     let program = parse(program_source).expect("Failed to parse program");
     let mut engine = Engine::new(tx);
@@ -20,7 +23,6 @@ async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
     for timed_event in events {
         engine
             .process(timed_event.event)
-            .await
             .expect("Failed to process event");
     }
 
@@ -35,8 +37,8 @@ async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
 // Negation Edge Cases
 // =============================================================================
 
-#[tokio::test]
-async fn negation_wrong_partition_key() {
+#[test]
+fn negation_wrong_partition_key() {
     // .not(C where user_id == a.user_id): C with different user_id does NOT cancel
     let program = r#"
         stream NegPartition = Login as a
@@ -51,7 +53,7 @@ async fn negation_wrong_partition_key() {
         Purchase { user_id: "alice", amount: 50.0 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(
         results.len(),
         1,
@@ -59,8 +61,8 @@ async fn negation_wrong_partition_key() {
     );
 }
 
-#[tokio::test]
-async fn negation_multiple_cancel_events() {
+#[test]
+fn negation_multiple_cancel_events() {
     // Two C events — first is sufficient to cancel
     let program = r#"
         stream NegMultiple = Order as a
@@ -76,7 +78,7 @@ async fn negation_multiple_cancel_events() {
         Payment { order_id: 1 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(
         results.len(),
         0,
@@ -84,8 +86,8 @@ async fn negation_multiple_cancel_events() {
     );
 }
 
-#[tokio::test]
-async fn negation_after_match_no_retraction() {
+#[test]
+fn negation_after_match_no_retraction() {
     // Match already emitted, then C arrives — no retraction
     let program = r#"
         stream NegAfterMatch = Order as a
@@ -100,7 +102,7 @@ async fn negation_after_match_no_retraction() {
         Cancel { order_id: 1 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     // Match should have been emitted before Cancel arrives
     assert_eq!(
         results.len(),
@@ -109,8 +111,8 @@ async fn negation_after_match_no_retraction() {
     );
 }
 
-#[tokio::test]
-async fn negation_preserves_other_partitions() {
+#[test]
+fn negation_preserves_other_partitions() {
     // Partition A cancelled, partition B still matches
     let program = r#"
         stream NegPartitions = Request as a
@@ -127,7 +129,7 @@ async fn negation_preserves_other_partitions() {
         Response { req_id: 1 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     // Request 1 is timed out (negated), Request 2 should still match
     assert!(
         !results.is_empty(),
@@ -141,8 +143,8 @@ async fn negation_preserves_other_partitions() {
     }
 }
 
-#[tokio::test]
-async fn negation_at_sequence_end() {
+#[test]
+fn negation_at_sequence_end() {
     // .not() after last step vs between steps — positioned after the final correlated step
     let program = r#"
         stream NegEnd = A as a
@@ -158,7 +160,7 @@ async fn negation_at_sequence_end() {
         B { id: 2 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(
         results.len(),
         0,
@@ -166,8 +168,8 @@ async fn negation_at_sequence_end() {
     );
 }
 
-#[tokio::test]
-async fn negation_no_cancel_event_allows_match() {
+#[test]
+fn negation_no_cancel_event_allows_match() {
     // When no cancellation event arrives, the match should proceed normally
     let program = r#"
         stream NegClean = Start as a
@@ -181,7 +183,7 @@ async fn negation_no_cancel_event_allows_match() {
         End { session_id: 42 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(
         results.len(),
         1,

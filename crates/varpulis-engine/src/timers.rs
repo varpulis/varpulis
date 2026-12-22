@@ -193,8 +193,7 @@ impl Timers {
 }
 
 /// The event a timer fires: stamped at its deadline, with that deadline in
-/// epoch milliseconds as its `timestamp` field, as the async runtime's timers
-/// carry it.
+/// epoch milliseconds as its `timestamp` field.
 fn timer_event(event_type: &str, at_ns: i64) -> Event {
     let at = DateTime::from_timestamp_nanos(at_ns);
     let mut event = Event::new(event_type.to_string());

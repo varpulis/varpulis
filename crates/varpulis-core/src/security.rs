@@ -8,10 +8,11 @@ use std::hash::{Hash, Hasher};
 
 use zeroize::Zeroize;
 
-/// Maximum body size for normal JSON endpoints (1 MB).
+/// The largest JSON body a host that serves HTTP takes (1 MB).
 pub const JSON_BODY_LIMIT: u64 = 1024 * 1024;
 
-/// Maximum body size for large payloads: inject-batch, models, snapshots (16 MB).
+/// The largest body such a host takes for a batch of events, a model or a
+/// snapshot (16 MB).
 pub const LARGE_BODY_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// A string that zeroizes its contents when dropped.
@@ -158,13 +159,11 @@ mod tests {
 
 /// Whether a configuration key names a secret.
 ///
-/// One predicate for the whole workspace. There used to be two that disagreed —
-/// `varpulis-connectors::credentials::is_sensitive_field` and
-/// `varpulis-connector-api::types::is_secret_key` — and between them they
-/// missed `webhook_url` (for Slack the URL *is* the credential), `auth`, `pwd`,
-/// `credential`, `dsn` and `connection_string`. A key that one caller redacts
-/// and another does not is worse than no redaction, because the operator
-/// believes the control applies everywhere.
+/// One predicate for the whole workspace: a key that one caller redacts and
+/// another does not is worse than no redaction, because the operator believes
+/// the control applies everywhere. Among the names it takes are `webhook_url`
+/// (for Slack the URL *is* the credential), `auth`, `pwd`, `credential`, `dsn`
+/// and `connection_string`.
 ///
 /// `*_location` is deliberately excluded: `ssl_ca_location` and friends name a
 /// path on disk, not a secret, and redacting them makes a misconfiguration
@@ -247,16 +246,10 @@ pub const REDACTED_VALUE: &str = "[REDACTED]";
 
 /// Redact secret parameter values inside VPL `connector` declarations.
 ///
-/// A cluster-level named connector is rendered back into VPL as
-/// `connector kafka_signals = kafka(brokers: "…", sasl_password: "…")` and
-/// prepended to a tenant's pipeline source before deployment. That enriched
-/// source is what gets stored, and it is what the pipeline read APIs return —
-/// so a tenant who *avoided* inline secrets by using a named connector still
-/// got those secrets handed back by `GET /api/v1/pipelines/{id}`.
-///
-/// The redaction belongs on the serialised shape, not on `Debug`. `Debug`
-/// protects the logs; `Serialize` is what feeds the REST API, and applying the
-/// control only to the former is the mistake this codebase kept making.
+/// For a host that shows a program's text to a reader who must not see the
+/// credentials in it: `connector signals = kafka(brokers: "…",
+/// sasl_password: "…")` keeps its layout, with [`REDACTED_VALUE`] for the
+/// password.
 ///
 /// Scope is deliberately narrow — only the parenthesised parameter list of a
 /// `connector` declaration. VPL uses secret-looking identifiers elsewhere for
@@ -285,9 +278,7 @@ pub fn redact_vpl_secrets(source: &str) -> String {
 /// Names of the secret parameters that carry a literal value inside a
 /// `connector` declaration in `source`.
 ///
-/// Used to refuse input that would fan a credential out to readers who must not
-/// see it — a global pipeline template is copied verbatim into every tenant, so
-/// one inline SASL password in it is handed to all of them.
+/// For a host that refuses a program whose text holds a credential.
 #[must_use]
 pub fn vpl_inline_secret_params(source: &str) -> Vec<String> {
     let mut names: Vec<String> = connector_secret_params(source)

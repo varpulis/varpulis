@@ -6,6 +6,8 @@
 //! between this number and the Criterion columnar-agg bench tells us
 //! how much time the per-event dispatch machinery eats.
 //!
+//! The `session_window` group is the engine on session windows by key.
+//!
 //! ```sh
 //! cargo bench -p varpulis-runtime --features arrow \
 //!     --bench dispatch_benchmark
@@ -13,7 +15,7 @@
 
 use std::hint::black_box;
 
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use varpulis_core::Value;
 use varpulis_parser::parse;
 use varpulis_runtime::engine::Engine;
@@ -54,7 +56,7 @@ fn make_engine() -> Engine {
             .emit(device_id: device_id, s: s, a: a, mn: mn, mx: mx)
     ";
     let program = parse(source).expect("VPL parse failed");
-    let mut engine = Engine::builder().build();
+    let mut engine = Engine::new_sync();
     engine.load(&program).expect("engine load failed");
     engine
 }
@@ -72,7 +74,7 @@ fn make_engine_noop() -> Engine {
         stream PassThrough = Reading
     ";
     let program = parse(source).expect("VPL parse failed");
-    let mut engine = Engine::builder().build();
+    let mut engine = Engine::new_sync();
     engine.load(&program).expect("engine load failed");
     engine
 }
@@ -90,7 +92,7 @@ fn make_engine_filter() -> Engine {
             .where(temperature > 0.0)
     ";
     let program = parse(source).expect("VPL parse failed");
-    let mut engine = Engine::builder().build();
+    let mut engine = Engine::new_sync();
     engine.load(&program).expect("engine load failed");
     engine
 }
@@ -157,5 +159,70 @@ fn bench_dispatch(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_dispatch);
+/// `count` readings of five sensors, in bursts of `burst` a second apart, `gap`
+/// seconds between two bursts: past the session's gap, each burst is one
+/// session per sensor.
+fn make_session_events(count: usize, burst: usize, gap: i64) -> Vec<Event> {
+    let mut secs = 1_775_990_400i64;
+    (0..count)
+        .map(|i| {
+            let ts = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0).unwrap();
+            secs += if (i + 1) % burst == 0 { gap } else { 1 };
+            Event::new("SensorReading")
+                .with_timestamp(ts)
+                .with_field("sensor_id", Value::Str(format!("S{}", i % 5).into()))
+                .with_field("temperature", Value::Float(50.0 + (i as f64 * 0.7) % 100.0))
+        })
+        .collect()
+}
+
+/// Session windows by key, one event at a time: the event after a gap closes
+/// the sessions of the burst before it.
+fn bench_session_window(c: &mut Criterion) {
+    let program = parse(
+        r"
+        event SensorReading:
+            sensor_id: str
+            temperature: float
+
+        stream SessionStats = SensorReading
+            .partition_by(sensor_id)
+            .window(session: 5s)
+            .aggregate(
+                sensor_id: last(sensor_id),
+                avg_temp: avg(temperature),
+                max_temp: max(temperature),
+                reading_count: count()
+            )
+            .where(avg_temp > 60.0)
+            .emit(sensor: sensor_id, average: avg_temp, maximum: max_temp, count: reading_count)
+    ",
+    )
+    .expect("VPL parse failed");
+
+    let mut group = c.benchmark_group("session_window");
+    for size in [500, 2000, 10000] {
+        let events = make_session_events(size, 20, 6);
+        group.throughput(Throughput::Elements(size as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(size), &events, |b, events| {
+            b.iter_batched(
+                || {
+                    let mut engine = Engine::new_sync();
+                    engine.load(&program).expect("engine load failed");
+                    engine
+                },
+                |mut engine| {
+                    for event in events {
+                        let out = engine.process_batch_sync_collect(vec![event.clone()]);
+                        black_box(out.expect("batch sync should not fail"));
+                    }
+                },
+                criterion::BatchSize::LargeInput,
+            );
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_dispatch, bench_session_window);
 criterion_main!(benches);

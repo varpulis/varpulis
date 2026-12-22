@@ -1,18 +1,21 @@
 //! Tests for imperative language features:
 //! for loops, while loops, if/elif/else, return, and combined patterns.
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 
 // =============================================================================
 // For loops
 // =============================================================================
 
-#[tokio::test]
-async fn test_for_loop_range() {
+#[test]
+fn test_for_loop_range() {
     let code = r"
         fn gen():
             for i in 0..5:
@@ -23,11 +26,11 @@ async fn test_for_loop_range() {
     ";
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let mut vals = Vec::new();
     while let Ok(event) = rx.try_recv() {
@@ -37,8 +40,8 @@ async fn test_for_loop_range() {
     assert_eq!(vals, vec![0, 1, 2, 3, 4]);
 }
 
-#[tokio::test]
-async fn test_for_loop_accumulator() {
+#[test]
+fn test_for_loop_accumulator() {
     let code = r"
         fn gen():
             var sum = 0
@@ -51,18 +54,18 @@ async fn test_for_loop_accumulator() {
     ";
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let event = rx.try_recv().expect("Should have output");
     assert_eq!(event.get_int("total"), Some(10));
 }
 
-#[tokio::test]
-async fn test_for_loop_break() {
+#[test]
+fn test_for_loop_break() {
     let code = r"
         fn gen():
             for i in 0..10:
@@ -75,11 +78,11 @@ async fn test_for_loop_break() {
     ";
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let mut vals = Vec::new();
     while let Ok(event) = rx.try_recv() {
@@ -89,8 +92,8 @@ async fn test_for_loop_break() {
     assert_eq!(vals, vec![0, 1, 2]);
 }
 
-#[tokio::test]
-async fn test_for_loop_continue() {
+#[test]
+fn test_for_loop_continue() {
     let code = r"
         fn gen():
             for i in 0..6:
@@ -103,11 +106,11 @@ async fn test_for_loop_continue() {
     ";
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let mut vals = Vec::new();
     while let Ok(event) = rx.try_recv() {
@@ -117,8 +120,8 @@ async fn test_for_loop_continue() {
     assert_eq!(vals, vec![1, 3, 5]);
 }
 
-#[tokio::test]
-async fn test_nested_for_loops() {
+#[test]
+fn test_nested_for_loops() {
     let code = r"
         fn gen():
             for row in 0..3:
@@ -130,11 +133,11 @@ async fn test_nested_for_loops() {
     ";
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let mut results = Vec::new();
     while let Ok(event) = rx.try_recv() {
@@ -153,8 +156,8 @@ async fn test_nested_for_loops() {
 // While loops
 // =============================================================================
 
-#[tokio::test]
-async fn test_while_loop_basic() {
+#[test]
+fn test_while_loop_basic() {
     let code = r"
         fn gen():
             var i = 0
@@ -167,11 +170,11 @@ async fn test_while_loop_basic() {
     ";
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let mut vals = Vec::new();
     while let Ok(event) = rx.try_recv() {
@@ -181,8 +184,8 @@ async fn test_while_loop_basic() {
     assert_eq!(vals, vec![0, 1, 2, 3, 4]);
 }
 
-#[tokio::test]
-async fn test_while_loop_break() {
+#[test]
+fn test_while_loop_break() {
     let code = r"
         fn gen():
             var sum = 0
@@ -199,19 +202,19 @@ async fn test_while_loop_break() {
     ";
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let event = rx.try_recv().expect("Should have output");
     let sum = event.get_int("sum").expect("Missing sum");
     assert!(sum > 10, "sum should exceed 10, got {sum}");
 }
 
-#[tokio::test]
-async fn test_while_loop_continue() {
+#[test]
+fn test_while_loop_continue() {
     let code = r"
         fn gen():
             var i = 0
@@ -226,11 +229,11 @@ async fn test_while_loop_continue() {
     ";
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let mut vals = Vec::new();
     while let Ok(event) = rx.try_recv() {
@@ -245,8 +248,8 @@ async fn test_while_loop_continue() {
 // If/elif/else
 // =============================================================================
 
-#[tokio::test]
-async fn test_if_basic() {
+#[test]
+fn test_if_basic() {
     let code = r#"
         fn classify(n: int):
             if n > 0:
@@ -263,11 +266,11 @@ async fn test_if_basic() {
     "#;
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let e1 = rx.try_recv().expect("Should have output 1");
     assert_eq!(e1.data.get("label"), Some(&Value::Str("positive".into())));
@@ -279,8 +282,8 @@ async fn test_if_basic() {
     );
 }
 
-#[tokio::test]
-async fn test_if_elif_else_chain() {
+#[test]
+fn test_if_elif_else_chain() {
     let code = r#"
         fn classify(n: int):
             if n > 100:
@@ -300,11 +303,11 @@ async fn test_if_elif_else_chain() {
     "#;
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let e1 = rx.try_recv().expect("Should have output 1");
     assert_eq!(e1.data.get("bucket"), Some(&Value::Str("high".into())));
@@ -316,8 +319,8 @@ async fn test_if_elif_else_chain() {
     assert_eq!(e3.data.get("bucket"), Some(&Value::Str("low".into())));
 }
 
-#[tokio::test]
-async fn test_if_nested() {
+#[test]
+fn test_if_nested() {
     let code = r#"
         fn classify(x: int, y: int):
             if x > 0:
@@ -342,11 +345,11 @@ async fn test_if_nested() {
     "#;
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let e1 = rx.try_recv().expect("Q1");
     assert_eq!(e1.data.get("quadrant"), Some(&Value::Str("I".into())));
@@ -365,8 +368,8 @@ async fn test_if_nested() {
 // Return
 // =============================================================================
 
-#[tokio::test]
-async fn test_return_value() {
+#[test]
+fn test_return_value() {
     let code = r"
         fn square(n: int) -> int:
             return n * n
@@ -380,18 +383,18 @@ async fn test_return_value() {
     ";
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let event = rx.try_recv().expect("Should have output");
     assert_eq!(event.get_int("val"), Some(49));
 }
 
-#[tokio::test]
-async fn test_return_early_exit() {
+#[test]
+fn test_return_early_exit() {
     let code = r"
         fn first_positive(a: int, b: int, c: int) -> int:
             if a > 0:
@@ -411,18 +414,18 @@ async fn test_return_early_exit() {
     ";
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let event = rx.try_recv().expect("Should have output");
     assert_eq!(event.get_int("val"), Some(3));
 }
 
-#[tokio::test]
-async fn test_return_void() {
+#[test]
+fn test_return_void() {
     let code = r"
         fn maybe_emit(n: int):
             if n < 0:
@@ -438,11 +441,11 @@ async fn test_return_void() {
     ";
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let mut vals = Vec::new();
     while let Ok(event) = rx.try_recv() {
@@ -457,8 +460,8 @@ async fn test_return_void() {
 // Combined
 // =============================================================================
 
-#[tokio::test]
-async fn test_fibonacci_iterative() {
+#[test]
+fn test_fibonacci_iterative() {
     let code = r"
         fn fib(n: int) -> int:
             var a = 0
@@ -480,18 +483,18 @@ async fn test_fibonacci_iterative() {
     ";
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let event = rx.try_recv().expect("Should have output");
     assert_eq!(event.get_int("val"), Some(55));
 }
 
-#[tokio::test]
-async fn test_loop_with_conditional_emit() {
+#[test]
+fn test_loop_with_conditional_emit() {
     let code = r"
         fn gen():
             for i in 0..10:
@@ -505,11 +508,11 @@ async fn test_loop_with_conditional_emit() {
     ";
 
     let program = parse(code).expect("Failed to parse");
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let mut events = Vec::new();
     while let Ok(event) = rx.try_recv() {

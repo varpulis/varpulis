@@ -21,6 +21,15 @@ needed, as a slice or range bound or in `to_int`, a float gives the integer
 it truncates to when it is within the 64-bit integers: 2.9 gives 2, -2.9
 gives -2, and 9.3e18 has no value.
 
+An integer goes from -9223372036854775808 to 9223372036854775807, and a
+program that writes one past 9223372036854775807 is refused. An event can
+hold one past these, such as an unsigned 64-bit id. It is read as its
+digits, a string, whether the event is JSON or a line of an event file: the
+id 18446744073709551615 is `"18446744073709551615"`. Two ids that differ
+stay different, and a rule compares one with a string
+(`id == "18446744073709551615"`). To compute with such a number,
+`to_float(id)` gives the nearest float.
+
 A timestamp literal is `@YYYY-MM-DD`, or `@YYYY-MM-DDTHH:MM:SS`, which is
 UTC, or followed by `Z` or an offset `+HH:MM` / `-HH:MM`, from
 `1677-09-21T00:12:44Z` to `2262-04-11T23:47:16Z`. One that is not a
@@ -49,6 +58,9 @@ stream TempExec = SysmonProcessCreate
 
 const QUOTE = 'it''s'   # it's
 ```
+
+A string may run over several lines. Its value keeps each as it is written,
+blanks included, with a line feed between two of them.
 
 ## Composite Types
 
@@ -125,6 +137,22 @@ event OrderEvent extends BaseEvent:
     items: [{product_id: str, quantity: int}]
     total: float
 ```
+
+### What one JSON event may hold
+
+An event read from JSON, by a host or in an event file, holds at most:
+
+| Limit | What is left out past it |
+|-------|--------------------------|
+| 1,024 fields in the event, and in each object in it | the fields that come after the first 1,024; one of these given again after them keeps its first value |
+| 10,000 elements in a list | the elements that come after them |
+| 262,144 bytes in a string | the end of the string |
+| 32 levels of objects and lists, the event being the first | what a list or an object nested deeper holds: it comes in empty |
+
+The event comes in without the rest. It counts in the `inputs_cut` loss
+counter, once whatever was left out of it, and the engine's log says what
+was. A line of an event file holds at most 1,048,576 bytes: a longer one is
+an error. The size of a payload is for the host to bound.
 
 ## Stream Types
 

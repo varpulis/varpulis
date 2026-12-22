@@ -372,14 +372,19 @@ fn an_evaluation_cut_takes_from_the_input_event_only_the_steps_it_took() {
     });
 }
 
+/// A window for each key, whose `.where()` takes about 300 steps of the 500
+/// an input event may spend.
+fn a_window_by_key() -> Program {
+    let source = format!(
+        "event T:\n    k: str\n    n: int\n\n{SPIN}\nstream W = T\n    .partition_by(k)\n    .window(1m)\n    .aggregate(k: last(k), n: last(n))\n    .where(spin(n) > 0)\n    .emit(k: k)\n"
+    );
+    compile_with(&source, &per_event(EvalBudget::new(500, 1 << 20)))
+}
+
 #[test]
 fn each_window_time_closes_is_an_input_event_of_its_own() {
     on_stack(2, || {
-        let source = format!(
-            "event T:\n    k: str\n    n: int\n\n{SPIN}\nstream W = T\n    .partition_by(k)\n    .window(1m)\n    .aggregate(k: last(k), n: last(n))\n    .where(spin(n) > 0)\n    .emit(k: k)\n"
-        );
-        // Each window's `.where()` takes about 300 steps of 500.
-        let mut program = compile_with(&source, &per_event(EvalBudget::new(500, 1 << 20)));
+        let mut program = a_window_by_key();
         let t = |time: &str, k: &str| {
             format!(r#"{{"@timestamp": "2026-12-12T{time}Z", "k": "{k}", "n": 100}}"#)
         };
@@ -389,6 +394,24 @@ fn each_window_time_closes_is_an_input_event_of_its_own() {
         // One event moves the clock past the four windows, which close at once.
         let closed = fed(&mut program, "T", &t("10:02:00", "e"), "k");
         assert_eq!(closed.len(), 4, "{closed:?}");
+        assert_eq!(program.losses().calls_cut, 0);
+    });
+}
+
+#[test]
+fn each_window_the_end_of_the_input_closes_is_an_input_event_of_its_own() {
+    on_stack(2, || {
+        let mut program = a_window_by_key();
+        for k in ["a", "b", "c", "d"] {
+            let json = format!(r#"{{"@timestamp": "2026-12-12T10:00:00Z", "k": "{k}", "n": 100}}"#);
+            assert!(fed(&mut program, "T", &json, "k").is_empty());
+        }
+        // The input ends with the four windows open.
+        let closed = program.end_of_input().unwrap();
+        let mut keys: Vec<_> = closed.iter().map(|e| e.event.data.get("k")).collect();
+        keys.sort_by_key(|k| format!("{k:?}"));
+        let wanted = ["a", "b", "c", "d"].map(Value::str);
+        assert_eq!(keys, wanted.iter().map(Some).collect::<Vec<_>>());
         assert_eq!(program.losses().calls_cut, 0);
     });
 }

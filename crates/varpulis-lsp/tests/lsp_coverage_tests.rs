@@ -199,13 +199,13 @@ fn hover_stream_ops_join() {
 }
 
 /// A join's hover says what runs on the shipped engine, which refuses a
-/// join (E105): a sequence. It named an engine a host such as Vejas cannot
+/// join (E105): a sequence. It names no engine a host such as Vejas cannot
 /// pick.
 #[test]
 fn a_join_hover_gives_the_sequence_the_shipped_engine_runs() {
     for join in ["join", "left_join", "right_join", "full_join"] {
         let h = hover_text(&format!("{join} other"), 0, 0).unwrap();
-        assert!(h.contains("refuses them (E105)"), "{join}: {h}");
+        assert!(h.contains("refuses a join at load (E105)"), "{join}: {h}");
         assert!(
             h.contains("write a sequence: `Order as o -> Payment as p"),
             "{join}: {h}"

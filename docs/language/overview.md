@@ -6,7 +6,7 @@
 - **Declarative**: User describes WHAT, not HOW
 - **Composable**: Operations chain naturally
 - **Type-safe**: Error detection at compile time
-- **Observable**: Built-in metrics and traces
+- **Observable**: The engine counts what it drops, and its host reads the counts
 - **Pythonic**: Python-inspired syntax (optional indentation, clarity)
 
 ## Quick Example
@@ -41,7 +41,7 @@ stream FraudAlert = Trades
 | **Paradigm** | Imperative/OO | Declarative/Stream |
 | **Typing** | Dynamic | Static with inference |
 | **Indentation** | Required | Optional (preferred) |
-| **Async** | `async/await` | Implicit (everything is async) |
+| **Async** | `async/await` | None: events are processed one at a time, in order |
 | **Null** | `None` | `null` with optional types |
 
 ## Key Concepts
@@ -60,9 +60,6 @@ Detection rules on event sequences.
 
 ### Aggregations
 Reduction functions on windows (sum, avg, count, etc.).
-
-### Contexts
-Named execution domains that run on dedicated OS threads. Enable multi-core parallelism with CPU affinity and cross-context communication via bounded channels.
 
 ## See Also
 

@@ -1,20 +1,23 @@
 //! Tests for mutable variables functionality
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 
-#[tokio::test]
-async fn test_var_declaration() {
+#[test]
+fn test_var_declaration() {
     let code = r"
         var threshold: float = 10.0
     ";
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -24,15 +27,15 @@ async fn test_var_declaration() {
     assert_eq!(*value.unwrap(), Value::Float(10.0));
 }
 
-#[tokio::test]
-async fn test_let_declaration() {
+#[test]
+fn test_let_declaration() {
     let code = r"
         let max_count: int = 100
     ";
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -41,8 +44,8 @@ async fn test_let_declaration() {
     assert_eq!(*value.unwrap(), Value::Int(100));
 }
 
-#[tokio::test]
-async fn test_assignment_to_mutable_var() {
+#[test]
+fn test_assignment_to_mutable_var() {
     let code = r"
         var counter: int = 0
         counter := 5
@@ -50,7 +53,7 @@ async fn test_assignment_to_mutable_var() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -59,8 +62,8 @@ async fn test_assignment_to_mutable_var() {
     assert_eq!(*value.unwrap(), Value::Int(5));
 }
 
-#[tokio::test]
-async fn test_assignment_to_immutable_var_fails() {
+#[test]
+fn test_assignment_to_immutable_var_fails() {
     let code = r"
         let constant: int = 42
         constant := 100
@@ -68,7 +71,7 @@ async fn test_assignment_to_immutable_var_fails() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     let result = engine.load(&program);
 
@@ -79,8 +82,8 @@ async fn test_assignment_to_immutable_var_fails() {
     assert!(result.unwrap_err().to_string().contains("immutable"));
 }
 
-#[tokio::test]
-async fn test_assignment_with_expression() {
+#[test]
+fn test_assignment_with_expression() {
     let code = r"
         var base: int = 10
         var multiplier: int = 3
@@ -89,7 +92,7 @@ async fn test_assignment_with_expression() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -98,8 +101,8 @@ async fn test_assignment_with_expression() {
     assert_eq!(*value.unwrap(), Value::Int(35)); // 10 * 3 + 5 = 35
 }
 
-#[tokio::test]
-async fn test_implicit_mutable_on_first_assignment() {
+#[test]
+fn test_implicit_mutable_on_first_assignment() {
     // Assignment to non-existent variable creates it as mutable
     let code = r"
         new_var := 42
@@ -107,7 +110,7 @@ async fn test_implicit_mutable_on_first_assignment() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -116,8 +119,8 @@ async fn test_implicit_mutable_on_first_assignment() {
     assert_eq!(*value.unwrap(), Value::Int(42));
 }
 
-#[tokio::test]
-async fn test_multiple_assignments() {
+#[test]
+fn test_multiple_assignments() {
     let code = r"
         var counter: int = 0
         counter := 1
@@ -127,7 +130,7 @@ async fn test_multiple_assignments() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -136,8 +139,8 @@ async fn test_multiple_assignments() {
     assert_eq!(*value.unwrap(), Value::Int(3));
 }
 
-#[tokio::test]
-async fn test_var_with_float_expression() {
+#[test]
+fn test_var_with_float_expression() {
     let code = r"
         var pi: float = 3.14159
         var radius: float = 5.0
@@ -146,7 +149,7 @@ async fn test_var_with_float_expression() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -162,15 +165,15 @@ async fn test_var_with_float_expression() {
     }
 }
 
-#[tokio::test]
-async fn test_var_with_string() {
+#[test]
+fn test_var_with_string() {
     let code = r#"
         var message: str = "hello"
     "#;
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -179,8 +182,8 @@ async fn test_var_with_string() {
     assert_eq!(*value.unwrap(), Value::Str("hello".into()));
 }
 
-#[tokio::test]
-async fn test_var_with_bool() {
+#[test]
+fn test_var_with_bool() {
     let code = r"
         var enabled: bool = true
         enabled := false
@@ -188,7 +191,7 @@ async fn test_var_with_bool() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -197,8 +200,8 @@ async fn test_var_with_bool() {
     assert_eq!(*value.unwrap(), Value::Bool(false));
 }
 
-#[tokio::test]
-async fn test_variables_api() {
+#[test]
+fn test_variables_api() {
     let code = r"
         var a: int = 1
         var b: int = 2
@@ -207,7 +210,7 @@ async fn test_variables_api() {
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -218,15 +221,15 @@ async fn test_variables_api() {
     assert!(vars.contains_key("c"));
 }
 
-#[tokio::test]
-async fn test_set_variable_api() {
+#[test]
+fn test_set_variable_api() {
     let code = r"
         var counter: int = 0
     ";
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 
@@ -237,15 +240,15 @@ async fn test_set_variable_api() {
     assert_eq!(*engine.get_variable("counter").unwrap(), Value::Int(42));
 }
 
-#[tokio::test]
-async fn test_set_immutable_variable_fails() {
+#[test]
+fn test_set_immutable_variable_fails() {
     let code = r"
         let constant: int = 100
     ";
 
     let program = parse(code).expect("Failed to parse");
 
-    let (output_tx, _output_rx) = mpsc::channel::<Event>(100);
+    let (output_tx, _output_rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(output_tx);
     engine.load(&program).expect("Failed to load program");
 

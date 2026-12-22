@@ -6,11 +6,14 @@
 
 #![allow(clippy::redundant_pattern_matching)]
 
+mod common;
+
+use std::sync::mpsc;
+
 use chrono::{TimeZone, Utc};
-use tokio::sync::mpsc;
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 
 // ===========================================================================
@@ -21,14 +24,14 @@ fn ts_ms(ms: i64) -> chrono::DateTime<Utc> {
     Utc.timestamp_millis_opt(ms).unwrap()
 }
 
-/// Parse + load + process events via async, collect output.
-async fn run(code: &str, events: Vec<Event>) -> Vec<Event> {
+/// Parse + load + process events one at a time, collect output.
+fn run(code: &str, events: Vec<Event>) -> Vec<Event> {
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
     for e in events {
-        engine.process(e).await.unwrap();
+        engine.process(e).unwrap();
     }
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
@@ -41,15 +44,15 @@ async fn run(code: &str, events: Vec<Event>) -> Vec<Event> {
 /// load. One it could not read fell back to its mode's default: a
 /// confidence of `"high"` was 0.5, a horizon of `5` the sequence's
 /// `.within()`, a mode of `"fastest"` the balanced one.
-#[tokio::test]
-async fn a_forecast_argument_is_read_as_written_or_refused() {
+#[test]
+fn a_forecast_argument_is_read_as_written_or_refused() {
     let load = |args: &str| {
         let code = format!(
             "const H = 2m\nstream F = A as a\n    -> B as b\n    .within(5m)\n    \
              .forecast({args})\n    .emit(p: forecast_probability)\n"
         );
         let program = parse(&code).expect("parse");
-        let (tx, _rx) = mpsc::channel(16);
+        let (tx, _rx) = mpsc::channel();
         let mut engine = Engine::new(tx);
         engine.load(&program).map_err(|e| e.to_string())
     };
@@ -85,8 +88,8 @@ async fn a_forecast_argument_is_read_as_written_or_refused() {
 // 1. test_forecast_parses — VPL with .forecast() parses successfully
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_parses() {
+#[test]
+fn test_forecast_parses() {
     let code = r#"
         stream ForecastStream = Event1 as e1
             -> Event2 where value > 0 as e2
@@ -107,8 +110,8 @@ async fn test_forecast_parses() {
 // 2. test_forecast_compiles — Engine loads, PMC created
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_compiles() {
+#[test]
+fn test_forecast_compiles() {
     let code = r#"
         stream ForecastStream = Event1 as e1
             -> Event2 where value > 0 as e2
@@ -118,7 +121,7 @@ async fn test_forecast_compiles() {
     "#;
 
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(4096);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     let result = engine.load(&program);
 
@@ -139,8 +142,8 @@ async fn test_forecast_compiles() {
 // 3. test_forecast_processes_events — Send events, verify ForecastResult emitted
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_processes_events() {
+#[test]
+fn test_forecast_processes_events() {
     let code = r#"
         stream ForecastStream = Event1 as e1
             -> Event2 as e2
@@ -150,7 +153,7 @@ async fn test_forecast_processes_events() {
     "#;
 
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -160,12 +163,10 @@ async fn test_forecast_processes_events() {
         let ts = ts_ms(1000 + i * 100);
         engine
             .process(Event::new("Event1").with_timestamp(ts))
-            .await
             .unwrap();
         let ts2 = ts_ms(1050 + i * 100);
         engine
             .process(Event::new("Event2").with_timestamp(ts2))
-            .await
             .unwrap();
     }
 
@@ -188,8 +189,8 @@ async fn test_forecast_processes_events() {
 // 4. test_forecast_with_filter — .where(forecast_probability > 0.8) after .forecast()
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_with_filter() {
+#[test]
+fn test_forecast_with_filter() {
     let code = r"
         stream ForecastStream = Event1 as e1
             -> Event2 as e2
@@ -199,7 +200,7 @@ async fn test_forecast_with_filter() {
     ";
 
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -208,12 +209,10 @@ async fn test_forecast_with_filter() {
         let ts = ts_ms(1000 + i * 100);
         engine
             .process(Event::new("Event1").with_timestamp(ts))
-            .await
             .unwrap();
         let ts2 = ts_ms(1050 + i * 100);
         engine
             .process(Event::new("Event2").with_timestamp(ts2))
-            .await
             .unwrap();
     }
 
@@ -237,8 +236,8 @@ async fn test_forecast_with_filter() {
 // 5. test_forecast_without_sequence_errors — .forecast() on non-sequence stream -> error
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_without_sequence_errors() {
+#[test]
+fn test_forecast_without_sequence_errors() {
     let code = r#"
         stream BadForecast = SensorReading
             .where(temperature > 30.0)
@@ -247,7 +246,7 @@ async fn test_forecast_without_sequence_errors() {
     "#;
 
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel(4096);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     let result = engine.load(&program);
 
@@ -267,8 +266,8 @@ async fn test_forecast_without_sequence_errors() {
 // 6. test_forecast_warmup_suppression — No forecasts during warmup period
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_warmup_suppression() {
+#[test]
+fn test_forecast_warmup_suppression() {
     let code = r#"
         stream ForecastStream = Event1 as e1
             -> Event2 as e2
@@ -278,7 +277,7 @@ async fn test_forecast_warmup_suppression() {
     "#;
 
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -287,12 +286,10 @@ async fn test_forecast_warmup_suppression() {
         let ts = ts_ms(1000 + i * 100);
         engine
             .process(Event::new("Event1").with_timestamp(ts))
-            .await
             .unwrap();
         let ts2 = ts_ms(1050 + i * 100);
         engine
             .process(Event::new("Event2").with_timestamp(ts2))
-            .await
             .unwrap();
     }
 
@@ -314,8 +311,8 @@ async fn test_forecast_warmup_suppression() {
 // 7. test_forecast_deterministic_pattern — Predictable sequence -> probability > 0
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_deterministic_pattern() {
+#[test]
+fn test_forecast_deterministic_pattern() {
     let code = r"
         stream ForecastStream = Start as s
             -> End as e
@@ -325,7 +322,7 @@ async fn test_forecast_deterministic_pattern() {
     ";
 
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -335,12 +332,10 @@ async fn test_forecast_deterministic_pattern() {
         let ts = ts_ms(1000 + i * 200);
         engine
             .process(Event::new("Start").with_timestamp(ts))
-            .await
             .unwrap();
         let ts2 = ts_ms(1100 + i * 200);
         engine
             .process(Event::new("End").with_timestamp(ts2))
-            .await
             .unwrap();
     }
 
@@ -375,8 +370,8 @@ async fn test_forecast_deterministic_pattern() {
 // 8. test_forecast_with_negation — Sequence with NOT + forecast
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_with_negation() {
+#[test]
+fn test_forecast_with_negation() {
     let code = r#"
         stream ForecastNeg = Order as order
             -> Payment where order_id == order.id as payment
@@ -394,7 +389,7 @@ async fn test_forecast_with_negation() {
     );
 
     let program = program.unwrap();
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     let load_result = engine.load(&program);
 
@@ -409,12 +404,12 @@ async fn test_forecast_with_negation() {
         let ts = ts_ms(1000 + i * 300);
         let mut order = Event::new("Order").with_timestamp(ts);
         order.data.insert("id".into(), Value::Int(i));
-        engine.process(order).await.unwrap();
+        engine.process(order).unwrap();
 
         let ts2 = ts_ms(1100 + i * 300);
         let mut payment = Event::new("Payment").with_timestamp(ts2);
         payment.data.insert("order_id".into(), Value::Int(i));
-        engine.process(payment).await.unwrap();
+        engine.process(payment).unwrap();
     }
 
     // Drain results — just verify no panic
@@ -435,8 +430,8 @@ async fn test_forecast_with_negation() {
 // 9. test_forecast_backward_compat — Adding .forecast() doesn't break SASE detection
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_backward_compat() {
+#[test]
+fn test_forecast_backward_compat() {
     // First, run without .forecast() and count sequence matches
     let code_no_forecast = r#"
         stream SeqOnly = A as a
@@ -454,7 +449,7 @@ async fn test_forecast_backward_compat() {
         })
         .collect();
 
-    let results_no_forecast = run(code_no_forecast, events_no_forecast).await;
+    let results_no_forecast = run(code_no_forecast, events_no_forecast);
     let match_count_no_forecast = results_no_forecast.len();
 
     // Now, run WITH .forecast() — sequence detection should still work
@@ -475,7 +470,7 @@ async fn test_forecast_backward_compat() {
         })
         .collect();
 
-    let results_with_forecast = run(code_with_forecast, events_with_forecast).await;
+    let results_with_forecast = run(code_with_forecast, events_with_forecast);
 
     // The forecast version should produce at least as many results
     // (it may produce more due to ForecastResult events in addition to matches)
@@ -492,8 +487,8 @@ async fn test_forecast_backward_compat() {
 // 10. test_forecast_no_params — .forecast() with no params uses defaults
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_no_params() {
+#[test]
+fn test_forecast_no_params() {
     let code = r#"
         stream ForecastDefault = Event1 as e1
             -> Event2 as e2
@@ -510,7 +505,7 @@ async fn test_forecast_no_params() {
     );
 
     let program = program.unwrap();
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     let load_result = engine.load(&program);
 
@@ -531,12 +526,10 @@ async fn test_forecast_no_params() {
         let ts = ts_ms(1000 + i * 100);
         engine
             .process(Event::new("Event1").with_timestamp(ts))
-            .await
             .unwrap();
         let ts2 = ts_ms(1050 + i * 100);
         engine
             .process(Event::new("Event2").with_timestamp(ts2))
-            .await
             .unwrap();
     }
 
@@ -548,8 +541,8 @@ async fn test_forecast_no_params() {
 // 11. test_forecast_conformal_interval_fields — forecast_lower/upper present in output
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_conformal_interval_fields() {
+#[test]
+fn test_forecast_conformal_interval_fields() {
     let code = r"
         stream ForecastStream = Event1 as e1
             -> Event2 as e2
@@ -563,7 +556,7 @@ async fn test_forecast_conformal_interval_fields() {
     ";
 
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -572,12 +565,10 @@ async fn test_forecast_conformal_interval_fields() {
         let ts = ts_ms(1000 + i * 100);
         engine
             .process(Event::new("Event1").with_timestamp(ts))
-            .await
             .unwrap();
         let ts2 = ts_ms(1050 + i * 100);
         engine
             .process(Event::new("Event2").with_timestamp(ts2))
-            .await
             .unwrap();
     }
 
@@ -615,8 +606,8 @@ async fn test_forecast_conformal_interval_fields() {
 // 12. test_forecast_hawkes_burst_effect — rapid burst doesn't crash, events flow
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_hawkes_burst_effect() {
+#[test]
+fn test_forecast_hawkes_burst_effect() {
     let code = r"
         stream ForecastBurst = Event1 as e1
             -> Event2 as e2
@@ -626,7 +617,7 @@ async fn test_forecast_hawkes_burst_effect() {
     ";
 
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(16384);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -635,12 +626,10 @@ async fn test_forecast_hawkes_burst_effect() {
         let ts = ts_ms(1000 + i); // 1ms apart
         engine
             .process(Event::new("Event1").with_timestamp(ts))
-            .await
             .unwrap();
         let ts2 = ts_ms(1000 + i); // same millisecond
         engine
             .process(Event::new("Event2").with_timestamp(ts2))
-            .await
             .unwrap();
     }
 
@@ -662,8 +651,8 @@ async fn test_forecast_hawkes_burst_effect() {
 // 13. test_forecast_hawkes_disabled_vpl — .forecast(hawkes: false) parses, loads, produces output
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_hawkes_disabled_vpl() {
+#[test]
+fn test_forecast_hawkes_disabled_vpl() {
     let code = r"
         stream ForecastNoHawkes = Event1 as e1
             -> Event2 as e2
@@ -681,7 +670,7 @@ async fn test_forecast_hawkes_disabled_vpl() {
         })
         .collect();
 
-    let results = run(code, events).await;
+    let results = run(code, events);
     assert!(
         !results.is_empty(),
         ".forecast(hawkes: false) should produce output"
@@ -692,8 +681,8 @@ async fn test_forecast_hawkes_disabled_vpl() {
 // 14. test_forecast_conformal_disabled_vpl — .forecast(conformal: false) produces (0.0, 1.0) interval
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_conformal_disabled_vpl() {
+#[test]
+fn test_forecast_conformal_disabled_vpl() {
     let code = r"
         stream ForecastNoConformal = Event1 as e1
             -> Event2 as e2
@@ -715,7 +704,7 @@ async fn test_forecast_conformal_disabled_vpl() {
         })
         .collect();
 
-    let results = run(code, events).await;
+    let results = run(code, events);
     assert!(
         !results.is_empty(),
         ".forecast(conformal: false) should produce output"
@@ -742,8 +731,8 @@ async fn test_forecast_conformal_disabled_vpl() {
 // 15. test_forecast_both_disabled_vpl — .forecast(hawkes: false, conformal: false) parses and loads
 // =============================================================================
 
-#[tokio::test]
-async fn test_forecast_both_disabled_vpl() {
+#[test]
+fn test_forecast_both_disabled_vpl() {
     let code = r"
         stream ForecastMinimal = Event1 as e1
             -> Event2 as e2
@@ -760,7 +749,7 @@ async fn test_forecast_both_disabled_vpl() {
     );
 
     let program = program.unwrap();
-    let (tx, _rx) = mpsc::channel(4096);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     let result = engine.load(&program);
     assert!(

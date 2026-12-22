@@ -977,23 +977,23 @@ fn a_number_read_as_text_has_no_value_where_it_is_used() {
     assert_eq!(sum.losses().values_left_out, 1);
 }
 
-/// The `.evt` reader reads a word as text wherever a value goes: a field
-/// of either form of a line, and an item of a list. A word that reads as a
-/// float past the floats or not a number is text; a finite float is a
-/// float, one that rounds to zero included. A JSON line holds JSON, which
-/// has no float past the floats: the file is refused at that line.
+/// The `.evt` reader reads a word as text wherever a value goes: a field,
+/// and an item of a list. A word that reads as a float past the floats or
+/// not a number is text; a finite float is a float, one that rounds to zero
+/// included. A JSON line holds JSON, which has no float past the floats: the
+/// file is refused at that line.
 #[test]
 fn an_evt_word_past_the_floats_is_text_wherever_a_value_goes() {
     use varpulis_runtime::event_file::EventFileParser;
     let events = EventFileParser::parse(
-        "X { v: +inf, w: INFINITY, l: [inf, 1e400, 2.5], z: 1e-400, n: -nan }\n\
-         X(+inf, 1E400, 1e-400)\n",
+        "X { v: +inf, w: INFINITY, x: 1E400, l: [inf, 1e400, 2.5], z: 1e-400, n: -nan }\n",
     )
     .unwrap();
     let text = |t: &str| Value::Str(t.into());
     let named = &events[0].event;
     assert_eq!(named.get("v"), Some(&text("+inf")));
     assert_eq!(named.get("w"), Some(&text("INFINITY")));
+    assert_eq!(named.get("x"), Some(&text("1E400")));
     assert_eq!(named.get("n"), Some(&text("-nan")));
     assert_eq!(named.get("z"), Some(&Value::Float(0.0)));
     assert_eq!(
@@ -1004,11 +1004,6 @@ fn an_evt_word_past_the_floats_is_text_wherever_a_value_goes() {
             Value::Float(2.5)
         ]))
     );
-    let positional = &events[1].event;
-    assert_eq!(positional.get("field_0"), Some(&text("+inf")));
-    assert_eq!(positional.get("field_1"), Some(&text("1E400")));
-    assert_eq!(positional.get("field_2"), Some(&Value::Float(0.0)));
-    let err =
-        EventFileParser::parse("{\"event_type\": \"X\", \"data\": {\"v\": 1e400}}\n").unwrap_err();
+    let err = EventFileParser::parse("{\"event_type\": \"X\", \"v\": 1e400}\n").unwrap_err();
     assert!(err.contains("line 1"), "{err}");
 }

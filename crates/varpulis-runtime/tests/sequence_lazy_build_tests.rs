@@ -11,27 +11,30 @@
 //!
 //! Observation strategy: a stream whose only terminal op is `.to(<connector>)`
 //! (with no `.emit()`) forwards the *raw* `SequenceMatch` event — internal
-//! `_count_`/`_events_`/`_agg_` keys intact — to the output channel. The
+//! `_count_`/`_events_`/`_agg_` keys intact — to the output. The
 //! connector is a console: `.to()` leaves the event untouched, which is
 //! exactly what we want to inspect. (`.emit(...)` would rebuild a fresh event
 //! containing only the emitted fields, hiding the internal keys.)
 #![allow(clippy::needless_raw_string_hashes)]
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 
-/// Load `code`, feed `events` one at a time through the async engine, and
-/// return everything that reached the output channel.
-async fn run(code: &str, events: Vec<Event>) -> Vec<Event> {
+/// Load `code`, feed `events` one at a time, and return everything the engine
+/// gave.
+fn run(code: &str, events: Vec<Event>) -> Vec<Event> {
     let program = parse(&format!("connector NullSink = console()\n{code}")).expect("parse");
-    let (tx, mut rx) = mpsc::channel(16_384);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
     for e in events {
-        engine.process(e).await.expect("process");
+        engine.process(e).expect("process");
     }
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
@@ -58,12 +61,12 @@ fn key_names(e: &Event) -> Vec<String> {
 ///
 /// Fail-before: with the build ungated (always runs), `_events_tick` is present
 /// and the `is_none()` assertion fails. Pass-after: it is absent.
-#[tokio::test]
-async fn lazy_skips_events_array_when_unreferenced() {
+#[test]
+fn lazy_skips_events_array_when_unreferenced() {
     let code = r#"
         stream S = News as news -> all Tick as tick .within(1m) .to(NullSink)
     "#;
-    let out = run(code, vec![news(1), tick(100.0), tick(101.0), tick(102.0)]).await;
+    let out = run(code, vec![news(1), tick(100.0), tick(101.0), tick(102.0)]);
     assert!(
         !out.is_empty(),
         "expected raw SequenceMatch events on the output channel"
@@ -88,15 +91,15 @@ async fn lazy_skips_events_array_when_unreferenced() {
 /// Fail-before: if the analysis fails to flag the reference (or the build is
 /// force-skipped), `_events_tick` is absent and the `panic!` in the `match`
 /// fires. Pass-after: it is present and correct.
-#[tokio::test]
-async fn referenced_alias_still_builds_events_array() {
+#[test]
+fn referenced_alias_still_builds_events_array() {
     let code = r#"
         stream S = News as news -> all Tick as tick
             .within(1m)
             .where(tick[0].price >= 0.0)
             .to(NullSink)
     "#;
-    let out = run(code, vec![news(1), tick(100.0), tick(101.0), tick(102.0)]).await;
+    let out = run(code, vec![news(1), tick(100.0), tick(101.0), tick(102.0)]);
     assert!(!out.is_empty(), "expected SequenceMatch events");
 
     // The last incremental match carries all three ticks.

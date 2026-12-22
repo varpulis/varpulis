@@ -1,11 +1,6 @@
-//! A keyword is a whole word: it never matches the head of a longer one.
-//!
-//! Matched bare, `or` read `order_id` as `or der_id` and `if` read `ifName`
-//! as the start of an `if` expression: a different program, or, on a chain
-//! of `ifName == ... or ifName == ...`, a parse that backtracked
-//! exponentially (25 alternatives ran into the parse timeout).
-
-use std::time::{Duration, Instant};
+//! A keyword is a whole word: it never matches the head of a longer one, so
+//! `order_id` and `ifName` are names. tests/call_budget.rs counts what a
+//! long filter on such names costs to read.
 
 use varpulis_core::ast::{BinOp, Expr, Stmt};
 use varpulis_parser::parse;
@@ -104,35 +99,6 @@ fn declarations_read_whole_words() {
     let text = format!("{:?}", program.statements[0].node);
     assert!(text.contains("\"allocation\""), "{text}");
     assert!(text.contains("\"NOTIFY\""), "{text}");
-}
-
-/// `.where(f == "v0" or f == "v1" or ...)` with `n` alternatives.
-fn filter(field: &str, n: usize) -> String {
-    let alternatives: Vec<String> = (0..n).map(|i| format!("{field} == \"v{i}\"")).collect();
-    format!(
-        "event Port:\n    {field}: str\n\nstream S = Port\n    .where({})\n    .emit(v: {field})\n",
-        alternatives.join(" or ")
-    )
-}
-
-#[test]
-fn long_filters_on_keyword_like_names_parse_fast() {
-    for field in [
-        "ifName",
-        "ifIndex",
-        "ifInOctets",
-        "order_id",
-        "inbound",
-        "isUp",
-    ] {
-        let source = filter(field, 30);
-        let started = Instant::now();
-        let result = parse(&source);
-        let elapsed = started.elapsed();
-        assert!(result.is_ok(), "{field}: {:?}", result.err());
-        // Debug builds included; 25 `ifName` alternatives took 10 s before.
-        assert!(elapsed < Duration::from_millis(100), "{field}: {elapsed:?}");
-    }
 }
 
 /// `if`, `then` and `else` are not names (H42). In a function, `if c then

@@ -19,7 +19,6 @@ Varpulis is a next-generation streaming analytics engine combining:
 **Rust** - chosen for:
 - Native performance (required for high-frequency CEP)
 - Memory safety without garbage collector
-- Excellent async ecosystem (`tokio`, `async-std`)
 - SIMD support and low-level optimizations
 - Easy deployment (static binary)
 
@@ -40,10 +39,10 @@ Varpulis is a next-generation streaming analytics engine combining:
 
 | Feature | Kafka Streams | Varpulis |
 |---------|---------------|----------|
-| **Transport coupling** | Kafka-only | Any source (Kafka, HTTP, files) |
+| **Transport coupling** | Kafka-only | None: the host feeds the events |
 | **Language** | Java/Kotlin | VPL DSL |
 | **Topology** | Builder pattern verbose | Declarative chaining |
-| **State stores** | RocksDB only | In-memory or RocksDB |
+| **State stores** | RocksDB only | In memory, with snapshots the host stores |
 | **CEP patterns** | Not built-in | Native support |
 
 ### vs Apache Spark Structured Streaming
@@ -61,7 +60,6 @@ Varpulis is a next-generation streaming analytics engine combining:
 |---------|-------|----------|
 | **Language** | EPL (SQL-like) | VPL (Python-like) |
 | **Runtime** | JVM | Native (Rust) |
-| **Observability** | Manual | Automatic metrics/traces |
 
 ### Summary: When to use Varpulis
 
@@ -80,8 +78,8 @@ Varpulis is a next-generation streaming analytics engine combining:
 2. **Runtime Engine** - Processing graph execution
 3. **Pattern Matcher** - Pattern detection via hypertrees
 4. **Hamlet Engine** - Multi-query trend aggregation, refused at load until it is rewritten (E090)
-5. **State Manager** - State management (in-memory / RocksDB)
-6. **Observability Layer** - Metrics, traces, logs
+5. **State** - In memory, given to the host as a snapshot and restored from one
+6. **Loss counters** - What the engine dropped, which the host reads (`Program::losses`)
 
 ## Feature Status
 
@@ -91,17 +89,14 @@ Varpulis is a next-generation streaming analytics engine combining:
 | Count-based windows | ✅ Implemented | Tumbling and sliding |
 | Time-based windows | ✅ Implemented | Tumbling and sliding |
 | Partitioned windows | ✅ Implemented | partition_by() with any window type |
-| Join operations | ✅ Implemented | Multi-stream correlation with .on() |
+| Join operations | Refused at load (E105) | `varpulis-runtime`'s own `Engine` runs them |
 | Sequence patterns | ✅ Implemented | followed-by, within timeout |
 | Hamlet trend aggregation | Refused at load (E090) | Until it is rewritten |
 | User-defined functions | ✅ Implemented | fn keyword (parsed, basic eval) |
-| MQTT connector | ✅ Implemented | Input and output |
-| HTTP connector | 🚧 Partial | Output only (webhooks) |
-| WebSocket | ✅ Implemented | Server mode for dashboard |
-| Kafka connector | 🚧 Partial | Available with `kafka` feature flag |
-| RocksDB state | 🚧 Partial | Available with `persistence` feature flag, tenant state persists, engine checkpoint integration pending |
-| Clustering | 📋 Planned | Single-node only |
-| Parallelization ops | 🚧 Partial | Parsed but not evaluated (.concurrent, .process) |
+| Connectors | ✅ Declared | `connector`, `.from()` and `.to()` are given to the host, which opens the connections |
+| Snapshots | ✅ Implemented | `Program::snapshot` and `Program::restore`; the host stores the bytes |
+| Contexts, `.concurrent()` | Refused at load (E101, E090) | A program runs on one thread; run several programs to use several cores |
+| Lookups (`.enrich()`) | Refused at load (E103) | The host enriches the event before feeding it |
 
 ## See Also
 

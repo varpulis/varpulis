@@ -90,18 +90,6 @@ impl PerSourceWatermarkTracker {
         self.effective_watermark
     }
 
-    /// Manually advance a source's watermark (e.g., from upstream context).
-    pub fn advance_source_watermark(&mut self, source: &str, wm: DateTime<Utc>) {
-        if let Some(sw) = self.sources.get_mut(source) {
-            match sw.watermark {
-                Some(current) if wm > current => sw.watermark = Some(wm),
-                None => sw.watermark = Some(wm),
-                _ => {}
-            }
-            self.recompute_effective();
-        }
-    }
-
     /// Recompute the effective watermark as the minimum of all source watermarks.
     fn recompute_effective(&mut self) {
         if self.sources.is_empty() {
@@ -128,7 +116,7 @@ impl PerSourceWatermarkTracker {
         // Set effective watermark to the min across all sources.
         // The effective watermark CAN decrease when a previously-uninitialized
         // source registers its first (lower) watermark. Per-source monotonicity
-        // is enforced in observe_event/advance_source_watermark.
+        // is enforced in observe_event.
         if let Some(new) = min_wm {
             self.effective_watermark = Some(new);
         }
@@ -242,17 +230,6 @@ mod tests {
         tracker.observe_event("src1", base + Duration::seconds(5));
         let wm2 = tracker.effective_watermark().unwrap();
         assert_eq!(wm1, wm2);
-    }
-
-    #[test]
-    fn test_advance_source_watermark() {
-        let mut tracker = PerSourceWatermarkTracker::new();
-        tracker.register_source("upstream", Duration::seconds(0));
-
-        let base = Utc::now();
-        tracker.advance_source_watermark("upstream", base);
-
-        assert_eq!(tracker.effective_watermark(), Some(base));
     }
 
     #[test]

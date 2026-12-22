@@ -9,7 +9,6 @@ A comprehensive guide to writing VPL programs, from basic event processing to ad
 3. [Part 3: Sequence Patterns](#part-3-sequence-patterns)
 4. [Part 4: SASE+ Advanced](#part-4-sase-advanced) - Kleene, negation, AND/OR
 5. [Part 5: Joins](#part-5-joins)
-6. [Part 6: Contexts](#part-6-contexts) - Multi-threaded execution with CPU affinity
 
 ---
 
@@ -117,7 +116,8 @@ stream EnhancedTemps = TemperatureReading
 
 ### Emitting Alerts and Logs
 
-Use `.emit()` and `.print()` to output data when conditions are met:
+Use `.emit()` to output data when conditions are met, and `.print()` to
+write a line on standard error:
 
 ```vpl
 # Emit an alert
@@ -125,7 +125,7 @@ stream TempAlerts = TemperatureReading
     .where(temperature > 100)
     .emit(alert_type: "HighTemperature", sensor_id: sensor_id, temperature: temperature)
 
-# Print to log
+# Print a line for each event, on standard error
 stream TempLog = TemperatureReading
     .print("Received:", sensor_id, temperature)
 
@@ -570,12 +570,10 @@ stream UserAttacks = UserFailures
 
 Join multiple event streams on a key.
 
-> **Joins run on the asynchronous engine only**, `varpulis-runtime`'s
-> `Engine`. The synchronous path, which `Program`, `varpulis check`,
-> `varpulis simulate` and a Vejas detect unit use, refuses a join when it
-> loads the program (E105). No shipped command runs the asynchronous path since the
-> platform was retired ([ADR-008](../adr/008-engine-only-platform-retired.md)).
-> To correlate two event types on the synchronous path, use a sequence:
+> **`Program` refuses a join when it loads (E105)**, and with it
+> `varpulis check`, `varpulis simulate`, a Vejas detect unit and the browser
+> build. `varpulis-runtime`'s own `Engine` runs joins. To correlate two event
+> types in a program, use a sequence:
 > `A as a -> B as b .where(b.key == a.key).within(5m)`.
 
 ### Basic Join
@@ -638,84 +636,6 @@ stream AllSensors = merge(
 )
 .emit(total_sensors: total_sensors, avg_value: avg_value)
 ```
-
----
-
-## Part 6: Contexts
-
-Contexts let you run streams on dedicated OS threads for true multi-core parallelism.
-
-> **The engine as it ships refuses contexts.** `context` declarations and
-> `.context(...)` parse, and `varpulis check`, the `varpulis-engine` library
-> and the WASM build then refuse the program with `error[E101]`: the threads
-> and channels behind contexts belong to the engine's asynchronous runtime,
-> which no shipped binary includes (see
-> [ADR-008](../adr/008-engine-only-platform-retired.md)). Remove the contexts and the
-> program runs on one thread. In Vejas, work runs in parallel as separate
-> detect units. The programs in this section describe that runtime.
-
-### Declaring Contexts
-
-```vpl
-# Declare named execution contexts
-context ingestion
-context analytics (cores: [2, 3])
-context alerts (cores: [4])
-```
-
-Each context gets its own OS thread with a single-threaded Tokio runtime. The optional `cores` parameter pins the thread to specific CPU cores (Linux only).
-
-### Assigning Streams
-
-Use `.context()` to assign a stream to a context:
-
-<!-- engine-refuses: E101 -->
-```vpl
-context fast (cores: [0])
-context slow (cores: [1])
-
-stream RawFilter = SensorReading
-    .context(fast)
-    .where(value > 0)
-    .emit(sensor_id: sensor_id, value: value)
-
-stream HeavyAnalytics = SensorReading
-    .context(slow)
-    .window(5m)
-    .aggregate(avg: avg(value), stddev: stddev(value))
-    .emit(avg: avg, stddev: stddev)
-```
-
-### Cross-Context Communication
-
-Send events from one context to another using `context:` in `.emit()`:
-
-<!-- engine-refuses: E101 -->
-```vpl
-context ingest (cores: [0])
-context analyze (cores: [1])
-
-# Filter in the ingest context, forward to analyze
-stream Filtered = RawEvent
-    .context(ingest)
-    .where(priority > 5)
-    .emit(context: analyze, data: data, priority: priority)
-
-# Aggregate in the analyze context
-stream Stats = Filtered
-    .context(analyze)
-    .window(1m)
-    .aggregate(count: count(), avg_priority: avg(priority))
-    .emit(count: count, avg_priority: avg_priority)
-```
-
-Cross-context events are delivered via bounded `mpsc` channels.
-
-### Backward Compatibility
-
-Programs without `context` declarations run exactly as before -- single-threaded with zero overhead. Contexts are purely opt-in.
-
-For a complete tutorial with a multi-stage IoT pipeline, see the [Contexts Guide](../guides/contexts.md).
 
 ---
 
@@ -802,9 +722,8 @@ varpulis simulate -p program.vpl -e test_events.evt --verbose
 | Aggregate | `.aggregate(name: func(), ...)` | Compute aggregations |
 | Pattern | `pattern A -> B` | Sequence detection (declaration) |
 | Partition | `.partition_by(field)` | Process per-key |
-| Context | `.context(name)` | Assign to execution context |
 | Emit | `.emit(field: value, ...)` | Output alert/event |
-| Print | `.print("message")` | Output log message |
+| Print | `.print("message")` | Write a line on standard error |
 | Having | `.having(condition)` | Post-aggregation filter |
 
 ### Pattern Operators

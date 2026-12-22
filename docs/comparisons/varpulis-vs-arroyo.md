@@ -174,8 +174,8 @@ stream EnrichedTrade = left_join(Trades, Quotes)
     .emit(symbol: symbol, trade_price: trade_price, bid: bid, ask: ask)
 ```
 
-Joins run on the asynchronous engine only: the synchronous path (`Program`,
-`varpulis check`, `varpulis simulate`) refuses them at load (E105). Each Trade
+`varpulis-runtime`'s own `Engine` runs this join; `Program`, `varpulis check`
+and `varpulis simulate` refuse a join at load (E105). Each Trade
 comes out at once, with the latest Quote of its symbol from the 5 seconds
 before it when there is one. A Quote is matched with the latest Trade of its
 symbol alone, so a Trade comes out again with each Quote of its symbol in the
@@ -278,8 +278,7 @@ For a security team maintaining a catalog of MITRE ATT&CK detection rules, **the
 - **SASE+ NFA pattern engine.** Sequences, Kleene closures, negation, partition_by, and temporal windows are first-class.
 - **Forecasting built in.** `.forecast()` uses Probabilistic Suffix Trees + Hawkes process intensity to predict pattern completion before the final event arrives.
 - **Hybrid row/columnar execution.** Apache Arrow for vectorised aggregation paths, row-oriented for SASE+ pattern matching. The engine picks per operator based on batch size.
-- **State backends**: in-memory, RocksDB, S3 (object-storage checkpoints with optional zstd compression).
-- **Async checkpoint barriers** (Chandy-Lamport), exactly-once sink delivery (Kafka 2PC), dynamic rescaling.
+- **State in memory**, given to the host as a snapshot and restored from one. The host stores the bytes and delivers the results: in Vejas, a snapshot every few seconds and at-least-once delivery.
 - **Independent open source** with no managed-service vendor overlay.
 
 ### Arroyo
@@ -307,13 +306,13 @@ For a security team maintaining a catalog of MITRE ATT&CK detection rules, **the
 | **Stream-stream windowed joins** | Yes | Yes (identical windows required) |
 | **ASOF / range joins** | Via `left_join ... within` | Not available (use updating joins) |
 | **Updating joins (changelog)** | Via `.merge()` | **First-class** |
-| **Lookup / enrichment joins** | `.enrich()` operator | Redis lookup join |
+| **Lookup / enrichment joins** | The host enriches the event before feeding it | Redis lookup join |
 | **Rust UDFs** | WASM-sandboxed UDFs | **Native Rust UDFs (sync + async)** |
 | **Python UDFs** | Coming | Yes |
-| **Exactly-once sink delivery** | Kafka 2PC | Yes (Kafka) |
-| **State backend** | Memory / RocksDB / S3 | S3 / R2 / local |
+| **Exactly-once sink delivery** | No: at least once, in Vejas | Yes (Kafka) |
+| **State backend** | Memory, with snapshots the host stores | S3 / R2 / local |
 | **External Postgres dependency** | None | **Required for control plane** |
-| **Iceberg sink** | Via S3 connector | **Yes (v0.15.0, with R2 Data Catalog)** |
+| **Iceberg sink** | No | **Yes (v0.15.0, with R2 Data Catalog)** |
 | **OSS clustering** | Yes | Yes |
 | **Vendor independence** | Independent open source | **Cloudflare-owned (engine still OSS)** |
 

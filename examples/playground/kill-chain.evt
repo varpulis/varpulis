@@ -1,6 +1,6 @@
 # ws-17: macro shell, discovery then credential dump, nothing blocks, 180 MB out. Alert.
 @0s    ProcessStart { host: "ws-17", parent: "winword.exe", image: "powershell.exe", user: "j.doe" }
-@20s   Discovery { host: "ws-17", command: "net group \"domain admins\" /domain" }
+@20s   Discovery { host: "ws-17", command: 'net group "domain admins" /domain' }
 @45s   ProcessStart { host: "ws-22", parent: "winword.exe", image: "powershell.exe", user: "a.lee" }
 @60s   CredentialAccess { host: "ws-17", target: "lsass.exe" }
 @70s   CredentialAccess { host: "ws-22", target: "lsass.exe" }

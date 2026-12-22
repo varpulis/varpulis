@@ -49,10 +49,10 @@ last a `return`, which returned on every call.
 | `from` | Connector source binding (`.from()`) |
 | `where` | Filtering |
 | `select` | Projection |
-| `join` | Inner stream join. Run by the asynchronous engine; the shipped engine refuses it at load (E105) |
-| `left_join` | Left outer join. Run by the asynchronous engine; the shipped engine refuses it at load (E105) |
-| `right_join` | Right outer join. Run by the asynchronous engine; the shipped engine refuses it at load (E105) |
-| `full_join` | Full outer join. Run by the asynchronous engine; the shipped engine refuses it at load (E105) |
+| `join` | Inner stream join. Refused by the shipped engine at load (E105) |
+| `left_join` | Left outer join. Refused by the shipped engine at load (E105) |
+| `right_join` | Right outer join. Refused by the shipped engine at load (E105) |
+| `full_join` | Full outer join. Refused by the shipped engine at load (E105) |
 | `merge` | Stream merge |
 | `window` | Time window |
 | `aggregate` | Aggregation |

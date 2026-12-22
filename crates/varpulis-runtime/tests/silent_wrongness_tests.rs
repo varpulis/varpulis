@@ -18,10 +18,13 @@
 //! 6. Kleene closures truncated at 20 events in silence.
 //! 7. `.concurrent()` was a no-op that still allocated a thread pool.
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 use varpulis_runtime::event_file::EventFileParser;
 
@@ -29,31 +32,25 @@ use varpulis_runtime::event_file::EventFileParser;
 // Harness
 // ===========================================================================
 
-async fn run(program_source: &str, events_source: &str) -> Vec<Event> {
-    let (tx, mut rx) = mpsc::channel::<Event>(4096);
+fn run(program_source: &str, events_source: &str) -> Vec<Event> {
+    let (tx, rx) = mpsc::channel::<Event>();
     let program = parse(program_source).expect("parse program");
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load program");
 
     let events = EventFileParser::parse(events_source).expect("parse events");
     for te in events {
-        engine.process(te.event).await.expect("process");
+        engine.process(te.event).expect("process");
     }
-    engine.flush_end_of_input().await.expect("end-of-input");
+    engine.flush_end_of_input().expect("end-of-input");
 
-    let mut out = Vec::new();
-    while let Ok(Some(e)) =
-        tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv()).await
-    {
-        out.push(e);
-    }
-    out
+    rx.try_iter().collect()
 }
 
 /// Load a program into a bare engine and return the load error, if any.
 fn load_error(program_source: &str) -> Option<String> {
     let program = parse(program_source).expect("parse program");
-    let (tx, _rx) = mpsc::channel::<Event>(16);
+    let (tx, _rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(tx);
     engine.load(&program).err().map(|e| format!("{e}"))
 }
@@ -66,8 +63,8 @@ fn f(e: &Event, name: &str) -> Option<Value> {
 // 1. sum(<expression>) — aggregated a field named "value" that does not exist
 // ===========================================================================
 
-#[tokio::test]
-async fn sum_of_an_expression_sums_the_expression() {
+#[test]
+fn sum_of_an_expression_sums_the_expression() {
     // sum(price * quantity) = 10*2 + 20*3 = 80. The unfixed compiler yielded
     // `None` for the field name and `aggregation.rs` then read a phantom field
     // called "value", returning 0.0.
@@ -86,7 +83,7 @@ async fn sum_of_an_expression_sums_the_expression() {
         Trade { price: 20.0, quantity: 3 }
     ";
 
-    let out = run(program, events).await;
+    let out = run(program, events);
     assert_eq!(out.len(), 1, "one window should fire");
     assert_eq!(
         f(&out[0], "notional"),
@@ -95,8 +92,8 @@ async fn sum_of_an_expression_sums_the_expression() {
     );
 }
 
-#[tokio::test]
-async fn avg_and_max_of_an_expression_are_computed() {
+#[test]
+fn avg_and_max_of_an_expression_are_computed() {
     let program = r"
         event R:
             bytes_in: int
@@ -116,7 +113,7 @@ async fn avg_and_max_of_an_expression_are_computed() {
         R { bytes_in: 30, bytes_out: 3 }
     ";
 
-    let out = run(program, events).await;
+    let out = run(program, events);
     assert_eq!(out.len(), 1);
     // (11 + 22 + 33) / 3 = 22
     assert_eq!(f(&out[0], "mean_total"), Some(Value::Float(22.0)));
@@ -124,8 +121,8 @@ async fn avg_and_max_of_an_expression_are_computed() {
     assert_eq!(f(&out[0], "peak"), Some(Value::Float(60.0)));
 }
 
-#[tokio::test]
-async fn a_rule_shaped_sum_of_a_sum_actually_fires() {
+#[test]
+fn a_rule_shaped_sum_of_a_sum_actually_fires() {
     // The audit's headline shape: `sum(bytes_in + bytes_out) > threshold`
     // never fired, because the sum was always 0.0.
     let program = r#"
@@ -144,7 +141,7 @@ async fn a_rule_shaped_sum_of_a_sum_actually_fires() {
         Flow { bytes_in: 50, bytes_out: 10 }
     ";
 
-    let out = run(program, events).await;
+    let out = run(program, events);
     assert_eq!(
         out.len(),
         1,
@@ -153,8 +150,8 @@ async fn a_rule_shaped_sum_of_a_sum_actually_fires() {
     assert_eq!(f(&out[0], "total"), Some(Value::Float(130.0)));
 }
 
-#[tokio::test]
-async fn shipped_example_10_computes_a_real_vwap() {
+#[test]
+fn shipped_example_10_computes_a_real_vwap() {
     // examples/vpl-by-example/10_partitioned_aggregations.vpl, run over the
     // .evt we ship with it. AAPL vwap = 148300/800 = 185.375,
     // GOOG vwap = 140375/1000 = 140.375. Both came out 0.0.
@@ -172,7 +169,7 @@ async fn shipped_example_10_computes_a_real_vwap() {
     )
     .expect("read evt");
 
-    let out = run(&vpl, &evt).await;
+    let out = run(&vpl, &evt);
     assert_eq!(out.len(), 2, "one window per symbol");
 
     let mut by_symbol: Vec<(String, f64)> = out
@@ -209,8 +206,8 @@ async fn shipped_example_10_computes_a_real_vwap() {
 // 2. .partition_by(<non-identifier>) was silently discarded
 // ===========================================================================
 
-#[tokio::test]
-async fn partition_by_alias_qualified_field_actually_partitions() {
+#[test]
+fn partition_by_alias_qualified_field_actually_partitions() {
     // The form published in docs/usecases-webmethods.md and
     // docs/comparisons/varpulis-vs-arroyo.md. Discarding it gives an
     // unpartitioned SASE engine, so a Login for alice correlates with a
@@ -234,7 +231,7 @@ async fn partition_by_alias_qualified_field_actually_partitions() {
         Transfer { user_id: "bob" }
     "#;
 
-    let out = run(program, events).await;
+    let out = run(program, events);
     assert_eq!(
         out.len(),
         0,
@@ -242,8 +239,8 @@ async fn partition_by_alias_qualified_field_actually_partitions() {
     );
 }
 
-#[tokio::test]
-async fn partition_by_alias_qualified_field_still_matches_within_a_partition() {
+#[test]
+fn partition_by_alias_qualified_field_still_matches_within_a_partition() {
     let program = r"
         event Login:
             user_id: str
@@ -262,7 +259,7 @@ async fn partition_by_alias_qualified_field_still_matches_within_a_partition() {
         Transfer { user_id: "alice" }
     "#;
 
-    let out = run(program, events).await;
+    let out = run(program, events);
     assert_eq!(out.len(), 1, "same-user sequence must still match");
     assert_eq!(f(&out[0], "who"), Some(Value::str("alice")));
 }
@@ -318,8 +315,8 @@ fn partition_by_an_unknown_alias_is_refused() {
 // 3. `==` was type-strict where every other comparison coerced
 // ===========================================================================
 
-#[tokio::test]
-async fn equality_coerces_int_and_float_like_every_other_comparison() {
+#[test]
+fn equality_coerces_int_and_float_like_every_other_comparison() {
     // DestinationPort arriving as 445.0 (a JSON number that happened to carry a
     // decimal point) was compared against the literal 445 and missed.
     let program = r#"
@@ -334,7 +331,7 @@ async fn equality_coerces_int_and_float_like_every_other_comparison() {
         Net { DestinationPort: 445.0 }
     ";
 
-    let out = run(program, events).await;
+    let out = run(program, events);
     assert_eq!(
         out.len(),
         1,
@@ -342,8 +339,8 @@ async fn equality_coerces_int_and_float_like_every_other_comparison() {
     );
 }
 
-#[tokio::test]
-async fn inequality_coerces_too() {
+#[test]
+fn inequality_coerces_too() {
     let program = r#"
         event Net:
             DestinationPort: float
@@ -357,12 +354,12 @@ async fn inequality_coerces_too() {
         Net { DestinationPort: 80.0 }
     ";
 
-    let out = run(program, events).await;
+    let out = run(program, events);
     assert_eq!(out.len(), 1, "only port 80 is != 445");
 }
 
-#[tokio::test]
-async fn where_and_sequence_steps_agree_on_equality() {
+#[test]
+fn where_and_sequence_steps_agree_on_equality() {
     // The identical predicate inside a `->` step matched where `.where()` did
     // not: SASE coerced, the expression evaluator did not.
     let filtered = r"
@@ -395,8 +392,8 @@ async fn where_and_sequence_steps_agree_on_equality() {
         Proc { Hostname: "WS01" }
     "#;
 
-    let a = run(filtered, events).await;
-    let b = run(sequenced, events).await;
+    let a = run(filtered, events);
+    let b = run(sequenced, events);
     assert_eq!(
         a.len(),
         b.len(),
@@ -408,8 +405,8 @@ async fn where_and_sequence_steps_agree_on_equality() {
     assert_eq!(a.len(), 1);
 }
 
-#[tokio::test]
-async fn having_can_compare_an_aggregate_against_an_int_literal() {
+#[test]
+fn having_can_compare_an_aggregate_against_an_int_literal() {
     // sum/avg/min/max always return Float, so `total == 100` could never fire.
     let program = r"
         event M:
@@ -426,7 +423,7 @@ async fn having_can_compare_an_aggregate_against_an_int_literal() {
         M { v: 60 }
     ";
 
-    let out = run(program, events).await;
+    let out = run(program, events);
     assert_eq!(out.len(), 1, "sum = 100.0 must satisfy `total == 100`");
 }
 
@@ -434,8 +431,8 @@ async fn having_can_compare_an_aggregate_against_an_int_literal() {
 // 4. .emit(field: "literal") could be replaced by a field value
 // ===========================================================================
 
-#[tokio::test]
-async fn emit_string_literal_is_a_literal_even_when_a_field_shares_its_name() {
+#[test]
+fn emit_string_literal_is_a_literal_even_when_a_field_shares_its_name() {
     let program = r#"
         event Alert:
             critical: str
@@ -447,7 +444,7 @@ async fn emit_string_literal_is_a_literal_even_when_a_field_shares_its_name() {
         Alert { critical: "THIS IS A FIELD VALUE" }
     "#;
 
-    let out = run(program, events).await;
+    let out = run(program, events);
     assert_eq!(out.len(), 1);
     assert_eq!(
         f(&out[0], "severity"),
@@ -456,8 +453,8 @@ async fn emit_string_literal_is_a_literal_even_when_a_field_shares_its_name() {
     );
 }
 
-#[tokio::test]
-async fn emit_of_a_missing_field_does_not_fabricate_its_own_name() {
+#[test]
+fn emit_of_a_missing_field_does_not_fabricate_its_own_name() {
     // `.emit(k: k)` emitted the literal string "k" when `k` was absent.
     let program = r"
         event E:
@@ -470,7 +467,7 @@ async fn emit_of_a_missing_field_does_not_fabricate_its_own_name() {
         E { present: "yes" }
     "#;
 
-    let out = run(program, events).await;
+    let out = run(program, events);
     assert_eq!(out.len(), 1);
     assert_eq!(f(&out[0], "present"), Some(Value::str("yes")));
     assert_eq!(
@@ -480,8 +477,8 @@ async fn emit_of_a_missing_field_does_not_fabricate_its_own_name() {
     );
 }
 
-#[tokio::test]
-async fn adding_an_arithmetic_item_does_not_change_the_other_items() {
+#[test]
+fn adding_an_arithmetic_item_does_not_change_the_other_items() {
     // The same emit, once with and once without an unrelated arithmetic item.
     // The presence of the arithmetic flipped the whole emit onto a different
     // code path, and the other items changed meaning.
@@ -505,8 +502,8 @@ async fn adding_an_arithmetic_item_does_not_change_the_other_items() {
         Alert { critical: "THIS IS A FIELD VALUE", n: 3 }
     "#;
 
-    let a = run(without, events).await;
-    let b = run(with, events).await;
+    let a = run(without, events);
+    let b = run(with, events);
     assert_eq!(a.len(), 1);
     assert_eq!(b.len(), 1);
     assert_eq!(
@@ -521,8 +518,8 @@ async fn adding_an_arithmetic_item_does_not_change_the_other_items() {
 // 5. .not(EventType) cancelled every partition
 // ===========================================================================
 
-#[tokio::test]
-async fn bare_negation_only_cancels_its_own_partition() {
+#[test]
+fn bare_negation_only_cancels_its_own_partition() {
     // One device acknowledging its own alarm cancelled every other device's
     // pending match.
     let program = r"
@@ -549,7 +546,7 @@ async fn bare_negation_only_cancels_its_own_partition() {
         Escalate { device: "d2" }
     "#;
 
-    let out = run(program, events).await;
+    let out = run(program, events);
     assert_eq!(
         out.len(),
         1,
@@ -558,8 +555,8 @@ async fn bare_negation_only_cancels_its_own_partition() {
     assert_eq!(f(&out[0], "device"), Some(Value::str("d2")));
 }
 
-#[tokio::test]
-async fn bare_negation_still_cancels_its_own_partition() {
+#[test]
+fn bare_negation_still_cancels_its_own_partition() {
     let program = r"
         event Alarm:
             device: str
@@ -583,7 +580,7 @@ async fn bare_negation_still_cancels_its_own_partition() {
         Escalate { device: "d1" }
     "#;
 
-    let out = run(program, events).await;
+    let out = run(program, events);
     assert_eq!(out.len(), 0, "d1's own ack must cancel d1's escalation");
 }
 
@@ -622,13 +619,13 @@ fn brute_force_events(failures: usize) -> String {
     events
 }
 
-#[tokio::test]
-async fn a_truncated_kleene_closure_says_so_on_the_match() {
+#[test]
+fn a_truncated_kleene_closure_says_so_on_the_match() {
     // Fed more failures than the closure can hold. The cap is defensible;
     // dropping the 21st event and every one after it in silence is not — the
     // alert reported a failure count that had quietly stopped rising, from a
     // rule whose own header promised "3, 15, or 1000 failures, identically".
-    let out = run(brute_force_program(), &brute_force_events(40)).await;
+    let out = run(brute_force_program(), &brute_force_events(40));
     assert!(!out.is_empty(), "the brute-force chain must still match");
 
     let truncated: Vec<i64> = out
@@ -645,11 +642,11 @@ async fn a_truncated_kleene_closure_says_so_on_the_match() {
     );
 }
 
-#[tokio::test]
-async fn an_untruncated_kleene_closure_stays_silent() {
+#[test]
+fn an_untruncated_kleene_closure_stays_silent() {
     // The mark must be absent when nothing was dropped, so its presence means
     // something.
-    let out = run(brute_force_program(), &brute_force_events(3)).await;
+    let out = run(brute_force_program(), &brute_force_events(3));
     assert!(!out.is_empty(), "the brute-force chain must still match");
     for e in &out {
         assert_eq!(
@@ -664,8 +661,8 @@ async fn an_untruncated_kleene_closure_stays_silent() {
 // 8. Found while fixing the above: a keyword ate the head of an identifier
 // ===========================================================================
 
-#[tokio::test]
-async fn an_identifier_that_starts_with_not_is_an_identifier() {
+#[test]
+fn an_identifier_that_starts_with_not_is_an_identifier() {
     // `not` was matched without a word boundary, so `notional` parsed as
     // `not ional` and `not_after` as `not _after`: a different program,
     // accepted silently, computing a different answer. `not_before`/`not_after`
@@ -685,14 +682,14 @@ async fn an_identifier_that_starts_with_not_is_an_identifier() {
         Cert { not_after: 500, notional: 1.0 }
     ";
 
-    let out = run(program, events).await;
+    let out = run(program, events);
     assert_eq!(out.len(), 1, "only the cert expiring before 100 matches");
     assert_eq!(f(&out[0], "when"), Some(Value::Int(50)));
     assert_eq!(f(&out[0], "size"), Some(Value::Float(7.5)));
 }
 
-#[tokio::test]
-async fn a_real_not_still_negates() {
+#[test]
+fn a_real_not_still_negates() {
     let program = r"
         event T:
             x: int
@@ -706,7 +703,7 @@ async fn a_real_not_still_negates() {
         T { x: 50 }
     ";
 
-    let out = run(program, events).await;
+    let out = run(program, events);
     assert_eq!(out.len(), 1, "`not (x > 10)` must still negate");
     assert_eq!(f(&out[0], "x"), Some(Value::Int(5)));
 }

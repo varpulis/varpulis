@@ -1,5 +1,11 @@
 # Security Policy
 
+Varpulis is a library and a command. A host gives the library a program and
+its events, and takes what comes out. The command reads the files it is given
+and prints. Neither opens a connection or writes a file. Who may connect, the
+credentials, and where events and snapshots are kept are for the host to
+decide.
+
 ## Reporting Vulnerabilities
 
 If you discover a security vulnerability in Varpulis, please report it responsibly.
@@ -16,16 +22,22 @@ Do NOT open a public GitHub issue for security vulnerabilities.
 
 ## Scope
 
-The following components are in scope for security reports:
+In scope, in the crates, the command, the browser build and the editor
+extension of this repository:
 
-- **VPL parser** -- injection, denial-of-service via crafted input, parser crashes
-- **Runtime engine** -- unsafe memory access, resource exhaustion, sandbox escapes
-- **REST API endpoints** -- authentication bypass, authorization flaws, injection
-- **Authentication and RBAC** -- privilege escalation, API key handling flaws
-- **Web UI** -- XSS, CSRF, session management issues
+- **A program**: VPL source that crashes the parser or the load, or makes
+  either take time or memory without bound.
+- **What a program reads**: an event, a payload, a line of an event file or a
+  snapshot that crashes the engine or gets past a bound listed below, and any
+  read or write of memory outside its own.
+- **The browser build and the [playground](https://www.varpulis-cep.com/playground/)**:
+  a program, an event or a link that runs script in the page.
+- **The editor extension and the language server**: a file that runs code
+  when it is opened.
 
 ## Out of Scope
 
+- What a host does around the engine: its connections, its credentials and its storage (please report these to that host's project)
 - Social engineering attacks against maintainers or users
 - Denial-of-service attacks against live demo or production services
 - Vulnerabilities in third-party dependencies (please report these upstream and notify us so we can update)
@@ -57,29 +69,39 @@ We ask that reporters refrain from public disclosure until the coordinated timel
 
 ## Security Measures in Place
 
-Varpulis includes the following security measures:
-
-- **API key authentication** -- all API endpoints require a valid `X-API-Key` header
-- **Role-based access control (RBAC)** -- configurable roles (admin, operator, viewer) with per-endpoint permissions
-- **Rate limiting** -- per-IP request rate limiting to prevent abuse
-- **Request body size limits** -- enforced maximum payload sizes to prevent memory exhaustion
-- **Path traversal prevention** -- file path inputs are sanitized and restricted
-- **Secrets zeroization** -- API keys and credentials are zeroized in memory on drop via `SecretString`
-- **Distributed tracing** -- OpenTelemetry integration for audit trails
-- **Event resource limits** -- bounded Kleene closure events, bounded join buffers, bounded stream queues
-- **Dead letter queues** -- failed events are preserved rather than silently dropped
-- **Encryption at rest** -- AES-256-GCM encryption of checkpoint/state data (`encryption` feature), with Argon2id key derivation from passphrases
-- **SSO / OIDC** -- OpenID Connect authentication (`oidc` feature) with Authorization Code + PKCE flow, ID token validation, and automatic OIDC discovery
-- **cargo-audit in CI** -- automated dependency vulnerability scanning on every build
-- **cargo-deny in CI** -- license and advisory checks for all dependencies
+- **No connection**: the engine's dependencies hold no async runtime, broker
+  client or HTTP stack, and CI fails when one appears
+  (`scripts/check-engine-deps.py`).
+- **Bounds on a program**: the parser refuses one whose brackets or
+  expressions nest too deep, or whose constants are too large
+  (`crates/varpulis-parser/src/pest_parser.rs` and `constants.rs`).
+- **Bounds on the work**: each evaluation and each input event has a budget of
+  steps and of bytes, a function's calls nest 256 deep at most (64 in
+  WebAssembly), and the lists and maps it builds 64 levels. What goes past is
+  cut, and counted ([ADR-009](docs/adr/009-evaluation-budget.md)).
+- **Bounds on an event**: the JSON decoder keeps 1,024 fields, 256 KiB of a
+  string, 10,000 elements of a list and 32 levels, and counts each event it
+  cuts (`crates/varpulis-core/src/limits.rs`). The size of a payload is for
+  the host to bound.
+- **Bounds on a pattern**: 10,000 open runs, for each partition when it has
+  some, unless the host sets another cap (`Program::set_max_runs`). A run
+  past it is not opened, and is counted.
+- **Snapshots**: a restore refuses one nested deeper than the engine writes,
+  and leaves the program as it was (`crates/varpulis-runtime/src/codec.rs`).
+- **`unsafe` code**: the workspace's lints refuse it in every crate but
+  `varpulis-simd`, whose vector kernels need it (`Cargo.toml`).
+- **Dependencies**: `cargo audit` and `cargo deny` run on each pull request,
+  on `main` and every night (`.github/workflows/ci.yml`). `deny.toml` gives the
+  reason for each advisory it sets aside.
+- **Fuzzing**: targets for the parser and for the reader of events
+  (`crates/varpulis-parser/fuzz`, `crates/varpulis-runtime/fuzz`).
 
 ## Supported Versions
 
 | Version | Supported |
 |---------|-----------|
-| 0.4.x | Yes |
-| 0.3.x | Yes |
-| < 0.3.0 | No |
+| 0.11.x | Yes |
+| < 0.11.0 | No |
 
 ## Hall of Fame
 

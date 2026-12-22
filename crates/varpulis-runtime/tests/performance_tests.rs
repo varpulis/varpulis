@@ -1,13 +1,16 @@
 //! Performance tests for the runtime engine
 
+mod common;
+
+use std::sync::mpsc;
 use std::time::Instant;
 
-use tokio::sync::mpsc;
-use varpulis_runtime::{Engine, Event};
+use common::Engine;
+use varpulis_runtime::Event;
 
-#[tokio::test]
-async fn test_process_1000_events_under_100ms() {
-    let (output_tx, mut output_rx) = mpsc::channel(10000);
+#[test]
+fn test_process_1000_events_under_100ms() {
+    let (output_tx, output_rx) = mpsc::channel();
     let mut engine = Engine::new(output_tx);
 
     let vpl = r#"
@@ -28,7 +31,7 @@ async fn test_process_1000_events_under_100ms() {
         let event = Event::new("TestEvent")
             .with_field("id", i as i64)
             .with_field("value", 100.0f64);
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
 
     // Drain output events from warm-up
@@ -41,7 +44,7 @@ async fn test_process_1000_events_under_100ms() {
         let event = Event::new("TestEvent")
             .with_field("id", i as i64)
             .with_field("value", (i as f64) * 1.5);
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
 
     let duration = start.elapsed();
@@ -68,9 +71,9 @@ async fn test_process_1000_events_under_100ms() {
     );
 }
 
-#[tokio::test]
-async fn test_memory_stable_after_10000_events() {
-    let (output_tx, mut output_rx) = mpsc::channel(100);
+#[test]
+fn test_memory_stable_after_10000_events() {
+    let (output_tx, output_rx) = mpsc::channel();
     let mut engine = Engine::new(output_tx);
 
     let vpl = r#"
@@ -97,7 +100,7 @@ async fn test_memory_stable_after_10000_events() {
         let event = Event::new("DataEvent")
             .with_field("sensor", sensor)
             .with_field("reading", (i as f64) * 0.1);
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
 
         // Drain output events periodically to avoid channel backup
         while output_rx.try_recv().is_ok() {}
@@ -113,9 +116,9 @@ async fn test_memory_stable_after_10000_events() {
     assert!(metrics.events_processed >= 10000);
 }
 
-#[tokio::test]
-async fn test_filter_performance() {
-    let (output_tx, mut output_rx) = mpsc::channel(10000);
+#[test]
+fn test_filter_performance() {
+    let (output_tx, output_rx) = mpsc::channel();
     let mut engine = Engine::new(output_tx);
 
     let vpl = r#"
@@ -135,7 +138,7 @@ async fn test_filter_performance() {
     // Process events
     for i in 0..1000 {
         let event = Event::new("NumericEvent").with_field("value", i as f64);
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
 
         // Drain output events to avoid channel backup
         while output_rx.try_recv().is_ok() {}
@@ -153,11 +156,11 @@ async fn test_filter_performance() {
     assert!(duration.as_millis() < 500, "Filter test took too long");
 }
 
-#[tokio::test]
-async fn test_window_cleanup_performance() {
+#[test]
+fn test_window_cleanup_performance() {
     use std::time::Instant;
 
-    let (output_tx, mut output_rx) = mpsc::channel(10000);
+    let (output_tx, output_rx) = mpsc::channel();
     let mut engine = Engine::new(output_tx);
 
     let vpl = r#"
@@ -180,7 +183,7 @@ async fn test_window_cleanup_performance() {
     // Send events
     for i in 0..1000 {
         let event = Event::new("TickEvent").with_field("price", 100.0 + (i % 100) as f64);
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
 
     let duration = start.elapsed();

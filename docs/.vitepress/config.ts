@@ -94,7 +94,6 @@ export default defineConfig({
         {
           text: 'Core Features',
           items: [
-            { text: 'Contexts & Parallelism', link: '/tutorials/contexts-tutorial' },
             { text: 'Outer Joins', link: '/tutorials/outer-joins-tutorial' },
           ]
         },
@@ -125,12 +124,6 @@ export default defineConfig({
 
       '/architecture/': [
         {
-          text: 'Architecture',
-          items: [
-            { text: 'Parallelism', link: '/architecture/parallelism' },
-          ]
-        },
-        {
           text: 'Advanced Engines',
           items: [
             { text: 'Trend Aggregation', link: '/architecture/trend-aggregation' },
@@ -155,7 +148,6 @@ export default defineConfig({
         {
           text: 'Guides',
           items: [
-            { text: 'Contexts', link: '/guides/contexts' },
             { text: 'SASE Patterns', link: '/guides/sase-patterns' },
           ]
         },

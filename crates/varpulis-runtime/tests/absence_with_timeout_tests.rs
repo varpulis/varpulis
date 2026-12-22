@@ -20,10 +20,13 @@
 //! 4. The confirmation ran, and then the same sweep dropped the run for having
 //!    a deadline in the past — the deadline that had just completed it.
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 
 const PATTERN: &str = r"
@@ -50,13 +53,13 @@ fn at(kind: &str, id: &str, ms: i64) -> Event {
 }
 
 /// Feed events, return the `order` field of every emitted alert.
-async fn run(events: Vec<Event>) -> Vec<String> {
+fn run(events: Vec<Event>) -> Vec<String> {
     let program = parse(PATTERN).expect("parse");
-    let (tx, mut rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
     for e in events {
-        engine.process(e).await.expect("process");
+        engine.process(e).expect("process");
     }
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
@@ -68,8 +71,8 @@ async fn run(events: Vec<Event>) -> Vec<String> {
 }
 
 /// The whole point: an order whose acknowledgement never came.
-#[tokio::test]
-async fn an_order_with_no_acknowledgement_alerts_once_the_deadline_passes() {
+#[test]
+fn an_order_with_no_acknowledgement_alerts_once_the_deadline_passes() {
     // order-1 at t=0, deadline t=5m. The absence waits for the clock of
     // the acknowledgements, which can cancel it; while none has been read,
     // the first may still come stamped inside the five minutes. The ack at
@@ -78,8 +81,7 @@ async fn an_order_with_no_acknowledgement_alerts_once_the_deadline_passes() {
         at("Order", "order-1", 0),
         at("Order", "order-2", 600_000),
         at("Ack", "another", 600_000),
-    ])
-    .await;
+    ]);
     assert_eq!(
         alerts,
         vec!["order-1"],
@@ -89,14 +91,13 @@ async fn an_order_with_no_acknowledgement_alerts_once_the_deadline_passes() {
 
 /// And the one that was acknowledged must stay quiet — otherwise the feature
 /// is just a delayed copy of its input.
-#[tokio::test]
-async fn an_acknowledged_order_never_alerts() {
+#[test]
+fn an_acknowledged_order_never_alerts() {
     let alerts = run(vec![
         at("Order", "acked", 0),
         at("Ack", "acked", 60_000),
         at("Order", "later", 600_000),
-    ])
-    .await;
+    ]);
     assert!(
         !alerts.contains(&"acked".to_string()),
         "an acknowledged order must not alert, got {alerts:?}"
@@ -105,8 +106,8 @@ async fn an_acknowledged_order_never_alerts() {
 
 /// The acknowledgement has to be for *this* order. A different id must not
 /// satisfy the negation — that would make one ack silence every open order.
-#[tokio::test]
-async fn an_acknowledgement_for_a_different_order_does_not_count() {
+#[test]
+fn an_acknowledgement_for_a_different_order_does_not_count() {
     let alerts = run(vec![
         at("Order", "mine", 0),
         at("Ack", "someone-elses", 60_000),
@@ -114,8 +115,7 @@ async fn an_acknowledgement_for_a_different_order_does_not_count() {
         // The absence waits for the acknowledgements' clock: this one takes
         // it past the deadline, so no ack for `mine` can still come in time.
         at("Ack", "another", 600_000),
-    ])
-    .await;
+    ]);
     assert!(
         alerts.contains(&"mine".to_string()),
         "an ack for a different id must not silence this order, got {alerts:?}"
@@ -124,13 +124,12 @@ async fn an_acknowledgement_for_a_different_order_does_not_count() {
 
 /// Before the deadline, nothing. An alert that fires early is worse than one
 /// that does not fire.
-#[tokio::test]
-async fn nothing_alerts_before_the_deadline() {
+#[test]
+fn nothing_alerts_before_the_deadline() {
     let alerts = run(vec![
         at("Order", "recent", 0),
         at("Order", "also-recent", 60_000),
-    ])
-    .await;
+    ]);
     assert!(
         alerts.is_empty(),
         "no deadline has passed yet, got {alerts:?}"

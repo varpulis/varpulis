@@ -2,11 +2,9 @@
 //! out, whatever operator evaluated it: a key a map literal leaves out, in
 //! each operator that evaluates an expression, a forecast's time past the
 //! integers, and an aggregate field that combines one past the floats.
-//! Each program runs through `Engine::process` and through
-//! `Engine::process_batch_sync_collect`, which runs no `.enrich()`.
+//! Each program takes its events one at a time, and in one batch.
 
 use chrono::{DateTime, Utc};
-use tokio::sync::mpsc;
 use varpulis_core::Value;
 use varpulis_parser::parse;
 use varpulis_runtime::engine::Engine;
@@ -26,41 +24,28 @@ fn y(k: i64) -> Event {
 }
 
 /// The values `code` leaves out over `events`, and the events it emits,
-/// through `Engine::process`.
-async fn by_process(code: &str, events: &[Event]) -> (u64, Vec<Event>) {
-    let program = parse(code).unwrap_or_else(|e| panic!("{e}\n{code}"));
-    let (tx, mut rx) = mpsc::channel(4096);
-    let mut engine = Engine::new(tx);
-    engine
-        .load(&program)
-        .unwrap_or_else(|e| panic!("{e}\n{code}"));
-    for event in events {
-        engine.process(event.clone()).await.unwrap();
-    }
-    let mut emitted = Vec::new();
-    while let Ok(event) = rx.try_recv() {
-        emitted.push(event);
-    }
-    (engine.loss_counters().values_left_out, emitted)
-}
-
-/// The same through `Engine::process_batch_sync_collect`, one event at a
-/// time.
-fn by_batch(code: &str, events: &[Event]) -> (u64, Vec<Event>) {
+/// `events` fed `size` at a time.
+fn fed(code: &str, events: &[Event], size: usize) -> (u64, Vec<Event>) {
     let program = parse(code).unwrap_or_else(|e| panic!("{e}\n{code}"));
     let mut engine = Engine::new_sync();
     engine
         .load(&program)
         .unwrap_or_else(|e| panic!("{e}\n{code}"));
     let mut emitted = Vec::new();
-    for event in events {
-        emitted.extend(
-            engine
-                .process_batch_sync_collect(vec![event.clone()])
-                .unwrap(),
-        );
+    for batch in events.chunks(size) {
+        emitted.extend(engine.process_batch_sync_collect(batch.to_vec()).unwrap());
     }
     (engine.loss_counters().values_left_out, emitted)
+}
+
+/// The same, one event at a time.
+fn by_event(code: &str, events: &[Event]) -> (u64, Vec<Event>) {
+    fed(code, events, 1)
+}
+
+/// The same, all the events in one batch.
+fn by_batch(code: &str, events: &[Event]) -> (u64, Vec<Event>) {
+    fed(code, events, events.len())
 }
 
 /// The values left out and the number of events emitted.
@@ -73,8 +58,8 @@ fn counts((left_out, emitted): (u64, Vec<Event>)) -> (u64, usize) {
 /// leaves that key out each time it is evaluated. With the values the
 /// stream counts as left out and the events emitted, for two `X` or for an
 /// `X` and a `Y`.
-#[tokio::test]
-async fn a_key_a_map_literal_leaves_out_counts_whatever_operator_evaluated_it() {
+#[test]
+fn a_key_a_map_literal_leaves_out_counts_whatever_operator_evaluated_it() {
     let two_x = [x(1), x(2)];
     let x_then_y = [x(1), y(1)];
     let cases = [
@@ -173,11 +158,11 @@ async fn a_key_a_map_literal_leaves_out_counts_whatever_operator_evaluated_it() 
     let mut wrong = Vec::new();
     for (op, body, events, expected) in cases {
         let code = format!("{TYPES}{body}");
-        let processed = counts(by_process(&code, events).await);
+        let processed = counts(by_event(&code, events));
         let batched = counts(by_batch(&code, events));
         if processed != expected || batched != expected {
             wrong.push(format!(
-                "{op}: (left out, emitted) {processed:?} by process, {batched:?} by batch, \
+                "{op}: (left out, emitted) {processed:?} by event, {batched:?} by batch, \
                  expected {expected:?}"
             ));
         }
@@ -185,25 +170,13 @@ async fn a_key_a_map_literal_leaves_out_counts_whatever_operator_evaluated_it() 
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// An `.enrich()` key: the lookup goes to an address where nothing listens,
-/// and the fallback passes the event on.
-#[tokio::test]
-async fn a_key_a_map_literal_leaves_out_in_an_enrich_key_counts() {
-    let code = format!(
-        "{TYPES}connector Api = http(url: \"http://127.0.0.1:9\")\n\nstream S = X\n    \
-         .enrich(Api, key: {MAP}, fields: [name], timeout: 1s, fallback: \"none\")\n    \
-         .emit(k: k)\n"
-    );
-    assert_eq!(counts(by_process(&code, &[x(1)]).await), (1, 1));
-}
-
 /// A forecast whose expected wait is past the 64-bit integers has no
 /// `forecast_time`: the forecast leaves it out and counts it, and so does
 /// the `.emit()` that reads it. The events come about 150 years apart; the
 /// first forecast waits 0, the three after it wait past the integers, and
 /// the match of the first user's pattern carries no forecast.
-#[tokio::test]
-async fn a_forecast_time_past_the_integers_counts_where_it_is_left_out() {
+#[test]
+fn a_forecast_time_past_the_integers_counts_where_it_is_left_out() {
     let code = "event Login:\n    user_id: str\n\nevent PasswordChange:\n    user_id: str\n\n\
                 event Transaction:\n    user_id: str\n    amount: float\n\n\
                 stream P = Login as login\n    \
@@ -224,11 +197,7 @@ async fn a_forecast_time_past_the_integers_counts_where_it_is_left_out() {
         user("PasswordChange", "u2", 4_730_000_000_003),
     ];
     let expected = (3 * 2 + 2, 5);
-    assert_eq!(
-        counts(by_process(code, &events).await),
-        expected,
-        "by process"
-    );
+    assert_eq!(counts(by_event(code, &events)), expected, "by event");
     assert_eq!(counts(by_batch(code, &events)), expected, "by batch");
 }
 
@@ -236,8 +205,8 @@ async fn a_forecast_time_past_the_integers_counts_where_it_is_left_out() {
 /// value when the sum is past the floats. Over 40 readings of 1e308, alone
 /// and by key, the window leaves `r` and `s` out of its result and counts
 /// each, and the `.emit()` that reads them leaves each out and counts it.
-#[tokio::test]
-async fn an_aggregate_field_past_the_floats_is_left_out_and_counted() {
+#[test]
+fn an_aggregate_field_past_the_floats_is_left_out_and_counted() {
     let readings: Vec<Event> = (0..40)
         .map(|_| {
             Event::new("R")
@@ -251,7 +220,7 @@ async fn an_aggregate_field_past_the_floats_is_left_out_and_counted() {
              .aggregate(r: 1.0 / sum(x), s: sum(x), n: count())\n    .emit(r: r, s: s, n: n)\n"
         );
         for (path, (left_out, emitted)) in [
-            ("by process", by_process(&code, &readings).await),
+            ("by event", by_event(&code, &readings)),
             ("by batch", by_batch(&code, &readings)),
         ] {
             assert_eq!(emitted.len(), 1, "{partition:?} {path}: {emitted:?}");
@@ -271,11 +240,11 @@ async fn an_aggregate_field_past_the_floats_is_left_out_and_counted() {
 }
 
 /// A step reads its comparison with `a.k` before the map, which reads the
-/// X (`a.k`), through `Engine::process` and the batch path: a Y below every
+/// X (`a.k`), one event at a time and in one batch: a Y below every
 /// run's bound leaves nothing out, with seven runs waiting and with eight,
 /// where the predicate index files them.
-#[tokio::test]
-async fn a_step_condition_reads_its_comparison_first_with_seven_runs_and_eight() {
+#[test]
+fn a_step_condition_reads_its_comparison_first_with_seven_runs_and_eight() {
     let code = format!(
         "{TYPES}stream S = X as a\n    \
          -> Y where len({{\"gone\": missing, \"kept\": a.k}}) == 1 and k > a.k as b\n    \
@@ -285,25 +254,17 @@ async fn a_step_condition_reads_its_comparison_first_with_seven_runs_and_eight()
     for runs in [7, 8] {
         let mut events: Vec<Event> = (0..runs).map(|_| x(100)).collect();
         events.push(y(1));
-        counts.push((
-            runs,
-            by_process(&code, &events).await.0,
-            by_batch(&code, &events).0,
-        ));
+        counts.push((runs, by_event(&code, &events).0, by_batch(&code, &events).0));
     }
-    assert_eq!(
-        counts,
-        [(7, 0, 0), (8, 0, 0)],
-        "(runs, by process, by batch)"
-    );
+    assert_eq!(counts, [(7, 0, 0), (8, 0, 0)], "(runs, by event, by batch)");
 }
 
 /// The map reads the event alone: the step reads it once per event, before
-/// any run, through `Engine::process` and the batch path. A Y below every
+/// any run, one event at a time and in one batch. A Y below every
 /// run's bound and a Y above every bound each leave `gone` out once, with
 /// seven runs waiting and with eight.
-#[tokio::test]
-async fn a_part_that_reads_the_event_alone_is_read_once_per_event_with_seven_runs_and_eight() {
+#[test]
+fn a_part_that_reads_the_event_alone_is_read_once_per_event_with_seven_runs_and_eight() {
     let code = format!(
         "{TYPES}stream S = X as a\n    -> Y where {MAP} == 1 and k > a.k as b\n    \
          .within(1m)\n    .emit(k: b.k)\n"
@@ -316,7 +277,7 @@ async fn a_part_that_reads_the_event_alone_is_read_once_per_event_with_seven_run
             counts.push((
                 k,
                 runs,
-                by_process(&code, &events).await.0,
+                by_event(&code, &events).0,
                 by_batch(&code, &events).0,
             ));
         }
@@ -324,6 +285,6 @@ async fn a_part_that_reads_the_event_alone_is_read_once_per_event_with_seven_run
     assert_eq!(
         counts,
         [(1, 7, 1, 1), (1, 8, 1, 1), (1000, 7, 1, 1), (1000, 8, 1, 1)],
-        "(k, runs, by process, by batch)"
+        "(k, runs, by event, by batch)"
     );
 }

@@ -1,10 +1,9 @@
-//! In-process CPU profile of the async process_batch path.
+//! In-process CPU profile of `process_batch_sync_collect`.
 //! Uses the pprof crate for timer-signal-based sampling (no perf needed).
 //! Unix-only (pprof depends on POSIX signal handling).
 //! Run: cargo test -p varpulis-runtime --features arrow --test profile_batch_dispatch --release -- --nocapture
 #![cfg(unix)]
 
-use tokio::sync::mpsc;
 use varpulis_core::Value;
 use varpulis_parser::parse;
 use varpulis_runtime::engine::Engine;
@@ -26,8 +25,8 @@ fn make_events(n: usize, n_devices: usize) -> Vec<Event> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn profile_process_batch() {
+#[test]
+fn profile_process_batch() {
     let source = r"
         event Reading:
             ts: int
@@ -46,17 +45,8 @@ async fn profile_process_batch() {
             .emit(device_id: device_id, s: s, a: a, mn: mn, mx: mx)
     ";
     let program = parse(source).expect("parse");
-    let (output_tx, mut output_rx) = mpsc::channel::<Event>(10_000);
-    let mut engine = Engine::builder().output(output_tx).build();
+    let mut engine = Engine::new_sync();
     engine.load(&program).expect("load");
-
-    let drain = tokio::spawn(async move {
-        let mut c = 0u64;
-        while output_rx.recv().await.is_some() {
-            c += 1;
-        }
-        c
-    });
 
     let all_events = make_events(100_000, 100);
 
@@ -68,8 +58,12 @@ async fn profile_process_batch() {
         .unwrap();
 
     let start = std::time::Instant::now();
+    let mut given = 0;
     for chunk in all_events.chunks(256) {
-        engine.process_batch(chunk.to_vec()).await.expect("ok");
+        given += engine
+            .process_batch_sync_collect(chunk.to_vec())
+            .expect("ok")
+            .len();
     }
     let elapsed = start.elapsed();
 
@@ -79,12 +73,10 @@ async fn profile_process_batch() {
         eprintln!("Flamegraph written to /tmp/varpulis_pprof.svg");
     }
 
-    drop(engine);
-    let drained = drain.await.unwrap();
     eprintln!(
-        "Processed 100k events in {:?} ({:.0} eps), drained {} output",
+        "Processed 100k events in {:?} ({:.0} eps), {} output",
         elapsed,
         100_000.0 / elapsed.as_secs_f64(),
-        drained
+        given
     );
 }

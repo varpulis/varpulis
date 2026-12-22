@@ -1,0 +1,15 @@
+# docs/language/connectors.md. The engine opens no connection: the fixture feeds
+# what the subject of the `.from()` would carry, and expects what the host
+# would publish.
+page: docs/language/connectors.md
+
+example: stream LargeTrades = Trade
+says: "This program reads trades and publishes those of more than 10 000 shares"
+events:
+@0s Trade { symbol: "AAPL", price: 150.25, volume: 15000 }
+@1s Trade { symbol: "AAPL", price: 150.5, volume: 10000 }
+@2s Trade { symbol: "MSFT", price: 410.0, volume: 10001 }
+expect in order:
+LargeTrades { symbol: "AAPL", price: 150.25, volume: 15000 }
+LargeTrades { symbol: "MSFT", price: 410.0, volume: 10001 }
+losses: none

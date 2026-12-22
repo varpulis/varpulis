@@ -11,6 +11,8 @@
 
 use std::time::{Duration, Instant};
 
+use varpulis_core::ast::Stmt;
+use varpulis_core::types::Type;
 use varpulis_parser::{parse, ParseError};
 
 const HEAD: &str = "event Order:\n    x: float\n    c: bool\n\n";
@@ -141,9 +143,7 @@ fn real_depths_are_accepted() {
     // costs, not what an `if` does.
     let names = emit(&format!("{}x", "ifX + order_id + ".repeat(100)));
     assert!(parse(&names).is_ok(), "{:?}", parse(&names).err());
-    // Siblings do not stack either: wide is not deep. 20 000 elements: at
-    // 100 000, the parse took 9 of its 10 seconds in a debug build, and
-    // timed out when other tests shared the cores.
+    // Siblings do not stack either: wide is not deep.
     let wide = emit(&format!("[{}1]", "x + x, ".repeat(20_000)));
     assert!(parse(&wide).is_ok(), "{:?}", parse(&wide).err());
     let mut many = HEAD.to_string();
@@ -166,4 +166,92 @@ fn the_limit_is_on_depth_through_brackets_and_blocks() {
     // A call closed before the operators still counts below them.
     let deep = emit(&format!("f({}x){}", "x + ".repeat(150), " + x".repeat(150)));
     assert!(parse(&deep).is_err());
+}
+
+// ----------------------------------------------------------------------
+// A stream of streams
+// ----------------------------------------------------------------------
+
+/// `inner` in `n` types, each an `open` ... `close` around the next.
+fn nested(n: usize, open: &str, inner: &str, close: &str) -> String {
+    format!("{}{inner}{}", open.repeat(n), close.repeat(n))
+}
+
+/// The most copies of `one`, side by side, that `wrap` makes a program of.
+fn most(one: &str, wrap: impl Fn(&str) -> String) -> usize {
+    let accepted = |n: usize| parse(&wrap(&one.repeat(n))).is_ok();
+    let (mut fits, mut past) = (1, 300);
+    assert!(accepted(fits) && !accepted(past), "{one}");
+    while past - fits > 1 {
+        let middle = usize::midpoint(fits, past);
+        if accepted(middle) {
+            fits = middle;
+        } else {
+            past = middle;
+        }
+    }
+    fits
+}
+
+/// A stream's type is a level of the tree in another's, as a bracket is,
+/// and has no limit of its own.
+#[test]
+fn a_stream_in_a_streams_type_is_a_level_of_the_tree() {
+    let twelve = (0..12).fold(Type::Int, |ty, _| Type::Stream(Box::new(ty)));
+    for (open, close) in [
+        ("Stream<", ">"),
+        ("Stream <", " >"),
+        ("Stream /* < */\n<", "\n    >"),
+    ] {
+        let source = format!("let x: {}= null\n", nested(12, open, "int", close));
+        let program = parse(&source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        assert!(
+            matches!(&program.statements[0].node, Stmt::VarDecl { ty: Some(ty), .. } if *ty == twelve),
+            "{source}"
+        );
+    }
+    // In the block of a lambda, under others: eight leave as many of them as
+    // eight brackets do.
+    let lambdas = |open: &str, close: &str| {
+        let ty = nested(8, open, "int", close);
+        most("a => ", |lambdas| {
+            format!("let f = {lambdas}{{ let x: {ty} = 1\n x }}\n")
+        })
+    };
+    let brackets = lambdas("[", "]");
+    assert_eq!(lambdas("Stream<", " >"), brackets);
+    assert_eq!(lambdas("Stream /* a */ <\n", " >"), brackets);
+    // Side by side they do not stack.
+    let mut source = String::from("event E:\n");
+    for i in 0..200 {
+        source += &format!("    a{i}: Stream<Stream<int>>?\n");
+    }
+    source += &format!(
+        "type T = {{str: ({})}}\n",
+        vec!["Stream<Stream<int>>"; 200].join(", ")
+    );
+    assert_eq!(parse(&source).unwrap().statements.len(), 2);
+}
+
+/// `Stream` names a field as well: `Stream < 5` is a comparison, which adds
+/// to the depth what `Stream == 5` does.
+#[test]
+fn a_field_named_stream_is_compared_as_any_other() {
+    let filter = |alternatives: &str| emit(&format!("{alternatives}c"));
+    for alternative in [
+        "Stream < 1.0 or ",
+        "Stream << 2 < x or ",
+        "Stream < x >> 2 or ",
+        "x < Stream or ",
+        "Stream < Stream or ",
+        "x < Stream and Stream < 2 or ",
+        "(x < Stream) or ",
+        "f(x < Stream, Stream < x) or ",
+    ] {
+        assert_eq!(
+            most(alternative, filter),
+            most(&alternative.replace(" < ", " == "), filter),
+            "{alternative}"
+        );
+    }
 }
