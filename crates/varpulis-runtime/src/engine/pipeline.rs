@@ -79,11 +79,20 @@ impl SkipFlags {
     }
 }
 
+/// `event`, which its stream has just made, held to its type from here on: a
+/// field that the `event` of its name declares `float` is a float for the
+/// operators after this one too.
+pub(super) fn made(mut event: Event) -> SharedEvent {
+    evaluator::as_its_type(&mut event);
+    Arc::new(event)
+}
+
 /// `event` passed on under the name of the stream, `name`: itself when the
-/// stream made it, as it has that name; taken out of its `Arc` when nothing
-/// else holds it, and copied otherwise, the copy held until its input event
-/// is done (see [`evaluator::hold_copy`]). `None` past the bytes that input
-/// event has left: the event goes no further, and counts in `calls_cut`.
+/// stream made it ([`made`]), as it has that name; taken out of its `Arc`
+/// when nothing else holds it, and copied otherwise, the copy held until its
+/// input event is done (see [`evaluator::hold_copy`]). `None` past the bytes
+/// that input event has left: the event goes no further, and counts in
+/// `calls_cut`.
 fn renamed(event: SharedEvent, name: &Arc<str>) -> Option<SharedEvent> {
     if Arc::ptr_eq(&event.event_type, name) {
         return Some(event);
@@ -93,7 +102,7 @@ fn renamed(event: SharedEvent, name: &Arc<str>) -> Option<SharedEvent> {
         Err(shared) => copied(&shared)?,
     };
     owned.event_type = Arc::clone(name);
-    Some(Arc::new(owned))
+    Some(made(owned))
 }
 
 /// A copy of `event`, held until its input event is done (see
@@ -266,7 +275,7 @@ pub(super) fn sequence_match_event(
             fields.insert(Arc::clone(key), value.into_owned());
         }
     }
-    Arc::new(seq_event.made_of(parts))
+    made(seq_event.made_of(parts))
 }
 
 /// What `make` makes of each event. An event it makes nothing of goes no
@@ -406,7 +415,7 @@ fn execute_op_sync(
             for (key, value) in result {
                 agg_event.data.insert(key.into(), value);
             }
-            *current_events = vec![Arc::new(agg_event)];
+            *current_events = vec![made(agg_event)];
         }
 
         RuntimeOp::PartitionedAggregate(state) => {
@@ -423,14 +432,13 @@ fn execute_op_sync(
             let key_field = state.key_field.clone();
             *current_events = results
                 .into_iter()
-                .map(|(partition_key, result)| {
+                .map(|(key, result)| {
                     // `+ 2` for the key fields injected below.
                     let cap = result.len() + 2;
                     let mut agg_event = match ts {
                         Some(ts) => Event::with_capacity_at(Arc::clone(stream_name), cap, ts),
                         None => Event::with_capacity(Arc::clone(stream_name), cap),
                     };
-                    let key = partition_key.into_value();
                     agg_event
                         .data
                         .insert(PARTITION_FIELD_KEY.clone(), key.clone());
@@ -440,7 +448,7 @@ fn execute_op_sync(
                     for (key, value) in result {
                         agg_event.data.insert(key.into(), value);
                     }
-                    Arc::new(agg_event)
+                    made(agg_event)
                 })
                 .collect();
         }
@@ -464,7 +472,12 @@ fn execute_op_sync(
                     empty_vars(),
                     &mut new_event,
                 )?;
-                Some(Arc::new(new_event))
+                // It keeps the type of `event`, the stream's own or not.
+                Some(if Arc::ptr_eq(&new_event.event_type, stream_name) {
+                    made(new_event)
+                } else {
+                    Arc::new(new_event)
+                })
             });
         }
 
@@ -534,7 +547,7 @@ fn execute_op_sync(
                     }
                 }
                 evaluator::count_left_out(left_out);
-                Some(Arc::new(new_event))
+                Some(made(new_event))
             });
         }
 
@@ -561,7 +574,7 @@ fn execute_op_sync(
                     empty_vars(),
                     &mut new_event,
                 )?;
-                Some(Arc::new(new_event))
+                Some(made(new_event))
             });
         }
 
@@ -774,7 +787,7 @@ fn execute_op_sync(
                         trend_event
                             .data
                             .insert("is_final".into(), Value::Bool(agg_result.is_final));
-                        trend_results.push(Arc::new(trend_event));
+                        trend_results.push(made(trend_event));
                     }
                 }
             }

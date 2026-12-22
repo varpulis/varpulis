@@ -550,12 +550,10 @@ window and an unpartitioned pattern engine. Derive the value into a field with
 - Each result of `.aggregate()` carries its key under the key field's
   name, so `.emit(device: device_id)` reads it, and under `_partition`:
   under `_partition` alone when the key is `timestamp`, which reads the
-  time of the result.
-  The key comes out as the key's value: since `7` and `7.0` are one key,
-  an integral float comes out as the int, `7`. A match carries it as its
-  first event holds it. An aggregate of the key
-  field's name takes the key's place, so `k: last(k)` in `.aggregate()`
-  gives the event's own value, `7.0`
+  time of the result. `7` and `7.0` are one key, which comes out as the
+  first event of the window holds it, and in a match as its first event
+  does. An aggregate of the key field's name takes the key's place, as
+  `k: last(k)`, which gives it as the last one does
 - A key whose windows hold nothing is dropped once the clock has gone a
   window's length past the last one it gave, so memory scales with the
   keys of the open windows

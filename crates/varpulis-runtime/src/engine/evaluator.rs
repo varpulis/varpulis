@@ -26,10 +26,11 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use tracing::debug;
 use varpulis_core::arith::finite;
 use varpulis_core::ast::Expr;
+use varpulis_core::floats::Floats;
 use varpulis_core::span::Spanned;
 use varpulis_core::validate::args::TopicPart;
 use varpulis_core::value::FxIndexMap;
-use varpulis_core::{Stmt, Value};
+use varpulis_core::{Stmt, Type, Value};
 
 use super::budget::{self, Cut, MAX_VALUE_DEPTH};
 use super::UserFunction;
@@ -105,6 +106,54 @@ fn collect_emitted_event(event: Event) {
             v.push(event);
         }
     });
+}
+
+// =============================================================================
+// What the program declares `float`
+// =============================================================================
+
+thread_local! {
+    /// The types that hold a `float`, among those the program of the engine
+    /// that runs on this thread names.
+    static FLOATS: RefCell<Arc<Floats>> = RefCell::default();
+}
+
+/// Make `floats` the types the evaluations on this thread read, until the
+/// guard returned is dropped, which puts back those before. One empty table
+/// in the place of another costs their test.
+pub(super) fn enter_types(floats: &Arc<Floats>) -> EnteredTypes {
+    let none = floats.is_empty() && FLOATS.with_borrow(|before| before.is_empty());
+    EnteredTypes((!none).then(|| FLOATS.replace(Arc::clone(floats))))
+}
+
+/// The types of an engine's entry point (see [`enter_types`]).
+#[must_use]
+pub(super) struct EnteredTypes(Option<Arc<Floats>>);
+
+impl Drop for EnteredTypes {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            FLOATS.set(before);
+        }
+    }
+}
+
+/// `value`, bound to what is declared with `ty` or given by it: a float for
+/// an integer where `ty` says `float` (see [`varpulis_core::floats`]).
+#[inline]
+fn as_declared(mut value: Value, ty: Option<&Type>) -> Option<Value> {
+    use Type::{Array, Float, Map, Named, Optional, Tuple};
+    if let Some(ty @ (Float | Optional(_) | Array(_) | Map(..) | Tuple(_) | Named(_))) = ty {
+        pay_steps(FLOATS.with_borrow(|floats| floats.hold(&mut value, ty)))?;
+    }
+    Some(value)
+}
+
+/// Hold the fields of `event`, which a stream or a function has just given
+/// its type, to what that type declares.
+#[inline]
+pub(super) fn as_its_type(event: &mut Event) {
+    FLOATS.with_borrow(|floats| floats.hold_event(event));
 }
 
 // =============================================================================
@@ -205,52 +254,26 @@ fn eval_stmt_inner(
             (StmtResult::Continue, value)
         }
 
-        // Variable declaration. A value it lacks binds nothing: the name
-        // keeps what it held (a parameter, an earlier pass of a loop), or
-        // reads the event's field of that name. Counted.
-        Stmt::VarDecl {
-            mutable: _,
-            name,
-            ty: _,
-            value,
-        } => {
+        // A variable or a constant declared, and an assignment, which the
+        // load makes a declaration when its variable's type holds a `float`
+        // (`Floats::name_body`). A value it lacks binds nothing: the
+        // name keeps what it held (a parameter, an earlier value), or reads
+        // the event's field of that name. Counted.
+        Stmt::VarDecl { name, value, .. }
+        | Stmt::ConstDecl { name, value, .. }
+        | Stmt::Assignment { name, value } => {
             if pay_walk(name.len()).is_none() {
                 return (StmtResult::Continue, None);
             }
-            let val = eval_inner(value, event, ctx, functions, bindings);
-            match val {
+            let ty = match stmt {
+                Stmt::VarDecl { ty, .. } | Stmt::ConstDecl { ty, .. } => ty.as_ref(),
+                _ => None,
+            };
+            match eval_inner(value, event, ctx, functions, bindings) {
                 Some(v) => {
-                    bindings.insert(name.clone(), v);
-                }
-                None => count_statement_without_value(),
-            }
-            (StmtResult::Continue, None)
-        }
-
-        // Constant declaration (treated as immutable variable), as `var`.
-        Stmt::ConstDecl { name, ty: _, value } => {
-            if pay_walk(name.len()).is_none() {
-                return (StmtResult::Continue, None);
-            }
-            let val = eval_inner(value, event, ctx, functions, bindings);
-            match val {
-                Some(v) => {
-                    bindings.insert(name.clone(), v);
-                }
-                None => count_statement_without_value(),
-            }
-            (StmtResult::Continue, None)
-        }
-
-        // Variable assignment. A value it lacks keeps the variable's.
-        // Counted.
-        Stmt::Assignment { name, value } => {
-            if pay_walk(name.len()).is_none() {
-                return (StmtResult::Continue, None);
-            }
-            let val = eval_inner(value, event, ctx, functions, bindings);
-            match val {
-                Some(v) => {
+                    let Some(v) = as_declared(v, ty) else {
+                        return (StmtResult::Continue, None);
+                    };
                     if let Some(existing) = bindings.get_mut(name) {
                         *existing = v;
                     } else {
@@ -317,16 +340,18 @@ fn eval_stmt_inner(
                     }
                 }
                 // An integer `n` counts from 0 to `n - 1`.
-                Some(Value::Int(n)) => {
-                    for i in 0..n {
-                        if let Some(out) =
-                            for_pass(var, Value::Int(i), body, event, ctx, functions, bindings)
-                        {
-                            return out;
+                value => match value.and_then(|v| v.as_exact_int()) {
+                    Some(n) => {
+                        for i in 0..n {
+                            if let Some(out) =
+                                for_pass(var, Value::Int(i), body, event, ctx, functions, bindings)
+                            {
+                                return out;
+                            }
                         }
                     }
-                }
-                _ => count_statement_without_value(),
+                    None => count_statement_without_value(),
+                },
             }
 
             (StmtResult::Continue, None)
@@ -445,6 +470,7 @@ fn eval_stmt_inner(
                 return (StmtResult::Continue, None);
             }
             if collected {
+                as_its_type(&mut new_event);
                 collect_emitted_event(new_event);
             }
             (StmtResult::Continue, None)
@@ -724,14 +750,8 @@ fn lazy_range(
 fn range_bounds(args: &[Cow<'_, Value>]) -> Option<(i64, i64)> {
     match args {
         [] => None,
-        [n] => match &**n {
-            Value::Int(n) => Some((0, *n)),
-            _ => None,
-        },
-        [a, b, ..] => match (&**a, &**b) {
-            (Value::Int(a), Value::Int(b)) => Some((*a, *b)),
-            _ => None,
-        },
+        [n] => Some((0, n.as_exact_int()?)),
+        [a, b, ..] => Some((a.as_exact_int()?, b.as_exact_int()?)),
     }
 }
 
@@ -1585,18 +1605,19 @@ fn call_body<'v>(
     // Bind parameters to argument values (pre-allocate for params + local vars)
     let mut bindings =
         FxHashMap::with_capacity_and_hasher(func.params.len() + 8, Default::default());
-    for ((param_name, _), val) in func.params.iter().zip(args) {
-        bindings.insert(param_name.clone(), own(val)?);
+    for ((param_name, ty), val) in func.params.iter().zip(args) {
+        bindings.insert(param_name.clone(), as_declared(own(val)?, Some(ty))?);
     }
 
     // Execute function body
     let (result, last_value) = eval_stmts_inner(&func.body, event, ctx, functions, &mut bindings);
 
     // Return value from explicit return or last expression
-    match result {
+    let value = match result {
         StmtResult::Return(v) => v,
         _ => last_value,
-    }
+    };
+    as_declared(value?, func.return_type.as_ref())
 }
 
 /// Evaluate a filter expression at runtime.
@@ -2437,10 +2458,7 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         // from zero as `x * 10^n` is computed. The second argument used to
         // be ignored.
         "round" if args.len() == 2 => {
-            let decimals = match b? {
-                Value::Int(n) if (0..=15).contains(n) => *n as i32,
-                _ => return None,
-            };
+            let decimals = b?.as_exact_int().filter(|n| (0..=15).contains(n))? as i32;
             let x = match a? {
                 Value::Int(n) => *n as f64,
                 Value::Float(f) => *f,
@@ -2700,13 +2718,13 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         "get" if args.len() == 2 => {
             let mut args = args.into_iter();
             let (container, key) = (args.next()?, args.next()?);
-            match &*key {
+            match (&*container, &*key) {
                 // As an index: below 0 from the end, none outside the list.
-                Value::Int(idx) if matches!(&*container, Value::Array(_)) => {
-                    let idx = *idx;
+                (Value::Array(_), key) => {
+                    let idx = key.as_exact_int()?;
                     take_item(container, |items| position(idx, items.len()))
                 }
-                Value::Str(key) if matches!(&*container, Value::Map(_)) => {
+                (Value::Map(_), Value::Str(key)) => {
                     pay_walk(key.len())?;
                     take_entry(container, key)
                 }
@@ -2716,24 +2734,20 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         "set" if args.len() == 3 => {
             let mut args = args.into_iter();
             let (container, key, val) = (args.next()?, args.next()?, args.next()?);
-            match &*key {
+            match (&*container, &*key) {
                 // As an index: below 0 from the end. A position outside the
                 // list has no value.
-                Value::Int(idx) if matches!(&*container, Value::Array(_)) => {
-                    let len = match &*container {
-                        Value::Array(items) => items.len(),
-                        _ => return None,
-                    };
-                    let at = position(*idx, len)?;
+                (Value::Array(items), key) => {
+                    let at = position(key.as_exact_int()?, items.len())?;
                     let mut items = own_items(container)?;
                     items[at] = held(val)?;
                     Some(Value::array(items))
                 }
                 // A key the map holds takes the new value in place; a new
                 // one needs room for its entry, and its own text.
-                Value::Str(key) if matches!(&*container, Value::Map(_)) => {
+                (Value::Map(entries), Value::Str(key)) => {
                     pay_walk(key.len())?;
-                    let held_key = matches!(&*container, Value::Map(m) if m.contains_key(&**key));
+                    let held_key = entries.contains_key(&**key);
                     let val = held(val)?;
                     if held_key {
                         let mut entries = own_entries(container)?;
@@ -2941,19 +2955,13 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         },
         "substring" if args.len() >= 2 => match a? {
             Value::Str(s) => {
-                let start = match b? {
-                    Value::Int(n) => *n as usize,
-                    _ => return None,
-                };
+                let start = b?.as_exact_int()? as usize;
                 pay_walk(s.len())?;
                 let chars = s.chars().count();
                 // In characters, as `start`: the default end was the byte
                 // length, past the last character of a non-ASCII string.
                 let end = if args.len() >= 3 {
-                    match c? {
-                        Value::Int(n) => *n as usize,
-                        _ => return None,
-                    }
+                    c?.as_exact_int()? as usize
                 } else {
                     chars
                 };
@@ -3697,16 +3705,19 @@ fn eval_inner(
             let index_val = eval_ref(index, event, ctx, functions, bindings)?;
 
             match (&*container_val, &*index_val) {
-                (Value::Array(arr), Value::Int(idx)) => copy(&arr[position(*idx, arr.len())?]),
+                (Value::Array(arr), index) => {
+                    copy(&arr[position(index.as_exact_int()?, arr.len())?])
+                }
                 (Value::Map(m), Value::Str(key)) => {
                     pay_walk(key.len())?;
                     copy(m.get(&**key)?)
                 }
-                (Value::Str(s), Value::Int(idx)) => {
+                (Value::Str(s), index) => {
+                    let idx = index.as_exact_int()?;
                     pay_walk(s.len())?;
-                    let at = match usize::try_from(*idx) {
+                    let at = match usize::try_from(idx) {
                         Ok(at) => at,
-                        Err(_) => position(*idx, s.chars().count())?,
+                        Err(_) => position(idx, s.chars().count())?,
                     };
                     let c = s.chars().nth(at)?;
                     pay_string(c.len_utf8())?;
@@ -3947,10 +3958,10 @@ fn eval_inner(
         Expr::Block { stmts, result } => {
             pay_steps(1u64.saturating_add(stmts.len() as u64))?;
             let mut local = mentioned_bindings(expr, bindings, &[])?;
-            for (name, _ty, value, _mutable) in stmts {
+            for (name, ty, value, _mutable) in stmts {
                 pay_walk(name.len())?;
                 if let Some(v) = eval_inner(value, event, ctx, functions, &local) {
-                    local.insert(name.clone(), v);
+                    local.insert(name.clone(), as_declared(v, ty.as_ref())?);
                 } else if is_cut() {
                     return None;
                 } else {

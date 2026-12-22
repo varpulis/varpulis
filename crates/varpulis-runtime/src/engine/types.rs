@@ -30,7 +30,9 @@ pub struct EngineConfig {
     pub values: HashMap<String, ConfigValue>,
 }
 
-/// User-defined function
+/// User-defined function, its types as its calls read them: one that holds a
+/// `float` has a name of the engine's own, and any other is `Any`, or `None`
+/// for the result and in the body.
 #[derive(Debug, Clone)]
 pub struct UserFunction {
     pub name: String,
@@ -980,43 +982,42 @@ impl PartitionedAggregatorState {
         }
     }
 
-    /// The aggregates of each key's events among one window's. The results
-    /// come by key, in the order of [`PartitionKey`].
-    pub fn apply(
-        &mut self,
-        events: &[SharedEvent],
-    ) -> Vec<(PartitionKey, IndexMap<String, Value>)> {
+    /// The aggregates of each key's events among one window's, with the key
+    /// as the first of these events holds it: `7` and `7.0` are one key. The
+    /// results come by key, in the order of [`PartitionKey`].
+    pub fn apply(&mut self, events: &[SharedEvent]) -> Vec<(Value, IndexMap<String, Value>)> {
         // The close of a partitioned window gives the events of one key:
         // nothing to group.
-        let first = events.first();
-        if let Some(key) = first.and_then(|e| PartitionKey::read(e, &self.partition_key)) {
-            if events[1..]
-                .iter()
-                .all(|e| key.is_read_on(e, &self.partition_key))
-            {
-                return vec![(key, self.aggregator_template.apply_shared(events))];
+        let field = &self.partition_key;
+        if let Some(first) = events.first().and_then(|e| e.read(field)) {
+            let key = PartitionKey::of(&first);
+            if events[1..].iter().all(|e| key.is_read_on(e, field)) {
+                let result = self.aggregator_template.apply_shared(events);
+                return vec![(first.into_owned(), result)];
             }
         }
 
         // Group events by partition key - use Arc::clone to avoid deep clones
-        let mut partitions: FxHashMap<PartitionKey, Vec<SharedEvent>> = FxHashMap::default();
+        let mut partitions: FxHashMap<PartitionKey, (Value, Vec<SharedEvent>)> =
+            FxHashMap::default();
 
         for event in events {
-            match PartitionKey::read(event, &self.partition_key) {
-                Some(key) => partitions.entry(key).or_default().push(Arc::clone(event)),
+            match event.read(field) {
+                Some(value) => partitions
+                    .entry(PartitionKey::of(&value))
+                    .or_insert_with(|| (value.into_owned(), Vec::new()))
+                    .1
+                    .push(Arc::clone(event)),
                 None => self.without_key += 1,
             }
         }
 
-        let mut results: Vec<_> = partitions
+        let mut partitions: Vec<_> = partitions.into_iter().collect();
+        partitions.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        partitions
             .into_iter()
-            .map(|(key, partition_events)| {
-                let result = self.aggregator_template.apply_shared(&partition_events);
-                (key, result)
-            })
-            .collect();
-        results.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        results
+            .map(|(_, (key, events))| (key, self.aggregator_template.apply_shared(&events)))
+            .collect()
     }
 }
 
@@ -1115,11 +1116,11 @@ mod aggregator_state_tests {
 
     /// An `apply` result sorted by key.
     fn normalise(
-        results: Vec<(PartitionKey, IndexMap<String, Value>)>,
+        results: Vec<(Value, IndexMap<String, Value>)>,
     ) -> BTreeMap<PartitionKey, BTreeMap<String, Value>> {
         results
             .into_iter()
-            .map(|(k, inner)| (k, inner.into_iter().collect()))
+            .map(|(k, inner)| (PartitionKey::from_value(k), inner.into_iter().collect()))
             .collect()
     }
 

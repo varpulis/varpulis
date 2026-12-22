@@ -13,7 +13,7 @@ use varpulis_core::ast::{
     Arg, BinOp, Expr, NamedArg, SasePatternExpr, SasePatternItem, StreamOp, StreamSource,
     WindowArgs,
 };
-use varpulis_core::validate::args::{duration_ns, literal, render, source_text};
+use varpulis_core::validate::args::{count, duration_ns, render, source_text};
 
 use super::error::EngineError;
 use crate::sequence::SequenceContext;
@@ -472,13 +472,13 @@ fn window(
             lag,
         });
     }
-    if let Some(size @ Expr::Int(_)) = literal(&w.duration) {
+    if let Some(size) = count(&w.duration) {
         // A count window (`100`, `5 * 2`), which slides by a count of
         // events.
         let sliding = match &w.sliding {
             None => None,
-            Some(slide) => match literal(slide) {
-                Some(n @ Expr::Int(1..)) => Some(n),
+            Some(slide) => match count(slide) {
+                Some(n @ 1..) => Some(Expr::Int(n)),
                 _ => {
                     return Err(refuse(format!(
                         ".window(N, sliding: {}): a count window slides by a whole number of \
@@ -489,7 +489,7 @@ fn window(
             },
         };
         return Ok(WindowArgs {
-            duration: size,
+            duration: Expr::Int(size),
             sliding,
             policy: None,
             session_gap: None,

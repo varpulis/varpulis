@@ -922,10 +922,11 @@ fn a_field_of_an_extended_event_is_declared() {
         let says = "warning[W034] reference to undeclared field 'q' on event 'B'";
         assert!(warnings.contains(says), "{warnings}");
     }
-    // Two that extend each other have the fields of both.
+    // Two that extend each other are refused.
     let circle =
         format!("{others}event B extends E:\n    v: float\nevent E extends B:\n    xs: [int]\n");
-    check_gives(&format!("{circle}{}", on_a_match("count(b.xs)")), &json!(1));
+    let program = format!("{circle}{}", on_a_match("count(b.xs)"));
+    check_refused(&program, "7:1", "E021", &["an event extends 32 at most"]);
 }
 
 /// A field may have the name of the event's alias or of its type: a list

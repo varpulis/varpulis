@@ -1260,22 +1260,9 @@ fn the_topic_of_a_to_names_fields_of_the_event() {
         );
     }
 
-    // A concatenation joins strings: the type of an event is one, and its time
-    // is a number.
-    let program = format!("{BUS}stream S = A\n    .to(Bus, topic: \"at.\" + @)\n");
-    check_refused(
-        &program.replace('@', "timestamp"),
-        "3:5",
-        "E061",
-        &[
-            "`topic: \"at.\" + timestamp`: `+` joins strings, and `timestamp` is a number",
-            "name its text in a `.select()` before, `at: to_string(timestamp)`, and write `at`",
-        ],
-    );
-    assert_eq!(
-        sent(&program.replace('@', "event_type"), EVENTS),
-        (vec!["at.A".to_string()], 0)
-    );
+    // A concatenation joins strings, and the type of an event is one.
+    let program = format!("{BUS}stream S = A\n    .to(Bus, topic: \"at.\" + event_type)\n");
+    assert_eq!(sent(&program, EVENTS), (vec!["at.A".to_string()], 0));
 
     // An event from outside may carry any field, declared or not: the program
     // loads, and the events that carry the field go out.

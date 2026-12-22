@@ -9,6 +9,7 @@ use super::builtins::{
 use super::scope::*;
 use super::suggest::did_you_mean;
 use super::{args, RelatedSpan, Severity, Validator};
+use crate::arith::integral;
 use crate::ast::*;
 use crate::event::every_event_has;
 use crate::span::Span;
@@ -203,6 +204,7 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
 // ---------------------------------------------------------------------------
 
 pub fn pass2_semantic(v: &mut Validator, program: &Program) {
+    super::declared::check_extends(v, program);
     for stmt in &program.statements {
         let span = stmt.span;
         match &stmt.node {
@@ -269,6 +271,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
         }
     }
     super::at_load::check_unread_streams(v, program);
+    super::at_load::check_floats_of_filters(v, program);
     super::at_load::check_pattern_partitions(v, program);
     super::names::check_stream_circles(v, program);
     super::session_reads::check_session_reads(v, program);
@@ -738,7 +741,7 @@ fn check_stream_ops(
                 // first run rather than failing to load. The engine rejects it
                 // at compile time; report it here too so `varpulis check`
                 // agrees with what running the program will do.
-                if let Some(Expr::Int(count)) = super::args::literal(&args.duration) {
+                if let Some(count) = super::args::count(&args.duration) {
                     if count <= 0 {
                         v.emit(
                             Severity::Error,
@@ -1652,9 +1655,11 @@ fn check_connector_params(
                         crate::ast::ConfigValue::Concat(parts) => parts.iter().all(text),
                         value => text(value),
                     },
-                    builtins::ParamType::Int => {
-                        matches!(param.value, crate::ast::ConfigValue::Int(_))
-                    }
+                    builtins::ParamType::Int => match param.value {
+                        crate::ast::ConfigValue::Int(_) => true,
+                        crate::ast::ConfigValue::Float(f) => integral(f).is_some(),
+                        _ => false,
+                    },
                     builtins::ParamType::Bool => {
                         matches!(param.value, crate::ast::ConfigValue::Bool(_))
                     }

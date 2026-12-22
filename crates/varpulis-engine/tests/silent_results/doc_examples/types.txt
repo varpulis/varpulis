@@ -99,3 +99,52 @@ events:
 @0s User { name: "Alice" }
 expect:
 Names { up: "ALICE", low: "alice", n: 5, a: true }
+
+example: stream Rise = Quote as a
+says: An Integer in a `float`: "A quote of 100, then one of 108, give `low:
+  100.0` and `rise: 1.08`, however the two prices are written".
+events:
+@0s Quote { symbol: "WHOLE", price: 100 }
+@1s Quote { symbol: "WHOLE", price: 108 }
+@2s Quote { symbol: "EXACT", price: 100.0 }
+@3s Quote { symbol: "EXACT", price: 108.0 }
+expect:
+Rise { symbol: "WHOLE", low: 100.0, rise: 1.08 }
+Rise { symbol: "EXACT", low: 100.0, rise: 1.08 }
+losses: none
+
+statement: the same sequence, in a program that declares no `Quote`
+program:
+stream Rise = Quote as a
+    -> Quote where price / a.price > 1.05 as b
+    .emit(low: a.price, rise: b.price / a.price)
+says: An Integer in a `float`: "In a program that declares no `Quote`, 100 and
+  108 stay integers, and `/` of two integers gives an integer"; operators.md:
+  "`/` truncates toward zero".
+events:
+@0s Quote { price: 100 }
+@1s Quote { price: 108 }
+expect: nothing
+losses: none
+
+statement: what is declared `float` elsewhere than in the fields of an event
+program:
+fn half(x: float) -> float:
+    return x / 2
+
+fn spent(a: int, b: int) -> float:
+    var total: float = 0
+    total := total + a
+    total := b
+    return total / 4
+
+stream Halves = Order
+    .emit(half: half(quantity), spent: spent(quantity, 3))
+says: An Integer in a `float`: "a parameter and the result of a function"; "a
+  `let`, a `const` or a `var` with its type, `var total: float = 0`, and each
+  `:=` that gives it another value".
+events:
+@0s Order { quantity: 5 }
+expect:
+Halves { half: 2.5, spent: 0.75 }
+losses: none

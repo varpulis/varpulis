@@ -60,6 +60,8 @@ pub mod ast;
 pub mod decode;
 pub mod event;
 pub mod event_time;
+#[doc(hidden)]
+pub mod floats;
 pub mod limits;
 pub mod partition_key;
 #[doc(hidden)]

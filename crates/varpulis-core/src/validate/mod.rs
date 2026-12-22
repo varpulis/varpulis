@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use declared::Declared;
+pub(crate) use declared::MOST_EXTENDED;
 use scope::SymbolTable;
 
 use crate::ast::Program;

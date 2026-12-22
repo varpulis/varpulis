@@ -886,6 +886,7 @@ impl Engine {
         events: Vec<Event>,
     ) -> Result<(), super::error::EngineError> {
         let _budget = super::budget::enter(self.eval_budget);
+        let _floats = evaluator::enter_types(&self.floats);
         let _outside = super::budget::begin_input(None);
         if events.is_empty() {
             return Ok(());
@@ -911,6 +912,9 @@ impl Engine {
         let last = batch_size - 1;
 
         for (i, mut event) in events.into_iter().enumerate() {
+            // What its type declares `float` is a float, for every stream
+            // that reads the event and all that holds it.
+            self.floats.hold_event(&mut event);
             // Placed first: an event with no usable time moves no type's
             // clock (see `place`).
             let readable = self.note_time(&mut event);
@@ -1205,6 +1209,7 @@ impl Engine {
         now: std::time::Instant,
     ) -> Result<(), super::error::EngineError> {
         let _budget = super::budget::enter(self.eval_budget);
+        let _floats = evaluator::enter_types(&self.floats);
         let _outside = super::budget::begin_input(None);
         self.advance_quiet_sources(now);
         self.close_windows_sync(CloseAt::Clock)
@@ -2204,7 +2209,7 @@ impl Engine {
             joined.event_type = Arc::clone(&stream.name_arc);
             return pipeline::execute_pipeline_sync(
                 stream,
-                vec![Arc::new(joined)],
+                vec![pipeline::made(joined)],
                 0,
                 pipeline::SkipFlags::for_join(),
                 functions,
