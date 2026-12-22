@@ -365,10 +365,13 @@ passed to a function is `null` in its own position.
 These variables are available in `.where()` and `.emit()` after a sequence pattern match (`->` or `all` Kleene).
 They are the match's own fields: an event's field is read through its step's
 alias (`s.user_id`). A bare name the match does not carry, `.where(x > 1)`,
-has no value, and is refused when the program loads (E055).
+has no value, and is refused when the program loads (E055). It carries the
+key of the pattern's `.partition_by()` too, under the key's name: after
+`.partition_by(user_id)`, `user_id` is the key that all its events share.
 
 | Variable | Type | Description |
 |----------|------|-------------|
+| `stream` | `str` | Name of the stream whose pattern matched |
 | `match_count` | `int` | Total events in the matched sequence |
 | `match_duration_ms` | `int` | Duration from first to last matched event (milliseconds) |
 | `match_rate` | `float` | Events per second within the match (`match_count / duration_seconds`) |

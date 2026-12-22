@@ -13,9 +13,10 @@ use varpulis_core::ast::{Expr, StreamOp, StreamSource};
 
 use super::types::{
     AlertConfig, EmitConfig, EmitExprConfig, EmitSource, FieldAggregateInfo, LogConfig,
-    MergeSource, PartitionedAggregatorState, PartitionedSlidingCountWindowState,
+    MergeSource, NamedPattern, PartitionedAggregatorState, PartitionedSlidingCountWindowState,
     PartitionedWindowState, PatternConfig, PrintConfig, RuntimeOp, RuntimeSource, SelectConfig,
-    SourceBinding, StreamDefinition, TimerConfig, TrendAggregateConfig, WindowType,
+    SequenceMatchConfig, SourceBinding, StreamDefinition, TimerConfig, TrendAggregateConfig,
+    WindowType,
 };
 use super::{compiler, output, pattern_analyzer, Engine};
 use crate::aggregation::Aggregator;
@@ -430,7 +431,18 @@ impl Engine {
     > {
         let mut runtime_ops = Vec::new();
         let mut sequence_event_types: Vec<String> = Vec::new();
-        let mut partition_key: Option<String> = None;
+        // The key the operators below read: a named pattern's own from the
+        // start, which its matches carry (`SequenceMatchConfig::key`).
+        let mut partition_key: Option<String> = match source {
+            StreamSource::Ident(name) => match self.patterns.get(name) {
+                Some(NamedPattern {
+                    partition_by: Some(Expr::Ident(field)),
+                    ..
+                }) => Some(field.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
 
         // How this stream's SASE `.within()` bounds are measured. Event time is
         // the default (see `SaseTimeSemantics`); `.watermark(out_of_order: ...)`
@@ -541,38 +553,43 @@ impl Engine {
             _ => {}
         }
 
-        // Every alias this stream's pattern binds: the source alias, each
-        // `-> Event as alias` step, and — for a named-pattern reference — the
-        // aliases the pattern declaration binds. Used by `.partition_by()` to
-        // decide whether `alias.field` names a real step.
-        let mut pattern_aliases: Vec<String> = Vec::new();
+        // Every step of this stream's pattern that has an alias, with the
+        // type of the events it reads: the source, each `-> Event as alias`
+        // step, and — for a named-pattern reference — the steps of the
+        // pattern declaration. `.partition_by()` finds there whether
+        // `alias.field` names a step, and a match what it holds of each.
+        let mut steps: Vec<(Box<str>, String)> = Vec::new();
         {
-            let mut candidates: Vec<&String> = Vec::new();
+            let mut step = |alias: Option<&String>, ty: &str| {
+                let Some(alias) = alias else {
+                    return;
+                };
+                let step = (Box::from(alias.as_str()), resolve_event_type(ty));
+                if !steps.contains(&step) {
+                    steps.push(step);
+                }
+            };
             match source {
                 StreamSource::Sequence(decl) => {
-                    candidates.extend(decl.steps.iter().map(|s| &s.alias));
+                    for s in &decl.steps {
+                        step(Some(&s.alias), &s.event_type);
+                    }
                 }
-                StreamSource::IdentWithAlias { alias, .. } => candidates.push(alias),
-                StreamSource::IdentWithFilterAndAlias { alias, .. }
-                | StreamSource::AllWithAlias { alias, .. } => {
-                    candidates.extend(alias.as_ref());
-                }
+                StreamSource::IdentWithAlias { name, alias } => step(Some(alias), name),
+                StreamSource::IdentWithFilterAndAlias { name, alias, .. }
+                | StreamSource::AllWithAlias { name, alias } => step(alias.as_ref(), name),
                 StreamSource::Ident(name) => {
                     if let Some(p) = self.patterns.get(name) {
-                        candidates
-                            .extend(p.expr.items().into_iter().filter_map(|i| i.alias.as_ref()));
+                        for item in p.expr.items() {
+                            step(item.alias.as_ref(), &item.event_type);
+                        }
                     }
                 }
                 _ => {}
             }
             for op in ops {
                 if let StreamOp::FollowedBy(clause) = op {
-                    candidates.extend(clause.alias.as_ref());
-                }
-            }
-            for c in candidates {
-                if !pattern_aliases.contains(c) {
-                    pattern_aliases.push(c.clone());
+                    step(clause.alias.as_ref(), &clause.event_type);
                 }
             }
         }
@@ -830,15 +847,21 @@ impl Engine {
                                      resolved per incoming event"
                                 )));
                             };
-                            if !pattern_aliases.iter().any(|a| a == alias) {
+                            if !steps.iter().any(|(a, _)| **a == **alias) {
+                                let mut known: Vec<&str> = Vec::new();
+                                for (alias, _) in &steps {
+                                    if !known.contains(&&**alias) {
+                                        known.push(alias);
+                                    }
+                                }
                                 return Err(super::error::EngineError::Compilation(format!(
                                     ".partition_by({alias}.{member}) names '{alias}', which is \
                                      not a step alias of this pattern (known aliases: {}) — use \
                                      .partition_by({member}) to partition on the field itself",
-                                    if pattern_aliases.is_empty() {
+                                    if known.is_empty() {
                                         "none".to_string()
                                     } else {
-                                        pattern_aliases.join(", ")
+                                        known.join(", ")
                                     }
                                 )));
                             }
@@ -988,6 +1011,7 @@ impl Engine {
                 StreamOp::Print(exprs) => {
                     runtime_ops.push(RuntimeOp::Print(PrintConfig {
                         exprs: exprs.clone(),
+                        internals: None,
                     }));
                 }
                 StreamOp::Log(args) => {
@@ -1020,6 +1044,7 @@ impl Engine {
                         level,
                         message,
                         data_field,
+                        internals: None,
                     }));
                 }
                 StreamOp::Alert(args) => {
@@ -1031,7 +1056,10 @@ impl Engine {
                             message_template = Some(s.clone());
                         }
                     }
-                    runtime_ops.push(RuntimeOp::Alert(AlertConfig { message_template }));
+                    runtime_ops.push(RuntimeOp::Alert(AlertConfig {
+                        message_template,
+                        internals: None,
+                    }));
                 }
                 StreamOp::Where(expr) => {
                     // Store expression for runtime evaluation with user functions
@@ -1198,6 +1226,7 @@ impl Engine {
             &followed_by_clauses,
             &negation_clauses,
             global_within,
+            steps,
             &mut partition_key,
             &mut runtime_ops,
             selection_mode_override,
@@ -1478,6 +1507,7 @@ impl Engine {
         followed_by_clauses: &[varpulis_core::ast::FollowedByClause],
         negation_clauses: &[varpulis_core::ast::FollowedByClause],
         global_within: Option<std::time::Duration>,
+        steps: Vec<(Box<str>, String)>,
         partition_key: &mut Option<String>,
         runtime_ops: &mut Vec<RuntimeOp>,
         selection_mode: Option<varpulis_core::ast::SelectionMode>,
@@ -1522,7 +1552,7 @@ impl Engine {
             // Sequence op is prepended below), so analyze them first to learn
             // which Kleene aliases are actually referenced and gate the
             // expensive per-alias build in pipeline.rs on the result.
-            let seq_cfg = super::sequence_analysis::analyze_downstream_alias_needs(runtime_ops);
+            let seq_cfg = self.match_config(runtime_ops, steps, partition_key.as_deref());
             runtime_ops.insert(0, RuntimeOp::Sequence(seq_cfg));
 
             // Compile to SASE+ pattern with stream resolution
@@ -1611,7 +1641,7 @@ impl Engine {
             // Add Sequence operation marker.
             // `runtime_ops` currently holds exactly the DOWNSTREAM ops, so
             // analyze them first to gate the expensive per-alias build.
-            let seq_cfg = super::sequence_analysis::analyze_downstream_alias_needs(runtime_ops);
+            let seq_cfg = self.match_config(runtime_ops, steps, partition_key.as_deref());
             runtime_ops.insert(0, RuntimeOp::Sequence(seq_cfg));
 
             // Compile the named pattern expression to a SASE pattern: the
@@ -1654,6 +1684,27 @@ impl Engine {
         } else {
             Ok(None)
         }
+    }
+
+    /// What the match event of a pattern carries for the operators `ops` that
+    /// follow it: its named steps are `steps`, and its key `key`.
+    fn match_config(
+        &self,
+        ops: &[RuntimeOp],
+        steps: Vec<(Box<str>, String)>,
+        key: Option<&str>,
+    ) -> SequenceMatchConfig {
+        let aliases: Vec<&str> = steps.iter().map(|(alias, _)| &**alias).collect();
+        let mut config = super::sequence_analysis::analyze_downstream_alias_needs(
+            ops,
+            &aliases,
+            &self.functions,
+        );
+        config.steps = steps.into();
+        if let Some(key) = key {
+            config.keyed_by(key);
+        }
+        config
     }
 
     /// The field each source of a join is keyed by, read as `check` reads

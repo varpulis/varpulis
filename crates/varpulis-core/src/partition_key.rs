@@ -1,10 +1,12 @@
 //! The key of a partition, `.partition_by(<field>)`, for patterns, windows,
 //! aggregates and joins alike.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::event::Event;
 use crate::value::{FxIndexMap, Value};
 
 /// Put before the text of a key that is not a string, in a snapshot, which
@@ -39,6 +41,18 @@ impl PartitionKey {
             Value::Float(f) => Self::from_value(Value::Float(*f)),
             other => Self(other.clone()),
         }
+    }
+
+    /// The key `event` has for `.partition_by(<field>)`: what an expression
+    /// reads under that name ([`Event::read`]), its time for `timestamp` and
+    /// its type for `event_type` included. `None` when it has none.
+    #[doc(hidden)]
+    #[inline]
+    pub fn read(event: &Event, field: &str) -> Option<Self> {
+        event.read(field).map(|value| match value {
+            Cow::Borrowed(value) => Self::of(value),
+            Cow::Owned(value) => Self::from_value(value),
+        })
     }
 
     /// [`Self::of`], taking the value.

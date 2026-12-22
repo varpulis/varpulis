@@ -7,6 +7,9 @@
 //! changes them, by none otherwise. Any other `.to()` gives the events that
 //! reach it as they pass.
 //!
+//! An event goes out without the fields it holds for the engine alone
+//! ([`Internals`]), whichever way it goes.
+//!
 //! An output is given by the call that makes it, so a snapshot holds none.
 
 use std::collections::HashMap;
@@ -15,9 +18,10 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use varpulis_core::ast::ConnectorParam;
+use varpulis_core::event::TYPE_KEY;
 use varpulis_core::validate::args::{topic_parts, TopicPart, TOPIC};
 
-use super::sequence_analysis::AskedAfter;
+use super::internals::Internals;
 use super::types::{RuntimeOp, SinkBinding};
 use super::{evaluator, pipeline};
 use crate::event::{Event, SharedEvent};
@@ -71,10 +75,10 @@ pub struct Route {
     /// an `.emit()` or a `.process()` makes have their type, and a result has
     /// its own at the end of the pipeline.
     named: bool,
-    /// The fields the event leaves out as it goes out: those a match carries
-    /// for the operators after the `.to()` alone. So what a `.to()` gives does
-    /// not depend on what stands after it.
-    later: Option<AskedAfter>,
+    /// The fields the event leaves out as it goes out: those it holds for the
+    /// engine alone. Set once every stream is loaded
+    /// (`Engine::find_internals`).
+    pub internals: Option<Arc<Internals>>,
 }
 
 impl Route {
@@ -85,8 +89,14 @@ impl Route {
             sink: None,
             topic: Vec::new(),
             named: false,
-            later: None,
+            internals: None,
         })
+    }
+
+    /// Whether the topic it computes reads the type of the event.
+    fn reads_the_type(&self) -> bool {
+        let ty = TopicPart::Name(TYPE_KEY.into());
+        self.topic.contains(&ty)
     }
 
     /// The stream whose events go this way.
@@ -135,8 +145,8 @@ impl Route {
 #[derive(Debug)]
 pub struct To {
     pub route: Arc<Route>,
-    /// Whether nothing after it changes the stream's results: they go by it
-    /// at the end of the pipeline.
+    /// Whether the stream's results go by it at the end of the pipeline:
+    /// nothing after it changes them, nor does the end what its topic reads.
     pub last: bool,
 }
 
@@ -175,7 +185,7 @@ impl To {
                 sink: Some(sink),
                 topic: computed,
                 named: false,
-                later: None,
+                internals: None,
             }),
             last: false,
         })
@@ -184,7 +194,8 @@ impl To {
 
 /// Set the place of each `.to()` of `stream` among its operators `ops`, and
 /// give the way its results go: `None` when they do not go out, the stream
-/// having no `.emit()`, no `.process()` and no `.to()`.
+/// having no `.emit()`, no `.process()` and no `.to()`, or when they went by
+/// the last `.to()` as they passed.
 pub fn place(stream: &Arc<str>, ops: &mut [RuntimeOp]) -> Option<Arc<Route>> {
     let last = ops.iter().rposition(|op| {
         !matches!(
@@ -194,35 +205,33 @@ pub fn place(stream: &Arc<str>, ops: &mut [RuntimeOp]) -> Option<Arc<Route>> {
     });
     let mut results = None;
     let mut named = true;
-    // The place of the sequence whose matches come this far, when they do.
-    let mut matches = None;
-    for i in 0..ops.len() {
-        let (before, rest) = ops.split_at_mut(i);
-        match &mut rest[0] {
+    for (i, op) in ops.iter_mut().enumerate() {
+        match op {
             RuntimeOp::To(to) => {
-                to.last = last == Some(i);
-                let route = Arc::make_mut(&mut to.route);
-                route.named = named && !to.last;
-                route.later = matches.and_then(|sequence| AskedAfter::new(&before[sequence..]));
-                results = Some(if to.last {
-                    Arc::clone(&to.route)
+                let ends = last == Some(i);
+                // The results take the stream's name at the end of the
+                // pipeline: a topic that reads the type of the event is
+                // computed before they do.
+                to.last = ends && !(named && to.route.reads_the_type());
+                Arc::make_mut(&mut to.route).named = named && !to.last;
+                results = if to.last {
+                    Some(Arc::clone(&to.route))
                 } else {
-                    Route::without_to(Arc::clone(stream))
-                });
+                    (!ends).then(|| Route::without_to(Arc::clone(stream)))
+                };
             }
             RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_) | RuntimeOp::Process(_) => {
-                (named, matches) = (false, None);
+                named = false;
                 results = Some(Route::without_to(Arc::clone(stream)));
             }
             // They build events of their own.
-            RuntimeOp::Sequence(_) => (named, matches) = (true, Some(i)),
-            RuntimeOp::Aggregate(_)
+            RuntimeOp::Sequence(_)
+            | RuntimeOp::Aggregate(_)
             | RuntimeOp::PartitionedAggregate(_)
-            | RuntimeOp::TrendAggregate(_) => (named, matches) = (true, None),
-            // It passes on the events it takes with the fields it names.
-            RuntimeOp::Select(_) => matches = None,
+            | RuntimeOp::TrendAggregate(_) => named = true,
             // They pass on the events they take.
-            RuntimeOp::WhereClosure(_)
+            RuntimeOp::Select(_)
+            | RuntimeOp::WhereClosure(_)
             | RuntimeOp::WhereExpr(_)
             | RuntimeOp::Having(_)
             | RuntimeOp::Window(_)
@@ -262,16 +271,16 @@ impl Outgoing {
     /// event's input event is done, and comes off its bytes (see
     /// `evaluator::hold_copy`): `None` past them, the copy not made.
     pub fn into_output(self) -> Option<Output> {
-        let later = self.route.later.as_ref();
-        let mut event = match (Arc::try_unwrap(self.event), later) {
+        let internals = self.route.internals.as_deref();
+        let mut event = match (Arc::try_unwrap(self.event), internals) {
             (Ok(event), None) => event,
-            (Ok(mut event), Some(later)) => {
-                event.data.retain(|name, _| !later.names(name));
+            (Ok(mut event), Some(internals)) => {
+                event.data.retain(|name, _| !internals.hold(name));
                 event
             }
             (Err(shared), None) => pipeline::copied(&shared)?,
-            (Err(shared), Some(later)) => {
-                pipeline::copied_fields(&shared, |name| !later.names(name))?
+            (Err(shared), Some(internals)) => {
+                pipeline::copied_fields(&shared, |name| !internals.hold(name))?
             }
         };
         if self.route.named {

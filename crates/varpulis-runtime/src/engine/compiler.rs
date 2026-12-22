@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use tracing::warn;
 use varpulis_core::ast::{FollowedByClause, SequenceStepDecl, StreamSource};
+use varpulis_core::event::every_event_has;
 
 use crate::aggregation::{
     AggBinOp, Avg, Count, CountDistinct, Ema, ExprAggregate, First, Last, Max, Median, Min,
@@ -93,10 +94,9 @@ fn compile_agg_expr_in(
                                 return None;
                             }
                             return match inner_args.as_slice() {
-                                // `timestamp` is the event's time (one
-                                // clock), which the evaluator reads, not a
-                                // field.
-                                [Arg::Positional(Expr::Ident(s))] if s != "timestamp" => {
+                                // The event's time and its type are no
+                                // fields: the evaluator reads them.
+                                [Arg::Positional(Expr::Ident(s))] if !every_event_has(s) => {
                                     Some((Box::new(CountDistinct), Some(s.clone())))
                                 }
                                 [Arg::Positional(e)] => Some((
@@ -132,9 +132,9 @@ fn compile_agg_expr_in(
             // wrapped in a `ProjectedAggregate`, `count(x > 3)` included: it
             // counts the events in which the expression has a value.
             let projection: Option<varpulis_core::ast::Expr> = match args.first() {
-                // `timestamp` is the event's time, which the evaluator reads
-                // (one clock), not a field.
-                Some(Arg::Positional(e @ Expr::Ident(name))) if name == "timestamp" => {
+                // The event's time and its type are no fields: the evaluator
+                // reads them.
+                Some(Arg::Positional(e @ Expr::Ident(name))) if every_event_has(name) => {
                     Some(e.clone())
                 }
                 Some(Arg::Positional(Expr::Ident(_))) | None => None,
@@ -298,8 +298,8 @@ impl crate::aggregation::AggregateFunc for UdfAggregateAdapter {
         let mut acc = self.udf.init();
         let field_name = field.unwrap_or("value");
         for event in events {
-            if let Some(val) = event.get(field_name) {
-                acc.update(val);
+            if let Some(val) = event.read(field_name) {
+                acc.update(&val);
             }
         }
         acc.finish()
@@ -686,10 +686,10 @@ fn structural_condition(
             let Expr::Ident(field) = left.as_ref() else {
                 return whole();
             };
-            // `timestamp` is the event's time when it has no field of that
-            // name, which only the evaluator supplies.
-            if field == "timestamp"
-                || matches!(right.as_ref(), Expr::Member { member, .. } if member == "timestamp")
+            // The event's time and its type are no fields: only the
+            // evaluator reads them.
+            if every_event_has(field)
+                || matches!(right.as_ref(), Expr::Member { member, .. } if every_event_has(member))
             {
                 return whole();
             }
@@ -852,22 +852,22 @@ fn single_event(
 
 /// Compile a single `SasePatternItem` to a `SasePattern`, handling Kleene operators.
 /// The self-reference `.increasing(field)` or `.decreasing(field)` adds to
-/// a closure taken as `alias`: `field > alias.field`, or `<`. `timestamp`
-/// is the event's time (one clock), which only the evaluator reads, so it
-/// compiles to an expression.
+/// a closure taken as `alias`: `field > alias.field`, or `<`. The event's
+/// time and its type are no fields: only the evaluator reads them, so they
+/// compile to an expression.
 fn monotonic_predicate(mono: &varpulis_core::ast::MonotonicOp, alias: String) -> Predicate {
     use varpulis_core::ast::{BinOp, Expr, MonotonicOp};
     let (field, op, bin_op) = match mono {
         MonotonicOp::Increasing(f) => (f.clone(), CompareOp::Gt, BinOp::Gt),
         MonotonicOp::Decreasing(f) => (f.clone(), CompareOp::Lt, BinOp::Lt),
     };
-    if field == "timestamp" {
+    if every_event_has(&field) {
         Predicate::Expr(Box::new(Expr::Binary {
             op: bin_op,
-            left: Box::new(Expr::Ident(field)),
+            left: Box::new(Expr::Ident(field.clone())),
             right: Box::new(Expr::Member {
                 expr: Box::new(Expr::Ident(alias)),
-                member: "timestamp".to_string(),
+                member: field,
             }),
         }))
     } else {

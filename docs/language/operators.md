@@ -190,8 +190,8 @@ combinations, so the bound is what keeps an unbounded closure from exhausting
 memory.
 
 Events past the cap are dropped from that run, which means any count derived
-from the closure — `count(alias)`, `_count_{alias}` — stops rising. The engine
-does not do this quietly:
+from the closure, `count(alias)`, stops rising. The engine does not do this
+quietly:
 
 - `varpulis check` reports **W003** on every unbounded closure, naming the cap.
 - The first drop in a run is logged at `WARN`.

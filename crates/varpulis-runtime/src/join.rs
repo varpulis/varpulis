@@ -246,6 +246,11 @@ impl JoinBuffer {
         self
     }
 
+    /// The second name of `source`, if it has one.
+    pub(crate) fn second_name(&self, source: &str) -> Option<&str> {
+        self.second_names.get(source).map(String::as_str)
+    }
+
     /// Set the maximum number of events to keep per source/key
     /// combination, one at least.
     pub const fn with_max_events(mut self, max_events: usize) -> Self {
@@ -297,8 +302,8 @@ impl JoinBuffer {
 
         // Extract the join key value from the event. Without it, the
         // event joins nothing: `.on()` has no value for it.
-        let key_value = match event.get(join_key_field) {
-            Some(v) => PartitionKey::of(v),
+        let key_value = match PartitionKey::read(&event, join_key_field) {
+            Some(key) => key,
             None => {
                 debug!(
                     "Event missing join key field '{}', skipping",
@@ -733,8 +738,7 @@ impl JoinBuffer {
                     // text naming a key nested too deep before a restore.
                     let Some(key) = field
                         .as_deref()
-                        .and_then(|field| event.get(field))
-                        .map(PartitionKey::of)
+                        .and_then(|field| PartitionKey::read(&event, field))
                         .or_else(|| crate::persistence::partition_key_from_text(text).ok())
                     else {
                         // Counted as a live event without the key is.

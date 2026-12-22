@@ -829,7 +829,8 @@ impl Program {
     /// so a sequence opened before the snapshot closes on the event that
     /// arrives after the restart. [`Program::losses`] counts on: what the
     /// program counted before the restore stays counted, and the restore
-    /// counts each event it gives no usable time.
+    /// counts each event it gives no usable time, and each that it drops
+    /// because a window by key holds it without its key.
     ///
     /// A snapshot whose checkpoint nests deeper than any checkpoint can, a
     /// value or a partition key in it nested past 64 levels, and a float
@@ -847,10 +848,12 @@ impl Program {
             .map_err(|e| Error::Snapshot(e.to_string()));
         // Whatever the restore did to the engine's counters, losses keep
         // counting from where they were, and count the events the restore
-        // gave no usable time, as reading them counts them.
+        // gave no usable time and those it dropped for want of the key of
+        // their window, as reading them counts them.
         self.losses_carried = carried;
         self.losses_base = self.engine.loss_counters();
         self.losses_base.times_unreadable = before.times_unreadable;
+        self.losses_base.filters_without_value = before.filters_without_value;
         if restored.is_ok() {
             // A timer resumes its schedule: it fires next where it would
             // have, and a snapshot taken before the timers started leaves

@@ -4,6 +4,7 @@
 //! streaming analytics engine. Events are the fundamental unit of data
 //! processed by streams and pattern matchers.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -14,9 +15,23 @@ use serde::{Deserialize, Serialize};
 pub use crate::value::FxIndexMap;
 use crate::Value;
 
-/// The key of an output's type in the sink payload, and the data field
-/// that names it.
-const TYPE_KEY: &str = "event_type";
+/// The key of an output's type in the sink payload, the data field that
+/// names it, and the name a program reads an event's type by.
+#[doc(hidden)]
+pub const TYPE_KEY: &str = "event_type";
+
+/// The name a program reads an event's time by, and its key in the sink
+/// payload.
+pub(crate) const TIME_KEY: &str = "timestamp";
+
+/// Whether every event answers for `name`, whatever its fields: its time
+/// for `timestamp`, its type for `event_type` ([`Event::read`]). A lookup
+/// among the fields alone, [`Event::get`], does not find them.
+#[doc(hidden)]
+#[inline]
+pub fn every_event_has(name: &str) -> bool {
+    matches!(name, TIME_KEY | TYPE_KEY)
+}
 
 /// Type alias for field name keys using `Arc<str>` for O(1) cloning.
 pub type FieldKey = Arc<str>;
@@ -53,6 +68,38 @@ impl Event {
     /// `None` where its time fields gave no time in an accepted form.
     pub fn time_millis(&self) -> Option<i64> {
         (!self.time_unreadable()).then(|| self.timestamp.timestamp_millis())
+    }
+
+    /// What a program reads under `name`: for `timestamp`, the event's time
+    /// in epoch milliseconds, whatever field has that name, and nothing when
+    /// it has no usable time; else the field; else, for `event_type`, the
+    /// event's type.
+    ///
+    /// The one reader of a name of an event, for an expression, a condition
+    /// and a key alike.
+    #[doc(hidden)]
+    #[inline]
+    pub fn read(&self, name: &str) -> Option<Cow<'_, Value>> {
+        self.read_with(name, |ty| Some(Value::str(ty)))
+    }
+
+    /// [`Self::read`], the text of the event's type built by `text`: called
+    /// for `event_type` alone, on an event that has no such field.
+    #[doc(hidden)]
+    #[inline]
+    pub fn read_with(
+        &self,
+        name: &str,
+        text: impl FnOnce(&str) -> Option<Value>,
+    ) -> Option<Cow<'_, Value>> {
+        if name == TIME_KEY {
+            return self.time_millis().map(|ms| Cow::Owned(Value::Int(ms)));
+        }
+        match self.data.get(name) {
+            Some(value) => Some(Cow::Borrowed(value)),
+            None if name == TYPE_KEY => text(&self.event_type).map(Cow::Owned),
+            None => None,
+        }
     }
 
     /// Creates a new event with the given type and current timestamp.
@@ -199,10 +246,10 @@ impl Event {
             None => map.serialize_entry(TYPE_KEY, self.event_type.as_ref()),
         }
         .expect("serializing event_type entry should not fail");
-        map.serialize_entry("timestamp", &self.timestamp)
+        map.serialize_entry(TIME_KEY, &self.timestamp)
             .expect("serializing timestamp entry should not fail");
         for (k, v) in &self.data {
-            if k.as_ref() != "timestamp" && k.as_ref() != TYPE_KEY {
+            if !every_event_has(k) {
                 map.serialize_entry(k.as_ref(), v)
                     .expect("serializing data field entry should not fail");
             }
@@ -277,6 +324,33 @@ mod tests {
         let event = Event::new("Test").with_field("name", "Alice");
         assert_eq!(event.get_str("name"), Some("Alice"));
         assert_eq!(event.get_str("missing"), None);
+    }
+
+    /// The time comes before a field of its name, and a field named
+    /// `event_type` before the type.
+    #[test]
+    fn a_name_every_event_has_is_read_without_a_field() {
+        let at = |ms| DateTime::from_timestamp_millis(ms).unwrap();
+        let read = |event: &Event, name: &str| event.read(name).map(Cow::into_owned);
+
+        let bare = Event::new_at("Order", at(1_000)).with_field("n", 1i64);
+        assert_eq!(read(&bare, "timestamp"), Some(Value::Int(1_000)));
+        assert_eq!(read(&bare, "event_type"), Some(Value::str("Order")));
+        assert_eq!(read(&bare, "n"), Some(Value::Int(1)));
+        assert_eq!(read(&bare, "m"), None);
+
+        let named = bare
+            .with_field("timestamp", 7i64)
+            .with_field("event_type", Value::Null);
+        assert_eq!(read(&named, "timestamp"), Some(Value::Int(1_000)));
+        assert_eq!(read(&named, "event_type"), Some(Value::Null));
+
+        let mut timeless = named;
+        crate::event_time::stamp(&mut timeless, crate::event_time::EventTime::Unreadable);
+        assert_eq!(read(&timeless, "timestamp"), None);
+
+        assert!(every_event_has("timestamp") && every_event_has("event_type"));
+        assert!(!every_event_has("Timestamp") && !every_event_has("event_typ"));
     }
 
     #[test]

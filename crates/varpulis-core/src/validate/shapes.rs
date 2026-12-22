@@ -21,6 +21,7 @@ use super::names;
 use crate::ast::{
     Arg, Expr, KleeneOp, Program, SasePatternExpr, SelectItem, Stmt, StreamOp, StreamSource,
 };
+use crate::event::every_event_has;
 use crate::span::Spanned;
 use crate::types::Type;
 
@@ -110,8 +111,8 @@ pub(super) enum Names<'p> {
     /// its declaration does not list, and so may what a function emits.
     Open,
     /// Those that one of these gave, and no other: several for an event of
-    /// a `merge()`. An event's `timestamp` is read on every event, and
-    /// nothing is said of its `event_type`.
+    /// a `merge()`. Its `timestamp` and its `event_type` are read on every
+    /// event.
     Given(Rc<[Rc<Given<'p>>]>),
 }
 
@@ -312,19 +313,17 @@ impl<'p> Shape<'p> {
         }
     }
 
-    /// Whether the event may hold the field `name`, or have the time that
-    /// `timestamp` reads.
+    /// Whether `name` may have a value read on the event: a field it may
+    /// carry, or its time or type.
     pub(super) fn gives(&self, name: &str) -> bool {
-        name == "timestamp" || self.carries(name)
+        every_event_has(name) || self.carries(name)
     }
 
-    /// Whether the event may carry the field `name`: a key and the text of
-    /// an `.alert()` read no other `timestamp` than a field of that name.
+    /// Whether the event may carry the field `name`: the text of an
+    /// `.alert()` reads no other `timestamp` or `event_type` than a field of
+    /// that name.
     pub(super) fn carries(&self, name: &str) -> bool {
-        matches!(self.names, Names::Open)
-            || name == "event_type"
-            || self.holds(name)
-            || self.gives_of_a_step(name)
+        matches!(self.names, Names::Open) || self.holds(name) || self.gives_of_a_step(name)
     }
 
     /// Whether the event is known to hold the field `name`: an operator gave
@@ -763,8 +762,8 @@ impl<'p> Shapes<'p> {
             });
             let mut names = OF_A_MATCH.to_vec();
             if let Some((field, at)) = written.or_else(|| Some((key?, None))) {
-                // Each step is found by the key of its event. Nothing is said
-                // of a read of the key on the match.
+                // Each step is found by the key of its event, and the match
+                // holds the one they share.
                 names.push(field);
                 keys.extend(steps.iter().map(|step| Key {
                     field,
@@ -909,7 +908,7 @@ impl<'p> Shapes<'p> {
                 _ => None,
             };
             if let (Some(field), Some(reader), Some(at)) = (key, reader, key_at) {
-                if !shape.carries(field) {
+                if !shape.gives(field) {
                     keys.push(Key {
                         field,
                         reader: reader.to_string(),
@@ -1136,7 +1135,7 @@ fn after<'p>(
         })
     };
     match op {
-        // With no field, nothing is said of a name the event before it holds.
+        // With no field, the event before it, under the stream's name.
         StreamOp::Emit { fields, .. } if fields.is_empty() => {
             let mut shape = shape;
             Rc::make_mut(&mut shape).itself.push(name);
@@ -1169,7 +1168,7 @@ fn after<'p>(
         StreamOp::Aggregate(items) => {
             let names = items.iter().map(|item| item.alias.as_str());
             let names = names.chain(key.into_iter().flat_map(|key| [key, "_partition"]));
-            made(Some("AggregationResult"), names.collect(), ".aggregate()")
+            made(Some(name), names.collect(), ".aggregate()")
         }
         op => match naming(op) {
             Naming::Unknown => Shape::unknown(),

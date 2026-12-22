@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): what an event carries
+
+- `.emit()` with no field outputs each event as it is, under the stream's
+  name: with its fields and its time. A stream that reads this one finds the
+  same names. To output fewer, name them.
+- `event_type` is read wherever `timestamp` is: in a condition, a step's
+  included, as the key of a `.partition_by()`, in what an aggregate reads,
+  in the topic of a `.to()`, and of an event that a step took, given to a
+  function or not. Both are keys. The type of a match, of an aggregate's
+  result and of a join's is the name of their stream, in that stream too:
+  `.print()` and `.log()` write it. A field named `event_type` comes before
+  the type.
+- On a match, `a_timestamp` and `a_event_type` read what `a.timestamp` and
+  `a.event_type` do, whatever other operators the stream has. An event given
+  whole, by `first(b)` or `b[0]`, is a map of its fields: it has `event_type`
+  where the program reads that name off such an event.
+- A match carries the key of its pattern's `.partition_by()`, or of a named
+  pattern's `partition by`, under the key's name: `.partition_by(user)`
+  gives `user` to what comes after the pattern, the topic of a `.to()`
+  included, and to the streams below. A `.window()` or an `.aggregate()`
+  over the matches, in the pattern's own stream, is by that key. To count
+  the matches of every key together, read them in another stream:
+  `stream Pairs = P`, then
+  `stream All = Pairs.window(1h).aggregate(n: count())`.
+- With a key `user_id`, `user_id` reads the key on the match, and `user.id`
+  the field `id` of a step `user`. A key named `stream` or `match_count`
+  takes the place of the match's own field of that name.
+- A match that goes out whole, by a `.to()`, a `.print()`, a `.log()` or an
+  `.emit()` with no field, has the fields of its steps (`a_x`,
+  `a_timestamp`, `a_event_type`), its key and its own (`match_count` and its
+  kin). It does not have `_count_b`, `_first_b`, `_last_b`, `_events_b` nor
+  `_agg_sum_b_x` and its kin: name what the host reads,
+  `.emit(n: count(b), first: first(b).x, total: sum(b.x))`. A stream below
+  reads `count(b)`, `b.LEN` and `first(b).x` of the match.
+- `varpulis check` says nothing of `event_type` nor of `timestamp` on an
+  event declared without them (W034, W035). It refuses `{event_type}` in the
+  text of an `.alert()` as it refuses `{timestamp}`, on an event whose names
+  it knows (E055): give it a name, `.select(kind: event_type)`, and write
+  `{kind}`.
+- A run restored from an earlier snapshot gives its match the key. The
+  matches that such a snapshot holds in the window of a named pattern's
+  stream have none: each counts in `filters_without_value`.
+
 ### Changed (breaking): `.forecast()` is refused until it is rewritten
 
 `varpulis check`, `varpulis simulate` and every load refuse `.forecast()` at

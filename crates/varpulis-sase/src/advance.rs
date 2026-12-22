@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use varpulis_core::event::every_event_has;
 use varpulis_core::Value;
 
 use super::and_op::{AndConfig, AndOption, AndState, NegationInfo};
@@ -35,13 +36,13 @@ fn prev_event_has_referenced_fields(
                 && prev_event_has_referenced_fields(r, prev, alias)
         }
         Predicate::Not(inner) => prev_event_has_referenced_fields(inner, prev, alias),
-        // Every field the expression reads from the alias; `timestamp` is
-        // always there (the event's time when it has no such field).
+        // Every field the expression reads from the alias; every event has
+        // a time and a type.
         Predicate::Expr(expr) => {
             let mut present = true;
             expr.alias_reads(alias, &mut |field| {
                 if let Some(field) = field {
-                    present &= field == "timestamp" || prev.get(field).is_some();
+                    present &= every_event_has(field) || prev.get(field).is_some();
                 }
             });
             present

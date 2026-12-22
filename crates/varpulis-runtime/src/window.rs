@@ -1011,7 +1011,7 @@ impl<W: EventTimeWindow> Partitioned<W> {
     /// late, or carries no key: it is dropped and counted in
     /// [`Self::late_events`] or [`Self::events_without_key`].
     pub fn add_shared(&mut self, event: SharedEvent) -> bool {
-        let Some(key) = event.get(&self.partition_key).map(PartitionKey::of) else {
+        let Some(key) = PartitionKey::read(&event, &self.partition_key) else {
             self.without_key += 1;
             return false;
         };
@@ -1198,10 +1198,13 @@ impl<W: EventTimeWindow> Partitioned<W> {
     /// A snapshot written before keys had a kind filed a number and a
     /// string of the same text under one key, and the events without the
     /// key under `"default"`: such a partition takes the key of its first
-    /// event, and one of events without the key is dropped and counted.
+    /// event, and one of events without the key is dropped and counted. So
+    /// are the events of a snapshot whose window had no key, as that of a
+    /// named pattern's matches had before they carried the pattern's.
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
         self.windows.clear();
         self.due.clear();
+        self.without_key += cp.events.len() as u64;
         for (text, pcp) in &cp.partitions {
             let Some(key) = pcp.key(&self.partition_key, text) else {
                 self.without_key += pcp.events.len() as u64;

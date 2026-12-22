@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use varpulis_core::event::every_event_has;
+
 use super::and_op::{AndBranch, AndConfig, AndOption, NegationInfo};
 use super::run_index::{in_reading_order, Earlier};
 use super::types::{Predicate, SasePattern};
@@ -112,7 +114,8 @@ pub struct TrendGroup {
     /// closure's own alias (the field of `.increasing()` and
     /// `.decreasing()` among them): an event of the trend's type that the
     /// condition does not take and that lacks one, or holds `null` there,
-    /// says nothing about the trend.
+    /// says nothing about the trend. No event lacks a time or a type, so
+    /// neither is one of them.
     pub compared: Vec<Vec<String>>,
 }
 
@@ -133,6 +136,7 @@ impl TrendGroup {
         let mut compared: Vec<Vec<String>> = Vec::new();
         reads_through(condition, own, &mut |path| {
             if !path.contains(&"timestamp")
+                && !path.first().is_some_and(|field| every_event_has(field))
                 && !compared.iter().any(|known| known.iter().eq(path.iter()))
             {
                 compared.push(path.iter().map(|field| (*field).to_string()).collect());

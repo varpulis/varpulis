@@ -525,8 +525,8 @@ pub(crate) fn restore_placing(
             // `EngineCheckpoint::check_partition_texts` refuses a text
             // naming a key nested too deep before a restore.
             let key = match (&field, opened_by) {
-                (Some(field), Some(event)) => match event.get(field) {
-                    Some(value) => PartitionKey::of(value),
+                (Some(field), Some(event)) => match PartitionKey::read(&event, field) {
+                    Some(key) => key,
                     None => {
                         dropped += 1;
                         continue;

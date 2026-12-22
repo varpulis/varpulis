@@ -417,3 +417,102 @@ events:
 => Readings { sensor: "a2", value: 120.0 }
 end
 losses: none
+
+example: stream PerType = merge(Login, Logout)
+says: The type of an event: "`event_type` reads the type of an event, in
+  every place where `timestamp` reads its time: in a condition, as the key of
+  a `.partition_by()`"; windows-aggregations.md, Partitioned Windows:
+  "`.partition_by(event_type)` has a window for each type a `merge()` gives";
+  When windows close: "At the end of a bounded input (`varpulis simulate`),
+  every window closes."
+events:
+@0s Login { user: "ann" }
+@1m Logout { user: "ann" }
+@2m Login { user: "bob" }
+expect:
+PerType { kind: "Login", n: 2 }
+PerType { kind: "Logout", n: 1 }
+losses: none
+
+statement: the type of a step on a stream that only filters
+program:
+stream Hot = Reading
+    .where(celsius > 80.0)
+
+stream Inline = Hot as h -> Reset where h.event_type == "Reading" as r
+    .emit(of: h.event_type)
+
+pattern Cooled = Hot as h -> Reset where h.event_type == "Hot" as r
+
+stream Named = Cooled
+    .emit(of: h.event_type)
+says: The type of an event: "A step on a stream that only filters takes the
+  events of that stream's source: with `stream Hot =
+  Reading.where(celsius > 80.0)`, `h.event_type` is `Reading` in
+  `Hot as h -> Reset`. A named pattern takes the results of `Hot`, and
+  `h.event_type` is `Hot` there."
+events:
+@0s Reading { celsius: 91.5 }
+@1s Reset { by: "ann" }
+expect:
+Inline { of: "Reading" }
+Named { of: "Hot" }
+losses: none
+
+example: stream TooHot = Reading
+says: An `.emit()` that names no field: "`.emit()` outputs each event as it
+  is, under the stream's name: with its fields and its time. A stream that
+  reads this one finds the same names." s1 reads past both limits, s2 past
+  the first, s3 past none.
+events:
+@0s Reading { sensor: "s1", celsius: 131.5, site: "north" }
+@1s Reading { sensor: "s2", celsius: 91.0 }
+@2s Reading { sensor: "s3", celsius: 20.0 }
+expect:
+TooHot { sensor: "s1", celsius: 131.5, site: "north" }
+TooHot { sensor: "s2", celsius: 91.0 }
+Alarm { sensor: "s1" }
+losses: none
+
+statement: a match that an `.emit()` with no field outputs
+program:
+stream Pairs = Fail as f -> all Ok as o
+    .within(1m)
+    .partition_by(host)
+    .emit()
+
+stream Below = Pairs
+    .emit(host: host, oks: count(o), first: first(o).n)
+says: An `.emit()` that names no field: "After a sequence, the output is the
+  match: the field `x` of the step `a` as `a_x`, the time and the type of its
+  event as `a_timestamp` and `a_event_type`, the key of the pattern's
+  `.partition_by()` under its own name, and the match's own"; "Of a closure,
+  these are the fields of the last event it took"; "A stream below reads
+  `count(b)` and `first(b).x` off the match, whether this stream names no
+  field or has no `.emit()`."
+events:
+@0s Fail { host: "h1", n: 1 }
+@10s Ok { host: "h1", n: 2 }
+@20s Ok { host: "h1", n: 3 }
+expect:
+Pairs { stream: "Pairs", match_count: 2, match_duration_ms: 10000, match_rate: 0.2, f_host: "h1", f_n: 1, f_timestamp: 0, f_event_type: "Fail", o_host: "h1", o_n: 2, o_timestamp: 10000, o_event_type: "Ok", host: "h1" }
+Pairs { stream: "Pairs", match_count: 3, match_duration_ms: 20000, match_rate: 0.15, f_host: "h1", f_n: 1, f_timestamp: 0, f_event_type: "Fail", o_host: "h1", o_n: 3, o_timestamp: 20000, o_event_type: "Ok", host: "h1" }
+Below { host: "h1", oks: 1, first: 2 }
+Below { host: "h1", oks: 2, first: 2 }
+losses: none
+
+example: stream Large = Payment
+says: Multi-stream Aggregation: "Two streams of their own each give a result,
+  and the merge takes both. Branches declared in the merge are tried in
+  order, and the first that takes the event keeps it". The first payment is
+  large and from abroad, the second large, the third from abroad, and the
+  last neither.
+events:
+@0s Payment { amount: 20000, country: "US" }
+@1s Payment { amount: 15000, country: "FR" }
+@2s Payment { amount: 50, country: "US" }
+@3s Payment { amount: 10, country: "FR" }
+expect:
+Results { n: 4, total: 55050 }
+Payments { n: 3, total: 35050 }
+losses: none

@@ -10,6 +10,7 @@ use super::scope::*;
 use super::suggest::did_you_mean;
 use super::{args, RelatedSpan, Severity, Validator};
 use crate::ast::*;
+use crate::event::every_event_has;
 use crate::span::Span;
 
 // ---------------------------------------------------------------------------
@@ -1134,8 +1135,9 @@ fn collect_member_chain(expr: &Expr) -> Option<(String, Vec<String>)> {
 }
 
 /// W034 on a field that `event`, which declares some, is not declared with.
+/// Every event has a time and a type, declared or not.
 fn check_declared_field(v: &mut Validator, event: &str, field: &str, span: Span) {
-    if v.declared.field(event, field).is_some() {
+    if every_event_has(field) || v.declared.field(event, field).is_some() {
         return;
     }
     let fields = v.declared.names(event);
@@ -1331,8 +1333,8 @@ fn check_bare_ident_refs(
             if alias_to_event.contains_key(name) {
                 return;
             }
-            // Skip if it's a known bare event field
-            if bare_fields.iter().any(|f| f == name) {
+            // Skip if it's a known bare event field, or what every event has
+            if every_event_has(name) || bare_fields.iter().any(|f| f == name) {
                 return;
             }
             // Skip if it's a declared variable/constant

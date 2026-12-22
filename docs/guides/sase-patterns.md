@@ -725,7 +725,9 @@ pattern SameUser =
 A match holds the fields of each step's event under `alias_field`, so two
 aliases one of which is the other followed by `_` are refused (E047): with
 `a` and `a_b`, `a.b_x` and `a_b.x` are both `a_b_x`, and the one written last
-was read for both. In a stream, a closure is a step of a sequence: `all A
+was read for both. The key of the pattern has its own name on the match:
+with `.partition_by(user_id)`, `user_id` is the key, and `user.id` the field
+`id` of a step `user`. In a stream, a closure is a step of a sequence: `all A
 as b` on a stream with no `->` is refused (E020), where it ran as a plain
 stream and `count(b)` and `b.x` had no value. A closure on its own is a
 named pattern, which a stream reads:
@@ -932,6 +934,19 @@ pattern PerUser =
     -> Logout
     within 1h
     partition by user_id
+```
+
+The match carries the key under its name, so what comes after the pattern
+reads it, and a window over the matches is by that key too:
+
+```vpl
+# How many times an hour each host fails, then succeeds within a minute.
+stream PairsPerHost = Fail as f -> Ok as o
+    .within(1m)
+    .partition_by(host)
+    .window(1h)
+    .aggregate(pairs: count())
+    .emit(host: host, pairs: pairs)
 ```
 
 **Benefits:**

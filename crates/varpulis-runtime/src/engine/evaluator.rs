@@ -32,6 +32,7 @@ use varpulis_core::value::FxIndexMap;
 use varpulis_core::{Stmt, Value};
 
 use super::budget::{self, Cut, MAX_VALUE_DEPTH};
+use super::internals::Internals;
 use super::UserFunction;
 use crate::event::SharedEvent;
 use crate::sequence::SequenceContext;
@@ -1308,9 +1309,9 @@ fn fits_inside(value: &Value, wrapping: usize) -> Option<()> {
     }
 }
 
-/// A name, as an expression reads it: a binding, else the event's time
-/// (`timestamp`), else a field of the event. Borrowed where it is held. A
-/// step for each 256 bytes of the name it hashes.
+/// A name, as an expression reads it: a binding, else what the event
+/// answers for it ([`read`]). Borrowed where it is held. A step for each
+/// 256 bytes of the name it hashes.
 #[inline]
 fn lookup<'a>(
     name: &str,
@@ -1320,17 +1321,7 @@ fn lookup<'a>(
     pay_walk(name.len())?;
     match bindings.get(name) {
         Some(value) => Some(Cow::Borrowed(value)),
-        None => field(name, event),
-    }
-}
-
-/// What a name that nothing binds reads of `event`: its time under
-/// `timestamp`, its field of that name otherwise.
-#[inline]
-fn field<'a>(name: &str, event: &'a Event) -> Option<Cow<'a, Value>> {
-    match event_time_field(event, name) {
-        Some(time) => time.map(Cow::Owned),
-        None => event.get(name).map(Cow::Borrowed),
+        None => read(event, name),
     }
 }
 
@@ -1637,25 +1628,32 @@ pub fn eval_filter_expr(
 // Built-in Functions
 // =============================================================================
 
-/// `timestamp` read on an event: the event's time, in epoch milliseconds,
-/// the clock `.within()`, windows and timers use. One clock: a field of that
-/// name the event carries is shadowed. The decoder takes such a field as the
-/// event's time when no `@timestamp` comes before it, and a timer's event
-/// carries its deadline in it, so the two agree but where an event carries a
-/// second time of its own.
+/// What `event` answers for `name` ([`Event::read`]), the text of its type
+/// paid for before it is built.
+///
+/// `timestamp` is the clock `.within()`, windows and timers use. One clock: a
+/// field of that name the event carries is shadowed. The decoder takes such a
+/// field as the event's time when no `@timestamp` comes before it, and a
+/// timer's event carries its deadline in it, so the two agree but where an
+/// event carries a second time of its own.
 ///
 /// An event the engine makes up to evaluate an expression that has no event
 /// of its own (a `.pattern()` matcher, a variable's value) has the wall
-/// clock's time, no event's, and gives none.
-///
-/// `Some` when `name` reads the event's time, holding its value: `None`
-/// where the event's time fields gave no usable time. `None` for any other
-/// name, which reads a field.
+/// clock's time and a type no program names: neither answers.
 #[inline]
-#[allow(clippy::option_option)] // the time, if any, or a field: two questions
-pub(crate) fn event_time_field(event: &Event, name: &str) -> Option<Option<Value>> {
-    (name == "timestamp" && !matches!(&*event.event_type, "" | "__init__" | "__assign__"))
-        .then(|| event.time_millis().map(Value::Int))
+fn read<'a>(event: &'a Event, name: &str) -> Option<Cow<'a, Value>> {
+    let made_up = |ty: &str| matches!(ty, "" | "__init__" | "__assign__");
+    if name == "timestamp" && made_up(&event.event_type) {
+        return event.get(name).map(Cow::Borrowed);
+    }
+    event.read_with(name, |ty| {
+        if made_up(ty) {
+            return None;
+        }
+        pay_walk(ty.len())?;
+        pay_string(ty.len())?;
+        Some(Value::str(ty))
+    })
 }
 
 /// The numbers an array holds, as floats: `None` for anything but an
@@ -1865,16 +1863,20 @@ fn writable(value: &Value) -> Option<()> {
 
 /// An event's fields as `{:?}` writes a map of them, in their output form:
 /// the reserved time field left out when it does not say `true`, as
-/// [`varpulis_core::event_time::as_output`] leaves it out. Nothing is
-/// copied.
-struct OutputFields<'e>(&'e Event);
+/// [`varpulis_core::event_time::as_output`] leaves it out, and the fields the
+/// event holds for the engine alone, `internals`. Nothing is copied.
+struct OutputFields<'e> {
+    event: &'e Event,
+    internals: Option<&'e Internals>,
+}
 
 impl std::fmt::Debug for OutputFields<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use varpulis_core::event_time::TIME_UNREADABLE_FIELD;
         f.debug_map()
-            .entries(self.0.data.iter().filter(|(key, value)| {
-                &***key != TIME_UNREADABLE_FIELD || matches!(value, Value::Bool(true))
+            .entries(self.event.data.iter().filter(|(key, value)| {
+                (&***key != TIME_UNREADABLE_FIELD || matches!(value, Value::Bool(true)))
+                    && !self.internals.is_some_and(|internals| internals.hold(key))
             }))
             .finish()
     }
@@ -2002,8 +2004,9 @@ pub(crate) const CUT_TEXT: &str = "null";
 /// The line `.print()` writes for `event`, in one evaluation: the text of
 /// each of `exprs` as `Display` writes it, but for [`OneLine`], `null` for
 /// one with no value, a space between two; or, when it names none, the
-/// stream's name, the event's type and its fields as `{:?}` writes them.
-/// User functions are not called there.
+/// stream's name, the event's type and its fields in their output form
+/// ([`OutputFields`]) as `{:?}` writes them. User functions are not called
+/// there.
 ///
 /// The line is one text, paid for as it grows, as `to_string` pays for its
 /// own: each value's text is measured, then written into it. It keeps room,
@@ -2013,7 +2016,12 @@ pub(crate) const CUT_TEXT: &str = "null";
 /// [`calls_cut`]. The line takes no more than the evaluation's bytes,
 /// unless they cannot hold the line with a `null` for each value: that line
 /// is written all the same.
-pub(crate) fn print_line(exprs: &[Expr], stream_name: &str, event: &Event) -> String {
+pub(crate) fn print_line(
+    exprs: &[Expr],
+    stream_name: &str,
+    event: &Event,
+    internals: Option<&Internals>,
+) -> String {
     use std::fmt::Write as _;
     thread_local! {
         static EMPTY_FUNCTIONS: FxHashMap<String, UserFunction> = FxHashMap::default();
@@ -2049,9 +2057,10 @@ pub(crate) fn print_line(exprs: &[Expr], stream_name: &str, event: &Event) -> St
             write_head(&mut line, stream_name, event);
             end = line.len();
             event.data.values().try_for_each(writable)?;
-            let len = written_len(format_args!("{:?}", event.data))?;
+            let fields = OutputFields { event, internals };
+            let len = written_len(format_args!("{fields:?}"))?;
             grow_paid(&mut line, len, 0)?;
-            write!(line, "{:?}", event.data).ok()?;
+            write!(line, "{fields:?}").ok()?;
             (whole, end) = (1, line.len());
             return Some(());
         }
@@ -2098,13 +2107,18 @@ pub(crate) fn print_line(exprs: &[Expr], stream_name: &str, event: &Event) -> St
 
 /// The text `.log()` writes for `event`: the value of its field `field` as
 /// `Display` writes it, but for [`OneLine`], nothing when it has no such
-/// field, or its fields in their output form as `{:?}` writes them when no
-/// field is named. One evaluation pays for the text, as `to_string` pays for
-/// its own. `None` when it was cut, which counts in [`calls_cut`].
-pub(crate) fn log_text(event: &Event, field: Option<&str>) -> Option<String> {
+/// field, or its fields in their output form ([`OutputFields`]) as `{:?}`
+/// writes them when no field is named. One evaluation pays for the text, as
+/// `to_string` pays for its own. `None` when it was cut, which counts in
+/// [`calls_cut`].
+pub(crate) fn log_text(
+    event: &Event,
+    field: Option<&str>,
+    internals: Option<&Internals>,
+) -> Option<String> {
     evaluation(None, || match field {
         Some(field) => event.get(field).map_or(Some(String::new()), display_paid),
-        None => debug_paid(event.data.values(), OutputFields(event)),
+        None => debug_paid(event.data.values(), OutputFields { event, internals }),
     })
 }
 
@@ -2144,20 +2158,24 @@ fn debug_paid<'v>(
 
 /// An alert's message, built as an evaluation is, under its budget:
 /// `template` with each `{field}` in it replaced by the text of the event's
-/// field of that name, in one pass, or the event's fields when there is no
-/// template. A name the event does not carry is left as written, and the
-/// text put in is not read again.
+/// field of that name, in one pass, or the event's fields in their output
+/// form ([`OutputFields`]) when there is no template. A name the event does
+/// not carry is left as written, and the text put in is not read again.
 ///
 /// The message is paid for before it is built: the template, and the text
 /// of a field for each `{field}` that names it. A step for each 256 bytes
 /// of the template and of the text put in, and for each `{`. `None` when it
 /// was cut, which counts in [`calls_cut`].
-pub(crate) fn alert_message(template: Option<&str>, event: &Event) -> Option<String> {
+pub(crate) fn alert_message(
+    template: Option<&str>,
+    event: &Event,
+    internals: Option<&Internals>,
+) -> Option<String> {
     use std::fmt::Write as _;
     evaluation(None, || {
         let Some(template) = template else {
             event.data.values().try_for_each(writable)?;
-            let fields = OutputFields(event);
+            let fields = OutputFields { event, internals };
             let len = written_len(format_args!("{fields:?}"))?;
             pay_steps(walked(0, len))?;
             pay_string(len)?;
@@ -2195,10 +2213,10 @@ pub(crate) fn alert_message(template: Option<&str>, event: &Event) -> Option<Str
     })
 }
 
-/// The topic a `.to()` computes for `event`: the text of a field
-/// ([`Value::key_text`]), or its parts joined, each of them a string. `None`
-/// when a part has no such text, which `without_topic` counts, and when the
-/// evaluation was cut, which counts in [`calls_cut`].
+/// The topic a `.to()` computes for `event`: the text of what a name reads
+/// of it ([`Value::key_text`]), or its parts joined, each of them a string.
+/// `None` when a part has no such text, which `without_topic` counts, and
+/// when the evaluation was cut, which counts in [`calls_cut`].
 ///
 /// A step for each part, and for each 256 bytes of the text. The text is
 /// held until the input event is done, so its bytes come off that event's
@@ -2221,19 +2239,20 @@ fn topic_text(parts: &[TopicPart], event: &Event) -> Option<Box<str>> {
     pay_steps(parts.len() as u64)?;
     if let [TopicPart::Name(name)] = parts {
         pay_walk(name.len())?;
-        let value = field(name, event)?;
+        let value = read(event, name)?;
         let text = value.key_text()?;
         hold_text(text.len())?;
         return Some(text.into());
     }
-    let mut texts: Vec<&str> = Vec::with_capacity(parts.len());
+    let mut texts: Vec<Cow<'_, str>> = Vec::with_capacity(parts.len());
     for part in parts {
         texts.push(match part {
-            TopicPart::Text(text) => text,
+            TopicPart::Text(text) => Cow::Borrowed(&**text),
             TopicPart::Name(name) => {
                 pay_walk(name.len())?;
-                match field(name, event)? {
-                    Cow::Borrowed(Value::Str(text)) => text,
+                match read(event, name)? {
+                    Cow::Borrowed(Value::Str(text)) => Cow::Borrowed(&**text),
+                    Cow::Owned(Value::Str(text)) => Cow::Owned(text.into()),
                     _ => return None,
                 }
             }
@@ -4224,10 +4243,7 @@ fn member_of(
 
         // First check sequence context for captured events
         if let Some(captured) = ctx.get(alias.as_str()) {
-            return match event_time_field(captured, member) {
-                Some(time) => time,
-                None => copy(captured.get(member)?),
-            };
+            return read(captured, member).and_then(own);
         }
         // Check bindings for captured event
         if let Some(Value::Map(m)) = bindings.get(alias) {
@@ -4248,10 +4264,7 @@ fn member_of(
         }
         // Also try the member directly if alias matches event type
         if alias == &*event.event_type {
-            return match event_time_field(event, member) {
-                Some(time) => time,
-                None => copy(event.get(member)?),
-            };
+            return read(event, member).and_then(own);
         }
     }
     // General case: evaluate object, extract member from Map
@@ -4990,11 +5003,11 @@ mod tests {
         // name the event does not carry, and a `{` closed by nothing, are
         // left as written.
         assert_eq!(
-            alert_message(Some("seen {a} then {b}, {n} {c} {"), &event).as_deref(),
+            alert_message(Some("seen {a} then {b}, {n} {c} {"), &event, None).as_deref(),
             Some("seen \"{b}\" then \"x\", 2 {c} {")
         );
         assert_eq!(
-            alert_message(Some("plain"), &event).as_deref(),
+            alert_message(Some("plain"), &event, None).as_deref(),
             Some("plain")
         );
         // Without a template, the fields as `{:?}` writes them, in their
@@ -5006,7 +5019,7 @@ mod tests {
             as_output(&mut shown);
             assert_eq!(shown.data.len(), 3 + usize::from(said));
             let expected = format!("{:?}", shown.data);
-            assert_eq!(alert_message(None, &stamped), Some(expected));
+            assert_eq!(alert_message(None, &stamped, None), Some(expected));
         }
     }
 

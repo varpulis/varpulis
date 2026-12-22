@@ -32,6 +32,7 @@ use super::shapes::{By, Given, Key, Names, Shape, Taken, OF_A_MATCH};
 use super::suggest::suggest;
 use super::{Severity, Validator};
 use crate::ast::{Arg, BinOp, ConnectorParam, Expr};
+use crate::event::{every_event_has, TIME_KEY};
 use crate::span::Span;
 
 /// A name that no event read here holds.
@@ -478,7 +479,7 @@ pub(super) fn check_text(v: &mut Validator, text: &str, at: At<'_, '_>, span: Sp
             None => (None, name),
         };
         let hint = match object {
-            _ if name == "timestamp" => own_time(given, "`{at}`"),
+            _ if every_event_has(name) => as_a_field(given, name),
             // A match holds the field `x` of its step `a` as `a_x`.
             Some(object) if event.carries(&format!("{object}_{member}")) => {
                 format!("write `{{{object}_{member}}}`")
@@ -794,10 +795,11 @@ fn of_a_step(read: &str, steps: &[Taken<'_>]) -> String {
     }
 }
 
-/// How to give an event its time under a name, and read it: the time itself
-/// is no field.
-fn own_time(given: Origins<'_, '_>, read: &str) -> String {
-    format!("{}, and write {read}", add(given, "at", "timestamp"))
+/// How to give an event its time or its type under a name, and read it in
+/// the text of an `.alert()`: neither is a field.
+fn as_a_field(given: Origins<'_, '_>, name: &str) -> String {
+    let field = if name == TIME_KEY { "at" } else { "kind" };
+    format!("{}, and write `{{{field}}}`", add(given, field, name))
 }
 
 /// The key of `.partition_by()`, which a window, an aggregate or a pattern
@@ -807,23 +809,20 @@ pub(super) fn check_key(v: &mut Validator, key: &Key<'_>, span: Span) {
         return;
     };
     let field = key.field;
-    if key.event.carries(field) {
+    if key.event.gives(field) {
         return;
     }
     let of_matches = given.iter().find_map(|given| match given.by {
         By::MatchOf(stream) => Some(stream),
         _ => None,
     });
-    let time = field == "timestamp";
     let hint = match of_matches {
         // The key is one name, and a match holds `a.k`.
         Some(stream) => {
-            let name = if time { "at" } else { field };
             let mut steps = key.event.matched.iter();
             let alias = steps.find_map(|step| step.alias).unwrap_or("a");
-            format!("end `{stream}` with an `.emit()` that gives it: `{name}: {alias}.{field}`")
+            format!("end `{stream}` with an `.emit()` that gives it: `{field}: {alias}.{field}`")
         }
-        None if time => own_time(given, "`.partition_by(at)`"),
         None => how_to_read(field, None, field, &key.event, given),
     };
     let (severity, code) = how(given);

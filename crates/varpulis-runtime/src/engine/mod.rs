@@ -13,6 +13,7 @@ pub mod evaluator;
 #[cfg(test)]
 mod given_names_tests;
 pub mod graph;
+mod internals;
 mod output;
 mod pattern_analyzer;
 mod pipeline;
@@ -838,6 +839,10 @@ impl Engine {
         // Phase 2: Detect multi-query Hamlet sharing opportunities
         self.setup_hamlet_sharing();
 
+        // What each stream's events hold that the host does not get, which a
+        // stream learns from those above it.
+        self.find_internals();
+
         Ok(())
     }
 
@@ -1462,11 +1467,13 @@ impl Engine {
                         WindowType::PartitionedSliding(w) => w.restore(wcp),
                     },
                     // A partition is filed under its key as `Partitioned`
-                    // restores it (`PartitionedWindowCheckpoint::key`). A
+                    // restores it (`PartitionedWindowCheckpoint::key`), and
+                    // the events of a window that had no key counted. A
                     // count window reads no time: its events alone, and
                     // the count since its last result for a sliding one.
                     RuntimeOp::PartitionedWindow(pw) => {
                         pw.windows.clear();
+                        pw.without_key += wcp.events.len() as u64;
                         for (text, pcp) in &wcp.partitions {
                             let Some(key) = pcp.key(&pw.partition_key, text) else {
                                 pw.without_key += pcp.events.len() as u64;
@@ -1482,6 +1489,7 @@ impl Engine {
                     }
                     RuntimeOp::PartitionedSlidingCountWindow(pw) => {
                         pw.windows.clear();
+                        pw.without_key += wcp.events.len() as u64;
                         for (text, pcp) in &wcp.partitions {
                             let Some(key) = pcp.key(&pw.partition_key, text) else {
                                 pw.without_key += pcp.events.len() as u64;

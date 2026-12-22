@@ -189,6 +189,41 @@ fn a_to_in_the_middle_of_a_stream_changes_nothing_its_trace_says() {
     }
 }
 
+/// A trace writes of an emitted event what the host gets of it: a match that
+/// an `.emit()` with no field outputs has the fields of its steps, its key and
+/// its own, and not what it holds for the streams below alone.
+#[test]
+fn a_trace_writes_the_fields_that_go_out() {
+    let program = parse_program("stream S = A as a -> B as b\n    .partition_by(k)\n    .emit()\n");
+    let (tx, results) = mpsc::channel();
+    let mut engine = Engine::new(tx);
+    engine.load(&program).unwrap();
+    engine.set_trace_enabled(true);
+    for ty in ["A", "B"] {
+        let event = Event::new(ty).with_field("k", "x");
+        engine.process(event).unwrap();
+    }
+    let written = engine
+        .drain_trace()
+        .into_iter()
+        .find_map(|entry| match entry {
+            TraceEntry::EventEmitted { fields, .. } => Some(fields),
+            _ => None,
+        });
+    let mut written: Vec<String> = written.unwrap().into_iter().map(|(name, _)| name).collect();
+    let given = results.recv().unwrap();
+    let mut given: Vec<String> = given.data.keys().map(ToString::to_string).collect();
+    written.sort();
+    given.sort();
+    assert_eq!(written, given);
+    let own = |name: &&String| ["k", "a_k", "b_event_type"].contains(&name.as_str());
+    assert_eq!(given.iter().filter(own).count(), 3, "{given:?}");
+    assert!(
+        !given.iter().any(|name| name.starts_with("_count_")),
+        "{given:?}"
+    );
+}
+
 #[test]
 fn test_trace_disabled_produces_no_entries() {
     let source = r"

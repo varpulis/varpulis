@@ -87,6 +87,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use rustc_hash::{FxHashMap, FxHasher};
 use varpulis_core::ast::{BinOp, Expr, UnaryOp};
+use varpulis_core::event::every_event_has;
 use varpulis_core::{Event, Value};
 
 use crate::clock::Timestamp;
@@ -1197,16 +1198,17 @@ fn comparison<'p>(conjunct: &'p Predicate, step: Earlier<'_>) -> Option<Comparis
                 _ => return None,
             };
             // The evaluator reads a bare name as a field of the event, but
-            // `timestamp` as the event's time, which the index has no key
-            // for: a field of that name would file and find the runs by
-            // another value than the condition compares.
+            // `timestamp` as the event's time, and `event_type` as its type
+            // when no field has the name: the index, which reads the fields,
+            // would file and find the runs by another value than the
+            // condition compares.
             match (left.as_ref(), right.as_ref()) {
-                (Expr::Ident(field), other) if field != "timestamp" => Some(Comparison {
+                (Expr::Ident(field), other) if !every_event_has(field) => Some(Comparison {
                     field,
                     op,
                     captured: captured_term(other, step)?,
                 }),
-                (other, Expr::Ident(field)) if field != "timestamp" => Some(Comparison {
+                (other, Expr::Ident(field)) if !every_event_has(field) => Some(Comparison {
                     field,
                     op: flip(op),
                     captured: captured_term(other, step)?,
@@ -1230,10 +1232,10 @@ fn captured_term(expr: &Expr, step: Earlier<'_>) -> Option<CapturedRef> {
             return None;
         };
         // `alias.LEN` reads a Kleene count from the event, `$` the previous
-        // event, `alias.timestamp` the captured event's time: none is a
-        // captured field. A name no step before this one binds reads the
-        // event.
-        if member == "LEN" || member == "timestamp" || alias == "$" || !step.reads(alias) {
+        // event, `alias.timestamp` the captured event's time and
+        // `alias.event_type` its type: none is a captured field. A name no
+        // step before this one binds reads the event.
+        if member == "LEN" || every_event_has(member) || alias == "$" || !step.reads(alias) {
             return None;
         }
         Some((alias.clone(), member.clone()))

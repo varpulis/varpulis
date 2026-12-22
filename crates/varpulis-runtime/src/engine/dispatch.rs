@@ -1090,7 +1090,7 @@ impl Engine {
     /// Every stream, upstream first: the streams below a stream, which read
     /// the types its results carry ([`StreamDefinition::carries`]), come
     /// after it. The names order the rest.
-    fn upstream_first(&self) -> Vec<&str> {
+    pub(super) fn upstream_first(&self) -> Vec<&str> {
         /// Each stream below `name`, then `name`.
         fn downstream_first<'a>(
             name: &'a str,
@@ -2342,9 +2342,11 @@ impl Engine {
                 .join_buffer
                 .as_mut()
                 .and_then(|buffer| buffer.add_event(source, (*event).clone()));
-            let Some(joined) = joined else {
+            let Some(mut joined) = joined else {
                 return Ok(StreamProcessResult::default());
             };
+            // Its type inside the stream too, as any result's.
+            joined.event_type = Arc::clone(&stream.name_arc);
             return pipeline::execute_pipeline_sync(
                 stream,
                 vec![Arc::new(joined)],
@@ -2438,15 +2440,17 @@ impl Engine {
             });
         }
 
-        // Record the events its `.emit()` made
+        // Record the events its `.emit()` made, with the fields the host gets
         let emits = |op: &RuntimeOp| matches!(op, RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_));
         if !stream.operations.iter().any(emits) {
             return;
         }
+        let internals = stream.gives.as_ref().and_then(|way| way.internals.as_ref());
         for emitted in &result.output_events {
             let fields: Vec<(String, String)> = emitted
                 .data
                 .iter()
+                .filter(|(k, _)| !internals.is_some_and(|internals| internals.hold(k)))
                 .map(|(k, v)| (k.to_string(), format!("{v}")))
                 .collect();
             trace.record(TraceEntry::EventEmitted {

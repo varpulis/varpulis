@@ -343,9 +343,9 @@ fn a_closure_aggregate_past_the_floats_has_no_value() {
 }
 
 /// A match carries the `sum`, `avg`, `min` and `max` of a closure's field
-/// that are finite, and no other. With `.to()` and no `.emit()`, the match
-/// of two readings of 1e308 is the stream's output, and none of its fields
-/// is past the floats. Where the match carries `max(b.v)` and not
+/// that are finite, and no other: on the match of two readings of 1e308, a
+/// stream below that reads them by the names the match gives them finds no
+/// sum and no average. Where the match carries `max(b.v)` and not
 /// `sum(b.v)`, past the floats, `sum(b.v)` has no value, and is counted: a
 /// function of the program named `sum` does not stand in for it, nor does
 /// the built-in `sum` of a list the last event holds.
@@ -366,19 +366,24 @@ fn a_match_carries_no_aggregate_past_the_floats() {
         (emits, program.losses())
     };
 
-    let to = format!(
-        "connector Out = console()\n\n{EVENTS}{SEQUENCE}    .where(max(b.v) > 0.0)\n    .to(Out)\n"
+    let below = format!(
+        "{EVENTS}{}    .where(max(b.v) > 0.0)\n\nstream S = M\n    .emit(n: count(b), \
+         s: _agg_sum_b_v, m: _agg_avg_b_v, hi: _agg_max_b_v)\n",
+        SEQUENCE.replace("stream S", "stream M")
     );
-    let (emits, _) = matches(&to, &["1e308", "1e308"]);
-    assert_eq!(emits.len(), 2, "{emits:?}");
-    for emit in &emits {
-        for (name, value) in &emit.event.data {
-            assert!(
-                !matches!(value, Value::Float(f) if !f.is_finite()),
-                "{name}: {value:?}"
-            );
-        }
-    }
+    let (emits, _) = matches(&below, &["1e308", "1e308"]);
+    let read: Vec<_> = emits
+        .iter()
+        .map(|emit| ["n", "s", "m", "hi"].map(|name| emit.event.get(name).cloned()))
+        .collect();
+    let big = || Some(Value::Float(1e308));
+    assert_eq!(
+        read,
+        [
+            [Some(Value::Int(1)), big(), big(), big()],
+            [Some(Value::Int(2)), None, None, big()],
+        ]
+    );
 
     let emit = "    .emit(n: count(b), s: sum(b.v))\n";
     let own_sum =

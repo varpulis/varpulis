@@ -990,6 +990,7 @@ fn the_text_of_an_alert_names_fields_of_the_event() {
             ),
             ("high", json!(9.0)),
         ),
+        // The text names fields: the event's time and its type are none.
         row(
             "stream S = A\n    .select(v, at: timestamp)\n    .alert(message: \"{@}\")\n    \
              .emit(x: v)\n",
@@ -1002,6 +1003,19 @@ fn the_text_of_an_alert_names_fields_of_the_event() {
                 ],
             ),
             ("at", json!(5.0)),
+        ),
+        row(
+            "stream S = A\n    .select(v, kind: event_type)\n    .alert(message: \"{@}\")\n    \
+             .emit(x: v)\n",
+            (
+                "event_type",
+                "3:5",
+                [
+                    "`{event_type}` has no value here",
+                    "give it in the `.select()`: `kind: event_type`, and write `{kind}`",
+                ],
+            ),
+            ("kind", json!(5.0)),
         ),
     ]);
     // Braces around anything else are text, and an event of the outside
@@ -1226,34 +1240,31 @@ fn a_key_is_a_name_of_the_events() {
             ),
             ("k", json!(5.0)),
         ),
-        // The time of an event is no field, which a key is.
-        row(
-            "stream S = A\n    .select(v, at: timestamp)\n    .partition_by(@)\n    .window(1)\n    \
-             .aggregate(n: count())\n    .emit(x: n)\n",
-            (
-                "timestamp",
-                "3:5",
-                [
-                    "the `.window()` takes the events by their `timestamp`",
-                    "`at: timestamp`, and write `.partition_by(at)`",
-                ],
-            ),
-            ("at", json!(1)),
-        ),
-        row(
-            "stream M = A as a -> C as c\n    .within(1m)\nstream S = M\n    \
-             .partition_by(@)\n    .window(1)\n    .aggregate(n: count())\n    .emit(x: n)\n",
-            (
-                "timestamp",
-                "4:5",
-                [
-                    "the matches of `M` do not carry it",
-                    "end `M` with an `.emit()` that gives it: `at: a.timestamp`",
-                ],
-            ),
-            ("a_timestamp", json!(1)),
-        ),
     ]);
+    // Every event has a time and a type, whatever names it was given.
+    for key in ["timestamp", "event_type"] {
+        let count = format!(
+            "    .partition_by({key})\n    .window(1)\n    .aggregate(n: count())\n    \
+             .emit(x: n)\n"
+        );
+        for from in [
+            "stream S = A\n    .select(v)\n",
+            "stream M = A\n    .select(v)\nstream S = M\n",
+            "stream M = A as a -> C as c\n    .within(1m)\nstream S = M\n",
+        ] {
+            check_gives(&format!("{from}{count}"), &json!(1));
+        }
+        // A sequence by such a key takes the events that share it: two of
+        // one type, and none of two times.
+        let pair = |last: &str| {
+            let program = format!("stream S = B as a -> {last} as c\n    .within(1m)\n{count}");
+            results(&program, EVENTS).len()
+        };
+        assert_eq!(
+            (pair("B"), pair("C")),
+            (usize::from(key == "event_type"), 0)
+        );
+    }
     // The key of a sequence is read on the event of each step, wherever it
     // is written.
     for end in [
@@ -1338,14 +1349,24 @@ fn a_name_that_may_be_there_is_accepted() {
         "stream S = A\n    .select(xs)\n    .emit(x: xs.map(e => e * 2))\n",
         &json!([2, 4, 6]),
     );
-    // The time of an event is read everywhere. Nothing is said of its type.
-    loads("stream S = A\n    .select(v)\n    .emit(x: timestamp, y: event_type)\n");
-    // Nothing is said of a name of the event before an `.emit()` with no field.
-    loads("stream Q = A\n    .select(v)\n    .emit()\nstream S = Q\n    .emit(x: v)\n");
-    // Nor of the key a match was found by.
-    loads(
+    // The time of an event and its type are read everywhere.
+    assert_eq!(
+        results(
+            "stream S = A\n    .select(v)\n    .emit(x: timestamp, y: event_type)\n",
+            EVENTS
+        ),
+        vec![json!({ "x": 1_797_933_600_000_i64, "y": "A" })]
+    );
+    // An `.emit()` with no field gives the names of the event before it.
+    check_gives(
+        "stream Q = A\n    .select(v)\n    .emit()\nstream S = Q\n    .emit(x: v)\n",
+        &json!(5.0),
+    );
+    // A match gives the key it was found by.
+    check_gives(
         "stream M = A as a -> C as c\n    .partition_by(k)\n    .within(1m)\nstream S = M\n    \
          .partition_by(k)\n    .window(1)\n    .aggregate(n: count())\n    .emit(x: k)\n",
+        &json!("a"),
     );
 }
 

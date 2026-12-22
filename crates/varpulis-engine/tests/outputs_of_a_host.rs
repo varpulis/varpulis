@@ -659,6 +659,118 @@ T@0 n=1
   S@0 > Bus n=1
   S@0 > Bus:own n=1
   S@0 > Alerts:own n=1
+
+# the key of a pattern: one for each
+stream S = A as a
+    -> B as b
+    .within(10s)
+    .partition_by(k)
+    .to(Bus, topic: "a." + k)
+    .emit(n: b.n)
+    .to(Log)
+--
+shows: k n
+A@0 k=x
+A@500 k=y
+B@1000 k=y n=1
+  S@1000 > Bus:a.y k=y
+  S@1000 > Log n=1
+B@2000 k=x n=2
+  S@2000 > Bus:a.x k=x
+  S@2000 > Log n=2
+
+# the key of a pattern, below a window on its matches and below the
+# `.aggregate()` of the window
+stream S = A as a
+    -> B as b
+    .within(10s)
+    .partition_by(k)
+    .window(5s)
+    .to(Bus, topic: "in." + k)
+    .aggregate(n: count())
+    .to(Log, topic: "a." + k)
+--
+shows: b_n k n
+A@0 k=x
+A@500 k=y
+B@1000 k=y n=1
+B@2000 k=x n=2
+end
+  S@1000 > Bus:in.y b_n=1 k=y
+  S@2000 > Bus:in.x b_n=2 k=x
+  S@5999 > Log:a.y k=y n=1
+  S@6999 > Log:a.x k=x n=1
+
+# the key of a named pattern, below a session of its matches
+pattern P =
+    A as a
+    -> B as b
+    within 10s partition by k
+
+stream S = P
+    .window(session: 3s)
+    .to(Bus, topic: "in." + k)
+    .aggregate(n: count())
+    .to(Log, topic: "a." + k)
+--
+shows: b_n k n
+A@0 k=x
+A@500 k=y
+B@1000 k=y n=1
+B@2000 k=x n=2
+A@2500 k=x
+B@3000 k=x n=3
+end
+  S@1000 > Bus:in.y b_n=1 k=y
+  S@2000 > Bus:in.x b_n=2 k=x
+  S@3000 > Bus:in.x b_n=3 k=x
+  S@4000 > Log:a.y k=y n=1
+  S@6000 > Log:a.x k=x n=2
+
+# the type of the event, as each `.to()` takes it
+stream S = merge(T, U)
+    .to(Bus, topic: "in." + event_type)
+    .where(n > 1)
+    .to(Log, topic: event_type)
+    .emit(n: n)
+    .to(Alerts, topic: event_type)
+--
+T@0 n=1
+  S@0 > Bus:in.T n=1
+U@1000 n=2
+  S@1000 > Bus:in.U n=2
+  S@1000 > Log:U n=2
+  S@1000 > Alerts:S n=2
+
+# the type of the event, at the end of a stream that others read
+stream S = merge(T, U)
+    .where(n > 1)
+    .to(Bus, topic: "in." + event_type)
+    .print()
+
+stream R = S
+    .emit(m: n, of: event_type)
+--
+T@0 n=1
+U@1000 n=2
+  S@1000 > Bus:in.U n=2
+  R@1000 m=2 of=S
+
+# the type of a result, and the field of that name that one holds
+stream S = T
+    .window(2)
+    .aggregate(n: count())
+    .to(Bus, topic: event_type)
+
+stream R = T
+    .select(event_type: "own", n)
+    .to(Log, topic: event_type)
+--
+T@0 n=1
+  R@0 > Log:own n=1
+T@1000 n=2
+  S@1000 > Bus:S n=2
+  R@1000 > Log:own n=2
 "#;
 
 // --- The tables, read and run -------------------------------------------
@@ -1118,10 +1230,10 @@ fn by_bus_and_others(vpl: &str, fed: &[Event]) -> (Vec<String>, Vec<Emit>) {
     (bus.collect(), others)
 }
 
-/// What a `.to()` takes does not depend on what stands after it, the fields
-/// that are the engine's own included. A match holds the events a closure
-/// took, and the aggregates over them, for the operators that read them: the
-/// `.to()`s before these operators do not give them.
+/// What a `.to()` takes does not depend on what stands after it, nor on what
+/// the operators before it read. A match holds the events a closure took, how
+/// many they are and the aggregates over them for the engine alone: no output
+/// has them.
 #[test]
 fn what_stands_after_a_to_changes_nothing_it_takes() {
     let fed = [
@@ -1135,11 +1247,16 @@ fn what_stands_after_a_to_changes_nothing_it_takes() {
         let (alone, _) = by_bus_and_others(&closure(&format!("{before}\n    .to(Bus)")), &fed);
         assert_eq!(alone.len(), 2, "{before}: {alone:?}");
         for event in &alone {
-            // What the operators before it read is there, and no more.
-            let holds = |name: &str| event.contains(&format!("\"{name}\":"));
-            assert!(holds("_count_b") && holds("b_n"), "{event}");
-            assert_eq!(holds("_agg_sum_b_n"), before.contains("sum"), "{event}");
-            assert_eq!(holds("_events_b"), before.contains("b[0]"), "{event}");
+            assert!(event.contains("\"b_n\":"), "{event}");
+            for own in [
+                "\"_count_",
+                "\"_events_",
+                "\"_first_",
+                "\"_last_",
+                "\"_agg_",
+            ] {
+                assert!(!event.contains(own), "{event}");
+            }
         }
         for (after, others) in [
             // The match goes on to the `.emit()` alone, and is the `.to()`'s.
@@ -1573,7 +1690,8 @@ fn what_the_tos_give_comes_off_the_input_events_bytes() {
 }
 
 /// The copy of a match that a `.to()` takes is paid for what it holds: not
-/// for the events of the closure, which the `.emit()` after it reads.
+/// for what the match holds for the engine alone, the events of the closure
+/// among it, which the `.emit()` after it reads.
 #[test]
 fn a_copy_is_paid_for_the_fields_it_holds() {
     let long = |ty: &str, n: i64| {
@@ -1589,10 +1707,10 @@ fn a_copy_is_paid_for_the_fields_it_holds() {
         "\n    .where(count(b) > 9)\n    .to(Log)\n    .to(Bus)\n    .emit(second: b[1].n)",
     );
     let steps = EvalBudget::EVENT_DEFAULT.steps();
-    // One copy holds nine of the texts: those of the first and the last event
-    // of each alias, and each alias's fields. With the closure's ten events it
-    // would hold nineteen.
-    for (bytes, given, cut) in [(140_000, 3, 0), (60_000, 2, 1)] {
+    // One copy holds three of the texts, one for each alias. With the first
+    // and the last event of each it would hold nine, and with the closure's
+    // ten events nineteen.
+    for (bytes, given, cut) in [(60_000, 3, 0), (20_000, 2, 1)] {
         let options = CompileOptions::new().event_budget(EvalBudget::new(steps, bytes));
         let mut program = Program::compile_with(&vpl, &options).unwrap();
         let mut all = Vec::new();

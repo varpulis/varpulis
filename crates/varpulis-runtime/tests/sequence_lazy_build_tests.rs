@@ -9,12 +9,10 @@
 //! calls, and the builder skips the expensive structures for the rest. It also
 //! caps the materialized `_events_{alias}` array at `MAX_ARRAY_ELEMENTS`.
 //!
-//! Observation strategy: a stream whose only terminal op is `.to(<connector>)`
-//! (with no `.emit()`) forwards the *raw* `SequenceMatch` event — internal
-//! `_count_`/`_events_`/`_agg_` keys intact — to the output. The
-//! connector is a console: `.to()` leaves the event untouched, which is
-//! exactly what we want to inspect. (`.emit(...)` would rebuild a fresh event
-//! containing only the emitted fields, hiding the internal keys.)
+//! Observation strategy: a stream that reads the matches of another by its
+//! name gets them as the sequence made them, with the internal
+//! `_count_`/`_events_`/`_agg_` keys that `count(tick)` or `tick[0]` read
+//! there, and emits those keys. (The engine's outputs have none of them.)
 #![allow(clippy::needless_raw_string_hashes)]
 
 mod common;
@@ -26,10 +24,11 @@ use varpulis_core::Value;
 use varpulis_parser::parse;
 use varpulis_runtime::event::Event;
 
-/// Load `code`, feed `events` one at a time, and return everything the engine
-/// gave.
+/// Load `code`, the stream `S`, feed `events` one at a time, and return what
+/// each match of `S` holds of the step `tick`: `count` and `events`.
 fn run(code: &str, events: Vec<Event>) -> Vec<Event> {
-    let program = parse(&format!("connector NullSink = console()\n{code}")).expect("parse");
+    let seen = "stream Seen = S .emit(count: _count_tick, events: _events_tick)";
+    let program = parse(&format!("{code}\n{seen}\n")).expect("parse");
     let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
@@ -64,21 +63,18 @@ fn key_names(e: &Event) -> Vec<String> {
 #[test]
 fn lazy_skips_events_array_when_unreferenced() {
     let code = r#"
-        stream S = News as news -> all Tick as tick .within(1m) .to(NullSink)
+        stream S = News as news -> all Tick as tick .within(1m)
     "#;
     let out = run(code, vec![news(1), tick(100.0), tick(101.0), tick(102.0)]);
-    assert!(
-        !out.is_empty(),
-        "expected raw SequenceMatch events on the output channel"
-    );
+    assert!(!out.is_empty(), "expected matches");
     for e in &out {
         assert!(
-            e.get("_count_tick").is_some(),
+            e.get("count").is_some(),
             "cheap _count_tick must always be built; keys={:?}",
             key_names(e)
         );
         assert!(
-            e.get("_events_tick").is_none(),
+            e.get("events").is_none(),
             "expensive _events_tick must be SKIPPED when unreferenced; keys={:?}",
             key_names(e)
         );
@@ -97,18 +93,17 @@ fn referenced_alias_still_builds_events_array() {
         stream S = News as news -> all Tick as tick
             .within(1m)
             .where(tick[0].price >= 0.0)
-            .to(NullSink)
     "#;
     let out = run(code, vec![news(1), tick(100.0), tick(101.0), tick(102.0)]);
-    assert!(!out.is_empty(), "expected SequenceMatch events");
+    assert!(!out.is_empty(), "expected matches");
 
     // The last incremental match carries all three ticks.
     let best = out
         .iter()
-        .max_by_key(|e| e.get("_count_tick").and_then(Value::as_int).unwrap_or(0))
+        .max_by_key(|e| e.get("count").and_then(Value::as_int).unwrap_or(0))
         .expect("some output");
 
-    let arr = match best.get("_events_tick") {
+    let arr = match best.get("events") {
         Some(Value::Array(a)) => a,
         other => panic!("_events_tick must be present as an Array when referenced, got {other:?}"),
     };
@@ -121,7 +116,7 @@ fn referenced_alias_still_builds_events_array() {
         ),
         other => panic!("expected Map element, got {other:?}"),
     }
-    assert_eq!(best.get("_count_tick"), Some(&Value::Int(3)));
+    assert_eq!(best.get("count"), Some(&Value::Int(3)));
 }
 
 // NOTE on the array cap: the `_events_{alias}` array is truncated at
