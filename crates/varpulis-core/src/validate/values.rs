@@ -162,6 +162,7 @@ fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
                             }
                         }
                     }
+                    StreamOp::To { params, .. } => given::check_topic(v, params, at, op_span),
                     _ => {}
                 }
             }

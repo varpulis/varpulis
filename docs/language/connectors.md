@@ -5,7 +5,7 @@ engine checks the names and gives them to its host: it opens no connection.
 The host subscribes, feeds each message to the program, and publishes what
 the streams emit. In [Vejas](https://github.com/cpoder/vejas), where a
 program is a `detect` unit, the topic of a `.from()` is a subject the unit
-consumes, and the topic of a `.to()` is the subject its emits go to.
+consumes, and the topic of a `.to()` is the subject the events it takes go to.
 
 ## A program with a connector
 
@@ -31,16 +31,21 @@ stream LargeTrades = Trade
 - `connector Name = type (...)` declares a connector: its name, its type and
   its parameters.
 - `Event.from(Name, topic: "...")` reads an event type from it.
-- `.to(Name, topic: "...")` sends it what the stream emits. A `.to()` need
-  not name a topic (see [Output Routing](syntax.md#output-routing)).
+- `.to(Name, topic: "...")` sends it the events that reach it. A stream may
+  have several, each for what stands where it is written, and a topic may
+  depend on the event (see [Output Routing](syntax.md#output-routing)).
+
+A `.from()` or a `.to()` that names no topic has the one its connector
+declares (`connector Bus = nats (url: "...", topic: "orders")`), and none when
+the connector declares none.
 
 A connector that is not declared is refused (E030). Credentials do not belong
 in a program: the host that opens the connection holds them.
 
 `varpulis check` checks these declarations with the rest of the program.
 [`varpulis simulate`](../reference/cli-reference.md) reads its events from a
-file and prints what every stream emits, with a `.to()` or without one: it
-connects to nothing either.
+file and prints what a host gets, a line for each event a `.to()` takes and
+for each result that goes by none: it connects to nothing either.
 
 ## Types and parameters
 
@@ -61,15 +66,42 @@ them.
 | `console` | `topic` in a `.to()` |
 | `websocket`, `file`, `database`, `redis` | not checked |
 
-A parameter is a string unless the table says otherwise.
+A parameter is a string unless the table says otherwise. Its value may be a
+[top-level constant](syntax.md#variable-declaration): `url: BROKER_URL`. Any
+other name written without quotes is its own text (`host: localhost`), except
+in the topic of a `.to()`, where it is a field of the event.
+
+A value that no parameter can hold is refused (E061), whatever the connector's
+type: null, and a constant whose value is null, a timestamp or no literal
+(`const SITE = upper("eu")`). So is a topic that has no text. A topic is a
+string, strings joined by `+` (`topic: "in." + REGION`), or a number or a
+boolean, whose text is the one `to_string` writes; in a `.to()` it may name
+fields of the event too
+([The topic of a `.to()`](syntax.md#the-topic-of-a-to)).
 
 ## What the host reads
 
 | In `varpulis-engine` | Gives |
 |----------------------|-------|
+| `Program::connectors()` | One entry for each `connector`: its name, its type, and its parameters with their values, a list as a list |
 | `Program::sources()` | One entry for each `.from()`: the connector's name, the event type to read, the topic, and the other parameters |
-| `Program::sinks()` | One entry for each `.to()`: the stream, the connector's name, the topic, and whether the program computes the topic |
-| `Emit::sink` | With each emit, the `.to()` of its stream |
+| `Program::sinks()` | One entry for each `.to()`: the stream, the connector's name, the topic, or that the program computes it for each event, and the other parameters |
+| `Emit::sink` | With each emit, the `.to()` that took it, with the topic of that event, computed or not. None for a result of the stream that goes by no `.to()` |
+
+Each list is in the order the program writes them. The topic is the one the
+connector declares when the `.from()` or the `.to()` names none. The other
+parameters of a `.from()` and of a `.to()` are text: a string as it is, a
+number or a boolean as `to_string` writes it (`qos: 1` gives `"1"`), and a
+duration or a list as a program writes it (`5s`, `["a", "b"]`). Those of a
+`connector` keep their type.
+
+A parameter that a warning is about is given like the others. So is a
+credential, where the program writes one: a host keeps these parameters out of
+its logs.
+
+In the browser build, each output of `processEvent` and `processBatch` names
+the connector and the topic it goes to under `connector` and `topic`, and
+neither when it goes by no `.to()`.
 
 ## Messages in and out
 

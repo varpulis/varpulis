@@ -34,7 +34,7 @@ use varpulis_core::ast::{Arg, Expr};
 use varpulis_core::span::Spanned;
 use varpulis_core::Stmt;
 
-use super::types::{RuntimeOp, SequenceMatchConfig, TopicSpec, UserFunction};
+use super::types::{RuntimeOp, SequenceMatchConfig, UserFunction};
 
 /// What the walk has found so far.
 #[derive(Default)]
@@ -67,10 +67,67 @@ pub(super) fn analyze_downstream_alias_needs(
         }
     }
     let mut cfg = needs.cfg;
-    cfg.all_timestamps = !ops
-        .iter()
-        .any(|op| matches!(op, RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_)));
+    // The match goes out as it is by a `.to()`, and to the streams below at
+    // the end, unless an `.emit()` comes first.
+    let first = ops.iter().find(|op| {
+        matches!(
+            op,
+            RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_) | RuntimeOp::To(_)
+        )
+    });
+    cfg.all_timestamps = matches!(first, None | Some(RuntimeOp::To(_)));
     cfg
+}
+
+/// The aliases a match carries `_events_{alias}` or `_agg_*` for because the
+/// operators after a place of the pipeline read them, those before it not.
+#[derive(Debug, Clone)]
+pub(super) struct AskedAfter {
+    events: Vec<Box<str>>,
+    aggs: Vec<Box<str>>,
+}
+
+impl AskedAfter {
+    /// Those of the place at the end of `ops`, which starts with the
+    /// `Sequence` that makes the matches: `None` when there are none.
+    /// `functions` are the program's.
+    pub(super) fn new(
+        ops: &[RuntimeOp],
+        functions: &FxHashMap<String, UserFunction>,
+    ) -> Option<Self> {
+        let (RuntimeOp::Sequence(carried), before) = ops.split_first()? else {
+            return None;
+        };
+        let read = analyze_downstream_alias_needs(before, functions);
+        let alone = |carried: &FxHashSet<String>, read: &FxHashSet<String>| -> Vec<Box<str>> {
+            let alone = carried.difference(read);
+            alone.map(|alias| alias.as_str().into()).collect()
+        };
+        let asked = Self {
+            events: alone(
+                &carried.aliases_needing_events,
+                &read.aliases_needing_events,
+            ),
+            aggs: alone(&carried.aliases_needing_aggs, &read.aliases_needing_aggs),
+        };
+        (!asked.events.is_empty() || !asked.aggs.is_empty()).then_some(asked)
+    }
+
+    /// Whether the match's field `name` is one of theirs: `_events_{alias}`,
+    /// or `_agg_{function}_{alias}_{field}`. No alias is another followed by
+    /// `_` (E047), so the one an aggregate names is read without a doubt.
+    pub(super) fn names(&self, name: &str) -> bool {
+        if let Some(of) = name.strip_prefix("_events_") {
+            return self.events.iter().any(|alias| **alias == *of);
+        }
+        let aggregate = name.strip_prefix("_agg_");
+        aggregate
+            .and_then(|name| name.split_once('_'))
+            .is_some_and(|(_function, of)| {
+                let field = |alias: &str| of.strip_prefix(alias)?.strip_prefix('_');
+                self.aggs.iter().any(|alias| field(alias).is_some())
+            })
+    }
 }
 
 /// Extract the inner expression from a function argument (positional or named).
@@ -107,18 +164,15 @@ fn visit_op<'a>(op: &'a RuntimeOp, needs: &mut Needs<'a>) {
             }
         }
         RuntimeOp::Pattern(config) => visit_expr(&config.matcher, needs),
-        RuntimeOp::To(config) => {
-            if let Some(TopicSpec::Dynamic(expr)) = &config.topic {
-                visit_expr(expr, needs);
-            }
-        }
 
         // --- Operators with no downstream-readable expressions -----------------
         // `WhereClosure` is an opaque boxed `Fn` and cannot be introspected; a
         // sequence filter compiled to a closure never reads the `_events_`/`_agg_`
         // structures (it filters raw captured events), so skipping it is safe.
-        // `Emit` only carries source-field names / literals, not expressions.
+        // `Emit` only carries source-field names / literals, not expressions,
+        // and so does the topic of a `To`.
         RuntimeOp::WhereClosure(_)
+        | RuntimeOp::To(_)
         | RuntimeOp::Window(_)
         | RuntimeOp::PartitionedWindow(_)
         | RuntimeOp::PartitionedSlidingCountWindow(_)
@@ -592,5 +646,61 @@ mod tests {
         let cfg = analyze(&e);
         assert!(cfg.aliases_needing_events.contains("tick"));
         assert!(cfg.aliases_needing_aggs.contains("other"));
+    }
+
+    /// The fields a match carries for the operators after a place of the
+    /// pipeline alone are known there by their names, those a function they
+    /// call reads among them.
+    #[test]
+    fn the_fields_that_only_later_operators_read_are_known_by_name() {
+        let listed = UserFunction {
+            name: "listed".to_string(),
+            params: Vec::new(),
+            return_type: None,
+            body: vec![Spanned::dummy(Stmt::Return(Some(call(
+                "collect",
+                ident("c"),
+            ))))],
+        };
+        let functions = FxHashMap::from_iter([("listed".to_string(), listed)]);
+        let needs = |ops: &[RuntimeOp]| analyze_downstream_alias_needs(ops, &functions);
+        let reads = |function: &str, alias: &str| {
+            RuntimeOp::WhereExpr(call(function, member(ident(alias), "x")))
+        };
+        let before = || vec![reads("sum", "a"), reads("collect", "b")];
+        let mut all = before();
+        all.extend([reads("collect", "a"), reads("max", "b"), reads("avg", "a")]);
+        all.push(RuntimeOp::WhereExpr(Expr::Call {
+            func: Box::new(ident("listed")),
+            args: Vec::new(),
+        }));
+        let mut ops = vec![RuntimeOp::Sequence(needs(&all))];
+        ops.extend(before());
+        let later = AskedAfter::new(&ops, &functions).unwrap();
+        for name in [
+            "_events_a",
+            "_events_c",
+            "_agg_max_b_x",
+            "_agg_distinct_b_x_y",
+            "_agg_skipped_b_x",
+        ] {
+            assert!(later.names(name), "{name}");
+        }
+        for name in [
+            // The operators before the place read these.
+            "_events_b",
+            "_agg_avg_a_x",
+            // Those of another alias, and fields every match carries.
+            "_events_ab",
+            "_agg_sum_ab_x",
+            "_count_b",
+            "_last_a",
+            "b_x",
+        ] {
+            assert!(!later.names(name), "{name}");
+        }
+        // The operators after the place read no more than those before it.
+        ops[0] = RuntimeOp::Sequence(needs(&before()));
+        assert!(AskedAfter::new(&ops, &functions).is_none());
     }
 }

@@ -39,9 +39,10 @@ also tries a rule from a script, in any language.
 
 - **`Program::compile` / `Program::check`** — parse and load, with every
   rejection the CLI's `varpulis check` would give.
-- **`Program::sources` / `Program::sinks`** — the program's `.from()` and
-  `.to()` declarations, for the host to subscribe and publish. Nothing here
-  opens a socket.
+- **`Program::connectors` / `Program::sources` / `Program::sinks`**: the
+  program's `connector`, `.from()` and `.to()` declarations, for the host to
+  connect, subscribe and publish. Nothing here opens a socket. A connector's
+  parameters may hold a credential: keep them out of the logs.
 - **`Program::feed` / `feed_json` / `feed_batch`** — events in, `Emit`s out.
   Time is **event time**: a payload's `@timestamp` (or else its `timestamp`,
   or else its `ts`) is the event's time, so a replay reproduces the same
@@ -56,6 +57,11 @@ also tries a rule from a script, in any language.
   the fields hold. The hint costs no second reading.
 - **`Emit::to_json`** — the payload to publish,
   `{"event_type", "timestamp", …fields}`.
+- **`Emit::sink`**: the `.to()` that took the event, with its connector, the
+  topic of this event and the other parameters. A stream gives one `Emit` for
+  each of its `.to()`s and each event that reaches it, so an event that two of
+  them take is published twice. It is `None` for a result that goes by no
+  `.to()`: the host decides where that one goes, if anywhere.
 - **`Program::end_of_input`** — close open windows, for bounded input.
 - **`Program::losses`** — what the program let go of without an error:
   pattern runs not opened because a pattern was at its cap
@@ -68,6 +74,8 @@ also tries a rule from a script, in any language.
   event had left, or because a list or map nested past 64 levels
   (`calls_cut`), values left out of an `.emit()` or
   an aggregate because their expression had none (`values_left_out`),
+  events a `.to()` did not give because the topic it computes had no value
+  on them (`outputs_without_topic`: each is an output that goes nowhere),
   statements of a function body that decided on a value they lacked (an
   `if`, an `elif` or a `while` whose condition did not hold for want of a
   value, a `for` over a range whose bound had no value as an integer or
@@ -142,7 +150,7 @@ of a `pattern` declaration.
 
 ## What you do not get
 
-Connectors, checkpointing, a server, a cluster. The engine's state is in the
+Connections, checkpointing, a server, a cluster. The engine's state is in the
 `Program`; snapshotting and resuming it is the host's contract (Vejas
 ADR-0031 describes one).
 

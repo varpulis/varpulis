@@ -33,8 +33,12 @@ varpulis parse examples/hvac_quickstart.vpl
 ## `varpulis simulate -p <program.vpl> -e <events.evt>`
 
 Runs the program over an [event file](#event-files) and prints every emit
-on stdout, one JSON object per line, its keys in alphabetical order. Stdout
-holds nothing else, so the results can go to `jq` as they are:
+on stdout, one JSON object per line, its keys in alphabetical order. An emit
+is an event a `.to()` takes, or a result that goes by none (see
+[Output Routing](../language/syntax.md#output-routing)): an event that two
+`.to()`s take is two lines. A line is the payload a host sends, and does not
+say where it goes. Stdout holds nothing else, so the results can go to `jq`
+as they are:
 
 ```bash
 varpulis simulate -p examples/playground/kill-chain.vpl -e examples/playground/kill-chain.evt | jq .host

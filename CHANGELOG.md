@@ -177,8 +177,66 @@ variant that is gone. A user of the other crates changes this:
   `varpulis-enrichment` and `varpulis-dead-letter`.
 
 The entries below that speak of a context, a tenant, a reload, a sink, the
-topic of a `.to()`, the key of an `.enrich()` or a sweep of the wall clock
-are about parts that went with it.
+key of an `.enrich()` or a sweep of the wall clock are about parts that went
+with it.
+
+### Changed (breaking): a host gets an output for each `.to()`, with its topic
+
+A stream gives its host each event a `.to()` takes, as it is where that
+`.to()` stands, with the connector and the topic it goes to
+([Output Routing](docs/language/syntax.md#output-routing)).
+
+- An event a `.to()` takes goes on to the operators after it, and each
+  `.to()` of a stream gives an `Emit` of its own: an event that two of them
+  take is two, in the order written. What comes out of the operators after
+  the last `.to()` (`.to(Bus).where(x > 5)`) is a result of the stream, with
+  `sink: None`, as the results of a stream without a `.to()` are. A stream
+  with one `.to()`, at its end, gives each result once, by it.
+- `Emit::sink` holds the topic of its event: the one the `.to()` names, or
+  computes for it (`topic: region`, `topic: "events-" + region`, and
+  `dynamic_topic` is true), else the one its connector declares.
+- An event whose computed topic has no value gives no `Emit` by that `.to()`:
+  `topic: region` on an event without `region`, or where `region` holds null,
+  or `topic: "events-" + region` where `region` is missing or is not a
+  string. It counts in a counter of its own, `outputs_without_topic` of
+  `LossCounters`: an output that goes nowhere. A host that reports its
+  counters by name adds it.
+- A topic that no event could have is refused at load (E061), in a
+  `connector`, a `.from()` and a `.to()`: null, a duration, a list, a map, and
+  in a concatenation a part of the program that is not a string
+  (`"shard-" + N` where `N` is a constant of 3: write `const N = "3"`). So
+  is, in any parameter of the three, a null, or a constant whose value is
+  null, a timestamp or no literal (`const SITE = upper("eu")`): write the
+  value as a string.
+- A topic that reads a name the event does not hold where the `.to()` stands
+  is refused at load (E055): `topic: region` after `.emit(n: n)`. Give the
+  field in that `.emit()`.
+- The `topic:` of a `connector` is that of its `.from()`s and of its `.to()`s
+  that name none, in `SourceBinding::topic_override` and in
+  `SinkBinding::topic`, and strings joined by `+` (`topic: "in." + "eu"`)
+  name a topic there as one string does. A host that picks a topic when a
+  binding has none picks it for fewer of them. No program that Vejas ships
+  declares a topic on a connector.
+- `Program::connectors()` gives each `connector` the program declares, in the
+  order written: its name, its type, and its parameters with their values.
+  They can hold a credential, so a host does not log them.
+- `SinkBinding::extra_params` gives the other parameters of the `.to()`
+  (`qos: 1`), as `SourceBinding::extra_params` gives those of a `.from()`, in
+  an `Arc` that every `Emit` of that `.to()` shares, and `SinkBinding` is
+  `#[non_exhaustive]`. Both give a duration or a list as the program writes
+  it (`linger: 5s` is `"5s"`).
+- `{program:?}` writes each source and each sink of a `Program` with its
+  connector and its topic, and no other parameter.
+- `Program::sinks()` and `Engine::sink_bindings()` list every `.to()` in the
+  order the program writes them.
+- `process_batch_sync_collect` and `take_collected_outputs` of
+  `varpulis-runtime`'s `Engine` give the same events, without the `.to()`
+  each goes by.
+- The parameters of a `connector`, of a `.from()` and of a `.to()` read a
+  top-level constant (`url: API_URL`).
+- `varpulis simulate` prints a line for each output. An output of the browser
+  build names the `connector` and the `topic` it goes to, and the playground
+  shows them in a column.
 
 ### Added: joins run in `Program`
 
@@ -629,15 +687,16 @@ at load, with the line, the construct as written and what is accepted.
   streams and steps that read it, `.having(total > 3)` after
   `.aggregate(n: count())`; after a sequence, a bare name or a name that is
   no step (`.where(x > 1)`: write `b.x`); a name between braces in the text
-  of an `.alert()`; and the key of `.partition_by()` that a `.select()`
-  leaves out before the `.window()` or the `.aggregate()` that reads it. On
-  a `merge()`, `Failed.reason` reads the events that come from the branch
-  `Failed`, and is refused where that branch does not give `reason`. An
-  event from outside may carry any field, and nothing is said of a read of
-  it. `varpulis check` no longer warns (W035) that a name a `.select()` or
-  an `.aggregate()` gives is not a field of the source's event. A type that
-  a function emits and no `event` declares may come from outside too: a
-  name that no function gives it is warned about (W055).
+  of an `.alert()`; one that the topic of a `.to()` reads; and the key of
+  `.partition_by()` that a `.select()` leaves out before the `.window()` or
+  the `.aggregate()` that reads it. On a `merge()`, `Failed.reason` reads
+  the events that come from the branch `Failed`, and is refused where that
+  branch does not give `reason`. An event from outside may carry any field,
+  and nothing is said of a read of it. `varpulis check` no longer warns
+  (W035) that a name a `.select()` or an `.aggregate()` gives is not a field
+  of the source's event. A type that a function emits and no `event`
+  declares may come from outside too: a name that no function gives it is
+  warned about (W055).
 - An alias read alone, or the name of an event's type or of a stream
   (E055): `is_valid(o)`, `a == b`, `p is null`, `.emit(order: o)`. It
   stands for the event, which is no value: give a function the fields it
@@ -1102,11 +1161,6 @@ An operation has a value or none. An expression without a value makes a
   `to_string` writes it. Null, a list, a map, a timestamp and a duration
   give no text, and the topic or the key has no value. Two values with the
   same text are one key.
-- An event whose `.to()` topic has no value is not sent to that connector,
-  and counts in `values_left_out`: `topic: region` on an event without
-  `region`, or where `region` holds null, or `topic: "events-" + region`
-  where `region` is missing or is not a string. The stream outputs the
-  event, and the operators after the `.to()` read it.
 - An `.enrich()` key without a value looks nothing up and caches nothing,
   and counts in `values_left_out`. The event goes on as after a failed
   lookup: with the fallback, `enrich_status` `"error"` and
@@ -1693,7 +1747,8 @@ the snapshot. This holds for the snapshots this version writes.
   them the stream's name, `.emit as T()` the type `T`.
   `Program` gives them in an `Emit` whose `stream` is the stream's name,
   whether a stream reads them or not, and a Vejas detect unit publishes
-  them on `<root>.detect.<unit>.<stream>` when the `.to()` names no topic.
+  them on `<root>.detect.<unit>.<stream>` when neither the `.to()` nor its
+  connector names a topic.
   A consumer that took them under the type a function emits there takes
   them under the stream's name.
 - A stream may read a type a function emits without an `event`

@@ -20,6 +20,7 @@ use tracing::{debug, warn};
 use varpulis_core::time_range;
 
 use super::budget::{InputId, Inputs};
+use super::output::{Outgoing, Output};
 use super::trace::TraceEntry;
 use super::types::{
     RuntimeOp, RuntimeSource, StreamDefinition, StreamProcessResult, UserFunction, WindowType,
@@ -79,7 +80,7 @@ type Queued = (SharedEvent, usize, LateFor, InputId);
 
 /// An event on its way to the output, with its input event: a copy the
 /// output takes of it comes off that input event's bytes.
-type Emitted = (SharedEvent, InputId);
+type Emitted = (Outgoing, InputId);
 
 /// The patterns above a stream that time completes, by their place in close
 /// order, each with how far behind the pattern's earliest deadline the
@@ -683,8 +684,10 @@ impl Engine {
                     // made, and counts in `calls_cut`.
                     match pipeline::copied(event) {
                         Some(mut late_event) => {
-                            late_event.event_type = side_stream.into();
-                            self.send_output(late_event);
+                            let side_stream: Arc<str> = side_stream.into();
+                            late_event.event_type = Arc::clone(&side_stream);
+                            let output = Output::without_to(side_stream, late_event);
+                            self.collected_outputs.push(output);
                         }
                         None => self.copies_cut += 1,
                     }
@@ -942,11 +945,15 @@ impl Engine {
 
     /// Collect what was emitted, each event moved out of the list under its
     /// input event's meter: a copy the output takes comes off that input
-    /// event's bytes.
+    /// event's bytes. Past them the event is not collected, and counts in
+    /// `calls_cut`.
     fn send_emitted(&mut self, emitted: &mut Vec<Emitted>, inputs: &mut Inputs) {
         for (event, input) in emitted.drain(..) {
             let _input = inputs.lend(input);
-            self.send_output_shared(event);
+            match event.into_output() {
+                Some(output) => self.collected_outputs.push(output),
+                None => self.copies_cut += 1,
+            }
         }
     }
 
@@ -2049,7 +2056,6 @@ impl Engine {
             return Ok(());
         };
         let routed = output_routed(&self.router, stream);
-        let forwards = stream.forwards_outputs;
         let dated = date_aggregates(stream, start_idx, ended);
         let result = pipeline::execute_pipeline_sync(
             stream,
@@ -2063,17 +2069,11 @@ impl Engine {
             undate_aggregates(stream, from);
         }
         let result = result?;
-        self.output_events_emitted += result.emitted_events.len() as u64;
-        let has_emitted = !result.emitted_events.is_empty();
-        emitted_batch.extend(result.emitted_events.into_iter().map(|e| (e, input)));
-        // Outputs reach the output as when an event runs: from a
-        // `.process()` or `.to()` stream without an `.emit()`. A stream with
-        // none of the three outputs nothing, whatever closes its window.
-        let forward_outputs = !has_emitted && forwards;
-        if forward_outputs {
-            self.output_events_emitted += result.output_events.len() as u64;
-            emitted_batch.extend(result.output_events.iter().map(|e| (Arc::clone(e), input)));
-        }
+        // What goes out does as when an event runs. A stream with no
+        // `.emit()`, no `.process()` and no `.to()` gives the host nothing,
+        // whatever closes its window.
+        self.output_events_emitted += result.given.len() as u64;
+        emitted_batch.extend(result.given.into_iter().map(|e| (e, input)));
         if routed {
             let mut downstream: VecDeque<Queued> = result
                 .output_events
@@ -2265,19 +2265,9 @@ impl Engine {
                     );
                 }
 
-                // Collect emitted events for batch sending
-                self.output_events_emitted += result.emitted_events.len() as u64;
-                let has_emitted = !result.emitted_events.is_empty();
-                emitted_batch.extend(result.emitted_events.into_iter().map(|e| (e, input)));
-
-                // A stream with a `.process()` or a `.to()` that emits nothing
-                // gives the output its results.
-                let forward_outputs = !has_emitted && stream.forwards_outputs;
-                if forward_outputs {
-                    self.output_events_emitted += result.output_events.len() as u64;
-                    emitted_batch
-                        .extend(result.output_events.iter().map(|e| (Arc::clone(e), input)));
-                }
+                // Collect what goes out for batch sending
+                self.output_events_emitted += result.given.len() as u64;
+                emitted_batch.extend(result.given.into_iter().map(|e| (e, input)));
 
                 // Queue output events for downstream routing, when a
                 // stream reads them.
@@ -2337,10 +2327,7 @@ impl Engine {
                 if dropped_without_value {
                     stream.filters_without_value += 1;
                 }
-                return Ok(StreamProcessResult {
-                    emitted_events: vec![],
-                    output_events: vec![],
-                });
+                return Ok(StreamProcessResult::default());
             }
         }
 
@@ -2356,10 +2343,7 @@ impl Engine {
                 .as_mut()
                 .and_then(|buffer| buffer.add_event(source, (*event).clone()));
             let Some(joined) = joined else {
-                return Ok(StreamProcessResult {
-                    emitted_events: vec![],
-                    output_events: vec![],
-                });
+                return Ok(StreamProcessResult::default());
             };
             return pipeline::execute_pipeline_sync(
                 stream,
@@ -2401,8 +2385,7 @@ impl Engine {
             match op {
                 RuntimeOp::WhereExpr(_) | RuntimeOp::WhereClosure(_) | RuntimeOp::Having(_) => {
                     // For filter-type ops, report whether events survived
-                    let passed =
-                        !result.output_events.is_empty() || !result.emitted_events.is_empty();
+                    let passed = !result.output_events.is_empty();
                     trace.record(TraceEntry::OperatorResult {
                         stream_name: stream_name.to_string(),
                         op_name: op_name.to_string(),
@@ -2411,8 +2394,7 @@ impl Engine {
                     });
                 }
                 RuntimeOp::Aggregate(_) | RuntimeOp::PartitionedAggregate(_) => {
-                    let passed =
-                        !result.output_events.is_empty() || !result.emitted_events.is_empty();
+                    let passed = !result.output_events.is_empty();
                     trace.record(TraceEntry::OperatorResult {
                         stream_name: stream_name.to_string(),
                         op_name: op_name.to_string(),
@@ -2423,8 +2405,7 @@ impl Engine {
                 RuntimeOp::Window(_)
                 | RuntimeOp::PartitionedWindow(_)
                 | RuntimeOp::PartitionedSlidingCountWindow(_) => {
-                    let passed =
-                        !result.output_events.is_empty() || !result.emitted_events.is_empty();
+                    let passed = !result.output_events.is_empty();
                     trace.record(TraceEntry::OperatorResult {
                         stream_name: stream_name.to_string(),
                         op_name: op_name.to_string(),
@@ -2449,7 +2430,7 @@ impl Engine {
                     .values()
                     .map(|partition| partition.runs.len())
                     .sum::<usize>();
-            let completed = result.emitted_events.len().max(result.output_events.len());
+            let completed = result.output_events.len();
             trace.record(TraceEntry::PatternState {
                 stream_name: stream_name.to_string(),
                 active_runs,
@@ -2457,8 +2438,12 @@ impl Engine {
             });
         }
 
-        // Record emitted output events
-        for emitted in &result.emitted_events {
+        // Record the events its `.emit()` made
+        let emits = |op: &RuntimeOp| matches!(op, RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_));
+        if !stream.operations.iter().any(emits) {
+            return;
+        }
+        for emitted in &result.output_events {
             let fields: Vec<(String, String)> = emitted
                 .data
                 .iter()

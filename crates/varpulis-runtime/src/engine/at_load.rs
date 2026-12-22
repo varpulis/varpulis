@@ -1369,6 +1369,39 @@ mod tests {
         }
     }
 
+    /// The engine's own guard, behind the validator (E061): a topic that is
+    /// the topic of no event is refused, in a `connector`, a `.from()` and a
+    /// `.to()`.
+    #[test]
+    fn a_topic_no_event_has_is_refused_by_the_engine_too() {
+        const BUS: &str = "connector Bus = nats(url: \"nats://h\")\n";
+        for (vpl, refused) in [
+            (
+                "connector Own = nats(topic: 5s)\n".to_string(),
+                "connector 'Own': `topic: 5s`: a duration is not a topic",
+            ),
+            (
+                format!("{BUS}stream S = T.from(Bus, topic: null)\n    .emit(n: n)\n"),
+                "stream 'S': `topic: null`: null is not a topic",
+            ),
+            (
+                format!("{BUS}const N = 3\nstream S = T\n    .to(Bus, topic: \"x-\" + N)\n"),
+                "stream 'S': `topic: \"x-\" + 3`: `+` joins strings, and `3` is not one",
+            ),
+        ] {
+            let program = varpulis_parser::parse(&vpl).unwrap();
+            assert!(
+                crate::engine::Engine::validate(None, &program).is_err(),
+                "{vpl}"
+            );
+            let err = crate::engine::Engine::new_sync()
+                .load_unchecked(&program)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(refused), "{vpl}: {err}");
+        }
+    }
+
     /// The engine's own guard, behind the validator (E045): a closure that
     /// ends the pattern under `.longest()` with no `.within()` never emits.
     #[test]

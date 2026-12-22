@@ -8,8 +8,9 @@
 //! is read of whichever branch gives it, and `Failed.tries` of the events
 //! that come from the branch `Failed`. A read of another name has no value on
 //! any event: a `.where()` on it passes none, an `.emit()` leaves the field
-//! out, and a window or an aggregate by a key that is not there takes no
-//! event. Each is refused at load (E055), with the names the event holds.
+//! out, a `.to()` whose topic reads it sends nothing, and a window or an
+//! aggregate by a key that is not there takes no event. Each is refused at
+//! load (E055), with the names the event holds.
 //!
 //! So is an alias read alone, as in `is_valid(o)` and `a == b`: it stands for
 //! an event, which is read by its fields, or whole as `first(o)` after a
@@ -25,12 +26,12 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use super::args::render;
+use super::args::{self, render, TopicPart};
 use super::calls::{At, Bind, Mode, Use};
 use super::shapes::{By, Given, Key, Names, Shape, Taken, OF_A_MATCH};
 use super::suggest::suggest;
 use super::{Severity, Validator};
-use crate::ast::{Arg, BinOp, Expr};
+use crate::ast::{Arg, BinOp, ConnectorParam, Expr};
 use crate::span::Span;
 
 /// A name that no event read here holds.
@@ -491,6 +492,54 @@ pub(super) fn check_text(v: &mut Validator, text: &str, at: At<'_, '_>, span: Sp
             },
         };
         refuse(v, &format!("{{{name}}}"), given, hint, span);
+    }
+}
+
+/// The names that the topic of a `.to()` reads, each a field of the event it
+/// takes: one the event does not hold gives no topic. A topic holds no
+/// expression, so a step's field is read as the match holds it, `a_x`.
+pub(super) fn check_topic(
+    v: &mut Validator,
+    params: &[ConnectorParam],
+    at: At<'_, '_>,
+    span: Span,
+) {
+    let Mode::Event(event) = at.mode else {
+        return;
+    };
+    let topic = params.iter().find(|param| param.name == args::TOPIC);
+    // What is no topic is refused as such (E061), a constant that is no
+    // literal among them.
+    let Some(Ok(parts)) = topic.map(|topic| args::topic_parts(&topic.value)) else {
+        return;
+    };
+    for part in &parts {
+        let TopicPart::Name(name) = part else {
+            continue;
+        };
+        if v.symbols.variables.get(&**name).is_some_and(|c| !c.mutable) {
+            continue;
+        }
+        let Names::Given(given) = &event.names else {
+            named_as_a_variable(v, name, name, event, span);
+            continue;
+        };
+        if event.gives(name) {
+            continue;
+        }
+        let hint = of_the_program(v, name).unwrap_or_else(|| match aliased(&event.matched) {
+            Some(_) if event.step(name).is_some() => {
+                format!("the field `x` of its step `{name}` is `{name}_x`")
+            }
+            Some(alias) => {
+                format!("a match holds a step's field under its alias: `{alias}_{name}`")
+            }
+            None if !event.matched.is_empty() => {
+                format!("end the step you mean with `as x` and write `x_{name}`")
+            }
+            None => how_to_read(name, None, name, event, given),
+        });
+        refuse(v, name, given, hint, span);
     }
 }
 

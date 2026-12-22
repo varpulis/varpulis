@@ -35,6 +35,7 @@ fn check(id: &str, what: &str, vpl: &str, evt: &str, entry: &Value) {
         timer_periods_skipped: listed("timer_periods_skipped"),
         calls_cut: listed("calls_cut"),
         values_left_out: listed("values_left_out"),
+        outputs_without_topic: listed("outputs_without_topic"),
         statements_without_value: listed("statements_without_value"),
         times_unreadable: listed("times_unreadable"),
         late_events: listed("late_events"),

@@ -110,12 +110,13 @@ stream Slow = join(Order, Payment)
 ### A Match as It Is
 
 A join with neither `.select()` nor `.emit()` gives its matches as they are,
-to the streams below and to its `.to()`. Such a match carries each field of
-an event under its source's name, `Payments.amount`, under the source's other
-name when it has one, `Payment.amount`, and under its bare name, `amount`,
-from the first source that carries it. An object that has the name of a
-source is under the name of the source that carries it alone, `Order.Payment`.
-A `.select()` or an `.emit()` gives the fields it names, and nothing else.
+to the streams below and to its `.to()`. A `.to()` before one of the two
+takes them so too. Such a match carries each field of an event under its
+source's name, `Payments.amount`, under the source's other name when it has
+one, `Payment.amount`, and under its bare name, `amount`, from the first
+source that carries it. An object that has the name of a source is under the
+name of the source that carries it alone, `Order.Payment`. A `.select()` or
+an `.emit()` gives the fields it names, and nothing else.
 
 A step of a sequence below reads the bare fields of a match, `m.amount` in
 `Matches as m -> Refund as r`, and not `m.Payment.amount`: name the fields it

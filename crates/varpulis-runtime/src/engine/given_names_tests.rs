@@ -20,8 +20,9 @@ use super::Engine;
 use crate::event::Event;
 use crate::event_file::EventFileParser;
 
-/// The streams the sources read.
+/// The streams the sources read, and the connector of the `.to()`s.
 const STREAMS: &str = "\
+connector Bus = nats(url: \"nats://h\")
 stream Chosen = A
     .select(v: 7, n: 8)
 stream Told = A
@@ -63,8 +64,10 @@ const OPERATORS: [&str; 5] = [
 const NAMES: [&str; 6] = ["k", "v", "w", "n", "zz", "timestamp"];
 
 /// How a name is read. `@` is the name, bare or as `alias.name`; the output
-/// that holds `out` tells that it had a value.
-const READS: [&str; 5] = [
+/// that holds `out` tells that it had a value. The topic of a `.to()` is a bare
+/// name, and an output of the `.to()` tells that it had one.
+const READS: [&str; 6] = [
+    ".to(Bus, topic: @)",
     ".emit(out: @)",
     ".select(out: @)\n    .emit(out: out)",
     ".where(@ != \"no\")\n    .emit(out: 1)",
@@ -73,8 +76,10 @@ const READS: [&str; 5] = [
 ];
 
 /// A read of a step's event: in the condition of the step after it, and
-/// after the match. `@` is the name.
-const STEP_READS: [&str; 3] = [
+/// after the match, which holds the field `x` of the step `s` as `s_x`. `@` is
+/// the name.
+const STEP_READS: [&str; 4] = [
+    "-> B as b\n    .to(Bus, topic: s_@)",
     "-> B as b\n    .emit(out: s.@)",
     "-> B where s.@ != \"no\" as b\n    .emit(out: 1)",
     "-> B where coalesce(s.@, \"none\") != \"none\" as b\n    .emit(out: 1)",
@@ -102,7 +107,10 @@ fn programs() -> Vec<(String, String)> {
         for (source, events) in SOURCES {
             for chain in &chains {
                 for read in READS {
-                    let of_the_event = events.iter().map(|event| format!("{event}.{name}"));
+                    let of_the_event = events
+                        .iter()
+                        .filter(|_| !read.starts_with(".to("))
+                        .map(|event| format!("{event}.{name}"));
                     for name in std::iter::once(name.to_string()).chain(of_the_event) {
                         out.push((
                             format!(
@@ -117,12 +125,13 @@ fn programs() -> Vec<(String, String)> {
         }
         for step in ["A", "Chosen", "Told", "Counted", "Passed"] {
             for read in STEP_READS {
+                let of_the_step = if read.contains("s_@") { "s_" } else { "s." };
                 out.push((
                     format!(
                         "{STREAMS}stream R = {step} as s\n    {}\n",
                         read.replace('@', name)
                     ),
-                    format!("s.{name}"),
+                    format!("{of_the_step}{name}"),
                 ));
             }
         }
@@ -181,10 +190,11 @@ fn judge(vpl: &str, name: &str) -> Outcome {
     let mut outputs = engine.process_batch_sync_collect(events).unwrap();
     engine.flush_end_of_input_sync().unwrap();
     outputs.extend(engine.take_collected_outputs());
+    let by_its_topic = vpl.contains(".to(");
     let read = outputs
         .iter()
         .filter(|event| &*event.event_type == "R")
-        .any(|event| !matches!(event.get("out"), None | Some(Value::Null)));
+        .any(|event| by_its_topic || !matches!(event.get("out"), None | Some(Value::Null)));
     match (refused, read) {
         (false, true) => Outcome::Read,
         (true, false) => Outcome::Refused,

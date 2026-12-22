@@ -27,6 +27,7 @@ use tracing::debug;
 use varpulis_core::arith::finite;
 use varpulis_core::ast::Expr;
 use varpulis_core::span::Spanned;
+use varpulis_core::validate::args::TopicPart;
 use varpulis_core::value::FxIndexMap;
 use varpulis_core::{Stmt, Value};
 
@@ -610,23 +611,23 @@ impl Held {
 /// further, and it counts in [`calls_cut`] as an evaluation cut for the
 /// input event's budget does.
 pub(crate) fn hold_copy(event: &Event) -> bool {
-    hold_copy_with(event, &[])
+    hold_copy_of(&event.event_type, event.data.iter())
 }
 
-/// [`hold_copy`] of `event` with the fields of `added` too, as the copy an
-/// `.score()` makes holds them.
-pub(crate) fn hold_copy_with(event: &Event, added: &[(Arc<str>, Value)]) -> bool {
-    let names = event
-        .data
-        .keys()
-        .chain(added.iter().map(|(name, _)| name))
-        .map(|name| name.len())
-        .fold(event.event_type.len(), usize::saturating_add);
-    let shell = emitted_size(event.data.len().saturating_add(added.len()), names);
-    let values = event
-        .data
-        .values()
-        .chain(added.iter().map(|(_, value)| value))
+/// [`hold_copy`] of an event of type `event_type` with `fields`: some of
+/// those of the event it copies, or all of them and more.
+pub(crate) fn hold_copy_of<'e>(
+    event_type: &str,
+    fields: impl Iterator<Item = (&'e Arc<str>, &'e Value)> + Clone,
+) -> bool {
+    let (count, names) = fields
+        .clone()
+        .fold((0, event_type.len()), |(count, names), (name, _)| {
+            (count + 1, names.saturating_add(name.len()))
+        });
+    let shell = emitted_size(count, names);
+    let values = fields
+        .map(|(_, value)| value)
         .filter(|value| takes_bytes(value));
     let left = budget::input_bytes();
     match held_bytes_of(values, shell, usize::MAX, left, &mut |_| true) {
@@ -1319,10 +1320,17 @@ fn lookup<'a>(
     pay_walk(name.len())?;
     match bindings.get(name) {
         Some(value) => Some(Cow::Borrowed(value)),
-        None => match event_time_field(event, name) {
-            Some(time) => time.map(Cow::Owned),
-            None => event.get(name).map(Cow::Borrowed),
-        },
+        None => field(name, event),
+    }
+}
+
+/// What a name that nothing binds reads of `event`: its time under
+/// `timestamp`, its field of that name otherwise.
+#[inline]
+fn field<'a>(name: &str, event: &'a Event) -> Option<Cow<'a, Value>> {
+    match event_time_field(event, name) {
+        Some(time) => time.map(Cow::Owned),
+        None => event.get(name).map(Cow::Borrowed),
     }
 }
 
@@ -2187,6 +2195,65 @@ pub(crate) fn alert_message(template: Option<&str>, event: &Event) -> Option<Str
         })?;
         Some(message)
     })
+}
+
+/// The topic a `.to()` computes for `event`: the text of a field
+/// ([`Value::key_text`]), or its parts joined, each of them a string. `None`
+/// when a part has no such text, which `without_topic` counts, and when the
+/// evaluation was cut, which counts in [`calls_cut`].
+///
+/// A step for each part, and for each 256 bytes of the text. The text is
+/// held until the input event is done, so its bytes come off that event's
+/// too.
+pub(crate) fn topic(
+    parts: &[TopicPart],
+    event: &Event,
+    without_topic: &mut u64,
+) -> Option<Box<str>> {
+    evaluation(None, || {
+        let topic = topic_text(parts, event);
+        if topic.is_none() && !is_cut() {
+            *without_topic += 1;
+        }
+        topic
+    })
+}
+
+fn topic_text(parts: &[TopicPart], event: &Event) -> Option<Box<str>> {
+    pay_steps(parts.len() as u64)?;
+    if let [TopicPart::Name(name)] = parts {
+        pay_walk(name.len())?;
+        let value = field(name, event)?;
+        let text = value.key_text()?;
+        hold_text(text.len())?;
+        return Some(text.into());
+    }
+    let mut texts: Vec<&str> = Vec::with_capacity(parts.len());
+    for part in parts {
+        texts.push(match part {
+            TopicPart::Text(text) => text,
+            TopicPart::Name(name) => {
+                pay_walk(name.len())?;
+                match field(name, event)? {
+                    Cow::Borrowed(Value::Str(text)) => text,
+                    _ => return None,
+                }
+            }
+        });
+    }
+    hold_text(texts.iter().map(|text| text.len()).sum())?;
+    Some(texts.concat().into())
+}
+
+/// Pay for a text of `len` bytes that is held until the input event is done.
+fn hold_text(len: usize) -> Option<()> {
+    pay_walk(len)?;
+    if budget::take_kept((len as u64).saturating_add(ALLOC)) {
+        Some(())
+    } else {
+        cut(Cut::Bytes);
+        None
+    }
 }
 
 /// The characters of `s` from the `start`-th up to the `end`-th, `end` left

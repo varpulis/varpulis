@@ -10,10 +10,10 @@
 mod common;
 
 use common::{
-    check_gives, check_refused, followed, refused, results, Events, DECLARED, EVENTS, TWICE,
+    check_gives, check_refused, followed, given, refused, results, Events, DECLARED, EVENTS, TWICE,
 };
 use serde_json::{json, Value};
-use varpulis_engine::Program;
+use varpulis_engine::{Emit, Program};
 
 const NAMES: &str = "E055";
 
@@ -1016,6 +1016,134 @@ fn the_text_of_an_alert_names_fields_of_the_event() {
         "stream S = A\n    .alert(message: \"{nowhere}\")\n    .emit(x: v)\n",
         &json!(5.0),
     );
+}
+
+/// The topic of a `.to()` is read on the event it takes: a name that no event
+/// holds there gives none, and nothing goes out. The connector is declared on
+/// the line before the program.
+#[test]
+fn the_topic_of_a_to_names_fields_of_the_event() {
+    const BUS: &str = "connector Bus = nats(url: \"nats://h\")\n";
+    // The topic of each event that goes out, and how many do not.
+    let sent = |program: &str, events: Events<'_>| {
+        let (emits, losses) = given(program, events);
+        let topic = |emit: &Emit| emit.sink.as_ref()?.topic.clone();
+        let topics: Vec<String> = emits.iter().filter_map(topic).collect();
+        (topics, losses.outputs_without_topic)
+    };
+    let of_a_match = "stream S = A as a -> C as c\n    .within(1m)\n    .to(Bus, topic: @)\n";
+    let step = "a match holds a step's field under its alias: `c_k`";
+    for (program, refused, place, says, works, topic) in [
+        (
+            "stream S = A\n    .emit(v: v)\n    .to(Bus, topic: @)\n",
+            "k",
+            "4:5",
+            [
+                "`k` has no value here: the `.emit()` before gives `v` and nothing else",
+                "hint: give it in the `.emit()`: `k: k`",
+            ],
+            "v",
+            "5",
+        ),
+        (
+            "stream S = A\n    .select(total: v, site: k)\n    .to(Bus, topic: \"at.\" + @)\n",
+            "sites",
+            "4:5",
+            ["`sites` has no value here", "hint: did you mean `site`?"],
+            "site",
+            "at.a",
+        ),
+        (
+            "stream S = A\n    .partition_by(k)\n    .window(1)\n    .aggregate(n: count())\n    \
+             .to(Bus, topic: \"at.\" + @)\n    .having(n > 5)\n",
+            "s",
+            "6:5",
+            [
+                "`s` has no value here",
+                "name it in the `.aggregate()`: `.aggregate(s: last(s))`",
+            ],
+            "k",
+            "at.a",
+        ),
+        // A step's field is read as the match holds it.
+        (
+            of_a_match,
+            "k",
+            "4:5",
+            ["`k` has no value here: the match does not carry it", step],
+            "c_k",
+            "a",
+        ),
+        (
+            of_a_match,
+            "a",
+            "4:5",
+            [
+                "`a` has no value here",
+                "the field `x` of its step `a` is `a_x`",
+            ],
+            "a_k",
+            "a",
+        ),
+        (
+            "stream S = A -> C\n    .within(1m)\n    .to(Bus, topic: @)\n",
+            "k",
+            "4:5",
+            [
+                "`k` has no value here",
+                "end the step you mean with `as x` and write `x_k`",
+            ],
+            "match_count",
+            "2",
+        ),
+        // The results of another stream.
+        (
+            "stream Big = A\n    .emit(k: k, total: v)\nstream S = Big\n    .to(Bus, topic: @)\n",
+            "w",
+            "5:5",
+            [
+                "`w` has no value here: the results of `Big` hold `k` and `total`",
+                "hint: give it in the last operator of `Big`: `w: w`",
+            ],
+            "total",
+            "5",
+        ),
+        (
+            "@ zone = \"eu\"\nstream S = A\n    .select(v)\n    .to(Bus, topic: \"at.\" + zone)\n",
+            "var",
+            "5:5",
+            [
+                "`zone` has no value here: the `.select()` before gives `v`",
+                "a stream reads no `var`, whose value changes: declare it `let zone = ...`",
+            ],
+            "let",
+            "at.eu",
+        ),
+    ] {
+        let program = format!("{BUS}{program}");
+        check_refused(&program.replace('@', refused), place, NAMES, &says);
+        let works = program.replace('@', works);
+        assert_eq!(
+            sent(&works, EVENTS),
+            (vec![topic.to_string()], 0),
+            "{works}"
+        );
+    }
+
+    // An event from outside may carry any field, declared or not: the program
+    // loads, and the events that carry the field go out.
+    let carried: Events<'_> = &[("A", r#""zone": "eu""#), ("A", r#""v": 1.0"#)];
+    for declared in ["", DECLARED] {
+        let program = format!("{declared}{BUS}stream S = A\n    .to(Bus, topic: \"at.\" + zone)\n");
+        let warnings = Program::check_with_warnings(&program).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(sent(&program, carried), (vec!["at.eu".to_string()], 1));
+        // A `var` of that name is not what the topic reads.
+        let warnings = Program::check_with_warnings(&format!("{program}var zone = 1\n"));
+        let warnings = warnings.unwrap().join("\n");
+        let of_the_var = "warning[W055] `zone` has no value here unless the event carries a field";
+        assert!(warnings.contains(of_the_var), "{warnings}");
+    }
 }
 
 /// The key a window, an aggregate or a pattern reads on each event it gets.
