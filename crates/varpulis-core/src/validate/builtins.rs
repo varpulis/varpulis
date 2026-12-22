@@ -6,7 +6,7 @@
 /// varpulis-runtime, plus the functions over a sequence's captured events). A
 /// name listed here and not evaluated there would check "ok" and answer
 /// nothing at run time; a test in varpulis-runtime (`builtin_names.rs`) keeps
-/// the two in step.
+/// the two in step. [`signature`] says how each is called.
 pub static BUILTIN_FUNCTIONS: &[&str] = &[
     // Math
     "abs",
@@ -105,6 +105,169 @@ pub static AGGREGATE_REQUIRES_FIELD: &[&str] = &[
 /// Aggregate functions that require exactly two arguments (field + period/quantile).
 pub static AGGREGATE_REQUIRES_TWO_ARGS: &[&str] = &["ema", "percentile"];
 
+/// What a function gives, for a call that takes its value as an argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gives {
+    /// A number, a text, a boolean: never a list.
+    One,
+    /// A list, or for some of them what the argument is (`reverse`).
+    List,
+    /// What a list or its arguments hold, which may be a list.
+    Any,
+}
+
+/// How a function is called outside an `.aggregate()`.
+///
+/// A method is the same call: `x.round(2)` is `round(x, 2)`, the value
+/// before the dot counted as the first argument.
+#[derive(Debug, Clone, Copy)]
+pub struct Signature {
+    /// The function's name.
+    pub name: &'static str,
+    /// The least number of arguments it has a value with.
+    pub least: usize,
+    /// The most it reads; `None` when it reads them all.
+    pub most: Option<usize>,
+    /// The call as a message writes it.
+    pub usage: &'static str,
+    /// What it gives.
+    pub gives: Gives,
+}
+
+const fn sig(
+    name: &'static str,
+    least: usize,
+    most: usize,
+    usage: &'static str,
+    gives: Gives,
+) -> Signature {
+    Signature {
+        name,
+        least,
+        most: Some(most),
+        usage,
+        gives,
+    }
+}
+
+/// How each of the [`BUILTIN_FUNCTIONS`] is called, in their order, then
+/// the aggregates that take a field of a step's alias after a sequence
+/// ([`OVER_A_STEP`]).
+///
+/// The engine reads the arguments a function takes and no other, and gives
+/// a call short of one no value: a count outside the signature is refused
+/// (E051). `builtin_names.rs` in varpulis-runtime keeps the counts in step
+/// with `eval_builtin_function`.
+pub static SIGNATURES: &[Signature] = &[
+    sig("abs", 1, 1, "abs(x)", Gives::One),
+    sig("sqrt", 1, 1, "sqrt(x)", Gives::One),
+    sig("floor", 1, 1, "floor(x)", Gives::One),
+    sig("ceil", 1, 1, "ceil(x)", Gives::One),
+    sig("round", 1, 2, "round(x) or round(x, decimals)", Gives::One),
+    sig("log", 1, 1, "log(x), the natural logarithm", Gives::One),
+    sig("log10", 1, 1, "log10(x)", Gives::One),
+    sig("exp", 1, 1, "exp(x)", Gives::One),
+    sig("pow", 2, 2, "pow(x, y)", Gives::One),
+    sig("sin", 1, 1, "sin(x)", Gives::One),
+    sig("cos", 1, 1, "cos(x)", Gives::One),
+    sig("tan", 1, 1, "tan(x)", Gives::One),
+    sig("min", 1, 2, "min(a, b) or min(list)", Gives::One),
+    sig("max", 1, 2, "max(a, b) or max(list)", Gives::One),
+    sig("clamp", 3, 3, "clamp(x, lo, hi)", Gives::One),
+    sig("len", 1, 1, "len(x)", Gives::One),
+    sig("trim", 1, 1, "trim(s)", Gives::One),
+    sig("lower", 1, 1, "lower(s)", Gives::One),
+    sig("lowercase", 1, 1, "lowercase(s)", Gives::One),
+    sig("upper", 1, 1, "upper(s)", Gives::One),
+    sig("uppercase", 1, 1, "uppercase(s)", Gives::One),
+    sig("contains", 2, 2, "contains(x, value)", Gives::One),
+    sig("starts_with", 2, 2, "starts_with(s, prefix)", Gives::One),
+    sig("ends_with", 2, 2, "ends_with(s, suffix)", Gives::One),
+    sig("regex_match", 2, 2, "regex_match(s, pattern)", Gives::One),
+    sig("replace", 3, 3, "replace(s, old, new)", Gives::One),
+    sig("split", 2, 2, "split(s, separator)", Gives::List),
+    sig("join", 2, 2, "join(list, separator)", Gives::One),
+    sig(
+        "substring",
+        2,
+        3,
+        "substring(s, start) or substring(s, start, end)",
+        Gives::One,
+    ),
+    sig("reverse", 1, 1, "reverse(x)", Gives::List),
+    sig("first", 1, 1, "first(list)", Gives::Any),
+    sig("last", 1, 1, "last(list)", Gives::Any),
+    sig("push", 2, 2, "push(list, value)", Gives::List),
+    sig("pop", 1, 1, "pop(list)", Gives::List),
+    sig("sort", 1, 1, "sort(list)", Gives::List),
+    sig("unique", 1, 1, "unique(list)", Gives::List),
+    sig("range", 1, 2, "range(n) or range(start, end)", Gives::List),
+    sig("keys", 1, 1, "keys(map)", Gives::List),
+    sig("values", 1, 1, "values(map)", Gives::List),
+    sig("get", 2, 2, "get(x, key)", Gives::Any),
+    sig("set", 3, 3, "set(x, key, value)", Gives::List),
+    sig("sum", 1, 1, "sum(list)", Gives::One),
+    sig("avg", 1, 1, "avg(list)", Gives::One),
+    sig("variance", 1, 1, "variance(list)", Gives::One),
+    sig("flatten", 1, 1, "flatten(list)", Gives::List),
+    sig("sliding_pairs", 1, 1, "sliding_pairs(list)", Gives::List),
+    sig("to_string", 1, 1, "to_string(x)", Gives::One),
+    sig("to_int", 1, 1, "to_int(x)", Gives::One),
+    sig("to_float", 1, 1, "to_float(x)", Gives::One),
+    sig("type_of", 1, 1, "type_of(x)", Gives::One),
+    sig("is_null", 1, 1, "is_null(x)", Gives::One),
+    sig("is_int", 1, 1, "is_int(x)", Gives::One),
+    sig("is_float", 1, 1, "is_float(x)", Gives::One),
+    sig("is_string", 1, 1, "is_string(x)", Gives::One),
+    sig("is_bool", 1, 1, "is_bool(x)", Gives::One),
+    sig("is_array", 1, 1, "is_array(x)", Gives::One),
+    sig("is_map", 1, 1, "is_map(x)", Gives::One),
+    Signature {
+        name: "coalesce",
+        least: 1,
+        most: None,
+        usage: "coalesce(a, b, ...)",
+        gives: Gives::Any,
+    },
+    sig(
+        "count",
+        1,
+        1,
+        "count(list), or count(b) of a step's alias",
+        Gives::One,
+    ),
+    sig("distinct_count", 1, 1, "distinct_count(b.x)", Gives::One),
+    sig("collect", 1, 1, "collect(b.x) or collect(b)", Gives::List),
+    sig("count_distinct", 1, 1, "count_distinct(b.x)", Gives::One),
+    sig("stddev", 1, 1, "stddev(b.x)", Gives::One),
+    sig("median", 1, 1, "median(b.x)", Gives::One),
+    sig("p50", 1, 1, "p50(b.x)", Gives::One),
+    sig("p95", 1, 1, "p95(b.x)", Gives::One),
+    sig("p99", 1, 1, "p99(b.x)", Gives::One),
+    sig("percentile", 2, 2, "percentile(b.x, 0.95)", Gives::One),
+    sig("ema", 2, 2, "ema(b.x, 12)", Gives::One),
+];
+
+/// The functions that read nothing but the events a step's alias took:
+/// `stddev(b.x)`, `collect(b)`. They take no list, and are no methods.
+pub static OVER_A_STEP: &[&str] = &[
+    "distinct_count",
+    "collect",
+    "count_distinct",
+    "stddev",
+    "median",
+    "p50",
+    "p95",
+    "p99",
+    "percentile",
+    "ema",
+];
+
+/// How `name` is called, when it is a function the engine knows.
+pub fn signature(name: &str) -> Option<&'static Signature> {
+    SIGNATURES.iter().find(|s| s.name == name)
+}
+
 /// Valid parameter names for `.log()`.
 pub static LOG_PARAMS: &[&str] = &["level", "message", "data"];
 
@@ -113,17 +276,6 @@ pub static ALERT_PARAMS: &[&str] = &["webhook", "message"];
 
 /// Valid parameter names for `.watermark()`.
 pub static WATERMARK_PARAMS: &[&str] = &["out_of_order"];
-
-/// Built-in variables available after `.forecast()`.
-pub static FORECAST_BUILTIN_VARS: &[&str] = &[
-    "forecast_probability",
-    "forecast_confidence",
-    "forecast_time",
-    "forecast_state",
-    "forecast_context_depth",
-    "forecast_lower",
-    "forecast_upper",
-];
 
 /// Built-in variables available after `.enrich()`.
 pub static ENRICH_BUILTIN_VARS: &[&str] = &["enrich_status", "enrich_latency_ms"];

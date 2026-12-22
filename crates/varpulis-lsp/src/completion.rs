@@ -26,7 +26,6 @@ pub fn get_completions(text: &str, position: Position) -> Vec<CompletionItem> {
             get_connector_param_completions(connector_type.as_deref(), ParamContext::Sink)
         }
         CompletionContext::ConnectorType => get_connector_type_completions(),
-        CompletionContext::InForecastParams => get_forecast_param_completions(),
         CompletionContext::InEmit => get_emit_field_completions(text, position),
         CompletionContext::InWhere => get_where_field_completions(text, position),
         CompletionContext::InSelect => get_select_field_completions(text, position),
@@ -50,8 +49,6 @@ enum CompletionContext {
     InToParams(Option<String>),
     /// After `connector Name = <cursor>`
     ConnectorType,
-    /// Inside `.forecast(<cursor>)`
-    InForecastParams,
     /// Inside `.emit(<cursor>)` — suggest fields from upstream event/stream
     InEmit,
     /// Inside `.where(<cursor>)` — suggest fields from source event
@@ -94,11 +91,6 @@ fn get_completion_context(text: &str, position: Position) -> CompletionContext {
     // Check if we're after @ (timestamp literal)
     if prefix.trim_end().ends_with('@') {
         return CompletionContext::AfterAt;
-    }
-
-    // Check if we're inside .forecast(...) params
-    if prefix.contains(".forecast(") && !prefix.ends_with(')') {
-        return CompletionContext::InForecastParams;
     }
 
     // Check if we're inside .emit(...) — suggest fields
@@ -319,13 +311,6 @@ fn get_stream_operation_completions() -> Vec<CompletionItem> {
             "Output to sink. Supports dynamic topic: topic: field or topic: \"prefix-\" + field",
             "to(${1:Connector}, topic: \"${2:topic}\")",
             Some(".to(Connector, topic: \"topic\")"),
-        ),
-        completion_item(
-            "forecast",
-            CompletionItemKind::METHOD,
-            "PST-based pattern forecasting",
-            "forecast(confidence: ${1:0.7}, horizon: ${2:2m}, warmup: ${3:500})",
-            Some(".forecast(confidence: 0.7, horizon: 2m)"),
         ),
         completion_item(
             "alert",
@@ -795,8 +780,8 @@ fn get_expression_completions() -> Vec<CompletionItem> {
     ];
 
     // The aggregate functions (`p50`, `median`, `stddev`, ...) are offered
-    // inside `.aggregate()` only: anywhere else they are unknown functions
-    // (E050).
+    // inside `.aggregate()` only: anywhere else they take a field of a step's
+    // alias, `stddev(b.x)`, and are refused with anything else (E053).
     items.extend([
         completion_item(
             "min",
@@ -890,60 +875,6 @@ fn get_connector_type_completions() -> Vec<CompletionItem> {
             "PostgreSQL CDC (change data capture via logical replication)",
             "postgres_cdc(host: \"${1:localhost}\", dbname: \"${2:mydb}\", publication: \"${3:my_pub}\")",
             Some("postgres_cdc(host: \"localhost\", dbname: \"mydb\", publication: \"my_pub\")"),
-        ),
-    ]
-}
-
-fn get_forecast_param_completions() -> Vec<CompletionItem> {
-    vec![
-        completion_item(
-            "mode",
-            CompletionItemKind::PROPERTY,
-            "Preset mode: \"fast\", \"balanced\" (default), or \"accurate\"",
-            "mode: \"${1:balanced}\"",
-            Some("mode: \"balanced\""),
-        ),
-        completion_item(
-            "confidence",
-            CompletionItemKind::PROPERTY,
-            "Minimum probability to emit forecast (0.0-1.0, default 0.5)",
-            "confidence: ${1:0.7}",
-            Some("confidence: 0.7"),
-        ),
-        completion_item(
-            "horizon",
-            CompletionItemKind::PROPERTY,
-            "Forecast time window (default = within duration)",
-            "horizon: ${1:2m}",
-            Some("horizon: 2m"),
-        ),
-        completion_item(
-            "warmup",
-            CompletionItemKind::PROPERTY,
-            "Min events before forecasting starts (default 100)",
-            "warmup: ${1:500}",
-            Some("warmup: 500"),
-        ),
-        completion_item(
-            "max_depth",
-            CompletionItemKind::PROPERTY,
-            "PST context tree depth (default 3)",
-            "max_depth: ${1:5}",
-            Some("max_depth: 5"),
-        ),
-        completion_item(
-            "hawkes",
-            CompletionItemKind::PROPERTY,
-            "Enable Hawkes intensity modulation (default true)",
-            "hawkes: ${1:true}",
-            Some("hawkes: true"),
-        ),
-        completion_item(
-            "conformal",
-            CompletionItemKind::PROPERTY,
-            "Enable conformal prediction intervals (default true)",
-            "conformal: ${1:true}",
-            Some("conformal: true"),
         ),
     ]
 }
@@ -1141,17 +1072,6 @@ fn collect_event_fields(text: &str, event_types: Option<&[String]>) -> Vec<(Stri
     fields
 }
 
-/// Forecast built-in variables (name, description).
-const FORECAST_BUILTIN_VARS: &[(&str, &str)] = &[
-    ("forecast_probability", "Completion probability (0.0-1.0)"),
-    ("forecast_confidence", "Prediction stability (0.0-1.0)"),
-    ("forecast_time", "Expected time to completion (ns)"),
-    ("forecast_state", "Current NFA state label"),
-    ("forecast_context_depth", "PST context depth used"),
-    ("forecast_lower", "Conformal interval lower bound"),
-    ("forecast_upper", "Conformal interval upper bound"),
-];
-
 /// Enrich built-in variables (name, description).
 const ENRICH_BUILTIN_VARS: &[(&str, &str)] = &[
     (
@@ -1174,19 +1094,6 @@ fn get_emit_field_completions(text: &str, position: Position) -> Vec<CompletionI
             &format!("{field_name}: {field_name}"),
             Some(&format!("{field_name}: {field_name}")),
         ));
-    }
-
-    // Add forecast built-in variables if .forecast() is present
-    if text.contains(".forecast(") {
-        for (name, desc) in FORECAST_BUILTIN_VARS {
-            items.push(completion_item(
-                name,
-                CompletionItemKind::VARIABLE,
-                desc,
-                &format!("{name}: {name}"),
-                Some(&format!("{name}: {name}")),
-            ));
-        }
     }
 
     // Add enrich built-in variables if .enrich() is present
@@ -1238,19 +1145,6 @@ fn get_where_field_completions(text: &str, position: Position) -> Vec<Completion
         ));
     }
 
-    // Add forecast built-in variables if .forecast() is present
-    if text.contains(".forecast(") {
-        for (name, desc) in FORECAST_BUILTIN_VARS {
-            items.push(completion_item(
-                name,
-                CompletionItemKind::VARIABLE,
-                desc,
-                name,
-                Some(name),
-            ));
-        }
-    }
-
     // Add enrich built-in variables if .enrich() is present
     if text.contains(".enrich(") {
         for (name, desc) in ENRICH_BUILTIN_VARS {
@@ -1280,19 +1174,6 @@ fn get_select_field_completions(text: &str, position: Position) -> Vec<Completio
             &format!("{field_name}: {field_name}"),
             Some(&format!("{field_name}: {field_name}")),
         ));
-    }
-
-    // Add forecast built-in variables if .forecast() is present
-    if text.contains(".forecast(") {
-        for (name, desc) in FORECAST_BUILTIN_VARS {
-            items.push(completion_item(
-                name,
-                CompletionItemKind::VARIABLE,
-                desc,
-                &format!("{name}: {name}"),
-                Some(&format!("{name}: {name}")),
-            ));
-        }
     }
 
     // Add enrich built-in variables if .enrich() is present
@@ -1477,20 +1358,6 @@ mod tests {
         assert!(labels.contains(&"volume"));
     }
 
-    #[test]
-    fn test_where_with_forecast_builtins() {
-        let text = "event A:\n    x: int\n\nstream S = A as a -> A as b\n    .forecast(confidence: 0.7)\n    .where(";
-        let position = Position {
-            line: 5,
-            character: 11,
-        };
-        let completions = get_completions(text, position);
-        let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
-        assert!(labels.contains(&"x"));
-        assert!(labels.contains(&"forecast_probability"));
-        assert!(labels.contains(&"forecast_time"));
-    }
-
     /// The http connector reads `url` (the validator warns on `base_url`,
     /// W080, and the sink refuses to build without `url`); the completion
     /// offered `base_url`.
@@ -1580,7 +1447,8 @@ mod tests {
     /// Every operator the editor completes after a `.` is accepted where it
     /// goes. It offered `.select({ ... })`, `.tap(|e| => ...)` and
     /// `.merge(a, b)`, which do not parse, `.alert(webhook: ...)` and
-    /// `.enrich(...)`, which the engine refuses (E104, E103).
+    /// `.enrich(...)`, which the engine refuses (E104, E103), and
+    /// `.forecast(...)`, which is refused too (E090).
     #[test]
     fn every_operator_completion_is_accepted() {
         let items = get_stream_operation_completions();
@@ -1590,9 +1458,6 @@ mod tests {
                 "from" => format!("{BROKER}stream S = A.{op}\n    .emit()\n"),
                 "to" => format!("{BROKER}stream S = A\n    .emit()\n    .{op}\n"),
                 "within" => format!("stream S = A as a -> B as b\n    .{op}\n    .emit()\n"),
-                "forecast" => format!(
-                    "stream S = A as a -> B as b\n    .within(5m)\n    .{op}\n    .emit()\n"
-                ),
                 "window" => format!(
                     "stream S = A\n    .{op}\n    .aggregate(n: count())\n    .emit(n: n)\n"
                 ),
@@ -1603,7 +1468,7 @@ mod tests {
             assert_accepted(&format!("`.{}`", item.label), &source);
         }
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
-        for gone in ["tap", "merge", "enrich"] {
+        for gone in ["tap", "merge", "enrich", "forecast"] {
             assert!(!labels.contains(&gone), "{gone}");
         }
     }
@@ -1622,11 +1487,11 @@ mod tests {
         }
     }
 
-    /// Every window, aggregate, sequence step, type, connector, time and
-    /// forecast argument the editor completes is accepted. `variance()`,
-    /// `collect()` and `distinct()` are not aggregate functions (E070);
-    /// `now()`, `map()`, `filter()` and `reduce()` are no functions at all
-    /// (E050), and `match` does not parse.
+    /// Every window, aggregate, sequence step, type, connector and time the
+    /// editor completes is accepted. `variance()`, `collect()` and
+    /// `distinct()` are not aggregate functions (E070); `now()`, `map()`,
+    /// `filter()` and `reduce()` are no functions at all (E050), and `match`
+    /// does not parse.
     #[test]
     fn every_completion_in_an_argument_is_accepted() {
         for item in get_window_completions() {
@@ -1672,13 +1537,6 @@ mod tests {
         }
         for item in get_timestamp_completions() {
             let source = format!("let t = {}\n", inserted(&item));
-            assert_accepted(&format!("`{}`", item.label), &source);
-        }
-        for item in get_forecast_param_completions() {
-            let source = format!(
-                "stream S = A as a -> B as b\n    .within(5m)\n    .forecast({})\n    .emit()\n",
-                inserted(&item)
-            );
             assert_accepted(&format!("`{}`", item.label), &source);
         }
     }

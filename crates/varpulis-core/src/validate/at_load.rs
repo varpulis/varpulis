@@ -214,7 +214,6 @@ pub(super) fn check_stream(
                 }
             }
             StreamOp::Aggregate(items) => aggregate_args(v, items, op_span),
-            StreamOp::Forecast(spec) => forecast_args(v, spec, op_span),
             StreamOp::Enrich(spec) => enrich_args(v, spec, op_span),
             StreamOp::Not(clause) if !has_sequence => {
                 v.emit_with_hint(
@@ -297,7 +296,6 @@ fn after_emit(v: &mut Validator, op: &StreamOp, span: Span, has_sequence: bool) 
         | StreamOp::Having(_)
         | StreamOp::Process(_)
         | StreamOp::Score(_)
-        | StreamOp::Forecast(_)
         | StreamOp::TrendAggregate(_)
         | StreamOp::Pattern(_)
         | StreamOp::On(_)
@@ -678,8 +676,8 @@ fn written_twice(
 
 /// The name of an operator that acts on the events that reach it, or
 /// `None` for one that sets how the stream runs (`.within()`, a mode, a
-/// partition), and for `.where()`, which before a `->` filters the step it
-/// follows.
+/// partition), for `.where()`, which before a `->` filters the step it
+/// follows, and for `.forecast()`, refused wherever it is (E090).
 fn acts_on_events(op: &StreamOp) -> Option<&'static str> {
     Some(match op {
         StreamOp::Where(_)
@@ -691,7 +689,8 @@ fn acts_on_events(op: &StreamOp) -> Option<&'static str> {
         | StreamOp::AllowedLateness(_)
         | StreamOp::SelectionMode(_)
         | StreamOp::EmissionMode(_)
-        | StreamOp::Context(_) => return None,
+        | StreamOp::Context(_)
+        | StreamOp::Forecast => return None,
         StreamOp::Emit { .. } => ".emit()",
         StreamOp::Select(_) => ".select()",
         StreamOp::Window(_) => ".window()",
@@ -704,7 +703,6 @@ fn acts_on_events(op: &StreamOp) -> Option<&'static str> {
         StreamOp::Process(_) => ".process()",
         StreamOp::Alert(_) => ".alert()",
         StreamOp::Score(_) => ".score()",
-        StreamOp::Forecast(_) => ".forecast()",
         StreamOp::TrendAggregate(_) => ".trend_aggregate()",
         StreamOp::Pattern(_) => ".pattern()",
         StreamOp::On(_) => ".on()",
@@ -858,13 +856,10 @@ fn join_keys(
     {
         let event =
             only_filters(v, program, source, span).map_or(source.as_str(), |(read, _)| read);
-        let Some(fields) = v.symbols.event_field_names(event) else {
-            continue;
-        };
-        if fields.is_empty() || fields.contains(field) {
+        let declared = v.declared.names(event);
+        if declared.is_empty() || declared.contains(&field.as_str()) {
             continue;
         }
-        let declared: Vec<&str> = fields.iter().map(String::as_str).collect();
         found.push((
             at,
             Severity::Warning,
@@ -943,7 +938,6 @@ fn join_ops(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Span) 
             StreamOp::Print(_) => (".print()", NOT_RUN, READ_IT),
             StreamOp::Log(_) => (".log()", NOT_RUN, READ_IT),
             StreamOp::Pattern(_) => (".pattern()", NOT_RUN, READ_IT),
-            StreamOp::Forecast(_) => (".forecast()", NOT_RUN, READ_IT),
             _ => continue,
         };
         v.emit_with_hint(
@@ -953,78 +947,6 @@ fn join_ops(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Span) 
             format!("`{name}` on a join: {why}"),
             format!("{RUNS}; {hint}"),
         );
-    }
-}
-
-/// The arguments of `.forecast()`, read once, at load. Each one the engine
-/// could not read fell back to its mode's default: `confidence: "high"`,
-/// `horizon: 5` or `mode: "fastest"` ran as if not written.
-fn forecast_args(v: &mut Validator, spec: &crate::ast::ForecastSpec, span: Span) {
-    let refuse = |v: &mut Validator, written: String, takes: &str| {
-        v.emit_with_hint(
-            Severity::Error,
-            span,
-            OUT_OF_RANGE,
-            format!("`.forecast({written})`: the engine does not read this value"),
-            format!("it takes {takes}"),
-        );
-    };
-    if let Some(e) = &spec.confidence {
-        let probability = match args::literal(e) {
-            Some(Expr::Int(n)) => Some(n as f64),
-            Some(Expr::Float(f)) => Some(f),
-            _ => None,
-        };
-        if !probability.is_some_and(|p| (0.0..=1.0).contains(&p)) {
-            refuse(
-                v,
-                format!("confidence: {}", args::render(e)),
-                "a probability from 0 to 1: `confidence: 0.8`",
-            );
-        }
-    }
-    if let Some(e) = &spec.horizon {
-        if duration(v, e, ".forecast(horizon: {})", span) == Some(0) {
-            refuse(
-                v,
-                format!("horizon: {}", args::render(e)),
-                "a duration above zero",
-            );
-        }
-    }
-    for (name, e, takes) in [
-        ("warmup", &spec.warmup, 0..=i64::MAX),
-        // 0 reads no context, a model of order zero, which the engine runs.
-        // A deeper context than the bound is a size the program would set.
-        ("max_depth", &spec.max_depth, 0..=args::FORECAST_MAX_DEPTH),
-    ] {
-        let Some(e) = e else { continue };
-        if !matches!(args::literal(e), Some(Expr::Int(n)) if takes.contains(&n)) {
-            refuse(
-                v,
-                format!("{name}: {}", args::render(e)),
-                &args::whole_number(&takes),
-            );
-        }
-    }
-    for (name, e) in [("hawkes", &spec.hawkes), ("conformal", &spec.conformal)] {
-        let Some(e) = e else { continue };
-        if !matches!(e, Expr::Bool(_)) {
-            refuse(
-                v,
-                format!("{name}: {}", args::render(e)),
-                "`true` or `false`",
-            );
-        }
-    }
-    if let Some(e) = &spec.mode {
-        if !matches!(e, Expr::Str(m) if matches!(m.as_str(), "fast" | "balanced" | "accurate")) {
-            refuse(
-                v,
-                format!("mode: {}", args::render(e)),
-                "\"fast\", \"balanced\" or \"accurate\"",
-            );
-        }
     }
 }
 
@@ -1390,7 +1312,7 @@ fn aggregate_args(v: &mut Validator, items: &[AggItem], span: Span) {
 
 /// The aggregate calls of an `.aggregate()` item, arithmetic between them
 /// included (`last(x) - ema(x, 9)`).
-fn aggregate_calls<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, &'a [Arg])>) {
+pub(super) fn aggregate_calls<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, &'a [Arg])>) {
     match expr {
         Expr::Call { func, args } => {
             if let Expr::Ident(name) = func.as_ref() {
@@ -1453,34 +1375,7 @@ fn aggregate_arity(v: &mut Validator, name: &str, args: &[Arg], span: Span) {
         );
         return;
     }
-    let number = |e: &Expr| match e {
-        Expr::Int(n) => Some(*n as f64),
-        Expr::Float(f) => Some(*f),
-        _ => None,
-    };
     match (name, positional.as_slice()) {
-        ("percentile", [_, q]) if !number(q).is_some_and(|q| (0.0..=1.0).contains(&q)) => {
-            v.emit_with_hint(
-                Severity::Error,
-                span,
-                OUT_OF_RANGE,
-                format!(
-                    "`{written}`: the quantile is a number from 0 to 1, written as a number or a `const`"
-                ),
-                "write the 95th percentile `percentile(x, 0.95)`".to_string(),
-            );
-        }
-        ("ema", [_, n]) if !number(n).is_some_and(|n| n >= 1.0 && n.fract() == 0.0) => {
-            v.emit_with_hint(
-                Severity::Error,
-                span,
-                OUT_OF_RANGE,
-                format!(
-                    "`{written}`: the period is a whole number of events above zero, written as a number or a `const`"
-                ),
-                "write `ema(x, 12)`".to_string(),
-            );
-        }
         ("count", [Expr::Call { func, args: inner }])
             if matches!(func.as_ref(), Expr::Ident(f) if f == "distinct") && inner.len() != 1 =>
         {
@@ -1493,8 +1388,44 @@ fn aggregate_arity(v: &mut Validator, name: &str, args: &[Arg], span: Span) {
                     .to_string(),
             );
         }
+        (_, [_, second]) => second_argument(v, name, second, &written, span),
         _ => {}
     }
+}
+
+/// The second argument of `percentile` and of `ema`, a number the engine
+/// reads as it loads the program, in the range the function takes (E081).
+/// `written` is the call, in an `.aggregate()` or on the events of a step.
+pub(super) fn second_argument(
+    v: &mut Validator,
+    name: &str,
+    second: &Expr,
+    written: &str,
+    span: Span,
+) {
+    let number = match second {
+        Expr::Int(n) => Some(*n as f64),
+        Expr::Float(f) => Some(*f),
+        _ => None,
+    };
+    let (what, usage) = match name {
+        "percentile" if !number.is_some_and(|q| (0.0..=1.0).contains(&q)) => (
+            "the quantile is a number from 0 to 1",
+            "write the 95th percentile `percentile(x, 0.95)`",
+        ),
+        "ema" if !number.is_some_and(|n| n >= 1.0 && n.fract() == 0.0) => (
+            "the period is a whole number of events above zero",
+            "write `ema(x, 12)`",
+        ),
+        _ => return,
+    };
+    v.emit_with_hint(
+        Severity::Error,
+        span,
+        OUT_OF_RANGE,
+        format!("`{written}`: {what}, written as a number or a `const`"),
+        usage.to_string(),
+    );
 }
 
 /// A stream with no `.emit()` and no `.to()` that no other stream reads:

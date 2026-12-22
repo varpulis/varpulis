@@ -69,10 +69,7 @@ pub struct EngineMetrics {
 /// from it can take, refuse or order otherwise the events of one
 /// millisecond. Sequences under processing time
 /// (`VARPULIS_SASE_TIME=processing`) follow the wall clock, which goes on
-/// while a program is stopped, and are left out. A snapshot does not keep
-/// the state of a `.forecast()`, and a restore leaves it as it is: in a
-/// newly compiled program, the forecast learns again from the events that
-/// follow, its warm-up first; in one that ran, it keeps what it learned.
+/// while a program is stopped, and are left out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LossCounters {
@@ -155,9 +152,8 @@ pub struct LossCounters {
     /// It counts too each event the engine did not copy because the copy
     /// went past the bytes its input event had left (ADR-009): an event a
     /// stream passes on under its own name, the output's copy, the copy a
-    /// `.score()` makes, the event a `.forecast()` makes with the fields of
-    /// the event it forecasts on, the copy a side output takes. That event
-    /// goes no further.
+    /// `.score()` makes, the copy a side output takes. That event goes no
+    /// further.
     ///
     /// Counted once per event per operator, however many evaluations the
     /// operator made for it: one per run a sequence offered the event to,
@@ -173,10 +169,9 @@ pub struct LossCounters {
     /// (`{"a": missing, "b": 1}` is `{"b": 1}`), each event an aggregate
     /// skipped because the expression it aggregates had no value on it
     /// (`max(x ** 2)` on an `x` whose square is past the 64-bit integers),
-    /// each aggregate a window left out of its result because it is past
+    /// and each aggregate a window left out of its result because it is past
     /// the floats or has no value (`sum(x)` over two readings of 1e308, and
-    /// `1.0 / sum(x)` with it), and each `forecast_time` a forecast left
-    /// out because its expected wait is past the 64-bit integers.
+    /// `1.0 / sum(x)` with it).
     ///
     /// It counts in the stream whose operator evaluated the expression,
     /// whatever that operator is: a `.where()`, a `.having()`, a sequence
@@ -502,11 +497,6 @@ pub struct StreamDefinition {
     pub hamlet_aggregator: Option<crate::hamlet::HamletAggregator>,
     /// Shared Hamlet aggregator reference (when multi-query sharing is active)
     pub shared_hamlet_ref: Option<Arc<std::sync::Mutex<crate::hamlet::HamletAggregator>>>,
-    /// PST-based pattern forecaster (when .forecast() is used)
-    pub pst_forecaster: Option<crate::pst::PatternMarkovChain>,
-    /// Last raw event that entered the pipeline (used by Forecast op to learn
-    /// from every event even when the Sequence op clears current_events).
-    pub last_raw_event: Option<crate::event::SharedEvent>,
     /// Events a `.where()` or `.having()` predicate let through as false
     /// because it had no true/false value: a missing field, a type mismatch,
     /// a failed call.
@@ -679,8 +669,6 @@ pub enum RuntimeOp {
     /// ONNX model scoring: extract input fields, run inference, add output fields
     #[allow(dead_code)]
     Score(ScoreConfig),
-    /// PST-based pattern forecasting: predict pattern completion probability and time
-    Forecast(ForecastConfig),
     /// Log a message for each event: `.alert(message: "...")`
     Alert(AlertConfig),
 }
@@ -732,7 +720,6 @@ impl RuntimeOp {
             Self::To(_) => "Sink",
             Self::TrendAggregate(_) => "TrendAggregate",
             Self::Score(_) => "Score",
-            Self::Forecast(_) => "Forecast",
             Self::Alert(_) => "Alert",
         }
     }
@@ -767,23 +754,6 @@ pub struct FieldAggregateInfo {
     pub event_type: String,
     /// Field name to aggregate (e.g., "temperature")
     pub field_name: String,
-}
-
-/// Configuration for PST-based pattern forecasting
-#[allow(dead_code)]
-pub struct ForecastConfig {
-    /// Minimum probability to emit forecast events.
-    pub confidence_threshold: f64,
-    /// Forecast horizon in nanoseconds.
-    pub horizon_ns: u64,
-    /// Events before forecasting starts.
-    pub warmup_events: u64,
-    /// Maximum PST context depth.
-    pub max_depth: usize,
-    /// Whether Hawkes intensity modulation is enabled.
-    pub hawkes: bool,
-    /// Whether conformal prediction intervals are enabled.
-    pub conformal: bool,
 }
 
 /// Configuration for `.alert()`

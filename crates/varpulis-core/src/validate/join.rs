@@ -30,6 +30,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use super::shapes::{naming, Naming};
 use crate::ast::{BinOp, Expr, JoinClause, JoinType, Program, Stmt, StreamOp, StreamSource};
 use crate::span::Spanned;
 
@@ -544,15 +545,9 @@ struct PassedOn<'a> {
 /// The streams of `program` that make no event of their own, by name.
 fn passing_on_their_events(program: &Program) -> BTreeMap<&str, PassedOn<'_>> {
     let source_of = reads_in(program);
+    // An `.emit()` with no field gives an event with none.
     let makes_events = |op: &StreamOp| {
-        matches!(
-            op,
-            StreamOp::Emit { .. }
-                | StreamOp::Select(_)
-                | StreamOp::Aggregate(_)
-                | StreamOp::TrendAggregate(_)
-                | StreamOp::Process(_)
-        )
+        matches!(op, StreamOp::Emit { .. }) || matches!(naming(op), Naming::Gives | Naming::Unknown)
     };
     let mut streams = BTreeMap::new();
     for stmt in &program.statements {

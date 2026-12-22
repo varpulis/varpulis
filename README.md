@@ -74,11 +74,11 @@ contract.
 ## What it is
 
 Varpulis is the engine: a SASE+ pattern matcher with Kleene closures,
-negation, `.within()` judged in **event time**, windows, joins, trend
-aggregation and forecasting, driven by VPL, a small language for saying what a
-sequence of events means. It is a library. It opens no socket, spawns no
-thread and carries no async runtime: `cargo tree -p varpulis-engine` names no
-tokio, no broker client, no HTTP server, and a CI gate keeps it so.
+negation, `.within()` judged in **event time**, windows, joins, and trend
+aggregation (refused at load for now), driven by VPL, a small language for
+saying what a sequence of events means. It is a library. It opens no socket,
+spawns no thread and carries no async runtime: `cargo tree -p varpulis-engine`
+names no tokio, no broker client, no HTTP server, and a CI gate keeps it so.
 
 It runs inside a host that owns the bus. The reference host is
 [Vejas](https://github.com/cpoder/vejas), where a `.vpl` file under
@@ -109,7 +109,7 @@ There is no `run`: a program runs on a bus as a Vejas detect unit.
 | `varpulis-engine` | the engine as a library: `Program::compile / feed / feed_json / snapshot / restore` |
 | `varpulis-core`, `varpulis-parser` | the language: AST, values, events, the parser, the payload decoder |
 | `varpulis-runtime` | execution: SASE+, windows, joins, snapshots |
-| `varpulis-sase`, `varpulis-zdd`, `varpulis-pst`, `varpulis-hamlet`, `varpulis-simd` | pattern matching, Kleene closures, forecasting, trend aggregation (not reachable from VPL until rewritten), SIMD kernels |
+| `varpulis-sase`, `varpulis-zdd`, `varpulis-hamlet`, `varpulis-simd` | pattern matching, Kleene closures, trend aggregation (not reachable from VPL until rewritten), SIMD kernels |
 | `varpulis-lsp`, `varpulis-wasm`, `varpulis-engine-wasm` | the language server, the parser and the engine for WebAssembly |
 | `varpulis-cli` | `varpulis check`, `parse`, `simulate` |
 

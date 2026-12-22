@@ -1786,33 +1786,6 @@ fn the_lateness_is_measured_from_the_clock_the_watermark_holds_back() {
     assert_eq!(losses, 0);
 }
 
-/// The review of #333, B4: `.forecast(max_depth: 0)` loads and runs a model
-/// of order zero, which reads no context: each forecast is made at depth 0,
-/// where a depth of 1 reads the event before. 5b refused it, in the
-/// validator and at load.
-#[test]
-fn a_forecast_of_depth_zero_reads_no_context() {
-    let types = "CCBAAACACAABBACABAACABACACCBCACCACCAAACBBCBBCCCCCACBCBCAABCC";
-    let events: Vec<(&str, i64, &str)> = (0..types.len())
-        .map(|i| (&types[i..=i], i64::try_from(i).unwrap(), ""))
-        .collect();
-    let depths = |depth: u32| -> Vec<i64> {
-        let vpl = format!(
-            "stream S = A as a\n    -> B as b\n    .within(5m)\n    \
-             .forecast(warmup: 0, max_depth: {depth}, confidence: 0.0)\n    \
-             .emit(d: forecast_context_depth)\n"
-        );
-        let (out, _) = counted(&vpl, &events);
-        out.iter()
-            .filter_map(|e| e.get("d").and_then(serde_json::Value::as_i64))
-            .collect()
-    };
-    let zero = depths(0);
-    let one = depths(1);
-    assert!(!zero.is_empty() && zero.iter().all(|d| *d == 0), "{zero:?}");
-    assert!(one.contains(&1), "{one:?}");
-}
-
 /// The review of #333, B2: a closure on its own, refused on a stream
 /// (E020), runs as a named pattern, as E020's hint offers: each `A` adds to
 /// the run, until the minute is out.

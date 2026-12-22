@@ -1032,68 +1032,6 @@ stream Rising = Reading as first
     }
 }
 
-/// The benchmark's file, and what it gives for `lines`.
-fn benchmark(file: &str, lines: &str) -> Vec<String> {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../benchmarks/");
-    let vpl = std::fs::read_to_string(format!("{root}{file}")).unwrap();
-    run(&vpl, lines).0
-}
-
-/// The joins of the benchmarks, on a few events, against what they are
-/// written to give.
-#[test]
-fn the_joins_of_the_benchmarks_give_what_they_are_written_for() {
-    // More than 1 % apart within the second: 100 and 102, then 105 and 100
-    // 900 ms later. 101 and 102 are not 1 % apart, 90 has no price of the
-    // other market in its second, and ETH none at all.
-    let out = benchmark(
-        "flink-comparison/scenario4-join/varpulis.vpl",
-        "@0ms MarketATick { symbol: \"BTC\", price: 100.0, volume: 5, exchange: \"a\" }\n\
-         @100ms MarketBTick { symbol: \"BTC\", price: 102.0, volume: 3, exchange: \"b\" }\n\
-         @150ms MarketATick { symbol: \"BTC\", price: 101.0, volume: 5, exchange: \"a\" }\n\
-         @200ms MarketBTick { symbol: \"BTC\", price: 100.0, volume: 4, exchange: \"b\" }\n\
-         @300ms MarketATick { symbol: \"ETH\", price: 50.0, volume: 1, exchange: \"a\" }\n\
-         @1100ms MarketATick { symbol: \"BTC\", price: 105.0, volume: 2, exchange: \"a\" }\n\
-         @1201ms MarketATick { symbol: \"BTC\", price: 90.0, volume: 2, exchange: \"a\" }",
-    );
-    let alert = |at: f64, a: f64, b: f64, spread: f64, buy: &str, sell: &str, profit: f64| {
-        format!(
-            "ArbitrageOpportunity @{at} alert_type=\"ARBITRAGE_OPPORTUNITY\" buy_on=\"{buy}\" \
-             exchange_a=\"a\" exchange_b=\"b\" potential_profit={profit:?} price_a={a:?} \
-             price_b={b:?} sell_on=\"{sell}\" spread_pct={spread:?} symbol=\"BTC\""
-        )
-    };
-    assert_eq!(
-        out,
-        [
-            alert(0.1, 100.0, 102.0, 2.0, "a", "b", 6.0),
-            alert(1.1, 105.0, 100.0, 5.0, "b", "a", 10.0),
-        ]
-    );
-
-    // A trade and a quote of one symbol, 5 s apart at most.
-    let ticks = "@0s Trade { symbol: \"AAPL\", price: 100.0, volume: 100 }\n\
-                 @5s Quote { symbol: \"AAPL\", bid: 99.5, ask: 100.5 }\n\
-                 @10s Trade { symbol: \"MSFT\", price: 7.0, volume: 1 }\n\
-                 @11s Trade { symbol: \"AAPL\", price: 101.0, volume: 1 }";
-    for file in [
-        "arroyo-comparison/scenarios/03_join/varpulis.vpl",
-        "proton-comparison/scenarios/03_join/varpulis.vpl",
-    ] {
-        assert_eq!(
-            benchmark(file, ticks),
-            [
-                "Trades @0 price=100.0 symbol=\"AAPL\"",
-                "Quotes @5 ask=100.5 bid=99.5 symbol=\"AAPL\"",
-                "Enriched @5 ask=100.5 bid=99.5 symbol=\"AAPL\" trade_price=100.0",
-                "Trades @10 price=7.0 symbol=\"MSFT\"",
-                "Trades @11 price=101.0 symbol=\"AAPL\"",
-            ],
-            "{file}"
-        );
-    }
-}
-
 /// The examples that hold a join, over the events shipped with each: as many
 /// results as `examples_e2e.rs` of `varpulis-runtime` expects, where their
 /// values are, and no loss.

@@ -1036,7 +1036,7 @@ fn convert_pest_error(e: pest::error::Error<Rule>, text: &str) -> ParseError {
                     Some(
                         "valid operations: .where(), .select(), .emit(), .window(), .aggregate(), \
                          .partition_by(), .within(), .having(), .to(), .context(), .log(), .print(), \
-                         .enrich(), .forecast(), .trend_aggregate(), .watermark(), .tap()"
+                         .enrich(), .trend_aggregate(), .watermark(), .tap()"
                             .to_string(),
                     ),
                 )
@@ -2158,70 +2158,7 @@ fn parse_dot_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<StreamOp> {
             }
             Ok(StreamOp::TrendAggregate(items))
         }
-        Rule::forecast_op => {
-            let mut confidence = None;
-            let mut horizon = None;
-            let mut warmup = None;
-            let mut max_depth = None;
-            let mut hawkes = None;
-            let mut conformal = None;
-            let mut mode = None;
-            for p in pair.into_inner() {
-                if p.as_rule() == Rule::forecast_params {
-                    for param_pair in p.into_inner() {
-                        if param_pair.as_rule() == Rule::forecast_param {
-                            let position = source_span(&param_pair).start;
-                            let mut inner = param_pair.into_inner();
-                            let name = inner.expect_next("forecast param name")?.as_str();
-                            let value_pair = inner.expect_next("forecast param value")?;
-                            let expr = parse_expr(value_pair)?;
-                            // A name it does not read was dropped, and a
-                            // name given twice kept the last value.
-                            let slot = match name {
-                                "confidence" => &mut confidence,
-                                "horizon" => &mut horizon,
-                                "warmup" => &mut warmup,
-                                "max_depth" => &mut max_depth,
-                                "hawkes" => &mut hawkes,
-                                "conformal" => &mut conformal,
-                                "mode" => &mut mode,
-                                _ => {
-                                    return Err(ParseError::Located {
-                                        line: 0,
-                                        column: 0,
-                                        position,
-                                        message: format!(".forecast() does not read `{name}:`"),
-                                        hint: Some(
-                                            ".forecast() reads confidence, horizon, warmup, \
-                                             max_depth, hawkes, conformal and mode"
-                                                .to_string(),
-                                        ),
-                                    })
-                                }
-                            };
-                            if slot.replace(expr).is_some() {
-                                return Err(ParseError::Located {
-                                    line: 0,
-                                    column: 0,
-                                    position,
-                                    message: format!(".forecast() is given `{name}:` twice"),
-                                    hint: Some("give each argument once".to_string()),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(StreamOp::Forecast(ForecastSpec {
-                confidence,
-                horizon,
-                warmup,
-                max_depth,
-                hawkes,
-                conformal,
-                mode,
-            }))
-        }
+        Rule::forecast_op => Ok(StreamOp::Forecast),
         Rule::enrich_op => {
             let mut inner = pair.into_inner();
             let connector_name = inner.expect_next("connector name")?.as_str().to_string();

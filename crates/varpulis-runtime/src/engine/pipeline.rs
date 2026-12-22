@@ -208,7 +208,7 @@ fn insert_number_aggregates(seq_event: &mut Event, alias: &str, field: &str, val
 pub struct SkipFlags {
     /// Skip non-partitioned Window ops (used by join processing - JoinBuffer handles windowing)
     pub window: bool,
-    /// Skip the ops of a sequence: Sequence, TrendAggregate and Forecast
+    /// Skip the ops of a sequence: Sequence and TrendAggregate
     pub sequence: bool,
     /// Skip WhereClosure ops (used by post-window processing)
     pub where_closure: bool,
@@ -298,10 +298,8 @@ const fn should_skip_op(op: &RuntimeOp, flags: SkipFlags) -> bool {
             flags.all_windows
         }
 
-        // Sequence/TrendAggregate/Forecast skipping
-        RuntimeOp::Sequence(_) | RuntimeOp::TrendAggregate(_) | RuntimeOp::Forecast(_) => {
-            flags.sequence
-        }
+        // Sequence/TrendAggregate skipping
+        RuntimeOp::Sequence(_) | RuntimeOp::TrendAggregate(_) => flags.sequence,
 
         // WhereClosure skipping
         RuntimeOp::WhereClosure(_) => flags.where_closure,
@@ -648,8 +646,6 @@ fn execute_op_sync(
     sase_engine: &mut Option<crate::sase::SaseEngine>,
     hamlet_aggregator: &mut Option<crate::hamlet::HamletAggregator>,
     shared_hamlet_ref: &Option<Arc<std::sync::Mutex<crate::hamlet::HamletAggregator>>>,
-    pst_forecaster: &mut Option<crate::pst::PatternMarkovChain>,
-    last_raw_event: &Option<SharedEvent>,
     current_events: &mut Vec<SharedEvent>,
     emitted_events: &mut Vec<SharedEvent>,
     functions: &FxHashMap<String, UserFunction>,
@@ -1206,105 +1202,6 @@ fn execute_op_sync(
             }
         }
 
-        RuntimeOp::Forecast(config) => {
-            if let Some(ref mut pmc) = pst_forecaster {
-                let run_snapshots: Vec<varpulis_pst::RunSnapshot> =
-                    if let Some(ref sase) = sase_engine {
-                        sase.active_run_snapshots()
-                            .into_iter()
-                            .map(|r| varpulis_pst::RunSnapshot {
-                                current_state: r.current_state,
-                                started_at_ns: r.started_at_ns,
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-
-                let mut forecast_results = Vec::new();
-                let mut refused = false;
-                if let Some(ref raw) = last_raw_event {
-                    let event_type = raw.event_type.to_string();
-                    let event_ts = varpulis_core::time_range::nanos(raw.timestamp);
-
-                    if let Some(forecast) = pmc.process(&event_type, event_ts, &run_snapshots) {
-                        if forecast.probability >= config.confidence_threshold {
-                            let mut forecast_event = Event::new("ForecastResult");
-                            forecast_event
-                                .data
-                                .insert("stream".into(), Value::str(stream_name.as_ref()));
-                            forecast_event.data.insert(
-                                "forecast_probability".into(),
-                                Value::Float(forecast.probability),
-                            );
-                            // A wait past the 64-bit integers has no value:
-                            // `forecast_time` is left out, and not taken
-                            // from the event either.
-                            let time = varpulis_core::arith::whole(forecast.expected_time_ns);
-                            if let Some(ns) = time {
-                                forecast_event
-                                    .data
-                                    .insert("forecast_time".into(), Value::Int(ns));
-                            }
-                            forecast_event.data.insert(
-                                "forecast_state".into(),
-                                Value::Str(forecast.state_label.into()),
-                            );
-                            forecast_event.data.insert(
-                                "forecast_context_depth".into(),
-                                Value::Int(forecast.context_depth as i64),
-                            );
-                            forecast_event.data.insert(
-                                "active_runs".into(),
-                                Value::Int(forecast.active_runs as i64),
-                            );
-                            forecast_event.data.insert(
-                                "forecast_lower".into(),
-                                Value::Float(forecast.forecast_lower),
-                            );
-                            forecast_event.data.insert(
-                                "forecast_upper".into(),
-                                Value::Float(forecast.forecast_upper),
-                            );
-                            forecast_event.data.insert(
-                                "forecast_confidence".into(),
-                                Value::Float(forecast.forecast_confidence),
-                            );
-                            // Held until the input event is done, with the
-                            // fields it copies from the event it forecasts
-                            // on: past the bytes that input event has left,
-                            // it is not made, nothing goes on from here, and
-                            // it counts in `calls_cut`.
-                            if evaluator::hold_copy_into(&forecast_event, raw) {
-                                for (k, v) in &raw.data {
-                                    if !forecast_event.data.contains_key(k)
-                                        && (time.is_some() || &**k != "forecast_time")
-                                    {
-                                        forecast_event.data.insert(k.clone(), v.clone());
-                                    }
-                                }
-                                forecast_event.timestamp = raw.timestamp;
-                                forecast_results.push(Arc::new(forecast_event));
-                                // Counted in `values_left_out`, as an
-                                // `.emit()` field without a value.
-                                if time.is_none() {
-                                    evaluator::count_left_out(1);
-                                }
-                            } else {
-                                refused = true;
-                            }
-                        }
-                    }
-                }
-
-                if refused {
-                    current_events.clear();
-                } else if !forecast_results.is_empty() {
-                    *current_events = forecast_results;
-                }
-            }
-        }
-
         RuntimeOp::Pattern(config) => {
             // As a `.where()` decides: only `true` lets the events through.
             // A matcher with no true/false value (a name it does not bind, a
@@ -1378,14 +1275,8 @@ pub fn execute_pipeline_sync(
     functions: &FxHashMap<String, UserFunction>,
     unread: bool,
 ) -> Result<StreamProcessResult, super::error::EngineError> {
-    // Store the raw event for the Forecast op
-    if stream.pst_forecaster.is_some() {
-        stream.last_raw_event = initial_events.first().cloned();
-    }
-
     let mut current_events = initial_events;
     let mut emitted_events: Vec<SharedEvent> = Vec::new();
-    let has_forecast = stream.pst_forecaster.is_some();
     let mut filled_at = None;
 
     // Iterate operations starting from start_idx
@@ -1431,8 +1322,6 @@ pub fn execute_pipeline_sync(
             &mut stream.sase_engine,
             &mut stream.hamlet_aggregator,
             &stream.shared_hamlet_ref,
-            &mut stream.pst_forecaster,
-            &stream.last_raw_event,
             &mut current_events,
             &mut emitted_events,
             functions,
@@ -1444,8 +1333,7 @@ pub fn execute_pipeline_sync(
         stream.values_left_out += evaluator::values_left_out() - left_out;
         stream.statements_without_value += evaluator::statements_without_value() - statements;
 
-        // Don't exit early if the Forecast op hasn't run yet
-        if current_events.is_empty() && !(has_forecast && matches!(op, RuntimeOp::Sequence(_))) {
+        if current_events.is_empty() {
             return Ok(StreamProcessResult {
                 emitted_events,
                 output_events: vec![],

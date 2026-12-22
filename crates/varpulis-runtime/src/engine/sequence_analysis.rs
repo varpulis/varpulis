@@ -129,7 +129,6 @@ fn visit_op<'a>(op: &'a RuntimeOp, needs: &mut Needs<'a>) {
         | RuntimeOp::Sequence(_)
         | RuntimeOp::TrendAggregate(_)
         | RuntimeOp::Score(_)
-        | RuntimeOp::Forecast(_)
         | RuntimeOp::Alert(_) => {}
     }
 }

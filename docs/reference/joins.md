@@ -96,7 +96,9 @@ stream Slow = join(Order, Payment)
   `.emit()`, an `.aggregate()` of theirs included:
   `max(Payment.timestamp - Order.timestamp)`. After a `.select()`, an
   operator or a stream reads what the `.select()` gives, and a time only
-  where it names one: `.select(id: Order.id, at: Order.timestamp)`.
+  where it names one, `.select(id: Order.id, at: Order.timestamp)`: any
+  other name is refused when the program loads
+  ([E055](../language/syntax.md#the-names-an-event-holds)).
 - A side with no event, in an outer join, has no time:
   `Payment.timestamp is null` holds.
 - They are no fields of the result: an output carries one only where an
@@ -136,7 +138,7 @@ engine:
 | `left_join(A, B, C)`, or a `right_join` or a `full_join` of more than two | an outer join has two sources, the side it keeps and the other | join the third to the result, [below](#multi-source-joins) |
 | `join(A, B)` where `A` and `B` both read `Login` with no operator, or `join(Login, Login)` | each `Login` would be on both sides | a sequence, below |
 | `.aggregate()` on a join | no window gathers the matches: it would aggregate each one alone | read the join from a stream with a time window, [below](#aggregating-matches) |
-| `.partition_by()`, `.print()`, `.log()`, `.pattern()`, `.forecast()` on a join | a join runs `.where()`, `.select()`, `.emit()`, `.to()`, `.process()` and `.alert()` on each match | read the join from another stream |
+| `.partition_by()`, `.print()`, `.log()`, `.pattern()` on a join | a join runs `.where()`, `.select()`, `.emit()`, `.to()`, `.process()` and `.alert()` on each match | read the join from another stream |
 
 A `.watermark()` or an `.allowed_lateness()` on a source with no operator,
 `stream O = Order.watermark(out_of_order: 10s)`, is refused too (E024): the

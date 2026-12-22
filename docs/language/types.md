@@ -138,6 +138,9 @@ event OrderEvent extends BaseEvent:
     total: float
 ```
 
+An event has the fields of the one it extends, those of the one above it
+among them, wherever in the program each is declared.
+
 ### What one JSON event may hold
 
 An event read from JSON, by a host or in an event file, holds at most:
@@ -189,15 +192,22 @@ stream Result = Input
 
 ## Type Conversions
 
-```varpulis
-# Explicit conversions
-let i: int = int("42")
-let f: float = float(42)
-let s: str = str(3.14)
+`to_int`, `to_float` and `to_string` give a value in another type:
 
-# Parse with error handling
-let maybe_int: int? = try_int("not a number")  # null
+```vpl
+event Reading:
+    raw: str
+    count: int
+
+stream Typed = Reading
+    .emit(whole: to_int(raw), exact: to_float(count), text: to_string(count))
 ```
+
+A reading of `{ raw: "42", count: 7 }` gives `whole: 42`, `exact: 7.0` and
+`text: "7"`. A text that is no such number, as `"4 cm"`, or `"4.5"` for
+`to_int`, gives no value, and the `.emit()` leaves its field out: write
+`coalesce(to_int(raw), 0)` for a value in its place. See
+[Type Functions](builtins.md#type-functions-implemented).
 
 ## Type Aliases
 

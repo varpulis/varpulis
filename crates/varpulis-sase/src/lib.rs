@@ -69,8 +69,8 @@ pub use run::{OrFamily, Run};
 // ---------------------------------------------------------------------------
 use rustc_hash::FxHashMap;
 pub use types::{
-    CompareOp, EmissionMode, GlobalNegation, MatchResult, Predicate, RunSnapshot, SasePattern,
-    SaseStats, SelectionStrategy, SharedEvent, StackEntry, TimeSemantics, MAX_ENUMERATION_RESULTS,
+    CompareOp, EmissionMode, GlobalNegation, MatchResult, Predicate, SasePattern, SaseStats,
+    SelectionStrategy, SharedEvent, StackEntry, TimeSemantics, MAX_ENUMERATION_RESULTS,
     MAX_KLEENE_EVENTS,
 };
 use varpulis_core::{Event, Value};

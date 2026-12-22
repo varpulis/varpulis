@@ -101,7 +101,7 @@ have no meaning on a stream with no sequence, and are refused there (E020).
 | | Named pattern | Inline stream expression |
 |---|---|---|
 | Reuse across multiple streams | Yes | No |
-| Chaining `.emit()`, `.forecast()` | Via separate `stream = Pattern.emit(...)` | Inline |
+| Chaining `.emit()` | Via separate `stream = Pattern.emit(...)` | Inline |
 | Readability for complex logic | Good | Good for short pipelines |
 
 ---
@@ -297,6 +297,13 @@ stream X = Start -> all Reading as b -> End
 | `stddev(b.field)`, `median(b.field)`, `count_distinct(b.field)`, the percentiles, `ema(b.field, n)` | The window aggregate of that name over the captured Bs |
 
 **Note**: `b.field` (without `.LEN` or indexing) returns the **last** captured event's field. This is a Varpulis-specific ergonomic shortcut. To get a specific element, use `b[i].field`. To get a list, use `collect(b.field)`. `first()` and `last()` take the closure, not one of its fields: `first(b.field)` is refused (E046), write `first(b).field`.
+
+`b.LEN`, `b[0]`, `count(b)`, `first(b)`, `collect(b)` and `sum(b.field)`
+read the whole match, in an operator after the last step. The `where` of a
+step is judged on one event while the pattern still takes others, and so
+are a `.where()` written before a `->` and the `where` of a `.not()`: there
+`b.field` reads the last event `b` took, and the others are refused (E054).
+Write the condition in a `.where()` after the last step.
 
 > **Paper reference**: SASE+ (SIGMOD 2008) Query 3 uses `a.LEN` for sequence length and `a[a.LEN]` for the last element. Varpulis uses zero-indexing (`b[0]`, `b[b.LEN - 1]`) following common programming conventions.
 
@@ -949,11 +956,8 @@ version writes gives what the program that never stopped gives, under any
 budget: the same matches, in the same order, and the same counts, whether
 it was just compiled or went on past the snapshot. Under
 processing time (`VARPULIS_SASE_TIME=processing`), deadlines follow the wall
-clock, and a restore can give other matches. A snapshot does not keep the
-state of a `.forecast()`, and a restore leaves it as it is: in a newly
-compiled program, the forecast learns again from the events that follow, its
-warm-up first; in one that ran, it keeps what it learned.
-`VARPULIS_SASE_INDEX=1` forces the index, `0` disables it.
+clock, and a restore can give other matches. `VARPULIS_SASE_INDEX=1` forces
+the index, `0` disables it.
 
 ### Without Partitioning
 
@@ -1239,38 +1243,9 @@ See [Trend Aggregation Reference](../reference/trend-aggregation.md) and [Trend 
 
 ---
 
-## Pattern Forecasting
-
-Use `.forecast()` to predict whether a partially-matched pattern will complete, and when. This uses **Prediction Suffix Trees** (PST) combined with the SASE NFA to form a Pattern Markov Chain (PMC):
-
-```vpl
-stream FraudForecast = Transaction as t1
-    -> Transaction where amount > t1.amount * 5 as t2
-    -> Transaction where location != t1.location as t3
-    .within(5m)
-    .forecast(confidence: 0.7, horizon: 2m, warmup: 500)
-    .where(forecast_probability > 0.8)
-    .emit(
-        probability: forecast_probability,
-        expected_time: forecast_time
-    )
-```
-
-**Parameters**: `confidence` (min probability, default 0.5), `horizon` (forecast window), `warmup` (learning period, default 100), `max_depth` (PST depth, from 0 to 32, default 3)
-
-**Built-in variables** (available after `.forecast()`): `forecast_probability`, `forecast_time`, `forecast_state`, `forecast_context_depth`
-
-A forecast is worked out on each event the pattern reads, so a `.window()` or a `.pattern()` comes after `.forecast()`, and reads the forecasts; before it, it is refused (E094).
-
-The PST learns online from the event stream — no pre-training required. See [Forecasting Tutorial](../tutorials/forecasting-tutorial.md) and [Forecasting Architecture](../architecture/forecasting.md) for details.
-
----
-
 ## See Also
 
 - [Language Tutorial](../tutorials/language-tutorial.md) - VPL basics
 - [Windows & Aggregations](../reference/windows-aggregations.md) - Windowed pattern matching
 - [Trend Aggregation](../reference/trend-aggregation.md) - `.trend_aggregate()` reference
-- [Forecasting Tutorial](../tutorials/forecasting-tutorial.md) - PST-based pattern forecasting
-- [Forecasting Architecture](../architecture/forecasting.md) - PST/PMC design
 - [SIGMOD 2006 Paper](https://dl.acm.org/doi/10.1145/1142473.1142520) - Original SASE+ research

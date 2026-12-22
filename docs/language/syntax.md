@@ -109,7 +109,11 @@ A field the event carries under the same name does not change it. What binds
 the name closer wins: a sequence alias (`as a`), a lambda parameter, a
 block's own `let`; and `lower(x)` stays a call to `lower` even next to a
 `let lower`. A `var` is not visible to streams: its value can change, and a
-stream reads the event's field of that name instead.
+stream reads the event's field of that name instead. Nor is a `let` whose
+value is computed when the program loads, `let limit = to_int("5")`. The name
+of either is refused where the event [holds no such
+field](#the-names-an-event-holds) (E055), and warned about on an event from
+outside that is not declared with one (W055).
 
 A function's body, the branches of a `merge(...)` and every operator read
 it too: they read a field of that name before, which had no value. A
@@ -282,12 +286,11 @@ each one it skips because that value is not a number (a string, a bool,
 NaN); it skipped those without a word. An aggregate whose value is an
 operation without one (`count() / count_distinct(k)` over no `k`), or a
 float past the floats (`sum(x)` over two readings of 1e308, and
-`1.0 / sum(x)` with it), is left out of the result and counted. A
-forecast whose expected wait is past the 64-bit integers leaves
-`forecast_time` out, and counts it. After a sequence, in an `.emit()` or
-a `.where()`, `collect(b.x)` counts each event of `b` it leaves out of its
-list for want of `x`, and `sum(b.x)` and the other numeric aggregates of
-a closure each value they skip. It counts at each operator, so one event can count at several: a `.select()` field that a
+`1.0 / sum(x)` with it), is left out of the result and counted. After a
+sequence, in an `.emit()` or a `.where()`, `collect(b.x)` counts each
+event of `b` it leaves out of its list for want of `x`, and `sum(b.x)` and
+the other numeric aggregates of a closure each value they skip. It counts
+at each operator, so one event can count at several: a `.select()` field that a
 later `.emit()` reads again counts at both, and an event that several
 sliding windows hold counts at the aggregate of each. It counts in the
 stream whose operator evaluated the expression, whatever that operator
@@ -368,10 +371,7 @@ version writes: one written by an earlier version keeps some of these
 times to the millisecond. Under processing time
 (`VARPULIS_SASE_TIME=processing`), a deadline follows the wall clock,
 which goes on while the program is stopped, so a restore can give other
-matches. A snapshot does not keep the state of a `.forecast()`, and a
-restore leaves it as it is: in a newly compiled program, the forecast
-learns again from the events that follow, its warm-up first; in one that
-ran, it keeps what it learned.
+matches.
 
 A snapshot of v0.11.0 holds no deadline of a run and no clock. Each run
 it holds restores with a deadline of the time mode the program runs on.
@@ -616,6 +616,59 @@ When events of that type also come from outside, it waits for their clock
 as well, whether the type is `T`, a type a function emits or the stream's
 name.
 
+### The names an event holds
+
+An event from outside may carry any field, declared or not, so a read of any
+name loads. After an operator that gives names, the event holds those and no
+other:
+
+| After | The event holds |
+|---|---|
+| `.select(symbol, total: price * volume)` | `symbol` and `total` |
+| `.aggregate(n: count())` | `n`, and the key of `.partition_by()` |
+| `.emit(user: name)`, for the streams that read this one | `user` |
+| the last step of a sequence | the fields of each step under its alias (`a.x`), and the [match's own](builtins.md#sequence-pattern-built-in-variables-implemented) |
+
+Its `timestamp` is read everywhere. A read of another name has no value on
+any event, and is refused when the program loads (E055), with the names the
+event holds. So is a `.window()` or an `.aggregate()` by a key that a
+`.select()` before it leaves out: it would take no event.
+
+```vpl
+stream Failures = Login
+    .where(ok == false)
+    .emit(user: user, host: host)
+
+stream OnDatabase = Failures
+    .where(host == "db1")
+    .emit(user: user)
+```
+
+Without `host: host` in the `.emit()` of `Failures`, `OnDatabase` is
+refused: no event it reads has a `host`.
+
+An event of a `merge()` holds what its branch gives. A bare name is read of
+whichever branch gives it, and `Failed.reason` of the events that come from
+the branch `Failed`: it has no value on the others. A field that `Failed` does
+not give is refused. The events of a branch declared in the merge keep the
+name of what it reads: `Trade.price` for `stream Big = Trade .where(...)`.
+
+An alias alone, or the name of an event's type or of a stream, stands for the
+event, which is no value: `is_valid(o)`, `a == b`, `p is null` and
+`.emit(order: o)` are refused (E055). Give a function the fields it reads,
+compare a field of each, and after a sequence read an event whole as
+`first(p)`: `first(p) is null` holds when the step `p` took none. An event
+from outside may carry a field with the name of its alias: declare it to read
+it so.
+
+Where the names cannot be told, any is accepted: after a `.score()` or a
+`.process()`, in a join, and in the events of a type that an `event`
+declares. So are those of a stream whose name an `event` declares too:
+declare it when events of that name also come from outside. Those of a type
+that a function emits (`emit Note(...)`) and no `event` declares may come
+from outside as well, so a name that no function gives it loads, and
+`varpulis check` warns about it (W055).
+
 ### Stream with Projection
 
 ```varpulis
@@ -737,17 +790,31 @@ several cores, run several programs: in Vejas, each is a `detect` unit.
 
 ## Functions
 
-```varpulis
+```vpl
 fn calculate_total(price: float, quantity: int) -> float:
     return price * quantity
 
-fn is_valid_order(order: OrderEvent) -> bool:
-    return order.quantity > 0 and order.price > 0
+fn is_valid_order(price: float, quantity: int) -> bool:
+    return price > 0 and quantity > 0
 
-# Inline function (lambda)
-let double = x => x * 2
-let add = (a, b) => a + b
+stream ValidOrders = OrderEvent as o
+    .where(is_valid_order(o.price, o.quantity))
+    .emit(id: o.id, total: calculate_total(o.price, o.quantity))
 ```
+
+A function takes the fields it reads, each a parameter: an alias alone,
+`is_valid_order(o)`, [is no value](#the-names-an-event-holds). It is called by
+its name, with as many arguments as it has parameters:
+`calculate_total(price, 3)`. An argument may carry the name of the parameter
+at its place, `calculate_total(price: cost, quantity: 3)`: arguments are read
+in order. A built-in function is a method too, `name.upper()` for
+`upper(name)`; a function of the program is not. A call
+of a function that does not exist (E050), or with other arguments or other
+names than it takes (E051), an aggregate with nothing to compute from
+(E053), as in `.having(count() > 2)`, and the events of a step read in the
+condition of a step (E054), as in `-> Logout where count(t) > 2`, are
+refused when the program loads, in every expression of the program. See
+[How a Function Is Called](builtins.md#how-a-function-is-called).
 
 A function may call itself or another function, up to 256 calls deep, the
 same in every build; 64 in WebAssembly (the browser playground, wasm
@@ -764,7 +831,8 @@ JavaScript engine's stack, which wasm code cannot grow.
 
 ### A lambda's block
 
-A lambda's body is an expression, or a block in braces: `let` and `var`
+A lambda is written where it is used, `prices.map(p => p * 2)`: it has no
+name. Its body is an expression, or a block in braces: `let` and `var`
 declarations, then the expression that gives the lambda's value. The
 lambda runs each declaration, then the expression.
 
@@ -829,9 +897,9 @@ the WASM build names `Sorted` under `stream` and the type under
 `event_type`. A host gets the same types whether a stream reads them or
 not. The event keeps that type through the operators that pass events
 on, such as `.where()`, `.select()` and `.window()`, until an operator
-builds other events in its place: `.emit()`, `.aggregate()` and
-`.forecast()` give events under the stream's name, `.emit as T()` events
-of type `T`, and another `.process()` the types its own functions emit.
+builds other events in its place: `.emit()` and `.aggregate()` give
+events under the stream's name, `.emit as T()` events of type `T`, and
+another `.process()` the types its own functions emit.
 
 The load works out the types each stream's results carry. For a
 `.process()` stream, these are all the types an `emit` may make in a
@@ -911,18 +979,43 @@ of an expression without a value counts where the call's value goes:
 
 ### Loops
 
-```varpulis
-for item in items:
-    process(item)
+```vpl
+event Job:
+    steps: [float]
+    tries: int
 
-for i in 0..10:
-    print(i)
+# The seconds of the steps that fit in the limit.
+fn used(steps: [float], limit: float) -> float:
+    var seconds = 0.0
+    for step in steps:
+        if seconds + step > limit:
+            break
+        seconds := seconds + step
+    return seconds
 
-while condition:
-    do_something()
-    if should_stop:
-        break
+# A first try waits 10 seconds, a second 20, a third 30.
+fn waited(tries: int) -> int:
+    var seconds = 0
+    for n in 1..=tries:
+        seconds := seconds + 10 * n
+    return seconds
+
+# How many times to halve a time to come under a second.
+fn halvings(seconds: float) -> int:
+    var left = seconds
+    var count = 0
+    while left >= 1.0:
+        left := left / 2.0
+        count := count + 1
+    return count
+
+stream Report = Job
+    .select(used: used(steps, 60.0), tries: tries)
+    .emit(used: used, waited: waited(tries), halvings: halvings(used))
 ```
+
+A job of `steps: [20.0, 30.5, 40.0, 5.0]` and `tries: 3` gives `used: 50.5`,
+`waited: 60` and `halvings: 6`.
 
 `for` over a range (`0..n`, `0..=n`, `range(a, b)`) or over an integer `n`
 (0 to `n - 1`) counts through it without building a list. Each pass of a
@@ -1020,9 +1113,8 @@ until it is done, come off its bytes at their whole size, the values in
 their fields included. So do the copies of events the engine makes and
 holds until it is done: an event a stream passes on under its own name,
 the output's copy of an event that something else still holds, the copy
-a `.score()` adds its fields to, the event a
-`.forecast()` makes with the fields of the event it forecasts on, the copy
-of a late event a side output takes. Every event emitted counts once until
+a `.score()` adds its fields to, the copy of a late event a side output
+takes. Every event emitted counts once until
 the input event is done, even if a later operator drops it; the events of
 an evaluation that is cut are not emitted and do not count. An `emit`
 statement emits only in a `.process()` call: elsewhere it builds its event
@@ -1072,78 +1164,6 @@ which subscribes and publishes. See [Connectors](connectors.md) for the types,
 their parameters, and what the host reads. The `config mqtt { }` block is
 deprecated, and names no connector.
 
-## Pattern Forecasting
-
-Use `.forecast()` after a sequence pattern to predict completion probability:
-
-```varpulis
-# Zero-config — uses balanced defaults with adaptive warmup
-stream SimpleForecast = EventA as a -> EventB as b
-    .within(5m)
-    .forecast()
-    .where(forecast_confidence > 0.8)
-    .emit(prob: forecast_probability)
-
-# Fully configured
-stream FraudForecast = Transaction as t1
-    -> Transaction as t2 where t2.amount > t1.amount * 5
-    -> Transaction as t3 where t3.location != t1.location
-    .within(5m)
-    .forecast(mode: "accurate", confidence: 0.7)
-    .where(forecast_confidence > 0.8 and forecast_probability > 0.7)
-    .emit(
-        probability: forecast_probability,
-        stability: forecast_confidence,
-        expected_time: forecast_time,
-        state: forecast_state,
-        confidence_lower: forecast_lower,
-        confidence_upper: forecast_upper
-    )
-```
-
-### Forecast Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `mode` | `str` | `"balanced"` | Preset: `"fast"`, `"accurate"`, or `"balanced"` |
-| `confidence` | `float` | 0.5 | Minimum probability threshold to emit forecast |
-| `horizon` | `duration` | `within` duration | Forecast time window |
-| `warmup` | `int` | 100 | Min events before forecasting starts |
-| `max_depth` | `int` | 3 | PST context depth |
-| `hawkes` | `bool` | `true` | Enable Hawkes intensity modulation |
-| `conformal` | `bool` | `true` | Enable conformal prediction intervals |
-
-Each is read once, when the program loads. A value outside its type or its
-range is refused there: a `confidence` from 0 to 1, a `horizon` that is a
-duration above zero, a whole `warmup` from 0, a whole `max_depth` from 0
-to 32 (a depth of 0 reads no context: the forecast is how often each event
-comes next; the forecaster holds a context of that length, so a deeper one
-is refused), `true` or `false`, one of the three modes. So is a name `.forecast()` does not
-read, and one given twice. Each of these fell back to the mode's default,
-and an unknown name was dropped.
-
-Mode presets provide convenient defaults (explicit params override):
-
-| Mode | `warmup` | `max_depth` | `hawkes` | `conformal` | Adaptive warmup |
-|------|----------|-------------|----------|-------------|-----------------|
-| `"fast"` | 50 | 3 | off | off | off |
-| `"accurate"` | 200 | 5 | on | on | on |
-| `"balanced"` | 100 | 3 | on | on | on |
-
-### Forecast Built-in Variables
-
-Available in `.where()` and `.emit()` after `.forecast()`:
-
-| Variable | Type | Description |
-|----------|------|-------------|
-| `forecast_probability` | `float` | Pattern completion probability (0.0–1.0) |
-| `forecast_confidence` | `float` | Prediction stability (0.0–1.0) — high = converged |
-| `forecast_time` | `int` | Expected time to completion (nanoseconds); none for a wait past the 64-bit integers, more than 292 years |
-| `forecast_state` | `str` | Current NFA state label |
-| `forecast_context_depth` | `int` | PST context depth used for prediction |
-| `forecast_lower` | `float` | Lower bound of conformal prediction interval (0.0–1.0) |
-| `forecast_upper` | `float` | Upper bound of conformal prediction interval (0.0–1.0) |
-
 ## External Enrichment
 
 `.enrich()` names a lookup in an `http` connector: a key, the fields its
@@ -1162,7 +1182,9 @@ stream WetCities = Temperature
 ## Alert Notifications
 
 `.alert(message: "...")` logs a message for each event and passes the event
-on. `{field}` in the message is the event's field:
+on. `{field}` in the message is the event's field, and on the match of a
+sequence `{a_x}` the field `x` of the step `a`. A name that the event does not
+[hold](#the-names-an-event-holds) is refused (E055):
 
 ```varpulis
 stream FraudAlerts = Login as l -> LargeTransfer as t
@@ -1216,18 +1238,14 @@ does the message of an `.alert()`.
 
 Use `.to()` to route stream output to declared connectors:
 
-```varpulis
+```vpl
 connector AlertKafka = kafka (
     brokers: ["broker:9092"],
     topic: "alerts"
 )
 
-stream Alerts = DetectedPatterns
-    .emit(
-        alert_id: uuid(),
-        severity: "high",
-        timestamp: now()
-    )
+stream Alerts = Detection
+    .emit(severity: "high", host: host, detected_at: timestamp)
     .to(AlertKafka)
 ```
 

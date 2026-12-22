@@ -38,7 +38,7 @@ stream OrderReceived = Order
 
 stream OrderPaymentMatch = Order as order
     -> Payment where order_id == order.id as payment
-    .print("Payment matched for order:", order_id, "amount:", amount)
+    .print("Payment matched for order:", order.id, "amount:", payment.amount)
     .log(level: "info", message: "Payment matched successfully")
     .within(5m)
     .emit(
@@ -71,7 +71,7 @@ stream UnpaidOrders = Order as order
     -> Payment where order_id == order.id
     .within(10m)
     .not(Payment where order_id == order.id)
-    .print("Order unpaid after timeout:", id)
+    .print("Order unpaid after timeout:", order.id)
     .log(level: "error", message: "Payment timeout - escalating")
     .emit(
         status: "payment_timeout",

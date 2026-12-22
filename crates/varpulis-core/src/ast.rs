@@ -327,18 +327,6 @@ impl StreamOp {
             Self::TrendAggregate(items) => {
                 items.iter().filter_map(|item| item.arg.as_ref()).collect()
             }
-            Self::Forecast(spec) => [
-                &spec.confidence,
-                &spec.horizon,
-                &spec.warmup,
-                &spec.max_depth,
-                &spec.hawkes,
-                &spec.conformal,
-                &spec.mode,
-            ]
-            .into_iter()
-            .filter_map(Option::as_ref)
-            .collect(),
             Self::Enrich(spec) => {
                 let mut out = vec![&*spec.key_expr];
                 out.extend(
@@ -355,6 +343,7 @@ impl StreamOp {
             | Self::First
             | Self::Context(_)
             | Self::Score(_)
+            | Self::Forecast
             | Self::SelectionMode(_)
             | Self::EmissionMode(_) => Vec::new(),
         }
@@ -417,18 +406,6 @@ impl StreamOp {
                 .iter_mut()
                 .filter_map(|item| item.arg.as_mut())
                 .collect(),
-            Self::Forecast(spec) => [
-                &mut spec.confidence,
-                &mut spec.horizon,
-                &mut spec.warmup,
-                &mut spec.max_depth,
-                &mut spec.hawkes,
-                &mut spec.conformal,
-                &mut spec.mode,
-            ]
-            .into_iter()
-            .filter_map(Option::as_mut)
-            .collect(),
             Self::Enrich(spec) => {
                 let mut out = vec![&mut *spec.key_expr];
                 out.extend(
@@ -445,6 +422,7 @@ impl StreamOp {
             | Self::First
             | Self::Context(_)
             | Self::Score(_)
+            | Self::Forecast
             | Self::SelectionMode(_)
             | Self::EmissionMode(_) => Vec::new(),
         }
@@ -484,6 +462,15 @@ pub enum MonotonicOp {
     Increasing(String),
     /// .decreasing(field) — each value < previous
     Decreasing(String),
+}
+
+impl MonotonicOp {
+    /// The field whose values rise or fall.
+    pub(crate) fn field(&self) -> &str {
+        match self {
+            Self::Increasing(field) | Self::Decreasing(field) => field,
+        }
+    }
 }
 
 /// Stream source
@@ -692,8 +679,9 @@ pub enum StreamOp {
     TrendAggregate(Vec<TrendAggItem>),
     /// ONNX model scoring: `.score(model: "path.onnx", inputs: [...], outputs: [...])`
     Score(ScoreSpec),
-    /// PST-based pattern forecasting: `.forecast(confidence: 0.7, horizon: 2m, warmup: 500, max_depth: 5)`
-    Forecast(ForecastSpec),
+    /// `.forecast(...)`, which the engine refuses at load (E090) until it is
+    /// rewritten. Its arguments are read past, whatever they are.
+    Forecast,
     /// External connector enrichment: `.enrich(WeatherAPI, key: t.city, fields: [forecast, humidity], cache_ttl: 5m)`
     Enrich(EnrichSpec),
     /// Alert notification: `.alert(webhook: "https://...", message: "Alert: {field}")`
@@ -772,25 +760,6 @@ pub struct ScoreSpec {
 
 const fn default_batch_size() -> usize {
     1
-}
-
-/// Specification for PST-based pattern forecasting
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ForecastSpec {
-    /// Minimum probability to emit forecast (default 0.5)
-    pub confidence: Option<Expr>,
-    /// Forecast time horizon (default = within duration)
-    pub horizon: Option<Expr>,
-    /// Events before forecasting starts (default 100)
-    pub warmup: Option<Expr>,
-    /// Maximum PST context depth (default 5)
-    pub max_depth: Option<Expr>,
-    /// Enable Hawkes intensity modulation (default true)
-    pub hawkes: Option<Expr>,
-    /// Enable conformal prediction intervals (default true)
-    pub conformal: Option<Expr>,
-    /// Preset mode: "fast", "accurate", or "balanced" (default "balanced")
-    pub mode: Option<Expr>,
 }
 
 /// Specification for external connector enrichment
@@ -1093,6 +1062,71 @@ impl Expr {
             Self::Range { start, end, .. } => start.mentions_name(name) || end.mentions_name(name),
             Self::Block { stmts, result } => {
                 stmts.iter().any(|(_, _, e, _)| e.mentions_name(name)) || result.mentions_name(name)
+            }
+        }
+    }
+
+    /// Calls `f` with each expression this one holds directly: a call's
+    /// function, then its arguments, a lambda's body, the values of a
+    /// block, then its result.
+    pub(crate) fn each_child<'e>(&'e self, f: &mut dyn FnMut(&'e Self)) {
+        match self {
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(_)
+            | Self::Str(_)
+            | Self::Duration(_)
+            | Self::Timestamp(_)
+            | Self::Ident(_) => {}
+            Self::Array(items) => items.iter().for_each(f),
+            Self::Map(entries) => entries.iter().for_each(|(_, value)| f(value)),
+            Self::Binary { left, right, .. } => {
+                f(left);
+                f(right);
+            }
+            Self::Unary { expr, .. }
+            | Self::Member { expr, .. }
+            | Self::OptionalMember { expr, .. } => f(expr),
+            Self::Index { expr, index } => {
+                f(expr);
+                f(index);
+            }
+            Self::Slice { expr, start, end } => {
+                f(expr);
+                for bound in [start, end].into_iter().flatten() {
+                    f(bound);
+                }
+            }
+            Self::Call { func, args } => {
+                f(func);
+                for Arg::Positional(arg) | Arg::Named(_, arg) in args {
+                    f(arg);
+                }
+            }
+            Self::Lambda { body, .. } => f(body),
+            Self::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                f(cond);
+                f(then_branch);
+                f(else_branch);
+            }
+            Self::Coalesce { expr, default } => {
+                f(expr);
+                f(default);
+            }
+            Self::Range { start, end, .. } => {
+                f(start);
+                f(end);
+            }
+            Self::Block { stmts, result } => {
+                for (_, _, value, _) in stmts {
+                    f(value);
+                }
+                f(result);
             }
         }
     }

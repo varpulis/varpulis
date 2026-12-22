@@ -6,6 +6,35 @@ This document lists all built-in functions in VPL. Functions are marked as:
 
 ---
 
+## How a Function Is Called
+
+A call names a built-in function or a function of the program, and gives it
+its arguments in order. A built-in is a method too: `x.f(y)` is `f(x, y)`.
+`filter` and `map` are methods only, of a list, and take a lambda. A
+function of the program is called by its name.
+
+A call without a value makes a `.where()` drop its event and an `.emit()`
+leave its field out, so a call that can have none is refused when the
+program loads, wherever it is written: in an operator, the `where` of a
+step, a branch of a `merge()`, the argument of an aggregate, a lambda, a
+function's body.
+
+| Refused | Why | Written instead |
+|---|---|---|
+| `to_lower(name)`, `name.to_lower()` | No such function (E050); the message gives the nearest name | `lower(name)`, `name.lower()` |
+| `x.double()`, `double` a function of the program | No such method (E050) | `double(x)` |
+| `filter(xs, x => x > 2)` | `filter` and `map` are methods (E050) | `xs.filter(x => x > 2)` |
+| `round(x, 1, 2)`, `substring(s)` | Other arguments than the function reads (E051), the value before the dot of a method among them | `round(x, 1)`, `substring(s, 0)` |
+| `round(x, decimals: 2)` | A built-in reads no name (E051) | `round(x, 2)` |
+| `area(h: x, w: 3)` for `fn area(w, h)` | A function of the program reads its arguments in order, and each that is named has the name of the parameter at its place (E051) | `area(w: 3, h: x)`, `area(3, x)` |
+| `xs.filter(y > 2)` | `.filter()` and `.map()` take one lambda (E051) | `xs.filter(x => x > 2)` |
+| `a.upper()`, `a.len()` for `A as a` | The alias of the source is the event, and a method is called on a value (E051; E053 for a function of lists) | `a.name.upper()`, `a.items.len()` |
+| `regex_match(s, '(?=a)')` | The pattern does not compile (E052, [below](#regular-expressions)) | |
+| `.having(count() > 2)` | An aggregate outside an `.aggregate()` (E053, [below](#aggregates-outside-an-aggregate)) | `.aggregate(n: count()).having(n > 2)` |
+| `-> B where count(a) > 2` | The events of a step, read in the condition of a step (E054, [below](#kleene-aggregate-functions-implemented)) | `.where(count(a) > 2)` after the last step |
+
+---
+
 ## Aggregation Functions (Implemented)
 
 These functions work within `.aggregate()` blocks on windowed streams.
@@ -42,6 +71,41 @@ aggregates and numbers with `+`, `-`, `*` and `/`:
 Anything else in an `.aggregate()` field (another function, `%`, a
 comparison, a bare field) is refused when the program loads, with the name
 of the field.
+
+The argument of an aggregate is an expression, computed on each event of
+the window: `sum(price * volume)`, `avg(round(x, 1))`. An aggregate in it
+takes a list that the event carries, `sum(avg(readings))`; one that has
+nothing to compute from there, `max(x - avg(x))` or `sum(count())`, is
+refused (E053). Combine aggregates outside their arguments:
+`max(x) - avg(x)`.
+
+### Aggregates outside an `.aggregate()`
+
+A `.where()`, a `.having()`, a `.select()` or an `.emit()` reads one event,
+or one result of the window. There, `count`, `sum`, `avg`, `min`, `max`,
+`first` and `last` take a list, or a step's alias after a sequence, and the
+other aggregates a field of a step's alias only
+([below](#kleene-aggregate-functions-implemented)). A call with neither is
+refused when the program loads (E053): `.having(count() > 2)`,
+`.where(stddev(latency) > 1)`, `.emit(users: count_distinct(user))`,
+`.where(latency > avg(latency))`, or `sum(latency)` of a field the event
+declares as `float`. Name the aggregate in the `.aggregate()`, and read the
+name:
+
+```vpl
+stream Busy = Login
+    .partition_by(user)
+    .window(1m)
+    .aggregate(logins: count())
+    .having(logins > 2)
+    .emit(user: user, logins: logins)
+```
+
+A field that no declaration types may hold a list, so `sum(latency)` of it
+loads, and has a value for the events where it does. A list named as the
+alias of the event, or as its type, is read once it is declared: without
+`event Order: items: [str]`, `count(items)` in `stream S = Order as items`
+is of the event, and refused.
 
 ### Aggregation Example
 
@@ -299,7 +363,7 @@ passed to a function is `null` in its own position.
 These variables are available in `.where()` and `.emit()` after a sequence pattern match (`->` or `all` Kleene).
 They are the match's own fields: an event's field is read through its step's
 alias (`s.user_id`). A bare name the match does not carry, `.where(x > 1)`,
-has no value, and `varpulis check` warns about it (W034).
+has no value, and is refused when the program loads (E055).
 
 | Variable | Type | Description |
 |----------|------|-------------|
@@ -346,6 +410,50 @@ where it holds something else (a string, NaN) is skipped and counted in
 the last row had no value, and the `.emit()` left their field out.
 `collect(alias.field)` counts each event it leaves out of its list for want
 of the field.
+
+They take the alias or one field of it. The others below have no value,
+and are refused when the program loads (E053):
+
+| Refused | Written instead |
+|---|---|
+| `sum(t.price * t.volume)` | `sum(collect(t).map(e => e.price * e.volume))` |
+| `sum(coalesce(t.amount, 0))` | `sum(collect(t).map(e => coalesce(e.amount, 0)))` |
+| `sum(t?.amount)`, `sum(t[0].amount)` | `sum(t.amount)`, of the events that have the field |
+| `count(t.amount)`, `len(t)`, `t.count()` | `count(t)`, or `t.LEN` |
+| `t.map(e => e.amount)`, `sort(t)` | `collect(t).map(e => e.amount)`, `sort(collect(t.amount))` |
+| `t.amount.stddev()` | `stddev(t.amount)` |
+
+`t.x` is the field of the last event `t` took. Where that field holds a
+list, declare it (`event transfer: tags: [str]`): `count(t.tags)` is then
+its length, as `len(t.tags)` is, and `sum(t[0].sizes)` the sum of the list
+the first event holds, as `t[0].sizes.sum()` is without the declaration.
+
+These functions read a whole match, in an operator after the last step. The
+`where` of a step is judged on one event while the pattern still takes
+others, and so are a `.where()` before a `->` and the `where` of a
+`.not()`: they read `t.amount`, of the last event the alias took, and
+`count(t)`, `t.LEN`, `t[0]`, `first(t)`, `collect(t)` or `sum(t.amount)` is
+refused there (E054). Write the condition in a `.where()` after the last
+step:
+
+```vpl
+stream ManyTransfers = login as l
+    -> all transfer as t
+    -> logout as o
+    .within(10m)
+    .longest()
+    .where(count(t) >= 3)
+    .emit(user: l.user_id, transfers: count(t))
+```
+
+A stream that reads the matches of another by its name reads `count(t)`,
+`t.LEN` and `first(t).amount` as well. The numbers of a field and the list
+of the events are the pattern's stream's to read, in a `.where()`, a
+`.select()`, an `.emit()`, a `.print()` or a `.process()`. Name them there,
+`.select(total: sum(t.amount))`, for its `.log()`, its `.alert()`, the
+argument of an aggregate and other streams, which read the name. In another
+stream, `sum(t.sizes)` and `first(t.sizes)` are of the list the last event
+holds, when the event declares it.
 
 A float is finite here too: `sum(t.amount)` of two amounts of 1.0e308, or
 `stddev(t.amount)` of 1.0e200 and -1.0e200, has no value. The `.emit()`
@@ -400,77 +508,6 @@ stamped at or before it (the operands of an `and` that starts the pattern
 come in any order). One stamped after the run's last event still cancels
 the run if it arrives before that event (see
 [Sequence](../guides/sase-patterns.md#sequence)).
-
----
-
-## Forecast Built-in Variables (Implemented)
-
-These variables are available in streams that use the `.forecast()` operator after a sequence pattern. They are populated by the PST-based pattern forecasting engine.
-
-| Variable | Type | Description |
-|----------|------|-------------|
-| `forecast_probability` | `float` | Pattern completion probability (0.0–1.0) |
-| `forecast_confidence` | `float` | Prediction stability (0.0–1.0) — high values mean the model has converged |
-| `forecast_time` | `int` | Expected time to completion (nanoseconds); none for a wait past the 64-bit integers, more than 292 years |
-| `forecast_state` | `str` | Current NFA state label |
-| `forecast_context_depth` | `int` | PST context depth used for prediction |
-| `forecast_lower` | `float` | Lower bound of conformal prediction interval (0.0–1.0) |
-| `forecast_upper` | `float` | Upper bound of conformal prediction interval (0.0–1.0) |
-
-The `forecast_confidence` variable measures how stable the prediction is. It is computed from the coefficient of variation (CV) over a sliding window of the last 20 predictions. A value of 1.0 means predictions are perfectly stable; a value near 0.0 means the model is still learning. Use `.where(forecast_confidence > 0.8)` to filter out unstable early predictions.
-
-The `forecast_lower` and `forecast_upper` variables provide calibrated 90%-coverage prediction intervals via conformal prediction. Before sufficient calibration data is available, the interval defaults to `[0.0, 1.0]` (maximum uncertainty). As the engine observes forecast outcomes (pattern completions and expirations), the interval narrows automatically. Conformal intervals can be disabled per-pipeline with `conformal: false` — in that case, `forecast_lower` is always `0.0` and `forecast_upper` is always `1.0`.
-
-The `forecast_probability` is modulated by Hawkes process intensity tracking when enabled. When events needed for the next NFA transition arrive in a temporal burst, the probability is boosted proportionally (up to 5x). During normal event rates, the boost factor is ~1.0. Hawkes modulation can be disabled per-pipeline with `hawkes: false` for latency-sensitive workloads. The Hawkes process uses EMA-based parameter estimation, adapting to regime changes in ~20-40 events.
-
-### Forecast Modes
-
-The `.forecast()` operator supports preset modes for common use cases:
-
-| Mode | `warmup` | `max_depth` | `hawkes` | `conformal` | Adaptive warmup |
-|------|----------|-------------|----------|-------------|-----------------|
-| `"fast"` | 50 | 3 | off | off | off |
-| `"accurate"` | 200 | 5 | on | on | on |
-| `"balanced"` (default) | 100 | 3 | on | on | on |
-
-Modes provide defaults that can be overridden by explicit parameters:
-
-```varpulis
-# Zero-config — uses balanced defaults with adaptive warmup
-.forecast()
-
-# Fast mode — no Hawkes overhead, no conformal
-.forecast(mode: "fast")
-
-# Accurate mode with custom confidence
-.forecast(mode: "accurate", confidence: 0.8)
-
-# Fast mode but keep conformal intervals
-.forecast(mode: "fast", conformal: true)
-```
-
-When `warmup` is not explicitly set, adaptive warmup is enabled (for balanced/accurate modes). It extends the warmup beyond the minimum event count until predictions stabilize, then starts emitting.
-
-### Forecast Example
-
-```varpulis
-stream FraudForecast = Transaction as t1
-    -> Transaction as t2 where t2.amount > t1.amount * 5
-    -> Transaction as t3 where t3.location != t1.location
-    .within(5m)
-    .forecast(mode: "accurate")
-    .where(forecast_confidence > 0.8 and forecast_probability > 0.7)
-    .emit(
-        probability: forecast_probability,
-        stability: forecast_confidence,
-        expected_time: forecast_time,
-        state: forecast_state,
-        confidence_lower: forecast_lower,
-        confidence_upper: forecast_upper
-    )
-```
-
-See [Forecasting Tutorial](../tutorials/forecasting-tutorial.md) and [Forecasting Architecture](../architecture/forecasting.md) for details.
 
 ---
 

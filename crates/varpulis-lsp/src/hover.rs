@@ -389,33 +389,11 @@ stream BigTransfers = Transfer
     ),
     (
         "forecast",
-        r#"## .forecast()
+        r"## .forecast()
 
-Predicts whether a sequence under way will complete, and when. It follows a sequence.
+Not available: the engine refuses it at load (E090) until it is rewritten.
 
-**Parameters** (a value the engine cannot read is refused when the program loads):
-- `mode`: `"fast"`, `"balanced"` (default) or `"accurate"`
-- `confidence`: the least probability to emit, from 0 to 1 (default 0.5)
-- `horizon`: a duration (default: the sequence's `.within()`)
-- `warmup`: events before forecasting starts (default 100)
-- `max_depth`: context depth, from 0, which reads no context, to 32 (default 3)
-- `hawkes`, `conformal`: `true` or `false` (default `true`)
-
-**Modes:**
-- `"fast"`: hawkes and conformal off, warmup 50, max_depth 3
-- `"accurate"`: hawkes and conformal on, warmup 200, max_depth 5
-- `"balanced"`: hawkes and conformal on, warmup 100, max_depth 3
-
-**Variables** (after `.forecast()`): `forecast_probability`, `forecast_confidence`, `forecast_time`, `forecast_state`, `forecast_context_depth`, `forecast_lower`, `forecast_upper`
-
-```vpl
-stream Rising = Reading as e1
-    -> Reading where value > e1.value as e2
-    .within(5m)
-    .forecast(mode: "accurate")
-    .where(forecast_confidence > 0.8)
-    .emit(probability: forecast_probability, eta: forecast_time)
-```"#,
+To be warned before a sequence ends, write a stream on its first steps: `A as a -> B as b` warns before the `C` of `A as a -> B as b -> C as c`.",
     ),
     (
         "enrich",
@@ -852,63 +830,6 @@ stream Takeover = Login as login
     .within(30m)
     .emit(user: login.user_id, at: pc.ts)
 ```",
-    ),
-    // Forecast variables
-    (
-        "forecast_probability",
-        r"## forecast_probability
-
-**Type:** `float` (0 to 1)
-
-The probability that the sequence under way completes. Set by `.forecast()`.",
-    ),
-    (
-        "forecast_confidence",
-        r"## forecast_confidence
-
-**Type:** `float` (0 to 1)
-
-How stable the prediction is: higher values mean more reliable predictions. Set by `.forecast()`.",
-    ),
-    (
-        "forecast_time",
-        r"## forecast_time
-
-**Type:** `int` (nanoseconds)
-
-The expected time until the sequence completes. Set by `.forecast()`.",
-    ),
-    (
-        "forecast_state",
-        r"## forecast_state
-
-**Type:** `str`
-
-The label of the sequence's current state. Set by `.forecast()`.",
-    ),
-    (
-        "forecast_context_depth",
-        r"## forecast_context_depth
-
-**Type:** `int`
-
-The context depth the prediction used. Set by `.forecast()`.",
-    ),
-    (
-        "forecast_lower",
-        r"## forecast_lower
-
-**Type:** `float` (0 to 1)
-
-The lower bound of the prediction interval, with `.forecast(conformal: true)`.",
-    ),
-    (
-        "forecast_upper",
-        r"## forecast_upper
-
-**Type:** `float` (0 to 1)
-
-The upper bound of the prediction interval, with `.forecast(conformal: true)`.",
     ),
     // Enrich variables
     (

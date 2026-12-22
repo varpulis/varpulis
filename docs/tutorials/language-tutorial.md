@@ -162,7 +162,8 @@ stream Alerts = TemperatureReading
 A top-level `let` or `const` whose value is a literal is what a stream reads
 under that name, even when an event carries a field called `threshold`. A
 `var` is not visible to streams: its value can change, so
-`.where(temperature > counter)` reads the event's `counter` field.
+`.where(temperature > counter)` reads the event's `counter` field, and
+`varpulis check` warns about it (W055) unless the event is declared with one.
 
 ### Comments
 

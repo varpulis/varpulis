@@ -27,6 +27,40 @@ MACD { symbol: "AAPL", macd_line: 2.0 }
 Enriched { order_id: "o1" }
 Enriched { order_id: "o1", paid: 25.0 }
 
+example: stream Busy = Login
+says: Aggregates outside an `.aggregate()`: "Name the aggregate in the
+  `.aggregate()`, and read the name". `count()` is the logins of one user in
+  a minute, `logins > 2` three or more; `.partition_by(user)`: one window per
+  user, whose result carries `user`. Ann logs in 3 times in the first minute
+  and once in the second, Bob twice.
+events:
+@0s Login { user: "ann" }
+@10s Login { user: "bob" }
+@20s Login { user: "ann" }
+@30s Login { user: "bob" }
+@40s Login { user: "ann" }
+@90s Login { user: "ann" }
+expect:
+Busy { user: "ann", logins: 3 }
+
+example: stream ManyTransfers = login as l
+says: Kleene Aggregate Functions: "Write the condition in a `.where()` after
+  the last step"; `count(alias)` "Number of events matched by alias". Under
+  `.longest()`, one match when `logout` comes, with every transfer between.
+  The first session has 3 transfers, the second 2.
+events:
+@0s login { user_id: "ann" }
+@1s transfer { amount: 10 }
+@2s transfer { amount: 20 }
+@3s transfer { amount: 30 }
+@4s logout { }
+@20m login { user_id: "bob" }
+@1201s transfer { amount: 40 }
+@1202s transfer { amount: 50 }
+@1203s logout { }
+expect:
+ManyTransfers { user: "ann", transfers: 3 }
+
 example: stream EncodedPowershell = SysmonProcessCreate
 says: Regular expressions: "`regex_match(s, pattern)` searches `s` for
   `pattern` and is true on the first match"; "`(?i)` ignores case"; the

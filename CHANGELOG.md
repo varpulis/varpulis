@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): `.forecast()` is refused until it is rewritten
+
+`varpulis check`, `varpulis simulate` and every load refuse `.forecast()` at
+its line (E090), whatever its arguments. To be warned before a pattern ends,
+write a stream on its first steps: this one warns before the transfer of
+`Login as l -> PasswordChange as p -> Transfer as t`.
+
+```vpl
+stream Warning = Login as l
+    -> PasswordChange where user_id == l.user_id as p
+    .within(30m)
+    .emit(user_id: l.user_id)
+```
+
+Varpulis 0.11.0 and older load it. A forecast there counts the types of the
+events and not the conditions of the steps: do not act on one.
+
+A user of the crates changes this: the crate `varpulis-pst` is gone, and with
+it `varpulis_runtime::pst`, `ast::ForecastSpec` and
+`validate::builtins::FORECAST_BUILTIN_VARS` of `varpulis-core`, and
+`RunSnapshot` and `SaseEngine::active_run_snapshots` of `varpulis-sase`.
+`ast::StreamOp::Forecast` and `plan::LogicalOp::Forecast` hold no arguments.
+
 ### Removed (breaking): the columnar path, and what nothing calls
 
 No result changes. A user of the crates changes this:
@@ -44,11 +67,14 @@ No result changes. A user of the crates changes this:
   `varpulis-core` (`varpulis-simd`); `get_node_from_ref`,
   `try_get_node_from_ref` and `try_get_node` (`varpulis-zdd`).
 
-### Removed: the comparison pages
+### Removed: the comparisons with other engines
 
 `docs/comparisons/` is gone. Its pages compared other products with a platform
 this repository no longer holds
-([ADR-008](docs/adr/008-engine-only-platform-retired.md)).
+([ADR-008](docs/adr/008-engine-only-platform-retired.md)). So are the
+comparison tables of `docs/spec/overview.md`, and the suites that timed another
+engine beside this one: `benchmarks/{arroyo,eventflux,flink,proton}-comparison`
+and the bench `eventflux_comparison` of `varpulis-runtime`.
 
 ### Changed (breaking): a declaration loop keeps its body, and what bounds a parse is counted
 
@@ -433,9 +459,10 @@ at load, with the line, the construct as written and what is accepted.
 - An event type read as `A.x` in an operator after the last step:
   `.where(A.x > 1)` never passed and `.emit(ax: A.x)` emitted no `ax`. The
   match carries no field of its own, so it reads a step through its
-  alias. E039. In `.trend_aggregate()`, `sum_trends(Reading.value)` reads
-  the `Reading` events and is accepted. Any other name there (`q.x`, no
-  step is `q`) is warned about (W034).
+  alias. E039, in a lambda too, `xs.filter(x => x > A.v)`, here and in a
+  step's `where`. In `.trend_aggregate()`, `sum_trends(Reading.value)`
+  reads the `Reading` events and is accepted. Any other name there (`q.x`,
+  no step is `q`) is refused too (E055, below).
 - A named pattern read other than as the whole source of a stream:
   `P -> C`, `P as p`, `A -> P`, `merge(P, C)`, a pattern inside another.
   It was taken as an event type that never comes. E041. So is a sequence
@@ -516,15 +543,6 @@ at load, with the line, the construct as written and what is accepted.
   the engine holds, and an offset `+05:30` was five hours. A parse error,
   with the literal and why, and the bounds when it is out of them. A time
   with no `Z` and no offset is UTC, as it was.
-- A `.forecast()` argument the engine cannot read: a `confidence` that is
-  not a number from 0 to 1, a `horizon` that is not a duration above zero,
-  a `warmup` or a `max_depth` that is not a whole number from 0 (a depth
-  of 0 reads no context, a model of order zero, which the engine runs; a
-  depth above 32 is in the next section),
-  a `hawkes` or a `conformal` that is not `true` or `false`, a `mode` that
-  is not `"fast"`, `"balanced"` or `"accurate"` (E061, E081). Each fell
-  back to the mode's default. A name `.forecast()` does not read was
-  dropped, and one given twice kept the last value: a parse error now.
 - `.enrich()`'s `timeout` and `cache_ttl` are durations read at load (E061);
   a timeout that was not a duration literal was 5 seconds, and such a
   time to live turned the cache off. A timeout of zero (E081) and an
@@ -565,9 +583,6 @@ at load, with the line, the construct as written and what is accepted.
 - An `.aggregate()` with no `.window()` before it in its stream, which has no
   window to be over: write it after the window, or add one. E093, which
   takes the place of the warning W001.
-- A `.forecast()` after a `.window()` or a `.pattern()`: it forecasts on each
-  event its pattern reads, not on those of a window. E094: write it before
-  them.
 - Two output fields of one list with one name: `.emit(y: x, y: 7)` gave
   `y` 7. E049, with the place of both.
 
@@ -576,16 +591,68 @@ at load, with the line, the construct as written and what is accepted.
   `.aggregate()`, and in `.emit()` a name between backticks as a bare
   one. `event_type:` is not refused: it sets the type the output is
   published with (below, "an output names its `event_type` once").
+- A call of a function that does not exist (E050), and a `regex_match`
+  pattern that does not compile (E052), in every expression of a program:
+  a method too (`name.to_lower()`), and in `.print()`, `.process()`, a step
+  of `sequence(...)`, a branch of `merge()`, the argument of an aggregate
+  and a function's body. A function of the program is no method: write
+  `f(x)` for `x.f()`.
+- A built-in called with other arguments than it reads (E051), the value
+  before the dot of a method among them: `round(x, 1, 2)`, `substring(s)`,
+  a named one, `round(x, decimals: 2)`, and `.filter()` or `.map()` without
+  a lambda. In a call of a function of the program, `fn area(w, h)`, each
+  argument may carry the name of the parameter at its place,
+  `area(w: x, h: 3)`, wherever the call is written; another name, or
+  `area(h: 3, w: x)`, is refused.
+- An aggregate with nothing to compute from (E053): outside an
+  `.aggregate()`, `.having(count() > 2)`, `.where(stddev(v) > 1)`,
+  `.emit(n: count_distinct(user))` or `sum(v)` of a field declared as a
+  number; in the argument of another aggregate, `max(v - avg(v))`; over the
+  alias of a step, `sum(b.x * 2)`, `sum(coalesce(b.x, 0))`, `sum(b[0].x)`,
+  `count(b.x)` or `len(b)`. Name the aggregate in the `.aggregate()` and
+  read the name, `.aggregate(n: count()).having(n > 2)`; over a step, write
+  `sum(collect(b).map(e => e.x * 2))`, `sum(b.x)` and `count(b)`. Where
+  `b.x` is a list, declare the field so: `count(b.x)` is then its length,
+  and in a stream that reads the matches by their name `sum(b.x)` its sum.
+  Declare it too when it is named as its event or the event's alias.
+- A method of the alias of the source, `a.len()` (E053) or `a.upper()`
+  (E051) for `A as a`: the alias is the event, and a method is called on a
+  field of it, `a.items.len()`.
+- The events of a step read in the condition of a step (E054): `count(f)`,
+  `f.LEN`, `first(f).x`, `f[0].x` or `sum(f.x)` in the `where` of a step, of
+  a named pattern's step or of a `.not()`, or in a `.where()` before a `->`.
+  They are known once the match is whole: write the condition in a
+  `.where()` after the last step.
+- A name that nothing gives (E055), with the names the event holds: after a
+  `.select()`, an `.aggregate()` or an `.emit()`, in the stream and in the
+  streams and steps that read it, `.having(total > 3)` after
+  `.aggregate(n: count())`; after a sequence, a bare name or a name that is
+  no step (`.where(x > 1)`: write `b.x`); a name between braces in the text
+  of an `.alert()`; and the key of `.partition_by()` that a `.select()`
+  leaves out before the `.window()` or the `.aggregate()` that reads it. On
+  a `merge()`, `Failed.reason` reads the events that come from the branch
+  `Failed`, and is refused where that branch does not give `reason`. An
+  event from outside may carry any field, and nothing is said of a read of
+  it. `varpulis check` no longer warns (W035) that a name a `.select()` or
+  an `.aggregate()` gives is not a field of the source's event. A type that
+  a function emits and no `event` declares may come from outside too: a
+  name that no function gives it is warned about (W055).
+- An alias read alone, or the name of an event's type or of a stream
+  (E055): `is_valid(o)`, `a == b`, `p is null`, `.emit(order: o)`. It
+  stands for the event, which is no value: give a function the fields it
+  reads, compare a field of each, and after a sequence read the event whole
+  as `first(p)`. An event from outside may carry a field with the name of
+  its alias: declare it where it is given or passed to a function.
+- A `var` read in a stream, or a `let` computed when the program loads, where
+  the event holds no field of that name (E055): neither gives a stream a
+  value. Declare it `let limit = 5`. On an event from outside that is not
+  declared with the field, it is warned about (W055).
 
-### Changed (breaking): a forecast deeper than 32 is refused
+### Fixed: an event is declared with the fields of the one it extends
 
-`.forecast(max_depth: ...)` takes a whole number from 0 to 32. A deeper
-one is refused (E081) with the bound in the message: `` `.forecast(max_depth:
-33)`: the engine does not read this value; it takes a whole number from 0
-to 32`` at load, and the same in `check`, the bound as its hint. A deeper
-one ran before: the forecaster allocates a context of that length when the
-program loads, so `max_depth: 100000000000` aborted the process at load,
-`check` included. The modes use 3 and 5.
+`event Login extends Base:` has the fields of `Base`, and of what `Base`
+extends, wherever each is declared. A field or a partition key that only
+the parent declares is read without a warning (W034, W035).
 
 ### Changed (breaking): results that change, in patterns
 
@@ -697,11 +764,9 @@ What a program gave before, and what it gives now, as the docs say.
   it. A sequence restored from a snapshot completes them in the same
   order.
 
-Results unchanged, now warned about: a bare name in an operator after the
-last step (`.where(x > 1)`), which reads the match and has no value
-(W034); and a step whose declared event lacks the partition key, whose
-events no run takes (W035). `.partition_by(a.user)` reads `user` on every
-step's event, as documented.
+Results unchanged, now warned about: a step whose declared event lacks the
+partition key, whose events no run takes (W035). `.partition_by(a.user)`
+reads `user` on every step's event, as documented.
 
 ### Changed (breaking): a sequence's steps go forward in time (H45)
 
@@ -836,8 +901,7 @@ evaluations it causes.
   So do the copies of events the engine makes and holds until it is done: an
   event a stream passes on under its own name, the output's copy of an event
   that something else still holds, the copy an `.enrich()` or a `.score()`
-  adds its fields to, the event a `.forecast()` makes with the fields of the
-  event it forecasts on, the copy of a late event a side output takes. Every
+  adds its fields to, the copy of a late event a side output takes. Every
   event emitted counts once until the input event is done, even if a later
   operator drops it; the events of an evaluation that is cut are not emitted
   and do not count. An `emit` statement emits only in a `.process()` call:
@@ -991,8 +1055,7 @@ An operation has a value or none. An expression without a value makes a
   math functions (`sqrt(-1.0)`, `log(0.0)`, `log10(0.0)`, `exp(1000.0)`,
   `pow(10.0, 400.0)`), in `sum`, `avg` and `variance` of a list, and in
   `to_float` of text that reads as such a float (`"inf"`, `"NaN"`,
-  `"1e400"`). The floats a `.forecast()` adds (`forecast_probability` and
-  the others), the outputs of `.score()` and the result of a scalar
+  `"1e400"`). The outputs of `.score()` and the result of a scalar
   function a host registers are not held to this rule.
 - An aggregate whose result is past the floats has no value: a window's
   aggregate for that window, on the row path and the columnar path alike,
@@ -1033,11 +1096,6 @@ An operation has a value or none. An expression without a value makes a
   `merge()` source's `.where()` and an `.enrich()` key included. A step's
   condition counts a value it leaves out once for each run that reads the
   part that leaves it out, in the order the next section gives.
-- A forecast's `forecast_time` is its expected wait in nanoseconds, an
-  integer. A wait past the 64-bit integers, more than 292 years, has no
-  value: the forecast leaves `forecast_time` out and counts it in
-  `values_left_out`. `ForecastResult::expected_time_ns` of `varpulis-pst`
-  (`varpulis_runtime::pst`) is an `f64`, the wait as computed.
 - A `.to()` topic and an `.enrich()` key are text, which `Value::key_text`
   writes: a string as it is, and an integer, a float or a boolean as
   `to_string` writes it. Null, a list, a map, a timestamp and a duration
@@ -1159,11 +1217,7 @@ An operation has a value or none. An expression without a value makes a
   same order, and the same counts (for windows and joins, below). An event
   visits the runs the engine lists, then the runs the index wakes, each in
   the order the engine created them. A run that leaves an `or` is filed in
-  the index when the pass that settles its families ends. A snapshot does
-  not keep the state of a `.forecast()`, and a restore leaves it as it is:
-  in a newly compiled program, the forecast learns again from the events
-  that follow, its warm-up first; in one that ran, it keeps what it
-  learned.
+  the index when the pass that settles its families ends.
 - A snapshot keeps a pattern's times to the nanosecond: its watermark, its
   latest time, its clock per event type, and each run's start and
   deadline, in `_ns` fields beside the millisecond ones, which stay. Each
@@ -1181,11 +1235,10 @@ An operation has a value or none. An expression without a value makes a
 In event time, a program restored from a snapshot gives what the program
 that never stopped gives, under any budget: the same results, in the same
 order, and the same counts, whether it was just compiled or went on past
-the snapshot. This holds for the snapshots this version writes. A snapshot
-does not keep the state of a `.forecast()` (above).
+the snapshot. This holds for the snapshots this version writes.
 
 - A restore replaces the state a program holds, whatever it did since the
-  snapshot, but that of a forecast (above): the clock of each event type,
+  snapshot: the clock of each event type,
   the latest time read of each type, the watermark of each source, and
   each window, sequence and join are the snapshot's. A count window
   partitioned by a key keeps none of the keys opened since, and a stream
@@ -1609,9 +1662,8 @@ does not keep the state of a `.forecast()` (above).
   `Program` gives it in an `Emit` whose `stream` is the stream's name. The
   output of the WASM build names the stream under `stream` and the type
   under `event_type`. It keeps that type until an operator after the
-  `.process()` builds other events: `.emit()`, `.aggregate()` and
-  `.forecast()` give events under the stream's name, `.emit as T()` events
-  of type `T`.
+  `.process()` builds other events: `.emit()` and `.aggregate()` give
+  events under the stream's name, `.emit as T()` events of type `T`.
 - The load works out the types each stream's results carry: for a
   `.process()` stream, every type an `emit` may make in a function its
   call reaches, directly or through other functions. A stream that reads
@@ -1636,8 +1688,8 @@ does not keep the state of a `.forecast()` (above).
   reads its own events.
 - A host or a sink's consumer finds the results of a `.process()` stream
   under the types its functions emit, unless an operator after the
-  `.process()` builds other events: `.emit()`, `.aggregate()` and
-  `.forecast()` give them the stream's name, `.emit as T()` the type `T`.
+  `.process()` builds other events: `.emit()` and `.aggregate()` give
+  them the stream's name, `.emit as T()` the type `T`.
   `Program` gives them in an `Emit` whose `stream` is the stream's name,
   whether a stream reads them or not, and a Vejas detect unit publishes
   them on `<root>.detect.<unit>.<stream>` when the `.to()` names no topic.
@@ -1900,8 +1952,8 @@ It is the same window in every build.
   the same, its named pattern included, or changes only the `.emit()` that
   shapes its output, which it then takes. Any other change runs it as
   declared, from an empty state: `ReloadReport::state_reset` lists it, and
-  when it held a window, a pattern, a join, a trend aggregate or a
-  forecast, a warning names it and `LossCounters::streams_reset` counts
+  when it held a window, a pattern, a join or a trend aggregate,
+  a warning names it and `LossCounters::streams_reset` counts
   it. A reload also reads the `.allowed_lateness()` the new program
   declares.
 - With `.watermark()`, the tumbling window after one the watermark closed
@@ -2090,8 +2142,8 @@ form below is refused at load (E016), with the form that works:
   `Login as a -> Login as b .where(a.user == b.user).within(10m)`.
 - **On a join, `.aggregate()`** aggregated each match alone: the join's
   `.window()` keeps the sources' events for matching, and no window
-  gathered the matches. `.print()`, `.log()`, `.pattern()` and
-  `.forecast()` were skipped, and `.partition_by()` turned the join's
+  gathered the matches. `.print()`, `.log()` and `.pattern()`
+  were skipped, and `.partition_by()` turned the join's
   `.window()` into a window that gathered its matches by partition. To
   aggregate the matches, read the join from a stream with a time window:
   `stream Totals = Matches.window(5m).aggregate(n: count())`.
@@ -2234,6 +2286,12 @@ and of `Emit::to_payload` and `Emit::to_json`.
 - `check` names `http`, the one connector type `.enrich()` reads, and
   refuses `database` and `redis` (E032): it offered them, and the load then
   refused them.
+
+### Added: a host in one file
+
+- `crates/varpulis-engine/examples/host.rs` loads a program, feeds it, moves
+  its clocks and carries its state over a restart, driven by lines of JSON:
+  `cargo run -p varpulis-engine --example host < steps.jsonl`.
 
 ### Added: each kind of loss, by name
 

@@ -30,7 +30,6 @@ MSRV toolchain to ensure tests (not just compilation) pass.
 | `varpulis-engine` | The engine as a library to embed: `Program` |
 | `varpulis-sase` | SASE+ pattern matching |
 | `varpulis-zdd` | Zero-suppressed decision diagrams |
-| `varpulis-pst` | Prediction suffix trees |
 | `varpulis-hamlet` | Trend aggregation |
 | `varpulis-simd` | SIMD kernels |
 | `varpulis-cli` | The `varpulis` command: `check`, `parse`, `simulate` |

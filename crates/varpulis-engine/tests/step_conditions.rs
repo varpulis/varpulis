@@ -377,7 +377,7 @@ fn a_user_function_cut_in_a_step_condition_is_counted() {
 fn a_pattern_matcher_without_a_value_lets_nothing_through() {
     let mut program = compile(
         "event T:\n    n: int\n\n\
-         stream S = T\n    .pattern(p: events => missing > 0)\n    .emit(n: n)\n",
+         stream S = T\n    .pattern(p: events => events[0].missing > 0)\n    .emit(n: n)\n",
     );
     let out = run(&mut program, "S", &[("T", at(0, r#""n": 1"#))]);
     assert!(out.is_empty(), "no value is not a match: {out:?}");
@@ -445,7 +445,7 @@ fn a_pattern_matcher_decides_as_a_where_does() {
             true,
             0,
         ),
-        ("nope > 1 or len(events) > 0", true, 0),
+        ("events[0].nope > 1 or len(events) > 0", true, 0),
         ("not (len(events) > 5)", true, 0),
         ("len(events) > 0 and true", true, 0),
         ("events[0].n == 1", true, 0),
@@ -457,7 +457,7 @@ fn a_pattern_matcher_decides_as_a_where_does() {
             0,
         ),
         ("events.filter(e => e.n > 0).len() == 1", true, 0),
-        ("missing > 0", false, 1),
+        ("events[0].missing > 0", false, 1),
         (r#"first(events).severity == "critical""#, false, 1),
         ("not events[0].n", false, 1),
     ] {
