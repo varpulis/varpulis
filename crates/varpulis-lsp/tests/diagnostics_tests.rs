@@ -557,6 +557,21 @@ fn diagnostics_semantic_range_spans_source() {
     );
 }
 
+/// `.forecast()` is refused where it is written, and nothing else is said.
+#[test]
+fn a_forecast_is_refused_at_its_line() {
+    let diags = get_diagnostics(
+        "stream S = A as a\n    -> B as b\n    .within(5m)\n    .forecast(confidence: 0.8)\n    \
+         .emit(p: forecast_probability)\n",
+    );
+    let [d] = diags.as_slice() else {
+        panic!("{diags:?}");
+    };
+    assert_eq!(d.severity, Some(DiagnosticSeverity::ERROR), "{d:?}");
+    assert_eq!(d.code, Some(NumberOrString::String("E090".to_string())));
+    assert_eq!(d.range.start, Position::new(3, 4), "{d:?}");
+}
+
 // =============================================================================
 // position_to_line_col edge cases
 // =============================================================================

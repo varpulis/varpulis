@@ -537,7 +537,7 @@ impl<'p> Shapes<'p> {
                 | StreamOp::AllowedLateness(_)
                 | StreamOp::TrendAggregate(_)
                 | StreamOp::Score(_)
-                | StreamOp::Forecast(_)
+                | StreamOp::Forecast
                 | StreamOp::SelectionMode(_)
                 | StreamOp::EmissionMode(_) => Reads::AtLoad,
             });
@@ -646,7 +646,7 @@ fn after<'p>(op: &StreamOp, shape: Rc<Shape<'p>>) -> Rc<Shape<'p>> {
             ..(*shape).clone()
         }),
         StreamOp::Process(_)
-        | StreamOp::Forecast(_)
+        | StreamOp::Forecast
         | StreamOp::TrendAggregate(_)
         | StreamOp::Map(_)
         | StreamOp::Fork(_)

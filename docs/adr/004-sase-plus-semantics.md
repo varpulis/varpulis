@@ -2,6 +2,7 @@
 
 **Status:** Accepted
 **Date:** 2026-02-17
+**Amended:** 2026-12-22, the load refuses `.forecast()` (E090) until it is rewritten; the forecasting module this record names, and `active_run_snapshots()`, which it read, are gone
 **Authors:** Varpulis Team
 
 ## Context

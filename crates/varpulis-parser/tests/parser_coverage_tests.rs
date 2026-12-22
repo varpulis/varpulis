@@ -1268,60 +1268,24 @@ fn test_trend_aggregate_with_arg() {
 // 14b. Forecast
 // ============================================================================
 
+/// The grammar reads `.forecast()` with any arguments, or none, and the tree
+/// keeps the operator alone: the validator refuses it (E090).
 #[test]
-fn test_forecast_op() {
-    let result = parse(
-        "stream S = A as a -> B as b .within(60s) .forecast(confidence: 0.7, horizon: 2m) .emit(prob: forecast_probability)",
-    );
-    assert!(result.is_ok(), "Failed: {:?}", result.err());
-    let program = result.unwrap();
-    if let Stmt::StreamDecl { ops, .. } = &program.statements[0].node {
-        let fc = ops.iter().find(|op| matches!(op, StreamOp::Forecast(_)));
-        assert!(fc.is_some(), "Expected Forecast op in stream ops");
-        if let StreamOp::Forecast(spec) = fc.unwrap() {
-            assert!(spec.confidence.is_some());
-            assert!(spec.horizon.is_some());
-            assert!(spec.warmup.is_none());
-            assert!(spec.max_depth.is_none());
-        }
-    }
-}
-
-#[test]
-fn test_forecast_op_no_params() {
-    let result = parse(
-        "stream S = A as a -> B as b .within(30s) .forecast() .emit(prob: forecast_probability)",
-    );
-    assert!(result.is_ok(), "Failed: {:?}", result.err());
-    let program = result.unwrap();
-    if let Stmt::StreamDecl { ops, .. } = &program.statements[0].node {
-        let fc = ops.iter().find(|op| matches!(op, StreamOp::Forecast(_)));
-        assert!(fc.is_some(), "Expected Forecast op in stream ops");
-        if let StreamOp::Forecast(spec) = fc.unwrap() {
-            assert!(spec.confidence.is_none());
-            assert!(spec.horizon.is_none());
-            assert!(spec.warmup.is_none());
-            assert!(spec.max_depth.is_none());
-        }
-    }
-}
-
-#[test]
-fn test_forecast_op_all_params() {
-    let result = parse(
-        "stream S = A as a -> B as b .within(60s) .forecast(confidence: 0.7, horizon: 2m, warmup: 500, max_depth: 5)",
-    );
-    assert!(result.is_ok(), "Failed: {:?}", result.err());
-    let program = result.unwrap();
-    if let Stmt::StreamDecl { ops, .. } = &program.statements[0].node {
-        let fc = ops.iter().find(|op| matches!(op, StreamOp::Forecast(_)));
-        assert!(fc.is_some(), "Expected Forecast op in stream ops");
-        if let StreamOp::Forecast(spec) = fc.unwrap() {
-            assert!(spec.confidence.is_some());
-            assert!(spec.horizon.is_some());
-            assert!(spec.warmup.is_some());
-            assert!(spec.max_depth.is_some());
-        }
+fn test_forecast_op_with_any_arguments() {
+    for args in [
+        "",
+        "confidence: 0.7, horizon: 2m, warmup: 500, max_depth: 5",
+        "depth: 3",
+        "warmup: 10, warmup: 20",
+        "0.7",
+        "confidence: 99999999999999999999",
+    ] {
+        let source =
+            format!("stream S = A as a -> B as b .within(60s) .forecast({args}) .emit(x: a.x)");
+        let Stmt::StreamDecl { ops, .. } = parse_first_stmt(&source) else {
+            panic!("{source}: not a stream");
+        };
+        assert_eq!(ops[2], StreamOp::Forecast, "{source}");
     }
 }
 

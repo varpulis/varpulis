@@ -274,12 +274,11 @@ each one it skips because that value is not a number (a string, a bool,
 NaN); it skipped those without a word. An aggregate whose value is an
 operation without one (`count() / count_distinct(k)` over no `k`), or a
 float past the floats (`sum(x)` over two readings of 1e308, and
-`1.0 / sum(x)` with it), is left out of the result and counted. A
-forecast whose expected wait is past the 64-bit integers leaves
-`forecast_time` out, and counts it. After a sequence, in an `.emit()` or
-a `.where()`, `collect(b.x)` counts each event of `b` it leaves out of its
-list for want of `x`, and `sum(b.x)` and the other numeric aggregates of
-a closure each value they skip. It counts at each operator, so one event can count at several: a `.select()` field that a
+`1.0 / sum(x)` with it), is left out of the result and counted. After a
+sequence, in an `.emit()` or a `.where()`, `collect(b.x)` counts each
+event of `b` it leaves out of its list for want of `x`, and `sum(b.x)` and
+the other numeric aggregates of a closure each value they skip. It counts
+at each operator, so one event can count at several: a `.select()` field that a
 later `.emit()` reads again counts at both, and an event that several
 sliding windows hold counts at the aggregate of each. It counts in the
 stream whose operator evaluated the expression, whatever that operator
@@ -360,10 +359,7 @@ version writes: one written by an earlier version keeps some of these
 times to the millisecond. Under processing time
 (`VARPULIS_SASE_TIME=processing`), a deadline follows the wall clock,
 which goes on while the program is stopped, so a restore can give other
-matches. A snapshot does not keep the state of a `.forecast()`, and a
-restore leaves it as it is: in a newly compiled program, the forecast
-learns again from the events that follow, its warm-up first; in one that
-ran, it keeps what it learned.
+matches.
 
 A snapshot of v0.11.0 holds no deadline of a run and no clock. Each run
 it holds restores with a deadline of the time mode the program runs on.
@@ -832,9 +828,9 @@ the WASM build names `Sorted` under `stream` and the type under
 `event_type`. A host gets the same types whether a stream reads them or
 not. The event keeps that type through the operators that pass events
 on, such as `.where()`, `.select()` and `.window()`, until an operator
-builds other events in its place: `.emit()`, `.aggregate()` and
-`.forecast()` give events under the stream's name, `.emit as T()` events
-of type `T`, and another `.process()` the types its own functions emit.
+builds other events in its place: `.emit()` and `.aggregate()` give
+events under the stream's name, `.emit as T()` events of type `T`, and
+another `.process()` the types its own functions emit.
 
 The load works out the types each stream's results carry. For a
 `.process()` stream, these are all the types an `emit` may make in a
@@ -1048,9 +1044,8 @@ until it is done, come off its bytes at their whole size, the values in
 their fields included. So do the copies of events the engine makes and
 holds until it is done: an event a stream passes on under its own name,
 the output's copy of an event that something else still holds, the copy
-a `.score()` adds its fields to, the event a
-`.forecast()` makes with the fields of the event it forecasts on, the copy
-of a late event a side output takes. Every event emitted counts once until
+a `.score()` adds its fields to, the copy of a late event a side output
+takes. Every event emitted counts once until
 the input event is done, even if a later operator drops it; the events of
 an evaluation that is cut are not emitted and do not count. An `emit`
 statement emits only in a `.process()` call: elsewhere it builds its event
@@ -1099,78 +1094,6 @@ The engine opens no connection: it gives these declarations to its host,
 which subscribes and publishes. See [Connectors](connectors.md) for the types,
 their parameters, and what the host reads. The `config mqtt { }` block is
 deprecated, and names no connector.
-
-## Pattern Forecasting
-
-Use `.forecast()` after a sequence pattern to predict completion probability:
-
-```varpulis
-# Zero-config — uses balanced defaults with adaptive warmup
-stream SimpleForecast = EventA as a -> EventB as b
-    .within(5m)
-    .forecast()
-    .where(forecast_confidence > 0.8)
-    .emit(prob: forecast_probability)
-
-# Fully configured
-stream FraudForecast = Transaction as t1
-    -> Transaction as t2 where t2.amount > t1.amount * 5
-    -> Transaction as t3 where t3.location != t1.location
-    .within(5m)
-    .forecast(mode: "accurate", confidence: 0.7)
-    .where(forecast_confidence > 0.8 and forecast_probability > 0.7)
-    .emit(
-        probability: forecast_probability,
-        stability: forecast_confidence,
-        expected_time: forecast_time,
-        state: forecast_state,
-        confidence_lower: forecast_lower,
-        confidence_upper: forecast_upper
-    )
-```
-
-### Forecast Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `mode` | `str` | `"balanced"` | Preset: `"fast"`, `"accurate"`, or `"balanced"` |
-| `confidence` | `float` | 0.5 | Minimum probability threshold to emit forecast |
-| `horizon` | `duration` | `within` duration | Forecast time window |
-| `warmup` | `int` | 100 | Min events before forecasting starts |
-| `max_depth` | `int` | 3 | PST context depth |
-| `hawkes` | `bool` | `true` | Enable Hawkes intensity modulation |
-| `conformal` | `bool` | `true` | Enable conformal prediction intervals |
-
-Each is read once, when the program loads. A value outside its type or its
-range is refused there: a `confidence` from 0 to 1, a `horizon` that is a
-duration above zero, a whole `warmup` from 0, a whole `max_depth` from 0
-to 32 (a depth of 0 reads no context: the forecast is how often each event
-comes next; the forecaster holds a context of that length, so a deeper one
-is refused), `true` or `false`, one of the three modes. So is a name `.forecast()` does not
-read, and one given twice. Each of these fell back to the mode's default,
-and an unknown name was dropped.
-
-Mode presets provide convenient defaults (explicit params override):
-
-| Mode | `warmup` | `max_depth` | `hawkes` | `conformal` | Adaptive warmup |
-|------|----------|-------------|----------|-------------|-----------------|
-| `"fast"` | 50 | 3 | off | off | off |
-| `"accurate"` | 200 | 5 | on | on | on |
-| `"balanced"` | 100 | 3 | on | on | on |
-
-### Forecast Built-in Variables
-
-Available in `.where()` and `.emit()` after `.forecast()`:
-
-| Variable | Type | Description |
-|----------|------|-------------|
-| `forecast_probability` | `float` | Pattern completion probability (0.0–1.0) |
-| `forecast_confidence` | `float` | Prediction stability (0.0–1.0) — high = converged |
-| `forecast_time` | `int` | Expected time to completion (nanoseconds); none for a wait past the 64-bit integers, more than 292 years |
-| `forecast_state` | `str` | Current NFA state label |
-| `forecast_context_depth` | `int` | PST context depth used for prediction |
-| `forecast_lower` | `float` | Lower bound of conformal prediction interval (0.0–1.0) |
-| `forecast_upper` | `float` | Upper bound of conformal prediction interval (0.0–1.0) |
 
 ## External Enrichment
 

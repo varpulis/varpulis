@@ -35,7 +35,7 @@ workloads.
 - Stream-stream joins (scenario 3): the join semantics across the two engines
   are not yet apples-to-apples.
 - Multi-stage pipelines (scenario 4): planned, not yet wired up.
-- Native pattern detection workloads (sequence, Kleene closure, forecasting):
+- Native pattern detection workloads (sequence, Kleene closure):
   Proton has no native implementation, so the comparison would be Varpulis's
   NFA vs a hand-coded JavaScript UDAF — not engine-vs-engine.
 
