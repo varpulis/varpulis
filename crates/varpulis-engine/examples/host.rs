@@ -257,9 +257,9 @@ mod tests {
     use super::*;
 
     fn answers(steps: &[Value]) -> Vec<Value> {
-        let steps: String = steps.iter().map(|step| format!("{step}\n")).collect();
+        let steps: Vec<String> = steps.iter().map(Value::to_string).collect();
         let mut answers = Vec::new();
-        serve(steps.as_bytes(), &mut answers).unwrap();
+        serve(steps.join("\n").as_bytes(), &mut answers).unwrap();
         let lines = std::str::from_utf8(&answers).unwrap().lines();
         lines
             .map(|line| serde_json::from_str(line).unwrap())
