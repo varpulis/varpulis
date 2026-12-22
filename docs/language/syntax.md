@@ -15,9 +15,7 @@ Code after a `/* */` comment goes on with the line where the comment
 begins, whether the comment ends there or on a later line. When the comment
 begins that line, the code is indented as the comment is: a comment before
 some code changes nothing to the block that code is in. A line that begins
-inside a string goes on with the line where the string begins. The line that
-opens a block, such as `if x > 1:`, is one line from its keyword to its
-colon.
+inside a string goes on with the line where the string begins.
 
 ## Lines and statements
 
@@ -61,17 +59,63 @@ written so that it does not start with the sign, as `3 * (a + 1)` for
 `(a + 1) * 3`. At the top level, a statement holds no expression of its
 own, so a `let` is the form there.
 
-A line the statement cannot end without goes on at any indentation: after
-`=`, an operator, or a keyword such as `and` or `then`. So does a line
-inside a bracket the statement opened, and a line that starts with a sign
-no statement starts with, such as `.`, `+` or `->`.
+Inside its [block](#blocks), a line the statement cannot end without goes on
+at any indentation: after `=`, an operator, or a keyword such as `and` or
+`then`. So does a line inside a bracket the statement opened, and a line
+that starts with a sign no statement starts with, such as `.`, `+` or `->`.
 
 The body of a [declaration loop](#declaration-loops) (`for i in 0..3:` at
-the top level) is copied once for each value, and a line in it that starts
-with `(`, `[` or `-` continues only a statement of its own copy, whatever
-its indentation.
-A loop's variable at the start of a line counts as its value, `-1` for
-`{i}` when `i` is -1.
+the top level) is copied once for each value, and a statement is whole in
+one copy or whole outside the loop. A line of the body continues only a
+statement of its own copy, whatever the line starts with, and a line after
+the loop continues none of the body's. A line that goes on with a statement
+in each copy is indented further than that statement. A loop's variable at
+the start of a line counts as its value, `-1` for `{i}` when `i` is -1.
+
+## Blocks
+
+A line that starts with `fn`, `if`, `elif`, `else`, `for`, `while`, `event`,
+`type` or `config` and ends with a colon opens a block. It is one line, from
+that word to its colon, with what the word needs between them: a name, a
+condition, or nothing for `else` and `config`.
+
+```vpl
+fn level(score: int) -> str:
+    if score > 90:
+        return "high"
+    return "low"
+```
+
+The lines of the block are the lines of code under it that begin with the
+same blanks as the first of them, tab for tab and space for space; the first
+is indented further than the line that opens the block. A statement of the
+block begins with those blanks and no more, and so does a field of an `event`
+or of a `type` and an item of a `config:`; a line that goes on with the one
+above it may be indented further. A line that begins with the same blanks as
+the line that opened a block, or as the lines of a block further out, closes
+the blocks between. Any other line of code is refused by the parser, so by
+`varpulis check` and at load, with its indentation and that of the block it is
+in or nearest to.
+
+Here the last line, with six spaces, is in no block above it:
+
+```vpl
+fn level(score: int) -> str:
+    if score > 90:
+        return "high"
+      return "low"
+```
+
+With eight spaces it is in the block of the `if`, and with four, as the `if`
+is, it is after that block. With ten it is refused as well: the statements of
+that block begin with eight.
+
+A blank line and a line that holds only a comment may be indented in any way,
+and so may a statement of the program itself, which is in no block.
+
+Where the word is a name, it opens no block: that of an argument, `event:` or
+`while:` alone on a line with its value under it. `config:` opens one when the
+line under it is an item, `name: value`.
 
 ## Variable Declaration
 
@@ -1062,11 +1106,10 @@ This declares the streams `Hot1`, `Hot2` and `Hot3`.
   `3..2` or `3..=2`, is refused, and so is a `..=` up to the largest integer.
 - **The variable** is a name. `{i}` stands for its value anywhere in the
   body: in a name, in an expression, in a string.
-- **The body** is the indented lines after the `for` line, up to the first
-  line of code that is not indented. Each line of code in it begins with the
-  same blanks as the first, tab for tab and space for space, and a copy
-  leaves those out and keeps everything after them. A line that begins
-  otherwise is refused, with the indentation it should have.
+- **The body** is a [block](#blocks): the lines of code after the `for` line
+  that begin with the same blanks as the first of them, up to the first line
+  of code that is not indented. A copy leaves those blanks out and keeps
+  everything after them. A body without a line of code is refused.
 - **Strings and comments** are copied whole, with the blanks their lines
   begin with. A line that holds only a comment may be indented as you like. A
   string or a comment that starts in the body and has no end is refused. A

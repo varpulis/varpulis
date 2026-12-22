@@ -3,6 +3,7 @@
 use tower_lsp::lsp_types::{Location, Position, Range, Url};
 use varpulis_core::span::Span;
 use varpulis_core::validate::scope::SymbolTable;
+use varpulis_parser::opaque::code_only;
 
 /// Find the definition of the symbol at the given cursor position.
 ///
@@ -10,7 +11,7 @@ use varpulis_core::validate::scope::SymbolTable;
 /// cursor is a known symbol (event, stream, function, connector, context,
 /// pattern, variable, or type alias).
 pub fn get_definition(text: &str, position: Position, uri: &Url) -> Option<Location> {
-    let word = word_at_position(text, position)?;
+    let word = word_at_position(&code_only(text), position)?;
     let symbols = build_symbol_table(text)?;
 
     let def_span = lookup_definition_span(&symbols, &word)?;
@@ -22,18 +23,19 @@ pub fn get_definition(text: &str, position: Position, uri: &Url) -> Option<Locat
 /// Returns locations for every occurrence of the identifier, including
 /// the declaration itself.
 pub fn get_references(text: &str, position: Position, uri: &Url) -> Option<Vec<Location>> {
-    let word = word_at_position(text, position)?;
+    let code = code_only(text);
+    let word = word_at_position(&code, position)?;
     let symbols = build_symbol_table(text)?;
 
     // The word must be a known symbol for us to find references.
     let _def_span = lookup_definition_span(&symbols, &word)?;
 
-    // Find all whole-word occurrences of the identifier in the document.
-    // We search the full text because the parser's statement-level spans are
-    // not always aligned to syntactic boundaries.
+    // Find all whole-word occurrences of the identifier in the document's
+    // code. We search the full text because the parser's statement-level spans
+    // are not always aligned to syntactic boundaries.
     let full_span = Span::new(0, text.len());
     let mut occurrences: Vec<Span> = Vec::new();
-    find_name_in_span(text, &word, full_span, &mut occurrences);
+    find_name_in_span(&code, &word, full_span, &mut occurrences);
 
     if occurrences.is_empty() {
         return None;
@@ -373,5 +375,26 @@ mod tests {
             "expected >=2 refs for B, got {}",
             refs.len()
         );
+    }
+
+    /// A name in a comment or in a string is no reference, and has none.
+    #[test]
+    fn test_references_are_in_the_code() {
+        let code = "event A: # an A\n    x: str\n\n/* A */ stream S = A\n    .emit(x: \"A\")\n";
+        let uri = Url::parse("file:///test.vpl").unwrap();
+        let references = |line, character| {
+            let position = Position { line, character };
+            get_references(code, position, &uri).map(|found| {
+                let start = |location: &Location| location.range.start;
+                let places = found.iter().map(start).map(|p| (p.line, p.character));
+                places.collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(references(0, 6), Some(vec![(0, 6), (3, 19)]));
+        for (line, character) in [(0, 14), (3, 3), (4, 14)] {
+            assert_eq!(references(line, character), None, "{line}, {character}");
+            let position = Position { line, character };
+            assert!(get_definition(code, position, &uri).is_none());
+        }
     }
 }

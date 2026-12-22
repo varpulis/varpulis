@@ -181,6 +181,23 @@ impl ParseError {
             _ => None,
         }
     }
+
+    /// Where the error is in the source. One without a place comes after all
+    /// the others.
+    pub(crate) fn place(&self) -> usize {
+        match self {
+            Self::Located { position, .. }
+            | Self::UnexpectedToken { position, .. }
+            | Self::InvalidToken { position, .. }
+            | Self::UnterminatedString(position) => *position,
+            Self::Custom { span, .. } => span.start,
+            Self::UnexpectedEof
+            | Self::InvalidNumber(_)
+            | Self::InvalidDuration(_)
+            | Self::InvalidTimestamp(_)
+            | Self::InvalidEscape(_) => usize::MAX,
+        }
+    }
 }
 
 /// A [`ParseError`] bundled with source text for rich terminal rendering

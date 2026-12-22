@@ -73,6 +73,21 @@ events:
 expect:
 HighValue { order_id: "a1", total: 1500.0 }
 
+example: stream OrderAfterFailure = PaymentFailed as f
+says: Method Calls: "This one matches an order from France or Belgium that has
+  a tag other than `test`".
+events:
+@0s PaymentFailed { user: "a" }
+@1s Order { id: 1, country: "DE", tags: ["gift"] }
+@2s Order { id: 2, country: "FR", tags: ["test"] }
+@3s Order { id: 3, country: "FR", tags: ["test", "gift"] }
+@10s PaymentFailed { user: "a" }
+@11s Order { id: 4, country: "BE", tags: ["gift"] }
+expect:
+OrderAfterFailure { order: 3 }
+OrderAfterFailure { order: 4 }
+losses: none
+
 statement: string methods
 program:
 stream Names = User
