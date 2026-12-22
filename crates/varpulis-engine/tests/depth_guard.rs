@@ -29,7 +29,8 @@ fn constructs(n: usize) -> Vec<(&'static str, String)> {
         ("== or", emit(&format!("{}c", "x == 1.0 or ".repeat(n)))),
         ("string +", emit(&format!("\"a\"{}", " + \"a\"".repeat(n)))),
         (".member", emit(&format!("x{}", ".a".repeat(n)))),
-        ("call", emit(&format!("x{}", "()".repeat(n)))),
+        // A method is an access and a call.
+        ("call", emit(&format!("x{}", ".abs()".repeat(n / 2)))),
         ("index", emit(&format!("x{}", "[0]".repeat(n)))),
         (
             "where",

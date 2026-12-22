@@ -203,6 +203,10 @@ fn a_method_is_a_built_in_or_takes_a_lambda() {
     ] {
         check_refused(&on_a(call), "4:5", "E050", &says);
     }
+    // A chain of calls is refused where it first calls no function.
+    let chain = refused(&on_a("twice(v)()()()"));
+    assert!(chain.contains("`twice(v)()` calls no function"), "{chain}");
+    assert_eq!(chain.matches("error[").count(), 1, "{chain}");
     for (call, shown) in [
         ("xs.filter(v > 1)", "`xs.filter(v > 1)`"),
         ("xs.filter()", "`xs.filter()`"),

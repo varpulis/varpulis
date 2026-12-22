@@ -570,8 +570,14 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
         self.refuse(UNKNOWN_FUNCTION, message, hint);
     }
 
-    /// A call of something that is neither a name nor a method.
+    /// A call of something that is neither a name nor a method: in a chain
+    /// `f(x)()()`, the first.
     fn no_function(&mut self, call: &Expr, func: &Expr) {
+        if let Expr::Call { func: called, .. } = func {
+            if !matches!(**called, Expr::Ident(_) | Expr::Member { .. }) {
+                return;
+            }
+        }
         let hint = match func {
             Expr::OptionalMember { expr, member } => format!(
                 "write `{}.{member}(...)`: a method of a field the event does not carry has no \
