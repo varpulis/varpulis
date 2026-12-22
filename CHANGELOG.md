@@ -232,11 +232,12 @@ are about parts that went with it.
   carries. A program that means that field names it: `Payment_paid`. The
   steps of a sequence are read as they were, `a.x` after the last step and in
   the streams below included.
-- In a sequence, an alias that has taken no event has no value: in a `.not()`
-  that judges an event before the step it reads, and after the other
-  alternative of an `or`. `.not(Refund where lower(payment_id) ==
-  lower(payment.id))` no longer reads the refund's own `payment_id` for
-  `payment.id`, nor an object `payment` of the refund.
+- In a sequence, an alias that has taken no event has no value, whatever the
+  event at hand carries: in a `.not()` that judges an event before the step
+  it reads, and after the other alternative of an `or`. In `.not(Refund where
+  lower(payment_id) == lower(payment.id))`, a refund that comes before the
+  payment is compared with none. A program that means an object `payment` of
+  the refund gives the step another alias.
 - A match of a join carries an object named as a source under the source that
   carries it alone: an order's object `Payment` is `Order.Payment`, and
   `Payment.amount` is the amount of a payment. So it is for `@timestamp`,

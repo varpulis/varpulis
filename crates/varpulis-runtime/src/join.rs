@@ -1836,9 +1836,9 @@ mod tests {
     }
 
     /// Three sources, C silent: A's bound counts C at the newest clock less
-    /// the lag. With B's clock at 91 s and the newest at 100 s, A's bound
+    /// the lag. With B's clock at 90.5 s and the newest at 100 s, A's bound
     /// is 80 s, and C's first event, at 82 s, leaves it there: C joins the
-    /// A at 80.5 s, held throughout, and the B at 91 s. Collection ran at
+    /// A at 80.5 s, held throughout, and the B at 90.5 s. Collection ran at
     /// each event after the first.
     #[test]
     fn a_silent_sources_first_event_moves_no_bound_back() {
@@ -1847,7 +1847,7 @@ mod tests {
             .add_event("A", at("A", 80_500, Value::Int(1), 1))
             .is_none());
         assert!(join
-            .add_event("B", at("B", 91_000, Value::Int(1), 3))
+            .add_event("B", at("B", 90_500, Value::Int(1), 3))
             .is_none());
         assert!(join
             .add_event("A", at("A", 100_000, Value::Int(2), 2))
@@ -1980,10 +1980,13 @@ mod tests {
                 });
                 assert_eq!(given, want, "{what}");
             }
+            // With no delay, the events held are within one window: any of
+            // them fit together.
+            let looks_back = count > 2 && delay > 0;
             assert!(
-                late > 5 && results > 100 && (looked_back > 5 || count == 2),
-                "{kind:?} of {count}: {late} late events, {results} results, {looked_back} of \
-                 them from a span looked for"
+                late > 5 && results > 100 && (looked_back > 5) == looks_back,
+                "{kind:?} of {count}, {delay} ms: {late} late events, {results} results, \
+                 {looked_back} of them from a span looked for"
             );
         }
     }
@@ -2332,7 +2335,9 @@ mod tests {
                     bound = bound.max(now.saturating_sub(40 + next(40)));
                     held.drop_older(time(bound));
                 }
-                _ => held.keep_last(next(40) as usize),
+                _ => {
+                    held.keep_last(next(40) as usize);
+                }
             }
             let times: Vec<_> = held.events.iter().map(|(ts, _)| *ts).collect();
             assert_eq!(held.lowest(), times.iter().min().copied(), "step {i}");

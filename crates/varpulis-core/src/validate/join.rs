@@ -104,13 +104,13 @@ pub(super) fn sides(
     let [a, b, c, more @ ..] = &sources[..] else {
         return Ok(());
     };
-    let first = free_name(format!("{a}{b}"), taken);
+    let first = free_name(&format!("{a}{b}"), taken);
     let (second, mut rest) = if more.is_empty() {
         (stream.to_string(), String::new())
     } else {
         let more = more.join("`, `");
         (
-            free_name(format!("{first}{c}"), taken),
+            free_name(&format!("{first}{c}"), taken),
             format!(", then join `{more}` to that result in turn"),
         )
     };
@@ -141,14 +141,14 @@ pub(super) fn sides(
 
 /// `name`, or `name` with the first number that makes it a name the program
 /// does not have.
-fn free_name(name: String, taken: &dyn Fn(&str) -> bool) -> String {
-    if !taken(&name) {
-        return name;
+fn free_name(name: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    let mut free = name.to_string();
+    let mut n = 1_usize;
+    while taken(&free) {
+        n += 1;
+        free = format!("{name}{n}");
     }
-    (2_usize..)
-        .map(|n| format!("{name}{n}"))
-        .find(|numbered| !taken(numbered))
-        .unwrap_or(name)
+    free
 }
 
 /// `source.field`, as a program writes it.
@@ -641,7 +641,7 @@ fn not_an_equality(
             .chain(capital)
             .filter(|c| c.is_alphanumeric())
             .collect();
-        let stream = free_name(format!("{source}{capital}"), taken);
+        let stream = free_name(&format!("{source}{capital}"), taken);
         let field = super::args::render(&Expr::Ident(field.clone()));
         streams.push(format!(
             "`stream {stream} = {source}.emit({field}: {}, ...)`",

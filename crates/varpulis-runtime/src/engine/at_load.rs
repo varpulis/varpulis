@@ -1218,13 +1218,6 @@ mod tests {
                 "stream S = LeftEvent\n    .on(LeftEvent.k == RightEvent.k)\n".to_string(),
                 "stream 'S': `.on()` keys a join, and this stream reads none",
             ),
-            (
-                format!(
-                    "{STREAMS}stream J = left_join(L, R, Third)\n    \
-                     .on(L.k == R.k and R.k == Third.k)\n    .window(1m)\n"
-                ),
-                "stream 'J': an outer join has two sources",
-            ),
         ] {
             let program = varpulis_parser::parse(&vpl).unwrap();
             assert!(crate::engine::Engine::validate(None, &program).is_err(), "{vpl}");

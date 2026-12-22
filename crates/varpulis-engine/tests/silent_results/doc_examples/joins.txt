@@ -544,7 +544,7 @@ events:
 @0m Order { order_id: "o2" }
 @55m Invoice { order_id: "o2", total: 1.0 }
 @110m Shipment { order_id: "o2", carrier: "DHL" }
-end
+expect: nothing
 losses: none
 
 statement: three sources, the last events too far apart
