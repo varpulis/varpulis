@@ -330,17 +330,33 @@ pub fn compile_to_sase_pattern_with_resolver(
     within_duration: Option<Duration>,
     stream_resolver: StreamResolver,
 ) -> Option<SasePattern> {
-    let mut steps: Vec<SasePattern> = Vec::new();
-
     let aliases = sequence_aliases(source, followed_by_clauses);
-    let is_alias = |name: &str| aliases.contains(&name);
+    compile_sequence(
+        source,
+        followed_by_clauses,
+        within_duration,
+        stream_resolver,
+        &|name| aliases.contains(&name),
+    )
+}
+
+/// [`compile_to_sase_pattern_with_resolver`], the names that its conditions
+/// read an event of a step by given by `is_alias`.
+pub(crate) fn compile_sequence(
+    source: &StreamSource,
+    followed_by_clauses: &[FollowedByClause],
+    within_duration: Option<Duration>,
+    stream_resolver: StreamResolver,
+    is_alias: &dyn Fn(&str) -> bool,
+) -> Option<SasePattern> {
+    let mut steps: Vec<SasePattern> = Vec::new();
 
     // Handle source
     match source {
         StreamSource::Sequence(decl) => {
             // sequence() construct with explicit steps
             for step in &decl.steps {
-                let pattern = compile_sequence_step_to_sase(step, &is_alias);
+                let pattern = compile_sequence_step_to_sase(step, is_alias);
                 steps.push(pattern);
             }
         }
@@ -392,7 +408,7 @@ pub fn compile_to_sase_pattern_with_resolver(
             };
             // The step's own filter applies on top of the stream's: both hold,
             // as they do for a later step.
-            let inline_pred = step_condition(filter, &is_alias);
+            let inline_pred = step_condition(filter, is_alias);
             let predicate = Some(match stream_pred {
                 Some(stream_pred) => Predicate::And(Box::new(stream_pred), Box::new(inline_pred)),
                 None => inline_pred,
@@ -435,7 +451,7 @@ pub fn compile_to_sase_pattern_with_resolver(
             };
 
         // Combine stream filter with clause filter
-        let clause_predicate = clause.filter.as_ref().map(|f| step_condition(f, &is_alias));
+        let clause_predicate = clause.filter.as_ref().map(|f| step_condition(f, is_alias));
         let stream_pred = stream_predicate.as_ref().map(inherited_condition);
 
         let mut predicate = match (stream_pred, clause_predicate) {
@@ -570,14 +586,6 @@ pub(crate) fn negation_condition(
         (stream, own) => stream.or(own),
     };
     (event_type, predicate)
-}
-
-/// The names a named pattern's items capture their events by.
-pub(crate) fn pattern_aliases(expr: &varpulis_core::ast::SasePatternExpr) -> Vec<String> {
-    expr.items()
-        .into_iter()
-        .filter_map(|item| item.alias.clone())
-        .collect()
 }
 
 /// Compile a sequence step declaration to a SASE pattern
@@ -737,9 +745,20 @@ pub fn compile_sase_pattern_expr(
     expr: &varpulis_core::ast::SasePatternExpr,
     within: Option<Duration>,
 ) -> Option<SasePattern> {
-    let aliases = pattern_aliases(expr);
-    let is_alias = |name: &str| aliases.iter().any(|alias| alias == name);
-    let pattern = compile_sase_expr(expr, &is_alias)?;
+    let items = expr.items();
+    compile_named_pattern(expr, within, &|name| {
+        items.iter().any(|item| item.alias.as_deref() == Some(name))
+    })
+}
+
+/// [`compile_sase_pattern_expr`], the names that its conditions read an
+/// event of a step by given by `is_alias`.
+pub(crate) fn compile_named_pattern(
+    expr: &varpulis_core::ast::SasePatternExpr,
+    within: Option<Duration>,
+    is_alias: &dyn Fn(&str) -> bool,
+) -> Option<SasePattern> {
+    let pattern = compile_sase_expr(expr, is_alias)?;
 
     // Wrap with Within if specified
     if let Some(duration) = within {

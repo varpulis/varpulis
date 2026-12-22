@@ -1215,7 +1215,7 @@ impl Engine {
     /// ([`StreamDefinition::carries`]), then in the order the program
     /// declares them, as an input event runs those that read it: each time,
     /// the first declared of those with every stream above them placed.
-    pub(super) fn upstream_first(&self) -> Vec<&str> {
+    fn upstream_first(&self) -> Vec<&str> {
         fn place(stream: &StreamDefinition) -> (usize, &str) {
             (stream.declared, &stream.name)
         }
@@ -2025,12 +2025,9 @@ impl Engine {
                     RuntimeOp::Sequence(seq_cfg) => Some((idx, seq_cfg)),
                     _ => None,
                 })?;
-        let left_out = &mut stream.values_left_out;
         let matches: Vec<SharedEvent> = completed
             .iter()
-            .map(|m| {
-                pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false, left_out)
-            })
+            .map(|m| pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false))
             .collect();
         debug_assert!(matches.is_sorted_by_key(|e| e.timestamp));
         Some((sequence_idx, matches))
@@ -2304,17 +2301,15 @@ impl Engine {
             });
         }
 
-        // Record the events its `.emit()` made, with the fields the host gets
+        // Record the events its `.emit()` made
         let emits = |op: &RuntimeOp| matches!(op, RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_));
         if !stream.operations.iter().any(emits) {
             return;
         }
-        let internals = stream.gives.as_ref().and_then(|way| way.internals.as_ref());
         for emitted in &result.output_events {
             let fields: Vec<(String, String)> = emitted
                 .data
                 .iter()
-                .filter(|(k, _)| !internals.is_some_and(|internals| internals.hold(k)))
                 .map(|(k, v)| (k.to_string(), format!("{v}")))
                 .collect();
             trace.record(TraceEntry::EventEmitted {

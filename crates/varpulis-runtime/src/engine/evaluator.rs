@@ -32,11 +32,12 @@ use varpulis_core::value::FxIndexMap;
 use varpulis_core::{Stmt, Value};
 
 use super::budget::{self, Cut, MAX_VALUE_DEPTH};
-use super::internals::Internals;
 use super::UserFunction;
 use crate::event::SharedEvent;
 use crate::sequence::SequenceContext;
 use crate::Event;
+
+pub(crate) mod steps;
 
 // =============================================================================
 // Thread-local emit collector
@@ -1636,24 +1637,30 @@ pub fn eval_filter_expr(
 /// field as the event's time when no `@timestamp` comes before it, and a
 /// timer's event carries its deadline in it, so the two agree but where an
 /// event carries a second time of its own.
-///
-/// An event the engine makes up to evaluate an expression that has no event
-/// of its own (a `.pattern()` matcher, a variable's value) has the wall
-/// clock's time and a type no program names: neither answers.
 #[inline]
 fn read<'a>(event: &'a Event, name: &str) -> Option<Cow<'a, Value>> {
-    let made_up = |ty: &str| matches!(ty, "" | "__init__" | "__assign__");
     if name == "timestamp" && made_up(&event.event_type) {
         return event.get(name).map(Cow::Borrowed);
     }
-    event.read_with(name, |ty| {
-        if made_up(ty) {
-            return None;
-        }
-        pay_walk(ty.len())?;
-        pay_string(ty.len())?;
-        Some(Value::str(ty))
-    })
+    event.read_with(name, type_text)
+}
+
+/// The text of `ty`, an event's type, paid for before it is built.
+fn type_text(ty: &str) -> Option<Value> {
+    if made_up(ty) {
+        return None;
+    }
+    pay_walk(ty.len())?;
+    pay_string(ty.len())?;
+    Some(Value::str(ty))
+}
+
+/// Whether `ty` is the type of an event the engine makes up to evaluate an
+/// expression that has no event of its own (a `.pattern()` matcher, a
+/// variable's value): no program names it, and its time is the wall clock's,
+/// so the event answers for neither.
+fn made_up(ty: &str) -> bool {
+    matches!(ty, "" | "__init__" | "__assign__")
 }
 
 /// The numbers an array holds, as floats: `None` for anything but an
@@ -1863,22 +1870,17 @@ fn writable(value: &Value) -> Option<()> {
 
 /// An event's fields as `{:?}` writes a map of them, in their output form:
 /// the reserved time field left out when it does not say `true`, as
-/// [`varpulis_core::event_time::as_output`] leaves it out, the times of a
-/// join's sources, which are no field, and the fields the event holds for the
-/// engine alone, `internals`. Nothing is copied.
-struct OutputFields<'e> {
-    event: &'e Event,
-    internals: Option<&'e Internals>,
-}
+/// [`varpulis_core::event_time::as_output`] leaves it out, and the times of a
+/// join's sources, which are no field. Nothing is copied.
+struct OutputFields<'e>(&'e Event);
 
 impl std::fmt::Debug for OutputFields<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use varpulis_core::event_time::{is_reserved, TIME_UNREADABLE_FIELD};
         f.debug_map()
-            .entries(self.event.data.iter().filter(|(key, value)| {
-                (!is_reserved(key)
-                    || (&***key == TIME_UNREADABLE_FIELD && matches!(value, Value::Bool(true))))
-                    && !self.internals.is_some_and(|internals| internals.hold(key))
+            .entries(self.0.data.iter().filter(|(key, value)| {
+                !is_reserved(key)
+                    || (&***key == TIME_UNREADABLE_FIELD && matches!(value, Value::Bool(true)))
             }))
             .finish()
     }
@@ -2018,12 +2020,7 @@ pub(crate) const CUT_TEXT: &str = "null";
 /// [`calls_cut`]. The line takes no more than the evaluation's bytes,
 /// unless they cannot hold the line with a `null` for each value: that line
 /// is written all the same.
-pub(crate) fn print_line(
-    exprs: &[Expr],
-    stream_name: &str,
-    event: &Event,
-    internals: Option<&Internals>,
-) -> String {
+pub(crate) fn print_line(exprs: &[Expr], stream_name: &str, event: &Event) -> String {
     use std::fmt::Write as _;
     thread_local! {
         static EMPTY_FUNCTIONS: FxHashMap<String, UserFunction> = FxHashMap::default();
@@ -2059,7 +2056,7 @@ pub(crate) fn print_line(
             write_head(&mut line, stream_name, event);
             end = line.len();
             event.data.values().try_for_each(writable)?;
-            let fields = OutputFields { event, internals };
+            let fields = OutputFields(event);
             let len = written_len(format_args!("{fields:?}"))?;
             grow_paid(&mut line, len, 0)?;
             write!(line, "{fields:?}").ok()?;
@@ -2113,14 +2110,10 @@ pub(crate) fn print_line(
 /// writes them when no field is named. One evaluation pays for the text, as
 /// `to_string` pays for its own. `None` when it was cut, which counts in
 /// [`calls_cut`].
-pub(crate) fn log_text(
-    event: &Event,
-    field: Option<&str>,
-    internals: Option<&Internals>,
-) -> Option<String> {
+pub(crate) fn log_text(event: &Event, field: Option<&str>) -> Option<String> {
     evaluation(None, || match field {
         Some(field) => event.get(field).map_or(Some(String::new()), display_paid),
-        None => debug_paid(event.data.values(), OutputFields { event, internals }),
+        None => debug_paid(event.data.values(), OutputFields(event)),
     })
 }
 
@@ -2168,16 +2161,12 @@ fn debug_paid<'v>(
 /// of a field for each `{field}` that names it. A step for each 256 bytes
 /// of the template and of the text put in, and for each `{`. `None` when it
 /// was cut, which counts in [`calls_cut`].
-pub(crate) fn alert_message(
-    template: Option<&str>,
-    event: &Event,
-    internals: Option<&Internals>,
-) -> Option<String> {
+pub(crate) fn alert_message(template: Option<&str>, event: &Event) -> Option<String> {
     use std::fmt::Write as _;
     evaluation(None, || {
         let Some(template) = template else {
             event.data.values().try_for_each(writable)?;
-            let fields = OutputFields { event, internals };
+            let fields = OutputFields(event);
             let len = written_len(format_args!("{fields:?}"))?;
             pay_steps(walked(0, len))?;
             pay_string(len)?;
@@ -2381,122 +2370,6 @@ fn unique(mut items: Vec<Value>) -> Option<Vec<Value>> {
     let mut kept = keep.into_iter();
     items.retain(|_| kept.next().unwrap_or(false));
     Some(items)
-}
-
-/// The scratch a closure's aggregate takes for each event, at most: a
-/// reference to it (8 bytes), and its number in a list that doubles as it
-/// grows (16), or its hash in a table of up to 2.3 places of 9 bytes each,
-/// which holds the old table while it grows (31).
-const AGGREGATE_SCRATCH: u64 = 48;
-
-/// Whether a match computed `sum`, `avg`, `min` and `max` of
-/// `alias.field`: it carries one of them. It computes the four together,
-/// when a number of the field is among the events the alias took, and
-/// carries those that are finite.
-fn carries_number_aggregates(event: &Event, alias: &str, field: &str) -> bool {
-    ["sum", "avg", "min", "max"].iter().any(|name| {
-        event
-            .get(format!("_agg_{name}_{alias}_{field}").as_str())
-            .is_some()
-    })
-}
-
-/// The window aggregates a match does not carry for a closure's alias,
-/// which [`closure_aggregate`] computes over the events the alias took.
-pub(crate) const CLOSURE_AGGREGATES: &[&str] = &[
-    "count_distinct",
-    "stddev",
-    "median",
-    "p50",
-    "p95",
-    "p99",
-    "percentile",
-    "ema",
-];
-
-/// `stddev(b.x)`, and the other [`CLOSURE_AGGREGATES`], over the events the
-/// closure's alias `b` took (`_events_b`), as a window computes `stddev(x)`
-/// over its events. They had no value after a sequence, and the `.emit()`
-/// field was left out (M24). `None` when the call does not read
-/// `alias.field`, or the match carries no events for the alias.
-fn closure_aggregate(
-    func_name: &str,
-    args: &[varpulis_core::ast::Arg],
-    event: &Event,
-) -> Option<Value> {
-    use varpulis_core::ast::Arg;
-    let (Arg::Positional(Expr::Member { expr, member }), rest) = args.split_first()? else {
-        return None;
-    };
-    let Expr::Ident(alias) = expr.as_ref() else {
-        return None;
-    };
-    // A window reads `timestamp` as the event's time, which the maps of
-    // `_events_b` hold as a field.
-    if member == "timestamp" {
-        return None;
-    }
-    pay_walk(alias.len().saturating_add(member.len()))?;
-    let Some(Value::Array(taken)) = event.get(format!("_events_{alias}").as_str()) else {
-        return None;
-    };
-    // A step for each event, and for each 256 bytes of the field's name
-    // the aggregate looks up in each; a step for each node of the other
-    // arguments, which the aggregate is built from.
-    let mut names = Vec::new();
-    let nodes = rest
-        .iter()
-        .map(|arg| match arg {
-            Arg::Positional(e) | Arg::Named(_, e) => e.read_names(&mut names),
-        })
-        .fold(0, usize::saturating_add);
-    pay_steps(
-        (taken.len() as u64)
-            .saturating_mul(1u64.saturating_add((member.len() / WALK) as u64))
-            .saturating_add(nodes as u64),
-    )?;
-    // A percentile sorts the numbers: a step for each on each of the
-    // log2(n) levels a sort goes through.
-    let n = taken.len() as u64;
-    if matches!(func_name, "median" | "p50" | "p95" | "p99" | "percentile") {
-        pay_steps(n.saturating_mul(u64::from(n.max(1).ilog2())))?;
-    }
-    // The aggregate's scratch, at most: a list of the events, and their
-    // numbers or a table of their hashes.
-    pay_bytes(
-        n.saturating_mul(AGGREGATE_SCRATCH)
-            .saturating_add(3 * ALLOC),
-    )?;
-    let call = Expr::Call {
-        func: Box::new(Expr::Ident(func_name.to_string())),
-        args: std::iter::once(Arg::Positional(Expr::Ident(member.clone())))
-            .chain(rest.iter().cloned())
-            .collect(),
-    };
-    let (aggregate, field) = super::compiler::compile_agg_expr(&call)?;
-    // The events, as a window holds them: copied, and paid for.
-    pay_bytes(
-        (taken.len() as u64)
-            .saturating_mul(std::mem::size_of::<Event>() as u64)
-            .saturating_add(ALLOC),
-    )?;
-    let mut events: Vec<Event> = Vec::with_capacity(taken.len());
-    for v in taken.iter() {
-        if let Value::Map(_) = v {
-            let Value::Map(fields) = copy(v)? else {
-                return None;
-            };
-            let mut e = Event::with_capacity_at(Arc::clone(&event.event_type), 0, event.timestamp);
-            e.data = *fields;
-            events.push(e);
-        }
-    }
-    // No value ([`crate::aggregation::NO_VALUE`]) and a result past the
-    // floats are not finite: the call has none, as a window leaves them out.
-    match aggregate.apply(&events, field.as_deref()) {
-        Value::Float(f) if !f.is_finite() => None,
-        value => Some(value),
-    }
 }
 
 /// Evaluate a built-in function call.
@@ -3786,24 +3659,16 @@ fn eval_inner(
             Some(Value::map(map))
         }
 
-        // Index access: arr[0] or map["key"] or b[i] for Kleene aliases
+        // Index access: arr[0] or map["key"], or b[i] of a step
         Expr::Index {
             expr: container,
             index,
         } => {
             pay_steps(1)?;
-            // Special: if container is a bare Ident matching a Kleene alias,
-            // resolve it to the captured events array (_events_alias).
-            let container_val = match container.as_ref() {
-                Expr::Ident(alias) => {
-                    pay_walk(alias.len())?;
-                    match event.get(format!("_events_{alias}").as_str()) {
-                        Some(taken) => Cow::Borrowed(taken),
-                        None => eval_ref(container, event, ctx, functions, bindings)?,
-                    }
-                }
-                _ => eval_ref(container, event, ctx, functions, bindings)?,
-            };
+            if let Some(taken) = steps::event_of(expr, event, ctx, functions, bindings) {
+                return steps::map(taken?, MAX_VALUE_DEPTH - 1);
+            }
+            let container_val = eval_ref(container, event, ctx, functions, bindings)?;
             let index_val = eval_ref(index, event, ctx, functions, bindings)?;
 
             match (&*container_val, &*index_val) {
@@ -3903,149 +3768,11 @@ fn eval_inner(
             pay_steps(1u64.saturating_add(args.len() as u64))?;
             if let Expr::Ident(func_name) = func.as_ref() {
                 pay_walk(func_name.len())?;
-                if CLOSURE_AGGREGATES.contains(&func_name.as_str()) {
-                    if let Some(value) = closure_aggregate(func_name, args, event) {
-                        return Some(value);
-                    }
-                    if is_cut() {
-                        return None;
-                    }
+                if let Some(taken) = steps::event_of(expr, event, ctx, functions, bindings) {
+                    return steps::map(taken?, MAX_VALUE_DEPTH - 1);
                 }
-                // Kleene aggregate functions: sum(f.field), avg(f.field), etc.
-                // These are pre-computed in pipeline.rs and stored as _agg_{func}_{alias}_{field}.
-                // One argument only: `min(a.x, b.x)` and `max(a.x, 100)` are
-                // the minimum and maximum of two values, not an aggregate of
-                // their first argument.
-                if let [first_arg] = args.as_slice() {
-                    let arg_expr = match first_arg {
-                        varpulis_core::ast::Arg::Positional(e) => e,
-                        varpulis_core::ast::Arg::Named(_, e) => e,
-                    };
-                    // The names of the fields looked up below.
-                    let names = match arg_expr {
-                        Expr::Ident(alias) => alias.len(),
-                        Expr::Member { expr: obj, member } => match obj.as_ref() {
-                            Expr::Ident(alias) => alias.len().saturating_add(member.len()),
-                            _ => 0,
-                        },
-                        _ => 0,
-                    };
-                    pay_walk(names)?;
-                    match func_name.as_str() {
-                        "sum" | "avg" | "min" | "max" => {
-                            if let Expr::Member {
-                                expr: obj,
-                                member: field,
-                            } = arg_expr
-                            {
-                                if let Expr::Ident(alias) = obj.as_ref() {
-                                    let key = format!("_agg_{}_{alias}_{field}", func_name);
-                                    let val = event.get(&key);
-                                    // The match computes the four together,
-                                    // and carries those that are finite: one
-                                    // it does not carry, when it carries
-                                    // another, is past the floats. It has no
-                                    // value, and no call of that name on
-                                    // `alias.field` stands in for it.
-                                    let computed = match val {
-                                        Some(_) => true,
-                                        None => {
-                                            pay_walk(names)?;
-                                            carries_number_aggregates(event, alias, field)
-                                        }
-                                    };
-                                    if computed {
-                                        // The events whose field held no
-                                        // number, skipped: counted, as a
-                                        // window's aggregate counts them.
-                                        let skipped = format!("_agg_skipped_{alias}_{field}");
-                                        if let Some(Value::Int(n)) = event.get(&skipped) {
-                                            count_left_out(u64::try_from(*n).unwrap_or(0));
-                                        }
-                                        let val = val?;
-                                        if matches!(val, Value::Float(f) if !f.is_finite()) {
-                                            return None;
-                                        }
-                                        return copy(val);
-                                    }
-                                }
-                            }
-                        }
-                        "count" => {
-                            if let Expr::Ident(alias) = arg_expr {
-                                let key = format!("_count_{alias}");
-                                if let Some(val) = event.get(&key) {
-                                    return copy(val);
-                                }
-                            }
-                        }
-                        "distinct_count" => {
-                            if let Expr::Member {
-                                expr: obj,
-                                member: field,
-                            } = arg_expr
-                            {
-                                if let Expr::Ident(alias) = obj.as_ref() {
-                                    let key = format!("_agg_distinct_{alias}_{field}");
-                                    if let Some(val) = event.get(&key) {
-                                        return copy(val);
-                                    }
-                                }
-                            }
-                        }
-                        "first" | "last" => {
-                            if let Expr::Ident(alias) = arg_expr {
-                                let key = format!("_{}_{alias}", func_name);
-                                if let Some(val) = event.get(&key) {
-                                    return copy(val);
-                                }
-                            }
-                        }
-                        // collect(alias.field) → Value::Array of field values
-                        // across all captured Kleene events for `alias`.
-                        "collect" => {
-                            if let Expr::Member {
-                                expr: obj,
-                                member: field,
-                            } = arg_expr
-                            {
-                                if let Expr::Ident(alias) = obj.as_ref() {
-                                    if let Some(Value::Array(events_arr)) =
-                                        event.get(format!("_events_{alias}").as_str())
-                                    {
-                                        // A step for each event, and for
-                                        // each 256 bytes of the name looked
-                                        // up in it.
-                                        pay_steps((events_arr.len() as u64).saturating_mul(
-                                            1u64.saturating_add((field.len() / WALK) as u64),
-                                        ))?;
-                                        pay_list(events_arr.len())?;
-                                        let mut collected = Vec::with_capacity(events_arr.len());
-                                        for ev in events_arr.iter() {
-                                            if let Value::Map(m) = ev {
-                                                if let Some(v) = m.get(field.as_str()) {
-                                                    collected
-                                                        .push(copy_within(v, MAX_VALUE_DEPTH - 1)?);
-                                                }
-                                            }
-                                        }
-                                        // An event the alias took without the
-                                        // field is left out of the list: counted,
-                                        // where it was skipped without a word.
-                                        count_left_out((events_arr.len() - collected.len()) as u64);
-                                        return Some(Value::array(collected));
-                                    }
-                                }
-                            }
-                            // collect(alias) without member → return the whole array
-                            if let Expr::Ident(alias) = arg_expr {
-                                if let Some(val) = event.get(format!("_events_{alias}").as_str()) {
-                                    return copy(val);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                if let Some(value) = steps::call(func_name, args, event, ctx, bindings) {
+                    return value;
                 }
 
                 // Evaluate arguments
@@ -4217,14 +3944,17 @@ fn eval_inner(
     }
 }
 
-/// `object.member`: a field of an event a sequence captured under the alias
-/// `object`, of a map bound to it, of the event a join's source `object`
-/// gave its match, of the step `object` of a sequence's match, or of the
-/// event itself when `object` names its type; else the entry `member` of the
-/// map `object` evaluates to. In a step's condition, an alias of the pattern
-/// under which nothing is captured has no value
-/// ([`SequenceContext::aliases`]). A step, and one for each 256 bytes of the
-/// names it looks up.
+/// `object.member`. A name `object` is, in this order: one the program binds
+/// (a parameter, a variable), an entry of whose map is read; in the
+/// condition of a step, an alias of the pattern, which reads the event a run
+/// holds under it, and has no value before it holds one
+/// ([`SequenceContext::aliases`]); and what the event at hand has under it
+/// ([`Event::member`]). The first that has the name decides, whether it has
+/// a `member` or not.
+///
+/// `first(b).x`, `last(b).x` and `b[0].x` read that event of the step `b`.
+/// Any other object is evaluated, and an entry of its map is read. A step,
+/// and one for each 256 bytes of the names looked up.
 fn member_of(
     object: &Expr,
     member: &str,
@@ -4235,51 +3965,35 @@ fn member_of(
 ) -> Option<Value> {
     pay_steps(1)?;
     pay_walk(member.len())?;
-    // Handle alias.field access (e.g., order.id, MarketA.price)
-    if let Expr::Ident(alias) = object {
-        pay_walk(alias.len())?;
-        // First check sequence context for captured events
-        if let Some(captured) = ctx.get(alias.as_str()) {
-            return read(captured, member).and_then(own);
-        }
-        // Check bindings for captured event
-        if let Some(Value::Map(m)) = bindings.get(alias) {
-            if let Some(v) = m.get(member) {
-                return copy(v);
+    let bound;
+    let of = match object {
+        Expr::Ident(name) => {
+            pay_walk(name.len())?;
+            match bindings.get(name) {
+                Some(value) => value,
+                None => {
+                    let value = match ctx.get(name) {
+                        Some(captured) => read(captured, member),
+                        None if ctx.is_alias(name) => None,
+                        None => event.member_with(name, member, type_text),
+                    };
+                    return own(value?);
+                }
             }
         }
-        if ctx.is_alias(alias) {
-            return None;
-        }
-        // Special: alias.LEN → Kleene capture count
-        // (mirrors SASE+ paper notation a.LEN for sequence length)
-        if member == "LEN" {
-            if let Some(v) = event.get(format!("_count_{alias}").as_str()) {
-                return copy(v);
+        _ => {
+            if let Some(taken) = steps::event_of(object, event, ctx, functions, bindings) {
+                pay_steps(1)?;
+                return own(read(taken?, member)?);
             }
+            bound = eval_inner(object, event, ctx, functions, bindings)?;
+            &bound
         }
-        // The time of the event a join's source gave the match, before any
-        // field that has the name.
-        if member == "timestamp" {
-            if let Some(ms) = varpulis_core::event_time::source_time(event, alias) {
-                return Some(Value::Int(ms));
-            }
-        }
-        if let Some(value) = event.field_of(alias, member) {
-            return copy(value);
-        }
-        // Also try the member directly if alias matches event type
-        if alias == &*event.event_type {
-            return read(event, member).and_then(own);
-        }
+    };
+    match of {
+        Value::Map(entries) => copy(entries.get(member)?),
+        _ => None,
     }
-    // General case: evaluate object, extract member from Map
-    // Enables first(f).ip, last(f).field, b[0].field patterns
-    let obj_val = eval_ref(object, event, ctx, functions, bindings)?;
-    if let Value::Map(map) = &*obj_val {
-        return copy(map.get(member)?);
-    }
-    None
 }
 
 /// `left op right`, for every operator but `and`, `or`, `xor` and `is`. A
@@ -4618,20 +4332,20 @@ impl varpulis_sase::ExprEvaluator for RuntimeExprEvaluator {
 /// value from its arguments alone, and none a function of `functions`,
 /// which the evaluator calls first under its name.
 ///
-/// The builtins are those `eval_builtin_function` evaluates and the
-/// functions over a sequence's captured events
-/// (`varpulis_core::validate::builtins::BUILTIN_FUNCTIONS`), and the
-/// [`CLOSURE_AGGREGATES`]: none reads a clock, a random source or any
-/// state, so two calls with the same arguments give the same value. A
-/// method calls a builtin with its receiver first, or `filter` and `map`
-/// with a lambda, whose body is walked like the rest. Any other call, a
-/// function a host registers included, is not one of them.
+/// The builtins are those `eval_builtin_function` evaluates
+/// (`varpulis_core::validate::builtins::BUILTIN_FUNCTIONS`) and the
+/// functions over the events a step took (`OVER_A_STEP`): none reads a
+/// clock, a random source or any state, so two calls with the same
+/// arguments give the same value. A method calls a builtin with its
+/// receiver first, or `filter` and `map` with a lambda, whose body is walked
+/// like the rest. Any other call, a function a host registers included, is
+/// not one of them.
 fn calls_only_builtins(expr: &Expr, functions: &FxHashMap<String, UserFunction>) -> bool {
     use varpulis_core::ast::Arg;
-    use varpulis_core::validate::builtins::BUILTIN_FUNCTIONS;
+    use varpulis_core::validate::builtins::{BUILTIN_FUNCTIONS, OVER_A_STEP};
     let walk = |e: &Expr| calls_only_builtins(e, functions);
     let builtin = |name: &str| {
-        (BUILTIN_FUNCTIONS.contains(&name) || CLOSURE_AGGREGATES.contains(&name))
+        (BUILTIN_FUNCTIONS.contains(&name) || OVER_A_STEP.contains(&name))
             && !functions.contains_key(name)
     };
     match expr {
@@ -5036,11 +4750,11 @@ mod tests {
         // name the event does not carry, and a `{` closed by nothing, are
         // left as written.
         assert_eq!(
-            alert_message(Some("seen {a} then {b}, {n} {c} {"), &event, None).as_deref(),
+            alert_message(Some("seen {a} then {b}, {n} {c} {"), &event).as_deref(),
             Some("seen \"{b}\" then \"x\", 2 {c} {")
         );
         assert_eq!(
-            alert_message(Some("plain"), &event, None).as_deref(),
+            alert_message(Some("plain"), &event).as_deref(),
             Some("plain")
         );
         // Without a template, the fields as `{:?}` writes them, in their
@@ -5052,7 +4766,7 @@ mod tests {
             as_output(&mut shown);
             assert_eq!(shown.data.len(), 3 + usize::from(said));
             let expected = format!("{:?}", shown.data);
-            assert_eq!(alert_message(None, &stamped, None), Some(expected));
+            assert_eq!(alert_message(None, &stamped), Some(expected));
         }
     }
 
@@ -5605,20 +5319,17 @@ mod tests {
     }
 
     #[test]
-    fn an_aggregate_of_a_closure_pays_for_each_event_it_reads() {
+    fn an_aggregate_of_a_step_pays_for_each_event_it_reads() {
         let _budget = budget::enter(budget::EvalBudget::new(100_000, 1 << 20));
         let functions: FxHashMap<String, UserFunction> = FxHashMap::default();
         let bindings: FxHashMap<String, Value> = FxHashMap::default();
-        // The 100 events `b` took, each a map of one field.
+        // The match whose step `b` took 100 events, each of one field.
         let taken = |field: &str| {
-            let events = (0..100)
-                .map(|i| {
-                    let mut fields = IndexMap::with_capacity_and_hasher(1, FxBuildHasher);
-                    fields.insert(Arc::from(field), Value::Int(i));
-                    Value::map(fields)
-                })
-                .collect::<Vec<_>>();
-            Event::new("T").with_field("_events_b", Value::array(events))
+            let mut b = varpulis_core::parts::Part::new("b".into());
+            for i in 0..100i64 {
+                b.take(Arc::new(Event::new("B").with_field(field, i)), true);
+            }
+            Event::new("T").made_of(vec![b])
         };
         let of_b = |name: &str, field: &str| Expr::Call {
             func: Box::new(Expr::Ident(name.to_string())),
@@ -5637,18 +5348,13 @@ mod tests {
         let (short_events, long_events) = (taken("f"), taken(&long));
         // A name of 512 bytes takes two steps more for each event it is
         // looked up in, and two more where the names are read.
-        assert_eq!(
-            steps(&of_b("collect", &long), &long_events)
-                - steps(&of_b("collect", "f"), &short_events),
-            2 + 100 * 2
-        );
-        // `stddev` copies each event too, and hashes the name again in
-        // each copy.
-        assert_eq!(
-            steps(&of_b("stddev", &long), &long_events)
-                - steps(&of_b("stddev", "f"), &short_events),
-            2 + 100 * 2 + 100 * 2
-        );
+        for name in ["collect", "sum", "stddev"] {
+            assert_eq!(
+                steps(&of_b(name, &long), &long_events) - steps(&of_b(name, "f"), &short_events),
+                2 + 100 * 2,
+                "{name}"
+            );
+        }
         // `median` sorts the numbers: a step for each on each of the 6
         // levels a sort of 100 goes through.
         assert_eq!(

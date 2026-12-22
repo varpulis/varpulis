@@ -12,6 +12,7 @@ use indexmap::IndexMap;
 use rustc_hash::FxBuildHasher;
 use serde::{Deserialize, Serialize};
 
+use crate::parts::Part;
 pub use crate::value::FxIndexMap;
 use crate::Value;
 
@@ -51,6 +52,10 @@ pub struct Event {
     pub timestamp: DateTime<Utc>,
     /// Event payload (uses `Arc<str>` keys for O(1) cloning, FxBuildHasher for faster access).
     pub data: FxIndexMap<Arc<str>, Value>,
+    /// The steps of the match this event is ([`crate::parts`]), `None` for
+    /// any other event. No format writes them: a snapshot of the engine does.
+    #[serde(skip)]
+    pub(crate) parts: Option<Arc<Vec<Part>>>,
 }
 
 impl Event {
@@ -104,30 +109,18 @@ impl Event {
 
     /// Creates a new event with the given type and current timestamp.
     pub fn new(event_type: impl Into<Arc<str>>) -> Self {
-        Self {
-            event_type: event_type.into(),
-            timestamp: Utc::now(),
-            data: IndexMap::with_hasher(FxBuildHasher),
-        }
+        Self::new_at(event_type, Utc::now())
     }
 
     /// Creates a new event with a specific timestamp (avoids Utc::now() syscall).
     pub fn new_at(event_type: impl Into<Arc<str>>, timestamp: DateTime<Utc>) -> Self {
-        Self {
-            event_type: event_type.into(),
-            timestamp,
-            data: IndexMap::with_hasher(FxBuildHasher),
-        }
+        Self::with_capacity_at(event_type, 0, timestamp)
     }
 
     /// Creates a new event with pre-allocated capacity for fields.
     /// Use this when you know the approximate number of fields in advance.
     pub fn with_capacity(event_type: impl Into<Arc<str>>, capacity: usize) -> Self {
-        Self {
-            event_type: event_type.into(),
-            timestamp: Utc::now(),
-            data: IndexMap::with_capacity_and_hasher(capacity, FxBuildHasher),
-        }
+        Self::with_capacity_at(event_type, capacity, Utc::now())
     }
 
     /// Creates a new event with pre-allocated capacity and a specific timestamp.
@@ -136,21 +129,14 @@ impl Event {
         capacity: usize,
         timestamp: DateTime<Utc>,
     ) -> Self {
-        Self {
-            event_type: event_type.into(),
-            timestamp,
-            data: IndexMap::with_capacity_and_hasher(capacity, FxBuildHasher),
-        }
+        let data = IndexMap::with_capacity_and_hasher(capacity, FxBuildHasher);
+        Self::from_fields_with_timestamp(event_type, timestamp, data)
     }
 
     /// Creates a new event from pre-built fields map.
     /// Use this when you already have the fields constructed (e.g., from JSON parsing).
     pub fn from_fields(event_type: impl Into<Arc<str>>, data: FxIndexMap<Arc<str>, Value>) -> Self {
-        Self {
-            event_type: event_type.into(),
-            timestamp: Utc::now(),
-            data,
-        }
+        Self::from_fields_with_timestamp(event_type, Utc::now(), data)
     }
 
     /// Creates a new event from pre-built fields map with String keys (converts to `Arc<str>`).
@@ -158,13 +144,8 @@ impl Event {
         event_type: impl Into<Arc<str>>,
         data: FxIndexMap<String, Value>,
     ) -> Self {
-        let converted: FxIndexMap<Arc<str>, Value> =
-            data.into_iter().map(|(k, v)| (Arc::from(k), v)).collect();
-        Self {
-            event_type: event_type.into(),
-            timestamp: Utc::now(),
-            data: converted,
-        }
+        let converted = data.into_iter().map(|(k, v)| (Arc::from(k), v)).collect();
+        Self::from_fields(event_type, converted)
     }
 
     /// Creates a new event from pre-built fields map with a specific timestamp.
@@ -177,6 +158,7 @@ impl Event {
             event_type: event_type.into(),
             timestamp,
             data,
+            parts: None,
         }
     }
 
@@ -210,30 +192,6 @@ impl Event {
     /// Looks up a field and extracts it as a string slice.
     pub fn get_str(&self, key: &str) -> Option<&str> {
         self.data.get(key).and_then(|v| v.as_str())
-    }
-
-    /// The field `member` of `name`, when this event is a match that has one:
-    /// a join's gives it as `name.member`, and a sequence's, which has
-    /// `_count_name` for each step it holds, as `name_member`. On any other
-    /// event a field `name_member` is no field of `name`.
-    #[doc(hidden)]
-    pub fn field_of(&self, name: &str, member: &str) -> Option<&Value> {
-        const COUNT: &str = "_count_";
-        // The three names, all in one text.
-        let end = COUNT.len() + name.len();
-        let mut names = String::with_capacity(end + 1 + member.len());
-        names.push_str(COUNT);
-        names.push_str(name);
-        names.push('.');
-        names.push_str(member);
-        if let Some(value) = self.get(&names[COUNT.len()..]) {
-            return Some(value);
-        }
-        self.get(&names[..end])?;
-        names.truncate(end);
-        names.push('_');
-        names.push_str(member);
-        self.get(&names[COUNT.len()..])
     }
 
     /// Serialize for sink output: one flat JSON object, `event_type`, then
@@ -375,23 +333,6 @@ mod tests {
 
         assert!(every_event_has("timestamp") && every_event_has("event_type"));
         assert!(!every_event_has("Timestamp") && !every_event_has("event_typ"));
-    }
-
-    /// `Order.x` is the field a join's match has under that name, `a_x` that
-    /// of the step `a` where the event says it is a match with that step.
-    #[test]
-    fn a_field_of_a_name_is_the_matchs_own() {
-        let matched = Event::new("M")
-            .with_field("Order.x", 1i64)
-            .with_field("Order_x", 2i64)
-            .with_field("_count_a", 1i64)
-            .with_field("a_x", 3i64)
-            .with_field("b_x", 4i64);
-        assert_eq!(matched.field_of("Order", "x"), Some(&Value::Int(1)));
-        assert_eq!(matched.field_of("a", "x"), Some(&Value::Int(3)));
-        for (name, member) in [("Order", "y"), ("a", "y"), ("b", "x"), ("", "x")] {
-            assert_eq!(matched.field_of(name, member), None, "{name}.{member}");
-        }
     }
 
     #[test]

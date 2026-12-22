@@ -7,8 +7,8 @@
 //! changes them, by none otherwise. Any other `.to()` gives the events that
 //! reach it as they pass.
 //!
-//! An event goes out without the fields it holds for the engine alone
-//! ([`Internals`]), whichever way it goes.
+//! An event goes out with its fields alone: what a match is made of
+//! ([`varpulis_core::parts`]) stays in the engine.
 //!
 //! An output is given by the call that makes it, so a snapshot holds none.
 
@@ -21,7 +21,6 @@ use varpulis_core::ast::ConnectorParam;
 use varpulis_core::event::TYPE_KEY;
 use varpulis_core::validate::args::{topic_parts, TopicPart, TOPIC};
 
-use super::internals::Internals;
 use super::types::{RuntimeOp, SinkBinding};
 use super::{evaluator, pipeline};
 use crate::event::{Event, SharedEvent};
@@ -75,10 +74,6 @@ pub struct Route {
     /// an `.emit()` or a `.process()` makes have their type, and a result has
     /// its own at the end of the pipeline.
     named: bool,
-    /// The fields the event leaves out as it goes out: those it holds for the
-    /// engine alone. Set once every stream is loaded
-    /// (`Engine::find_internals`).
-    pub internals: Option<Arc<Internals>>,
 }
 
 impl Route {
@@ -89,7 +84,6 @@ impl Route {
             sink: None,
             topic: Vec::new(),
             named: false,
-            internals: None,
         })
     }
 
@@ -185,7 +179,6 @@ impl To {
                 sink: Some(sink),
                 topic: computed,
                 named: false,
-                internals: None,
             }),
             last: false,
         })
@@ -271,18 +264,11 @@ impl Outgoing {
     /// event's input event is done, and comes off its bytes (see
     /// `evaluator::hold_copy`): `None` past them, the copy not made.
     pub fn into_output(self) -> Option<Output> {
-        let internals = self.route.internals.as_deref();
-        let mut event = match (Arc::try_unwrap(self.event), internals) {
-            (Ok(event), None) => event,
-            (Ok(mut event), Some(internals)) => {
-                event.data.retain(|name, _| !internals.hold(name));
-                event
-            }
-            (Err(shared), None) => pipeline::copied(&shared)?,
-            (Err(shared), Some(internals)) => {
-                pipeline::copied_fields(&shared, |name| !internals.hold(name))?
-            }
+        let mut event = match Arc::try_unwrap(self.event) {
+            Ok(event) => event,
+            Err(shared) => pipeline::copied(&shared)?,
         };
+        event.drop_parts();
         if self.route.named {
             event.event_type = Arc::clone(&self.route.stream);
         }

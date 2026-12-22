@@ -13,7 +13,6 @@ pub mod evaluator;
 #[cfg(test)]
 mod given_names_tests;
 pub mod graph;
-mod internals;
 mod output;
 mod pattern_analyzer;
 mod pipeline;
@@ -640,6 +639,7 @@ impl Engine {
             program,
             carried_names: &carried_names,
             topics: declared,
+            read_whole: sequence_analysis::read_whole(program),
         };
         for stmt in &program.statements {
             match &stmt.node {
@@ -823,10 +823,6 @@ impl Engine {
 
         // Phase 2: Detect multi-query Hamlet sharing opportunities
         self.setup_hamlet_sharing();
-
-        // What each stream's events hold that the host does not get, which a
-        // stream learns from those above it.
-        self.find_internals();
 
         Ok(())
     }

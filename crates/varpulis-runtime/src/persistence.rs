@@ -8,16 +8,22 @@
 //! bytes are kept is the host's.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use indexmap::IndexMap;
-use rustc_hash::FxBuildHasher;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
+use varpulis_core::parts::Part;
 
-use crate::event::Event;
+use crate::event::{Event, SharedEvent};
 
 /// Serializable representation of an event for persistence
 ///
 /// Its fields are written, and read back, in the event's order.
+///
+/// A match is written with the events it is made of. Its [`Self::taken`]
+/// holds each of them once, in one list however the matches are made one of
+/// another, so that a document nests no deeper for a longer chain of them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SerializableEvent {
     pub event_type: String,
@@ -30,9 +36,70 @@ pub struct SerializableEvent {
     /// nanoseconds, which fall back to the milliseconds.
     #[serde(default)]
     pub timestamp_ns: Option<i64>,
+    /// The steps of the match this event is. Absent of any other event, and
+    /// from the checkpoints of v0.11.0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<SerializableStep>,
+    /// The events the match is made of, and those that a match among them is
+    /// made of, each before the matches that took it. Absent of an event
+    /// that is in such a list itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taken: Vec<Self>,
+}
+
+/// A step of a match, as a checkpoint holds it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SerializableStep {
+    /// The step's name.
+    pub name: String,
+    /// How many events it took.
+    pub count: usize,
+    /// Those of them the match holds, in their order: their places in
+    /// [`SerializableEvent::taken`].
+    pub events: Vec<usize>,
 }
 
 impl SerializableEvent {
+    /// `event`, its steps' events at `places`, without the list of them.
+    fn of(event: &Event, places: &FxHashMap<*const Event, usize>) -> Self {
+        let step = |part: &Part| SerializableStep {
+            name: part.name().to_string(),
+            count: part.count(),
+            events: part
+                .held()
+                .iter()
+                .map(|event| places[&Arc::as_ptr(event)])
+                .collect(),
+        };
+        Self {
+            event_type: event.event_type.to_string(),
+            timestamp_ms: event.timestamp.timestamp_millis(),
+            fields: event
+                .data
+                .iter()
+                .map(|(k, v)| (k.to_string(), value_to_serializable(v)))
+                .collect(),
+            timestamp_ns: event.timestamp.timestamp_nanos_opt(),
+            steps: event.parts().iter().map(step).collect(),
+            taken: Vec::new(),
+        }
+    }
+
+    /// The event, its steps' events among `taken`.
+    fn event(self, taken: &[SharedEvent]) -> Event {
+        let timestamp = self.time().unwrap_or_else(chrono::Utc::now);
+        let mut event = Event::with_capacity_at(self.event_type, self.fields.len(), timestamp);
+        for (k, v) in self.fields {
+            event.data.insert(k.into(), serializable_to_value(v));
+        }
+        let part = |step: SerializableStep| {
+            let held = step.events.into_iter();
+            let held = held.filter_map(|place| taken.get(place).cloned()).collect();
+            Part::restored(step.name.into(), step.count, held)
+        };
+        event.made_of(self.steps.into_iter().map(part).collect())
+    }
+
     /// The event's time: to the nanosecond when the checkpoint holds it,
     /// else to the millisecond; `None` for a count of milliseconds no date
     /// holds.
@@ -154,28 +221,48 @@ fn serializable_to_value(sv: SerializableValue) -> varpulis_core::Value {
 
 impl From<&Event> for SerializableEvent {
     fn from(event: &Event) -> Self {
-        Self {
-            event_type: event.event_type.to_string(),
-            timestamp_ms: event.timestamp.timestamp_millis(),
-            fields: event
-                .data
+        /// The events `event` is made of.
+        fn held(event: &Event) -> impl Iterator<Item = &SharedEvent> {
+            event
+                .parts()
                 .iter()
-                .map(|(k, v)| (k.to_string(), value_to_serializable(v)))
-                .collect(),
-            timestamp_ns: event.timestamp.timestamp_nanos_opt(),
+                .rev()
+                .flat_map(|part| part.held().iter().rev())
+        }
+        // Each event once those it is made of have their places, with no
+        // call inside another: a chain of matches is as long as the
+        // program's chain of streams.
+        let mut places = FxHashMap::default();
+        let mut taken = Vec::new();
+        let mut waiting: Vec<(&SharedEvent, bool)> = held(event).map(|e| (e, false)).collect();
+        while let Some((next, opened)) = waiting.pop() {
+            if places.contains_key(&Arc::as_ptr(next)) {
+                continue;
+            }
+            if opened || next.parts().is_empty() {
+                let written = Self::of(next, &places);
+                places.insert(Arc::as_ptr(next), taken.len());
+                taken.push(written);
+            } else {
+                waiting.push((next, true));
+                waiting.extend(held(next).map(|e| (e, false)));
+            }
+        }
+        Self {
+            taken,
+            ..Self::of(event, &places)
         }
     }
 }
 
 impl From<SerializableEvent> for Event {
-    fn from(se: SerializableEvent) -> Self {
-        let timestamp = se.time().unwrap_or_else(chrono::Utc::now);
-        let mut event = Self::new(se.event_type);
-        event.timestamp = timestamp;
-        for (k, v) in se.fields {
-            event.data.insert(k.into(), serializable_to_value(v));
+    fn from(mut se: SerializableEvent) -> Self {
+        let mut taken: Vec<SharedEvent> = Vec::with_capacity(se.taken.len());
+        for event in std::mem::take(&mut se.taken) {
+            let event = event.event(&taken);
+            taken.push(Arc::new(event));
         }
-        event
+        se.event(&taken)
     }
 }
 
@@ -1070,8 +1157,13 @@ fn event_within(event: &SerializableEvent) -> bool {
         timestamp_ms: _,
         fields,
         timestamp_ns: _,
+        steps: _,
+        taken,
     } = event;
-    fields.values().all(value_within)
+    // No event in the list has a list of its own.
+    let events = taken.iter().map(|event| &event.fields);
+    let mut events = std::iter::once(fields).chain(events);
+    events.all(|fields| fields.values().all(value_within))
 }
 
 fn window_within(window: &WindowCheckpoint) -> bool {

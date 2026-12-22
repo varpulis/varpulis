@@ -273,11 +273,6 @@ impl JoinBuffer {
         self
     }
 
-    /// The second name of `source`, if it has one.
-    pub(crate) fn second_name(&self, source: &str) -> Option<&str> {
-        self.second_names.get(source).map(String::as_str)
-    }
-
     /// The names each source's events give fields under, in the order of the
     /// sources: `Order` and `Payment` for a source that passes on the
     /// matches of a join of the two, the steps of one that passes on a

@@ -10,7 +10,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use varpulis_core::ast::{ConfigValue, Expr, SasePatternExpr};
 use varpulis_core::{PartitionKey, Value};
 
-use super::internals::Internals;
 use crate::aggregation::Aggregator;
 use crate::event::SharedEvent;
 use crate::join::JoinBuffer;
@@ -633,112 +632,46 @@ pub struct MergeSource {
     pub filter: Option<varpulis_core::ast::Expr>,
 }
 
-/// Compile-time analysis carried on [`RuntimeOp::Sequence`]: which Kleene
-/// aliases the downstream pipeline actually references.
-///
-/// When a Kleene/sequence match completes, the builder in `pipeline.rs` used to
-/// construct — for every match and every alias — a `_events_{alias}` array (a
-/// deep clone of every captured event) plus per-field numeric aggregates and a
-/// distinct count. For a closure like `News -> all Tick as tick` fed N events
-/// that is O(N) memory per match and O(N²) overall, which OOMs on long runs.
-///
-/// Most of that is dead: the evaluator only reads the `_events_{alias}` array
-/// for positional access (`alias[i]`) or `collect(alias.field)`, and only reads
-/// the aggregates for `sum/avg/min/max/distinct_count(alias.field)`. This struct
-/// records which aliases are referenced by each so the builder skips the rest.
-///
-/// The cheap per-alias fields (`_count_{alias}`, `_first_{alias}`,
-/// `_last_{alias}`) are always built and are not gated by this analysis.
-///
-/// Correctness bias: over-inclusion is safe (builds something unused);
-/// under-inclusion drops a field a pipeline reads. The analysis is deliberately
-/// conservative — when in doubt, include.
-#[derive(Debug, Clone, Default)]
+/// What the match event of a pattern is built from, known at load.
+#[derive(Debug)]
 pub struct SequenceMatchConfig {
-    /// Aliases read via positional index (`alias[i]`) or `collect(alias.field)`.
-    /// These require the full `_events_{alias}` array to be materialized.
-    pub aliases_needing_events: FxHashSet<String>,
-    /// Aliases read via `sum/avg/min/max/distinct_count(alias.field)`.
-    /// These require the per-field numeric/distinct aggregates.
-    pub aliases_needing_aggs: FxHashSet<String>,
-    /// The steps whose event has its time and its type among the fields of
-    /// the match event, as `a_timestamp` and `a_event_type`: read by these
-    /// names, or as `a.timestamp` and `a.event_type`.
-    pub on_the_match: TimesAndTypes,
-    /// The steps whose events have them in the maps that stand for the
-    /// events, which `first(a)`, `last(a)`, `a[0]` and `collect(a)` give:
-    /// something reads the name off one.
-    pub in_the_maps: TimesAndTypes,
-    /// The match event goes out as it is: to the host, on a line that names
-    /// nothing, or to the streams that read this one. The time and the type
-    /// of every step are then among its fields; the maps hold what they
-    /// otherwise do.
-    pub whole: bool,
-    /// Each step that has a name, with the type of the events it reads.
-    pub steps: Box<[(Box<str>, String)]>,
+    /// Each step that has a name, in the pattern's order.
+    pub steps: Box<[NamedStep]>,
     /// The key of the pattern's `.partition_by()`, which the match event
     /// carries under that name ([`key_field`]).
     pub key: Option<Arc<str>>,
-    /// The steps' fields the match event would hold under the key's name, as
-    /// (alias, field): `user_id` is that of the field `id` of a step `user`.
-    /// It holds them as `alias.field`, which `alias.field` reads first.
-    pub named_as_key: Box<[(Box<str>, Box<str>)]>,
-}
-
-/// The steps whose events have their time, and those whose events have their
-/// type, in one of the places where a match event holds an event.
-#[derive(Debug, Clone, Default)]
-pub struct TimesAndTypes {
-    pub times: FxHashSet<String>,
-    pub types: FxHashSet<String>,
-}
-
-impl TimesAndTypes {
-    /// `name` is read there, of an event that the step `alias` took.
-    pub(super) fn read(&mut self, alias: &str, name: &str) {
-        match name {
-            "timestamp" => self.times.insert(alias.to_string()),
-            "event_type" => self.types.insert(alias.to_string()),
-            _ => false,
-        };
-    }
-
-    /// Add what `more` holds of the step `alias`.
-    pub(super) fn add(&mut self, more: &Self, alias: &str) {
-        for (names, more) in [
-            (&mut self.times, &more.times),
-            (&mut self.types, &more.types),
-        ] {
-            if more.contains(alias) {
-                names.insert(alias.to_string());
-            }
-        }
-    }
-
-    pub(super) fn extend(&mut self, more: Self) {
-        self.times.extend(more.times);
-        self.types.extend(more.types);
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.times.is_empty() && self.types.is_empty()
-    }
 }
 
 impl SequenceMatchConfig {
-    /// The match event carries `key`, the pattern's `.partition_by()`. Its
-    /// steps are known.
-    pub(super) fn keyed_by(&mut self, key: &str) {
-        self.key = key_field(key);
-        self.named_as_key = self
-            .steps
-            .iter()
-            .filter_map(|(alias, _)| {
-                let field = key.strip_prefix(&**alias)?.strip_prefix('_')?;
-                Some((alias.clone(), field.into()))
-            })
-            .collect();
+    /// For the pattern whose steps are named `aliases`, partitioned by `key`.
+    /// `read_whole` are the names of which the program reads every event a
+    /// step took ([`super::sequence_analysis::read_whole`]).
+    pub fn new(aliases: &[String], read_whole: &FxHashSet<&str>, key: Option<&str>) -> Self {
+        let step = |alias: &String| NamedStep {
+            alias: alias.as_str().into(),
+            time: format!("{alias}_timestamp").into(),
+            ty: format!("{alias}_event_type").into(),
+            whole: read_whole.contains(alias.as_str()),
+        };
+        Self {
+            steps: aliases.iter().map(step).collect(),
+            key: key.and_then(key_field),
+        }
     }
+}
+
+/// A step that has a name, and what a match has of it beside the fields of
+/// its last event.
+#[derive(Debug)]
+pub struct NamedStep {
+    pub alias: Arc<str>,
+    /// `a_timestamp`, the field that holds the time of its last event.
+    pub time: Arc<str>,
+    /// `a_event_type`, the field that holds the type of its last event.
+    pub ty: Arc<str>,
+    /// Whether the match holds every event the step took, for the program
+    /// reads more than the first, the last and how many.
+    pub whole: bool,
 }
 
 /// The field a result by `key` carries its key under: the key's own name. A
@@ -774,12 +707,7 @@ pub enum RuntimeOp {
     Print(PrintConfig),
     /// Log with level
     Log(LogConfig),
-    /// Sequence operation - index into sequence_tracker steps.
-    ///
-    /// Carries a compile-time analysis of which Kleene aliases the downstream
-    /// pipeline actually references, so the per-match builder can skip the
-    /// expensive per-alias structures (`_events_{alias}` arrays, per-field
-    /// aggregates) that nothing reads. See [`SequenceMatchConfig`].
+    /// The matches of the stream's pattern, and what they are built from
     Sequence(SequenceMatchConfig),
     /// Pattern matching with lambda expression
     Pattern(PatternConfig),
@@ -798,57 +726,6 @@ pub enum RuntimeOp {
 }
 
 impl RuntimeOp {
-    /// Whether what goes on after it is made of its own events, and not of
-    /// those that reach it.
-    pub(super) const fn makes_events(&self) -> bool {
-        match self {
-            Self::Aggregate(_)
-            | Self::PartitionedAggregate(_)
-            | Self::Select(_)
-            | Self::EmitExpr(_)
-            | Self::Sequence(_)
-            | Self::Process(_)
-            | Self::TrendAggregate(_) => true,
-            Self::Emit(config) => !config.fields.is_empty(),
-            Self::WhereClosure(_)
-            | Self::WhereExpr(_)
-            | Self::Window(_)
-            | Self::PartitionedWindow(_)
-            | Self::PartitionedSlidingCountWindow(_)
-            | Self::Having(_)
-            | Self::Print(_)
-            | Self::Log(_)
-            | Self::Pattern(_)
-            | Self::To(_)
-            | Self::Score(_)
-            | Self::Alert(_) => false,
-        }
-    }
-
-    /// Whether it gives the events that reach it to the host, or writes them
-    /// on a line, as they are.
-    pub(super) const fn takes_whole(&self) -> bool {
-        match self {
-            Self::To(_) => true,
-            Self::Print(config) => config.exprs.is_empty(),
-            Self::Log(config) => config.data_field.is_none(),
-            Self::Alert(config) => config.message_template.is_none(),
-            _ => false,
-        }
-    }
-
-    /// Of an op that writes an event whole or gives it to the host, the
-    /// fields it leaves out: those the event holds for the engine alone.
-    pub(super) fn internals_mut(&mut self) -> Option<&mut Option<Arc<Internals>>> {
-        match self {
-            Self::Print(config) => Some(&mut config.internals),
-            Self::Log(config) => Some(&mut config.internals),
-            Self::Alert(config) => Some(&mut config.internals),
-            Self::To(to) => Some(&mut Arc::make_mut(&mut to.route).internals),
-            _ => None,
-        }
-    }
-
     /// Whether this op takes the events that come to it at once (the matches
     /// one event completes, or one moment) one at a time, each through what
     /// follows before the next: a count window, which gives a window on the
@@ -935,8 +812,6 @@ pub struct FieldAggregateInfo {
 pub struct AlertConfig {
     /// Optional message template with `{field}` interpolation
     pub message_template: Option<String>,
-    /// What a message without a template leaves out of the event.
-    pub internals: Option<Arc<Internals>>,
 }
 
 /// Configuration for ONNX model scoring
@@ -1153,8 +1028,6 @@ pub struct PatternConfig {
 /// Configuration for print operation
 pub struct PrintConfig {
     pub exprs: Vec<varpulis_core::ast::Expr>,
-    /// What a line that names no value leaves out of the event.
-    pub internals: Option<Arc<Internals>>,
 }
 
 /// Configuration for log operation
@@ -1162,8 +1035,6 @@ pub struct LogConfig {
     pub level: String,
     pub message: Option<String>,
     pub data_field: Option<String>,
-    /// What a line that names no field leaves out of the event.
-    pub internals: Option<Arc<Internals>>,
 }
 
 /// Types of windows supported

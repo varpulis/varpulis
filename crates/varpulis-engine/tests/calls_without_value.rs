@@ -646,13 +646,6 @@ fn an_aggregate_of_a_step_takes_its_alias_or_a_field_of_it() {
             ],
         ),
         (
-            "stddev(b.timestamp)",
-            [
-                "`stddev(b.timestamp)` has no value: `stddev` reads a field of the events",
-                "`min(b.timestamp)` and `max(b.timestamp)`",
-            ],
-        ),
-        (
             "stddev(a.v)",
             [
                 "`stddev(a.v)` has no value: the step `a` takes one event",
@@ -714,6 +707,7 @@ fn an_aggregate_of_a_step_takes_its_alias_or_a_field_of_it() {
         ("percentile(b.v, 0.5)", json!(8.0)),
         ("percentile(b.v, 2 - 1)", json!(9.0)),
         ("max(b.timestamp) - min(b.timestamp)", json!(1000.0)),
+        ("median(b.timestamp) - min(b.timestamp)", json!(500.0)),
         // A list the last event carries.
         ("sum(b.xs)", json!(6.0)),
         ("len(b.xs)", json!(1)),
@@ -1058,35 +1052,38 @@ fn a_deviation_is_that_of_a_closure() {
     );
 }
 
-/// What a match carries of a step's events follows it into the stream that
-/// reads it by name; the values computed from them are the pattern's own.
+/// A stream that reads the matches of another by its name reads their steps
+/// as the stream of the pattern does, and so does every operator of the two.
 #[test]
-fn a_stream_of_matches_reads_what_they_carry() {
+fn a_stream_of_matches_reads_their_steps() {
+    let pattern = "A as a -> all B as b -> C as c\n    .within(1m)\n    .longest()\n";
     let read = |own: &str, call: &str| {
-        format!(
-            "stream M = A as a -> all B as b -> C as c\n    .within(1m)\n    .longest()\n{own}\n\
-             stream S = M\n    .emit(x: {call})\n"
-        )
+        format!("stream M = {pattern}{own}\nstream S = M\n    .emit(x: {call})\n")
     };
-    let says = "it is read in the stream of the sequence, before its `.aggregate()`";
-    for (call, named) in [
-        ("sum(b.v)", "name it there, `.select(x: sum(b.v))`"),
-        ("stddev(b.v)", "name it there, `.select(x: stddev(b.v))`"),
-        ("b[0].v", "name it there, `.select(x: b[0])`"),
-        ("collect(b.v)", "name it there, `.select(x: collect(b.v))`"),
+    let log = |call: &str| {
+        format!("stream S = {pattern}    .log(message: \"m\", data: {call})\n    .emit(x: 1)\n")
+    };
+    for (call, value) in [
+        ("count(b)", json!(2)),
+        ("b.LEN", json!(2)),
+        ("b.v", json!(9.0)),
+        ("first(b).v", json!(7.0)),
+        ("b[0].v", json!(7.0)),
+        ("collect(b.v)", json!([7.0, 9.0])),
+        ("sum(b.v)", json!(16.0)),
+        ("stddev(b.v)", json!(std::f64::consts::SQRT_2)),
+        // Of a list that the last event holds.
+        ("sum(b.xs)", json!(6.0)),
+        ("avg(b.xs)", json!(6.0)),
+        ("min(b.xs)", json!(6.0)),
+        ("max(b.xs)", json!(6.0)),
     ] {
-        check_refused(&read("", call), "6:5", "E053", &[says, named]);
+        check_gives(&read("", call), &value);
+        check_gives(&log(call), &json!(1));
     }
-    // A list that the last event holds, undeclared: by its method, or once
-    // declared.
-    for (function, value) in [
-        ("sum", json!(6.0)),
-        ("avg", json!(6.0)),
-        ("min", json!(6.0)),
-        ("max", json!(6.0)),
-        ("first", json!(6)),
-        ("last", json!(6)),
-    ] {
+    // The first and the last element of that list, by its method, or once it
+    // is declared.
+    for (function, value) in [("first", json!(6)), ("last", json!(6))] {
         let program = read("", &format!("{function}(b.xs)"));
         let method = format!("b.xs.{function}()");
         check_refused(&program, "6:5", "E053", &[&format!("`{method}`")]);
@@ -1102,56 +1099,12 @@ fn a_stream_of_matches_reads_what_they_carry() {
             "`first(b).v` reads the field of the first event `b` took",
         ],
     );
-    // Over an expression of each event, the stream of the sequence too.
     let each = "sum(collect(b).map(e => coalesce(e.v, 0)))";
-    check_refused(
-        &read("", "sum(coalesce(b.v, 0))"),
-        "6:5",
-        "E053",
-        &[&format!(
-            "name it in the stream of the sequence, `.select(x: {each})`, and read the name"
-        )],
-    );
-    check_gives(&read(&format!("    .select(x: {each})"), "x"), &json!(16.0));
-
-    // In that stream itself, an operator the match carries nothing for.
-    let log = |own: &str, data: &str| {
-        format!(
-            "stream S = A as a -> all B as b -> C as c\n    .within(1m)\n    \
-             .longest()\n{own}    .log(message: \"m\", data: {data})\n    .emit(x: 1)\n"
-        )
-    };
-    for call in ["sum(b.v)", "stddev(b.v)", "collect(b.v)"] {
-        let named = format!("name it in a `.select()` before, `.select(x: {call})`");
-        check_refused(
-            &log("", call),
-            "4:5",
-            "E053",
-            &[
-                "a match carries it for a `.where()`, a `.select()`, an `.emit()`, a `.print()` \
-                 or a `.process()` that reads it, and not for a `.log()`",
-                &named,
-            ],
-        );
-        check_gives(&log(&format!("    .select(x: {call})\n"), "x"), &json!(1));
-    }
-    check_gives(&read("", "count(b)"), &json!(2));
-    check_gives(&read("", "b.LEN"), &json!(2));
-    check_gives(&read("", "first(b).v"), &json!(7.0));
-    check_gives(&read("", "b.v"), &json!(9.0));
-    // The pattern's stream reads it: the match carries it.
-    check_gives(
-        &read("    .where(sum(b.v) > 0 and stddev(b.v) > 0)", "sum(b.v)"),
-        &json!(16.0),
-    );
-    check_gives(
-        &read(
-            "    .where(sum(b.v) > 0 and stddev(b.v) > 0)",
-            "stddev(b.v)",
-        ),
-        &json!(std::f64::consts::SQRT_2),
-    );
-    check_gives(&read("    .select(total: sum(b.v))", "total"), &json!(16.0));
+    let hint = format!("for each of them, write `{each}`");
+    let program = read("", "sum(coalesce(b.v, 0))");
+    check_refused(&program, "6:5", "E053", &[&hint]);
+    check_gives(&read("", each), &json!(16.0));
+    check_gives(&read("    .select(x: sum(b.v))", "x"), &json!(16.0));
 }
 
 // ---------------------------------------------------------------------------

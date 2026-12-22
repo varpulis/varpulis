@@ -60,6 +60,7 @@ serde_json = { workspace = true }
 regex = { workspace = true }
 indexmap = { workspace = true }
 rustc-hash = { workspace = true }
+smallvec = "1.13"
 tracing = { workspace = true }
 miette = { workspace = true }
 

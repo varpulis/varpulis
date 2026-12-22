@@ -1,7 +1,6 @@
 //! What an event carries beside the fields it came with: its type and its
 //! time, read by name wherever a field is; on a match, the key of its
 //! pattern; and past an `.emit()` that names no field, all that it held.
-//! What a match holds for the streams below alone does not leave the engine.
 //!
 //! Each program that [`run`] runs gives the same one event at a time, in one
 //! batch, and in a program restored from a snapshot taken before any of its
@@ -532,6 +531,34 @@ fn a_run_of_a_snapshot_without_keys_gives_its_match_the_key() {
     assert_eq!(program.losses().filters_without_value, 2 + 2);
 }
 
+/// A match that a snapshot of an earlier version holds has its fields, and
+/// not the events its steps took: `b_v` reads the one, and `b.v`, `sum(b.v)`
+/// and `count(b)` have no value on it. A match made after the restore has all.
+///
+/// `Program::snapshot` wrote the fixture at 531e4d24, from this program, after
+/// four events that make one match.
+#[test]
+fn a_match_of_an_older_snapshot_has_its_fields_alone() {
+    let vpl = "stream M = A as a -> all B as b -> C as c\n    .within(1m)\n    .longest()\n\n\
+               stream S = M\n    .window(2)\n    \
+               .aggregate(fields: sum(b_v), steps: sum(b.v), n: sum(count(b)), \
+               first: first(b_timestamp))\n    \
+               .emit(fields: fields, steps: steps, n: n, first: first)\n";
+    let snapshot = include_bytes!("fixtures/match_in_a_window_at_531e4d24.json");
+    let mut program = Program::compile(vpl).unwrap();
+    program.restore(snapshot).unwrap();
+    let mut given = Vec::new();
+    for (second, ty) in [(5, "A"), (6, "B"), (7, "B"), (8, "C")] {
+        let payload = format!(r#"{{"timestamp": {}, "v": {}}}"#, second * 1000, second);
+        given.extend(program.feed_json(ty, payload.as_bytes()).unwrap());
+    }
+    let [emit] = given.as_slice() else {
+        panic!("{given:?}");
+    };
+    let given = ["fields", "steps", "n", "first"].map(|name| emit.to_json()[name].clone());
+    assert_eq!(given, [json!(10.0), json!(7.0), json!(2.0), json!(2000)]);
+}
+
 // ---------------------------------------------------------------------------
 // The type and the time of an event
 // ---------------------------------------------------------------------------
@@ -835,134 +862,12 @@ fn the_events_a_closure_took_give_their_type_and_their_time() {
         CLOSURE,
         &[json!({ "x": "B" })],
     );
-    // A list of the events that nothing asks the type of keeps its names.
+    // An event given whole has both, whatever the program reads.
     check(
         &format!("{pattern}    .emit(x: keys(b[0]))\n"),
         CLOSURE,
-        &[json!({ "x": ["timestamp", "v"] })],
+        &[json!({ "x": ["timestamp", "v", "event_type"] })],
     );
-}
-
-/// What an expression gives of a match is the same whatever other operators
-/// its stream has: one that gave the match to the host before it or wrote it
-/// on a line, one that reads the time and the type of the same steps by their
-/// names, and none; and the same in a stream below.
-#[test]
-fn an_expression_gives_the_same_whatever_the_other_operators() {
-    let pattern = "A as a -> all B as b -> C as c\n    .within(1m)\n    .longest()";
-    // The fields an event came with, its `timestamp` as it was written; and
-    // one of a list, whose `timestamp` is its time.
-    let event = |second: u32| json!({ "timestamp": clock(second), "v": second });
-    let listed = |second: u32| json!({ "timestamp": millis(second), "v": second });
-    // What one operator reads, and whether a stream below may read it too,
-    // or an aggregate of a window of matches.
-    let reads = [
-        (
-            vec![
-                ("first(a)", event(0)),
-                ("last(a)", event(0)),
-                ("first(b)", event(1)),
-                ("last(b)", event(2)),
-                ("len(first(b))", json!(2)),
-                ("a_timestamp", json!(millis(0))),
-                ("b_timestamp + 1", json!(millis(2) + 1)),
-                ("b_event_type", json!("B")),
-                ("a.timestamp", json!(millis(0))),
-                ("b.event_type", json!("B")),
-            ],
-            true,
-            false,
-        ),
-        // An `.emit()` of names alone.
-        (
-            vec![
-                ("a_timestamp", json!(millis(0))),
-                ("b_event_type", json!("B")),
-            ],
-            true,
-            true,
-        ),
-        (
-            vec![
-                ("b[0]", listed(1)),
-                ("collect(b)", json!([listed(1), listed(2)])),
-            ],
-            false,
-            false,
-        ),
-        // The map of an event has what something reads off one of its step.
-        (
-            vec![
-                (
-                    "first(b)",
-                    json!({ "timestamp": millis(1), "v": 1, "event_type": "B" }),
-                ),
-                ("first(b).timestamp", json!(millis(1))),
-                ("last(b).event_type", json!("B")),
-                ("first(a)", event(0)),
-            ],
-            true,
-            false,
-        ),
-    ];
-    let mut programs = Vec::new();
-    for (reads, below, in_a_window) in reads {
-        let mut expected = json!({});
-        let mut names = Vec::new();
-        for (i, (read, value)) in reads.into_iter().enumerate() {
-            expected[format!("x{i}")] = value;
-            names.push((format!("x{i}"), read));
-        }
-        let each = |value: &dyn Fn(&str, &str) -> String| {
-            let values = names
-                .iter()
-                .map(|(name, read)| format!("{name}: {}", value(name, read)));
-            values.collect::<Vec<_>>().join(", ")
-        };
-        let fields = each(&|_, read| read.to_string());
-        let named = each(&|name, _| name.to_string());
-        let last = each(&|_, read| format!("last({read})"));
-        for before in [
-            "",
-            ".to(Out)",
-            ".print()",
-            ".log()",
-            ".alert(message: \"{a_timestamp}\")",
-            ".where(a.timestamp > 0 and b_event_type == \"B\")",
-            ".print(c.timestamp, a_event_type, b_timestamp)\n    .to(Out)",
-        ] {
-            let the_match = format!("{pattern}\n    {before}");
-            let mut streams = vec![
-                format!("stream S = {the_match}\n    .emit({fields})"),
-                format!("stream S = {the_match}\n    .select({fields})\n    .to(Out)"),
-                format!(
-                    "stream S = {the_match}\n    .where(len(first(a)) == 2)\n    \
-                     .select({fields})\n    .emit({named})"
-                ),
-            ];
-            if below {
-                streams.push(format!(
-                    "stream M = {the_match}\n\nstream S = M\n    .emit({fields})"
-                ));
-            }
-            if in_a_window {
-                streams.push(format!(
-                    "stream S = {the_match}\n    .window(1)\n    .aggregate({last})\n    \
-                     .emit({named})"
-                ));
-            }
-            for streams in streams {
-                let vpl = format!("connector Out = console()\n\n{streams}\n");
-                programs.push((vpl, expected.clone()));
-            }
-        }
-    }
-    on_threads(&programs, |(vpl, expected)| {
-        let mut results = given(vpl, CLOSURE);
-        // A match that goes out whole has none of these names.
-        results.retain(|output| output.get("x0").is_some());
-        assert_eq!(results, std::slice::from_ref(expected), "{vpl}");
-    });
 }
 
 /// A field with one of the two names: the event's time is read before it,

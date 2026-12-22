@@ -342,15 +342,12 @@ fn a_closure_aggregate_past_the_floats_has_no_value() {
     assert_eq!(program.losses().filters_without_value, 1);
 }
 
-/// A match carries the `sum`, `avg`, `min` and `max` of a closure's field
-/// that are finite, and no other: on the match of two readings of 1e308, a
-/// stream below that reads them by the names the match gives them finds no
-/// sum and no average. Where the match carries `max(b.v)` and not
-/// `sum(b.v)`, past the floats, `sum(b.v)` has no value, and is counted: a
-/// function of the program named `sum` does not stand in for it, nor does
-/// the built-in `sum` of a list the last event holds.
+/// Of the match of two readings of 1e308, `sum(b.v)` and `avg(b.v)`, past the
+/// floats, have no value and are counted, in a stream below as in its own;
+/// `max(b.v)` is a float. A function of the program named `sum` does not stand
+/// in for the sum, nor does the built-in `sum` of a list the last event holds.
 #[test]
-fn a_match_carries_no_aggregate_past_the_floats() {
+fn an_aggregate_of_a_step_past_the_floats_has_no_value() {
     const EVENTS: &str = "event A:\n    k: str\n\nevent B:\n    v: float\n\n\
                           event C:\n    k: str\n\n";
     const SEQUENCE: &str = "stream S = A as a -> all B as b -> C as c\n    .within(1m)\n";
@@ -366,24 +363,28 @@ fn a_match_carries_no_aggregate_past_the_floats() {
         (emits, program.losses())
     };
 
+    let reads = "    .emit(n: count(b), s: sum(b.v), m: avg(b.v), hi: max(b.v))\n";
+    let own = format!("{EVENTS}{SEQUENCE}{reads}");
     let below = format!(
-        "{EVENTS}{}    .where(max(b.v) > 0.0)\n\nstream S = M\n    .emit(n: count(b), \
-         s: _agg_sum_b_v, m: _agg_avg_b_v, hi: _agg_max_b_v)\n",
+        "{EVENTS}{}    .where(max(b.v) > 0.0)\n\nstream S = M\n{reads}",
         SEQUENCE.replace("stream S", "stream M")
     );
-    let (emits, _) = matches(&below, &["1e308", "1e308"]);
-    let read: Vec<_> = emits
-        .iter()
-        .map(|emit| ["n", "s", "m", "hi"].map(|name| emit.event.get(name).cloned()))
-        .collect();
-    let big = || Some(Value::Float(1e308));
-    assert_eq!(
-        read,
-        [
-            [Some(Value::Int(1)), big(), big(), big()],
-            [Some(Value::Int(2)), None, None, big()],
-        ]
-    );
+    for vpl in [own, below] {
+        let (emits, losses) = matches(&vpl, &["1e308", "1e308"]);
+        let read: Vec<_> = emits
+            .iter()
+            .map(|emit| ["n", "s", "m", "hi"].map(|name| emit.event.get(name).cloned()))
+            .collect();
+        let big = || Some(Value::Float(1e308));
+        assert_eq!(
+            read,
+            [
+                [Some(Value::Int(1)), big(), big(), big()],
+                [Some(Value::Int(2)), None, None, big()],
+            ]
+        );
+        assert_eq!(losses.values_left_out, 2, "{vpl}");
+    }
 
     let emit = "    .emit(n: count(b), s: sum(b.v))\n";
     let own_sum =

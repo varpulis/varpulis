@@ -141,15 +141,6 @@ pub trait AggregateFunc: Send + Sync {
         let owned: Vec<Event> = events.iter().map(|e| (*e).clone()).collect();
         self.apply(&owned, field)
     }
-
-    /// Calls `f` with what it reads on each event: the name `field`, or the
-    /// expressions it evaluates in place of one.
-    #[doc(hidden)]
-    fn each_read(&self, field: Option<&str>, f: &mut dyn FnMut(&varpulis_core::ast::Expr)) {
-        if let Some(name) = field {
-            f(&varpulis_core::ast::Expr::Ident(name.to_string()));
-        }
-    }
 }
 
 /// Count aggregation
@@ -585,10 +576,6 @@ static EMPTY_BINDINGS: std::sync::LazyLock<rustc_hash::FxHashMap<String, Value>>
     std::sync::LazyLock::new(rustc_hash::FxHashMap::default);
 
 impl AggregateFunc for ProjectedAggregate {
-    fn each_read(&self, _field: Option<&str>, f: &mut dyn FnMut(&varpulis_core::ast::Expr)) {
-        f(&self.expr);
-    }
-
     fn name(&self) -> &str {
         "projected"
     }
@@ -673,11 +660,6 @@ impl ExprAggregate {
 }
 
 impl AggregateFunc for ExprAggregate {
-    fn each_read(&self, _field: Option<&str>, f: &mut dyn FnMut(&varpulis_core::ast::Expr)) {
-        self.left.each_read(self.left_field.as_deref(), f);
-        self.right.each_read(self.right_field.as_deref(), f);
-    }
-
     fn name(&self) -> &'static str {
         "expr"
     }
@@ -914,13 +896,6 @@ impl Aggregator {
     ) -> Self {
         self.aggregations.push((alias.into(), func, field));
         self
-    }
-
-    /// Calls `f` with what its aggregates read on each event.
-    pub(crate) fn each_read(&self, f: &mut dyn FnMut(&varpulis_core::ast::Expr)) {
-        for (_, func, field) in &self.aggregations {
-            func.each_read(field.as_deref(), f);
-        }
     }
 
     pub fn apply(&self, events: &[Event]) -> AggResult {

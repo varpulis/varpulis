@@ -1302,11 +1302,13 @@ fn closure(ops: &str) -> String {
 }
 
 /// What `.to(Bus)` gives of `fed`, each event whole, as the bytes a host
-/// publishes, and what the others give.
+/// publishes, and what the others give. None holds the events of a match.
 fn by_bus_and_others(vpl: &str, fed: &[Event]) -> (Vec<String>, Vec<Emit>) {
     let mut program = compile(vpl);
     let mut given = program.feed_batch(fed.to_vec()).unwrap();
     given.extend(program.end_of_input().unwrap());
+    let held = given.iter().find(|emit| !emit.event.parts().is_empty());
+    assert!(held.is_none(), "{held:?}\n{vpl}");
     let to_bus = |emit: &Emit| {
         let sink = emit.sink.as_ref();
         sink.is_some_and(|sink| sink.connector_name == "Bus")
@@ -1319,10 +1321,9 @@ fn by_bus_and_others(vpl: &str, fed: &[Event]) -> (Vec<String>, Vec<Emit>) {
     (bus.collect(), others)
 }
 
-/// What a `.to()` takes does not depend on what stands after it, nor on what
-/// the operators before it read. A match holds the events a closure took, how
-/// many they are and the aggregates over them for the engine alone: no output
-/// has them.
+/// What a `.to()` takes of a match does not depend on what stands after it,
+/// nor on what the operators before it read: the fields of the match, and
+/// nothing of the events a closure took beside those of the last one.
 #[test]
 fn what_stands_after_a_to_changes_nothing_it_takes() {
     let fed = [
@@ -1332,26 +1333,14 @@ fn what_stands_after_a_to_changes_nothing_it_takes() {
         "C@3000 k=x n=4",
     ]
     .map(event);
+    let (alone, _) = by_bus_and_others(&closure("\n    .to(Bus)"), &fed);
+    assert_eq!(alone.len(), 2, "{alone:?}");
     for before in [
         "",
         "\n    .where(sum(b.n) > 0)",
         "\n    .where(summed() > 0)",
         "\n    .where(b[0].n > 0)",
     ] {
-        let (alone, _) = by_bus_and_others(&closure(&format!("{before}\n    .to(Bus)")), &fed);
-        assert_eq!(alone.len(), 2, "{before}: {alone:?}");
-        for event in &alone {
-            assert!(event.contains("\"b_n\":"), "{event}");
-            for own in [
-                "\"_count_",
-                "\"_events_",
-                "\"_first_",
-                "\"_last_",
-                "\"_agg_",
-            ] {
-                assert!(!event.contains(own), "{event}");
-            }
-        }
         for (after, others) in [
             // The match goes on to the `.emit()` alone, and is the `.to()`'s.
             (
@@ -1789,9 +1778,8 @@ fn what_the_tos_give_comes_off_the_input_events_bytes() {
     }
 }
 
-/// The copy of a match that a `.to()` takes is paid for what it holds: not
-/// for what the match holds for the engine alone, the events of the closure
-/// among it, which the `.emit()` after it reads.
+/// The copy of a match that a `.to()` takes is paid for the fields it holds:
+/// not for the events of the closure, which the `.emit()` after it reads.
 #[test]
 fn a_copy_is_paid_for_the_fields_it_holds() {
     let long = |ty: &str, n: i64| {
@@ -1807,9 +1795,8 @@ fn a_copy_is_paid_for_the_fields_it_holds() {
         "\n    .where(count(b) > 9)\n    .to(Log)\n    .to(Bus)\n    .emit(second: b[1].n)",
     );
     let steps = EvalBudget::EVENT_DEFAULT.steps();
-    // One copy holds three of the texts, one for each alias. With the first
-    // and the last event of each it would hold nine, and with the closure's
-    // ten events nineteen.
+    // One copy holds three of the texts, one for each alias. With the
+    // closure's ten events it would hold twelve.
     for (bytes, given, cut) in [(60_000, 3, 0), (20_000, 2, 1)] {
         let options = CompileOptions::new().event_budget(EvalBudget::new(steps, bytes));
         let mut program = Program::compile_with(&vpl, &options).unwrap();

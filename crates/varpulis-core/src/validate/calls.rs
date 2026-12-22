@@ -407,11 +407,9 @@ pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
         // `f["x"]` reads a key; a position is one of the step's events.
         Expr::Index { expr, index } if !matches!(**index, Expr::Str(_)) => {
             if let Expr::Ident(alias) = expr.as_ref() {
-                let read = render(e);
-                match check.names(alias, false) {
-                    Names::Step(_) => check.on_a_step(&read, alias, &read, None),
-                    Names::Match(step) if !step.events => check.not_carried(&read, None),
-                    _ => {}
+                if let Names::Step(_) = check.names(alias, false) {
+                    let read = render(e);
+                    check.on_a_step(&read, alias, &read, None);
                 }
             }
         }
@@ -1027,19 +1025,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
         if let Some(alias) = alias {
             match self.names(alias, field.is_some()) {
                 Names::Match(step) => {
-                    if field == Some("timestamp") && !matches!(name, "collect" | "distinct_count") {
-                        self.refuse(
-                            NOT_AGGREGATED,
-                            format!(
-                                "`{written}` has no value: `{name}` reads a field of the events \
-                                 `{alias}` took, and `timestamp` is their time"
-                            ),
-                            format!(
-                                "`min({alias}.timestamp)` and `max({alias}.timestamp)` read the \
-                                 first time and the last"
-                            ),
-                        );
-                    } else if name == "stddev" && !step.closure {
+                    if name == "stddev" && !step.closure {
                         self.refuse(
                             NOT_AGGREGATED,
                             format!(
@@ -1048,12 +1034,6 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                             ),
                             format!("`{}` reads the field of its event", render(of)),
                         );
-                    } else if !(if name == "distinct_count" {
-                        step.numbers
-                    } else {
-                        step.events
-                    }) {
-                        self.not_carried(&written, None);
                     }
                     return;
                 }
@@ -1102,12 +1082,8 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                         Names::Match(step) => {
                             let one = !step.closure || step.event.fields.declares_a_list(member);
                             match name {
-                                "sum" | "avg" | "min" | "max" if step.numbers => return,
+                                "sum" | "avg" | "min" | "max" => return,
                                 "first" | "last" if self.refused_as(FIRST_OF_A_FIELD) => return,
-                                "sum" | "avg" | "min" | "max" if !one => {
-                                    let list = format!("{alias}.{member}.{name}()");
-                                    return self.not_carried(&written, Some(&list));
-                                }
                                 "count" if !one => {
                                     return self.count_of_a_field(&written, alias, member);
                                 }
@@ -1313,7 +1289,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 "variance" => format!("variance(collect({alias}.{field}))"),
                 _ => format!("{name}({})", takes.join(", ")),
             };
-            let mut hint = self.on_the_match(&each);
+            let mut hint = self.write(&each);
             if matches!(name, "sum" | "avg" | "min" | "max" | "variance") {
                 hint.push_str(&format!(
                     "; `{of}.{name}()` is that of a list the event holds"
@@ -1339,7 +1315,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             "sum" | "avg" | "min" | "max" | "variance" => format!(
                 "`{}` reads one of the events `{alias}` took; for each of them, {}",
                 render(of),
-                self.on_the_match(&format!("{name}({list})"))
+                self.write(&format!("{name}({list})"))
             ),
             _ => format!(
                 "`{}` takes a field of the alias, `{name}({alias}.x)`; `{list}` is the list of \
@@ -1349,14 +1325,11 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
         })
     }
 
-    /// How to write `read`, which is over the events of a step, where the
-    /// match carries them.
-    fn on_the_match(&self, read: &str) -> String {
+    /// How to write `read`, which is over the events of a step: on a match,
+    /// and not while a step is judged.
+    fn write(&self, read: &str) -> String {
         match self.at.mode {
             Mode::Step(_) => format!("write `{read}`, in a `.where()` after the last step"),
-            Mode::Event(shape) if !shape.is_the_match() => format!(
-                "name it in the stream of the sequence, `.select(x: {read})`, and read the name"
-            ),
             Mode::Event(_) | Mode::Item(_) | Mode::AtLoad => format!("write `{read}`"),
         }
     }
@@ -1389,37 +1362,6 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 "`{name}({alias}).{field}` reads the field of the {name} event `{alias}` took, \
                  and `{alias}.{field}.{name}()` the {name} element of a list the last event holds"
             ),
-        );
-    }
-
-    /// A read of a step's events the match does not carry for the operator
-    /// that reads it. `list` is how the last of the events reads a list of
-    /// its own.
-    fn not_carried(&mut self, written: &str, list: Option<&str>) {
-        let (why, mut hint) = if self.event().is_some_and(Shape::is_the_match) {
-            (
-                "a match carries it for a `.where()`, a `.select()`, an `.emit()`, a `.print()` \
-                 or a `.process()` that reads it, and not for a `.log()`, an `.alert()` or the \
-                 argument of an aggregate",
-                format!(
-                    "name it in a `.select()` before, `.select(x: {written})`, and read the name"
-                ),
-            )
-        } else {
-            (
-                "it is read in the stream of the sequence, before its `.aggregate()`",
-                format!("name it there, `.select(x: {written})`, and read the name"),
-            )
-        };
-        if let Some(list) = list {
-            hint.push_str(&format!(
-                "; `{list}` is that of a list the last event holds"
-            ));
-        }
-        self.refuse(
-            NOT_AGGREGATED,
-            format!("`{written}` has no value here: {why}"),
-            hint,
         );
     }
 

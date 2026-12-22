@@ -62,6 +62,8 @@ pub mod event;
 pub mod event_time;
 pub mod limits;
 pub mod partition_key;
+#[doc(hidden)]
+pub mod parts;
 pub mod plan;
 pub mod span;
 pub mod time_range;
