@@ -821,14 +821,15 @@ at load, with the line, the construct as written and what is accepted.
   warned about (W055).
 - A name that no match of a join gives (E055), in the join, in the streams
   below that read its matches as they are and in the functions they call:
-  `Paymnt.amount`, where no source is `Paymnt` (W055 where a source is an
-  event from outside, which may carry an object of that name);
-  `Payment.amount`, where two sources read `Payment`; a field that a source
-  does not give; and `m.Payment.amount` in a step that takes the matches as
-  `m`: write ``m.`Payment.amount` ``. `varpulis check` warns about a field
-  that a source is not declared with in every operator (W034), and about a
-  bare name in the `.where()` of a join (W035) only where every source is
-  declared.
+  `Paymnt.amount`, where no source is `Paymnt`; `Payment.amount`, where two
+  sources read `Payment`; a field that a source does not give, in the `.on()`
+  too; and `m.Payment.amount` in a step that takes the matches as `m`: write
+  ``m.`Payment.amount` ``. An event from outside may carry an object `Paymnt`
+  or `Payment`: where a source is one, the first two load, and are warned
+  about (W055) where they look like a mistake. `varpulis check` warns about a
+  field that a source is not declared with (W034) in the operators of the join
+  and in those of a stream below it, and about a bare name in the `.where()` of
+  a join (W035) only where every source is declared.
 - An alias read alone, or the name of an event's type, of a stream or of a
   source of a join (E055): `is_valid(o)`, `a == b`, `p is null`,
   `.emit(order: o)`, `Payment is null`. It stands for the event, which is no

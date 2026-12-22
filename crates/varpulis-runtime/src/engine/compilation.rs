@@ -913,9 +913,7 @@ impl Engine {
                                 return Err(super::error::EngineError::Compilation(format!(
                                     ".partition_by({alias}.{member}) names '{alias}', which is \
                                      not a step alias of this pattern (known aliases: {}) — use \
-                                     .partition_by({member}) for a field of the event itself; \
-                                     give one of a join's source a name first, \
-                                     .select({member}: {alias}.{member}, ...)",
+                                     .partition_by({member}) to partition on the field itself",
                                     if pattern_aliases.is_empty() {
                                         "none".to_string()
                                     } else {

@@ -139,12 +139,21 @@ matches as they are, and in the functions they call.
 
 A source that is a stream with a `.select()`, an `.aggregate()` or an
 `.emit()` gives the names of that operator and no other: `Paid.region` is
-refused when `Paid` ends in `.emit(id: id)`. An event type may carry any field,
+refused when `Paid` ends in `.emit(id: id)`, in the `.on()` too, whose keys are
+read on the events of the sources. An event type may carry any field,
 and `Payment.region` loads: `varpulis check` warns about it where the
-type is declared without it (W034). Such an event may also carry an object
-`Paymnt`, whose fields a bare `Paymnt.amount` reads. So where a source is an
-event type, `Paymnt.amount` loads with a warning (W055), and so does a source's
-name as a number or a text, `payment > 100`.
+type is declared without it (W034). Such an event may also carry an object,
+whose fields a bare `user.name` reads: where a source is an event type, the name
+of no source loads, with a warning (W055) when it is near a source's and begins
+in the same case, as `Paymnt.amount` does, or when it is that of an event type or
+a stream which the join does not read. `Payment.amount` where two sources read
+`Payment`, and a source's name read as a number or a text, `Payment > 100`, load
+with the same warning. A field that its `event` declares gets none.
+
+A stream may read other events beside the matches, `merge(Matches, Alert)`. An
+`Alert` may carry an object `Payment`, so `Payment is null` and
+`m.Payment.amount` load there. They are refused where none of the events read
+can hold one.
 
 A key of `.partition_by()` is one name, and `region` below a join is that of
 the first source that carries it. To partition by another's, name it first:

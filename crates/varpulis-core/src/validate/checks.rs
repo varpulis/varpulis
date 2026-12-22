@@ -491,12 +491,12 @@ fn check_stream_ops(
     let names_given = |op: &StreamOp| matches!(op, StreamOp::Select(_) | StreamOp::Aggregate(_));
     let of_the_source = ops.iter().position(names_given).unwrap_or(ops.len());
     // On the match of a join, [`super::given`] looks at the fields of its
-    // sources in every operator, up to one that adds others.
+    // sources, up to an operator that adds others.
     let adds = |op: &StreamOp| matches!(naming(op), Naming::Adds | Naming::Unknown);
-    let looked_at = match ops.iter().position(adds) {
-        _ if !is_a_join => 0,
-        Some(adds) => adds + 1,
-        None => ops.len(),
+    let looked_at = if is_a_join {
+        ops.iter().position(adds).unwrap_or(ops.len())
+    } else {
+        0
     };
 
     for (op_idx, op) in ops.iter().enumerate() {

@@ -713,7 +713,7 @@ The match of a join holds the fields of each source under the source's name,
 `Payment.amount`, and under their own those of the first source that carries
 them. A name of no source, and a field that a source does not give, are refused
 as above; [what a match does not hold](../reference/joins.md#names-a-match-does-not-hold)
-says where a source from outside makes it a warning.
+says which of them load where a source comes from outside.
 
 An alias alone, or the name of an event's type, of a stream or of a source of
 a join, stands for the event, which is no value: `is_valid(o)`, `a == b`,
@@ -725,8 +725,9 @@ from outside may carry a field with the name of its alias: declare it to read
 it so.
 
 The body of a function reads the fields of the event it is called for, beside
-its parameters. A name that no match of a join it is called for holds is
-refused where the body reads it.
+its parameters and each `let` and `const` of the program. A name that no match
+of a join it is called for holds is refused where the body reads it, and so is a
+`var`.
 
 Where the names cannot be told, any is accepted: after a `.score()` or a
 `.process()`, and in the events of a type that an `event` declares.
