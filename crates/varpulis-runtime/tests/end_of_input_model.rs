@@ -331,14 +331,18 @@ fn tumbling(name: &str, items: &[Item], size: i64, keyed: bool, with_g: bool) ->
     out
 }
 
+/// The open windows of a key, by start: each its last event's group, and how
+/// many events it holds.
+type Windows = BTreeMap<i64, (Option<String>, i64)>;
+
 /// Sliding windows of `size` every `slide` over `items` (in time order),
 /// keyed by `g` or not: a series starts at the first event, and again at an
 /// event past the end of every window of the series that holds an event.
 fn sliding(name: &str, items: &[Item], size: i64, slide: i64, keyed: bool) -> Vec<Item> {
     // Per key: series start, windows (start -> (g, n)).
-    let mut state: BTreeMap<String, (i64, BTreeMap<i64, (Option<String>, i64)>)> = BTreeMap::new();
+    let mut state: BTreeMap<String, (i64, Windows)> = BTreeMap::new();
     let mut out = Vec::new();
-    let flush = |windows: &mut BTreeMap<i64, (Option<String>, i64)>, out: &mut Vec<Item>| {
+    let flush = |windows: &mut Windows, out: &mut Vec<Item>| {
         for (start, (g, n)) in std::mem::take(windows) {
             out.push(Item {
                 at: start + size - 1,
@@ -729,10 +733,11 @@ fn generate(rng: &mut Rng, opts: &Options) -> (Program, Vec<Item>) {
         if opts.chains {
             readable.extend(patterns.iter().map(|p| p.stream.clone()));
         }
-        let mut start = rng.pick(&readable).clone();
-        if opts.chains && !patterns.is_empty() && rng.chance(50) {
-            start = patterns.last().unwrap().stream.clone();
-        }
+        let picked = rng.pick(&readable).clone();
+        let start = match patterns.last() {
+            Some(last) if opts.chains && rng.chance(50) => last.stream.clone(),
+            _ => picked,
+        };
         let derived: Vec<String> = readable
             .iter()
             .filter(|t| !OUTSIDE.contains(&t.as_str()))

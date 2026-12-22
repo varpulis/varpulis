@@ -2371,12 +2371,9 @@ async fn at_the_end_each_stream_sends_what_it_gives_in_time_order() {
         "Sold@7000ms g=\"a\"",
     ];
     let copies = ["Copy@10999ms g=\"a\" n=2", "Copy@12999ms g=\"b\" n=1"];
-    let (first, second) = if sent.first().is_some_and(|e| e.starts_with("Sold")) {
-        (&sold[..], &copies[..])
-    } else {
-        (&copies[..], &sold[..])
-    };
-    assert_eq!(sent, [first, second].concat());
+    let sold_first = [&sold[..], &copies[..]].concat();
+    let copies_first = [&copies[..], &sold[..]].concat();
+    assert!(sent == sold_first || sent == copies_first, "{sent:?}");
 }
 
 /// Sales in a window of 30 seconds whose events go on, and below it a

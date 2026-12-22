@@ -157,7 +157,9 @@ may never happen.
   time order, upstream first at one instant, then in the order the streams
   give it. What a stream sends through `.to()`, or does through
   `.process()`, with what it reads at the end happens as it reads, stream
-  by stream, each in time order.
+  by stream, each in time order. A result the end gives that is dated
+  before an event or a result its reader took during the input reaches that
+  reader after it, as an event that comes late does.
 - An event that comes too late is dropped and counted in `late_events`: one
   stamped before the end of a window that has given its result (for a
   session window, within the gap of a session that has given its result),

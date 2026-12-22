@@ -45,8 +45,8 @@ use super::super::types::{StreamDefinition, StreamProcessResult};
 #[cfg(feature = "async-runtime")]
 use super::super::{OutputChannel, ToOutput};
 use super::{
-    date_aggregates, output_routed, undate_aggregates, CloseAt, Emitted, Engine, PassHold,
-    WindowCloser, CLOSES_AT_ONCE,
+    date_aggregates, output_routed, undate_aggregates, CloseAt, CloseTimes, Emitted, Engine,
+    PassHold, WindowCloser, CLOSES_AT_ONCE,
 };
 use crate::event::SharedEvent;
 use crate::window::WindowEnd;
@@ -356,19 +356,18 @@ impl Engine {
         Ok(())
     }
 
-    /// The close times of the stream of `closer` that `due` calls for: the
-    /// time its windows close at, the time its pattern completes at, and how
-    /// far the matches a dropped call left held go.
+    /// The close times of the stream of `closer` that `due` calls for, and
+    /// how far the matches a dropped call left held go.
     fn due_times(
         &mut self,
         closer: &WindowCloser,
         due: Due,
-    ) -> Option<(DateTime<Utc>, Option<DateTime<Utc>>, DateTime<Utc>)> {
+    ) -> Option<(CloseTimes, DateTime<Utc>)> {
         match due {
-            Due::Before(at) => Some((at, closer.absences.then_some(at), at)),
+            Due::Before(at) => Some(((at, closer.absences.then_some(at)), at)),
             Due::End => {
-                let (wm, absences_at) = self.close_times::<false>(closer, CloseAt::EndOfInput)?;
-                Some((wm, absences_at, DateTime::<Utc>::MAX_UTC))
+                let times = self.close_times::<false>(closer, CloseAt::EndOfInput)?;
+                Some((times, DateTime::<Utc>::MAX_UTC))
             }
         }
     }
@@ -384,7 +383,7 @@ impl Engine {
         drain: &mut Drain,
         inputs: &mut Inputs,
     ) -> Result<(), super::super::error::EngineError> {
-        let Some((wm, absences_at, held_at)) = self.due_times(closer, due) else {
+        let Some(((wm, absences_at), held_at)) = self.due_times(closer, due) else {
             return Ok(());
         };
         let name = closer.stream.as_str();
@@ -640,7 +639,7 @@ impl Engine {
         drain: &mut Drain,
         inputs: &mut Inputs,
     ) -> Result<(), super::super::error::EngineError> {
-        let Some((wm, absences_at, held_at)) = self.due_times(closer, due) else {
+        let Some(((wm, absences_at), held_at)) = self.due_times(closer, due) else {
             return Ok(());
         };
         let name = closer.stream.as_str();
