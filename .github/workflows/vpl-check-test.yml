@@ -50,6 +50,15 @@ jobs:
           name: varpulis-cli-vpl-check
           path: target/release/varpulis
           retention-days: 1
+      # The engine of this commit behind a pipe, to run a program step by step
+      # without a build: `gh run download -n varpulis-host`.
+      - name: Build the example host
+        run: cargo build --release -p varpulis-engine --example host
+      - uses: actions/upload-artifact@v7
+        with:
+          name: varpulis-host
+          path: target/release/examples/host
+          retention-days: 7
 
   check-examples:
     name: Parse-check example VPL files
