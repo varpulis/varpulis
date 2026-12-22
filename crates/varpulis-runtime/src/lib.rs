@@ -55,19 +55,12 @@
 //!
 //! | Feature | What it adds |
 //! |---------|--------------|
-//! | `arrow` (default) | Columnar aggregation of tumbling windows by key |
 //! | `binary-codec` | Snapshots in MessagePack |
 //! | `onnx`, `gpu` | `.score()` with an ONNX model |
 //! | `wasm-udf` | User functions in WebAssembly |
-//! | `wasm` | The browser build |
 
 pub mod aggregation;
-#[cfg(feature = "arrow")]
-pub(crate) mod arrow_aggregate;
-#[cfg(feature = "arrow")]
-pub mod arrow_bridge;
 pub mod codec;
-pub mod columnar;
 pub mod engine;
 pub mod event;
 pub mod event_file;
@@ -90,7 +83,6 @@ pub mod watermark;
 pub mod window;
 pub mod zdd_unified;
 
-pub use columnar::{Column, ColumnarAccess, ColumnarBuffer, ColumnarCheckpoint};
 pub use engine::error::EngineError;
 pub use engine::{Engine, EvalBudget, LossCounters, SinkBinding, SourceBinding, MAX_VALUE_DEPTH};
 pub use event::{Event, SharedEvent};

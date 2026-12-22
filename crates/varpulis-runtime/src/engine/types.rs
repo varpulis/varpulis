@@ -579,9 +579,7 @@ pub struct TimerConfig {
 }
 
 /// A source in a merge construct with optional filter
-#[allow(dead_code)]
 pub struct MergeSource {
-    pub name: String,
     pub event_type: String,
     pub filter: Option<varpulis_core::ast::Expr>,
 }
@@ -911,21 +909,9 @@ impl PartitionedSlidingCountWindowState {
 }
 
 /// State for non-partitioned `.aggregate(...)`.
-///
-/// Phase 3a wrapper around [`Aggregator`] that owns a persistent
-/// [`crate::arrow_bridge::SchemaCache`] and dispatches between the
-/// row-oriented path and a single-group columnar path. Without this
-/// wrapper, the pipeline executor was rebuilding a fresh `SchemaCache`
-/// on every window fire (see `pipeline.rs` pre-phase-3a) and the four
-/// aggregate functions in `sum/avg/min/max` each ran their own pass over
-/// the same column.
 #[derive(Debug)]
 pub struct AggregatorState {
     pub aggregator_template: Aggregator,
-    /// Schema cache reused across calls so every fire doesn't re-infer the
-    /// event schema. Only populated on the columnar fast path.
-    #[cfg(feature = "arrow")]
-    pub(crate) schema_cache: crate::arrow_bridge::SchemaCache,
     /// While the pipeline runs what a time window gave as it closed, that
     /// window's last instant, which the aggregate gives its result: the
     /// close leaves it here for the run and takes it off after. `None` on
@@ -937,98 +923,14 @@ impl AggregatorState {
     pub fn new(aggregator: Aggregator) -> Self {
         Self {
             aggregator_template: aggregator,
-            #[cfg(feature = "arrow")]
-            schema_cache: crate::arrow_bridge::SchemaCache::new(),
             last_instant: None,
         }
     }
 
-    /// Entry point called by the pipeline executor. Dispatches between the
-    /// row-oriented path (always available) and the single-group columnar
-    /// path (behind `arrow` feature, gated on batch size and supported
-    /// aggregate-function set).
+    /// The aggregates of one window's events.
     pub fn apply(&mut self, events: &[SharedEvent]) -> IndexMap<String, Value> {
-        #[cfg(feature = "arrow")]
-        {
-            if events.len() >= crate::arrow_bridge::ARROW_BATCH_THRESHOLD
-                && self.aggregator_template.supported_for_columnar()
-            {
-                if let Some(result) = self.apply_columnar(events) {
-                    return result;
-                }
-                // Fall through to the row path on any error — schema
-                // inference failure, unexpected column type, etc.
-            }
-        }
-        self.apply_row(events)
-    }
-
-    /// Row-oriented path — delegates to `Aggregator::apply_shared`. This is
-    /// the fallback for small batches, unsupported aggregate functions,
-    /// and columnar errors. Exposed as `#[doc(hidden)] pub` so benchmarks
-    /// can measure each path independently.
-    #[doc(hidden)]
-    pub fn apply_row(&mut self, events: &[SharedEvent]) -> IndexMap<String, Value> {
         self.aggregator_template.apply_shared(events)
     }
-
-    /// Single-group columnar path. Builds a `RecordBatch`, feeds it to
-    /// [`crate::arrow_aggregate::NonPartitionedColumnarAggregator`], and
-    /// drains the single-group result into `IndexMap<String, Value>`.
-    ///
-    /// Returns `None` on any failure (schema inference, RecordBatch
-    /// conversion, accumulator construction); the caller falls back to
-    /// the row path.
-    #[doc(hidden)]
-    #[cfg(feature = "arrow")]
-    pub fn apply_columnar(&mut self, events: &[SharedEvent]) -> Option<IndexMap<String, Value>> {
-        use crate::arrow_aggregate::grouped::AggSpec;
-        use crate::arrow_aggregate::{make_accumulator_for, NonPartitionedColumnarAggregator};
-
-        let schema = self.schema_cache.get_or_infer(events);
-        if !self.columnar_reads_whole(events, &schema) {
-            return None;
-        }
-        let batch = crate::arrow_bridge::events_to_record_batch(events, &schema).ok()?;
-
-        let specs: Vec<AggSpec> = self
-            .aggregator_template
-            .iter_specs()
-            .map(|(alias, func_name, field)| {
-                let accumulator = make_accumulator_for(func_name)?;
-                Some(AggSpec {
-                    alias: alias.clone(),
-                    accumulator,
-                    field: field.clone(),
-                })
-            })
-            .collect::<Option<Vec<_>>>()?;
-
-        let mut agg = NonPartitionedColumnarAggregator::try_new(specs).ok()?;
-        agg.update(&batch).ok()?;
-        Some(agg.drain())
-    }
-
-    /// Whether the columnar path reads every aggregated field of `events`
-    /// as the row path does ([`crate::arrow_bridge::column_reads_whole`]).
-    #[cfg(feature = "arrow")]
-    fn columnar_reads_whole(&self, events: &[SharedEvent], schema: &arrow_schema::Schema) -> bool {
-        columnar_reads_whole(&self.aggregator_template, events, schema)
-    }
-}
-
-/// [`AggregatorState::columnar_reads_whole`], for any aggregator.
-#[cfg(feature = "arrow")]
-fn columnar_reads_whole(
-    aggregator: &Aggregator,
-    events: &[SharedEvent],
-    schema: &arrow_schema::Schema,
-) -> bool {
-    aggregator.iter_specs().all(|(_, _, field)| {
-        field
-            .as_deref()
-            .is_none_or(|field| crate::arrow_bridge::column_reads_whole(events, schema, field))
-    })
 }
 
 /// An aggregate per value of a key field.
@@ -1044,10 +946,6 @@ pub struct PartitionedAggregatorState {
     pub aggregator_template: Aggregator,
     /// Events dropped for want of the key field.
     pub without_key: u64,
-    /// Schema cache reused across calls so every fire doesn't re-infer the
-    /// event schema. Only populated on the columnar fast path.
-    #[cfg(feature = "arrow")]
-    pub(crate) schema_cache: crate::arrow_bridge::SchemaCache,
     /// While the pipeline runs what a time window gave as it closed, that
     /// window's last instant, which the aggregate gives its result: the
     /// close leaves it here for the run and takes it off after. `None` on
@@ -1062,54 +960,13 @@ impl PartitionedAggregatorState {
             partition_key,
             aggregator_template: aggregator,
             without_key: 0,
-            #[cfg(feature = "arrow")]
-            schema_cache: crate::arrow_bridge::SchemaCache::new(),
             last_instant: None,
         }
     }
 
-    /// Entry point called by the pipeline executor. Dispatches between the
-    /// row-oriented path (always available) and the streaming columnar
-    /// path (behind `arrow` feature, gated on batch size and supported
-    /// aggregate-function set). The results come by key, in the order of
-    /// [`PartitionKey`].
+    /// The aggregates of each key's events among one window's. The results
+    /// come by key, in the order of [`PartitionKey`].
     pub fn apply(
-        &mut self,
-        events: &[SharedEvent],
-    ) -> Vec<(PartitionKey, IndexMap<String, Value>)> {
-        #[cfg(feature = "arrow")]
-        {
-            // Columnar fast path. Criteria:
-            //   1. Batch is large enough to amortize the RecordBatch
-            //      conversion overhead (`ARROW_BATCH_THRESHOLD` events).
-            //   2. Every aggregation function is one of sum/avg/min/max/count
-            //      (the phase-1 supported set — `StdDev`, `Percentile`,
-            //      `First`, `Last`, etc. still go row-oriented).
-            if events.len() >= crate::arrow_bridge::ARROW_BATCH_THRESHOLD
-                && self.aggregator_template.supported_for_columnar()
-            {
-                if let Some(results) = self.apply_columnar(events) {
-                    return results;
-                }
-                // Fall through to the row path on any error (schema
-                // inference failure, unexpected column type, etc.). The
-                // row path is always correct, just slower.
-            }
-        }
-        self.apply_row(events)
-    }
-
-    /// Row-oriented path — the original implementation. Preserved both as
-    /// a fallback and for aggregation functions the columnar path doesn't
-    /// support yet. This is the hot path for batches smaller than
-    /// `ARROW_BATCH_THRESHOLD` and for pipelines that use StdDev /
-    /// Percentile / First / Last / etc.
-    ///
-    /// Exposed as `#[doc(hidden)] pub` so internal tests and benchmarks
-    /// can measure each path directly. NOT part of the public API and
-    /// may change without notice.
-    #[doc(hidden)]
-    pub fn apply_row(
         &mut self,
         events: &[SharedEvent],
     ) -> Vec<(PartitionKey, IndexMap<String, Value>)> {
@@ -1148,73 +1005,10 @@ impl PartitionedAggregatorState {
         results.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         results
     }
-
-    /// Streaming columnar path. Converts `events` to a RecordBatch, runs
-    /// one bulk `arrow_row::RowConverter` hash pass over the partition-key
-    /// column, and updates per-group accumulators in SIMD-friendly loops.
-    ///
-    /// Returns `None` on any failure (unknown field name, schema mismatch,
-    /// unsupported column type); the caller falls back to the row path.
-    ///
-    /// Exposed as `#[doc(hidden)] pub` so internal tests and benchmarks
-    /// can measure each path directly. NOT part of the public API and
-    /// may change without notice.
-    #[doc(hidden)]
-    #[cfg(feature = "arrow")]
-    pub fn apply_columnar(
-        &mut self,
-        events: &[SharedEvent],
-    ) -> Option<Vec<(PartitionKey, IndexMap<String, Value>)>> {
-        use crate::arrow_aggregate::grouped::AggSpec;
-        use crate::arrow_aggregate::{make_accumulator_for, ColumnarGroupedAggregator};
-
-        // 1. Infer schema & build RecordBatch for all events. A batch the
-        //    columns would not read as the row path does takes the row
-        //    path: a key missing or of another kind, or a field whose
-        //    values the column would turn into nulls.
-        let schema = self.schema_cache.get_or_infer(events);
-        if !crate::arrow_bridge::column_is_a_key(events, &schema, &self.partition_key)
-            || !columnar_reads_whole(&self.aggregator_template, events, &schema)
-        {
-            return None;
-        }
-        let batch = crate::arrow_bridge::events_to_record_batch(events, &schema).ok()?;
-
-        // 2. Locate the partition key field in the inferred schema.
-        let key_field = schema.field_with_name(&self.partition_key).ok()?.clone();
-
-        // 3. Build one accumulator per (alias, func_name, field) spec.
-        //    `supported_for_columnar()` already guaranteed every func is
-        //    in the sum/avg/min/max/count set, so `make_accumulator_for`
-        //    should never return None — but we still handle it to avoid
-        //    panicking inside an aggregator.
-        let specs: Vec<AggSpec> = self
-            .aggregator_template
-            .iter_specs()
-            .map(|(alias, func_name, field)| {
-                let accumulator = make_accumulator_for(func_name)?;
-                Some(AggSpec {
-                    alias: alias.clone(),
-                    accumulator,
-                    field: field.clone(),
-                })
-            })
-            .collect::<Option<Vec<_>>>()?;
-
-        let mut agg = ColumnarGroupedAggregator::try_new(&[key_field], specs).ok()?;
-
-        // 4. Feed the batch (one call in phase 1; phase 2 streams).
-        agg.update(&batch).ok()?;
-        let mut results = agg.drain_as_row_results();
-        results.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        Some(results)
-    }
 }
 
 /// Configuration for pattern matching
-#[allow(dead_code)]
 pub struct PatternConfig {
-    pub name: String,
     pub matcher: varpulis_core::ast::Expr,
     /// A window comes before it in its stream: the events it sees are those
     /// of one window.
@@ -1296,26 +1090,15 @@ pub struct LateDataConfig {
     pub side_output_stream: Option<String>,
 }
 
-// =============================================================================
-// Parity tests — row-oriented vs columnar PartitionedAggregatorState::apply
-// =============================================================================
-//
-// These tests sit inside the `types` module so they have access to the
-// private `apply_row` and `apply_columnar` methods. The core guarantee:
-// for any input, the two paths produce equivalent results (modulo float
-// reassociation). This is the regression gate for the streaming columnar
-// grouped aggregator.
-
-#[cfg(all(test, feature = "arrow"))]
-mod arrow_parity_tests {
+#[cfg(test)]
+mod aggregator_state_tests {
     use std::collections::BTreeMap;
 
     use super::*;
     use crate::aggregation::{Aggregator, Avg, Count, Max, Min, Sum};
     use crate::event::Event;
 
-    /// Normalise an `apply` result to a sorted-by-key representation so
-    /// we can compare the two paths without caring about iteration order.
+    /// An `apply` result sorted by key.
     fn normalise(
         results: Vec<(PartitionKey, IndexMap<String, Value>)>,
     ) -> BTreeMap<PartitionKey, BTreeMap<String, Value>> {
@@ -1323,68 +1106,6 @@ mod arrow_parity_tests {
             .into_iter()
             .map(|(k, inner)| (k, inner.into_iter().collect()))
             .collect()
-    }
-
-    /// Compare two normalised results, treating `Value::Float` equality
-    /// via tolerance and every other variant via exact equality. Returns
-    /// the first mismatch as a formatted string, or None on equality.
-    fn diff(
-        row: &BTreeMap<PartitionKey, BTreeMap<String, Value>>,
-        col: &BTreeMap<PartitionKey, BTreeMap<String, Value>>,
-        tol: f64,
-    ) -> Option<String> {
-        if row.len() != col.len() {
-            return Some(format!(
-                "partition count mismatch: row={}, col={}",
-                row.len(),
-                col.len()
-            ));
-        }
-        for (k, row_inner) in row {
-            let Some(col_inner) = col.get(k) else {
-                return Some(format!("partition '{k}' missing in columnar output"));
-            };
-            if row_inner.len() != col_inner.len() {
-                return Some(format!(
-                    "partition '{k}' alias count mismatch: row={}, col={}",
-                    row_inner.len(),
-                    col_inner.len()
-                ));
-            }
-            for (alias, row_v) in row_inner {
-                let Some(col_v) = col_inner.get(alias) else {
-                    return Some(format!("alias '{alias}' missing in partition '{k}'"));
-                };
-                match (row_v, col_v) {
-                    (Value::Float(a), Value::Float(b)) => {
-                        if !a.is_finite() && !b.is_finite() {
-                            continue;
-                        }
-                        if (a - b).abs() > tol {
-                            return Some(format!(
-                                "float mismatch in '{k}'.'{alias}': row={a}, col={b}"
-                            ));
-                        }
-                    }
-                    (Value::Null, Value::Null) => {}
-                    (Value::Int(a), Value::Int(b)) => {
-                        if a != b {
-                            return Some(format!(
-                                "int mismatch in '{k}'.'{alias}': row={a}, col={b}"
-                            ));
-                        }
-                    }
-                    (a, b) => {
-                        if a != b {
-                            return Some(format!(
-                                "value mismatch in '{k}'.'{alias}': row={a:?}, col={b:?}"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        None
     }
 
     /// Build a state freshly configured with sum/avg/min/max/count on `value`.
@@ -1400,151 +1121,6 @@ mod arrow_parity_tests {
         )
     }
 
-    /// Synthetic events matching scenario 02's shape: `n_devices` distinct
-    /// device ids, each receiving `per_device` events with sequential
-    /// float values.
-    fn make_events(n_devices: usize, per_device: usize) -> Vec<SharedEvent> {
-        let mut events = Vec::with_capacity(n_devices * per_device);
-        for i in 0..(n_devices * per_device) {
-            let dev = i % n_devices;
-            let v = (i as f64) * 1.5 + 10.0;
-            let e = Event::new("Reading")
-                .with_field("device_id", Value::Str(format!("d{dev}").into()))
-                .with_field("value", Value::Float(v));
-            events.push(Arc::new(e));
-        }
-        events
-    }
-
-    #[test]
-    fn scenario_02_shape_row_matches_columnar() {
-        // 100 devices × 1000 events per device = 100k events, 100 groups.
-        // Matches `benchmarks/arroyo-comparison/scenarios/02_aggregation`.
-        let events = make_events(100, 1000);
-        let row = normalise(make_state().apply_row(&events));
-        let col = normalise(
-            make_state()
-                .apply_columnar(&events)
-                .expect("columnar path should succeed for a homogeneous schema"),
-        );
-        if let Some(msg) = diff(&row, &col, 1e-6) {
-            panic!("scenario-02 parity failed: {msg}");
-        }
-    }
-
-    #[test]
-    fn sparse_groups_row_matches_columnar() {
-        // Extreme sparsity: 50 devices × 1 event each — worst case for
-        // row path (one event per group means per-event overhead dominates).
-        let events = make_events(50, 1);
-        let row = normalise(make_state().apply_row(&events));
-        let col = normalise(
-            make_state()
-                .apply_columnar(&events)
-                .expect("columnar path should succeed"),
-        );
-        if let Some(msg) = diff(&row, &col, 1e-9) {
-            panic!("sparse groups parity failed: {msg}");
-        }
-    }
-
-    #[test]
-    fn dense_few_groups_row_matches_columnar() {
-        // 2 devices × 5000 events each — the "analytics" shape.
-        let events = make_events(2, 5000);
-        let row = normalise(make_state().apply_row(&events));
-        let col = normalise(
-            make_state()
-                .apply_columnar(&events)
-                .expect("columnar path should succeed"),
-        );
-        if let Some(msg) = diff(&row, &col, 1e-5) {
-            panic!("dense groups parity failed: {msg}");
-        }
-    }
-
-    #[test]
-    fn single_group_row_matches_columnar() {
-        // Everyone is on "d0" — degenerate case, tests that the columnar
-        // path handles `total_groups == 1` correctly.
-        let mut events = Vec::new();
-        for i in 0..200 {
-            events.push(Arc::new(
-                Event::new("Reading")
-                    .with_field("device_id", Value::Str("d0".into()))
-                    .with_field("value", Value::Float(i as f64)),
-            ));
-        }
-        let row = normalise(make_state().apply_row(&events));
-        let col = normalise(
-            make_state()
-                .apply_columnar(&events)
-                .expect("columnar path should succeed"),
-        );
-        if let Some(msg) = diff(&row, &col, 1e-9) {
-            panic!("single group parity failed: {msg}");
-        }
-    }
-
-    #[test]
-    fn handles_int_partition_key() {
-        // The row path keys an Int by its value; the columnar path hashes
-        // it through RowConverter on Int64. Both should produce the same
-        // group identity.
-        let mut events = Vec::new();
-        for i in 0..100 {
-            events.push(Arc::new(
-                Event::new("Reading")
-                    .with_field("device_id", Value::Int(i % 5))
-                    .with_field("value", Value::Float(i as f64 * 2.0)),
-            ));
-        }
-        let row = normalise(make_state().apply_row(&events));
-        let col = normalise(
-            make_state()
-                .apply_columnar(&events)
-                .expect("columnar path should succeed"),
-        );
-        if let Some(msg) = diff(&row, &col, 1e-9) {
-            panic!("int partition key parity failed: {msg}");
-        }
-    }
-
-    #[test]
-    fn handles_nan_values() {
-        // Scatter NaN into the value column. The columns would skip it
-        // without a word, so the batch takes the row path, where sum, avg,
-        // min and max each skip it and count it (M22).
-        use crate::engine::evaluator::values_left_out;
-        let mut events = Vec::new();
-        for i in 0..200 {
-            let v = if i % 10 == 0 { f64::NAN } else { i as f64 };
-            events.push(Arc::new(
-                Event::new("Reading")
-                    .with_field("device_id", Value::Str(format!("d{}", i % 4).into()))
-                    .with_field("value", Value::Float(v)),
-            ));
-        }
-        assert!(make_state().apply_columnar(&events).is_none());
-        let row = normalise(make_state().apply_row(&events));
-        let before = values_left_out();
-        let out = normalise(make_state().apply(&events));
-        assert_eq!(values_left_out() - before, 20 * 4);
-        if let Some(msg) = diff(&row, &out, 0.0) {
-            panic!("NaN handling parity failed: {msg}");
-        }
-    }
-
-    #[test]
-    fn empty_input_is_empty_output() {
-        let events: Vec<SharedEvent> = vec![];
-        // apply() dispatches to row path for empty input (below threshold).
-        let out = make_state().apply(&events);
-        assert!(out.is_empty());
-    }
-
-    // ---- Phase 3a: non-partitioned AggregatorState parity ----
-
     /// Build a non-partitioned `AggregatorState` with sum/avg/min/max/count on `value`.
     fn make_np_state() -> AggregatorState {
         AggregatorState::new(
@@ -1555,147 +1131,6 @@ mod arrow_parity_tests {
                 .add("mx", Box::new(Max), Some("value".to_string()))
                 .add("c", Box::new(Count), None),
         )
-    }
-
-    /// Compare two `IndexMap<String, Value>` results allowing float tolerance.
-    fn diff_single(
-        row: &IndexMap<String, Value>,
-        col: &IndexMap<String, Value>,
-        tol: f64,
-    ) -> Option<String> {
-        if row.len() != col.len() {
-            return Some(format!(
-                "alias count mismatch: row={}, col={}",
-                row.len(),
-                col.len()
-            ));
-        }
-        for (alias, row_v) in row {
-            let Some(col_v) = col.get(alias) else {
-                return Some(format!("alias '{alias}' missing in columnar output"));
-            };
-            match (row_v, col_v) {
-                (Value::Float(a), Value::Float(b)) if (a - b).abs() > tol => {
-                    return Some(format!("float mismatch on '{alias}': row={a}, col={b}"));
-                }
-                (a, b) if a != b => {
-                    return Some(format!("value mismatch on '{alias}': row={a:?}, col={b:?}"));
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    #[test]
-    fn np_bulk_row_matches_columnar() {
-        // 5000 events, no partition key. Both paths must agree.
-        let events = make_events(1, 5000);
-        let row = make_np_state().apply_row(&events);
-        let col = make_np_state()
-            .apply_columnar(&events)
-            .expect("columnar path should succeed");
-        if let Some(msg) = diff_single(&row, &col, 1e-5) {
-            panic!("non-partitioned bulk parity failed: {msg}");
-        }
-    }
-
-    #[test]
-    fn np_handles_nan_values() {
-        // As `handles_nan_values`, with one group.
-        use crate::engine::evaluator::values_left_out;
-        let mut events = Vec::new();
-        for i in 0..500 {
-            let v = if i % 10 == 0 { f64::NAN } else { i as f64 };
-            events.push(Arc::new(
-                Event::new("Reading").with_field("value", Value::Float(v)),
-            ));
-        }
-        assert!(make_np_state().apply_columnar(&events).is_none());
-        let row = make_np_state().apply_row(&events);
-        let before = values_left_out();
-        let out = make_np_state().apply(&events);
-        assert_eq!(values_left_out() - before, 50 * 4);
-        if let Some(msg) = diff_single(&row, &out, 0.0) {
-            panic!("non-partitioned NaN parity failed: {msg}");
-        }
-    }
-
-    /// 40 readings of 1e308, past the batch the columnar path takes: their
-    /// sum and their average are past the floats. Each path leaves both out
-    /// of the result and counts them; `min`, `max` and `count` stay.
-    #[test]
-    fn np_a_sum_past_the_floats_is_left_out_on_both_paths() {
-        use crate::engine::evaluator::values_left_out;
-        let events: Vec<SharedEvent> = (0..40)
-            .map(|_| Arc::new(Event::new("Reading").with_field("value", Value::Float(1e308))))
-            .collect();
-        let before = values_left_out();
-        let col = make_np_state()
-            .apply_columnar(&events)
-            .expect("columnar path should succeed");
-        assert_eq!(values_left_out() - before, 2);
-        let before = values_left_out();
-        let row = make_np_state().apply_row(&events);
-        assert_eq!(values_left_out() - before, 2);
-        for out in [&col, &row] {
-            assert!(!out.contains_key("s") && !out.contains_key("a"), "{out:?}");
-            assert_eq!(out.get("mx"), Some(&Value::Float(1e308)));
-            assert_eq!(out.get("c"), Some(&Value::Int(40)));
-        }
-    }
-
-    /// As above, in two groups of 20: each group's sum and average are left
-    /// out and counted.
-    #[test]
-    fn a_sum_past_the_floats_is_left_out_of_each_group_on_both_paths() {
-        use crate::engine::evaluator::values_left_out;
-        let events: Vec<SharedEvent> = (0..40)
-            .map(|i| {
-                Arc::new(
-                    Event::new("Reading")
-                        .with_field("device_id", Value::Str(format!("d{}", i % 2).into()))
-                        .with_field("value", Value::Float(1e308)),
-                )
-            })
-            .collect();
-        let before = values_left_out();
-        let col = normalise(
-            make_state()
-                .apply_columnar(&events)
-                .expect("columnar path should succeed"),
-        );
-        assert_eq!(values_left_out() - before, 4);
-        let before = values_left_out();
-        let row = normalise(make_state().apply_row(&events));
-        assert_eq!(values_left_out() - before, 4);
-        for out in [&col, &row] {
-            assert_eq!(out.len(), 2);
-            for group in out.values() {
-                assert!(
-                    !group.contains_key("s") && !group.contains_key("a"),
-                    "{group:?}"
-                );
-                assert_eq!(group.get("c"), Some(&Value::Int(20)));
-            }
-        }
-    }
-
-    #[test]
-    fn np_persistent_schema_cache() {
-        // Phase 3a-specific: two successive `apply()` calls must re-use
-        // the state's SchemaCache. We can't observe the cache directly,
-        // but we can call apply twice in a row and confirm that the
-        // second call still returns correct results (which it wouldn't
-        // if cache reuse broke the schema-inference path).
-        let mut state = make_np_state();
-        let events_a = make_events(1, 100);
-        let events_b = make_events(1, 100);
-        let out_a = state.apply(&events_a);
-        let out_b = state.apply(&events_b);
-        // Both inputs are identical shapes → identical outputs.
-        assert_eq!(out_a.get("s"), out_b.get("s"));
-        assert_eq!(out_a.get("c"), out_b.get("c"));
     }
 
     /// 40 readings of `value`, the first `first` and the others `rest`,
@@ -1721,38 +1156,127 @@ mod arrow_parity_tests {
             .collect()
     }
 
-    /// The schema is the first event's: an int there made the column an int
-    /// column, and the floats after it nulls, dropped from the sum; a first
-    /// event without the field, or with a string, left every value out.
     #[test]
-    fn a_batch_the_columns_would_misread_takes_the_row_path() {
-        let device = |i: usize| Value::str(if i.is_multiple_of(2) { "d0" } else { "d1" });
-        for first in [Some(Value::Int(1)), None, Some(Value::str("x"))] {
-            let events = readings(first.clone(), Value::Float(1.5), device);
-            assert!(
-                make_np_state().apply_columnar(&events).is_none(),
-                "{first:?}"
-            );
-            assert!(make_state().apply_columnar(&events).is_none(), "{first:?}");
-            let row = make_np_state().apply_row(&events);
-            assert_eq!(make_np_state().apply(&events), row, "{first:?}");
-            let row = make_state().apply_row(&events);
-            assert_eq!(make_state().apply(&events), row, "{first:?}");
+    fn handles_nan_values() {
+        // NaN among the values: sum, avg, min and max each skip it and
+        // count it (M22).
+        use crate::engine::evaluator::values_left_out;
+        let mut events = Vec::new();
+        for i in 0..200 {
+            let v = if i % 10 == 0 { f64::NAN } else { i as f64 };
+            events.push(Arc::new(
+                Event::new("Reading")
+                    .with_field("device_id", Value::Str(format!("d{}", i % 4).into()))
+                    .with_field("value", Value::Float(v)),
+            ));
         }
-        // Ints throughout, or ints then floats in a float column, are read
-        // whole.
-        let ints = readings(Some(Value::Int(1)), Value::Int(2), device);
-        assert!(make_np_state().apply_columnar(&ints).is_some());
-        let floats_first = readings(Some(Value::Float(0.5)), Value::Int(2), device);
-        assert!(make_np_state().apply_columnar(&floats_first).is_some());
+        let before = values_left_out();
+        let out = normalise(make_state().apply(&events));
+        assert_eq!(values_left_out() - before, 20 * 4);
+        assert_eq!(out.len(), 4);
+        // d0: the readings 0, 4, .. 196, less the ten that are NaN.
+        let d0 = PartitionKey::of(&Value::str("d0"));
+        assert_eq!(out[&d0]["s"], Value::Float(4000.0));
+        assert_eq!(out[&d0]["c"], Value::Int(50));
     }
 
-    /// A NaN, or a string in a float column, drops out of a columnar sum
-    /// without a word; the row path counts it in `values_left_out` (M22),
-    /// so such a batch takes the row path. An event without the field, or
-    /// with null, is passed over by both.
     #[test]
-    fn a_value_the_row_path_would_count_takes_the_row_path() {
+    fn empty_input_is_empty_output() {
+        let events: Vec<SharedEvent> = vec![];
+        let out = make_state().apply(&events);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn np_handles_nan_values() {
+        // As `handles_nan_values`, with one group.
+        use crate::engine::evaluator::values_left_out;
+        let mut events = Vec::new();
+        for i in 0..500 {
+            let v = if i % 10 == 0 { f64::NAN } else { i as f64 };
+            events.push(Arc::new(
+                Event::new("Reading").with_field("value", Value::Float(v)),
+            ));
+        }
+        let before = values_left_out();
+        let out = make_np_state().apply(&events);
+        assert_eq!(values_left_out() - before, 50 * 4);
+        // 0 + 1 + .. + 499, less the multiples of ten.
+        assert_eq!(out.get("s"), Some(&Value::Float(112_500.0)));
+        assert_eq!(out.get("c"), Some(&Value::Int(500)));
+    }
+
+    /// 40 readings of 1e308: their sum and their average are past the
+    /// floats. Both are left out of the result and counted; `min`, `max` and
+    /// `count` stay.
+    #[test]
+    fn np_a_sum_past_the_floats_is_left_out() {
+        use crate::engine::evaluator::values_left_out;
+        let events: Vec<SharedEvent> = (0..40)
+            .map(|_| Arc::new(Event::new("Reading").with_field("value", Value::Float(1e308))))
+            .collect();
+        let before = values_left_out();
+        let out = make_np_state().apply(&events);
+        assert_eq!(values_left_out() - before, 2);
+        assert!(!out.contains_key("s") && !out.contains_key("a"), "{out:?}");
+        assert_eq!(out.get("mx"), Some(&Value::Float(1e308)));
+        assert_eq!(out.get("c"), Some(&Value::Int(40)));
+    }
+
+    /// As above, in two groups of 20: each group's sum and average are left
+    /// out and counted.
+    #[test]
+    fn a_sum_past_the_floats_is_left_out_of_each_group() {
+        use crate::engine::evaluator::values_left_out;
+        let events: Vec<SharedEvent> = (0..40)
+            .map(|i| {
+                Arc::new(
+                    Event::new("Reading")
+                        .with_field("device_id", Value::Str(format!("d{}", i % 2).into()))
+                        .with_field("value", Value::Float(1e308)),
+                )
+            })
+            .collect();
+        let before = values_left_out();
+        let out = normalise(make_state().apply(&events));
+        assert_eq!(values_left_out() - before, 4);
+        assert_eq!(out.len(), 2);
+        for group in out.values() {
+            assert!(
+                !group.contains_key("s") && !group.contains_key("a"),
+                "{group:?}"
+            );
+            assert_eq!(group.get("c"), Some(&Value::Int(20)));
+        }
+    }
+
+    /// Ints and floats in one field are both read; a first reading without
+    /// the field, or with a string, leaves the others their sum.
+    #[test]
+    fn a_sum_reads_every_number_of_a_mixed_field() {
+        let device = |i: usize| Value::str(if i.is_multiple_of(2) { "d0" } else { "d1" });
+        let cases = [
+            (Some(Value::Int(1)), Value::Float(1.5), 59.5, 29.5, 30.0),
+            (None, Value::Float(1.5), 58.5, 28.5, 30.0),
+            (Some(Value::str("x")), Value::Float(1.5), 58.5, 28.5, 30.0),
+            (Some(Value::Int(1)), Value::Int(2), 79.0, 39.0, 40.0),
+            (Some(Value::Float(0.5)), Value::Int(2), 78.5, 38.5, 40.0),
+        ];
+        for (first, rest, all, d0, d1) in cases {
+            let events = readings(first.clone(), rest, device);
+            let out = make_np_state().apply(&events);
+            assert_eq!(out.get("s"), Some(&Value::Float(all)), "{first:?}");
+            let groups = make_state().apply(&events);
+            assert_eq!(groups[0].1["s"], Value::Float(d0), "{first:?}");
+            assert_eq!(groups[1].1["s"], Value::Float(d1), "{first:?}");
+        }
+    }
+
+    /// A NaN, or a string among floats, is passed over and counted in
+    /// `values_left_out` (M22). An event without the field, or with null, is
+    /// passed over in silence.
+    #[test]
+    fn a_value_that_is_no_number_is_counted() {
         use crate::engine::evaluator::values_left_out;
         let device = |i: usize| Value::str(if i.is_multiple_of(2) { "d0" } else { "d1" });
         let with_fifth = |value: Option<Value>| {
@@ -1766,14 +1290,6 @@ mod arrow_parity_tests {
         };
         for skipped in [Value::Float(f64::NAN), Value::str("x")] {
             let events = with_fifth(Some(skipped.clone()));
-            assert!(
-                make_np_state().apply_columnar(&events).is_none(),
-                "{skipped:?}"
-            );
-            assert!(
-                make_state().apply_columnar(&events).is_none(),
-                "{skipped:?}"
-            );
             // Sum, avg, min and max each skip it, and count it.
             let before = values_left_out();
             let result = make_np_state().apply(&events);
@@ -1782,31 +1298,24 @@ mod arrow_parity_tests {
         }
         for passed in [None, Some(Value::Null)] {
             let events = with_fifth(passed.clone());
-            let columns = make_np_state().apply_columnar(&events);
-            assert_eq!(
-                columns,
-                Some(make_np_state().apply_row(&events)),
-                "{passed:?}"
-            );
             let before = values_left_out();
-            make_np_state().apply_row(&events);
+            let result = make_np_state().apply(&events);
             assert_eq!(values_left_out(), before, "{passed:?}");
+            assert_eq!(result.get("s"), Some(&Value::Float(0.5 + 1.5 * 38.0)));
         }
-        // A group of no number has a null sum on both paths.
+        // A group of no number has a null sum.
         let mut events = readings(Some(Value::Float(0.5)), Value::Float(1.5), device);
         events.push(Arc::new(
             Event::new("Reading").with_field("device_id", Value::str("d2")),
         ));
-        let columns = make_state().apply_columnar(&events).expect("read whole");
-        assert_eq!(columns, make_state().apply_row(&events));
-        assert_eq!(columns[2].1.get("s"), Some(&Value::Null));
+        let groups = make_state().apply(&events);
+        assert_eq!(groups[2].1.get("s"), Some(&Value::Null));
     }
 
-    /// The columnar path groups by its key column only when the column
-    /// holds every key as it is: `7` and `"7"` would share a null there,
-    /// as would `7.0` and `7.5` keys in an int column, or a keyless event.
+    /// `7` and `"7"` are two keys, as are `7.0` and `7.5`; an event without
+    /// the key field joins no group and is counted.
     #[test]
-    fn a_key_the_columns_would_misread_takes_the_row_path() {
+    fn keys_of_two_kinds_are_two_groups() {
         let mixed = |i: usize| {
             if i.is_multiple_of(2) {
                 Value::Int(7)
@@ -1815,24 +1324,8 @@ mod arrow_parity_tests {
             }
         };
         let floats = |i: usize| Value::Float(if i.is_multiple_of(2) { 7.0 } else { 7.5 });
-        let mut keyless = readings(Some(Value::Float(1.0)), Value::Float(1.5), |_| {
-            Value::str("d0")
-        });
-        keyless.push(Arc::new(
-            Event::new("Reading").with_field("value", Value::Float(9.0)),
-        ));
-        for events in [
-            readings(Some(Value::Float(1.0)), Value::Float(1.5), mixed),
-            readings(Some(Value::Float(1.0)), Value::Float(1.5), floats),
-            keyless,
-        ] {
-            assert!(make_state().apply_columnar(&events).is_none());
-            let mut row_state = make_state();
-            let row = row_state.apply_row(&events);
-            let mut state = make_state();
-            assert_eq!(state.apply(&events), row);
-            assert_eq!(state.without_key, row_state.without_key);
-        }
+        let events = readings(Some(Value::Float(1.0)), Value::Float(1.5), floats);
+        assert_eq!(make_state().apply(&events).len(), 2);
         // Two keys of two kinds, two groups; the keyless event, counted.
         let events = readings(Some(Value::Float(1.0)), Value::Float(1.5), mixed);
         assert_eq!(make_state().apply(&events).len(), 2);
@@ -1851,10 +1344,6 @@ mod arrow_parity_tests {
 
     #[test]
     fn np_empty_input_returns_zero_aggregates() {
-        // The non-partitioned path delegates empty input to the row path
-        // (under the ARROW_BATCH_THRESHOLD gate). The row path returns an
-        // IndexMap with all aliases populated — count=0, sum=null, etc.
-        // This behaviour predates phase 3a and must be preserved.
         let events: Vec<SharedEvent> = vec![];
         let out = make_np_state().apply(&events);
         assert_eq!(out.len(), 5, "should have all 5 aliases present");

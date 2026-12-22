@@ -233,19 +233,6 @@ impl Value {
             }
         }
     }
-
-    /// The text a key was filed under before keys had a kind: `7` and `"7"`
-    /// give the same text. The engine no longer reads it.
-    #[deprecated(note = "use `PartitionKey`, which keeps the kind of the key")]
-    pub fn to_partition_key(&self) -> std::borrow::Cow<'_, str> {
-        use std::borrow::Cow;
-        match self {
-            Self::Str(s) => Cow::Borrowed(&**s),
-            Self::Int(n) => Cow::Owned(n.to_string()),
-            Self::Bool(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
-            other => Cow::Owned(format!("{other}")),
-        }
-    }
 }
 
 impl fmt::Display for Value {

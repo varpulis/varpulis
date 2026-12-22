@@ -12,7 +12,7 @@
 //!
 //! ```text
 //! AST → LogicalPlanner → LogicalPlan → Optimizer → LogicalPlan (optimized)
-//!     → PhysicalPlanner → PhysicalPlan → Engine materialization
+//!     → Engine materialization
 //! ```
 
 use serde::{Deserialize, Serialize};

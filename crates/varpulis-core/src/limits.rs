@@ -5,11 +5,6 @@
 //! ([`crate::decode::EventDecoder::inputs_cut`]). An event file's reader
 //! refuses a line past [`MAX_LINE_LENGTH`].
 
-/// Maximum size of a payload (1 MB), for a host that takes payloads from a
-/// connection: it refuses a larger one before it decodes it. The decoder
-/// reads a payload of any size.
-pub const MAX_EVENT_PAYLOAD_BYTES: usize = 1_048_576;
-
 /// Maximum number of top-level fields per event, and of entries of an
 /// object in it. The first ones the payload gives are kept.
 /// Prevents OOM from events with millions of keys.

@@ -230,9 +230,6 @@ at another event and hold other events, and so can the windows that open
 after it. It can give again a result it gave before the snapshot, dated
 to the millisecond, and results can come in another order.
 
-Every build of `varpulis-runtime` closes windows this way, with or without
-its `arrow` feature.
-
 An absence (`-> NOT B within 4h`, see
 [Absence](../language/operators.md#absence-not-b)) completes on the same
 clocks, and waits for the one of the type that can cancel it, B: a B that
@@ -622,7 +619,7 @@ not. To count the events in which it holds, filter first:
 
 ### `sum(field)`
 
-Sum numeric field values. SIMD-optimized on x86_64 with AVX2.
+Sum numeric field values.
 
 **Signature:** `sum(field | expression) -> float | null`
 
@@ -658,13 +655,11 @@ program loads (E062).
 )
 ```
 
-**Performance:** Uses SIMD (AVX2) for 4x parallel f64 addition when available.
-
 ---
 
 ### `avg(field)`
 
-Compute the arithmetic mean. SIMD-optimized.
+Compute the arithmetic mean.
 
 **Signature:** `avg(field: string) -> float | null`
 
@@ -675,13 +670,11 @@ Compute the arithmetic mean. SIMD-optimized.
 .aggregate(average_price: avg(price))
 ```
 
-**Performance:** Extracts values to contiguous array for SIMD summation.
-
 ---
 
 ### `min(field)`
 
-Find the minimum value. SIMD-optimized.
+Find the minimum value.
 
 **Signature:** `min(field: string) -> float | null`
 
@@ -690,13 +683,11 @@ Find the minimum value. SIMD-optimized.
 .aggregate(lowest_temp: min(temperature))
 ```
 
-**Performance:** Uses SIMD `_mm256_min_pd` for parallel comparison.
-
 ---
 
 ### `max(field)`
 
-Find the maximum value. SIMD-optimized.
+Find the maximum value.
 
 **Signature:** `max(field: string) -> float | null`
 
@@ -704,8 +695,6 @@ Find the maximum value. SIMD-optimized.
 ```vpl
 .aggregate(highest_temp: max(temperature))
 ```
-
-**Performance:** Uses SIMD `_mm256_max_pd` for parallel comparison.
 
 ---
 
@@ -849,7 +838,7 @@ O(1) updates for sum instead of O(n) recomputation.
 
 **Use case:** Sliding windows where events expire frequently.
 
-**Implementation:** `IncrementalSum` in `varpulis-runtime/src/simd.rs:391`
+**Implementation:** `IncrementalSum` in the `varpulis-simd` crate
 
 ---
 
@@ -863,35 +852,18 @@ Maintains min/max with incremental updates.
 - `min()` - Get current min: O(1) after sort
 - `max()` - Get current max: O(1) after sort
 
-**Implementation:** `IncrementalMinMax` in `varpulis-runtime/src/simd.rs:444`
+**Implementation:** `IncrementalMinMax` in the `varpulis-simd` crate
 
 ---
 
 ## SIMD Optimization
 
-Aggregations use SIMD (Single Instruction Multiple Data) vectorization when available.
-
-### Requirements
-
-- x86_64 architecture
-- AVX2 instruction set support (most CPUs since 2013)
-
-### Performance Characteristics
-
-| Operation | Scalar | SIMD (AVX2) | Speedup |
-|-----------|--------|-------------|---------|
-| sum | O(n) | O(n/4) | ~4x |
-| min | O(n) | O(n/4) | ~4x |
-| max | O(n) | O(n/4) | ~4x |
-| avg | O(n) | O(n/4) | ~4x |
-
-### How It Works
-
-1. **Field Extraction**: Numeric field values are extracted to contiguous `Vec<f64>`
-2. **Vectorization**: AVX2 processes 4 f64 values per instruction
-3. **Loop Unrolling**: 4-way unrolling for better instruction-level parallelism
-4. **Horizontal Reduction**: Final aggregation of vector lanes
-5. **Remainder Handling**: Scalar processing for remaining elements
+`sum`, `avg`, `min` and `max` each copy the numbers of their field into an
+array of floats, then add or compare them there. On an x86_64 processor with
+AVX2, detected when the program runs, that last pass (`sum_f64`, `min_f64`,
+`max_f64` in the `varpulis-simd` crate) takes four numbers per instruction.
+Elsewhere, the browser build included, it is a plain loop, unrolled by four
+for the sum. Reading the events is not vectorised, and no other aggregate is.
 
 ### Fallback
 

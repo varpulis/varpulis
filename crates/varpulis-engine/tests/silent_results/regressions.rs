@@ -977,9 +977,7 @@ fn a_restored_closure_still_says_what_it_dropped() {
 #[test]
 fn a_tumbling_window_opens_with_its_first_event_in_every_build() {
     // 3 s then 5 s after a multiple of 4.5 s (1 700 000 010 000 ms): one
-    // window by the documentation, two bins on the epoch. With
-    // varpulis-runtime's `arrow` feature (any build of the whole workspace)
-    // the window was such a bin.
+    // window by the documentation, two bins on the epoch.
     let out = all(
         "stream S = A\n    .window(4500ms)\n    .aggregate(n: count())\n    .emit(n: n)\n",
         &[("A", 13, ""), ("A", 15, "")],
