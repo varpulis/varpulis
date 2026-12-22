@@ -534,6 +534,40 @@ impl Nfa {
             .position(|g| g.entries.contains(&next) && g.prevs.contains(&split))
     }
 
+    /// The states an event can take a run at `state` into, as the run
+    /// follows them on an event: the transitions of the state and of those
+    /// its epsilon transitions lead to, and past a negated step in the
+    /// middle of the pattern, the run's own among them, the steps after it.
+    pub(crate) fn steps_after(&self, state: usize) -> Vec<usize> {
+        let at = &self.states[state];
+        let mut from: Vec<usize> = match &at.negation_info {
+            Some(negation) => vec![negation.continue_state],
+            None => std::iter::once(state)
+                .chain(at.epsilon_transitions.iter().copied())
+                .collect(),
+        };
+        let mut seen = from.clone();
+        let mut steps = Vec::new();
+        while let Some(followed) = from.pop() {
+            for &next in &self.states[followed].transitions {
+                match &self.states[next].negation_info {
+                    Some(negation) => {
+                        if !seen.contains(&negation.continue_state) {
+                            seen.push(negation.continue_state);
+                            from.push(negation.continue_state);
+                        }
+                    }
+                    None => {
+                        if !steps.contains(&next) {
+                            steps.push(next);
+                        }
+                    }
+                }
+            }
+        }
+        steps
+    }
+
     /// Mark a state as an accepting (final) state.
     pub fn set_accept(&mut self, state_id: usize) {
         if let Some(state) = self.states.get_mut(state_id) {

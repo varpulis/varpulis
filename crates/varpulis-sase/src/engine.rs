@@ -20,11 +20,12 @@ use super::backpressure::{
 use super::event_index::EventTypeIndex;
 use super::event_parts::{rest_holds, EventParts};
 use super::event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
+use super::fingerprint::Fingerprints;
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::metrics::SaseMetrics;
 use super::nfa::{Nfa, NfaCompiler, State, StateType};
 use super::partition::Partition;
-use super::predicate::{predicate_references_alias, take_without_value};
+use super::predicate::take_without_value;
 use super::run::{OrFamily, Run};
 use super::run_index::{in_reading_order, Earlier, IndexPlan, ParkKey, RunIndex};
 use super::types::{
@@ -249,6 +250,12 @@ pub struct SaseEngine {
     /// Where the runs stand with respect to the pattern's trends: one run
     /// per group ([`Self::open_runs`]).
     trends: Trends,
+    /// The trends whose groups an event tells apart without reading their
+    /// condition ([`Fingerprints`]).
+    fingerprints: Fingerprints,
+    /// How many times a base moved without opening a run.
+    #[cfg(test)]
+    pub(crate) bases_moved: u64,
 }
 
 /// IDX-02: in `Auto` mode, the number of non-partitioned runs from which the
@@ -693,6 +700,12 @@ struct Trends {
     /// through the closure's own. What the open runs noted of the event's
     /// group is then the group of the run it opens.
     keyed_by_event: bool,
+    /// The steps the pattern's start opens its runs at, in the order it
+    /// tries them, when each completes a trend's anchor step alone: the
+    /// anchor is one step, or an `or` of single steps. A run waiting there
+    /// for the trend holds its base only, and the event that moves the base
+    /// opens no other run ([`SaseEngine::move_base`]). None otherwise.
+    anchors: Box<[usize]>,
 }
 
 /// A state a run is at a trend from ([`Trends`]).
@@ -919,12 +932,31 @@ impl Trends {
                 site.first |= opens;
             }
         }
+        let one_step = |s: usize| {
+            nfa.states[s].state_type == StateType::Normal
+                && nfa
+                    .or_split(nfa.start_state, s)
+                    .is_none_or(|g| nfa.or_groups[g].ends.contains(&s))
+        };
+        let opens_at_sites = opening.iter().all(|s| at_sites.contains(s));
+        let anchors = if opens_at_sites && opening.iter().all(|&s| one_step(s)) {
+            opening
+        } else {
+            Vec::new()
+        };
         Self {
             sites,
             rebinds: rebinds.into_boxed_slice(),
-            opens_at_sites: opening.iter().all(|s| at_sites.contains(s)),
+            opens_at_sites,
             keyed_by_event,
+            anchors: anchors.into_boxed_slice(),
         }
+    }
+
+    /// Whether the pattern has a trend.
+    #[inline]
+    const fn any(&self) -> bool {
+        !self.sites.is_empty()
     }
 
     /// The trend a run at `state` is at or waits for.
@@ -962,7 +994,7 @@ struct Offered {
     /// the trend's first point: a run the event opens that holds the
     /// trend's base replaces them, so that a trend starts at the last event
     /// before its first point.
-    giving_way: Vec<u64>,
+    giving_way: GivingWay,
     /// The runs, by `seq`, that the event moved into their trend's site
     /// from inside an anchor step that is the pattern's first step (the
     /// second half of an `and`, the last step of a sequence in an `or`):
@@ -972,6 +1004,34 @@ struct Offered {
     /// The runs at a trend, or waiting for it, that the event, of their
     /// group and stamped past their `within`, ended as the clock would.
     ended: usize,
+}
+
+/// The runs of [`Offered::giving_way`]: a group has one run waiting for the
+/// trend, as a rule, and one run takes no list.
+#[derive(Debug, Default)]
+enum GivingWay {
+    #[default]
+    None,
+    One(u64),
+    Several(Vec<u64>),
+}
+
+impl GivingWay {
+    fn push(&mut self, seq: u64) {
+        match self {
+            Self::None => *self = Self::One(seq),
+            Self::One(first) => *self = Self::Several(vec![*first, seq]),
+            Self::Several(seqs) => seqs.push(seq),
+        }
+    }
+
+    const fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::None => &[],
+            Self::One(seq) => std::slice::from_ref(seq),
+            Self::Several(seqs) => seqs.as_slice(),
+        }
+    }
 }
 
 impl Offered {
@@ -1147,6 +1207,7 @@ impl SaseEngine {
         let event_type_index = EventTypeIndex::from_nfa(&nfa);
         let parts = EventParts::new(&nfa, &[], None);
         let trends = Trends::of(&nfa);
+        let fingerprints = Fingerprints::of(&nfa, |at| trends.site(at).map(|site| site.trend));
         Self {
             nfa,
             runs: Vec::new(),
@@ -1192,7 +1253,26 @@ impl SaseEngine {
             leaving: Leaving::default(),
             parts,
             trends,
+            fingerprints,
+            #[cfg(test)]
+            bases_moved: 0,
         }
+    }
+
+    /// How many times an event left a run alone, of another group by their
+    /// fingerprints.
+    #[cfg(test)]
+    pub(crate) const fn runs_left_alone(&self) -> u64 {
+        self.fingerprints.left_alone
+    }
+
+    /// Have every run read every event, and every base that moves at the
+    /// pattern's first step open a run: the engine a test compares this one
+    /// with.
+    #[cfg(test)]
+    pub(crate) fn make_plain(&mut self) {
+        self.fingerprints = Fingerprints::default();
+        self.trends.anchors = Box::default();
     }
 
     /// IDX-02: index waiting runs by the captured values their next step
@@ -2044,7 +2124,7 @@ impl SaseEngine {
 
     /// Where a run at `at` is once it takes `held`: inside the `and` it is
     /// in, at its closure again, or at a step it could take next
-    /// ([`Self::steps_after`]).
+    /// ([`Nfa::steps_after`]).
     fn taken_from(&self, at: &Reached, held: &StackEntry) -> Vec<Reached> {
         let state = &self.nfa.states[at.state];
         if let Some(taken) = &at.operands {
@@ -2059,7 +2139,7 @@ impl SaseEngine {
                 operands: None,
             });
         }
-        for next in self.steps_after(at.state) {
+        for next in self.nfa.steps_after(at.state) {
             for to in self.entered(next, held) {
                 if !reached.contains(&to) {
                     reached.push(to);
@@ -2067,40 +2147,6 @@ impl SaseEngine {
             }
         }
         reached
-    }
-
-    /// The states an event can take a run at `state` into, as the run
-    /// follows them on an event: the transitions of the state and of those
-    /// its epsilon transitions lead to, and past a negated step in the
-    /// middle of the pattern, the run's own among them, the steps after it.
-    fn steps_after(&self, state: usize) -> Vec<usize> {
-        let at = &self.nfa.states[state];
-        let mut from: Vec<usize> = match &at.negation_info {
-            Some(negation) => vec![negation.continue_state],
-            None => std::iter::once(state)
-                .chain(at.epsilon_transitions.iter().copied())
-                .collect(),
-        };
-        let mut seen = from.clone();
-        let mut steps = Vec::new();
-        while let Some(followed) = from.pop() {
-            for &next in &self.nfa.states[followed].transitions {
-                match &self.nfa.states[next].negation_info {
-                    Some(negation) => {
-                        if !seen.contains(&negation.continue_state) {
-                            seen.push(negation.continue_state);
-                            from.push(negation.continue_state);
-                        }
-                    }
-                    None => {
-                        if !steps.contains(&next) {
-                            steps.push(next);
-                        }
-                    }
-                }
-            }
-        }
-        steps
     }
 
     /// Whether a stack read to `at` leaves a run where `run` is: at its
@@ -2119,7 +2165,7 @@ impl SaseEngine {
             }
             (None, Some(and)) => {
                 !and.completed.contains(&true)
-                    && self.steps_after(at.state).contains(&run.current_state)
+                    && self.nfa.steps_after(at.state).contains(&run.current_state)
             }
             (Some(_), None) => false,
         }
@@ -2767,7 +2813,7 @@ impl SaseEngine {
         completed: &mut Vec<MatchResult>,
         mut opened: impl FnMut(&mut Self, bool, Option<ProcessWarning>),
     ) -> usize {
-        let trend = self.nfa.has_greedy_kleene();
+        let trend = self.trends.any();
         let mut expired = 0;
         // What the runs noted of the event's group is the group of the run
         // it opens, and no other run arrived at a trend's site.
@@ -2775,6 +2821,17 @@ impl SaseEngine {
         if trend {
             if noted && offered.group_holds && self.trends.opens_at_sites {
                 return expired;
+            }
+            if let GivingWay::One(waiting) = offered.giving_way {
+                let moves =
+                    noted && !self.trends.anchors.is_empty() && self.opens_after(offered.consumed);
+                if let Some(moved) = moves.then(|| self.move_base(event, key, waiting)).flatten() {
+                    if moved {
+                        self.total_runs_created += 1;
+                        opened(self, true, None);
+                    }
+                    return expired;
+                }
             }
         } else if self.nfa.is_kleene_final_from_start() && self.holds_a_run_for(key, event) {
             return expired;
@@ -2789,8 +2846,9 @@ impl SaseEngine {
                     .is_some_and(|site| site.first)
             });
             let stays = if noted {
-                if at_site && !offered.group_holds && !offered.giving_way.is_empty() {
-                    self.give_way(key, &offered.giving_way);
+                let giving_way = offered.giving_way.as_slice();
+                if at_site && !offered.group_holds && !giving_way.is_empty() {
+                    self.give_way(key, giving_way);
                 }
                 !(at_site && offered.group_holds)
             } else if at_site || !offered.arrived.is_empty() {
@@ -2827,6 +2885,69 @@ impl SaseEngine {
             open(self, run);
         }
         expired
+    }
+
+    /// At the pattern's first step ([`Trends::anchors`]), move the base of
+    /// `waiting` (a run, by `seq`), which waits for its trend's first point,
+    /// to `event`, of its group: the run becomes the one the event opens
+    /// ([`Run::restart`]), the last created of the partition `key` (of all
+    /// runs without one). The event reads what it reads to open a run, and
+    /// leaves the runs that a run opened in the place of `waiting` leaves.
+    ///
+    /// Returns whether the event opened a run so. `None` when it is to open
+    /// one as usual, nothing read: the runs are past their cap, which
+    /// decides what becomes of a run opened, or `waiting` is not there.
+    fn move_base(
+        &mut self,
+        event: &SharedEvent,
+        key: Option<&PartitionKey>,
+        waiting: u64,
+    ) -> Option<bool> {
+        let (parked, runs) = match key {
+            Some(key) => {
+                let partition = self.partitioned_runs.get_mut(key)?;
+                (partition.parked_run_count(), &mut partition.runs)
+            }
+            None => (self.listed_parked_count(), &mut self.runs),
+        };
+        if runs.len() + parked > self.max_runs {
+            return None;
+        }
+        let at = runs.binary_search_by_key(&waiting, |r| r.seq).ok()?;
+        let nfa = &self.nfa;
+        let evaluator = self.evaluator.as_deref();
+        // As `start_at` finds the step that opens the run.
+        let takes = |&&step: &&usize| {
+            let step = &nfa.states[step];
+            step_matches(event, step, &EMPTY_CAPTURED, evaluator, &self.parts, true)
+        };
+        let Some(&anchor) = self.trends.anchors.iter().find(takes) else {
+            return Some(false);
+        };
+        let step = &nfa.states[anchor];
+        let run = &mut runs[at];
+        let deadline = run.event_time_deadline;
+        run.restart(
+            anchor,
+            Arc::clone(event),
+            step.alias.as_deref(),
+            self.time_semantics,
+            step.timeout,
+        );
+        super::advance::enter_negation_if_next(nfa, run);
+        if let Some(key) = key.filter(|_| run.event_time_deadline != deadline) {
+            release_deadline(&mut self.partition_deadlines, deadline, key);
+            hold_deadline(&mut self.partition_deadlines, run.event_time_deadline, key);
+        }
+        if at + 1 < runs.len() {
+            let run = runs.remove(at);
+            runs.push(run);
+        }
+        #[cfg(test)]
+        {
+            self.bases_moved += 1;
+        }
+        Some(true)
     }
 
     /// At the pattern's first step, the runs that completed a trend's
@@ -3270,7 +3391,7 @@ impl SaseEngine {
         let mut offered = Offered::default();
         // One run per trend (`Self::open_runs`): what the runs did with the
         // event, noted only for a pattern with a trend.
-        let trend = self.nfa.has_greedy_kleene();
+        let trend = self.trends.any();
         let limits = self.kleene_limits();
         let now = Timestamp::now();
         let mode = self.resolved_emission_mode();
@@ -3292,6 +3413,7 @@ impl SaseEngine {
         let leaving = &mut self.leaving;
         let metrics = &self.metrics;
         let parts = &mut self.parts;
+        let fingerprints = &mut self.fingerprints;
         if let Some(partition) = self.partitioned_runs.get_mut(partition_key) {
             // IDX-03: the partition's own index, under the same thresholds as
             // the non-partitioned one, counted on this partition's runs.
@@ -3403,7 +3525,11 @@ impl SaseEngine {
             // The listed runs first, then the woken runs, each in the order
             // they were created, as in `process_runs_shared`.
             debug_assert!(partition.runs.is_sorted_by_key(|r| r.seq));
-            for i in 0..partition.runs.len() {
+            // The runs of a trend's other groups are left alone.
+            fingerprints.start_pass(strategy, partition.runs.len());
+            let mut next = 0;
+            while let Some(i) = fingerprints.next_run(nfa, &mut partition.runs, next, &event) {
+                next = i + 1;
                 let run = &mut partition.runs[i];
                 if run.is_timed_out() || run.invalidated {
                     leaving.end(i);
@@ -3675,7 +3801,7 @@ impl SaseEngine {
         let mut offered = Offered::default();
         // One run per trend (`Self::open_runs`): what the runs did with the
         // event, noted only for a pattern with a trend.
-        let trend = self.nfa.has_greedy_kleene();
+        let trend = self.trends.any();
         let limits = self.kleene_limits();
         let now = Timestamp::now();
         let mode = self.resolved_emission_mode();
@@ -3718,8 +3844,15 @@ impl SaseEngine {
         // leaves it here (ended, or filed in the index) is taken out once
         // every listed run has been visited.
         debug_assert!(self.runs.is_sorted_by_key(|r| r.seq));
+        // The runs of a trend's other groups are left alone.
+        self.fingerprints.start_pass(self.strategy, self.runs.len());
         let leaving = &mut self.leaving;
-        for i in 0..self.runs.len() {
+        let mut next = 0;
+        while let Some(i) = self
+            .fingerprints
+            .next_run(&self.nfa, &mut self.runs, next, &event)
+        {
+            next = i + 1;
             let run = &mut self.runs[i];
             if run.is_timed_out() || run.invalidated {
                 // A closure that ends the pattern gives its match as its
@@ -4034,28 +4167,16 @@ impl SaseEngine {
     /// Create a run parked on `state_id`, under the engine's time semantics and
     /// carrying that state's WITHIN deadline (if any).
     ///
-    /// Every run-creation path routes through here. Previously each of the four
-    /// call sites open-coded the `Run::new` / `Run::new_with_event_time` choice
-    /// and only one of them went on to apply `state.timeout`, so a WITHIN bound
-    /// on a pattern that starts through an epsilon transition or an AND branch
-    /// was silently dropped.
+    /// Every run-creation path routes through here, so a WITHIN bound holds
+    /// too for a pattern that starts through an epsilon transition or an AND
+    /// branch.
     fn new_run_at(&self, state_id: usize, event: &SharedEvent) -> Run {
-        let mut run = match self.time_semantics {
-            TimeSemantics::ProcessingTime => Run::new(state_id),
-            TimeSemantics::EventTime => Run::new_with_event_time(state_id, event.timestamp),
-        };
-
-        if let Some(timeout) = self.within_at(state_id) {
-            match self.time_semantics {
-                TimeSemantics::ProcessingTime => {
-                    run.deadline = Some(Timestamp::now() + timeout);
-                }
-                TimeSemantics::EventTime => {
-                    run = run.with_event_time_deadline(timeout);
-                }
-            }
-        }
-
+        let mut run = Run::new(state_id);
+        run.starts(
+            self.time_semantics,
+            event.timestamp,
+            self.within_at(state_id),
+        );
         run
     }
 
@@ -4079,10 +4200,16 @@ impl SaseEngine {
         consumed: bool,
         rest: &mut Vec<Run>,
     ) -> Option<Run> {
-        if consumed && self.strategy == SelectionStrategy::SkipTillNextMatch {
+        if !self.opens_after(consumed) {
             return None;
         }
         self.try_start_run_shared(event, rest)
+    }
+
+    /// Whether an event opens a run when a run has taken it (`consumed`):
+    /// not under skip-till-next-match.
+    fn opens_after(&self, consumed: bool) -> bool {
+        !(consumed && self.strategy == SelectionStrategy::SkipTillNextMatch)
     }
 
     /// Start a run for `event`, entering a negated step straight away if the
@@ -4136,14 +4263,7 @@ impl SaseEngine {
         // decide first; the rest is read in three values, a read of the
         // alias unknown.
         let evaluator = self.evaluator.as_deref();
-        let matches = if next_state.state_type == StateType::Kleene
-            && next_state.self_loop
-            && next_state.alias.as_ref().is_some_and(|a| {
-                next_state
-                    .predicate
-                    .as_ref()
-                    .is_some_and(|p| predicate_references_alias(p, a))
-            }) {
+        let matches = if next_state.is_greedy {
             next_state
                 .event_type
                 .as_ref()
@@ -4406,13 +4526,26 @@ impl SaseEngine {
             evaluator: self.evaluator.as_deref(),
             mode: self.resolved_emission_mode(),
         };
+        let ends = |r: &Run| r.is_timed_out_event_time(watermark) || r.invalidated;
         let mut keyed = Vec::new();
+        // Every event walks every listed run here, and as a rule ends none.
+        let mut some_end = false;
         for run in &mut self.runs {
-            ending.end(run, &mut keyed);
+            if ends(run) {
+                ending.end(run, &mut keyed);
+                some_end = true;
+                continue;
+            }
+            // The deadline of an absence is its run's: none is due here.
+            debug_assert!(!run
+                .pending_negations
+                .iter()
+                .any(|absence| absence.is_confirmed_event_time(watermark)));
         }
         let mut completed = in_creation_order(keyed);
-        self.runs
-            .retain(|r| !r.is_timed_out_event_time(watermark) && !r.invalidated);
+        if some_end {
+            self.runs.retain(|r| !ends(r));
+        }
         // IDX-02: parked runs have no pending negation to confirm; expiring
         // them is all the watermark does, in deadline order.
         if let Some(index) = self.run_index.as_mut() {
@@ -4733,6 +4866,7 @@ fn takes(state: &State, held: &StackEntry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CompareOp;
 
     #[test]
     fn retain_and_evict_removes_emptied_partitions() {
@@ -4806,6 +4940,133 @@ mod tests {
         assert!(engine.process(&ev("B")).is_empty());
         assert_eq!(engine.runs.len(), 2, "the run forked into B again");
         assert_eq!(engine.process(&ev("C")).len(), 1);
+    }
+
+    /// A base moves in place where the pattern starts with single steps
+    /// that each complete the trend's anchor, and nowhere else.
+    #[test]
+    fn a_base_moves_in_place_at_single_anchor_steps() {
+        let step = |ty: &str, alias: &str| SasePattern::Event {
+            event_type: ty.into(),
+            predicate: None,
+            alias: Some(alias.into()),
+        };
+        let trend = |alias: &str| {
+            SasePattern::KleenePlus(Box::new(SasePattern::Event {
+                event_type: "T".into(),
+                predicate: Some(Predicate::CompareRef {
+                    field: "v".into(),
+                    op: CompareOp::Gt,
+                    ref_alias: alias.into(),
+                    ref_field: "v".into(),
+                }),
+                alias: Some(alias.into()),
+            }))
+        };
+        let or = |l: SasePattern, r: SasePattern| SasePattern::Or(Box::new(l), Box::new(r));
+        let and = |l: SasePattern, r: SasePattern| SasePattern::And(Box::new(l), Box::new(r));
+        let seq = SasePattern::Seq;
+        let not = SasePattern::Not(Box::new(step("N", "n")));
+        let some = SasePattern::KleeneStar(Box::new(step("X", "x")));
+        let (a, b) = (|| step("T", "a"), || step("T", "b"));
+        for (pattern, expected) in [
+            (vec![a(), trend("t")], vec!["a"]),
+            (vec![a(), not, trend("t")], vec!["a"]),
+            (vec![or(a(), b()), trend("t")], vec!["a", "b"]),
+            (
+                vec![or(or(a(), b()), step("S", "s")), trend("t")],
+                vec!["a", "b", "s"],
+            ),
+            // The trend starts the pattern.
+            (vec![trend("t")], vec![]),
+            // A step before the anchor, or a closure there may be none of.
+            (vec![step("S", "s"), a(), trend("t")], vec![]),
+            (vec![some, a(), trend("t")], vec![]),
+            // An anchor step of several events.
+            (vec![and(a(), b()), trend("t")], vec![]),
+            (
+                vec![or(a(), seq(vec![step("S", "s"), b()])), trend("t")],
+                vec![],
+            ),
+            // The anchor of one alternative: its run is one of a family.
+            (
+                vec![or(seq(vec![a(), trend("t")]), seq(vec![b(), trend("u")]))],
+                vec![],
+            ),
+        ] {
+            let nfa = NfaCompiler::new().compile(&seq(pattern.clone()));
+            let anchors: Vec<_> = Trends::of(&nfa)
+                .anchors
+                .iter()
+                .filter_map(|&s| nfa.states[s].alias.as_deref())
+                .collect();
+            assert_eq!(anchors, expected, "{pattern:?}");
+        }
+    }
+
+    /// Several runs of one group that wait for the trend, as a snapshot of
+    /// an earlier version may hold, all give way to the last base.
+    #[test]
+    fn every_waiting_run_of_a_group_gives_way() {
+        let event = |ty: &str, v: i64| keyed(ty, "k", v).with_field("v", v);
+        for runs in 1..=3 {
+            let mut engine = SaseEngine::new(SasePattern::Seq(vec![
+                SasePattern::Event {
+                    event_type: "S".into(),
+                    predicate: None,
+                    alias: Some("s".into()),
+                },
+                SasePattern::KleenePlus(Box::new(SasePattern::Event {
+                    event_type: "T".into(),
+                    predicate: Some(Predicate::CompareRef {
+                        field: "v".into(),
+                        op: CompareOp::Gt,
+                        ref_alias: "t".into(),
+                        ref_field: "v".into(),
+                    }),
+                    alias: Some("t".into()),
+                })),
+            ]));
+            engine.process(&event("S", 1));
+            for _ in 1..runs {
+                let mut twin = engine.runs[0].clone();
+                twin.seq = Run::next_seq();
+                engine.runs.push(twin);
+            }
+            engine.process(&event("S", 2));
+            assert_eq!(engine.runs.len(), 1, "of {runs} runs");
+            assert_eq!(engine.runs[0].stack[0].event.get_int("v"), Some(2));
+        }
+    }
+
+    /// The watermark ends each run it passes, once: an absence it confirms
+    /// gives its match, and the run is gone.
+    #[test]
+    fn the_watermark_ends_the_runs_it_passes() {
+        let step = |t: &str| SasePattern::Event {
+            event_type: t.into(),
+            predicate: None,
+            alias: Some(t.to_lowercase()),
+        };
+        // `A as a -> not B within 1m`.
+        let mut engine = SaseEngine::new(SasePattern::Within(
+            Box::new(SasePattern::Seq(vec![
+                step("A"),
+                SasePattern::Not(Box::new(step("B"))),
+            ])),
+            Duration::from_mins(1),
+        ));
+        let at = |secs: i64| keyed("A", "k", secs).timestamp;
+        assert!(engine.process(&keyed("A", "k", 0)).is_empty());
+        assert!(engine.process(&keyed("A", "k", 20)).is_empty());
+        for (secs, matches, open) in [(60, 0, 2), (61, 1, 1), (62, 0, 1), (90, 1, 0), (200, 0, 0)] {
+            assert_eq!(
+                engine.advance_watermark(at(secs)).len(),
+                matches,
+                "at {secs}"
+            );
+            assert_eq!(engine.runs.len(), open, "at {secs}");
+        }
     }
 
     fn keyed(event_type: &str, key: &str, secs: i64) -> varpulis_core::Event {

@@ -8,7 +8,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use varpulis_core::{time_range, PartitionKey};
 use varpulis_sase::{
-    AndState, KleeneCapture, OrFamily, Run, SaseEngine, SharedEvent, StackEntry, Timestamp,
+    AndState, Fingerprint, KleeneCapture, OrFamily, Run, SaseEngine, SharedEvent, StackEntry,
+    Timestamp,
 };
 
 use crate::persistence;
@@ -383,6 +384,8 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
         earliest_event_time,
         forbidden_let_pass: rc.forbidden_let_pass_ns.map(DateTime::from_timestamp_nanos),
         absences_from,
+        // Taken again at the first event that asks for it.
+        fingerprint: Fingerprint::default(),
     }
 }
 
