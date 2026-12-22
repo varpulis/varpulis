@@ -61,6 +61,13 @@ fn reads() -> Vec<(&'static str, Value)> {
         ("b.timestamp - a.timestamp", json!(4000)),
         ("b.LEN", json!(3)),
         ("count(b)", json!(3)),
+        // The last step, whose event a `.where()` may judge before the match.
+        ("c.v", json!(9)),
+        ("c.LEN", json!(1)),
+        ("c.v >= b.LEN", json!(true)),
+        ("c.v > count(b)", json!(true)),
+        ("c.timestamp - b.timestamp", json!(1000)),
+        ("c.event_type", json!("C")),
         // One of its events.
         ("first(b)", first.clone()),
         ("last(b)", last.clone()),

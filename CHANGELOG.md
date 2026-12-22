@@ -43,7 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   takes the place of the match's own field of that name.
 - `b.x` reads the field `x` of the last event the step `b` took, and has no
   value when that event has no `x`. A step that took no event has a
-  `count(b)` and a `b.LEN` of 0.
+  `count(b)` and a `b.LEN` of 0. After the last step, a `.where()` with
+  `b.LEN` filters the match, as one with `count(b)` does.
 - A parameter of a function or of a lambda comes before a step of its name:
   in `collect(b).map(b => b.x)`, `b.x` is of each event of the list.
 - `event_type` is read wherever `timestamp` is: in a condition, a step's

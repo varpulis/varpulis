@@ -645,8 +645,8 @@ fn step_conditions(
 /// Only a condition the step's event can answer moves: one that reads the
 /// last step's alias, the aliases of the steps, literals and functions of
 /// them, after a step that takes one event, with no operator that acts on
-/// the match before it. Any other (a bare name, `count(b)`, `match_count`,
-/// a condition after a closure) still filters the match.
+/// the match before it. Any other (a bare name, `count(b)`, `b.LEN`,
+/// `match_count`, a condition after a closure) still filters the match.
 ///
 /// A stream that reads a named pattern has its own rule,
 /// [`completing_pattern`].
@@ -774,9 +774,10 @@ fn take_completing(
 fn on_the_step(condition: &Expr, own: &str, aliases: &[String]) -> Option<Expr> {
     // `alias.member`, which `condition` is. `timestamp` and `event_type`
     // read bare on the event are its own, as the match carries them under
-    // `own.timestamp` and `own.event_type`.
+    // `own.timestamp` and `own.event_type`. `LEN` is no event's: a match
+    // knows how many events a step took.
     let field = |alias: &str, member: &str| -> Option<Expr> {
-        if !aliases.iter().any(|a| a == alias) {
+        if member == "LEN" || !aliases.iter().any(|a| a == alias) {
             return None;
         }
         Some(if alias == own {

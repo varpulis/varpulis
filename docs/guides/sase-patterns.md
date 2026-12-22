@@ -64,8 +64,9 @@ run closes with the event that completes it, so a filter on the match would
 lose the user's transfer that follows another user's; the condition is
 judged on each transfer instead. `t.timestamp` there is the time the engine
 placed the transfer at, which the match carries too. A `.where()` that
-reads anything else (a bare name, `count(b)` or `match_count`), or that
-follows a closure or an operator that acts on the match, filters the match.
+reads anything else (a bare name, `count(b)`, `b.LEN` or `match_count`), or
+that follows a closure or an operator that acts on the match, filters the
+match.
 
 The same holds after a named pattern, in the stream that reads it:
 `pattern P = Login as l -> Transfer as t within 5m` read by
