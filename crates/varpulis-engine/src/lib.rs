@@ -728,7 +728,9 @@ impl Program {
     /// call returns comes in time order.
     ///
     /// For bounded input — a replay, a fixture, a test. A live unit never
-    /// calls it: its windows close on event time as events keep coming.
+    /// calls it: its windows close on event time as events keep coming. It is
+    /// the last call of an input: the windows it closes may forget what they
+    /// gave, and take an event fed after it that would have come late.
     /// Timers do not fire here: past the last event, no timer's deadline is
     /// reached.
     pub fn end_of_input(&mut self) -> Result<Vec<Emit>, Error> {

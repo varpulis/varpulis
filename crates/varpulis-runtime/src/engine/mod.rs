@@ -3110,7 +3110,15 @@ impl Engine {
     /// through `.to()`, or does through `.process()`, with what it reads at the
     /// end happens as it reads, stream by stream, each in time order.
     /// Unbounded runs (`varpulis run`) must NOT call this: there, a window
-    /// that has not closed is simply still filling.
+    /// that has not closed is simply still filling. It is the last call of an
+    /// input: the windows it closes may forget what they gave, and take an
+    /// event fed after it that would have come late.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is not cancel safe: what the end gives goes out once every
+    /// stream has had its turn, so a call dropped before it is done loses what
+    /// the streams had given.
     #[cfg(feature = "async-runtime")]
     pub async fn flush_end_of_input(&mut self) -> Result<(), error::EngineError> {
         let budget = self.eval_budget;
