@@ -216,7 +216,8 @@ pub enum EmissionMode {
 pub struct MatchResult {
     /// All captured events by alias (Arc for zero-copy access)
     pub captured: FxHashMap<String, SharedEvent>,
-    /// The event stack (ordered sequence of matches)
+    /// The events the run took, in the order it took them: in time order, but
+    /// for those of an `and`, which come in any order.
     pub stack: Vec<StackEntry>,
     /// Match duration
     pub duration: Duration,

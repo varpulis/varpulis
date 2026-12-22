@@ -1745,6 +1745,8 @@ the snapshot. This holds for the snapshots this version writes.
 - A step fed through a count or session window whose events go on goes by the
   latest time among the events that reach it: nothing bounds how far behind
   their sources those are dated.
+- `match_duration_ms`, and `match_rate` with it, run from the earliest event of
+  the match to the latest, in whatever order an `and` took them.
 - `SaseEngine` alone (`varpulis-sase`) goes by its own clock here too. A host
   that knows the clock of each type calls `follow_step_clocks`, then gives
   them with each event (`process_shared_by`).

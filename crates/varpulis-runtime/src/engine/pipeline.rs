@@ -372,8 +372,12 @@ pub(super) fn sequence_match_event(
     let match_count = match_result.stack.len() as i64;
 
     // Compute duration from event timestamps (not wall-clock): none when
-    // either end has no usable time.
-    let event_duration_ms = match (match_result.stack.first(), match_result.stack.last()) {
+    // either end has no usable time. The run took its events in time order,
+    // but for those of an `and`, which come in any order.
+    let time = |entry: &&crate::sase::StackEntry| entry.event.timestamp;
+    let first = match_result.stack.iter().min_by_key(time);
+    let last = match_result.stack.iter().max_by_key(time);
+    let event_duration_ms = match (first, last) {
         (Some(first), Some(last)) => {
             (!first.event.time_unreadable() && !last.event.time_unreadable()).then(|| {
                 (last.event.timestamp - first.event.timestamp)

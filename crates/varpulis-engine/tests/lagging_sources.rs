@@ -215,7 +215,7 @@ fn each_form_of_a_rule_gives_the_same_whatever_its_later_logs_lag() {
             false,
             pattern(
                 "A as a -> (B where k == a.k as b and C where k == a.k as c)",
-                "a: a.n, b: b.n, c: c.n",
+                "a: a.n, b: b.n, c: c.n, ms: match_duration_ms, rate: match_rate",
             ),
         ),
         (
