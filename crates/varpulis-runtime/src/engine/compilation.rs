@@ -1229,9 +1229,13 @@ impl Engine {
                             def.name
                         )));
                     }
+                    let windowed = runtime_ops
+                        .iter()
+                        .any(|op| matches!(op, RuntimeOp::Window(_)) || op.is_count_window());
                     runtime_ops.push(RuntimeOp::Pattern(PatternConfig {
                         name: def.name.clone(),
                         matcher: def.matcher.clone(),
+                        windowed,
                     }));
                 }
                 StreamOp::Having(expr) => {

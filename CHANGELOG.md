@@ -263,6 +263,11 @@ at load, with the line, the construct as written and what is accepted.
   `.emit(timestamp: a.ts, y: x)` published the event's time. E048, with a
   hint: name the field otherwise, `event_time` for example, or for
   `.select(timestamp)`, which reads the event's time, leave it out.
+- An `.aggregate()` with no `.window()` before it in its stream, which has no
+  window to be over. E093, which takes the place of the warning W001.
+- A `.forecast()` after a `.window()`: it forecasts on each event its pattern
+  reads, not on those of a window. E094: write it before the window, which
+  then holds the forecasts.
 - Two output fields of one list with one name: `.emit(y: x, y: 7)` gave
   `y` 7. E049, with the place of both.
 
@@ -1278,6 +1283,27 @@ does not keep the state of a `.forecast()` (above).
   window whose events the filter all drops gives no result. The streams
   below take the result at that time, fed one event at a time as in a
   batch.
+
+### Fixed: a window in the stream of a pattern reads its matches as a window below it does
+
+- A count window takes the matches of its stream's pattern one at a time,
+  those that come at once too, as the ones a single event completes, or
+  the absences a single moment completes. Each result is of the events of
+  one window, and carries the time of the last. Expect more results from a
+  stream that has both.
+- A time window waits for the matches its stream's pattern holds back until
+  a type the pattern waits for is read, as the forbidden type of an
+  absence, and takes each of them. Expect more results there too.
+
+### Fixed: a `.pattern()` matcher decides on the events of its window
+
+- A `.pattern(name: events => condition)` after a time window, tumbling,
+  sliding or session, per key or not, reads the window's events as one list
+  when the window closes, and lets them through or drops them together, as
+  it does after a count window. Expect fewer events from a stream that has
+  one after a time window: those of the windows its condition holds for.
+- With no window before it in its stream, it sees each event alone, the
+  matches that come at once from a pattern too.
 
 ### Changed (breaking): what a `.process()` gives carries the type its function emits
 

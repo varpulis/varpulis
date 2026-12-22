@@ -530,8 +530,8 @@ mod tests {
             },
         ]);
         let result = validate("stream S = X.aggregate(c: count())", &prog);
-        assert!(!result.has_errors()); // warning only
-        assert!(result.diagnostics.iter().any(|d| d.code == Some("W001")));
+        assert!(result.has_errors());
+        assert!(result.diagnostics.iter().any(|d| d.code == Some("E093")));
     }
 
     #[test]

@@ -937,22 +937,22 @@ fn e090_on_error_not_implemented() {
 }
 
 // =============================================================================
-// W001: Aggregate without window
+// E093: Aggregate without window
 // =============================================================================
 
 #[test]
-fn w001_aggregate_without_window() {
+fn e093_aggregate_without_window() {
     let diags = validate_vpl(
         r"
         stream S = A
             .aggregate(c: count())
     ",
     );
-    assert!(has_warning(&diags, "W001"), "Expected W001: {diags:?}");
+    assert!(has_error(&diags, "E093"), "Expected E093: {diags:?}");
 }
 
 #[test]
-fn w001_aggregate_with_window_no_warning() {
+fn an_aggregate_after_a_window_loads() {
     let diags = validate_vpl(
         r"
         stream S = A
@@ -960,7 +960,26 @@ fn w001_aggregate_with_window_no_warning() {
             .aggregate(c: count())
     ",
     );
-    assert!(!has_code(&diags, "W001"), "Should have no W001: {diags:?}");
+    assert!(!has_code(&diags, "E093"), "Should have no E093: {diags:?}");
+}
+
+// =============================================================================
+// E094: Forecast after a window
+// =============================================================================
+
+#[test]
+fn e094_forecast_after_a_window() {
+    let forecast = |before: &str, after: &str| {
+        validate_vpl(&format!(
+            "stream S = A as a\n    -> B as b\n    .within(1m){before}\n    .forecast(horizon: 1m){after}"
+        ))
+    };
+    for window in ["\n    .window(10s)", "\n    .window(2)"] {
+        let diags = forecast(window, "");
+        assert!(has_error(&diags, "E094"), "Expected E094: {diags:?}");
+        let diags = forecast("", window);
+        assert!(!has_code(&diags, "E094"), "Should have no E094: {diags:?}");
+    }
 }
 
 // =============================================================================

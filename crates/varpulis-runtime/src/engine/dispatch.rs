@@ -378,6 +378,21 @@ fn tolerated(closer: &WindowCloser, clock: DateTime<Utc>) -> DateTime<Utc> {
     }
 }
 
+/// The event time the windows of `stream` close at, `wm` but for its own
+/// pattern, whose matches go into them: no later than the earliest match it
+/// still holds back once it has given those due by `given`.
+fn behind_its_pattern(
+    stream: &StreamDefinition,
+    given: Option<DateTime<Utc>>,
+    wm: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let sase = stream.sase_engine.as_ref();
+    match sase.and_then(|sase| sase.earliest_deadline()) {
+        Some(held) => wm.min(given.map_or(held, |given| given.max(held))),
+        None => wm,
+    }
+}
+
 /// What the results of a stream reach below it ([`Engine::closers_reached`]).
 struct Reached {
     /// The streams below it that hold a time window or an absence, by their
@@ -469,7 +484,7 @@ impl<'a> Graph<'a> {
     /// input, held back by its `.watermark()` and by the span of its time
     /// window when the window's events go on without an `.aggregate()`
     /// ([`Engine::window_span`]), and the stream itself when time completes
-    /// its pattern.
+    /// its pattern, held back by that span: its matches go into the window.
     fn out_of(&mut self, name: &'a str) -> Upstream {
         match self.outputs.get(name) {
             Some(Some(done)) => return done.clone(),
@@ -487,7 +502,7 @@ impl<'a> Graph<'a> {
                 out_of_order.checked_add(&span).unwrap_or(Duration::MAX),
             );
             if Engine::completes_on_time(stream) {
-                Upstream::note(&mut output.held_by, name, Duration::zero());
+                Upstream::note(&mut output.held_by, name, span);
             }
         }
         self.outputs.insert(name, Some(output.clone()));
@@ -2040,7 +2055,7 @@ impl Engine {
     ///   still to come is dated at or after the clock that closed the last
     ///   window, and the streams below wait for no more than its
     ///   `.watermark()`. The ops after the window in its stream run on each
-    ///   window it gives, the windows and patterns among them aside
+    ///   window it gives, those of a sequence aside
     ///   ([`pipeline::SkipFlags::for_post_window`]), so every event it
     ///   passes on comes out of the `.aggregate()` or after it, at the
     ///   time the `.aggregate()` gave.
@@ -2651,13 +2666,13 @@ impl Engine {
                     .as_mut()
                     .is_some_and(|sase| sase.awaits_an_unread_type());
                 if awaits {
-                    unread_clock.map(|clock| tolerated(closer, clock).min(wm))
-                } else {
-                    if let Some(read) = self.patterns_read.get_mut(closer.place) {
-                        *read = true;
-                    }
-                    Some(wm)
+                    let given = unread_clock.map(|clock| tolerated(closer, clock).min(wm));
+                    return Some((behind_its_pattern(stream, given, wm), given));
                 }
+                if let Some(read) = self.patterns_read.get_mut(closer.place) {
+                    *read = true;
+                }
+                Some(wm)
             }
             CloseAt::EndOfInput => {
                 let sase = stream.sase_engine.as_ref();

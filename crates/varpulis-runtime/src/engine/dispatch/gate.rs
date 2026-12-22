@@ -15,8 +15,6 @@
 //!
 //! - a count window's result: the time of the event that filled the
 //!   window, the one running, whatever events reach its `.aggregate()`;
-//! - an `.aggregate()` without a window: the time of the last event that
-//!   reached it;
 //! - a pattern's match that an event completes: the latest of that event's
 //!   time and its events' times;
 //! - a pattern's match that time completes: its deadline, which the gate
@@ -489,13 +487,7 @@ fn shortest_within(stream: &StreamDefinition) -> Option<Duration> {
 pub(super) fn count_window_goes_on(stream: &StreamDefinition) -> bool {
     let ops = &stream.operations;
     ops.iter().enumerate().any(|(idx, op)| {
-        let counts = matches!(
-            op,
-            RuntimeOp::Window(WindowType::Count(_) | WindowType::SlidingCount(_))
-                | RuntimeOp::PartitionedWindow(_)
-                | RuntimeOp::PartitionedSlidingCountWindow(_)
-        );
-        counts
+        op.is_count_window()
             && !ops[idx + 1..].iter().any(|op| {
                 matches!(
                     op,

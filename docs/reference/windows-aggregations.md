@@ -140,6 +140,10 @@ may never happen.
   `sequence_steps_out_of_order`.
 - `.watermark(out_of_order: 30s)` on a stream holds its windows 30 seconds
   longer, for events that arrive late.
+- A window in the stream of a pattern reads the pattern's matches as a
+  window in a stream below it does: a time window waits for the matches the
+  pattern holds back, such as the absences of a type that has not been read
+  yet.
 - At the end of a bounded input (`varpulis simulate`), every window closes.
   Every absence, and every closure that ends its pattern under
   `.longest()` or `.subsets()`, completes as well where the latest time
@@ -363,6 +367,9 @@ stream Name = EventType
 - Collects exactly N events
 - Emits when count is reached
 - Resets to empty after emission
+- Takes its events one at a time, those that come to it at once too, such as
+  the matches one event completes: each result is of the N events of one
+  window
 - With no `.aggregate()` after it, the window passes each event it holds on
   at its own time when it fills, and a window that does not fill holds its
   events for as long as the input goes on. A stream that closes on the
@@ -425,6 +432,8 @@ stream Name = EventType
 - `<slide>`: Slide size in events
 
 **Behavior:**
+- Takes its events one at a time, as a count window does: each result is of
+  the events of one window.
 - With no `.aggregate()` after it, each result passes on every event the
   window holds, at its own time, as a count window does, and a stream that
   closes on the clock cannot read it through any chain of streams (E017),
@@ -578,7 +587,8 @@ stream PerDeviceStats = SensorReading
 
 ## Aggregation Functions
 
-All aggregations operate on events within a window.
+All aggregations operate on events within a window: a stream has a
+`.window()` before its `.aggregate()`, and is refused without one (E093).
 
 `sum`, `avg`, `min`, `max`, `stddev`, `ema` and the percentiles read the
 numbers of their field. An event without the field, or with it `null`, is

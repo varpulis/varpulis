@@ -745,6 +745,28 @@ pub enum RuntimeOp {
 }
 
 impl RuntimeOp {
+    /// Whether this op takes the events that come to it at once (the matches
+    /// one event completes, or one moment) one at a time, each through what
+    /// follows before the next: a count window, which gives a window on the
+    /// event that fills it, and a `.pattern()` with no window before it,
+    /// which sees each event alone.
+    pub(super) const fn takes_one_at_a_time(&self) -> bool {
+        match self {
+            Self::Pattern(matcher) => !matcher.windowed,
+            op => op.is_count_window(),
+        }
+    }
+
+    /// Whether this is a count window.
+    pub(super) const fn is_count_window(&self) -> bool {
+        matches!(
+            self,
+            Self::Window(WindowType::Count(_) | WindowType::SlidingCount(_))
+                | Self::PartitionedWindow(_)
+                | Self::PartitionedSlidingCountWindow(_)
+        )
+    }
+
     /// Return a short human-readable name for this operation.
     ///
     /// Used by the topology builder to create operation summaries.
@@ -896,6 +918,15 @@ pub struct StreamProcessResult {
     pub output_events: Vec<SharedEvent>,
     /// Number of events sent to connector sinks via .to() operations
     pub sink_events_sent: u64,
+}
+
+impl StreamProcessResult {
+    /// What `next` gave, after what this one holds.
+    pub(super) fn take(&mut self, next: Self) {
+        self.emitted_events.extend(next.emitted_events);
+        self.output_events.extend(next.output_events);
+        self.sink_events_sent += next.sink_events_sent;
+    }
 }
 
 /// A count window per value of a key field, `.partition_by(<field>)`.
@@ -1277,6 +1308,9 @@ impl PartitionedAggregatorState {
 pub struct PatternConfig {
     pub name: String,
     pub matcher: varpulis_core::ast::Expr,
+    /// A window comes before it in its stream: the events it sees are those
+    /// of one window.
+    pub windowed: bool,
 }
 
 /// Configuration for print operation

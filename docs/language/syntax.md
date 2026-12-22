@@ -376,8 +376,10 @@ the events and results the pattern reads, those the end of the input
 gives included.
 
 A `.pattern(name: events => condition)` matcher is such a condition, on the
-events it sees: `events` (or the lambda's own parameter) is a list of maps,
-one per event, with its fields and its `event_type`. Its body decides as a
+events of the window before it in its stream, which it lets through or
+drops together; with no window before it, on each event alone. `events` (or
+the lambda's own parameter) is a list of maps, one per event, with its
+fields and its `event_type`. Its body decides as a
 `.where()` does: `len(events) > 3 or first(events).severity == "critical"`,
 `not (len(events) > 5)`, `events[0].n == 1`.
 

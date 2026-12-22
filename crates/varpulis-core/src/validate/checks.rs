@@ -709,11 +709,13 @@ fn check_stream_ops(
                 }
                 if !seen_window {
                     v.emit_with_hint(
-                        Severity::Warning,
+                        Severity::Error,
                         op_span,
-                        "W001",
-                        ".aggregate() without a prior .window()".to_string(),
-                        "results will accumulate indefinitely; add .window() for bounded aggregation".to_string(),
+                        "E093",
+                        ".aggregate() without a prior .window(): it is over the events of a window"
+                            .to_string(),
+                        "add a window before it: `.window(5m)`, or `.window(100)` for a count"
+                            .to_string(),
                     );
                 }
                 seen_aggregate = true;
@@ -1068,6 +1070,17 @@ fn check_stream_ops(
                             .to_string(),
                     );
                 }
+            }
+
+            StreamOp::Forecast(_) if seen_window => {
+                v.emit_with_hint(
+                    Severity::Error,
+                    op_span,
+                    "E094",
+                    ".forecast() after a .window(): it forecasts on each event its pattern reads"
+                        .to_string(),
+                    "write it before the window, which then holds the forecasts".to_string(),
+                );
             }
 
             // --- Operations that need no extra validation ---

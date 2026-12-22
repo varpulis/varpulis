@@ -210,8 +210,10 @@ pub struct SkipFlags {
     pub window: bool,
     /// Skip Print/Log ops
     pub print_log: bool,
-    /// Skip Sequence/Pattern ops
-    pub sequence_pattern: bool,
+    /// Skip the ops of a sequence: Sequence, TrendAggregate and Forecast
+    pub sequence: bool,
+    /// Skip `.pattern()` ops
+    pub matcher: bool,
     /// Skip WhereClosure ops (used by post-window processing)
     pub where_closure: bool,
     /// Skip all window-type ops (Window, PartitionedWindow, PartitionedSlidingCountWindow)
@@ -230,19 +232,21 @@ impl SkipFlags {
         Self {
             window: true,
             print_log: true,
-            sequence_pattern: true,
+            sequence: true,
+            matcher: true,
             ..Default::default()
         }
     }
 
-    /// For post-window processing - skip all windows, where closures, sequence/pattern ops
+    /// For post-window processing - skip all windows, where closures and the
+    /// ops of a sequence. A `.pattern()` runs on the window's events.
     #[allow(dead_code)]
     pub fn for_post_window() -> Self {
         Self {
             all_windows: true,
             where_closure: true,
             print_log: false, // print is allowed in post-window
-            sequence_pattern: true,
+            sequence: true,
             ..Default::default()
         }
     }
@@ -337,7 +341,7 @@ impl RunOwners<'_> {
 async fn execute_pipeline_by(
     stream: &mut StreamDefinition,
     initial_events: Vec<SharedEvent>,
-    mut by_input: Option<RunOwners<'_>>,
+    by_input: Option<RunOwners<'_>>,
     start_idx: usize,
     skip_flags: SkipFlags,
     functions: &FxHashMap<String, UserFunction>,
@@ -348,7 +352,29 @@ async fn execute_pipeline_by(
     if stream.pst_forecaster.is_some() {
         stream.last_raw_event = initial_events.first().cloned();
     }
+    run_ops(
+        stream,
+        initial_events,
+        by_input,
+        start_idx,
+        skip_flags,
+        functions,
+        sinks,
+    )
+    .await
+}
 
+/// The ops of [`execute_pipeline_by`].
+#[cfg(feature = "async-runtime")]
+async fn run_ops(
+    stream: &mut StreamDefinition,
+    initial_events: Vec<SharedEvent>,
+    mut by_input: Option<RunOwners<'_>>,
+    start_idx: usize,
+    skip_flags: SkipFlags,
+    functions: &FxHashMap<String, UserFunction>,
+    sinks: &FxHashMap<String, Arc<dyn crate::sink::Sink>>,
+) -> Result<StreamProcessResult, super::error::EngineError> {
     let mut current_events = initial_events;
     let mut emitted_events: Vec<SharedEvent> = Vec::new();
     let mut sink_events_sent: u64 = 0;
@@ -358,11 +384,25 @@ async fn execute_pipeline_by(
     let mut filled_at = None;
 
     // Iterate operations starting from start_idx
-    // We need the index for RuntimeOp::Sequence which accesses stream.sase_engine
-    for op in &mut stream.operations[start_idx..] {
+    for (idx, op) in (start_idx..).zip(&mut stream.operations[start_idx..]) {
         // Check skip flags
         if should_skip_op(op, skip_flags) {
             continue;
+        }
+
+        if current_events.len() > 1 && op.takes_one_at_a_time() {
+            debug_assert!(by_input.is_none(), "a run reaches no such op");
+            let mut all = StreamProcessResult {
+                emitted_events,
+                output_events: vec![],
+                sink_events_sent,
+            };
+            for event in current_events {
+                let events = vec![event];
+                let one = run_ops(stream, events, None, idx, skip_flags, functions, sinks);
+                all.take(Box::pin(one).await?);
+            }
+            return Ok(all);
         }
 
         // Every op but `.to()` and `.enrich()` runs without suspending, so
@@ -661,11 +701,11 @@ const fn should_skip_op(op: &RuntimeOp, flags: SkipFlags) -> bool {
         // Print/Log skipping
         RuntimeOp::Print(_) | RuntimeOp::Log(_) => flags.print_log,
 
-        // Sequence/Pattern/TrendAggregate/Forecast skipping
-        RuntimeOp::Sequence(_)
-        | RuntimeOp::Pattern(_)
-        | RuntimeOp::TrendAggregate(_)
-        | RuntimeOp::Forecast(_) => flags.sequence_pattern,
+        // Sequence/TrendAggregate/Forecast and .pattern() skipping
+        RuntimeOp::Sequence(_) | RuntimeOp::TrendAggregate(_) | RuntimeOp::Forecast(_) => {
+            flags.sequence
+        }
+        RuntimeOp::Pattern(_) => flags.matcher,
 
         // WhereClosure skipping
         RuntimeOp::WhereClosure(_) => flags.where_closure,
@@ -2056,18 +2096,52 @@ pub fn execute_pipeline_sync(
     if stream.pst_forecaster.is_some() {
         stream.last_raw_event = initial_events.first().cloned();
     }
+    run_ops_sync(
+        stream,
+        initial_events,
+        start_idx,
+        skip_flags,
+        functions,
+        unread,
+    )
+}
 
+/// The ops of [`execute_pipeline_sync`].
+fn run_ops_sync(
+    stream: &mut StreamDefinition,
+    initial_events: Vec<SharedEvent>,
+    start_idx: usize,
+    skip_flags: SkipFlags,
+    functions: &FxHashMap<String, UserFunction>,
+    unread: bool,
+) -> Result<StreamProcessResult, super::error::EngineError> {
     let mut current_events = initial_events;
     let mut emitted_events: Vec<SharedEvent> = Vec::new();
     let has_forecast = stream.pst_forecaster.is_some();
-    // As in `execute_pipeline_by`.
+    // As in `run_ops`.
     let mut filled_at = None;
 
     // Iterate operations starting from start_idx
-    for op in &mut stream.operations[start_idx..] {
+    for (idx, op) in (start_idx..).zip(&mut stream.operations[start_idx..]) {
         // Check skip flags
         if should_skip_op(op, skip_flags) {
             continue;
+        }
+
+        // As in `run_ops`.
+        if current_events.len() > 1 && op.takes_one_at_a_time() {
+            let mut all = StreamProcessResult {
+                emitted_events,
+                output_events: vec![],
+                sink_events_sent: 0,
+            };
+            for event in current_events {
+                let events = vec![event];
+                all.take(run_ops_sync(
+                    stream, events, idx, skip_flags, functions, unread,
+                )?);
+            }
+            return Ok(all);
         }
 
         // Skip .to() and .enrich() operations in sync mode (they require async)
