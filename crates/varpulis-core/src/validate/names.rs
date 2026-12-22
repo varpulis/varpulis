@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::results::{stream_results, stream_results_in_full, Results};
+use super::shapes::{self, Naming};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     Arg, Expr, KleeneOp, Program, SasePatternExpr, SasePatternItem, SelectItem, Stmt, StreamOp,
@@ -224,18 +225,10 @@ fn stream_steps<'a>(
                 }
             }
             _ if last_arrow.is_none_or(|last| i > last) => {
-                if matches!(
-                    op,
-                    StreamOp::Map(_)
-                        | StreamOp::Process(_)
-                        | StreamOp::TrendAggregate(_)
-                        | StreamOp::Score(_)
-                        | StreamOp::Forecast(_)
-                        | StreamOp::Enrich(_)
-                        | StreamOp::Fork(_)
-                        | StreamOp::Collect
-                        | StreamOp::Pattern(_)
-                ) {
+                let naming = shapes::naming(op);
+                if matches!(naming, Naming::Adds | Naming::Unknown)
+                    || matches!(op, StreamOp::Pattern(_))
+                {
                     is_match = false;
                 }
                 if let Some((name, exprs)) = op_exprs(op) {
@@ -247,27 +240,13 @@ fn stream_steps<'a>(
                     let of_a_step = matches!(op, StreamOp::PartitionBy(_));
                     names_known.resize(after.len(), known && !of_a_step);
                 }
-                if matches!(
-                    op,
-                    StreamOp::Emit { .. } | StreamOp::Aggregate(_) | StreamOp::Select(_)
-                ) {
+                if naming == Naming::Gives || matches!(op, StreamOp::Emit { .. }) {
                     is_match = false;
                 }
-                known = match op {
-                    StreamOp::Emit { fields, .. } if !fields.is_empty() => true,
-                    StreamOp::Aggregate(_) | StreamOp::Select(_) => true,
-                    StreamOp::Process(_)
-                    | StreamOp::Enrich(_)
-                    | StreamOp::Score(_)
-                    | StreamOp::Forecast(_)
-                    | StreamOp::TrendAggregate(_)
-                    | StreamOp::Map(_)
-                    | StreamOp::Fork(_)
-                    | StreamOp::Collect
-                    | StreamOp::Any(_)
-                    | StreamOp::All
-                    | StreamOp::First => false,
-                    _ => known,
+                known = match naming {
+                    Naming::Gives => true,
+                    Naming::Adds | Naming::Unknown => false,
+                    Naming::Keeps => known,
                 };
             }
             _ => {}
@@ -343,47 +322,27 @@ pub(super) fn op_exprs(op: &StreamOp) -> Option<(&'static str, Vec<&Expr>)> {
     })
 }
 
-/// The names whose member `expr` reads, `z` in `z.k`, outside lambdas,
-/// whose parameters are their own.
+/// The names whose member `expr` reads, `z` in `z.k`, but for the
+/// parameters of its lambdas and the names its blocks declare.
 pub(super) fn member_roots<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
-    match expr {
-        Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. } => match expr.as_ref() {
-            Expr::Ident(root) => out.push(root),
-            inner => member_roots(inner, out),
-        },
-        Expr::Binary { left, right, .. } => {
-            member_roots(left, out);
-            member_roots(right, out);
-        }
-        Expr::Unary { expr, .. } => member_roots(expr, out),
-        Expr::Index { expr, index } => {
-            member_roots(expr, out);
-            member_roots(index, out);
-        }
-        Expr::Call { func, args } => {
-            member_roots(func, out);
-            for arg in args {
-                let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
-                member_roots(e, out);
+    fn roots<'a>(expr: &'a Expr, bound: &mut Vec<&'a str>, out: &mut Vec<&'a str>) {
+        let outer = bound.len();
+        match expr {
+            Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. } => {
+                if let Expr::Ident(root) = expr.as_ref() {
+                    if !bound.contains(&root.as_str()) {
+                        out.push(root);
+                    }
+                }
             }
+            Expr::Lambda { params, .. } => bound.extend(params.iter().map(String::as_str)),
+            Expr::Block { stmts, .. } => bound.extend(stmts.iter().map(|(name, ..)| &**name)),
+            _ => {}
         }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            member_roots(cond, out);
-            member_roots(then_branch, out);
-            member_roots(else_branch, out);
-        }
-        Expr::Coalesce { expr, default } => {
-            member_roots(expr, out);
-            member_roots(default, out);
-        }
-        Expr::Array(items) => items.iter().for_each(|e| member_roots(e, out)),
-        Expr::Map(entries) => entries.iter().for_each(|(_, e)| member_roots(e, out)),
-        _ => {}
+        expr.each_child(&mut |child| roots(child, bound, out));
+        bound.truncate(outer);
     }
+    roots(expr, &mut Vec::new(), out);
 }
 
 /// The calls `first(z.k)` and `last(z.k)` in `expr`, as (function, `z`,

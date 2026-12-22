@@ -9,7 +9,9 @@
 
 mod common;
 
-use common::{check_gives, check_refused, refused, results, Events, DECLARED, EVENTS, TWICE};
+use common::{
+    check_gives, check_refused, followed, refused, results, Events, DECLARED, EVENTS, TWICE,
+};
 use serde_json::{json, Value};
 use varpulis_engine::Program;
 
@@ -19,6 +21,11 @@ const NAMES: &str = "E055";
 const BIG: &str = "stream Big = A\n    .where(v > 1)\n    .emit(k: k, total: v)\n";
 /// The five events, in one stream.
 const ALL: &str = "stream All = merge(A, B, C, D)\n";
+/// Two streams whose results hold `k` and `low`, and `k` and `high`.
+const LOW_HIGH: &str = "stream Low = A\n    .emit(k: k, low: v)\nstream High = B\n    \
+                        .select(k, high: v)\n";
+/// The match of three steps, one of them a closure.
+const SEQ: &str = "stream S = A as a -> all B as b -> C as c\n    .within(1m)\n    .longest()\n";
 
 /// Each row: a program with `@` for the name it reads, a name that nothing
 /// gives, with the place of its error and what it says, and a name that has
@@ -285,6 +292,134 @@ fn a_stream_reads_the_names_another_gives() {
     ]);
 }
 
+/// On a `merge()`, the name of a branch is that of the events that come from
+/// it: `High.high` has a value on them, and none on those of another branch.
+#[test]
+fn a_branch_of_a_merge_is_read_by_its_name() {
+    let merged = format!("{LOW_HIGH}stream S = merge(Low, High)\n");
+    let of_low = "the results of `Low` hold `k` and `low`, and nothing else";
+    let of_high = "the results of `High` hold `k` and `high`, and nothing else";
+    let no_low = ["`High.low` has no value here", of_high];
+    check(vec![
+        row(
+            format!("{merged}    .emit(x: @)\n"),
+            (
+                "High.low",
+                "6:5",
+                [
+                    of_high,
+                    "hint: give it in the last operator of `High`: `low: low`",
+                ],
+            ),
+            ("High.high", json!(9.0)),
+        ),
+        row(
+            format!("{merged}    .where(@ > 8)\n    .emit(x: high)\n"),
+            ("Low.high", "6:5", ["`Low.high` has no value here", of_low]),
+            ("High.high", json!(9.0)),
+        ),
+        row(
+            format!("{merged}    .where(Low.low > 4 or @ > 8)\n    .emit(x: high)\n"),
+            ("High.low", "6:5", no_low),
+            ("High.high", json!(9.0)),
+        ),
+        row(
+            format!("{merged}    .select(y: @)\n    .emit(x: y)\n"),
+            ("High.low", "6:5", no_low),
+            ("High.high", json!(9.0)),
+        ),
+        row(
+            format!("{merged}    .window(3)\n    .aggregate(t: sum(@))\n    .emit(x: t)\n"),
+            ("High.low", "7:5", no_low),
+            ("High.high", json!(16.0)),
+        ),
+        row(
+            format!("{merged}    .window(3)\n    .aggregate(t: sum(@))\n    .emit(x: t)\n"),
+            ("Low.high", "7:5", ["`Low.high` has no value here", of_low]),
+            ("Low.low", json!(5.0)),
+        ),
+        row(
+            format!(
+                "fn note(x: float):\n    emit Note(y: x)\n{merged}    .process(note(@))\n    \
+                 .emit(x: y)\n"
+            ),
+            ("High.low", "8:5", no_low),
+            ("High.high", json!(9.0)),
+        ),
+        row(
+            format!("{merged}    .print(@)\n    .emit(x: high)\n"),
+            ("High.low", "6:5", no_low),
+            ("High.high", json!(9.0)),
+        ),
+        row(
+            format!("{merged}    .log(message: \"m\", data: @)\n    .emit(x: high)\n"),
+            ("High.low", "6:5", no_low),
+            ("High.high", json!(9.0)),
+        ),
+        // An event keeps the name of its branch through a `.select()`, and
+        // holds what that gives.
+        row(
+            format!("{merged}    .select(y: High.high)\n    .emit(x: @)\n"),
+            (
+                "High.high",
+                "7:5",
+                [
+                    "`High.high` has no value here: the `.select()` before gives `y` and nothing",
+                    "hint: give it in the `.select()`: `high: high`",
+                ],
+            ),
+            ("High.y", json!(9.0)),
+        ),
+        // What a stream passes on has that stream's name.
+        row(
+            format!(
+                "{LOW_HIGH}stream Both = merge(Low, High)\n    .where(k == \"a\")\n\
+                 stream S = Both\n    .emit(x: @)\n"
+            ),
+            (
+                "High.high",
+                "8:5",
+                ["`High.high` has no value here", "hint: write `high`"],
+            ),
+            ("Both.high", json!(9.0)),
+        ),
+        // The branch beside it is of the outside.
+        row(
+            "stream Low = A\n    .emit(k: k, low: v)\nstream S = merge(Low, C)\n    .emit(x: @)\n",
+            ("Low.v", "4:5", ["`Low.v` has no value here", of_low]),
+            ("C.v", json!(1.0)),
+        ),
+        // The events of a branch declared in the `merge()` have the name of
+        // what it reads.
+        row(
+            "stream S = merge(stream Big = A .where(v > 1), B)\n    .emit(x: @)\n",
+            (
+                "Big.v",
+                "2:5",
+                [
+                    "the events of the branch `Big` keep the name of what they come from, `A`",
+                    "hint: write `A.v`",
+                ],
+            ),
+            ("B.v", json!(9.0)),
+        ),
+    ]);
+    let branch = "stream S = merge(stream Big = A .where(v > 1), C)\n    .where(Big.v > 1)\n    \
+                  .emit(x: v)\n";
+    check_gives(&followed(branch, "Big.v"), &json!(5.0));
+    // Each branch gives its own events a value, and leaves the field out of
+    // the others'.
+    let both = format!("{merged}    .emit(low: Low.low, high: High.high)\n");
+    assert_eq!(
+        results(&both, EVENTS),
+        vec![
+            json!({ "low": 5.0 }),
+            json!({ "high": 7.0 }),
+            json!({ "high": 9.0 }),
+        ]
+    );
+}
+
 #[test]
 fn a_match_holds_the_fields_of_its_steps_under_their_aliases() {
     let seq = "stream S = A as a -> C as c\n    .within(1m)\n";
@@ -321,6 +456,566 @@ fn a_match_holds_the_fields_of_its_steps_under_their_aliases() {
             ("a.v", json!(5.0)),
         ),
     ]);
+}
+
+/// The hints on a match that a step takes, and on the results of an
+/// aggregate, load and give the value.
+#[test]
+fn a_hint_reads_what_the_stream_holds() {
+    let of_matches =
+        "stream M = A as a -> B as b\n    .within(1m)\nstream S = M as m -> C as c\n    \
+                      .within(1m)\n    .emit(x: @)\n";
+    let counted =
+        "stream G = merge(A, B)\n    .window(3)\n    .aggregate(n: count(), v: last(v))\n\
+                   stream S = G\n    .emit(x: @)\n";
+    check(vec![
+        row(
+            of_matches,
+            (
+                "m.v",
+                "5:5",
+                [
+                    "`m.v` has no value here: the matches of `M` do not carry it",
+                    "under its alias, `m.b_v`; its steps are `a`, `b`",
+                ],
+            ),
+            ("m.b_v", json!(7.0)),
+        ),
+        row(
+            of_matches,
+            (
+                "m.b.v",
+                "5:5",
+                [
+                    "`m.b` has no value here: the matches of `M` do not carry it",
+                    "the field `x` of its step `b` is `m.b_x`",
+                ],
+            ),
+            ("m.b_v", json!(7.0)),
+        ),
+        row(
+            of_matches,
+            (
+                "m.match_duration",
+                "5:5",
+                [
+                    "`m.match_duration` has no value here",
+                    "did you mean `m.match_duration_ms`?",
+                ],
+            ),
+            ("m.match_duration_ms", json!(1000)),
+        ),
+        row(
+            "stream S = A as a -> C as c\n    .within(1m)\n    .emit(x: @)\n",
+            (
+                "match_duration",
+                "3:5",
+                [
+                    "`match_duration` has no value here",
+                    "did you mean `match_duration_ms`?",
+                ],
+            ),
+            ("match_duration_ms", json!(3000)),
+        ),
+        row(
+            counted,
+            (
+                "w",
+                "5:5",
+                [
+                    "the results of `G` hold `n` and `v`, and nothing else",
+                    "hint: name it in the `.aggregate()` of `G`: `w: last(w)`",
+                ],
+            ),
+            ("v", json!(9.0)),
+        ),
+    ]);
+    // The source's alias that is also a step's stands for the match.
+    let same = "stream M = A as a -> B as b\n    .within(1m)\nstream S = M as b\n    .emit(x: @)\n";
+    check(vec![row(
+        same,
+        (
+            "b.v",
+            "4:5",
+            ["`b.v` has no value here", "under its alias, `b.b_v`"],
+        ),
+        ("b.b_v", json!(7.0)),
+    )]);
+    check_gives(&same.replace('@', "b.b.v"), &json!(7.0));
+}
+
+/// An event taken out of a list holds what the events of the step do, and so
+/// does each that a lambda reads.
+#[test]
+fn an_event_taken_out_of_a_list_holds_its_names() {
+    let taken = "stream Q = merge(A, B)\n    .emit(total: v)\nstream S = Q as q -> C as c\n    \
+                 .within(1m)\n";
+    let holds = "the results of `Q` hold `total` and nothing else";
+    let mut rows = Vec::new();
+    for (read, of, gives) in [
+        ("first(q).@", "`first(q).v`", json!(9.0)),
+        ("last(q).@", "`last(q).v`", json!(9.0)),
+        ("q[0].@", "`q[0].v`", json!(9.0)),
+        ("q[0][\"@\"]", "`q[0].v`", json!(9.0)),
+        ("collect(q)[0].@", "`collect(q)[0].v`", json!(9.0)),
+        ("first(collect(q)).@", "`first(collect(q)).v`", json!(9.0)),
+        ("collect(q).last().@", "`collect(q).last().v`", json!(9.0)),
+        ("collect(q).map(e => e.@)", "`e.v`", json!([9.0])),
+        ("collect(q)[0:1].map(e => e.@)", "`e.v`", json!([9.0])),
+        ("collect(q).filter(e => e.@ > 1).len()", "`e.v`", json!(1)),
+        (
+            "collect(q).filter(e => e.total > 1).map(e => e.@)",
+            "`e.v`",
+            json!([9.0]),
+        ),
+    ] {
+        rows.push(row(
+            format!("{taken}    .emit(x: {read})\n"),
+            ("v", "5:5", [of, holds]),
+            ("total", gives),
+        ));
+    }
+    // The events of a window, which a matcher reads through its parameter,
+    // and as `events` whatever that is named.
+    let given = "stream S = A\n    .select(u: v)\n    .window(1)\n";
+    for (matcher, of) in [
+        ("events => events[0].@ > 1", "`events[0].v`"),
+        ("es => first(es).@ > 1", "`first(es).v`"),
+        ("es => events[0].@ > 1", "`events[0].v`"),
+        ("es => es.map(e => e.@).sum() > 1", "`e.v`"),
+        ("es => events.filter(e => e.@ > 1).len() > 0", "`e.v`"),
+    ] {
+        rows.push(row(
+            format!("{given}    .pattern(p: {matcher})\n    .emit(x: u)\n"),
+            (
+                "v",
+                "4:5",
+                [of, "the `.select()` before gives `u` and nothing else"],
+            ),
+            ("u", json!(5.0)),
+        ));
+    }
+    check(rows);
+    // Of the outside, nothing is said.
+    check_gives(
+        "stream S = A\n    .window(1)\n    .pattern(p: es => events[0].v > first(es).w)\n    \
+         .emit(x: v)\n",
+        &json!(5.0),
+    );
+}
+
+/// An alias, the name of an event's type or of a branch stands for the
+/// event: alone, it is no value. The hint gives what reads the event there.
+#[test]
+fn an_alias_alone_has_no_value() {
+    let high = "fn high(e: any) -> bool:\n    return e.v > 6\n";
+    let over = "fn over(x: float) -> bool:\n    return x > 1\n";
+    let declared = "event A:\n    v: float\n    w: float\nevent B:\n    v: float\n    w: float\n";
+    let alone = "has no value here: alone, it stands for an event";
+    let merged = format!("{LOW_HIGH}stream S = merge(Low, High)\n");
+    let mut rows = vec![
+        row(
+            format!("{high}{SEQ}    .where(high(@))\n    .emit(x: a.v)\n"),
+            (
+                "b",
+                "6:5",
+                [
+                    alone,
+                    "`first(b)` is the event itself, and `b.x` one of its fields",
+                ],
+            ),
+            ("first(b)", json!(5.0)),
+        ),
+        row(
+            format!("{SEQ}    .emit(x: [@].len())\n"),
+            ("b", "4:5", [alone, "`first(b)` is the event itself"]),
+            ("first(b)", json!(1)),
+        ),
+        row(
+            "pattern One = A as p or C as q within 1m\nstream S = One\n    \
+             .emit(x: if @ then \"q\" else \"p\")\n",
+            (
+                "p is null",
+                "3:5",
+                [
+                    "`p` has no value here",
+                    "`first(p) is null` holds when `p` took no event",
+                ],
+            ),
+            ("first(p) is null", json!("q")),
+        ),
+        row(
+            format!("{declared}stream S = A as a -> B as b\n    .within(1m)\n    .emit(x: @)\n"),
+            (
+                "a == b",
+                "9:5",
+                [
+                    "`a` has no value here",
+                    "compare a field of each: `a.v == b.v`",
+                ],
+            ),
+            ("a.v == b.v", json!(false)),
+        ),
+        row(
+            format!("{SEQ}    .emit(x: @)\n"),
+            ("a[\"v\"]", "4:5", ["`a` has no value here", "write `a.v`"]),
+            ("a.v", json!(5.0)),
+        ),
+        row(
+            format!("{SEQ}    .emit(x: @)\n"),
+            (
+                "get(a, \"v\")",
+                "4:5",
+                ["`a` has no value here", "write `a.v`"],
+            ),
+            ("a.v", json!(5.0)),
+        ),
+        row(
+            format!("{SEQ}    .emit(x: len(@[0:1]))\n"),
+            (
+                "b",
+                "4:5",
+                [alone, "`collect(b)` is the list of the events `b` took"],
+            ),
+            ("collect(b)", json!(1)),
+        ),
+        row(
+            format!("{SEQ}    .emit(x: if a.v > 1 then @ else 0)\n"),
+            ("a", "4:5", ["`a` has no value here", "`a.x` one of its"]),
+            ("a.v", json!(5.0)),
+        ),
+        row(
+            format!("{merged}    .emit(x: @)\n"),
+            (
+                "High",
+                "6:5",
+                [
+                    "`High` has no value here",
+                    "hint: read one of its fields: `High.k`",
+                ],
+            ),
+            ("High.high", json!(9.0)),
+        ),
+    ];
+    // A function takes the fields it reads.
+    let field = "give `over` the fields it reads, each a parameter: `over(";
+    for (stream, alias, place, gives) in [
+        (
+            "stream S = A as a\n    .select(v)\n    .where(over(@))\n    .emit(x: v)\n",
+            "a",
+            "11:5",
+            json!(5.0),
+        ),
+        (
+            "stream S = A as a\n    .where(over(@))\n    .emit(x: v)\n",
+            "a",
+            "10:5",
+            json!(5.0),
+        ),
+        (
+            "stream S = A\n    .where(over(@))\n    .emit(x: v)\n",
+            "A",
+            "10:5",
+            json!(5.0),
+        ),
+        (
+            "stream S = A as a -> B where over(@) as b\n    .within(1m)\n    .emit(x: b.v)\n",
+            "a",
+            "9:19",
+            json!(7.0),
+        ),
+    ] {
+        let works = if alias == "a" { "a.v" } else { "A.v" };
+        rows.push(row(
+            format!("{over}{declared}{stream}"),
+            (alias, place, [alone, field]),
+            (works, gives),
+        ));
+    }
+    // On the event it is judged on, a step reads the fields by their names.
+    rows.push(row(
+        format!(
+            "{over}{declared}stream S = A as a -> B where over(@) as b\n    .within(1m)\n    \
+             .emit(x: b.v)\n"
+        ),
+        ("b", "9:19", ["`b` has no value here", "`over(v)`"]),
+        ("v", json!(7.0)),
+    ));
+    check(rows);
+}
+
+/// An event of the outside may hold a field with the name of an alias: where
+/// it may be meant, nothing is refused. Declared without it, the read is
+/// warned about.
+#[test]
+fn a_field_may_have_the_name_of_an_alias() {
+    let paid =
+        "stream S = Order as order -> Payment where order == order.id as p\n    .within(1m)\n    \
+                .emit(x: p.amount)\n";
+    let events: Events<'_> = &[
+        ("Order", r#""id": 7"#),
+        ("Payment", r#""order": 7, "amount": 3"#),
+    ];
+    let declared = "event Order:\n    id: int\nevent Payment:\n    amount: int\n";
+    let with_the_field = format!("{declared}    order: int\n");
+    for before in ["", declared, with_the_field.as_str()] {
+        let program = format!("{before}{paid}");
+        assert_eq!(results(&program, events), vec![json!({ "x": 3 })]);
+        let warned = Program::check_with_warnings(&program).unwrap().join("\n");
+        let says = "5:27: warning[W034] reference to undeclared field 'order' on event 'Payment'";
+        assert_eq!(warned.contains(says), before == declared, "{warned}");
+    }
+    for (operators, gives) in [
+        ("    .where(v > 1)\n    .emit(x: w)\n", json!(2.0)),
+        ("    .emit(x: v + 0)\n", json!(5.0)),
+        ("    .select(v)\n    .emit(x: v)\n", json!(5.0)),
+    ] {
+        check_gives(&format!("stream S = A as v\n{operators}"), &gives);
+    }
+    // Given where the event may be meant as well, it has to be declared.
+    let shown = "stream S = A as v\n    .emit(x: v)\n";
+    check_refused(
+        shown,
+        "2:5",
+        NAMES,
+        &["a field the event holds under the name `v` is read once declared"],
+    );
+    check_gives(&format!("event A:\n    v: float\n{shown}"), &json!(5.0));
+}
+
+/// A name that an operator gives is what it gave, also where the source has
+/// that alias. Before a `.`, the alias is still the event.
+#[test]
+fn a_name_an_operator_gives_is_what_it_gave() {
+    let list = "stream S = A as xs\n    .select(xs: xs.xs)\n    .emit(x: @)\n";
+    for (read, gives) in [
+        ("count(xs)", json!(3)),
+        ("sum(xs)", json!(6.0)),
+        ("max(xs)", json!(3.0)),
+        ("first(xs)", json!(1)),
+        ("len(xs)", json!(3)),
+        ("xs[0]", json!(1)),
+        ("xs[0:2]", json!([1, 2])),
+        ("xs.xs.sum()", json!(6.0)),
+    ] {
+        check_gives(&list.replace('@', read), &gives);
+    }
+    let method = list.replace('@', "xs.sum()");
+    check_refused(&method, "3:5", "E053", &["write `xs.xs.sum()`"]);
+    check_gives(&followed(&method, "xs.sum()"), &json!(6.0));
+    check_gives(
+        "stream S = A as a\n    .window(1)\n    .aggregate(a: last(a.xs))\n    .emit(x: max(a))\n",
+        &json!(3.0),
+    );
+    check_gives(
+        "stream Q = A\n    .emit(xs: xs)\nstream S = Q as xs\n    .where(count(xs) > 1)\n    \
+         .emit(x: sum(xs))\n",
+        &json!(6.0),
+    );
+    check(vec![
+        row(
+            "stream S = A as a\n    .select(a_v: a.v)\n    .emit(x: @)\n",
+            ("a.v", "3:5", ["`a.v` has no value here", "write `a_v`"]),
+            ("a_v", json!(5.0)),
+        ),
+        row(
+            "stream S = A as a\n    .select(a: {\"k\": v})\n    .emit(x: @)\n",
+            (
+                "a.k",
+                "3:5",
+                [
+                    "`a.k` has no value here",
+                    "the entry `k` of a map given as `a` is `a.a.k`",
+                ],
+            ),
+            ("a.a.k", json!(5.0)),
+        ),
+    ]);
+}
+
+/// A step is read by its alias in a lambda too, by one that is bound there.
+#[test]
+fn a_lambda_reads_the_steps_by_their_aliases() {
+    let step = "stream S = A as a -> B where len(xs.filter(t => t > @.v)) > 0 as b -> C as c\n    \
+                .within(1m)\n    .emit(x: b.v)\n";
+    let after = format!("{SEQ}    .emit(x: b.xs.filter(t => t > @.v).len())\n");
+    let by_type = "`A` is an event type";
+    for (program, read, place, says, gives) in [
+        (step, "A", "1:19", by_type, json!(9.0)),
+        (step, "b", "1:19", "`b` is its own alias", json!(9.0)),
+        (step, "c", "1:19", "reads `c.`", json!(9.0)),
+        (
+            "stream S = A as a -> D as d\n    .not(B where len(xs.filter(t => t > @.v)) > 9)\n    \
+             .within(1m)\n    .emit(x: a.v)\n",
+            "A",
+            "2:5",
+            by_type,
+            json!(5.0),
+        ),
+        (after.as_str(), "A", "4:5", by_type, json!(1)),
+        (
+            "pattern P = A as a -> B where xs.filter(t => t > @.v).len() > 0 as b within 1m\n\
+             stream S = P\n    .emit(x: b.v)\n",
+            "A",
+            "1:1",
+            by_type,
+            json!(9.0),
+        ),
+    ] {
+        check_refused(&program.replace('@', read), place, "E039", &[says]);
+        check_gives(&program.replace('@', "a"), &gives);
+    }
+    // A parameter hides the type and the alias of its name.
+    for parameter in ["A", "b", "c"] {
+        check_gives(
+            &step.replace("t => t > @.v", &format!("{parameter} => {parameter} > 5")),
+            &json!(9.0),
+        );
+    }
+    check_gives(
+        &format!("{SEQ}    .emit(x: collect(b).map(A => A.v))\n"),
+        &json!([7.0, 9.0]),
+    );
+}
+
+/// A literal takes the place of the `let` or the `const` that names it; a
+/// `var`, or a `let` that is computed, gives a stream no name.
+#[test]
+fn a_stream_reads_no_var() {
+    let says = "a stream reads no `var`, whose value changes: declare it `let lim = ...`";
+    let of_v = "`lim` has no value here: the `.select()` before gives `v` and nothing else";
+    let filtered = "stream S = A\n    .select(v)\n    .where(v > lim)\n    .emit(x: v)\n";
+    check(vec![
+        row(
+            format!("@ lim = 2\n{filtered}"),
+            ("var", "4:5", [of_v, says]),
+            ("let", json!(5.0)),
+        ),
+        row(
+            "@ lim = 2\nstream S = A\n    .window(1)\n    .aggregate(mean: avg(v))\n    \
+             .having(mean > lim)\n    .emit(x: mean)\n",
+            ("var", "5:5", ["`lim` has no value here", says]),
+            ("let", json!(5.0)),
+        ),
+        row(
+            "@ lim = 2\nstream S = A as a -> C as c\n    .within(1m)\n    .where(a.v > lim)\n    \
+             .emit(x: a.v)\n",
+            ("var", "4:5", ["`lim` has no value here", says]),
+            ("let", json!(5.0)),
+        ),
+        row(
+            format!("let lim = @\n{filtered}"),
+            (
+                "to_int(\"2\")",
+                "4:5",
+                [of_v, "`lim` is computed: write the expression in its place"],
+            ),
+            ("2", json!(5.0)),
+        ),
+    ]);
+    check_gives(&filtered.replace("lim", "to_int(\"2\")"), &json!(5.0));
+    // An event of the outside may hold a field of that name.
+    let outside = "stream S = A\n    .where(v > lim)\n    .emit(x: v)\n";
+    let warned = |program: &str| Program::check_with_warnings(program).unwrap().join("\n");
+    let warning = "3:5: warning[W055] `lim` has no value here unless the event carries a field \
+                   `lim`";
+    let of_the_program = format!("var lim = 2\n{outside}");
+    let warnings = warned(&of_the_program);
+    assert!(warnings.contains(warning), "{warnings}");
+    assert!(warnings.contains(says), "{warnings}");
+    let carried: Events<'_> = &[("A", r#""v": 5.0, "lim": 3"#)];
+    assert_eq!(results(&of_the_program, carried), vec![json!({ "x": 5.0 })]);
+    let declared = format!("event A:\n    v: float\n    lim: int\n{of_the_program}");
+    assert_eq!(warned(&declared), "");
+    assert_eq!(warned(outside), "");
+}
+
+/// The text of an `.alert()` shows the fields it names in braces, and leaves
+/// one the event does not carry as it is written.
+#[test]
+fn the_text_of_an_alert_names_fields_of_the_event() {
+    let of_a_match = "stream S = A as a -> C as c\n    .within(1m)\n    \
+                      .alert(message: \"v is {@}\")\n    .emit(x: a.v)\n";
+    check(vec![
+        row(
+            "stream S = A\n    .select(u: v)\n    .alert(message: \"v is {@}\")\n    .emit(x: u)\n",
+            (
+                "v",
+                "3:5",
+                [
+                    "`{v}` has no value here: the `.select()` before gives `u` and nothing else",
+                    "hint: give it in the `.select()`: `v: v`",
+                ],
+            ),
+            ("u", json!(5.0)),
+        ),
+        row(
+            of_a_match,
+            ("a.v", "3:5", ["`{a.v}` has no value here", "write `{a_v}`"]),
+            ("a_v", json!(5.0)),
+        ),
+        row(
+            of_a_match,
+            (
+                "v",
+                "3:5",
+                [
+                    "`{v}` has no value here",
+                    "a match holds a step's field under its alias: `{c_v}`",
+                ],
+            ),
+            ("c_v", json!(5.0)),
+        ),
+        row(
+            "stream S = A\n    .window(1)\n    .aggregate(n: count())\n    \
+             .alert(message: \"{@} of them\")\n    .emit(x: n)\n",
+            (
+                "total",
+                "4:5",
+                [
+                    "`{total}` has no value here",
+                    "name it in the `.aggregate()`",
+                ],
+            ),
+            ("n", json!(1)),
+        ),
+        row(
+            format!(
+                "{LOW_HIGH}stream S = High\n    .alert(message: \"{{@}}\")\n    .emit(x: high)\n"
+            ),
+            (
+                "High.high",
+                "6:5",
+                ["`{High.high}` has no value here", "write `{high}`"],
+            ),
+            ("high", json!(9.0)),
+        ),
+        row(
+            "stream S = A\n    .select(v, at: timestamp)\n    .alert(message: \"{@}\")\n    \
+             .emit(x: v)\n",
+            (
+                "timestamp",
+                "3:5",
+                [
+                    "`{timestamp}` has no value here",
+                    "give it in the `.select()`: `at: timestamp`, and write `{at}`",
+                ],
+            ),
+            ("at", json!(5.0)),
+        ),
+    ]);
+    // Braces around anything else are text, and an event of the outside
+    // carries what it carries.
+    for text in ["{not a name}", "{}", "{1}", "{u} and {u}", "{u"] {
+        let given = format!(
+            "stream S = A\n    .select(u: v)\n    .alert(message: \"{text}\")\n    .emit(x: u)\n"
+        );
+        check_gives(&given, &json!(5.0));
+    }
+    check_gives(
+        "stream S = A\n    .alert(message: \"{nowhere}\")\n    .emit(x: v)\n",
+        &json!(5.0),
+    );
 }
 
 /// The key a window, an aggregate or a pattern reads on each event it gets.
@@ -402,6 +1097,33 @@ fn a_key_is_a_name_of_the_events() {
                 ],
             ),
             ("k", json!(5.0)),
+        ),
+        // The time of an event is no field, which a key is.
+        row(
+            "stream S = A\n    .select(v, at: timestamp)\n    .partition_by(@)\n    .window(1)\n    \
+             .aggregate(n: count())\n    .emit(x: n)\n",
+            (
+                "timestamp",
+                "3:5",
+                [
+                    "the `.window()` takes the events by their `timestamp`",
+                    "`at: timestamp`, and write `.partition_by(at)`",
+                ],
+            ),
+            ("at", json!(1)),
+        ),
+        row(
+            "stream M = A as a -> C as c\n    .within(1m)\nstream S = M\n    \
+             .partition_by(@)\n    .window(1)\n    .aggregate(n: count())\n    .emit(x: n)\n",
+            (
+                "timestamp",
+                "4:5",
+                [
+                    "the matches of `M` do not carry it",
+                    "end `M` with an `.emit()` that gives it: `at: a.timestamp`",
+                ],
+            ),
+            ("a_timestamp", json!(1)),
         ),
     ]);
     // The key of a sequence is read on the event of each step, wherever it
@@ -521,7 +1243,7 @@ fn a_name_that_no_function_gives_is_warned_about() {
     let holds = "the events `Note` that the program's functions emit hold `high` and `low`, and \
                  nothing else";
     for (read, hint) in [
-        ("hihg", "did you mean `high`?"),
+        ("hgh", "did you mean `high`?"),
         (
             "level",
             "give it where a function emits `Note`: `level: ...`",
@@ -541,6 +1263,20 @@ fn a_name_that_no_function_gives_is_warned_about() {
     }
     for read in ["high", "low", "timestamp", "event_type"] {
         assert_eq!(warned(&program(read)), Vec::<String>::new(), "{read}");
+    }
+    // As a branch of a merge too, by its name or not.
+    let merged = |read: &str| {
+        let program = program(read).replace("stream S = Note", "stream S = merge(Note, Big)");
+        format!("{BIG}{program}")
+    };
+    for read in ["level", "Note.level"] {
+        let warnings = warned(&merged(read));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let warning = format!("12:5: warning[W055] `{read}` has no value here");
+        assert!(warnings[0].starts_with(&warning), "{warnings:?}");
+    }
+    for read in ["high", "total", "Note.high", "Big.total"] {
+        assert_eq!(warned(&merged(read)), Vec::<String>::new(), "{read}");
     }
     check_gives(&program("high"), &json!(9.0));
     // An event from outside may hold it, and then it is read.

@@ -34,17 +34,19 @@ stream Passed = Told
     .where(v > 0)
 ";
 
-/// What a stream reads, and the name its events are read under.
-const SOURCES: [(&str, &str); 9] = [
-    ("A", "A"),
-    ("A as a", "a"),
-    ("Chosen", "Chosen"),
-    ("Told", "Told"),
-    ("Told as t", "t"),
-    ("Counted", "Counted"),
-    ("Passed", "Passed"),
-    ("merge(Chosen, Told)", ""),
-    ("merge(Chosen, A)", ""),
+/// What a stream reads, and the names its events are read under: that of
+/// their type or of the stream they come from, of each branch of a merge,
+/// and the alias.
+const SOURCES: [(&str, &[&str]); 9] = [
+    ("A", &["A"]),
+    ("A as a", &["a", "A"]),
+    ("Chosen", &["Chosen"]),
+    ("Told", &["Told"]),
+    ("Told as t", &["t", "Told"]),
+    ("Counted", &["Counted"]),
+    ("Passed", &["Passed"]),
+    ("merge(Chosen, Told)", &["Chosen", "Told"]),
+    ("merge(Chosen, A)", &["Chosen", "A"]),
 ];
 
 /// The operators between the source and the read. Only the last one reads a
@@ -97,14 +99,11 @@ fn programs() -> Vec<(String, String)> {
     }
     let mut out = Vec::new();
     for name in NAMES {
-        for (source, event) in SOURCES {
+        for (source, events) in SOURCES {
             for chain in &chains {
                 for read in READS {
-                    let mut written = vec![name.to_string()];
-                    if !event.is_empty() {
-                        written.push(format!("{event}.{name}"));
-                    }
-                    for name in written {
+                    let of_the_event = events.iter().map(|event| format!("{event}.{name}"));
+                    for name in std::iter::once(name.to_string()).chain(of_the_event) {
                         out.push((
                             format!(
                                 "{STREAMS}stream R = {source}{chain}\n    {}\n",

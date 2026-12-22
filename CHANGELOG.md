@@ -360,9 +360,10 @@ at load, with the line, the construct as written and what is accepted.
 - An event type read as `A.x` in an operator after the last step:
   `.where(A.x > 1)` never passed and `.emit(ax: A.x)` emitted no `ax`. The
   match carries no field of its own, so it reads a step through its
-  alias. E039. In `.trend_aggregate()`, `sum_trends(Reading.value)` reads
-  the `Reading` events and is accepted. Any other name there (`q.x`, no
-  step is `q`) is refused too (E055, below).
+  alias. E039, in a lambda too, `xs.filter(x => x > A.v)`, here and in a
+  step's `where`. In `.trend_aggregate()`, `sum_trends(Reading.value)`
+  reads the `Reading` events and is accepted. Any other name there (`q.x`,
+  no step is `q`) is refused too (E055, below).
 - A named pattern read other than as the whole source of a stream:
   `P -> C`, `P as p`, `A -> P`, `merge(P, C)`, a pattern inside another.
   It was taken as an event type that never comes. E041. So is a sequence
@@ -539,14 +540,26 @@ at load, with the line, the construct as written and what is accepted.
   `.select()`, an `.aggregate()` or an `.emit()`, in the stream and in the
   streams and steps that read it, `.having(total > 3)` after
   `.aggregate(n: count())`; after a sequence, a bare name or a name that is
-  no step (`.where(x > 1)`: write `b.x`); and the key of `.partition_by()`
-  that a `.select()` leaves out before the `.window()` or the
-  `.aggregate()` that reads it. An event from outside may carry any field,
-  and nothing is said of a read of it. `varpulis check` no longer warns
-  (W035) that a name a `.select()` or an `.aggregate()` gives is not a
-  field of the source's event. A type that a function emits and no `event`
-  declares may come from outside too: a name that no function gives it is
-  warned about (W055).
+  no step (`.where(x > 1)`: write `b.x`); a name between braces in the text
+  of an `.alert()`; and the key of `.partition_by()` that a `.select()`
+  leaves out before the `.window()` or the `.aggregate()` that reads it. On
+  a `merge()`, `Failed.reason` reads the events that come from the branch
+  `Failed`, and is refused where that branch does not give `reason`. An
+  event from outside may carry any field, and nothing is said of a read of
+  it. `varpulis check` no longer warns (W035) that a name a `.select()` or
+  an `.aggregate()` gives is not a field of the source's event. A type that
+  a function emits and no `event` declares may come from outside too: a
+  name that no function gives it is warned about (W055).
+- An alias read alone, or the name of an event's type or of a stream
+  (E055): `is_valid(o)`, `a == b`, `p is null`, `.emit(order: o)`. It
+  stands for the event, which is no value: give a function the fields it
+  reads, compare a field of each, and after a sequence read the event whole
+  as `first(p)`. An event from outside may carry a field with the name of
+  its alias: declare it where it is given or passed to a function.
+- A `var` read in a stream, or a `let` computed when the program loads, where
+  the event holds no field of that name (E055): neither gives a stream a
+  value. Declare it `let limit = 5`. On an event from outside that is not
+  declared with the field, it is warned about (W055).
 
 ### Fixed: an event is declared with the fields of the one it extends
 
