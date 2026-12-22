@@ -151,7 +151,10 @@ enum Gives {
 
 /// A program that has the reads in one place, and gives them by its stream
 /// `S`.
-type Place = (&'static str, Gives, fn(&Named<'_>) -> String);
+type Place = (&'static str, Gives, Writes);
+
+/// What writes the program with the reads in a place.
+type Writes = fn(&Named<'_>) -> String;
 
 /// The operators that a stream may read a match with.
 const OPERATORS: [Place; 8] = [
@@ -249,7 +252,7 @@ const FROM: [(&str, &str, &str); 8] = [
 ];
 
 /// The conditions that are read of a match with no operator between.
-const CONDITIONS: [(&str, fn(&Named<'_>) -> String); 2] = [
+const CONDITIONS: [(&str, Writes); 2] = [
     ("the condition of a merge's branch", |reads| {
         format!(
             "stream M = {MATCH}\n\nstream S = merge(stream Big = M .where({}), stream Rest = \
@@ -266,9 +269,13 @@ const CONDITIONS: [(&str, fn(&Named<'_>) -> String); 2] = [
     }),
 ];
 
-/// Every place, with the program it makes of the reads.
-fn places() -> Vec<(String, Gives, Box<dyn Fn(&Named<'_>) -> String + Sync>)> {
-    let mut places: Vec<(String, Gives, Box<dyn Fn(&Named<'_>) -> String + Sync>)> = Vec::new();
+/// A place of a match from somewhere, with the program it makes of the
+/// reads.
+type Written = (String, Gives, Box<dyn Fn(&Named<'_>) -> String + Sync>);
+
+/// Every place.
+fn places() -> Vec<Written> {
+    let mut places: Vec<Written> = Vec::new();
     for (from, above, stream) in FROM {
         for (operator, gives, program) in OPERATORS {
             let above = above.replace('@', MATCH);
@@ -380,7 +387,7 @@ fn check(reads: &[(&str, Value)], events: &[Event], alone: bool) {
     }
     on_threads(&programs, |(place, vpl, expected)| {
         let given = given(vpl, events, !alone);
-        assert_eq!(given, [expected.clone()], "in {place}:\n{vpl}");
+        assert_eq!(given, std::slice::from_ref(expected), "in {place}:\n{vpl}");
     });
 }
 
