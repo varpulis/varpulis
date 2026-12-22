@@ -16,7 +16,7 @@
 //! the type is one level down the value, so the walk ends with it even where
 //! a type names itself (`type Node: price: float, next: Node`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -32,6 +32,9 @@ use crate::value::{FxIndexMap, Value};
 
 /// The length of an integer past the 64-bit ones, up to the greatest float.
 const LONG: RangeInclusive<usize> = 19..=310;
+
+/// The most places that [`Floats::is_held`] compares of two types.
+const MOST_COMPARED: usize = 1_000;
 
 /// Where a value of a type holds a `float`.
 #[derive(Debug, Clone)]
@@ -105,7 +108,7 @@ impl Floats {
     /// had its name. One that holds a `float` by nothing but itself holds
     /// none: `type T = [T]`.
     pub fn add(&mut self, program: &Program) {
-        let mut declared = Vec::new();
+        let mut declared: Vec<(_, _, Vec<_>, _)> = Vec::new();
         // The event of a type, and what a name stands for, in `declared`.
         let (mut events, mut names) = (HashMap::new(), HashMap::new());
         for stmt in &program.statements {
@@ -118,11 +121,14 @@ impl Floats {
                     self.events.remove(name);
                     events.insert(name.as_str(), declared.len());
                     names.entry(name.as_str()).or_insert(declared.len());
-                    (name, None, fields, extends.as_deref())
+                    // The time of an event is an integer whatever its type
+                    // says.
+                    let fields = fields.iter().filter(|f| f.name != "timestamp");
+                    (name, None, fields.collect(), extends.as_deref())
                 }
                 Stmt::TypeDecl { name, ty, fields } => {
                     names.insert(name.as_str(), declared.len());
-                    (name, ty.as_ref(), fields, None)
+                    (name, ty.as_ref(), fields.iter().collect(), None)
                 }
                 _ => continue,
             };
@@ -167,7 +173,7 @@ impl Floats {
             }
         }
         for i in added {
-            let (_, alias, fields, extends) = declared[i];
+            let (_, alias, fields, extends) = &declared[i];
             let named = match alias.and_then(|ty| self.held(ty)) {
                 // An alias comes after what it names, and is the same.
                 Some(Held::Named(place)) => self.types[place].clone(),
@@ -266,11 +272,6 @@ impl Floats {
         self.types.is_empty()
     }
 
-    /// Whether a value of type `ty` may hold one.
-    pub fn in_type(&self, ty: &Type) -> bool {
-        self.held(ty).is_some()
-    }
-
     /// [`Self::hold`], for the fields of an event of its type.
     #[inline]
     pub fn hold_event(&self, event: &mut Event) {
@@ -343,14 +344,94 @@ impl Floats {
     /// Where the field `name` holds a `float`, by its own declaration or that
     /// of the nearest event above.
     fn declared<'s>(&'s self, name: &str, fields: &'s Fields) -> Option<&'s Held> {
-        let above = |fields: &&'s Fields| match &self.types[fields.extends?] {
-            Named::Fields(above) => Some(&**above),
-            Named::Alias(_) => None,
-        };
-        std::iter::successors(Some(fields), above)
-            .take(MOST_EXTENDED + 1)
+        self.lineage(fields)
             .find_map(|fields| fields.own.get(name))?
             .as_ref()
+    }
+
+    /// `fields` and those of the events it extends, the nearest first.
+    fn lineage<'s>(&'s self, fields: &'s Fields) -> impl Iterator<Item = &'s Fields> {
+        let above = |fields: &&'s Fields| self.fields(fields.extends?);
+        std::iter::successors(Some(fields), above).take(MOST_EXTENDED + 1)
+    }
+
+    /// The fields of the event or of the struct at `place`.
+    fn fields(&self, place: usize) -> Option<&Fields> {
+        match &self.types[place] {
+            Named::Fields(fields) => Some(fields),
+            Named::Alias(_) => None,
+        }
+    }
+
+    /// Whether the field `name` of an event of type `by` holds a float
+    /// wherever `event` declares one in it. The two may write its type
+    /// another way: `float?` and an alias of `float` hold what `float` does.
+    ///
+    /// The types are compared in [`MOST_COMPARED`] places at most: past them,
+    /// the answer is no.
+    pub(crate) fn is_held(&self, name: &str, event: &str, by: &str) -> bool {
+        let field = |event: &str| self.declared(name, self.fields(*self.events.get(event)?)?);
+        let Some(declared) = field(event) else {
+            return true;
+        };
+        // A type may name itself: two places are compared once.
+        let mut seen = HashSet::new();
+        let mut places = vec![(field(by), declared)];
+        while let Some((by, declared)) = places.pop() {
+            let Some(by) = by.map(|by| self.opened(by)) else {
+                return false;
+            };
+            let declared = self.opened(declared);
+            if !seen.insert((std::ptr::from_ref(by), std::ptr::from_ref(declared))) {
+                continue;
+            }
+            if seen.len() > MOST_COMPARED {
+                return false;
+            }
+            match (by, declared) {
+                (Held::Float, Held::Float) => {}
+                (Held::Named(by), Held::Named(declared)) if by == declared => {}
+                (Held::List(by), Held::List(declared)) | (Held::Map(by), Held::Map(declared)) => {
+                    places.push((Some(by), declared));
+                }
+                (by, Held::Tuple(items)) => {
+                    let item = |i: usize| match by {
+                        Held::List(by) => Some(&**by),
+                        Held::Tuple(items) => items.get(i)?.as_ref(),
+                        _ => None,
+                    };
+                    let items = items.iter().enumerate();
+                    places.extend(items.filter_map(|(i, held)| Some((item(i), held.as_ref()?))));
+                }
+                (by, Held::Named(place)) => {
+                    let Some(fields) = self.fields(*place) else {
+                        return false;
+                    };
+                    let value = |name: &str| match by {
+                        Held::Map(by) => Some(&**by),
+                        Held::Named(place) => self.declared(name, self.fields(*place)?),
+                        _ => None,
+                    };
+                    let names = self.lineage(fields).flat_map(|fields| fields.own.keys());
+                    places.extend(
+                        names.filter_map(|name| Some((value(name), self.declared(name, fields)?))),
+                    );
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// `held`, or what it is an alias of.
+    fn opened<'s>(&'s self, held: &'s Held) -> &'s Held {
+        match held {
+            Held::Named(place) => match &self.types[*place] {
+                Named::Alias(held) => held,
+                Named::Fields(_) => held,
+            },
+            _ => held,
+        }
     }
 
     /// [`Self::hold`], for the literal that a constant declared with `ty`

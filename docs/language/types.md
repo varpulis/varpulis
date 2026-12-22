@@ -175,9 +175,10 @@ It is so in:
 - a `let`, a `const` or a `var` with its type, `var total: float = 0`, and each
   `:=` that gives it another value.
 
-A stream that only filters gives the events of its source as they come. A
-`float` that the `event` of its name declares is refused there (E024), unless
-the `event` of its source declares it too.
+A stream that only filters gives the events it reads as they come, and so does a
+chain of such streams. A `float` that the `event` of its name declares is
+refused there (E024), unless those events hold it already: their own `event`
+declares it.
 
 The type may hold the `float` further in: `float?`, `[float]`, `{str: float}`,
 `(str, float)`, an [alias](#type-aliases), a [struct](#struct-types), or a field

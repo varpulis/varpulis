@@ -26,7 +26,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::check_refused;
+use common::{check_refused, refused};
 use serde_json::{json, Value};
 use varpulis_engine::{event_from_json, CompileOptions, Emit, EvalBudget, Event, Program};
 
@@ -641,25 +641,9 @@ fn what_an_idle_source_gives_is_held_too() {
     assert_eq!(given(&quiet), [("S".to_string(), json!({"half": 0.5}))]);
 }
 
-/// A window's size is an integer that counts events, or a duration.
-#[test]
-fn a_constant_declared_float_is_no_count_of_events() {
-    for (op, code, says) in [
-        (".window(N)", "E061", "`.window(2.0)`"),
-        (
-            ".window(4, sliding: N)",
-            "E013",
-            "`.window(N, sliding: 2.0)`",
-        ),
-    ] {
-        let program = format!("const N: float = 2\nstream S = T\n    {op}\n");
-        check_refused(&program, "3:5", code, &[says]);
-    }
-}
-
 /// A stream that only filters gives the events of its source as they come: a
 /// `float` that the `event` of its name adds is refused there. Any other
-/// stream gives events of its own.
+/// stream gives events of its own, up a chain of filters too.
 #[test]
 fn a_stream_that_only_filters_adds_no_float() {
     const FILTER: &str = "stream Low = T\n    .where(n < 10)\n";
@@ -678,6 +662,11 @@ fn a_stream_that_only_filters_adds_no_float() {
             FILTER,
             "n: float",
         ),
+        (
+            adds("float"),
+            "stream Low = Mid\n    .where(n < 10)\nstream Mid = T\n    .where(n < 100)\n",
+            "n: float",
+        ),
     ] {
         let says = format!(
             "`{field}` of `event Low` would not apply to the stream `Low`, which gives the \
@@ -686,6 +675,15 @@ fn a_stream_that_only_filters_adds_no_float() {
         let hint = format!("declare `{field}` in `event T` too");
         check_refused(&(declared + stream), "5:1", "E024", &[&says, &hint]);
     }
+    let made =
+        adds("float") + "stream Low = Mid\n    .where(n < 10)\nstream Mid = T\n    .select(n: n)\n";
+    let says = "gives the events of `Mid` as they come";
+    let hint = "declare `n: float` in `event Mid` too";
+    check_refused(&made, "5:1", "E024", &[says, hint]);
+    // Two that read each other are refused for that alone.
+    let circle = "event Low:\n    n: float\nstream Low = Mid\n    .where(n < 10)\n\
+                  stream Mid = Low\n    .where(n < 100)\n";
+    assert!(!refused(circle).contains("E024"), "{circle}");
 
     let reads = "event U:\n    n: int\nstream S = U\n    -> Low as a\n    .emit(half: a.n / 2)\n";
     let events = [event("U {\"n\": 0}", 0), event("T {\"n\": 5}", 1)];
@@ -706,6 +704,16 @@ fn a_stream_that_only_filters_adds_no_float() {
             json!(2),
         ),
         (
+            "event Low:\n    n: float\nevent T:\n    n: float?\n",
+            "stream Mid = T\n    .where(n < 100)\nstream Low = Mid\n    .where(n < 10)\n",
+            json!(2.5),
+        ),
+        (
+            "event Low:\n    n: float\nevent Mid:\n    n: float\nevent T:\n    n: int\n",
+            "stream Low = Mid\n    .where(n < 10)\nstream Mid = T\n    .select(n: n)\n",
+            json!(2.5),
+        ),
+        (
             "event Low:\n    n: float\nevent T:\n    n: int\n",
             "stream Low = T\n    .where(n < 10)\n    .select(n: n)\n",
             json!(2.5),
@@ -721,6 +729,70 @@ fn a_stream_that_only_filters_adds_no_float() {
         let expected = [("S".to_string(), json!({ "half": half }))];
         assert_eq!(given, expected, "{program}");
     }
+}
+
+/// What a filter's `event` and that of its source hold is compared, not how
+/// they write it.
+#[test]
+fn a_filter_may_write_its_floats_another_way() {
+    let program = |of_t: &str, of_low: &str| {
+        format!(
+            "type Price = float\ntype Rate = Price?\ntype Prices = [Price]\n\
+             type Line:\n    x: Price\n    y: int\n\
+             type Point:\n    x: float\n    next: Point?\n\
+             type Place:\n    x: Rate\n    next: Place\n\
+             event T:\n    v: {of_t}\n    timestamp: int\n\
+             event Low:\n    v: {of_low}\n    timestamp: float\n\
+             stream Low = T\n    .where(v is not null)\nstream S = Low\n    .emit(v: v)\n"
+        )
+    };
+    for (one, other) in [
+        ("float", "float?"),
+        ("float", "Price"),
+        ("Price", "Rate"),
+        ("[float]", "[float?]"),
+        ("[float]", "Prices"),
+        ("{str: float}", "{str: Rate}"),
+        ("(int, float)", "(str, Price)"),
+        ("Point", "Place"),
+        ("[Point]", "[Place]"),
+    ] {
+        compile(&program(one, other));
+        compile(&program(other, one));
+    }
+    for (more, fewer) in [
+        ("float", "int"),
+        ("(float, float)", "(float, int)"),
+        ("[float]", "(float, float)"),
+        ("{str: float}", "Line"),
+        ("Point", "Line"),
+    ] {
+        compile(&program(more, fewer));
+        let says = format!("`v: {more}` of `event Low` would not apply");
+        check_refused(&program(fewer, more), "19:1", "E024", &[&says]);
+    }
+    for (of_t, of_low) in [
+        ("float", "[float]"),
+        ("[float]", "float"),
+        ("Point", "Prices"),
+    ] {
+        let says = format!("`v: {of_low}` of `event Low` would not apply");
+        check_refused(&program(of_t, of_low), "19:1", "E024", &[&says]);
+    }
+}
+
+/// The time of an event is an integer, whatever its type says, as a key too.
+#[test]
+fn the_time_of_an_event_is_an_integer() {
+    let mut program = compile(
+        "event T:\n    timestamp: float\n    n: float\n\nstream S = T\n    \
+         .partition_by(timestamp)\n    .window(1)\n    .aggregate(n: sum(n))\n    \
+         .emit(key: _partition, time: timestamp, n: n)\n",
+    );
+    let event = event_from_json("T", br#"{"timestamp": 1797933600000, "n": 1}"#).unwrap();
+    let emits = program.feed(event).unwrap();
+    let fields = json!({"key": 1797933600000_i64, "time": 1797933600000_i64, "n": 1.0});
+    assert_eq!(given(&emits), [("S".to_string(), fields)]);
 }
 
 /// A list that a function is given is copied, a step for each of its

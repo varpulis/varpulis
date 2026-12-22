@@ -1375,6 +1375,19 @@ fn a_parameter_the_load_warns_about_is_given() {
     assert_eq!(hook.params[1], color);
 }
 
+/// A parameter that is an integer takes a float that equals one.
+#[test]
+fn an_integer_parameter_takes_a_constant_declared_float() {
+    for (port, warned) in [("1883", false), ("1883.0", false), ("1883.5", true)] {
+        let vpl = format!(
+            "const PORT: float = {port}\nconnector Bus = mqtt(host: \"h\", port: PORT)\n\n\
+             stream S = T\n    .to(Bus, topic: \"t\")\n"
+        );
+        let warnings = Program::check_with_warnings(&vpl).unwrap().join("\n");
+        assert_eq!(warnings.contains("W081"), warned, "{port}: {warnings}");
+    }
+}
+
 /// A topic that no event could have, and a constant that is no literal, are
 /// refused where they are written, in a `connector`, a `.from()` and a
 /// `.to()`: `check` says it, and `compile` with the same words.

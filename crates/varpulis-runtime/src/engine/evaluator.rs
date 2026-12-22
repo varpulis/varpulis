@@ -254,7 +254,7 @@ fn eval_stmt_inner(
 
         // A variable or a constant declared, and an assignment, which the
         // load makes a declaration when its variable's type holds a `float`
-        // (`Floats::declare_again`). A value it lacks binds nothing: the
+        // (`Floats::name_body`). A value it lacks binds nothing: the
         // name keeps what it held (a parameter, an earlier value), or reads
         // the event's field of that name. Counted.
         Stmt::VarDecl { name, value, .. }

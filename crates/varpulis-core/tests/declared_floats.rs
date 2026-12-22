@@ -260,7 +260,7 @@ fn an_event_is_looked_for_in_32_above() {
 fn a_type_and_an_event_of_one_name_are_two() {
     let program = "event Rate:\n    x: float\ntype Rate = [float]\n\
                    event E:\n    x: Rate\n    y: Other\nevent Other:\n    z: float\n";
-    let floats = floats(program);
+    let mut floats = floats(program);
     let given = json!({"x": [1, {"x": 2}], "y": {"z": 3}});
     assert_eq!(
         held(&floats, &given),
@@ -268,9 +268,24 @@ fn a_type_and_an_event_of_one_name_are_two() {
     );
     let rate = held_as(&floats, "Rate", &json!({"x": 1}));
     assert_eq!(rate, json!({"x": 1.0}));
-    // `in_type` reads the name as a type does.
-    let named = |name: &str| floats.in_type(&Type::Named(name.to_string()));
+    // `name` reads the name as a type does.
+    let mut named = |name: &str| floats.name(&Type::Named(name.to_string())).is_some();
     assert!(named("Rate") && named("E") && !named("Nothing"));
+}
+
+/// The time of an event is an integer whatever its type says. A struct holds
+/// none.
+#[test]
+fn the_time_of_an_event_stays_an_integer() {
+    let times = floats("event E:\n    timestamp: float\n");
+    assert!(times.is_empty());
+    let floats = floats(
+        "event E extends A:\n    x: At\nevent A:\n    timestamp: float\n    y: float\n\
+         type At:\n    timestamp: float\n",
+    );
+    let given = json!({"timestamp": 1, "x": {"timestamp": 1}, "y": 1});
+    let is = json!({"timestamp": 1, "x": {"timestamp": 1.0}, "y": 1.0});
+    assert_eq!(held(&floats, &given), is);
 }
 
 /// The types of a second program take the place of those of their name, and

@@ -4,7 +4,8 @@
 //! `xs[2.0]` is `xs[2]`. A float with a fraction, or past the 64-bit
 //! integers, has no value there and is counted; a number that the program
 //! writes there and that equals no integer is refused when it loads (E062)
-//! (`docs/language/operators.md`, Where an Integer Is Read).
+//! (`docs/language/operators.md`, Where an Integer Is Read). The size of a
+//! window that counts events is read alike.
 //!
 //! An event that extends itself, or more than 32 events one above the other,
 //! is refused too (E021, `docs/language/types.md`).
@@ -145,7 +146,7 @@ fn a_number_written_there_equals_an_integer_or_is_refused() {
                 );
             }
         }
-        for number in ["2.5", "-0.5", "1e300"] {
+        for number in ["2.5", "-0.5", "1.0e300"] {
             let [refused_at_load @ .., by_a_list] = written(place, number);
             for program in refused_at_load {
                 check_refused(&program, "17:5", "E062", &["has no value: "]);
@@ -279,6 +280,64 @@ fn a_loop_counts_to_an_integer() {
         );
         let hint = "write an integer, here or in the constant that gives this value";
         check_refused(&program(to), "4:5", "E062", &[&says, hint]);
+    }
+}
+
+/// A window counts an integer of events, and slides by one.
+#[test]
+fn a_window_counts_an_integer_of_events() {
+    let program = |window: &str| {
+        format!(
+            "const N: float = 2\nstream S = E\n    {window}\n    .aggregate(x: sum(n))\n    \
+             .emit(x: x)\n"
+        )
+    };
+    let events = [
+        ("E", r#""n": 1"#),
+        ("E", r#""n": 2"#),
+        ("E", r#""n": 4"#),
+        ("E", r#""n": 8"#),
+    ];
+    for window in [
+        ".window(2)",
+        ".window(2.0)",
+        ".window(N)",
+        ".window(4 / N)",
+        ".window(N, sliding: N)",
+        ".window(2, sliding: 2.0)",
+    ] {
+        let sums = [json!({"x": 3.0}), json!({"x": 12.0})];
+        assert_eq!(results(&program(window), &events), sums, "{window}");
+    }
+    for (window, code, says) in [
+        (
+            ".window(2.5)",
+            "E061",
+            "`.window(2.5)`: a number with no unit",
+        ),
+        (
+            ".window(N / 4)",
+            "E061",
+            "`.window(2.0 / 4)`: a number with no unit",
+        ),
+        (
+            ".window(-N)",
+            "E013",
+            "window size must be positive, got -2",
+        ),
+        (".window(1.0e300)", "E061", "a number with no unit"),
+        (
+            ".window(4, sliding: 2.5)",
+            "E013",
+            "`.window(N, sliding: 2.5)`",
+        ),
+        (
+            ".window(4, sliding: 1m)",
+            "E013",
+            "`.window(N, sliding: 1m)`",
+        ),
+    ] {
+        check_refused(&program(window), "3:5", code, &[says]);
     }
 }
 

@@ -8,6 +8,7 @@
 //! with what the engine accepts; `Program::compile` runs this validator, so
 //! the engine refuses the same program with the same message.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::args::{self, NotADuration};
@@ -146,7 +147,6 @@ pub(super) fn check_stream(
     {
         lateness_on_events(v, program, source, ops, span, span_of(i));
     }
-    floats_of_a_filter(v, name, source, ops, span);
 
     // `all A as a` with no `->` is not a pattern: the stream read each `A`
     // as a plain stream does, and `count(a)` or `a.x` had no value.
@@ -726,7 +726,7 @@ fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Spa
     let at = match window {
         None => span,
         Some((at, w)) => {
-            let by_count = matches!(args::literal(&w.duration), Some(Expr::Int(_)));
+            let by_count = args::count(&w.duration).is_some();
             if w.session_gap.is_none() && w.sliding.is_none() && !by_count {
                 return;
             }
@@ -1157,40 +1157,52 @@ fn filter_of<'p>(
         .then_some((from.as_str(), filters == 1))
 }
 
-/// A stream that only filters gives the events of its source as they come:
-/// a step of a sequence and a join read them at that source. A `float` of
-/// the `event` that has the stream's name would not apply to them, so it is
-/// refused (E024), unless the `event` of the source declares it too.
-fn floats_of_a_filter(
-    v: &mut Validator,
-    name: &str,
-    source: &StreamSource,
-    ops: &[StreamOp],
-    span: Span,
-) {
+/// E024 on a stream that only filters, when the `event` that has its name
+/// declares a `float` that its events would not hold. It gives the events of
+/// its source as they come, and a step of a sequence and a join read them at
+/// that source: they are those of the first stream up the chain that does
+/// more, or of the type at its end.
+pub(super) fn check_floats_of_filters(v: &mut Validator, program: &crate::ast::Program) {
+    let filters = program
+        .statements
+        .iter()
+        .filter_map(|stmt| match &stmt.node {
+            Stmt::StreamDecl {
+                name, source, ops, ..
+            } => Some((name.as_str(), filter_of(v, source, ops)?.0, stmt.span)),
+            _ => None,
+        });
+    let filters: Vec<_> = filters.collect();
+    let reads = filters.iter().map(|(name, from, _)| (*name, *from));
+    let mut reads: HashMap<&str, &str> = reads.collect();
     let declared = Rc::clone(&v.declared);
-    if !declared.contains(name) {
-        return;
-    }
-    let Some((from, _)) = filter_of(v, source, ops) else {
-        return;
-    };
-    let not_held = declared.names(name).into_iter().find_map(|field| {
-        let ty = declared.field(name, field)?;
-        (declared.floats.in_type(ty) && declared.field(from, field) != Some(ty))
-            .then(|| format!("{field}: {ty}"))
-    });
-    if let Some(field) = not_held {
-        v.emit_with_hint(
-            Severity::Error,
-            span,
-            NOT_APPLIED,
-            format!(
-                "`{field}` of `event {name}` would not apply to the stream `{name}`, which \
-                 gives the events of `{from}` as they come"
-            ),
-            format!("declare `{field}` in `event {from}` too"),
-        );
+    for (name, _, span) in filters {
+        // Each stream on the way then reads the end of the chain. One read
+        // twice is in a circle (E042).
+        let (mut from, mut chain) = (name, Vec::new());
+        while let Some(next) = reads.remove(from) {
+            chain.push(from);
+            from = next;
+        }
+        reads.extend(chain.into_iter().map(|stream| (stream, from)));
+        let not_held = declared.names(name).into_iter().find_map(|field| {
+            let ty = declared.field(name, field)?;
+            let held = declared.field(from, field) == Some(ty)
+                || declared.floats.is_held(field, name, from);
+            (!held).then(|| format!("{field}: {ty}"))
+        });
+        if let Some(field) = not_held {
+            v.emit_with_hint(
+                Severity::Error,
+                span,
+                NOT_APPLIED,
+                format!(
+                    "`{field}` of `event {name}` would not apply to the stream `{name}`, which \
+                     gives the events of `{from}` as they come"
+                ),
+                format!("declare `{field}` in `event {from}` too"),
+            );
+        }
     }
 }
 
@@ -1238,16 +1250,11 @@ fn window(v: &mut Validator, w: &WindowArgs, on_join: bool, span: Span) {
         }
         return;
     }
-    if let Some(Expr::Int(_)) = args::literal(&w.duration) {
+    if args::count(&w.duration).is_some() {
         // A count window (`100`, `5 * 2`); its size is checked with the
         // other E013s.
-        match w
-            .sliding
-            .as_ref()
-            .map(|slide| (slide, args::literal(slide)))
-        {
-            None => {}
-            Some((_, Some(Expr::Int(n)))) if n > 0 => {}
+        match w.sliding.as_ref().map(|slide| (slide, args::count(slide))) {
+            None | Some((_, Some(1..))) => {}
             Some((slide, _)) => {
                 v.emit_with_hint(
                     Severity::Error,

@@ -30,9 +30,10 @@ of 5 %, `price / a.price > 1.05`, reads whole prices as it reads decimal ones.
   index
   ([Where an Integer Is Read](docs/language/operators.md#where-an-integer-is-read)).
   Any other float has no value there.
-- A stream that only filters gives the events of its source as they come. A
-  `float` that the `event` of its name declares is refused there (E024), unless
-  the `event` of its source declares it too.
+- A stream that only filters gives the events it reads as they come, and so does
+  a chain of such streams. A `float` that the `event` of its name declares is
+  refused there (E024), unless those events hold it already: their own `event`
+  declares it.
 - The key of a window's result is as the first event of the window holds it,
   7.0 when a 7.0 comes first. `7` and `7.0` stay one key.
 - A snapshot of an earlier version restores. The events that its windows,
