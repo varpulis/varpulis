@@ -1,6 +1,7 @@
 //! Predicate evaluation and classification
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use varpulis_core::{Event, Value};
@@ -77,11 +78,88 @@ pub(crate) fn takes(
     captured: &FxHashMap<String, SharedEvent>,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
-    let (holds, without_value) = predicate_verdict(predicate, event, captured, evaluator);
+    noting(predicate_verdict(predicate, event, captured, evaluator))
+}
+
+/// [`takes`] for the first point of a trend, its condition read with `base`,
+/// the event before that point, under `alias`, the trend's own alias, which
+/// the run has captured nothing under.
+pub(crate) fn takes_after_base(
+    predicate: &Predicate,
+    event: &Event,
+    captured: &FxHashMap<String, SharedEvent>,
+    alias: &str,
+    base: &SharedEvent,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    debug_assert!(!captured.contains_key(alias), "the trend holds a point");
+    let held = WithBase {
+        captured,
+        alias,
+        base,
+        all: OnceCell::new(),
+    };
+    noting(predicate_verdict(predicate, event, &held, evaluator))
+}
+
+/// Whether a condition holds, by its verdict ([`predicate_verdict`]), an
+/// event it could not judge noted.
+#[inline]
+fn noting((holds, without_value): (bool, bool)) -> bool {
     if without_value {
         note_without_value();
     }
     holds
+}
+
+/// The earlier events a condition reads, by alias.
+pub(crate) trait Held {
+    /// The event under `alias`.
+    fn under(&self, alias: &str) -> Option<&SharedEvent>;
+
+    /// All of them, as an evaluator reads them.
+    fn all(&self) -> &FxHashMap<String, SharedEvent>;
+}
+
+impl Held for FxHashMap<String, SharedEvent> {
+    #[inline]
+    fn under(&self, alias: &str) -> Option<&SharedEvent> {
+        self.get(alias)
+    }
+
+    #[inline]
+    fn all(&self) -> &FxHashMap<String, SharedEvent> {
+        self
+    }
+}
+
+/// The events a run captured, and `base` under `alias`. A comparison of two
+/// fields reads them where they are; they are put together only for a part
+/// an evaluator reads.
+struct WithBase<'a> {
+    captured: &'a FxHashMap<String, SharedEvent>,
+    alias: &'a str,
+    base: &'a SharedEvent,
+    all: OnceCell<FxHashMap<String, SharedEvent>>,
+}
+
+impl Held for WithBase<'_> {
+    #[inline]
+    fn under(&self, alias: &str) -> Option<&SharedEvent> {
+        if alias == self.alias {
+            Some(self.base)
+        } else {
+            self.captured.get(alias)
+        }
+    }
+
+    fn all(&self) -> &FxHashMap<String, SharedEvent> {
+        self.all.get_or_init(|| {
+            let mut all = self.captured.clone();
+            all.insert(self.alias.to_owned(), Arc::clone(self.base));
+            all
+        })
+    }
 }
 
 /// What a condition is worth, read as the runtime's expression evaluator
@@ -125,10 +203,10 @@ impl Truth {
 /// `quiet`: the condition is one a step took from the stream it names
 /// ([`Predicate::inherited`]); its expressions are evaluated without
 /// counting anything.
-fn truth(
+fn truth<H: Held>(
     predicate: &Predicate,
     event: &Event,
-    captured: &FxHashMap<String, SharedEvent>,
+    captured: &H,
     evaluator: Option<&dyn ExprEvaluator>,
     quiet: bool,
 ) -> Truth {
@@ -144,7 +222,7 @@ fn truth(
             ref_field,
         } => {
             let event_value = event.get(field);
-            let ref_value = captured.get(ref_alias).and_then(|e| e.get(ref_field));
+            let ref_value = captured.under(ref_alias).and_then(|e| e.get(ref_field));
             match (event_value, ref_value) {
                 (Some(ev), Some(rv)) => compare(ev, rv, *op),
                 _ => Truth::Missing,
@@ -171,8 +249,10 @@ fn truth(
         Predicate::Expr(expr) => match (expr.as_ref(), evaluator) {
             // A literal needs no evaluator.
             (varpulis_core::ast::Expr::Bool(b), _) => Truth::of(*b),
-            (_, Some(eval)) if quiet => Truth::of_value(eval.eval_uncounted(expr, event, captured)),
-            (_, Some(eval)) => Truth::of_value(eval.eval(expr, event, captured)),
+            (_, Some(eval)) if quiet => {
+                Truth::of_value(eval.eval_uncounted(expr, event, captured.all()))
+            }
+            (_, Some(eval)) => Truth::of_value(eval.eval(expr, event, captured.all())),
             // Without an evaluator an expression has no value.
             (_, None) => Truth::Missing,
         },
@@ -186,7 +266,8 @@ fn inherited_holds(
     event: &Event,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
-    truth(condition, event, &FxHashMap::default(), evaluator, true) == Truth::True
+    let nothing: FxHashMap<String, SharedEvent> = FxHashMap::default();
+    truth(condition, event, &nothing, evaluator, true) == Truth::True
 }
 
 /// Whether `predicate` holds for `event`, and whether a condition without a
@@ -195,10 +276,10 @@ fn inherited_holds(
 /// decides; an operand that decides against the event for want of a value
 /// makes the event one dropped for want of a value. A condition taken from a
 /// stream ([`Predicate::inherited`]) never does: the stream counts it.
-pub(crate) fn predicate_verdict(
+pub(crate) fn predicate_verdict<H: Held>(
     predicate: &Predicate,
     event: &Event,
-    captured: &FxHashMap<String, SharedEvent>,
+    captured: &H,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> (bool, bool) {
     if let Some(condition) = predicate.as_inherited() {
@@ -222,7 +303,7 @@ pub(crate) fn predicate_verdict(
         }
         Predicate::Expr(expr) => match (expr.as_ref(), evaluator) {
             (varpulis_core::ast::Expr::Bool(b), _) => (*b, false),
-            (_, Some(eval)) => eval.verdict(expr, event, captured),
+            (_, Some(eval)) => eval.verdict(expr, event, captured.all()),
             (_, None) => (false, true),
         },
         _ => match truth(predicate, event, captured, evaluator, false) {
@@ -426,6 +507,68 @@ mod tests {
         }
         s.predicate = predicate;
         s
+    }
+
+    /// A trend's condition reads its base under the trend's own alias, and
+    /// the run's other events under theirs: compared by the engine, or
+    /// given to the evaluator.
+    #[test]
+    fn a_first_point_is_read_after_the_base() {
+        use varpulis_core::ast::{BinOp, Expr};
+
+        /// `t.v < v` and `s.v < v`, as the runtime reads them.
+        struct Above;
+        impl ExprEvaluator for Above {
+            fn eval(
+                &self,
+                expr: &Expr,
+                event: &Event,
+                captured: &FxHashMap<String, SharedEvent>,
+            ) -> Option<Value> {
+                let Expr::Binary { left, .. } = expr else {
+                    return None;
+                };
+                let Expr::Member { expr, member } = left.as_ref() else {
+                    return None;
+                };
+                let Expr::Ident(alias) = expr.as_ref() else {
+                    return None;
+                };
+                let held = captured.get(alias)?.get(member)?;
+                let above = compare_values(event.get(member)?, held, CompareOp::Gt);
+                Some(Value::Bool(above))
+            }
+        }
+
+        let above = |alias: &str| {
+            let compared = Predicate::CompareRef {
+                field: "v".into(),
+                op: CompareOp::Gt,
+                ref_alias: alias.into(),
+                ref_field: "v".into(),
+            };
+            let evaluated = Predicate::Expr(Box::new(Expr::Binary {
+                op: BinOp::Lt,
+                left: Box::new(Expr::Member {
+                    expr: Box::new(Expr::Ident(alias.into())),
+                    member: "v".into(),
+                }),
+                right: Box::new(Expr::Ident("v".into())),
+            }));
+            [compared, evaluated]
+        };
+        let at = |v: i64| Arc::new(make_event("T", "v", Value::Int(v)));
+        let captured = FxHashMap::from_iter([("s".to_string(), at(5))]);
+        let base = at(2);
+        let takes = |condition: &Predicate, v: i64| {
+            takes_after_base(condition, &at(v), &captured, "t", &base, Some(&Above))
+        };
+        for condition in above("t") {
+            assert_eq!([2, 3].map(|v| takes(&condition, v)), [false, true]);
+        }
+        for condition in above("s") {
+            assert_eq!([5, 6].map(|v| takes(&condition, v)), [false, true]);
+        }
     }
 
     // ======================================================================

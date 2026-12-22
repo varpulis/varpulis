@@ -1,7 +1,6 @@
 //! "A happened, and B did not follow within D."
 //!
-//! The shape every webMethods use case in `docs/usecases-webmethods.md` asks
-//! for — "alert if no 997 acknowledgement arrives within 4 hours" — and the
+//! The shape of "alert if no acknowledgement arrives within 4 hours", and the
 //! one `.not()` cannot express, because `.not()` cancels an in-flight run when
 //! the forbidden event *arrives*.
 //!

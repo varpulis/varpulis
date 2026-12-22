@@ -1,8 +1,7 @@
 # Varpulis vs Arroyo — benchmark suite
 
 Reproducible head-to-head benchmark of Varpulis and Arroyo on identical
-workloads. The numbers cited in [`docs/comparisons/varpulis-vs-arroyo.md`](../../docs/comparisons/varpulis-vs-arroyo.md)
-come from this suite.
+workloads.
 
 ## Methodology
 

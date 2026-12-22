@@ -12,7 +12,7 @@ use super::negation::NegationConstraint;
 use super::nfa::{GroupKey, Nfa, State, StateType};
 use super::predicate::{
     eval_predicate, note_without_value, predicate_references_alias, predicate_value,
-    predicate_verdict, quietly, takes,
+    predicate_verdict, quietly, takes_after_base,
 };
 use super::types::{CompareOp, Predicate, StackEntry};
 
@@ -132,7 +132,11 @@ fn inside_of<'a>(value: Option<&'a Value>, path: &[String]) -> Option<&'a Value>
 /// The event `run` holds under `key`'s alias: under the closure's own,
 /// before the trend's first point, the run's last event, the trend's base,
 /// as the trend reads it ([`step_takes`]).
-fn holder<'r>(trend: &State, run: &'r Run, key: &GroupKey) -> Option<&'r varpulis_core::Event> {
+pub(crate) fn holder<'r>(
+    trend: &State,
+    run: &'r Run,
+    key: &GroupKey,
+) -> Option<&'r varpulis_core::Event> {
     match run.captured.get(key.alias.as_str()) {
         Some(holder) => Some(holder),
         None if trend.alias.as_deref() == Some(key.alias.as_str()) => {
@@ -1817,17 +1821,10 @@ fn step_takes(
     parts: &EventParts,
     checked: bool,
 ) -> bool {
-    let first_entry = match (&state.alias, &state.predicate) {
-        (Some(alias), Some(predicate))
-            if state.state_type == StateType::Kleene
-                && state.self_loop
-                && !run.captured.contains_key(alias.as_str())
-                && predicate_references_alias(predicate, alias) =>
-        {
-            Some(alias.as_str())
-        }
-        _ => None,
-    };
+    let first_entry = state
+        .alias
+        .as_deref()
+        .filter(|alias| state.is_greedy && !run.captured.contains_key(*alias));
     let Some(alias) = first_entry else {
         return step_matches(event, state, &run.captured, evaluator, parts, checked);
     };
@@ -1847,9 +1844,14 @@ fn step_takes(
     };
     match run.stack.last() {
         Some(prev) if prev_event_has_referenced_fields(predicate, &prev.event, alias) => {
-            let mut captured = run.captured.clone();
-            captured.insert(alias.to_owned(), Arc::clone(&prev.event));
-            takes(predicate, event, &captured, evaluator)
+            takes_after_base(
+                predicate,
+                event,
+                &run.captured,
+                alias,
+                &prev.event,
+                evaluator,
+            )
         }
         prev => {
             (prev.is_none() || of_the_group(state, run, event))
