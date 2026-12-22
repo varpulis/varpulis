@@ -44,16 +44,20 @@ categories = ["science", "development-tools", "data-structures"]
 #
 #   enum_variant_missing
 #       `StoreError::IoError`, `NotFound` and `NotInitialized`, which only a
-#       store gave, and `EngineError::Fenced`, which only a cluster gave.
+#       store gave, and `EngineError::Sink` and `Enrichment`, which a sink
+#       and a lookup gave. `EngineError::Fenced`, which only a cluster gave,
+#       came after 0.11.0 and is missing against `main` alone.
 #
 #   inherent_method_missing
 #       The asynchronous calls of `Engine` (`process`, `process_batch`, the
 #       flushes without `_sync`), and those for reloads, sinks, sources,
 #       stores and contexts.
 #
-#       Nobody uses what went: the `varpulis` command, the browser build and
-#       Vejas run `varpulis-engine`, which takes this crate without its
-#       default features and exposes none of it.
+#       Nothing that ships calls what went. The `varpulis` command and Vejas
+#       run `varpulis-engine`, and the browser build runs this crate's
+#       `Engine`, each without the default features. Of what
+#       `varpulis-engine` shows its hosts, one thing went: the variant
+#       `EngineError::Fenced`.
 #
 #   struct_marked_non_exhaustive
 #       `LossCounters` gained `timer_periods_skipped` and was marked

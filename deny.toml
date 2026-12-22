@@ -39,7 +39,6 @@ ignore = [
     # to jiff or time is its own change. Re-check 2027-02-27 or when arrow
     # drops chrono.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no fix; direct and via arrow; migration to jiff/time is separate work (re-check 2027-02-27)" },
-
 ]
 
 # ---------------------------------------------------------------------------
@@ -57,7 +56,6 @@ allow = [
     "Unicode-3.0",
     "Unicode-DFS-2016",
     "Zlib",
-    "BSL-1.0",
     "OpenSSL",
     "CC0-1.0",
     "MPL-2.0",

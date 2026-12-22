@@ -5,11 +5,6 @@
 ### Aggregation
 Reduction operation on a collection of events (sum, avg, count, etc.).
 
-## B
-
-### Backpressure
-Flow control mechanism when a consumer is slower than the producer.
-
 ## C
 
 ### CEP (Complex Event Processing)
@@ -18,16 +13,10 @@ Complex event processing - pattern detection in real-time event streams.
 ### Checkpoint
 Snapshot of a program's state, which its host stores and restores after a crash.
 
-### Circuit Breaker
-Resilience pattern that "opens the circuit" after multiple failures to avoid overload.
-
 ## D
 
 ### DAG (Directed Acyclic Graph)
 Directed graph without cycles, used to represent the execution plan.
-
-### DLQ (Dead Letter Queue)
-Queue for messages that could not be processed.
 
 ## E
 

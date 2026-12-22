@@ -78,9 +78,10 @@ iai-callgrind = "0.16"
 # ---------------------------------------------------------------------------
 # Duplicate dependency note
 # ---------------------------------------------------------------------------
-# `cargo deny check bans` reports duplicate entries. Root cause: lsp-types 0.94
-# pins bitflags 1.x (everything else uses 2.x). It is transitive and cannot be
-# resolved without a major crate migration.
+# `cargo deny check bans` warns of each name the lock file holds in two
+# versions or more. They come from what the dependencies ask for, those of the
+# tests and benches among them (`pprof` takes `thiserror` 1, `lsp-types` 0.94
+# takes `bitflags` 1): `cargo tree --workspace -d` shows who asks for each.
 
 # ---------------------------------------------------------------------------
 # Workspace-wide lint configuration

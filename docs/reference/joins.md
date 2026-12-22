@@ -104,7 +104,7 @@ stream Result = join(
 ```
 
 To correlate two events of one type, such as two logins of one user from two
-countries within 10 minutes, write a sequence. It runs on every engine:
+countries within 10 minutes, write a sequence:
 
 ```vpl
 stream Travel = Login as a -> Login as b

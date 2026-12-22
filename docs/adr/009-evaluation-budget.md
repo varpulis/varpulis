@@ -18,8 +18,8 @@ has to be bounded by the engine, whatever the program says.
 Three bounds hold already. User-function calls nest at most
 `MAX_CALL_DEPTH` deep (256, 64 in WebAssembly), and a call past it cuts the
 evaluation that made it: it has no value, and it counts in
-`LossCounters::calls_cut`. A decoded message holds at most 1 MiB, 1 024
-fields, strings of 256 KiB, lists of 10 000 elements, and nests 32 levels.
+`LossCounters::calls_cut`. A decoded message holds at most 1 024 fields,
+strings of 256 KiB and lists of 10 000 elements, and nests 32 levels.
 These bound the input and the depth of the calls. A loop's passes, the
 calls a recursion makes side by side, and the size and depth of the values
 an evaluation builds need a bound of their own, and one that composes: two
@@ -317,9 +317,7 @@ fields, paid for the same way.
 - The input event's bytes count the events that an `emit` statement, an
   `.emit()` or a `.select()` emits, with their values, and the copies of
   events the engine holds until the input event is done. The events an
-  aggregate, a join or a sequence match makes are not counted against them,
-  nor the copies a `.to()` hands its sink and the topics it computes for
-  them.
+  aggregate, a join or a sequence match makes are not counted against them.
 - A list or map nested past 64 levels cannot be built in VPL, although the
   parser accepts expressions nested up to 256 levels.
 - A loop that copies a growing list on each pass (`xs := push(xs, v)`)

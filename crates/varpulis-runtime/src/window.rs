@@ -1119,8 +1119,8 @@ impl<W: EventTimeWindow> Partitioned<W> {
         if is_clock {
             self.clock = latest(self.clock, wm);
         }
-        // A sweep by the wall clock drops no key: only the clock that judges
-        // late events can tell when a key's past no longer matters.
+        // Only the clock that judges late events can tell when a key's past no
+        // longer matters: a close it did not make drops no key.
         let mut kept = Vec::new();
         let mut left = most;
         while left > 0 && self.due.first().is_some_and(|(at, _)| *at <= wm) {

@@ -163,9 +163,9 @@ may never happen.
   what each gives breadth first through the streams below. Only below a time
   window whose events go on can two closes of one instant come the other way
   round: the clock gives what the first one lets go before the second
-  closes. What a stream sends through `.to()`, or does through
-  `.process()`, with what it reads at the end happens as it reads, stream by
-  stream. A result the end gives that is dated before an event or a result
+  closes. What a stream does through `.process()` with what it reads at the
+  end happens as it reads, stream by stream. A result the end gives that is
+  dated before an event or a result
   its reader took during the input reaches that reader after it, as an event
   that comes late does.
 - An event that comes too late is dropped and counted in `late_events`: one

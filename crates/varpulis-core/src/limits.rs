@@ -1,14 +1,13 @@
 //! Resource limits for event parsing to prevent denial-of-service attacks.
 //!
-//! These constants bound memory allocation during event ingestion.
-//! All connectors (Kafka, MQTT, HTTP, file) enforce these limits.
-//!
-//! A payload or a line past its size gives no event. An event past one of
-//! the others comes in cut to it, and the decoder counts it
-//! ([`crate::decode::EventDecoder::inputs_cut`]).
+//! The JSON decoder cuts an event to the limits on its fields, its strings,
+//! its lists and its levels as it reads it, and counts it
+//! ([`crate::decode::EventDecoder::inputs_cut`]). An event file's reader
+//! refuses a line past [`MAX_LINE_LENGTH`].
 
-/// Maximum raw payload size from any connector (1 MB).
-/// Events larger than this are rejected before JSON parsing.
+/// Maximum size of a payload (1 MB), for a host that takes payloads from a
+/// connection: it refuses a larger one before it decodes it. The decoder
+/// reads a payload of any size.
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 1_048_576;
 
 /// Maximum number of top-level fields per event, and of entries of an

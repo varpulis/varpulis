@@ -1,8 +1,8 @@
 //! Event dispatch: processing incoming events through stream pipelines.
 //!
 //! This module contains the `impl Engine` methods for event processing:
-//! `process()`, `process_shared()`, `process_inner()`, `process_batch()`,
-//! `process_batch_shared()`, `process_batch_sync()`, and their helpers.
+//! `process_batch_sync()`, `tick_sync_at()`, the clocks that close windows
+//! and absences, and their helpers.
 
 mod drain;
 mod gate;
@@ -2382,7 +2382,7 @@ impl Engine {
     }
 
     // =========================================================================
-    // Session Window Sweep
+    // Trace
     // =========================================================================
 
     /// Record trace entries for a pipeline result.

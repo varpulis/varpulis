@@ -1,5 +1,5 @@
-//! An event's time, read from its fields the same way by every decoder: the
-//! JSON decoder ([`crate::decode`]), the connector helper and event files.
+//! An event's time, read from its fields the same way by the JSON decoder
+//! ([`crate::decode`]) and by the reader of event files.
 //!
 //! A host that knows a time for the event, such as when its log wrote it,
 //! gives it to the JSON decoder as a [`TimeHint`], weighed with the fields

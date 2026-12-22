@@ -129,13 +129,14 @@ impl fmt::Display for Cut {
     }
 }
 
-/// Reusable JSON → [`Event`] decoder. One instance per consume task; the
+/// Reusable JSON → [`Event`] decoder. One instance for each source; the
 /// interning caches make steady-state decoding key-allocation-free.
 #[derive(Debug)]
 pub struct EventDecoder {
     /// Field-name cache (all nesting levels share it).
     keys: FxHashMap<Box<str>, (Arc<str>, KeyTag)>,
-    /// Event-type cache (`event_type` payload values and connector defaults).
+    /// Event-type cache (`event_type` payload values and the default types
+    /// the host gives).
     types: FxHashMap<Box<str>, Arc<str>>,
     /// Field count of the last decoded event — used to pre-size the next
     /// event's map, since streams overwhelmingly carry a fixed schema.
