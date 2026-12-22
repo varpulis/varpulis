@@ -31,11 +31,12 @@ pub mod simulate;
 /// Run a VPL program over a `.evt` text the way `varpulis simulate` does:
 /// timers on event time, every event fed in order, then the end of input.
 ///
-/// Returns JSON: `{ ok, notes, events_in, emits, losses }`. `notes` are the
-/// errors and warnings, each with its `file` (`"program"` or `"events"`) and,
-/// when it has one, its 1-based `line` and `column`; `losses` always carries
-/// every counter of [`simulate::Losses`], zeros included. See
-/// [`simulate::run`].
+/// Returns JSON: `{ ok, notes, events_in, emits, sent_to, losses }`. `notes`
+/// are the errors and warnings, each with its `file` (`"program"` or
+/// `"events"`) and, when it has one, its 1-based `line` and `column`;
+/// `sent_to` says for each emit the `connector` and the `topic` of the `.to()`
+/// it goes by, `null` when it goes by none; `losses` always carries every
+/// counter of [`simulate::Losses`], zeros included. See [`simulate::run`].
 #[wasm_bindgen]
 pub fn simulate(vpl: &str, events: &str) -> String {
     capture_panics();
@@ -65,6 +66,7 @@ fn capture_panics() {
 pub fn last_panic() -> String {
     LAST_PANIC.lock().map(|s| s.clone()).unwrap_or_default()
 }
+use varpulis_runtime::engine::Output;
 use varpulis_runtime::Engine;
 use wasm_bindgen::prelude::*;
 
@@ -77,10 +79,6 @@ pub struct WasmEngine {
     engine: Engine,
     program_source: String,
     program_loaded: bool,
-    /// The types the results of streams carry in place of their names (an
-    /// `.emit as T`, or an `emit` in a function their `.process()` calls),
-    /// each with its stream.
-    emitted_types: std::collections::BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for WasmEngine {
@@ -97,7 +95,6 @@ impl Default for WasmEngine {
             engine: Engine::new_sync(),
             program_source: String::new(),
             program_loaded: false,
-            emitted_types: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -115,11 +112,18 @@ struct LoadResult {
     warnings: Vec<String>,
 }
 
-/// JSON result for event processing.
+/// JSON result for event processing: one for each `.to()` an event goes by,
+/// as the page says (`docs/language/syntax.md`, Output Routing).
 #[derive(Serialize)]
 struct OutputEvent {
     /// The stream the output came from.
     stream: String,
+    /// The connector of the `.to()` it goes by, when it goes by one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connector: Option<String>,
+    /// The topic of this event, when that `.to()` or its connector names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    topic: Option<String>,
     /// The event's type: the stream's name, the `T` of its `.emit as T()`,
     /// or the type a function's `emit` gave it in its `.process()`.
     event_type: String,
@@ -204,7 +208,6 @@ impl WasmEngine {
             Ok(()) => {
                 self.program_source = vpl.to_string();
                 self.program_loaded = true;
-                self.emitted_types = varpulis_core::validate::names::emitted_types(&program);
                 let streams = self
                     .engine
                     .stream_names()
@@ -249,18 +252,12 @@ impl WasmEngine {
             }
         };
 
-        match self.engine.process_batch_sync_collect(vec![event]) {
-            Ok(outputs) => {
-                let output_events = outputs
-                    .into_iter()
-                    .map(|e| event_to_output(e, &self.emitted_types))
-                    .collect();
-                json(&ProcessResult {
-                    ok: true,
-                    outputs: output_events,
-                    error: None,
-                })
-            }
+        match self.engine.process_batch_sync_outputs(vec![event]) {
+            Ok(outputs) => json(&ProcessResult {
+                ok: true,
+                outputs: outputs.into_iter().map(output_event).collect(),
+                error: None,
+            }),
             Err(e) => json(&ProcessResult {
                 ok: false,
                 outputs: vec![],
@@ -303,18 +300,12 @@ impl WasmEngine {
             }
         };
 
-        match self.engine.process_batch_sync_collect(events) {
-            Ok(outputs) => {
-                let output_events = outputs
-                    .into_iter()
-                    .map(|e| event_to_output(e, &self.emitted_types))
-                    .collect();
-                json(&ProcessResult {
-                    ok: true,
-                    outputs: output_events,
-                    error: None,
-                })
-            }
+        match self.engine.process_batch_sync_outputs(events) {
+            Ok(outputs) => json(&ProcessResult {
+                ok: true,
+                outputs: outputs.into_iter().map(output_event).collect(),
+                error: None,
+            }),
             Err(e) => json(&ProcessResult {
                 ok: false,
                 outputs: vec![],
@@ -450,24 +441,23 @@ fn json_value_to_core_value(v: &serde_json::Value) -> Option<varpulis_core::Valu
     }
 }
 
-/// An output, with its event's type and the stream it came from: the
-/// stream whose results carry that type in place of its name, else the
-/// stream of that name.
-fn event_to_output(
-    event: varpulis_core::Event,
-    emitted_types: &std::collections::BTreeMap<String, String>,
-) -> OutputEvent {
+/// An output, with its event's type, the stream it came from and the `.to()`
+/// it goes by.
+fn output_event(output: Output) -> OutputEvent {
+    let (stream, sink, event) = output.into_parts();
+    let (connector, topic) = match sink {
+        Some(sink) => (Some(sink.connector_name), sink.topic),
+        None => (None, None),
+    };
     let mut fields = serde_json::Map::new();
     for (key, value) in &event.data {
         fields.insert(key.to_string(), core_value_to_json(value));
     }
-    let event_type = event.event_type.to_string();
     OutputEvent {
-        stream: emitted_types
-            .get(&event_type)
-            .cloned()
-            .unwrap_or_else(|| event_type.clone()),
-        event_type,
+        stream: stream.to_string(),
+        connector,
+        topic,
+        event_type: event.event_type.to_string(),
         event: serde_json::Value::Object(fields),
         timestamp: event.timestamp.to_rfc3339(),
     }
@@ -704,6 +694,41 @@ mod tests {
                 "{stream}"
             );
         }
+    }
+
+    /// An event two `.to()`s take is two outputs, each with the connector and
+    /// the topic it goes to; a result that goes by none has neither.
+    #[test]
+    fn test_each_output_says_where_it_goes() {
+        let mut engine = WasmEngine::new();
+        let loaded = engine.load(
+            "connector Bus = nats(url: \"nats://localhost:4222\")\n\
+             connector Log = console()\n\
+             stream S = T\n    .to(Bus, topic: \"t.\" + k)\n    .to(Log)\n    .where(n > 1)\n",
+        );
+        assert!(loaded.contains("\"ok\":true"), "{loaded}");
+        let result = engine.process_batch(
+            r#"[{"event_type":"T","k":"a","n":1},{"event_type":"T","k":"b","n":2}]"#,
+        );
+        let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let outputs: Vec<_> = (json["outputs"].as_array().unwrap().iter())
+            .map(|o| {
+                let to = (o.get("connector"), o.get("topic"));
+                let to = (to.0.and_then(|c| c.as_str()), to.1.and_then(|t| t.as_str()));
+                (o["event"]["n"].as_i64().unwrap(), to)
+            })
+            .collect();
+        assert_eq!(
+            outputs,
+            [
+                (1, (Some("Bus"), Some("t.a"))),
+                (1, (Some("Log"), None)),
+                (2, (Some("Bus"), Some("t.b"))),
+                (2, (Some("Log"), None)),
+                (2, (None, None)),
+            ],
+            "{result}"
+        );
     }
 
     #[test]

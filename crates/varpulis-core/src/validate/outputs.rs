@@ -173,7 +173,7 @@ fn ordinal(n: usize) -> String {
 
 /// Where each of `names` is written in the list at `span`, in order: the
 /// list's span for a name its text does not show (a field the parser made).
-fn written_at(v: &Validator, names: &[&str], span: Span) -> Vec<Span> {
+pub(super) fn written_at(v: &Validator, names: &[&str], span: Span) -> Vec<Span> {
     let found = v
         .snippet(span)
         .map(|text| argument_names(text, span.start))

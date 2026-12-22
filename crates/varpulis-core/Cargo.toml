@@ -30,6 +30,10 @@ description = "Core types and AST for VPL"
 # no code enforced, and `Value::to_partition_key` (`inherent_method_missing`),
 # deprecated in favour of `PartitionKey`.
 #
+# `validate::names::emitted_types` is gone: an output of the engine says which
+# stream gives it. The function came after 0.11.0, and is missing against
+# `main` alone.
+#
 # `.forecast()` is refused until it is rewritten, and the AST and the plan keep
 # its name alone: `StreamOp::Forecast` and `LogicalOp::Forecast` hold no
 # arguments (`enum_tuple_variant_changed_kind`), and `ForecastSpec`

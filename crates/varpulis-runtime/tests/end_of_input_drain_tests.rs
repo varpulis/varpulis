@@ -1,11 +1,9 @@
 //! The end-of-input drain must emit each closed window exactly once.
 //!
-//! `execute_pipeline` documents its contract: when `emitted_events` is
-//! non-empty, `output_events` is a pass-through duplicate and the caller must
-//! ignore it. The steady-state dispatch loop honours that. The end-of-input
-//! drain, added so a bounded run stops losing its final window, did not — so
-//! every window on a stream with an `.emit()` after its aggregate went out
-//! twice.
+//! The pipeline gives two lists: what goes out to the host, and the stream's
+//! results, for the streams that read it. An event an `.emit()` makes is in
+//! both, and the drain, like the steady-state dispatch loop, sends the first
+//! list alone.
 
 mod common;
 
