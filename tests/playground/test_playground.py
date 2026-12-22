@@ -27,6 +27,7 @@ import sys
 import threading
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from itertools import groupby
 
 from playwright.sync_api import sync_playwright
 
@@ -150,7 +151,9 @@ def digits(page):
             elif len(xs) == 1:
                 computes = f"{name}\n    .emit(n: n, given: {expression})"
             else:
-                computes = f"{name}\n    .window({len(xs)})\n    .aggregate(n: last(n), given: {expression})"
+                computes = (f"{name}\n    .window({len(xs)})\n"
+                            f"    .aggregate(n: last(n), given: {expression})\n"
+                            f"    .emit(n: n, given: given)")
             program.append(f"stream S{name} = {computes}\n")
         second = "" if y == "-" else f',"y":{y}'
         fed = [(name, f',"x":{x}{second}') for x in xs]
@@ -159,9 +162,13 @@ def digits(page):
         events += [f'{{"event_type":"{event_type}","n":{n}{fields}}}\n' for event_type, fields in fed]
         if len(xs) == 1 and result not in ("none", "cut"):
             values = {"x": xs[0], "y": y}
-            literals.append(f"w{n}: " + re.sub(r"\b[xy]\b", lambda m: f"({values[m[0]]})", expression))
-    for i in range(0, len(literals), 100):
-        program.append(f"stream W{i} = Start\n    .emit({', '.join(literals[i:i + 100])})\n")
+            written = re.sub(r"\b[xy]\b", lambda m: f"({values[m[0]]})", expression)
+            literals.append((expression, f"w{n}: {written}"))
+    # An expression by itself: the fields of an `.emit()` share a budget.
+    for i, (_, fields) in enumerate(groupby(literals, key=lambda literal: literal[0])):
+        fields = [field for _, field in fields]
+        for j in range(0, len(fields), 100):
+            program.append(f"stream W{i}_{j} = Start\n    .emit({', '.join(fields[j:j + 100])})\n")
     events.append('{"event_type":"Start"}\n')
     out = json.loads(page.evaluate(
         "async ([vpl, events]) => {"

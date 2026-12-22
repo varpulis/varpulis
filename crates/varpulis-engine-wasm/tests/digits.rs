@@ -63,7 +63,10 @@ fn stream(name: &str, row: &Row) -> String {
     } else if size == 1 {
         format!("{name}\n    .emit(n: n, given: {expression})")
     } else {
-        format!("{name}\n    .window({size})\n    .aggregate(n: last(n), given: {expression})")
+        format!(
+            "{name}\n    .window({size})\n    .aggregate(n: last(n), given: {expression})\n    \
+             .emit(n: n, given: given)"
+        )
     };
     format!("stream S{name} = {computes}\n")
 }
@@ -136,7 +139,13 @@ fn a_program_computes_the_numbers_of_the_table() {
         .filter(|(_, row)| row.x.len() == 1 && row.number().is_some())
         .map(|(n, row)| (n, format!("w{n}: {}", written(row))))
         .collect();
-    for (i, literals) in with_literals.chunks(LITERALS).enumerate() {
+    // An expression by itself: the fields of an `.emit()` share a budget.
+    let same = |a: usize, b: usize| rows[a].expression == rows[b].expression;
+    let of_one = with_literals.chunk_by(|(a, _), (b, _)| same(*a, *b));
+    for (i, literals) in of_one
+        .flat_map(|of_one| of_one.chunks(LITERALS))
+        .enumerate()
+    {
         let fields: Vec<&str> = literals.iter().map(|(_, field)| field.as_str()).collect();
         program += &format!("stream W{i} = Start\n    .emit({})\n", fields.join(", "));
     }
