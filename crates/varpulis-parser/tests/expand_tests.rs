@@ -509,6 +509,10 @@ fn a_loop_in_a_comment_or_a_string_is_not_one() {
     let source = "/*\nfor i in 0..2:\n    context c{i}\n*/\nlet a = 1\n";
     assert_eq!(expand_declaration_loops(source).unwrap(), source);
     assert_eq!(statements(source), statements("let a = 1\n"));
+    // Nor is a line that begins in a comment and goes on with code: the error
+    // is the grammar's, and says nothing of a loop.
+    let (.., message, _) = refusal("/*\nfor */ i in 0..2:\n    context c{i}\n");
+    assert!(!message.contains("loop"), "{message}");
     for quote in ['"', '\''] {
         let inside = "\nfor i in 0..2:\n    context c{i}\n";
         let source =
@@ -534,7 +538,8 @@ fn a_comment_may_follow_the_first_line_of_a_loop() {
         );
     }
     // Not one that ends in the body: the grammar refuses the line.
-    assert!(parse("for i in 0..2: /* two\n  */\n    context c{i}\n").is_err());
+    let (line, column, ..) = refusal("for i in 0..2: /* two\n  */\n    context c{i}\n");
+    assert_eq!((line, column), (1, 1));
 }
 
 #[test]
