@@ -137,7 +137,7 @@ fn closes_on_watermark_not_arrival_sync() {
 //
 // These pinned the arrival-driven windows. Without `.watermark()` a window
 // now files its events by time and closes once the clock of the types that
-// feed it passes its end, after each event.
+// feed it passes its end, before the event that moved it is read.
 
 /// Tumbling+aggregate, one batch: the event at 3 s moves the clock past the
 /// windows before it, which close. The event at 2 s, after it in the same
