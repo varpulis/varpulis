@@ -99,7 +99,7 @@ They take integers and give one. `>>` keeps the sign (`-8 >> 1` is -4).
 `a << b` is `a * 2 ** b`, exact as `*` is: it has no value when a bit
 would pass the top (`3 << 62`, `1 << 63`). A
 shift by a count outside 0 to 63, or an operand that is not an integer,
-has no value.
+has no value ([Where an Integer Is Read](#where-an-integer-is-read)).
 
 ## Assignment Operators
 
@@ -153,6 +153,35 @@ A bound is an integer, or a float within the integers, truncated toward
 zero (`0..2.9` is `[0, 1]`). A range with a bound that has no value, or
 that is not a number, has no value, and a `for` over it runs no pass (see
 [Conditions without a value](syntax.md#conditions-without-a-value)).
+
+## Where an Integer Is Read
+
+A float has no value where an integer is read, 2.0 as well as 2.5:
+
+- as an index, `xs[i]` or `s[i]`, and as the position in `get(xs, i)` and
+  `set(xs, i, v)`;
+- in the bounds of `range(start, end)`, the decimals of `round(x, n)` and the
+  positions of `substring(s, start, end)`;
+- on either side of `&`, `|`, `^`, `<<` and `>>`, and after `~`;
+- as what a `for` counts to, `for i in n:`.
+
+A float that the program writes there is refused when it loads (E062). So are a
+field that it declares `float` and arithmetic on one:
+
+```vpl
+const LAST: int = 2
+
+event Reading:
+    samples: [float]
+    rank: int
+
+stream Picked = Reading
+    .emit(last: samples[LAST], ranked: samples[rank])
+```
+
+`samples[2.0]` is refused, and so are `samples[rank]` and `samples[rank + 1]`
+with `rank: float`: declare such a number `int`, or write `to_int(rank)`. The
+bounds of a slice and of `a..b` take a float, truncated.
 
 ## Lambda Operators
 

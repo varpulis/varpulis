@@ -1,0 +1,14 @@
+# docs/language/operators.md, read on 22/12; expected results from the docs only.
+page: docs/language/operators.md
+
+example: stream Picked = Reading
+says: Where an Integer Is Read: `const LAST: int = 2`, `samples[LAST]` and
+  `samples[rank]`; Collection Operators: "An index of a list or a string is an
+  integer. It counts from 0 at the start, and from -1 at the end".
+events:
+@0s Reading { samples: [1.5, 2.5, 3.5], rank: 0 }
+@1s Reading { samples: [4.5, 5.5, 6.5], rank: -1 }
+expect:
+Picked { last: 3.5, ranked: 1.5 }
+Picked { last: 6.5, ranked: 6.5 }
+losses: none

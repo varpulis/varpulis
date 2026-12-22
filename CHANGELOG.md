@@ -211,6 +211,11 @@ A stream gives its host each event a `.to()` takes, as it is where that
 - A topic that reads a name the event does not hold where the `.to()` stands
   is refused at load (E055): `topic: region` after `.emit(n: n)`. Give the
   field in that `.emit()`.
+- A concatenation joins no field declared `int`, `float` or `bool`, or as a
+  list, a tuple or a map, and no `timestamp`, which is an integer:
+  `topic: "shard-" + shard` with `shard: int` is refused at load (E061). Name
+  the text before the `.to()`, `.emit(shard_text: to_string(shard))`, and join
+  that name.
 - The `topic:` of a `connector` is that of its `.from()`s and of its `.to()`s
   that name none, in `SourceBinding::topic_override` and in
   `SinkBinding::topic`, and strings joined by `+` (`topic: "in." + "eu"`)
@@ -707,6 +712,14 @@ at load, with the line, the construct as written and what is accepted.
   the event holds no field of that name (E055): neither gives a stream a
   value. Declare it `let limit = 5`. On an event from outside that is not
   declared with the field, it is warned about (W055).
+- A float where an integer is read (E062): an index, `xs[2.0]`, the bounds of
+  `range()`, the decimals of `round(x, n)`, the positions of `substring()`,
+  `get()` and `set()`, what a `for` counts to, and the operands of `&`, `|`,
+  `^`, `~`, `<<` and `>>`. It has no value there. A field declared `float`
+  is refused there too, `xs[rank]` with `rank: float`, and so is arithmetic on
+  one, `xs[rank + 1]`: declare it `int`, or write `to_int(rank)`.
+- An event that extends itself, by way of others or not, or more than 32 events
+  one above the other (E021).
 
 ### Fixed: an event is declared with the fields of the one it extends
 

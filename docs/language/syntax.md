@@ -1348,3 +1348,10 @@ match of a sequence, the field `x` of the step `a` is `a_x`. On the match of a
 join, a topic reads a field by its bare name, from the first source that
 carries it: name another source's in a `.select()` before the `.to()`,
 `.select(site: Badge.site)` for `topic: "site." + site`.
+
+Nor does a concatenation join a field that holds no string (E061). Where
+`shard` is declared `int`, `float` or `bool`, or as a list, a tuple or a map,
+`topic: "shard-" + shard` is refused, and so is `topic: "at-" + timestamp`
+everywhere: the time of an event is an integer. A topic calls no function:
+name the text in the operator before the `.to()`,
+`.emit(shard_text: to_string(shard))`, and join that name.

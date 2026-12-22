@@ -4,8 +4,17 @@
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
+use super::{Severity, Validator};
 use crate::ast::{Program, Stmt};
+use crate::span::Span;
 use crate::types::Type;
+
+/// The most events that one extends, one above the other: the engine looks
+/// for the type of a field in each.
+pub(crate) const MOST_EXTENDED: usize = 32;
+
+/// An event that extends more than [`MOST_EXTENDED`], or itself.
+const EXTENDS_WITHOUT_END: &str = "E021";
 
 /// The event types a program declares.
 #[derive(Debug, Default)]
@@ -62,12 +71,12 @@ impl Declared {
         self.places.get(event).map(|place| &self.events[*place])
     }
 
-    /// `event` and the events it extends, the nearest first. Events that
-    /// extend each other in a circle come again, as many times as there are
-    /// events at most.
+    /// `event` and the events it extends, the nearest first, as far up as
+    /// the engine looks. Events that extend each other in a circle come
+    /// again.
     fn lineage<'a>(&'a self, event: Option<&'a Event>) -> impl Iterator<Item = &'a Event> {
         let parent = move |e: &&'a Event| self.get(e.extends.as_deref()?);
-        std::iter::successors(event, parent).take(self.events.len())
+        std::iter::successors(event, parent).take(MOST_EXTENDED + 1)
     }
 
     /// The type `event` is declared with for `field`.
@@ -109,9 +118,32 @@ impl Declared {
     }
 }
 
+/// E021 on the declaration of `event`, when it extends more events than the
+/// engine looks through: one that extends itself, by way of others or not,
+/// extends them again without end.
+pub(super) fn check_extends(v: &mut Validator, event: &str, span: Span) {
+    let declared = Rc::clone(&v.declared);
+    let above = |e: &&Event| declared.get(e.extends.as_deref()?);
+    let mut lineage = std::iter::successors(declared.get(event), above);
+    if lineage.nth(MOST_EXTENDED + 1).is_some() {
+        v.emit_with_hint(
+            Severity::Error,
+            span,
+            EXTENDS_WITHOUT_END,
+            format!(
+                "event '{event}' extends more than {MOST_EXTENDED} events, one above the other"
+            ),
+            format!(
+                "an event extends {MOST_EXTENDED} at most, and never itself: declare the fields \
+                 it needs in the event"
+            ),
+        );
+    }
+}
+
 /// A set of declared event types, a bit for each by its place. The merges
 /// of a chain that adds a type at each hold a set each.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Types(Rc<[u64]>);
 
 impl Types {

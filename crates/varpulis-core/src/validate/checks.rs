@@ -218,6 +218,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
                 super::at_load::check_closure_end(v, program, source, ops, op_spans, span);
                 super::names::check_stream(v, program, source, ops, op_spans, span);
             }
+            Stmt::EventDecl { name, .. } => super::declared::check_extends(v, name, span),
             Stmt::ConnectorDecl {
                 connector_type,
                 params,

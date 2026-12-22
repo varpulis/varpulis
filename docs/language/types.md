@@ -139,7 +139,9 @@ event OrderEvent extends BaseEvent:
 ```
 
 An event has the fields of the one it extends, those of the one above it
-among them, wherever in the program each is declared.
+among them, wherever in the program each is declared. It extends 32 events at
+most, one above the other, and never itself: any other is refused when the
+program loads (E021).
 
 ### What one JSON event may hold
 

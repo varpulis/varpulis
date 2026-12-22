@@ -31,7 +31,7 @@ use crate::span::Span;
 use crate::{arith, Value};
 
 /// An operation on literals that has no value.
-const NO_VALUE: &str = "E062";
+pub(super) const NO_VALUE: &str = "E062";
 /// `is` with anything but `null` on its right.
 const IS_TAKES_NULL: &str = "E063";
 /// `==` or `!=` with `null`.
@@ -70,8 +70,21 @@ fn statement(v: &mut Validator, shapes: &Shapes<'_>, stmt: &Stmt, span: Span) {
             expr(v, cond, at, span);
             block(v, shapes, body);
         }
-        Stmt::For { iter, body, .. } => {
+        Stmt::For { var, iter, body } => {
             expr(v, iter, at, span);
+            if is_float(iter, &|_| false) {
+                let float = args::render(iter);
+                v.emit_with_hint(
+                    Severity::Error,
+                    span,
+                    NO_VALUE,
+                    format!(
+                        "`for {var} in {float}` runs no pass: `{float}` is a float, where a loop \
+                         counts to an integer"
+                    ),
+                    "write an integer, or declare `int` the constant that holds it".to_string(),
+                );
+            }
             block(v, shapes, body);
         }
         Stmt::If {
@@ -234,6 +247,25 @@ const fn is_arithmetic(op: BinOp) -> bool {
             | BinOp::Shl
             | BinOp::Shr
     )
+}
+
+/// Whether the value of `e`, when it has one, is a float: arithmetic on a
+/// float gives one, and `named` says it of a name.
+pub(super) fn is_float(e: &Expr, named: &dyn Fn(&Expr) -> bool) -> bool {
+    use BinOp::{Add, Div, Mod, Mul, Pow, Sub};
+    match e {
+        Expr::Float(_) => true,
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => is_float(expr, named),
+        Expr::Binary {
+            op: Add | Sub | Mul | Div | Mod | Pow,
+            left,
+            right,
+        } => is_float(left, named) || is_float(right, named),
+        e => named(e),
+    }
 }
 
 /// Why `left op right`, two literals, has no value.

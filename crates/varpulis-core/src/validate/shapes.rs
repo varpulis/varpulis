@@ -37,9 +37,15 @@ impl Fields {
     /// The type `field` is declared with, when the event holds no list in
     /// it whichever of its types it has.
     pub(super) fn never_a_list(&self, field: &str) -> Option<&Type> {
+        self.declared_as(field, |ty| !may_be_a_list(ty))
+    }
+
+    /// The type `field` is declared with, when each of the event's types
+    /// declares it with one that `is` looked for.
+    pub(super) fn declared_as(&self, field: &str, is: fn(&Type) -> bool) -> Option<&Type> {
         let mut first = None;
         for ty in self.declared(field) {
-            let ty = ty.filter(|ty| !may_be_a_list(ty))?;
+            let ty = ty.filter(|ty| is(ty))?;
             first.get_or_insert(ty);
         }
         first
@@ -49,6 +55,11 @@ impl Fields {
     /// type a list may have.
     pub(super) fn declares_a_list(&self, field: &str) -> bool {
         self.declared(field).flatten().any(may_be_a_list)
+    }
+
+    /// Whether the event is of the type `event` and no other.
+    fn are_those_of(&self, event: &str) -> bool {
+        matches!(self, Self::Of(declared, types) if declared.one(event).as_ref() == Some(types))
     }
 
     /// Whether one of the event's types is declared with `field`.
@@ -100,6 +111,24 @@ fn may_be_a_list(ty: &Type) -> bool {
         | Type::Null
         | Type::Map(..)
         | Type::Record(_) => false,
+    }
+}
+
+/// Whether no value of type `ty` is a string. JSON writes a timestamp and a
+/// duration as one, and a named type may be an alias of one.
+pub(super) fn is_no_string(ty: &Type) -> bool {
+    use Type::{Array, Bool, Float, Int, Map, Optional, Tuple};
+    match ty {
+        Optional(inner) => is_no_string(inner),
+        ty => matches!(ty, Int | Float | Bool | Array(_) | Tuple(_) | Map(..)),
+    }
+}
+
+/// Whether a value of type `ty` is a float.
+pub(super) fn is_a_float(ty: &Type) -> bool {
+    match ty {
+        Type::Optional(inner) => is_a_float(inner),
+        ty => *ty == Type::Float,
     }
 }
 
@@ -270,6 +299,9 @@ pub(super) struct Shape<'p> {
     /// The branches the `merge()` declares, `stream Big = A .where(...)`:
     /// the name of each, and what it reads, whose name its events keep.
     declared_there: Rc<[(&'p str, &'p str)]>,
+    /// The events of the sources of the `join()` it is a match of, or that a
+    /// stream passed on: `A.x` is the field `x` of the one named `A`.
+    joined: Rc<[Rc<Self>]>,
     /// The steps of the match it is, or that a stream passed on: empty when
     /// it is none.
     pub(super) matched: Rc<[Taken<'p>]>,
@@ -297,6 +329,7 @@ impl<'p> Shape<'p> {
             alias: None,
             branches: Rc::from([]),
             declared_there: Rc::from([]),
+            joined: Rc::from([]),
             matched: Rc::from([]),
             known: true,
             fields: Fields::Unknown,
@@ -439,6 +472,15 @@ impl<'p> Shape<'p> {
     pub(super) fn branch(&self, name: &str) -> Option<&Self> {
         let mut branches = self.branches.iter();
         branches.find(|event| event.is_named(name)).map(|e| &**e)
+    }
+
+    /// The event of the source `name` of the `join()` it is a match of: the
+    /// name `join()` gives it, or the type its stream reads.
+    pub(super) fn of_the_source(&self, name: &str) -> Option<&Self> {
+        let source = |is: &dyn Fn(&Self) -> bool| self.joined.iter().find(|event| is(event));
+        source(&|event| event.is_of_type(name))
+            .or_else(|| source(&|event| event.fields.are_those_of(name)))
+            .map(|event| &**event)
     }
 
     /// Whether it is a match read in the stream whose sequence found it,
@@ -958,7 +1000,7 @@ impl<'p> Shapes<'p> {
                 let event = Rc::make_mut(&mut joined);
                 event.fields = Fields::Unknown;
                 event.names = Names::Open;
-                event.branches = Rc::from([]);
+                event.joined = std::mem::replace(&mut event.branches, Rc::from([]));
                 joined
             }
             StreamSource::Timer(_) => Rc::new(Shape::given(Vec::new(), By::Timer)),
