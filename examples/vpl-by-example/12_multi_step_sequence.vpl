@@ -7,6 +7,7 @@
 #   stream Name = EventA as a
 #       -> EventB where <condition referencing a> as b
 #       -> EventC where <condition referencing a or b> as c
+#       .within(<duration>)
 #       .emit(...)
 #
 # The SASE+ engine efficiently tracks all partial matches concurrently.
@@ -29,6 +30,7 @@ event Purchase:
 stream AccountTakeover = Login as login
     -> PasswordChange where user_id == login.user_id as pwd
     -> Purchase where user_id == login.user_id and amount > 500 as purchase
+    .within(1h)
     .emit(
         alert: "account_takeover",
         user: login.user_id,

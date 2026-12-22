@@ -267,21 +267,18 @@ fn aggregate_without_window() {
 }
 
 // =============================================================================
-// Arithmetic in where (warning)
+// Arithmetic in where
 // =============================================================================
 
 #[test]
-fn arithmetic_in_where_warning() {
+fn arithmetic_in_where() {
     let diags = validate_vpl(
         r"
         stream S = A
             .where(x + 1)
     ",
     );
-    assert!(
-        has_warning(&diags, "W060"),
-        "Arithmetic in where: {diags:?}"
-    );
+    assert!(has_error(&diags, "E060"), "Arithmetic in where: {diags:?}");
 }
 
 // =============================================================================
