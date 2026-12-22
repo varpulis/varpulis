@@ -719,12 +719,12 @@ fn a_stream_that_only_filters_adds_no_float() {
             json!(2),
         ),
         (
-            "event Low:\n    n: float\n",
+            "event Low:\n    n: float\nevent T:\n    n: int\n",
             "stream Low = T\n    .where(n < 10)\n    .select(n: n)\n",
             json!(2.5),
         ),
         (
-            "event Low:\n    n: float\n",
+            "event Low:\n    n: float\nevent T:\n    n: int\n",
             "stream Low = T\n    .where(n < 10)\n    .where(n > 1)\n",
             json!(2.5),
         ),
