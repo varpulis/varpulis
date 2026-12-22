@@ -13,6 +13,8 @@ pub mod evaluator;
 #[cfg(test)]
 mod given_names_tests;
 pub mod graph;
+#[cfg(test)]
+mod idle_writings_tests;
 mod output;
 mod pattern_analyzer;
 mod pipeline;

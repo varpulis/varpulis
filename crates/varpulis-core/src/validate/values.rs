@@ -64,7 +64,6 @@ fn statement(
 ) {
     let span = stmt.span;
     let decided = kinds::decided(v, &stmt.node);
-    let at_of = |reads| At::of(reads).decided(decided);
     match &stmt.node {
         // A statement of the program is computed for no event: what a name
         // of theirs holds is not looked at.
@@ -72,7 +71,12 @@ fn statement(
         | Stmt::ConstDecl { value, .. }
         | Stmt::Assignment { value, .. } => {
             let anywhere = Reads::anywhere();
-            expr(v, value, at_of(&anywhere).using(Use::Given(None)), span);
+            expr(
+                v,
+                value,
+                At::of(&anywhere).decided(decided).using(Use::Given(None)),
+                span,
+            );
         }
         Stmt::FnDecl {
             name, params, body, ..
@@ -90,7 +94,7 @@ fn statement(
         } => {
             let reads = shapes.stream(v, name, source, ops);
             for (e, reads) in &reads.source {
-                let at = at_of(reads);
+                let at = At::of(reads).decided(decided);
                 let place = match (reads, source) {
                     (Reads::Step(step), _) => step.place(),
                     (Reads::Event(_), StreamSource::IdentWithFilterAndAlias { name, .. }) => {
@@ -111,7 +115,7 @@ fn statement(
             }
             for (i, (op, reads)) in ops.iter().zip(&reads.ops).enumerate() {
                 let op_span = op_spans.get(i).copied().unwrap_or(span);
-                let at = at_of(reads);
+                let at = At::of(reads).decided(decided);
                 match op {
                     StreamOp::Select(items) => {
                         for item in items {
@@ -145,12 +149,12 @@ fn statement(
                     }
                     StreamOp::Having(e) => filter(v, e, at, "the `.having()`", op_span),
                     op => {
+                        let of_an_arrow = matches!(op, StreamOp::FollowedBy(_));
+                        let at = if of_an_arrow { at.narrow() } else { at };
                         for e in op.expressions() {
                             match reads {
                                 // The `where` of a `->` or of a `.not()`.
-                                Reads::Step(step) => {
-                                    filter(v, e, at.narrow(), &step.place(), op_span);
-                                }
+                                Reads::Step(step) => filter(v, e, at, &step.place(), op_span),
                                 _ => expr(v, e, at, op_span),
                             }
                         }
@@ -186,17 +190,17 @@ fn statement(
         } => {
             for (e, reads) in &shapes.pattern(pattern) {
                 if let Reads::Step(step) = reads {
-                    filter(v, e, at_of(reads), &step.place(), span);
+                    filter(v, e, At::of(reads).decided(decided), &step.place(), span);
                 }
             }
             for item in pattern.items() {
                 if let Some(trend) = &item.monotonic {
                     let event = Reads::Event(shapes.event(&item.event_type));
-                    given::check_field(v, trend.field(), at_of(&event), span);
+                    given::check_field(v, trend.field(), At::of(&event).decided(decided), span);
                 }
             }
             for e in within.iter().chain(partition_by.iter()) {
-                expr(v, e, at_of(&Reads::AtLoad), span);
+                expr(v, e, At::of(&Reads::AtLoad).decided(decided), span);
             }
         }
         Stmt::ConnectorDecl { .. }

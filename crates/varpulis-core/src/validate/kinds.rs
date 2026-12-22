@@ -26,10 +26,9 @@
 //! that holds such a test ([`decided`]), the filters alone are judged.
 
 use super::args::{self, render};
-use super::builtins;
 use super::calls::{values_given, At, Mode, Use};
 use super::values::NO_VALUE;
-use super::{Severity, Validator};
+use super::{builtins, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, Stmt, StreamOp, UnaryOp};
 use crate::span::{Span, Spanned};
 use crate::types::Type;
@@ -337,15 +336,7 @@ pub(super) fn operands(v: &mut Validator, e: &Expr, op: BinOp, at: At<'_, '_>, s
     if of_a_chain || !at.judged() {
         return;
     }
-    let mut chain = Vec::new();
-    flatten(e, op, &mut chain);
-    let within = at.within(v, e, false);
-    let idle = chain
-        .iter()
-        .map(|operand| of(v, operand, within))
-        .enumerate()
-        .find(|(i, kinds)| tests_nothing(chain[*i], *kinds));
-    let Some((idle, kinds)) = idle else {
+    let Some((chain, idle, kinds)) = idle_operand(v, e, op, at) else {
         return;
     };
     let hint = match meant(e, op, &chain, idle, at) {
@@ -354,6 +345,25 @@ pub(super) fn operands(v: &mut Validator, e: &Expr, op: BinOp, at: At<'_, '_>, s
     };
     let so = format!("`{}` reads it as false", op.as_str());
     no_truth(v, chain[idle], kinds, so, hint, span);
+}
+
+/// The operands of the chain of `op` that `e` is, with the place of the first
+/// that is never true nor false and what it can be.
+fn idle_operand<'e>(
+    v: &Validator,
+    e: &'e Expr,
+    op: BinOp,
+    at: At<'_, '_>,
+) -> Option<(Vec<&'e Expr>, usize, Kinds)> {
+    let mut chain = Vec::new();
+    flatten(e, op, &mut chain);
+    let within = at.within(v, e, false);
+    let mut kinds = chain.iter().map(|operand| of(v, operand, within));
+    let (idle, kinds) = kinds
+        .by_ref()
+        .enumerate()
+        .find(|(i, kinds)| tests_nothing(chain[*i], *kinds))?;
+    Some((chain, idle, kinds))
 }
 
 /// The operands of the chain of `op` that `e` is.
@@ -499,7 +509,7 @@ fn meant(whole: &Expr, op: BinOp, chain: &[&Expr], idle: usize, at: At<'_, '_>) 
     let Some((Expr::Binary { op, left, right }, _)) = at.held else {
         return None;
     };
-    if !ends || !std::ptr::eq(&**right, whole) {
+    if !ends || !std::ptr::eq(right.as_ref(), whole) {
         return None;
     }
     match op {
@@ -560,11 +570,14 @@ pub(super) fn operation(
         return;
     }
     let (on_left, on_right) = (of(v, left, within), of(v, right, within));
-    // A field declared a number is one beside a duration, which no event of
-    // the outside carries.
+    // A field declared a number is one beside a duration: no event of the
+    // outside carries a duration, and one of the program may.
     let beside = |e: &Expr, kinds: Kinds, other: Kinds| {
-        let numbers = |ty: &Type| is_a(ty, &[Type::Int, Type::Float]);
-        if other == Kinds::DURATION && within.declared_as(v, e, &numbers) {
+        let a_number = |ty: &Type| is_a(ty, &[Type::Int, Type::Float]);
+        let declared = within.field(v, e).is_some_and(|(event, field)| {
+            !event.made_here && event.fields.declared_as(field, &a_number)
+        });
+        if other == Kinds::DURATION && declared {
             Kinds::NUMBER
         } else {
             kinds
@@ -578,8 +591,15 @@ pub(super) fn operation(
     } else {
         !of_operation(op, on_left, on_right).is_never()
     };
-    // What never has a value is refused itself.
-    if fits || on_left.is_never() || on_right.is_never() {
+    // What never has a value is refused itself, and so is `"ann" or "bob"`.
+    let refused = |e: &Expr, kinds: Kinds| match e {
+        Expr::Binary {
+            op: op @ (BinOp::And | BinOp::Or),
+            ..
+        } => idle_operand(v, e, *op, within).is_some(),
+        _ => kinds.is_never(),
+    };
+    if fits || refused(left, on_left) || refused(right, on_right) {
         return;
     }
     let known: Vec<_> = [(left, on_left), (right, on_right)]

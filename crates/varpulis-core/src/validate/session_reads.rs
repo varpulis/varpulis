@@ -549,11 +549,15 @@ impl<'a> Compiled<'a> {
         });
         match written {
             Some(mode) => !matches!(mode, EmissionMode::Each),
-            None => self
-                .closures()
-                .into_iter()
-                .any(|closure| self.is_trend(closure)),
+            None => self.has_a_trend(),
         }
+    }
+
+    /// Whether one of its closures is a trend ([`Self::is_trend`]).
+    pub(super) fn has_a_trend(&self) -> bool {
+        self.closures()
+            .into_iter()
+            .any(|closure| self.is_trend(closure))
     }
 
     /// The closures that may be trends. A sequence written in a stream has

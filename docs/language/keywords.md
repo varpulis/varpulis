@@ -18,7 +18,7 @@ set aside and not implemented at all.
 | `const` | Declares a global constant |
 | `fn` | Declares a function |
 | `context` | Declares an execution context. Refused by the shipped engine (E101): one program runs on one thread |
-| `config` | Configuration block |
+| `config` | Configuration block. Deprecated: no stream and no connector reads it (W106) |
 
 ## Control Flow
 

@@ -1121,7 +1121,6 @@ mod tests {
         for one in [
             "    .window(1)\n",
             "    .window(1, sliding: 1)\n",
-            "    .window(1, sliding: 2)\n",
             "    .partition_by(u)\n    .window(1)\n",
         ] {
             for (emit, w) in [("", "Visits"), ("    .emit as Hit(u: u, x: x)\n", "Hit")] {
@@ -1149,7 +1148,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(loaded, 4 * 2 * 6 * 8 + 4 * 3);
+        assert_eq!(loaded, 3 * 2 * 6 * 8 + 3 * 3);
     }
 
     /// The engine's own guards, behind the validator, which refuses each

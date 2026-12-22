@@ -327,7 +327,9 @@ impl Results {
             let (source, ops) = streams[name];
             if seen.insert(name) {
                 let reads = sources(source).into_iter();
-                path.extend(reads.filter(|read| streams.contains_key(read) && !seen.contains(read)));
+                path.extend(
+                    reads.filter(|read| streams.contains_key(read) && !seen.contains(read)),
+                );
                 continue;
             }
             path.pop();

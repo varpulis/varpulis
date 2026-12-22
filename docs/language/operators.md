@@ -41,6 +41,9 @@ naming it. The check reads the operators, not the calls: `pow(2, 70)` and
 `abs(-9223372036854775807 - 1)` load, and have no value on any event. On a
 field an operation has no value on the events where it has none, as any
 expression (see [Conditions without a value](syntax.md#conditions-without-a-value)).
+Nor does it have one between two kinds of value it does not take, a number and
+a duration for `<`: that is refused as well where the program says what the two
+are (see [What a condition is](syntax.md#what-a-condition-is)).
 
 ## Comparison Operators
 
@@ -83,6 +86,9 @@ dropped the event. Write `y is null` and `y is not null`.
 | `and` | Logical AND | `a and b` |
 | `or` | Logical OR | `a or b` |
 | `not` | Logical NOT | `not a` |
+
+Each operand is a condition: `status == "failed" or "denied"` is refused
+(E060), and `status in ["failed", "denied"]` is what it means.
 
 ## Bitwise Operators
 

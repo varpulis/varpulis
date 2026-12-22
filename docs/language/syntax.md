@@ -113,7 +113,25 @@ stream reads the event's field of that name instead. Nor is a `let` whose
 value is computed when the program loads, `let limit = to_int("5")`. The name
 of either is refused where the event [holds no such
 field](#the-names-an-event-holds) (E055), and warned about on an event from
-outside that is not declared with one (W055).
+outside that is not declared with one (W055), and in a function (W055), which
+keeps nothing from a call to the next.
+
+A name says one thing. Two `let`, `const` or `var` of one name at the top
+level are refused (E018), unless they are the same line twice. So is a name
+read where a result has the name of a constant:
+
+```vpl
+const highest = 100
+
+stream Sums = Sale
+    .window(5)
+    .aggregate(total: sum(amount))
+    .where(total > highest)
+    .emit(total: total)
+```
+
+Were the constant named `total`, the `total` of the `.where()` would say
+either of the two: rename one of them.
 
 A function's body, the branches of a `merge(...)` and every operator read
 it too: they read a field of that name before, which had no value. A
@@ -158,6 +176,46 @@ stream FilteredTrades = Trades
     .where(price > 1000 and volume > 100)
     .where(exchange == "NYSE" or exchange == "NASDAQ")
 ```
+
+### What a condition is
+
+A condition is true or false: a comparison, a call that gives one
+(`contains(name, "x")`), a field that holds one, or several of them joined by
+`and`, `or` and `not`. A program that writes something else for one is refused
+when it loads (E060), with what to write:
+
+| In place of | Write |
+|---|---|
+| `status == "failed" or "denied"` | `status in ["failed", "denied"]` |
+| `.where(len(tags))` | `.where(len(tags) > 0)` |
+| `user or "unknown"` | `coalesce(user, "unknown")` |
+| `.where(x => x > 5)` | `.where(x > 5)` |
+
+This holds wherever a condition is written: a `.where()`, a `.having()`, the
+`where` of a source, of a step and of a `.not()`, an `if`, an `elif`, a
+`while`, and the lambda of a `.filter()` or a `.pattern()`.
+
+An operation on two values it does not take has a value on no event, and is
+refused too (E062):
+
+| In place of | Write |
+|---|---|
+| `b.timestamp - a.timestamp <= 5s` | `b.timestamp - a.timestamp <= 5000` |
+| `(x > 1) & (y > 2)` | `x > 1 and y > 2` |
+| `(1 < x) < 10` | `1 < x and x < 10` |
+| `port in 1..1024` | `port in (1..1024)` |
+| `sum(x > 7)` | `sum(if x > 7 then 1 else 0)` |
+
+A field may hold a value of any kind, and so may what a function of the
+program gives: nothing is refused for those. A name that an `.aggregate()`, a
+`.select()` or an `.emit()` gives is what its expression gives, a number for
+`n: count()`. What a constant decides is not judged:
+`LIMIT == "none" or n * 2 > LIMIT` loads with a `LIMIT` of `"none"`.
+
+`varpulis check` warns about a field alone as a condition, `.where(active)`,
+unless its event declares it `bool` (W061), and about `not` of a number or a
+string (W060): `not len(tags)` is true on the events without `tags`, and has
+no value on the others.
 
 ### Conditions without a value
 
@@ -463,6 +521,9 @@ stream Slow = Request as req
     .emit(id: req.id, ms: resp.timestamp - req.timestamp)
 ```
 
+A difference of two times is a number of milliseconds too: one compared with a
+duration, `<= 2s`, is refused (E062), and `<= 2000` is what it means.
+
 An event gets its time from the first of these fields that holds one in
 an accepted form, and in no other form:
 
@@ -663,7 +724,13 @@ declares. So are those of a stream whose name an `event` declares too:
 declare it when events of that name also come from outside. Those of a type
 that a function emits (`emit Note(...)`) and no `event` declares may come
 from outside as well, so a name that no function gives it loads, and
-`varpulis check` warns about it (W055).
+`varpulis check` warns about it (W055). It warns in the same way about a field
+that `event Alert` declares and that an `.emit as Alert(...)` of the program
+leaves out, where a stream reads it: give it there, or declare that it may be
+missing, `score: float?`.
+
+`true`, `false` and `null` are written so. `True`, `None` and `NULL` are names
+of fields, and refused unless an event declares one (E055).
 
 ### Stream with Projection
 
@@ -827,6 +894,30 @@ budget is cut the same way (see
 [What an evaluation may spend](#what-an-evaluation-may-spend)).
 WebAssembly has the lower limit because its frames also run on the
 JavaScript engine's stack, which wasm code cannot grow.
+
+### What a function's statement does
+
+A call gives a value and changes none of its arguments: `push(out, x)` gives a
+new list, and leaves `out` as it is. Give it a name to keep it:
+
+```vpl
+fn above(values: [float], limit: float) -> [float]:
+    var out = []
+    for x in values:
+        if x > limit:
+            out := push(out, x)
+    return out
+
+stream Peaks = Reading
+    .emit(peaks: above(values, 100.0))
+```
+
+The last statement of a body gives the call its value, as a `return` does, and
+so does the last of each branch of an `if` that ends the body. A call or an
+operation before them whose value nothing reads is refused (E019), `out.push(x)`
+above among them, unless it calls a function that emits. So are a `stream`, an
+`event` or another declaration in a body, where nothing reads it, and a `break`
+or a `continue` outside a loop. Two parameters of one name are refused (E018).
 
 ### A lambda's block
 
@@ -1164,7 +1255,7 @@ stream FraudAlert = Transaction
 The engine opens no connection: it gives these declarations to its host,
 which subscribes and publishes. See [Connectors](connectors.md) for the types,
 their parameters, and what the host reads. The `config mqtt { }` block is
-deprecated, and names no connector.
+deprecated, and names no connector: `varpulis check` warns about it (W106).
 
 ## External Enrichment
 

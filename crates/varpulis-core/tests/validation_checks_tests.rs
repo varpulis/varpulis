@@ -1230,25 +1230,22 @@ fn e034_emit_as_declared_event_no_error() {
 }
 
 // =============================================================================
-// W060: Arithmetic expression in boolean context
+// W060: `not` of a value that is neither true nor false
 // =============================================================================
 
 #[test]
-fn w060_arithmetic_in_where() {
-    let diags = validate_vpl("stream S = A\n    .where(x + 1)");
+fn w060_not_of_a_length() {
+    let diags = validate_vpl("stream S = A\n    .where(not len(xs))");
     assert!(has_warning(&diags, "W060"), "Expected W060: {diags:?}");
+    assert!(!has_code(&diags, "E060"), "Should have no E060: {diags:?}");
 }
 
 #[test]
-fn w060_multiplication_in_where() {
-    let diags = validate_vpl("stream S = A\n    .where(x * 2)");
-    assert!(has_warning(&diags, "W060"), "Expected W060: {diags:?}");
-}
-
-#[test]
-fn w060_subtraction_in_where() {
-    let diags = validate_vpl("stream S = A\n    .where(x - 1)");
-    assert!(has_warning(&diags, "W060"), "Expected W060: {diags:?}");
+fn e060_arithmetic_in_where() {
+    for condition in ["x + 1", "x * 2", "x - 1", "-x"] {
+        let diags = validate_vpl(&format!("stream S = A\n    .where({condition})"));
+        assert!(has_error(&diags, "E060"), "Expected E060: {diags:?}");
+    }
 }
 
 // =============================================================================
@@ -1675,7 +1672,7 @@ qos | null | `qos: null`: a parameter cannot hold null
 qos | NOPE | `qos: NOPE`: the constant `NOPE` is not a literal a parameter can hold
 tags | ["a", null] | `tags: ["a", null]`: a parameter cannot hold null
 tags | ["a", AT] | `tags: ["a", AT]`: the constant `AT` is not a literal a parameter can hold
-url | "https://h/" + SITE | `url: "https://h/" + SITE`: the constant `SITE` is not a literal a parameter can hold
+base | "https://h/" + SITE | `base: "https://h/" + SITE`: the constant `SITE` is not a literal a parameter can hold
 "#;
 
 /// A topic that is the topic of no event, a null, and a constant that is no
@@ -3436,7 +3433,6 @@ fn a_count_window_of_one_event_is_read_by_every_stream() {
     for window in [
         "    .window(1)\n",
         "    .window(1, sliding: 1)\n",
-        "    .window(1, sliding: 2)\n",
         "    .partition_by(u)\n    .window(1)\n",
         "    .partition_by(u)\n    .window(1, sliding: 1)\n",
     ] {
@@ -3459,7 +3455,7 @@ fn a_count_window_of_one_event_is_read_by_every_stream() {
             }
         }
     }
-    assert_eq!(read, 5 * 2 * 11);
+    assert_eq!(read, 4 * 2 * 11);
 }
 
 /// A stream that reads its own events is refused as a circle (E042), and

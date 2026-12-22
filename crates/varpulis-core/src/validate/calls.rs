@@ -98,7 +98,7 @@ pub(super) struct At<'a, 'p> {
     /// ([`Check::read_two_ways`]).
     operand: bool,
     /// The grammar reads no list there, and no `if`: the `where` of a source
-    /// and that of a `->` or of a `.not()`.
+    /// and that of a `->`.
     pub(super) narrow: bool,
     /// The constants of the program decide a condition of the statement
     /// ([`super::kinds::decided`]).
@@ -377,7 +377,7 @@ impl<'a, 'p> At<'a, 'p> {
     }
 
     /// What `name` stands for: `field` when one of its fields is read.
-    fn names(self, name: &str, field: bool) -> Names<'a, 'p> {
+    fn stands_for(self, name: &str, field: bool) -> Names<'a, 'p> {
         let Some(event) = self.event() else {
             return Names::Unknown;
         };
@@ -418,7 +418,7 @@ impl<'a, 'p> At<'a, 'p> {
         let Expr::Ident(alias) = element_of(v, e).unwrap_or(e) else {
             return None;
         };
-        match self.names(alias, true) {
+        match self.stands_for(alias, true) {
             Names::Match(step) | Names::Step(step) => Some((alias, step)),
             Names::RefusedElsewhere | Names::Event | Names::None | Names::Unknown => None,
         }
@@ -428,7 +428,7 @@ impl<'a, 'p> At<'a, 'p> {
     /// `b[0].x`.
     pub(super) fn field<'e>(self, v: &Validator, e: &'e Expr) -> Option<(&'a Shape<'p>, &'e str)> {
         match e {
-            Expr::Ident(name) if !self.binds(name) => match self.names(name, false) {
+            Expr::Ident(name) if !self.binds(name) => match self.stands_for(name, false) {
                 Names::None | Names::Unknown => Some((self.event()?, name)),
                 _ => None,
             },
@@ -440,7 +440,7 @@ impl<'a, 'p> At<'a, 'p> {
                     return (!refused).then_some((&*step.event, member));
                 }
                 match expr.as_ref() {
-                    Expr::Ident(name) if matches!(self.names(name, true), Names::Event) => {
+                    Expr::Ident(name) if matches!(self.stands_for(name, true), Names::Event) => {
                         Some((self.event()?, member))
                     }
                     _ => None,
@@ -657,7 +657,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
     }
 
     fn names(&self, name: &str, field: bool) -> Names<'a, 'p> {
-        self.at.names(name, field)
+        self.at.stands_for(name, field)
     }
 
     fn event_of_a_step<'e>(&self, e: &'e Expr) -> Option<(&'e str, &'a Taken<'p>)> {

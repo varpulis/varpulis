@@ -38,7 +38,6 @@ Temporal patterns detect progressive performance decline:
 
 ```varpulis
 stream CompressorDegradation = HVACMetrics
-    .partition_by(unit_id)
     .where(avg_pressure > 14.0 and avg_power > 3.0)
     .emit(
         alert_type: "COMPRESSOR_DEGRADATION",

@@ -709,12 +709,43 @@ mod tests {
             op: UnaryOp::Not,
             expr: Box::new(e),
         };
+        let range = |start: Expr, end: Expr, inclusive: bool| Expr::Range {
+            start: Box::new(start),
+            end: Box::new(end),
+            inclusive,
+        };
+        let lambda = |params: &[&str], body: Expr| Expr::Lambda {
+            params: params.iter().map(ToString::to_string).collect(),
+            body: Box::new(body),
+        };
         let cases = [
             (Expr::Float(1e200), "1.0e200"),
             (Expr::Float(-1e200), "-1.0e200"),
             (Expr::Float(1.5e-7), "1.5e-7"),
             (Expr::Float(0.1), "0.1"),
             (Expr::Float(100.0), "100.0"),
+            (
+                range(
+                    Expr::Int(1),
+                    bin(BinOp::Add, name("n"), Expr::Int(1)),
+                    false,
+                ),
+                "1..n + 1",
+            ),
+            (
+                bin(
+                    BinOp::In,
+                    name("x"),
+                    range(Expr::Int(1), Expr::Int(5), true),
+                ),
+                "x in (1..=5)",
+            ),
+            (
+                lambda(&["e"], bin(BinOp::Gt, name("e"), Expr::Int(5))),
+                "e => e > 5",
+            ),
+            (lambda(&["a", "b"], name("a")), "(a, b) => a"),
+            (not(lambda(&["e"], name("e"))), "not (e => e)"),
             (
                 bin(BinOp::Mul, Expr::Float(1e200), Expr::Float(1e200)),
                 "1.0e200 * 1.0e200",

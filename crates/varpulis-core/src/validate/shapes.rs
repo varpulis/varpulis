@@ -297,6 +297,9 @@ pub(super) struct Shape<'p> {
     /// The fields its type declares and an `.emit as T(...)` of the program
     /// leaves out, each with the stream of the first that does.
     left_out: Rc<BTreeMap<String, &'p str>>,
+    /// The program gives events of its type too, by an `.emit as T(...)` or
+    /// a function: a field may hold what its type does not say.
+    pub(super) made_here: bool,
     /// The steps of the match it is, or that a stream passed on: empty when
     /// it is none.
     pub(super) matched: Rc<[Taken<'p>]>,
@@ -326,6 +329,7 @@ impl<'p> Shape<'p> {
             declared_there: Rc::from([]),
             joined: Rc::from([]),
             left_out: Rc::default(),
+            made_here: false,
             matched: Rc::from([]),
             known: true,
             fields: Fields::Unknown,
@@ -714,6 +718,7 @@ impl<'p> Shapes<'p> {
             else {
                 continue;
             };
+            let left_out = self.left_out.entry(event_type).or_default();
             // With no field, the event before it.
             if fields.is_empty() {
                 continue;
@@ -722,7 +727,7 @@ impl<'p> Shapes<'p> {
             let own = ["timestamp", "event_type"];
             let given = fields.iter().map(|field| &*field.name).chain(own);
             let given: BTreeSet<&str> = given.collect();
-            let left_out = Rc::make_mut(self.left_out.entry(event_type).or_default());
+            let left_out = Rc::make_mut(left_out);
             for field in self.declared.required(event_type) {
                 if !given.contains(field) {
                     left_out.entry(field.to_string()).or_insert(name);
@@ -742,6 +747,7 @@ impl<'p> Shapes<'p> {
                 itself: vec![name],
                 fields: Fields::Of(Rc::clone(&self.declared), types),
                 left_out: self.left_out.get(name).cloned().unwrap_or_default(),
+                made_here: self.left_out.contains_key(name) || self.emitted.contains_key(name),
                 ..(*Shape::made()).clone()
             }),
             (None, None) => Rc::new(Shape {
@@ -770,6 +776,7 @@ impl<'p> Shapes<'p> {
             Shape {
                 fields: Fields::of_any(events.iter().map(|e| e.fields.clone())),
                 names: Names::of_any(&events),
+                made_here: events.iter().any(|event| event.made_here),
                 ..(*Shape::made()).clone()
             }
         };

@@ -144,7 +144,7 @@ fn a_method_is_a_built_in_or_takes_a_lambda() {
     for (call, shown) in [
         ("xs.filter(v > 1)", "`xs.filter(v > 1)`"),
         ("xs.filter()", "`xs.filter()`"),
-        ("xs.map(e => e, 2)", "`xs.map(..., 2)`"),
+        ("xs.map(e => e, 2)", "`xs.map(e => e, 2)`"),
     ] {
         let says = [shown, "takes one lambda", "for each element of the list"];
         check_refused(&on_a(call), "4:5", "E051", &says);
@@ -1023,7 +1023,7 @@ fn a_method_of_the_sources_alias_is_called_on_nothing() {
     check_refused(&on("a.len()"), "2:5", "E053", &[hint]);
     check_gives(&on("a.xs.len()"), &json!(5.0));
     let list = "stream S = A as xs\n    .emit(x: xs.map(e => e + 1))\n";
-    let hint = "for a field named `xs`, write `xs.xs.map(...)`";
+    let hint = "for a field named `xs`, write `xs.xs.map(e => e + 1)`";
     check_refused(list, "2:5", "E053", &[hint]);
     check_gives(&list.replace("xs.map", "xs.xs.map"), &json!([2, 3, 4]));
     check_refused(

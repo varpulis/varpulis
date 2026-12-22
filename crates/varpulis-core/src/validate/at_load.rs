@@ -538,7 +538,8 @@ fn takes_several(expr: &SasePatternExpr) -> bool {
 
 /// W045 on a `pattern` with no bound in time. A start waits for its next step
 /// as long as the engine runs, and the engine holds so many: past that number,
-/// the program sees no new start.
+/// the program sees no new start. A trend is held once per group, whatever the
+/// events that start it.
 fn no_bound(
     v: &mut Validator,
     pattern: &Compiled<'_>,
@@ -559,7 +560,7 @@ fn no_bound(
             format!("add `within 5m` to `pattern {name} = ...`"),
         ),
     };
-    if !several {
+    if !several || pattern.has_a_trend() {
         return;
     }
     let last_arrow = ops
@@ -1247,11 +1248,10 @@ fn window(v: &mut Validator, w: &WindowArgs, on_join: bool, span: Span) {
             .map(|slide| (slide, args::literal(slide)))
         {
             None => {}
-            Some((slide, Some(Expr::Int(n)))) if n > 0 => {
-                if n > size && size > 0 {
-                    slides_past(v, w, slide, span);
-                }
+            Some((slide, Some(Expr::Int(n)))) if n > size && size > 0 => {
+                slides_past(v, w, slide, span);
             }
+            Some((_, Some(Expr::Int(n)))) if n > 0 => {}
             Some((slide, _)) => {
                 v.emit_with_hint(
                     Severity::Error,

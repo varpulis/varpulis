@@ -318,7 +318,8 @@ stream Name = EventType
 - `<size>`: Window size (e.g., `5m`)
 - `<slide>`: Slide interval (e.g., `1m`), at most `<size>`: a longer slide
   would leave the events between two windows out of every one, and is
-  refused when the program loads (E013)
+  refused when the program loads (E013). So is one so short that an event
+  is in more than 100,000 windows (`.window(1h, sliding: 1ms)`)
 
 **Behavior:**
 - The first window opens at the time of the earliest event and lasts
@@ -426,7 +427,7 @@ stream Name = EventType
 
 **Parameters:**
 - `<size>`: Window size in events
-- `<slide>`: Slide size in events
+- `<slide>`: Slide size in events, at most `<size>` (E013)
 
 **Behavior:**
 - Takes its events one at a time, as a count window does: each result is of
