@@ -364,11 +364,8 @@ fn check_own_field(v: &mut Validator, alias: &str, member: &str, event: &Shape<'
         return;
     }
     let read = format!("{alias}.{member}");
-    let given_as = format!("{alias}_{member}");
     let mut hint = if event.step(alias).is_some() {
         through(alias, member, event)
-    } else if event.carries(&given_as) {
-        format!("write `{given_as}`")
     } else {
         how_to_read(&read, None, member, event, given)
     };
@@ -414,7 +411,7 @@ fn check_member(v: &mut Validator, object: &str, member: &str, at: At<'_, '_>, s
         Names::Given(_) => event.gives(name),
         Names::Open => event.holds(name),
     };
-    if held(&read) || held(&format!("{object}_{member}")) {
+    if held(&read) {
         return;
     }
     // The name of a branch of a merge stands for the events that come from
@@ -599,8 +596,13 @@ fn how_to_read(
     if !event.matched.is_empty() {
         return match object {
             Some(object) => through(object, field, event),
-            None => of_a_step(read, &event.matched),
+            None => of_a_step(read, event),
         };
+    }
+    // `b.x`, which the operator gives as `b_x`.
+    let one_name = read.replace('.', "_");
+    if member.is_some() && event.holds(&one_name) {
+        return format!("write `{one_name}`");
     }
     // `A.n` of the event before the operator, which gives `n`.
     if let Some(member) = member.filter(|member| object.is_none() && event.gives(member)) {
@@ -757,6 +759,22 @@ fn near_name_of_a_match(name: &str) -> Option<String> {
         .or_else(|| suggest(name, &OF_A_MATCH))
 }
 
+/// How to read what `name`, `_count_b`, looks like: the events of the step
+/// `b`, or their number, which are no field of the match.
+fn of_its_events(name: &str, event: &Shape<'_>) -> Option<String> {
+    const READ_BY: [(&str, &str); 4] = [
+        ("_count_", "count"),
+        ("_first_", "first"),
+        ("_last_", "last"),
+        ("_events_", "collect"),
+    ];
+    READ_BY.iter().find_map(|(prefix, function)| {
+        let step = name.strip_prefix(prefix)?;
+        event.step(step)?;
+        Some(format!("write `{function}({step})`"))
+    })
+}
+
 /// How to read the field `field` of the match `object`: it holds those of
 /// its steps under their aliases.
 fn through(object: &str, field: &str, event: &Shape<'_>) -> String {
@@ -777,9 +795,13 @@ fn through(object: &str, field: &str, event: &Shape<'_>) -> String {
     }
 }
 
-/// How to read a step's field, for `read`: a bare name, `B.x` with `B` the
-/// type of a step's event, or `q.x` with no step `q`.
-fn of_a_step(read: &str, steps: &[Taken<'_>]) -> String {
+/// How to read a step's field on the match `event`, for `read`: a bare name,
+/// `B.x` with `B` the type of a step's event, or `q.x` with no step `q`.
+fn of_a_step(read: &str, event: &Shape<'_>) -> String {
+    if let Some(hint) = of_its_events(read, event) {
+        return hint;
+    }
+    let steps = &event.matched;
     let (of, field) = read.rsplit_once('.').unwrap_or(("", read));
     if let Some(near) = near_name_of_a_match(read) {
         return format!("did you mean `{near}`?");
