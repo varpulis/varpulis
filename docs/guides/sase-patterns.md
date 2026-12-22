@@ -736,7 +736,7 @@ at a time (one per key under `.partition_by()`), and the next one starts
 there even while the last stays open for events that come late, under a
 `.watermark()` or while another type the pattern waits for lags. An `A`
 that comes late, stamped before the open run's first event, starts a run
-of its own.
+of its own, and an `A` that both cover goes into both.
 
 ### Compound Predicates
 
