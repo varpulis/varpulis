@@ -871,6 +871,33 @@ stream Alert = Alone.emit(n: b.n)
     }
 }
 
+/// A wait of no length is over once the acks are past its start: an ack of
+/// the same instant still cancels it, and one behind an ack already read is
+/// over as it starts, in the call of its order.
+#[test]
+fn a_wait_of_no_length_ends_once_the_acks_are_past_its_start() {
+    let rule = format!(
+        "{ORDERS}
+pattern Unacked = Order as o -> NOT Ack where id == o.id within 0s
+
+stream Alert = Unacked.emit(id: o.id)
+"
+    );
+    let input = [
+        ("Order", 1.0, "id:o1"),
+        ("Ack", 1.0, "id:o1 ok:true"),
+        ("Order", 2.0, "id:o2"),
+        ("Ack", 5.0, "id:o9 ok:true"),
+        ("Order", 5.0, "id:o3"),
+        ("Order", 4.0, "id:o4"),
+        ("Ack", 6.0, "id:o9 ok:true"),
+    ];
+    assert_eq!(
+        given(&rule, &input, &["Alert"]),
+        ["5: Alert o2 @2", "4: Alert o4 @4", "6: Alert o3 @5"]
+    );
+}
+
 /// One type feeds a stream that closes on the clock and a wait, and rules
 /// below read both. The login at 90 s ends the two: the rules read what
 /// `Load` gives first, dated before the deadline of the wait, wherever the

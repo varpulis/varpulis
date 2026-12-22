@@ -14,13 +14,11 @@
 //! follows the event then ([`Engine::made_due`]):
 //!
 //! - a wait it starts with a deadline they have passed: an event behind the
-//!   latest clock by the `within`, or more;
+//!   latest clock by more than the `within`;
 //! - a window that a wait held back, once the event cancels the wait: the
 //!   clock of a wait stands still until each type that can cancel it has
 //!   been read, and the window's goes on without them. Once they are read,
-//!   no wait left open is due before the clock of a window it holds back;
-//! - anything, below a count window whose events go on, which come before
-//!   the event that filled it.
+//!   no wait left open is due before the clock of a window it holds back.
 //!
 //! It opens no window that the clocks have passed: it comes late for one.
 //!
@@ -36,7 +34,7 @@
 //! - a pattern's match that an event completes: the latest of that event's
 //!   time and its events' times;
 //! - a pattern's match that time completes: its deadline, which the gate
-//!   waits for, so a pass follows the event whose clock passes it;
+//!   waits for, so a pass goes before the event whose clock passes it;
 //! - a join's pair: the time of the later of its two events;
 //! - `.select()`, `.emit()`, `.emit as`: the time of the event they take;
 //! - `.score()`: a copy of the event it takes, with the fields it adds;
@@ -50,10 +48,10 @@
 //! pass on the events they take, and what lateness sends to a side output
 //! goes to the output alone. A count window whose events go on without an
 //! `.aggregate()` gives each at its own time, before the event that filled
-//! it: a pass goes before every event and follows it then
-//! ([`GateShape::every_event`]). A timer's event is an input event, which
-//! its host fires at its deadline; the timers due together come in one
-//! batch, in time order.
+//! it: a pass goes before every event then ([`GateShape::every_event`]),
+//! and no stream that closes on the clock reads one, since the load refuses
+//! it (E017). A timer's event is an input event, which its host fires at its
+//! deadline; the timers due together come in one batch, in time order.
 //!
 //! # What a pass left out leaves behind
 //!
@@ -102,8 +100,7 @@ use crate::window::EventTimeWindow;
 /// types have been read.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct GateShape {
-    /// A pass goes before every event and follows it: what an event opens
-    /// can close at once.
+    /// A pass goes before every event of a batch, and none is left out.
     every_event: bool,
     /// As [`CloseGate::span`].
     span: Option<Duration>,
@@ -128,7 +125,7 @@ impl GateShape {
     /// Whether anything can follow an event: what it made due itself
     /// ([`Engine::made_due`]), or the clock of a session window per key.
     pub(super) fn follows(&self) -> bool {
-        self.every_event || self.holds || self.sessions || self.starts.is_some()
+        self.holds || self.sessions || self.starts.is_some()
     }
 }
 
@@ -284,7 +281,7 @@ impl Engine {
             let latest = latest.or_else(|| self.latest_clock());
             latest.is_some_and(|latest| before(latest, by) > at)
         };
-        shape.every_event || shape.holds || shape.starts.is_some_and(behind)
+        shape.holds || shape.starts.is_some_and(behind)
     }
 
     /// The types feeding a stream's clock that have no clock yet: each type
@@ -386,9 +383,9 @@ impl Engine {
         shape
     }
 
-    /// A pass goes before every event, and follows it, when what the event
-    /// opens can close at once, or when a pass left out can change more than
-    /// the clock a window or pattern judges later events by:
+    /// A pass goes before every event when what an event opens can close as
+    /// soon as a clock moves, or when a pass left out can change more than the
+    /// clock a window or pattern judges later events by:
     ///
     /// - a count window whose events go on without an `.aggregate()`: it
     ///   gives them at their own times, before the event that filled it,
@@ -416,6 +413,10 @@ impl Engine {
             let window = first_time_window(stream).and_then(Self::time_span);
             let within = (closer.absences.then(|| shortest_within(stream))).flatten();
             let least = |a: Option<Duration>, b: Duration| Some(a.map_or(b, |a| a.min(b)));
+            if let Some(within) = within {
+                let behind = within.checked_add(&closer.lag).unwrap_or(Duration::MAX);
+                shape.starts = least(shape.starts, behind);
+            }
             let Some(own) = within
                 .map_or(window, |within| least(window, within))
                 .filter(|own| *own > Duration::zero())
@@ -426,10 +427,6 @@ impl Engine {
             let held = closer.out_of_order.unwrap_or_default();
             let own = own.checked_add(&held).unwrap_or(Duration::MAX);
             shape.span = least(shape.span, own);
-            if let Some(within) = within {
-                let behind = within.checked_add(&closer.lag).unwrap_or(Duration::MAX);
-                shape.starts = least(shape.starts, behind);
-            }
         }
         shape
     }
@@ -651,6 +648,12 @@ stream S = P
         assert!(!after(absence, &["A", "B"], 10));
         assert!(after(absence, &["A", "B"], 11));
         assert!(!after(absence, &["A"], 0), "nothing below the wait");
+        let at_once = "pattern P = A as a -> NOT B within 0s
+
+stream S = P
+";
+        assert!(!after(at_once, &["A", "B"], 0));
+        assert!(after(at_once, &["A", "B"], 1));
         let held = &format!(
             "{absence}    .watermark(out_of_order: 5s)
 "
