@@ -44,6 +44,62 @@ No result changes. A user of the crates changes this:
   `varpulis-core` (`varpulis-simd`); `get_node_from_ref`,
   `try_get_node_from_ref` and `try_get_node` (`varpulis-zdd`).
 
+### Changed (breaking): a declaration loop keeps its body, and what bounds a parse is counted
+
+- A declaration loop (`for i in 0..3:` at the top level) copies its body
+  less the indentation of the body's first line of code, and keeps
+  everything after it. Each line of code in the body begins with that
+  indentation, tab for tab and space for space; one that does not is
+  refused, and the error gives the line, the loop and the indentation to
+  write. A line that begins inside a string or a `/* */` comment is copied
+  whole, a comment on a line of its own may be indented in any way and does
+  not end the body, and a string or a comment that starts in the body and
+  has no end is refused.
+- The variable of a loop is a name, and its range counts up. A range that
+  ends before it starts, such as `3..2` or `3..=2`, is refused, as are a
+  `..=` up to the largest integer and a bound that is not a 64-bit integer.
+  `3..3` holds no value: the loop writes nothing.
+- A loop takes at most 10 000 values, loops nest at most 9 levels deep, and
+  the loops of a program write at most 1 500 000 bytes in all, counted as
+  docs/language/syntax.md says under "Declaration loops". A loop past a
+  bound is refused at its line.
+- A `for` line inside a string or a comment is not a loop. A comment on the
+  same line may follow the colon of a loop, and one may stand before the
+  `for`. Any other `for` at the top level is refused, and the error gives the
+  form of a declaration loop.
+- Code after a `/* */` comment goes on with the line where the comment
+  begins, whether the comment takes one line or several. When the comment
+  begins that line, the code is indented as the comment is: a comment before
+  some code changes nothing to the block that code is in. The indentation of
+  a line that starts with `(`, `[` or `-` after a comment is read in the same
+  way. The line that opens a block is one line, from its keyword to its
+  colon.
+- A line that begins inside a string opens and closes no block, whatever its
+  indentation. The value of a string that runs over several lines is what is
+  written between its quotes, the blanks at both ends of each line included,
+  with a line feed between two lines.
+- The blanks at the end of a line of code, a no-break space or any other,
+  are dropped wherever the line begins, and the span of a block ends before
+  them.
+- The parser reads each level of a type, of an index and of a slice once. A
+  slice that starts with another expression than an arithmetic one, such as
+  `x[a < b:c]`, is refused with what to write.
+- An integer literal that does not fit where it stands is refused, and the
+  error gives the integers that do: a core of a `context`, the count of
+  `.any()`, the `batch_size`, `device` and `device_id` of a `.score()`, a
+  value in a `config` block or among a connector's parameters.
+- A parse is bounded by counts (nesting, rule calls, the bytes the loops
+  write), so a program gets the same answer however busy the machine is.
+  `parse` waits 60 s for the parser, a net for a machine that cannot run it,
+  and then says that the parse did not end; it gives the answer as soon as
+  there is one. A panic inside the parser is reported as an internal error,
+  with its message.
+
+A program that is refused writes instead: each line of the body with the
+indentation of its first, then more if it needs it; a name for the
+variable; a range that counts up; loops that write less, in several
+programs if need be; an integer the error's range holds.
+
 ### Removed (breaking): the asynchronous engine
 
 `varpulis-runtime` has one engine, the synchronous one that `varpulis-engine`,
