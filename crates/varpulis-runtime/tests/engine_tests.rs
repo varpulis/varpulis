@@ -3087,7 +3087,7 @@ fn test_alert_in_sequence_pipeline() {
         stream FraudAlerts = Login as l
             -> LargeTransfer as t
             .within(10s)
-            .alert(message: "Fraud by {user}")
+            .alert(message: "Fraud by {l_user_id}")
             .emit(user: l.user_id, amount: t.amount)
     "#;
 

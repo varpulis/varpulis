@@ -30,6 +30,11 @@ for payload in my_bus.next_batch() {
 }
 ```
 
+[`examples/host.rs`](examples/host.rs) is a whole host in one file, driven by
+lines of JSON: it loads a program, feeds it, moves its clocks, and carries its
+state over a restart. It answers each line with what the program emits, so it
+also tries a rule from a script, in any language.
+
 ## What you get
 
 - **`Program::compile` / `Program::check`** — parse and load, with every

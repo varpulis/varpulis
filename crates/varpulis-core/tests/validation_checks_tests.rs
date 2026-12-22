@@ -3723,3 +3723,33 @@ fn a_stream_that_closes_on_the_clock_reads_no_count_window_whose_events_go_on() 
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// After an operator that adds fields to an event, or makes other events of
+/// it, a name is not looked at, whatever the event held before: `p` is an
+/// output of the model of a `.score()`, or a field that a `.process()` gives.
+/// Another operator passes the event on with the names it holds.
+#[test]
+fn a_name_is_not_looked_at_after_an_operator_that_adds_fields() {
+    for source in [
+        "stream S = A\n    .select(v)\n",
+        "stream S = A as a\n    -> B as b\n    .within(1m)\n",
+    ] {
+        for (operator, looked_at) in [
+            (".where(1 < 2)", true),
+            (".print()", true),
+            (".process(again(1))", false),
+            (
+                r#".score(model: "m.onnx", inputs: [v], outputs: [p])"#,
+                false,
+            ),
+        ] {
+            let vpl = format!(
+                "fn again(v: int):\n    emit Note(p: v)\n{source}    {operator}\n    \
+                 .where(p > 1)\n    .emit(x: p)\n"
+            );
+            let found = validate_vpl(&vpl);
+            assert_eq!(has_error(&found, "E055"), looked_at, "{vpl}{found:?}");
+            assert_eq!(has_no_errors(&found), !looked_at, "{vpl}{found:?}");
+        }
+    }
+}

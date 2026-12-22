@@ -122,7 +122,7 @@ stream ConsumptionSpike = FloorConsumption as current
     -> FloorConsumption where floor_id == current.floor_id as next
     .within(10m)
     .where(next.consumption_kwh > current.consumption_kwh * 2.0)
-    .print("SPIKE detected:", floor_id)
+    .print("SPIKE detected:", current.floor_id)
     .log(level: "error", message: "Consumption spike detected")
     .emit(
         alert_type: "consumption_spike",
