@@ -165,7 +165,7 @@ Where the engine reads an integer, a float that equals one is that integer:
   positions of `substring(s, start, end)`;
 - on either side of `&`, `|`, `^`, `<<` and `>>`, and after `~`;
 - as what a `for` counts to, `for i in n:`;
-- as the events that a window counts, `.window(N)`, and slides by,
+- as the number of events that a window counts, `.window(N)`, and slides by,
   `.window(N, sliding: M)`.
 
 So a field or a constant

@@ -61,12 +61,12 @@ const READERS: &[(&str, &str)] = &[
         "i",
     ),
     (
-        "fn f(xs: [int], s: str, n):\n    let i: float = n\n    return {}\n\
+        "fn f(xs: [int], s: str, n: any):\n    let i: float = n\n    return {}\n\
          stream S = E\n    .emit(x: f(xs, s, raw))\n",
         "i",
     ),
     (
-        "fn f(n) -> float:\n    return n\nstream S = E\n    .emit(x: {})\n",
+        "fn f(n: any) -> float:\n    return n\nstream S = E\n    .emit(x: {})\n",
         "f(raw)",
     ),
     (
@@ -110,8 +110,8 @@ fn a_float_that_equals_an_integer_is_that_integer() {
             let read = place.replace('I', number);
             let program = format!("{TYPES}{}", program.replace("{}", &read));
             let read = json!({ "x": value });
-            let given_for = [read.clone(), read, json!({}), json!({})];
-            assert_eq!(results(&program, &events), given_for, "{program}");
+            let wanted = [read.clone(), read, json!({}), json!({})];
+            assert_eq!(results(&program, &events), wanted, "{program}");
             let (_, losses) = given(&program, &events[2..]);
             assert_ne!(losses.values_left_out, 0, "{program}");
         }
