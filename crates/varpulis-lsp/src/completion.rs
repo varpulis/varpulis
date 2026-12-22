@@ -7,6 +7,8 @@ use tower_lsp::lsp_types::{
 use varpulis_core::validate::builtins::{self, ParamContext, ParamType};
 use varpulis_parser::opaque::code_only;
 
+use crate::byte_of_column;
+
 /// Get completion items for a position in the document
 pub fn get_completions(text: &str, position: Position) -> Vec<CompletionItem> {
     // What a comment or a string holds is neither a declaration nor a call.
@@ -67,7 +69,7 @@ fn get_completion_context(text: &str, position: Position) -> CompletionContext {
     let lines: Vec<&str> = text.lines().collect();
     let line = lines.get(position.line as usize).unwrap_or(&"");
     let col = position.character as usize;
-    let prefix = &line[..col.min(line.len())];
+    let prefix = &line[..byte_of_column(line, col)];
 
     // Check if we're inside .from(...) or .to(...) params — before other checks
     if let Some(ctx) = detect_connector_param_context(prefix, text) {
@@ -150,7 +152,7 @@ fn get_completion_context(text: &str, position: Position) -> CompletionContext {
 fn detect_connector_param_context(prefix: &str, full_text: &str) -> Option<CompletionContext> {
     // Look for .from( or .to( in the prefix, with no closing )
     let (op_name, connector_name) = if let Some(idx) = prefix.rfind(".from(") {
-        let after = &prefix[idx + 6..]; // after ".from("
+        let after = prefix[idx + 6..].trim_start(); // after ".from("
         if after.contains(')') {
             return None; // already closed
         }
@@ -162,7 +164,7 @@ fn detect_connector_param_context(prefix: &str, full_text: &str) -> Option<Compl
         }
         ("from", connector)
     } else if let Some(idx) = prefix.rfind(".to(") {
-        let after = &prefix[idx + 4..]; // after ".to("
+        let after = prefix[idx + 4..].trim_start(); // after ".to("
         if after.contains(')') {
             return None;
         }
