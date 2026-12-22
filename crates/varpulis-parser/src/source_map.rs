@@ -187,6 +187,15 @@ impl OffsetMap {
     }
 }
 
+/// The part of a declaration loop that is between two places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopEdge {
+    /// A copy of its body starts between them, or would with a value.
+    Starts,
+    /// The first is in a copy of its body, and the second after the loop.
+    Ends,
+}
+
 /// The maps of successive rewrites, the last rewrite first.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SourceMap {
@@ -223,13 +232,54 @@ impl SourceMap {
         true
     }
 
-    /// A span of the final rewritten text, as a span of the original source.
-    pub(crate) fn span(&self, span: Span) -> Span {
-        let start = self.position(span.start);
-        if span.end <= span.start {
-            return Span::new(start, start);
+    /// Whether a declaration loop's body was copied, or written for no value.
+    pub(crate) fn has_loops(&self) -> bool {
+        self.stages.iter().any(|m| !m.passes.is_empty())
+    }
+
+    /// What of a declaration loop is between `from` and `to`, two places in the
+    /// final rewritten text, in order: `None` when both are in one copy of its
+    /// body or both on one side of the loop, for every loop.
+    pub(crate) fn loop_between(&self, from: usize, to: usize) -> Option<LoopEdge> {
+        let (mut from, mut to) = (from, to);
+        for m in &self.stages {
+            // The copies that start before a place, and whether the last of
+            // them holds it.
+            let stands = |pos| {
+                let before = m.passes.partition_point(|&(start, _)| start <= pos);
+                (before, m.pass_holding(pos).is_some())
+            };
+            let (first, second) = (stands(from), stands(to));
+            if first != second {
+                return Some(match (first.1, second.1) {
+                    (true, false) => LoopEdge::Ends,
+                    _ => LoopEdge::Starts,
+                });
+            }
+            (from, to) = (m.start(from), m.start(to));
         }
-        let end = self.stages.iter().fold(span.end, |p, m| m.end(p));
+        None
+    }
+
+    /// A span of the final rewritten text, as a span of the original source.
+    ///
+    /// The span of a statement goes on to the next one, past the blanks and
+    /// the comments between them. That of the last statement in a copy of a
+    /// loop's body stops where the copy does: what the next copy begins with
+    /// is above the statement in the source.
+    pub(crate) fn span(&self, span: Span) -> Span {
+        let (mut start, mut end) = (span.start, span.end.max(span.start));
+        if start == end {
+            let at = self.position(start);
+            return Span::new(at, at);
+        }
+        for m in &self.stages {
+            if let Some((_, copy_end)) = m.pass_holding(start) {
+                end = end.min(copy_end);
+            }
+            start = m.start(start);
+            end = m.end(end);
+        }
         Span::new(start, end.max(start))
     }
 }

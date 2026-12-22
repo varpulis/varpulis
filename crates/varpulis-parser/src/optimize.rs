@@ -468,11 +468,10 @@ mod tests {
         }
     }
 
-    /// M3 and L4: integer literals wrapped past 64 bits
-    /// (`9223372036854775807 + 1` was negative, `2 ** 70` was 0), and the
-    /// negation of the least integer panicked the folder in a debug build,
-    /// which `check` then reported as a stack overflow. What has no value is
-    /// left as written, for the validator to refuse at load.
+    /// Arithmetic on integer literals whose result is past 64 bits
+    /// (`9223372036854775807 + 1`, `2 ** 70`, the negation of the least
+    /// integer) has no value: it is left as written, for the validator to
+    /// refuse at load.
     #[test]
     fn integer_literals_past_64_bits_are_not_folded() {
         for (op, a, b) in [
