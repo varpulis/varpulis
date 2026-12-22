@@ -395,11 +395,11 @@ type_annotation = { ":" ~ type_expr }
 
 // A type, then a `?` when its value may be null. The mark is read after the
 // type, whatever the type is, so each level of it is read once; the parser
-// refuses a second one.
-type_expr = {
-    (array_type | map_type | tuple_type | stream_type | primitive_type | named_type)
-    ~ (&"?" ~ optional_mark)*
-}
+// refuses a second one. The blanks before a mark are read with it: a type
+// without one ends with its last character.
+type_expr = ${ base_type ~ (type_gap* ~ &"?" ~ optional_mark)* }
+base_type = !{ array_type | map_type | tuple_type | stream_type | primitive_type | named_type }
+type_gap = _{ WHITESPACE | COMMENT }
 optional_mark = { "?" }
 
 primitive_type = { (&kw_int ~ "int") | (&kw_float ~ "float") | (&kw_bool ~ "bool") | (&kw_str ~ "str") | (&kw_timestamp ~ "timestamp") | (&kw_duration ~ "duration") }

@@ -124,3 +124,16 @@ fn a_type_takes_one_mark() {
         }
     }
 }
+
+/// A declared type ends with its last character, its `?` when it has one: the
+/// blanks and the comments after it are not of its statement.
+#[test]
+fn a_declared_type_ends_where_it_is_written() {
+    for text in ["int", "int?", "[str]", "{str: int} ?", "Reading"] {
+        let source = format!("type T = {text}   # note\n\nstream S = E\n");
+        let program = parse(&source).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+        let span = program.statements[0].span;
+        let written = format!("type T = {text}");
+        assert_eq!(&source[span.start..span.end], written, "{source}");
+    }
+}

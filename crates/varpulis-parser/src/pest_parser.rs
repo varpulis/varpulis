@@ -107,9 +107,8 @@ const PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 /// Pest has no cancellation: its call limit is the one way to make it stop,
 /// and it counts calls, not time, so the answer does not depend on the
 /// machine. Real programs make about 10 calls per byte (the examples: 5 to
-/// 13), functions 25, and the densest text found, a call given one-letter
-/// names, 180. At 85 million calls a second in a release build, a billion is
-/// about 12 seconds.
+/// 13), functions 25, the densest text measured 180. At 85 million calls a
+/// second in a release build, a billion is about 12 seconds.
 ///
 /// The limit is process-wide in pest, set once at the first parse: it also
 /// bounds any other pest grammar in the process, and a limit the embedding
@@ -1087,7 +1086,7 @@ fn format_rule_name(rule: &Rule) -> String {
         Rule::float => "number".to_string(),
         Rule::string => "string".to_string(),
         Rule::primitive_type => "type (int, float, bool, str, timestamp, duration)".to_string(),
-        Rule::type_expr => "type".to_string(),
+        Rule::type_expr | Rule::base_type => "type".to_string(),
         Rule::expr => "expression".to_string(),
         Rule::statement => "statement".to_string(),
         Rule::context_decl => "context declaration".to_string(),
@@ -2587,7 +2586,10 @@ fn parse_type_decl(pair: pest::iterators::Pair<Rule>) -> ParseResult<Stmt> {
 
 fn parse_type(pair: pest::iterators::Pair<Rule>) -> ParseResult<Type> {
     let mut inner = pair.into_inner();
-    let read = inner.expect_next("type")?;
+    let read = inner
+        .expect_next("type")?
+        .into_inner()
+        .expect_next("type")?;
     let ty = match read.as_rule() {
         Rule::primitive_type => match read.as_str() {
             "int" => Type::Int,
