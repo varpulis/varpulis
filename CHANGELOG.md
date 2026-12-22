@@ -54,6 +54,87 @@ sweep of the wall clock are about parts that went with it.
   `docs/reference/joins.md`. `Program`, `varpulis check` and `simulate`, the
   browser build and the editor go on refusing one at load (E105).
 
+### Changed (breaking): `varpulis simulate` reads and reports as a host does
+
+`varpulis simulate` gives what a host gives with the same program and the
+same events, gives the same bytes on every run, and says what the run
+lost. The [command reference](docs/reference/cli-reference.md) describes
+what it prints and the files it reads.
+
+- One reader for JSON. A JSON line is read by the decoder that reads a
+  host's payloads (`varpulis_core::decode::EventDecoder`): one flat object,
+  whose `event_type` names the type and whose other fields, `data`, `type`
+  and `@timestamp` included, are fields of the event with the values they
+  have. A number in a string is a string. A line without an `event_type`
+  takes its type from its `type`, if that is a text, or from the `EventID`
+  (a number, or a string that holds one) and the `Channel` of a Windows
+  event; a line that names no type is an error.
+- A line `Type { field: value, ... }` is read from its first character to
+  its last: a type of letters, digits, `_` and `.`, fields with their names
+  between braces, then a comment or nothing. A value in quotes is read as a
+  program reads the same string, a field name loses its quotes or its
+  backticks, and a byte order mark at the start of the file is skipped.
+  Anything else is an error that gives its line, and no event is fed.
+- A file has a clock: the time of its last line that has one, 0 at its
+  start. An event is at the `@` time in front of it, else at the clock once
+  the file has a `BATCH`, else at the time its fields give, in either form,
+  else at the clock. The wall clock gives none.
+- Standard output holds one JSON object per emit and nothing else. Standard
+  error has the lines of `.print()`, `.log()` and `.alert(message: ...)`,
+  the engine's warnings, and at the end a line for each loss counter that
+  is not zero. An event is one line of `.print()`, `.log()` or `.alert()`: a
+  line break or another control character in a text is written as its
+  escape, `\n` or `\u{1b}`.
+- `varpulis check` and `varpulis simulate` create no file and read no
+  credentials profile: the engine leaves a connector's `profile:` to its
+  host.
+- `.log()` and `.alert(message: ...)` go to the `tracing` target
+  `varpulis_runtime::program` (`PROGRAM_LOG_TARGET`), with the message as
+  the event's message and the stream and the data as fields. The warnings
+  of the validator that a load logs have the target
+  `varpulis_runtime::validator` (`VALIDATOR_LOG_TARGET`).
+
+What a file or a program writes:
+
+- `{"event_type": "Trade", "price": 150.25}`, the fields beside the type.
+  Under `data`, they are read as `data.price`;
+- `to_int(port) == 445` where the data holds the number in a string;
+- `Reading { id: 1, v: 2 }`, a name for each field, and nothing but a
+  comment after the brace;
+- quotes around a text that holds a quote, a comma, a bracket without its
+  pair, or a `:` and a space: `'27", curved'`. A comma between brackets of
+  the text's own needs none: `f(a, b)`;
+- one backslash for one, in quotes as well: `"C:\Windows\cmd.exe"`.
+
+### Changed (breaking): `timestamp` comes before `ts`, and an integer past 64 bits is its digits
+
+- An event's time comes from the first of `@timestamp`, `timestamp`, `ts`,
+  `UtcTime` and `TimeCreated` that holds one in an accepted form. An output
+  carries its time under `timestamp`, so one with a `ts` of its own is read
+  back at its time. A payload that has both and means its `ts` gives that
+  time under `@timestamp`, or leaves `timestamp` out.
+- An integer that no signed 64-bit integer holds is read as its digits, a
+  string, in JSON and in an event file: two ids that differ stay two ids. A
+  rule compares it with a string (`id == "18446744073709551615"`), and
+  `to_float(id)` gives the nearest float. See
+  [Primitive types](docs/language/types.md#primitive-types).
+
+### Added: a count of the inputs cut to their limits
+
+- `LossCounters::inputs_cut`, which `Program::losses`, `varpulis simulate`
+  and the playground show, counts the JSON events that hold more than an
+  event can: 1,024 fields, in the event and in each object in it, 262,144
+  bytes in a text, 10,000 elements in a list, 32 levels. The event comes in
+  without the rest, which is what comes last in the payload, and counts
+  once, whatever was left out of it. The log says what was, and the type of
+  the event, for the first such event, the second, the fourth, and so on.
+- `EventDecoder::inputs_cut` gives the count of one decoder, and
+  `StreamingEventReader::inputs_cut` that of one event file. See
+  [What one JSON event may hold](docs/language/types.md#what-one-json-event-may-hold).
+- `EventDecoder::decode_typed_by` decodes for an input that has no type to
+  give: a function names the type of an event without an `event_type`, from
+  its other fields.
+
 ### Changed (breaking): a stream that closes on the clock reads no count window whose events go on
 
 - A stream that closes on the clock, a time window or a pattern that time

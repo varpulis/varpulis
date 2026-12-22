@@ -1017,18 +1017,26 @@ Each step takes the very next event of the types the pattern names.
 
 ### Verbose Output
 
-Use `--verbose` with simulation to see pattern state:
+`--verbose` prints each event on standard error as it is fed. In a
+terminal, an emit then follows the event that completed its pattern:
 
 ```bash
 varpulis simulate -p rules.vpl -e events.evt --verbose
 ```
 
-### Pattern Tracing
+The end of the run says what was lost: events a condition had no value for
+(`filters_without_value`), events that came too late or out of a sequence's
+order, runs that were not opened. See
+[`varpulis simulate`](../reference/cli-reference.md).
 
-Enable trace logging:
+### Seeing What a Step Receives
 
-```bash
-RUST_LOG=varpulis_runtime::sase=trace varpulis simulate ...
+A stream that reads the same event type and prints it shows what the step
+can take. It has no `.emit()`, so it adds nothing to the results:
+
+```vpl
+stream SeenLogins = Login
+    .print("login:", user_id, status)
 ```
 
 ### Common Issues

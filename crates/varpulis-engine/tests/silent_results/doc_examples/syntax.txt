@@ -55,9 +55,8 @@ says: Field names that are not identifiers: "write such a name between
   backticks, wherever an expression reads a field, bare or after a dot";
   builtins.md: `lower(s)` "Convert to lowercase", `contains(s, sub)`
   "Substring check"; sase-patterns.md: the `within` bounds the sequence from
-  its first event. cli-reference.md gives an event file line as `Type {
-  field: value, ... }` and no quoted key; the reader takes `c-ip` bare (a
-  quoted key keeps its quotes in the name: L25).
+  its first event. cli-reference.md, of an event file: a field's name is
+  written bare, `c-ip` too.
 events:
 @0s Login { user: "alice", ip: "10.0.0.5" }
 @1m Proxy { c-ip: "10.0.0.5", cs-method: "POST", cs-uri-query: "f=/up.aspx&CMD=whoami" }
@@ -264,3 +263,14 @@ expect:
 Sorted { sensor: "a", value: 120.0 }
 Sorted { sensor: "b" }
 Alerts { sensor: "a", value: 120.0 }
+
+example: stream Hot = Reading
+says: Print and Log: "`.print()` and `.log()` write a line for each event
+  that passes, and let it go on down the stream". s1 reads 91.5, past 80.0,
+  and s2 reads 20.0. The lines are on standard error, not among the results.
+events:
+@0s Reading { sensor: "s1", celsius: 91.5 }
+@1s Reading { sensor: "s2", celsius: 20.0 }
+expect:
+Hot { sensor: "s1" }
+losses: none

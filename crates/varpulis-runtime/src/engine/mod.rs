@@ -53,6 +53,15 @@ use crate::udf::UdfRegistry;
 use crate::watermark::PerSourceWatermarkTracker;
 use crate::window::{CountWindow, SlidingCountWindow};
 
+/// The `tracing` target of what a program writes itself: `.log()`, at the
+/// level it names, and `.alert(message: ...)`, at `info`.
+pub const PROGRAM_LOG_TARGET: &str = "varpulis_runtime::program";
+
+/// The `tracing` target of the warnings a load logs for its program, which
+/// the validator gives with their place
+/// ([`varpulis_core::validate::validate_hosted`]).
+pub const VALIDATOR_LOG_TARGET: &str = "varpulis_runtime::validator";
+
 /// The main Varpulis engine
 pub struct Engine {
     /// Registered stream definitions
@@ -480,7 +489,7 @@ impl Engine {
             .iter()
             .filter(|d| d.severity == varpulis_core::validate::Severity::Warning)
         {
-            warn!("{}", warning.message);
+            warn!(target: VALIDATOR_LOG_TARGET, "{}", warning.message);
         }
         Ok(())
     }
@@ -614,11 +623,9 @@ impl Engine {
                     );
                     self.functions.insert(name.clone(), user_fn);
                 }
+                // The connector is the host's: the engine opens none.
                 Stmt::ConnectorDecl { name, .. } => {
-                    warn!(
-                        "Connector '{}': the engine connects to nothing, its host does; ignoring",
-                        name
-                    );
+                    info!("Registered connector: {name}");
                 }
                 _ => {}
             }
@@ -798,8 +805,10 @@ impl Engine {
                     info!("Assigned variable: {} = {:?}", name, new_value);
                     self.variables.insert(name.clone(), new_value);
                 }
-                Stmt::ContextDecl { .. } => {
-                    warn!("Context declarations: the engine runs on one thread; ignoring");
+                // The engine runs every stream on one thread, and its host
+                // refuses a context (`check_engine_support`).
+                Stmt::ContextDecl { name, .. } => {
+                    info!("Registered context: {name}");
                 }
                 _ => {
                     tracing::debug!("Skipping statement: {:?}", stmt.node);

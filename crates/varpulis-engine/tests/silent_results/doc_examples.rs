@@ -430,7 +430,9 @@ struct Rec {
 }
 
 fn written(line: &str) -> Result<Rec, String> {
-    let events = EventFileParser::parse(line).map_err(|e| format!("`{line}`: {e}"))?;
+    // At an `@` time, no field of the emit is read for one.
+    let events =
+        EventFileParser::parse(&format!("@0s {line}")).map_err(|e| format!("`{line}`: {e}"))?;
     let [timed] = events.as_slice() else {
         return Err(format!("`{line}` is not one emit"));
     };

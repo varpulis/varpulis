@@ -3352,6 +3352,8 @@ name = "varpulis-cli"
 version = "0.11.0"
 dependencies = [
  "clap",
+ "serde_json",
+ "tracing-subscriber",
  "varpulis-engine",
  "varpulis-parser",
  "varpulis-runtime",

@@ -122,7 +122,7 @@ fn event_to_sink_payload_empty_event() {
 
 #[test]
 fn parse_jsonl_line() {
-    let source = r#"{"event_type": "Tick", "data": {"price": 100.5, "symbol": "AAPL"}}"#;
+    let source = r#"{"event_type": "Tick", "price": 100.5, "symbol": "AAPL"}"#;
     let events = EventFileParser::parse(source).unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(&*events[0].event.event_type, "Tick");
@@ -135,7 +135,7 @@ fn parse_jsonl_line() {
 
 #[test]
 fn parse_jsonl_with_null_and_bool() {
-    let source = r#"{"event_type": "X", "data": {"a": null, "b": true, "c": false}}"#;
+    let source = r#"{"event_type": "X", "a": null, "b": true, "c": false}"#;
     let events = EventFileParser::parse(source).unwrap();
     assert_eq!(events[0].event.get("a"), Some(&Value::Null));
     assert_eq!(events[0].event.get("b"), Some(&Value::Bool(true)));
@@ -144,7 +144,7 @@ fn parse_jsonl_with_null_and_bool() {
 
 #[test]
 fn parse_jsonl_with_nested_array() {
-    let source = r#"{"event_type": "X", "data": {"arr": [1, 2, 3]}}"#;
+    let source = r#"{"event_type": "X", "arr": [1, 2, 3]}"#;
     let events = EventFileParser::parse(source).unwrap();
     let arr = events[0].event.get("arr").unwrap();
     if let Value::Array(a) = arr {
@@ -156,7 +156,7 @@ fn parse_jsonl_with_nested_array() {
 
 #[test]
 fn parse_jsonl_with_nested_object() {
-    let source = r#"{"event_type": "X", "data": {"inner": {"a": 1, "b": "hi"}}}"#;
+    let source = r#"{"event_type": "X", "inner": {"a": 1, "b": "hi"}}"#;
     let events = EventFileParser::parse(source).unwrap();
     let inner = events[0].event.get("inner").unwrap();
     if let Value::Map(m) = inner {
@@ -271,7 +271,7 @@ fn parse_line_evt_format() {
 
 #[test]
 fn parse_line_jsonl_format() {
-    let event = EventFileParser::parse_line(r#"{"event_type": "X", "data": {"v": 1}}"#)
+    let event = EventFileParser::parse_line(r#"{"event_type": "X", "v": 1}"#)
         .unwrap()
         .unwrap();
     assert_eq!(&*event.event_type, "X");
@@ -329,7 +329,7 @@ fn streaming_reader_comments_only() {
 
 #[test]
 fn streaming_reader_jsonl() {
-    let data = br#"{"event_type": "X", "data": {"v": 42}}"#;
+    let data = br#"{"event_type": "X", "v": 42}"#;
     let cursor = Cursor::new(data.as_slice());
     let reader = StreamingEventReader::new(std::io::BufReader::new(cursor));
 
@@ -342,52 +342,47 @@ fn streaming_reader_jsonl() {
 // EventFileParser — Edge cases for value parsing
 // =============================================================================
 
-#[test]
-fn parse_string_with_tab_escape() {
-    let source = r#"Ev { msg: "hello\tworld" }"#;
+/// The one `msg` of `source`.
+fn msg(source: &str) -> String {
     let events = EventFileParser::parse(source).unwrap();
-    let msg = events[0].event.get_str("msg").unwrap();
-    assert!(msg.contains('\t'));
+    assert_eq!(events.len(), 1);
+    events[0].event.get_str("msg").unwrap().to_string()
+}
+
+#[test]
+fn parse_string_with_a_backslash() {
+    // Two characters, whatever the second is.
+    assert_eq!(msg(r#"Ev { msg: "hello\tworld" }"#), r"hello\tworld");
+    assert_eq!(msg(r#"Ev { msg: "hello\xworld" }"#), r"hello\xworld");
 }
 
 #[test]
 fn parse_string_with_escaped_quote() {
-    let source = r#"Ev { msg: "say \"hello\"" }"#;
-    let events = EventFileParser::parse(source).unwrap();
-    let msg = events[0].event.get_str("msg").unwrap();
-    assert!(msg.contains('"'));
+    assert_eq!(msg(r#"Ev { msg: "say \"hello\"" }"#), r#"say \"hello\""#);
 }
 
 #[test]
-fn parse_string_with_escaped_single_quote() {
-    let source = "Ev { msg: 'it\\'s fine' }";
-    let events = EventFileParser::parse(source).unwrap();
-    let msg = events[0].event.get_str("msg").unwrap();
-    assert!(msg.contains('\''));
-}
-
-#[test]
-fn parse_string_with_unknown_escape() {
-    let source = r#"Ev { msg: "hello\xworld" }"#;
-    let events = EventFileParser::parse(source).unwrap();
-    let msg = events[0].event.get_str("msg").unwrap();
-    // Unknown escape sequences are kept as-is
-    assert!(msg.contains("\\x"));
+fn parse_string_with_a_doubled_single_quote() {
+    assert_eq!(msg("Ev { msg: 'it''s fine' }"), "it's fine");
+    // A backslash hides no quote there: the string ends at the second one.
+    assert!(EventFileParser::parse(r"Ev { msg: 'it\'s fine' }").is_err());
 }
 
 #[test]
 fn parse_string_with_trailing_backslash() {
-    let source = r#"Ev { msg: "trail\" }"#;
-    let events = EventFileParser::parse(source).unwrap();
-    assert_eq!(events.len(), 1);
+    // `\"` does not end a string in double quotes.
+    assert!(EventFileParser::parse(r#"Ev { msg: "trail\" }"#).is_err());
+    assert_eq!(msg(r"Ev { msg: 'trail\' }"), r"trail\");
 }
 
 #[test]
 fn parse_nested_braces_in_field_value() {
     let source = r#"Ev { data: {a: 1, b: 2}, name: "x" }"#;
-    // This tests the split_fields handling of nested braces
     let events = EventFileParser::parse(source).unwrap();
     assert_eq!(events.len(), 1);
+    // A comma between braces is part of the text it is in.
+    assert_eq!(events[0].event.get_str("data"), Some("{a: 1, b: 2}"));
+    assert_eq!(events[0].event.get_str("name"), Some("x"));
 }
 
 #[test]
@@ -413,7 +408,7 @@ Event3 { z: 3 }
     let events = EventFileParser::parse(source).unwrap();
     assert_eq!(events[0].time_offset_ms, 50);
     assert_eq!(events[1].time_offset_ms, 100);
-    assert_eq!(events[2].time_offset_ms, 50); // Falls back to batch time
+    assert_eq!(events[2].time_offset_ms, 100); // The last time written
 }
 
 // =============================================================================

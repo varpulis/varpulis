@@ -52,7 +52,7 @@ stream ExternalConn = SysmonNetworkConnect
     .where(not (DestinationIp.starts_with("10."))
         and not (DestinationIp.starts_with("192.168."))
         and not (DestinationIp.starts_with("172."))
-        and DestinationPort != 53)
+        and to_int(DestinationPort) != 53)
 
 # 5-step LOLBin chain with predictive forecasting
 stream LOTLForecast = CertutilDownload as download

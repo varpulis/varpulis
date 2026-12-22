@@ -49,8 +49,9 @@ VPL detects the **behavior** (SMB -> services.exe -> cmd), not the **filename**.
 
 ## How It Works
 
-Varpulis natively ingests Sysmon JSON Lines (MORDOR format). The JSONL parser
-auto-detects Sysmon events by `EventID` + `Channel` and maps them to typed events:
+`varpulis simulate` reads Sysmon JSON Lines (MORDOR format) as they are. A line
+that names no `event_type` and no `type` takes its type from its `EventID` (a
+number, or a string that holds one) and its `Channel`:
 
 | EventID | Event Type | Key Fields |
 |---------|-----------|------------|
@@ -59,6 +60,12 @@ auto-detects Sysmon events by `EventID` + `Channel` and maps them to typed event
 | 10 | `SysmonProcessAccess` | SourceImage, TargetImage, GrantedAccess |
 | 11 | `SysmonFileCreate` | Image, TargetFilename |
 | 13 | `SysmonRegistryValueSet` | Image, TargetObject, Details |
+
+On a channel other than Sysmon's, `EventID` 4624 is a `WinEvent4624`.
+
+A field has the type its exporter gives it. Some write a port as a number and
+some as a string (`"DestinationPort": "445"`), so the rules compare
+`to_int(DestinationPort)`, which takes both.
 
 VPL rules express multi-step attack patterns as temporal sequences with
 cross-event correlation — something Sigma's single-event model cannot do.
@@ -82,4 +89,4 @@ All rules emit a consistent JSON alert schema:
 
 Events are hand-crafted Sysmon JSONL based on APT29 (Cozy Bear) TTPs from the
 [MORDOR / Security Datasets](https://github.com/OTRF/Security-Datasets) project.
-Real MORDOR datasets can be used directly — Varpulis parses the same format.
+Real MORDOR datasets can be used directly: they are in the same format.

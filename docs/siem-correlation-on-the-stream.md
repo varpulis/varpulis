@@ -58,7 +58,7 @@ The seam is wherever your SIEM can hand out events after normalization and befor
 
 The rules below use plain normalized names (`host`, `dst_host`, `dst_ip`, `dst_port`, `image`, `parent_image`, `command_line`, `user`, `source_image`, `target_image`, `granted_access`, `src_host`, `logon_type`). Map each one to what your SIEM's normalized schema calls it. Each `.from()` names a subject and the event type of its payloads, and a payload with a string `event_type` field takes that type instead, so use one subject per category or let the forwarder set `event_type`.
 
-The engine reads event time from `@timestamp` (RFC 3339), else `ts` or `timestamp` (epoch milliseconds), and stamps a payload that has none of them when it arrives. That is acceptable for multi-minute windows on a healthy bus, and wrong as soon as a collector lags. There is no way today to name another field, so the forwarder has to put the SIEM's event time under one of those three names.
+The engine reads event time from `@timestamp` (RFC 3339), else `timestamp` (epoch milliseconds or RFC 3339), else `ts` (epoch milliseconds), and stamps a payload that has none of them when it arrives. That is acceptable for multi-minute windows on a healthy bus, and wrong as soon as a collector lags. There is no way today to name another field, so the forwarder has to put the SIEM's event time under one of those three names.
 
 ## Two rules, ported
 

@@ -1065,3 +1065,11 @@ events:
 expect:
 LoginThenTransfer { user: "u1", amount: 500 }
 losses: none
+
+example: stream SeenLogins = Login
+says: Seeing What a Step Receives: "It has no `.emit()`, so it adds nothing to
+  the results".
+events:
+@0s Login { user_id: "ana", status: "failed" }
+expect: nothing
+losses: none

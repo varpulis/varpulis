@@ -38,7 +38,8 @@ A connector that is not declared is refused (E030). Credentials do not belong
 in a program: the host that opens the connection holds them.
 
 `varpulis check` checks these declarations with the rest of the program.
-`varpulis simulate` reads its events from a file and prints each emit: it
+[`varpulis simulate`](../reference/cli-reference.md) reads its events from a
+file and prints what every stream emits, with a `.to()` or without one: it
 connects to nothing either.
 
 ## Types and parameters
@@ -72,11 +73,11 @@ A parameter is a string unless the table says otherwise.
 
 ## Messages in and out
 
-`Program::feed_json` reads a message as a JSON object. Its `event_type`, a
-string, is the event's type; without one, the type is the one the host gives,
-which is the `.from()`'s. Its other keys are the event's fields, and its time
-is read from them (see
-[Event time](syntax.md#the-time-of-an-event)):
+`Program::feed_json` reads a message as one flat JSON object. Its
+`event_type`, a string, is the event's type; without one, the type is the one
+the host gives, which is the `.from()`'s. Every other key is a field of the
+event, one named `type` or `data` included, and `timestamp` gives its time
+(see [The time of an event](syntax.md#the-time-of-an-event)):
 
 ```json
 {

@@ -1701,9 +1701,9 @@ pub fn eval_filter_expr(
 /// `timestamp` read on an event: the event's time, in epoch milliseconds,
 /// the clock `.within()`, windows and timers use. One clock: a field of that
 /// name the event carries is shadowed. The decoder takes such a field as the
-/// event's time when no `@timestamp` or `ts` comes before it, and a timer's
-/// event carries its deadline in it, so the two agree but where an event
-/// carries a second time of its own.
+/// event's time when no `@timestamp` comes before it, and a timer's event
+/// carries its deadline in it, so the two agree but where an event carries a
+/// second time of its own.
 ///
 /// An event the engine makes up to evaluate an expression that has no event
 /// of its own (a `.pattern()` matcher, a variable's value) has the wall
@@ -1941,6 +1941,31 @@ impl std::fmt::Debug for OutputFields<'_> {
     }
 }
 
+/// A text on one line: a control character in it, a line break included, and
+/// a line or paragraph separator are written as their escapes, `\n` or
+/// `\u{1b}`. So what a program prints or logs of an event is one line,
+/// whatever text the event holds.
+pub(crate) struct OneLine<T>(pub(crate) T);
+
+impl<T: std::fmt::Display> std::fmt::Display for OneLine<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        /// Passes on what is written to it, those characters escaped.
+        struct Escaped<'f, 'b>(&'f mut std::fmt::Formatter<'b>);
+        impl std::fmt::Write for Escaped<'_, '_> {
+            fn write_str(&mut self, mut piece: &str) -> std::fmt::Result {
+                let escaped = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+                while let Some((at, c)) = piece.char_indices().find(|&(_, c)| escaped(c)) {
+                    write!(self.0, "{}{}", &piece[..at], c.escape_default())?;
+                    piece = &piece[at + c.len_utf8()..];
+                }
+                self.0.write_str(piece)
+            }
+        }
+        write!(Escaped(f), "{}", self.0)
+    }
+}
+
 /// A piece of an alert's template: its own text, or a field `{field}` names.
 enum Piece<'t, 'e> {
     Text(&'t str),
@@ -2036,10 +2061,10 @@ pub(crate) fn eval_fields(
 pub(crate) const CUT_TEXT: &str = "null";
 
 /// The line `.print()` writes for `event`, in one evaluation: the text of
-/// each of `exprs` as `Display` writes it, `null` for one with no value, a
-/// space between two; or, when it names none, the stream's name, the
-/// event's type and its fields as `{:?}` writes them. User functions are
-/// not called there.
+/// each of `exprs` as `Display` writes it, but for [`OneLine`], `null` for
+/// one with no value, a space between two; or, when it names none, the
+/// stream's name, the event's type and its fields as `{:?}` writes them.
+/// User functions are not called there.
 ///
 /// The line is one text, paid for as it grows, as `to_string` pays for its
 /// own: each value's text is measured, then written into it. It keeps room,
@@ -2105,12 +2130,13 @@ pub(crate) fn print_line(exprs: &[Expr], stream_name: &str, event: &Event) -> St
                 writable(&value)?;
             }
             let space = usize::from(i > 0);
-            let len = written_len(format_args!("{value}"))?;
+            let text = OneLine(&value);
+            let len = written_len(format_args!("{text}"))?;
             grow_paid(&mut line, space + len, (values - 1 - i) * NULL)?;
             if i > 0 {
                 line.push(' ');
             }
-            write!(line, "{value}").ok()?;
+            write!(line, "{text}").ok()?;
             (whole, end) = (i + 1, line.len());
         }
         Some(())
@@ -2132,10 +2158,10 @@ pub(crate) fn print_line(exprs: &[Expr], stream_name: &str, event: &Event) -> St
 }
 
 /// The text `.log()` writes for `event`: the value of its field `field` as
-/// `Display` writes it, nothing when it has no such field, or its fields in
-/// their output form as `{:?}` writes them when no field is named. One
-/// evaluation pays for the text, as `to_string` pays for its own. `None`
-/// when it was cut, which counts in [`calls_cut`].
+/// `Display` writes it, but for [`OneLine`], nothing when it has no such
+/// field, or its fields in their output form as `{:?}` writes them when no
+/// field is named. One evaluation pays for the text, as `to_string` pays for
+/// its own. `None` when it was cut, which counts in [`calls_cut`].
 pub(crate) fn log_text(event: &Event, field: Option<&str>) -> Option<String> {
     evaluation(None, || match field {
         Some(field) => event.get(field).map_or(Some(String::new()), display_paid),
@@ -2143,19 +2169,20 @@ pub(crate) fn log_text(event: &Event, field: Option<&str>) -> Option<String> {
     })
 }
 
-/// `value` as `Display` writes it, paid for as [`text_paid`] pays for a
-/// text: a list or a map walked first, a step for each element and entry,
-/// then each allocation of its text as it grows; anything else measured,
-/// then paid at its length.
+/// `value` as `Display` writes it, but for [`OneLine`], paid for as
+/// [`text_paid`] pays for a text: a list or a map walked first, a step for
+/// each element and entry, then each allocation of its text as it grows;
+/// anything else measured, then paid at its length.
 fn display_paid(value: &Value) -> Option<String> {
+    let text = OneLine(value);
     match value {
         Value::Array(_) | Value::Map(_) => {
             writable(value)?;
             let mut out = PaidText::default();
-            std::fmt::Write::write_fmt(&mut out, format_args!("{value}")).ok()?;
+            std::fmt::Write::write_fmt(&mut out, format_args!("{text}")).ok()?;
             Some(out.0)
         }
-        other => written(format_args!("{other}")),
+        _ => written(format_args!("{text}")),
     }
 }
 

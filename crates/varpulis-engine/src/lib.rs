@@ -32,7 +32,8 @@
 //! ## What the engine does and does not do here
 //!
 //! - **Time is event time.** A payload's `@timestamp` (RFC 3339), else its
-//!   `ts` or `timestamp` (epoch milliseconds), is the event's time, as
+//!   `timestamp` (epoch milliseconds, or RFC 3339), else its `ts` (epoch
+//!   milliseconds), is the event's time, as
 //!   [`varpulis_core::decode::EventDecoder`] reads it; none of them means
 //!   "now". Every `.within()` and window is evaluated against it, so replaying
 //!   the same events yields the same emits. A host that knows a time for a payload,
@@ -400,9 +401,11 @@ impl Program {
     /// events whose time fields held no time in an accepted form and that
     /// took the host's time instead (`times_unreadable_replaced`, see
     /// [`Program::feed_json_with_time`]),
-    /// events dropped for coming too late (`late_events`), and events a
+    /// events dropped for coming too late (`late_events`), events a
     /// sequence's open run did not take because they are stamped before
-    /// the run's latest event (`sequence_steps_out_of_order`).
+    /// the run's latest event (`sequence_steps_out_of_order`), and payloads
+    /// that a limit of an input cut (`inputs_cut`, see
+    /// [`Program::feed_json`]).
     /// Plain counters, cheap to read on every batch; a host publishes them,
     /// since each one is a detection that may have been missed.
     ///
@@ -421,6 +424,7 @@ impl Program {
         );
         losses.timer_periods_skipped = self.timers.periods_skipped;
         losses.times_unreadable_replaced = self.times_unreadable_replaced;
+        losses.inputs_cut = self.decoder.inputs_cut();
         losses
     }
 
@@ -609,6 +613,12 @@ impl Program {
     /// payload arrived on. The program keeps its [`EventDecoder`] and the
     /// decoder's interning cache, so this is the path a hot loop should take
     /// rather than [`event_from_json`].
+    ///
+    /// An event holds at most 1,024 fields, an object in it as many, a text
+    /// 262,144 bytes and a list 10,000 elements, and values nest 32 levels
+    /// ([`varpulis_core::limits`]). What a payload has past them does not
+    /// come in, and the event is counted in [`LossCounters::inputs_cut`].
+    /// The size of a payload is for the host to bound.
     pub fn feed_json(&mut self, default_event_type: &str, json: &[u8]) -> Result<Vec<Emit>, Error> {
         let event = self
             .decoder
@@ -619,7 +629,7 @@ impl Program {
 
     /// [`Program::feed_json`], with a time the host knows for the event:
     /// when the log it reads wrote the payload, or a time it read from a
-    /// field its operator named. The payload is still read once.
+    /// field its operator named. The hint costs no second reading.
     ///
     /// The event's time is, in this order:
     ///
@@ -833,17 +843,20 @@ impl Program {
 /// Decode a JSON payload into an [`Event`], with a fresh decoder.
 ///
 /// The event type is the payload's string `event_type`, else
-/// `default_event_type`; the time is `@timestamp` (RFC 3339), else `ts` or
-/// `timestamp` (epoch milliseconds), else now. `event_type` is not kept as a
-/// field; everything else is, nested objects and arrays included, so
+/// `default_event_type`; the time is `@timestamp` (RFC 3339), else
+/// `timestamp` (epoch milliseconds, or RFC 3339), else `ts` (epoch
+/// milliseconds), else now. `event_type` is not kept as a field; everything
+/// else is, nested objects and arrays included, so
 /// `shipping_address.country` in a program reaches into the payload's
-/// `{"shipping_address": {"country": ...}}`. A payload that is not a JSON
-/// object decodes to an event with no fields; malformed JSON is an error.
-/// Same rules and same limits as [`Program::feed_json`].
+/// `{"shipping_address": {"country": ...}}`. An integer past 64 bits is a
+/// string of its digits. A payload that is not a JSON object decodes to an
+/// event with no fields; malformed JSON is an error. Same rules and same
+/// limits as [`Program::feed_json`].
 ///
 /// A fresh [`EventDecoder`] each call: fine for a one-off, wasteful on a
 /// stream. A host feeding many payloads uses [`Program::feed_json`], which
-/// keeps one decoder and its interning cache.
+/// keeps one decoder and its interning cache, and counts the events that a
+/// limit cut.
 pub fn event_from_json(default_event_type: &str, json: &[u8]) -> Result<Event, Error> {
     EventDecoder::new()
         .decode(default_event_type, json)
