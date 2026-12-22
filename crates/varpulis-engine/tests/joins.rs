@@ -591,3 +591,21 @@ fn the_joins_of_the_benchmarks_give_what_they_are_written_for() {
         );
     }
 }
+
+/// The examples that hold a join, over the events shipped with each: as many
+/// results as `examples_e2e.rs` of `varpulis-runtime` expects, where their
+/// values are, and no loss.
+#[test]
+fn the_examples_that_hold_a_join_run() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/");
+    let read = |file: String| std::fs::read_to_string(format!("{root}{file}")).unwrap();
+    for (example, results) in [
+        ("vpl-by-example/19_join", 4),
+        ("hvac_demo", 28),
+        ("financial_markets", 138),
+    ] {
+        let vpl = read(format!("{example}.vpl"));
+        let (out, losses) = run(&vpl, &read(format!("{example}.evt")));
+        assert_eq!((out.len(), losses.as_str()), (results, ""), "{example}");
+    }
+}
