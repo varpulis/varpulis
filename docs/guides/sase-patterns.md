@@ -809,17 +809,20 @@ a login stamped 10:25 has been read by then.
   grace moves the clock of a quiet type on with the wall clock, as for an
   absence.
 - A step fed through a count window, or a session window, whose events go on
-  without an `.aggregate()` is not waited for, since nothing bounds how far back
-  those events are dated. A run that needs one ends once the latest time the
-  pattern has read, of any type, less its `.watermark()`, has passed its
-  deadline.
+  without an `.aggregate()` goes by the latest time among the events that reach
+  it, less what a `.watermark()` on the way holds back. Nothing bounds how far
+  behind their sources those events are dated, so no source says when they have
+  all come, and no idle grace moves that clock.
+- What cancels a run is judged in the order the events are read
+  ([Sequence](#sequence)). In `A -> NOT B -> C`, where the Cs lag behind the Bs,
+  a B stamped after a C cancels the run when it is read before that C.
 - Runs that wait for a rare type stay open, and count against the pattern's
   maximum of [10,000](../language/syntax.md#conditions-without-a-value). Where a
-  new run would go past it, those at a step whose deadline that latest time has
-  passed make room, half of them at a time, the earliest deadlines first. With
-  `partition by`, each key has a maximum of its own, and the runs whose deadline
-  that time has passed are at most as many over all the keys: past that, the
-  earlier half of them goes.
+  new run would go past it, room is made among those whose deadline the latest
+  time read of any type, less the pattern's `.watermark()`, has passed: half of
+  them go at a time, the earliest deadlines first. With `partition by`, each key
+  has a maximum of its own, and the runs whose deadline that time has passed are
+  at most as many over all the keys: past that, the earlier half of them goes.
 
 Two runs are matches when their `within` passes:
 

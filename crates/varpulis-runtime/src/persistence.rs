@@ -904,7 +904,8 @@ pub struct EngineCheckpoint {
     pub latest_event_time: Option<i64>,
     /// The same per input event type the program reads (nanoseconds since
     /// the epoch): where an event of that type with no usable time is
-    /// placed.
+    /// placed. With it, that of each type a count window or a session window
+    /// makes and a step of a sequence takes, whose clock it is.
     #[serde(default)]
     pub latest_event_time_by_type: HashMap<String, i64>,
 }

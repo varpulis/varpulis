@@ -15,7 +15,7 @@ use chrono::{DateTime, Duration, Utc};
 use gate::CloseGate;
 pub(crate) use gate::GateShape;
 use pass::Settle;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, warn};
 use varpulis_core::time_range;
 
@@ -146,12 +146,27 @@ impl PatternClock {
     }
 }
 
-/// By stream, the clock of each type the runs of its pattern wait for at a
-/// step, in the order of [`crate::sase::SaseEngine::step_types`]. `None` for
-/// one that nothing bounds how far back an event of it is dated
-/// ([`gives_undated`]): the pattern's own clock ends the runs that wait for
-/// it.
-pub(crate) type StepInputs = FxHashMap<String, Box<[Option<PatternClock>]>>;
+/// What the runs of each pattern wait for at a step.
+#[derive(Default)]
+pub(crate) struct StepInputs {
+    /// By stream, the clock of each type its pattern's steps take, in the
+    /// order of [`crate::sase::SaseEngine::step_types`].
+    by_stream: FxHashMap<String, Box<[StepClock]>>,
+    /// The types that have a clock of their own ([`StepClock::Own`]).
+    own: FxHashSet<String>,
+}
+
+/// The clock of a type that a step takes.
+enum StepClock {
+    /// That of the input types feeding it.
+    Fed(PatternClock),
+    /// The latest time of an event of the type itself, less what the
+    /// `.watermark()`s on the way hold back. A stream on the way dates what
+    /// it gives with nothing to bound how far behind its inputs that is
+    /// ([`gives_undated`]), so no clock of theirs says that the events of a
+    /// time have all come.
+    Own(String, Duration),
+}
 
 /// What a pattern can still take at its steps when it reads an event:
 /// nothing dated before the clock of the step's type
@@ -162,6 +177,8 @@ pub(super) enum StepTimes<'a> {
         steps: Option<&'a StepInputs>,
         /// The clock of each input type read.
         read: &'a FxHashMap<String, DateTime<Utc>>,
+        /// The latest time of each type, for [`StepClock::Own`].
+        latest: &'a FxHashMap<Arc<str>, DateTime<Utc>>,
         /// The clock of a type not read yet, as for
         /// [`PatternClock::slowest`].
         unread: Option<DateTime<Utc>>,
@@ -184,21 +201,22 @@ impl StepTimes<'_> {
     /// The clock of the `step`th type the runs of the pattern of `stream`
     /// wait for. `None` while a type feeding it has none: it ends no run.
     pub(super) fn of(&self, stream: &str, step: usize) -> Option<DateTime<Utc>> {
-        let (steps, read, unread, upto) = match *self {
+        let (steps, read, latest, unread, upto) = match *self {
             Self::Clocks {
                 steps,
                 read,
+                latest,
                 unread,
                 upto,
-            } => (steps?, read, unread, upto),
+            } => (steps?, read, latest, unread, upto),
             Self::From(at) => return Some(at),
         };
-        match steps.get(stream)?.get(step)? {
-            Some(clock) => clock.slowest_of(|source| {
+        match steps.by_stream.get(stream)?.get(step)? {
+            StepClock::Fed(clock) => clock.slowest_of(|source| {
                 let clock = read.get(source).copied().or(unread)?;
                 Some(clock.min(upto))
             }),
-            None => Some(DateTime::<Utc>::MAX_UTC),
+            StepClock::Own(ty, behind) => Some(before(*latest.get(ty.as_str())?, *behind)),
         }
     }
 }
@@ -498,8 +516,11 @@ pub(crate) struct Upstream {
     /// A stream on the way gives its events with nothing to bound how far
     /// behind these clocks they are dated ([`gives_undated`]). No stream
     /// that closes on the clock reads one: the load refuses it (E017). A
-    /// step can.
+    /// step can, and goes by the times of those events.
     undated: bool,
+    /// How far the `.watermark()`s on the way hold back what comes through
+    /// them, by the longest way.
+    tolerance: Duration,
 }
 
 impl Upstream {
@@ -512,17 +533,20 @@ impl Upstream {
         }
     }
 
-    /// Take in what reaches `other`, held back a further `behind`.
-    fn add(&mut self, other: &Self, behind: Duration) {
+    /// Take in what reaches `other`, held back a further `tolerance` by a
+    /// `.watermark()`, and `span` by a window whose events go on.
+    fn add(&mut self, other: &Self, tolerance: Duration, span: Duration) {
         // Held at the longest span a `Duration` holds.
-        let further = |b: &Duration| b.checked_add(&behind).unwrap_or(Duration::MAX);
+        let further = |b: Duration, by: Duration| b.checked_add(&by).unwrap_or(Duration::MAX);
+        let behind = further(tolerance, span);
         for (name, b) in &other.types {
-            Self::note(&mut self.types, name, further(b));
+            Self::note(&mut self.types, name, further(*b, behind));
         }
         for (name, b) in &other.held_by {
-            Self::note(&mut self.held_by, name, further(b));
+            Self::note(&mut self.held_by, name, further(*b, behind));
         }
         self.undated |= other.undated;
+        self.tolerance = self.tolerance.max(further(other.tolerance, tolerance));
     }
 }
 
@@ -581,7 +605,7 @@ impl<'a> Graph<'a> {
             let made = !makers.is_empty();
             for maker in makers {
                 let output = self.out_of(maker);
-                found.add(&output, behind);
+                found.add(&output, behind, Duration::zero());
             }
             if !made || self.clocks.contains_key(input) {
                 Upstream::note(&mut found.types, input, behind);
@@ -622,13 +646,14 @@ impl<'a> Graph<'a> {
         Some(self.reaching_steps(name, holds).types)
     }
 
-    /// What the clock of a step of the stream `name` that takes the type
-    /// `ty` waits for, the stream's own `.watermark()` included. `None` when
-    /// nothing bounds how far back an event of it is dated
-    /// ([`gives_undated`]).
-    fn step_input(&mut self, name: &str, ty: &str) -> Option<PatternClock> {
+    /// The clock of a step of the stream `name` that takes the type `ty`,
+    /// held back by the stream's own `.watermark()`.
+    fn step_clock(&mut self, name: &str, ty: &str) -> StepClock {
         let input = self.reaching_steps(name, |input| input == ty);
-        (!input.undated).then(|| PatternClock {
+        if input.undated {
+            return StepClock::Own(ty.to_string(), input.tolerance);
+        }
+        StepClock::Fed(PatternClock {
             types: input.types.into_boxed_slice(),
         })
     }
@@ -638,10 +663,8 @@ impl<'a> Graph<'a> {
     fn reaching_steps(&mut self, name: &str, among: impl Fn(&str) -> bool) -> Upstream {
         let input = self.input_through(name, among);
         let mut held = Upstream::default();
-        held.add(
-            &input,
-            self.out_of_order.get(name).copied().unwrap_or_default(),
-        );
+        let tolerance = self.out_of_order.get(name).copied().unwrap_or_default();
+        held.add(&input, tolerance, Duration::zero());
         held
     }
 
@@ -662,10 +685,7 @@ impl<'a> Graph<'a> {
             let span = Engine::window_span(stream).unwrap_or_default();
             let out_of_order = self.out_of_order.get(name).copied().unwrap_or_default();
             let input = self.input_of(name);
-            output.add(
-                &input,
-                out_of_order.checked_add(&span).unwrap_or(Duration::MAX),
-            );
+            output.add(&input, out_of_order, span);
             if Engine::completes_on_time(stream) {
                 Upstream::note(&mut output.held_by, name, span);
             }
@@ -701,6 +721,19 @@ impl Engine {
                 .or(self.latest_event_time);
             return Placed::Unreadable(at.filter(|at| *at != event.timestamp));
         }
+        if self.note_latest(event) && self.latest_event_time.is_none_or(|t| event.timestamp > t) {
+            self.latest_event_time = Some(event.timestamp);
+        }
+        Placed::AtItsTime
+    }
+
+    /// Take in the time of `event` as the latest of its type, when it is and
+    /// the program reads the type ([`Self::reads_time_of`]): `false` when it
+    /// does not. The caller asks for each input event with a usable time, and
+    /// for each event a stream makes of a type whose clock is its own
+    /// ([`StepClock::Own`]).
+    #[inline]
+    fn note_latest(&mut self, event: &Event) -> bool {
         match self.latest_event_time_by_type.get_mut(&*event.event_type) {
             Some(latest) => {
                 if event.timestamp > *latest {
@@ -709,16 +742,13 @@ impl Engine {
             }
             None => {
                 if !self.reads_time_of(&event.event_type) {
-                    return Placed::AtItsTime;
+                    return false;
                 }
                 self.latest_event_time_by_type
                     .insert(Arc::clone(&event.event_type), event.timestamp);
             }
         }
-        if self.latest_event_time.is_none_or(|t| event.timestamp > t) {
-            self.latest_event_time = Some(event.timestamp);
-        }
-        Placed::AtItsTime
+        true
     }
 
     /// Whether the events of a type feed the times [`Self::place`] keeps:
@@ -940,8 +970,13 @@ impl Engine {
                 .as_ref()
                 .map_or(&[][..], |s| s.step_types());
             if !steps.is_empty() {
-                let of = steps.iter().map(|ty| graph.step_input(name, ty)).collect();
-                inputs.insert(name.clone(), of);
+                let of: Box<[_]> = steps.iter().map(|ty| graph.step_clock(name, ty)).collect();
+                let own = of.iter().filter_map(|clock| match clock {
+                    StepClock::Own(ty, _) => Some(ty.clone()),
+                    StepClock::Fed(_) => None,
+                });
+                inputs.own.extend(own);
+                inputs.by_stream.insert(name.clone(), of);
             }
         }
         let unclocked: Vec<String> = graph.unclocked.iter().map(|t| t.to_string()).collect();
@@ -2086,6 +2121,7 @@ impl Engine {
             let times = StepTimes::Clocks {
                 steps: self.step_inputs.as_ref(),
                 read: &self.source_clocks,
+                latest: &self.latest_event_time_by_type,
                 unread: self.unread_clock,
                 upto: DateTime::<Utc>::MAX_UTC,
             };
@@ -2236,9 +2272,16 @@ impl Engine {
         if self.step_inputs.is_none() {
             self.work_out_step_inputs();
         }
+        let own = self.step_inputs.as_ref().map(|steps| &steps.own);
+        if own.is_some_and(|own| own.contains(&*current_event.event_type))
+            && !current_event.time_unreadable()
+        {
+            self.note_latest(&current_event);
+        }
         let times = StepTimes::Clocks {
             steps: self.step_inputs.as_ref(),
             read: &self.source_clocks,
+            latest: &self.latest_event_time_by_type,
             unread: self.unread_clock,
             upto,
         };

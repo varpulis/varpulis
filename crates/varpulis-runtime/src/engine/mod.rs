@@ -104,8 +104,10 @@ pub struct Engine {
     /// reads, `timer()` fires aside: where an event with no usable time is
     /// placed when none of its type has been read (see `Engine::place`).
     pub(super) latest_event_time: Option<DateTime<Utc>>,
-    /// The same per type: where an event with no usable time is placed.
-    /// Only the types the program reads have one.
+    /// The same per type: where an event with no usable time is placed, and
+    /// the clock of a type that streams make with nothing to bound how far
+    /// back they date it, which the events they make move too
+    /// (`dispatch::StepInputs`). Only the types the program reads have one.
     pub(super) latest_event_time_by_type: FxHashMap<Arc<str>, DateTime<Utc>>,
     /// Events dropped behind the watermark ([`LossCounters::late_events`]);
     /// the windows count their own.

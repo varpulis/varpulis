@@ -1742,8 +1742,9 @@ the snapshot. This holds for the snapshots this version writes.
   make room for the new ones, half of them at a time, the earliest deadlines
   first, so no start is refused for them. With `partition by`, a pattern
   keeps at most as many of those in all. A restored snapshot keeps them.
-- A step fed through a count or session window whose events go on is not
-  waited for: such a run goes by the latest time the pattern read.
+- A step fed through a count or session window whose events go on goes by the
+  latest time among the events that reach it: nothing bounds how far behind
+  their sources those are dated.
 - `SaseEngine` alone (`varpulis-sase`) goes by its own clock here too. A host
   that knows the clock of each type calls `follow_step_clocks`, then gives
   them with each event (`process_shared_by`).

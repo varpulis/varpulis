@@ -605,55 +605,77 @@ stream Rule = Logins as f .where(ok == false) -> Logins as g .where(g.ok == true
 }
 
 /// A step fed through a count window or a session window whose events go on
-/// has no clock that bounds how far back they are dated: the latest time
-/// read of any type ends the runs that wait for it, unless a tolerance holds
-/// it. One fed through a time window is waited for.
+/// goes by the events that reach it, since nothing bounds how far behind
+/// their source those are dated. What is read of another type ends no run
+/// that waits for one: the `B` of 5 s comes out with a later one, and finds
+/// the `A` of 0 s, though an `A` of 1000 s has been read. Once a `B` stamped
+/// past the deadline has come out, the run is over, unless a tolerance holds
+/// it, declared for the pattern or on the way to it: the `B` of 20 s then
+/// finds the `A` of 10 s.
 #[test]
-fn a_step_through_a_count_or_session_window_that_goes_on_is_not_waited_for() {
+fn a_step_through_a_count_or_session_window_goes_by_the_events_it_gives() {
     let input = "\
 @0s A { k: 1 }
+@10s A { k: 4 }
 @1000s A { k: 2 }
 @5s B { k: 1 }
 @6s B { k: 3 }
-@40s B { k: 3 }
-@41s B { k: 3 }
+@400s B { k: 3 }
+@401s B { k: 3 }
+@20s B { k: 4 }
+@21s B { k: 3 }
 ";
-    for (window, waited_for) in [("2", false), ("session: 10s", false), ("10s", true)] {
-        for (tolerance, held) in [("", false), ("\n    .watermark(out_of_order: 20m)", true)] {
-            let vpl = format!(
-                "stream Some = B
+    let tolerance = "\n    .watermark(out_of_order: 20m)";
+    // A time window and a session window close at the `B` of 400 s, and that
+    // of 20 s comes too late for them; held back, they close at the end.
+    let in_time = ["400: Pair k=1 @5"];
+    let at_the_end = ["end: Pair k=1 @5", "end: Pair k=4 @20"];
+    let both = ["6: Pair k=1 @5", "21: Pair k=4 @20"];
+    for (window, of_window, of_pattern, expected) in [
+        ("2", "", "", &both[..1]),
+        ("2", "", tolerance, &both),
+        ("2", tolerance, "", &both),
+        ("session: 10s", "", "", &in_time),
+        ("session: 10s", "", tolerance, &in_time),
+        ("session: 10s", tolerance, "", &at_the_end),
+        ("10s", "", "", &in_time),
+        ("10s", "", tolerance, &in_time),
+        ("10s", tolerance, "", &at_the_end),
+    ] {
+        let vpl = format!(
+            "stream Some = B{of_window}
     .window({window})
 
 stream Pair = A as a -> Some where k == a.k as b
-    .within(5m){tolerance}
+    .within(5m){of_pattern}
     .emit(k: b.k)
 "
-            );
-            let pairs = found(&vpl, &events(input), "Pair");
-            let expected: &[&str] = if waited_for || held {
-                &["Pair k=1 @5"]
-            } else {
-                &[]
-            };
-            assert_eq!(pairs, expected, "{vpl}");
-        }
+        );
+        assert_eq!(given(&vpl, input, "Pair"), expected, "{vpl}");
     }
 }
 
 /// Live, a type gone quiet past the idle grace moves on with the wall clock,
-/// and ends the runs that wait for it; without a grace they wait.
+/// and ends the runs that wait for it; without a grace they wait. The
+/// grace does not move the clock of a step fed through a count window: the
+/// `B` that the window holds has still to come out.
 #[test]
 fn a_quiet_type_ends_the_runs_that_wait_for_it_once_the_grace_has_passed() {
-    let vpl = "stream Pair = A as a -> B where k == a.k as b
+    let input = events("@0s A { k: 1 }\n@1s B { k: 9 }\n@1000s A { k: 2 }\n@5s B { k: 1 }\n");
+    for (step, grace, pairs) in [
+        ("B", None, &["Pair k=1 @5"][..]),
+        ("B", Some(Duration::from_mins(1)), &[]),
+        ("Two", Some(Duration::from_mins(1)), &["Pair k=1 @5"]),
+    ] {
+        let mut program = compile(&format!(
+            "stream Two = B
+    .window(2)
+
+stream Pair = A as a -> {step} where k == a.k as b
     .within(5m)
     .emit(k: b.k)
-";
-    let input = events("@0s A { k: 1 }\n@1s B { k: 9 }\n@1000s A { k: 2 }\n@5s B { k: 1 }\n");
-    for (grace, pairs) in [
-        (None, &["Pair k=1 @5"][..]),
-        (Some(Duration::from_mins(1)), &[]),
-    ] {
-        let mut program = compile(vpl);
+"
+        ));
         program.set_idle_grace(grace);
         for event in &input[..3] {
             assert!(program.feed(event.clone()).unwrap().is_empty());
@@ -662,7 +684,7 @@ fn a_quiet_type_ends_the_runs_that_wait_for_it_once_the_grace_has_passed() {
         let later = Instant::now() + Duration::from_mins(10);
         assert!(program.tick_at(later).unwrap().is_empty());
         let given = shown(&program.feed(input[3].clone()).unwrap());
-        assert_eq!(given, pairs, "{grace:?}");
+        assert_eq!(given, pairs, "{step}, {grace:?}");
     }
 }
 
