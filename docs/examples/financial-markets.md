@@ -119,8 +119,8 @@ varpulis simulate -p examples/financial_markets.vpl -e market_data.evt
 ```
 
 Both commands refuse this program as it ships (E105): its `MACD` and
-`TechnicalAnalysis` streams are joins, and joins run on the asynchronous
-engine only.
+`TechnicalAnalysis` streams are joins, which `varpulis-runtime`'s own
+`Engine` alone runs.
 
 ## See Also
 

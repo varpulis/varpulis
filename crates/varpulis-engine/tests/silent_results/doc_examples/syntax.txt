@@ -70,13 +70,13 @@ WebShellProbe { client: "10.0.0.5", query: "f=/up.aspx&CMD=whoami" }
 LoginThenProbe { user: "alice", query: "f=/up.aspx&CMD=whoami" }
 
 example: stream EnrichedOrders = join(OrderEvent, CustomerEvent)
-says: Joins: "Joins run on the asynchronous engine only"; "The result gives
+says: Joins: "The result gives
   each field under its source." joins.md, Writing a Join: "When an event
   comes, it is matched with the latest event of each other source that has
   the same key value. An inner join emits one result per event that finds a
   match on every other source"; Window Interaction: "stamped at most that long
   before it". c2 arrives after its order; o3 comes 10 minutes after c1.
-engine: async
+engine: runtime
 events:
 @0s CustomerEvent { id: "c1", name: "Alice" }
 @10s OrderEvent { id: "o1", customer_id: "c1", amount: 50.0 }
@@ -94,7 +94,7 @@ says: Outer Joins: "LEFT JOIN: every order, at once, and again when its
   gives its key as `null` and none of its other fields". joins.md, Outer
   Joins: "An unmatched event comes out at once ... An `.emit()` that reads
   `Payment.paid` leaves it out", and its table, whose events these are.
-engine: async
+engine: runtime
 events:
 @0ms OrderEvent { order_id: "o1", amount: 10.0 }
 @10ms OrderEvent { order_id: "o2", amount: 20.0 }

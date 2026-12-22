@@ -53,8 +53,9 @@
 //! - `losses: none`, or `losses: late_events 1, values_left_out 2`: at the
 //!   end, every counter is 0, or the counters named hold these values.
 //! - `pinned: <id>`: the finding this fixture shows.
-//! - `engine: async`: the page runs the program on the asynchronous runtime
-//!   only (it marks the block `engine-refuses`); it is not run here.
+//! - `engine: runtime`: a program with a join. `Program` refuses it at load
+//!   (E105; the page marks the block `engine-refuses`), and the fixture runs
+//!   on `varpulis-runtime`'s own `Engine`.
 //!
 //! The program runs as `varpulis simulate` runs it: compiled with timers on
 //! the events' clock, fed one event at a time, then the end of the input.
@@ -63,8 +64,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use varpulis_engine::{CompileOptions, Emit, Program, TimerClock, Value};
+use varpulis_engine::{CompileOptions, Emit, Event, LossCounters, Program, TimerClock, Value};
 use varpulis_runtime::event_file::EventFileParser;
+use varpulis_runtime::Engine;
 
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -186,7 +188,8 @@ pub struct Fixture {
     /// `None`: not checked. Empty: every counter 0.
     losses: Option<Vec<(String, u64)>>,
     pub pinned: Option<String>,
-    pub asynchronous: bool,
+    /// Run on the runtime's `Engine`, `Program` refusing it.
+    pub on_runtime: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -342,10 +345,10 @@ fn parse(name: &str, text: &str) -> Result<Vec<Entry>, String> {
             fixture_of(entry, &at, line)?.pinned = Some(id.to_string());
             section = Section::None;
         } else if let Some(engine) = key("engine:") {
-            if engine != "async" {
-                return Err(format!("{at}: `engine:` takes `async`"));
+            if engine != "runtime" {
+                return Err(format!("{at}: `engine:` takes `runtime`"));
             }
-            fixture_of(entry, &at, line)?.asynchronous = true;
+            fixture_of(entry, &at, line)?.on_runtime = true;
             section = Section::None;
         } else {
             match section {
@@ -442,16 +445,88 @@ fn written(line: &str) -> Result<Rec, String> {
     })
 }
 
-fn emitted(emit: &Emit) -> Rec {
+fn rec(stream: &str, event: &Event) -> Rec {
     Rec {
-        stream: emit.stream.clone(),
-        fields: emit
-            .event
+        stream: stream.to_string(),
+        fields: event
             .data
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect(),
     }
+}
+
+/// What runs a fixture's program.
+enum Runner {
+    Program(Box<Program>),
+    /// `varpulis-runtime`'s `Engine`, for a program with a join.
+    Runtime(Box<Engine>),
+}
+
+impl Runner {
+    fn load(source: &str, on_runtime: bool) -> Result<Self, String> {
+        let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
+        let program = Program::compile_with(source, &options);
+        if !on_runtime {
+            return match program {
+                Ok(program) => Ok(Self::Program(Box::new(program))),
+                Err(e) => Err(format!("the program does not load: {e}")),
+            };
+        }
+        match program {
+            Ok(_) => return Err("`Program` runs it: take `engine: runtime` off".to_string()),
+            Err(e) if !e.to_string().contains("E105") => {
+                return Err(format!("not refused for its join: {e}"));
+            }
+            Err(_) => {}
+        }
+        let parsed = varpulis_parser::parse(source).map_err(|e| e.to_string())?;
+        let mut engine = Engine::new_sync();
+        engine
+            .load_with_source(source, &parsed)
+            .map_err(|e| format!("the runtime does not load it: {e}"))?;
+        Ok(Self::Runtime(Box::new(engine)))
+    }
+
+    fn feed(&mut self, event: Event) -> Result<Vec<Rec>, String> {
+        match self {
+            Self::Program(program) => program
+                .feed(event)
+                .map(|emits| emits.iter().map(emitted).collect())
+                .map_err(|e| e.to_string()),
+            Self::Runtime(engine) => engine
+                .process_batch_sync_collect(vec![event])
+                .map(|events| events.iter().map(|e| rec(&e.event_type, e)).collect())
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    fn end_of_input(&mut self) -> Result<Vec<Rec>, String> {
+        match self {
+            Self::Program(program) => program
+                .end_of_input()
+                .map(|emits| emits.iter().map(emitted).collect())
+                .map_err(|e| e.to_string()),
+            Self::Runtime(engine) => {
+                engine
+                    .flush_end_of_input_sync()
+                    .map_err(|e| e.to_string())?;
+                let events = engine.take_collected_outputs();
+                Ok(events.iter().map(|e| rec(&e.event_type, e)).collect())
+            }
+        }
+    }
+
+    fn losses(&self) -> LossCounters {
+        match self {
+            Self::Program(program) => program.losses(),
+            Self::Runtime(engine) => engine.loss_counters(),
+        }
+    }
+}
+
+fn emitted(emit: &Emit) -> Rec {
+    rec(&emit.stream, &emit.event)
 }
 
 fn number(v: &Value) -> Option<f64> {
@@ -550,9 +625,7 @@ fn show(recs: &[Rec]) -> String {
 /// Run one fixture on the program of its block. `Err` says how the run
 /// differs from the page.
 pub fn run(block: &Block, f: &Fixture) -> Result<(), String> {
-    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
-    let mut program = Program::compile_with(&block.body, &options)
-        .map_err(|e| format!("the program does not load: {e}"))?;
+    let mut program = Runner::load(&block.body, f.on_runtime)?;
     // The wanted emits after each event, then at the end of the input.
     let mut steps: Vec<Vec<Rec>> = Vec::new();
     let mut evt = String::new();
@@ -593,12 +666,12 @@ pub fn run(block: &Block, f: &Fixture) -> Result<(), String> {
         let emits = program
             .feed(timed.event)
             .map_err(|e| format!("a feed failed: {e}"))?;
-        got.push(emits.iter().map(emitted).collect());
+        got.push(emits);
     }
     let end = program
         .end_of_input()
         .map_err(|e| format!("the end of the input failed: {e}"))?;
-    got.push(end.iter().map(emitted).collect());
+    got.push(end);
 
     let mut problems = String::new();
     if let Some(expect) = &f.expect {
@@ -637,7 +710,8 @@ pub fn run(block: &Block, f: &Fixture) -> Result<(), String> {
             }
         }
     }
-    let losses: Vec<(&str, u64)> = program.losses().iter().filter(|(_, n)| *n > 0).collect();
+    let losses = program.losses();
+    let losses: Vec<(&str, u64)> = losses.iter().filter(|(_, n)| *n > 0).collect();
     if let Some(want) = &f.losses {
         let held = |kind: &str| {
             losses
@@ -751,7 +825,7 @@ fn every_documented_program_has_an_entry() {
 #[test]
 fn documented_programs_give_what_their_pages_say() {
     let blocks = programs();
-    let (mut ran, mut pinned, mut asynchronous) = (0, 0, 0);
+    let (mut ran, mut pinned) = (0, 0);
     let mut wrong = Vec::new();
     let mut fixed = Vec::new();
     for entry in entries() {
@@ -761,10 +835,6 @@ fn documented_programs_give_what_their_pages_say() {
         let Ok(block) = block_of(&entry, &blocks) else {
             continue; // every_documented_program_has_an_entry says why
         };
-        if f.asynchronous {
-            asynchronous += 1;
-            continue;
-        }
         let outcome = run(&block, f);
         match (&f.pinned, outcome) {
             (None, Ok(())) => ran += 1,
@@ -776,10 +846,7 @@ fn documented_programs_give_what_their_pages_say() {
             )),
         }
     }
-    println!(
-        "doc examples: {ran} fixtures give what the page says, {pinned} pinned still differ, \
-         {asynchronous} for the asynchronous runtime not run"
-    );
+    println!("doc examples: {ran} fixtures give what the page says, {pinned} pinned still differ");
     assert!(
         wrong.is_empty() && fixed.is_empty(),
         "{}{}",

@@ -421,9 +421,9 @@ stream Rising = Reading as e1
         "enrich",
         r#"## .enrich()
 
-Looks a key up in an `http` connector, the one type it reads, and adds the fields it returns: `.enrich(Connector, key: expression, fields: [a, b], cache_ttl: 5m, timeout: 2s, fallback: "unknown")`.
+Adds to an event the fields that a lookup of `key` in a connector returns: `.enrich(Connector, key: expression, fields: [a, b], cache_ttl: 5m, timeout: 2s, fallback: "unknown")`.
 
-The shipped engine refuses it (E103): the lookup is not performed. The host enriches the event before feeding it."#,
+The engine makes no lookup and refuses it at load (E103): the host adds the fields to the event before feeding it."#,
     ),
     (
         "partition_by",
@@ -445,7 +445,7 @@ stream PerSensor = Reading
 
 Inner join: emits when every source has an event with the same key within the window, as in `join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. A source is a stream or an event type, and the result's fields are read by source: `Order.amount`. **Variants:** `left_join`, `right_join`, `full_join`
 
-Joins run on the asynchronous engine only: the shipped engine refuses them (E105). To correlate two event types there, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
+The shipped engine refuses a join at load (E105). To correlate two event types, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
     ),
     (
         "left_join",
@@ -453,7 +453,7 @@ Joins run on the asynchronous engine only: the shipped engine refuses them (E105
 
 Left outer join: emits each event of the left source at once, with the right source's key `null` and none of its other fields, and again when its match arrives: `left_join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. Test the missing side with `is null`.
 
-Joins run on the asynchronous engine only: the shipped engine refuses them (E105). To correlate two event types there, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
+The shipped engine refuses a join at load (E105). To correlate two event types, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
     ),
     (
         "right_join",
@@ -461,7 +461,7 @@ Joins run on the asynchronous engine only: the shipped engine refuses them (E105
 
 Right outer join: emits each event of the right source at once, with the left source's key `null` and none of its other fields, and again when its match arrives: `right_join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. Test the missing side with `is null`.
 
-Joins run on the asynchronous engine only: the shipped engine refuses them (E105). To correlate two event types there, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
+The shipped engine refuses a join at load (E105). To correlate two event types, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
     ),
     (
         "full_join",
@@ -469,7 +469,7 @@ Joins run on the asynchronous engine only: the shipped engine refuses them (E105
 
 Full outer join: emits each event of either side at once, with the other side's key `null` and none of its other fields, and again when its match arrives: `full_join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. Test the missing side with `is null`.
 
-Joins run on the asynchronous engine only: the shipped engine refuses them (E105). To correlate two event types there, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
+The shipped engine refuses a join at load (E105). To correlate two event types, write a sequence: `Order as o -> Payment as p .where(o.order_id == p.order_id).within(5m)`.",
     ),
     // Sequence operators
     (

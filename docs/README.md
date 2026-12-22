@@ -22,7 +22,6 @@ unit ([ADR-008](adr/008-engine-only-platform-retired.md)).
 - [Trend aggregation](reference/trend-aggregation.md) (Hamlet, [ADR-005](adr/005-hamlet-trend-aggregation.md),
   refused at load until it is rewritten),
   [forecasting](architecture/forecasting.md) (prediction suffix trees).
-- [Contexts and parallelism](guides/contexts.md), [architecture/parallelism](architecture/parallelism.md).
 
 ## Scenarios and comparisons
 

@@ -32,11 +32,10 @@
 //! ## What the engine does and does not do here
 //!
 //! - **Time is event time.** A payload's `@timestamp` (RFC 3339), else its
-//!   `ts` or `timestamp` (epoch milliseconds), is the event's time — the same
-//!   rules as every Varpulis connector, decoded by the same
-//!   [`varpulis_core::decode::EventDecoder`]; none of them means "now". Every
-//!   `.within()` and window is evaluated against it, so replaying the same
-//!   events yields the same emits. A host that knows a time for a payload,
+//!   `ts` or `timestamp` (epoch milliseconds), is the event's time, as
+//!   [`varpulis_core::decode::EventDecoder`] reads it; none of them means
+//!   "now". Every `.within()` and window is evaluated against it, so replaying
+//!   the same events yields the same emits. A host that knows a time for a payload,
 //!   such as when its log wrote it, gives it with
 //!   [`Program::feed_json_with_time`]: the time of a payload whose fields
 //!   give none, or the time whatever they hold ([`TimeHint`]).
@@ -230,13 +229,10 @@ pub struct Emit {
 }
 
 impl Emit {
-    /// The payload the Varpulis NATS sink would publish for this event:
+    /// The payload to publish for this event:
     /// `{"event_type": ..., "timestamp": ..., <fields>...}`, each key once.
     /// Its `event_type` is the `event_type` field the emit names, when it
     /// names one, and the event's type otherwise.
-    ///
-    /// Using the sink's own encoding means a host that embeds the engine
-    /// publishes byte-for-byte what a Varpulis worker would have published.
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::from_slice(&self.to_payload()).unwrap_or(serde_json::Value::Null)
     }
@@ -610,9 +606,9 @@ impl Program {
     ///
     /// `default_event_type` applies when the payload has no string
     /// `event_type`; a host passes the event type of the `.from()` binding the
-    /// payload arrived on. The decode is the connectors' own
-    /// ([`EventDecoder`]), with this program's interning cache, so it is the
-    /// path a hot loop should take rather than [`event_from_json`].
+    /// payload arrived on. The program keeps its [`EventDecoder`] and the
+    /// decoder's interning cache, so this is the path a hot loop should take
+    /// rather than [`event_from_json`].
     pub fn feed_json(&mut self, default_event_type: &str, json: &[u8]) -> Result<Vec<Emit>, Error> {
         let event = self
             .decoder
@@ -843,7 +839,7 @@ impl Program {
 /// `shipping_address.country` in a program reaches into the payload's
 /// `{"shipping_address": {"country": ...}}`. A payload that is not a JSON
 /// object decodes to an event with no fields; malformed JSON is an error.
-/// Same rules and same limits as every Varpulis connector.
+/// Same rules and same limits as [`Program::feed_json`].
 ///
 /// A fresh [`EventDecoder`] each call: fine for a one-off, wasteful on a
 /// stream. A host feeding many payloads uses [`Program::feed_json`], which
@@ -949,11 +945,10 @@ mod tests {
         assert_eq!(refused.diagnostics[0].code, Some("E102"));
     }
 
-    /// A join loaded, and each event that reached it was an error; a host
-    /// that dead-letters such events lost every one. It is refused at load
-    /// (E105), alone: the join is otherwise one the asynchronous engine runs.
-    /// The hint gives what runs here, a sequence: it named the asynchronous
-    /// engine, which a host of this one, Vejas among them, cannot pick.
+    /// A join is refused at load (E105), alone: it is otherwise one that
+    /// `varpulis-runtime`'s own `Engine` runs. The hint gives what runs here,
+    /// a sequence, and names no engine that a host of this one, Vejas among
+    /// them, cannot pick.
     #[test]
     fn a_join_is_refused_at_load_rather_than_an_error_on_each_event() {
         let msg = refusal(&format!(
@@ -1253,7 +1248,7 @@ mod tests {
         let ev = event_from_json("Fallback", br#"{"x": 1}"#).unwrap();
         assert_eq!(&*ev.event_type, "Fallback");
 
-        // Not an object: an event with no fields, the connectors' own fallback.
+        // Not an object: an event with no fields.
         let ev = event_from_json("Fallback", b"[1, 2]").unwrap();
         assert!(ev.data.is_empty());
         assert_eq!(&*ev.event_type, "Fallback");

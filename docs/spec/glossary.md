@@ -16,7 +16,7 @@ Flow control mechanism when a consumer is slower than the producer.
 Complex event processing - pattern detection in real-time event streams.
 
 ### Checkpoint
-System state snapshot enabling recovery after crash.
+Snapshot of a program's state, which its host stores and restores after a crash.
 
 ### Circuit Breaker
 Resilience pattern that "opens the circuit" after multiple failures to avoid overload.
@@ -72,11 +72,6 @@ Detection rule defining a sequence or combination of events to identify.
 
 ### Pest
 PEG (Parsing Expression Grammar) parser generator for Rust, used by VPL.
-
-## R
-
-### RocksDB
-Embedded key-value database, used for state persistence.
 
 ## S
 

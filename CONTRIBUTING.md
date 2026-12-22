@@ -213,7 +213,6 @@ crates/
   varpulis-pst/        Prediction suffix trees (forecasting)
   varpulis-hamlet/     Multi-query trend aggregation
   varpulis-simd/       SIMD kernels
-  varpulis-dead-letter/ Dead-letter records
   varpulis-cli/        varpulis check / parse / simulate
   varpulis-lsp/        Language Server Protocol implementation
   varpulis-wasm/       The parser for WebAssembly
@@ -226,23 +225,16 @@ Data flows: **VPL source** -> `varpulis-parser` -> **AST** (`varpulis-core`) -> 
 
 Optional subsystems are gated behind feature flags; `scripts/feature-matrix.py` derives the CI matrix from the manifests and tests each flag independently.
 
-| Flag | Description |
+| Flag of `varpulis-runtime` | Description |
 |------|-------------|
-| `mqtt` | MQTT connector (enabled by default) |
-| `kafka` | Apache Kafka connector |
-| `database` | PostgreSQL, MySQL, SQLite sinks |
-| `redis` | Redis sink |
-| `s3` | AWS S3 source/sink |
-| `kinesis` | AWS Kinesis source/sink |
-| `elasticsearch` | Elasticsearch sink |
-| `jetstream-control-plane` | Coordinator consensus: leadership lease + compare-and-swap writes on a JetStream KV bucket |
-| `persistent` | RocksDB state persistence |
-| `k8s` | Kubernetes integration |
+| `arrow` | Columnar aggregation (on by default; the command, `varpulis-engine` and the browser build turn it off) |
+| `binary-codec` | Snapshots in MessagePack |
+| `onnx`, `gpu` | ONNX models in `.score()`, on a GPU with `gpu` |
+| `wasm-udf` | Functions of a program in WASM |
 
-Build with specific flags:
+Build with a flag:
 ```bash
-cargo build --release --features kafka,database
-cargo build --release --features all-connectors
+cargo build -p varpulis-runtime --features binary-codec
 ```
 
 When adding a new import, verify it is not used only inside `#[cfg(feature = "...")]` blocks before removing it -- CI tests all feature flag combinations and will catch the error.

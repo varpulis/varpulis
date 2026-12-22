@@ -158,13 +158,11 @@ mod tests {
 
 /// Whether a configuration key names a secret.
 ///
-/// One predicate for the whole workspace. There used to be two that disagreed —
-/// `varpulis-connectors::credentials::is_sensitive_field` and
-/// `varpulis-connector-api::types::is_secret_key` — and between them they
-/// missed `webhook_url` (for Slack the URL *is* the credential), `auth`, `pwd`,
-/// `credential`, `dsn` and `connection_string`. A key that one caller redacts
-/// and another does not is worse than no redaction, because the operator
-/// believes the control applies everywhere.
+/// One predicate for the whole workspace: a key that one caller redacts and
+/// another does not is worse than no redaction, because the operator believes
+/// the control applies everywhere. Among the names it takes are `webhook_url`
+/// (for Slack the URL *is* the credential), `auth`, `pwd`, `credential`, `dsn`
+/// and `connection_string`.
 ///
 /// `*_location` is deliberately excluded: `ssl_ca_location` and friends name a
 /// path on disk, not a secret, and redacting them makes a misconfiguration

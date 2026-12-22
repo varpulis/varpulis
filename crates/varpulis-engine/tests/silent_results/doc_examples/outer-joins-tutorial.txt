@@ -3,7 +3,7 @@
 page: docs/tutorials/outer-joins-tutorial.md
 
 example: stream PaidOrders = join(OrderEvent, PaymentEvent)
-engine: async
+engine: runtime
 says: Part 1: Inner Join Recap, its table (3s: O1, 100, 100; 4s: O3, 300,
   150): "Each payment is matched with the latest order of its key. O2 has no
   payment and O4 no order: neither comes out."
@@ -19,7 +19,7 @@ events:
 end
 
 example: stream OrdersWithPayments = left_join(OrderEvent, PaymentEvent)
-engine: async
+engine: runtime
 says: Part 2: LEFT JOIN, its table; "An order comes out at once ... The
   payment side gives its key, `PaymentEvent.order_id`, as `null`, and none of
   its other fields: `payment_status` and `paid` have no value and are left
@@ -42,7 +42,7 @@ end
 losses: values_left_out 6
 
 example: stream OrdersWithPayments = left_join(OrderEvent, PaymentEvent)
-engine: async
+engine: runtime
 says: joins.md, Writing a Join: "When an event comes, it is matched with the
   latest event of each other source that has the same key value"; Join
   Types: a left join keeps right events "Only matched"; Window Interaction:
@@ -60,7 +60,7 @@ end
 losses: values_left_out 2
 
 example: stream PaymentReconciliation = right_join(OrderEvent, PaymentEvent)
-engine: async
+engine: runtime
 says: Part 3: RIGHT JOIN, its table; "The orders alone emit nothing. Payment
   O4 comes out with no order: `OrderEvent.order_id` is `null` and
   `order_amount` is left out."
@@ -78,7 +78,7 @@ end
 losses: values_left_out 1
 
 example: stream PaymentReconciliation = right_join(OrderEvent, PaymentEvent)
-engine: async
+engine: runtime
 says: Quick Reference: "Right | `right_join(A, B).on(A.k == B.k)` | Each `B`
   at once, and again when matched"; joins.md, Outer Joins: "It comes out
   again when its match arrives" and "`right_join(A, B)` is `left_join(B, A)`
@@ -92,7 +92,7 @@ end
 losses: values_left_out 1
 
 example: stream FullReconciliation = full_join(OrderEvent, PaymentEvent)
-engine: async
+engine: runtime
 says: Part 4: FULL JOIN, its table: "A FULL JOIN emits the events of both
   sides, matched or not"; an *absent* field is left out of the emitted event
   (Part 2) and counts in `values_left_out` (syntax.md).
@@ -113,7 +113,7 @@ end
 losses: values_left_out 4
 
 example: stream OrdersAsTheyCome = left_join(OrderEvent, PaymentEvent)
-engine: async
+engine: runtime
 says: Part 5: Null Handling: "The side with no match gives its key as `null`
   and none of its other fields. Test it with `is null`, which holds for a
   `null` and for a field the event does not carry"; when results come, as in
@@ -139,7 +139,7 @@ stream AwaitingPayment = left_join(OrderEvent, PaymentEvent)
     .window(5m)
     .where(PaymentEvent.order_id is null)
     .emit(order_id: OrderEvent.order_id)
-engine: async
+engine: runtime
 says: Part 5, Orders with no payment: "`.where(PaymentEvent.order_id is
   null)` on the left join keeps O1, O2 and O3: each order comes out
   unmatched when it arrives, paid later or not."
@@ -187,7 +187,7 @@ events:
 end
 
 example: stream Reconciliation = full_join(OrderEvent, PaymentEvent)
-engine: async
+engine: runtime
 says: Part 6: Reconciliation: "Every order comes out first as `order_first`,
   since it arrives before its payment. A payment with no order in the window
   comes out as `payment_no_order`: O4 here"; when each result comes, as in

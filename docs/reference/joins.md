@@ -2,13 +2,11 @@
 
 Complete reference for stream join types in VPL.
 
-> **Joins run on the asynchronous engine only**, `varpulis-runtime`'s
-> `Engine`. The synchronous path, which `Program`, `varpulis check`,
-> `varpulis simulate` and a Vejas detect unit use, refuses a join when it
-> loads the program (E105). It used to load the join and then fail on each
-> event that reached it. No shipped command runs the asynchronous path since
-> the platform was retired ([ADR-008](../adr/008-engine-only-platform-retired.md)).
-> To correlate two event types on the synchronous path, use a sequence:
+> **`Program` refuses a join when it loads (E105)**, and with it
+> `varpulis check`, `varpulis simulate`, a Vejas detect unit and the browser
+> build. `varpulis-runtime`'s own `Engine` runs joins, and this page says
+> what they give there. To correlate two event types in a program, use a
+> sequence:
 > `A as a -> B as b .where(b.key == a.key).within(5m)`. It differs from a
 > join twice. It matches a `B` that comes after its `A` only. And a `B`
 > pairs with each `A` of its key still waiting: two `A` with one key, then
@@ -145,7 +143,7 @@ stream Result = join(LeftEvent, RightEvent)
 
 ## Outer Joins
 
-Measured on the asynchronous engine, with two orders and three payments:
+With two orders and three payments, in this order:
 
 | At | Event |
 |----|-------|

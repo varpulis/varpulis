@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed (breaking): the asynchronous engine
+
+`varpulis-runtime` has one engine, the synchronous one that `varpulis-engine`,
+the `varpulis` command and the browser build run (ADR-008, #NNN). A host of
+`varpulis-engine` changes nothing. A user of the other crates changes this:
+
+- `Engine::new_sync()` builds an engine, in place of `Engine::new`,
+  `new_shared`, `new_with_optional_output`, `new_benchmark` and `builder`. It
+  has no output channel: `process_batch_sync_collect` returns what a batch
+  emits, and `take_collected_outputs` what the other calls emit.
+- `process_batch_sync` takes the events, in place of `process`,
+  `process_batch`, `process_shared` and `process_batch_shared`.
+  `flush_watermark_sync`, `flush_final_watermark_sync` and
+  `flush_end_of_input_sync` take the place of the same calls without `_sync`.
+- An idle grace closes the windows of an input that goes quiet
+  (`set_idle_grace`, then `tick_sync_at` from the host's own loop), in place
+  of `flush_expired_sessions` and `advance_external_watermark`.
+- A changed program goes into a new engine, in place of `reload`. The state of
+  an unchanged one goes on through `create_checkpoint` and
+  `restore_checkpoint`.
+- The host stores a checkpoint's bytes, which `codec::serialize` writes and
+  `codec::deserialize` reads: `StateStore`, its implementations, `Checkpoint`,
+  `CheckpointManager` and encryption at rest are gone. `StoreError` has two
+  variants, `SerializationError` and `IncompatibleVersion`.
+- The host opens the connections: it reads what `.from()` and `.to()` name
+  from `source_bindings` and `sink_bindings`, feeds the events, sends what
+  comes out, and does the lookups and the webhooks. There is no connector, no
+  sink and no dead-letter queue in the crates.
+- Gone with them: contexts, tenants, the worker pool, backpressure, the
+  Prometheus metrics, `health`, `simulator`, `stream`, `timer`, `testing` and
+  `EventFilePlayer`.
+- The features `async-runtime`, `persistence`, `s3-state`,
+  `checkpoint-compression` and `encryption` are gone, `arrow` is the one
+  feature on by default, and five crates are no longer published:
+  `varpulis-connector-api`, `varpulis-connector-http`, `varpulis-connectors`,
+  `varpulis-enrichment` and `varpulis-dead-letter`.
+
+The entries below that speak of a context, a tenant, a reload, a sink or a
+sweep of the wall clock are about parts that went with it.
+
+### Added: a join runs on the synchronous engine
+
+- `varpulis-runtime`'s `Engine` runs a join in `process_batch_sync`: its
+  results, its snapshots, its clock and the end of the input as documented in
+  `docs/reference/joins.md`. `Program`, `varpulis check` and `simulate`, the
+  browser build and the editor go on refusing one at load (E105).
+
 ### Changed (breaking): a stream that closes on the clock reads no count window whose events go on
 
 - A stream that closes on the clock, a time window or a pattern that time
@@ -1755,11 +1802,9 @@ It is the same window on both execution paths and in every build.
 
 ### Changed (breaking): joins are read as the engine runs them, or refused
 
-Joins run on the asynchronous engine, `varpulis-runtime`'s `Engine`. The
-synchronous path (`Program`, `varpulis check` and `simulate`, the WASM build,
-the editor) refuses a join at load (E105). It used to load the join, and
-then each event that reached it was an error: a host that dead-letters such
-events lost every one. The hint gives the form that runs there, a sequence:
+Joins run on `varpulis-runtime`'s own `Engine`. `Program`, `varpulis check`
+and `simulate`, the WASM build and the editor refuse a join at load (E105).
+The hint gives the form that runs there, a sequence:
 `A as a -> B as b .where(a.k == b.k).within(5m)`.
 
 What a join reads, the validator and the engine now read alike, and each
@@ -2667,9 +2712,7 @@ SaaS and cluster scripts, the Homebrew formula, the container images, nine
 broker-bound CI jobs and the platform's documentation. From
 `varpulis-runtime`: its dependency on `varpulis-datagen`, sixteen features
 that only enabled retired crates, the interactive session module, the Kafka
-sink adapters. Kept with the runtime's `async-runtime` feature until that
-goes: `varpulis-connector-api`, `varpulis-connectors` (HTTP only),
-`varpulis-connector-http`, `varpulis-enrichment`.
+sink adapters.
 
 ### Added
 

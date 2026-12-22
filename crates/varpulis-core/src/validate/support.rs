@@ -1,12 +1,13 @@
 //! What the shipped engine does not run.
 //!
 //! The language is wider than the engine that ships. `Program` (the library),
-//! the CLI and the WASM build all run the synchronous path, and some
-//! constructs the parser accepts do nothing there: an `.enrich()` was skipped,
-//! a `context` was dropped, an `import` was logged and forgotten, a join
-//! loaded and then failed on each event it read. A rule that
-//! compiles and then silently does less than it says is worse than one that
-//! is refused, so these are refused at load, each with a code and a hint.
+//! the CLI and the WASM build all run `varpulis-runtime`'s `Engine`, and some
+//! constructs the parser accepts do nothing there: an `.enrich()` makes no
+//! lookup, a `context` moves nothing to another thread, an `import` is logged
+//! and forgotten. A rule that compiles and then silently does less than it
+//! says is worse than one that is refused, so these are refused at load, each
+//! with a code and a hint. So is a join, which `varpulis-runtime`'s own
+//! `Engine` runs.
 //!
 //! `timer()` is run by `Program` when its host says, at load, which clock
 //! drives the timers; without that it is refused, as it is by the WASM build,
@@ -15,8 +16,8 @@
 //! drives the timers, the one the editor shows.
 //!
 //! This is a separate check from [`super::validate`]: the validator describes
-//! the language, this describes one engine. A host that embeds an engine able
-//! to run these constructs does not call it.
+//! the language, this describes what the hosts named above run.
+//! `varpulis-runtime`'s own `Engine` does not call it.
 
 use super::{Diagnostic, Severity, ValidationResult};
 use crate::ast::{Program, Stmt, StreamOp, StreamSource, TimerDecl};
@@ -34,8 +35,8 @@ pub const TIMER_UNSUPPORTED: &str = "E102";
 pub const ENRICH_UNSUPPORTED: &str = "E103";
 /// `.alert(webhook: ...)`: the webhook is not called.
 pub const ALERT_WEBHOOK_UNSUPPORTED: &str = "E104";
-/// `join(...)`: the synchronous engine does not run a join, and failed on
-/// each event that reached one.
+/// `join(...)`: refused for now, though `varpulis-runtime`'s own `Engine`
+/// runs one.
 pub const JOIN_UNSUPPORTED: &str = "E105";
 
 /// Whether an engine fires `timer()` sources.
@@ -76,8 +77,8 @@ impl EngineSupport {
     };
 }
 
-/// Every construct of `program` that the synchronous engine would not run,
-/// for a host that drives its timers.
+/// Every construct of `program` that the shipped engine refuses, for a host
+/// that drives its timers.
 ///
 /// Error diagnostics, empty when the program runs as written. Same as
 /// [`check_engine_support`] with [`EngineSupport::WITH_TIMERS`].

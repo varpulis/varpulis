@@ -96,11 +96,10 @@ the memory the host has bounds nothing.
 An embedding host sets the budget per engine: `Engine::set_eval_budget`
 in `varpulis-runtime`, `CompileOptions::eval_budget` and
 `Program::set_eval_budget` in `varpulis-engine`. An engine enters its
-budget at each of its entry points (and, on the asynchronous path, each
-time its future is polled), so two engines on one thread each evaluate
-under theirs. An evaluation that unwinds, out of a host function that
-fails inside it, puts its thread back as it found it: the next evaluation
-there starts with its whole budget and counts its own cuts.
+budget at each of its entry points, so two engines on one thread each
+evaluate under theirs. An evaluation that unwinds, out of a host function
+that fails inside it, puts its thread back as it found it: the next
+evaluation there starts with its whole budget and counts its own cuts.
 
 ### A budget per input event
 
@@ -127,7 +126,7 @@ both:
   input event, and holds until the input event is done, comes off its bytes
   too, at its whole size, before it is made: an event a stream passes on
   under its own name, the output's copy of an event that something else
-  still holds, the copy an `.enrich()` or a `.score()` adds its fields to,
+  still holds, the copy a `.score()` adds its fields to,
   the event a `.forecast()` makes with the fields of the event it forecasts
   on, the copy of a late event a side output takes. Every event emitted
   counts once until the input event is done, even if a later operator drops
@@ -144,22 +143,12 @@ bytes the input event has left is not emitted and counts as cut. A copy
 past the bytes the input event has left is not made: the event goes no
 further, and counts as cut.
 
-An input event is an event given to the engine (`Engine::process`, each
-event of a batch, each event a `Program` is fed, each event a timer
-fires), or a result that time gives: each window or session closed, by the
-clock, a watermark, a flush or the end of the input, is an input event of
-its own, however many close at once, and so are the matches a pattern's
-absences complete at once. Each session that a sweep of the wall clock
-finds expired (`Engine::flush_expired_sessions`) runs through the stream
-and the streams below it on its own, as an input event of its own. Each
-starts with its whole budget. On the asynchronous path, what an input
-event has left goes with its handling across each point where it waits,
-on whichever thread it resumes; two engines on one thread each handle
-theirs under their own. The
-future that handles an input event carries its meter and lends it to the
-thread on each poll, from the start of the poll to its end: no guard of a
-meter lives across an `.await`, so a handling dropped where it waits, by a
-timeout or a `select!`, leaves the thread's meter as it found it.
+An input event is an event given to the engine (each event of a batch, each
+event a `Program` is fed, each event a timer fires), or a result that time
+gives: each window or session closed, by the clock, a flush or the end of
+the input, is an input event of its own, however many close at once, and so
+are the matches a pattern's absences complete at once. Each starts with its
+whole budget; two engines on one thread each handle theirs under their own.
 
 The defaults are 128 000 000 steps and 256 MiB per input event
 (`EvalBudget::EVENT_DEFAULT`), more than a hundred times what an input
@@ -182,7 +171,7 @@ events. A rule may take more on other input.
 
 An embedding host sets it per engine: `Engine::set_event_budget` in
 `varpulis-runtime`, `CompileOptions::event_budget` and
-`Program::set_event_budget` in `varpulis-engine`. A hot reload keeps it.
+`Program::set_event_budget` in `varpulis-engine`.
 
 ### Past the budget, the evaluation is cut
 

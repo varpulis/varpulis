@@ -233,10 +233,8 @@ at another event and hold other events, and so can the windows that open
 after it. It can give again a result it gave before the snapshot, dated
 to the millisecond, and results can come in another order.
 
-Both execution paths close windows this way: the synchronous one, which
-`varpulis simulate` and a Vejas detect unit run, and the asynchronous one.
-So does every build of `varpulis-runtime`, with or without its `arrow`
-feature.
+Every build of `varpulis-runtime` closes windows this way, with or without
+its `arrow` feature.
 
 An absence (`-> NOT B within 4h`, see
 [Absence](../language/operators.md#absence-not-b)) completes on the same

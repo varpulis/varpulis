@@ -1,31 +1,25 @@
 //! Streaming JSON → [`Event`] decoder with field-name interning.
 //!
-//! Lives here, with [`Event`] and [`Value`], so an embedding host that carries
-//! no connector SDK (and no async runtime) decodes payloads exactly the way
-//! the connectors do. The SDK re-exports it under its old path.
+//! Lives here, with [`Event`] and [`Value`], so that every host of the engine
+//! decodes a payload the same way.
 //!
-//! The connector SDK's `json_to_event` helper first parses the
-//! payload into an intermediate `serde_json::Value` tree, then walks that tree
-//! allocating a second copy of every key and string. At connector throughput
-//! (100k+ events/sec) that intermediate tree is the single largest source of
-//! allocations on the ingest path.
-//!
-//! [`EventDecoder`] instead deserializes the payload **directly** into an
-//! [`Event`] via [`serde::de::DeserializeSeed`]:
+//! [`EventDecoder`] deserializes the payload **directly** into an [`Event`]
+//! via [`serde::de::DeserializeSeed`], with no `serde_json::Value` tree in
+//! between, whose second copy of every key and string is the largest source
+//! of allocations as events come in:
 //!
 //! - Field names and event types are interned in per-decoder caches, so a
 //!   steady-state stream (same schema on every record) performs zero key
 //!   allocations — each key is an `Arc<str>` clone of the cached entry.
 //! - String values are copied once, straight from the deserializer's borrowed
 //!   slice into the `Box<str>` the [`Value`] keeps.
-//! - The same resource limits as `json_to_event` are enforced
+//! - The resource limits are enforced as it reads
 //!   ([`limits::MAX_FIELDS_PER_EVENT`], [`limits::MAX_STRING_VALUE_BYTES`],
-//!   [`limits::MAX_JSON_DEPTH`], [`limits::MAX_ARRAY_ELEMENTS`]), and the
-//!   event time is read by the same function ([`crate::event_time`]).
-
+//!   [`limits::MAX_JSON_DEPTH`], [`limits::MAX_ARRAY_ELEMENTS`]), and
+//!   [`crate::event_time`] gives the event's time.
 //!
-//! The decoder is intentionally `&mut self` and cache-carrying: create one per
-//! connector consume task and reuse it for every record.
+//! The decoder is intentionally `&mut self` and cache-carrying: create one for
+//! each source and reuse it for every record.
 
 use std::fmt;
 use std::sync::Arc;
@@ -206,8 +200,7 @@ impl<'de> Visitor<'de> for EventSeed<'_, '_> {
         f.write_str("a JSON value")
     }
 
-    // Non-object payloads decode to an empty event with the default type,
-    // matching `json_to_event`'s `as_object() else Event::new(..)` fallback.
+    // Non-object payloads decode to an empty event with the default type.
     fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
         Ok(self.empty_event())
     }

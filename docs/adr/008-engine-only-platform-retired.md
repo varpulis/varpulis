@@ -1,6 +1,6 @@
 # ADR-008: Varpulis Is Its Engine — the Platform Is Retired in Favour of Vejas
 
-**Status:** Accepted
+**Status:** Accepted; the runtime's async paths were removed in #NNN (2026-12-22)
 **Date:** 2026-09-22
 **Authors:** Varpulis Team
 
@@ -38,9 +38,9 @@ crate, and does it with a durable consumer where Varpulis had a subscription.
 Varpulis is its engine. The repository keeps what the engine is and what
 serves the people who write for it:
 
-- the ten engine crates — `core`, `parser`, `runtime`, `sase`, `zdd`, `pst`,
-  `hamlet`, `simd`, `dead-letter`, `engine` — and the language tooling: the
-  language server, the WebAssembly parser and engine;
+- the nine engine crates — `core`, `parser`, `runtime`, `sase`, `zdd`, `pst`,
+  `hamlet`, `simd`, `engine` — and the language tooling: the language server,
+  the WebAssembly parser and engine;
 - a small `varpulis` command: `check`, `parse`, `simulate` over `.evt`
   files, for authors and for the documentation's own checks;
 - the language reference, the semantics, the benchmarks and comparisons,
@@ -56,8 +56,9 @@ It removes the platform:
 - from `varpulis-runtime`, its four optional dependencies on retired crates
   and the 22 features that only the platform used — connectors, persistence
   backends, encryption at rest, the interactive shell. Its `async-runtime`
-  feature stays for now: tokio only, used by its tests and benches; removing
-  it is the next change, not this one;
+  feature, tokio only and used by its tests and benches, went in a change of
+  its own (#NNN), with `varpulis-dead-letter` and what was left of the
+  connector and enrichment crates, which only it used;
 - `deploy/`, the Docker-bound test suites, `demos/`, `integrations/`,
   `starters/`, the stream builder and the public site sources, the SaaS and
   cluster scripts, the Homebrew formula, the Docker workflows, the nine
