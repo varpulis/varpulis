@@ -173,6 +173,7 @@ fn said(entries: &[TraceEntry]) -> Vec<String> {
             stream_name,
             fields,
         } => format!("{stream_name} gives {fields:?}"),
+        other => format!("{other:?}"),
     };
     entries.iter().map(entry).collect()
 }
@@ -271,6 +272,7 @@ fn a_to_in_the_middle_of_a_stream_changes_nothing_its_trace_says() {
             } => format!("{op_name}: {passed}"),
             TraceEntry::PatternState { completed, .. } => format!("{completed} completed"),
             TraceEntry::EventEmitted { fields, .. } => format!("emits {fields:?}"),
+            other => format!("{other:?}"),
         });
         entries.collect()
     };

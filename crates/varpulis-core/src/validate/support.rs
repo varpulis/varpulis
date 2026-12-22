@@ -9,10 +9,9 @@
 //! with a code and a hint.
 //!
 //! `timer()` is run by `Program` when its host says, at load, which clock
-//! drives the timers; without that it is refused, as it is by the WASM build,
-//! which has no clock at all. [`check_engine_support`] takes what the engine
-//! can do; [`check_sync_engine_support`] is the verdict for a host that
-//! drives the timers, the one the editor shows.
+//! drives the timers; without that it is refused. [`check_engine_support`]
+//! takes what the engine can do; [`check_sync_engine_support`] is the verdict
+//! for a host that drives the timers, the one the editor shows.
 //!
 //! This is a separate check from [`super::validate`]: the validator describes
 //! the language, this describes what the engine runs. `varpulis-runtime`'s own
@@ -26,9 +25,9 @@ use crate::span::Span;
 pub const IMPORT_UNRESOLVED: &str = "E100";
 /// `context name` or `.context(name)`: contexts are not run.
 pub const CONTEXT_UNSUPPORTED: &str = "E101";
-/// `timer(5s)`: timers do not fire in this engine, or this one cannot be
-/// fired as written (its period is not a duration the engine reads at load,
-/// or is zero).
+/// `timer(5s)`: the host has not said which clock drives the timers, or this
+/// one cannot be fired as written (its period is not a duration the engine
+/// reads at load, or is zero).
 pub const TIMER_UNSUPPORTED: &str = "E102";
 /// `.enrich(...)`: the lookup is not performed.
 pub const ENRICH_UNSUPPORTED: &str = "E103";
@@ -45,8 +44,6 @@ pub enum TimerSupport {
     /// drives them, so nothing would: `Program` compiled without a timer
     /// clock.
     NoClock,
-    /// Never fired: the engine has no clock (the WASM build).
-    Never,
 }
 
 /// What an engine runs beyond the constructs every engine runs.
@@ -59,17 +56,13 @@ pub struct EngineSupport {
 
 impl EngineSupport {
     /// `varpulis-engine`'s `Program` with a timer clock, and so the CLI's
-    /// `simulate`; the verdict the editor shows.
+    /// `simulate` and the browser build; the verdict the editor shows.
     pub const WITH_TIMERS: Self = Self {
         timers: TimerSupport::Run,
     };
     /// `varpulis-engine`'s `Program` compiled without a timer clock.
     pub const WITHOUT_TIMER_CLOCK: Self = Self {
         timers: TimerSupport::NoClock,
-    };
-    /// The WASM build: no clock to fire a timer on.
-    pub const WITHOUT_TIMERS: Self = Self {
-        timers: TimerSupport::Never,
     };
 }
 
@@ -123,14 +116,6 @@ pub fn check_engine_support(program: &Program, support: EngineSupport) -> Valida
                              &CompileOptions::new().timer_clock(TimerClock::Host)) and call \
                              Program::fire_due, or TimerClock::EventTime to let the events \
                              fed drive the timers",
-                        )),
-                        TimerSupport::Never => diagnostics.push(error(
-                            span,
-                            TIMER_UNSUPPORTED,
-                            "timer() never fires in this engine: it has no clock to drive it"
-                                .to_string(),
-                            "let the host feed a periodic event, or run the program with \
-                             varpulis-engine's Program, whose host drives its timers",
                         )),
                     }
                 }
