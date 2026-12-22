@@ -377,7 +377,7 @@ const OPERATORS: &[(&str, Refused)] = &[
     ),
     (
         "A as a -> B as b\n    .within(1m)\n    .forecast(confidence: nosuch0())",
-        ByItsOwn("E081"),
+        ByItsOwn("E090"),
     ),
     ("A.enrich(Api, key: nosuch0(), fields: [t])", Each),
     (

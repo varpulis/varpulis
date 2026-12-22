@@ -79,7 +79,7 @@ refused when the program loads (E016), by `check` and by the engine:
 | `.on(A.k == B.k and C.k == D.k)` | matched all four on one value | link the two groups: `and B.k == C.k` |
 | `join(A, B)` where `A` and `B` both read `Login` with no operator, or `join(Login, Login)` | gave each `Login` to one source only, so the join never matched | a sequence, below |
 | `.aggregate()` on a join | aggregated each match alone | read the join from a stream with a time window, below |
-| `.partition_by()`, `.print()`, `.log()`, `.pattern()`, `.forecast()` on a join | gathered the matches in a window by partition, or skipped the operator | read the join from another stream |
+| `.partition_by()`, `.print()`, `.log()`, `.pattern()` on a join | gathered the matches in a window by partition, or skipped the operator | read the join from another stream |
 
 A `.watermark()` or an `.allowed_lateness()` on a source with no operator,
 `stream O = Order.watermark(out_of_order: 10s)`, is refused too (E024): the

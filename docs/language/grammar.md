@@ -176,14 +176,13 @@ stream_op       ::= '.context' '(' IDENTIFIER ')'
                   | '.process' '(' lambda ')'
                   | '.on_error' '(' lambda ')'
                   | '.collect' '(' ')'
-                  | '.forecast' '(' forecast_args? ')'
+                  | '.forecast' '(' arg_list? ')'   (* parsed, refused by the engine until it is rewritten *)
 
 window_args     ::= expr (',' named_arg)*
 concurrent_args ::= named_arg (',' named_arg)*
 tap_args        ::= named_arg (',' named_arg)*
 emit_args       ::= emit_field (',' emit_field)*
 emit_field      ::= (IDENTIFIER | QUOTED_NAME) ':' expr
-forecast_args   ::= named_arg (',' named_arg)*
 
 select_list     ::= select_item (',' select_item)*
 select_item     ::= IDENTIFIER
@@ -328,18 +327,6 @@ config_list     ::= config_value (',' config_value)*
 config_map      ::= config_entry (',' config_entry)*
 
 config_entry    ::= (STRING | IDENTIFIER) ':' config_value
-```
-
-### Forecast Parameters
-
-```ebnf
-forecast_args   ::= named_arg (',' named_arg)*
-
-# Valid named arguments for .forecast():
-# confidence: float  — minimum probability threshold (default 0.5)
-# horizon: duration  — forecast time window (default = within duration)
-# warmup: int        — events before forecasting starts (default 100)
-# max_depth: int     — PST context depth, from 0 to 32 (default 3)
 ```
 
 ### Enrichment Parameters

@@ -108,8 +108,8 @@ struct Sequence<'a> {
     /// where a bare name is one of its fields: up to the operator that
     /// makes another event of it (`.emit()`, `.aggregate()`, `.select()`,
     /// its own expressions included) or adds fields to it (`.enrich()`,
-    /// `.forecast()`, `.process()`...), and not `.partition_by()`, which
-    /// reads each incoming event.
+    /// `.process()`...), up to a `.forecast()`, which is refused (E090),
+    /// and not `.partition_by()`, which reads each incoming event.
     reads_match: Vec<(&'static str, &'a Expr, Span)>,
 }
 

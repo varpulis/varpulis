@@ -277,12 +277,3 @@ pub struct SaseStats {
     /// Number of states in the compiled NFA.
     pub nfa_states: usize,
 }
-
-/// Snapshot of an active SASE run for forecast computation.
-#[derive(Debug, Clone)]
-pub struct RunSnapshot {
-    /// Current NFA state index.
-    pub current_state: usize,
-    /// When this run started (nanoseconds since epoch).
-    pub started_at_ns: i64,
-}

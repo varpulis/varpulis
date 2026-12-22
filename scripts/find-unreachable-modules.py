@@ -6,12 +6,10 @@ compiled: `cargo check` type-checks it, clippy lints it, and a rename that
 breaks it fails the build. A file no `mod` declaration reaches is edited
 without effect and without error.
 
-`crates/varpulis-runtime/src/pst/` was 2 174 lines of exactly that. It was the
-pre-extraction copy of what became the `varpulis-pst` crate, left behind when
-`lib.rs` started saying `pub use varpulis_pst as pst;`, and by then it had
-silently drifted ten lines behind the crate that actually runs. Anyone who
-went looking for `crate::pst` and opened the directory of that name would have
-edited the wrong file and seen nothing happen.
+The runtime held 2 174 lines of exactly that: the copy, left behind, of a
+module that had become a crate of its own. It had silently drifted ten lines
+behind that crate, the one that ran. Anyone who opened the directory of the
+module's name would have edited the wrong file and seen nothing happen.
 
 A crate-wide "is this name declared anywhere" check does not find that, because
 `mod tree;` inside the orphaned `mod.rs` makes `tree.rs` look declared. This

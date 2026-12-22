@@ -48,7 +48,7 @@
 //!   the aggregates, [`simd`] the arithmetic under them
 //! - [`hamlet`], [`greta`] and [`zdd_unified`] aggregate trends over many
 //!   queries
-//! - [`pst`] and [`scoring`] give forecasts and model scores
+//! - [`scoring`] gives the scores of a model
 //! - [`persistence`] says what a snapshot holds, [`codec`] writes its bytes
 //!
 //! ## Features
@@ -69,7 +69,6 @@ pub mod limits;
 pub use varpulis_hamlet as hamlet;
 pub mod join;
 pub mod persistence;
-pub use varpulis_pst as pst;
 pub use varpulis_sase as sase;
 pub mod sase_persistence;
 pub mod scoring;

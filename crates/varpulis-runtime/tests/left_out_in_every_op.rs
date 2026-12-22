@@ -1,10 +1,9 @@
 //! A value left out counts in `values_left_out` on the stream that left it
 //! out, whatever operator evaluated it: a key a map literal leaves out, in
-//! each operator that evaluates an expression, a forecast's time past the
-//! integers, and an aggregate field that combines one past the floats.
-//! Each program takes its events one at a time, and in one batch.
+//! each operator that evaluates an expression, and an aggregate field that
+//! combines one past the floats. Each program takes its events one at a
+//! time, and in one batch.
 
-use chrono::{DateTime, Utc};
 use varpulis_core::Value;
 use varpulis_parser::parse;
 use varpulis_runtime::engine::Engine;
@@ -170,37 +169,6 @@ fn a_key_a_map_literal_leaves_out_counts_whatever_operator_evaluated_it() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-}
-
-/// A forecast whose expected wait is past the 64-bit integers has no
-/// `forecast_time`: the forecast leaves it out and counts it, and so does
-/// the `.emit()` that reads it. The events come about 150 years apart; the
-/// first forecast waits 0, the three after it wait past the integers, and
-/// the match of the first user's pattern carries no forecast.
-#[test]
-fn a_forecast_time_past_the_integers_counts_where_it_is_left_out() {
-    let code = "event Login:\n    user_id: str\n\nevent PasswordChange:\n    user_id: str\n\n\
-                event Transaction:\n    user_id: str\n    amount: float\n\n\
-                stream P = Login as login\n    \
-                -> PasswordChange where user_id == login.user_id as pwd\n    \
-                -> Transaction where user_id == login.user_id as tx\n    \
-                .within(100000d)\n    \
-                .forecast(confidence: 0.0, horizon: 1d, warmup: 1)\n    \
-                .emit(p: forecast_probability, t: forecast_time)\n";
-    let at = |ms: i64| DateTime::<Utc>::from_timestamp_millis(ms).unwrap();
-    let user = |ty: &str, id: &str, ms: i64| {
-        Event::new_at(ty, at(ms)).with_field("user_id", Value::str(id))
-    };
-    let events = [
-        user("Login", "u1", 0),
-        user("PasswordChange", "u1", 4_730_000_000_000),
-        user("Transaction", "u1", 4_730_000_000_001).with_field("amount", Value::Float(1.0)),
-        user("Login", "u2", 4_730_000_000_002),
-        user("PasswordChange", "u2", 4_730_000_000_003),
-    ];
-    let expected = (3 * 2 + 2, 5);
-    assert_eq!(counts(by_event(code, &events)), expected, "by event");
-    assert_eq!(counts(by_batch(code, &events)), expected, "by batch");
 }
 
 /// An aggregate field that combines aggregates, `1.0 / sum(x)`, has no
