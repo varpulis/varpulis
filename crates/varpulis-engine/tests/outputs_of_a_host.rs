@@ -565,11 +565,10 @@ without topic: 1
 
 # without a value at one `.to()` of two
 stream S = T
-    .emit(n: n)
     .to(Bus, topic: region)
     .to(Log)
 --
-T@0 n=1 region=eu
+T@0 n=1
   S@0 > Log n=1
 without topic: 1
 

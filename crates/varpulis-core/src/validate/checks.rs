@@ -2,14 +2,13 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::args;
 use super::builtins::{
     self, ParamContext, AGGREGATE_FUNCTIONS, AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS,
     ALERT_PARAMS, LOG_PARAMS, WATERMARK_PARAMS,
 };
 use super::scope::*;
 use super::suggest::did_you_mean;
-use super::{RelatedSpan, Severity, Validator};
+use super::{args, RelatedSpan, Severity, Validator};
 use crate::ast::*;
 use crate::span::Span;
 
@@ -1642,7 +1641,7 @@ fn check_connector_params(
                 let text = |value: &crate::ast::ConfigValue| value.as_string().is_some();
                 let type_ok = match def.param_type {
                     // `check_param_values` says what a topic is.
-                    _ if param.name == TOPIC => true,
+                    _ if param.name == args::TOPIC => true,
                     // A concatenation joins strings.
                     builtins::ParamType::Str => match &param.value {
                         crate::ast::ConfigValue::Concat(parts) => parts.iter().all(text),
@@ -1694,9 +1693,6 @@ fn check_connector_params(
     }
 }
 
-/// The parameter that names a topic.
-const TOPIC: &str = "topic";
-
 /// What the parameters of a `connector`, a `.from()` or a `.to()` hold is
 /// read when the program loads: one that holds nothing the engine can read
 /// is refused at its place (E061), whatever the connector's type.
@@ -1713,7 +1709,7 @@ fn check_param_values(v: &mut Validator, params: &[ConnectorParam], ctx: ParamCo
     let at = super::outputs::written_at(v, &names, span);
     for (i, why) in refused {
         let holds = match ctx {
-            _ if params[i].name != TOPIC => {
+            _ if params[i].name != args::TOPIC => {
                 "a parameter holds a string, a number, a boolean, a duration, or a list or a map \
                  of them, written there or as the value of a constant"
             }
@@ -1738,7 +1734,7 @@ fn refused_value(v: &Validator, param: &ConnectorParam) -> Option<String> {
         Some(name) if name != args::NULL => {
             format!("the constant `{name}` is not a literal a parameter can hold")
         }
-        _ if param.name == TOPIC => return args::topic_parts(&param.value).err(),
+        _ if param.name == args::TOPIC => return args::topic_parts(&param.value).err(),
         Some(_) => "a parameter cannot hold null".to_string(),
         None => return None,
     };

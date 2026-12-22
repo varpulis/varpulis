@@ -215,8 +215,8 @@ impl std::fmt::Debug for Program {
         let sinks = self.sinks.iter();
         let sinks = sinks.map(|s| (&s.stream, &s.connector_name, &s.topic));
         f.debug_struct("Program")
-            .field("sources", &Vec::from_iter(sources))
-            .field("sinks", &Vec::from_iter(sinks))
+            .field("sources", &sources.collect::<Vec<_>>())
+            .field("sinks", &sinks.collect::<Vec<_>>())
             .field("vpl_bytes", &self.source_text.len())
             .finish_non_exhaustive()
     }

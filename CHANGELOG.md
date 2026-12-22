@@ -209,6 +209,9 @@ A stream gives its host each event a `.to()` takes, as it is where that
   is, in any parameter of the three, a null, or a constant whose value is
   null, a timestamp or no literal (`const SITE = upper("eu")`): write the
   value as a string.
+- A topic that reads a name the event does not hold where the `.to()` stands
+  is refused at load (E055): `topic: region` after `.emit(n: n)`. Give the
+  field in that `.emit()`.
 - The `topic:` of a `connector` is that of its `.from()`s and of its `.to()`s
   that name none, in `SourceBinding::topic_override` and in
   `SinkBinding::topic`, and strings joined by `+` (`topic: "in." + "eu"`)
@@ -616,15 +619,16 @@ at load, with the line, the construct as written and what is accepted.
   streams and steps that read it, `.having(total > 3)` after
   `.aggregate(n: count())`; after a sequence, a bare name or a name that is
   no step (`.where(x > 1)`: write `b.x`); a name between braces in the text
-  of an `.alert()`; and the key of `.partition_by()` that a `.select()`
-  leaves out before the `.window()` or the `.aggregate()` that reads it. On
-  a `merge()`, `Failed.reason` reads the events that come from the branch
-  `Failed`, and is refused where that branch does not give `reason`. An
-  event from outside may carry any field, and nothing is said of a read of
-  it. `varpulis check` no longer warns (W035) that a name a `.select()` or
-  an `.aggregate()` gives is not a field of the source's event. A type that
-  a function emits and no `event` declares may come from outside too: a
-  name that no function gives it is warned about (W055).
+  of an `.alert()`; one that the topic of a `.to()` reads; and the key of
+  `.partition_by()` that a `.select()` leaves out before the `.window()` or
+  the `.aggregate()` that reads it. On a `merge()`, `Failed.reason` reads
+  the events that come from the branch `Failed`, and is refused where that
+  branch does not give `reason`. An event from outside may carry any field,
+  and nothing is said of a read of it. `varpulis check` no longer warns
+  (W035) that a name a `.select()` or an `.aggregate()` gives is not a field
+  of the source's event. A type that a function emits and no `event`
+  declares may come from outside too: a name that no function gives it is
+  warned about (W055).
 - An alias read alone, or the name of an event's type or of a stream
   (E055): `is_valid(o)`, `a == b`, `p is null`, `.emit(order: o)`. It
   stands for the event, which is no value: give a function the fields it

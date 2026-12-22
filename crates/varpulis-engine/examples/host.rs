@@ -210,12 +210,18 @@ fn declared(program: &Program) -> String {
     let sinks: Vec<Value> = program
         .sinks()
         .iter()
-        .map(|to| json!({ "stream": to.stream, "connector": to.connector_name, "topic": to.topic }))
+        .map(|to| {
+            // A topic computed for each event is `null` here, and told with
+            // the event.
+            json!({ "stream": to.stream, "connector": to.connector_name, "topic": to.topic, "dynamic_topic": to.dynamic_topic })
+        })
         .collect();
     json!({ "warnings": program.warnings(), "sources": sources, "sinks": sinks }).to_string()
 }
 
-/// What a step emits, each payload as the bytes a service publishes.
+/// What a step emits: each output with the connector and the topic it goes to,
+/// or with `null` when it goes by no `.to()`, and its payload as the bytes a
+/// service publishes.
 fn given(emits: &[Emit]) -> String {
     let emits: Vec<String> = emits
         .iter()
@@ -309,6 +315,46 @@ stream Paid = Order as o
             }] })
         );
         assert_eq!(after[3], json!({ "losses": {} }));
+    }
+
+    /// An event that two `.to()`s take is two outputs, each as it is where
+    /// its `.to()` stands, with the topic it goes to.
+    #[test]
+    fn each_to_gives_its_own_output() {
+        let vpl = "connector Bus = nats(url: \"nats://localhost:4222\", topic: \"rooms\")\n\n\
+                   stream Rooms = Reading\n    .to(Bus)\n    .where(celsius > 80)\n    \
+                   .select(room, celsius)\n    .to(Bus, topic: \"hot.\" + room)\n";
+        let reading = |celsius: i64| json!({ "event_type": "Reading", "timestamp": 1_000, "room": "attic", "celsius": celsius, "battery": 9 });
+        let answers = answers(&[
+            json!({ "do": "load", "vpl": vpl }),
+            json!({ "do": "feed", "payload": reading(20) }),
+            json!({ "do": "feed", "payload": reading(92) }),
+        ]);
+        assert_eq!(
+            answers[0]["sinks"],
+            json!([
+                { "stream": "Rooms", "connector": "Bus", "topic": "rooms", "dynamic_topic": false },
+                { "stream": "Rooms", "connector": "Bus", "topic": null, "dynamic_topic": true },
+            ])
+        );
+        let sent = |answer: &Value| -> Vec<(Value, Value)> {
+            let emits = answer["emits"].as_array().unwrap();
+            let sent = emits.iter().map(|emit| {
+                (
+                    emit["sink"]["topic"].clone(),
+                    emit["payload"]["battery"].clone(),
+                )
+            });
+            sent.collect()
+        };
+        assert_eq!(sent(&answers[1]), [(json!("rooms"), json!(9))]);
+        assert_eq!(
+            sent(&answers[2]),
+            [
+                (json!("rooms"), json!(9)),
+                (json!("hot.attic"), Value::Null)
+            ]
+        );
     }
 
     /// The clocks a host has: the timers', and the one that closes what a

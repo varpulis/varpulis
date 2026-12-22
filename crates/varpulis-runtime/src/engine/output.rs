@@ -15,15 +15,12 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use varpulis_core::ast::ConnectorParam;
-use varpulis_core::validate::args::{topic_parts, TopicPart};
+use varpulis_core::validate::args::{topic_parts, TopicPart, TOPIC};
 
 use super::sequence_analysis::AskedAfter;
 use super::types::{RuntimeOp, SinkBinding};
 use super::{evaluator, pipeline};
 use crate::event::{Event, SharedEvent};
-
-/// The parameter that names a topic.
-const TOPIC: &str = "topic";
 
 /// The topics connectors declare, by connector: that of a `.from()` or a
 /// `.to()` that names none.

@@ -1647,7 +1647,9 @@ fn with_parameter(param: &str, value: &str) -> [String; 5] {
         format!("connector Own = nats(url: \"nats://h\", {param}: {value})\n"),
         format!("connector Own = file(path: \"f\", {param}: {value})\n"),
         format!("{bus}stream S = T.from(Bus, {param}: {value})\n    .emit(n: n)\n"),
-        format!("{bus}stream S = T\n    .emit(n: n)\n    .to(Bus, {param}: {value})\n"),
+        format!(
+            "{bus}stream S = T\n    .emit(n: n, region: region)\n    .to(Bus, {param}: {value})\n"
+        ),
         format!("{file}stream S = T\n    .to(File, {param}: {value})\n    .emit(n: n)\n"),
     ]
     .map(|program| format!("{CONSTANTS}{program}"))

@@ -186,6 +186,10 @@ fn eval(expr: &Expr) -> Result<Quantity, NotADuration> {
     }
 }
 
+/// The parameter of a `connector`, a `.from()` or a `.to()` that names a
+/// topic.
+pub const TOPIC: &str = "topic";
+
 /// A part of the topic a program writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TopicPart {

@@ -622,7 +622,7 @@ other:
 |---|---|
 | `.select(symbol, total: price * volume)` | `symbol` and `total` |
 | `.aggregate(n: count())` | `n`, and the key of `.partition_by()` |
-| `.emit(user: name)`, for the streams that read this one | `user` |
+| `.emit(user: name)`, for a `.to()` after it and the streams that read this one | `user` |
 | the last step of a sequence | the fields of each step under its alias (`a.x`), and the [match's own](builtins.md#sequence-pattern-built-in-variables-implemented) |
 
 Its `timestamp` is read everywhere. A read of another name has no value on
@@ -1329,4 +1329,7 @@ A topic that no event could have is refused when the program loads (E061),
 in a `connector` and a `.from()` too: null, a duration, a list or a map
 (`topic: 5s`), and in a concatenation a part of the program that is not a
 string (`topic: "shard-" + N` where `N` is a constant of 3: write
-`const N = "3"`).
+`const N = "3"`). So is a name that the event does not
+[hold](#the-names-an-event-holds) where the `.to()` stands (E055): after
+`.emit(n: n)`, `topic: region` reads a field that is no longer there. On the
+match of a sequence, the field `x` of the step `a` is `a_x`.
