@@ -2202,6 +2202,12 @@ and of `Emit::to_payload` and `Emit::to_json`.
   refuses `database` and `redis` (E032): it offered them, and the load then
   refused them.
 
+### Added: a host in one file
+
+- `crates/varpulis-engine/examples/host.rs` loads a program, feeds it, moves
+  its clocks and carries its state over a restart, driven by lines of JSON:
+  `cargo run -p varpulis-engine --example host < steps.jsonl`.
+
 ### Added: each kind of loss, by name
 
 - `LossCounters::iter()` gives every kind of loss under its field's name,
