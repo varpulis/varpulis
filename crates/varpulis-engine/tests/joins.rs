@@ -1032,6 +1032,74 @@ stream Rising = Reading as first
     }
 }
 
+/// A window gives its result before the event that ends it, and two windows
+/// that end together give theirs in the order the program declares their
+/// streams, whatever the names. So a left join gives the result of its kept
+/// side alone, then with the other's, where the kept side's stream is
+/// declared first, and once where the other's is.
+#[test]
+fn a_join_takes_the_windows_in_the_order_they_close() {
+    // The 10 s after a host's first hit, and those after its first slow one:
+    // the same 10 s where that hit is slow, as `a`'s two times.
+    let lines = "@0s Hit { host: \"a\", ms: 900 }\n@1s Hit { host: \"a\", ms: 10 }\n\
+                 @20s Hit { host: \"a\", ms: 800 }\n@21s Hit { host: \"b\", ms: 10 }";
+    let counted = |name: &str, of: &str| {
+        format!(
+            "stream {name} = {of}\n    .partition_by(host)\n    .window(10s)\n    \
+             .aggregate(host: last(host), n: count())\n\n"
+        )
+    };
+    for slow in ["Asleep", "Zzz"] {
+        let all = counted("Load", "Hit");
+        let some = counted(slow, "Hit.where(ms > 500)");
+        let join = format!(
+            "stream J = left_join(Load, {slow})\n    .on(Load.host == {slow}.host)\n    \
+             .window(5s)\n    .emit(host: Load.host, all: Load.n, slow: {slow}.n)\n"
+        );
+        let rows = |vpl: &str| -> Vec<String> {
+            let (out, _) = run(vpl, lines);
+            out.into_iter().filter(|r| r.starts_with("J ")).collect()
+        };
+        assert_eq!(
+            rows(&format!("{all}{some}{join}")),
+            [
+                "J @9.999 all=2 host=\"a\"",
+                "J @9.999 all=2 host=\"a\" slow=1",
+                "J @29.999 all=1 host=\"a\"",
+                "J @29.999 all=1 host=\"a\" slow=1",
+                "J @30.999 all=1 host=\"b\"",
+            ],
+            "the kept side's first, beside {slow}"
+        );
+        assert_eq!(
+            rows(&format!("{some}{all}{join}")),
+            [
+                "J @9.999 all=2 host=\"a\" slow=1",
+                "J @29.999 all=1 host=\"a\" slow=1",
+                "J @30.999 all=1 host=\"b\"",
+            ],
+            "{slow} first"
+        );
+    }
+
+    // The hit that ends a window meets its count.
+    let vpl = counted("Load", "Hit")
+        + "stream J = join(Load, Hit)\n    .on(Load.host == Hit.host)\n    .window(1m)\n    \
+           .emit(all: Load.n, ms: Hit.ms)\n";
+    let (out, _) = run(&vpl, lines);
+    assert_eq!(
+        out.iter()
+            .filter(|r| r.starts_with("J "))
+            .collect::<Vec<_>>(),
+        [
+            "J @9.999 all=2 ms=10",
+            "J @20 all=2 ms=800",
+            "J @29.999 all=1 ms=800",
+            "J @30.999 all=1 ms=10",
+        ],
+    );
+}
+
 /// The examples that hold a join, over the events shipped with each: as many
 /// results as `examples_e2e.rs` of `varpulis-runtime` expects, where their
 /// values are, and no loss.

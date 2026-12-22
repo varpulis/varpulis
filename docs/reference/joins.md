@@ -453,11 +453,14 @@ temperature and a humidity of each zone every minute, 10 s apart, the join
 pairs the 12 windows of each side, 9 while the input runs and 3 at its end,
 and drops none as late. Fed in batches, it gives the same: a batch gives what
 its events give one at a time, the windows that an event ends closing before
-the streams read it. When one pass closes the windows of several
-streams after the clock jumps, it takes them in time order, the earliest
-last instant first, whatever stream holds them, and each result reaches the
-join before the next window closes. At the end of the input, the join reads
-every result the streams above it give in time order. Within
+the streams read it. When one pass closes the windows of several streams
+after the clock jumps, it takes them in time order, the earliest last instant
+first, those of one instant in the order the program declares their streams,
+and each result reaches the join before the next window closes. So when two
+windows end together, a left join gives the result of the side it keeps
+alone, then with the other's, if the kept side's stream is declared first,
+and once, with the other's, if the other side's is. At the end of the input,
+the join reads every result the streams above it give in time order. Within
 the pass, a join below two windowed streams takes their results as it
 takes the same results fed in time order after what the earlier passes
 gave it: none comes late for it behind a later result of the other stream
