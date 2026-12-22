@@ -446,8 +446,7 @@ pub struct SinkBinding {
     /// the text computed for its event in an `Emit`.
     pub topic: Option<String>,
     /// Whether the program computes the topic for each event, from a field
-    /// or a concatenation of strings and fields. The event's fields then
-    /// decide it: a host checks it as it checks what comes from outside.
+    /// or a concatenation of strings and fields.
     pub dynamic_topic: bool,
     /// The other parameters of the `.to()` (e.g. qos, method), each as text,
     /// as [`SourceBinding::extra_params`] gives those of a `.from()`. A

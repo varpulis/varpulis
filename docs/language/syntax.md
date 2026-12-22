@@ -1287,9 +1287,9 @@ The topic is the one the `.to()` names, else the one its connector declares:
 A string (`topic: "alerts.high"`) is the topic of every event, and so is a
 [top-level constant](#variable-declaration). A field (`topic: region`) or a
 concatenation of strings and fields (`topic: "events-" + region`) is computed
-for each event, from the event as the `.to()` takes it. The event then decides
-it: one that starts with a string of the program stays under it, whatever the
-fields hold.
+for each event, from the event as the `.to()` takes it. With a field alone the
+event chooses the whole topic, so a rule starts it with a string of its own:
+`topic: "events-" + region`.
 
 A topic is text: a string gives it as it is, and an integer, a float or a
 boolean gives the text `to_string` writes for it (`topic: shard` on a `shard`
