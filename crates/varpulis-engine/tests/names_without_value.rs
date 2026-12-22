@@ -1452,6 +1452,25 @@ fn a_name_an_operator_gives_is_not_warned_about() {
 const OF_TYPES: &str = "join(A, B)\n    .on(A.k == B.k)\n    .window(1m)\n";
 const OF_STREAMS: &str = "join(Low, High)\n    .on(Low.k == High.k)\n    .window(1m)\n";
 
+/// What `check` says of a program, refused or not.
+fn said_of(program: &str) -> String {
+    match Program::check_with_warnings(program) {
+        Ok(said) => said.join("\n"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// `program` loads and nothing is said of a name it reads; the last result of
+/// `S` for `events` holds `x`, `value`.
+fn check_reads(program: &str, events: Events<'_>, value: &Value) {
+    let said = said_of(program);
+    let of_a_name = ["error[", "[W055]"].iter().any(|code| said.contains(code));
+    assert!(!of_a_name, "{program}\n{said}");
+    let out = results(program, events);
+    let last = out.last().unwrap_or_else(|| panic!("nothing:\n{program}"));
+    assert_eq!(&last["x"], value, "{program}\n{out:?}");
+}
+
 /// The warnings of a program that loads, without their hints.
 fn warnings(program: &str) -> Vec<String> {
     let said = Program::check_with_warnings(program);
@@ -1663,24 +1682,26 @@ fn a_source_of_a_join_alone_has_no_value() {
 
 /// Two streams of one type: below their join, the type names neither. On the
 /// join itself, the check of its sources says it (E016), in the operators it
-/// reads.
+/// reads. An event of the outside may carry an object that has the name of
+/// its type: where the streams pass it on, it is read, with a warning.
 #[test]
 fn a_name_that_two_sources_read_has_no_value() {
-    let join = "stream Big = B\n    .where(v > 8)\nstream Small = B\n    .where(v <= 8)\n\
+    let open = "stream Big = B\n    .where(v > 8)\nstream Small = B\n    .where(v <= 8)\n\
                 stream J = join(Big, Small)\n    .on(Big.k == Small.k)\n    .window(1m)\n";
+    let closed = open.replace("8)\n", "8)\n    .select(k, v)\n");
     let either = "`B` could be `Big` or `Small`, and the match gives the fields of each source \
                   under its own name";
     check(vec![
         row(
-            format!("{join}stream S = J\n    .emit(x: @)\n"),
-            ("B.v", "9:5", [either, "hint: write `Big.v` or `Small.v`"]),
+            format!("{closed}stream S = J\n    .emit(x: @)\n"),
+            ("B.v", "11:5", [either, "hint: write `Big.v` or `Small.v`"]),
             ("Big.v", json!(9.0)),
         ),
         row(
-            format!("{join}stream S = J\n    .where(@)\n    .emit(x: Big.v)\n"),
+            format!("{closed}stream S = J\n    .where(@)\n    .emit(x: Big.v)\n"),
             (
                 "B is null",
-                "9:5",
+                "11:5",
                 [
                     "`B` has no value here: it could be `Big` or `Small`",
                     "`Big.k is null`",
@@ -1689,10 +1710,29 @@ fn a_name_that_two_sources_read_has_no_value() {
             ("Small.v < 8", json!(9.0)),
         ),
     ]);
-    let on_the_join = join.replace("stream J", "stream S");
-    let program = format!("{on_the_join}    .emit(x: B.v)\n");
-    check_refused(&program, "8:5", "E016", &["`B` could be `Big` or `Small`"]);
-    assert!(!refused(&program).contains(NAMES), "{program}");
+    for join in [open, closed.as_str()] {
+        let on_the_join = join.replace("stream J", "stream S");
+        let program = format!("{on_the_join}    .emit(x: B.v)\n");
+        let error = refused(&program);
+        assert!(error.contains("error[E016] `B` could be `Big` or `Small`"));
+        assert!(!error.contains(NAMES), "{program}\n{error}");
+    }
+    let events: Events<'_> = &[
+        ("B", r#""k": 1, "v": 9, "B": {"v": 4}"#),
+        ("B", r#""k": 1, "v": 7"#),
+    ];
+    for (read, value, hint) in [
+        ("B.v", json!(4), "hint: write `Big.v` or `Small.v`"),
+        ("J.B.v", json!(4), "hint: write `Big.v` or `Small.v`"),
+        ("B is null", json!(false), "`Big.k` is one of its fields"),
+    ] {
+        let program = format!("{open}stream S = J\n    .emit(x: {read})\n");
+        assert_eq!(results(&program, events), [json!({ "x": value })]);
+        let said = said_of(&program);
+        let warned = "has no value here unless an event carries a field `B`";
+        assert_eq!(said.matches("[W055]").count(), 1, "{program}\n{said}");
+        assert!(said.contains(warned) && said.contains(hint), "{said}");
+    }
 }
 
 /// After the `.select()` of a join, the names it gives. The hint gives a name
@@ -1953,6 +1993,116 @@ fn a_name_that_a_source_of_the_outside_may_carry_is_accepted() {
         let warned = "warning[W055] `Late.v` has no value here unless";
         let said = said.iter().filter(|said| said.contains(warned));
         assert_eq!(said.count(), 1, "{program}");
+    }
+}
+
+/// What the match of a sequence gives to the name of a step, it gives below a
+/// join of its matches: on the join, in a stream that reads it, in a function,
+/// and in the condition of a step that takes its match.
+#[test]
+fn the_steps_of_a_match_that_is_joined_are_read() {
+    let mut later = EVENTS.to_vec();
+    later.push(("C", r#""k": "a", "v": 2.0"#));
+    let found = "stream Q = A as a -> all B as b -> C as c\n    .within(1m)\n    .longest()\n    \
+                 .where(len(collect(b)) > 0)\n";
+    let gives_its_names = "stream E = D\n    .emit(k: k, e: v)\n";
+    for (streams, other) in [(gives_its_names, "E"), ("", "D")] {
+        let before = format!("{found}{streams}");
+        let joined = format!("join(Q, {other})\n    .on(Q.a_k == {other}.k)\n    .window(1m)\n");
+        for (read, value) in [
+            ("count(b)", json!(2)),
+            ("count(b) >= 2", json!(true)),
+            ("first(b).v", json!(7.0)),
+            ("last(b).v", json!(9.0)),
+            ("get(first(b), \"v\")", json!(7.0)),
+            ("first(b) is null", json!(false)),
+            ("b[0].v", json!(7.0)),
+            ("b[-1].v", json!(9.0)),
+            ("len(collect(b))", json!(2)),
+            ("collect(b).map(e => e.v)", json!([7.0, 9.0])),
+            ("b.v", json!(9.0)),
+            ("b.LEN", json!(2)),
+        ] {
+            for program in [
+                format!("{before}stream S = {joined}    .emit(x: {read})\n"),
+                format!("{before}stream J = {joined}stream S = J\n    .emit(x: {read})\n"),
+                format!(
+                    "fn f():\n    return {read}\n{before}stream S = {joined}    .emit(x: f())\n"
+                ),
+            ] {
+                check_reads(&program, &later, &value);
+            }
+        }
+        for test in [
+            "count(b) == 2",
+            "first(b).v == 7",
+            "b[0].v == 7",
+            "b.LEN == 2",
+        ] {
+            let step = |of: &str, last: &str| {
+                format!("stream S = {of} where {test} as m -> {last} as l\n    .within(1m)\n    .emit(x: m.k)\n")
+            };
+            let program = format!("{before}stream J = {joined}{}", step("J", "C"));
+            check_reads(&program, &later, &json!("a"));
+            // The same on the match itself.
+            let program = format!("{found}{}", step("Q", "D").replace("m.k", "m.a_k"));
+            check_reads(&program, &later, &json!("a"));
+        }
+    }
+}
+
+/// A merge that reads events of the outside beside the matches of a join: one
+/// of them may hold an object, or a number, under the name of a source.
+/// Nothing is refused, and `check` warns where the types are declared without
+/// it.
+#[test]
+fn an_event_that_is_no_match_may_hold_the_name_of_a_source() {
+    let events: Events<'_> = &[
+        ("A", r#""k": 1, "v": 5"#),
+        ("B", r#""k": 1, "v": 9"#),
+        ("Alert", r#""k": 1, "A": 3, "B": {"v": 7}"#),
+    ];
+    let merged = format!("stream J = {OF_TYPES}stream N = merge(J, Alert)\n");
+    let types = "event A:\n    k: int\n    v: int\nevent B:\n    k: int\n    v: int\n\
+                 event Alert:\n    k: int\n";
+    for (read, value, warned) in [
+        ("@.v", json!(7), false),
+        ("@[\"v\"]", json!(7), true),
+        ("get(@, \"v\")", json!(7), true),
+        ("@ is null", json!(false), true),
+        ("is_null(@)", json!(false), true),
+        ("@", json!({ "v": 7 }), true),
+        ("[@]", json!([{ "v": 7 }]), true),
+    ] {
+        let below = |of: &str| format!("stream S = N\n    .emit(x: {})\n", read.replace('@', of));
+        let in_a_function = format!("fn f():\n    return {}\n", read.replace('@', "B"));
+        let step = "stream S = N as m -> N as n\n    .within(1m)\n    .emit(x: @)\n";
+        for (program, warned) in [
+            (format!("{merged}{}", below("B")), warned),
+            (format!("{merged}{}", below("N.B")), warned),
+            (
+                format!("{in_a_function}{merged}stream S = N\n    .emit(x: f())\n"),
+                warned,
+            ),
+            (
+                format!("{merged}{}", step.replace('@', &read.replace('@', "n.B"))),
+                warned,
+            ),
+        ] {
+            check_reads(&program, events, &value);
+            let declared = format!("{types}{program}");
+            assert_eq!(results(&declared, events).last().unwrap()["x"], value);
+            let said = said_of(&declared);
+            let times = usize::from(warned);
+            assert_eq!(said.matches("[W055]").count(), times, "{declared}\n{said}");
+        }
+    }
+    // Where the other events give their names, none holds it.
+    let closed = merged.replace("merge(J, Alert)", "merge(J, Low)");
+    let closed = format!("{LOW_HIGH}{}", closed.replace(OF_TYPES, OF_STREAMS));
+    for read in ["High is null", "High", "N.High", "[High]"] {
+        let program = format!("{closed}stream S = N\n    .emit(x: {read})\n");
+        check_refused(&program, "10:5", NAMES, &["has no value here: alone, it"]);
     }
 }
 

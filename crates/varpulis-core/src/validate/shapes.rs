@@ -347,6 +347,32 @@ pub(super) struct Under<'a, 'p> {
     /// The sources that read the name, two or more, where nothing answers to
     /// it: each gives its fields under its own name alone.
     pub(super) either: Vec<&'a Side<'p>>,
+    /// The name is that of a step of a sequence whose matches are joined,
+    /// `o`, and of no source: the match gives its field `id` as `o_id`.
+    pub(super) of_a_step: bool,
+}
+
+impl Under<'_, '_> {
+    /// The name, or the first of the sources it could be, and a field of it:
+    /// the key it is joined by, which tells whether the match has an event of
+    /// it.
+    pub(super) fn a_field_of<'n>(&'n self, name: &'n str) -> (&'n str, String) {
+        match (&*self.events, &*self.either) {
+            ([(event, key), ..], _) => (name, key.map_or_else(|| event.a_field(), str::to_string)),
+            ([], [side, ..]) => {
+                let key = side.key.clone();
+                (side.source, key.unwrap_or_else(|| side.event.a_field()))
+            }
+            ([], []) => (name, "x".to_string()),
+        }
+    }
+
+    /// Whether one of these events may hold the field `name`.
+    pub(super) fn gives(&self, name: &str) -> bool {
+        let sides = self.either.iter().map(|side| &*side.event);
+        let mut events = self.events.iter().map(|(event, _)| *event).chain(sides);
+        events.any(|event| event.gives(name))
+    }
 }
 
 /// The type of the events that are the matches of a join, in the stream that
@@ -372,7 +398,9 @@ pub(super) struct Shape<'p> {
     /// on: of one join, or of several for an event of a `merge()` of joins.
     /// Empty when it is none.
     joins: Rc<[Sides<'p>]>,
-    /// It comes from a `merge()` that reads something else than joins too.
+    /// It comes from a `merge()` that reads something else than joins too, or
+    /// joins an event that does: one of these may hold an object that has the
+    /// name of a source.
     or_no_match: bool,
     /// The steps of the match it is, or that a stream passed on: empty when
     /// it is none.
@@ -476,6 +504,15 @@ impl<'p> Shape<'p> {
         }
     }
 
+    /// Whether the event holds the field `name`, for what is known of it: one
+    /// of the outside may carry any.
+    pub(super) fn is_held(&self, name: &str) -> bool {
+        match &self.names {
+            Names::Given(_) => self.gives(name),
+            Names::Open => self.holds(name),
+        }
+    }
+
     /// Whether the event read here may be the match of a join.
     pub(super) fn is_of_a_join(&self) -> bool {
         !self.joins.is_empty()
@@ -536,6 +573,7 @@ impl<'p> Shape<'p> {
             }
             for side in sides.iter() {
                 let step = side.event.step(name);
+                under.of_a_step |= step.is_some() && under.events.is_empty();
                 under.events.extend(step.map(|step| (&*step.event, None)));
                 todo.extend(side.event.joins.iter());
             }
@@ -553,7 +591,8 @@ impl<'p> Shape<'p> {
             return None;
         }
         let (source, field) = name.split_once('.')?;
-        Some((self.under(source)?, field))
+        let under = self.under(source).filter(|under| !under.of_a_step)?;
+        Some((under, field))
     }
 
     /// The names under which the match of a join gives fields.
@@ -930,6 +969,7 @@ impl<'p> Shapes<'p> {
         let events: Vec<_> = sides.iter().map(|side| Rc::clone(&side.event)).collect();
         Rc::new(Shape {
             itself: vec![JOINED],
+            or_no_match: (events.iter()).any(|event| event.is_of_a_join() && event.or_no_match),
             joins: Rc::from([Rc::from(sides)]),
             // The events of a step of a match it joins are not followed.
             known: events.iter().all(|e| e.known && e.matched.is_empty()),
