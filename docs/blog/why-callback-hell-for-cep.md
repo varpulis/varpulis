@@ -146,27 +146,6 @@ If your query has `.trend_aggregate()`, the load refuses it until it is rewritte
 
 This is the kind of optimization that's invisible in the query language but makes the difference between "works on a demo" and "works on a million events per second." A transaction with 50 processing steps produces 2^50 — over a quadrillion — possible trends.
 
-## Beyond detection: forecasting
-
-Varpulis also supports something none of the engines above offer natively — pattern forecasting. By appending `.forecast()` to a sequence pattern, the engine builds a Prediction Suffix Tree (PST) online and predicts the probability and expected time of pattern completion *before* the full sequence has been observed:
-
-```python
-stream FraudForecast = Login as login
-    -> all Transaction where amount > 10000 as tx
-    -> Withdrawal as withdrawal
-    .within(1h)
-    .forecast(confidence: 0.7, horizon: 5m, warmup: 500)
-    .where(forecast_probability > 0.85)
-    .emit(
-        event_type: "FraudWarning",
-        user_id: login.user_id,
-        probability: forecast_probability,
-        expected_time: forecast_time
-    )
-```
-
-The PST learns transition patterns incrementally — no pre-training, no batch step. After the warmup period, it starts emitting `ForecastResult` events with probability estimates and expected completion times that flow through the normal `.where()` / `.emit()` pipeline.
-
 ## Why this matters
 
 CEP is not a new problem. SASE was published in 2006. Kleene closures over event streams have been well-understood for almost two decades. Yet most production engines still force developers to express these patterns through nested callbacks, manual state management, or verbose APIs that obscure the intent.

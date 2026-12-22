@@ -9,7 +9,7 @@ head:
 
 # Varpulis vs Arroyo
 
-Arroyo and Varpulis are the two best-known **Rust-native open-source stream processors** in 2026. Both ship as a single binary, both compile to native code with no JVM, both handle Kafka and MQTT natively. They also differ in two important ways: their query model (Arroyo is streaming SQL on Apache Arrow + DataFusion; Varpulis is a pattern-matching DSL with forecasting), and their **maintenance posture** (Arroyo was acquired by Cloudflare in April 2025 and now powers Cloudflare Pipelines; Varpulis is an independent open-source project).
+Arroyo and Varpulis are the two best-known **Rust-native open-source stream processors** in 2026. Both ship as a single binary, both compile to native code with no JVM, both handle Kafka and MQTT natively. They also differ in two important ways: their query model (Arroyo is streaming SQL on Apache Arrow + DataFusion; Varpulis is a pattern-matching DSL), and their **maintenance posture** (Arroyo was acquired by Cloudflare in April 2025 and now powers Cloudflare Pipelines; Varpulis is an independent open-source project).
 
 This page is honest about both. Arroyo's SQL engine is excellent, and the team that built it is now building one of the cloud's most ambitious data platforms. Varpulis is the right choice when you need pattern detection that Arroyo doesn't have, when you need a project whose roadmap is governed entirely in the open, or when you want a streaming engine without an external Postgres dependency.
 
@@ -17,12 +17,11 @@ This page is honest about both. Arroyo's SQL engine is excellent, and the team t
 
 | Dimension | Varpulis | Arroyo |
 |-----------|----------|--------|
-| **Primary focus** | Pattern detection and forecasting | Streaming SQL ETL and analytics |
+| **Primary focus** | Pattern detection | Streaming SQL ETL and analytics |
 | **Language** | VPL (declarative DSL with SASE+ patterns) | Streaming SQL (DataFusion dialect) |
 | **Runtime** | Native Rust binary | Native Rust binary |
 | **Foundation** | Custom engine + SASE+ NFA | Apache Arrow + Apache DataFusion |
 | **Pattern matching** | Native (Kleene `+/*`, negation, sequences, partition_by) | None — not in docs or roadmap |
-| **Forecasting** | `.forecast()` built-in (PST + Hawkes) | None |
 | **Deployment** | Single binary, optional cluster | Single binary, optional cluster |
 | **External dependency** | None | **Postgres required** for control plane |
 | **OSS clustering** | Yes (Coordinator + Workers) | Yes |
@@ -276,7 +275,6 @@ For a security team maintaining a catalog of MITRE ATT&CK detection rules, **the
 
 - **Single Rust binary, ~15 MB.** No JVM, no Postgres, no external metadata store. Run from a laptop or as a container, scale out via the built-in Coordinator/Workers cluster mode.
 - **SASE+ NFA pattern engine.** Sequences, Kleene closures, negation, partition_by, and temporal windows are first-class.
-- **Forecasting built in.** `.forecast()` uses Probabilistic Suffix Trees + Hawkes process intensity to predict pattern completion before the final event arrives.
 - **State in memory**, given to the host as a snapshot and restored from one. The host stores the bytes and delivers the results: in Vejas, a snapshot every few seconds and at-least-once delivery.
 - **Independent open source** with no managed-service vendor overlay.
 
@@ -297,7 +295,6 @@ For a security team maintaining a catalog of MITRE ATT&CK detection rules, **the
 | **Sequence detection (`A → B → C`)** | Native operator | Rust UDAF |
 | **Kleene closure (`+/*`)** | Native operator | Rust UDAF |
 | **Negation (`not B between A and C`)** | Native operator | Rust UDAF |
-| **Pattern forecasting** | `.forecast()` built-in | Not available |
 | **Cross-event correlation (`B.x == A.y`)** | Native (`as` aliases) | Multi-stage SQL or UDAF |
 | **Per-key pattern partitioning** | `partition_by` operator | Rust UDAF |
 | **Tumbling / hopping / session windows** | Yes | Yes |
@@ -412,8 +409,8 @@ For pure engine-core throughput without a broker, Varpulis file-mode
   same generator drives both engines without schema changes. The infrastructure
   in `benchmarks/arroyo-comparison/` has the SQL written; only the data
   generator update is needed.
-- **Native pattern detection workloads** (sequence, Kleene closure,
-  forecasting): Arroyo has no native implementation, so the only comparison
+- **Native pattern detection workloads** (sequence, Kleene closure):
+  Arroyo has no native implementation, so the only comparison
   would be Varpulis's NFA vs a hand-coded Rust UDAF — that's not engine-vs-
   engine, it's "Varpulis vs whoever wrote the UDAF".
 
@@ -430,12 +427,11 @@ Varpulis adopted the **same incremental binned-window approach** in the recent e
 Published Varpulis numbers:
 - 1.5M events/sec for SASE+ pattern matching on a single core
 - 410K events/sec for a full filter+aggregate+emit pipeline
-- 51 ns per PST single-symbol forecast prediction
 - ~50 MB memory baseline
 
 Both engines are vectorised native Rust binaries with similar baseline overheads. **Expect them to be in the same order of magnitude on workloads both can express**, with Arroyo holding an edge on column-heavy DataFusion compute (it inherits the full DataFusion vectorised kernel library) and Varpulis holding an edge on pattern-matching workloads where it isn't paying the FSM-in-UDF tax.
 
-For workloads only one engine can express — sequence detection, Kleene closure, forecasting — comparing throughput is meaningless because the Rust-UDAF version is in a different operational class than a native NFA.
+For workloads only one engine can express — sequence detection, Kleene closure — comparing throughput is meaningless because the Rust-UDAF version is in a different operational class than a native NFA.
 
 ## When to Use Arroyo
 
@@ -452,7 +448,6 @@ For workloads only one engine can express — sequence detection, Kleene closure
 - You need **sequence detection** — patterns where order matters (`A → B → C`).
 - You need **Kleene closure** with exhaustive matching — capture *every* matching event in a window, not just the longest run.
 - You need **per-key partitioning of patterns** with shared state across the matched events.
-- You need **forecasting** — predict that a pattern is about to complete before the final event arrives.
 - You are doing **detection engineering** — Sigma rules, MITRE ATT&CK kill chains, fraud playbooks, behavioural rules — and you want a DSL designed for that.
 - You want a streaming engine **without an external Postgres dependency** — single binary, embedded state, no extra infra.
 - You want a streaming engine whose **roadmap is governed entirely in the open** with no commercial managed-service overlay.
@@ -464,8 +459,8 @@ Both engines are MIT/Apache-2.0 licensed and run as single Rust binaries — the
 ```
 ┌─────────┐    ┌──────────────┐    ┌──────────┐
 │  Kafka  │───▶│   Varpulis   │───▶│  alerts  │
-│ events  │    │  (patterns,  │    │   topic  │
-│         │    │  forecasts)  │    └──────────┘
+│ events  │    │  (patterns)  │    │   topic  │
+│         │    │              │    └──────────┘
 │         │    └──────────────┘
 │         │
 │         │    ┌──────────────┐    ┌──────────┐
@@ -475,13 +470,13 @@ Both engines are MIT/Apache-2.0 licensed and run as single Rust binaries — the
                └──────────────┘
 ```
 
-Run Varpulis for behavioural detection and forecasting; run Arroyo for SQL ETL into Iceberg on R2. Both subscribe independently, both have their own state, neither has any dependency on the other. **One Kafka topic, two stream processors, two different jobs.**
+Run Varpulis for behavioural detection; run Arroyo for SQL ETL into Iceberg on R2. Both subscribe independently, both have their own state, neither has any dependency on the other. **One Kafka topic, two stream processors, two different jobs.**
 
 If your team has the operational budget for a single streaming engine and the workload is mostly aggregation/ETL, Arroyo is a strong choice (with the caveat that you should be comfortable with the Cloudflare integration story). If pattern detection is on the roadmap or already a pain, Varpulis is the only open-source engine in the Rust-native single-binary tier that handles it without UDF gymnastics.
 
 ## Summary
 
-Arroyo and Varpulis sit in adjacent niches: same language (Rust), same deployment shape (single binary), same target audience (teams who don't want a JVM cluster). They differ on what they make easy. Arroyo is the strongest open-source streaming-SQL engine in the no-JVM tier, with excellent Rust UDFs and a real Cloudflare-backed future. Varpulis is the strongest pattern-matching engine in the no-JVM tier, with native sequence detection, Kleene closures, forecasting, and multi-query optimisation that no SQL engine offers.
+Arroyo and Varpulis sit in adjacent niches: same language (Rust), same deployment shape (single binary), same target audience (teams who don't want a JVM cluster). They differ on what they make easy. Arroyo is the strongest open-source streaming-SQL engine in the no-JVM tier, with excellent Rust UDFs and a real Cloudflare-backed future. Varpulis is the strongest pattern-matching engine in the no-JVM tier, with native sequence detection, Kleene closures and multi-query optimisation that no SQL engine offers.
 
 If you came looking for "how do I do MATCH_RECOGNIZE in Arroyo", the honest answer is: **you write a Rust UDAF, or you use Varpulis**. If you came looking for "how do I run streaming SQL ETL into Iceberg with first-class Rust UDFs", the honest answer is: **Arroyo was built for that, and Cloudflare is now backing it**.
 

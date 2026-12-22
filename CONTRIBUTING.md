@@ -32,7 +32,7 @@ Join our [Discord](https://discord.gg/nVyctE8vPz) to ask questions or discuss id
 Varpulis is open-source under MIT/Apache-2.0 and we welcome contributions across most of the codebase:
 
 **PRs welcome:**
-- **Runtime** (`crates/varpulis-runtime/`, `crates/varpulis-sase/`, `crates/varpulis-zdd/`) — engine, SASE+ pattern matching, Hamlet, PST forecasting, optimizations.
+- **Runtime** (`crates/varpulis-runtime/`, `crates/varpulis-sase/`, `crates/varpulis-zdd/`) — engine, SASE+ pattern matching, Hamlet, optimizations.
 - **VPL language** (`crates/varpulis-parser/`, `crates/varpulis-core/`) — grammar, AST, type/semantic checks, new operators.
 - **CLI** (`crates/varpulis-cli/`) — commands, output formats, ergonomics.
 - **Security demo & detection rules** (`examples/security-demo/`) — new MITRE ATT&CK detections, evasion-resistant rules, Sigma-comparison pairs, MORDOR/APT dataset coverage.
@@ -157,9 +157,6 @@ cargo bench -p varpulis-runtime
 
 # Run a specific benchmark group
 cargo bench -p varpulis-runtime -- hamlet
-
-# Run PST forecast benchmarks
-cargo bench -p varpulis-runtime -- pst
 ```
 
 **Important**: Always validate benchmark results manually. Check return codes and verify output counts match expectations. A benchmark that errors instantly will report misleading throughput numbers.
@@ -199,10 +196,9 @@ crates/
   varpulis-core/       AST, types, values, events, the payload decoder
   varpulis-parser/     Pest PEG parser for the VPL language
   varpulis-runtime/    Execution: SASE+ pattern matching, windows, joins, Hamlet
-                       trend aggregation, PST forecasting, checkpoints
+                       trend aggregation, checkpoints
   varpulis-sase/       SASE+ runs, Kleene closures (over varpulis-zdd)
   varpulis-zdd/        Zero-suppressed Decision Diagrams
-  varpulis-pst/        Prediction suffix trees (forecasting)
   varpulis-hamlet/     Multi-query trend aggregation
   varpulis-simd/       SIMD kernels
   varpulis-cli/        varpulis check / parse / simulate

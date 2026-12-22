@@ -152,24 +152,6 @@ output snapshot every 30 seconds
 
 Both handle windowed aggregation naturally. Esper's `#time()` window syntax and `output` clause are well-established. VPL uses a method-chaining style.
 
-### Pattern Forecasting (Varpulis Only)
-
-```vpl
-stream FraudForecast = Login as login
-    -> Transaction where user_id == login.user_id
-                     and status == "failed" as failed_tx
-    .within(5m)
-    .forecast(confidence: 0.7, horizon: 2m, warmup: 500, max_depth: 5)
-    .where(forecast_probability > 0.8)
-    .emit(
-        user_id: login.user_id,
-        probability: forecast_probability,
-        expected_time: forecast_time
-    )
-```
-
-Varpulis can predict pattern completions before they happen using a built-in Prediction Suffix Tree (PST) engine. This capability does not exist in Esper and would require integrating an external ML system.
-
 ## Performance Characteristics
 
 Direct head-to-head benchmarks between Varpulis and Esper are not available in our test suite. However, the architectural differences between a native binary and a JVM engine lead to predictable performance characteristics.
@@ -200,7 +182,6 @@ Esper, running on the JVM, carries the memory and startup costs in the table abo
 | Aggregation | `sum`, `count`, `avg`, `min`, `max`, `ema`, `count_distinct` | Full SQL aggregation + custom |
 | Stream joins | `join(A, B).on(A.k == B.k)`, refused by `Program` (E105) | SQL-style `from A, B where ...` |
 | Named windows | Not applicable (stream-oriented) | Create window + insert/select |
-| Pattern forecasting | Built-in PST (51 ns/prediction) | Not available |
 | Contexts / partitioning | `.partition_by()` | Context partitions, keyed/hash/category |
 | On-demand queries | REST API | Fire-and-forget queries |
 | Connectors | Kafka, MQTT, NATS, PostgreSQL CDC | User-supplied (embedded library) |
@@ -220,7 +201,6 @@ Esper, running on the JVM, carries the memory and startup costs in the table abo
 
 - **Resource efficiency**: 10--50 MB vs 200 MB+ baseline. No GC pauses. Predictable latency.
 - **Exhaustive Kleene matching**: SASE+ finds all valid pattern instances, not just the longest. Critical for security and fraud detection where every match matters.
-- **Pattern forecasting**: Predict pattern completion probability and timing before it happens (51 ns per prediction).
 - **Standalone deployment**: No Java application required. Deploy as a single binary with built-in connectors.
 - **Fast iteration**: Modify VPL files and restart in < 100 ms. No compilation or class loading.
 
@@ -247,10 +227,9 @@ Varpulis is the better choice when you need:
 - **Low memory footprint**: 10--50 MB vs 200 MB+. Critical for edge computing, IoT gateways, or high-density container deployments.
 - **Standalone CEP with built-in connectors**: No Java application wrapper needed. Built-in Kafka, MQTT, NATS, and PostgreSQL CDC connectors.
 - **Exhaustive pattern matching**: SASE+ Kleene+ finds all valid match instances -- not just the longest -- which matters for security monitoring, fraud detection, and compliance.
-- **Pattern forecasting**: Predict pattern completions before they happen. No equivalent exists in Esper.
 - **Operational simplicity**: Single binary, sub-100ms startup, no JVM tuning. Suitable for serverless, auto-scaling, or resource-constrained environments.
 - **Non-Java teams**: VPL is a standalone language. No Java expertise required.
 
 ## Summary
 
-Esper is a mature, well-proven CEP engine with a rich EPL language, ideal for embedding in Java applications. Varpulis is a modern, resource-efficient alternative with a purpose-built pattern language, exhaustive SASE+ matching, and unique capabilities like pattern forecasting. If you need embedded Java CEP with maximum EPL flexibility, Esper is strong. If you need a standalone engine with lower resource usage, built-in connectors, and advanced pattern analytics, Varpulis is a compelling alternative.
+Esper is a mature, well-proven CEP engine with a rich EPL language, ideal for embedding in Java applications. Varpulis is a modern, resource-efficient alternative with a purpose-built pattern language and exhaustive SASE+ matching. If you need embedded Java CEP with maximum EPL flexibility, Esper is strong. If you need a standalone engine with lower resource usage, built-in connectors, and advanced pattern analytics, Varpulis is a compelling alternative.

@@ -116,12 +116,8 @@ export interface StreamOperation {
   joinWindow?: string;
   // Map/Filter lambda
   lambda?: string;
-  // Forecast settings
-  forecastConfidence?: string;
-  forecastHorizon?: string;
-  forecastWarmup?: string;
-  forecastMaxDepth?: string;
-  forecastMode?: string;
+  // The arguments of a .forecast(), as written
+  forecastArgs?: string;
   // Trend aggregate settings
   trendAggregations?: string;
 }
@@ -154,14 +150,8 @@ export interface PatternNodeData {
   within?: string;
   partitionBy?: string;
   skipTillMatch?: 'strict' | 'skip_till_next' | 'skip_till_any';
-  // Forecast config (when pattern has .forecast())
-  forecast?: {
-    confidence?: string;
-    horizon?: string;
-    warmup?: string;
-    maxDepth?: string;
-    mode?: string;
-  };
+  // The arguments of its .forecast(), as written
+  forecast?: string;
   [key: string]: unknown;
 }
 

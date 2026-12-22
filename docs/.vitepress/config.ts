@@ -99,7 +99,6 @@ export default defineConfig({
           text: 'Advanced',
           items: [
             { text: 'Trend Aggregation', link: '/tutorials/trend-aggregation-tutorial' },
-            { text: 'Forecasting', link: '/tutorials/forecasting-tutorial' },
           ]
         },
       ],
@@ -125,7 +124,6 @@ export default defineConfig({
           text: 'Advanced Engines',
           items: [
             { text: 'Trend Aggregation', link: '/architecture/trend-aggregation' },
-            { text: 'Forecasting', link: '/architecture/forecasting' },
           ]
         },
       ],

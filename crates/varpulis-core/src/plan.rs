@@ -18,8 +18,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ast::{
-    AggItem, ConnectorParam, EnrichSpec, Expr, ForecastSpec, JoinClause, NamedArg, PatternDef,
-    ScoreSpec, SelectItem, TrendAggItem, WindowArgs,
+    AggItem, ConnectorParam, EnrichSpec, Expr, JoinClause, NamedArg, PatternDef, ScoreSpec,
+    SelectItem, TrendAggItem, WindowArgs,
 };
 
 /// Top-level logical plan for a VPL program.
@@ -137,8 +137,6 @@ pub enum LogicalOp {
     Within(Expr),
     /// Trend aggregation: `.trend_aggregate(...)`
     TrendAggregate(Vec<TrendAggItem>),
-    /// PST forecasting: `.forecast(...)`
-    Forecast(ForecastSpec),
     /// External enrichment: `.enrich(...)`
     Enrich(EnrichSpec),
     /// Deduplication: `.distinct(expr?)`
@@ -356,7 +354,6 @@ fn describe_op(op: &LogicalOp) -> String {
         LogicalOp::Not(clause) => format!("Not({})", clause.event_type),
         LogicalOp::Within(_) => "Within".to_string(),
         LogicalOp::TrendAggregate(items) => format!("TrendAggregate({} fields)", items.len()),
-        LogicalOp::Forecast(_) => "Forecast".to_string(),
         LogicalOp::Enrich(spec) => format!("Enrich({})", spec.connector_name),
         LogicalOp::Distinct(_) => "Distinct".to_string(),
         LogicalOp::Limit(_) => "Limit".to_string(),

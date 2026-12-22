@@ -180,7 +180,6 @@ fn translate_ops(ops: &[StreamOp]) -> Result<Vec<LogicalOp>, String> {
             StreamOp::Concurrent(args) => LogicalOp::Concurrent(args.clone()),
             StreamOp::Pattern(def) => LogicalOp::Pattern(def.clone()),
             StreamOp::Score(spec) => LogicalOp::Score(spec.clone()),
-            StreamOp::Forecast(spec) => LogicalOp::Forecast(spec.clone()),
             StreamOp::Enrich(spec) => LogicalOp::Enrich(spec.clone()),
             StreamOp::Alert(args) => LogicalOp::Alert(args.clone()),
             StreamOp::TrendAggregate(items) => LogicalOp::TrendAggregate(items.clone()),
@@ -222,6 +221,7 @@ fn translate_ops(ops: &[StreamOp]) -> Result<Vec<LogicalOp>, String> {
             | StreamOp::Any(_)
             | StreamOp::All
             | StreamOp::First
+            | StreamOp::Forecast
             // SASE+ mode operators are applied to the SaseEngine at compile time
             | StreamOp::SelectionMode(_)
             | StreamOp::EmissionMode(_) => continue,

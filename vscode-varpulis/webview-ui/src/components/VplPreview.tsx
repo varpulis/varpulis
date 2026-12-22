@@ -193,10 +193,11 @@ const SourceEditor: React.FC<{
 // ============================================
 
 // The operations the editor offers to add. `.order_by()`, `.limit()`,
-// `.distinct()` and `.trend_aggregate()` are refused at load (E090), so a
-// program built with them would not run; one read from a file keeps them.
+// `.distinct()`, `.trend_aggregate()` and `.forecast()` are refused at load
+// (E090), so a program built with them would not run; one read from a file
+// keeps them.
 const opTypes: OperationType[] = [
-  'where', 'window', 'aggregate', 'partition_by', 'select', 'forecast',
+  'where', 'window', 'aggregate', 'partition_by', 'select',
 ];
 
 const StreamEditor: React.FC<{
@@ -249,11 +250,7 @@ const StreamEditor: React.FC<{
             <input type="text" value={op.projections || ''} onChange={(e) => updateOp(idx, { projections: e.target.value })} placeholder="field1, field2" />
           )}
           {op.type === 'forecast' && (
-            <div className="editor-forecast">
-              <input type="text" value={op.forecastConfidence || ''} onChange={(e) => updateOp(idx, { forecastConfidence: e.target.value })} placeholder="confidence (0.0-1.0)" />
-              <input type="text" value={op.forecastHorizon || ''} onChange={(e) => updateOp(idx, { forecastHorizon: e.target.value })} placeholder="horizon (e.g. 15m)" />
-              <input type="text" value={op.forecastWarmup || ''} onChange={(e) => updateOp(idx, { forecastWarmup: e.target.value })} placeholder="warmup (e.g. 500)" />
-            </div>
+            <input type="text" value={op.forecastArgs || ''} onChange={(e) => updateOp(idx, { forecastArgs: e.target.value })} placeholder="refused at load (E090)" />
           )}
           {op.type === 'trend_aggregate' && (
             <input type="text" value={op.trendAggregations || ''} onChange={(e) => updateOp(idx, { trendAggregations: e.target.value })} placeholder="name: trend_sum(field)" />
@@ -310,14 +307,10 @@ const PatternEditor: React.FC<{
         </div>
       ))}
       {data.forecast !== undefined && (
-        <>
-          <div className="editor-section-header"><label>Forecast:</label></div>
-          <div className="editor-forecast">
-            <input type="text" value={data.forecast?.confidence || ''} onChange={(e) => onUpdate({ forecast: { ...data.forecast, confidence: e.target.value } })} placeholder="confidence" />
-            <input type="text" value={data.forecast?.horizon || ''} onChange={(e) => onUpdate({ forecast: { ...data.forecast, horizon: e.target.value } })} placeholder="horizon" />
-            <input type="text" value={data.forecast?.warmup || ''} onChange={(e) => onUpdate({ forecast: { ...data.forecast, warmup: e.target.value } })} placeholder="warmup" />
-          </div>
-        </>
+        <div className="editor-field">
+          <label>Forecast:</label>
+          <input type="text" value={data.forecast} onChange={(e) => onUpdate({ forecast: e.target.value })} placeholder="refused at load (E090)" />
+        </div>
       )}
     </>
   );
@@ -546,9 +539,6 @@ const editorStyles = `
     font-family: monospace;
     font-size: 11px;
     color: var(--vscode-textLink-foreground, #3794ff);
-  }
-  .editor-forecast input {
-    margin-bottom: 4px;
   }
 `;
 

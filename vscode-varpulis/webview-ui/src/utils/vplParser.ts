@@ -33,7 +33,7 @@ function nextId(prefix: string): string {
  *   stream Name = EventType.from(Connector, topic: "...")
  *   stream Name = EventA as a -> EventB as b .within(5m)
  *   stream Name = merge(A, B)
- *   .where(...) .window(...) .aggregate(...) .forecast(...) .emit(...) .to(...)
+ *   .where(...) .window(...) .aggregate(...) .emit(...) .to(...)
  */
 export function parseVpl(code: string): ParseResult {
   nodeCounter = 0;
@@ -476,22 +476,8 @@ function parseSequenceStream(
     patternType: 'SEQ',
     events: patternEvents,
     within,
+    forecast: opsPart.match(/\.forecast\s*\(([^)]*)\)/)?.[1],
   };
-
-  // Check for forecast in operations
-  const forecastMatch = opsPart.match(
-    /\.forecast\s*\(([^)]*)\)/
-  );
-  if (forecastMatch) {
-    const fParams = extractInlineParams(forecastMatch[1]);
-    patternData.forecast = {
-      confidence: fParams.confidence,
-      horizon: fParams.horizon,
-      warmup: fParams.warmup,
-      maxDepth: fParams.max_depth,
-      mode: fParams.mode,
-    };
-  }
 
   nodes.push({
     id: patternId,
@@ -767,18 +753,9 @@ function parseOperations(str: string): ParsedOps {
       case 'distinct':
         result.streamOps.push({ type: 'distinct' });
         break;
-      case 'forecast': {
-        const fParams = extractInlineParams(args);
-        result.streamOps.push({
-          type: 'forecast',
-          forecastConfidence: fParams.confidence,
-          forecastHorizon: fParams.horizon,
-          forecastWarmup: fParams.warmup,
-          forecastMaxDepth: fParams.max_depth,
-          forecastMode: fParams.mode,
-        });
+      case 'forecast':
+        result.streamOps.push({ type: 'forecast', forecastArgs: args });
         break;
-      }
       case 'trend_aggregate':
         result.streamOps.push({ type: 'trend_aggregate', trendAggregations: args });
         break;
@@ -915,7 +892,7 @@ function extractParams(block: string): Record<string, string> {
   return params;
 }
 
-/** Extract inline params from "confidence: 0.5, horizon: 15m, warmup: 500" */
+/** Extract inline params from `counter: "alerts", labels: kind` */
 function extractInlineParams(str: string): Record<string, string> {
   const params: Record<string, string> = {};
   const re = /(\w+)\s*:\s*(?:"([^"]*)"|([^\s,)]+))/g;

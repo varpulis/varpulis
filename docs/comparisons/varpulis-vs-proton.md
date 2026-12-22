@@ -11,7 +11,7 @@ head:
 
 Timeplus Proton and Varpulis are the two most architecturally similar open-source stream processors in 2026: both ship as a **single static binary**, both have **no JVM**, both can be run on a laptop, both connect natively to Kafka and MQTT. They are not competitors so much as **complementary tools that picked different problems to solve well**.
 
-Proton is what you get when you take ClickHouse and add streaming primitives — a vectorised columnar SQL engine for real-time analytics, ETL, and incremental materialised views. Varpulis is what you get when you take a pattern-matching engine and wrap it in a declarative DSL — a stream processor for sequence detection, behavioural rules, and forecasting.
+Proton is what you get when you take ClickHouse and add streaming primitives — a vectorised columnar SQL engine for real-time analytics, ETL, and incremental materialised views. Varpulis is what you get when you take a pattern-matching engine and wrap it in a declarative DSL — a stream processor for sequence detection and behavioural rules.
 
 This page is honest about both. Proton's join ergonomics and SQL coverage are excellent; Varpulis's pattern language is in a different category. Picking between them is mostly about **what kind of question you are asking of your event stream**.
 
@@ -19,13 +19,12 @@ This page is honest about both. Proton's join ergonomics and SQL coverage are ex
 
 | Dimension | Varpulis | Timeplus Proton |
 |-----------|----------|-----------------|
-| **Primary focus** | Pattern detection and forecasting | Streaming SQL analytics |
+| **Primary focus** | Pattern detection | Streaming SQL analytics |
 | **Language** | VPL (declarative DSL with SASE+ patterns) | Streaming SQL (ClickHouse dialect) |
 | **Runtime** | Native Rust binary | Native C++ binary |
 | **Foundation** | Custom engine + SASE+ NFA | Fork of ClickHouse + streaming layer |
 | **Deployment** | Single binary, optional cluster | Single binary (OSS), Enterprise cluster |
 | **Pattern matching** | Native (Kleene `+/*`, negation, sequences, partition_by) | None — write a JS/Python UDAF |
-| **Forecasting** | `.forecast()` built-in (PST + Hawkes) | None |
 | **OSS clustering** | Yes (Coordinator + Workers) | No — Enterprise only |
 | **External dependency** | None | None |
 | **License** | Open source (MIT/Apache-2.0) | Apache-2.0 |
@@ -296,7 +295,6 @@ For security teams writing detection rules, **the line-count and maintenance gap
 
 - **Single Rust binary, ~15 MB.** No JVM, no Postgres, no external metadata store. Run from a laptop or as a container, scale out via the built-in Coordinator/Workers cluster mode.
 - **SASE+ NFA pattern engine.** Sequences, Kleene closures, negation, partition_by, and temporal windows are first-class — no UDFs required.
-- **Forecasting built in.** `.forecast()` uses Probabilistic Suffix Trees + Hawkes process intensity to predict pattern completion before the final event arrives. Unique among open-source streaming engines.
 - **No connector of its own.** The engine is a library that opens no socket; the host that embeds it, [Vejas](https://github.com/cpoder/vejas), owns the bus.
 - **State in memory**, given to the host as a snapshot and restored from one. The host stores the bytes and delivers the results: in Vejas, a snapshot every few seconds and at-least-once delivery.
 
@@ -316,7 +314,6 @@ For security teams writing detection rules, **the line-count and maintenance gap
 | **Sequence detection (`A → B → C`)** | Native operator | JS/Python UDAF |
 | **Kleene closure (`+/*`)** | Native operator | JS/Python UDAF |
 | **Negation (`not B between A and C`)** | Native operator | UDAF or self-anti-join |
-| **Pattern forecasting** | `.forecast()` built-in | Not available |
 | **Cross-event correlation (`B.x == A.y`)** | Native (`as` aliases) | UDAF or self-join |
 | **Per-key pattern partitioning** | `partition_by` operator | UDAF or `SHUFFLE BY` |
 | **Tumbling / hopping / session windows** | Yes | Yes |
@@ -408,16 +405,16 @@ On these two scenarios, **Varpulis is 3-4× faster than Proton with ~3× less me
 
 - **Stream-stream joins** (Scenario 3 in the suite): the join semantics across the two engines are not yet apples-to-apples. Proton has native `ASOF JOIN` and `date_diff_within` (mentioned earlier as Proton's ergonomic edge); Varpulis's `join()` requires explicit upstream stream definitions. Comparing throughput before normalising the semantics would be misleading.
 - **Multi-stage pipelines** (filter → window → having → emit): planned, not yet wired up.
-- **Native pattern detection workloads** (sequence, Kleene closure, forecasting): Proton has no native implementation, so the only comparison would be Varpulis's NFA vs a hand-coded JavaScript UDAF — which is not an engine-vs-engine measurement, it's "Varpulis vs whoever wrote the UDAF".
+- **Native pattern detection workloads** (sequence, Kleene closure): Proton has no native implementation, so the only comparison would be Varpulis's NFA vs a hand-coded JavaScript UDAF — which is not an engine-vs-engine measurement, it's "Varpulis vs whoever wrote the UDAF".
 
 If you want to reproduce these numbers, the benchmark scripts are at [`benchmarks/proton-comparison/`](https://github.com/varpulis/varpulis/tree/main/benchmarks/proton-comparison) — `python3 run_benchmark.py --scenario all` runs everything.
 
 ### Published vendor numbers (for context)
 
 - **Timeplus Proton**: claims "up to 90M events/sec" on a single MacBook Pro M2 Max in their README. No event size, schema, or query complexity disclosed — this is a single-node microbenchmark, not a sustained-load test.
-- **Varpulis**: 1.5M events/sec for SASE+ pattern matching on a single core, 410K events/sec for a full filter+aggregate+emit pipeline, 51 ns per PST single-symbol forecast prediction. Measured on a Ryzen 9 7950X.
+- **Varpulis**: 1.5M events/sec for SASE+ pattern matching on a single core, 410K events/sec for a full filter+aggregate+emit pipeline. Measured on a Ryzen 9 7950X.
 
-For workloads only one engine can express — sequence detection, Kleene closure, forecasting — comparing throughput is meaningless because the JavaScript-UDAF version is in a different operational class than a native NFA.
+For workloads only one engine can express — sequence detection, Kleene closure — comparing throughput is meaningless because the JavaScript-UDAF version is in a different operational class than a native NFA.
 
 ## When to Use Timeplus Proton
 
@@ -433,7 +430,6 @@ For workloads only one engine can express — sequence detection, Kleene closure
 - You need **sequence detection** — patterns where order matters (`A → B → C`).
 - You need **Kleene closure** with exhaustive matching — capture *every* matching event in a window, not just the longest run.
 - You need **per-key partitioning of patterns** with shared state across the matched events.
-- You need **forecasting** — predict that a pattern is about to complete before the final event arrives.
 - You are doing **detection engineering** — Sigma rules, MITRE ATT&CK kill chains, fraud playbooks, behavioural rules — and you want a DSL designed for that.
 - You want **OSS clustering and dynamic rescaling without paying for an Enterprise tier**.
 
@@ -444,8 +440,8 @@ These engines are **complementary, not competing**. A common architecture splits
 ```
 ┌─────────┐    ┌──────────────┐    ┌──────────┐
 │  Kafka  │───▶│   Varpulis   │───▶│  alerts  │
-│ events  │    │  (patterns,  │    │   topic  │
-│         │    │  forecasts)  │    └──────────┘
+│ events  │    │  (patterns)  │    │   topic  │
+│         │    │              │    └──────────┘
 │         │    └──────────────┘
 │         │
 │         │    ┌──────────────┐    ┌──────────┐
@@ -455,7 +451,7 @@ These engines are **complementary, not competing**. A common architecture splits
                └──────────────┘
 ```
 
-Run Varpulis for behavioural detection and forecasting; run Proton for analytical SQL over the same Kafka topic. Both subscribe independently, both write to their own output topics, neither has any dependency on the other. Operators get a metrics dashboard from Proton's materialised views; security gets pattern alerts from Varpulis. **One Kafka topic, two stream processors, two different jobs.**
+Run Varpulis for behavioural detection; run Proton for analytical SQL over the same Kafka topic. Both subscribe independently, both write to their own output topics, neither has any dependency on the other. Operators get a metrics dashboard from Proton's materialised views; security gets pattern alerts from Varpulis. **One Kafka topic, two stream processors, two different jobs.**
 
 If your team has the operational budget for a single streaming engine and the workload is mostly aggregation, Proton is the right choice. If pattern detection is on the roadmap or already a pain, Varpulis is the only open-source engine that handles it without UDF gymnastics.
 

@@ -65,12 +65,3 @@ events:
 expect:
 PageStats { category: "books", view_count: 3, unique_users: 2, avg_duration: 200.0 }
 PageStats { category: "toys", view_count: 1, unique_users: 1, avg_duration: 50.0 }
-
-example: stream FraudForecast = Login as login
-states nothing: `.forecast()` gives a probabilistic output, learned online by
-  a Prediction Suffix Tree with Hawkes modulation (Pattern Forecasting
-  section; guides/sase-patterns.md, Pattern Forecasting); no rule fixes
-  `forecast_probability` or `forecast_time`. Before its 500 warmup events "no
-  forecasts are emitted" (tutorials/forecasting-tutorial.md, Warmup Period),
-  but no page says whether a completed match comes out then, and with what
-  `forecast_probability`.

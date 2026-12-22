@@ -753,9 +753,6 @@ impl Program {
     /// gives it to [`Program::restore`] on a `Program` compiled from the
     /// same source.
     ///
-    /// Not in it: the state of a forecast (`.forecast()`), which a restore
-    /// leaves as it is.
-    ///
     /// Every value reads back as it was written, an event's fields in their
     /// order. In JSON, a float that is not finite is written as `"NaN"`,
     /// `"inf"` or `"-inf"`, and every NaN reads back as `f64::NAN`, as the
@@ -782,11 +779,6 @@ impl Program {
     /// arrives after the restart. [`Program::losses`] counts on: what the
     /// program counted before the restore stays counted, and the restore
     /// counts each event it gives no usable time.
-    ///
-    /// A forecast (`.forecast()`) is not in a snapshot, and a restore leaves
-    /// it as it is: in a program just compiled it learns again from the
-    /// events that follow, its warm-up first; in one that ran it keeps what
-    /// it learned.
     ///
     /// A snapshot whose checkpoint nests deeper than any checkpoint can, a
     /// value or a partition key in it nested past 64 levels, and a float

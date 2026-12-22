@@ -28,7 +28,6 @@ This page explains the key differences and helps you decide when to use each -- 
 | **Temporal sequences (A -> B -> C)** | Manual implementation | **Native `->` operator** |
 | **Kleene closures (A+, A*)** | Not supported | **Native SASE+ operator** |
 | **Negation (A -> NOT B -> C)** | Manual implementation | **Native `NOT` operator** |
-| **Pattern forecasting** | Not supported | **Built-in PST engine** |
 | **Multi-event correlation** | Custom code | **Declarative patterns** |
 
 ## At a Glance
@@ -142,7 +141,6 @@ From our benchmark suite, Varpulis achieves the following throughput on a single
 | Sequence detection (A -> B) | 256K--2.15M events/sec | 36 MB |
 | Kleene+ pattern | 97K--1.7M events/sec | 58 MB |
 | Negation pattern | 2.2M events/sec | ~50 MB |
-| Pattern forecasting | 93K events/sec | ~50 MB |
 
 Throughput varies by benchmark mode: lower numbers are end-to-end (including I/O, parsing); higher numbers are pure engine benchmarks (no I/O).
 
@@ -177,7 +175,6 @@ The key insight: for simple operations (filter, aggregate, join), Kafka Streams 
 | **Temporal sequences** | **Native `->` operator** | Custom transformer | Not expressible |
 | **Kleene closures** | **Native `A+`, `A*`** | Not supported | Not supported |
 | **Negation patterns** | **Native `NOT`** | Not supported | Not supported |
-| **Pattern forecasting** | **Built-in PST engine** | Not supported | Not supported |
 | Exactly-once | At-least-once | Exactly-once | Exactly-once |
 | State recovery | Checkpointing | Changelog topics + RocksDB | Changelog topics |
 | Connectors | Kafka, MQTT, NATS, PostgreSQL CDC | Kafka (native) | Kafka (native) |
@@ -203,7 +200,6 @@ Varpulis is the better choice when you need:
 - **Kleene closure matching**: Finding variable-length repeated patterns (one or more rising prices, three or more failed logins). Kafka Streams has no equivalent.
 - **Negation in patterns**: Detecting that something did NOT happen within a sequence (login followed by NO password change within 1 hour, then large transfer).
 - **Exhaustive matching**: SASE+ finds all valid pattern instances, not just the first or longest. Critical for security monitoring and compliance.
-- **Pattern forecasting**: Predicting pattern completions before they happen, with 51 ns per prediction.
 - **Low resource requirements**: 10--50 MB baseline vs 200 MB+ for JVM-based tools. Important for edge, IoT, or high-density container deployments.
 - **Kafka-independent operation**: Varpulis works with MQTT, NATS, PostgreSQL CDC, or file-based input. Kafka is supported but not required.
 
@@ -260,4 +256,4 @@ This pattern is common in production: Kafka Streams handles ETL and enrichment, 
 
 ## Summary
 
-Kafka Streams and ksqlDB are strong general-purpose stream processing tools that excel within the Kafka ecosystem. Varpulis is a specialized CEP engine that excels at detecting complex temporal patterns. For simple filtering, aggregation, and joins, all three tools work well. For multi-step sequences, Kleene closures, negation patterns, and pattern forecasting, Varpulis provides native capabilities that Kafka Streams and ksqlDB do not have. The two approaches are complementary: use Kafka for the event backbone and stream processing, and Varpulis for specialized pattern detection.
+Kafka Streams and ksqlDB are strong general-purpose stream processing tools that excel within the Kafka ecosystem. Varpulis is a specialized CEP engine that excels at detecting complex temporal patterns. For simple filtering, aggregation, and joins, all three tools work well. For multi-step sequences, Kleene closures and negation patterns, Varpulis provides native capabilities that Kafka Streams and ksqlDB do not have. The two approaches are complementary: use Kafka for the event backbone and stream processing, and Varpulis for specialized pattern detection.

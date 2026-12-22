@@ -23,8 +23,6 @@ features:
     details: ".within(2m) means two minutes between the timestamps in the logs. A replay a week later raises the same alerts; a burst of late events cannot fake a match."
   - title: State that survives a crash
     details: "A program's open sequences, windows and joins can be snapshotted with the stream position they stand for and restored into a fresh engine — the half-matched attack is not lost."
-  - title: Forecasting
-    details: "Prediction suffix trees estimate which pattern is completing, and how likely it is, with sub-microsecond inference."
   - title: A library, not a platform
     details: "The engine opens no socket and carries no async runtime. It runs inside Vejas as a detect unit, or offline with varpulis simulate."
 ---

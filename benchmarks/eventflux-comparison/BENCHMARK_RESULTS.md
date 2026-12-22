@@ -87,13 +87,10 @@ These demonstrate capabilities EventFlux explicitly lacks.
 | **S16: Nested Kleene+OR** | 10K | **272K evt/s** | **CANNOT EXPRESS** |
 | **S16: Nested Kleene+OR** | 50K | **279K evt/s** | **CANNOT EXPRESS** |
 
-### Additional Varpulis-Only Capabilities
+### Withdrawn
 
-| Capability | Performance | EventFlux Status |
-|---|---|---|
-| **PST single prediction** | **51 ns** | No capability |
-| **PST full distribution** | **105 ns** | No capability |
-| **PMC forecast** | **93K evt/s** | No capability |
+The forecasting rows are withdrawn: the load refuses `.forecast()` until it is
+rewritten (E090).
 
 The Hamlet rows are withdrawn: they timed the `varpulis-hamlet` crate alone,
 which VPL cannot reach until `.trend_aggregate()` is rewritten (E090), without
@@ -104,8 +101,6 @@ checking what it computed.
 1. **Kleene+ with ZDD scales to 2^20 (1M+) combinations** in polynomial memory. EventFlux rejected unbounded quantifiers entirely (ROADMAP.md: "rejected by design").
 
 2. **Negation patterns run at 2.2M evt/s** — the fastest of all benchmarks. EventFlux deferred NOT patterns to a future milestone.
-
-3. **PST forecasting predicts pattern completion in 51 nanoseconds**. No other CEP engine in the market has this capability.
 
 ---
 
@@ -121,14 +116,13 @@ checking what it computed.
 | **Parse time** | <0.5ms | 4-5ms | **Varpulis 10x** |
 | **Kleene+ (exhaustive)** | 1.5M evt/s | **Cannot do** | -- |
 | **Negation (NOT)** | 2.2M evt/s | **Cannot do** | -- |
-| **Pattern forecasting** | 51ns/prediction | **Cannot do** | -- |
 | **Memory** | ~50MB | ~50-100MB | Comparable |
 
 ### Verdict
 
 On the **one workload where EventFlux is competitive** — simple filtering — both engines perform similarly (600-750K evt/s). On everything else, **Varpulis is 2-6x faster**.
 
-For CEP-specific operations (sequence detection, Kleene patterns, negation, forecasting), the gap is larger: Varpulis provides capabilities that **EventFlux cannot express at all**, regardless of performance.
+For CEP-specific operations (sequence detection, Kleene patterns, negation), the gap is larger: Varpulis provides capabilities that **EventFlux cannot express at all**, regardless of performance.
 
 EventFlux's "1M+ events/sec" marketing claim is **not achievable on any real workload**. Peak measured throughput: **840K evt/s** (simple filter, 500K events). Their own README more honestly states a "~500K eps scale ceiling."
 
