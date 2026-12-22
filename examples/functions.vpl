@@ -119,6 +119,7 @@ stream ScoredEvents = MeasurementStream
 stream ValidatedOrders = OrderStream as order
     .where(is_valid_order(amount, status))
     -> PaymentStream where order_id == order.id
+    .within(24h)
     .emit(
         order_id: order.id,
         amount: order.amount

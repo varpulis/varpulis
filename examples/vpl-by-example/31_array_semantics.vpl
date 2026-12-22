@@ -19,6 +19,7 @@ event End:
 # Show all the array-style accessors in one stream
 stream ArrayAccess = Start -> all Reading as r -> End
     .longest()
+    .within(1m)
     .emit(
         # Count
         count: r.LEN,                  # equivalent to count(r)

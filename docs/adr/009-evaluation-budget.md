@@ -123,9 +123,9 @@ both:
   paid. The evaluation that emits it pays for the values as it builds them,
   and holds them against the input event's bytes once they are built, a step
   for each element and entry of a list or a map among them. An `emit`
-  statement emits only in a `.process()` call, which collects its event:
-  elsewhere it builds its event under the evaluation's budget alone, and
-  drops it. Each copy of an event that the engine makes while it handles the
+  statement emits only in a `.process()` call, which collects its event: a
+  program that reaches one from elsewhere is refused when it loads (E019).
+  Each copy of an event that the engine makes while it handles the
   input event, and holds until the input event is done, comes off its bytes
   too, at its whole size, before it is made: an event a stream passes on
   under its own name, the output's copy of an event that something else

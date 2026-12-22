@@ -380,6 +380,9 @@ has no value, and is refused when the program loads (E055).
 | `match_duration_ms` | `int` | Duration from first to last matched event (milliseconds) |
 | `match_rate` | `float` | Events per second within the match (`match_count / duration_seconds`) |
 
+A step with the alias `match` may take these names: its field `count` is
+`match_count` too. `varpulis check` warns about that alias (W047).
+
 ### Sequence Pattern Example
 
 ```varpulis

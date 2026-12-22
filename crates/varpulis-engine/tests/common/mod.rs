@@ -29,9 +29,9 @@ pub fn refused(program: &str) -> String {
     }
 }
 
-/// What the stream `S` of `program` gives for `events`, then at the end of
-/// the input, and what the program lost.
-pub fn given(program: &str, events: Events<'_>) -> (Vec<Emit>, LossCounters) {
+/// What `program` gives for `events`, then at the end of the input, and what
+/// it lost.
+pub fn emitted(program: &str, events: Events<'_>) -> (Vec<Emit>, LossCounters) {
     let mut loaded = Program::compile(program).unwrap_or_else(|e| panic!("{program}\n{e}"));
     let mut emits = Vec::new();
     for (second, (event_type, fields)) in events.iter().enumerate() {
@@ -39,8 +39,15 @@ pub fn given(program: &str, events: Events<'_>) -> (Vec<Emit>, LossCounters) {
         emits.extend(loaded.feed_json(event_type, json.as_bytes()).unwrap());
     }
     emits.extend(loaded.end_of_input().unwrap());
-    emits.retain(|emit| emit.stream == "S");
     (emits, loaded.losses())
+}
+
+/// What the stream `S` of `program` gives for `events`, then at the end of
+/// the input, and what the program lost.
+pub fn given(program: &str, events: Events<'_>) -> (Vec<Emit>, LossCounters) {
+    let (mut emits, losses) = emitted(program, events);
+    emits.retain(|emit| emit.stream == "S");
+    (emits, losses)
 }
 
 /// The fields of each result the stream `S` of `program` gives for `events`,
