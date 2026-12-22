@@ -264,10 +264,6 @@ pub struct SaseEngine {
     /// The trends whose groups an event tells apart without reading their
     /// condition ([`Fingerprints`]).
     fingerprints: Fingerprints,
-    /// Every run reads every event, and a base that moves at the pattern's
-    /// first step opens a run: the engine a test compares this one with.
-    #[cfg(test)]
-    pub(crate) plain: bool,
     /// How many times a base moved without opening a run.
     #[cfg(test)]
     pub(crate) bases_moved: u64,
@@ -591,10 +587,6 @@ fn in_parent_order(mut forks: Vec<(Run, u64)>) -> Vec<(Run, u64)> {
 /// event visits the listed runs and then the woken ones, each in that
 /// order, so their matches need putting together.
 fn in_creation_order(mut keyed: Vec<(u64, MatchResult)>) -> Vec<MatchResult> {
-    // Most events complete no match.
-    if keyed.is_empty() {
-        return Vec::new();
-    }
     keyed.sort_by_key(|(seq, _)| *seq);
     keyed.into_iter().map(|(_, m)| m).collect()
 }
@@ -1268,8 +1260,6 @@ impl SaseEngine {
             trends,
             fingerprints,
             #[cfg(test)]
-            plain: false,
-            #[cfg(test)]
             bases_moved: 0,
         }
     }
@@ -1281,16 +1271,13 @@ impl SaseEngine {
         self.fingerprints.left_alone
     }
 
-    /// Whether the engine is the one a test compares with (`plain`).
+    /// Have every run read every event, and every base that moves at the
+    /// pattern's first step open a run: the engine a test compares this one
+    /// with.
     #[cfg(test)]
-    const fn is_plain(&self) -> bool {
-        self.plain
-    }
-
-    #[cfg(not(test))]
-    #[allow(clippy::unused_self)] // as the test build's
-    const fn is_plain(&self) -> bool {
-        false
+    pub(crate) fn make_plain(&mut self) {
+        self.fingerprints = Fingerprints::default();
+        self.trends.anchors = Box::default();
     }
 
     /// IDX-02: index waiting runs by the captured values their next step
@@ -2942,10 +2929,8 @@ impl SaseEngine {
                 return expired;
             }
             if let GivingWay::One(waiting) = offered.giving_way {
-                let moves = noted
-                    && !self.trends.anchors.is_empty()
-                    && self.opens_after(offered.consumed)
-                    && !self.is_plain();
+                let moves =
+                    noted && !self.trends.anchors.is_empty() && self.opens_after(offered.consumed);
                 if let Some(moved) = moves.then(|| self.move_base(event, key, waiting)).flatten() {
                     if moved {
                         self.total_runs_created += 1;
@@ -3513,7 +3498,6 @@ impl SaseEngine {
         // One run per trend (`Self::open_runs`): what the runs did with the
         // event, noted only for a pattern with a trend.
         let trend = self.trends.any();
-        let plain = self.is_plain();
         let limits = self.kleene_limits();
         let now = Timestamp::now();
         let mode = self.resolved_emission_mode();
@@ -3648,9 +3632,7 @@ impl SaseEngine {
             // they were created, as in `process_runs_shared`.
             debug_assert!(partition.runs.is_sorted_by_key(|r| r.seq));
             // The runs of a trend's other groups are left alone.
-            if !plain {
-                fingerprints.start_pass(strategy, partition.runs.len());
-            }
+            fingerprints.start_pass(strategy, partition.runs.len());
             let mut next = 0;
             while let Some(i) = fingerprints.next_run(nfa, &mut partition.runs, next, &event) {
                 next = i + 1;
@@ -3969,9 +3951,7 @@ impl SaseEngine {
         // every listed run has been visited.
         debug_assert!(self.runs.is_sorted_by_key(|r| r.seq));
         // The runs of a trend's other groups are left alone.
-        if !self.is_plain() {
-            self.fingerprints.start_pass(self.strategy, self.runs.len());
-        }
+        self.fingerprints.start_pass(self.strategy, self.runs.len());
         let leaving = &mut self.leaving;
         let mut next = 0;
         while let Some(i) = self
@@ -4293,11 +4273,9 @@ impl SaseEngine {
     /// Create a run parked on `state_id`, under the engine's time semantics and
     /// carrying that state's WITHIN deadline (if any).
     ///
-    /// Every run-creation path routes through here. Previously each of the four
-    /// call sites open-coded the `Run::new` / `Run::new_with_event_time` choice
-    /// and only one of them went on to apply `state.timeout`, so a WITHIN bound
-    /// on a pattern that starts through an epsilon transition or an AND branch
-    /// was silently dropped.
+    /// Every run-creation path routes through here, so a WITHIN bound holds
+    /// too for a pattern that starts through an epsilon transition or an AND
+    /// branch.
     fn new_run_at(&self, state_id: usize, event: &SharedEvent) -> Run {
         let mut run = Run::new(state_id);
         run.starts(

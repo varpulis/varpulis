@@ -220,13 +220,13 @@ values its keys hold and of the event's (`Fingerprint`), without its
 condition being read, where reading it would change nothing and count
 nothing. That takes keys that compare a field with the same field of an
 earlier event and that the condition reads before its other equalities, a
-value of each on both sides, no other step and no absence of the run that
-reads the event's type, and a strategy that is not strict contiguity. Two
-equal hashes prove nothing: the run reads the event. A checkpoint keeps no
-hash; a run takes its own when an event first asks for it. There is no
-index from hash to run: `.partition_by()` on the key's field, which routes
-each event to its group's run when every event the pattern reads carries
-that field, is the way to have many groups.
+boolean, a number or a string in each on both sides, no other step and no
+absence of the run that reads the event's type, and a strategy that is not
+strict contiguity. Two equal hashes prove nothing: the run reads the
+event. A checkpoint keeps no hash; a run takes its own when an event first
+asks for it. There is no index from hash to run: `.partition_by()` on the
+key's field, which routes each event to its group's run when every event
+the pattern reads carries that field, is the way to have many groups.
 
 Groups are written, not read from which part of the condition refuses an
 event. Read that way, every reading refused by a part on the anchor

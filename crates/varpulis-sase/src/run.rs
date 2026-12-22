@@ -194,32 +194,6 @@ impl Run {
         }
     }
 
-    /// Create a new run with event-time tracking
-    pub fn new_with_event_time(start_state: usize, event_timestamp: DateTime<Utc>) -> Self {
-        Self {
-            current_state: start_state,
-            stack: Vec::new(),
-            captured: FxHashMap::default(),
-            started_at: Timestamp::now(),
-            deadline: None,
-            event_time_started_at: Some(event_timestamp),
-            event_time_deadline: None,
-            event_time_within: None,
-            partition_key: None,
-            invalidated: false,
-            pending_negations: Vec::new(),
-            and_state: None,
-            kleene_capture: None,
-            seq: Self::next_seq(),
-            or_families: Vec::new(),
-            latest_event_time: None,
-            earliest_event_time: None,
-            forbidden_let_pass: None,
-            absences_from: None,
-            fingerprint: Fingerprint::default(),
-        }
-    }
-
     /// Whether an event stamped `event_ts` is hidden from this run, under
     /// event time (H45): it is stamped before the latest event the run has
     /// taken, so in time it does not come after that event. Offered to the
@@ -340,12 +314,6 @@ impl Run {
     /// Set event-time deadline based on timeout duration. A deadline past
     /// the last instant the clocks hold is that instant
     /// ([`varpulis_core::time_range::add_std`]).
-    pub fn with_event_time_deadline(mut self, timeout: Duration) -> Self {
-        self.set_event_time_deadline(timeout);
-        self
-    }
-
-    /// [`Self::with_event_time_deadline`] in place.
     #[inline]
     pub(crate) fn set_event_time_deadline(&mut self, timeout: Duration) {
         if let Some(started_at) = self.event_time_started_at {
@@ -445,49 +413,14 @@ impl Run {
         within: Option<Duration>,
     ) {
         debug_assert_eq!(self.stack.len(), 1, "the run holds its trend's base only");
-        // Every field is named: one a new run sets is set here too.
-        let Self {
-            current_state,
-            stack: _,
-            captured: _,
-            started_at,
-            deadline,
-            event_time_started_at,
-            event_time_deadline,
-            event_time_within,
-            partition_key,
-            invalidated,
-            pending_negations,
-            and_state,
-            kleene_capture,
-            seq,
-            or_families,
-            latest_event_time,
-            earliest_event_time,
-            forbidden_let_pass,
-            absences_from,
-            fingerprint: _,
-        } = self;
-        let now = Timestamp::now();
-        *current_state = state;
-        *started_at = now;
-        *deadline = None;
-        *event_time_started_at = None;
-        *event_time_deadline = None;
-        *event_time_within = None;
-        *partition_key = None;
-        *invalidated = false;
-        pending_negations.clear();
-        *and_state = None;
-        *kleene_capture = None;
-        *seq = Self::next_seq();
-        or_families.clear();
-        *latest_event_time = None;
-        *earliest_event_time = None;
-        *forbidden_let_pass = None;
-        *absences_from = None;
-        self.starts(semantics, event.timestamp, within);
-        self.anchor_again(event, alias, now);
+        let mut run = Self {
+            stack: std::mem::take(&mut self.stack),
+            captured: std::mem::take(&mut self.captured),
+            ..Self::new(state)
+        };
+        run.starts(semantics, event.timestamp, within);
+        run.anchor_again(event, alias, run.started_at);
+        *self = run;
     }
 
     /// Start the run's clock under `semantics`, at an event stamped `at`:
@@ -596,11 +529,11 @@ mod tests {
         Arc::new(Event::new_at(ty, at(seconds)))
     }
 
-    /// A run that waits for its trend, with something in every field.
+    /// A run that waits for its trend, with something in each field a new
+    /// run leaves empty.
     fn waiting() -> Run {
         let base = event("S", 1);
         Run {
-            current_state: 7,
             stack: vec![StackEntry {
                 event: Arc::clone(&base),
                 alias: Some("s".into()),
@@ -635,7 +568,7 @@ mod tests {
             earliest_event_time: Some(at(14)),
             forbidden_let_pass: Some(at(15)),
             absences_from: Some(at(16)),
-            fingerprint: Fingerprint::default(),
+            ..Run::new(7)
         }
     }
 

@@ -5,7 +5,7 @@
 //! without opening a run (`SaseEngine::move_base`). Each generated case, a
 //! pattern with a trend, the engine's options and a stream of events, runs
 //! through two engines: this one, and the same with every run reading every
-//! event and every base that moves opening a run (`SaseEngine::plain`).
+//! event and every base that moves opening a run (`SaseEngine::make_plain`).
 //! After each event the two gave the same matches in the same order, hold
 //! the same runs in the same order, and count the same; and they made the
 //! evaluator the same calls in the same order, so they spend the same of
@@ -942,7 +942,7 @@ fn run(seed: u64, met: &mut Met) {
     set_now(Some(time(now)));
     let (mut engine, calls) = options.engine(&pattern);
     let (mut plain, plain_calls) = options.engine(&pattern);
-    plain.plain = true;
+    plain.make_plain();
     if options.in_pass {
         engine.set_in_pass(true);
         plain.set_in_pass(true);

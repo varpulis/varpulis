@@ -1666,6 +1666,12 @@ is refused on its closing brace, and so is `x => {}`: braces right after
   field: it is the way to have many groups.
 - `varpulis_sase::Run` has a `fingerprint`, the hash of the run's keys,
   which the engine fills: `Fingerprint::default()` in a run built by hand.
+  `Run::new_with_event_time` and `with_event_time_deadline`, which nothing
+  calls, are gone.
+- A trend's match that goes out whole, by `.print()` or by a `.to()`
+  without an `.emit()`, may list its fields in another order. No order is
+  promised there; the fields of an `.emit()` keep the order it names them
+  in.
 - An event that starts a pattern ahead of its trend's anchor, the `Start` of
   `Start -> TempReading as first -> all TempReading.increasing(temperature)
   as rising`, opens a run whatever runs are open, as under the default
