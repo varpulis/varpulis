@@ -165,6 +165,30 @@ impl Event {
         self.data.get(key).and_then(|v| v.as_str())
     }
 
+    /// The field `member` of `name`, when this event is a match that has one:
+    /// a join's gives it as `name.member`, and a sequence's, which has
+    /// `_count_name` for each step it holds, as `name_member`. On any other
+    /// event a field `name_member` is no field of `name`.
+    #[doc(hidden)]
+    pub fn field_of(&self, name: &str, member: &str) -> Option<&Value> {
+        const COUNT: &str = "_count_";
+        // The three names, all in one text.
+        let end = COUNT.len() + name.len();
+        let mut names = String::with_capacity(end + 1 + member.len());
+        names.push_str(COUNT);
+        names.push_str(name);
+        names.push('.');
+        names.push_str(member);
+        if let Some(value) = self.get(&names[COUNT.len()..]) {
+            return Some(value);
+        }
+        self.get(&names[..end])?;
+        names.truncate(end);
+        names.push('_');
+        names.push_str(member);
+        self.get(&names[COUNT.len()..])
+    }
+
     /// Serialize for sink output: one flat JSON object, `event_type`, then
     /// `timestamp`, then the data fields in their order.
     ///
@@ -277,6 +301,23 @@ mod tests {
         let event = Event::new("Test").with_field("name", "Alice");
         assert_eq!(event.get_str("name"), Some("Alice"));
         assert_eq!(event.get_str("missing"), None);
+    }
+
+    /// `Order.x` is the field a join's match has under that name, `a_x` that
+    /// of the step `a` where the event says it is a match with that step.
+    #[test]
+    fn a_field_of_a_name_is_the_matchs_own() {
+        let matched = Event::new("M")
+            .with_field("Order.x", 1i64)
+            .with_field("Order_x", 2i64)
+            .with_field("_count_a", 1i64)
+            .with_field("a_x", 3i64)
+            .with_field("b_x", 4i64);
+        assert_eq!(matched.field_of("Order", "x"), Some(&Value::Int(1)));
+        assert_eq!(matched.field_of("a", "x"), Some(&Value::Int(3)));
+        for (name, member) in [("Order", "y"), ("a", "y"), ("b", "x"), ("", "x")] {
+            assert_eq!(matched.field_of(name, member), None, "{name}.{member}");
+        }
     }
 
     #[test]

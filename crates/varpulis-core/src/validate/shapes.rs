@@ -1224,7 +1224,7 @@ fn matched<'p>(
 
 /// The aliases whose events, or their numbers, an expression reads, as the
 /// engine finds them when it loads the stream (`sequence_analysis.rs` in
-/// varpulis-runtime).
+/// varpulis-runtime), but for those that only a function it calls reads.
 #[derive(Default)]
 struct Carried<'p> {
     events: BTreeSet<&'p str>,

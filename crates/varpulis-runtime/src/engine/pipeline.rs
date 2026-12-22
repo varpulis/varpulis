@@ -209,12 +209,8 @@ fn insert_number_aggregates(seq_event: &mut Event, alias: &str, field: &str, val
 pub struct SkipFlags {
     /// Skip non-partitioned Window ops (used by join processing - JoinBuffer handles windowing)
     pub window: bool,
-    /// Skip Print/Log ops
-    pub print_log: bool,
     /// Skip the ops of a sequence: Sequence and TrendAggregate
     pub sequence: bool,
-    /// Skip `.pattern()` ops
-    pub matcher: bool,
     /// Skip WhereClosure ops (used by post-window processing)
     pub where_closure: bool,
     /// Skip all window-type ops (Window, PartitionedWindow, PartitionedSlidingCountWindow)
@@ -227,13 +223,11 @@ impl SkipFlags {
         Self::default()
     }
 
-    /// For join result processing - skip non-partitioned windows and sequence/pattern ops
+    /// For join result processing - skip the join's own window: the load
+    /// refuses the other operators a join does not run (E016)
     pub fn for_join() -> Self {
         Self {
             window: true,
-            print_log: true,
-            sequence: true,
-            matcher: true,
             ..Default::default()
         }
     }
@@ -244,7 +238,6 @@ impl SkipFlags {
         Self {
             all_windows: true,
             where_closure: true,
-            print_log: false, // print is allowed in post-window
             sequence: true,
             ..Default::default()
         }
@@ -318,12 +311,8 @@ const fn should_skip_op(op: &RuntimeOp, flags: SkipFlags) -> bool {
             flags.all_windows
         }
 
-        // Print/Log skipping
-        RuntimeOp::Print(_) | RuntimeOp::Log(_) => flags.print_log,
-
-        // Sequence/TrendAggregate and .pattern() skipping
+        // Sequence/TrendAggregate skipping
         RuntimeOp::Sequence(_) | RuntimeOp::TrendAggregate(_) => flags.sequence,
-        RuntimeOp::Pattern(_) => flags.matcher,
 
         // WhereClosure skipping
         RuntimeOp::WhereClosure(_) => flags.where_closure,

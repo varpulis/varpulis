@@ -1505,9 +1505,9 @@ impl Engine {
     ///   passes on comes out of the `.aggregate()` or after it, at the
     ///   time the `.aggregate()` gave.
     /// - A join's `.window()` is how far apart the events of a match can
-    ///   be, and it dates each result at the latest event of the pair,
-    ///   which its sources' clocks have reached: a time window below the
-    ///   join waits for those clocks and no longer.
+    ///   be, and it dates each result at the latest of its events, which
+    ///   its sources' clocks have reached: a time window below the join
+    ///   waits for those clocks and no longer.
     ///
     /// A pass takes the closes of all the streams in time order, upstream
     /// first at one instant, and a close that what a stream above gave

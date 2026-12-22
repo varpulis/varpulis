@@ -150,9 +150,8 @@ variant that is gone. A user of the other crates changes this:
 - `Engine::load` and `Engine::load_with_source` refuse what `Program`
   refuses, with the same codes: an `import` (E100), a `context` (E101), a
   `timer()` that cannot fire as written (E102), an `.enrich()` (E103) and an
-  `.alert(webhook: ...)` (E104). They take a join, which `Program` refuses
-  (E105). `Engine::error_beside` says what else is wrong with a program that
-  holds one of these.
+  `.alert(webhook: ...)` (E104). `Engine::error_beside` says what else is
+  wrong with a program that holds one of these.
 - An idle grace closes the windows of an input that goes quiet
   (`set_idle_grace`, then `tick_sync_at` from the host's own loop), in place
   of `flush_expired_sessions` and `advance_external_watermark`.
@@ -239,12 +238,81 @@ A stream gives its host each event a `.to()` takes, as it is where that
   build names the `connector` and the `topic` it goes to, and the playground
   shows them in a column.
 
-### Added: a join runs on the synchronous engine
+### Added: joins run in `Program`
 
-- `varpulis-runtime`'s `Engine` runs a join in `process_batch_sync`: its
-  results, its snapshots, its clock and the end of the input as documented in
-  `docs/reference/joins.md`. `Program`, `varpulis check` and `simulate`, the
-  browser build and the editor go on refusing one at load (E105).
+- A join loads and runs in `Program`, and with it in `varpulis check` and
+  `simulate`, a Vejas detect unit and the browser build: its results, its
+  snapshots, its clocks and the end of the input as documented in
+  [the joins reference](docs/reference/joins.md). The editor offers one, and
+  its hovers show it.
+- `Order.timestamp` on a match reads the time of the event that the source
+  `Order` gave it, in the join's `.where()`, `.select()` and `.emit()`, and in
+  the streams below a join that has neither of the last two. A side with no
+  event has no time: `Payment.timestamp is null` holds.
+- `.watermark(out_of_order: d)` and `.allowed_lateness(d)` on a join say how
+  far out of order its events can come and still match, whatever its sources
+  are: the join reads their clocks `d` behind, the two added up. The windows
+  below wait `d` longer with the first and do not with the second.
+- A match that holds an event with no usable time carries
+  `@time_unreadable: true`, as a sequence's match does.
+- The events of a match are all within the join's window of one another. In a
+  join of three sources or more, each source gives the event it took last,
+  and when those are too far apart the join takes the latest ones that fit
+  together. The order of the names in `join(...)` changes nothing.
+- `timestamp` in an `.on()` is the time of the event, in milliseconds:
+  `.on(Order.timestamp == Payment.timestamp)` matches two events of one
+  instant, however each writes it.
+- A join holds at most 1,000 events of a key for each of its sources. Each
+  event it lets go of there, while a match could still take it, counts in
+  `join_events_evicted`, a new count of `LossCounters`: `Program::losses`
+  gives it, and `simulate` reports it.
+- A key in an `.on()` that the declared type of its source does not have gets
+  a warning (W035), as one in a `.partition_by()` does.
+- In the browser build, `simulate` reads the times the events carry, and
+  `WasmEngine` dates an event when it is given.
+- `Order.timestamp` in a join, and `a.timestamp` in a sequence, are no longer
+  told undeclared (W034) when the type declares its fields.
+- `examples/hvac_demo.vpl` and `examples/financial_markets.vpl` come with
+  their events and the results these give.
+
+### Changed (breaking): an outer join has two sources
+
+- A `left_join`, a `right_join` or a `full_join` of three sources or more is
+  refused at load (E016). Join the third to the result of the first two:
+  `stream Paid = left_join(Order, Payment)...`, then
+  `stream Shipped = left_join(Paid, Shipment)...`. Each part then comes out
+  when it arrives, the shipment of an order nobody has paid included. An
+  inner join takes any number of sources.
+
+### Changed (breaking): `alias.field` reads the field of `alias` alone
+
+- `Payment.paid` no longer reads a field named `Payment_paid` that an event
+  carries. A program that means that field names it: `Payment_paid`. The
+  steps of a sequence are read as they were, `a.x` after the last step and in
+  the streams below included.
+- In a sequence, an alias that has taken no event has no value, whatever the
+  event at hand carries: in a `.not()` that judges an event before the step
+  it reads, and after the other alternative of an `or`. In `.not(Refund where
+  lower(payment_id) == lower(payment.id))`, a refund that comes before the
+  payment is compared with none. A program that means an object `payment` of
+  the refund gives the step another alias.
+- A match of a join carries an object named as a source under the source that
+  carries it alone: an order's object `Payment` is `Order.Payment`, and
+  `Payment.amount` is the amount of a payment. So it is for `@timestamp`,
+  `Order.@timestamp`: a match read back keeps its own time. A program that
+  reads one of them by its bare name writes the source before it.
+- Of a sequence's match that a join reads as it is, the fields of a step that
+  has the name of another source of the join are read as
+  `Paid.payment_amount`, and not as `payment.amount`.
+- A stream that reads a sequence has one name in a join, its own, whichever
+  way the sequence is written: for `stream Paid = Order as o -> Payment as
+  p`, `Paid.id` and not `Order.id`.
+- `meta.site` in a trend's condition, `all Reading where meta.site ==
+  first.meta.site`, reads the `site` of the object `meta`, and not a field
+  `meta_site`.
+- A function called on the match of a sequence reads what an operator reads
+  there: `b.timestamp`, `b.event_type`, `sum(b.v)` and `collect(b)` in its
+  body have the values they have in the `.emit()` that calls it.
 
 ### Changed (breaking): `varpulis simulate` reads and reports as a host does
 
@@ -1401,8 +1469,8 @@ the snapshot. This holds for the snapshots this version writes.
   above, and no node for the type.
 - `.allowed_lateness()` judges an event on the clock the stream's windows
   close on, held back the same way, whether the stream holds a window or
-  not, a join included. On a stream that reads the type of an `.emit as`,
-  it judges the events of that type that come from outside.
+  not. On a stream that reads the type of an `.emit as`, it judges the
+  events of that type that come from outside.
 - A type that streams make has a clock of its own only when events of that
   type also come from outside. A stream that reads such a type waits for
   that clock as well as for what the streams that make it wait for. A
@@ -2157,11 +2225,6 @@ It is the same window in every build.
 
 ### Changed (breaking): joins are read as the engine runs them, or refused
 
-Joins run on `varpulis-runtime`'s own `Engine`. `Program`, `varpulis check`
-and `simulate`, the WASM build and the editor refuse a join at load (E105).
-The hint gives the form that runs there, a sequence:
-`A as a -> B as b .where(a.k == b.k).within(5m)`.
-
 What a join reads, the validator and the engine now read alike, and each
 form below is refused at load (E016), with the form that works:
 
@@ -2277,10 +2340,10 @@ follows are an absence, `A as a -> NOT B where k == a.k within 5m`.
   operator, `stream O = Order.watermark(out_of_order: 10s)`, are refused at
   load (E024): the join reads such a source by its event type, so they did
   not reach it. Written on the join, they apply.
-- E024 accepts `.allowed_lateness()` on a join over such a source, and on a
-  sequence step naming a stream that only partitions, or partitions and
-  filters: the engine reads the event type there and drops a late event
-  of it. It refused them, and its hint led to a stream whose lateness did
+- E024 accepts `.allowed_lateness()` on a join, and on a sequence step
+  naming a stream that only partitions, or partitions and filters: the
+  engine reads the event type there and drops a late event of it. It
+  refused them, and its hint led to a stream whose lateness did
   not apply. A `.partition_by()` that nothing after it reads is a setting,
   as `.watermark()` is.
 
@@ -2369,9 +2432,8 @@ and of `Emit::to_payload` and `Emit::to_json`.
   `.window(tumbling(5m))`, `sliding(...)` and `session_window(...)` (E061),
   `.aggregate({ ... })` (did not parse), or a join as a method (did not
   parse) or without a time window (E013). It offers `.window(5m)`,
-  `10m, sliding: 1m` and `session: 30s` in a window, and
-  `.aggregate(n: count())`. It offers no join, which the shipped engine
-  refuses (E105), and its hovers say so.
+  `10m, sliding: 1m` and `session: 30s` in a window,
+  `.aggregate(n: count())`, and `join(A, B)` with its `.on()` and its window.
 - Nor `.select({ ... })`, `.tap(|e| => ...)`, `.merge(a, b)`, `match`, a
   function whose body is in braces (they do not parse), `.alert(webhook:
   ...)` (E104), `.enrich(...)` (E103), `context` (E101), `now()`, `map()`,

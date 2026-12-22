@@ -35,7 +35,7 @@
 //!   time and its events' times;
 //! - a pattern's match that time completes: its deadline, which the gate
 //!   waits for, so a pass goes before the event whose clock passes it;
-//! - a join's pair: the time of the later of its two events;
+//! - a join's match: the time of the latest of its events;
 //! - `.select()`, `.emit()`, `.emit as`: the time of the event they take;
 //! - `.score()`: a copy of the event it takes, with the fields it adds;
 //! - a `.trend_aggregate()` result: the time of the event it runs on;

@@ -72,6 +72,15 @@ fn not_read(what: &str, expr: &Expr) -> super::error::EngineError {
     ))
 }
 
+/// What the compilation of a stream reads of the rest of its program.
+pub(super) struct Around<'p> {
+    pub program: &'p varpulis_core::Program,
+    /// The names each stream's events give fields under, for a join that
+    /// reads it ([`varpulis_core::validate::join::carried_names`]).
+    pub carried_names: &'p dyn Fn(&str) -> std::collections::BTreeSet<String>,
+    pub topics: output::DeclaredTopics<'p>,
+}
+
 impl Engine {
     pub(super) fn register_stream(
         &mut self,
@@ -79,8 +88,15 @@ impl Engine {
         source: &StreamSource,
         ops: &[StreamOp],
         results: &varpulis_core::validate::results::Results<'_>,
-        declared: &output::DeclaredTopics<'_>,
+        around: &Around<'_>,
     ) -> Result<(), super::error::EngineError> {
+        // The names a step's condition reads as the pattern's, as the
+        // validator reads them in the program.
+        let step_aliases =
+            varpulis_core::validate::names::step_aliases(around.program, source, ops)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
         // Every argument read at load evaluated, or the load refused; a
         // `.where()` before the first `->` made the first step's condition.
         let (source, mut ops) = super::at_load::resolve(name, source, ops)?;
@@ -94,6 +110,10 @@ impl Engine {
             _ => None,
         };
         let (source, ops) = (&source, ops.as_slice());
+        // How far behind a join reads its sources' clocks: its
+        // `.watermark(out_of_order:)` and its `.allowed_lateness()`, one on
+        // top of the other as on any stream.
+        let mut delay = Duration::zero();
         for op in ops {
             match op {
                 StreamOp::Watermark(args) => {
@@ -110,6 +130,7 @@ impl Engine {
                     // The stream's windows close this much later on the
                     // program's event clock.
                     self.window_out_of_order.insert(name.to_string(), max_ooo);
+                    delay += max_ooo;
                     let source_et = match source {
                         StreamSource::Ident(s) => Some(s.as_str()),
                         StreamSource::IdentWithAlias { name: et, .. }
@@ -129,6 +150,11 @@ impl Engine {
                         varpulis_core::ast::Expr::Duration(ns) => span(*ns),
                         _ => Duration::zero(),
                     };
+                    // A join judges by itself which events come too late.
+                    if matches!(source, StreamSource::Join(_)) {
+                        delay += lateness;
+                        continue;
+                    }
                     self.late_data_configs.insert(
                         name.to_string(),
                         super::types::LateDataConfig {
@@ -143,7 +169,7 @@ impl Engine {
 
         // Check if we have sequence operations and build SASE+ engine
         let (mut runtime_ops, mut sase_engine, sequence_event_types, hamlet_aggregator) =
-            self.compile_ops_with_sequences(name, source, completed.as_ref(), ops, declared)?;
+            self.compile_ops_with_sequences(name, source, completed.as_ref(), ops, &around.topics)?;
         // The engine knows what feeds each type the pattern reads: it gives
         // it its clock (`dispatch::PatternClock`).
         if let Some(sase) = &mut sase_engine {
@@ -165,7 +191,7 @@ impl Engine {
                     "Registering stream {} from connector {} for event type {}",
                     name, connector_name, event_type
                 );
-                let topic = output::topic_of(params, declared.get(connector_name.as_str()))
+                let topic = output::topic_of(params, around.topics.get(connector_name.as_str()))
                     .map_err(|why| {
                         super::error::EngineError::Compilation(format!("stream '{name}': {why}"))
                     })?;
@@ -346,16 +372,34 @@ impl Engine {
         // Create JoinBuffer for Join sources
         let join_buffer = if let StreamSource::Join(clauses) = source {
             let join_sources: Vec<String> = clauses.iter().map(|c| c.source.clone()).collect();
-            let join_keys = self.extract_join_keys(name, clauses, ops)?;
+            // What a source reads, as `check` reads it: a source with no
+            // operator is read at its own events when its stream is loaded,
+            // so declared above the join, and by its name otherwise.
+            let source_of = |source: &str| {
+                let is_pattern = |name: &str| self.patterns.contains_key(name);
+                let read = varpulis_core::validate::join::declared_read(
+                    &around.program.statements,
+                    source,
+                    &is_pattern,
+                )?;
+                Some(varpulis_core::validate::join::Read {
+                    plain: read.plain && self.streams.contains_key(source),
+                    ..read
+                })
+            };
+            let join_keys = Self::extract_join_keys(name, clauses, ops, &source_of)?;
             // The name `.on()` also takes for a source, the type its stream
-            // reads: the result reads it too (J1).
+            // reads: the result reads it too.
             let second_names: FxHashMap<String, String> = join_sources
                 .iter()
                 .zip(varpulis_core::validate::join::second_names(
-                    clauses,
-                    &|source| self.join_read(source),
+                    clauses, &source_of,
                 ))
                 .filter_map(|(source, second)| Some((source.clone(), second?)))
+                .collect();
+            let carried: Vec<_> = join_sources
+                .iter()
+                .map(|s| (around.carried_names)(s))
                 .collect();
             // The validator refuses a join without one (E013).
             let window_duration = self.extract_window_duration(ops).ok_or_else(|| {
@@ -372,15 +416,36 @@ impl Engine {
                 name, join_type, join_sources, join_keys, window_duration, lag
             );
 
+            // The times of the sources' events, for `Source.timestamp`: built
+            // when an operator of the join reads one, itself or in a function
+            // it calls, or when its matches go on as they are to streams that
+            // may.
+            let read = super::sequence_analysis::analyze_downstream_alias_needs(
+                &runtime_ops,
+                &self.functions,
+            );
+            let makes_events = runtime_ops.iter().any(|op| {
+                matches!(
+                    op,
+                    RuntimeOp::Select(_)
+                        | RuntimeOp::Emit(_)
+                        | RuntimeOp::EmitExpr(_)
+                        | RuntimeOp::Process(_)
+                )
+            });
+            let source_times = !makes_events || !read.timestamp_aliases.is_empty();
             let join = JoinBuffer::new(join_sources, join_keys, window_duration)
                 .with_join_type(join_type)
-                .with_second_names(second_names);
+                .with_second_names(second_names)
+                .with_carried_names(&carried)
+                .with_delay(delay)
+                .with_source_times(source_times);
             Some(match lag {
                 Some(lag) => join.with_lag(lag),
                 None => join,
             })
         } else if ops.iter().any(|op| matches!(op, StreamOp::On(_))) {
-            // The validator refuses it too (E016): it keyed nothing.
+            // The validator refuses it too (E016).
             return Err(super::error::EngineError::Compilation(format!(
                 "stream '{name}': `.on()` keys a join, and this stream reads none"
             )));
@@ -393,7 +458,7 @@ impl Engine {
 
         self.forget_what_clocks_wait_for();
         let name_arc: Arc<str> = Arc::from(name);
-        let gives = output::place(&name_arc, &mut runtime_ops);
+        let gives = output::place(&name_arc, &mut runtime_ops, &self.functions);
         // In the place of those it had when it is loaded again.
         self.sinks.retain(|route| route.stream() != name);
         self.sinks
@@ -412,6 +477,7 @@ impl Engine {
             source: runtime_source,
             operations: runtime_ops,
             aggregates: Box::default(),
+            step_aliases,
             sase_engine,
             filters_read: self.filters_read(source, ops),
             join_buffer,
@@ -1549,7 +1615,10 @@ impl Engine {
             // Sequence op is prepended below), so analyze them first to learn
             // which Kleene aliases are actually referenced and gate the
             // expensive per-alias build in pipeline.rs on the result.
-            let seq_cfg = super::sequence_analysis::analyze_downstream_alias_needs(runtime_ops);
+            let seq_cfg = super::sequence_analysis::analyze_downstream_alias_needs(
+                runtime_ops,
+                &self.functions,
+            );
             runtime_ops.insert(0, RuntimeOp::Sequence(seq_cfg));
 
             // Compile to SASE+ pattern with stream resolution
@@ -1638,7 +1707,10 @@ impl Engine {
             // Add Sequence operation marker.
             // `runtime_ops` currently holds exactly the DOWNSTREAM ops, so
             // analyze them first to gate the expensive per-alias build.
-            let seq_cfg = super::sequence_analysis::analyze_downstream_alias_needs(runtime_ops);
+            let seq_cfg = super::sequence_analysis::analyze_downstream_alias_needs(
+                runtime_ops,
+                &self.functions,
+            );
             runtime_ops.insert(0, RuntimeOp::Sequence(seq_cfg));
 
             // Compile the named pattern expression to a SASE pattern: the
@@ -1687,17 +1759,13 @@ impl Engine {
     /// it: [`varpulis_core::validate::join::keys`]. A source of the join
     /// may be named in `.on()` by what its stream reads, `LeftEvent.key`
     /// for `stream L = LeftEvent`.
-    ///
-    /// It used to keep the last field written for each source, drop every
-    /// term but the equalities, key a join with no `.on()` by `symbol`, and
-    /// leave the buffer to guess a key for a source with none (H33, H34).
-    pub(super) fn extract_join_keys(
-        &self,
+    fn extract_join_keys(
         name: &str,
         clauses: &[varpulis_core::ast::JoinClause],
         ops: &[StreamOp],
+        source_of: &dyn Fn(&str) -> Option<varpulis_core::validate::join::Read>,
     ) -> Result<FxHashMap<String, String>, super::error::EngineError> {
-        varpulis_core::validate::join::keys(clauses, ops, &|source| self.join_read(source))
+        varpulis_core::validate::join::keys(clauses, ops, source_of)
             .map(|keys| keys.into_iter().collect())
             .map_err(|refused| {
                 super::error::EngineError::Compilation(format!(
@@ -1705,21 +1773,6 @@ impl Engine {
                     refused.message, refused.hint
                 ))
             })
-    }
-
-    /// What a source of a join reads, when it is a stream loaded above the
-    /// join: [`varpulis_core::validate::join::Read`].
-    fn join_read(&self, source: &str) -> Option<varpulis_core::validate::join::Read> {
-        let stream = self.streams.get(source)?;
-        match &stream.source {
-            RuntimeSource::EventType(read) | RuntimeSource::Stream(read) => {
-                Some(varpulis_core::validate::join::Read {
-                    reads: read.clone(),
-                    plain: stream.operations.is_empty(),
-                })
-            }
-            _ => None,
-        }
     }
 
     /// The size of a join's time window, which is how long it keeps each

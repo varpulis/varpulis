@@ -661,6 +661,76 @@ T@0 n=1
   S@0 > Alerts:own n=1
 "#;
 
+/// The `.to()`s of a join, among its operators.
+const JOINS: &str = r#"
+# before the `.where()`, after it and at the end: the match as the next
+# operator reads it, each topic by a field of one source
+stream S = join(T, U)
+    .on(T.k == U.k)
+    .window(10s)
+    .to(Bus, topic: "all." + region)
+    .where(U.v > T.v)
+    .to(Bus, topic: "up." + rate)
+    .emit(k: T.k, was: T.v, now: U.v, took: U.timestamp - T.timestamp)
+    .to(Log)
+--
+T@0 k=a v=1 region=eu
+U@1000 k=a v=1 rate=low
+  S@1000 > Bus:all.eu T.k=a T.region=eu T.v=1 U.k=a U.rate=low U.v=1 k=a rate=low region=eu v=1
+U@2500 k=a v=3 rate=high
+  S@2500 > Bus:all.eu T.k=a T.region=eu T.v=1 U.k=a U.rate=high U.v=3 k=a rate=high region=eu v=1
+  S@2500 > Bus:up.high T.k=a T.region=eu T.v=1 U.k=a U.rate=high U.v=3 k=a rate=high region=eu v=1
+  S@2500 > Log k=a now=3 took=2500 was=1
+
+# in the middle of a join without an `.emit()`, that a stream below reads by
+# the names and the times of its sources
+stream S = join(T, U)
+    .on(T.k == U.k)
+    .window(10s)
+    .to(Bus)
+    .where(U.v > 1)
+
+stream R = S
+    .emit(now: U.v, took: U.timestamp - T.timestamp)
+--
+T@0 k=a v=1
+U@1000 k=a v=1
+  S@1000 > Bus T.k=a T.v=1 U.k=a U.v=1 k=a v=1
+U@2000 k=a v=2
+  S@2000 > Bus T.k=a T.v=1 U.k=a U.v=2 k=a v=1
+  S@2000 T.k=a T.v=1 U.k=a U.v=2 k=a v=1
+  R@2000 now=2 took=2000
+
+# by a field that both sources carry, which is the first one's, and by the
+# other's, named in a `.select()`
+stream S = join(T, U)
+    .on(T.k == U.k)
+    .window(10s)
+    .to(Bus, topic: "of." + region)
+    .select(there: U.region)
+    .to(Bus, topic: "of." + there)
+--
+T@0 k=a region=eu
+U@1000 k=a region=us
+  S@1000 > Bus:of.eu T.k=a T.region=eu U.k=a U.region=us k=a region=eu
+  S@1000 > Bus:of.us there=us
+
+# in an outer join, by a field of the side that has no event: that topic has
+# no value, and what follows gets the match
+stream S = left_join(T, U)
+    .on(T.k == U.k)
+    .window(10s)
+    .to(Bus, topic: "rate." + rate)
+    .where(U.k is null)
+    .to(Log)
+--
+T@0 k=a
+  S@0 > Log T.k=a U.k=null k=a
+U@1000 k=a rate=low
+  S@1000 > Bus:rate.low T.k=a U.k=a U.rate=low k=a rate=low
+without topic: 1
+"#;
+
 // --- The tables, read and run -------------------------------------------
 
 /// An event fed, and what the host gets for it.
@@ -892,6 +962,14 @@ fn a_topic_is_that_of_the_event() {
     holds(TOPICS);
 }
 
+/// A `.to()` among the operators of a join takes its match as the operator
+/// after it reads it, by the names of its sources. Its topic reads a bare
+/// field of the match, the first source's that carries it.
+#[test]
+fn a_to_of_a_join_takes_its_matches() {
+    holds(JOINS);
+}
+
 /// What time alone gives, by a timer the host fires or in a window an idle
 /// grace closes, goes by the `.to()`s of its stream as what an event gives.
 #[test]
@@ -995,6 +1073,13 @@ const CHAINS: &[&[&str]] = &[
         ".emit(mean: avg(b.n), all: collect(b.n), last: c.n)",
     ],
     &[
+        "stream Big = T\n    .where(n > 3)\n\nstream S = join(T, Big)\n    .on(T.region == Big.region)\n    .window(5s)",
+        ".where(T.n > 5)",
+        ".where(waited() > -5000)",
+        ".select(region: T.region, n: Big.n, took: waited())",
+        ".emit(region: region, n: n, took: took)",
+    ],
+    &[
         "pattern P =\n    T as a\n    -> NOT T where region == a.region\n    within 4s\n\nstream S = P",
         ".emit(region: a.region)",
     ],
@@ -1019,8 +1104,10 @@ fn put(chain: &[&str], with: impl Fn(usize) -> String) -> String {
         let new_line = if i > 0 { "\n    " } else { "" };
         write!(vpl, "{new_line}{op}{}", with(i)).unwrap();
     }
-    // What reads `T` alone, for a chain that starts from a timer.
+    // What reads `T` alone, for a chain that starts from a timer; and what a
+    // join's operators call.
     vpl.push_str("\n\nstream Clock = T\n    .emit(n: n)\n");
+    vpl.push_str("\nfn waited():\n    return Big.timestamp - T.timestamp\n");
     vpl
 }
 
@@ -1092,11 +1179,13 @@ fn a_to_takes_what_the_chain_cut_there_gives() {
     }
 }
 
-/// A pattern whose closure takes several events, with `ops` after it.
+/// A pattern whose closure takes several events, with `ops` after it, and
+/// functions that read what it took.
 fn closure(ops: &str) -> String {
     format!(
         "{HEAD}stream S = A as a\n    -> all B where k == a.k as b\n    -> C where k == a.k as c\n    \
-         .within(20s){ops}\n"
+         .within(20s){ops}\n\nfn taken():\n    return collect(b.n)\n\nfn summed():\n    \
+         return sum(b.n)\n"
     )
 }
 
@@ -1131,7 +1220,12 @@ fn what_stands_after_a_to_changes_nothing_it_takes() {
         "C@3000 k=x n=4",
     ]
     .map(event);
-    for before in ["", "\n    .where(sum(b.n) > 0)", "\n    .where(b[0].n > 0)"] {
+    for before in [
+        "",
+        "\n    .where(sum(b.n) > 0)",
+        "\n    .where(summed() > 0)",
+        "\n    .where(b[0].n > 0)",
+    ] {
         let (alone, _) = by_bus_and_others(&closure(&format!("{before}\n    .to(Bus)")), &fed);
         assert_eq!(alone.len(), 2, "{before}: {alone:?}");
         for event in &alone {
@@ -1155,6 +1249,9 @@ fn what_stands_after_a_to_changes_nothing_it_takes() {
             (".to(Bus)\n    .window(5)\n    .where(avg(b.n) > 2)", 0),
             (".to(Bus)\n    .select(l: collect(b), m: max(b.n))\n    .emit(m: m)", 2),
             (".to(Bus)\n    .process(again(b[0].n + distinct_count(b.n)))", 2),
+            // A function they call reads it.
+            (".to(Bus)\n    .emit(l: taken(), s: summed())", 2),
+            (".to(Bus)\n    .to(Log)\n    .where(summed() > 2)", 3),
             // Nothing changes the results after it: they go by it.
             (".to(Bus)\n    .print(b[0], sum(b.n))", 0),
             (".where(count(b) > 0)\n    .to(Bus)\n    .print(b[0], sum(b.n))", 0),
@@ -1166,13 +1263,16 @@ fn what_stands_after_a_to_changes_nothing_it_takes() {
         }
     }
     // The operators after it read them all the same.
-    let after =
-        ".to(Bus)\n    .emit(l: collect(b.n), i: b[1].n, s: sum(b.n), d: distinct_count(b.n))";
+    let after = ".to(Bus)\n    .emit(l: collect(b.n), i: b[1].n, s: sum(b.n), \
+                 d: distinct_count(b.n), t: taken())";
     let (_, others) = by_bus_and_others(&closure(&format!("\n    {after}")), &fed);
     let others: Vec<_> = others.iter().map(|emit| shown(emit, &[])).collect();
     assert_eq!(
         others,
-        ["S@3000 d=1 l=[2] s=2.0", "S@3000 d=2 i=3 l=[2,3] s=5.0"]
+        [
+            "S@3000 d=1 l=[2] s=2.0 t=[2]",
+            "S@3000 d=2 i=3 l=[2,3] s=5.0 t=[2,3]"
+        ]
     );
 }
 
