@@ -120,6 +120,36 @@ jobs:
       - name: Check documented command lines
         run: python3 scripts/check-documented-cli.py "$GITHUB_WORKSPACE/cli/varpulis"
 
+  sigma-rules:
+    name: Converted Sigma Rules Find What They Say
+    needs: [build-cli]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # The rules pySigma-backend-varpulis writes, run by the command of this
+      # commit: over events that must raise them and events that must not, and
+      # over 300 collections drawn at random, against a small model of what
+      # they mean. The commit is pinned: a change of the converter is no
+      # failure of the engine.
+      - uses: actions/checkout@v7
+        with:
+          repository: varpulis/pySigma-backend-varpulis
+          ref: 31bc6552ffcf9f15b1eb80dd08341dfc0f131362
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v8
+        with:
+          name: varpulis-cli-vpl-check
+          path: cli
+      # Without a command the tests are skipped, so it is asked for its version
+      # first.
+      - run: chmod +x cli/varpulis && cli/varpulis --version
+      - run: pip install -e '.[test]'
+      - run: python -m pytest -q -rs tests/test_on_varpulis.py tests/test_against_a_reference.py
+        env:
+          VARPULIS_BIN: ${{ github.workspace }}/cli/varpulis
+
   run-examples:
     name: Execute examples and assert output
     runs-on: ubuntu-latest
