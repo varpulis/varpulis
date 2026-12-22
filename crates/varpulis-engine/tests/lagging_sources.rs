@@ -179,8 +179,9 @@ event C:
 
 /// A rule over three logs, by the forms it can take: whatever `B` lags
 /// behind `A`, and `C` behind `B`, it gives what it gives with the logs read
-/// in step. Where a closure takes `B` until `C` comes, or either of the two
-/// will do, which of them is read first decides, so those two lag alike.
+/// in step. Where a closure takes `B` until `C` comes, a `B` before the `C`
+/// cancels, or either of the two will do, which of them is read first
+/// decides, so those two lag alike.
 #[test]
 fn each_form_of_a_rule_gives_the_same_whatever_its_later_logs_lag() {
     let pattern = |steps: &str, emit: &str| {
@@ -220,7 +221,7 @@ fn each_form_of_a_rule_gives_the_same_whatever_its_later_logs_lag() {
         ),
         (
             "an absence between two steps",
-            false,
+            true,
             pattern(
                 "A as a -> NOT B where k == a.k -> C where k == a.k as c",
                 "a: a.n, c: c.n",
@@ -259,7 +260,7 @@ fn each_form_of_a_rule_gives_the_same_whatever_its_later_logs_lag() {
         ),
         (
             "a .not() clause",
-            false,
+            true,
             "stream Out = A as a -> C where k == a.k as c
     .within(5m)
     .not(B where k == a.k)

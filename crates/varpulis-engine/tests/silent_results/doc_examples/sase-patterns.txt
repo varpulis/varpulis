@@ -781,7 +781,7 @@ events:
 @25m Login { user: "bo" }
 @601s Upload { user: "ana", bytes: 10 }
 @9m Upload { user: "ana", bytes: 20 }
-end
+expect: nothing
 
 example: stream RisingTemp = TempReading
 says: Rising & Monotonic Patterns: "`.increasing()` / `.decreasing()`

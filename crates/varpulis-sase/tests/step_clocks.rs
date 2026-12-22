@@ -178,6 +178,24 @@ fn shown(m: &MatchResult) -> String {
     }
 }
 
+/// The ids of the events of a match by the alias that took them, in the order
+/// of the ids, and the time that completed it: the same whichever operand of
+/// an `and` came first.
+fn by_alias(m: &MatchResult) -> String {
+    let mut taken: Vec<(&str, i64)> = m
+        .stack
+        .iter()
+        .map(|entry| {
+            let Some(Value::Int(id)) = entry.event.get("id") else {
+                panic!("no id: {m:?}");
+            };
+            (entry.alias.as_deref().unwrap_or_default(), *id)
+        })
+        .collect();
+    taken.sort_unstable();
+    format!("{taken:?} {:?}", m.completed_at)
+}
+
 fn all_shown(matches: &[MatchResult]) -> Vec<String> {
     matches.iter().map(shown).collect()
 }
@@ -216,7 +234,8 @@ fn a_run_ends_once_the_type_it_needs_has_passed_its_deadline() {
         let mut host = Host::new(pattern, true);
         let _ = host.feed(&ev("A", 1, 0, secs(0)));
         let _ = host.feed(&ev("A", 2, 0, secs(1000)));
-        let _ = host.feed(&ev("B", 3, 0, secs(clock)));
+        // By a `B` the pattern does not read.
+        host.clocks.insert("B".into(), at(secs(clock)));
         let given = all_shown(&host.feed(&ev("B", 4, 0, secs(5))));
         assert_eq!(given, found, "B's clock at {clock} s");
     }
@@ -362,6 +381,36 @@ fn runs_of_one_instant_make_room_by_halves() {
     let given = all_shown(&host.feed(&ev("B", -1, 0, secs(5))));
     let left: Vec<String> = (50..100).map(|id| format!("{id},-1")).collect();
     assert_eq!(given, left);
+}
+
+/// One pass over the runs makes room for many starts. As many runs wait here
+/// as the cap holds, and each start finds one more that is over: the half
+/// that ends first goes with it.
+#[test]
+fn a_pass_at_the_cap_makes_room_for_many_starts() {
+    let within = Duration::from_secs(10);
+    let by_key = || engine(vec![step("A"), keyed("B", "b", "a")], within);
+    let forms = [
+        ("listed", by_key().with_predicate_index(false), 629),
+        ("filed", by_key().with_predicate_index(true), 629),
+        ("partitioned", by_key().with_partition_by("k".into()), 640),
+    ];
+    for (form, pattern, lag) in forms {
+        let mut host = Host::new(pattern.with_max_runs(640), true);
+        let mut passes = 0;
+        for now in 0..4_000 {
+            // Events of `B` the pattern does not read move its clock.
+            host.clocks.insert("B".into(), at(secs(now - lag)));
+            let held = host.held();
+            let _ = host.feed(&ev("A", now, now, secs(now)));
+            passes += usize::from(host.held() <= held);
+        }
+        assert_eq!(host.engine.total_runs_dropped, 0, "{form}");
+        assert!((5..30).contains(&passes), "{form}: {passes} passes");
+        // The latest are there.
+        let found = host.feed(&ev("B", -1, 3_900, secs(3_905)));
+        assert_eq!(found.len(), 1, "{form}");
+    }
 }
 
 /// The cap refuses what it refuses on the pattern's own clock: a start with
@@ -713,7 +762,13 @@ fn an_input_out_of_order_gives_nothing_less() {
             );
             assert_eq!(dropped, own_dropped, "{}, round {round}", case.name);
         }
-        assert!(more > 0, "{}: never more than on its own clock", case.name);
+        // A pattern whose waits hold its clock back to the types of all its
+        // steps has nothing more to wait for.
+        let mut engine = (case.build)();
+        engine.follow_step_clocks();
+        let holding = engine.holding_types();
+        let held_back = engine.step_types().iter().all(|ty| holding.contains(ty));
+        assert_eq!(more == 0, held_back, "{}: {more} more", case.name);
     }
 }
 
@@ -753,9 +808,9 @@ fn sources_that_lag_give_what_they_give_in_time_order() {
                 let mut host = Host::new(set((case.build)(), uncapped), steps);
                 let mut given: Vec<String> = Vec::new();
                 for event in input {
-                    given.extend(all_shown(&host.feed(event)));
+                    given.extend(host.feed(event).iter().map(by_alias));
                 }
-                given.extend(all_shown(&host.end()));
+                given.extend(host.end().iter().map(by_alias));
                 assert_eq!(host.engine.total_runs_dropped, 0);
                 counted(given)
             };
