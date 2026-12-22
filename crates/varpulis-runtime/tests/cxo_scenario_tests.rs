@@ -4,14 +4,17 @@
 //! Each scenario uses `.vpl` and `.evt` files from `tests/scenarios/` and
 //! verifies that the expected alerts are produced.
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 use varpulis_runtime::event_file::EventFileParser;
 
-async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
-    let (tx, mut rx) = mpsc::channel::<Event>(1000);
+fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
+    let (tx, rx) = mpsc::channel::<Event>();
 
     let program = parse(program_source).expect("Failed to parse program");
     let mut engine = Engine::new(tx);
@@ -21,7 +24,6 @@ async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
     for timed_event in events {
         engine
             .process(timed_event.event)
-            .await
             .expect("Failed to process event");
     }
 
@@ -47,12 +49,12 @@ fn count_alerts(results: &[Event], alert_type: &str) -> usize {
 // Scenario 1: Multi-Stage Credit Card Fraud Detection
 // =============================================================================
 
-#[tokio::test]
-async fn cxo_fraud_account_takeover() {
+#[test]
+fn cxo_fraud_account_takeover() {
     let program = include_str!("../../../tests/scenarios/cxo_fraud_detection.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_fraud_detection.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     let takeover_count = count_alerts(&results, "account_takeover");
     assert_eq!(
@@ -61,12 +63,12 @@ async fn cxo_fraud_account_takeover() {
     );
 }
 
-#[tokio::test]
-async fn cxo_fraud_card_testing() {
+#[test]
+fn cxo_fraud_card_testing() {
     let program = include_str!("../../../tests/scenarios/cxo_fraud_detection.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_fraud_detection.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     let testing_count = count_alerts(&results, "card_testing");
     assert!(
@@ -75,12 +77,12 @@ async fn cxo_fraud_card_testing() {
     );
 }
 
-#[tokio::test]
-async fn cxo_fraud_impossible_travel() {
+#[test]
+fn cxo_fraud_impossible_travel() {
     let program = include_str!("../../../tests/scenarios/cxo_fraud_detection.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_fraud_detection.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     let travel_count = count_alerts(&results, "impossible_travel");
     assert_eq!(
@@ -89,12 +91,12 @@ async fn cxo_fraud_impossible_travel() {
     );
 }
 
-#[tokio::test]
-async fn cxo_fraud_no_false_positives() {
+#[test]
+fn cxo_fraud_no_false_positives() {
     let program = include_str!("../../../tests/scenarios/cxo_fraud_detection.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_fraud_detection.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // legit_user should not trigger any alerts
     let legit_alerts: Vec<_> = results
@@ -116,12 +118,12 @@ async fn cxo_fraud_no_false_positives() {
 // Scenario 2: Predictive Equipment Failure
 // =============================================================================
 
-#[tokio::test]
-async fn cxo_maintenance_bearing_degradation() {
+#[test]
+fn cxo_maintenance_bearing_degradation() {
     let program = include_str!("../../../tests/scenarios/cxo_predictive_maintenance.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_predictive_maintenance.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     let bearing_count = count_alerts(&results, "bearing_degradation");
     assert_eq!(
@@ -130,12 +132,12 @@ async fn cxo_maintenance_bearing_degradation() {
     );
 }
 
-#[tokio::test]
-async fn cxo_maintenance_overheating() {
+#[test]
+fn cxo_maintenance_overheating() {
     let program = include_str!("../../../tests/scenarios/cxo_predictive_maintenance.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_predictive_maintenance.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     let overheating_count = count_alerts(&results, "overheating");
     assert_eq!(
@@ -144,12 +146,12 @@ async fn cxo_maintenance_overheating() {
     );
 }
 
-#[tokio::test]
-async fn cxo_maintenance_healthy_no_alert() {
+#[test]
+fn cxo_maintenance_healthy_no_alert() {
     let program = include_str!("../../../tests/scenarios/cxo_predictive_maintenance.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_predictive_maintenance.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // CNC-02 has stable vibration (0.3 → 0.31, <30% increase) — no alert
     let cnc02_alerts: Vec<_> = results
@@ -171,12 +173,12 @@ async fn cxo_maintenance_healthy_no_alert() {
 // Scenario 3: Insider Trading Surveillance
 // =============================================================================
 
-#[tokio::test]
-async fn cxo_insider_trade_before_news() {
+#[test]
+fn cxo_insider_trade_before_news() {
     let program = include_str!("../../../tests/scenarios/cxo_insider_trading.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_insider_trading.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     let tbn_count = count_alerts(&results, "trade_before_news");
     assert_eq!(
@@ -185,12 +187,12 @@ async fn cxo_insider_trade_before_news() {
     );
 }
 
-#[tokio::test]
-async fn cxo_insider_abnormal_position() {
+#[test]
+fn cxo_insider_abnormal_position() {
     let program = include_str!("../../../tests/scenarios/cxo_insider_trading.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_insider_trading.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     let apb_count = count_alerts(&results, "abnormal_position_building");
     assert!(
@@ -203,12 +205,12 @@ async fn cxo_insider_abnormal_position() {
 // Scenario 4: Cyber Kill Chain Detection
 // =============================================================================
 
-#[tokio::test]
-async fn cxo_cyber_brute_force_lateral() {
+#[test]
+fn cxo_cyber_brute_force_lateral() {
     let program = include_str!("../../../tests/scenarios/cxo_cyber_threat.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_cyber_threat.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     let bf_count = count_alerts(&results, "brute_force_lateral");
     assert!(
@@ -217,12 +219,12 @@ async fn cxo_cyber_brute_force_lateral() {
     );
 }
 
-#[tokio::test]
-async fn cxo_cyber_dns_exfiltration() {
+#[test]
+fn cxo_cyber_dns_exfiltration() {
     let program = include_str!("../../../tests/scenarios/cxo_cyber_threat.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_cyber_threat.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     let dns_count = count_alerts(&results, "dns_exfiltration");
     assert!(
@@ -231,12 +233,12 @@ async fn cxo_cyber_dns_exfiltration() {
     );
 }
 
-#[tokio::test]
-async fn cxo_cyber_privilege_escalation() {
+#[test]
+fn cxo_cyber_privilege_escalation() {
     let program = include_str!("../../../tests/scenarios/cxo_cyber_threat.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_cyber_threat.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     let priv_count = count_alerts(&results, "privilege_escalation");
     assert_eq!(
@@ -249,12 +251,12 @@ async fn cxo_cyber_privilege_escalation() {
 // Scenario 5: Patient Safety Monitoring
 // =============================================================================
 
-#[tokio::test]
-async fn cxo_patient_drug_interaction() {
+#[test]
+fn cxo_patient_drug_interaction() {
     let program = include_str!("../../../tests/scenarios/cxo_patient_safety.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_patient_safety.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     let di_count = count_alerts(&results, "drug_interaction");
     assert_eq!(
@@ -263,12 +265,12 @@ async fn cxo_patient_drug_interaction() {
     );
 }
 
-#[tokio::test]
-async fn cxo_patient_vital_deterioration() {
+#[test]
+fn cxo_patient_vital_deterioration() {
     let program = include_str!("../../../tests/scenarios/cxo_patient_safety.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_patient_safety.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     let vd_count = count_alerts(&results, "vital_deterioration");
     assert_eq!(
@@ -277,12 +279,12 @@ async fn cxo_patient_vital_deterioration() {
     );
 }
 
-#[tokio::test]
-async fn cxo_patient_dosage_anomaly() {
+#[test]
+fn cxo_patient_dosage_anomaly() {
     let program = include_str!("../../../tests/scenarios/cxo_patient_safety.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_patient_safety.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     let da_count = count_alerts(&results, "dosage_anomaly");
     assert_eq!(
@@ -291,12 +293,12 @@ async fn cxo_patient_dosage_anomaly() {
     );
 }
 
-#[tokio::test]
-async fn cxo_patient_healthy_no_alert() {
+#[test]
+fn cxo_patient_healthy_no_alert() {
     let program = include_str!("../../../tests/scenarios/cxo_patient_safety.vpl");
     let events = include_str!("../../../tests/scenarios/cxo_patient_safety.evt");
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
 
     // P-404 has normal vitals — should not trigger deterioration
     let healthy_alerts: Vec<_> = results

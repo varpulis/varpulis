@@ -163,9 +163,9 @@ may never happen.
   what each gives breadth first through the streams below. Only below a time
   window whose events go on can two closes of one instant come the other way
   round: the clock gives what the first one lets go before the second
-  closes. What a stream sends through `.to()`, or does through
-  `.process()`, with what it reads at the end happens as it reads, stream by
-  stream. A result the end gives that is dated before an event or a result
+  closes. What a stream does through `.process()` with what it reads at the
+  end happens as it reads, stream by stream. A result the end gives that is
+  dated before an event or a result
   its reader took during the input reaches that reader after it, as an event
   that comes late does.
 - An event that comes too late is dropped and counted in `late_events`: one
@@ -233,10 +233,8 @@ at another event and hold other events, and so can the windows that open
 after it. It can give again a result it gave before the snapshot, dated
 to the millisecond, and results can come in another order.
 
-Both execution paths close windows this way: the synchronous one, which
-`varpulis simulate` and a Vejas detect unit run, and the asynchronous one.
-So does every build of `varpulis-runtime`, with or without its `arrow`
-feature.
+Every build of `varpulis-runtime` closes windows this way, with or without
+its `arrow` feature.
 
 An absence (`-> NOT B within 4h`, see
 [Absence](../language/operators.md#absence-not-b)) completes on the same

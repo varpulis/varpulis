@@ -87,8 +87,7 @@ stream S = P
     .emit(d: d.id)
 ";
     let program = parse(src).expect("parses");
-    let (tx, _rx) = tokio::sync::mpsc::channel(8);
-    let mut engine = varpulis_runtime::engine::Engine::new(tx);
+    let mut engine = varpulis_runtime::engine::Engine::new_sync();
     let err = engine
         .load(&program)
         .expect_err("an uncompilable pattern fails the load");

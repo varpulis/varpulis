@@ -4,14 +4,17 @@
 //! select + aggregate, .within() timeouts, multi-step sequences,
 //! multiple independent streams, and user functions in emit.
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 use varpulis_runtime::event_file::EventFileParser;
 
-async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
-    let (tx, mut rx) = mpsc::channel::<Event>(1000);
+fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
+    let (tx, rx) = mpsc::channel::<Event>();
 
     let program = parse(program_source).expect("Failed to parse program");
     let mut engine = Engine::new(tx);
@@ -21,7 +24,6 @@ async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
     for timed_event in events {
         engine
             .process(timed_event.event)
-            .await
             .expect("Failed to process event");
     }
 
@@ -36,8 +38,8 @@ async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
 // Complex Pipeline Tests
 // =============================================================================
 
-#[tokio::test]
-async fn sequence_then_emit_with_expressions() {
+#[test]
+fn sequence_then_emit_with_expressions() {
     // A -> B .emit(diff: b.value - a.value) — computed emit fields
     let program = r#"
         stream DiffCalc = Start as a
@@ -50,7 +52,7 @@ async fn sequence_then_emit_with_expressions() {
         End { value: 250.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(
         results.len(),
         1,
@@ -65,8 +67,8 @@ async fn sequence_then_emit_with_expressions() {
     }
 }
 
-#[tokio::test]
-async fn select_then_aggregate() {
+#[test]
+fn select_then_aggregate() {
     // .select(norm: value / 100.0).window(3).aggregate(avg: avg(norm))
     let program = r"
         stream SelectAggregate = Metric
@@ -82,7 +84,7 @@ async fn select_then_aggregate() {
         Metric { value: 300.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(results.len(), 1, "3 events should fill window of 3");
 
     // norm values: 1.0, 2.0, 3.0 → avg = 2.0
@@ -94,8 +96,8 @@ async fn select_then_aggregate() {
     }
 }
 
-#[tokio::test]
-async fn within_basic_timeout() {
+#[test]
+fn within_basic_timeout() {
     // A -> B .within(5s) — B arrives in time → match
     let program = r#"
         stream WithinMatch = Request as req
@@ -112,7 +114,7 @@ async fn within_basic_timeout() {
         Response { req_id: 1 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(
         results.len(),
         1,
@@ -120,8 +122,8 @@ async fn within_basic_timeout() {
     );
 }
 
-#[tokio::test]
-async fn within_expired() {
+#[test]
+fn within_expired() {
     // A -> B .within(5s) — B arrives too late (10s) → may not match
     let program = r#"
         stream WithinExpired = Request as req
@@ -138,7 +140,7 @@ async fn within_expired() {
         Response { req_id: 1 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     // The BATCH directives put 10s of EVENT time between the two events, and
     // `.within(5s)` is a bound on event time — not on how fast the test happens
     // to feed the engine. `<= 1` used to pass here by abstaining: it held
@@ -150,8 +152,8 @@ async fn within_expired() {
     );
 }
 
-#[tokio::test]
-async fn sequence_four_steps() {
+#[test]
+fn sequence_four_steps() {
     // A -> B -> C -> D .emit(...) — 4-step sequence
     let program = r#"
         stream FourStep = Init as a
@@ -168,7 +170,7 @@ async fn sequence_four_steps() {
         Complete { final: true }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(results.len(), 1, "4-step sequence should produce 1 match");
     assert_eq!(
         results[0].data.get("status"),
@@ -176,8 +178,8 @@ async fn sequence_four_steps() {
     );
 }
 
-#[tokio::test]
-async fn multiple_streams_independent() {
+#[test]
+fn multiple_streams_independent() {
     // Two stream declarations processing same event types independently
     let program = r#"
         stream HighTemp = Reading
@@ -195,7 +197,7 @@ async fn multiple_streams_independent() {
         Reading { temperature: 20.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     // HighTemp matches 35.0, LowTemp matches 5.0, 20.0 matches neither
     assert_eq!(
         results.len(),
@@ -214,8 +216,8 @@ async fn multiple_streams_independent() {
     );
 }
 
-#[tokio::test]
-async fn emit_with_user_function() {
+#[test]
+fn emit_with_user_function() {
     // fn calc(x) -> float: x * 2.0 used in .emit(result: calc(value))
     let program = r"
         fn double(x: float) -> float:
@@ -229,7 +231,7 @@ async fn emit_with_user_function() {
         Measurement { value: 42.0 }
     ";
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert_eq!(results.len(), 1, "Should emit one result");
 
     if let Some(varpulis_core::Value::Float(result)) = results[0].data.get("result") {

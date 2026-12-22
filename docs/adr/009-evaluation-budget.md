@@ -18,8 +18,8 @@ has to be bounded by the engine, whatever the program says.
 Three bounds hold already. User-function calls nest at most
 `MAX_CALL_DEPTH` deep (256, 64 in WebAssembly), and a call past it cuts the
 evaluation that made it: it has no value, and it counts in
-`LossCounters::calls_cut`. A decoded message holds at most 1 MiB, 1 024
-fields, strings of 256 KiB, lists of 10 000 elements, and nests 32 levels.
+`LossCounters::calls_cut`. A decoded message holds at most 1 024 fields,
+strings of 256 KiB and lists of 10 000 elements, and nests 32 levels.
 These bound the input and the depth of the calls. A loop's passes, the
 calls a recursion makes side by side, and the size and depth of the values
 an evaluation builds need a bound of their own, and one that composes: two
@@ -96,11 +96,10 @@ the memory the host has bounds nothing.
 An embedding host sets the budget per engine: `Engine::set_eval_budget`
 in `varpulis-runtime`, `CompileOptions::eval_budget` and
 `Program::set_eval_budget` in `varpulis-engine`. An engine enters its
-budget at each of its entry points (and, on the asynchronous path, each
-time its future is polled), so two engines on one thread each evaluate
-under theirs. An evaluation that unwinds, out of a host function that
-fails inside it, puts its thread back as it found it: the next evaluation
-there starts with its whole budget and counts its own cuts.
+budget at each of its entry points, so two engines on one thread each
+evaluate under theirs. An evaluation that unwinds, out of a host function
+that fails inside it, puts its thread back as it found it: the next
+evaluation there starts with its whole budget and counts its own cuts.
 
 ### A budget per input event
 
@@ -127,7 +126,7 @@ both:
   input event, and holds until the input event is done, comes off its bytes
   too, at its whole size, before it is made: an event a stream passes on
   under its own name, the output's copy of an event that something else
-  still holds, the copy an `.enrich()` or a `.score()` adds its fields to,
+  still holds, the copy a `.score()` adds its fields to,
   the event a `.forecast()` makes with the fields of the event it forecasts
   on, the copy of a late event a side output takes. Every event emitted
   counts once until the input event is done, even if a later operator drops
@@ -144,22 +143,12 @@ bytes the input event has left is not emitted and counts as cut. A copy
 past the bytes the input event has left is not made: the event goes no
 further, and counts as cut.
 
-An input event is an event given to the engine (`Engine::process`, each
-event of a batch, each event a `Program` is fed, each event a timer
-fires), or a result that time gives: each window or session closed, by the
-clock, a watermark, a flush or the end of the input, is an input event of
-its own, however many close at once, and so are the matches a pattern's
-absences complete at once. Each session that a sweep of the wall clock
-finds expired (`Engine::flush_expired_sessions`) runs through the stream
-and the streams below it on its own, as an input event of its own. Each
-starts with its whole budget. On the asynchronous path, what an input
-event has left goes with its handling across each point where it waits,
-on whichever thread it resumes; two engines on one thread each handle
-theirs under their own. The
-future that handles an input event carries its meter and lends it to the
-thread on each poll, from the start of the poll to its end: no guard of a
-meter lives across an `.await`, so a handling dropped where it waits, by a
-timeout or a `select!`, leaves the thread's meter as it found it.
+An input event is an event given to the engine (each event of a batch, each
+event a `Program` is fed, each event a timer fires), or a result that time
+gives: each window or session closed, by the clock, a flush or the end of
+the input, is an input event of its own, however many close at once, and so
+are the matches a pattern's absences complete at once. Each starts with its
+whole budget; two engines on one thread each handle theirs under their own.
 
 The defaults are 128 000 000 steps and 256 MiB per input event
 (`EvalBudget::EVENT_DEFAULT`), more than a hundred times what an input
@@ -182,7 +171,7 @@ events. A rule may take more on other input.
 
 An embedding host sets it per engine: `Engine::set_event_budget` in
 `varpulis-runtime`, `CompileOptions::event_budget` and
-`Program::set_event_budget` in `varpulis-engine`. A hot reload keeps it.
+`Program::set_event_budget` in `varpulis-engine`.
 
 ### Past the budget, the evaluation is cut
 
@@ -328,9 +317,7 @@ fields, paid for the same way.
 - The input event's bytes count the events that an `emit` statement, an
   `.emit()` or a `.select()` emits, with their values, and the copies of
   events the engine holds until the input event is done. The events an
-  aggregate, a join or a sequence match makes are not counted against them,
-  nor the copies a `.to()` hands its sink and the topics it computes for
-  them.
+  aggregate, a join or a sequence match makes are not counted against them.
 - A list or map nested past 64 levels cannot be built in VPL, although the
   parser accepts expressions nested up to 256 levels.
 - A loop that copies a growing list on each pass (`xs := push(xs, v)`)

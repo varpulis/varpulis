@@ -651,7 +651,7 @@ pub(crate) fn hold_copy(event: &Event) -> bool {
 }
 
 /// [`hold_copy`] of `event` with the fields of `added` too, as the copy an
-/// `.enrich()` makes holds them.
+/// `.score()` makes holds them.
 pub(crate) fn hold_copy_with(event: &Event, added: &[(Arc<str>, Value)]) -> bool {
     let names = event
         .data
@@ -979,30 +979,6 @@ pub(crate) fn count_cuts_as(since: u64, n: u64) {
             c.set(since + n);
         }
     });
-}
-
-/// An evaluation that failed because it was cut (see [`calls_cut`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CallCut;
-
-/// [`eval_expr_with_functions`], or [`CallCut`] when the evaluation was cut.
-///
-/// A caller that must not take "no value" for a value (a topic, a lookup
-/// key) tells the two apart, and counts the cut.
-pub fn eval_unless_cut(
-    expr: &varpulis_core::ast::Expr,
-    event: &Event,
-    ctx: &SequenceContext,
-    functions: &FxHashMap<String, UserFunction>,
-    bindings: &FxHashMap<String, Value>,
-) -> Result<Option<Value>, CallCut> {
-    let cuts = calls_cut();
-    let value = eval_expr_with_functions(expr, event, ctx, functions, bindings);
-    if calls_cut() == cuts {
-        Ok(value)
-    } else {
-        Err(CallCut)
-    }
 }
 
 /// Run `f` and forget the cuts in it, the values it left out and the

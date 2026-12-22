@@ -1,17 +1,20 @@
 //! Integration tests for the pipeline trace/explain mode.
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_core::ast::Program;
 use varpulis_runtime::engine::trace::TraceEntry;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 
 fn parse_program(source: &str) -> Program {
     varpulis_parser::parse(source).expect("Failed to parse")
 }
 
-#[tokio::test]
-async fn test_trace_records_stream_match_for_filter_pipeline() {
+#[test]
+fn test_trace_records_stream_match_for_filter_pipeline() {
     let source = r"
         event Tick:
             price: float
@@ -22,14 +25,14 @@ async fn test_trace_records_stream_match_for_filter_pipeline() {
     ";
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
     engine.set_trace_enabled(true);
 
     // Send event that passes the filter
     let tick = Event::new("Tick").with_field("price", 150.0);
-    engine.process(tick).await.unwrap();
+    engine.process(tick).unwrap();
 
     let entries = engine.drain_trace();
     assert!(!entries.is_empty(), "trace should have entries");
@@ -55,8 +58,8 @@ async fn test_trace_records_stream_match_for_filter_pipeline() {
     assert!(emitted.is_some(), "should have an EventEmitted entry");
 }
 
-#[tokio::test]
-async fn test_trace_records_filter_block() {
+#[test]
+fn test_trace_records_filter_block() {
     let source = r"
         event Tick:
             price: float
@@ -67,14 +70,14 @@ async fn test_trace_records_filter_block() {
     ";
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
     engine.set_trace_enabled(true);
 
     // Send event that does NOT pass the filter
     let tick = Event::new("Tick").with_field("price", 50.0);
-    engine.process(tick).await.unwrap();
+    engine.process(tick).unwrap();
 
     let entries = engine.drain_trace();
     assert!(
@@ -104,8 +107,8 @@ async fn test_trace_records_filter_block() {
     assert!(!emitted, "should not have EventEmitted when filter blocks");
 }
 
-#[tokio::test]
-async fn test_trace_records_sequence_pattern_state() {
+#[test]
+fn test_trace_records_sequence_pattern_state() {
     let source = r#"
         stream OrderPayment = Order
             -> Payment as payment
@@ -113,14 +116,14 @@ async fn test_trace_records_sequence_pattern_state() {
     "#;
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
     engine.set_trace_enabled(true);
 
     // First event starts a partial run
     let order = Event::new("Order").with_field("id", 1i64);
-    engine.process(order).await.unwrap();
+    engine.process(order).unwrap();
 
     let entries = engine.drain_trace();
     let pattern = entries
@@ -133,7 +136,7 @@ async fn test_trace_records_sequence_pattern_state() {
 
     // Second event completes the sequence
     let payment = Event::new("Payment").with_field("order_id", 1i64);
-    engine.process(payment).await.unwrap();
+    engine.process(payment).unwrap();
 
     let entries = engine.drain_trace();
     // Should have emitted event
@@ -143,8 +146,8 @@ async fn test_trace_records_sequence_pattern_state() {
     assert!(emitted, "should have EventEmitted after sequence completes");
 }
 
-#[tokio::test]
-async fn test_trace_disabled_produces_no_entries() {
+#[test]
+fn test_trace_disabled_produces_no_entries() {
     let source = r"
         event Tick:
             price: float
@@ -155,13 +158,13 @@ async fn test_trace_disabled_produces_no_entries() {
     ";
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
     // Do NOT enable trace
 
     let tick = Event::new("Tick").with_field("price", 150.0);
-    engine.process(tick).await.unwrap();
+    engine.process(tick).unwrap();
 
     let entries = engine.drain_trace();
     assert!(
@@ -170,8 +173,8 @@ async fn test_trace_disabled_produces_no_entries() {
     );
 }
 
-#[tokio::test]
-async fn test_trace_no_matching_stream() {
+#[test]
+fn test_trace_no_matching_stream() {
     let source = r"
         event Tick:
             price: float
@@ -182,14 +185,14 @@ async fn test_trace_no_matching_stream() {
     ";
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
     engine.set_trace_enabled(true);
 
     // Send an event type that doesn't match any stream
     let unknown = Event::new("Unknown").with_field("x", 1i64);
-    engine.process(unknown).await.unwrap();
+    engine.process(unknown).unwrap();
 
     let entries = engine.drain_trace();
     // No stream matched, so no trace entries
@@ -199,8 +202,8 @@ async fn test_trace_no_matching_stream() {
     );
 }
 
-#[tokio::test]
-async fn test_trace_drain_clears_entries() {
+#[test]
+fn test_trace_drain_clears_entries() {
     let source = r"
         event Tick:
             price: float
@@ -210,13 +213,13 @@ async fn test_trace_drain_clears_entries() {
     ";
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
     engine.set_trace_enabled(true);
 
     let tick1 = Event::new("Tick").with_field("price", 100.0);
-    engine.process(tick1).await.unwrap();
+    engine.process(tick1).unwrap();
     let entries1 = engine.drain_trace();
     assert!(!entries1.is_empty());
 
@@ -226,7 +229,7 @@ async fn test_trace_drain_clears_entries() {
 
     // Process another event
     let tick2 = Event::new("Tick").with_field("price", 200.0);
-    engine.process(tick2).await.unwrap();
+    engine.process(tick2).unwrap();
     let entries2 = engine.drain_trace();
     assert!(!entries2.is_empty(), "new entries after second event");
 }

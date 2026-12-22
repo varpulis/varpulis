@@ -49,7 +49,7 @@ for payload in my_bus.next_batch() {
   an accepted form takes `t` too, and is counted in
   `times_unreadable_replaced`. `TimeHint::Override(t)` is the time whatever
   the fields hold. The hint costs no second reading.
-- **`Emit::to_json`** — the exact payload the Varpulis NATS sink publishes,
+- **`Emit::to_json`** — the payload to publish,
   `{"event_type", "timestamp", …fields}`.
 - **`Program::end_of_input`** — close open windows, for bounded input.
 - **`Program::losses`** — what the program let go of without an error:
@@ -129,8 +129,7 @@ compile time with a code instead of being loaded and skipped:
 | `.alert(webhook: ...)` | E104 |
 | `join(...)`, `left_join(...)`, `right_join(...)`, `full_join(...)` | E105 |
 
-A join used to load, and then each event that reached it was an error. Joins
-run on the asynchronous engine, `varpulis-runtime`'s `Engine`.
+`Program` refuses a join for now; `varpulis-runtime`'s own `Engine` runs one.
 
 Not in the language either: `wait`/`at` timers, a `match` expression,
 `try`/`catch`. A sequence is `A -> B`, an absence is `-> NOT B .within()`,

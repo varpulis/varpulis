@@ -1,17 +1,20 @@
 //! Integration tests for the Varpulis engine
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_core::ast::Program;
 use varpulis_core::Value;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 
 fn parse_program(source: &str) -> Program {
     varpulis_parser::parse(source).expect("Failed to parse")
 }
 
-#[tokio::test]
-async fn test_engine_simple_sequence() {
+#[test]
+fn test_engine_simple_sequence() {
     let source = r#"
         stream OrderPayment = Order
             -> Payment as payment
@@ -19,28 +22,28 @@ async fn test_engine_simple_sequence() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     // Send Order event
     let order = Event::new("Order").with_field("id", 1i64);
-    engine.process(order).await.unwrap();
+    engine.process(order).unwrap();
 
     // No output yet - waiting for Payment
     assert!(rx.try_recv().is_err());
 
     // Send Payment event
     let payment = Event::new("Payment").with_field("order_id", 1i64);
-    engine.process(payment).await.unwrap();
+    engine.process(payment).unwrap();
 
     // Should get output now
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(&*output.event_type, "OrderPayment");
 }
 
-#[tokio::test]
-async fn test_engine_sequence_with_alias() {
+#[test]
+fn test_engine_sequence_with_alias() {
     let source = r#"
         stream TwoTicks = StockTick as first
             -> StockTick as second
@@ -48,18 +51,18 @@ async fn test_engine_sequence_with_alias() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     // First tick
     let tick1 = Event::new("StockTick").with_field("price", 100.0);
-    engine.process(tick1).await.unwrap();
+    engine.process(tick1).unwrap();
     assert!(rx.try_recv().is_err());
 
     // Second tick - completes sequence
     let tick2 = Event::new("StockTick").with_field("price", 101.0);
-    engine.process(tick2).await.unwrap();
+    engine.process(tick2).unwrap();
 
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(
@@ -68,25 +71,25 @@ async fn test_engine_sequence_with_alias() {
     );
 }
 
-#[tokio::test]
-async fn test_engine_sequence_three_steps() {
+#[test]
+fn test_engine_sequence_three_steps() {
     let source = r#"
         stream ABC = A as a -> B as b -> C as c
             .emit(status: "complete")
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("A")).await.unwrap();
+    engine.process(Event::new("A")).unwrap();
     assert!(rx.try_recv().is_err());
 
-    engine.process(Event::new("B")).await.unwrap();
+    engine.process(Event::new("B")).unwrap();
     assert!(rx.try_recv().is_err());
 
-    engine.process(Event::new("C")).await.unwrap();
+    engine.process(Event::new("C")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(
         output.data.get("status"),
@@ -94,29 +97,29 @@ async fn test_engine_sequence_three_steps() {
     );
 }
 
-#[tokio::test]
-async fn test_engine_sequence_wrong_order() {
+#[test]
+fn test_engine_sequence_wrong_order() {
     let source = r#"
         stream AB = A -> B .emit(done: "yes")
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     // Send B before A - should not match
-    engine.process(Event::new("B")).await.unwrap();
-    engine.process(Event::new("A")).await.unwrap();
+    engine.process(Event::new("B")).unwrap();
+    engine.process(Event::new("A")).unwrap();
     assert!(rx.try_recv().is_err());
 
     // Now send B after A - should match
-    engine.process(Event::new("B")).await.unwrap();
+    engine.process(Event::new("B")).unwrap();
     assert!(rx.try_recv().is_ok());
 }
 
-#[tokio::test]
-async fn test_engine_sequence_with_filter() {
+#[test]
+fn test_engine_sequence_with_filter() {
     let source = r#"
         stream OrderPaymentMatch = Order as order
             -> Payment where order_id == order.id as payment
@@ -124,28 +127,25 @@ async fn test_engine_sequence_with_filter() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     // Order 1
     engine
         .process(Event::new("Order").with_field("id", 1i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_err());
 
     // Payment for wrong order - should NOT match
     engine
         .process(Event::new("Payment").with_field("order_id", 999i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_err());
 
     // Payment for correct order - should match
     engine
         .process(Event::new("Payment").with_field("order_id", 1i64))
-        .await
         .unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(
@@ -154,8 +154,8 @@ async fn test_engine_sequence_with_filter() {
     );
 }
 
-#[tokio::test]
-async fn test_engine_sequence_with_timeout() {
+#[test]
+fn test_engine_sequence_with_timeout() {
     let source = r#"
         stream QuickResponse = Request as req
             -> Response as resp
@@ -164,26 +164,24 @@ async fn test_engine_sequence_with_timeout() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("Request").with_field("id", 1i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_err());
 
     engine
         .process(Event::new("Response").with_field("id", 1i64))
-        .await
         .unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("status"), Some(&Value::Str("fast".into())));
 }
 
-#[tokio::test]
-async fn test_engine_with_event_file() {
+#[test]
+fn test_engine_with_event_file() {
     use varpulis_runtime::event_file::EventFileParser;
 
     let source = r#"
@@ -204,12 +202,12 @@ async fn test_engine_with_event_file() {
     "#;
 
     let program = parse_program(program_source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     for timed_event in events {
-        engine.process(timed_event.event).await.unwrap();
+        engine.process(timed_event.event).unwrap();
     }
 
     let output = rx.try_recv().expect("Should have output");
@@ -219,8 +217,8 @@ async fn test_engine_with_event_file() {
     );
 }
 
-#[tokio::test]
-async fn test_engine_sequence_with_not() {
+#[test]
+fn test_engine_sequence_with_not() {
     let source = r#"
         stream MissingPayment = Order as order
             -> Payment where order_id == order.id as payment
@@ -229,17 +227,15 @@ async fn test_engine_sequence_with_not() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("Order").with_field("id", 1i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("Payment").with_field("order_id", 1i64))
-        .await
         .unwrap();
 
     let output = rx.try_recv().expect("Should have output");
@@ -249,8 +245,8 @@ async fn test_engine_sequence_with_not() {
     );
 }
 
-#[tokio::test]
-async fn test_engine_all_in_source() {
+#[test]
+fn test_engine_all_in_source() {
     // Uses .longest() to preserve the original "wait for Tick terminator" semantics.
     // Under the default .each() mode, each News would emit on arrival.
     let source = r#"
@@ -261,30 +257,27 @@ async fn test_engine_all_in_source() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("News").with_field("id", 1i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("News").with_field("id", 2i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_err());
 
     engine
         .process(Event::new("Tick").with_field("price", 100.0))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
     assert!(rx.try_recv().is_ok());
 }
 
-#[tokio::test]
-async fn test_engine_match_all_sequence() {
+#[test]
+fn test_engine_match_all_sequence() {
     let source = r#"
         stream AllTicks = News as news
             -> all Tick as tick
@@ -293,25 +286,22 @@ async fn test_engine_match_all_sequence() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("News").with_field("id", 1i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_err());
 
     engine
         .process(Event::new("Tick").with_field("price", 100.0))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 
     engine
         .process(Event::new("Tick").with_field("price", 101.0))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
@@ -320,18 +310,9 @@ async fn test_engine_match_all_sequence() {
 // Builder and Configuration Tests
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_with_metrics() {
-    let (tx, _rx) = mpsc::channel(100);
-    let metrics = varpulis_runtime::metrics::Metrics::new();
-    let engine = Engine::new(tx).with_metrics(metrics);
-    let m = engine.metrics();
-    assert_eq!(m.events_processed, 0);
-}
-
-#[tokio::test]
-async fn test_engine_metrics() {
-    let (tx, mut rx) = mpsc::channel(100);
+#[test]
+fn test_engine_metrics() {
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
 
     let source = r#"
@@ -340,8 +321,8 @@ async fn test_engine_metrics() {
     let program = parse_program(source);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("A")).await.unwrap();
-    engine.process(Event::new("B")).await.unwrap();
+    engine.process(Event::new("A")).unwrap();
+    engine.process(Event::new("B")).unwrap();
     let _ = rx.try_recv();
 
     let metrics = engine.metrics();
@@ -350,23 +331,22 @@ async fn test_engine_metrics() {
     assert_eq!(metrics.streams_count, 1);
 }
 
-#[tokio::test]
-async fn test_engine_single_event_emit() {
+#[test]
+fn test_engine_single_event_emit() {
     let source = r#"
         stream S = Order as o -> Confirm .emit(status: "confirmed")
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("Order").with_field("id", 1i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_err());
-    engine.process(Event::new("Confirm")).await.unwrap();
+    engine.process(Event::new("Confirm")).unwrap();
     assert!(rx.try_recv().is_ok());
 }
 
@@ -374,8 +354,8 @@ async fn test_engine_single_event_emit() {
 // Filter Expression Tests - Arithmetic Operations
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_filter_arithmetic_add() {
+#[test]
+fn test_engine_filter_arithmetic_add() {
     let source = r#"
         stream Test = A as a
             -> B where value == a.base + 10 as b
@@ -383,23 +363,21 @@ async fn test_engine_filter_arithmetic_add() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("A").with_field("base", 5i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("B").with_field("value", 15i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
 
-#[tokio::test]
-async fn test_engine_filter_arithmetic_sub() {
+#[test]
+fn test_engine_filter_arithmetic_sub() {
     let source = r#"
         stream Test = A as a
             -> B where value == a.base - 3 as b
@@ -407,23 +385,21 @@ async fn test_engine_filter_arithmetic_sub() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("A").with_field("base", 10i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("B").with_field("value", 7i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
 
-#[tokio::test]
-async fn test_engine_filter_arithmetic_mul() {
+#[test]
+fn test_engine_filter_arithmetic_mul() {
     let source = r#"
         stream Test = A as a
             -> B where value == a.base * 2 as b
@@ -431,23 +407,21 @@ async fn test_engine_filter_arithmetic_mul() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("A").with_field("base", 5i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("B").with_field("value", 10i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
 
-#[tokio::test]
-async fn test_engine_filter_arithmetic_div() {
+#[test]
+fn test_engine_filter_arithmetic_div() {
     let source = r#"
         stream Test = A as a
             -> B where value == a.base / 2 as b
@@ -455,17 +429,15 @@ async fn test_engine_filter_arithmetic_div() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("A").with_field("base", 10i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("B").with_field("value", 5i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
@@ -474,8 +446,8 @@ async fn test_engine_filter_arithmetic_div() {
 // Filter Expression Tests - Comparison Operations
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_filter_comparison_lt() {
+#[test]
+fn test_engine_filter_comparison_lt() {
     let source = r#"
         stream Test = A as a
             -> B where value < a.threshold as b
@@ -483,23 +455,21 @@ async fn test_engine_filter_comparison_lt() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("A").with_field("threshold", 100i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("B").with_field("value", 50i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
 
-#[tokio::test]
-async fn test_engine_filter_comparison_le() {
+#[test]
+fn test_engine_filter_comparison_le() {
     let source = r#"
         stream Test = A as a
             -> B where value <= a.threshold as b
@@ -507,23 +477,21 @@ async fn test_engine_filter_comparison_le() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("A").with_field("threshold", 100i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("B").with_field("value", 100i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
 
-#[tokio::test]
-async fn test_engine_filter_comparison_gt() {
+#[test]
+fn test_engine_filter_comparison_gt() {
     let source = r#"
         stream Test = A as a
             -> B where value > a.threshold as b
@@ -531,23 +499,21 @@ async fn test_engine_filter_comparison_gt() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("A").with_field("threshold", 50i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("B").with_field("value", 100i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
 
-#[tokio::test]
-async fn test_engine_filter_comparison_ge() {
+#[test]
+fn test_engine_filter_comparison_ge() {
     let source = r#"
         stream Test = A as a
             -> B where value >= a.threshold as b
@@ -555,23 +521,21 @@ async fn test_engine_filter_comparison_ge() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("A").with_field("threshold", 100i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("B").with_field("value", 100i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
 
-#[tokio::test]
-async fn test_engine_filter_comparison_neq() {
+#[test]
+fn test_engine_filter_comparison_neq() {
     let source = r#"
         stream Test = A as a
             -> B where value != a.exclude as b
@@ -579,17 +543,15 @@ async fn test_engine_filter_comparison_neq() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("A").with_field("exclude", 42i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("B").with_field("value", 100i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
@@ -598,8 +560,8 @@ async fn test_engine_filter_comparison_neq() {
 // Filter Expression Tests - Logical Operations
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_filter_logical_and() {
+#[test]
+fn test_engine_filter_logical_and() {
     let source = r#"
         stream Test = A as a
             -> B where value > 10 and value < 100 as b
@@ -607,20 +569,19 @@ async fn test_engine_filter_logical_and() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("A")).await.unwrap();
+    engine.process(Event::new("A")).unwrap();
     engine
         .process(Event::new("B").with_field("value", 50i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
 
-#[tokio::test]
-async fn test_engine_filter_logical_or() {
+#[test]
+fn test_engine_filter_logical_or() {
     let source = r#"
         stream Test = A as a
             -> B where status == "active" or priority > 5 as b
@@ -628,18 +589,17 @@ async fn test_engine_filter_logical_or() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("A")).await.unwrap();
+    engine.process(Event::new("A")).unwrap();
     engine
         .process(
             Event::new("B")
                 .with_field("status", "inactive")
                 .with_field("priority", 10i64),
         )
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
@@ -648,8 +608,8 @@ async fn test_engine_filter_logical_or() {
 // Filter Expression Tests - Float/Mixed Type Operations
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_filter_float_comparison() {
+#[test]
+fn test_engine_filter_float_comparison() {
     let source = r#"
         stream Test = A as a
             -> B where price > a.min_price as b
@@ -657,23 +617,21 @@ async fn test_engine_filter_float_comparison() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("A").with_field("min_price", 99.99f64))
-        .await
         .unwrap();
     engine
         .process(Event::new("B").with_field("price", 100.0f64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
 
-#[tokio::test]
-async fn test_engine_filter_int_float_mixed() {
+#[test]
+fn test_engine_filter_int_float_mixed() {
     let source = r#"
         stream Test = A as a
             -> B where value > a.threshold as b
@@ -681,17 +639,15 @@ async fn test_engine_filter_int_float_mixed() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("A").with_field("threshold", 50i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("B").with_field("value", 75.5f64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
@@ -700,8 +656,8 @@ async fn test_engine_filter_int_float_mixed() {
 // Literal Value Tests
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_filter_literal_int() {
+#[test]
+fn test_engine_filter_literal_int() {
     let source = r#"
         stream Test = A as a
             -> B where value == 42 as b
@@ -709,20 +665,19 @@ async fn test_engine_filter_literal_int() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("A")).await.unwrap();
+    engine.process(Event::new("A")).unwrap();
     engine
         .process(Event::new("B").with_field("value", 42i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
 
-#[tokio::test]
-async fn test_engine_filter_literal_string() {
+#[test]
+fn test_engine_filter_literal_string() {
     let source = r#"
         stream Test = A as a
             -> B where status == "active" as b
@@ -730,20 +685,19 @@ async fn test_engine_filter_literal_string() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("A")).await.unwrap();
+    engine.process(Event::new("A")).unwrap();
     engine
         .process(Event::new("B").with_field("status", "active"))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
 
-#[tokio::test]
-async fn test_engine_filter_literal_float() {
+#[test]
+fn test_engine_filter_literal_float() {
     let source = r#"
         stream Test = A as a
             -> B where price == 99.99 as b
@@ -751,20 +705,19 @@ async fn test_engine_filter_literal_float() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("A")).await.unwrap();
+    engine.process(Event::new("A")).unwrap();
     engine
         .process(Event::new("B").with_field("price", 99.99f64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
 
-#[tokio::test]
-async fn test_engine_filter_literal_bool() {
+#[test]
+fn test_engine_filter_literal_bool() {
     let source = r#"
         stream Test = A as a
             -> B where active == true as b
@@ -772,14 +725,13 @@ async fn test_engine_filter_literal_bool() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("A")).await.unwrap();
+    engine.process(Event::new("A")).unwrap();
     engine
         .process(Event::new("B").with_field("active", true))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_ok());
 }
@@ -788,41 +740,39 @@ async fn test_engine_filter_literal_bool() {
 // Edge Cases and Error Handling
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_unmatched_event_type() {
+#[test]
+fn test_engine_unmatched_event_type() {
     let source = r#"
         stream AB = A -> B .emit(done: "yes")
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("X")).await.unwrap();
-    engine.process(Event::new("Y")).await.unwrap();
+    engine.process(Event::new("X")).unwrap();
+    engine.process(Event::new("Y")).unwrap();
     assert!(rx.try_recv().is_err());
 }
 
-#[tokio::test]
-async fn test_engine_rapid_events() {
+#[test]
+fn test_engine_rapid_events() {
     let source = r#"
         stream Rapid = A -> B .emit(done: "yes")
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(1000);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     for i in 0..100 {
         engine
             .process(Event::new("A").with_field("id", i as i64))
-            .await
             .unwrap();
         engine
             .process(Event::new("B").with_field("id", i as i64))
-            .await
             .unwrap();
     }
 
@@ -833,8 +783,8 @@ async fn test_engine_rapid_events() {
     assert_eq!(count, 100);
 }
 
-#[tokio::test]
-async fn test_engine_div_by_zero() {
+#[test]
+fn test_engine_div_by_zero() {
     let source = r#"
         stream Test = A as a
             -> B where value == a.x / a.y as b
@@ -842,17 +792,15 @@ async fn test_engine_div_by_zero() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("A").with_field("x", 10i64).with_field("y", 0i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("B").with_field("value", 0i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_err());
 }
@@ -861,8 +809,8 @@ async fn test_engine_div_by_zero() {
 // Join Tests
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_join_derived_streams() {
+#[test]
+fn test_engine_join_derived_streams() {
     // Test that join works with derived streams (stream names resolve to event types)
     // This is the key fix for scenario 4 - events arrive as MarketATick/MarketBTick
     // but join sources reference MarketA/MarketB streams
@@ -882,7 +830,7 @@ async fn test_engine_join_derived_streams() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -892,7 +840,7 @@ async fn test_engine_join_derived_streams() {
         .with_field("price", 150.0)
         .with_field("volume", 100i64)
         .with_field("exchange", "NYSE");
-    engine.process(event_a).await.unwrap();
+    engine.process(event_a).unwrap();
 
     // No output yet - waiting for MarketB
     assert!(
@@ -906,7 +854,7 @@ async fn test_engine_join_derived_streams() {
         .with_field("price", 152.0)
         .with_field("volume", 200i64)
         .with_field("exchange", "NASDAQ");
-    engine.process(event_b).await.unwrap();
+    engine.process(event_b).unwrap();
 
     // Now should get correlated output
     let output = rx.try_recv().expect("Should have output after both events");
@@ -917,8 +865,8 @@ async fn test_engine_join_derived_streams() {
     assert_eq!(output.data.get("symbol"), Some(&Value::Str("AAPL".into())));
 }
 
-#[tokio::test]
-async fn test_engine_join_no_correlation_different_keys() {
+#[test]
+fn test_engine_join_no_correlation_different_keys() {
     let source = r#"
         stream MarketA = MarketATick
         stream MarketB = MarketBTick
@@ -930,7 +878,7 @@ async fn test_engine_join_no_correlation_different_keys() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -938,13 +886,13 @@ async fn test_engine_join_no_correlation_different_keys() {
     let event_a = Event::new("MarketATick")
         .with_field("symbol", "AAPL")
         .with_field("price", 150.0);
-    engine.process(event_a).await.unwrap();
+    engine.process(event_a).unwrap();
 
     // Send MarketBTick with different symbol GOOG
     let event_b = Event::new("MarketBTick")
         .with_field("symbol", "GOOG")
         .with_field("price", 100.0);
-    engine.process(event_b).await.unwrap();
+    engine.process(event_b).unwrap();
 
     // No output - different symbols
     assert!(
@@ -953,8 +901,8 @@ async fn test_engine_join_no_correlation_different_keys() {
     );
 }
 
-#[tokio::test]
-async fn test_engine_derived_stream_in_sequence() {
+#[test]
+fn test_engine_derived_stream_in_sequence() {
     // Test that derived streams (streams with filters) work as sequence sources
     let source = r#"
         stream HighValue = Transaction
@@ -969,7 +917,7 @@ async fn test_engine_derived_stream_in_sequence() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -977,7 +925,7 @@ async fn test_engine_derived_stream_in_sequence() {
     let high_tx = Event::new("Transaction")
         .with_field("user_id", "user1")
         .with_field("amount", 200.0);
-    engine.process(high_tx).await.unwrap();
+    engine.process(high_tx).unwrap();
 
     // No output yet
     assert!(rx.try_recv().is_err(), "Should not emit after first event");
@@ -986,7 +934,7 @@ async fn test_engine_derived_stream_in_sequence() {
     let low_tx = Event::new("Transaction")
         .with_field("user_id", "user1")
         .with_field("amount", 50.0);
-    engine.process(low_tx).await.unwrap();
+    engine.process(low_tx).unwrap();
 
     // Should get output now - pattern matched
     let output = rx
@@ -1002,8 +950,8 @@ async fn test_engine_derived_stream_in_sequence() {
     );
 }
 
-#[tokio::test]
-async fn test_engine_derived_stream_filters_applied() {
+#[test]
+fn test_engine_derived_stream_filters_applied() {
     // Test that derived stream filters are correctly applied
     let source = r#"
         stream HighValue = Transaction
@@ -1015,13 +963,13 @@ async fn test_engine_derived_stream_filters_applied() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     // Send low value transaction first (should NOT match HighValue)
     let low_tx = Event::new("Transaction").with_field("amount", 50.0);
-    engine.process(low_tx.clone()).await.unwrap();
+    engine.process(low_tx).unwrap();
 
     // No output - low value doesn't match HighValue
     assert!(
@@ -1031,7 +979,7 @@ async fn test_engine_derived_stream_filters_applied() {
 
     // Send high value transaction (should match HighValue)
     let high_tx = Event::new("Transaction").with_field("amount", 200.0);
-    engine.process(high_tx).await.unwrap();
+    engine.process(high_tx).unwrap();
 
     // Still no output - waiting for second step
     assert!(rx.try_recv().is_err(), "Should wait for second step");
@@ -1039,7 +987,7 @@ async fn test_engine_derived_stream_filters_applied() {
     // Send any transaction. A new one: `low_tx` is stamped before the
     // high-value one, and a sequence's steps go forward in time (H45).
     let later_tx = Event::new("Transaction").with_field("amount", 50.0);
-    engine.process(later_tx).await.unwrap();
+    engine.process(later_tx).unwrap();
 
     // Should get output now
     let output = rx
@@ -1052,15 +1000,15 @@ async fn test_engine_derived_stream_filters_applied() {
 // Public API Coverage Tests
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_get_pattern() {
+#[test]
+fn test_engine_get_pattern() {
     let source = r"
         pattern HighTemp = TemperatureReading where value > 30
         pattern LowTemp = TemperatureReading where value < 10
     ";
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1077,8 +1025,8 @@ async fn test_engine_get_pattern() {
     assert!(missing.is_none(), "Non-existing pattern should return None");
 }
 
-#[tokio::test]
-async fn test_engine_patterns_list() {
+#[test]
+fn test_engine_patterns_list() {
     let source = r"
         pattern A = EventA where x > 1
         pattern B = EventB where y < 2
@@ -1086,7 +1034,7 @@ async fn test_engine_patterns_list() {
     ";
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1097,8 +1045,8 @@ async fn test_engine_patterns_list() {
     assert!(patterns.contains_key("C"));
 }
 
-#[tokio::test]
-async fn test_engine_user_functions() {
+#[test]
+fn test_engine_user_functions() {
     let source = r"
         fn double(x: int) -> int:
             x * 2
@@ -1112,7 +1060,7 @@ async fn test_engine_user_functions() {
     ";
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1137,15 +1085,15 @@ async fn test_engine_user_functions() {
     assert!(names.contains(&"triple"));
 }
 
-#[tokio::test]
-async fn test_engine_add_filter() {
+#[test]
+fn test_engine_add_filter() {
     let source = r"
         stream Test = EventA
             .emit(value: value)
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1156,19 +1104,19 @@ async fn test_engine_add_filter() {
 
     // Event below filter threshold - no output
     let low_event = Event::new("EventA").with_field("value", 30i64);
-    engine.process(low_event).await.unwrap();
+    engine.process(low_event).unwrap();
     assert!(rx.try_recv().is_err(), "Low value should be filtered out");
 
     // Event above filter threshold - should emit
     let high_event = Event::new("EventA").with_field("value", 100i64);
-    engine.process(high_event).await.unwrap();
+    engine.process(high_event).unwrap();
     let output = rx.try_recv().expect("High value should pass filter");
     assert_eq!(output.data.get("value"), Some(&Value::Int(100)));
 }
 
-#[tokio::test]
-async fn test_engine_add_filter_nonexistent_stream() {
-    let (tx, _rx) = mpsc::channel(100);
+#[test]
+fn test_engine_add_filter_nonexistent_stream() {
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
 
     // Try to add filter to non-existent stream
@@ -1177,15 +1125,15 @@ async fn test_engine_add_filter_nonexistent_stream() {
     assert!(result.unwrap_err().to_string().contains("not found"));
 }
 
-#[tokio::test]
-async fn test_engine_metrics_detailed() {
+#[test]
+fn test_engine_metrics_detailed() {
     let source = r"
         stream Test1 = EventA.emit(x: 1)
         stream Test2 = EventB.emit(y: 2)
     ";
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1194,9 +1142,9 @@ async fn test_engine_metrics_detailed() {
     assert_eq!(metrics.events_processed, 0, "No events processed yet");
 
     // Process some events
-    engine.process(Event::new("EventA")).await.unwrap();
-    engine.process(Event::new("EventB")).await.unwrap();
-    engine.process(Event::new("EventA")).await.unwrap();
+    engine.process(Event::new("EventA")).unwrap();
+    engine.process(Event::new("EventB")).unwrap();
+    engine.process(Event::new("EventA")).unwrap();
 
     let metrics = engine.metrics();
     assert_eq!(
@@ -1209,11 +1157,11 @@ async fn test_engine_metrics_detailed() {
 // Edge Case Tests
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_empty_program() {
+#[test]
+fn test_engine_empty_program() {
     let source = "";
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1224,8 +1172,8 @@ async fn test_engine_empty_program() {
     );
 }
 
-#[tokio::test]
-async fn test_engine_event_with_many_fields() {
+#[test]
+fn test_engine_event_with_many_fields() {
     let source = r"
         stream Test = BigEvent
             .where(field1 > 0 and field2 > 0 and field3 > 0)
@@ -1233,7 +1181,7 @@ async fn test_engine_event_with_many_fields() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1244,26 +1192,26 @@ async fn test_engine_event_with_many_fields() {
         .with_field("field4", 40i64)
         .with_field("field5", 50i64);
 
-    engine.process(event).await.unwrap();
+    engine.process(event).unwrap();
 
     let output = rx.try_recv().expect("Should receive output");
     assert_eq!(output.data.get("sum"), Some(&Value::Int(60)));
 }
 
-#[tokio::test]
-async fn test_engine_special_characters_in_event_type() {
+#[test]
+fn test_engine_special_characters_in_event_type() {
     let source = r#"
         stream Test = Event_With_Underscores
             .emit(ok: "yes")
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     let event = Event::new("Event_With_Underscores");
-    engine.process(event).await.unwrap();
+    engine.process(event).unwrap();
 
     let output = rx.try_recv().expect("Should receive output");
     assert_eq!(output.data.get("ok"), Some(&Value::Str("yes".into())));
@@ -1273,8 +1221,8 @@ async fn test_engine_special_characters_in_event_type() {
 // Config Block Tests
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_get_config() {
+#[test]
+fn test_engine_get_config() {
     let source = r#"
         config:
             mode: "low_latency"
@@ -1282,7 +1230,7 @@ async fn test_engine_get_config() {
     "#;
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1300,8 +1248,8 @@ async fn test_engine_get_config() {
 // Window Operation Tests
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_count_window() {
+#[test]
+fn test_engine_count_window() {
     let source = r"
         stream Test = StockTick
             .window(3)
@@ -1310,25 +1258,22 @@ async fn test_engine_count_window() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     // Send 2 events - no output yet (window not complete)
     engine
         .process(Event::new("StockTick").with_field("price", 100.0))
-        .await
         .unwrap();
     engine
         .process(Event::new("StockTick").with_field("price", 110.0))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_err(), "Window not complete yet");
 
     // Third event completes window
     engine
         .process(Event::new("StockTick").with_field("price", 120.0))
-        .await
         .unwrap();
     let output = rx
         .try_recv()
@@ -1339,8 +1284,8 @@ async fn test_engine_count_window() {
     }
 }
 
-#[tokio::test]
-async fn test_engine_tumbling_time_window() {
+#[test]
+fn test_engine_tumbling_time_window() {
     let source = r"
         stream Test = SensorData
             .window(1s)
@@ -1349,18 +1294,16 @@ async fn test_engine_tumbling_time_window() {
     ";
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     // Process events - window behavior is time-based
     engine
         .process(Event::new("SensorData").with_field("temperature", 25.0))
-        .await
         .unwrap();
     engine
         .process(Event::new("SensorData").with_field("temperature", 30.0))
-        .await
         .unwrap();
 
     // Time windows rely on wall clock, so we just verify processing works
@@ -1368,8 +1311,8 @@ async fn test_engine_tumbling_time_window() {
     assert_eq!(metrics.events_processed, 2);
 }
 
-#[tokio::test]
-async fn test_engine_sliding_count_window() {
+#[test]
+fn test_engine_sliding_count_window() {
     let source = r"
         stream Test = StockTick
             .window(5, sliding: 1)
@@ -1378,7 +1321,7 @@ async fn test_engine_sliding_count_window() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1386,7 +1329,6 @@ async fn test_engine_sliding_count_window() {
     for i in 0..5 {
         engine
             .process(Event::new("StockTick").with_field("volume", (i + 1) as f64 * 100.0))
-            .await
             .unwrap();
     }
 
@@ -1402,8 +1344,8 @@ async fn test_engine_sliding_count_window() {
 // Aggregation Operation Tests
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_aggregation_count() {
+#[test]
+fn test_engine_aggregation_count() {
     let source = r"
         stream Test = EventA
             .window(3)
@@ -1412,20 +1354,20 @@ async fn test_engine_aggregation_count() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     for _ in 0..3 {
-        engine.process(Event::new("EventA")).await.unwrap();
+        engine.process(Event::new("EventA")).unwrap();
     }
 
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("event_count"), Some(&Value::Int(3)));
 }
 
-#[tokio::test]
-async fn test_engine_aggregation_min_max() {
+#[test]
+fn test_engine_aggregation_min_max() {
     let source = r"
         stream Test = Reading
             .window(4)
@@ -1437,7 +1379,7 @@ async fn test_engine_aggregation_min_max() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1445,7 +1387,6 @@ async fn test_engine_aggregation_min_max() {
     for v in values {
         engine
             .process(Event::new("Reading").with_field("value", v))
-            .await
             .unwrap();
     }
 
@@ -1458,8 +1399,8 @@ async fn test_engine_aggregation_min_max() {
 // Select Operation Tests
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_select_simple() {
+#[test]
+fn test_engine_select_simple() {
     let source = r"
         stream Test = SensorData
             .window(2)
@@ -1468,7 +1409,7 @@ async fn test_engine_select_simple() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1479,7 +1420,6 @@ async fn test_engine_select_simple() {
                 .with_field("location", "room1")
                 .with_field("humidity", 60.0),
         )
-        .await
         .unwrap();
     engine
         .process(
@@ -1488,7 +1428,6 @@ async fn test_engine_select_simple() {
                 .with_field("location", "room2")
                 .with_field("humidity", 65.0),
         )
-        .await
         .unwrap();
 
     // Window of 2 should trigger
@@ -1501,8 +1440,8 @@ async fn test_engine_select_simple() {
 // Partitioned Window Tests
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_partitioned_window() {
+#[test]
+fn test_engine_partitioned_window() {
     let source = r"
         stream Test = StockTick
             .partition_by(symbol)
@@ -1512,7 +1451,7 @@ async fn test_engine_partitioned_window() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1523,7 +1462,6 @@ async fn test_engine_partitioned_window() {
                 .with_field("symbol", "AAPL")
                 .with_field("volume", 100.0),
         )
-        .await
         .unwrap();
     engine
         .process(
@@ -1531,7 +1469,6 @@ async fn test_engine_partitioned_window() {
                 .with_field("symbol", "AAPL")
                 .with_field("volume", 200.0),
         )
-        .await
         .unwrap();
 
     // GOOG partition - separate window
@@ -1541,7 +1478,6 @@ async fn test_engine_partitioned_window() {
                 .with_field("symbol", "GOOG")
                 .with_field("volume", 500.0),
         )
-        .await
         .unwrap();
 
     // AAPL window should complete with 2 events (sum = 300)
@@ -1561,8 +1497,8 @@ async fn test_engine_partitioned_window() {
 // Max Chain Depth Test
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_max_chain_depth() {
+#[test]
+fn test_engine_max_chain_depth() {
     // Test that deeply chained streams don't cause infinite loops
     let source = r#"
         stream Level1 = Source .emit(level: "1")
@@ -1571,11 +1507,11 @@ async fn test_engine_max_chain_depth() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Source")).await.unwrap();
+    engine.process(Event::new("Source")).unwrap();
 
     // Should get all 3 outputs from the chain
     let mut outputs = Vec::new();
@@ -1592,8 +1528,8 @@ async fn test_engine_max_chain_depth() {
 // Event Declaration Tests
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_event_declaration() {
+#[test]
+fn test_engine_event_declaration() {
     let source = r"
         event StockTick:
             symbol: str
@@ -1605,7 +1541,7 @@ async fn test_engine_event_declaration() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1616,7 +1552,6 @@ async fn test_engine_event_declaration() {
                 .with_field("price", 150.0)
                 .with_field("volume", 1000i64),
         )
-        .await
         .unwrap();
 
     let output = rx.try_recv().expect("Should have output");
@@ -1627,8 +1562,8 @@ async fn test_engine_event_declaration() {
 // Print Operation Test
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_print_operation() {
+#[test]
+fn test_engine_print_operation() {
     let source = r#"
         stream Test = SensorData
             .print("Temperature:", temperature)
@@ -1636,13 +1571,12 @@ async fn test_engine_print_operation() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("SensorData").with_field("temperature", 25.5))
-        .await
         .unwrap();
 
     // Print operation should not block emit
@@ -1654,8 +1588,8 @@ async fn test_engine_print_operation() {
 // Merge Source Tests
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_merge_streams() {
+#[test]
+fn test_engine_merge_streams() {
     // Define some source streams and then merge them
     let source = r#"
         stream TempAlerts = TemperatureReading
@@ -1671,14 +1605,13 @@ async fn test_engine_merge_streams() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     // Temperature event that passes filter (value > 30)
     engine
         .process(Event::new("TemperatureReading").with_field("value", 35.0))
-        .await
         .unwrap();
     // Should get output from TempAlerts first, then from AllAlerts merge
     let _ = rx.try_recv(); // TempAlerts emit
@@ -1686,7 +1619,6 @@ async fn test_engine_merge_streams() {
     // Humidity event that passes filter (value > 70)
     engine
         .process(Event::new("HumidityReading").with_field("value", 80.0))
-        .await
         .unwrap();
     // Should get output from HumidAlerts
     let _ = rx.try_recv(); // HumidAlerts emit
@@ -1694,7 +1626,6 @@ async fn test_engine_merge_streams() {
     // Temperature event that fails filter (value <= 30)
     engine
         .process(Event::new("TemperatureReading").with_field("value", 25.0))
-        .await
         .unwrap();
     // No more outputs expected after previous clears
     let metrics = engine.metrics();
@@ -1705,33 +1636,64 @@ async fn test_engine_merge_streams() {
 }
 
 // ==========================================================================
-// Import Statement Test
+// What the engine does not run
 // ==========================================================================
 
-#[tokio::test]
-async fn test_engine_import_statement() {
-    // Import statements are logged but not yet fully implemented
-    let source = r#"
-        import "some/path.vpl"
-        import "another/module" as mod
-
-        stream Test = EventA
-            .emit(ok: "yes")
-    "#;
-
-    let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    // load() should succeed even with import statements (they are no-ops for now)
-    engine.load(&program).unwrap();
-
-    engine.process(Event::new("EventA")).await.unwrap();
-    let output = rx.try_recv().expect("Should have output");
-    assert_eq!(output.data.get("ok"), Some(&Value::Str("yes".into())));
+/// Each load refuses what the engine does not run, with the code its hosts
+/// give, and keeps nothing of the program. A join, which the hosts refuse
+/// (E105), loads.
+#[test]
+fn a_load_refuses_what_the_engine_does_not_run() {
+    let over = |op: &str| format!("stream S = A\n    {op}\n    .emit(x: x)\n");
+    for (code, source) in [
+        (
+            "E100",
+            format!("import \"other.vpl\"\n{}", over(".where(x > 0)")),
+        ),
+        ("E101", format!("context c\n{}", over(".where(x > 0)"))),
+        ("E101", format!("context c\n{}", over(".context(c)"))),
+        (
+            "E101",
+            "stream S = A\n    .emit(context: c, x: x)\n".to_string(),
+        ),
+        (
+            "E102",
+            "stream S = timer(0s)\n    .emit(x: 1)\n".to_string(),
+        ),
+        (
+            "E103",
+            format!(
+                "connector Api = http(url: \"https://example.com\")\n{}",
+                over(".enrich(Api, key: x, fields: [name])")
+            ),
+        ),
+        (
+            "E104",
+            over(".alert(webhook: \"https://example.com/hook\", message: \"{x}\")"),
+        ),
+    ] {
+        let program = parse_program(&source);
+        let mut engine = varpulis_runtime::Engine::new_sync();
+        for loaded in [
+            engine.load(&program),
+            engine.load_with_source(&source, &program),
+        ] {
+            let refused = loaded.expect_err(&source).to_string();
+            assert!(
+                refused.contains(&format!("error[{code}]")),
+                "{source}\n{refused}"
+            );
+        }
+        assert!(engine.stream_names().is_empty(), "{source}");
+    }
+    let join = "stream J = join(A, B)\n    .on(A.k == B.k)\n    .window(5m)\n    .emit(k: A.k)\n";
+    let mut engine = varpulis_runtime::Engine::new_sync();
+    engine.load(&parse_program(join)).unwrap();
+    assert_eq!(engine.stream_names(), ["J"]);
 }
 
-#[tokio::test]
-async fn test_engine_having_filter() {
+#[test]
+fn test_engine_having_filter() {
     // Test having clause - filters aggregation results
     let source = r"
         stream HighVolume = Trade
@@ -1745,25 +1707,22 @@ async fn test_engine_having_filter() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     // First two trades - window not full yet, no output
     engine
         .process(Event::new("Trade").with_field("volume", 100i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("Trade").with_field("volume", 200i64))
-        .await
         .unwrap();
     assert!(rx.try_recv().is_err());
 
     // Third trade - window complete, count=3 > 2, having passes
     engine
         .process(Event::new("Trade").with_field("volume", 300i64))
-        .await
         .unwrap();
     let output = rx.try_recv().expect("Should have output after 3 trades");
     assert_eq!(&*output.event_type, "HighVolume");
@@ -1772,8 +1731,8 @@ async fn test_engine_having_filter() {
     assert_eq!(output.data.get("volume"), Some(&Value::Float(600.0)));
 }
 
-#[tokio::test]
-async fn test_engine_having_filter_blocks() {
+#[test]
+fn test_engine_having_filter_blocks() {
     // Test having clause blocks when condition is false
     let source = r"
         stream FilteredAgg = Reading
@@ -1786,18 +1745,16 @@ async fn test_engine_having_filter_blocks() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     // Two readings with low average (50.0) - having should filter out
     engine
         .process(Event::new("Reading").with_field("value", 40i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("Reading").with_field("value", 60i64))
-        .await
         .unwrap();
     // avg=50, which is NOT > 100, so no output
     assert!(
@@ -1808,11 +1765,9 @@ async fn test_engine_having_filter_blocks() {
     // Two more readings with high average (150.0)
     engine
         .process(Event::new("Reading").with_field("value", 140i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("Reading").with_field("value", 160i64))
-        .await
         .unwrap();
     // avg=150, which IS > 100, so we should get output
     let output = rx.try_recv().expect("Should have output when avg > 100");
@@ -1823,8 +1778,8 @@ async fn test_engine_having_filter_blocks() {
 // Imperative Programming Tests - For/While Loops (IMP-01)
 // ==========================================================================
 
-#[tokio::test]
-async fn test_imperative_for_loop_sum() {
+#[test]
+fn test_imperative_for_loop_sum() {
     // Test for loop with accumulation
     let source = r"
         fn sum_up_to(n: int) -> int:
@@ -1839,18 +1794,18 @@ async fn test_imperative_for_loop_sum() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     // sum(0..5) = 0+1+2+3+4 = 10
     assert_eq!(output.data.get("result"), Some(&Value::Int(10)));
 }
 
-#[tokio::test]
-async fn test_imperative_while_loop() {
+#[test]
+fn test_imperative_while_loop() {
     // Test while loop
     let source = r"
         fn count_until(limit: int) -> int:
@@ -1864,17 +1819,17 @@ async fn test_imperative_while_loop() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("count"), Some(&Value::Int(5)));
 }
 
-#[tokio::test]
-async fn test_imperative_for_loop_with_break() {
+#[test]
+fn test_imperative_for_loop_with_break() {
     // Test for loop with early break
     let source = r"
         fn find_first_over(threshold: int) -> int:
@@ -1888,11 +1843,11 @@ async fn test_imperative_for_loop_with_break() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("found"), Some(&Value::Int(43)));
 }
@@ -1901,8 +1856,8 @@ async fn test_imperative_for_loop_with_break() {
 // Imperative Programming Tests - If/Else Statements (IMP-02)
 // ==========================================================================
 
-#[tokio::test]
-async fn test_imperative_if_else() {
+#[test]
+fn test_imperative_if_else() {
     // Test if/else conditional
     let source = r#"
         fn classify(x: int) -> str:
@@ -1918,14 +1873,13 @@ async fn test_imperative_if_else() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     // Test high value
     engine
         .process(Event::new("Input").with_field("value", 150i64))
-        .await
         .unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("class"), Some(&Value::Str("high".into())));
@@ -1933,7 +1887,6 @@ async fn test_imperative_if_else() {
     // Test medium value
     engine
         .process(Event::new("Input").with_field("value", 75i64))
-        .await
         .unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("class"), Some(&Value::Str("medium".into())));
@@ -1941,14 +1894,13 @@ async fn test_imperative_if_else() {
     // Test low value
     engine
         .process(Event::new("Input").with_field("value", 25i64))
-        .await
         .unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("class"), Some(&Value::Str("low".into())));
 }
 
-#[tokio::test]
-async fn test_imperative_nested_if() {
+#[test]
+fn test_imperative_nested_if() {
     // Test nested if statements
     let source = r#"
         fn check(a: int, b: int) -> str:
@@ -1965,7 +1917,7 @@ async fn test_imperative_nested_if() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -1975,7 +1927,6 @@ async fn test_imperative_nested_if() {
                 .with_field("a", 5i64)
                 .with_field("b", 3i64),
         )
-        .await
         .unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(
@@ -1988,8 +1939,8 @@ async fn test_imperative_nested_if() {
 // Imperative Programming Tests - Array Operations (IMP-03)
 // ==========================================================================
 
-#[tokio::test]
-async fn test_imperative_array_literal() {
+#[test]
+fn test_imperative_array_literal() {
     // Test array literal and length
     let source = r"
         fn array_len() -> int:
@@ -2001,17 +1952,17 @@ async fn test_imperative_array_literal() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("length"), Some(&Value::Int(5)));
 }
 
-#[tokio::test]
-async fn test_imperative_array_index() {
+#[test]
+fn test_imperative_array_index() {
     // Test array indexing
     let source = r"
         fn get_third() -> int:
@@ -2023,17 +1974,17 @@ async fn test_imperative_array_index() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("value"), Some(&Value::Int(30)));
 }
 
-#[tokio::test]
-async fn test_imperative_array_sum() {
+#[test]
+fn test_imperative_array_sum() {
     // Test array sum function
     let source = r"
         fn array_sum() -> float:
@@ -2045,11 +1996,11 @@ async fn test_imperative_array_sum() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     if let Some(Value::Float(total)) = output.data.get("total") {
         assert!((total - 15.0).abs() < 0.001, "Sum should be 15.0");
@@ -2058,8 +2009,8 @@ async fn test_imperative_array_sum() {
     }
 }
 
-#[tokio::test]
-async fn test_imperative_array_push() {
+#[test]
+fn test_imperative_array_push() {
     // Test array push function
     let source = r"
         fn build_array() -> int:
@@ -2072,17 +2023,17 @@ async fn test_imperative_array_push() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("length"), Some(&Value::Int(4)));
 }
 
-#[tokio::test]
-async fn test_imperative_array_range() {
+#[test]
+fn test_imperative_array_range() {
     // Test range function
     let source = r"
         fn range_length() -> int:
@@ -2094,11 +2045,11 @@ async fn test_imperative_array_range() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("length"), Some(&Value::Int(10)));
 }
@@ -2107,8 +2058,8 @@ async fn test_imperative_array_range() {
 // Imperative Programming Tests - Map Operations (IMP-03)
 // ==========================================================================
 
-#[tokio::test]
-async fn test_imperative_map_literal() {
+#[test]
+fn test_imperative_map_literal() {
     // Test map literal
     let source = r#"
         fn map_len() -> int:
@@ -2120,17 +2071,17 @@ async fn test_imperative_map_literal() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("length"), Some(&Value::Int(3)));
 }
 
-#[tokio::test]
-async fn test_imperative_map_access() {
+#[test]
+fn test_imperative_map_access() {
     // Test map access with index notation
     let source = r#"
         fn get_value() -> int:
@@ -2142,17 +2093,17 @@ async fn test_imperative_map_access() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("value"), Some(&Value::Int(42)));
 }
 
-#[tokio::test]
-async fn test_imperative_map_keys() {
+#[test]
+fn test_imperative_map_keys() {
     // Test map keys function
     let source = r#"
         fn count_keys() -> int:
@@ -2164,11 +2115,11 @@ async fn test_imperative_map_keys() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("count"), Some(&Value::Int(3)));
 }
@@ -2177,8 +2128,8 @@ async fn test_imperative_map_keys() {
 // Imperative Programming Tests - Built-in Functions (IMP-04)
 // ==========================================================================
 
-#[tokio::test]
-async fn test_builtin_math_functions() {
+#[test]
+fn test_builtin_math_functions() {
     // Test math built-in functions
     let source = r"
         fn math_ops() -> float:
@@ -2194,11 +2145,11 @@ async fn test_builtin_math_functions() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     // 5 + 4 + 3 + 4 + 4 = 20
     if let Some(Value::Float(result)) = output.data.get("result") {
@@ -2208,8 +2159,8 @@ async fn test_builtin_math_functions() {
     }
 }
 
-#[tokio::test]
-async fn test_builtin_min_max() {
+#[test]
+fn test_builtin_min_max() {
     // Test min/max functions
     let source = r"
         fn compute_range() -> int:
@@ -2222,18 +2173,18 @@ async fn test_builtin_min_max() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     // max(10,5) - min(10,5) = 10 - 5 = 5
     assert_eq!(output.data.get("range"), Some(&Value::Int(5)));
 }
 
-#[tokio::test]
-async fn test_builtin_string_functions() {
+#[test]
+fn test_builtin_string_functions() {
     // Test string built-in functions
     let source = r#"
         fn string_ops() -> str:
@@ -2246,17 +2197,17 @@ async fn test_builtin_string_functions() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("result"), Some(&Value::Str("HELLO".into())));
 }
 
-#[tokio::test]
-async fn test_builtin_type_checking() {
+#[test]
+fn test_builtin_type_checking() {
     // Test type checking functions
     let source = r#"
         fn check_types() -> str:
@@ -2273,11 +2224,11 @@ async fn test_builtin_type_checking() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(
         output.data.get("result"),
@@ -2285,8 +2236,8 @@ async fn test_builtin_type_checking() {
     );
 }
 
-#[tokio::test]
-async fn test_builtin_contains() {
+#[test]
+fn test_builtin_contains() {
     // Test contains function
     let source = r"
         fn test_contains() -> bool:
@@ -2298,17 +2249,17 @@ async fn test_builtin_contains() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("found"), Some(&Value::Bool(true)));
 }
 
-#[tokio::test]
-async fn test_builtin_sort() {
+#[test]
+fn test_builtin_sort() {
     // Test sort function
     let source = r"
         fn test_sort() -> int:
@@ -2321,11 +2272,11 @@ async fn test_builtin_sort() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("first_val"), Some(&Value::Int(1)));
 }
@@ -2334,8 +2285,8 @@ async fn test_builtin_sort() {
 // Imperative Programming Tests - Operators (IMP-01 to IMP-04)
 // ==========================================================================
 
-#[tokio::test]
-async fn test_operator_modulo() {
+#[test]
+fn test_operator_modulo() {
     // Test modulo operator
     let source = r"
         fn is_even(n: int) -> bool:
@@ -2346,27 +2297,25 @@ async fn test_operator_modulo() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("Input").with_field("value", 10i64))
-        .await
         .unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("even"), Some(&Value::Bool(true)));
 
     engine
         .process(Event::new("Input").with_field("value", 7i64))
-        .await
         .unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("even"), Some(&Value::Bool(false)));
 }
 
-#[tokio::test]
-async fn test_operator_in() {
+#[test]
+fn test_operator_in() {
     // Test 'in' operator
     let source = r"
         fn check_in(x: int) -> bool:
@@ -2378,20 +2327,18 @@ async fn test_operator_in() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("Input").with_field("value", 3i64))
-        .await
         .unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("found"), Some(&Value::Bool(true)));
 
     engine
         .process(Event::new("Input").with_field("value", 99i64))
-        .await
         .unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("found"), Some(&Value::Bool(false)));
@@ -2401,8 +2348,8 @@ async fn test_operator_in() {
 // Additional Imperative Programming Tests
 // ==========================================================================
 
-#[tokio::test]
-async fn test_imperative_break_in_for_loop() {
+#[test]
+fn test_imperative_break_in_for_loop() {
     // Test break statement in for loop
     let source = r"
         fn find_first_gt(arr: [int], threshold: int) -> int:
@@ -2416,17 +2363,17 @@ async fn test_imperative_break_in_for_loop() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("result"), Some(&Value::Int(10)));
 }
 
-#[tokio::test]
-async fn test_imperative_continue_in_loop() {
+#[test]
+fn test_imperative_continue_in_loop() {
     // Test continue statement - skip even numbers
     let source = r"
         fn sum_odd(n: int) -> int:
@@ -2442,18 +2389,18 @@ async fn test_imperative_continue_in_loop() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     // sum of odd numbers 1+3+5+7+9 = 25
     assert_eq!(output.data.get("result"), Some(&Value::Int(25)));
 }
 
-#[tokio::test]
-async fn test_imperative_negative_number() {
+#[test]
+fn test_imperative_negative_number() {
     // Test that negative numbers are correctly evaluated
     let source = r"
         fn get_negative() -> int:
@@ -2465,17 +2412,17 @@ async fn test_imperative_negative_number() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("value"), Some(&Value::Int(-1)));
 }
 
-#[tokio::test]
-async fn test_imperative_negative_index() {
+#[test]
+fn test_imperative_negative_index() {
     // Test negative array indexing
     let source = r"
         fn get_last() -> int:
@@ -2487,17 +2434,17 @@ async fn test_imperative_negative_index() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("last"), Some(&Value::Int(50)));
 }
 
-#[tokio::test]
-async fn test_imperative_slice() {
+#[test]
+fn test_imperative_slice() {
     // Test array slicing
     let source = r"
         fn slice_middle() -> int:
@@ -2510,18 +2457,18 @@ async fn test_imperative_slice() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     // sliced = [20, 30, 40], length = 3
     assert_eq!(output.data.get("length"), Some(&Value::Int(3)));
 }
 
-#[tokio::test]
-async fn test_imperative_range_inclusive() {
+#[test]
+fn test_imperative_range_inclusive() {
     // Test inclusive range
     let source = r"
         fn inclusive_range() -> int:
@@ -2533,18 +2480,18 @@ async fn test_imperative_range_inclusive() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     // 1..=5 = [1, 2, 3, 4, 5], length = 5
     assert_eq!(output.data.get("length"), Some(&Value::Int(5)));
 }
 
-#[tokio::test]
-async fn test_imperative_for_over_map() {
+#[test]
+fn test_imperative_for_over_map() {
     // Test iterating over map
     let source = r#"
         fn sum_map_values() -> int:
@@ -2559,18 +2506,18 @@ async fn test_imperative_for_over_map() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     // 1 + 2 + 3 = 6
     assert_eq!(output.data.get("total"), Some(&Value::Int(6)));
 }
 
-#[tokio::test]
-async fn test_imperative_recursive_fibonacci() {
+#[test]
+fn test_imperative_recursive_fibonacci() {
     // Test recursive function (Fibonacci)
     let source = r"
         fn fib(n: int) -> int:
@@ -2583,18 +2530,18 @@ async fn test_imperative_recursive_fibonacci() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     // fib(10) = 55
     assert_eq!(output.data.get("result"), Some(&Value::Int(55)));
 }
 
-#[tokio::test]
-async fn test_builtin_pow() {
+#[test]
+fn test_builtin_pow() {
     // Test power function
     let source = r"
         fn power_test() -> int:
@@ -2605,18 +2552,18 @@ async fn test_builtin_pow() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     // 2^10 = 1024
     assert_eq!(output.data.get("result"), Some(&Value::Int(1024)));
 }
 
-#[tokio::test]
-async fn test_builtin_log() {
+#[test]
+fn test_builtin_log() {
     // Test log functions
     let source = r"
         fn log_test() -> float:
@@ -2629,11 +2576,11 @@ async fn test_builtin_log() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     // ln(e) ≈ 1, log10(100) = 2, sum ≈ 3
     if let Some(Value::Float(result)) = output.data.get("result") {
@@ -2646,8 +2593,8 @@ async fn test_builtin_log() {
     }
 }
 
-#[tokio::test]
-async fn test_builtin_reverse() {
+#[test]
+fn test_builtin_reverse() {
     // Test reverse function
     let source = r"
         fn reverse_test() -> int:
@@ -2660,17 +2607,17 @@ async fn test_builtin_reverse() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("result"), Some(&Value::Int(5)));
 }
 
-#[tokio::test]
-async fn test_builtin_replace() {
+#[test]
+fn test_builtin_replace() {
     // Test string replace
     let source = r#"
         fn replace_test() -> str:
@@ -2682,11 +2629,11 @@ async fn test_builtin_replace() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(
         output.data.get("result"),
@@ -2694,8 +2641,8 @@ async fn test_builtin_replace() {
     );
 }
 
-#[tokio::test]
-async fn test_builtin_starts_ends_with() {
+#[test]
+fn test_builtin_starts_ends_with() {
     // Test starts_with and ends_with
     let source = r#"
         fn prefix_suffix_test() -> bool:
@@ -2707,17 +2654,17 @@ async fn test_builtin_starts_ends_with() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("result"), Some(&Value::Bool(true)));
 }
 
-#[tokio::test]
-async fn test_builtin_substring() {
+#[test]
+fn test_builtin_substring() {
     // Test substring
     let source = r#"
         fn substring_test() -> str:
@@ -2729,17 +2676,17 @@ async fn test_builtin_substring() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     assert_eq!(output.data.get("result"), Some(&Value::Str("hello".into())));
 }
 
-#[tokio::test]
-async fn test_operator_not_in() {
+#[test]
+fn test_operator_not_in() {
     // Test 'not in' operator - simplified to test literal values directly
     let source = r"
         fn test_not_in_true() -> bool:
@@ -2753,11 +2700,11 @@ async fn test_operator_not_in() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
 
     // 99 not in [1,2,3,4,5] should be true
@@ -2769,8 +2716,8 @@ async fn test_operator_not_in() {
     );
 }
 
-#[tokio::test]
-async fn test_complex_algorithm_quicksort() {
+#[test]
+fn test_complex_algorithm_quicksort() {
     // Test a more complex algorithm - find min/max in array manually
     let source = r"
         fn find_minmax(arr: [int]) -> int:
@@ -2788,18 +2735,18 @@ async fn test_complex_algorithm_quicksort() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Input")).await.unwrap();
+    engine.process(Event::new("Input")).unwrap();
     let output = rx.try_recv().expect("Should have output");
     // max=9, min=1, range=8
     assert_eq!(output.data.get("range"), Some(&Value::Int(8)));
 }
 
-#[tokio::test]
-async fn test_process_with_emit() {
+#[test]
+fn test_process_with_emit() {
     // Test .process() that emits 3 events from a loop
     let source = r"
         fn generate_items(n: int):
@@ -2811,11 +2758,11 @@ async fn test_process_with_emit() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     // Should get 3 output events (emitted events replace current_events and flow as output)
     let out1 = rx.try_recv().expect("Should have output 1");
@@ -2827,8 +2774,8 @@ async fn test_process_with_emit() {
     assert!(rx.try_recv().is_err(), "Should be no more events");
 }
 
-#[tokio::test]
-async fn test_emit_in_nested_function() {
+#[test]
+fn test_emit_in_nested_function() {
     // Function A calls function B which emits
     let source = r"
         fn inner_emit(val: int):
@@ -2843,11 +2790,11 @@ async fn test_emit_in_nested_function() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     let out1 = rx.try_recv().expect("Should have output 1");
     assert_eq!(out1.data.get("value"), Some(&Value::Int(0)));
@@ -2856,8 +2803,8 @@ async fn test_emit_in_nested_function() {
     assert!(rx.try_recv().is_err());
 }
 
-#[tokio::test]
-async fn test_process_replaces_events() {
+#[test]
+fn test_process_replaces_events() {
     // Verify that emitted events replace input events and flow through the pipeline
     let source = r"
         fn double_emit():
@@ -2870,11 +2817,11 @@ async fn test_process_replaces_events() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Trigger")).await.unwrap();
+    engine.process(Event::new("Trigger")).unwrap();
 
     // Only the event with val=2 should pass the where filter
     let out = rx.try_recv().expect("Should have output");
@@ -2882,8 +2829,8 @@ async fn test_process_replaces_events() {
     assert!(rx.try_recv().is_err());
 }
 
-#[tokio::test]
-async fn test_process_with_while_loop_emit() {
+#[test]
+fn test_process_with_while_loop_emit() {
     // Test emit inside a while loop
     let source = r"
         fn count_up(limit: int):
@@ -2897,11 +2844,11 @@ async fn test_process_with_while_loop_emit() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    engine.process(Event::new("Start")).await.unwrap();
+    engine.process(Event::new("Start")).unwrap();
 
     for expected in 0..3 {
         let out = rx
@@ -2912,8 +2859,8 @@ async fn test_process_with_while_loop_emit() {
     assert!(rx.try_recv().is_err());
 }
 
-#[tokio::test]
-async fn test_batch_sequence_processing() {
+#[test]
+fn test_batch_sequence_processing() {
     // Test that batch processing works correctly with sequence patterns
     let source = r#"
         stream Matches = A as a
@@ -2922,7 +2869,7 @@ async fn test_batch_sequence_processing() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
@@ -2934,7 +2881,7 @@ async fn test_batch_sequence_processing() {
         Event::new("B").with_field("id", 2i64),
     ];
 
-    engine.process_batch(batch).await.unwrap();
+    engine.process_batch(batch).unwrap();
 
     // Should get 2 matches (A1->B1, A2->B2)
     let mut outputs = Vec::new();
@@ -2950,8 +2897,8 @@ async fn test_batch_sequence_processing() {
     );
 }
 
-#[tokio::test]
-async fn test_trend_aggregate_backward_compat() {
+#[test]
+fn test_trend_aggregate_backward_compat() {
     // Verify that existing SASE detection mode still works unchanged
     let source = r#"
         stream OrderPayment = Order
@@ -2960,17 +2907,15 @@ async fn test_trend_aggregate_backward_compat() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     engine
         .process(Event::new("Order").with_field("id", 1i64))
-        .await
         .unwrap();
     engine
         .process(Event::new("Payment").with_field("order_id", 1i64))
-        .await
         .unwrap();
 
     let output = rx.try_recv().expect("Should have output");
@@ -2984,8 +2929,8 @@ async fn test_trend_aggregate_backward_compat() {
 /// Retargeted: this asserted the `.filter()`-as-`.where()` alias, which
 /// `varpulis check` refused with E090 the whole time. The engine now refuses
 /// it too, and the `.where()` half is kept so the predicate stays covered.
-#[tokio::test]
-async fn test_engine_filter_is_refused_and_where_works() {
+#[test]
+fn test_engine_filter_is_refused_and_where_works() {
     let program = parse_program(
         r"
         stream Filtered = Input
@@ -2993,7 +2938,7 @@ async fn test_engine_filter_is_refused_and_where_works() {
             .emit(value: value)
     ",
     );
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let err = Engine::new(tx)
         .load(&program)
         .expect_err(".filter() must not load");
@@ -3009,14 +2954,13 @@ async fn test_engine_filter_is_refused_and_where_works() {
             .emit(value: value)
     ",
     );
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     for v in [5i64, 15, 3] {
         engine
             .process(Event::new("Input").with_field("value", v))
-            .await
             .unwrap();
     }
 
@@ -3026,8 +2970,8 @@ async fn test_engine_filter_is_refused_and_where_works() {
 }
 
 #[cfg(not(feature = "onnx"))]
-#[tokio::test]
-async fn test_score_without_onnx_returns_error() {
+#[test]
+fn test_score_without_onnx_returns_error() {
     let source = r#"
         stream Scored = Input
             .score(model: "model.onnx", inputs: [value], outputs: [pred])
@@ -3035,7 +2979,7 @@ async fn test_score_without_onnx_returns_error() {
     "#;
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     let result = engine.load(&program);
     assert!(result.is_err(), "Should fail without onnx feature");
@@ -3046,89 +2990,12 @@ async fn test_score_without_onnx_returns_error() {
     );
 }
 
-// =========================================================================
-// EngineBuilder tests
-// =========================================================================
-
-#[tokio::test]
-async fn test_builder_with_output() {
-    let (tx, mut rx) = mpsc::channel(100);
-    let mut engine = Engine::builder().output(tx).build();
-
-    let source = r"stream Out = Input .emit(v: value)";
-    let program = parse_program(source);
-    engine.load(&program).unwrap();
-
-    let event = Event::new("Input").with_field("value", Value::Int(42));
-    engine.process(event).await.unwrap();
-
-    let output = rx.try_recv().unwrap();
-    assert_eq!(output.data.get("v"), Some(&Value::Int(42)));
-}
-
-#[tokio::test]
-async fn test_builder_benchmark_mode() {
-    let mut engine = Engine::builder().build();
-
-    let source = r"stream Out = Input .emit(v: value)";
-    let program = parse_program(source);
-    engine.load(&program).unwrap();
-
-    // Should process without panic even with no output channel
-    let event = Event::new("Input").with_field("value", Value::Int(1));
-    engine.process(event).await.unwrap();
-    assert_eq!(engine.metrics().events_processed, 1);
-}
-
-#[tokio::test]
-async fn test_builder_with_metrics() {
-    let (tx, _rx) = mpsc::channel(100);
-    let metrics = varpulis_runtime::metrics::Metrics::new();
-    let engine = Engine::builder().output(tx).metrics(metrics).build();
-    assert_eq!(engine.metrics().events_processed, 0);
-}
-
-#[tokio::test]
-async fn test_builder_with_context_name() {
-    let mut engine = Engine::builder().context_name("ctx-1").build();
-
-    let source = r"stream Out = Input .emit(v: value)";
-    let program = parse_program(source);
-    engine.load(&program).unwrap();
-
-    // Engine should work with a context name set
-    let event = Event::new("Input").with_field("value", Value::Int(1));
-    engine.process(event).await.unwrap();
-}
-
-#[tokio::test]
-async fn test_builder_shared_output() {
-    let (tx, mut rx) = mpsc::channel(100);
-    let mut engine = Engine::builder().shared_output(tx).build();
-
-    let source = r"stream Out = Input .emit(v: value)";
-    let program = parse_program(source);
-    engine.load(&program).unwrap();
-
-    let event = Event::new("Input").with_field("value", Value::Int(99));
-    engine.process(event).await.unwrap();
-
-    let output = rx.try_recv().unwrap();
-    assert_eq!(output.data.get("v"), Some(&Value::Int(99)));
-}
-
-#[test]
-fn test_builder_default() {
-    // Default builder should be equivalent to EngineBuilder::new()
-    let _engine: Engine = varpulis_runtime::EngineBuilder::default().build();
-}
-
 // =============================================================================
 // Transaction Monitoring: Kleene Closure + Trend Aggregation
 // =============================================================================
 
-#[tokio::test]
-async fn test_transaction_monitoring_detection_mode() {
+#[test]
+fn test_transaction_monitoring_detection_mode() {
     // Same Kleene pattern but WITHOUT trend_aggregate — uses SASE+ detection mode.
     // Detects individual slow steps within a transaction.
     let source = r#"
@@ -3144,14 +3011,13 @@ async fn test_transaction_monitoring_detection_mode() {
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     // Open transaction
     engine
         .process(Event::new("TransactionOpen").with_field("tx_id", "TX-001"))
-        .await
         .unwrap();
 
     // Fast step (duration < 5000) — should NOT trigger
@@ -3162,7 +3028,6 @@ async fn test_transaction_monitoring_detection_mode() {
                 .with_field("step_name", "validation")
                 .with_field("duration", 1200.0),
         )
-        .await
         .unwrap();
 
     // Slow step (duration > 5000) — should trigger match
@@ -3173,7 +3038,6 @@ async fn test_transaction_monitoring_detection_mode() {
                 .with_field("step_name", "risk_check")
                 .with_field("duration", 7800.0),
         )
-        .await
         .unwrap();
 
     // Check for output — SASE+ should detect the slow step
@@ -3193,37 +3057,22 @@ async fn test_transaction_monitoring_detection_mode() {
 // Alert Operator Tests
 // =============================================================================
 
-#[tokio::test]
-async fn test_alert_parses_and_loads() {
-    let source = r#"
-        stream Alerts = Event
-            .where(amount > 10000)
-            .alert(webhook: "https://example.com/hook", message: "High amount: {amount}")
-            .emit(amount: amount)
-    "#;
-
-    let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program).unwrap();
-}
-
-#[tokio::test]
-async fn test_alert_does_not_consume_events() {
+#[test]
+fn test_alert_does_not_consume_events() {
     // Alert should be a side-effect: events must continue downstream to .emit()
     let source = r#"
         stream Alerts = Event
-            .alert(webhook: "https://example.com/hook", message: "Alert: {value}")
+            .alert(message: "Alert: {value}")
             .emit(value: value)
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     let event = Event::new("Event").with_field("value", 42i64);
-    engine.process(event).await.unwrap();
+    engine.process(event).unwrap();
 
     // Event should have passed through the alert and been emitted
     let output = rx.try_recv().expect("Alert should not consume events");
@@ -3231,51 +3080,30 @@ async fn test_alert_does_not_consume_events() {
     assert_eq!(output.get("value"), Some(&Value::Int(42)));
 }
 
-#[tokio::test]
-async fn test_alert_without_webhook_still_passes_events() {
-    // Alert with no webhook URL should still let events through
-    let source = r#"
-        stream Alerts = Event
-            .alert(message: "Something happened: {name}")
-            .emit(name: name)
-    "#;
-
-    let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
-    engine.load(&program).unwrap();
-
-    let event = Event::new("Event").with_field("name", "test_event");
-    engine.process(event).await.unwrap();
-
-    let output = rx.try_recv().expect("Event should pass through alert");
-    assert_eq!(&*output.event_type, "Alerts");
-}
-
-#[tokio::test]
-async fn test_alert_in_sequence_pipeline() {
+#[test]
+fn test_alert_in_sequence_pipeline() {
     // Alert should work in a sequence pattern pipeline
     let source = r#"
         stream FraudAlerts = Login as l
             -> LargeTransfer as t
             .within(10s)
-            .alert(webhook: "https://example.com/fraud", message: "Fraud by {user}")
+            .alert(message: "Fraud by {user}")
             .emit(user: l.user_id, amount: t.amount)
     "#;
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
     // Send Login
     let login = Event::new("Login").with_field("user_id", "alice");
-    engine.process(login).await.unwrap();
+    engine.process(login).unwrap();
     assert!(rx.try_recv().is_err(), "No output yet");
 
     // Send LargeTransfer
     let transfer = Event::new("LargeTransfer").with_field("amount", 50000i64);
-    engine.process(transfer).await.unwrap();
+    engine.process(transfer).unwrap();
 
     // Should get output from the sequence match
     let output = rx.try_recv().expect("Should emit after sequence completes");

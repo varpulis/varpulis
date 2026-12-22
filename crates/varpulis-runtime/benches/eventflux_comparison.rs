@@ -28,7 +28,6 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use tokio::runtime::Runtime;
 use varpulis_core::Program;
 use varpulis_parser::parse;
 use varpulis_runtime::event::Event;
@@ -138,7 +137,6 @@ fn gen_kleene_sequences(num_sequences: usize, middles_per_seq: usize) -> Vec<Eve
 /// S1: Simple filter — price > 50.0
 /// EventFlux: from StockStream[price > 50.0] select symbol, price insert into FilteredStream;
 fn bench_s1_simple_filter(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("S1_simple_filter");
 
     let source = r#"
@@ -159,13 +157,15 @@ fn bench_s1_simple_filter(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("varpulis", size), &events, |b, events| {
             b.iter(|| {
-                rt.block_on(async {
-                    let mut engine = Engine::new_benchmark();
-                    engine.load(&program).unwrap();
-                    for event in events {
-                        engine.process(black_box(event.clone())).await.unwrap();
-                    }
-                });
+                let mut engine = Engine::new_sync();
+                engine.load(&program).unwrap();
+                for event in events {
+                    black_box(
+                        engine
+                            .process_batch_sync_collect(vec![event.clone()])
+                            .unwrap(),
+                    );
+                }
             });
         });
     }
@@ -175,7 +175,6 @@ fn bench_s1_simple_filter(c: &mut Criterion) {
 /// S2: Tumbling window aggregation — count/sum/avg over 100-event windows
 /// EventFlux: from StockStream#window:length(100) select count(), avg(price), sum(volume) ...
 fn bench_s2_window_aggregation(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("S2_window_aggregation");
     group.sample_size(30);
 
@@ -203,13 +202,15 @@ fn bench_s2_window_aggregation(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("varpulis", size), &events, |b, events| {
             b.iter(|| {
-                rt.block_on(async {
-                    let mut engine = Engine::new_benchmark();
-                    engine.load(&program).unwrap();
-                    for event in events {
-                        engine.process(black_box(event.clone())).await.unwrap();
-                    }
-                });
+                let mut engine = Engine::new_sync();
+                engine.load(&program).unwrap();
+                for event in events {
+                    black_box(
+                        engine
+                            .process_batch_sync_collect(vec![event.clone()])
+                            .unwrap(),
+                    );
+                }
             });
         });
     }
@@ -219,7 +220,6 @@ fn bench_s2_window_aggregation(c: &mut Criterion) {
 /// S3: Partitioned aggregation — group by symbol + windowed stats
 /// EventFlux: group by with window (PARTITION BY not fully supported yet)
 fn bench_s3_partitioned_aggregation(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("S3_partitioned_aggregation");
     group.sample_size(30);
 
@@ -249,13 +249,15 @@ fn bench_s3_partitioned_aggregation(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("varpulis", size), &events, |b, events| {
             b.iter(|| {
-                rt.block_on(async {
-                    let mut engine = Engine::new_benchmark();
-                    engine.load(&program).unwrap();
-                    for event in events {
-                        engine.process(black_box(event.clone())).await.unwrap();
-                    }
-                });
+                let mut engine = Engine::new_sync();
+                engine.load(&program).unwrap();
+                for event in events {
+                    black_box(
+                        engine
+                            .process_batch_sync_collect(vec![event.clone()])
+                            .unwrap(),
+                    );
+                }
             });
         });
     }
@@ -345,7 +347,6 @@ fn bench_s5_sequence_predicate(c: &mut Criterion) {
 /// S7: Multi-stream pipeline — 3 concurrent streams from same source
 /// EventFlux: 3 separate queries on same input stream
 fn bench_s7_multi_stream(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("S7_multi_stream");
     group.sample_size(30);
 
@@ -380,13 +381,15 @@ fn bench_s7_multi_stream(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("varpulis", size), &events, |b, events| {
             b.iter(|| {
-                rt.block_on(async {
-                    let mut engine = Engine::new_benchmark();
-                    engine.load(&program).unwrap();
-                    for event in events {
-                        engine.process(black_box(event.clone())).await.unwrap();
-                    }
-                });
+                let mut engine = Engine::new_sync();
+                engine.load(&program).unwrap();
+                for event in events {
+                    black_box(
+                        engine
+                            .process_batch_sync_collect(vec![event.clone()])
+                            .unwrap(),
+                    );
+                }
             });
         });
     }
@@ -396,7 +399,6 @@ fn bench_s7_multi_stream(c: &mut Criterion) {
 /// S8: Filter + aggregate pipeline — filter then window aggregate
 /// EventFlux: from StockStream[volume > 500]#window:length(20) select ...
 fn bench_s8_filter_aggregate(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("S8_filter_aggregate");
     group.sample_size(30);
 
@@ -426,13 +428,15 @@ fn bench_s8_filter_aggregate(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("varpulis", size), &events, |b, events| {
             b.iter(|| {
-                rt.block_on(async {
-                    let mut engine = Engine::new_benchmark();
-                    engine.load(&program).unwrap();
-                    for event in events {
-                        engine.process(black_box(event.clone())).await.unwrap();
-                    }
-                });
+                let mut engine = Engine::new_sync();
+                engine.load(&program).unwrap();
+                for event in events {
+                    black_box(
+                        engine
+                            .process_batch_sync_collect(vec![event.clone()])
+                            .unwrap(),
+                    );
+                }
             });
         });
     }
@@ -442,7 +446,6 @@ fn bench_s8_filter_aggregate(c: &mut Criterion) {
 /// S9: UDF evaluation — user-defined function in processing path
 /// EventFlux: CASE WHEN expressions (scheduled M3, not yet implemented)
 fn bench_s9_udf(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
     let mut group = c.benchmark_group("S9_udf_evaluation");
     group.sample_size(30);
 
@@ -488,13 +491,15 @@ fn bench_s9_udf(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("varpulis", size), &events, |b, events| {
             b.iter(|| {
-                rt.block_on(async {
-                    let mut engine = Engine::new_benchmark();
-                    engine.load(&program).unwrap();
-                    for event in events {
-                        engine.process(black_box(event.clone())).await.unwrap();
-                    }
-                });
+                let mut engine = Engine::new_sync();
+                engine.load(&program).unwrap();
+                for event in events {
+                    black_box(
+                        engine
+                            .process_batch_sync_collect(vec![event.clone()])
+                            .unwrap(),
+                    );
+                }
             });
         });
     }

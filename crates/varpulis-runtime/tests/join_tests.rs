@@ -1,9 +1,13 @@
 //! Tests for join buffer functionality
 
+mod common;
+
+use std::sync::mpsc;
+
 use chrono::{Duration, Utc};
-use tokio::sync::mpsc;
+use common::Engine;
 use varpulis_core::Value;
-use varpulis_runtime::{Engine, Event};
+use varpulis_runtime::Event;
 
 fn create_test_event(event_type: &str, symbol: &str, fields: Vec<(&str, Value)>) -> Event {
     let mut event = Event::new(event_type).with_field("symbol", symbol);
@@ -13,10 +17,10 @@ fn create_test_event(event_type: &str, symbol: &str, fields: Vec<(&str, Value)>)
     event
 }
 
-#[tokio::test]
-async fn test_join_two_streams_correlates_by_key() {
+#[test]
+fn test_join_two_streams_correlates_by_key() {
     // Create an engine with output channel
-    let (output_tx, mut output_rx) = mpsc::channel(100);
+    let (output_tx, output_rx) = mpsc::channel();
     let mut engine = Engine::new(output_tx);
 
     // Parse a simple join query
@@ -57,7 +61,6 @@ async fn test_join_two_streams_correlates_by_key() {
     );
     engine
         .process(ema12_event)
-        .await
         .expect("Failed to process EMA12");
 
     // Send EMA26 event for BTC - should trigger join correlation
@@ -68,14 +71,9 @@ async fn test_join_two_streams_correlates_by_key() {
     );
     engine
         .process(ema26_event)
-        .await
         .expect("Failed to process EMA26");
 
     // Check for emitted event with MACD result
-    // Give a short timeout for async processing
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-    // Try to receive the event
     match output_rx.try_recv() {
         Ok(event) => {
             assert_eq!(&*event.event_type, "MACD");
@@ -97,10 +95,10 @@ async fn test_join_two_streams_correlates_by_key() {
     }
 }
 
-#[tokio::test]
-async fn test_join_buffer_window_expiration() {
+#[test]
+fn test_join_buffer_window_expiration() {
     // Test that events outside the window are not correlated
-    let (output_tx, mut output_rx) = mpsc::channel(100);
+    let (output_tx, output_rx) = mpsc::channel();
     let mut engine = Engine::new(output_tx);
 
     let vpl = r#"
@@ -138,7 +136,7 @@ async fn test_join_buffer_window_expiration() {
         .with_timestamp(base_time)
         .with_field("key", "test")
         .with_field("value", 10.0f64);
-    engine.process(event_a).await.expect("Failed to process A");
+    engine.process(event_a).expect("Failed to process A");
 
     // Send event B after window expired (simulate with same timestamp for now)
     // In a real scenario, the window would have expired
@@ -146,9 +144,7 @@ async fn test_join_buffer_window_expiration() {
         .with_timestamp(base_time + Duration::milliseconds(50))
         .with_field("key", "test")
         .with_field("value", 20.0f64);
-    engine.process(event_b).await.expect("Failed to process B");
-
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    engine.process(event_b).expect("Failed to process B");
 
     // Should get a result since both events are within 100ms window
     match output_rx.try_recv() {
@@ -165,10 +161,10 @@ async fn test_join_buffer_window_expiration() {
     }
 }
 
-#[tokio::test]
-async fn test_join_multi_stream_all_fields_accessible() {
+#[test]
+fn test_join_multi_stream_all_fields_accessible() {
     // Test that fields from all joined streams are accessible
-    let (output_tx, mut output_rx) = mpsc::channel(100);
+    let (output_tx, output_rx) = mpsc::channel();
     let mut engine = Engine::new(output_tx);
 
     let vpl = r#"
@@ -207,7 +203,6 @@ async fn test_join_multi_stream_all_fields_accessible() {
         .with_field("price", 3000.0f64);
     engine
         .process(price_event)
-        .await
         .expect("Failed to process price");
 
     let volume_event = Event::new("VolumeEvent")
@@ -215,10 +210,7 @@ async fn test_join_multi_stream_all_fields_accessible() {
         .with_field("volume", 1000i64);
     engine
         .process(volume_event)
-        .await
         .expect("Failed to process volume");
-
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
     match output_rx.try_recv() {
         Ok(event) => {
@@ -240,10 +232,10 @@ async fn test_join_multi_stream_all_fields_accessible() {
     }
 }
 
-#[tokio::test]
-async fn test_join_no_match_returns_empty() {
+#[test]
+fn test_join_no_match_returns_empty() {
     // Test that mismatched keys don't produce output
-    let (output_tx, mut output_rx) = mpsc::channel(100);
+    let (output_tx, output_rx) = mpsc::channel();
     let mut engine = Engine::new(output_tx);
 
     let vpl = r#"
@@ -272,15 +264,13 @@ async fn test_join_no_match_returns_empty() {
     let event_a = Event::new("EventA")
         .with_field("key", "foo")
         .with_field("value", 10.0f64);
-    engine.process(event_a).await.expect("Failed to process A");
+    engine.process(event_a).expect("Failed to process A");
 
     // Send event B with different key "bar"
     let event_b = Event::new("EventB")
         .with_field("key", "bar")
         .with_field("value", 20.0f64);
-    engine.process(event_b).await.expect("Failed to process B");
-
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    engine.process(event_b).expect("Failed to process B");
 
     // Should NOT receive any event because keys don't match
     assert!(
@@ -289,11 +279,11 @@ async fn test_join_no_match_returns_empty() {
     );
 }
 
-#[tokio::test]
-async fn test_aggregate_comparison_join() {
+#[test]
+fn test_aggregate_comparison_join() {
     // Test joining two aggregated streams and comparing their values
     // This is the core use case for STREAM-03
-    let (output_tx, mut output_rx) = mpsc::channel(100);
+    let (output_tx, output_rx) = mpsc::channel();
     let mut engine = Engine::new(output_tx);
 
     // Simpler test: just join two aggregated streams and emit their values
@@ -345,10 +335,8 @@ async fn test_aggregate_comparison_join() {
         let event = Event::new("Sensor")
             .with_field("sensor_id", "temp_1")
             .with_field("value", (i as f64).mul_add(5.0, 100.0));
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
-
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     // Count combined events
     let mut combined_count = 0;
@@ -374,10 +362,10 @@ async fn test_aggregate_comparison_join() {
     println!("Aggregate comparison join produced {combined_count} combined events");
 }
 
-#[tokio::test]
-async fn test_macd_example_produces_signals() {
+#[test]
+fn test_macd_example_produces_signals() {
     // End-to-end test simulating the financial_markets.vpl MACD pattern
-    let (output_tx, mut output_rx) = mpsc::channel(100);
+    let (output_tx, output_rx) = mpsc::channel();
     let mut engine = Engine::new(output_tx);
 
     let vpl = r#"
@@ -429,13 +417,8 @@ async fn test_macd_example_produces_signals() {
             .with_field("symbol", "BTC/USD")
             .with_field("close", (i as f64).mul_add(10.0, base_price))
             .with_field("timeframe", "1m");
-        engine
-            .process(event)
-            .await
-            .expect("Failed to process OHLCV");
+        engine.process(event).expect("Failed to process OHLCV");
     }
-
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     // Count MACD events
     let mut macd_count = 0;
@@ -463,8 +446,8 @@ async fn test_macd_example_produces_signals() {
 /// its own field, in either order, by the stream's name or the event type
 /// it reads, three sources linked by `and`, and two sources of one type
 /// through operators. The result's fields are read by source (H33 to H35).
-#[tokio::test]
-async fn the_joins_check_accepts_join_as_written() {
+#[test]
+fn the_joins_check_accepts_join_as_written() {
     fn ev(ty: &str, ms: i64, fields: &[(&str, Value)]) -> Event {
         let mut e = Event::new(ty);
         e.timestamp = chrono::DateTime::from_timestamp_millis(1_700_000_000_000 + ms).unwrap();
@@ -473,15 +456,15 @@ async fn the_joins_check_accepts_join_as_written() {
         }
         e
     }
-    async fn run(vpl: &str, events: Vec<Event>) -> Vec<String> {
+    fn run(vpl: &str, events: Vec<Event>) -> Vec<String> {
         let program = varpulis_parser::parse(vpl).expect(vpl);
-        let (tx, mut rx) = mpsc::channel(100);
+        let (tx, rx) = mpsc::channel();
         let mut engine = Engine::new(tx);
         engine
             .load(&program)
             .unwrap_or_else(|e| panic!("{vpl}: {e}"));
         for e in events {
-            engine.process(e).await.unwrap();
+            engine.process(e).unwrap();
         }
         let mut out = Vec::new();
         while let Ok(e) = rx.try_recv() {
@@ -527,13 +510,13 @@ async fn the_joins_check_accepts_join_as_written() {
             "{STREAMS}stream J = join(L, R)\n    .on({on})\n    .window(1m)\n    \
              .emit(n: L.n, m: R.m)\n"
         );
-        assert_eq!(run(&vpl, left_right()).await, vec![joined], "{vpl}");
+        assert_eq!(run(&vpl, left_right()), vec![joined], "{vpl}");
     }
     // The event types themselves; the result names each field by source.
     let vpl =
         "stream J = join(LeftEvent, RightEvent)\n    .on(LeftEvent.key == RightEvent.key)\n    \
                .window(1m)\n    .emit(n: LeftEvent.n, m: RightEvent.m)\n";
-    assert_eq!(run(vpl, left_right()).await, vec!["m=3 n=1"], "{vpl}");
+    assert_eq!(run(vpl, left_right()), vec!["m=3 n=1"], "{vpl}");
 
     // Three sources, linked by `and`.
     let vpl = format!(
@@ -544,7 +527,7 @@ async fn the_joins_check_accepts_join_as_written() {
     let mut events = left_right();
     events.push(ev("ThirdEvent", 30, &[("key", s("k2")), ("c", i(4))]));
     events.push(ev("ThirdEvent", 40, &[("key", s("k1")), ("c", i(5))]));
-    assert_eq!(run(&vpl, events).await, vec!["c=5 m=3 n=1"], "{vpl}");
+    assert_eq!(run(&vpl, events), vec!["c=5 m=3 n=1"], "{vpl}");
 
     // Two sources of one type, through operators that tell them apart.
     let vpl =
@@ -568,15 +551,15 @@ async fn the_joins_check_accepts_join_as_written() {
             &[("id", s("a")), ("side", s("sell")), ("n", i(3))],
         ),
     ];
-    assert_eq!(run(vpl, orders).await, vec!["bought=1 sold=3"], "{vpl}");
+    assert_eq!(run(vpl, orders), vec!["bought=1 sold=3"], "{vpl}");
 }
 
 /// A time window over a join's results closes on the clocks of the join's
 /// sources. The join's own `.window()` held it back by its span: with a
 /// minute, the window below closed a minute late, and on an input shorter
 /// than that, only at its end.
-#[tokio::test]
-async fn a_window_over_a_join_closes_on_the_clocks_of_its_sources() {
+#[test]
+fn a_window_over_a_join_closes_on_the_clocks_of_its_sources() {
     fn ev(ty: &str, ms: i64, order_id: &str, amount: f64) -> Event {
         let mut e = Event::new(ty);
         e.timestamp = chrono::DateTime::from_timestamp_millis(1_700_000_000_000 + ms).unwrap();
@@ -595,7 +578,7 @@ stream S = J
     .emit(n: n, total: total)
 ";
     let program = varpulis_parser::parse(vpl).unwrap();
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
     let mut out = Vec::new();
@@ -612,7 +595,7 @@ stream S = J
             e.event_type,
             e.timestamp.timestamp_millis() - 1_700_000_000_000
         );
-        engine.process(e).await.unwrap();
+        engine.process(e).unwrap();
         while let Ok(o) = rx.try_recv() {
             if &*o.event_type == "S" {
                 out.push(format!(
@@ -640,8 +623,8 @@ stream S = J
 /// names, and an `.emit()` that reads its other fields leaves them out, and
 /// counts them. Where two sources read the type, neither takes its name,
 /// and a field read by it is refused, as `.on()` refuses it.
-#[tokio::test]
-async fn a_source_named_by_its_type_in_on_is_read_by_it_in_the_result() {
+#[test]
+fn a_source_named_by_its_type_in_on_is_read_by_it_in_the_result() {
     fn ev(ty: &str, ms: i64, fields: &[(&str, Value)]) -> Event {
         let mut e = Event::new(ty);
         e.timestamp = chrono::DateTime::from_timestamp_millis(1_700_000_000_000 + ms).unwrap();
@@ -650,15 +633,15 @@ async fn a_source_named_by_its_type_in_on_is_read_by_it_in_the_result() {
         }
         e
     }
-    async fn run(vpl: &str, events: Vec<Event>) -> (Vec<String>, u64) {
+    fn run(vpl: &str, events: Vec<Event>) -> (Vec<String>, u64) {
         let program = varpulis_parser::parse(vpl).expect(vpl);
-        let (tx, mut rx) = mpsc::channel(100);
+        let (tx, rx) = mpsc::channel();
         let mut engine = Engine::new(tx);
         engine
             .load(&program)
             .unwrap_or_else(|e| panic!("{vpl}: {e}"));
         for e in events {
-            engine.process(e).await.unwrap();
+            engine.process(e).unwrap();
         }
         let mut out = Vec::new();
         while let Ok(e) = rx.try_recv() {
@@ -689,7 +672,7 @@ async fn a_source_named_by_its_type_in_on_is_read_by_it_in_the_result() {
          .window(1m)\n    .emit(by_type: Payment.amount, by_name: Payments.amount)\n"
     );
     assert_eq!(
-        run(&vpl, orders_and_payments()).await,
+        run(&vpl, orders_and_payments()),
         (vec!["by_name=10 by_type=10".to_string()], 0),
         "{vpl}"
     );
@@ -701,7 +684,7 @@ async fn a_source_named_by_its_type_in_on_is_read_by_it_in_the_result() {
          paid: Payment.amount)\n"
     );
     assert_eq!(
-        run(&vpl, orders_and_payments()).await,
+        run(&vpl, orders_and_payments()),
         (
             vec![
                 "by_name=null by_type=null o=\"o1\"".to_string(),
@@ -722,7 +705,7 @@ async fn a_source_named_by_its_type_in_on_is_read_by_it_in_the_result() {
                stream J = join(Buy, Sell)\n    .on(Buy.id == Sell.id)\n    .window(1m)\n    \
                .emit(bought: Buy.n, either: Order.n)\n";
     let program = varpulis_parser::parse(vpl).expect(vpl);
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let refused = Engine::new(tx).load(&program).expect_err(vpl).to_string();
     assert!(
         refused.contains("error[E016] `Order` could be `Buy` or `Sell`"),
@@ -742,7 +725,7 @@ async fn a_source_named_by_its_type_in_on_is_read_by_it_in_the_result() {
     ];
     let vpl = vpl.replace("either: Order.n", "sold: Sell.n");
     assert_eq!(
-        run(&vpl, orders).await,
+        run(&vpl, orders),
         (vec!["bought=1 sold=3".to_string()], 0),
         "{vpl}"
     );

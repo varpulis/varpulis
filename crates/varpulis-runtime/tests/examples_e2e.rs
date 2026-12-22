@@ -22,13 +22,15 @@
 //! to be updated. Nothing is silently tolerated, and nothing here fixes the
 //! engine — engine semantics are owned elsewhere.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
-use tokio::sync::mpsc;
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 use varpulis_runtime::event_file::EventFileParser;
 
@@ -49,22 +51,14 @@ fn load_file(rel: &str) -> String {
     std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("read {}: {e}", full.display()))
 }
 
-/// Run a VPL program over an `.evt` file exactly the way each example's own
-/// header says to (`varpulis simulate -p X -e Y -v -w 1`), and collect what it
-/// emits.
+/// Run a VPL program over an `.evt` file and collect what it emits: the
+/// events, then the end of the input, as `varpulis simulate` runs a file.
 ///
-/// The finalisation below is not decoration: it mirrors
-/// `crates/varpulis-cli/src/commands/simulate.rs` end for end. Drop the
-/// watermark drain and 25_watermarks emits nothing; drop the session flush and
-/// 08_session_window emits 1 instead of 3; drain with `try_recv` instead of a
-/// bounded wait and 19_join emits nothing, because a join publishes from a
-/// spawned task and the channel is still empty the instant
-/// `process_batch_sync` returns. A harness missing these would report three
-/// working examples as broken — the mirror image of the bug this file exists
-/// to catch.
-async fn run_example(vpl_rel: &str, evt_rel: &str) -> Vec<Event> {
-    use std::time::Duration;
-
+/// The end of the input is not decoration: without it 25_watermarks emits
+/// nothing and 08_session_window one session of its three, and a harness
+/// that left it out would report working examples as broken — the mirror
+/// image of the bug this file exists to catch.
+fn run_example(vpl_rel: &str, evt_rel: &str) -> Vec<Event> {
     let code = load_file(vpl_rel);
     let program = parse(&code).unwrap_or_else(|e| panic!("{vpl_rel}: parse failed: {e:?}"));
 
@@ -75,47 +69,17 @@ async fn run_example(vpl_rel: &str, evt_rel: &str) -> Vec<Event> {
         .collect();
     assert!(!events.is_empty(), "{evt_rel} contains no events");
 
-    let (tx, mut rx) = mpsc::channel(8192);
-    let mut engine = Engine::new(tx);
+    let mut engine = varpulis_runtime::Engine::new_sync();
     engine
         .load(&program)
         .unwrap_or_else(|e| panic!("{vpl_rel}: engine load failed: {e:?}"));
-    // Choose the dispatch path the CLI would choose. `simulate`, `detect` and
-    // `analyze` all ask `requires_async_dispatch()`: the sync path does not
-    // implement join sources and now refuses them loudly rather than returning
-    // an empty result, so a harness that hardcoded `process_batch_sync` would
-    // report every join example as broken.
-    if engine.requires_async_dispatch() {
-        engine
-            .process_batch(events)
-            .await
-            .unwrap_or_else(|e| panic!("{vpl_rel}: processing failed: {e:?}"));
-    } else {
-        engine
-            .process_batch_sync(events)
-            .unwrap_or_else(|e| panic!("{vpl_rel}: processing failed: {e:?}"));
-    }
-
-    // End-of-input drain: the input is bounded, so every still-open window is
-    // as complete as it will ever be — including the fused columnar aggregates,
-    // which `flush_final_watermark` does not touch.
+    let mut out = engine
+        .process_batch_sync_collect(events)
+        .unwrap_or_else(|e| panic!("{vpl_rel}: processing failed: {e:?}"));
     engine
-        .flush_end_of_input()
-        .await
+        .flush_end_of_input_sync()
         .unwrap_or_else(|e| panic!("{vpl_rel}: end-of-input drain failed: {e:?}"));
-    if engine.has_session_windows() {
-        engine
-            .flush_expired_sessions()
-            .await
-            .unwrap_or_else(|e| panic!("{vpl_rel}: session flush failed: {e:?}"));
-    }
-
-    // Collect until the engine goes quiet. `rx.recv()` never returns None here
-    // (the engine still holds a sender), so the idle timeout terminates.
-    let mut out = Vec::new();
-    while let Ok(Some(e)) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
-        out.push(e);
-    }
+    out.extend(engine.take_collected_outputs());
     out
 }
 
@@ -302,11 +266,9 @@ const EXAMPLE_CASES: &[(&str, &str, usize)] = &[
 const KNOWN_FAILING_EXAMPLES: &[(&str, &str, usize, usize, &str)] = &[
     // Empty, and it should stay that way.
     //
-    // `19_join` lived here: the synchronous dispatch path bailed out of joins,
-    // so `simulate -w 1` — which takes that path whenever the program has no
-    // `.to()` sink — could never emit one. Fixed in #218, which is exactly the
-    // event this table exists to force: the guard below went red, and the entry
-    // moved into `EXAMPLE_CASES` with its intended count of 4.
+    // `19_join` lived here until #218 made a join give its rows, which is
+    // exactly the event this table exists to force: the guard below went red,
+    // and the entry moved into `EXAMPLE_CASES` with its intended count of 4.
 ];
 
 /// Examples the load refuses, each with the code its header names
@@ -336,16 +298,16 @@ fn refused_examples_are_refused_with_their_code() {
             "{vpl}: its header does not say `# engine-refuses: {code}`"
         );
         let program = parse(&source).unwrap_or_else(|e| panic!("{vpl}: parse failed: {e:?}"));
-        let (tx, _rx) = mpsc::channel(16);
+        let (tx, _rx) = mpsc::channel();
         let err = Engine::new(tx).load(&program).expect_err(vpl).to_string();
         assert!(err.contains(&format!("error[{code}]")), "{vpl}: {err}");
     }
 }
 
-#[tokio::test]
-async fn known_failing_examples_still_fail() {
+#[test]
+fn known_failing_examples_still_fail() {
     for (vpl, evt, observed, intended, why) in KNOWN_FAILING_EXAMPLES {
-        let out = run_example(vpl, evt).await;
+        let out = run_example(vpl, evt);
         assert_eq!(
             out.len(),
             *observed,
@@ -355,8 +317,8 @@ async fn known_failing_examples_still_fail() {
     }
 }
 
-#[tokio::test]
-async fn every_example_emits_its_expected_output() {
+#[test]
+fn every_example_emits_its_expected_output() {
     let mut failures: Vec<String> = Vec::new();
 
     for (vpl, evt, expected) in EXAMPLE_CASES {
@@ -365,7 +327,7 @@ async fn every_example_emits_its_expected_output() {
             "{vpl}: an expectation of 0 outputs is never acceptable — an example \
              that emits nothing demonstrates nothing. Fix the example."
         );
-        let out = run_example(vpl, evt).await;
+        let out = run_example(vpl, evt);
         if out.len() != *expected {
             failures.push(format!(
                 "  {vpl}: expected {expected} output event(s), got {}",
@@ -499,7 +461,7 @@ fn every_datafree_vpl_loads() {
         let source = std::fs::read_to_string(&vpl).expect("read vpl");
         let loaded = match parse(&source) {
             Ok(program) => {
-                let (tx, _rx) = mpsc::channel(16);
+                let (tx, _rx) = mpsc::channel();
                 let mut engine = Engine::new(tx);
                 engine.load(&program).map_err(|e| format!("{e:?}"))
             }
@@ -536,14 +498,13 @@ fn every_datafree_vpl_loads() {
 // Content assertions for the three examples that used to emit nothing
 // ===========================================================================
 
-#[tokio::test]
-async fn negation_example_cancels_the_run_the_cancellation_touched() {
+#[test]
+fn negation_example_cancels_the_run_the_cancellation_touched() {
     // Was: `-> Payment ... .not(Payment ...)`, self-contradictory, 0 outputs.
     let out = run_example(
         "examples/vpl-by-example/14_negation.vpl",
         "examples/vpl-by-example/14_negation.evt",
-    )
-    .await;
+    );
     assert_eq!(out.len(), 1, "exactly the uncancelled order should confirm");
     let e = &out[0];
     assert_eq!(field(e, "alert"), Some(&Value::str("order_confirmed")));
@@ -562,15 +523,14 @@ async fn negation_example_cancels_the_run_the_cancellation_touched() {
     );
 }
 
-#[tokio::test]
-async fn forecasting_example_predicts_before_the_pattern_completes() {
+#[test]
+fn forecasting_example_predicts_before_the_pattern_completes() {
     // Was: `warmup: 50` against a 9-event file — structurally unreachable, so
     // the PST never left warmup and the stream emitted nothing.
     let out = run_example(
         "examples/vpl-by-example/23_forecasting.vpl",
         "examples/vpl-by-example/23_forecasting.evt",
-    )
-    .await;
+    );
     assert_eq!(out.len(), 6, "8 training runs, warmup 3 => 6 predictions");
     for e in &out {
         assert_eq!(field(e, "alert"), Some(&Value::str("PREDICTED_TAKEOVER")));
@@ -601,20 +561,17 @@ async fn forecasting_example_predicts_before_the_pattern_completes() {
 mod known_failing {
     use super::*;
 
-    /// `19_join` was a known-failing case until #218: the synchronous dispatch
-    /// path returned an empty result for join sources, so `simulate -w 1` —
-    /// the default whenever a program has no `.to()` sink — emitted nothing.
+    /// `19_join` was a known-failing case until #218.
     ///
-    /// Now it must produce a full comfort index: both zones, every field
+    /// It must produce a full comfort index: both zones, every field
     /// populated. Counting rows is not enough; a join that drops one side
     /// still counts.
-    #[tokio::test]
-    async fn join_example_produces_a_complete_comfort_index() {
+    #[test]
+    fn join_example_produces_a_complete_comfort_index() {
         let out = run_example(
             "examples/vpl-by-example/19_join.vpl",
             "examples/vpl-by-example/19_join.evt",
-        )
-        .await;
+        );
 
         assert_eq!(out.len(), 4, "expected four joined rows, got {out:?}");
 
@@ -652,13 +609,12 @@ mod known_failing {
     /// resolves aliases through `.forecast()`, this test fails — delete it and
     /// tighten `forecasting_example_predicts_before_the_pattern_completes`
     /// to assert the alias fields are present.
-    #[tokio::test]
-    async fn forecast_emit_drops_pattern_aliases() {
+    #[test]
+    fn forecast_emit_drops_pattern_aliases() {
         let out = run_example(
             "examples/vpl-by-example/23_forecasting.vpl",
             "examples/vpl-by-example/23_forecasting.evt",
-        )
-        .await;
+        );
         assert!(!out.is_empty(), "forecast example must emit something");
         for e in &out {
             assert!(

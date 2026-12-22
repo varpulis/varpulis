@@ -1,8 +1,7 @@
 # VPL by Example: 19 — Stream Joins
 # engine-refuses: E105
-#   Joins run on the asynchronous engine, varpulis-runtime's Engine: the
-#   varpulis CLI, the varpulis-engine library and the WASM build refuse them
-#   at load.
+#   The varpulis CLI, the varpulis-engine library and the WASM build refuse a
+#   join at load; varpulis-runtime's own Engine runs it.
 #
 # join() correlates events from two or more streams by a shared key.
 #

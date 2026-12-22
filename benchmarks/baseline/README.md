@@ -17,7 +17,7 @@ Benchmark baselines are tracked automatically via the `benchmark-action/github-a
 | `imperative_benchmark` | `benches/imperative_benchmark.rs` | Imperative block processing |
 | `kleene_benchmark` | `benches/kleene_benchmark.rs` | Kleene closure performance |
 | `comparison_benchmark` | `benches/comparison_benchmark.rs` | Cross-engine comparison |
-| `context_benchmark` | `benches/context_benchmark.rs` | Context/enrichment joins |
+| `dispatch_benchmark` | `benches/dispatch_benchmark.rs` | What an event costs between streams, and session windows |
 | `hamlet_zdd_benchmark` | `benches/hamlet_zdd_benchmark.rs` | Hamlet vs ZDD trend aggregation (the `varpulis-hamlet` crate alone, not reachable from VPL until rewritten) |
 | `pst_forecast_benchmark` | `benches/pst_forecast_benchmark.rs` | PST prediction and PMC forecast |
 

@@ -268,19 +268,15 @@ operation without one (`count() / count_distinct(k)` over no `k`), or a
 float past the floats (`sum(x)` over two readings of 1e308, and
 `1.0 / sum(x)` with it), is left out of the result and counted. A
 forecast whose expected wait is past the 64-bit integers leaves
-`forecast_time` out, and counts it. An event whose `.to()` topic has no
-value is not sent to that connector (see
-[Output Routing](#output-routing)), and an `.enrich()` key without a
-value looks nothing up (see [Enrich Parameters](#enrich-parameters)):
-each counts once. After a sequence, in an `.emit()` or
+`forecast_time` out, and counts it. After a sequence, in an `.emit()` or
 a `.where()`, `collect(b.x)` counts each event of `b` it leaves out of its
 list for want of `x`, and `sum(b.x)` and the other numeric aggregates of
 a closure each value they skip. It counts at each operator, so one event can count at several: a `.select()` field that a
 later `.emit()` reads again counts at both, and an event that several
 sliding windows hold counts at the aggregate of each. It counts in the
 stream whose operator evaluated the expression, whatever that operator
-is: a `.having()`, a sequence step's condition, a `.pattern()` matcher, a
-`merge()` source's `.where()` and an `.enrich()` key included. A step's
+is: a `.having()`, a sequence step's condition, a `.pattern()` matcher and
+a `merge()` source's `.where()` included. A step's
 condition counts a value it leaves out in the order below: once per event
 in a part that reads the event alone, and once for each run that reads
 any other part that leaves it out. The step reads the parts that read the
@@ -669,10 +665,10 @@ A join names its sources, event types or streams declared above it, keys each
 by one field in `.on()`, and keeps their events for its `.window()`. The
 window may set the join's lag: `.window(5m, lag: 10m)` lets a source run
 behind the newest by up to the lag and the window, and the lag is one window
-when it sets none. The result gives each field under its source. Joins run
-on the asynchronous engine only: the synchronous path (`Program`,
-`varpulis check`, `varpulis simulate`, a Vejas detect unit) refuses them at
-load (E105).
+when it sets none. The result gives each field under its source. `Program`,
+and with it `varpulis check`, `varpulis simulate`, a Vejas detect unit and
+the browser build, refuses a join at load (E105); `varpulis-runtime`'s own
+`Engine` runs it.
 
 ### Inner Join
 
@@ -716,58 +712,11 @@ test it with `is null`.
 
 See the [Joins Reference](../reference/joins.md) for complete semantics and the [Outer Joins Tutorial](../tutorials/outer-joins-tutorial.md) for step-by-step examples.
 
-## Contexts (Multi-Threaded Execution)
+## One program, one thread
 
-Contexts declare isolated execution domains, each running on a dedicated OS thread.
-
-### Context Declaration
-
-```varpulis
-# Basic context
-context ingestion
-
-# With CPU affinity (Linux)
-context analytics (cores: [2, 3])
-context alerts (cores: [4])
-```
-
-### Assigning Streams to Contexts
-
-```varpulis
-stream FastFilter = RawEvents
-    .context(ingestion)
-    .where(value > 0)
-    .emit(sensor_id: sensor_id, value: value)
-```
-
-### Cross-Context Emit
-
-```varpulis
-# Send events to a different context
-stream Processed = RawEvents
-    .context(ingestion)
-    .where(priority > 5)
-    .emit(context: analytics, data: data)
-```
-
-When no contexts are declared, the engine runs in single-threaded mode with zero overhead.
-
-See the [Contexts Guide](../guides/contexts.md) for a full tutorial.
-
-## Parallelization
-
-Use contexts for parallel execution across CPU cores:
-
-```varpulis
-context fast_lane (cores: [0, 1])
-context analytics (cores: [2, 3])
-
-stream OrderProcessing = Orders
-    .context(fast_lane)
-    .partition_by(customer_id)
-    .where(quantity > 0 and price > 0)
-    .emit(order_id: id, customer: customer_id, total: price * quantity)
-```
+A program runs on one thread. `context` declarations, `.context()` and the
+`context:` of an `.emit()` parse, and every load refuses them (E101). To use
+several cores, run several programs: in Vejas, each is a `detect` unit.
 
 ## Functions
 
@@ -800,8 +749,7 @@ fails the whole evaluation that made it, not only that call: no
 `coalesce`, `is_null` or `??` sees it as a value, and no `:=` keeps an old
 value in its place. The `.where()` and the `.select()` drop their event,
 the `.emit()` emits nothing, a `.process()` call emits none of what it had
-emitted, an `.enrich(..., key: ...)` looks nothing up, and the evaluation
-counts in the `calls_cut` loss counter. An evaluation that spends its
+emitted, and the evaluation counts in the `calls_cut` loss counter. An evaluation that spends its
 budget is cut the same way (see
 [What an evaluation may spend](#what-an-evaluation-may-spend)).
 WebAssembly has the lower limit because its frames also run on the
@@ -1013,7 +961,7 @@ until it is done, come off its bytes at their whole size, the values in
 their fields included. So do the copies of events the engine makes and
 holds until it is done: an event a stream passes on under its own name,
 the output's copy of an event that something else still holds, the copy
-an `.enrich()` or a `.score()` adds its fields to, the event a
+a `.score()` adds its fields to, the event a
 `.forecast()` makes with the fields of the event it forecasts on, the copy
 of a late event a side output takes. Every event emitted counts once until
 the input event is done, even if a later operator drops it; the events of
@@ -1030,7 +978,7 @@ An evaluation that goes past its steps or its bytes, past what its input
 event has left, or would build a value nested deeper, is cut as a call
 nested too deep is: it has no value, the `.where()` and the `.select()`
 drop their event, the `.emit()` emits nothing, an alert's message is not
-sent, a text `.log()` writes is written as `null`, as are the value a
+logged, a text `.log()` writes is written as `null`, as are the value a
 `.print()` was writing and each after it in its line, and it counts in
 `calls_cut`. A copy past the bytes its input event has left is not made:
 the event goes no further, and it counts in `calls_cut` too. The engine
@@ -1043,81 +991,27 @@ in `varpulis-runtime`).
 
 ## Connectors
 
-### MQTT Connector
-
-The MQTT connector allows Varpulis to receive events from and send alerts to an MQTT broker. MQTT support requires the `mqtt` feature flag.
+A `connector` names a broker or a service, `.from()` reads an event type from
+it, and `.to()` sends it what a stream emits:
 
 ```varpulis
-# Connector declaration - place at the top of your VPL file
-connector MqttBroker = mqtt (
-    host: "localhost",
-    port: 1883,
-    client_id: "varpulis-app"
-)
-
-# Bind a stream to receive events from the connector
-stream Events = SensorReading
-    .from(MqttBroker, topic: "events/#")
-```
-
-The MQTT connector automatically:
-- Subscribes to the specified topic to receive events
-- Publishes stream `.emit()` results via `.to(Connector)`
-- Handles reconnection on connection loss
-
-> **Note**: The `config mqtt { }` block syntax is deprecated. Use `connector` declarations with `.from()` and `.to()` instead. See [Connectors](connectors.md).
-
-**Example with streams:**
-```varpulis
-connector MqttBroker = mqtt (
+connector Broker = mqtt (
     host: "localhost",
     port: 1883,
     client_id: "fraud-detector"
 )
 
-event Transaction:
-    user_id: str
-    amount: float
-    status: str
-
-# Alerts will be published to "alerts/fraud"
 stream FraudAlert = Transaction
+    .from(Broker, topic: "transactions")
     .where(amount > 10000 and status == "pending")
-    .emit(
-        alert_type: "high_value_transaction",
-        user_id: user_id,
-        amount: amount
-    )
+    .emit(alert_type: "high_value_transaction", user_id: user_id, amount: amount)
+    .to(Broker, topic: "alerts/fraud")
 ```
 
-### HTTP Connector
-
-```varpulis
-# HTTP webhook output — declare the connector first
-connector AlertWebhook = http (
-    url: "http://webhook.example.com/alerts",
-    method: "POST"
-)
-
-stream Alerts = DetectedPatterns
-    .emit(severity: "high")
-    .to(AlertWebhook)
-```
-
-### Kafka Connector
-
-Kafka is available with the `kafka` feature flag. Use connector declarations:
-
-```varpulis
-connector KafkaBroker = kafka (
-    brokers: ["broker:9092"],
-    group_id: "varpulis-consumer"
-)
-
-stream Output = Processed
-    .emit(result: value)
-    .to(KafkaBroker)
-```
+The engine opens no connection: it gives these declarations to its host,
+which subscribes and publishes. See [Connectors](connectors.md) for the types,
+their parameters, and what the host reads. The `config mqtt { }` block is
+deprecated, and names no connector.
 
 ## Pattern Forecasting
 
@@ -1193,74 +1087,35 @@ Available in `.where()` and `.emit()` after `.forecast()`:
 
 ## External Enrichment
 
-Use `.enrich()` to enrich streaming events with data from external connectors:
+`.enrich()` names a lookup in an `http` connector: a key, the fields its
+answer gives, how long an answer is kept, how long to wait for one, and what
+stands in when there is none. It parses and its arguments are checked, and
+every load refuses it (E103): the engine opens no connection. The host looks
+the values up and adds them to the event before it feeds it, and the program
+reads them as fields of the event:
 
 ```varpulis
-connector WeatherAPI = http(url: "https://api.weather.com/v1")
-
-stream Enriched = Temperature as t
-    .enrich(WeatherAPI, key: t.city, fields: [forecast, humidity], cache_ttl: 5m)
+stream WetCities = Temperature
     .where(forecast == "rain")
-    .emit(city: t.city, forecast: forecast, humidity: humidity)
+    .emit(city: city, forecast: forecast, humidity: humidity)
 ```
-
-### Enrich Parameters
-
-| Parameter | Required | Default | Description |
-|-----------|----------|---------|-------------|
-| `connector` | Yes | — | Connector name (first positional arg) |
-| `key` | Yes | — | Expression used as lookup key. A key is text, as a `.to()` topic is: a string as it is, and an integer, a float or a boolean as `to_string` writes it, so `7` and `"7"` are one key. Null, a list, a map, a timestamp and a duration give no text. A key without a value looks nothing up and caches nothing, and counts in `values_left_out`: the event goes on as after a failed lookup |
-| `fields` | Yes | — | List of fields to extract from response |
-| `cache_ttl` | No | none | TTL for caching results (e.g., `5m`, `1h`) |
-| `timeout` | No | `5s` | Max time to wait for response |
-| `fallback` | No | none | Value of each of `fields` when there is no result: the lookup failed (`enrich_status` `"error"`) or timed out (`"timeout"`), or the key has no value (`"error"`). Without a fallback, such an event goes no further |
-
-`timeout` and `cache_ttl` are durations, read once when the program loads,
-as a `.within()` is: a number with no unit, a `var` or a field is refused
-(E061), and so is a timeout of zero. A timeout that was not a duration
-literal was 5 seconds, and such a `cache_ttl` turned the cache off. Each
-argument is given once. `Program`, the CLI and the WASM build refuse
-`.enrich()` itself (E103): the host enriches the event before feeding it.
-
-### Enrich Built-in Variables
-
-Available in `.where()` and `.emit()` after `.enrich()`:
-
-| Variable | Type | Description |
-|----------|------|-------------|
-| `enrich_status` | `str` | `"ok"`, `"error"`, `"cached"`, or `"timeout"` |
-| `enrich_latency_ms` | `int` | Lookup latency in ms (0 for cache hits, and for a key without a value) |
-
-The asynchronous engine looks the key up in an `http` connector, the one
-type `.enrich()` reads: a connector of another type is refused when the
-program loads (E032). `database` and `redis` were accepted by `check`,
-and the load then refused them. The connector may be declared above or
-below the stream; one declared below gave no lookup, and every event
-went on without it.
 
 ## Alert Notifications
 
-Use `.alert()` to send webhook notifications as a side-effect. The event continues
-downstream — `.alert()` does not consume it.
+`.alert(message: "...")` logs a message for each event and passes the event
+on. `{field}` in the message is the event's field:
 
 ```varpulis
 stream FraudAlerts = Login as l -> LargeTransfer as t
     .within(5m)
     .where(t.amount > 10000)
-    .alert(webhook: "https://hooks.slack.com/...", message: "Fraud: {amount}")
-    .emit(user: l.user_id, amount: t.amount)
+    .select(user: l.user_id, amount: t.amount)
+    .alert(message: "Fraud: {amount}")
+    .emit(user: user, amount: amount)
 ```
 
-**Parameters:**
-
-| Parameter | Description |
-|-----------|-------------|
-| `webhook` | URL to HTTP POST the alert payload (JSON body with event data + message) |
-| `message` | Template string with `{field}` interpolation for event field values |
-
-The alert is fire-and-forget — failed webhooks are logged as warnings but never
-block the pipeline. Works with any HTTP endpoint including Slack webhooks,
-PagerDuty, Datadog, or custom services.
+`.alert(webhook: ...)` is refused at load (E104): the engine calls no
+webhook. Route the stream with `.to()`, and the host delivers it.
 
 Without a `webhook`, the message goes to the engine's log, as a `.log()`
 does.
@@ -1318,15 +1173,12 @@ stream Alerts = DetectedPatterns
     .to(AlertKafka)
 ```
 
-A `.to()` can name a topic. A string (`topic: "alerts.high"`) is the
-topic of every event. A field (`topic: region`) or a concatenation of
-strings and fields (`topic: "events-" + region`) is computed for each
-event. A topic is text: a string gives it as it is, and an integer, a
-float or a boolean gives the text `to_string` writes for it
-(`topic: shard` on a `shard` of 3 gives `"3"`). Null, a list, a map, a
-timestamp and a duration give no text, and the topic has no value. A
-concatenation joins strings, so a part that the event does not carry, or
-that holds something other than a string, gives the topic no value. An
-event whose topic has no value is not sent to that connector, and counts
-in `values_left_out`. The stream still outputs it, and the operators after
-the `.to()` read it.
+The engine sends nothing itself: it gives what the stream outputs to its host,
+with the connector and the topic of its `.to()`, and the host sends it. A
+topic is a string (`topic: "alerts.high"`), the same for every event. A field
+(`topic: region`) or a concatenation of strings and fields
+(`topic: "events-" + region`) loads, and the engine computes no topic from it:
+the host reads that the program names one that depends on the event
+(`SinkBinding::dynamic_topic`), and not which. To route by a field, emit the
+field, or write a stream for each topic. An event a `.to()` sends goes on to
+the operators after it.

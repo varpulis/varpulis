@@ -14,15 +14,18 @@
 //! used, so the day someone implements it these go red and force the record to
 //! be updated rather than quietly passing again.
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 
 /// Load a program into a bare engine and return the load error, if any.
 fn load_error(code: &str) -> Option<String> {
     let program = parse(code).expect("parse");
-    let (tx, _rx) = mpsc::channel::<Event>(16);
+    let (tx, _rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(tx);
     engine.load(&program).err().map(|e| format!("{e}"))
 }

@@ -4,19 +4,16 @@
 //! by `.evt` event files. The VPL programs are loaded from disk, validated,
 //! and tested end-to-end.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+mod common;
 
-use tokio::sync::mpsc;
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
+use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
 use varpulis_runtime::event::Event;
 use varpulis_runtime::event_file::EventFileParser;
-use varpulis_runtime::persistence::{
-    Checkpoint, CheckpointConfig, CheckpointManager, EngineCheckpoint, MemoryStore,
-    CHECKPOINT_VERSION,
-};
-use varpulis_runtime::StateStore;
+use varpulis_runtime::persistence::{EngineCheckpoint, CHECKPOINT_VERSION};
 
 /// Path to the test scenarios directory (relative to workspace root)
 const SCENARIOS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/scenarios");
@@ -39,7 +36,7 @@ fn load_events(filename: &str) -> Vec<varpulis_runtime::event_file::TimedEvent> 
 
 /// Helper to create a test engine and output receiver
 fn create_engine() -> (Engine, mpsc::Receiver<Event>) {
-    let (tx, rx) = mpsc::channel::<Event>(1000);
+    let (tx, rx) = mpsc::channel::<Event>();
     (Engine::new(tx), rx)
 }
 
@@ -47,13 +44,13 @@ fn create_engine() -> (Engine, mpsc::Receiver<Event>) {
 // Basic Checkpoint/Restore Tests
 // =============================================================================
 
-#[tokio::test]
-async fn test_engine_checkpoint_restore_count_window() {
+#[test]
+fn test_engine_checkpoint_restore_count_window() {
     // Uses: checkpoint_count_window.vpl + checkpoint_count_window_phase1.evt
     let program = load_vpl("checkpoint_count_window.vpl");
 
     // Phase 1: Process 2 events, then checkpoint
-    let (mut engine1, mut rx1) = create_engine();
+    let (mut engine1, rx1) = create_engine();
     engine1.load(&program).expect("Failed to load program");
 
     // Use first 2 events from phase1 event file
@@ -61,7 +58,6 @@ async fn test_engine_checkpoint_restore_count_window() {
     for timed in phase1_events.iter().take(2) {
         engine1
             .process(timed.event.clone())
-            .await
             .expect("Failed to process");
     }
 
@@ -76,14 +72,13 @@ async fn test_engine_checkpoint_restore_count_window() {
     assert_eq!(checkpoint.events_processed, 2);
 
     // Phase 2: Restore into new engine, send 3rd event from phase1 + 2 from phase2
-    let (mut engine2, mut rx2) = create_engine();
+    let (mut engine2, rx2) = create_engine();
     engine2.load(&program).expect("Failed to load program");
     engine2.restore_checkpoint(&checkpoint).unwrap();
 
     // Send remaining event from phase1
     engine2
         .process(phase1_events[2].event.clone())
-        .await
         .expect("Failed to process");
 
     // Send 2 events from phase2 to fill the window (2 restored + 1 + 2 = 5)
@@ -91,7 +86,6 @@ async fn test_engine_checkpoint_restore_count_window() {
     for timed in &phase2_events {
         engine2
             .process(timed.event.clone())
-            .await
             .expect("Failed to process");
     }
 
@@ -106,8 +100,8 @@ async fn test_engine_checkpoint_restore_count_window() {
     );
 }
 
-#[tokio::test]
-async fn test_engine_checkpoint_restore_metrics() {
+#[test]
+fn test_engine_checkpoint_restore_metrics() {
     // Uses: checkpoint_passthrough.vpl + checkpoint_passthrough.evt
     let program = load_vpl("checkpoint_passthrough.vpl");
     let events = load_events("checkpoint_passthrough.evt");
@@ -118,7 +112,6 @@ async fn test_engine_checkpoint_restore_metrics() {
     for timed in &events {
         engine1
             .process(timed.event.clone())
-            .await
             .expect("Failed to process");
     }
 
@@ -138,7 +131,7 @@ async fn test_engine_checkpoint_restore_metrics() {
     // Process more events
     for i in 5..8 {
         let event = Event::new("TestEvent").with_field("value", i);
-        engine2.process(event).await.expect("Failed to process");
+        engine2.process(event).expect("Failed to process");
     }
 
     let metrics2 = engine2.metrics();
@@ -146,8 +139,8 @@ async fn test_engine_checkpoint_restore_metrics() {
     assert_eq!(metrics2.output_events_emitted, 8);
 }
 
-#[tokio::test]
-async fn test_engine_checkpoint_serialization_roundtrip() {
+#[test]
+fn test_engine_checkpoint_serialization_roundtrip() {
     // Uses: checkpoint_serialization.vpl
     let program = load_vpl("checkpoint_serialization.vpl");
 
@@ -156,7 +149,7 @@ async fn test_engine_checkpoint_serialization_roundtrip() {
 
     for i in 0..3 {
         let event = Event::new("TestEvent").with_field("value", i * 10);
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
     }
 
     let checkpoint = engine.create_checkpoint();
@@ -172,8 +165,8 @@ async fn test_engine_checkpoint_serialization_roundtrip() {
     );
 }
 
-#[tokio::test]
-async fn test_engine_checkpoint_empty_state() {
+#[test]
+fn test_engine_checkpoint_empty_state() {
     // Uses: checkpoint_passthrough.vpl (but no events)
     let program = load_vpl("checkpoint_passthrough.vpl");
     let (mut engine, _rx) = create_engine();
@@ -185,12 +178,12 @@ async fn test_engine_checkpoint_empty_state() {
     assert_eq!(checkpoint.output_events_emitted, 0);
 
     // Restore empty checkpoint and verify engine works
-    let (mut engine2, mut rx2) = create_engine();
+    let (mut engine2, rx2) = create_engine();
     engine2.load(&program).expect("Failed to load program");
     engine2.restore_checkpoint(&checkpoint).unwrap();
 
     let event = Event::new("TestEvent").with_field("value", 42);
-    engine2.process(event).await.expect("Failed to process");
+    engine2.process(event).expect("Failed to process");
 
     let output = rx2.try_recv().expect("Should have emitted");
     assert_eq!(
@@ -202,66 +195,40 @@ async fn test_engine_checkpoint_empty_state() {
 // =============================================================================
 // Kill/Restart Persistence Tests
 //
-// These tests simulate the full persistence lifecycle:
+// These tests run what a host does to keep an engine's state:
 // 1. Start engine, load VPL from file, process events from .evt file
-// 2. Checkpoint to a StateStore (MemoryStore)
+// 2. Write the engine's checkpoint as bytes
 // 3. Drop the engine (simulating kill)
-// 4. Create a new engine, load checkpoint from store
+// 4. Create a new engine, read the checkpoint back from the bytes
 // 5. Restore state and verify continuity
 // =============================================================================
 
-/// Helper: wrap an EngineCheckpoint into a Checkpoint and persist via CheckpointManager
-fn persist_engine_checkpoint(manager: &mut CheckpointManager, engine_cp: EngineCheckpoint) {
-    let checkpoint = Checkpoint {
-        id: 0, // manager assigns the real ID
-        timestamp_ms: 0,
-        events_processed: engine_cp.events_processed,
-        window_states: HashMap::new(),
-        pattern_states: HashMap::new(),
-        metadata: HashMap::new(),
-        context_states: {
-            let mut m = HashMap::new();
-            m.insert("default".to_string(), engine_cp);
-            m
-        },
-    };
-    manager
-        .checkpoint(checkpoint)
-        .expect("Failed to persist checkpoint");
+/// The checkpoint as the bytes the host keeps, in the format the build writes.
+fn persist_engine_checkpoint(store: &mut Vec<u8>, engine_cp: EngineCheckpoint) {
+    *store = serialize(&engine_cp, CheckpointFormat::active()).expect("Failed to write checkpoint");
 }
 
-/// Helper: recover EngineCheckpoint from store via CheckpointManager
-fn recover_engine_checkpoint(manager: &CheckpointManager) -> EngineCheckpoint {
-    let cp = manager
-        .recover()
-        .expect("Failed to load checkpoint")
-        .expect("No checkpoint found in store");
-    cp.context_states
-        .get("default")
-        .cloned()
-        .expect("No 'default' context in checkpoint")
+/// The checkpoint the host kept.
+fn recover_engine_checkpoint(store: &[u8]) -> EngineCheckpoint {
+    deserialize(store).expect("Failed to read checkpoint")
 }
 
-#[tokio::test]
-async fn test_kill_restart_count_window_state_continuity() {
+#[test]
+fn test_kill_restart_count_window_state_continuity() {
     // Uses: checkpoint_count_window.vpl + phase1/phase2 event files
     let program = load_vpl("checkpoint_count_window.vpl");
 
-    let store = Arc::new(MemoryStore::new());
-    let config = CheckpointConfig::default();
-    let mut manager =
-        CheckpointManager::new(store.clone(), config).expect("Failed to create manager");
+    let mut store = Vec::new();
 
     // --- Phase 1: Process 3 events from file, then "kill" ---
     {
-        let (mut engine, mut rx) = create_engine();
+        let (mut engine, rx) = create_engine();
         engine.load(&program).expect("Failed to load");
 
         let phase1_events = load_events("checkpoint_count_window_phase1.evt");
         for timed in &phase1_events {
             engine
                 .process(timed.event.clone())
-                .await
                 .expect("Failed to process");
         }
 
@@ -274,17 +241,17 @@ async fn test_kill_restart_count_window_state_continuity() {
         // Checkpoint and persist
         let engine_cp = engine.create_checkpoint();
         assert_eq!(engine_cp.events_processed, 3);
-        persist_engine_checkpoint(&mut manager, engine_cp);
+        persist_engine_checkpoint(&mut store, engine_cp);
 
         // Engine is dropped here (simulating kill)
     }
 
     // --- Phase 2: Restart from checkpoint, continue processing ---
     {
-        let engine_cp = recover_engine_checkpoint(&manager);
+        let engine_cp = recover_engine_checkpoint(&store);
         assert_eq!(engine_cp.events_processed, 3);
 
-        let (mut engine, mut rx) = create_engine();
+        let (mut engine, rx) = create_engine();
         engine.load(&program).expect("Failed to load");
         engine.restore_checkpoint(&engine_cp).unwrap();
 
@@ -293,7 +260,6 @@ async fn test_kill_restart_count_window_state_continuity() {
         for timed in &phase2_events {
             engine
                 .process(timed.event.clone())
-                .await
                 .expect("Failed to process");
         }
 
@@ -314,71 +280,18 @@ async fn test_kill_restart_count_window_state_continuity() {
     }
 }
 
-#[tokio::test]
-async fn test_kill_restart_multiple_checkpoints_latest_wins() {
-    // Uses: checkpoint_passthrough.vpl + checkpoint_passthrough.evt
-    let program = load_vpl("checkpoint_passthrough.vpl");
-    let events = load_events("checkpoint_passthrough.evt");
-
-    let store = Arc::new(MemoryStore::new());
-    let config = CheckpointConfig {
-        max_checkpoints: 3,
-        ..Default::default()
-    };
-    let mut manager =
-        CheckpointManager::new(store.clone(), config).expect("Failed to create manager");
-
-    // Checkpoint after 2 events
-    {
-        let (mut engine, _rx) = create_engine();
-        engine.load(&program).expect("Failed to load");
-
-        for timed in events.iter().take(2) {
-            engine
-                .process(timed.event.clone())
-                .await
-                .expect("Failed to process");
-        }
-        persist_engine_checkpoint(&mut manager, engine.create_checkpoint());
-    }
-
-    // Checkpoint after all 5 events (total 5 in second engine)
-    {
-        let (mut engine, _rx) = create_engine();
-        engine.load(&program).expect("Failed to load");
-
-        for timed in &events {
-            engine
-                .process(timed.event.clone())
-                .await
-                .expect("Failed to process");
-        }
-        persist_engine_checkpoint(&mut manager, engine.create_checkpoint());
-    }
-
-    // Recovery should return the latest checkpoint (5 events)
-    let recovered = recover_engine_checkpoint(&manager);
-    assert_eq!(
-        recovered.events_processed, 5,
-        "Latest checkpoint should have 5 events processed"
-    );
-}
-
-#[tokio::test]
-async fn test_kill_restart_session_window_state() {
+#[test]
+fn test_kill_restart_session_window_state() {
     // Uses: checkpoint_session_window.vpl + phase1/phase2 event files
     let program = load_vpl("checkpoint_session_window.vpl");
 
-    let store = Arc::new(MemoryStore::new());
-    let config = CheckpointConfig::default();
-    let mut manager =
-        CheckpointManager::new(store.clone(), config).expect("Failed to create manager");
+    let mut store = Vec::new();
 
     let base_time = chrono::Utc::now();
 
     // --- Phase 1: Start a session with 3 events, then kill ---
     {
-        let (mut engine, mut rx) = create_engine();
+        let (mut engine, rx) = create_engine();
         engine.load(&program).expect("Failed to load");
 
         // Use phase1 timestamps but apply relative to base_time
@@ -386,20 +299,20 @@ async fn test_kill_restart_session_window_state() {
             let event = Event::new("SensorEvent")
                 .with_field("value", 100)
                 .with_timestamp(base_time + chrono::Duration::seconds(i));
-            engine.process(event).await.expect("Failed to process");
+            engine.process(event).expect("Failed to process");
         }
 
         // Session still open (no gap exceeded)
         assert!(rx.try_recv().is_err(), "Session should still be open");
 
-        persist_engine_checkpoint(&mut manager, engine.create_checkpoint());
+        persist_engine_checkpoint(&mut store, engine.create_checkpoint());
     }
 
     // --- Phase 2: Restart, close the session with a gap ---
     {
-        let engine_cp = recover_engine_checkpoint(&manager);
+        let engine_cp = recover_engine_checkpoint(&store);
 
-        let (mut engine, mut rx) = create_engine();
+        let (mut engine, rx) = create_engine();
         engine.load(&program).expect("Failed to load");
         engine.restore_checkpoint(&engine_cp).unwrap();
 
@@ -407,7 +320,7 @@ async fn test_kill_restart_session_window_state() {
         let event = Event::new("SensorEvent")
             .with_field("value", 999)
             .with_timestamp(base_time + chrono::Duration::seconds(9));
-        engine.process(event).await.expect("Failed to process");
+        engine.process(event).expect("Failed to process");
 
         // The session with the 3 restored events should have closed
         let output = rx.try_recv().expect("Session should have closed after gap");
@@ -424,15 +337,12 @@ async fn test_kill_restart_session_window_state() {
     }
 }
 
-#[tokio::test]
-async fn test_kill_restart_variables_preserved() {
+#[test]
+fn test_kill_restart_variables_preserved() {
     // Uses: checkpoint_variables.vpl
     let program = load_vpl("checkpoint_variables.vpl");
 
-    let store = Arc::new(MemoryStore::new());
-    let config = CheckpointConfig::default();
-    let mut manager =
-        CheckpointManager::new(store.clone(), config).expect("Failed to create manager");
+    let mut store = Vec::new();
 
     // Phase 1: Load program with variable, checkpoint
     {
@@ -444,15 +354,14 @@ async fn test_kill_restart_variables_preserved() {
 
         engine
             .process(Event::new("TestEvent").with_field("value", 1))
-            .await
             .expect("Failed to process");
 
-        persist_engine_checkpoint(&mut manager, engine.create_checkpoint());
+        persist_engine_checkpoint(&mut store, engine.create_checkpoint());
     }
 
     // Phase 2: Restore and verify variable is still there
     {
-        let engine_cp = recover_engine_checkpoint(&manager);
+        let engine_cp = recover_engine_checkpoint(&store);
 
         let (mut engine, _rx) = create_engine();
         engine.load(&program).expect("Failed to load");
@@ -468,53 +377,12 @@ async fn test_kill_restart_variables_preserved() {
     }
 }
 
-#[tokio::test]
-async fn test_kill_restart_checkpoint_pruning() {
-    // Uses: checkpoint_passthrough.vpl + checkpoint_passthrough.evt
-    let program = load_vpl("checkpoint_passthrough.vpl");
-    let events = load_events("checkpoint_passthrough.evt");
-
-    let store = Arc::new(MemoryStore::new());
-    let config = CheckpointConfig {
-        max_checkpoints: 2,
-        ..Default::default()
-    };
-    let mut manager =
-        CheckpointManager::new(store.clone(), config).expect("Failed to create manager");
-
-    // Create 4 checkpoints with increasing event counts
-    for batch in 0..4u64 {
-        let (mut engine, _rx) = create_engine();
-        engine.load(&program).expect("Failed to load");
-
-        let take_count = (batch + 1).min(events.len() as u64) as usize;
-        for timed in events.iter().take(take_count) {
-            engine
-                .process(timed.event.clone())
-                .await
-                .expect("Failed to process");
-        }
-        persist_engine_checkpoint(&mut manager, engine.create_checkpoint());
-    }
-
-    // Only 2 checkpoints should remain
-    let checkpoint_ids = store.list_checkpoints().expect("Failed to list");
-    assert_eq!(
-        checkpoint_ids.len(),
-        2,
-        "Should have pruned to 2 checkpoints, got {checkpoint_ids:?}"
-    );
-}
-
-#[tokio::test]
-async fn test_kill_restart_watermark_state_preserved() {
+#[test]
+fn test_kill_restart_watermark_state_preserved() {
     // Uses: watermark_basic.vpl + watermark_basic.evt
     let program = load_vpl("watermark_basic.vpl");
 
-    let store = Arc::new(MemoryStore::new());
-    let config = CheckpointConfig::default();
-    let mut manager =
-        CheckpointManager::new(store.clone(), config).expect("Failed to create manager");
+    let mut store = Vec::new();
 
     let base_time = chrono::Utc::now();
 
@@ -527,7 +395,7 @@ async fn test_kill_restart_watermark_state_preserved() {
             let event = Event::new("SensorEvent")
                 .with_field("value", i)
                 .with_timestamp(base_time + chrono::Duration::seconds(i));
-            engine.process(event).await.expect("Failed to process");
+            engine.process(event).expect("Failed to process");
         }
 
         let engine_cp = engine.create_checkpoint();
@@ -535,15 +403,15 @@ async fn test_kill_restart_watermark_state_preserved() {
             engine_cp.watermark_state.is_some(),
             "Watermark state should be present in checkpoint"
         );
-        persist_engine_checkpoint(&mut manager, engine_cp);
+        persist_engine_checkpoint(&mut store, engine_cp);
     }
 
     // Phase 2: Restore and verify watermark state
     {
-        let engine_cp = recover_engine_checkpoint(&manager);
+        let engine_cp = recover_engine_checkpoint(&store);
         assert!(
             engine_cp.watermark_state.is_some(),
-            "Watermark state should survive store round-trip"
+            "Watermark state should survive the round trip"
         );
 
         let (mut engine, _rx) = create_engine();
@@ -556,16 +424,15 @@ async fn test_kill_restart_watermark_state_preserved() {
             .with_timestamp(base_time + chrono::Duration::seconds(10));
         engine
             .process(event)
-            .await
             .expect("Should process after watermark restore");
     }
 }
 
 /// Test that created checkpoints carry the current schema version.
-#[tokio::test]
-async fn test_checkpoint_has_current_version() {
+#[test]
+fn test_checkpoint_has_current_version() {
     let program = load_vpl("checkpoint_variables.vpl");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
@@ -574,10 +441,10 @@ async fn test_checkpoint_has_current_version() {
 }
 
 /// Test that restoring a checkpoint with a future version is rejected.
-#[tokio::test]
-async fn test_reject_future_checkpoint_version() {
+#[test]
+fn test_reject_future_checkpoint_version() {
     let program = load_vpl("checkpoint_variables.vpl");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
@@ -594,10 +461,10 @@ async fn test_reject_future_checkpoint_version() {
 }
 
 /// Test that validate_and_migrate succeeds for current version.
-#[tokio::test]
-async fn test_validate_and_migrate_current_version() {
+#[test]
+fn test_validate_and_migrate_current_version() {
     let program = load_vpl("checkpoint_variables.vpl");
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
@@ -636,12 +503,11 @@ fn c1_ts(ms: i64) -> chrono::DateTime<chrono::Utc> {
     chrono::Utc.timestamp_millis_opt(ms).unwrap()
 }
 
-/// C1 fix, end-to-end: a `partition_by + tumbling window + sum` pipeline built
-/// with `plan_checkpointing(true)` snapshots its in-flight window state, and
-/// after a kill/restart the restored engine closes the window with the pre-crash
-/// events included in the aggregate.
-#[tokio::test]
-async fn checkpoint_planned_partition_window_survives_restart() {
+/// C1 fix, end-to-end: a `partition_by + tumbling window + sum` pipeline
+/// snapshots its in-flight window state, and after a kill/restart the restored
+/// engine closes the window with the pre-crash events included in the aggregate.
+#[test]
+fn checkpoint_planned_partition_window_survives_restart() {
     let code = r"
         event Reading:
             device_id: str
@@ -656,11 +522,8 @@ async fn checkpoint_planned_partition_window_survives_restart() {
     let program = parse(code).expect("parse");
 
     // --- Phase 1: fill a partial window on engine1, then checkpoint ---------
-    let (tx1, _rx1) = mpsc::channel::<Event>(1000);
-    let mut engine1 = Engine::builder()
-        .output(tx1)
-        .plan_checkpointing(true)
-        .build();
+    let (tx1, _rx1) = mpsc::channel::<Event>();
+    let mut engine1 = Engine::new(tx1);
     engine1.load(&program).expect("load");
 
     // Window opens at t=100ms → [100ms, 1100ms). Three events land inside it;
@@ -673,7 +536,6 @@ async fn checkpoint_planned_partition_window_survives_restart() {
                     .with_field("device_id", "d1")
                     .with_field("temperature", temp),
             )
-            .await
             .expect("process");
     }
 
@@ -681,7 +543,7 @@ async fn checkpoint_planned_partition_window_survives_restart() {
     let wcp = cp
         .window_states
         .get("DeviceAgg")
-        .expect("plan_checkpointing must snapshot the window op's state");
+        .expect("the checkpoint must hold the window op's state");
     let part = wcp
         .partitions
         .get("d1")
@@ -694,11 +556,8 @@ async fn checkpoint_planned_partition_window_survives_restart() {
     );
 
     // --- Phase 2: kill engine1, restore into a fresh engine2, finish window --
-    let (tx2, mut rx2) = mpsc::channel::<Event>(1000);
-    let mut engine2 = Engine::builder()
-        .output(tx2)
-        .plan_checkpointing(true)
-        .build();
+    let (tx2, rx2) = mpsc::channel::<Event>();
+    let mut engine2 = Engine::new(tx2);
     engine2.load(&program).expect("load");
     engine2.restore_checkpoint(&cp).expect("restore");
 
@@ -711,7 +570,6 @@ async fn checkpoint_planned_partition_window_survives_restart() {
                 .with_field("device_id", "d1")
                 .with_field("temperature", 99.0_f64),
         )
-        .await
         .expect("process");
 
     let out = rx2
@@ -725,10 +583,10 @@ async fn checkpoint_planned_partition_window_survives_restart() {
     );
 }
 
-/// Without `plan_checkpointing`, in a build with `arrow` or without, the
-/// window's in-flight events are in the checkpoint.
-#[tokio::test]
-async fn a_partitioned_window_is_checkpointed_in_every_build() {
+/// In a build with `arrow` or without, the window's in-flight events are in
+/// the checkpoint.
+#[test]
+fn a_partitioned_window_is_checkpointed_in_every_build() {
     let code = r"
         event Reading:
             device_id: str
@@ -742,7 +600,7 @@ async fn a_partitioned_window_is_checkpointed_in_every_build() {
     ";
     let program = parse(code).expect("parse");
 
-    let (tx, _rx) = mpsc::channel::<Event>(1000);
+    let (tx, _rx) = mpsc::channel::<Event>();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
 
@@ -754,7 +612,6 @@ async fn a_partitioned_window_is_checkpointed_in_every_build() {
                     .with_field("device_id", "d1")
                     .with_field("temperature", temp),
             )
-            .await
             .expect("process");
     }
 
@@ -767,10 +624,10 @@ async fn a_partitioned_window_is_checkpointed_in_every_build() {
     assert_eq!(held, Some(3), "{:?}", cp.window_states.get("DeviceAgg"));
 }
 
-/// A variable that holds NaN, inf or -inf comes back from a checkpoint a
-/// store wrote, in a new engine.
-#[tokio::test]
-async fn a_variable_that_holds_a_float_that_is_not_finite_comes_back() {
+/// A variable that holds NaN, inf or -inf comes back from a checkpoint's
+/// bytes, in a new engine.
+#[test]
+fn a_variable_that_holds_a_float_that_is_not_finite_comes_back() {
     use varpulis_core::Value;
 
     let code = "
@@ -795,11 +652,9 @@ async fn a_variable_that_holds_a_float_that_is_not_finite_comes_back() {
         .set_variable("z", Value::Float(f64::NEG_INFINITY))
         .unwrap();
 
-    let mut manager =
-        CheckpointManager::new(Arc::new(MemoryStore::new()), CheckpointConfig::default())
-            .expect("manager");
-    persist_engine_checkpoint(&mut manager, engine.create_checkpoint());
-    let cp = recover_engine_checkpoint(&manager);
+    let mut store = Vec::new();
+    persist_engine_checkpoint(&mut store, engine.create_checkpoint());
+    let cp = recover_engine_checkpoint(&store);
 
     let (mut restored, _rx) = create_engine();
     restored.load(&program).expect("load");

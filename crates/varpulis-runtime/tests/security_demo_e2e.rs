@@ -1,19 +1,22 @@
 //! E2E tests for the security demo — ensures all VPL detection rules
 //! continue working as the engine evolves.
 
-use tokio::sync::mpsc;
+mod common;
+
+use std::sync::mpsc;
+
+use common::Engine;
 use varpulis_core::Value;
 use varpulis_parser::parse;
-use varpulis_runtime::engine::Engine;
 use varpulis_runtime::event::Event;
 use varpulis_runtime::event_file::EventFileParser;
 
 fn run_sync(code: &str, events: Vec<Event>) -> Vec<Event> {
     let program = parse(code).expect("parse");
-    let (tx, mut rx) = mpsc::channel(4096);
+    let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("load");
-    engine.process_batch_sync(events).unwrap();
+    engine.process_batch(events).unwrap();
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
         out.push(e);

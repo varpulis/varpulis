@@ -7,16 +7,13 @@
 //! that its events complete, a count window. Each of them gives what it
 //! gives fed alone the same events in the order the program gives them,
 //! and counts as many late (a join, what arrives behind its clock by more
-//! than its `lag:`): one event at a time or in batches, on both engines,
-//! with an idle grace, through sweeps of the wall clock, from a snapshot,
-//! after a rollback and across a reload.
+//! than its `lag:`): one event at a time or in batches, with an idle
+//! grace, from a snapshot and after a rollback.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Utc};
-use tokio::sync::mpsc;
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
 use varpulis_runtime::persistence::EngineCheckpoint;
 use varpulis_runtime::{Engine, Event, LossCounters};
@@ -48,72 +45,38 @@ fn shown(e: &Event) -> String {
     format!("{}@{ms} {}", e.event_type, fields.join(","))
 }
 
-fn load_async(src: &str) -> (Engine, mpsc::Receiver<Event>) {
-    let (tx, rx) = mpsc::channel(1 << 14);
-    let mut engine = Engine::new(tx);
-    engine.load(&varpulis_parser::parse(src).unwrap()).unwrap();
-    (engine, rx)
-}
-
-/// The synchronous engine with `src` loaded, or `None` when `src` holds a
-/// join, which runs on the asynchronous engine only.
-fn load_sync(src: &str) -> Option<Engine> {
-    if src.contains("join(") {
-        return None;
-    }
+fn load(src: &str) -> Engine {
     let mut engine = Engine::new_sync();
     engine.load(&varpulis_parser::parse(src).unwrap()).unwrap();
-    Some(engine)
-}
-
-fn drain(rx: &mut mpsc::Receiver<Event>, out: &mut Vec<Event>) {
-    while let Ok(e) = rx.try_recv() {
-        out.push(e);
-    }
+    engine
 }
 
 /// A way to feed the input and close the windows.
 #[derive(Clone, Copy, Debug)]
 enum Path {
-    /// The asynchronous engine, one event at a time.
+    /// One event at a time.
     Each,
-    /// The asynchronous engine, in batches of this many.
-    AsyncBatches(usize),
-    /// The asynchronous engine, every event in one batch of shared events.
-    SharedBatch,
-    /// The synchronous engine, in batches of this many.
+    /// In batches of this many.
     Batches(usize),
-    /// The synchronous engine with an idle grace of a second, one event at
-    /// a time; then an hour of silence.
+    /// With an idle grace of a second, one event at a time; then an hour of
+    /// silence.
     Idle,
-    /// The asynchronous engine, one event at a time, each followed by a
-    /// sweep of the wall clock.
-    Swept,
-    /// The asynchronous engine, one event at a time, snapshotted after each
-    /// and restored into an engine just loaded.
+    /// One event at a time, snapshotted after each and restored into an
+    /// engine just loaded.
     Restored,
-    /// The asynchronous engine, one event at a time, snapshotted after
-    /// each; it goes on to the end of the input, and the snapshot is
-    /// restored into it. What it gave and counted in between is set aside.
+    /// One event at a time, snapshotted after each; it goes on to the end of
+    /// the input, and the snapshot is restored into it. What it gave and
+    /// counted in between is set aside.
     RolledBack,
-    /// The asynchronous engine, one event at a time, the program reloaded
-    /// after each.
-    Reloaded,
 }
 
-const PATHS: [Path; 12] = [
+const PATHS: [Path; 6] = [
     Path::Each,
-    Path::AsyncBatches(2),
-    Path::AsyncBatches(usize::MAX),
-    Path::SharedBatch,
-    Path::Batches(1),
     Path::Batches(2),
     Path::Batches(usize::MAX),
     Path::Idle,
-    Path::Swept,
     Path::Restored,
     Path::RolledBack,
-    Path::Reloaded,
 ];
 
 /// The snapshot of `engine`, through its bytes.
@@ -123,107 +86,61 @@ fn snapshot(engine: &Engine) -> EngineCheckpoint {
 }
 
 /// `src` over `input` by `path`, then the end of the input: what it gave
-/// and what it lost, or `None` when `path` does not run `src`.
-async fn run(src: &str, input: &[Event], path: Path) -> Option<(Vec<Event>, LossCounters)> {
+/// and what it lost.
+fn run(src: &str, input: &[Event], path: Path) -> (Vec<Event>, LossCounters) {
+    let mut engine = load(src);
     let mut out: Vec<Event> = Vec::new();
-    match path {
-        Path::Batches(size) => {
-            let mut engine = load_sync(src)?;
-            for chunk in input.chunks(size.min(input.len()).max(1)) {
-                out.extend(engine.process_batch_sync_collect(chunk.to_vec()).unwrap());
+    let mut lost = LossCounters::default();
+    let mut set_aside = LossCounters::default();
+    let size = match path {
+        Path::Batches(size) => size.min(input.len()).max(1),
+        _ => 1,
+    };
+    if matches!(path, Path::Idle) {
+        engine.set_idle_grace(Some(StdDuration::from_secs(1)));
+    }
+    for (i, batch) in input.chunks(size).enumerate() {
+        out.extend(engine.process_batch_sync_collect(batch.to_vec()).unwrap());
+        let later = &input[input.len().min((i + 1) * size)..];
+        if later.is_empty() {
+            break;
+        }
+        match path {
+            Path::Restored => {
+                let snapshot = snapshot(&engine);
+                lost = lost.zip_with(engine.loss_counters(), u64::saturating_add);
+                engine = load(src);
+                engine.restore_checkpoint(&snapshot).unwrap();
             }
-            engine.flush_end_of_input_sync().unwrap();
-            out.extend(engine.take_collected_outputs());
-            Some((out, engine.loss_counters()))
-        }
-        Path::Idle => {
-            let mut engine = load_sync(src)?;
-            engine.set_idle_grace(Some(StdDuration::from_secs(1)));
-            for event in input {
-                out.extend(
-                    engine
-                        .process_batch_sync_collect(vec![event.clone()])
-                        .unwrap(),
-                );
-            }
-            engine
-                .tick_sync_at(Instant::now() + StdDuration::from_hours(1))
-                .unwrap();
-            out.extend(engine.take_collected_outputs());
-            engine.flush_end_of_input_sync().unwrap();
-            out.extend(engine.take_collected_outputs());
-            Some((out, engine.loss_counters()))
-        }
-        Path::AsyncBatches(size) => {
-            let (mut engine, mut rx) = load_async(src);
-            for chunk in input.chunks(size.min(input.len()).max(1)) {
-                engine.process_batch(chunk.to_vec()).await.unwrap();
-                drain(&mut rx, &mut out);
-            }
-            engine.flush_end_of_input().await.unwrap();
-            drain(&mut rx, &mut out);
-            Some((out, engine.loss_counters()))
-        }
-        Path::SharedBatch => {
-            let (mut engine, mut rx) = load_async(src);
-            let shared = input.iter().cloned().map(Arc::new).collect();
-            engine.process_batch_shared(shared).await.unwrap();
-            engine.flush_end_of_input().await.unwrap();
-            drain(&mut rx, &mut out);
-            Some((out, engine.loss_counters()))
-        }
-        Path::Each | Path::Swept | Path::Restored | Path::RolledBack | Path::Reloaded => {
-            let (mut engine, mut rx) = load_async(src);
-            let mut lost = LossCounters::default();
-            let mut set_aside = LossCounters::default();
-            for (i, event) in input.iter().enumerate() {
-                engine.process(event.clone()).await.unwrap();
-                drain(&mut rx, &mut out);
-                if i + 1 == input.len() {
-                    break;
+            Path::RolledBack => {
+                let snapshot = snapshot(&engine);
+                let at_snapshot = engine.loss_counters();
+                for event in later {
+                    engine.process_batch_sync(vec![event.clone()]).unwrap();
                 }
-                match path {
-                    Path::Swept => {
-                        engine.flush_expired_sessions().await.unwrap();
-                        drain(&mut rx, &mut out);
-                    }
-                    Path::Restored => {
-                        let snapshot = snapshot(&engine);
-                        lost = lost.zip_with(engine.loss_counters(), u64::saturating_add);
-                        (engine, rx) = load_async(src);
-                        engine.restore_checkpoint(&snapshot).unwrap();
-                    }
-                    Path::RolledBack => {
-                        let snapshot = snapshot(&engine);
-                        let at_snapshot = engine.loss_counters();
-                        for later in &input[i + 1..] {
-                            engine.process(later.clone()).await.unwrap();
-                        }
-                        engine.flush_end_of_input().await.unwrap();
-                        drain(&mut rx, &mut Vec::new());
-                        engine.restore_checkpoint(&snapshot).unwrap();
-                        let since = engine
-                            .loss_counters()
-                            .zip_with(at_snapshot, u64::saturating_sub);
-                        set_aside = set_aside.zip_with(since, u64::saturating_add);
-                    }
-                    Path::Reloaded => {
-                        let report = engine
-                            .reload(&varpulis_parser::parse(src).unwrap())
-                            .unwrap();
-                        assert!(report.state_reset.is_empty(), "{report:?}");
-                    }
-                    _ => {}
-                }
+                engine.flush_end_of_input_sync().unwrap();
+                engine.take_collected_outputs();
+                engine.restore_checkpoint(&snapshot).unwrap();
+                let since = engine
+                    .loss_counters()
+                    .zip_with(at_snapshot, u64::saturating_sub);
+                set_aside = set_aside.zip_with(since, u64::saturating_add);
             }
-            engine.flush_end_of_input().await.unwrap();
-            drain(&mut rx, &mut out);
-            let lost = lost
-                .zip_with(engine.loss_counters(), u64::saturating_add)
-                .zip_with(set_aside, u64::saturating_sub);
-            Some((out, lost))
+            Path::Each | Path::Batches(_) | Path::Idle => {}
         }
     }
+    if matches!(path, Path::Idle) {
+        engine
+            .tick_sync_at(Instant::now() + StdDuration::from_hours(1))
+            .unwrap();
+        out.extend(engine.take_collected_outputs());
+    }
+    engine.flush_end_of_input_sync().unwrap();
+    out.extend(engine.take_collected_outputs());
+    let lost = lost
+        .zip_with(engine.loss_counters(), u64::saturating_add)
+        .zip_with(set_aside, u64::saturating_sub);
+    (out, lost)
 }
 
 /// The results of each of `streams` that gave any, each sorted.
@@ -494,31 +411,29 @@ fn program(holder: &str, reader: &str, emit_as: bool) -> (String, String, &'stat
 
 // ------------------------------------------------------ the oracle
 
-/// What `src` gave of `ty` after each input event, one at a time on the
-/// asynchronous engine, and at the end of the input.
-async fn given_by_input(src: &str, ty: &str, input: &[Event]) -> (Vec<Vec<Event>>, Vec<Event>) {
+/// What `src` gave of `ty` after each input event, one at a time, and at
+/// the end of the input.
+fn given_by_input(src: &str, ty: &str, input: &[Event]) -> (Vec<Vec<Event>>, Vec<Event>) {
     let of_type = |out: Vec<Event>| -> Vec<Event> {
         out.into_iter().filter(|e| &*e.event_type == ty).collect()
     };
-    let (mut engine, mut rx) = load_async(src);
+    let mut engine = load(src);
     let mut per = Vec::new();
     for event in input {
-        engine.process(event.clone()).await.unwrap();
-        let mut out = Vec::new();
-        drain(&mut rx, &mut out);
+        let out = engine
+            .process_batch_sync_collect(vec![event.clone()])
+            .unwrap();
         per.push(of_type(out));
     }
-    engine.flush_end_of_input().await.unwrap();
-    let mut out = Vec::new();
-    drain(&mut rx, &mut out);
-    (per, of_type(out))
+    engine.flush_end_of_input_sync().unwrap();
+    (per, of_type(engine.take_collected_outputs()))
 }
 
 /// The events the readers alone are fed: each `Y` of `input` at its place
 /// and each event `src` gave of `ty` right after the input event that made
 /// it, or in time order.
-async fn fed(src: &str, ty: &str, input: &[Event], time_order: bool) -> Vec<Event> {
-    let (per, at_end) = given_by_input(src, ty, input).await;
+fn fed(src: &str, ty: &str, input: &[Event], time_order: bool) -> Vec<Event> {
+    let (per, at_end) = given_by_input(src, ty, input);
     let mut fed = Vec::new();
     for (event, given) in input.iter().zip(per) {
         if &*event.event_type == "Y" {
@@ -539,7 +454,7 @@ async fn fed(src: &str, ty: &str, input: &[Event], time_order: bool) -> Vec<Even
 /// same idle grace on the path that has one, and as many events are late:
 /// none when `none_late`.
 #[allow(clippy::too_many_arguments)]
-async fn as_fed_alone(
+fn as_fed_alone(
     case: &str,
     src: &str,
     alone: &str,
@@ -549,20 +464,17 @@ async fn as_fed_alone(
     paths: &[Path],
     failures: &mut Vec<String>,
 ) {
-    let fed = fed(src, ty, input, false).await;
+    let fed = fed(src, ty, input, false);
     let mut want = BTreeMap::new();
     for path in [Path::Each, Path::Idle] {
-        if let Some((out, lost)) = run(alone, &fed, path).await {
-            want.insert(
-                matches!(path, Path::Idle),
-                (results(&out, names), lost.late_events),
-            );
-        }
+        let (out, lost) = run(alone, &fed, path);
+        want.insert(
+            matches!(path, Path::Idle),
+            (results(&out, names), lost.late_events),
+        );
     }
     for &path in paths {
-        let Some((out, lost)) = run(src, input, path).await else {
-            continue;
-        };
+        let (out, lost) = run(src, input, path);
         let got = (results(&out, names), lost.late_events);
         let want = &want[&matches!(path, Path::Idle)];
         if got != *want || (none_late && want.1 != 0) {
@@ -579,7 +491,7 @@ async fn as_fed_alone(
 /// from one to them, and a count window, each give what they give fed
 /// alone, and count as many late: on every path, over every input, in time
 /// order or not.
-async fn in_arrival_order_below(holder: usize) {
+fn in_arrival_order_below(holder: usize) {
     let holder = HOLDERS[holder].0;
     let mut failures = Vec::new();
     let mut cases = 0;
@@ -597,8 +509,7 @@ async fn in_arrival_order_below(holder: usize) {
                     (&input, false),
                     &PATHS,
                     &mut failures,
-                )
-                .await;
+                );
                 cases += 1;
             }
         }
@@ -607,37 +518,37 @@ async fn in_arrival_order_below(holder: usize) {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-#[tokio::test]
-async fn the_streams_in_arrival_order_lose_nothing_below_a_count_window() {
-    in_arrival_order_below(0).await;
+#[test]
+fn the_streams_in_arrival_order_lose_nothing_below_a_count_window() {
+    in_arrival_order_below(0);
 }
 
-#[tokio::test]
-async fn the_streams_in_arrival_order_lose_nothing_below_a_count_window_of_every_event() {
-    in_arrival_order_below(1).await;
+#[test]
+fn the_streams_in_arrival_order_lose_nothing_below_a_count_window_of_every_event() {
+    in_arrival_order_below(1);
 }
 
-#[tokio::test]
-async fn the_streams_in_arrival_order_lose_nothing_below_a_sliding_count_window() {
-    in_arrival_order_below(2).await;
+#[test]
+fn the_streams_in_arrival_order_lose_nothing_below_a_sliding_count_window() {
+    in_arrival_order_below(2);
 }
 
-#[tokio::test]
-async fn the_streams_in_arrival_order_lose_nothing_below_a_count_window_by_key() {
-    in_arrival_order_below(3).await;
+#[test]
+fn the_streams_in_arrival_order_lose_nothing_below_a_count_window_by_key() {
+    in_arrival_order_below(3);
 }
 
-#[tokio::test]
-async fn the_streams_in_arrival_order_lose_nothing_below_a_sliding_count_window_by_key() {
-    in_arrival_order_below(4).await;
+#[test]
+fn the_streams_in_arrival_order_lose_nothing_below_a_sliding_count_window_by_key() {
+    in_arrival_order_below(4);
 }
 
 /// Below the same count window with an `.aggregate()` after it, every
 /// stream above gives what it gives fed alone, and nothing is late, over
 /// the inputs in time order: each result is one event, at the time of the
 /// event that filled the window.
-#[tokio::test]
-async fn every_stream_loses_nothing_below_a_count_window_with_an_aggregate() {
+#[test]
+fn every_stream_loses_nothing_below_a_count_window_with_an_aggregate() {
     let mut failures = Vec::new();
     for emit_as in [false, true] {
         for (name, reader) in IN_ARRIVAL_ORDER.into_iter().chain(ON_THE_CLOCK) {
@@ -658,8 +569,7 @@ async fn every_stream_loses_nothing_below_a_count_window_with_an_aggregate() {
                         (&input, in_order),
                         &PATHS,
                         &mut failures,
-                    )
-                    .await;
+                    );
                 }
             }
         }
@@ -674,8 +584,8 @@ async fn every_stream_loses_nothing_below_a_count_window_with_an_aggregate() {
 /// them, and counts as many late. Each of the four windows of one is read
 /// by each of the nine streams, by name or by `.emit as` and over one of
 /// the two inputs in time order, in turn.
-#[tokio::test]
-async fn every_stream_on_the_clock_loses_nothing_below_a_count_window_of_one_event() {
+#[test]
+fn every_stream_on_the_clock_loses_nothing_below_a_count_window_of_one_event() {
     let mut failures = Vec::new();
     let mut cases = 0;
     let inputs: Vec<_> = inputs()
@@ -688,14 +598,10 @@ async fn every_stream_on_the_clock_loses_nothing_below_a_count_window_of_one_eve
             let emit_as = name == "WL" || (f + r) % 2 == 0;
             let (src, alone, ty) = program(holder, reader, emit_as);
             let (input_name, input, _) = &inputs[(f + r / 2) % inputs.len()];
-            let fed = fed(&src, ty, input, false).await;
+            let fed = fed(&src, ty, input, false);
             for path in PATHS {
-                let Some((out, lost)) = run(&src, input, path).await else {
-                    continue;
-                };
-                let Some((out_alone, lost_alone)) = run(&alone, &fed, path).await else {
-                    continue;
-                };
+                let (out, lost) = run(&src, input, path);
+                let (out_alone, lost_alone) = run(&alone, &fed, path);
                 let got = (results(&out, &[name]), lost.late_events);
                 let want = (results(&out_alone, &[name]), lost_alone.late_events);
                 if got != want {
@@ -963,8 +869,8 @@ fn generated(seed: u64) -> Case {
 /// that closes on the clock as the input made it, and each path gives what
 /// one event at a time gives. `VARPULIS_CASES` sets how many programs, and
 /// `VARPULIS_SEED` the seed of the first.
-#[tokio::test]
-async fn every_program_is_refused_or_loses_nothing() {
+#[test]
+fn every_program_is_refused_or_loses_nothing() {
     let cases: u64 = std::env::var("VARPULIS_CASES")
         .ok()
         .and_then(|n| n.parse().ok())
@@ -973,16 +879,6 @@ async fn every_program_is_refused_or_loses_nothing() {
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
-    let paths = [
-        Path::Each,
-        Path::AsyncBatches(usize::MAX),
-        Path::Batches(1),
-        Path::Batches(2),
-        Path::Idle,
-        Path::Restored,
-        Path::RolledBack,
-        Path::Reloaded,
-    ];
     let mut failures = Vec::new();
     let (mut refused, mut read, mut below) = (0, 0, 0);
     for seed in first..first + cases {
@@ -1022,27 +918,22 @@ async fn every_program_is_refused_or_loses_nothing() {
                 if streams.is_empty() {
                     continue;
                 }
-                let fed = fed(&case.src, &case.ty, &case.input, time_order).await;
-                let Some((out, lost)) = run(alone, &fed, path).await else {
-                    continue;
-                };
+                let fed = fed(&case.src, &case.ty, &case.input, time_order);
+                let (out, lost) = run(alone, &fed, path);
                 let by = results(&out, &names);
                 for name in streams {
                     want.insert((idle, *name), by.get(*name).cloned());
                 }
                 *late.entry(idle).or_insert(0) += lost.late_events;
             }
-            if let Some((out, lost)) = run(&case.src, &case.input, path).await {
-                mine.insert(idle, (results(&out, &names), lost.late_events));
-            }
+            let (out, lost) = run(&case.src, &case.input, path);
+            mine.insert(idle, (results(&out, &names), lost.late_events));
         }
         if want.values().any(Option::is_some) {
             read += 1;
         }
-        for path in paths {
-            let Some((out, lost)) = run(&case.src, &case.input, path).await else {
-                continue;
-            };
+        for path in PATHS {
+            let (out, lost) = run(&case.src, &case.input, path);
             let idle = matches!(path, Path::Idle);
             let by = results(&out, &names);
             let wrong: Vec<&&str> = names

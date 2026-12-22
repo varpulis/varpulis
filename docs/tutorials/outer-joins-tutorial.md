@@ -2,14 +2,11 @@
 
 This tutorial teaches you to use LEFT, RIGHT, and FULL outer joins in VPL for stream processing. You'll start with an inner join recap, then build progressively through each outer join type, null handling, and a reconciliation example.
 
-> **Joins run on the asynchronous engine only**, `varpulis-runtime`'s
-> `Engine`. The synchronous path, which `Program`, `varpulis check`,
-> `varpulis simulate` and a Vejas detect unit use, refuses a join when it
-> loads the program (E105). No shipped command runs the asynchronous path since the
-> platform was retired ([ADR-008](../adr/008-engine-only-platform-retired.md)).
-> The outputs below are the asynchronous engine's, for the events listed. To
-> correlate two event types on the synchronous path, use a sequence, or an
-> absence as in Part 5.
+> **`Program` refuses a join when it loads (E105)**, and with it
+> `varpulis check`, `varpulis simulate`, a Vejas detect unit and the browser
+> build. `varpulis-runtime`'s own `Engine` runs joins: the outputs below are
+> what it gives for the events listed. To correlate two event types in a
+> program, use a sequence, or an absence as in Part 5.
 
 ## Prerequisites
 

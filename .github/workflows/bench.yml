@@ -55,7 +55,7 @@ jobs:
           cargo bench -p varpulis-runtime \
             --bench pattern_benchmark \
             --bench kleene_benchmark \
-            --bench context_benchmark \
+            --bench dispatch_benchmark \
             --bench pst_forecast_benchmark \
             --bench hamlet_zdd_benchmark \
             -- --warm-up-time 1 --measurement-time 2 --sample-size 20 \

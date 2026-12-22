@@ -13,26 +13,51 @@ categories = ["science", "development-tools", "data-structures"]
 # Deliberate breaks against the 0.11.0 baseline. Every lint below is correct;
 # they are allowed only because the break is intended for the next minor.
 #
-#   enum_variant_added / enum_marked_non_exhaustive
-#       `EngineError` gained a `Fenced` variant and was marked
-#       `#[non_exhaustive]` in the same commit, so that this is the last time
-#       adding an engine failure mode is a breaking change.
+#   enum_marked_non_exhaustive
+#       `EngineError` was marked `#[non_exhaustive]`, so that adding an engine
+#       failure mode is not a breaking change again.
 #
 #   feature_missing
-#       The optional `rayon` dependency, and so the implicit `rayon` feature,
-#       went with `.concurrent()`. Both existed solely for that operator, and
-#       that operator processed nothing — a downstream crate enabling `rayon`
-#       was paying for a thread pool that never received work. Keeping the
-#       feature as an empty stub would preserve the name and the no-op, which
-#       is the thing this change exists to remove.
+#       The platform is retired (ADR-008) and the crate has one engine, the
+#       synchronous one. The features `async-runtime`, `persistence`,
+#       `s3-state`, `checkpoint-compression` and `encryption` went with the
+#       asynchronous one, and so did the implicit features of the optional
+#       dependencies behind them. That of `rayon` went with `.concurrent()`.
 #
-#   module_missing / struct_missing / enum_missing
-#       The platform is retired (ADR-008). `interactive` — the session
-#       protocol of the removed CLI's streaming shell — is gone with its
-#       types, and so are the two Kafka sink adapters, which existed to wrap
-#       a connector crate that no longer ships here. Nothing outside the
-#       retired platform used them: the engine's consumers compile against
-#       `varpulis-engine`, which re-exports none of it.
+#   module_missing / function_missing
+#       `backpressure`, `context`, `health`, `interactive`, `metrics`,
+#       `simulator`, `sink`, `stream`, `tenant`, `testing`, `timer` and
+#       `worker_pool`, with their functions.
+#
+#   struct_missing / enum_missing
+#       The types of those modules, the Kafka sink adapters, `EngineBuilder`,
+#       `ReloadReport`, `EventFilePlayer`, and in `persistence` the stores,
+#       the managers of checkpoints and what these held.
+#
+#   trait_missing
+#       `StateStore`, `HealthReporter` and `SourceCommitCoordinator`: what a
+#       store, a health probe and the source of a broker implement.
+#
+#   pub_module_level_const_missing
+#       In `persistence`, the names of the environment variables that gave
+#       the encrypted store its key.
+#
+#   enum_variant_missing
+#       `StoreError::IoError`, `NotFound` and `NotInitialized`, which only a
+#       store gave, and `EngineError::Sink` and `Enrichment`, which a sink
+#       and a lookup gave. `EngineError::Fenced`, which only a cluster gave,
+#       came after 0.11.0 and is missing against `main` alone.
+#
+#   inherent_method_missing
+#       The asynchronous calls of `Engine` (`process`, `process_batch`, the
+#       flushes without `_sync`), and those for reloads, sinks, sources,
+#       stores and contexts.
+#
+#       Nothing that ships calls what went. The `varpulis` command and Vejas
+#       run `varpulis-engine`, and the browser build runs this crate's
+#       `Engine`, each without the default features. Of what
+#       `varpulis-engine` shows its hosts, one thing went: the variant
+#       `EngineError::Fenced`.
 #
 #   struct_marked_non_exhaustive
 #       `LossCounters` gained `timer_periods_skipped` and was marked
@@ -58,13 +83,17 @@ categories = ["science", "development-tools", "data-structures"]
 # block must be deleted.
 [package.metadata.cargo-semver-checks.lints]
 constructible_struct_adds_field = "allow"
-enum_variant_added = "allow"
 enum_marked_non_exhaustive = "allow"
 struct_marked_non_exhaustive = "allow"
 feature_missing = "allow"
 module_missing = "allow"
+trait_missing = "allow"
 struct_missing = "allow"
 enum_missing = "allow"
+enum_variant_missing = "allow"
+pub_module_level_const_missing = "allow"
+function_missing = "allow"
+inherent_method_missing = "allow"
 
 [dependencies]
 varpulis-core = { version = "0.11.0", path = "../varpulis-core" }
@@ -74,7 +103,6 @@ varpulis-zdd = { version = "0.11.0", path = "../varpulis-zdd" }
 varpulis-pst = { version = "0.11.0", path = "../varpulis-pst" }
 varpulis-hamlet = { version = "0.11.0", path = "../varpulis-hamlet" }
 varpulis-simd = { version = "0.11.0", path = "../varpulis-simd" }
-varpulis-dead-letter = { version = "0.11.0", path = "../varpulis-dead-letter" }
 serde = { workspace = true }
 # `unbounded_depth`: a snapshot past serde_json's own limit of 128 levels
 # is read again with no limit, once the reader has checked its nesting
@@ -85,40 +113,15 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
 indexmap = { workspace = true }
-rand = { workspace = true }
 rustc-hash = { workspace = true }
 smallvec = "1.13"
 hashlink = "0.11"
-sha2 = { workspace = true }
-hex = { workspace = true }
 # Grows the stack on demand for nested user-function calls, so the call
 # depth limit is the same in every build and on every target.
 stacker = "0.1.25"
 
-# async-runtime: dependencies that require a tokio async runtime (not WASM-compatible)
-varpulis-connectors = { version = "0.11.0", path = "../varpulis-connectors", optional = true }
-varpulis-enrichment = { version = "0.11.0", path = "../varpulis-enrichment", optional = true }
-tokio = { workspace = true, optional = true }
-reqwest = { workspace = true, optional = true }
-prometheus = { workspace = true, optional = true }
-async-trait = { version = "0.1", optional = true }
-uuid = { version = "1", features = ["v4"], optional = true }
-core_affinity = { version = "0.8", optional = true }
-
 # ONNX Runtime — no stable 2.x exists (all versions are RC); pinned for reproducibility
 ort = { version = "=2.0.0-rc.12", features = ["load-dynamic"], optional = true }
-
-# State persistence
-rocksdb = { version = "0.24", optional = true }
-
-# S3 state store
-aws-config = { version = "1.8", optional = true }
-# `default-features = false` drops the SDK's `rustls` feature, which pulls in the
-# legacy hyper 0.14 / h2 0.3 client (RUSTSEC-2026-0258 has no fix on the h2 0.3
-# line). HTTPS still goes through `default-https-client` (hyper 1.x + rustls),
-# which is the client the SDK selects at runtime anyway.
-aws-sdk-s3 = { version = "1.128", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"], optional = true }
-zstd = { version = "0.13", optional = true }
 
 # Apache Arrow columnar processing
 arrow-array = { version = "58", optional = true, default-features = false }
@@ -128,17 +131,11 @@ arrow-schema = { version = "58", optional = true, default-features = false }
 # in bulk, the same way DataFusion's GroupedHashAggregateStream does.
 arrow-row = { version = "58", optional = true, default-features = false }
 
-# Encryption at rest
-aes-gcm = { version = "0.10", optional = true }
-argon2 = { version = "0.5", optional = true }
-
 # Binary serialization
 rmp-serde = { version = "1.3", optional = true }
 
 # WASM UDF support
 varpulis-wasm = { version = "0.11.0", path = "../varpulis-wasm", optional = true, features = ["smartmodule"] }
-
-# Event generation for interactive mode
 
 [features]
 # `arrow` is in default, so a build of this crate with its default features
@@ -146,33 +143,16 @@ varpulis-wasm = { version = "0.11.0", path = "../varpulis-wasm", optional = true
 # a899c966: the CLI, varpulis-engine and WASM turn the default features off.
 # WASM builds pass `--no-default-features --features wasm`; the `wasm`
 # feature set does not enable `arrow`.
-default = ["async-runtime", "arrow"]
-# Full async runtime with tokio, connectors, metrics, and all async infrastructure.
-# Disable this (use --no-default-features) for WASM or pure-sync builds.
-async-runtime = [
-    "tokio", "reqwest", "prometheus", "async-trait",
-    "uuid", "core_affinity",
-    "varpulis-connectors", "varpulis-enrichment",
-]
-# Pure synchronous engine for wasm32-unknown-unknown. No tokio, no connectors.
+default = ["arrow"]
+# The browser build (wasm32-unknown-unknown).
 wasm = []
-persistence = ["rocksdb"]
-s3-state = ["aws-config", "aws-sdk-s3", "async-runtime"]
-checkpoint-compression = ["zstd"]
 arrow = ["arrow-array", "arrow-schema", "arrow-row"]
 onnx = ["ort"]
 gpu = ["onnx"]
 binary-codec = ["rmp-serde"]
-encryption = ["aes-gcm", "argon2"]
 wasm-udf = ["varpulis-wasm"]
 
 [dev-dependencies]
-# `test-util` for `#[tokio::test(start_paused = true)]` in tests/timer_tests.rs:
-# the timer tests advance tokio's clock instead of sleeping. It used to arrive
-# through feature unification from a platform crate's dev-dependencies, which
-# is why it compiled on Linux and only Windows noticed when those crates went
-# (ADR-008). A crate declares the features its own tests need.
-tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread", "time"] }
 tempfile = "3"
 criterion = { version = "0.8", features = ["html_reports"] }
 proptest = "1.10"
@@ -180,11 +160,6 @@ insta = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 pprof = { version = "0.14", features = ["flamegraph"] }
-async-nats = "0.52"
-rumqttc = { package = "rumqttc-v4-next", version = "0.28" }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
-tokio-postgres = { version = "0.7" }
-uuid = { version = "1", features = ["v4"] }
 
 [[bench]]
 name = "pattern_benchmark"
@@ -200,10 +175,6 @@ harness = false
 
 [[bench]]
 name = "kleene_benchmark"
-harness = false
-
-[[bench]]
-name = "context_benchmark"
 harness = false
 
 [[bench]]

@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed (breaking): the asynchronous engine
+
+`varpulis-runtime` has one engine, the synchronous one that `varpulis-engine`,
+the `varpulis` command and the browser build run (ADR-008, #375). A host of
+`varpulis-engine` changes nothing, unless it names `EngineError::Fenced`, a
+variant that is gone. A user of the other crates changes this:
+
+- `Engine::new_sync()` builds an engine, in place of `Engine::new`,
+  `new_shared`, `new_with_optional_output`, `new_benchmark` and `builder`. It
+  has no output channel: `process_batch_sync_collect` returns what a batch
+  emits, and `take_collected_outputs` what the other calls emit.
+- `process_batch_sync` takes the events, in place of `process`,
+  `process_batch`, `process_shared` and `process_batch_shared`.
+  `flush_watermark_sync`, `flush_final_watermark_sync` and
+  `flush_end_of_input_sync` take the place of the same calls without `_sync`.
+- `Engine::load` and `Engine::load_with_source` refuse what `Program`
+  refuses, with the same codes: an `import` (E100), a `context` (E101), a
+  `timer()` that cannot fire as written (E102), an `.enrich()` (E103) and an
+  `.alert(webhook: ...)` (E104). They take a join, which `Program` refuses
+  (E105). `Engine::error_beside` says what else is wrong with a program that
+  holds one of these.
+- An idle grace closes the windows of an input that goes quiet
+  (`set_idle_grace`, then `tick_sync_at` from the host's own loop), in place
+  of `flush_expired_sessions` and `advance_external_watermark`.
+- A changed program goes into a new engine, in place of `reload`. The state of
+  an unchanged one goes on through `create_checkpoint` and
+  `restore_checkpoint`.
+- The host stores a checkpoint's bytes, which `codec::serialize` writes and
+  `codec::deserialize` reads: `StateStore`, its implementations, `Checkpoint`,
+  `CheckpointManager` and encryption at rest are gone. `StoreError` has two
+  variants, `SerializationError` and `IncompatibleVersion`.
+- The host opens the connections: it reads what `.from()` and `.to()` name
+  from `source_bindings` and `sink_bindings`, feeds the events, sends what
+  comes out, and does the lookups and the webhooks. There is no connector, no
+  sink and no dead-letter queue in the crates.
+- Gone with them: contexts, tenants, the worker pool, backpressure, the
+  Prometheus metrics, `health`, `simulator`, `stream`, `timer`, `testing` and
+  `EventFilePlayer`.
+- The features `async-runtime`, `persistence`, `s3-state`,
+  `checkpoint-compression` and `encryption` are gone, `arrow` is the one
+  feature on by default, and five crates are no longer published:
+  `varpulis-connector-api`, `varpulis-connector-http`, `varpulis-connectors`,
+  `varpulis-enrichment` and `varpulis-dead-letter`.
+
+The entries below that speak of a context, a tenant, a reload, a sink, the
+topic of a `.to()`, the key of an `.enrich()` or a sweep of the wall clock
+are about parts that went with it.
+
+### Added: a join runs on the synchronous engine
+
+- `varpulis-runtime`'s `Engine` runs a join in `process_batch_sync`: its
+  results, its snapshots, its clock and the end of the input as documented in
+  `docs/reference/joins.md`. `Program`, `varpulis check` and `simulate`, the
+  browser build and the editor go on refusing one at load (E105).
+
 ### Changed (breaking): `varpulis simulate` reads and reports as a host does
 
 `varpulis simulate` gives what a host gives with the same program and the
@@ -39,9 +94,8 @@ what it prints and the files it reads.
   line break or another control character in a text is written as its
   escape, `\n` or `\u{1b}`.
 - `varpulis check` and `varpulis simulate` create no file and read no
-  credentials profile. An engine that sends nothing (`Engine::new_sync`)
-  builds no sink, opens no dead letter queue and leaves a connector's
-  `profile:` to its host, with the `async-runtime` feature as without it.
+  credentials profile: the engine leaves a connector's `profile:` to its
+  host.
 - `.log()` and `.alert(message: ...)` go to the `tracing` target
   `varpulis_runtime::program` (`PROGRAM_LOG_TARGET`), with the message as
   the event's message and the stream and the data as fields. The warnings
@@ -648,16 +702,13 @@ evaluations it causes.
   drops it. An evaluation starts with the lesser of its own budget and what
   the input event has left. An input event is an event given to the engine,
   each event of a batch included, each window or session that time closes,
-  and the matches a pattern's absences complete at once; each session that
-  a sweep of the wall clock finds expired is one too.
-  On the asynchronous path the budget left goes with the input event across
-  each point where it waits: the future that handles it carries its meter
-  and lends it on each poll, so a handling dropped where it waits leaves the
-  thread's meter as it found it. The defaults are 128 000 000 steps and
-  256 MiB per input event (`EvalBudget::EVENT_DEFAULT`). Over the
-  repository's tests, examples and documented programs, the most one input
-  event took is 1 004 500 steps and 237 140 bytes of emitted events and of
-  the copies it held, their values included.
+  and the matches a pattern's absences complete at once; each session that a
+  sweep of the wall clock finds expired is one too. The defaults are
+  128 000 000 steps and 256 MiB per input event
+  (`EvalBudget::EVENT_DEFAULT`). Over the repository's tests, examples and
+  documented programs, the most one input event took is 1 004 500 steps and
+  237 140 bytes of emitted events and of the copies it held, their values
+  included.
 - An evaluation that goes past its budget, or past what its input event has
   left, is cut, as one whose calls nest too deep is: it has no value, the
   `.where()` and the `.select()` drop their event, a text `.log()` writes is
@@ -1083,15 +1134,14 @@ does not keep the state of a `.forecast()` (above).
 ### Changed (breaking): a window's result carries its window's last instant
 
 - The result of an `.aggregate()` over a time window carries the window's
-  last instant, the latest time an event of it can carry: for a window
-  from 9:00 to 9:05, 9:04:59.999999999, and for a session, its last event
-  plus the gap. It carries that time on every path that closes the
-  window: the clock, on the synchronous and the asynchronous paths, the
-  end of the input, and a sweep of the wall clock, which runs each session
-  it finds expired through the stream on its own, the earliest first. It
-  carries it whatever events reach the `.aggregate()`, through any filter
-  between the two, held to the latest time a date holds. A count window's
-  result carries the time of its last event.
+  last instant, the latest time an event of it can carry: for a window from
+  9:00 to 9:05, 9:04:59.999999999, and for a session, its last event plus
+  the gap. It carries that time on every path that closes the window: the
+  clock, the end of the input, and a sweep of the wall clock, which runs
+  each session it finds expired through the stream on its own, the earliest
+  first. It carries it whatever events reach the `.aggregate()`, through any
+  filter between the two, held to the latest time a date holds. A count
+  window's result carries the time of its last event.
 - The windows a clock closes together give their results by last instant,
   the earliest first, and by key when two end together, so the results of
   a partitioned window leave in time order.
@@ -1191,14 +1241,13 @@ does not keep the state of a `.forecast()` (above).
 
 ### Changed (breaking): a batch gives what its events give one at a time
 
-- A batch gives what its events give fed one at a time, on both engines
-  (`process_batch_sync`, `process_batch`, `process_batch_shared`) and in
-  the hosts that feed batches, such as `Program::feed_batch` and the WASM
-  build's `processBatch`. After each event, the windows and absences its
-  clocks close give their results, which reach the streams below and the
-  output before the next event of the batch runs. Each stream gives the
-  same results, at the same times and in the same order, and the same
-  counts.
+- A batch gives what its events give fed one at a time, in
+  `Engine::process_batch_sync` and in the hosts that feed batches, such as
+  `Program::feed_batch` and the WASM build's `processBatch`. After each
+  event, the windows and absences its clocks close give their results, which
+  reach the streams below and the output before the next event of the batch
+  runs. Each stream gives the same results, at the same times and in the
+  same order, and the same counts.
 - An event stamped before another of its batch is late once that one has
   closed its window, as fed one at a time. `.watermark(out_of_order: ...)`
   holds the windows for it.
@@ -1294,8 +1343,7 @@ does not keep the state of a `.forecast()` (above).
   it in that order too. What a stream sends through `.to()`, or does through
   `.process()`, with what it reads at the end happens as it reads, stream by
   stream, each in time order.
-- The same on both engines, fed one event at a time or in batches, and
-  after a restore.
+- The same fed one event at a time or in batches, and after a restore.
 
 ### Fixed: a snapshot of v0.11.0 restores the runs of its patterns
 
@@ -1412,15 +1460,15 @@ does not keep the state of a `.forecast()` (above).
 ### Changed (breaking): what a `.process()` gives carries the type its function emits
 
 - An event that an `emit X(...)` statement makes in a function a
-  `.process()` calls is an `X` event wherever it goes, on both engines,
-  fed one event at a time or in batches. The streams that read `X` get
-  it, the output and a `.to()` written after the `.process()` see `X`
-  under `event_type`, and `Program` gives it in an `Emit` whose `stream`
-  is the stream's name. The output of the WASM build names the stream
-  under `stream` and the type under `event_type`. It keeps that type until
-  an operator after the `.process()` builds other events: `.emit()`,
-  `.aggregate()` and `.forecast()` give events under the stream's name,
-  `.emit as T()` events of type `T`.
+  `.process()` calls is an `X` event wherever it goes, fed one event at a
+  time or in batches. The streams that read `X` get it, the output and a
+  `.to()` written after the `.process()` see `X` under `event_type`, and
+  `Program` gives it in an `Emit` whose `stream` is the stream's name. The
+  output of the WASM build names the stream under `stream` and the type
+  under `event_type`. It keeps that type until an operator after the
+  `.process()` builds other events: `.emit()`, `.aggregate()` and
+  `.forecast()` give events under the stream's name, `.emit as T()` events
+  of type `T`.
 - The load works out the types each stream's results carry: for a
   `.process()` stream, every type an `emit` may make in a function its
   call reaches, directly or through other functions. A stream that reads
@@ -1455,20 +1503,20 @@ does not keep the state of a `.forecast()` (above).
 - A stream may read a type a function emits without an `event`
   declaration for it (E033).
 
-### Fixed: in a sync host, a stream's results carry one type, read or not, and reach its `.to()` sink
+### Fixed: a stream's results carry one type, read or not, and reach its `.to()` sink
 
-- Within each host, a stream's results carry one type whether a stream
-  reads them or not, with a `.to()` or without. A stream with a `.to()`
-  or a `.process()` and no `.emit()`, as `stream S = T.where(n > 0).to(Out)`
-  and `stream S = T.process(f(n)).window(2).aggregate(c: count())` are,
-  gives its results under its name in the hosts that run the sync engine
-  (`Program`, `varpulis simulate`, a Vejas detect unit) and in the WASM
-  build, unless they are the events a function made, which carry the
-  types their `emit` names. `Program` hands them to the stream's `.to()`
-  sink. The sync engine names them on a copy of each event such a stream
-  passes on, as it does for a stream that another stream reads, and a copy
-  past the bytes its input event has left is not made: the result goes no
-  further and counts in `calls_cut`.
+- Within each host, a stream's results carry one type whether a stream reads
+  them or not, with a `.to()` or without. A stream with a `.to()` or a
+  `.process()` and no `.emit()`, as `stream S = T.where(n > 0).to(Out)` and
+  `stream S = T.process(f(n)).window(2).aggregate(c: count())` are, gives
+  its results under its name in `Program` and its hosts
+  (`varpulis simulate`, a Vejas detect unit) and in the WASM build, unless
+  they are the events a function made, which carry the types their `emit`
+  names. `Program` hands them to the stream's `.to()` sink. The engine names
+  them on a copy of each event such a stream passes on, as it does for a
+  stream that another stream reads, and a copy past the bytes its input
+  event has left is not made: the result goes no further and counts in
+  `calls_cut`.
 - A host that took the results of such a stream no stream read under
   another type, `T` for the first stream above or `AggregationResult` for
   the second, in `Emit::stream` or the subject of a Vejas detect unit,
@@ -1645,7 +1693,7 @@ inside a bracket the statement opened.
 What a program gave before, and what it gives now, as the docs say. Every
 time window, tumbling, sliding or session, partitioned or not, holds its
 events in time order and closes once its stream's clock reaches its end.
-It is the same window on both execution paths and in every build.
+It is the same window in every build.
 
 - A sliding time window gave a result when one of its events arrived, from
   the events of the size before it, and skipped the slides no event
@@ -1722,11 +1770,6 @@ It is the same window on both execution paths and in every build.
 - A snapshot did not keep a sliding window: restored, a count window never
   emitted and a time window lost what it held. Now it keeps them, and each
   time window's clock.
-- The asynchronous path closed a window when one of its own events
-  arrived, or on `.watermark()`. Now it closes windows on the clocks after
-  each event and each batch, as the synchronous path does.
-  `Engine::advance_external_watermark` moves the clock of the type it
-  names, when the program reads that type.
 - A stream with no `.emit()`, `.to()` or `.process()` sent to the output
   the windows still open at the end of the input, and none of the others:
   four windows, one result out. Now it sends none, at any close; the
@@ -1861,11 +1904,9 @@ It is the same window on both execution paths and in every build.
 
 ### Changed (breaking): joins are read as the engine runs them, or refused
 
-Joins run on the asynchronous engine, `varpulis-runtime`'s `Engine`. The
-synchronous path (`Program`, `varpulis check` and `simulate`, the WASM build,
-the editor) refuses a join at load (E105). It used to load the join, and
-then each event that reached it was an error: a host that dead-letters such
-events lost every one. The hint gives the form that runs there, a sequence:
+Joins run on `varpulis-runtime`'s own `Engine`. `Program`, `varpulis check`
+and `simulate`, the WASM build and the editor refuse a join at load (E105).
+The hint gives the form that runs there, a sequence:
 `A as a -> B as b .where(a.k == b.k).within(5m)`.
 
 What a join reads, the validator and the engine now read alike, and each
@@ -2155,15 +2196,14 @@ and of `Emit::to_payload` and `Emit::to_json`.
   `@time_unreadable`. A match it opens and another event completes, a
   window result that counts it and an absence it starts carry no mark.
 - A snapshot written by an earlier version has no placement times. The
-  restore takes them from its source clocks, which a snapshot from the
-  sync path keeps (`Program`, `varpulis simulate`). A source clock keeps
+  restore takes them from its source clocks. A source clock keeps
   only the events the watermark let through: for a type whose events all
   came too late before the snapshot, the next event with no usable time
   goes at the latest time of any type. The earlier version also moved a
   type's source clock to the arrival time of its event with no usable
   time: a snapshot it wrote after one holds that arrival, and the restore
-  takes it as that type's latest time. A snapshot from the async paths has
-  no source clocks: after it, until a type is read again, an event of that
+  takes it as that type's latest time. A snapshot of v0.11.0 holds no
+  source clocks: after it, until a type is read again, an event of that
   type with no usable time goes at the latest time read since the restore,
   else at its arrival.
 - Events dropped for coming too late were counted nowhere. The new
@@ -2674,9 +2714,7 @@ and of `Emit::to_payload` and `Emit::to_json`.
   program, so one type that went quiet held back every other window; a
   window now waits only for the types that feed it, and `out_of_order` holds
   it that much longer. Partitioned windows keep their deadlines in order, so
-  the clock visits only the windows it closes. The synchronous engine
-  (`simulate`, Vejas detect units) only; the legacy asynchronous runtime is
-  unchanged.
+  the clock visits only the windows it closes.
 - `.stnm()` changed nothing. ADR-006 and the patterns guide promise that
   under skip-till-next-match an event takes part in at most one match, and
   every event that could open the pattern opened a run under every strategy.
@@ -2773,9 +2811,7 @@ SaaS and cluster scripts, the Homebrew formula, the container images, nine
 broker-bound CI jobs and the platform's documentation. From
 `varpulis-runtime`: its dependency on `varpulis-datagen`, sixteen features
 that only enabled retired crates, the interactive session module, the Kafka
-sink adapters. Kept with the runtime's `async-runtime` feature until that
-goes: `varpulis-connector-api`, `varpulis-connectors` (HTTP only),
-`varpulis-connector-http`, `varpulis-enrichment`.
+sink adapters.
 
 ### Added
 

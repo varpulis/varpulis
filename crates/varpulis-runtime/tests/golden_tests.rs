@@ -58,8 +58,7 @@ fn run_fixture(fixture_dir: &Path) -> Vec<SnapshotEvent> {
     let program = parse(&vpl_source)
         .unwrap_or_else(|e| panic!("Parse failed for {}: {}", vpl_path.display(), e));
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel(10_000);
-    let mut engine = Engine::new(tx);
+    let mut engine = Engine::new_sync();
     engine
         .load(&program)
         .unwrap_or_else(|e| panic!("Load failed for {}: {}", vpl_path.display(), e));
@@ -67,16 +66,12 @@ fn run_fixture(fixture_dir: &Path) -> Vec<SnapshotEvent> {
     let timed_events = EventFileParser::parse(&evt_source)
         .unwrap_or_else(|e| panic!("Event parse failed for {}: {}", evt_path.display(), e));
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        for timed in &timed_events {
-            engine.process(timed.event.clone()).await.unwrap();
-        }
-    });
-
     let mut outputs = Vec::new();
-    while let Ok(event) = rx.try_recv() {
-        outputs.push(SnapshotEvent::from(&event));
+    for timed in &timed_events {
+        let given = engine
+            .process_batch_sync_collect(vec![timed.event.clone()])
+            .unwrap();
+        outputs.extend(given.iter().map(SnapshotEvent::from));
     }
     outputs
 }

@@ -8,7 +8,6 @@
 //! `trend_aggregate_windowing_tests.rs`, `engine_tests.rs` and
 //! `silent_wrongness_tests.rs`).
 
-use tokio::sync::mpsc;
 use varpulis_core::ast::Program;
 use varpulis_core::Value;
 use varpulis_parser::parse;
@@ -21,43 +20,36 @@ fn parse_program(source: &str) -> Program {
     parse(source).expect("Failed to parse")
 }
 
-async fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
-    run_counted(program_source, events_source).await.0
+fn run_scenario(program_source: &str, events_source: &str) -> Vec<Event> {
+    run_counted(program_source, events_source).0
 }
 
 /// [`run_scenario`], with the engine's loss counters once the events are in.
-async fn run_counted(
-    program_source: &str,
-    events_source: &str,
-) -> (Vec<Event>, super::LossCounters) {
-    let (tx, mut rx) = mpsc::channel::<Event>(1000);
-
+fn run_counted(program_source: &str, events_source: &str) -> (Vec<Event>, super::LossCounters) {
     let program = parse(program_source).expect("Failed to parse program");
-    let mut engine = Engine::new(tx);
+    let mut engine = Engine::new_sync();
     engine
         .load_unchecked(&program)
         .expect("Failed to load program");
 
     let events = EventFileParser::parse(events_source).expect("Failed to parse events");
     for timed_event in events {
-        engine
-            .process(timed_event.event)
-            .await
-            .expect("Failed to process event");
+        feed(&mut engine, timed_event.event);
     }
+    (engine.take_collected_outputs(), engine.loss_counters())
+}
 
-    let mut results = Vec::new();
-    while let Ok(event) = rx.try_recv() {
-        results.push(event);
-    }
-    (results, engine.loss_counters())
+/// One event, alone.
+fn feed(engine: &mut Engine, event: Event) {
+    engine
+        .process_batch_sync(vec![event])
+        .expect("Failed to process event");
 }
 
 /// The engine's own load error for `program_source`, without the check.
 fn unchecked_load_error(program_source: &str) -> Option<String> {
     let program = parse(program_source).expect("parse program");
-    let (tx, _rx) = mpsc::channel::<Event>(16);
-    let mut engine = Engine::new(tx);
+    let mut engine = Engine::new_sync();
     engine
         .load_unchecked(&program)
         .err()
@@ -68,8 +60,8 @@ fn unchecked_load_error(program_source: &str) -> Option<String> {
 // Hamlet trend aggregate edge cases (were edge_hamlet_tests.rs)
 // ===========================================================================
 
-#[tokio::test]
-async fn trend_aggregate_correct_count() {
+#[test]
+fn trend_aggregate_correct_count() {
     // 5 events → verify count_trends() output is produced
     let program = r"
         stream TrendCount = StockTick as first
@@ -87,7 +79,7 @@ async fn trend_aggregate_correct_count() {
         StockTick { symbol: "AAA", price: 140.0 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     // Hamlet produces incremental output — should have results after processing
     assert!(
         !results.is_empty(),
@@ -102,8 +94,8 @@ async fn trend_aggregate_correct_count() {
     }
 }
 
-#[tokio::test]
-async fn trend_aggregate_sum_and_count() {
+#[test]
+fn trend_aggregate_sum_and_count() {
     // Both count_trends() and sum_trends(alias.field) in one output
     let program = r"
         stream DualTrend = StockTick as first
@@ -122,7 +114,7 @@ async fn trend_aggregate_sum_and_count() {
         StockTick { symbol: "AAA", price: 120.0 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert!(
         !results.is_empty(),
         "Should produce output with both count and sum trends"
@@ -133,8 +125,8 @@ async fn trend_aggregate_sum_and_count() {
     }
 }
 
-#[tokio::test]
-async fn trend_aggregate_partition_isolation() {
+#[test]
+fn trend_aggregate_partition_isolation() {
     // Two symbols produce independent trend counts
     let program = r"
         stream PartitionedTrend = StockTick as first
@@ -152,7 +144,7 @@ async fn trend_aggregate_partition_isolation() {
         StockTick { symbol: "BBB", price: 2850.0 }
     "#;
 
-    let _results = run_scenario(program, events).await;
+    let _results = run_scenario(program, events);
     // Should process without error — partitions are independent
     // No panic = success
     let program_check = parse(
@@ -166,15 +158,14 @@ async fn trend_aggregate_partition_isolation() {
     ",
     )
     .expect("should parse");
-    let (tx2, _rx2) = mpsc::channel::<Event>(100);
-    let mut engine2 = Engine::new(tx2);
+    let mut engine2 = Engine::new_sync();
     engine2.load_unchecked(&program_check).unwrap();
     let metrics = engine2.metrics();
     assert_eq!(metrics.streams_count, 1);
 }
 
-#[tokio::test]
-async fn trend_aggregate_interleaved_partitions() {
+#[test]
+fn trend_aggregate_interleaved_partitions() {
     // Alternating AAA/BBB events → correct per-partition processing
     let program = r"
         stream InterleavedTrend = StockTick as first
@@ -194,7 +185,7 @@ async fn trend_aggregate_interleaved_partitions() {
         StockTick { symbol: "BBB", price: 2820.0 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     // Should process all interleaved events without error
     assert!(
         results.is_empty() || !results.is_empty(),
@@ -202,8 +193,8 @@ async fn trend_aggregate_interleaved_partitions() {
     );
 }
 
-#[tokio::test]
-async fn trend_aggregate_single_event() {
+#[test]
+fn trend_aggregate_single_event() {
     // Degenerate case — 1 event Kleene → minimal or no output
     let program = r"
         stream SingleEvent = StockTick as first
@@ -217,7 +208,7 @@ async fn trend_aggregate_single_event() {
         StockTick { symbol: "AAA", price: 100.0 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     // A single event can start the Kleene but may not produce trends
     // Main assertion: no panic
     assert!(
@@ -226,8 +217,8 @@ async fn trend_aggregate_single_event() {
     );
 }
 
-#[tokio::test]
-async fn trend_aggregate_many_events() {
+#[test]
+fn trend_aggregate_many_events() {
     // 20+ events → verify no overflow in propagation coefficients
     let program = r"
         stream ManyTrends = StockTick as first
@@ -245,7 +236,7 @@ async fn trend_aggregate_many_events() {
         ));
     }
 
-    let results = run_scenario(program, &events).await;
+    let results = run_scenario(program, &events);
     // Should process all 25 events without overflow or panic
     assert!(
         !results.is_empty(),
@@ -253,8 +244,8 @@ async fn trend_aggregate_many_events() {
     );
 }
 
-#[tokio::test]
-async fn trend_aggregate_with_emit_fields() {
+#[test]
+fn trend_aggregate_with_emit_fields() {
     // .emit(count: count, total: sum) — output has correct field names
     let program = r"
         stream EmitFields = StockTick as first
@@ -274,7 +265,7 @@ async fn trend_aggregate_with_emit_fields() {
         StockTick { symbol: "AAA", price: 130.0 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     if !results.is_empty() {
         let last = results.last().unwrap();
         assert!(
@@ -301,8 +292,8 @@ async fn trend_aggregate_with_emit_fields() {
 /// grow for all time. We prove it via the observable sum across a window
 /// boundary: batch A (price 100) at t=0s expires before batch B (price 1) at
 /// t=100s under a 1s window, so a batch-B emit must sum ONLY batch B.
-#[tokio::test]
-async fn trend_accumulated_is_bounded_to_within_window() {
+#[test]
+fn trend_accumulated_is_bounded_to_within_window() {
     let program = r"
         stream WindowedSum = StockTick as first
             -> all StockTick as rising
@@ -320,7 +311,7 @@ async fn trend_accumulated_is_bounded_to_within_window() {
         @100s StockTick { symbol: "AAA", price: 1.0 }
     "#;
 
-    let results = run_scenario(program, events).await;
+    let results = run_scenario(program, events);
     assert!(!results.is_empty(), "trend aggregate should emit results");
 
     let last_sum = results
@@ -347,8 +338,8 @@ async fn trend_accumulated_is_bounded_to_within_window() {
 // Loading, partitions, sharing (were in engine_tests.rs)
 // ===========================================================================
 
-#[tokio::test]
-async fn test_trend_aggregate_loads_without_error() {
+#[test]
+fn test_trend_aggregate_loads_without_error() {
     let source = r"
         stream RisingTrend = StockTick as first
             -> all StockTick as rising
@@ -358,8 +349,7 @@ async fn test_trend_aggregate_loads_without_error() {
     ";
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
+    let mut engine = Engine::new_sync();
 
     // Should load without error and create a Hamlet aggregator
     engine.load_unchecked(&program).unwrap();
@@ -369,8 +359,8 @@ async fn test_trend_aggregate_loads_without_error() {
     assert_eq!(metrics.streams_count, 1);
 }
 
-#[tokio::test]
-async fn test_trend_aggregate_processes_events() {
+#[test]
+fn test_trend_aggregate_processes_events() {
     let source = r"
         stream RisingTrend = StockTick as first
             -> all StockTick as rising
@@ -380,40 +370,33 @@ async fn test_trend_aggregate_processes_events() {
     ";
 
     let program = parse_program(source);
-    let (tx, mut rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
+    let mut engine = Engine::new_sync();
     engine.load_unchecked(&program).unwrap();
 
     // Process A -> B+ pattern events
-    engine
-        .process(Event::new("StockTick").with_field("price", 100.0))
-        .await
-        .unwrap();
+    feed(
+        &mut engine,
+        Event::new("StockTick").with_field("price", 100.0),
+    );
 
-    engine
-        .process(Event::new("StockTick").with_field("price", 110.0))
-        .await
-        .unwrap();
+    feed(
+        &mut engine,
+        Event::new("StockTick").with_field("price", 110.0),
+    );
 
-    engine
-        .process(Event::new("StockTick").with_field("price", 120.0))
-        .await
-        .unwrap();
+    feed(
+        &mut engine,
+        Event::new("StockTick").with_field("price", 120.0),
+    );
 
-    // Events should be processed without panicking
-    // Output depends on Hamlet aggregator incremental emission
-    let mut outputs = Vec::new();
-    while let Ok(output) = rx.try_recv() {
-        outputs.push(output);
-    }
     // The aggregator is in incremental mode, so we may get results
     // Main assertion: no panics, events processed cleanly
     let metrics = engine.metrics();
     assert!(metrics.events_processed > 0);
 }
 
-#[tokio::test]
-async fn test_trend_aggregate_with_partition() {
+#[test]
+fn test_trend_aggregate_with_partition() {
     let source = r"
         stream TrendsBySymbol = StockTick as first
             -> all StockTick as rising
@@ -424,45 +407,38 @@ async fn test_trend_aggregate_with_partition() {
     ";
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
+    let mut engine = Engine::new_sync();
 
     // Should load with partition + trend_aggregate
     engine.load_unchecked(&program).unwrap();
 
     // Process some events
-    engine
-        .process(
-            Event::new("StockTick")
-                .with_field("symbol", "AAA")
-                .with_field("price", 100.0),
-        )
-        .await
-        .unwrap();
-    engine
-        .process(
-            Event::new("StockTick")
-                .with_field("symbol", "AAA")
-                .with_field("price", 110.0),
-        )
-        .await
-        .unwrap();
-    engine
-        .process(
-            Event::new("StockTick")
-                .with_field("symbol", "BBB")
-                .with_field("price", 200.0),
-        )
-        .await
-        .unwrap();
+    feed(
+        &mut engine,
+        Event::new("StockTick")
+            .with_field("symbol", "AAA")
+            .with_field("price", 100.0),
+    );
+    feed(
+        &mut engine,
+        Event::new("StockTick")
+            .with_field("symbol", "AAA")
+            .with_field("price", 110.0),
+    );
+    feed(
+        &mut engine,
+        Event::new("StockTick")
+            .with_field("symbol", "BBB")
+            .with_field("price", 200.0),
+    );
 
     // No panic = success
     let metrics = engine.metrics();
     assert_eq!(metrics.events_processed, 3);
 }
 
-#[tokio::test]
-async fn test_trend_aggregate_multi_query_sharing() {
+#[test]
+fn test_trend_aggregate_multi_query_sharing() {
     // Two streams using .trend_aggregate() on overlapping patterns
     // The engine should detect the sharing opportunity
     let source = r"
@@ -482,8 +458,7 @@ async fn test_trend_aggregate_multi_query_sharing() {
     ";
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
+    let mut engine = Engine::new_sync();
     engine.load_unchecked(&program).unwrap();
 
     // Both streams should be registered
@@ -491,42 +466,36 @@ async fn test_trend_aggregate_multi_query_sharing() {
     assert_eq!(metrics.streams_count, 2);
 
     // Process some events - should not panic even with sharing
-    engine
-        .process(
-            Event::new("StockTick")
-                .with_field("symbol", "AAA")
-                .with_field("exchange", "XA")
-                .with_field("price", 100.0),
-        )
-        .await
-        .unwrap();
+    feed(
+        &mut engine,
+        Event::new("StockTick")
+            .with_field("symbol", "AAA")
+            .with_field("exchange", "XA")
+            .with_field("price", 100.0),
+    );
 
-    engine
-        .process(
-            Event::new("StockTick")
-                .with_field("symbol", "AAA")
-                .with_field("exchange", "XA")
-                .with_field("price", 110.0),
-        )
-        .await
-        .unwrap();
+    feed(
+        &mut engine,
+        Event::new("StockTick")
+            .with_field("symbol", "AAA")
+            .with_field("exchange", "XA")
+            .with_field("price", 110.0),
+    );
 
-    engine
-        .process(
-            Event::new("StockTick")
-                .with_field("symbol", "BBB")
-                .with_field("exchange", "NASDAQ")
-                .with_field("price", 200.0),
-        )
-        .await
-        .unwrap();
+    feed(
+        &mut engine,
+        Event::new("StockTick")
+            .with_field("symbol", "BBB")
+            .with_field("exchange", "NASDAQ")
+            .with_field("price", 200.0),
+    );
 
     let metrics = engine.metrics();
     assert_eq!(metrics.events_processed, 3);
 }
 
-#[tokio::test]
-async fn test_transaction_monitoring_trend_aggregate() {
+#[test]
+fn test_transaction_monitoring_trend_aggregate() {
     // Multi-type Kleene pattern: TransactionOpen -> ProcessingStep+ -> TransactionClose
     // with trend_aggregate computing statistics over the Kleene matches.
     let source = r#"
@@ -552,74 +521,63 @@ async fn test_transaction_monitoring_trend_aggregate() {
     "#;
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
+    let mut engine = Engine::new_sync();
 
     // Should load without error — Hamlet aggregator created for 3-type pattern
     engine.load_unchecked(&program).unwrap();
     assert_eq!(engine.metrics().streams_count, 1);
 
     // Transaction 1: Open -> 3 steps -> Close
-    engine
-        .process(
-            Event::new("TransactionOpen")
-                .with_field("tx_id", "TX-001")
-                .with_field("customer_id", "CUST-42"),
-        )
-        .await
-        .unwrap();
+    feed(
+        &mut engine,
+        Event::new("TransactionOpen")
+            .with_field("tx_id", "TX-001")
+            .with_field("customer_id", "CUST-42"),
+    );
 
-    engine
-        .process(
-            Event::new("ProcessingStep")
-                .with_field("tx_id", "TX-001")
-                .with_field("step_name", "validation")
-                .with_field("duration", 1200.0)
-                .with_field("error_count", 0i64)
-                .with_field("throughput", 850.0),
-        )
-        .await
-        .unwrap();
+    feed(
+        &mut engine,
+        Event::new("ProcessingStep")
+            .with_field("tx_id", "TX-001")
+            .with_field("step_name", "validation")
+            .with_field("duration", 1200.0)
+            .with_field("error_count", 0i64)
+            .with_field("throughput", 850.0),
+    );
 
-    engine
-        .process(
-            Event::new("ProcessingStep")
-                .with_field("tx_id", "TX-001")
-                .with_field("step_name", "enrichment")
-                .with_field("duration", 3400.0)
-                .with_field("error_count", 1i64)
-                .with_field("throughput", 620.0),
-        )
-        .await
-        .unwrap();
+    feed(
+        &mut engine,
+        Event::new("ProcessingStep")
+            .with_field("tx_id", "TX-001")
+            .with_field("step_name", "enrichment")
+            .with_field("duration", 3400.0)
+            .with_field("error_count", 1i64)
+            .with_field("throughput", 620.0),
+    );
 
-    engine
-        .process(
-            Event::new("ProcessingStep")
-                .with_field("tx_id", "TX-001")
-                .with_field("step_name", "risk_check")
-                .with_field("duration", 7800.0)
-                .with_field("error_count", 0i64)
-                .with_field("throughput", 340.0),
-        )
-        .await
-        .unwrap();
+    feed(
+        &mut engine,
+        Event::new("ProcessingStep")
+            .with_field("tx_id", "TX-001")
+            .with_field("step_name", "risk_check")
+            .with_field("duration", 7800.0)
+            .with_field("error_count", 0i64)
+            .with_field("throughput", 340.0),
+    );
 
-    engine
-        .process(
-            Event::new("TransactionClose")
-                .with_field("tx_id", "TX-001")
-                .with_field("final_status", "completed"),
-        )
-        .await
-        .unwrap();
+    feed(
+        &mut engine,
+        Event::new("TransactionClose")
+            .with_field("tx_id", "TX-001")
+            .with_field("final_status", "completed"),
+    );
 
     // All 5 events processed without panics
     assert_eq!(engine.metrics().events_processed, 5);
 }
 
-#[tokio::test]
-async fn test_transaction_monitoring_multi_query_sharing() {
+#[test]
+fn test_transaction_monitoring_multi_query_sharing() {
     // Two trend_aggregate streams on overlapping Kleene patterns.
     // Engine should detect sharing opportunity.
     let source = r"
@@ -655,42 +613,35 @@ async fn test_transaction_monitoring_multi_query_sharing() {
     ";
 
     let program = parse_program(source);
-    let (tx, _rx) = mpsc::channel(100);
-    let mut engine = Engine::new(tx);
+    let mut engine = Engine::new_sync();
 
     // Both streams should load — sharing detected for ProcessingStep+ sub-pattern
     engine.load_unchecked(&program).unwrap();
     assert_eq!(engine.metrics().streams_count, 2);
 
     // Process events across both partitions
-    engine
-        .process(
-            Event::new("TransactionOpen")
-                .with_field("tx_id", "TX-001")
-                .with_field("customer_id", "CUST-42")
-                .with_field("channel", "web"),
-        )
-        .await
-        .unwrap();
+    feed(
+        &mut engine,
+        Event::new("TransactionOpen")
+            .with_field("tx_id", "TX-001")
+            .with_field("customer_id", "CUST-42")
+            .with_field("channel", "web"),
+    );
 
-    engine
-        .process(
-            Event::new("ProcessingStep")
-                .with_field("tx_id", "TX-001")
-                .with_field("duration", 1200.0)
-                .with_field("error_count", 0i64),
-        )
-        .await
-        .unwrap();
+    feed(
+        &mut engine,
+        Event::new("ProcessingStep")
+            .with_field("tx_id", "TX-001")
+            .with_field("duration", 1200.0)
+            .with_field("error_count", 0i64),
+    );
 
-    engine
-        .process(
-            Event::new("TransactionClose")
-                .with_field("tx_id", "TX-001")
-                .with_field("final_status", "completed"),
-        )
-        .await
-        .unwrap();
+    feed(
+        &mut engine,
+        Event::new("TransactionClose")
+            .with_field("tx_id", "TX-001")
+            .with_field("final_status", "completed"),
+    );
 
     // All 3 events processed without panics across both shared streams
     assert_eq!(engine.metrics().events_processed, 3);
@@ -762,8 +713,8 @@ fn an_alias_qualified_trend_aggregate_still_compiles() {
 /// from the second one on: such a result has no `total`, counted once in
 /// the stream's `values_left_out`; `cnt` stays. The `.emit()` reads
 /// `total` with `is null` and `coalesce`, which have a value either way.
-#[tokio::test]
-async fn a_trend_sum_past_the_floats_is_left_out_and_counted() {
+#[test]
+fn a_trend_sum_past_the_floats_is_left_out_and_counted() {
     let program = r"
         stream Big = StockTick as first
             -> all StockTick as rising
@@ -779,7 +730,7 @@ async fn a_trend_sum_past_the_floats_is_left_out_and_counted() {
         StockTick { symbol: "AAA", price: 1.0e308 }
         StockTick { symbol: "AAA", price: 1.0e308 }
     "#;
-    let (results, losses) = run_counted(program, events).await;
+    let (results, losses) = run_counted(program, events);
     let without_total = results
         .iter()
         .filter(|r| r.data.get("total_left_out") == Some(&Value::Bool(true)))

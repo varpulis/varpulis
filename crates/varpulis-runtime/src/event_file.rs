@@ -60,22 +60,12 @@
 mod scanner;
 
 use std::cell::RefCell;
-#[cfg(feature = "async-runtime")]
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(feature = "async-runtime")]
-use std::time::Duration;
 use std::{fmt, fs};
 
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
-#[cfg(feature = "async-runtime")]
-use tokio::sync::mpsc;
-#[cfg(feature = "async-runtime")]
-use tokio::time;
-#[cfg(feature = "async-runtime")]
-use tracing::{debug, info};
 use varpulis_core::decode::EventDecoder;
 use varpulis_core::event_time::{
     event_time, stamp, take_time, EventTime, TimeHint, TimeTaken, TimeValue, TIME_UNREADABLE_FIELD,
@@ -478,85 +468,6 @@ impl<R: std::io::BufRead> Iterator for StreamingEventReader<R> {
     }
 }
 
-/// Event file player - sends events to engine with timing (async-runtime only).
-#[cfg(feature = "async-runtime")]
-#[derive(Debug)]
-pub struct EventFilePlayer {
-    events: Vec<TimedEvent>,
-    sender: mpsc::Sender<Event>,
-}
-
-#[cfg(feature = "async-runtime")]
-impl EventFilePlayer {
-    pub const fn new(events: Vec<TimedEvent>, sender: mpsc::Sender<Event>) -> Self {
-        Self { events, sender }
-    }
-
-    pub fn from_file<P: AsRef<Path>>(path: P, sender: mpsc::Sender<Event>) -> Result<Self, String> {
-        let event_file = EventFileParser::parse_file(path)?;
-        Ok(Self::new(event_file.events, sender))
-    }
-
-    /// Play events with timing
-    pub async fn play(&self) -> Result<usize, String> {
-        let start = std::time::Instant::now();
-        let mut sent_count = 0;
-
-        // Group events by time offset
-        let mut batches: HashMap<u64, Vec<&TimedEvent>> = HashMap::new();
-        for event in &self.events {
-            batches.entry(event.time_offset_ms).or_default().push(event);
-        }
-
-        // Sort batch times
-        let mut times: Vec<u64> = batches.keys().copied().collect();
-        times.sort_unstable();
-
-        for batch_time in times {
-            // Wait until batch time
-            let elapsed = start.elapsed().as_millis() as u64;
-            if batch_time > elapsed {
-                time::sleep(Duration::from_millis(batch_time - elapsed)).await;
-            }
-
-            // Send all events in this batch
-            if let Some(events) = batches.get(&batch_time) {
-                for timed_event in events {
-                    debug!(
-                        "Sending event: {} at {}ms",
-                        timed_event.event.event_type, batch_time
-                    );
-                    self.sender
-                        .send(timed_event.event.clone())
-                        .await
-                        .map_err(|e| format!("Failed to send event: {e}"))?;
-                    sent_count += 1;
-                }
-            }
-        }
-
-        info!("Played {} events from file", sent_count);
-        Ok(sent_count)
-    }
-
-    /// Play events without timing (immediate)
-    pub async fn play_immediate(&self) -> Result<usize, String> {
-        let mut sent_count = 0;
-
-        for timed_event in &self.events {
-            debug!("Sending event: {}", timed_event.event.event_type);
-            self.sender
-                .send(timed_event.event.clone())
-                .await
-                .map_err(|e| format!("Failed to send event: {e}"))?;
-            sent_count += 1;
-        }
-
-        info!("Played {} events (immediate mode)", sent_count);
-        Ok(sent_count)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -867,75 +778,6 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event.get("x"), Some(&Value::Int(1)));
         assert_eq!(events[0].event.get("y"), Some(&Value::Int(2)));
-    }
-
-    // ==========================================================================
-    // EventFilePlayer Tests
-    // ==========================================================================
-
-    #[tokio::test]
-    async fn test_player_immediate() {
-        let events = vec![
-            TimedEvent {
-                event: Event::new("A").with_field("id", 1i64),
-                time_offset_ms: 0,
-            },
-            TimedEvent {
-                event: Event::new("B").with_field("id", 2i64),
-                time_offset_ms: 100,
-            },
-        ];
-
-        let (tx, mut rx) = mpsc::channel(10);
-        let player = EventFilePlayer::new(events, tx);
-
-        let count = player.play_immediate().await.unwrap();
-        assert_eq!(count, 2);
-
-        let e1 = rx.recv().await.unwrap();
-        assert_eq!(&*e1.event_type, "A");
-
-        let e2 = rx.recv().await.unwrap();
-        assert_eq!(&*e2.event_type, "B");
-    }
-
-    #[tokio::test]
-    async fn test_player_with_batches() {
-        let events = vec![
-            TimedEvent {
-                event: Event::new("First"),
-                time_offset_ms: 0,
-            },
-            TimedEvent {
-                event: Event::new("Second"),
-                time_offset_ms: 0,
-            },
-            TimedEvent {
-                event: Event::new("Third"),
-                time_offset_ms: 10, // 10ms later
-            },
-        ];
-
-        let (tx, mut rx) = mpsc::channel(10);
-        let player = EventFilePlayer::new(events, tx);
-
-        let count = player.play().await.unwrap();
-        assert_eq!(count, 3);
-
-        // All events should have been sent
-        assert!(rx.recv().await.is_some());
-        assert!(rx.recv().await.is_some());
-        assert!(rx.recv().await.is_some());
-    }
-
-    #[tokio::test]
-    async fn test_player_empty() {
-        let events = vec![];
-        let (tx, _rx) = mpsc::channel(10);
-        let player = EventFilePlayer::new(events, tx);
-
-        let count = player.play_immediate().await.unwrap();
-        assert_eq!(count, 0);
     }
 
     // =========================================================================
