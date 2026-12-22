@@ -58,6 +58,8 @@ It's capped at `MAX_ENUMERATION_RESULTS = 10_000` and documented prominently as 
 
 For patterns where the start state directly leads to a Kleene with `has_epsilon_to_accept` (e.g., bare `B+` or `all B as b`), only one active run per partition is allowed. Otherwise STAM would create a new run on each event AND extend the existing run, producing duplicate emissions for every Kleene step.
 
+The run counts as active for the events its `within` covers, from its first event: an event past it opens the next run, even while the first stays open behind the clock for events that come late, and so does a late event stamped before the run's first.
+
 This is detected via `Nfa::is_kleene_final_from_start()`. The check excludes patterns like `all B -> Tick` where the Kleene has a terminator transition (not just an epsilon to Accept), since for those, multiple anchored runs ARE meaningful.
 
 ### `complete_run` dispatch
