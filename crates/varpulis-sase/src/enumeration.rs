@@ -277,7 +277,7 @@ mod tests {
 
     /// The cap on the *result set* used to be applied in silence.
     ///
-    /// `kleene_truncated` reports events dropped from a closure. This reports
+    /// `kleene_truncated` reports events a closure does not list. This reports
     /// whole matches dropped from the enumeration, which is a different loss:
     /// the emitted alerts are the first N of an unknown number rather than all
     /// of them, and a detection engineer reading them needs to know which.

@@ -311,6 +311,107 @@ Subsets { n: 2, total: 5 }
 Subsets { n: 2, total: 6 }
 Subsets { n: 3, total: 7 }
 
+statement: an absence after a closure, under the three emission modes
+program:
+pattern P = A -> all B as b -> NOT C within 1m
+stream Each = P
+    .emit(n: count(b))
+stream Longest = P
+    .longest()
+    .emit(n: count(b))
+stream Subsets = P
+    .subsets()
+    .emit(n: count(b), total: sum(b.x))
+says: Comparison Table, "For pattern `A -> all B as b -> NOT C within 1m`, with
+  the same events and no C": `.each()` 3 "when the minute has passed, one per
+  B", `.longest()` 1, `.subsets()` 7. The deadline waits for the clocks of B and
+  C (operators.md, Absence).
+events:
+@0s A { }
+@10s B { x: 1 }
+@20s B { x: 2 }
+@30s B { x: 4 }
+@2m B { x: 8 }
+@2m C { }
+=> Each { n: 1 }
+=> Each { n: 2 }
+=> Each { n: 3 }
+=> Longest { n: 3 }
+=> Subsets { n: 1, total: 1 }
+=> Subsets { n: 1, total: 2 }
+=> Subsets { n: 1, total: 4 }
+=> Subsets { n: 2, total: 3 }
+=> Subsets { n: 2, total: 5 }
+=> Subsets { n: 2, total: 6 }
+=> Subsets { n: 3, total: 7 }
+end
+
+statement: under .strict(), what a closure before an absence refuses
+program:
+pattern P = A -> all B where v > 0 as b -> NOT C within 1m
+stream S = P
+    .strict()
+    .longest()
+    .emit(n: count(b))
+says: `.strict()`: "Where an absence ends the pattern after the closure [...],
+  that event ends the closure alone: the run holds the Bs it took and waits for
+  the deadline". A C still cancels it.
+events:
+@0s A { }
+@1s B { v: 1 }
+@2s B { v: 2 }
+@3s B { v: 0 }
+@4s B { v: 3 }
+@2m B { v: 0 }
+@2m C { }
+=> S { n: 2 }
+@5m A { }
+@301s B { v: 1 }
+@302s B { v: 0 }
+@303s C { }
+@10m B { v: 0 }
+@10m C { }
+end
+
+statement: a pattern with two closures, under .each()
+program:
+stream S = A -> all B as b -> all C as c -> D
+    .within(1m)
+    .emit(b: count(b), c: count(c))
+says: `.each()`: "In a pattern with two closures the matches are one per event
+  of the second, each with the first closure whole."
+events:
+@0s A { }
+@1s B { }
+@2s B { }
+@3s C { }
+@4s C { }
+@5s C { }
+@6s D { }
+=> S { b: 2, c: 1 }
+=> S { b: 2, c: 2 }
+=> S { b: 2, c: 3 }
+end
+
+statement: a closure of 25 events
+program:
+stream S = A -> all B as b -> C
+    .within(1h)
+    .longest()
+    .emit(field: b.v, last: last(b).v, n: count(b), listed: b[b.LEN - 1].v, past: _kleene_truncated)
+says: Kleene-bound Variables as Arrays: "after 25 Bs, `b.field` is the 25th's,
+  `count(b)` is 20 and `b[b.LEN - 1].field` is the 20th's. The match then
+  carries `_kleene_truncated: 5`."
+events:
+@0s A { }
+@1s B { v: 1 } x19
+@2s B { v: 20 }
+@3s B { v: 21 } x4
+@4s B { v: 25 }
+@5s C { }
+=> S { field: 25, last: 25, n: 20, listed: 20, past: 5 }
+end
+
 example: stream X = Start -> all Reading as b -> End
 says: Kleene-bound Variables as Arrays: "`b.LEN` or `count(b)`: Number of
   captured Bs", "`b[i].field`: Field of the i-th captured B
@@ -363,6 +464,64 @@ events:
 expect:
 BruteForceAlerts { user: 1, failures: 3 }
 BruteForceAlerts { user: 1, failures: 2 }
+
+example: stream Told = Session as s
+says: Kleene Plus, Where a closure ends: "A session, then attempts that end in
+  `failed`, `failed`, `ok` and `ok`, give one result at the first `ok`, with
+  `failures: 2`"; "in a session whose first attempt is `ok`, that one is in
+  `tries`, and the next `ok` ends the closure".
+events:
+@0s Session { user: 1 }
+@1s Auth { user: 1, status: "failed" }
+@2s Auth { user: 1, status: "failed" }
+@3s Auth { user: 1, status: "ok" }
+=> Told { user: 1, failures: 2 }
+@4s Auth { user: 1, status: "ok" }
+@10s Session { user: 2 }
+@11s Auth { user: 2, status: "ok" }
+@12s Auth { user: 2, status: "ok" }
+=> Told { user: 2, failures: 1 }
+end
+
+statement: a step that takes only what the closure before it refuses
+program:
+stream S = Start -> all Reading where value > 10 as high
+    -> Reading where alarm == true and value <= 10 as low
+    .within(1m)
+    .longest()
+    .emit(n: count(high), low: low.value)
+says: Kleene Plus, Where a closure ends: "For a next step that takes only what
+  the closure refuses, write it in that step's condition".
+events:
+@0s Start { }
+@1s Reading { value: 11, alarm: false }
+@2s Reading { value: 12, alarm: true }
+@3s Reading { value: 9, alarm: true }
+=> S { n: 2, low: 9 }
+end
+
+statement: an alternative that starts at an event the closure before it takes too
+program:
+pattern P = X -> all B as b -> ((B where v > 5 -> C as c) or D as d) within 1m
+stream S = P
+    .longest()
+    .emit(n: count(b), c: c.v, d: d.v)
+says: Either: "After a closure (`X -> all B -> ((B where v > 5 -> C) or D)`), a B
+  with `v: 7` starts the first alternative on the copy, and is in the closure of
+  the run that waits for D."
+events:
+@0s X { }
+@1s B { v: 1 }
+@2s B { v: 7 }
+@3s C { v: 3 }
+=> S { n: 1, c: 3 }
+@4s D { v: 4 }
+@10s X { }
+@11s B { v: 1 }
+@12s B { v: 7 }
+@13s D { v: 4 }
+=> S { n: 2, d: 4 }
+end
 
 example: stream ActiveSessions = ActiveSession
 says: Zero or More: "Add `-> all Activity as acts` when you need the

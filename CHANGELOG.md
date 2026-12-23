@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): a closure ends at the step after it, and counts its own events
+
+- Once a closure (`all B`) has taken an event, each event is offered to the
+  next step first. The first one that step takes ends the closure, also when
+  the closure's own condition fits it: `Session as s -> all Auth as tries ->
+  Auth where status == "ok" as ok` gives its match at the first success, with
+  the failures in `tries`. It is so under every selection and emission mode,
+  and whatever comes next: a step, an `and`, an `or`, or a step past an
+  absence. The closure still takes its first event, whatever the next step
+  says of it.
+- A rule whose next step can take what its closure takes gives other matches:
+  its closures are shorter, and the next step has the events it takes. For a
+  next step that takes only what the closure refuses, say so in that step:
+  after `all Reading where value > 10 as high`, `Reading where alarm == true
+  and value <= 10`. Where the two conditions exclude each other, nothing
+  changes. A trend (`.increasing()`, `.decreasing()`, a `where` that reads the
+  closure's own alias) takes what continues it first, as before.
+- An absence that ends the pattern completes a closure as a step does:
+  `A as a -> all B as b -> NOT C` gives a match for each `B` under `.each()`,
+  the default, one for each subset under `.subsets()`, and one under
+  `.longest()`, all dated at the deadline. It is so of any pattern with a
+  closure that ends on an absence, `A -> all B -> C -> NOT D` included. For
+  one alert per run, add `.longest()`.
+- Under `.strict()`, an event that neither the closure nor the forbidden step
+  takes ends the closure before that absence, not the match: it comes at the
+  deadline, as for `A -> B -> NOT C`. A pattern that ends on several absences,
+  `A -> B -> NOT C -> NOT D`, waits for its deadline in the same way.
+- Each closure of a pattern lists twenty events of its own, and goes on past
+  them. `b.x`, `last(b).x`, `b_x`, `match_duration_ms` and the `where` of a
+  step that reads `b.x` go by the last event it took. `count(b)`, `b[i]`,
+  `collect(b.x)`, the aggregates and the matches of `.each()` are those of the
+  list. `_kleene_truncated` is how many events the closures of the match took
+  past their lists, added up.
+- A trend ends at its own first fall, however many points it has, and the
+  next one opens there.
+- `.increasing()` and `.decreasing()` find the same trends with an `as` and
+  without, in a stream and in a named pattern.
+- A run restored from a snapshot goes on with what each of its closures took.
+  One of v0.11.0 restores: the events of a closure are those it has under the
+  closure's name.
+- `RunCheckpoint` has a field `closures`. In `varpulis-sase`, `KleeneCapture`
+  holds a list for each closure: `by_closure()` gives them, `events()` is an
+  iterator over all of them, and `with_truncated()` takes the closure's alias.
+
 ### Changed (breaking): what an event carries
 
 - The match of a sequence, or of a join, holds the events it is made of

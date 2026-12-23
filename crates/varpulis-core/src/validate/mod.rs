@@ -35,12 +35,11 @@ use scope::SymbolTable;
 use crate::ast::Program;
 use crate::span::Span;
 
-/// Safety cap on the events a single Kleene closure accumulates.
+/// Safety cap on the events a single Kleene closure lists.
 ///
 /// With n events the pattern engine's ZDD enumerates up to 2^n - 1
-/// combinations: 20 events is ~1 M (safe), 30 is ~1 B (OOM). Events past the
-/// cap are dropped from the run, so any count derived from the closure
-/// plateaus.
+/// combinations: 20 events is ~1 M (safe), 30 is ~1 B (OOM). The closure goes
+/// on past its list, and any count derived from the list plateaus.
 ///
 /// Declared here, next to the validator that warns about it, and consumed by
 /// `varpulis-sase`, so the number a rule author is told and the number the
