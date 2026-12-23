@@ -126,7 +126,8 @@ event Cancel:
 /// The filter of a rule in its step, in a stream of its own that filters or
 /// emits, or behind a merge: the same alerts at the same calls, and the
 /// same pages below them. An ack that the filter drops moves the clock of
-/// the acks as any other; an order moves it nowhere.
+/// the acks as any other; an order moves it nowhere. The page at 60 s waits
+/// for the alert due at 25 s, which the ack at 62 s gives.
 #[test]
 fn a_rule_gives_the_same_alerts_at_the_same_calls_wherever_its_filter_is() {
     let input = [
@@ -177,8 +178,8 @@ stream Escalated = Alert as a -> Page where id == a.id as p
             given(&src, &input, &["Alert", "Escalated"]),
             [
                 "20: Alert o1 @11",
-                "60: Escalated o1 @60",
                 "62: Alert o2 @25",
+                "62: Escalated o1 @60",
                 "130: Alert o4 @120",
             ],
             "{src}"
@@ -417,8 +418,8 @@ stream Alert = Alone.emit(k: a.k, v: a.v)
 
 /// The type a wait forbids also starts the pattern through a window whose
 /// events go on, which would hold a window below: the wait goes by the type
-/// itself. A batch gives each alert where its events one at a time do,
-/// between two of them.
+/// itself, once the window has given the beats it holds. A batch gives each
+/// alert where its events one at a time do, between two of them.
 #[test]
 fn a_wait_on_a_type_read_raw_and_through_a_window_goes_by_the_raw_type() {
     let src = "
@@ -440,19 +441,23 @@ stream Seen = Beat.emit(k: k)
         ("Beat", 5.5, "k:d"),
         ("Beat", 6.0, "k:e"),
         ("Beat", 8.0, "k:f"),
+        ("Beat", 10.5, "k:g"),
     ];
     assert_eq!(
         given(src, &input, &["Alert", "Seen"]),
         [
             "0: Seen a @0",
             "2: Seen b @2",
-            "4: Alert a @3",
             "4: Seen c @4",
-            "5.5: Alert b @5",
             "5.5: Seen d @5.5",
             "6: Seen e @6",
-            "8: Alert c @7",
             "8: Seen f @8",
+            "10.5: Alert a @3",
+            "10.5: Alert b @5",
+            "10.5: Alert c @7",
+            "10.5: Alert d @8.5",
+            "10.5: Alert e @9",
+            "10.5: Seen g @10.5",
         ]
     );
 }

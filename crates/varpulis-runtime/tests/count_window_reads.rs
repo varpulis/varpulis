@@ -769,6 +769,9 @@ struct Case {
     on_the_clock: Vec<&'static str>,
     refused: bool,
     goes_on: bool,
+    /// A stage is a time window: what the streams below read comes in time
+    /// order.
+    held: bool,
     input: Vec<Event>,
     in_order: bool,
 }
@@ -779,7 +782,7 @@ fn generated(seed: u64) -> Case {
     let mut types = vec!["V".to_string()];
     // Whether a count window whose events go on is above, and whether a
     // stream that closes on the clock reads one.
-    let (mut goes_on, mut refused) = (false, false);
+    let (mut goes_on, mut refused, mut held) = (false, false, false);
     for i in 1..=1 + draw.below(2) as usize {
         // Half the cases start with a count window with no `.aggregate()`
         // after it, whose events go on unless it counts one event.
@@ -787,6 +790,7 @@ fn generated(seed: u64) -> Case {
         let (text, count, clock) = stage(&mut draw, i, &types[i - 1], lead);
         refused |= clock && goes_on;
         goes_on |= count;
+        held |= clock;
         above += &text;
         types.push(format!("T{i}"));
     }
@@ -849,6 +853,7 @@ fn generated(seed: u64) -> Case {
         on_the_clock,
         refused,
         goes_on,
+        held,
         input,
         in_order,
     }
@@ -861,7 +866,8 @@ fn generated(seed: u64) -> Case {
 /// stream that takes events in arrival order, what it gives fed alone the
 /// events the last stage gives and the `Y` of the input, in the order the
 /// program gives them; over input in time order, from each window that
-/// closes on the clock, what it gives fed alone the same in time order, and
+/// closes on the clock, and from every stream below one, what it gives fed
+/// alone the same in time order, and
 /// from a pattern that time completes what one event at a time gives;
 /// and as many events late as fed so, none at a stream that closes on the
 /// clock. Over input out of time order, an event is as late at a stream
@@ -917,6 +923,7 @@ fn every_program_is_refused_or_loses_nothing() {
                 if streams.is_empty() {
                     continue;
                 }
+                let time_order = time_order || case.held;
                 let fed = fed(&case.src, &case.ty, &case.input, time_order);
                 let (out, lost) = run(alone, &fed, path);
                 let by = results(&out, &names);
@@ -938,14 +945,13 @@ fn every_program_is_refused_or_loses_nothing() {
             let wrong: Vec<&&str> = names
                 .iter()
                 .filter(|name| {
-                    // A pattern that time completes takes the results of a
-                    // time window in the order they arrive, which is not
-                    // time order, and the clock of the whole program
-                    // completes what the clock of its input alone leaves
-                    // open: it is held to what one event at a time gives.
+                    // The clock of the whole program completes what the
+                    // clock of its input alone leaves open in a pattern that
+                    // time completes: it is held to what one event at a time
+                    // gives.
                     let on_time = matches!(**name, "QQ" | "QN" | "TR");
-                    let compared =
-                        (case.in_order && !on_time) || case.in_arrival_order.contains(*name);
+                    let compared = (case.in_order && !on_time)
+                        || (!case.held && case.in_arrival_order.contains(*name));
                     compared && by.get(**name) != want[&(idle, **name)].as_ref()
                 })
                 .collect();

@@ -702,7 +702,7 @@ fn a_join_below_a_window_that_an_absence_holds_back_takes_the_pass_in_time_order
     let input = vec![
         ev("A", "c", "k", 0),
         ev("A", "b", "k", 10),
-        ev("A", "c", "k", 100),
+        ev("A", "c", "k", 95),
         ev("A", "b", "k", 200),
         ev("A", "c", "k", 600),
         // No stream reads these: the first closes the last session of
@@ -710,6 +710,10 @@ fn a_join_below_a_window_that_an_absence_holds_back_takes_the_pass_in_time_order
         ev("A", "z", "k", 700),
         ev("A", "z", "k", 1800),
     ];
+    // Five seconds later, the session of the third event ends at 130, just
+    // after the first result of `U1`, and cancels the wait that it starts.
+    let mut cancelled = input.clone();
+    cancelled[2] = ev("A", "c", "k", 100);
     let types = ["T1", "Q0", "QW", "J"];
     for feed in FEEDS {
         let run = run_sync(&src, &input, feed);
@@ -719,6 +723,8 @@ fn a_join_below_a_window_that_an_absence_holds_back_takes_the_pass_in_time_order
         assert_eq!(of(&pass, &["QW"]).len(), 2, "{feed:?}: {shown:?}");
         assert_eq!(of(&pass, &types), shown, "{feed:?}");
         assert_eq!(run.late, 0, "{feed:?}: {shown:?}");
+        let given = run_sync(&src, &cancelled, feed).of(&["Q0"]);
+        assert_eq!(given, ["Q0@359999999999 g=\"k\" n=1"], "{feed:?}");
     }
 }
 
@@ -1183,9 +1189,10 @@ stream Z = merge(ZF, ZS)
 ";
 
 /// A closure that ends at its `within`: `A` at 1 s opens a run, which
-/// takes the result of `ZF` at 12 s. The end of the input closes the
-/// windows of `ZS`, which `D` held back, and completes the run at its
-/// `within`, 26 s. Under `.longest()` and `.subsets()`, the pass gives the
+/// takes the results of `Z` at 5 s and at 12 s, that of `ZF` waiting for
+/// that of `ZS`. The end of the input closes the windows of `ZS`, which `D`
+/// held back, and completes the run at its `within`, 26 s. Under
+/// `.longest()` and `.subsets()`, the pass gives the
 /// match at 26 s, in time order among the results of `Z`, one event at a
 /// time and in one batch.
 #[test]
@@ -1198,7 +1205,11 @@ fn a_closure_that_ends_at_its_within_takes_its_place_in_the_pass() {
     input.push(ev("B", "b", "k", 3));
     input.extend([8, 13, 18, 23, 28, 33].map(|secs| ev("B", "b", "m", secs)));
     input.push(ev("C", "c", "x", 1000));
-    for mode in ["longest", "subsets"] {
+    let [one, both] = [1, 2].map(|n| format!("R@26000000000 g=\"k\" n={n}"));
+    for (mode, wanted) in [
+        ("longest", vec![both.clone()]),
+        ("subsets", vec![one.clone(), one, both]),
+    ] {
         let src = format!(
             "{AB}{CLOSURE_BEHIND}stream R = A as a
     -> all Z where g == a.g as z
@@ -1211,7 +1222,7 @@ fn a_closure_that_ends_at_its_within_takes_its_place_in_the_pass() {
             let run = run_sync(&src, &input, feed);
             let end = of(run.end(), &["Z", "R"]);
             let what = format!("{mode} {feed:?}: {end:?}");
-            assert_eq!(run.of(&["R"]), ["R@26000000000 g=\"k\" n=1"], "{what}");
+            assert_eq!(run.of(&["R"]), wanted, "{what}");
             assert_eq!(of(run.end(), &["R"]), run.of(&["R"]), "{what}");
             assert!(of(run.end(), &["Z"]).len() >= 7, "{what}");
             assert_eq!(
@@ -1249,7 +1260,7 @@ fn fed_as_given(src: &str, results: &[Event]) -> Run {
 /// window with `.allowed_lateness()`. Each pass gives every match at its
 /// place, in time order among the results above, one event at a time and
 /// in one batch; and the matches are those the same results give the
-/// pattern fed one at a time in the order the pass gave them.
+/// pattern fed one at a time in time order.
 #[test]
 fn each_kind_of_absence_takes_its_place_in_the_pass() {
     let windows = WAITS_CLOSE_TOGETHER.split("pattern G").next().unwrap();
@@ -1260,7 +1271,7 @@ fn each_kind_of_absence_takes_its_place_in_the_pass() {
 
 ";
     let x2 = "stream X2 = A
-    .window(30s)
+    .window(90s)
     .aggregate(g: last(g), n: count())
     .emit(g: g, n: n)
 
@@ -1304,9 +1315,11 @@ fn each_kind_of_absence_takes_its_place_in_the_pass() {
         ),
     ];
     let input = close_together_input();
-    let above = ["Y", "X", "X2"];
+    // At one instant, as the program declares them.
+    let above = ["X", "Y", "X2"];
+    let place = |e: &Event| above.iter().position(|name| *name == &*e.event_type);
     let shown_types = ["Y", "X", "X2", "Q"];
-    for (kind, windows, below) in kinds {
+    for (kind, windows, below) in &kinds {
         let src = format!("{AB}{windows}{pattern}{below}");
         let fed = format!("{CLOSE_TOGETHER_FED}{pattern}{below}");
         for feed in FEEDS {
@@ -1319,18 +1332,27 @@ fn each_kind_of_absence_takes_its_place_in_the_pass() {
                 end,
                 "{what}"
             );
-            let given: Vec<Event> = run
+            let mut given: Vec<Event> = run
                 .out
                 .iter()
-                .filter(|e| above.contains(&e.event_type.as_ref()))
+                .filter(|e| place(e).is_some())
                 .cloned()
                 .collect();
+            given.sort_by_key(|e| (e.timestamp, place(e)));
             let mut wanted = fed_as_given(&fed, &given).of(&["Q"]);
             let mut got = run.of(&["Q"]);
             wanted.sort();
             got.sort();
             assert_eq!(got, wanted, "{what}");
         }
+    }
+    // With a count of `X2` every 30 s, one comes in each wait and cancels it.
+    let (_, windows, below) = &kinds[1];
+    let often = windows.replace("window(90s)", "window(30s)");
+    assert_ne!(often, *windows);
+    for feed in FEEDS {
+        let run = run_sync(&format!("{AB}{often}{pattern}{below}"), &input, feed);
+        assert!(run.of(&["Q"]).is_empty(), "{feed:?}: {:?}", run.of(&["Q"]));
     }
 }
 
@@ -1852,6 +1874,7 @@ const BELOW_ONE: [&str; 5] = ["W1", "C", "R0", "R1", "WB"];
 /// one batch. One event at a time, the event at 45 s closes `W1`'s window
 /// [20 s, 40 s), which gives `C` the event at 25 s, and moves the clock of
 /// `R0` past both sessions: they close at 15 s and 21 s, before that close.
+/// `R1` then reads the event of `C`, and that of `B` at 32 s after it.
 #[test]
 fn below_a_count_window_of_one_event_a_stream_closes_as_without_it() {
     let input = vec![
@@ -1882,7 +1905,15 @@ fn below_a_count_window_of_one_event_a_stream_closes_as_without_it() {
         .iter()
         .map(|r| r.split(' ').next().unwrap_or_default())
         .collect();
-    assert_eq!(at_45, ["R0@15000000000", "R0@21000000000", "C@25000000000"]);
+    assert_eq!(
+        at_45,
+        [
+            "R0@15000000000",
+            "R0@21000000000",
+            "C@25000000000",
+            "R1@32000000000"
+        ]
+    );
 }
 
 /// A ladder of `steps` below `S`, a time window whose events go on: at

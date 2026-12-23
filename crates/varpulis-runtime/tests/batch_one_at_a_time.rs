@@ -932,7 +932,8 @@ fn an_event_behind_another_of_its_batch_is_late_once_that_one_closed_its_window(
 /// in its batch moved, closes or not: the event at 1,010 s closes nothing,
 /// and the event at 945 s, after it, comes for a window that a clock at
 /// 1,010 s has passed by more than its length. One at 1,000 s would not
-/// have.
+/// have. The event at 1,015 s ends the batch: the clocks move before the
+/// last event of a batch, whatever it is.
 #[test]
 fn an_event_behind_the_clocks_is_judged_on_the_clock_of_every_event_before_it() {
     let src = format!("{EVENTS}{MINUTES}");
@@ -941,6 +942,7 @@ fn an_event_behind_the_clocks_is_judged_on_the_clock_of_every_event_before_it() 
         a("a", 1000, 2),
         a("a", 1010, 4),
         a("a", 945, 8),
+        a("a", 1015, 16),
     ];
     let paths = every_batch_path(&src, &input);
     assert_eq!(differing(&paths), Vec::<String>::new());

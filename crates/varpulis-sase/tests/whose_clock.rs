@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use varpulis_core::Event;
-use varpulis_sase::{EventTimeConfig, MatchResult, SaseEngine, SasePattern};
+use varpulis_sase::{
+    EmissionMode, EventTimeConfig, MatchResult, SaseEngine, SasePattern, SelectionStrategy,
+};
 
 fn at(secs: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(1_700_000_000 + secs, 0).unwrap()
@@ -138,6 +140,45 @@ fn the_type_of_a_closure_an_absence_follows_holds_the_deadline() {
     assert_eq!(holding(vec![step("A"), step("B"), no_c()]), ["C"]);
     assert_eq!(holding(vec![step("A"), all_b(), step("D"), no_c()]), ["C"]);
     assert!(holding(vec![step("A"), all_b(), no_c(), step("D")]).is_empty());
+}
+
+/// Under strict contiguity a closure that ends the pattern ends at the first
+/// event it refuses: every type the pattern reads holds its deadline. Not one
+/// that an absence follows, whose match comes at the deadline all the same.
+#[test]
+fn every_type_read_holds_the_deadline_of_a_last_closure_under_strict() {
+    let step = |event_type: &str| SasePattern::Event {
+        event_type: event_type.into(),
+        predicate: None,
+        alias: Some(event_type.to_lowercase()),
+    };
+    let first = || SasePattern::And(Box::new(step("A")), Box::new(step("D")));
+    let all_b = || SasePattern::KleenePlus(Box::new(step("B")));
+    let no_c = || SasePattern::Not(Box::new(step("C")));
+    let holding = |steps, strategy, mode| {
+        let pattern =
+            SasePattern::Within(Box::new(SasePattern::Seq(steps)), Duration::from_secs(10));
+        let engine = SaseEngine::new(pattern)
+            .with_event_time()
+            .with_strategy(strategy)
+            .with_emission_mode(mode);
+        let types = engine.holding_types();
+        let mut types: Vec<String> = types.iter().map(ToString::to_string).collect();
+        types.sort();
+        types
+    };
+    let (strict, any) = (
+        SelectionStrategy::StrictContiguous,
+        SelectionStrategy::SkipTillAnyMatch,
+    );
+    let last = || vec![first(), no_c(), all_b()];
+    for mode in [EmissionMode::Longest, EmissionMode::Subsets] {
+        assert_eq!(holding(last(), strict, mode), ["A", "B", "C", "D"]);
+        assert_eq!(holding(last(), any, mode), ["B"]);
+    }
+    assert!(holding(last(), strict, EmissionMode::Each).is_empty());
+    let absence = vec![first(), all_b(), no_c()];
+    assert_eq!(holding(absence, strict, EmissionMode::Longest), ["B", "C"]);
 }
 
 /// The wait of a late event, whose deadline its host's clock has passed

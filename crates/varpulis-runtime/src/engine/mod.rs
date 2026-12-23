@@ -15,6 +15,8 @@ mod given_names_tests;
 pub mod graph;
 #[cfg(test)]
 mod idle_writings_tests;
+#[cfg(test)]
+mod live_order_tests;
 mod output;
 mod pattern_analyzer;
 mod pipeline;
@@ -45,7 +47,7 @@ use tracing::{info, warn};
 pub use types::NamedPattern;
 pub use types::{
     AggregatorState, EngineConfig, EngineMetrics, LossCounters, PartitionedAggregatorState,
-    SinkBinding, SourceBinding, UserFunction,
+    SinkBinding, SourceBinding, UserFunction, Waiting,
 };
 // Re-export internal types for use within the engine module
 use types::{RuntimeOp, RuntimeSource, StreamDefinition, WindowType};
@@ -70,6 +72,10 @@ pub const PROGRAM_LOG_TARGET: &str = "varpulis_runtime::program";
 /// the validator gives with their place
 /// ([`varpulis_core::validate::validate_hosted`]).
 pub const VALIDATOR_LOG_TARGET: &str = "varpulis_runtime::validator";
+
+/// How many events at most wait for a stream to read them
+/// ([`Engine::set_max_waiting`]).
+const DEFAULT_MAX_WAITING: usize = 10_000;
 
 /// The main Varpulis engine
 pub struct Engine {
@@ -153,12 +159,15 @@ pub struct Engine {
     /// idle grace since [`Self::first_read`]: it releases the absences that
     /// type would hold back. None while it holds them.
     pub(super) unread_clock: Option<DateTime<Utc>>,
-    /// The streams holding a time window or an absence, upstream first, with
-    /// the types feeding them (`dispatch::WindowCloser`); `None` once the
-    /// streams have changed, after a restore, and once a type that streams
-    /// make gets a clock (`made_unclocked`). An input type is in it before
-    /// it has a clock, and holds nothing back until then.
+    /// The streams holding a time window or an absence that a pass closes,
+    /// upstream first, with the types feeding them
+    /// (`dispatch::WindowCloser`); `None` once the streams have changed,
+    /// after a restore, and once a type that streams make gets a clock
+    /// (`made_unclocked`). An input type is in it before it has a clock, and
+    /// holds nothing back until then.
     pub(super) window_close_order: Option<Arc<[dispatch::WindowCloser]>>,
+    /// The same of the streams that take turns, which no pass closes.
+    pub(super) turns_close_order: Option<Arc<[dispatch::WindowCloser]>>,
     /// The list a clock's close runs a stream's closed time windows from, a
     /// few at a time (`dispatch::CLOSES_AT_ONCE`), kept from one close to
     /// the next so that a close takes no allocation for it; empty between
@@ -200,9 +209,18 @@ pub struct Engine {
     /// The clock of the last input event's type before that event moved it:
     /// the first time there is when it had none.
     pub(super) clock_was: DateTime<Utc>,
-    /// The clocks the pass in progress follows, as they stood before
-    /// (`dispatch::StepTimes`). Empty between two passes.
+    /// The clocks that the pass or the turns in progress follow, as they
+    /// stood before (`dispatch::StepTimes`). Empty between two of them.
     pub(super) moved: dispatch::Moved,
+    /// The streams that take turns while events come, with what waits to be
+    /// read (`dispatch::Turns`), when a stream of the program can have
+    /// something to wait for: set at load.
+    pub(super) turns: Option<Box<dispatch::Turns>>,
+    /// How many items at most wait for a stream ([`Self::set_max_waiting`]).
+    pub(super) max_waiting: usize,
+    /// The types that an `event` declares: one that is the name of a stream
+    /// comes from outside too.
+    pub(super) declared: rustc_hash::FxHashSet<String>,
     /// What an event can make due itself, and which passes a batch may leave
     /// out (`dispatch::GateShape`): worked out with `window_close_order`, and
     /// forgotten with it and once a type is first read.
@@ -272,6 +290,7 @@ impl Engine {
             first_read: None,
             unread_clock: None,
             window_close_order: None,
+            turns_close_order: None,
             batch_gate_shape: None,
             closes: Vec::new(),
             pass_times: Vec::new(),
@@ -283,6 +302,9 @@ impl Engine {
             made_type_clocks: FxHashMap::default(),
             clock_was: DateTime::<Utc>::MIN_UTC,
             moved: dispatch::Moved::default(),
+            turns: None,
+            max_waiting: DEFAULT_MAX_WAITING,
+            declared: rustc_hash::FxHashSet::default(),
             made_unclocked: rustc_hash::FxHashSet::default(),
             window_out_of_order: FxHashMap::default(),
             late_data_configs: FxHashMap::default(),
@@ -745,6 +767,7 @@ impl Engine {
                         name,
                         fields.len()
                     );
+                    self.declared.insert(name.clone());
                 }
                 Stmt::Config { name, items } => {
                     let mut values = std::collections::HashMap::new();
@@ -908,6 +931,8 @@ impl Engine {
 
         // Phase 2: Detect multi-query Hamlet sharing opportunities
         self.setup_hamlet_sharing();
+
+        self.give_turns();
 
         Ok(())
     }
@@ -1086,6 +1111,7 @@ impl Engine {
             times_unreadable: self.times_unreadable,
             late_events: self.late_events,
             calls_cut: self.copies_cut,
+            events_read_early: self.turns.as_ref().map_or(0, |turns| turns.read_early),
             ..LossCounters::default()
         };
         for stream in self.streams.values() {
@@ -1188,6 +1214,34 @@ impl Engine {
     /// absences complete at one deadline.
     pub fn set_event_budget(&mut self, budget: EvalBudget) {
         self.event_budget = budget;
+    }
+
+    /// The streams that have events to read, in the order they read: an
+    /// event waits while a stream above can still give something before it.
+    /// Empty when nothing waits.
+    pub fn waiting(&self) -> Vec<Waiting> {
+        let turns = self.turns.iter();
+        turns.flat_map(|turns| self.waiting_in(turns)).collect()
+    }
+
+    /// How many events at most wait for a stream to read them
+    /// ([`Self::set_max_waiting`]).
+    pub const fn max_waiting(&self) -> usize {
+        self.max_waiting
+    }
+
+    /// Set how many events at most wait for a stream to read them: 10 000
+    /// unless changed. A stream reads what it is given in time order, so an
+    /// event waits for what the streams above still have to give before it.
+    /// Past `max`, the stream stops waiting: it reads what it has, then each
+    /// event as it comes, until the clock of the type it waited for moves. What
+    /// it reads so counts in [`LossCounters::events_read_early`]. With 0, no
+    /// event ever waits.
+    pub fn set_max_waiting(&mut self, max: usize) {
+        self.max_waiting = max;
+        if let Some(turns) = &mut self.turns {
+            turns.anew = true;
+        }
     }
 
     /// The cap on concurrent runs of the program's patterns: on each
@@ -1424,9 +1478,16 @@ impl Engine {
             .collect();
 
         let watermark_state = self.watermark_tracker.as_ref().map(|t| t.checkpoint());
+        let waiting = self.turns.as_ref();
+        let waiting = waiting.and_then(|turns| turns.checkpoint(&self.streams, &self.through));
 
         EngineCheckpoint {
-            version: crate::persistence::CHECKPOINT_VERSION,
+            // An engine that knows nothing of what waits refuses to go on
+            // without it, and reads the rest.
+            version: match waiting {
+                Some(_) => crate::persistence::CHECKPOINT_VERSION,
+                None => 2,
+            },
             window_states,
             sase_states,
             join_states,
@@ -1459,6 +1520,7 @@ impl Engine {
                 .iter()
                 .map(|(event_type, at)| (event_type.clone(), time_range::nanos(*at)))
                 .collect(),
+            waiting,
         }
     }
 
@@ -1681,6 +1743,10 @@ impl Engine {
             .map(|(event_type, ns)| (event_type.clone(), DateTime::from_timestamp_nanos(*ns)))
             .collect();
 
+        if let Some(turns) = &mut self.turns {
+            turns.restore(cp.waiting.as_ref(), &self.streams, self.event_budget);
+        }
+
         info!(
             "Engine restored: {} events processed, {} streams with state (schema v{})",
             cp.events_processed,
@@ -1770,7 +1836,7 @@ impl Engine {
     pub fn flush_end_of_input_sync(&mut self) -> Result<(), error::EngineError> {
         let _running = self.enter();
         let _outside = budget::begin_input(None);
-        self.drain_end_of_input()
+        self.end_in_turns()
     }
 
     /// Set the side-output stream for a stream's late-data config.

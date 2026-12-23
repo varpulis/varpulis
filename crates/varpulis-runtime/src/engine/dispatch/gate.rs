@@ -95,7 +95,7 @@
 use chrono::{DateTime, Duration, Utc};
 
 use super::super::types::{RuntimeOp, StreamDefinition, WindowType};
-use super::{before, Engine};
+use super::{before, Engine, WindowCloser};
 
 /// What an event can make due, and which passes a batch may leave out,
 /// worked out once for the streams, what their clocks wait for and which
@@ -399,19 +399,23 @@ impl Engine {
     ///   gives them at their own times, before the event that filled it,
     ///   which the windows below judge by the clocks a pass moves.
     fn work_out_gate_shape(&mut self) -> GateShape {
-        let order = self.window_close_order();
+        let (order, in_turns) = (self.window_close_order(), self.turns_close_order());
+        let waits_unread = |closer: &WindowCloser| {
+            let types = closer.pattern_clock.iter().flat_map(|clock| &*clock.types);
+            let mut types = types.map(|(ty, _)| ty);
+            types.any(|ty| !self.source_clocks.contains_key(ty))
+        };
+        let mut at_once = self.streams.values().filter(|stream| !stream.in_turns);
         let mut shape = GateShape {
-            every_event: self.streams.values().any(count_window_goes_on),
+            every_event: at_once.any(count_window_goes_on),
             sessions: order.iter().any(|closer| closer.keyed_sessions),
+            unread: in_turns.iter().any(waits_unread),
             ..GateShape::default()
         };
         for closer in order.iter() {
-            if let Some(clock) = &closer.pattern_clock {
-                let mut types = clock.types.iter();
-                if types.any(|(ty, _)| !self.source_clocks.contains_key(ty)) {
-                    shape.unread = true;
-                    shape.holds |= closer.windows || !closer.below.is_empty();
-                }
+            if waits_unread(closer) {
+                shape.unread = true;
+                shape.holds |= closer.windows || !closer.below.is_empty();
             }
             let Some(stream) = self.streams.get(&closer.stream) else {
                 continue;
@@ -451,6 +455,18 @@ pub(super) fn keyed_sessions(stream: &StreamDefinition) -> bool {
     matches!(
         first_time_window(stream),
         Some((_, WindowType::PartitionedSession(_)))
+    )
+}
+
+/// Whether the first time window of `stream` is a session window, per key or
+/// not.
+pub(super) fn is_session(stream: &StreamDefinition) -> bool {
+    matches!(
+        first_time_window(stream),
+        Some((
+            _,
+            WindowType::Session(_) | WindowType::PartitionedSession(_)
+        ))
     )
 }
 
@@ -503,7 +519,7 @@ pub(super) fn next_close(stream: &StreamDefinition, absences: bool) -> Option<Da
 
 /// The shortest `within` of a stream's pattern: no run's deadline is
 /// nearer its start.
-fn shortest_within(stream: &StreamDefinition) -> Option<Duration> {
+pub(super) fn shortest_within(stream: &StreamDefinition) -> Option<Duration> {
     let sase = stream.sase_engine.as_ref()?;
     let within = sase
         .nfa()
