@@ -10,7 +10,7 @@ use varpulis_core::ast::{FollowedByClause, SequenceStepDecl, StreamSource};
 use varpulis_core::event::every_event_has;
 
 use crate::aggregation::{
-    AggBinOp, Avg, Count, CountDistinct, Ema, ExprAggregate, First, Last, Max, Median, Min,
+    AggBinOp, Avg, Count, CountDistinct, EmaOver, ExprAggregate, First, Last, Max, Median, Min,
     Percentile, StdDev, Sum, P50, P95, P99,
 };
 use crate::sase::{CompareOp, Predicate, SasePattern, UNNAMED_CLOSURE};
@@ -168,8 +168,7 @@ fn compile_agg_expr_in(
             // (`2.0` is 2).
             let period = second
                 .and_then(number)
-                .filter(|n| *n >= 1.0 && n.fract() == 0.0 && *n <= usize::MAX as f64)
-                .map(|n| n as usize);
+                .filter(|n| *n >= 1.0 && n.fract() == 0.0);
             // `percentile(x, q)`: q between 0 and 1 (windows-aggregations.md).
             let quantile = second.and_then(number).filter(|q| (0.0..=1.0).contains(q));
 
@@ -185,7 +184,7 @@ fn compile_agg_expr_in(
                 "last" => Box::new(Last),
                 "first" => Box::new(First),
                 "stddev" => Box::new(StdDev),
-                "ema" => Box::new(Ema::new(period?)),
+                "ema" => Box::new(EmaOver(period?)),
                 "count_distinct" => Box::new(CountDistinct),
                 "median" => Box::new(Median),
                 "p50" => Box::new(P50),

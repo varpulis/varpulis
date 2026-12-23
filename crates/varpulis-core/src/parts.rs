@@ -277,15 +277,29 @@ impl Event {
     /// [`read`](Self::read) does, the first two as [`member`](Self::member)
     /// does, and each after them in the map read so far.
     #[doc(hidden)]
-    pub fn path<'n>(&self, mut names: impl Iterator<Item = &'n str>) -> Option<Cow<'_, Value>> {
+    pub fn path<'n>(&self, names: impl Iterator<Item = &'n str>) -> Option<Cow<'_, Value>> {
+        self.path_with(names, |ty| Some(Value::str(ty)))
+    }
+
+    /// [`Self::path`], the text of an event's type built by `text`
+    /// ([`Event::read_with`]).
+    #[doc(hidden)]
+    pub fn path_with<'n>(
+        &self,
+        mut names: impl Iterator<Item = &'n str>,
+        text: impl Fn(&str) -> Option<Value>,
+    ) -> Option<Cow<'_, Value>> {
         let first = names.next()?;
         let Some(member) = names.next() else {
-            return self.read(first);
+            return self.read_with(first, text);
         };
-        names.try_fold(self.member(first, member)?, |value, name| match value {
-            Cow::Borrowed(Value::Map(entries)) => entries.get(name).map(Cow::Borrowed),
-            _ => None,
-        })
+        names.try_fold(
+            self.member_with(first, member, text)?,
+            |value, name| match value {
+                Cow::Borrowed(Value::Map(entries)) => entries.get(name).map(Cow::Borrowed),
+                _ => None,
+            },
+        )
     }
 
     /// The field `name.member`.

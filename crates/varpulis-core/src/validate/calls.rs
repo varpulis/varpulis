@@ -576,10 +576,15 @@ impl<'a, 'p> At<'a, 'p> {
             .map_or(Kinds::ANY, |(event, field)| event.kinds(field))
     }
 
-    /// Whether `e` reads a field that each type of its event declares with a
-    /// type that `is` one looked for, or, of a join's match, each source that
-    /// declares it.
-    pub(super) fn declared_as(self, v: &Validator, e: &Expr, is: fn(&Type) -> bool) -> bool {
+    /// The type of the field that `e` reads, when each type of its event
+    /// declares it with one that `is` one looked for, or, of a join's match,
+    /// each source that declares it.
+    pub(super) fn declared_as(
+        self,
+        v: &Validator,
+        e: &Expr,
+        is: fn(&Type) -> bool,
+    ) -> Option<&'a Type> {
         let of_a_source = match e {
             Expr::Ident(name) if !self.binds(name) => Some((None, name)),
             Expr::Member { expr, member } => match expr.as_ref() {
@@ -589,12 +594,12 @@ impl<'a, 'p> At<'a, 'p> {
             _ => None,
         };
         if let (Some(event), Some((source, field))) = (self.event(), of_a_source) {
-            if event.joined_as(source, field, is) {
-                return true;
+            if let Some(ty) = event.joined_as(source, field, is) {
+                return Some(ty);
             }
         }
-        self.field(v, e)
-            .is_some_and(|(event, field)| event.fields.declared_as(field, is).is_some())
+        let (event, field) = self.field(v, e)?;
+        event.fields.declared_as(field, is)
     }
 }
 

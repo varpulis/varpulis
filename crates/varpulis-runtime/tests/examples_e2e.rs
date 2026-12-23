@@ -695,7 +695,7 @@ fn the_market_indicators_are_what_their_formulas_give() {
         let band = |at: usize| {
             let w = last(&closes, at, 20);
             let m = average(&w);
-            let squares = w.iter().map(|x| (x - m).powi(2)).sum::<f64>();
+            let squares = w.iter().map(|x| (x - m) * (x - m)).sum::<f64>();
             m + side * 2.0 * (squares / 19.0).sqrt()
         };
         from(20).map(band).collect::<Vec<f64>>()
@@ -706,8 +706,8 @@ fn the_market_indicators_are_what_their_formulas_give() {
     let changes: Vec<f64> = closes.windows(2).map(|w| w[1] - w[0]).collect();
     let rsi = (14..=changes.len()).map(|at| {
         let w = last(&changes, at, 14);
-        let gain = average(&w.iter().map(|x| x.max(0.0)).collect::<Vec<_>>());
-        let loss = average(&w.iter().map(|x| (-x).max(0.0)).collect::<Vec<_>>());
+        let gain = w.iter().filter(|x| **x > 0.0).sum::<f64>() / 14.0;
+        let loss = -w.iter().filter(|x| **x < 0.0).sum::<f64>() / 14.0;
         100.0 - 100.0 / (1.0 + gain / (loss + 0.0001))
     });
     near("RSI", "rsi", rsi.collect());
