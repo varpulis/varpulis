@@ -14,10 +14,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or an `.emit()` passes on, an element, a literal, an argument, what a
   function returns. A match, a join and a window of events that carry a large
   value take no more time or memory than those of events that carry a small
-  one.
+  one, where no result gives that value: one that does is measured and written
+  whole.
+- An evaluation takes a step for each element of a list that it builds, and one
+  for each element of a list that it emits: with a list that it keeps, it may
+  give up to twice as many events as with one that it builds each time. What it
+  gives to an event, to a top-level variable or to an aggregate counts whole, as
+  it is written ([ADR-009](docs/adr/009-evaluation-budget.md)): the names of a
+  map at their length, wherever the map stands, and a step for each element.
+  `sliding_pairs` of 350 000 numbers gives as many lists of two, past the
+  1 000 000 steps that a variable or an aggregate may take.
 - The decoder keeps a few short strings, of up to 64 bytes, that come again
   and again, and shares them: the events that a window or a pattern holds
-  have one copy of the same status or of the same host.
+  have one copy of the same status or of the same host. It is the decoder of a
+  `Program`, in `feed_json` and `read_json`: `event_from_json` reads each payload
+  with one of its own, and shares nothing between two events.
 - `Value::Str` holds an `Arc<str>`, `Value::Array` an `Arc<Vec<Value>>` and
   `Value::Map` an `Arc` of its map. A host builds them with `Value::str`,
   `Value::array` and `Value::map`, and `Value::from` takes an `Arc<str>` as it
@@ -25,6 +36,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Arc::make_mut`, which copies it first when something else holds it:
   `Arc::make_mut(&mut items).push(value)`. `Expr::Str` of `varpulis-core` holds
   an `Arc<str>` too: `Expr::Str("a".into())`.
+
+### Changed (breaking): a step takes the events of a filter at their source
+
+A step that names a stream which only filters takes the events of that stream's
+source which the stream lets through, as if its conditions were written in the
+step ([Steps That Name
+Streams](docs/guides/sase-patterns.md#steps-that-name-streams)). It is so inline,
+in a named pattern and in a `sequence()`, for a `NOT` and for a `.not()`, and
+whether the stream is declared above or below. The stream may have any number of
+`.where()`s, read another stream that only filters, and have a `.print()`, a
+`.log()`, an `.alert()` or a `.to()`, which do their work once for each event.
+One event takes one step of a match, and does not start a run and cancel it. One
+that lacks the key of the `.partition_by()` counts once in
+`filters_without_value`.
+
+With `stream Big = Payment.where(amount > 1000)`:
+
+- Under `.strict()`, a payment that `Big` refuses breaks contiguity. `Order as o
+  -> Big as p .within(1h).strict()` gives no match when a payment of 10 comes
+  between the order and a payment of 5000. For the first payment above 1000
+  after the order, take `.strict()` out. A trend over `Big` (`.increasing()`,
+  `.decreasing()`) ends at such a payment too.
+- Under `.strict()` and with no `.within()`, `Big as a -> all Payment as b` is
+  refused (E045), as with the condition in the step: the closure takes each
+  payment, so nothing ends it. Write a `.within(...)`, or `within ...` in the
+  `pattern`.
+- `p.event_type` is `Payment`, the type of the event that the step took, and so
+  is `p_event_type` of the match. A rule that compares it with the name of the
+  stream writes the type, `p.event_type == "Payment"`, or what the stream says of
+  the event, `p.amount > 1000`. `varpulis check` warns about a comparison with a
+  type that the event never has (W065), and about a field and a key that the type
+  of the source does not declare (W034, W035).
+- An event fed under the name `Big` is read by the streams that read `Big`, and
+  by no step.
+
+To give a step events that have the stream's name for type, give the stream
+results of its own: `stream Big = Payment.where(amount > 1000).select(id,
+amount)`.
+
+The `.watermark()` and the `.allowed_lateness()` of such a stream hold for the
+steps that name it, and a stream with such steps may have an
+`.allowed_lateness()` in each form. With a second `.where()`, or a `.print()`,
+`.log()`, `.alert()` or `.to()`, and an `event Big` that declares a `float` which
+`event Payment` does not, `Big` gives results of its own, which hold it, and the
+step takes those. `Engine::add_filter` is refused on a stream that a step reads
+its events through. The steps that name a stream share one reading of its
+conditions for an event, beside the stream's own: past what the input event has
+left, it counts in `calls_cut` too.
+
+An evaluator of `varpulis-sase` answers for the stream:
+`ExprEvaluator::lets_through`, with `Predicate::LetThrough`, takes the place of
+`ExprEvaluator::eval_inherited` and `Predicate::inherited`. `AndState::waiting`
+holds a `WaitingEvent` for each event, with the operands that may take it. In
+`varpulis-runtime`, `DerivedStreamInfo` has `let_through` in the place of
+`filter`, and `RunCheckpoint` a field `and_waits_for`.
+
+### Changed (breaking): an operand of an `and` reads the event alone as it comes
+
+An operand whose `where` reads a sibling's alias waits for that sibling. What the
+`where` says of the event alone is read as the event comes, and an event that it
+refuses does not wait. With `(A as a and B where size > 1 and id == a.id as b) ->
+C as c`, a `B` of size 1:
+
+- opens no run, and takes none of the 20 places of the events that a run keeps
+  waiting;
+- under `.strict()`, breaks contiguity when it comes inside a match, whether the
+  `A` has come or not.
+
+A `B` without a `size` counts once in `filters_without_value`, as it comes.
 
 ### Changed (breaking): a closure ends at the step after it, and counts its own events
 

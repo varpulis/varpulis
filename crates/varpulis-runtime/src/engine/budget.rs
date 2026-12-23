@@ -63,9 +63,9 @@
 //!   event and its table of fields, and the names and the values in it as if
 //!   it shared none of them, for each goes whole into every output and every
 //!   snapshot that has it. A name counts at its length wherever it is written:
-//!   that of a field, and that of an entry of a map at any depth. So does each
-//!   copy of an event that the engine makes
-//!   and holds until the input event is done: an event a stream passes on under
+//!   that of a field, and that of an entry of a map at any depth. Each copy of
+//!   an event that the engine makes and holds until the input event is done
+//!   comes off them too, at the same size: an event a stream passes on under
 //!   its own name, the output's copy of an event that something else still
 //!   holds, the copy a `.score()` adds its fields to, the copy of a late
 //!   event a side output takes. Every event emitted counts once until the
@@ -109,15 +109,14 @@ use std::cell::Cell;
 /// `.emit()` or of a `.select()` on one event, the call of a `.process()`
 /// function, a sequence step's condition, a top-level variable's initial
 /// value, an alert's message, the line `.print()` writes for one event, the
-/// text `.log()` writes, or the topic a `.to()` computes for one event; or a
+/// text `.log()` writes, the topic a `.to()` computes for one event, or a
 /// walk through a list, a map or a long text that the engine makes for a key,
 /// for `count_distinct` or for a comparison of a step. The calls it makes share
-/// its budget. A step is
-/// a unit of work bounded by a constant: a node of an expression, a
-/// statement run, a condition of an `if` or of an `elif`, a loop pass, a
-/// user-function call, an element a built-in function or the nesting check
-/// works through, 256 bytes read, hashed, compared or copied, or a byte that
-/// `regex_match` searches. The bytes are what each value it builds
+/// its budget. A step is a unit of work bounded by a constant: a node of an
+/// expression, a statement run, a condition of an `if` or of an `elif`, a loop
+/// pass, a user-function call, an element a built-in function or the nesting
+/// check works through, 256 bytes read, hashed, compared or copied, or a byte
+/// that `regex_match` searches. The bytes are what each value it builds
 /// allocates, paid before the value is allocated; what it gives, the events it
 /// emits all together or a value it keeps in a variable, takes no more than
 /// them either, written out in full. An evaluation that goes past any of these

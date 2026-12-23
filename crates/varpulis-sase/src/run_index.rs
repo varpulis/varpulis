@@ -63,8 +63,9 @@
 //! the rest ([`in_reading_order`]). A run the index leaves behind stops, in
 //! that order, at a comparison that has a value and does not hold: had the
 //! event visited it, it would have read nothing more and counted nothing.
-//! So, while the input event's budget lasts, what a condition counts does
-//! not depend on the index (a run left behind spends none of that budget):
+//! So, while no budget runs out, what a condition counts does not depend on
+//! the index (a run left behind spends nothing, not even the steps that a
+//! comparison of two long texts takes):
 //!
 //! - a run is filed only when each comparison with an earlier event has a
 //!   value on the run's side: present, computed, and a number or a string
@@ -1205,9 +1206,9 @@ struct Comparison<'p> {
 /// Where a step reads a conjunct of its condition: see [`in_reading_order`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Reading {
-    /// The `.where()` of the stream the step names
-    /// ([`Predicate::inherited`]).
-    Inherited,
+    /// Whether the stream the step names lets the event through
+    /// ([`Predicate::LetThrough`]).
+    LetThrough,
     /// `field == alias.f`, with a field of an earlier event.
     Equality,
     /// `!=`, `<`, `<=`, `>` or `>=` with a field of an earlier event.
@@ -1236,8 +1237,8 @@ impl Earlier<'_> {
 
 /// Where a step reads `conjunct`.
 fn reading(conjunct: &Predicate, step: Earlier<'_>) -> Reading {
-    if conjunct.as_inherited().is_some() {
-        return Reading::Inherited;
+    if matches!(conjunct, Predicate::LetThrough(_)) {
+        return Reading::LetThrough;
     }
     match comparison(conjunct, step) {
         Some(Comparison {
@@ -1248,22 +1249,22 @@ fn reading(conjunct: &Predicate, step: Earlier<'_>) -> Reading {
     }
 }
 
-/// A step's condition in the order the engine reads it: the `.where()` of
-/// the stream it names first ([`Predicate::inherited`]), then its
+/// A step's condition in the order the engine reads it: whether the stream
+/// it names lets the event through ([`Predicate::LetThrough`]), then its
 /// equalities with fields of the run's earlier events, then its other
 /// comparisons with them, then the rest, each group in the order written.
 /// A conjunct is read only while the ones before it hold. The parts that
-/// read the event alone, the stream's `.where()` and those of the rest
-/// that name no earlier step, give every run the same verdict: the engine
+/// read the event alone, the stream's answer and those of the rest that
+/// name no earlier step, give every run the same verdict: the engine
 /// reads them once per event, before any run, in this order, and each run
 /// reads what is left (`crate::event_parts`).
 ///
-/// So, while the input event's budget lasts, what a run's condition counts
-/// does not depend on which runs an event visits. The stream's `.where()`
-/// counts nothing at the step, and the other parts read once per event
-/// count once. The rest is read only by a run whose comparisons all hold,
-/// which the predicate index always hands back, and the comparisons
-/// themselves leave no value out.
+/// So, while no budget runs out, what a run's condition counts does not
+/// depend on which runs an event visits. The stream's answer counts nothing
+/// at the step, and the other parts read once per event count once. The rest
+/// is read only by a run whose comparisons all hold, which the predicate
+/// index always hands back, and the comparisons themselves leave no value
+/// out.
 ///
 /// A comparison with an earlier event names the alias of a step before this
 /// one (`step`), as the evaluator reads that name: it finds there the event
@@ -1271,9 +1272,8 @@ fn reading(conjunct: &Predicate, step: Earlier<'_>) -> Reading {
 /// is among the rest.
 ///
 /// The groups are fixed by the condition and the steps before it, whatever
-/// evaluator the engine has. A condition that is not a conjunction, and the
-/// stream's `.where()` alone, are returned as they are; the stream's
-/// `.where()` is never taken apart.
+/// evaluator the engine has. A condition that is not a conjunction is
+/// returned as it is.
 pub(crate) fn in_reading_order(predicate: Predicate, step: Earlier<'_>) -> Predicate {
     let mut conjuncts = Vec::new();
     collect_conjuncts(&predicate, &mut conjuncts);
@@ -1294,14 +1294,13 @@ pub(crate) fn in_reading_order(predicate: Predicate, step: Earlier<'_>) -> Predi
 /// [`collect_conjuncts`], taking the conjuncts out of `predicate`, each
 /// with where the step reads it.
 fn take_conjuncts(predicate: Predicate, out: &mut Vec<(Reading, Predicate)>, step: Earlier<'_>) {
-    if predicate.as_inherited().is_none() {
-        if let Predicate::And(left, right) = predicate {
+    match predicate {
+        Predicate::And(left, right) => {
             take_conjuncts(*left, out, step);
             take_conjuncts(*right, out, step);
-            return;
         }
+        other => out.push((reading(&other, step), other)),
     }
-    out.push((reading(&predicate, step), predicate));
 }
 
 /// Whether no event fits both `one` and `other`, the conditions of two steps
@@ -1617,15 +1616,9 @@ fn plan_state(
 
 /// The top-level conjuncts of `predicate`: a run that satisfies it satisfies
 /// each of them, so any one can narrow the search.
-///
-/// A condition the step took from the stream it names
-/// ([`Predicate::inherited`]) is one conjunct, never read inside: it reads
-/// the event alone, so its `m.user` is a field of the event's own map `m`,
-/// not of the event a run captured as `m`. Filing runs by it found the
-/// wrong runs, and the event advanced none of those that waited for it.
 pub(crate) fn collect_conjuncts<'p>(predicate: &'p Predicate, out: &mut Vec<&'p Predicate>) {
     match predicate {
-        Predicate::And(left, right) if predicate.as_inherited().is_none() => {
+        Predicate::And(left, right) => {
             collect_conjuncts(left, out);
             collect_conjuncts(right, out);
         }
@@ -2093,22 +2086,11 @@ mod tests {
     }
 
     #[test]
-    fn a_condition_taken_from_a_stream_is_never_planned() {
-        // `S = T.where(key == a.key)`, named by `A as a -> S`: there `a.key`
-        // is the event's own map, not the run's capture.
-        use varpulis_core::ast::{BinOp, Expr};
-        let own_map = Predicate::Expr(Box::new(Expr::Binary {
-            op: BinOp::Eq,
-            left: Box::new(Expr::Ident("key".into())),
-            right: Box::new(Expr::Member {
-                expr: Box::new(Expr::Ident("a".into())),
-                member: "key".into(),
-            }),
-        }));
-        assert!(RunIndex::new(&seq(Predicate::inherited(own_map.clone())), true).is_none());
-        // Beside a comparison of the step's own, only that one files runs.
+    fn what_a_stream_answers_files_no_run() {
+        assert!(RunIndex::new(&seq(Predicate::LetThrough(0)), true).is_none());
+        // Beside a comparison of the step's own, that one files runs.
         let nfa = seq(and(
-            Predicate::inherited(own_map),
+            Predicate::LetThrough(0),
             cref("k", CompareOp::Eq, "a", "k"),
         ));
         let index = RunIndex::new(&nfa, true).expect("plannable");
@@ -2248,20 +2230,19 @@ mod tests {
             written(&[&key, &twice, &above, &other, &rest, &own])
         );
 
-        // Neither a disjunction nor a condition taken from a stream is
-        // taken apart. The latter is read first, before the step's own
-        // conjuncts, wherever it is written.
+        // A disjunction is not taken apart. The answer of the stream the step
+        // names is read first, wherever it is written.
         let either = Predicate::Or(Box::new(rest.clone()), Box::new(key.clone()));
         assert_eq!(reading_order(either.clone()), written(&[&either]));
-        let inherited = Predicate::inherited(and(rest.clone(), key.clone()));
-        assert_eq!(reading_order(inherited.clone()), written(&[&inherited]));
+        let through = Predicate::LetThrough(0);
+        assert_eq!(reading_order(through.clone()), written(&[&through]));
         assert_eq!(
-            reading_order(chain(vec![inherited.clone(), rest.clone(), key.clone()])),
-            written(&[&inherited, &key, &rest])
+            reading_order(chain(vec![through.clone(), rest.clone(), key.clone()])),
+            written(&[&through, &key, &rest])
         );
         assert_eq!(
-            reading_order(chain(vec![rest.clone(), above.clone(), inherited.clone()])),
-            written(&[&inherited, &above, &rest])
+            reading_order(chain(vec![rest.clone(), above.clone(), through.clone()])),
+            written(&[&through, &above, &rest])
         );
     }
 

@@ -24,6 +24,7 @@ use std::rc::{Rc, Weak};
 
 use super::calls::At;
 use super::declared::{Declared, Types};
+use super::filters::Filters;
 use super::kinds::{self, Kinds};
 use super::{join, names, Validator};
 use crate::ast::{
@@ -1505,6 +1506,8 @@ pub(super) struct StreamReads<'p> {
 /// What the events of a program hold.
 pub(super) struct Shapes<'p> {
     declared: Rc<Declared>,
+    /// The streams that only filter, which a step reads its source through.
+    pub(super) filters: Filters<'p>,
     /// The source and the operators of each stream, by its name.
     streams: HashMap<&'p str, (&'p StreamSource, &'p [StreamOp])>,
     /// The named patterns, each with the key it partitions by.
@@ -1530,6 +1533,7 @@ impl<'p> Shapes<'p> {
     pub(super) fn of(program: &'p Program, v: &Validator) -> Self {
         let mut shapes = Self {
             declared: Rc::clone(&v.declared),
+            filters: Filters::of(program, &v.declared.floats),
             streams: HashMap::new(),
             patterns: HashMap::new(),
             results: HashMap::new(),

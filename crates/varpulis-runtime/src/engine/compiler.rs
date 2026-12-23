@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use tracing::warn;
-use varpulis_core::ast::{FollowedByClause, SequenceStepDecl, StreamSource};
+use varpulis_core::ast::{Expr, FollowedByClause, StreamSource};
 use varpulis_core::event::every_event_has;
 
 use crate::aggregation::{
@@ -315,12 +315,67 @@ impl crate::aggregation::AggregateFunc for UdfAggregateAdapter {
 pub struct DerivedStreamInfo {
     /// The underlying event type (e.g., "Transaction")
     pub event_type: String,
-    /// Optional filter expression from the stream definition
-    pub filter: Option<varpulis_core::ast::Expr>,
+    /// The number of the stream that lets its events through to the step
+    /// ([`Predicate::LetThrough`]); `None` when each of them goes through.
+    pub let_through: Option<usize>,
 }
 
 /// Stream resolver function type: given a stream name, returns derived stream info if found
 pub type StreamResolver<'a> = &'a dyn Fn(&str) -> Option<DerivedStreamInfo>;
+
+/// What the names in a pattern stand for.
+#[derive(Clone, Copy)]
+pub(crate) struct Names<'a> {
+    /// Whether a condition reads an event of a step by this name.
+    pub is_alias: &'a dyn Fn(&str) -> bool,
+    /// What a step reads in place of a stream that only filters.
+    pub streams: StreamResolver<'a>,
+}
+
+impl Names<'_> {
+    /// The event type that a step or a `.not()` naming `name` reads, and its
+    /// condition: that the stream `name` lets the event through, if it is one
+    /// that only filters, then the step's own `where`.
+    fn read(&self, name: &str, filter: Option<&Expr>) -> (String, Option<Predicate>) {
+        let own = filter.map(|filter| step_condition(filter, self.is_alias));
+        match (self.streams)(name) {
+            Some(info) => {
+                let through = info.let_through.map(Predicate::LetThrough);
+                (info.event_type, both(through, own))
+            }
+            None => (name.to_string(), own),
+        }
+    }
+
+    /// The event of a step that names `name`, with its own `where`, its trend
+    /// if it is one, and its alias.
+    fn event(
+        &self,
+        name: &str,
+        filter: Option<&Expr>,
+        trend: Option<&varpulis_core::ast::MonotonicOp>,
+        alias: Option<&str>,
+    ) -> SasePattern {
+        let (event_type, predicate) = self.read(name, filter);
+        // Monotonic operators generate self-referencing CompareRef predicates:
+        //   .increasing(temp) as r → where temp > r.temp  (Kleene+)
+        //   .decreasing(temp) as r → where temp < r.temp  (Kleene+)
+        let trend = trend.map(|trend| monotonic_predicate(trend, alias));
+        SasePattern::Event {
+            event_type,
+            predicate: both(predicate, trend),
+            alias: alias.map(str::to_string),
+        }
+    }
+}
+
+/// `first` and `then`, in this order, or the one there is.
+fn both(first: Option<Predicate>, then: Option<Predicate>) -> Option<Predicate> {
+    match (first, then) {
+        (Some(first), Some(then)) => Some(Predicate::And(Box::new(first), Box::new(then))),
+        (first, then) => first.or(then),
+    }
+}
 
 /// Compile a sequence source and operations into a SASE+ pattern with stream resolution
 pub fn compile_to_sase_pattern_with_resolver(
@@ -331,159 +386,58 @@ pub fn compile_to_sase_pattern_with_resolver(
     stream_resolver: StreamResolver,
 ) -> Option<SasePattern> {
     let aliases = sequence_aliases(source, followed_by_clauses);
-    compile_sequence(
-        source,
-        followed_by_clauses,
-        within_duration,
-        stream_resolver,
-        &|name| aliases.contains(&name),
-    )
+    let names = Names {
+        is_alias: &|name| aliases.contains(&name),
+        streams: stream_resolver,
+    };
+    compile_sequence(source, followed_by_clauses, within_duration, names)
 }
 
-/// [`compile_to_sase_pattern_with_resolver`], the names that its conditions
-/// read an event of a step by given by `is_alias`.
+/// [`compile_to_sase_pattern_with_resolver`], with what its names stand for.
 pub(crate) fn compile_sequence(
     source: &StreamSource,
     followed_by_clauses: &[FollowedByClause],
     within_duration: Option<Duration>,
-    stream_resolver: StreamResolver,
-    is_alias: &dyn Fn(&str) -> bool,
+    names: Names<'_>,
 ) -> Option<SasePattern> {
-    let mut steps: Vec<SasePattern> = Vec::new();
-
-    // Handle source
-    match source {
-        StreamSource::Sequence(decl) => {
-            // sequence() construct with explicit steps
-            for step in &decl.steps {
-                let pattern = compile_sequence_step_to_sase(step, is_alias);
-                steps.push(pattern);
-            }
-        }
-        StreamSource::Ident(name) => {
-            // Check if this is a derived stream
-            let (event_type, predicate) = if let Some(info) = stream_resolver(name) {
-                (
-                    info.event_type,
-                    info.filter.as_ref().map(inherited_condition),
-                )
-            } else {
-                (name.clone(), None)
-            };
-            steps.push(SasePattern::Event {
-                event_type,
-                predicate,
-                alias: None,
-            });
-        }
+    // The source, the first step, or all those of a `sequence()`.
+    let mut steps: Vec<SasePattern> = match source {
+        StreamSource::Sequence(decl) => decl
+            .steps
+            .iter()
+            .map(|s| names.event(&s.event_type, s.filter.as_ref(), None, Some(&s.alias)))
+            .collect(),
+        StreamSource::Ident(name) => vec![names.event(name, None, None, None)],
         StreamSource::IdentWithAlias { name, alias } => {
-            // Check if this is a derived stream
-            let (event_type, predicate) = if let Some(info) = stream_resolver(name) {
-                (
-                    info.event_type,
-                    info.filter.as_ref().map(inherited_condition),
-                )
-            } else {
-                (name.clone(), None)
-            };
-            steps.push(SasePattern::Event {
-                event_type,
-                predicate,
-                alias: Some(alias.clone()),
-            });
+            vec![names.event(name, None, None, Some(alias))]
         }
         StreamSource::IdentWithFilterAndAlias {
             name,
             filter,
             alias,
-        } => {
-            // Inline filter becomes a SASE predicate
-            let (event_type, stream_pred) = if let Some(info) = stream_resolver(name) {
-                (
-                    info.event_type,
-                    info.filter.as_ref().map(inherited_condition),
-                )
-            } else {
-                (name.clone(), None)
-            };
-            // The step's own filter applies on top of the stream's: both hold,
-            // as they do for a later step.
-            let inline_pred = step_condition(filter, is_alias);
-            let predicate = Some(match stream_pred {
-                Some(stream_pred) => Predicate::And(Box::new(stream_pred), Box::new(inline_pred)),
-                None => inline_pred,
-            });
-            steps.push(SasePattern::Event {
-                event_type,
-                predicate,
-                alias: alias.clone(),
-            });
-        }
+        } => vec![names.event(name, Some(filter), None, alias.as_deref())],
         StreamSource::AllWithAlias { name, alias } => {
-            // Check if this is a derived stream
-            let (event_type, predicate) = if let Some(info) = stream_resolver(name) {
-                (
-                    info.event_type,
-                    info.filter.as_ref().map(inherited_condition),
-                )
-            } else {
-                (name.clone(), None)
-            };
             // match_all -> Kleene+
-            let event_pattern = SasePattern::Event {
-                event_type,
-                predicate,
-                alias: alias.clone(),
-            };
-            steps.push(SasePattern::KleenePlus(Box::new(event_pattern)));
+            let event = names.event(name, None, None, alias.as_deref());
+            vec![SasePattern::KleenePlus(Box::new(event))]
         }
         _ => return None,
-    }
+    };
 
     // Add followed_by clauses
     for clause in followed_by_clauses {
-        // Check if event_type is a derived stream
-        let (resolved_event_type, stream_predicate) =
-            if let Some(info) = stream_resolver(&clause.event_type) {
-                (info.event_type, info.filter)
-            } else {
-                (clause.event_type.clone(), None)
-            };
-
-        // Combine stream filter with clause filter
-        let clause_predicate = clause.filter.as_ref().map(|f| step_condition(f, is_alias));
-        let stream_pred = stream_predicate.as_ref().map(inherited_condition);
-
-        let mut predicate = match (stream_pred, clause_predicate) {
-            (Some(sp), Some(cp)) => Some(Predicate::And(Box::new(sp), Box::new(cp))),
-            (Some(sp), None) => Some(sp),
-            (None, Some(cp)) => Some(cp),
-            (None, None) => None,
-        };
-
-        // Monotonic operators generate self-referencing CompareRef predicates
-        if let Some(ref mono) = clause.monotonic {
-            let mono_pred = monotonic_predicate(mono, clause.alias.as_deref());
-            predicate = Some(match predicate {
-                Some(existing) => Predicate::And(Box::new(existing), Box::new(mono_pred)),
-                None => mono_pred,
-            });
-        }
-
-        let event_pattern = SasePattern::Event {
-            event_type: resolved_event_type,
-            predicate,
-            alias: clause.alias.clone(),
-        };
-
+        let event = names.event(
+            &clause.event_type,
+            clause.filter.as_ref(),
+            clause.monotonic.as_ref(),
+            clause.alias.as_deref(),
+        );
         // Handle match_all (or monotonic which implies match_all)
-        let pattern = if clause.match_all || clause.monotonic.is_some() {
-            SasePattern::KleenePlus(Box::new(event_pattern))
+        steps.push(if clause.match_all || clause.monotonic.is_some() {
+            SasePattern::KleenePlus(Box::new(event))
         } else {
-            event_pattern
-        };
-
-        steps.push(pattern);
+            event
+        });
     }
 
     // Build the final pattern
@@ -560,41 +514,13 @@ pub(crate) fn sequence_aliases<'a>(
     aliases
 }
 
-/// The event type and condition of a `.not(X where ...)` clause. A stream
-/// that only filters is read at its source with its `.where()`, as a step
-/// that names it reads it.
+/// The event type and the condition of a `.not(X where ...)` clause, read as
+/// a step that names `X` is.
 pub(crate) fn negation_condition(
     clause: &FollowedByClause,
-    is_alias: &dyn Fn(&str) -> bool,
-    stream_resolver: StreamResolver,
+    names: Names<'_>,
 ) -> (String, Option<Predicate>) {
-    let (event_type, stream_pred) = match stream_resolver(&clause.event_type) {
-        Some(info) => (
-            info.event_type,
-            info.filter.as_ref().map(inherited_condition),
-        ),
-        None => (clause.event_type.clone(), None),
-    };
-    let own = clause.filter.as_ref().map(|f| step_condition(f, is_alias));
-    let predicate = match (stream_pred, own) {
-        (Some(stream), Some(own)) => Some(Predicate::And(Box::new(stream), Box::new(own))),
-        (stream, own) => stream.or(own),
-    };
-    (event_type, predicate)
-}
-
-/// Compile a sequence step declaration to a SASE pattern
-fn compile_sequence_step_to_sase(
-    step: &SequenceStepDecl,
-    is_alias: &dyn Fn(&str) -> bool,
-) -> SasePattern {
-    let predicate = step.filter.as_ref().map(|f| step_condition(f, is_alias));
-
-    SasePattern::Event {
-        event_type: step.event_type.clone(),
-        predicate,
-        alias: Some(step.alias.clone()),
-    }
+    names.read(&clause.event_type, clause.filter.as_ref())
 }
 
 /// Convert a VPL expression to a SASE predicate.
@@ -607,13 +533,6 @@ fn compile_sequence_step_to_sase(
 /// as the event's own field, as a `.where()` does.
 pub fn expr_to_sase_predicate(expr: &varpulis_core::ast::Expr) -> Option<Predicate> {
     Some(step_condition(expr, &|_| true))
-}
-
-/// A condition a step takes from the stream it names: the stream's
-/// `.where()`, read on the event alone and counted by the stream, not by
-/// the step (see `Predicate::inherited`).
-fn inherited_condition(filter: &varpulis_core::ast::Expr) -> Predicate {
-    Predicate::inherited(step_condition(filter, &|_| false))
 }
 
 /// A step's condition as the pattern engine holds it. It decides as the same
@@ -744,19 +663,20 @@ pub fn compile_sase_pattern_expr(
     within: Option<Duration>,
 ) -> Option<SasePattern> {
     let items = expr.items();
-    compile_named_pattern(expr, within, &|name| {
-        items.iter().any(|item| item.alias.as_deref() == Some(name))
-    })
+    let names = Names {
+        is_alias: &|name| items.iter().any(|item| item.alias.as_deref() == Some(name)),
+        streams: &|_| None,
+    };
+    compile_named_pattern(expr, within, names)
 }
 
-/// [`compile_sase_pattern_expr`], the names that its conditions read an
-/// event of a step by given by `is_alias`.
+/// [`compile_sase_pattern_expr`], with what its names stand for.
 pub(crate) fn compile_named_pattern(
     expr: &varpulis_core::ast::SasePatternExpr,
     within: Option<Duration>,
-    is_alias: &dyn Fn(&str) -> bool,
+    names: Names<'_>,
 ) -> Option<SasePattern> {
-    let pattern = compile_sase_expr(expr, is_alias)?;
+    let pattern = compile_sase_expr(expr, names)?;
 
     // Wrap with Within if specified
     if let Some(duration) = within {
@@ -768,7 +688,7 @@ pub(crate) fn compile_named_pattern(
 
 fn compile_sase_expr(
     expr: &varpulis_core::ast::SasePatternExpr,
-    is_alias: &dyn Fn(&str) -> bool,
+    names: Names<'_>,
 ) -> Option<SasePattern> {
     use varpulis_core::ast::SasePatternExpr;
 
@@ -776,7 +696,7 @@ fn compile_sase_expr(
         SasePatternExpr::Seq(items) => {
             let mut steps: Vec<SasePattern> = items
                 .iter()
-                .map(|item| compile_sase_pattern_item(item, is_alias))
+                .map(|item| compile_sase_pattern_item(item, names))
                 .collect();
             Some(if steps.len() == 1 {
                 steps.remove(0)
@@ -787,14 +707,14 @@ fn compile_sase_expr(
         SasePatternExpr::FollowedBy(parts) => {
             let steps = parts
                 .iter()
-                .map(|part| compile_sase_expr(part, is_alias))
+                .map(|part| compile_sase_expr(part, names))
                 .collect::<Option<Vec<_>>>()?;
             Some(SasePattern::Seq(steps))
         }
         SasePatternExpr::Or(parts) => {
             let alternatives = parts
                 .iter()
-                .map(|part| compile_sase_expr(part, is_alias))
+                .map(|part| compile_sase_expr(part, names))
                 .collect::<Option<Vec<_>>>()?;
             or_of(alternatives)
         }
@@ -804,7 +724,7 @@ fn compile_sase_expr(
             // of A and B, in one state.
             let operands = parts
                 .iter()
-                .map(|part| and_operand(part, is_alias))
+                .map(|part| and_operand(part, names))
                 .collect::<Option<Vec<_>>>()?;
             operands
                 .into_iter()
@@ -826,17 +746,17 @@ fn or_of(alternatives: Vec<SasePattern>) -> Option<SasePattern> {
 /// single events. `None` for anything else.
 fn and_operand(
     part: &varpulis_core::ast::SasePatternExpr,
-    is_alias: &dyn Fn(&str) -> bool,
+    names: Names<'_>,
 ) -> Option<SasePattern> {
     use varpulis_core::ast::SasePatternExpr;
 
     match part {
-        SasePatternExpr::Seq(_) => single_event(part, is_alias),
-        SasePatternExpr::And(_) => compile_sase_expr(part, is_alias),
+        SasePatternExpr::Seq(_) => single_event(part, names),
+        SasePatternExpr::And(_) => compile_sase_expr(part, names),
         SasePatternExpr::Or(alternatives) => or_of(
             alternatives
                 .iter()
-                .map(|alt| single_event(alt, is_alias))
+                .map(|alt| single_event(alt, names))
                 .collect::<Option<Vec<_>>>()?,
         ),
         SasePatternExpr::FollowedBy(_) => None,
@@ -845,14 +765,14 @@ fn and_operand(
 
 fn single_event(
     part: &varpulis_core::ast::SasePatternExpr,
-    is_alias: &dyn Fn(&str) -> bool,
+    names: Names<'_>,
 ) -> Option<SasePattern> {
     use varpulis_core::ast::SasePatternExpr;
 
     match part {
         SasePatternExpr::Seq(items) => match items.as_slice() {
             [item] if item.kleene.is_none() && !item.event_type.starts_with('!') => {
-                Some(compile_sase_pattern_item(item, is_alias))
+                Some(compile_sase_pattern_item(item, names))
             }
             _ => None,
         },
@@ -860,7 +780,7 @@ fn single_event(
         SasePatternExpr::Or(alternatives) => or_of(
             alternatives
                 .iter()
-                .map(|alt| single_event(alt, is_alias))
+                .map(|alt| single_event(alt, names))
                 .collect::<Option<Vec<_>>>()?,
         ),
         _ => None,
@@ -901,22 +821,8 @@ fn monotonic_predicate(mono: &varpulis_core::ast::MonotonicOp, alias: Option<&st
 /// Compile a single `SasePatternItem` to a `SasePattern`, handling Kleene operators.
 fn compile_sase_pattern_item(
     item: &varpulis_core::ast::SasePatternItem,
-    is_alias: &dyn Fn(&str) -> bool,
+    names: Names<'_>,
 ) -> SasePattern {
-    let mut predicate = item.filter.as_ref().map(|f| step_condition(f, is_alias));
-
-    // Monotonic operators generate self-referencing CompareRef predicates:
-    //   .increasing(temp) as r → where temp > r.temp  (Kleene+)
-    //   .decreasing(temp) as r → where temp < r.temp  (Kleene+)
-    if let Some(ref mono) = item.monotonic {
-        let mono_pred = monotonic_predicate(mono, item.alias.as_deref());
-        // Combine with existing predicate if any
-        predicate = Some(match predicate {
-            Some(existing) => Predicate::And(Box::new(existing), Box::new(mono_pred)),
-            None => mono_pred,
-        });
-    }
-
     // The parser marks `-> NOT B` by prefixing the event type with `!`
     // (pest_parser.rs: `event_type = format!("!{event_type}")`). Reading that
     // marker is what turns the item into a negation; without it the `!` stayed
@@ -926,14 +832,13 @@ fn compile_sase_pattern_item(
     let event_type = item
         .event_type
         .strip_prefix('!')
-        .unwrap_or(&item.event_type)
-        .to_string();
-
-    let base = SasePattern::Event {
+        .unwrap_or(&item.event_type);
+    let base = names.event(
         event_type,
-        predicate,
-        alias: item.alias.clone(),
-    };
+        item.filter.as_ref(),
+        item.monotonic.as_ref(),
+        item.alias.as_deref(),
+    );
 
     if negated {
         // A negated item takes no Kleene operator — "not B, repeated" has no

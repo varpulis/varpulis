@@ -273,6 +273,34 @@ fn open_runs_whose_condition_loops_are_cut_past_the_input_events_budget() {
     });
 }
 
+/// A step that names a stream which only filters evaluates the stream's
+/// condition, and the stream does too: whichever of the two goes past what
+/// the input event has left is cut and counted, once.
+#[test]
+fn a_step_that_reads_through_a_stream_counts_what_the_input_event_cuts_there() {
+    on_stack(2, || {
+        let big = "stream Big = B\n    .where(spin(n) > 0)\n";
+        let rule = "stream P = A as a\n    -> Big as b\n    .within(1h)\n    .emit(n: b.n)\n";
+        let printed = format!("{big}    .print(n)\n");
+        for (source, matched) in [
+            (format!("{SPIN}\n{big}\n{rule}"), 0),
+            (format!("{SPIN}\n{printed}\n{rule}"), 0),
+            (format!("{SPIN}\n{rule}\n{big}"), 1),
+        ] {
+            let json = r#"{"@timestamp": "2026-12-23T10:00:00Z", "n": 300}"#;
+            // About 900 steps each: the first of the two evaluations fits.
+            for (steps, matched, cut) in [(1_500, matched, 1), (3_000, 1, 0)] {
+                let options = per_event(EvalBudget::new(steps, 1 << 20));
+                let mut program = compile_with(&source, &options);
+                assert!(fed(&mut program, "A", json, "n").is_empty());
+                let given = fed(&mut program, "B", json, "n");
+                assert_eq!(given.len(), matched, "{steps} steps:\n{source}");
+                assert_eq!(program.losses().calls_cut, cut, "{steps} steps:\n{source}");
+            }
+        }
+    });
+}
+
 #[test]
 fn an_emit_or_a_select_whose_fields_together_pass_the_evaluation_budget_is_cut() {
     on_stack(2, || {

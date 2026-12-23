@@ -285,8 +285,24 @@ pub(super) fn pass2_semantic<'p>(v: &mut Validator, program: &'p Program, shapes
                 check_stream_source(v, source, span);
                 check_stream_ops(v, shapes, name, ops, op_spans, source, span);
                 super::at_load::check_stream(v, program, shapes, name, source, ops, op_spans, span);
-                super::at_load::check_closure_end(v, program, source, ops, op_spans, span);
-                super::names::check_stream(v, program, source, ops, op_spans, span);
+                super::at_load::check_closure_end(
+                    v,
+                    program,
+                    &shapes.filters,
+                    source,
+                    ops,
+                    op_spans,
+                    span,
+                );
+                super::names::check_stream(
+                    v,
+                    program,
+                    &shapes.filters,
+                    source,
+                    ops,
+                    op_spans,
+                    span,
+                );
             }
             Stmt::ConnectorDecl {
                 connector_type,
@@ -323,7 +339,7 @@ pub(super) fn pass2_semantic<'p>(v: &mut Validator, program: &'p Program, shapes
                 name, expr, within, ..
             } => {
                 check_sase_pattern_refs(v, expr, span);
-                super::names::check_pattern_decl(v, expr, span);
+                super::names::check_pattern_decl(v, &shapes.filters, expr, span);
                 if let Some(within) = within {
                     super::at_load::duration(
                         v,
@@ -339,7 +355,7 @@ pub(super) fn pass2_semantic<'p>(v: &mut Validator, program: &'p Program, shapes
         }
     }
     super::at_load::check_unread_streams(v, program);
-    super::at_load::check_floats_of_filters(v, program);
+    super::at_load::check_floats_of_filters(v, program, &shapes.filters);
     super::at_load::check_pattern_partitions(v, program);
     super::names::check_stream_circles(v, program);
     super::names::check_stream_types(v, program);
@@ -568,6 +584,15 @@ fn check_stream_ops<'p>(
             }
         }
     }
+    let last_step = ops
+        .iter()
+        .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
+    if is_sequence_source(source) || last_step.is_some() {
+        // A step takes the events of the source of a stream that only filters.
+        for event in alias_to_event.values_mut() {
+            *event = shapes.filters.source(event).to_string();
+        }
+    }
 
     // Collect valid bare field names from all source event types. A source of
     // a join that declares none may carry any.
@@ -601,9 +626,6 @@ fn check_stream_ops<'p>(
         0
     };
     // Those after the last step read the match.
-    let last_step = ops
-        .iter()
-        .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
     let of_the_match = |at| is_sequence_source(source) || last_step.is_some_and(|step| step < at);
     // The event that each operator gets, followed where one of its names is
     // looked for.
