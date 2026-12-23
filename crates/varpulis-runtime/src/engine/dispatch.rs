@@ -1273,6 +1273,8 @@ impl Engine {
                 }
                 self.event_in_turns(&event, &lateness, &readers, input, inputs)?;
             }
+            // The last output that gives the event gives it whole.
+            drop(event);
             // What the wall clock moves comes after all the event gave.
             if self.idle_grace.is_some() {
                 self.send_emitted(&mut emitted, inputs);
