@@ -118,8 +118,8 @@ struct Arith {
 /// A field of a captured event, possibly combined with a number: what a
 /// waiting run compares against.
 #[derive(Debug, Clone, PartialEq)]
-struct CapturedRef {
-    alias: String,
+pub(crate) struct CapturedRef {
+    pub(crate) alias: String,
     field: String,
     arith: Option<Arith>,
 }
@@ -1326,6 +1326,22 @@ pub(crate) fn exclude_each_other(one: &Predicate, other: &Predicate, step: Earli
             .iter()
             .any(|b| a.field == b.field && a.captured == b.captured && !both_hold(a.op, b.op))
     })
+}
+
+/// The equalities of `condition` with fields of earlier events (`step`): each
+/// field of the event they compare, and what with. `expressions` as for
+/// [`IndexPlan::new`].
+pub(crate) fn equalities<'p>(
+    condition: &'p Predicate,
+    step: Earlier<'_>,
+    expressions: bool,
+) -> Vec<(&'p str, CapturedRef)> {
+    let mut parts = Vec::new();
+    collect_conjuncts(condition, &mut parts);
+    parts.retain(|part| expressions || !matches!(part, Predicate::Expr(_)));
+    let compared = parts.into_iter().filter_map(|part| comparison(part, step));
+    let equal = compared.filter(|compared| compared.op == CompareOp::Eq);
+    equal.map(|equal| (equal.field, equal.captured)).collect()
 }
 
 /// `cmp` read the other way round: `a op b` is `b flip(op) a`.

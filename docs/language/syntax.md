@@ -437,6 +437,13 @@ it, each event it lets go of while a match could still take it counts in
 the source, or is not found. See
 [Events Out of Order](../reference/joins.md#events-out-of-order).
 
+A run of a pattern holds at most 20 events of an `and` that wait for the
+operand they read (`B where id == a.id`, before the A). Past it, each event it
+lets go of while an operand could still take it may miss its match, and
+`and_events_evicted` counts one for each event that comes to a full run, once
+at each pattern. See
+[Both, in any order](../guides/sase-patterns.md#both-in-any-order-and).
+
 An event that a `.to()` does not give the host because the topic it computes
 has no value counts in `outputs_without_topic`, once at each such `.to()`:
 an output that goes nowhere (see

@@ -51,6 +51,10 @@ pub struct Losses {
     /// first it took of a source's key, for each one past the 1,000 it
     /// holds. Once per event at each join.
     pub join_events_evicted: u64,
+    /// Events an `and` let go of while an operand could still take them: the
+    /// oldest that a run holds waiting for a sibling, for each one past the 20
+    /// it holds. Once per event that comes at each pattern.
+    pub and_events_evicted: u64,
     /// Events discarded because a condition had no value: a `.where()`, a
     /// `.pattern()` matcher, or a sequence step's condition, once per event
     /// however many runs waited at the step.
@@ -105,6 +109,7 @@ impl From<LossCounters> for Losses {
             runs_dropped: l.runs_dropped,
             runs_evicted: l.runs_evicted,
             join_events_evicted: l.join_events_evicted,
+            and_events_evicted: l.and_events_evicted,
             filters_without_value: l.filters_without_value,
             timer_periods_skipped: l.timer_periods_skipped,
             calls_cut: l.calls_cut,

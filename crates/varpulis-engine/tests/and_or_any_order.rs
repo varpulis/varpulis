@@ -28,6 +28,13 @@ fn events(of: &[(&'static str, &str, i64)]) -> Vec<(&'static str, String)> {
 /// What `program` gives for these events, a second after each other, then at
 /// the end of the input.
 fn gives(program: &str, of: &[(&'static str, &str, i64)]) -> Vec<Value> {
+    let (given, lost) = gives_and_loses(program, of);
+    assert_eq!(lost, 0, "{program}");
+    given
+}
+
+/// The same, with how many events its `and` let go of (`and_events_evicted`).
+fn gives_and_loses(program: &str, of: &[(&'static str, &str, i64)]) -> (Vec<Value>, u64) {
     let mut loaded = Program::compile(program).unwrap_or_else(|e| panic!("{program}\n{e}"));
     let mut out = Vec::new();
     for (at, (kind, fields)) in events(of).iter().enumerate() {
@@ -37,7 +44,8 @@ fn gives(program: &str, of: &[(&'static str, &str, i64)]) -> Vec<Value> {
         out.extend(loaded.feed_json(kind, json.as_bytes()).unwrap());
     }
     out.extend(loaded.end_of_input().unwrap());
-    out.iter().map(fields_of).collect()
+    let given = out.iter().map(fields_of).collect();
+    (given, loaded.losses().and_events_evicted)
 }
 
 fn fields_of(emit: &varpulis_engine::Emit) -> Value {
@@ -145,15 +153,77 @@ fn a_waiting_event_that_the_first_one_refuses_is_left_out() {
     assert_eq!(gives(&vpl, &of), [json!({"b": 2, "c": 2})]);
 }
 
+/// An event of another key does not wait in a run: two operands that compare a
+/// field with the same field of a sibling hold events of one key. So a rule
+/// without `partition by` finds its match however many come in between, and
+/// loses nothing.
+#[test]
+fn an_event_of_another_key_does_not_wait_in_the_run() {
+    let users: Vec<String> = (0..60).map(|n| format!("user {n}")).collect();
+    let others = |from: usize| {
+        let users = users[from..from + 30].iter().map(String::as_str);
+        users.flat_map(|user| [("Badge", user, 0), ("Copy", user, 0)])
+    };
+    for pattern in [
+        THREE,
+        "Vpn as v and Badge where v.u == u as b and (Copy where n > 0 and u == v.u as c or Print as c)",
+    ] {
+        let vpl = program(pattern, "", "v: v.n, b: b.n, c: c.n");
+        for (first, second) in [("Badge", "Copy"), ("Copy", "Badge")] {
+            let mut of = vec![(first, "ann", 1)];
+            of.extend(others(0));
+            of.push((second, "ann", 1));
+            of.extend(others(30));
+            of.push(("Vpn", "ann", 2));
+            let expected = [json!({"v": 2, "b": 1, "c": 1})];
+            assert_eq!(gives(&vpl, &of), expected, "{pattern}\n{first} first");
+        }
+    }
+}
+
+/// The key is compared as the operands compare it: a float is equal to an
+/// integer, and to two that differ past what a float tells apart.
+#[test]
+fn a_key_is_one_that_a_sibling_can_be_equal_to() {
+    let vpl = "event A:\n    k: float\nevent B:\n    k: int\nevent C:\n    k: int\n\
+               pattern P = A as a and B where k == a.k as b and C where k == a.k as c\n    \
+               within 1h\nstream S = P\n    .emit(b: b.k, c: c.k)\n";
+    let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"));
+    let (one, next) = (1_i64 << 53, (1_i64 << 53) + 1);
+    let mut out = Vec::new();
+    for (kind, k) in [
+        ("B", next.to_string()),
+        ("C", one.to_string()),
+        ("A", format!("{one}.0")),
+    ] {
+        let json = format!(r#"{{"@timestamp": "2026-12-22T10:00:00Z", "k": {k}}}"#);
+        out.extend(program.feed_json(kind, json.as_bytes()).unwrap());
+    }
+    let out: Vec<Value> = out.iter().map(fields_of).collect();
+    assert_eq!(out, [json!({"b": next, "c": one})]);
+}
+
 /// Twenty events wait in a run at most: past it the oldest leaves, and the
-/// one that opened the run stays.
+/// one that opened the run stays. An event that comes to a full run counts,
+/// once however many runs are full.
 #[test]
 fn the_event_that_opened_the_run_stays_when_others_leave_at_the_cap() {
-    let vpl = program(THREE, "", "v: v.n, b: b.n, c: c.n");
-    let mut of = vec![("Badge", "ann", 1)];
+    // The two that wait compare different fields: nothing says their key.
+    let vpl = program(
+        "Vpn as v and Badge where u == v.u as b and Copy where n == v.n as c",
+        "",
+        "v: v.n, b: b.n, c: c.n",
+    );
+    let mut of = vec![("Badge", "ann", 1), ("Badge", "ann", 2)];
     of.extend((0..30).map(|n| ("Copy", "bob", n)));
-    of.extend([("Copy", "ann", 40), ("Vpn", "ann", 50)]);
-    assert_eq!(gives(&vpl, &of), [json!({"v": 50, "b": 1, "c": 40})]);
+    of.extend([("Copy", "bob", 40), ("Vpn", "ann", 40)]);
+    let expected = [1, 2].map(|b| json!({"v": 40, "b": b, "c": 40}));
+    // Each run has nineteen places beside its first event, for 31 copies.
+    assert_eq!(gives_and_loses(&vpl, &of), (expected.to_vec(), 12));
+    // The copy that the login reads was let go of.
+    of.pop();
+    of.push(("Vpn", "ann", 3));
+    assert_eq!(gives_and_loses(&vpl, &of), (Vec::new(), 12));
 }
 
 const INVOICED: &str =
@@ -311,7 +381,7 @@ fn under_stnm_an_event_that_a_copy_takes_opens_no_run() {
         ("Print", "ann", 1),
         ("Copy", "bob", 2),
     ];
-    let expected = [json!({"p": 4, "w": 3, "c": null, "d": 1})];
+    let expected = [json!({"p": 4, "w": 3, "d": 1})];
     assert_eq!(gives(&vpl, &of), expected);
 }
 
@@ -327,9 +397,9 @@ fn an_event_that_completes_two_alternatives_of_an_inner_or_gives_one_match() {
     );
     let (login, order, print) = (("Vpn", "ann", 0), ("Order", "ann", 1), ("Print", "ann", 9));
     let (badge, copy) = (("Badge", "ann", 2), ("Copy", "ann", 3));
-    let left = [json!({"b": 2, "c": null, "p": 9, "q": null})];
+    let left = [json!({"b": 2, "p": 9})];
     assert_eq!(gives(&vpl, &[login, order, badge, copy, print]), left);
     assert_eq!(gives(&vpl, &[login, order, copy, badge, print]), left);
-    let right = [json!({"b": null, "c": 3, "p": null, "q": 9})];
+    let right = [json!({"c": 3, "q": 9})];
     assert_eq!(gives(&vpl, &[login, order, copy, print]), right);
 }

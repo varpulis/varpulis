@@ -524,6 +524,7 @@ impl SaseCheckpointExt for SaseEngine {
             watermark_ns: self.watermark.map(time_range::nanos),
             max_timestamp_ns: self.max_timestamp.map(time_range::nanos),
             type_clocks_ns: None,
+            total_and_events_evicted: self.total_and_events_evicted,
         }
     }
 
@@ -616,6 +617,7 @@ pub(crate) fn restore_placing(
     engine.total_runs_dropped = cp.total_runs_dropped.saturating_add(dropped);
     engine.total_runs_evicted = cp.total_runs_evicted;
     engine.total_steps_out_of_order = cp.total_steps_out_of_order;
+    engine.total_and_events_evicted = cp.total_and_events_evicted;
     // Not in the checkpoint: rebuilt from the runs.
     engine.resume_after_restore();
     // Each index on or off as it was, whatever the number of runs now.

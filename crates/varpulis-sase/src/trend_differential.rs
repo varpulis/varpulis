@@ -905,10 +905,11 @@ fn state(engine: &SaseEngine) -> State<'_> {
         ..engine.metrics().summary()
     };
     let counts = format!(
-        "{:?} {metrics:?} without a value {} out of order {} deadline {:?}",
+        "{:?} {metrics:?} without a value {} out of order {} let go {} deadline {:?}",
         engine.extended_stats(),
         engine.total_events_without_value,
         engine.total_steps_out_of_order,
+        engine.total_and_events_evicted,
         engine.earliest_deadline(),
     );
     State { runs, counts }

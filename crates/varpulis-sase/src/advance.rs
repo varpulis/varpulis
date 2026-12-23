@@ -6,7 +6,7 @@ use std::sync::Arc;
 use varpulis_core::event::every_event_has;
 use varpulis_core::Value;
 
-use super::and_op::{AndConfig, AndOption, AndState, NegationInfo, WaitingEvent};
+use super::and_op::{note_evicted, AndConfig, AndOption, AndState, NegationInfo, WaitingEvent};
 use super::enumeration::enumerate_with_filter;
 use super::event_parts::{rest_holds, EventParts};
 use super::kleene::{KleeneCapture, KleeneLimits};
@@ -2001,9 +2001,10 @@ pub(crate) enum AndOffer {
 /// A run that an AND at the start of the pattern opened with a waiting event
 /// is anchored on it: its match holds that event. An event that would leave
 /// the anchor no branch is not the run's, whether it comes or waited; and one
-/// that no branch but the anchor's could take does not wait. It opens a run
-/// of its own, under the default selection. So a match comes from the run of
-/// its first event, and from no other.
+/// that no branch but the anchor's could take, or of another key
+/// ([`EventParts::of_one_match`]), does not wait. It opens a run of its own,
+/// under the default selection. So a match comes from the run of its first
+/// event, and from no other.
 ///
 /// An event that waits is not taken. An absence before the AND goes on until
 /// a branch takes one ([`AndState::before_forbidden`]); under strict
@@ -2085,7 +2086,7 @@ pub(crate) fn offer_to_and(
 
     if !taken {
         let holds = !waits.is_empty()
-            && and_state.leaves_room_for(&waits)
+            && operands.leave_room_for(&and_state, event, &waits)
             && fits_event_time(run, and_state.anchor.as_ref(), event)
             && !closure
                 .is_some_and(|c| step_matches(event, c, &run.captured, evaluator, parts, true));
@@ -2128,10 +2129,27 @@ struct Operands<'a> {
 }
 
 impl Operands<'_> {
+    /// Whether `event`, which `options` may take, can be in the run beside its
+    /// anchor: in an operand each, and of one key.
+    fn leave_room_for(
+        &self,
+        and_state: &AndState,
+        event: &SharedEvent,
+        options: &[(usize, usize)],
+    ) -> bool {
+        and_state.waiting_anchor().is_none_or(|anchor| {
+            anchor.options.iter().any(|&its| {
+                let mut others = options.iter().filter(|other| other.0 != its.0);
+                let parts = self.parts;
+                others.any(|&other| parts.of_one_match(self.id, [its, other], &anchor.event, event))
+            })
+        })
+    }
+
     /// Keep `event`, which `options` may take, until the siblings they read
     /// have matched, within the cap; past it the oldest waiting event leaves,
-    /// the anchor excepted, counted. Where none can leave, the event is
-    /// counted and not taken.
+    /// the anchor excepted, and is counted. Where none can leave, it is the
+    /// event at hand.
     fn hold(
         &self,
         run: &Run,
@@ -2140,21 +2158,21 @@ impl Operands<'_> {
         options: Vec<(usize, usize)>,
         limits: KleeneLimits,
     ) -> AndOffer {
+        // Under strict contiguity each event that waits needs an operand.
+        if self.strict && and_state.waiting.len() >= self.config.branches.len() {
+            return AndOffer::Refuted;
+        }
         if and_state.waiting.len() >= limits.max_events as usize {
             and_state.waiting_dropped = and_state.waiting_dropped.saturating_add(1);
-            self.config.cap_told.call_once(|| {
-                tracing::warn!(
-                    cap = limits.max_events,
-                    "a run holds at most this many events of an `and` that wait for \
-                     the operand they read; past it the oldest leaves, and may miss \
-                     its match. `partition by` keeps the events of other keys out"
-                );
-            });
             let oldest = usize::from(and_state.waiting_anchor().is_some());
             if oldest >= and_state.waiting.len() {
+                self.evicted(limits);
                 return AndOffer::NotTaken;
             }
-            and_state.leaves(oldest, false);
+            let left = and_state.leaves(oldest, false);
+            if fits_event_time(run, and_state.anchor.as_ref(), &left) {
+                self.evicted(limits);
+            }
             if self.is_over(and_state) {
                 return AndOffer::Refuted;
             }
@@ -2167,6 +2185,21 @@ impl Operands<'_> {
             options,
         });
         AndOffer::Held
+    }
+
+    /// Count an event that leaves at the cap while an operand could take it,
+    /// and say so once in the log.
+    fn evicted(&self, limits: KleeneLimits) {
+        note_evicted();
+        self.config.cap_told.call_once(|| {
+            tracing::warn!(
+                cap = limits.max_events,
+                "a run holds at most this many events of an `and` that wait for the \
+                 operand they read; past it the oldest leaves, counts in \
+                 `and_events_evicted`, and may miss its match. `partition by` keeps \
+                 the events of other keys out"
+            );
+        });
     }
 
     /// Whether the run is over, an event that waited having left with no

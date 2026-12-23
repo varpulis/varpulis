@@ -1135,6 +1135,7 @@ impl EngineCheckpoint {
                 watermark_ns: _,
                 max_timestamp_ns: _,
                 type_clocks_ns: _,
+                total_and_events_evicted: _,
             } = pattern;
             let partitioned = partitioned_runs.values().flatten();
             active_runs
@@ -1344,6 +1345,10 @@ pub struct SaseCheckpoint {
     /// Always `None`, as [`Self::type_clocks_ms`].
     #[serde(default)]
     pub type_clocks_ns: Option<HashMap<String, i64>>,
+    /// Cumulative events for which a run let go of one that waited in its
+    /// `and`. Absent from older checkpoints, which restore it as 0.
+    #[serde(default)]
+    pub total_and_events_evicted: u64,
 }
 
 /// Checkpoint for a single SASE+ run (partial match).

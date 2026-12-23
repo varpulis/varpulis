@@ -745,10 +745,15 @@ six orders.
 - **An event waits in the run it opens and in those already open**, so three
   operands match whichever comes last, the one that the two others read too. It
   is taken once an operand takes it, and not before: until then an absence before
-  the `and` goes on, and under `.stnm()` it opens a run of its own. A run holds
-  at most 20 waiting events, the Kleene cap: past it the oldest leaves, but for
-  the one that opened the run. With `partition by`, the events of other keys do
-  not wait in it.
+  the `and` goes on, and under `.stnm()` it opens a run of its own.
+- **A run holds at most 20 waiting events**, the Kleene cap: past it the oldest
+  leaves, but for the one that opened the run, and may miss its match. The log
+  says so once for each `and`, and the `and_events_evicted` loss counter counts
+  the events that come to a full run. Where the `and` starts the pattern, an
+  event of another key does not wait: with `B where id == a.id` and
+  `C where id == a.id`, a run that a B opened holds the Cs of its `id` alone.
+  After a step, or where the operands read different siblings or fields,
+  `partition by` keeps the events of other keys out.
 - **Each operand takes a different event.** `A as x and A as y` needs two As.
   An event takes the first operand, in source order, that it satisfies.
 - **The window** counts from the earliest of the events, whichever came first.

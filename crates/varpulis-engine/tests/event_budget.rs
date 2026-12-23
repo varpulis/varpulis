@@ -288,16 +288,12 @@ fn a_condition_that_is_cut_does_not_hold_in_a_where_a_step_and_an_absence() {
         for (source, matches) in sources {
             let budget = per_event(EvalBudget::new(2_000, 1 << 20));
             let mut program = compile_with(&format!("{declared}{source}"), &budget);
-            let mut out = fed(
-                &mut program,
-                "A",
-                r#"{"@timestamp": "2026-12-12T10:00:00Z", "k": 0}"#,
-                "P",
-            );
+            let a = r#"{"@timestamp": "2026-12-12T10:00:00Z", "k": 0}"#;
+            let mut out = fed(&mut program, "A", a, "n");
             // The first goes past the budget; the second is past the `within`.
             for (minute, n) in [(0, 100_000), (5, 0)] {
                 let b = format!(r#"{{"@timestamp": "2026-12-12T10:0{minute}:30Z", "n": {n}}}"#);
-                out.extend(fed(&mut program, "B", &b, "P"));
+                out.extend(fed(&mut program, "B", &b, "n"));
             }
             assert_eq!(
                 (out.len(), program.losses().calls_cut),

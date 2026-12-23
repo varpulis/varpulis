@@ -56,7 +56,7 @@ pub struct EngineMetrics {
 /// Each number is a detection the engine may have missed, so a host
 /// publishes them: before these counters, every one of them was silent.
 ///
-/// On an [`crate::Engine`], the run counters and
+/// On an [`crate::Engine`], the run counters, `and_events_evicted` and
 /// `sequence_steps_out_of_order` are part of a checkpoint and restoring one
 /// sets them to the checkpoint's values, while `filters_without_value` is
 /// not and keeps counting. `varpulis-engine`'s
@@ -95,6 +95,17 @@ pub struct LossCounters {
     /// event that the join's clocks have passed, which no event to come can
     /// match, is not counted when the join lets go of it.
     pub join_events_evicted: u64,
+    /// Events an `and` let go of while an operand could still take them. An
+    /// event of an operand that reads a sibling (`B where id == a.id` beside
+    /// `A as a`) waits for it in each run it may be in the match of, and a run
+    /// holds at most 20 that wait: past them it lets go of the oldest for each
+    /// one it takes, but for the one that opened it. The match that one would
+    /// have been in takes another event of its operand, or is not found.
+    ///
+    /// Counted once at each pattern for each event that finds a run full,
+    /// however many of its runs let one go. An event of another key does not
+    /// wait, and is not counted.
+    pub and_events_evicted: u64,
     /// Events discarded because a condition had no true/false value: a
     /// missing field, a type mismatch, a failed call. The event was treated
     /// as not matching.
@@ -355,6 +366,7 @@ impl LossCounters {
             runs_dropped,
             runs_evicted,
             join_events_evicted,
+            and_events_evicted,
             filters_without_value,
             timer_periods_skipped,
             calls_cut,
@@ -372,6 +384,7 @@ impl LossCounters {
             ("runs_dropped", runs_dropped),
             ("runs_evicted", runs_evicted),
             ("join_events_evicted", join_events_evicted),
+            ("and_events_evicted", and_events_evicted),
             ("filters_without_value", filters_without_value),
             ("timer_periods_skipped", timer_periods_skipped),
             ("calls_cut", calls_cut),
@@ -396,6 +409,7 @@ impl LossCounters {
             runs_dropped,
             runs_evicted,
             join_events_evicted,
+            and_events_evicted,
             filters_without_value,
             timer_periods_skipped,
             calls_cut,
@@ -413,6 +427,7 @@ impl LossCounters {
             runs_dropped: f(runs_dropped, other.runs_dropped),
             runs_evicted: f(runs_evicted, other.runs_evicted),
             join_events_evicted: f(join_events_evicted, other.join_events_evicted),
+            and_events_evicted: f(and_events_evicted, other.and_events_evicted),
             filters_without_value: f(filters_without_value, other.filters_without_value),
             timer_periods_skipped: f(timer_periods_skipped, other.timer_periods_skipped),
             calls_cut: f(calls_cut, other.calls_cut),
@@ -1483,18 +1498,19 @@ mod loss_counters_tests {
             runs_dropped: 1,
             runs_evicted: 2,
             join_events_evicted: 3,
-            filters_without_value: 4,
-            timer_periods_skipped: 5,
-            calls_cut: 6,
-            values_left_out: 7,
-            outputs_without_topic: 8,
-            statements_without_value: 9,
-            times_unreadable: 10,
-            times_unreadable_replaced: 11,
-            late_events: 12,
-            streams_reset: 13,
-            sequence_steps_out_of_order: 14,
-            inputs_cut: 15,
+            and_events_evicted: 4,
+            filters_without_value: 5,
+            timer_periods_skipped: 6,
+            calls_cut: 7,
+            values_left_out: 8,
+            outputs_without_topic: 9,
+            statements_without_value: 10,
+            times_unreadable: 11,
+            times_unreadable_replaced: 12,
+            late_events: 13,
+            streams_reset: 14,
+            sequence_steps_out_of_order: 15,
+            inputs_cut: 16,
         }
     }
 
@@ -1515,9 +1531,9 @@ mod loss_counters_tests {
         }
         assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
         let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
-        assert_eq!(counts, (1..=15).collect::<Vec<u64>>());
+        assert_eq!(counts, (1..=16).collect::<Vec<u64>>());
         assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
-        assert_eq!(LossCounters::default().iter().count(), 15);
+        assert_eq!(LossCounters::default().iter().count(), 16);
     }
 
     /// `zip_with` combines two counters kind by kind.

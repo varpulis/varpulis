@@ -27,15 +27,16 @@
 use std::cell::Cell;
 
 use rustc_hash::FxHashMap;
-use varpulis_core::Event;
+use varpulis_core::{Event, Value};
 
 use crate::advance::{waits_at, Uncounted, Waiting};
+use crate::and_op::{AndBranch, AndConfig};
 use crate::clock::Timestamp;
 use crate::kept::{Late, Left};
 use crate::nfa::{aliases_before, all_aliases, operand_names, Nfa, StateType};
 use crate::predicate::{quietly, takes};
 use crate::run::Run;
-use crate::run_index::{collect_conjuncts, RunIndex};
+use crate::run_index::{collect_conjuncts, equalities, Earlier, RunIndex};
 use crate::types::{GlobalNegation, Predicate, SharedEvent};
 
 /// What a run reads of a condition for the event being processed: `None`
@@ -55,6 +56,16 @@ struct Site {
     /// What each run reads once they hold, in its reading order; `None`
     /// when every part reads the event alone.
     rest: Option<Predicate>,
+}
+
+/// Two fields that a match of an `and` has equal, of the events that two of its
+/// operands take: each compares its own with the same field of the same
+/// sibling (`B where k == a.k` and `C where k == a.k` beside `A as a`).
+#[derive(Debug, Clone)]
+struct EqualFields {
+    /// The options that take the two events, each by its branch and its place.
+    options: [(usize, usize); 2],
+    fields: [String; 2],
 }
 
 /// The conditions of an engine that have parts reading the event alone, and
@@ -85,6 +96,8 @@ pub(crate) struct EventParts {
     absence: Vec<Option<usize>>,
     /// By AND state, branch and option: the site of the option's `where`.
     options: Vec<Vec<Vec<Option<usize>>>>,
+    /// By AND state: the fields that its match has equal.
+    equal: Vec<Vec<EqualFields>>,
     /// By `.not()` clause, in the order they were added.
     clauses: Vec<Option<usize>>,
     /// The event being processed, counted from 1; 0 never matches.
@@ -125,6 +138,7 @@ impl EventParts {
             step: vec![None; states],
             absence: vec![None; states],
             options: vec![Vec::new(); states],
+            equal: vec![Vec::new(); states],
             walked: vec![0; states],
             generation: 1,
             ..Self::default()
@@ -163,6 +177,8 @@ impl EventParts {
             }
             if let Some(config) = &state.and_config {
                 let names = operand_names(&before[id], config);
+                let expressions = evaluator.is_some_and(|e| e.indexable_comparisons());
+                parts.equal[id] = equal_fields(config, &names, expressions);
                 parts.options[id] = config
                     .branches
                     .iter()
@@ -569,6 +585,28 @@ impl EventParts {
         })
     }
 
+    /// Whether `one`, taken by the first of `options` of the AND state `state`,
+    /// and `other`, taken by the second, can be in one match: the fields that it
+    /// has equal are.
+    pub(crate) fn of_one_match(
+        &self,
+        state: usize,
+        options: [(usize, usize); 2],
+        one: &Event,
+        other: &Event,
+    ) -> bool {
+        let mut equal = self.equal[state].iter().filter(|e| e.options == options);
+        equal.all(|EqualFields { fields: [a, b], .. }| {
+            match (one.get(a), other.get(b)) {
+                // As a float, which can be equal to two integers that differ.
+                (Some(Value::Int(a)), Some(b)) => Value::Float(*a as f64).vpl_eq(b),
+                (Some(a), Some(b)) => a.vpl_eq(b),
+                // An equality without a value does not hold.
+                _ => false,
+            }
+        })
+    }
+
     /// [`EventParts::reading`] of the condition of the negated step whose
     /// absence confirms a run to `next`, `whole`.
     #[inline]
@@ -633,6 +671,38 @@ pub(crate) fn rest_holds(
         Some(None) => true,
         Some(Some(rest)) => takes(rest, event, captured, evaluator),
     }
+}
+
+/// The fields that a match of the `and` `config` has equal. `names`: those under
+/// which each operand reads earlier events; `expressions` as for
+/// [`crate::run_index::IndexPlan::new`].
+fn equal_fields(config: &AndConfig, names: &[Vec<String>], expressions: bool) -> Vec<EqualFields> {
+    let mut read = Vec::new();
+    for (idx, (branch, before)) in config.branches.iter().zip(names).enumerate() {
+        for (at, option) in branch.options.iter().enumerate() {
+            let conditions = option.predicate.iter();
+            let equal = conditions.flat_map(|c| equalities(c, Earlier { before }, expressions));
+            read.extend(equal.map(|(field, with)| ((idx, at), field, with)));
+        }
+    }
+    // Under an alias that two operands have, each can read another event.
+    let has = |branch: &&AndBranch, alias: &str| {
+        let mut aliases = branch.options.iter().filter_map(|o| o.alias.as_deref());
+        aliases.any(|own| own == alias)
+    };
+    let one_event = |alias| config.branches.iter().filter(|b| has(b, alias)).count() == 1;
+    let mut equal = Vec::new();
+    for (one, a, with) in &read {
+        for (other, b, same) in &read {
+            if one.0 != other.0 && with == same && one_event(&with.alias) {
+                equal.push(EqualFields {
+                    options: [*one, *other],
+                    fields: [(*a).to_string(), (*b).to_string()],
+                });
+            }
+        }
+    }
+    equal
 }
 
 /// Whether every part of `predicate` joined by `and` reads the event alone

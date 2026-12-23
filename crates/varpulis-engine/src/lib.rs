@@ -476,7 +476,9 @@ impl Program {
     /// [`Program::feed_json_with_time`]),
     /// events dropped for coming too late (`late_events`), events a join let
     /// go of while a match could still take them, past the number it holds
-    /// of a key (`join_events_evicted`), events a
+    /// of a key (`join_events_evicted`), events an `and` let go of while an
+    /// operand could still take them, past the number a run holds
+    /// (`and_events_evicted`), events a
     /// sequence's open run did not take because they are stamped before
     /// the run's latest event (`sequence_steps_out_of_order`), and payloads
     /// that a limit of an input cut (`inputs_cut`, see

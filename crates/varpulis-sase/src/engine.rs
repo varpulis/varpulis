@@ -12,7 +12,7 @@ use super::advance::{
     only_holds, passes_over, same_group, says_nothing, step_matches, takes_on_first_entry,
     AndOffer, OrEffects, OrLeft, RunAdvanceResult, Step,
 };
-use super::and_op::AndConfig;
+use super::and_op::{take_evicted, AndConfig};
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
 };
@@ -141,6 +141,11 @@ pub struct SaseEngine {
     /// order. One per event, however many runs hid it. Kept in a
     /// checkpoint.
     pub total_steps_out_of_order: u64,
+    /// Cumulative count of events for which a run let go, at its cap, of one
+    /// that waited in its AND and that an operand could still take
+    /// ([`crate::and_op::AndState::waiting`]). One per event that comes,
+    /// however many runs let go of one. Kept in a checkpoint.
+    pub total_and_events_evicted: u64,
     /// Optional expression evaluator for Expr predicates
     evaluator: Option<Arc<dyn ExprEvaluator>>,
     /// IDX-01: Event type index for O(1) state lookup
@@ -285,6 +290,7 @@ impl std::fmt::Debug for SaseEngine {
                 &self.total_events_without_value,
             )
             .field("total_steps_out_of_order", &self.total_steps_out_of_order)
+            .field("total_and_events_evicted", &self.total_and_events_evicted)
             .field("instrumentation_enabled", &self.instrumentation_enabled)
             .field("max_kleene_events", &self.max_kleene_events)
             .field("max_enumeration_results", &self.max_enumeration_results)
@@ -1306,6 +1312,7 @@ impl SaseEngine {
             total_runs_completed: 0,
             total_events_without_value: 0,
             total_steps_out_of_order: 0,
+            total_and_events_evicted: 0,
             event_type_index,
             event_time_manager: None,
             event_time_config: EventTimeConfig::default(),
@@ -2857,13 +2864,13 @@ impl SaseEngine {
     /// BP-01: Process an event with detailed results including warnings and stats
     pub fn process_with_result(&mut self, event: &varpulis_core::Event) -> ProcessResult {
         let shared_event = Arc::new(event.clone());
-        self.counting_without_value(|this| this.process_shared_with_result(shared_event))
+        self.counting(|this| this.process_shared_with_result(shared_event))
     }
 
     /// MET-01: Process an event with full instrumentation and metrics recording
     /// This version records detailed metrics including latency histograms
     pub fn process_instrumented(&mut self, event: &varpulis_core::Event) -> Vec<MatchResult> {
-        self.counting_without_value(|this| this.process_instrumented_inner(event))
+        self.counting(|this| this.process_instrumented_inner(event))
     }
 
     fn process_instrumented_inner(&mut self, event: &varpulis_core::Event) -> Vec<MatchResult> {
@@ -3130,18 +3137,19 @@ impl SaseEngine {
         event: SharedEvent,
         clocks: &StepClocks<'_>,
     ) -> Vec<MatchResult> {
-        self.counting_without_value(|this| this.process_shared_inner(event, clocks))
+        self.counting(|this| this.process_shared_inner(event, clocks))
     }
 
     /// Run `process` for one event, and count the event in
     /// [`Self::total_events_without_value`] when a step's condition could
-    /// not judge it.
-    fn counting_without_value<R>(&mut self, process: impl FnOnce(&mut Self) -> R) -> R {
+    /// not judge it, and in [`Self::total_and_events_evicted`] when a run let
+    /// go of a waiting one.
+    fn counting<R>(&mut self, process: impl FnOnce(&mut Self) -> R) -> R {
         take_without_value();
+        take_evicted();
         let result = process(self);
-        if take_without_value() {
-            self.total_events_without_value += 1;
-        }
+        self.total_events_without_value += u64::from(take_without_value());
+        self.total_and_events_evicted += u64::from(take_evicted());
         result
     }
 

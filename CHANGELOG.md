@@ -13,9 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `A` and `A` comes last. An event that waits for a sibling waits in the run it
   opens and in those already open. A match comes once, from the run that its
   first event opened, and that event is always in it ([Both, in any
-  order](docs/guides/sase-patterns.md#both-in-any-order-and)). A run holds at most
-  20 waiting events; past that the oldest leaves, but for the one that opened the
-  run, and the log says so once for each `and` of a program.
+  order](docs/guides/sase-patterns.md#both-in-any-order-and)).
+- A run holds at most 20 events that wait; past that the oldest leaves, but for the
+  one that opened the run, and may miss its match. The log says so once for each
+  `and` of a program, and `and_events_evicted`, a new count of `LossCounters`,
+  counts each event that comes to a full run, once at each pattern: `Program::losses`
+  gives it, and `varpulis simulate` a line at the end. An event of another key does
+  not wait: in `Login as l and Badge where user == l.user as b and Copy where user ==
+  l.user as c`, a run that a badge opened holds the copies of its `user` alone.
 - An event that waits in an `and` is not taken until an operand takes it. In
   `Order as o -> NOT Cancel where id == o.id -> (Invoice where id == o.id as i and
   Shipment where invoice == i.no as s)`, a shipment of another invoice does not

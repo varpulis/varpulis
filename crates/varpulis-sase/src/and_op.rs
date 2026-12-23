@@ -1,10 +1,29 @@
 //! AND operator state tracking (AND-01)
 
+use std::cell::Cell;
 use std::sync::{Arc, Once};
 
 use chrono::{DateTime, Utc};
 
 use super::types::{Predicate, SharedEvent};
+
+thread_local! {
+    /// Set when a run lets go, at the cap, of an event that an operand of its
+    /// AND could still take. The engine reads and clears it once per event
+    /// (`SaseEngine::total_and_events_evicted`).
+    static EVICTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A run let go of a waiting event at the cap.
+pub(crate) fn note_evicted() {
+    EVICTED.with(|c| c.set(true));
+}
+
+/// Whether a run let go of a waiting event at the cap since the last call,
+/// and clear it.
+pub(crate) fn take_evicted() -> bool {
+    EVICTED.with(|c| c.replace(false))
+}
 
 /// One event an AND branch accepts: `A where x > 1 as a`. A branch made of
 /// an `or` (`(A as e or B as e) and C`) has one option per alternative.
@@ -132,16 +151,6 @@ impl AndState {
     pub(crate) fn waiting_anchor(&self) -> Option<&WaitingEvent> {
         let oldest = self.waiting.first()?;
         self.is_anchor(&oldest.event).then_some(oldest)
-    }
-
-    /// Whether an event that `options` may take can be in the run beside its
-    /// anchor, which has an operand of its own.
-    pub(crate) fn leaves_room_for(&self, options: &[(usize, usize)]) -> bool {
-        self.waiting_anchor().is_none_or(|anchor| {
-            let mut pairs =
-                (anchor.options.iter()).flat_map(|a| options.iter().map(move |o| (a, o)));
-            pairs.any(|((anchors, _), (other, _))| anchors != other)
-        })
     }
 
     /// Whether no operand has taken an event: the `and` has not begun, though
