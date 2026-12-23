@@ -456,8 +456,9 @@ struct Seat {
     /// Once as many items as may waited: it waits no more.
     stopped: Option<Stopped>,
     /// The turn of what it has read or closed last, while that comes out
-    /// after its own time, below a window whose events go on. `None` once
-    /// nothing it gives can come out before.
+    /// after its own time: an event a window passes on, or the match of a run
+    /// that a later event ends. `None` once nothing it gives can come out
+    /// before.
     read_last: Option<Turn>,
 }
 

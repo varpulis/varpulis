@@ -35,6 +35,9 @@ gives and the other reads wait for one another.
   always writes version 2, which it reads.
 - A stream that gives events of the type of a `timer()`, and reads that timer,
   directly or through others, is in a circle, and the program is refused (E042).
+- Where events also come from outside under the name of a stream, declare that
+  name with an `event`: they are then put in time order among what the stream
+  gives. Without it, they are read as they come.
 
 ### Changed (breaking): a closure ends at the step after it, and counts its own events
 
