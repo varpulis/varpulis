@@ -55,9 +55,9 @@ struct Turn {
     /// dated later (a batch completes a match with an event read before it)
     /// or earlier (a window's events that go on).
     due: DateTime<Utc>,
-    /// That close: the place of its stream, and its number in what the end
-    /// does.
-    close: (usize, u64),
+    /// That close, by its number in what the end does: the end closes the
+    /// streams upstream first, then as the program declares them.
+    close: u64,
     /// The way it took from there: its place in what the close gave, then
     /// for each stream it passed through, the stream's place among those
     /// that read the same type and its own in what that stream gave.
@@ -190,7 +190,7 @@ impl Drain {
         };
         Turn {
             due: self.read_due.map_or(due, |read| read.max(due)),
-            close: (self.now, source.number),
+            close: source.number,
             way: smallvec::smallvec![(0, index)],
         }
     }
