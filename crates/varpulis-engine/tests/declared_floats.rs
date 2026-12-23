@@ -889,7 +889,12 @@ fn a_step_has_the_floats_of_the_stream_it_names() {
     for (held, of) in [("int", "Low"), ("float", "T")] {
         let declared =
             format!("event Low:\n    n: float\nevent T:\n    n: {held}\nevent U:\n    n: int\n");
-        for more in [".where(n > 1)", ".print(n)", ".log(message: \"low\")"] {
+        for more in [
+            ".where(n > 1)",
+            ".print(n)",
+            ".log(message: \"low\")",
+            ".alert(message: \"low\")",
+        ] {
             let low = format!("stream Low = T\n    .where(n < 10)\n    {more}\n");
             for rule in [
                 "stream S = U\n    -> Low as a\n",

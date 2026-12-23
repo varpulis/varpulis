@@ -39,12 +39,12 @@ amount)`.
 
 The `.watermark()` and the `.allowed_lateness()` of such a stream hold for the
 steps that name it, and a stream with such steps may have an
-`.allowed_lateness()` in each form. With a second `.where()` or a `.print()`,
-and an `event Big` that declares a `float` which `event Payment` does not, `Big`
-gives results of its own, which hold it, and the step takes those.
-`Engine::add_filter` is refused on a stream that a step reads its events through.
-A step that reads a condition of the stream past what the input event has left
-counts it in `calls_cut`.
+`.allowed_lateness()` in each form. With a second `.where()`, or a `.print()`,
+`.log()`, `.alert()` or `.to()`, and an `event Big` that declares a `float` which
+`event Payment` does not, `Big` gives results of its own, which hold it, and the
+step takes those. `Engine::add_filter` is refused on a stream that a step reads
+its events through. A step that reads a condition of the stream past what the
+input event has left counts it in `calls_cut`.
 
 ### Changed (breaking): a closure ends at the step after it, and counts its own events
 

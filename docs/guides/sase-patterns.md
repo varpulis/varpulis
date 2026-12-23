@@ -154,10 +154,11 @@ stream Guessed = Login where ok == false as f1
 
 A stream that does anything else (a window, an aggregate, a `.select()`, an
 `.emit()`) gives results, events of its own that have its name for type, and the
-step takes those. So does one with a second `.where()` or a `.print()` whose
-`event` declares a [`float`](../language/types.md#an-integer-in-a-float) that
-its source does not. Two streams over one type then give two events for one of
-its events, and that event can take two steps:
+step takes those. So does one with a second `.where()`, or one of the four
+operators above, whose `event` declares a
+[`float`](../language/types.md#an-integer-in-a-float) that its source does not.
+Two streams over one type then give two events for one of its events, and that
+event can take two steps:
 
 ```vpl
 stream Large = Payment.where(amount > 1000).select(id, account)
