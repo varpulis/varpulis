@@ -163,31 +163,42 @@ pub(crate) struct Late {
     pub(crate) slot: Slot,
 }
 
+/// Which runs an event can find past their end where they were ([`Left`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PastEnd {
+    /// Those that the pattern's own clock has passed, at this time, and that
+    /// it left there.
+    Left(DateTime<Utc>),
+    /// Those at a step that are over, in a pattern that its host ends on
+    /// another clock: they wait there for that one. None ends at this time or
+    /// later.
+    Over(DateTime<Utc>),
+}
+
 /// What an event finds of the runs past their end that its pattern has left
 /// where they were ([`crate::SaseEngine::follow_step_clocks`]): those it would
 /// find here.
 pub(crate) struct Left<'a> {
     event: &'a Event,
-    /// The pattern's own clock.
-    own: DateTime<Utc>,
+    past: PastEnd,
     kept: &'a KeptRuns,
     steps: &'a Steps,
     clocks: &'a StepClocks<'a>,
 }
 
 impl<'a> Left<'a> {
-    /// `None` when the pattern leaves none, and then gives no clock, `own`.
+    /// `None` when there is none, `past`.
     pub(crate) fn to(
         event: &'a Event,
-        own: Option<DateTime<Utc>>,
+        past: Option<PastEnd>,
         kept: &'a KeptRuns,
         steps: Option<&'a Steps>,
         clocks: &'a StepClocks<'a>,
     ) -> Option<Self> {
-        let (own, steps) = own.zip(steps)?;
+        let (past, steps) = past.zip(steps)?;
         Some(Self {
             event,
-            own,
+            past,
             kept,
             steps,
             clocks,
@@ -197,7 +208,8 @@ impl<'a> Left<'a> {
     /// Whether a run that ends at `end` is past it.
     #[inline]
     pub(crate) fn is_passed(&self, end: DateTime<Utc>) -> bool {
-        self.own > end
+        let (PastEnd::Left(clock) | PastEnd::Over(clock)) = self.past;
+        clock > end
     }
 
     /// Whether `run` is past its end, and not for the event: that one is past
@@ -213,10 +225,14 @@ impl<'a> Left<'a> {
     /// next.
     #[inline]
     pub(crate) fn skips(&self, run: &Run, refuses: impl Fn(usize) -> bool) -> bool {
-        run.is_timed_out_event_time(self.own)
-            && (run.event_time_excludes(self.event.timestamp)
-                || self.kept.turns_down(run, self.event, refuses)
-                || self.steps.is_over(run, self.clocks))
+        let not_for_it = || {
+            matches!(self.past, PastEnd::Left(_))
+                && (run.event_time_excludes(self.event.timestamp)
+                    || self.kept.turns_down(run, self.event, refuses))
+        };
+        run.event_time_deadline
+            .is_some_and(|end| self.is_passed(end))
+            && (not_for_it() || self.steps.is_over(run, self.clocks))
     }
 }
 

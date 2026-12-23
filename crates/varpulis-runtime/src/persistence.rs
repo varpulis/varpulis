@@ -1097,6 +1097,11 @@ pub(crate) struct WaitingTurn {
     pub(crate) way: Vec<(usize, usize)>,
     /// What it comes out with, where that is not `start`.
     pub(crate) after: Option<WaitingStart>,
+    /// How far behind the clock of its type the input event came, in
+    /// nanoseconds, held at `u64::MAX` ([`RunCheckpoint::late_ns`]). Absent
+    /// when it came in time, and for what a close gave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) late_ns: Option<u64>,
 }
 
 /// An input event or a close.
@@ -1347,6 +1352,11 @@ fn window_within(window: &WindowCheckpoint) -> Result<(), StoreError> {
     })
 }
 
+/// The nanoseconds of `span`, held at `u64::MAX`.
+pub(crate) fn span_ns(span: std::time::Duration) -> u64 {
+    u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
+}
+
 fn run_within(run: &RunCheckpoint) -> Result<(), StoreError> {
     let RunCheckpoint {
         current_state: _,
@@ -1375,6 +1385,7 @@ fn run_within(run: &RunCheckpoint) -> Result<(), StoreError> {
         event_time_started_at_ns: _,
         event_time_deadline_ns: _,
         closures: _,
+        late_ns: _,
     } = run;
     let stacked = stack
         .iter()
@@ -1591,6 +1602,12 @@ pub struct RunCheckpoint {
     /// events are from their aliases in `stack`.
     #[serde(default)]
     pub closures: Vec<ClosureCheckpoint>,
+    /// How far behind the clock of its type the latest of the run's events
+    /// came, in nanoseconds, held at `u64::MAX`: the run is over that much
+    /// later than its deadline. Absent for a run whose events all came in
+    /// time, and from older checkpoints, whose runs are over at their deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_ns: Option<u64>,
 }
 
 /// What a closure of a run took, in a [`RunCheckpoint`].

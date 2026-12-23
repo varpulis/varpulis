@@ -70,6 +70,9 @@ struct Cause {
     /// in ([`turns`]), or one more than the place of the stream that closed
     /// ([`WindowCloser::place`]).
     from: (usize, u64),
+    /// How far the clock of its type was past the time of the input event as
+    /// it was read ([`Engine::late_by`]). Zero for a close.
+    late: std::time::Duration,
 }
 
 /// Where a result comes among all that goes out around one input event: when
@@ -252,6 +255,9 @@ pub(super) struct StepTimes<'a> {
     /// For a stream that has something waiting to be read: no clock is past
     /// `upto`, but where it stood before that began.
     seen: Option<&'a turns::Seen>,
+    /// How late the input event at hand came, or the one that the event at
+    /// hand is made of ([`Cause::late`]).
+    pub(super) late: std::time::Duration,
 }
 
 /// The clocks as they stand, for the steps of the patterns of `$engine`,
@@ -267,6 +273,7 @@ macro_rules! step_times {
             upto: DateTime::<Utc>::MAX_UTC,
             from: None,
             seen: None,
+            late: std::time::Duration::ZERO,
         }
     };
 }
@@ -1228,6 +1235,11 @@ impl Engine {
             let input = inputs.add();
             let lateness = self.judge_then_move_clock(&event, readable, inputs, input);
             let clocked = readable && !matches!(lateness, Lateness::Unread);
+            let late = if clocked {
+                self.late_by(&event)
+            } else {
+                std::time::Duration::ZERO
+            };
             // Then every window and wait the clocks have passed closes, in
             // time order, whichever stream or partition it belongs to:
             // before the last event of the batch, due or not.
@@ -1253,6 +1265,7 @@ impl Engine {
                         input,
                         due: at,
                         from: (0, turns.map_or(0, Turns::next_number)),
+                        late,
                     };
                     self.dispatch_sync_event(
                         &event,
@@ -1272,7 +1285,7 @@ impl Engine {
                 if clocked {
                     self.note_moved(&event);
                 }
-                self.event_in_turns(&event, &lateness, &readers, input, inputs)?;
+                self.event_in_turns(&event, &lateness, late, &readers, input, inputs)?;
             }
             // The last output that gives the event gives it whole.
             drop(event);
@@ -1291,6 +1304,19 @@ impl Engine {
         }
 
         Ok(())
+    }
+
+    /// How far the clock of the type of `event`, an input event, was past its
+    /// time as it was read ([`crate::sase::StepClocks::late_by`]), once
+    /// [`Self::judge_then_move_clock`] has moved that clock. An event no
+    /// stream reads has none, nor does one with no usable time; and a
+    /// `timer()` fire is not read from a source.
+    fn late_by(&self, event: &SharedEvent) -> std::time::Duration {
+        if self.clock_was <= event.timestamp || self.is_timer_event(&event.event_type) {
+            return std::time::Duration::ZERO;
+        }
+        let late = self.clock_was - event.timestamp;
+        late.to_std().unwrap_or_default()
     }
 
     /// The clock of the type of `event`, an input event, moved from where it
@@ -1930,6 +1956,9 @@ impl Engine {
         inputs: &mut Inputs,
         emitted_batch: &mut Vec<Emitted>,
     ) -> Result<(), super::error::EngineError> {
+        if self.late_waits {
+            self.end_lateness();
+        }
         // Nothing closes on the clock.
         if (self.window_close_order.as_ref()).is_some_and(|order| order.is_empty()) {
             return Ok(());
@@ -1944,6 +1973,40 @@ impl Engine {
         }
         self.read_pass_clocks();
         self.close_several_into(&order, inputs, below)
+    }
+
+    /// The waits that events behind their type left over later than their
+    /// deadline says, and that the clocks have passed: they are due from now
+    /// on ([`crate::sase::SaseEngine::end_lateness`]). It goes before the
+    /// closes are put in order, each wait at its deadline. `late_waits` says
+    /// whether some are left.
+    #[cold]
+    fn end_lateness(&mut self) {
+        let orders = [self.window_close_order(), self.turns_close_order()];
+        self.late_waits = false;
+        for closer in orders.iter().flat_map(|order| order.iter()) {
+            self.late_waits |= self.end_lateness_in(closer, false);
+        }
+    }
+
+    /// [`Self::end_lateness`] in the stream of `closer`, whichever it is by
+    /// at the `end` of the input. Whether some are left there.
+    fn end_lateness_in(&mut self, closer: &WindowCloser, end: bool) -> bool {
+        let Some(clock) = &closer.pattern_clock else {
+            return false;
+        };
+        let clock = match end {
+            true => Some(DateTime::<Utc>::MAX_UTC),
+            false => clock.slowest(&self.source_clocks, self.unread_clock),
+        };
+        let stream = self.streams.get_mut(&closer.stream);
+        let Some(sase) = stream.and_then(|stream| stream.sase_engine.as_mut()) else {
+            return false;
+        };
+        if let Some(clock) = clock {
+            sase.end_lateness(clock);
+        }
+        sase.has_late_waits()
     }
 
     /// Read the clock of each type feeding the streams of a pass of several
@@ -2265,6 +2328,7 @@ impl Engine {
             input,
             due: closed.unwrap_or(DateTime::<Utc>::MAX_UTC),
             from: (closer.place + 1, 0),
+            late: std::time::Duration::ZERO,
         };
         let passed = Passed {
             streams: 1,
@@ -2373,13 +2437,15 @@ impl Engine {
         if own.is_some_and(|own| own.contains(&*event.event_type)) {
             self.move_made_clock(event);
         }
-        let times = if self.may_wait_for_steps() {
+        self.late_waits |= !cause.late.is_zero();
+        let times = if self.may_wait_for_steps() || !cause.late.is_zero() {
             let upto = match cause.from {
                 (0, _) => DateTime::<Utc>::MAX_UTC,
                 _ => cause.due,
             };
             Some(StepTimes {
                 upto,
+                late: cause.late,
                 ..step_times!(self)
             })
         } else {

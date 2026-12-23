@@ -13,6 +13,10 @@
 //! moves on past its end is there until then for what else comes with that
 //! event.
 //!
+//! An event that comes behind the others of its type gives its run that much
+//! longer: what else the run needs can lag as much, so its end is its deadline
+//! and how late the latest of its events came ([`Run::is_over_by`]).
+//!
 //! The clock of a type grows, but for once: a type that streams make, or
 //! that the host's own clock moved while it was quiet, goes by its own
 //! events from the first that comes from outside. The runs it had passed
@@ -40,6 +44,8 @@ const FEW_STATES: usize = 8;
 /// yet, which ends no run. Nothing is asked before an answer is needed.
 pub struct StepClocks<'a> {
     of: Option<&'a dyn Fn(usize) -> Option<DateTime<Utc>>>,
+    /// [`Self::late_by`].
+    late: Duration,
     /// [`Steps::passed`], worked out once.
     passed: OnceCell<Passed>,
 }
@@ -81,14 +87,31 @@ impl<'a> StepClocks<'a> {
     pub fn new(of: &'a dyn Fn(usize) -> Option<DateTime<Utc>>) -> Self {
         Self {
             of: Some(of),
+            late: Duration::ZERO,
             passed: OnceCell::new(),
         }
+    }
+
+    /// The input event at hand came this far behind the clock of its own
+    /// type, or what the pattern reads is made of one that did: the clock as
+    /// it stood before the event, less the event's time. Zero, as without
+    /// this, for the latest of its type, for the first, for one whose time
+    /// could not be read, and for what a clock gives.
+    #[must_use]
+    pub const fn late_by(mut self, late: Duration) -> Self {
+        self.late = late;
+        self
+    }
+
+    pub(crate) const fn late(&self) -> Duration {
+        self.late
     }
 
     /// No clock but the pattern's own: a run is over once that has passed it.
     pub const fn own() -> Self {
         Self {
             of: None,
+            late: Duration::ZERO,
             passed: OnceCell::new(),
         }
     }
@@ -205,13 +228,12 @@ impl Steps {
         let Some(passed) = self.passed_by(clocks) else {
             return true;
         };
-        run.event_time_deadline
-            .zip(passed[run.current_state])
-            .is_some_and(|(end, passed)| passed > end)
+        passed[run.current_state].is_some_and(|clock| run.is_over_by(clock))
     }
 
-    /// No run that waits for a step and ends at this time or later is over by
-    /// `clocks`. `None` when none is at all, before a type it needs has come.
+    /// No run that waits for a step and whose deadline is at this time or later
+    /// is over by `clocks`: a late one is over later than its deadline says.
+    /// `None` when none is at all, before a type it needs has come.
     pub(crate) fn over_before(&self, clocks: &StepClocks<'_>) -> Option<DateTime<Utc>> {
         match self.passed_by(clocks) {
             Some(passed) => passed.iter().copied().flatten().max(),

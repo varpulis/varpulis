@@ -776,6 +776,7 @@ struct Held<'r> {
     started_at: Timestamp,
     deadline: Option<Timestamp>,
     within: Option<Duration>,
+    late: Duration,
     /// Its start, its deadline, its latest and earliest events, the latest
     /// a `.not()` let pass and the first its absences see.
     times: [Option<DateTime<Utc>>; 6],
@@ -811,6 +812,7 @@ fn a_run<'r>(run: &'r Run, families: &mut BTreeMap<u64, usize>) -> Held<'r> {
         forbidden_let_pass,
         absences_from,
         fingerprint: _,
+        late,
     } = run;
     Held {
         state: *current_state,
@@ -819,6 +821,7 @@ fn a_run<'r>(run: &'r Run, families: &mut BTreeMap<u64, usize>) -> Held<'r> {
         started_at: *started_at,
         deadline: *deadline,
         within: *event_time_within,
+        late: *late,
         times: [
             *event_time_started_at,
             *event_time_deadline,

@@ -760,7 +760,8 @@ stream Alert = Quiet.emit(quiet: true)
 
 /// One ack passes the deadlines of two orders of one key, read out of order:
 /// their alerts come in the order of the deadlines, and a sequence below
-/// pairs them, as when an ack in between passes the first alone.
+/// pairs them. An ack in between passes the first deadline alone, and that
+/// order came behind the other: it waits as much longer, as long as the other.
 #[test]
 fn two_waits_one_event_completes_come_in_the_order_of_their_deadlines() {
     let src = "
@@ -798,7 +799,7 @@ stream Twice = Silent as x -> Silent where k == x.k as y
     assert_eq!(
         given(src, &one_then_the_other, &["Silent", "Twice"]),
         [
-            "35.5: Silent a 1 @34.4",
+            "46: Silent a 1 @34.4",
             "46: Silent a 2 @34.7",
             "46: Twice a 1 2 @34.7",
         ]

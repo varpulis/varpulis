@@ -585,14 +585,15 @@ fn pattern_due(
 /// `stream` when time completes it by `at`: a nanosecond past its earliest
 /// deadline, which a clock must pass. A wait that an event started with a
 /// deadline the clock had passed already completes there too
-/// ([`crate::sase::SaseEngine::complete_through`]). `None` when no deadline
-/// is before `at`.
+/// ([`crate::sase::SaseEngine::complete_through`]), and one that is over
+/// later than its deadline says once the clock has come to that
+/// ([`Engine::end_lateness`]). `None` when none ends before `at`.
 fn absence_due(stream: &StreamDefinition, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let sase = stream.sase_engine.as_ref()?;
     if !sase.may_end_runs_by(at) {
         return None;
     }
-    let deadline = sase.earliest_deadline().filter(|deadline| *deadline < at)?;
+    let deadline = sase.earliest_end().filter(|deadline| *deadline < at)?;
     Some(time_range::add(deadline, Duration::nanoseconds(1)))
 }
 

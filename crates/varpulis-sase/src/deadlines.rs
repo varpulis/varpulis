@@ -4,12 +4,14 @@
 //! instead of all of them on every event. The host asks for the earliest.
 
 use std::borrow::Borrow;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use varpulis_core::PartitionKey;
+use varpulis_core::{time_range, PartitionKey};
 
 use super::run::{Held, Run};
 
@@ -119,8 +121,116 @@ impl Waits {
     }
 }
 
+/// One more of `key`, or one less.
+fn tally<K: Ord>(held: &mut BTreeMap<K, u32>, key: K, more: bool) {
+    match held.entry(key) {
+        Entry::Occupied(mut held) if more => *held.get_mut() += 1,
+        Entry::Vacant(held) if more => {
+            held.insert(1);
+        }
+        Entry::Occupied(mut held) if *held.get() > 1 => *held.get_mut() -= 1,
+        Entry::Occupied(held) => {
+            held.remove();
+        }
+        Entry::Vacant(_) => debug_assert!(false, "a late wait left that was not counted"),
+    }
+}
+
+/// The late waits: the runs that time completes and that are over later than
+/// their deadline says ([`Run::is_over_by`]). They are counted here and nowhere
+/// else until the pattern's clock has passed that time; then they are late no
+/// more, and complete at their deadline as the others do
+/// ([`crate::SaseEngine::end_lateness`]).
+#[derive(Debug, Default)]
+struct LateWaits {
+    /// By state, whether time completes a run there. Empty when it does at
+    /// each.
+    states: Arc<[bool]>,
+    /// When each is over, with its partition, and how many are.
+    ends: BTreeMap<(DateTime<Utc>, Option<PartitionKey>), u32>,
+    /// Their deadlines, which their matches are dated at.
+    deadlines: BTreeMap<DateTime<Utc>, u32>,
+}
+
+impl LateWaits {
+    /// The deadline of a late wait, and when it is over. `None` for any other
+    /// run.
+    #[inline]
+    fn of(&self, run: Held) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        if run.late.is_zero() {
+            return None;
+        }
+        let waits = self.states.get(run.state).is_none_or(|waits| *waits);
+        let deadline = run.deadline.filter(|_| waits)?;
+        Some((deadline, time_range::add_std(deadline, run.late)))
+    }
+
+    /// Count in or out a late wait of the partition `key`.
+    fn count(
+        &mut self,
+        (deadline, end): (DateTime<Utc>, DateTime<Utc>),
+        key: Option<&PartitionKey>,
+        more: bool,
+    ) {
+        tally(&mut self.ends, (end, key.cloned()), more);
+        tally(&mut self.deadlines, deadline, more);
+    }
+
+    fn first_end(&self) -> Option<DateTime<Utc>> {
+        self.ends.first_key_value().map(|((end, _), _)| *end)
+    }
+
+    fn first_deadline(&self) -> Option<DateTime<Utc>> {
+        self.deadlines.first_key_value().map(|(at, _)| *at)
+    }
+
+    /// The first that `clock` has passed, with its partition and how many end
+    /// there: they are counted out once each is found
+    /// ([`Self::no_longer_late`]).
+    #[inline]
+    fn over_by(
+        &mut self,
+        clock: DateTime<Utc>,
+    ) -> Option<((DateTime<Utc>, Option<PartitionKey>), u32)> {
+        let ((end, _), _) = self.ends.first_key_value()?;
+        if *end >= clock {
+            return None;
+        }
+        self.ends.pop_first()
+    }
+
+    /// Whether `run` is one of those over at `end` ([`Self::over_by`]): it is
+    /// late no more, and its deadline is counted out.
+    fn no_longer_late(&mut self, run: &mut Run, end: DateTime<Utc>) -> bool {
+        let Some((deadline, _)) = self.of(run.held()).filter(|(_, own)| *own == end) else {
+            return false;
+        };
+        tally(&mut self.deadlines, deadline, false);
+        run.late = Duration::ZERO;
+        true
+    }
+
+    /// None is counted yet.
+    fn cleared(&self) -> Self {
+        Self {
+            states: Arc::clone(&self.states),
+            ..Self::default()
+        }
+    }
+}
+
+/// The earlier of two times there may be.
+#[inline]
+fn earlier(one: Option<DateTime<Utc>>, other: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    match other {
+        None => one,
+        Some(_) => one.into_iter().chain(other).min(),
+    }
+}
+
 /// The deadlines the partitioned runs hold, in order: a run is counted at its
-/// own from the moment it is filed until it leaves.
+/// own from the moment it is filed until it leaves, a late wait apart
+/// ([`LateWaits`]).
 #[derive(Debug, Default)]
 pub(crate) struct PartitionDeadlines {
     /// Each deadline with its partition, and the number of runs of that
@@ -132,6 +242,7 @@ pub(crate) struct PartitionDeadlines {
     /// ([`Self::more_passed_than`]).
     passed: (usize, Option<DateTime<Utc>>),
     waits: Waits,
+    late: LateWaits,
 }
 
 impl PartitionDeadlines {
@@ -139,6 +250,7 @@ impl PartitionDeadlines {
     pub(crate) fn list<'a>(&mut self, runs: impl Iterator<Item = (&'a PartitionKey, &'a Run)>) {
         *self = Self {
             waits: self.waits.cleared(),
+            late: self.late.cleared(),
             ..Self::default()
         };
         for (key, run) in runs {
@@ -152,24 +264,48 @@ impl PartitionDeadlines {
         self.waits.states = states;
     }
 
+    /// Time completes the runs in these `states`: no run is held yet.
+    pub(crate) fn time_completes(&mut self, states: Arc<[bool]>) {
+        self.late.states = states;
+    }
+
     /// A run of partition `key` is filed.
     pub(crate) fn hold(&mut self, run: &Run, key: &PartitionKey) {
-        self.waits.moved(None, Some(run.held()));
-        self.count(run.event_time_deadline, key);
+        self.enter(run.held(), key);
+    }
+
+    fn enter(&mut self, run: Held, key: &PartitionKey) {
+        if let Some(late) = self.late.of(run) {
+            return self.late.count(late, Some(key), true);
+        }
+        self.waits.moved(None, Some(run));
+        self.count(run.deadline, key);
     }
 
     /// A run of partition `key` leaves, however it ended.
     pub(crate) fn release(&mut self, run: &Run, key: &PartitionKey) {
-        self.waits.moved(Some(run.held()), None);
-        if let Some(deadline) = run.event_time_deadline {
+        self.leave(run.held(), key);
+    }
+
+    fn leave(&mut self, run: Held, key: &PartitionKey) {
+        if let Some(late) = self.late.of(run) {
+            return self.late.count(late, Some(key), false);
+        }
+        self.waits.moved(Some(run), None);
+        if let Some(deadline) = run.deadline {
             self.let_go(deadline, key);
         }
     }
 
     /// A run of partition `key` that was held as `was` took an event: it can
-    /// wait for its deadline now, and an `and` can move that.
+    /// wait for its deadline now, an `and` can move that, and the event can have
+    /// come late.
     #[inline]
     pub(crate) fn moved(&mut self, was: Held, run: &Run, key: &PartitionKey) {
+        if !run.late.is_zero() || !was.late.is_zero() {
+            self.leave(was, key);
+            return self.enter(run.held(), key);
+        }
         self.waits.moved(Some(was), Some(run.held()));
         if run.event_time_deadline != was.deadline {
             if let Some(was) = was.deadline {
@@ -202,22 +338,67 @@ impl PartitionDeadlines {
         self.left(1, deadline);
     }
 
-    /// The first deadline held.
-    pub(crate) fn first(&self) -> Option<DateTime<Utc>> {
+    /// The first deadline of a run that is not a late wait.
+    fn first_held(&self) -> Option<DateTime<Utc>> {
         self.held
             .first_key_value()
             .map(|((deadline, _), _)| *deadline)
     }
 
-    /// The first deadline of a run that time completes.
-    pub(crate) fn first_wait(&self) -> Option<DateTime<Utc>> {
-        self.waits.first()
+    /// The first deadline held.
+    pub(crate) fn first(&self) -> Option<DateTime<Utc>> {
+        earlier(self.first_held(), self.late.first_deadline())
     }
 
-    /// The first deadline held at `at` or later.
+    /// The first time the pattern's clock ends a run past: its deadline, and
+    /// later for a late wait.
+    pub(crate) fn first_end(&self) -> Option<DateTime<Utc>> {
+        earlier(self.first_held(), self.late.first_end())
+    }
+
+    /// The first deadline of a run that time completes.
+    pub(crate) fn first_wait(&self) -> Option<DateTime<Utc>> {
+        earlier(self.waits.first(), self.late.first_deadline())
+    }
+
+    /// The first deadline held once those before `at` have left: at `at` or
+    /// later, or that of a late wait.
     pub(crate) fn first_from(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let ((deadline, _), _) = self.held.range(first_pair(at)..).next()?;
-        Some(*deadline)
+        let held = self.held.range(first_pair(at)..).next();
+        let held = held.map(|((deadline, _), _)| *deadline);
+        earlier(held, self.late.first_deadline())
+    }
+
+    /// The next of the late waits that are over by `clock`: the time they are
+    /// over at, their partition, and how many they are. The caller finds each
+    /// ([`Self::no_longer_late`]).
+    #[inline]
+    pub(crate) fn late_over_by(
+        &mut self,
+        clock: DateTime<Utc>,
+    ) -> Option<(DateTime<Utc>, PartitionKey, u32)> {
+        let ((end, key), held) = self.late.over_by(clock)?;
+        Some((end, key?, held))
+    }
+
+    /// Whether `run`, of partition `key`, is a late wait over at `end`: it
+    /// counts for its deadline from now on.
+    pub(crate) fn no_longer_late(
+        &mut self,
+        run: &mut Run,
+        end: DateTime<Utc>,
+        key: &PartitionKey,
+    ) -> bool {
+        let found = self.late.no_longer_late(run, end);
+        if found {
+            self.enter(run.held(), key);
+        }
+        found
+    }
+
+    /// Whether a wait is late.
+    pub(crate) fn has_late(&self) -> bool {
+        !self.late.ends.is_empty()
     }
 
     /// `runs` runs less hold `deadline`.
@@ -255,7 +436,7 @@ impl PartitionDeadlines {
         &mut self,
         at: DateTime<Utc>,
     ) -> Option<((DateTime<Utc>, PartitionKey), u32)> {
-        if self.first().is_none_or(|first| first >= at) {
+        if self.first_held().is_none_or(|first| first >= at) {
             self.waits.passed(at);
             return None;
         }
@@ -274,14 +455,20 @@ impl PartitionDeadlines {
     /// each pass in a debug build.
     pub(crate) fn check<'a>(&self, runs: impl Iterator<Item = (&'a PartitionKey, &'a Run)>) {
         let mut held: BTreeMap<(DateTime<Utc>, &PartitionKey), u32> = BTreeMap::new();
-        let mut waits = self.waits.cleared();
+        let (mut waits, mut late) = (self.waits.cleared(), self.late.cleared());
         for (key, run) in runs {
+            if let Some(wait) = late.of(run.held()) {
+                late.count(wait, Some(key), true);
+                continue;
+            }
             waits.moved(None, Some(run.held()));
             if let Some(deadline) = run.event_time_deadline {
                 *held.entry((deadline, key)).or_insert(0) += 1;
             }
         }
         assert_eq!(self.waits.held, waits.held, "the waits of the runs");
+        assert_eq!(self.late.ends, late.ends, "the late waits");
+        assert_eq!(self.late.deadlines, late.deadlines, "the late waits");
         let counted = self
             .held
             .iter()
@@ -315,19 +502,24 @@ fn first_pair(at: DateTime<Utc>) -> (DateTime<Utc>, PartitionKey) {
 pub(crate) struct ListedDeadlines {
     held: VecDeque<DateTime<Utc>>,
     waits: Waits,
+    late: LateWaits,
 }
 
 impl ListedDeadlines {
     /// The listed runs are `runs`, and no others.
     pub(crate) fn list(&mut self, runs: &[Run]) {
         self.held.clear();
-        self.held
-            .extend(runs.iter().filter_map(|run| run.event_time_deadline));
-        self.held.make_contiguous().sort_unstable();
         self.waits = self.waits.cleared();
-        for run in runs {
-            self.waits.moved(None, Some(run.held()));
+        self.late = self.late.cleared();
+        for run in runs.iter().map(Run::held) {
+            if let Some(wait) = self.late.of(run) {
+                self.late.count(wait, None, true);
+            } else {
+                self.waits.moved(None, Some(run));
+                self.held.extend(run.deadline);
+            }
         }
+        self.held.make_contiguous().sort_unstable();
     }
 
     /// [`PartitionDeadlines::follow_waits`].
@@ -335,16 +527,35 @@ impl ListedDeadlines {
         self.waits.states = states;
     }
 
+    /// [`PartitionDeadlines::time_completes`].
+    pub(crate) fn time_completes(&mut self, states: Arc<[bool]>) {
+        self.late.states = states;
+    }
+
     /// A run is listed.
     pub(crate) fn hold(&mut self, run: &Run) {
-        self.waits.moved(None, Some(run.held()));
-        self.count(run.event_time_deadline);
+        self.enter(run.held());
+    }
+
+    fn enter(&mut self, run: Held) {
+        if let Some(late) = self.late.of(run) {
+            return self.late.count(late, None, true);
+        }
+        self.waits.moved(None, Some(run));
+        self.count(run.deadline);
     }
 
     /// A run leaves the list, however it does.
     pub(crate) fn release(&mut self, run: &Run) {
-        self.waits.moved(Some(run.held()), None);
-        if let Some(deadline) = run.event_time_deadline {
+        self.leave(run.held());
+    }
+
+    fn leave(&mut self, run: Held) {
+        if let Some(late) = self.late.of(run) {
+            return self.late.count(late, None, false);
+        }
+        self.waits.moved(Some(run), None);
+        if let Some(deadline) = run.deadline {
             self.let_go(deadline);
         }
     }
@@ -352,6 +563,10 @@ impl ListedDeadlines {
     /// [`PartitionDeadlines::moved`], for a listed run.
     #[inline]
     pub(crate) fn moved(&mut self, was: Held, run: &Run) {
+        if !run.late.is_zero() || !was.late.is_zero() {
+            self.leave(was);
+            return self.enter(run.held());
+        }
         self.waits.moved(Some(was), Some(run.held()));
         if run.event_time_deadline != was.deadline {
             if let Some(was) = was.deadline {
@@ -379,17 +594,44 @@ impl ListedDeadlines {
 
     /// The first deadline held.
     pub(crate) fn first(&self) -> Option<DateTime<Utc>> {
-        self.held.front().copied()
+        earlier(self.held.front().copied(), self.late.first_deadline())
+    }
+
+    /// [`PartitionDeadlines::first_end`].
+    pub(crate) fn first_end(&self) -> Option<DateTime<Utc>> {
+        earlier(self.held.front().copied(), self.late.first_end())
     }
 
     /// [`PartitionDeadlines::first_wait`].
     pub(crate) fn first_wait(&self) -> Option<DateTime<Utc>> {
-        self.waits.first()
+        earlier(self.waits.first(), self.late.first_deadline())
     }
 
-    /// The first deadline held at `at` or later.
+    /// [`PartitionDeadlines::first_from`].
     pub(crate) fn first_from(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        self.held.get(self.before(at)).copied()
+        let held = self.held.get(self.before(at)).copied();
+        earlier(held, self.late.first_deadline())
+    }
+
+    /// [`PartitionDeadlines::late_over_by`].
+    #[inline]
+    pub(crate) fn late_over_by(&mut self, clock: DateTime<Utc>) -> Option<(DateTime<Utc>, u32)> {
+        let ((end, _), held) = self.late.over_by(clock)?;
+        Some((end, held))
+    }
+
+    /// [`PartitionDeadlines::no_longer_late`].
+    pub(crate) fn no_longer_late(&mut self, run: &mut Run, end: DateTime<Utc>) -> bool {
+        let found = self.late.no_longer_late(run, end);
+        if found {
+            self.enter(run.held());
+        }
+        found
+    }
+
+    /// Whether a wait is late.
+    pub(crate) fn has_late(&self) -> bool {
+        !self.late.ends.is_empty()
     }
 
     /// How many are before `at`.
@@ -400,7 +642,7 @@ impl ListedDeadlines {
     /// Take out those before `at`: how many runs hold them.
     #[inline]
     pub(crate) fn take_passed(&mut self, at: DateTime<Utc>) -> usize {
-        if self.first().is_none_or(|first| first >= at) {
+        if self.held.front().is_none_or(|first| *first >= at) {
             return 0;
         }
         let passed = self.before(at);
@@ -413,12 +655,13 @@ impl ListedDeadlines {
     pub(crate) fn check(&self, runs: &[Run]) {
         let mut of_runs = Self {
             waits: self.waits.cleared(),
+            late: self.late.cleared(),
             ..Self::default()
         };
         of_runs.list(runs);
         assert_eq!(
-            (&self.held, &self.waits.held),
-            (&of_runs.held, &of_runs.waits.held),
+            (&self.held, &self.waits.held, &self.late.ends),
+            (&of_runs.held, &of_runs.waits.held, &of_runs.late.ends),
             "the deadlines counted are not those the runs hold"
         );
     }

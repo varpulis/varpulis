@@ -508,13 +508,13 @@ pub(super) fn window_due(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
 }
 
 /// The earliest time a close takes something from `stream`: its first time
-/// window's next close, and its pattern's earliest deadline when time
+/// window's next close, and the earliest end of a run of its pattern when time
 /// completes it (`absences`).
 pub(super) fn next_close(stream: &StreamDefinition, absences: bool) -> Option<DateTime<Utc>> {
-    let deadline = absences
-        .then(|| stream.sase_engine.as_ref()?.earliest_deadline())
+    let end = absences
+        .then(|| stream.sase_engine.as_ref()?.earliest_end())
         .flatten();
-    window_due(stream).into_iter().chain(deadline).min()
+    window_due(stream).into_iter().chain(end).min()
 }
 
 /// The shortest `within` of a stream's pattern: no run's deadline is

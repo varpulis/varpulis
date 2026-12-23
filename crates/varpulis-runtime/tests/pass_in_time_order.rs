@@ -615,13 +615,13 @@ stream W = Q
     .emit(c: c)
 ";
 
-/// The waits go by the clock of `A`, which feeds `X`. An event behind that
-/// clock, at 1,000 s, starts a wait that ends at 600 s: the pass after it
+/// The waits go by the clock of `A`, which feeds `X`. An event 700 s behind that
+/// clock, at 1,000 s, starts a wait due at 600 s: the pass after it
 /// completes the wait at its end, its match dated at 600 s. The window
 /// below, whose clock an earlier pass took past 600 s, takes the match as
 /// late, as `X` takes the event that started it.
 #[test]
-fn a_wait_an_event_behind_the_patterns_clock_starts_completes_in_the_pass_after_it() {
+fn a_wait_an_event_behind_the_patterns_clock_starts_waits_as_much_longer() {
     let src = format!("{AB}{BEHIND_ITS_CLOCK}");
     let input = vec![
         ev("A", "a", "k", 0),
@@ -630,24 +630,21 @@ fn a_wait_an_event_behind_the_patterns_clock_starts_completes_in_the_pass_after_
         ev("A", "d", "k", 1000),
         ev("A", "e", "k", 300),
         ev("A", "f", "k", 1300),
+        ev("A", "g", "k", 1301),
     ];
-    let types = ["Q", "W", "X"];
+    let types = ["Q", "W"];
     let one_by_one = run_sync(&src, &input, Feed::Each);
-    // The pass after the event at 300 s.
-    let pass = &one_by_one.out[one_by_one.marks[3]..one_by_one.marks[4]];
-    assert_eq!(
-        of(pass, &types),
-        ["Q@600000000000 u=\"e\""],
-        "{:?}",
-        one_by_one.of(&types)
-    );
-    // `X` takes the event at 300 s as late, and `W` the match.
-    assert_eq!(one_by_one.late, 2, "{:?}", one_by_one.of(&types));
-    assert!(one_by_one.of(&["W"]).is_empty());
+    let calls = calls(&one_by_one, &types);
+    // The pass before the event at 1,301 s, and none sooner.
+    assert!(calls[..6].iter().all(Vec::is_empty), "{calls:?}");
+    let given = ["Q@600000000000 u=\"e\"", "W@629999999999 c=1"];
+    assert_eq!(calls[6], given, "{calls:?}");
+    // `X` takes the event at 300 s as late.
+    assert_eq!(one_by_one.late, 1, "{calls:?}");
     for feed in FEEDS {
         let run = run_sync(&src, &input, feed);
         assert_eq!(run.of(&types), one_by_one.of(&types), "{feed:?}");
-        assert_eq!(run.late, 2, "{feed:?}");
+        assert_eq!(run.late, 1, "{feed:?}");
     }
 }
 
@@ -956,25 +953,37 @@ stream Q = G
 ";
 
 /// One stream, one event at a time: `B` takes the clock the waits go by to
-/// 500 s. An event of `A` at 300 s, read after one at 700 s, starts a wait
+/// 500 s. An event of `A` at 300 s, the latest of its type, starts a wait
 /// that ends at 310 s, which that clock has passed: the pass after the
-/// event completes it, and its match comes in that event's call. One batch
-/// gives the same matches.
+/// event completes it, and its match comes in that event's call. Read after
+/// an `A` at 700 s, the event is 400 s behind its type, and its wait lasts as
+/// much longer. One batch gives the same matches.
 #[test]
 fn a_wait_an_event_behind_the_patterns_clock_starts_completes_in_its_call() {
     let src = format!("{AB}{ONE_STREAM_WAIT}");
     let input = vec![
         ev("A", "a", "k", 0),
         ev("B", "q", "k", 500),
-        ev("A", "b", "k", 700),
         ev("A", "c", "k", 300),
         ev("A", "d", "k", 710),
     ];
     let one_by_one = run_sync(&src, &input, Feed::Each);
     let wanted = calls(&one_by_one, &["Q"]);
-    assert_eq!(wanted[3], ["Q@310000000000 u=\"c\""], "{wanted:?}");
-    assert!(wanted[4].is_empty(), "{wanted:?}");
+    assert_eq!(wanted[2], ["Q@310000000000 u=\"c\""], "{wanted:?}");
+    assert!(wanted[3].is_empty(), "{wanted:?}");
     let run = run_sync(&src, &input, Feed::Batch);
+    assert_eq!(run.of(&["Q"]), one_by_one.of(&["Q"]));
+
+    let mut behind = input;
+    behind.insert(2, ev("A", "b", "k", 700));
+    behind.push(ev("B", "q", "k", 710));
+    behind.push(ev("B", "q", "k", 711));
+    let one_by_one = run_sync(&src, &behind, Feed::Each);
+    let wanted = calls(&one_by_one, &["Q"]);
+    assert!(wanted[3..6].iter().all(Vec::is_empty), "{wanted:?}");
+    let late_first = ["Q@310000000000 u=\"c\"", "Q@710000000000 u=\"b\""];
+    assert_eq!(wanted[6], late_first, "{wanted:?}");
+    let run = run_sync(&src, &behind, Feed::Batch);
     assert_eq!(run.of(&["Q"]), one_by_one.of(&["Q"]));
 }
 

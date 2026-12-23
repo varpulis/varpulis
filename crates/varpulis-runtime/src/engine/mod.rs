@@ -207,6 +207,10 @@ pub struct Engine {
     /// The clock of the last input event's type before that event moved it:
     /// the first time there is when it had none.
     pub(super) clock_was: DateTime<Utc>,
+    /// Whether a wait can be over later than its deadline says
+    /// (`Engine::end_lateness`): an event that came behind its type
+    /// has been read since a pass found none, or a restore brought runs back.
+    pub(super) late_waits: bool,
     /// The clocks that the pass or the turns in progress follow, as they
     /// stood before (`dispatch::StepTimes`). Empty between two of them.
     pub(super) moved: dispatch::Moved,
@@ -298,6 +302,7 @@ impl Engine {
             step_inputs: None,
             made_type_clocks: FxHashMap::default(),
             clock_was: DateTime::<Utc>::MIN_UTC,
+            late_waits: false,
             moved: dispatch::Moved::default(),
             turns: None,
             max_waiting: DEFAULT_MAX_WAITING,
@@ -1637,6 +1642,8 @@ impl Engine {
                 jb.restore(cp.join_states.get(name).unwrap_or(&no_join));
             }
         }
+
+        self.late_waits = true;
 
         match (&cp.watermark_state, &mut self.watermark_tracker) {
             (Some(wcp), tracker) => tracker

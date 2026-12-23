@@ -99,8 +99,8 @@ use super::{
 };
 use crate::event::{Event, SharedEvent};
 use crate::persistence::{
-    SerializableEvent, StreamWaitingCheckpoint, WaitingCheckpoint, WaitingItem, WaitingStart,
-    WaitingTurn,
+    span_ns, SerializableEvent, StreamWaitingCheckpoint, WaitingCheckpoint, WaitingItem,
+    WaitingStart, WaitingTurn,
 };
 use crate::window::WindowEnd;
 
@@ -134,6 +134,9 @@ struct Turn {
     /// passed through had read something that comes out later, and what a
     /// stream gives comes out in the order it gives it.
     after: Option<(DateTime<Utc>, (usize, u64))>,
+    /// How late the input event it is or comes from came
+    /// ([`super::Cause::late`]). Zero for what a close gave.
+    late: std::time::Duration,
 }
 
 /// The passage of an item through a stream, on its way from a close.
@@ -205,9 +208,13 @@ impl Turn {
         order
     }
 
-    /// That of the input event numbered `number`, of the time `at`.
-    const fn of_event(at: DateTime<Utc>, number: u64) -> Self {
-        Self::of(at, (0, number))
+    /// That of the input event numbered `number`, of the time `at`, which came
+    /// `late`.
+    fn of_event(at: DateTime<Utc>, number: u64, late: std::time::Duration) -> Self {
+        Self {
+            late,
+            ..Self::of(at, (0, number))
+        }
     }
 
     /// That of the close numbered `number` of the stream at `place`.
@@ -223,6 +230,7 @@ impl Turn {
             passed: 0,
             way: None,
             after: None,
+            late: std::time::Duration::ZERO,
         }
     }
 
@@ -243,6 +251,7 @@ impl Turn {
             index: self.index,
             way: way.map(|step| step.at).collect(),
             after: self.after.map(start),
+            late_ns: (!self.late.is_zero()).then(|| span_ns(self.late)),
         }
     }
 
@@ -263,6 +272,7 @@ impl Turn {
             passed: saved.way.len(),
             way: saved.way.iter().rev().fold(None, step),
             after: saved.after.as_ref().map(start),
+            late: std::time::Duration::from_nanos(saved.late_ns.unwrap_or(0)),
         }
     }
 }
@@ -578,13 +588,14 @@ impl Turns {
         self.count + 1
     }
 
-    /// An input event, `input`, to the inboxes of its `readers`, but those it
-    /// came too late for.
+    /// An input event, `input`, which came `late`, to the inboxes of its
+    /// `readers`, but those it came too late for.
     fn take_event(
         &mut self,
         event: &SharedEvent,
         readers: &Readers,
         late_for: Option<&[String]>,
+        late: std::time::Duration,
         input: InputId,
     ) {
         self.count += 1;
@@ -594,7 +605,7 @@ impl Turns {
             if came_late_for(late_for, &seat.name) {
                 continue;
             }
-            let turn = Turn::of_event(at, self.count);
+            let turn = Turn::of_event(at, self.count, late);
             seat.inbox.put(reader.given(event, turn, input));
         }
     }
@@ -1185,11 +1196,12 @@ impl Engine {
         &mut self,
         event: &SharedEvent,
         lateness: &Lateness,
+        late: std::time::Duration,
         readers: &Readers,
         input: InputId,
         inputs: &mut Inputs,
     ) -> Result<(), EngineError> {
-        self.file_event(event, lateness, readers, input);
+        self.file_event(event, lateness, late, readers, input);
         self.take_turns(Some(&readers.below), inputs)?;
         self.moved.clear();
         Ok(())
@@ -1201,6 +1213,7 @@ impl Engine {
         &mut self,
         event: &SharedEvent,
         lateness: &Lateness,
+        late: std::time::Duration,
         readers: &Readers,
         input: InputId,
     ) {
@@ -1212,7 +1225,7 @@ impl Engine {
         }
         self.note_made(event);
         if let Some(turns) = &mut self.turns {
-            turns.take_event(event, readers, late_for.as_deref(), input);
+            turns.take_event(event, readers, late_for.as_deref(), late, input);
         }
     }
 
@@ -1247,9 +1260,11 @@ impl Engine {
                 let event = Arc::new(event);
                 let input = inputs.add();
                 let lateness = engine.judge_then_move_clock(&event, readable, inputs, input);
+                let clocked = readable && !matches!(lateness, Lateness::Unread);
+                let late = clocked.then(|| engine.late_by(&event)).unwrap_or_default();
                 let turns = engine.turns.as_deref();
                 if let Some(readers) = turns.and_then(|turns| turns.readers(&event.event_type)) {
-                    engine.file_event(&event, &lateness, &readers, input);
+                    engine.file_event(&event, &lateness, late, &readers, input);
                 }
             }
             Ok(())
@@ -1476,6 +1491,9 @@ impl Engine {
         turns: &mut Turns,
         inputs: &mut Inputs,
     ) -> Result<(), EngineError> {
+        if self.late_waits {
+            self.end_lateness_in(closer, turns.end);
+        }
         let times = match limit {
             Some(at) if turns.end => (at, closer.absences.then_some(at)),
             None if turns.end => {
@@ -1526,6 +1544,8 @@ impl Engine {
         // further than its time, or where they stood before the call.
         let result = given.turn.from.0 > 0 || given.turn.passed > 0;
         let at = given.at();
+        let late = given.turn.late;
+        self.late_waits |= !late.is_zero();
         let (event, source) = turns.read(given);
         let seat = &mut turns.seats[turns.now];
         let Some(stream) = self.streams.get_mut(&seat.name) else {
@@ -1543,6 +1563,7 @@ impl Engine {
             },
             from: turns.end.then_some(at),
             seen,
+            late,
             ..step_times!(self)
         };
         let routed = output_routed(&self.router, stream);
