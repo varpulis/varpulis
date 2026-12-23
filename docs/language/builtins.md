@@ -328,12 +328,14 @@ A literal pattern the engine cannot compile is an error in `varpulis check`
 
 A search is paid for by the [evaluation](syntax.md#what-an-evaluation-may-spend)
 that runs it, in steps: one for each byte it reads, and more for the work the
-pattern makes of it. On a command line of a few hundred characters, a usual
-pattern takes from a few steps to a few thousand, of the million an evaluation
-has.
+pattern makes of it. On a command line, most searches take fewer than 100
+steps, and one in a hundred more than 500, of the million that an evaluation
+has. Over the events of a window it takes them at each event, and the window
+[brings 5 000 steps more for each](syntax.md#what-an-evaluation-may-spend).
 
-A pattern that the program writes costs an evaluation its searches alone. It
-may be an argument, a constant, or an element of a list:
+A pattern that the program writes costs an evaluation its searches alone, and
+they jump to where a match may start when each starts with a given text. It may
+be an argument, a constant, or an element of a list:
 
 ```vpl
 const TOOLS = ['(?i)\\certutil\.exe', '(?i)\\bitsadmin\.exe', '\s-enc\s']
@@ -345,17 +347,25 @@ stream Tools = SysmonProcessCreate
 
 A pattern that comes from an event, or that the program builds (`'^' + name`),
 costs its compile too to each evaluation that takes it: 4 096 steps, 256 for
-each byte of the pattern, and more for its classes and its repetitions. An
-evaluation that takes too many of them, or a large one, is cut: write the
-patterns in the program, or give the engine a larger budget.
+each byte of the pattern, and more for its classes and its repetitions. Its
+searches take more steps than those of a pattern that the program writes, some
+1 000 on a command line. An evaluation that takes too many such patterns, or a
+large one, is cut: write them in the program, or give the engine a larger
+budget. Under `(?i)`, a class that holds most characters is large, though it is
+short to write: `(?s:.)` costs little where `(?i)[\s\S]` is cut.
 
-A pattern takes 64 KiB at most, and its compiled form 10 MiB (128 KiB for one
-that the program does not write). `\w` alone takes 17 KB of it, and `\w{100}` a
-hundred times as much: `[a-zA-Z0-9_]` is smaller. The patterns of a program
-have a limit together too: when a `regex_match` takes its pattern from a value,
-every text of the program counts, since any may be that pattern. Past a limit,
-a pattern that the program writes is an E052, as one that does not compile is,
-and any other has no value.
+The compiled form of a pattern takes 10 MiB at most. `\w` alone takes 17 KB of
+it, and `\w{100}` a hundred times as much: `[a-zA-Z0-9_]` is smaller. For a
+pattern that the program does not write the limit is 128 KiB, and 64 KiB for
+its text. The patterns of a program have a limit together too: when a
+`regex_match` takes its pattern from a value, every text of the program counts,
+since any may be that pattern.
+
+Past a limit, a pattern written as an argument or as a constant is an E052, as
+one that does not compile is, and so is a program past the limit of all
+together. An element of a list is not checked, nor any other pattern that a call
+takes from a value: past a limit, or when it does not compile, it has no value,
+and neither has a `.filter()` that reads it.
 
 ### Fields the event does not carry
 

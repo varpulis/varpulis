@@ -1422,8 +1422,12 @@ even if a later operator drops it; the events of an evaluation that is cut
 are not emitted and do not count. An input event is an event given to the
 engine, a window or a session that time closes, or the matches a pattern's
 absences complete at one deadline: 128 000 000 steps and 256 MiB by default.
-An evaluation starts with the lesser of its own budget and what its input
-event has left.
+When a window or a session gives its events, the input event has 5 000 steps
+more for each of them, for whatever reads them next: the operators up to the
+aggregate, the arguments of the aggregate, a `.pattern()`, a stream below. The
+matcher of that `.pattern()` is one evaluation that reads them all, and has as
+many more of its own. An evaluation starts with the lesser of its own budget
+and what its input event has left.
 
 An evaluation that goes past its steps or its bytes, past what its input
 event has left, or would build a value nested deeper, is cut as a call

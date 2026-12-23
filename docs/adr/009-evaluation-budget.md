@@ -113,7 +113,9 @@ both:
 - **Steps.** The steps each evaluation takes come off the input event's,
   in every stream and every stage it reaches and in every run of a
   pattern it is offered to. An evaluation cut on its own budget takes the
-  steps it had taken.
+  steps it had taken; cut in a `regex_match`, it takes all it had left, so
+  that the input event is charged the same whether the thread had the
+  compiled form of the pattern or not.
 - **Bytes.** An event emitted while the input event is handled, by an `emit`
   statement, an `.emit()` or a `.select()`, is held until the input event is
   done: in the lists between the stages, in the output, in what
@@ -154,6 +156,29 @@ the input, is an input event of its own, however many close at once, and so
 are the matches a pattern's absences complete at one deadline. Each starts
 with its whole budget; two engines on one thread each handle theirs under
 their own.
+
+**The events a window gives bring their own steps.** They came one at a time,
+and what reads them once the window gives them was counted when none of them
+came: the operators between the window and its aggregate, the arguments of the
+aggregate, a `.pattern()`, a stream below. So when a window gives its events,
+because time or the end of the input closes it or because an event fills it,
+the input event has 5 000 steps more for each of them, whoever reads them next.
+A session gives its events as a window does. The matcher of a `.pattern()`
+after a window is one evaluation that reads them all, and its own budget has
+5 000 steps more for each too.
+
+What an input event may take then follows what its windows give: 128 000 000
+steps, and 5 000 for each event of a window that it closes or fills. A count
+window that slides by one event gives all it holds at each: the events of
+`.window(1000, sliding: 1)` may cost 133 000 000 steps each.
+
+An evaluation that reads one event of a window and goes past its own budget is
+cut and counted, and leaves that event out: of what an operator passes on, of
+the value of an aggregate. Once the input event has nothing left, the events
+that follow are not read at all. A field of an aggregate that would miss one,
+because its argument is not evaluated on it or because an operator before the
+aggregate dropped it, then has no value, rather than that of a part of the
+window, and counts in `values_left_out`.
 
 The defaults are 128 000 000 steps and 256 MiB per input event
 (`EvalBudget::EVENT_DEFAULT`), more than a hundred times what an input
@@ -266,26 +291,25 @@ A table keeps the steps of the walk that the searches of a pattern took, so
 that a later search finds them instead of walking them again. The answer is
 the one the `regex` crate gives.
 
-**What a search pays is a function of its pattern and its text.** A step of
-the walk that the table has costs what finding it costs, so a search pays the
-same whatever the searches before it left there: the first and the
-thousandth, on any thread, on any processor, after a restore. An evaluation
-cut once is cut every time.
+**What a search pays is a function of its pattern and its text**, and of who
+writes the pattern: the program, or anyone else. A step of the walk that the
+table has costs what finding it costs, so a search pays the same whatever the
+searches before it left there: the first and the thousandth, on any thread, on
+any processor, after a restore. An evaluation cut once is cut every time.
 
 | a search pays | steps |
 |---|---:|
 | to start, whatever it reads | 8, and 1 for each 16 bytes of the pattern |
 | for each byte it reads, and for the end of the text | 1 |
-| for each step of the walk, the first time it takes it | 40, and 1 for each NFA state and edge it looks at, and for each 16 bytes the table keeps of it |
-| for each byte it walks without the table | 8, and 1 for each NFA state and edge it looks at |
+| for each step of the walk, the first time it takes it | 40, and 1 for each NFA state it looks at, each branch of one that has three or more, and each 16 bytes the table keeps of it |
+| for each byte it walks without the table | 8, and 1 for each NFA state it looks at and each branch of one that has three or more |
 | to come back to the table after that | 32, and 1 for each 16 bytes the table keeps of the state it is in |
-| for each jump to where a match may start, when a few literals start them all | 4, and 1 for each 16 bytes jumped over |
 
 A search walks without its table once it has paid 65 536 steps for what the
 table keeps, about a megabyte, and beside a character that is not ASCII when
 the pattern has a Unicode word boundary (`\b`). Between two searches, a table
-keeps at most 64 KiB; one that holds more at the end of a search is given back
-whole.
+keeps at most 64 KiB; one that holds more at the end of a search goes back to
+what it held before any.
 
 **A pattern the program writes is compiled once, and costs no evaluation its
 compile**, wherever the program writes it: an argument of `regex_match`, a
@@ -293,13 +317,29 @@ constant, a list that `.filter()` or a `for` goes through, a value given to a
 function. The load compiles those written as an argument, and refuses the
 program for one that does not compile. When a call takes its pattern from a
 value, any text of the program may be that pattern: each is compiled the first
-time a call takes it.
+time a call takes it, in the event that does, and no budget counts it. That is
+some milliseconds for a list of usual patterns, and some seconds for a program
+at the limit of all of them together (below). The load has compiled them to
+hold that limit, and keeps none: most of the texts of a program are no pattern.
+
+Its searches pay less too, for two things that the compile finds once:
+
+- *The first steps of its table.* They are taken ahead, from the states nearest
+  to the start, for the bytes of ASCII, in a fixed order, as many as 8 KiB
+  hold. They follow from the pattern alone, and a search that finds one pays
+  its byte. Taking them costs no more steps than the compile did: the limit on
+  the compiles of a program bounds it as well.
+- *Where a match may start*, when each starts with one of a few literals: one,
+  two or three of a byte, or up to 16 of three bytes or more. The search jumps
+  there, for 4 steps and 1 for each 16 bytes it jumps over, 2 past eight
+  literals. Of a pattern that the program does not write, it reads each byte: a
+  search may take some twenty times as many steps.
 
 **A pattern that comes from an event, or that the program builds, costs its
 compile to each evaluation that takes it**, once, whether the thread has the
 compiled form at hand or not. A thread keeps 4 MiB of those forms and their
 tables, the last used, beside those that the evaluation under way has paid
-for.
+for. A pattern that does not compile is kept as they are, for its price.
 
 | a compile pays | steps |
 |---|---:|
@@ -307,32 +347,41 @@ for.
 | for each byte of the pattern | 256 |
 | for each class by name (`\w`, `\d`, `\pL`) | 4 096 |
 | for each class by name and value (`\p{script=Greek}`) | 65 536 |
-| for each class that `(?i)` folds | 1 for each character it lists, and 32 for each range |
-| for each `\p{…}` or `[…]` inside such a class | 1 114 112, as many as there are characters |
-| for each `&&`, `--` or `~~` inside such a class | 2 228 224 |
+| for each item of a class in brackets | 4 for each range the class holds with it, or 16 when the item does not come after the others |
+| for each `&&`, `--` or `~~`, whose result is an item too | 16 for each range of its two sides |
+| for each class that `(?i)` folds | 16 for each range it holds, and 4 for each character of those with letters that have another case |
+| for each class that `^` negates | 4 for each range it holds |
 | for each byte of the compiled form | 8 |
 
-The bytes of a compiled form are counted as a 64-bit machine holds them,
-whatever runs the engine: 24 for each state of the NFA, and beside them 8 for
-each range of bytes in a state that has several, 4 for each branch in one that
-has more than two.
+The parser puts a class in order again at each item it adds, and reads the
+characters that `(?i)` folds one by one. The bytes of a compiled form are
+counted as a 64-bit machine holds them, whatever runs the engine: 24 for each
+state of the NFA, and beside them 8 for each range of bytes in a state that has
+several, 4 for each branch in one that has more than two.
 
 The limits of a pattern:
 
 | | written by the program | from an event, or built |
 |---|---:|---:|
-| its length | 64 KiB | 64 KiB |
+| its length | | 64 KiB |
 | the nesting of its groups and classes | 250 | 250 |
 | its compiled form | 10 MiB | 128 KiB |
 | the compile of all of them together | 2³¹ steps | the evaluation's budget |
 
-Past one of the first column, the program is refused (E052). Past one of the
-second, the pattern has no value, as one that does not compile; and one that
-costs more than the evaluation has left cuts it. When a call takes its pattern
-from a value, the limit of all together counts every text the program writes.
-The limit of a compiled form is on what its compiler holds as it builds it: a
-little more than the form, and less in the browser, whose pointers are half as
-large.
+Past one of the first column, the program is refused (E052) for a pattern
+written as an argument or as a constant. An element of a list, or any other
+text that a call takes from a value, has no value then, as one that does not
+compile; so has a pattern past one of the second column. The limit of all
+together refuses the program wherever it writes them: when a call takes its
+pattern from a value, it counts every text the program writes. A pattern that
+costs more than its evaluation has left cuts it: under the default budget, any
+past the 128 KiB does.
+
+The limit of a compiled form is on what its compiler holds as it builds it:
+from 1.2 to three times the form, and less in the browser, whose pointers are
+half as large. What the patterns of a program hold follows: 256 MiB of
+compiled forms at most, by their limit together, and for each its table, 64 KiB
+at most between two searches, and what is taken ahead of it, about 8 KiB.
 
 ### Alert messages
 
@@ -396,10 +445,10 @@ fields, paid for the same way.
   million steps and builds at most 64 MiB of values, by default, whatever
   its input.
 - The evaluations one input event causes take at most 128 million steps
-  in all, by default, however many streams, stages and runs it reaches,
-  and the events they emit, with the copies of events the engine holds
-  until the input event is done, take at most 256 MiB, their values
-  included.
+  in all, by default, and 5 000 for each event of the windows it closes or
+  fills, however many streams, stages and runs it reaches, and the events
+  they emit, with the copies of events the engine holds until the input
+  event is done, take at most 256 MiB, their values included.
 - One counter and one log line tell a host that an evaluation was cut and
   why.
 - Reading a name copies nothing: `len(xs)` and `xs[i]` in a loop over `xs`
@@ -427,7 +476,11 @@ fields, paid for the same way.
   pays a step for each element of each copy: under the default budget it
   is cut near 1 400 elements.
 - Steps bound time without measuring it: a step that hashes 256 bytes
-  takes longer than one that adds two numbers.
+  takes longer than one that adds two numbers. A node of an expression takes
+  about 250 instructions. The most are taken by a search for a text over one
+  that comes near it at every place: about 9 000 for a step of `contains`, 256
+  bytes, and as many for a step of a jump of `regex_match`, 16 bytes for each
+  of up to eight literals.
 - An evaluation that takes many patterns from an event, or builds them, pays
   for each compile, and is cut past its budget. A program that writes those
   patterns pays for their searches alone.
@@ -452,7 +505,7 @@ fields, paid for the same way.
 - `crates/varpulis-engine/tests/regex_match.rs`: the answers and the steps of
   `regex_match`, on the first event, after others, after a restore.
 - `crates/varpulis-engine/tests/event_budget.rs` and
-  `crates/varpulis-runtime/tests/event_budget_async.rs`: the input event's
+  `crates/varpulis-runtime/tests/event_budget.rs`: the input event's
   budget, across chained stages, open runs, windows closed at once, the
   copies of events, the evaluations cut, the points where an input event
   waits, a handling dropped where it waits, and the events of a batch.
