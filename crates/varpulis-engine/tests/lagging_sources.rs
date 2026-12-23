@@ -2156,3 +2156,69 @@ stream Out = P.emit(k: a.k)
 ";
     assert!(given(vpl, lines, "Out").is_empty());
 }
+
+/// A trend past its `within` ends by the readings of its own group, or by
+/// their clock: an event of another type ends none, and one that can cancel its
+/// match holds it as it holds an absence.
+#[test]
+fn a_trend_past_its_within_ends_by_its_own_readings() {
+    let after_a_step = "stream Rise = Q as p -> all T.increasing(v) as t
+    .within(5s)
+    .emit(q: p.n, n: count(t))
+";
+    // The second `Q` is past the `within` of the first: the readings are not.
+    let lines = "@0s Q { n: 1 }
+@1s T { v: 1 }
+@2s T { v: 2 }
+@10s Q { n: 2 }
+@4s T { v: 3 }
+@11s T { v: 0 }
+@30s T { v: 0 }
+";
+    let rises = ["11: Rise n=3 q=1 @5", "30: Rise n=1 q=2 @15"];
+    assert_eq!(given(after_a_step, lines, "Rise"), rises);
+
+    let before_its_base = "stream Rise = Q as p -> T as a -> all T.increasing(v) as t
+    .within(5s)
+    .stnm()
+    .emit(a: a.v, n: count(t))
+";
+    let lines = "@3s Q { n: 1 }
+@5s T { v: 6 }
+@6500ms T { v: 7 }
+@13s Q { n: 2 }
+@7500ms T { v: 9 }
+@20s T { v: 1 }
+@20s Q { n: 3 }
+";
+    let rises = given(before_its_base, lines, "Rise");
+    assert_eq!(rises, ["20: Rise a=6 n=2 @8"]);
+
+    // A `D` cancels a rise it is inside of, whenever it is read, and cuts none
+    // short that it comes after.
+    let with_a_not = "stream Rise = T as a -> all T.increasing(v) as t
+    .within(10s)
+    .partition_by(k)
+    .not(D where k == a.k)
+    .emit(k: a.k, n: count(t))
+";
+    let rise = "@0s D { k: 9 }\n@1s T { k: 1, v: 1 }\n@2s T { k: 1, v: 2 }\n";
+    let beats = "@30s D { k: 9 }\n@40s T { k: 9, v: 0 }\n";
+    let late = format!("{rise}@20s T {{ k: 1, v: 5 }}\n@5s D {{ k: 1 }}\n{beats}");
+    assert!(given(with_a_not, &late, "Rise").is_empty());
+    let after = format!("{rise}@20s T {{ k: 1, v: 5 }}\n@15s D {{ k: 1 }}\n{beats}");
+    assert_eq!(given(with_a_not, &after, "Rise"), ["15: Rise k=1 n=1 @11"]);
+    let ahead =
+        format!("{rise}@60s D {{ k: 1 }}\n@3s T {{ k: 1, v: 3 }}\n@40s T {{ k: 9, v: 0 }}\n");
+    assert_eq!(given(with_a_not, &ahead, "Rise"), ["40: Rise k=1 n=2 @11"]);
+
+    let then_silence = "pattern P = T as a -> all T.increasing(v) as t -> NOT X within 8s
+
+stream Rise = P.emit(n: count(t))
+";
+    let rise = "@1s T { v: 1 }\n@2s T { v: 2 }\n@3s T { v: 3 }\n@12s T { v: 9 }\n";
+    let cancelled = format!("{rise}@5s X {{ v: 0 }}\n@30s X {{ v: 0 }}\n@30s T {{ v: 0 }}\n");
+    assert!(given(then_silence, &cancelled, "Rise").is_empty());
+    let not = format!("{rise}@10s X {{ v: 0 }}\n@30s T {{ v: 0 }}\n");
+    assert_eq!(given(then_silence, &not, "Rise"), ["10: Rise n=2 @9"]);
+}

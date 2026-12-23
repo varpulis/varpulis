@@ -8,9 +8,9 @@ use rustc_hash::FxHashMap;
 use varpulis_core::PartitionKey;
 
 use super::advance::{
-    advance_run_shared, complete_at_deadline, complete_run, could_take, of_the_group, passes_over,
-    same_group, says_nothing, step_matches, takes_on_first_entry, OrEffects, OrLeft,
-    RunAdvanceResult,
+    absence_follows_closure, advance_run_shared, complete_at_deadline, complete_run, could_take,
+    of_the_group, passes_over, same_group, says_nothing, step_matches, takes_on_first_entry,
+    OrEffects, OrLeft, RunAdvanceResult,
 };
 use super::and_op::AndConfig;
 use super::backpressure::{
@@ -693,6 +693,9 @@ struct Trends {
     /// for the trend holds its base only, and the event that moves the base
     /// opens no other run ([`SaseEngine::move_base`]). None otherwise.
     anchors: Box<[usize]>,
+    /// A `.not()` clause of the pattern forbids another type than that of one
+    /// of its trends.
+    forbids_another: bool,
 }
 
 /// A state a run is at a trend from ([`Trends`]).
@@ -937,7 +940,14 @@ impl Trends {
             opens_at_sites,
             keyed_by_event,
             anchors: anchors.into_boxed_slice(),
+            forbids_another: false,
         }
+    }
+
+    /// The pattern has a `.not()` clause that forbids `event_type`.
+    fn forbid(&mut self, nfa: &Nfa, event_type: &str) {
+        let mut trends = self.sites.iter().flatten().map(|site| site.trend);
+        self.forbids_another |= trends.any(|trend| !takes_type(&nfa.states[trend], event_type));
     }
 
     /// Whether the pattern has a trend.
@@ -953,12 +963,48 @@ impl Trends {
     }
 
     /// Whether `run`, past its `within` at `event`, is at a trend or
-    /// waiting for it, and `event` of its group: the event ends it as the
-    /// clock would, and then counts as if the group had no run.
-    fn ends_at(&self, nfa: &Nfa, run: &Run, event: &varpulis_core::Event) -> bool {
+    /// waiting for it, and `event` of its group and ends it
+    /// ([`Self::ends_by`]): it does as the clock would, and then counts as if
+    /// the group had no run.
+    fn ends_at(
+        &self,
+        nfa: &Nfa,
+        run: &Run,
+        event: &varpulis_core::Event,
+        mode: EmissionMode,
+    ) -> bool {
         self.site(run.current_state)
             .is_some_and(|site| of_the_group(&nfa.states[site.trend], run, event))
+            && self.ends_by(nfa, run, &event.event_type, mode)
     }
+
+    /// Whether an event of `event_type` and of the group of `run`, at a trend or
+    /// waiting for it, ends the run where it is past its `within`. When time
+    /// completes the run, one of the trend's type does: the group's readings
+    /// have come that far. One of another type says nothing of them. And where a
+    /// `.not()` clause or the absence after the trend forbids another type, no
+    /// event ends it: the clock does, once that type has come that far too
+    /// ([`SaseEngine::holding_types`]).
+    fn ends_by(&self, nfa: &Nfa, run: &Run, event_type: &str, mode: EmissionMode) -> bool {
+        let Some(site) = self.site(run.current_state) else {
+            return false;
+        };
+        let state = &nfa.states[run.current_state];
+        if !is_wait(nfa, state, mode != EmissionMode::Each) {
+            return true;
+        }
+        takes_type(&nfa.states[site.trend], event_type)
+            && !self.forbids_another
+            && !absence_follows_closure(nfa, state)
+    }
+}
+
+/// Whether the step at `state` takes events of `event_type`.
+fn takes_type(state: &State, event_type: &str) -> bool {
+    state
+        .event_type
+        .as_deref()
+        .is_none_or(|of| of == event_type)
 }
 
 /// What the open runs did with an event, as far as the runs it opens go
@@ -2805,6 +2851,7 @@ impl SaseEngine {
         // It judges a run wherever it waits: every step's alias is earlier.
         let aliases = super::nfa::all_aliases(&self.nfa);
         let step = Earlier { before: &aliases };
+        self.trends.forbid(&self.nfa, &event_type);
         self.global_negations.push(GlobalNegation {
             event_type,
             predicate: predicate.map(|p| in_reading_order(p, step)),
@@ -3425,11 +3472,11 @@ impl SaseEngine {
     /// the selection opened last stays. They leave instead while their
     /// group's trend lasts, and when the group's waiting run hides the
     /// event (stamped before its latest event) or the event says nothing
-    /// about the trend. A run of the group past its `within` at the event
-    /// ends first, as the clock would end it (its matches on `completed`),
-    /// or is kept for the step it waits for ([`Self::keep_aside`]), and
-    /// counts as no run of the group. Returns whether `opening` stays, and
-    /// how many runs a `within` ended.
+    /// about the trend. A run of the group past its `within` at the event ends
+    /// first, as the clock would end it (its matches on `completed`), is kept
+    /// for the step it waits for ([`Self::keep_aside`]), or waits on
+    /// ([`Trends::ends_by`]), and counts as no run of the group. Returns whether
+    /// `opening` stays, and how many runs a `within` ended.
     fn settle_arrivals(
         &mut self,
         key: Option<&PartitionKey>,
@@ -3447,7 +3494,7 @@ impl SaseEngine {
                 .map_or(&[][..], |partition| &partition.runs[..]),
             None => &self.runs,
         };
-        let trends = &self.trends;
+        let (trends, mode) = (&self.trends, self.resolved_emission_mode());
         let at = |run: &Run| trends.site(run.current_state);
         let mut arrivals: Vec<&Run> = runs
             .iter()
@@ -3485,6 +3532,9 @@ impl SaseEngine {
                 .filter(|r| !r.invalidated && !arrived.contains(&r.seq) && group(r))
             {
                 if ordered && run.event_time_excludes(event.timestamp) {
+                    if !trends.ends_by(&self.nfa, run, &event.event_type, mode) {
+                        continue;
+                    }
                     if steps.is_some_and(|steps| steps.is_of_use(run, clocks)) {
                         aside.push(run.seq);
                     } else {
@@ -3517,7 +3567,7 @@ impl SaseEngine {
                 watermark: event.timestamp,
                 limits: self.kleene_limits(),
                 evaluator: self.evaluator.as_deref(),
-                mode: self.resolved_emission_mode(),
+                mode,
             };
             let runs = match key {
                 Some(key) => self
@@ -4266,7 +4316,7 @@ impl SaseEngine {
                 // thing that can promise no such event is coming.
                 if run.event_time_excludes(event.timestamp) {
                     // One run per trend, as in `process_runs_shared`.
-                    if trend && trends.ends_at(nfa, run, &event) {
+                    if trend && trends.ends_at(nfa, run, &event, mode) {
                         if steps.is_some_and(|steps| steps.is_of_use(run, clocks)) {
                             offered.aside.push(run.seq);
                             continue;
@@ -4653,7 +4703,7 @@ impl SaseEngine {
             // event of its group, as the clock would end it, or is kept for
             // the step it waits for (`keep_aside`).
             if run.event_time_excludes(event.timestamp) {
-                if trend && self.trends.ends_at(&self.nfa, run, &event) {
+                if trend && self.trends.ends_at(&self.nfa, run, &event, mode) {
                     let steps = self.steps.as_ref();
                     if steps.is_some_and(|steps| steps.is_of_use(run, clocks)) {
                         offered.aside.push(run.seq);

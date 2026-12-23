@@ -1745,11 +1745,11 @@ stream R = P
 
 /// A run that completes the anchor step at an event of another group,
 /// here a U1 without `g`, takes the place of its group's run once that
-/// run is past its `within`: the run ends first, as the clock would end
-/// it. Under a watermark that lets events come ten seconds late, the U1 at
-/// 6 s ends the rise from the T1 at 0 s, its match dated at the end of its
-/// `within`, 5 s; of the two runs the U1 completes, the one the 6 opened
-/// stays, and measures the next rise.
+/// run is past its `within`. Under a watermark that lets events come ten
+/// seconds late, of the two runs the U1 at 6 s completes, the one the 6
+/// opened stays, and measures the next rise. The rise from the T1 at 0 s is
+/// past its `within`, and waits for a T1 that comes late: the T1 at 7 s ends
+/// it, its match dated at the end of its `within`, 5 s.
 #[test]
 fn a_run_past_its_within_gives_way_to_a_run_that_completes_the_anchor_step() {
     let src =

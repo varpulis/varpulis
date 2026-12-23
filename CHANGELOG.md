@@ -31,6 +31,22 @@ join or cancel a partial match is still judged by their own time against the
 - In a pattern that ends with an absence, a partial match that waits for a step is
   given up once the clock of that step has passed its deadline, as in any other.
 
+### Changed (breaking): a trend past its `within` ends by its own readings
+
+A trend (`.increasing()`, `.decreasing()`, a closure whose condition reads its
+own alias) that ends the pattern, once its `within` has passed, gives its match
+at its group's next event of the trend's type, or when the clock of that type has
+passed its end. An event of another type does not end it: a reading that comes
+late, but inside the `within`, goes on with the trend. Where a `.not()` or an
+absence after the trend forbids another type, the match waits for the clock of
+that type as well, so a forbidden event that comes late cancels it ([One run per
+trend](docs/guides/sase-patterns.md#one-run-per-trend)).
+
+- Over an input in time order too, some matches come at a later call, with the
+  same date: in `Login as l -> all Reading.increasing(v) as r`, at the next
+  `Reading` past the `within`, whatever `Login` comes first; with `.not(Reset)`,
+  once a `Reset` past it has been read as well, or at the end of the input.
+
 ### Changed (breaking): each stream reads what it is given in time order
 
 A stream that reads the results of a window or of an absence, and other events
