@@ -2093,7 +2093,11 @@ impl SaseEngine {
         };
         let over = |run: &Run| steps.is_over(run, clocks);
         if self.kept.is_due() {
-            self.kept.sort_out(over);
+            if steps.any_over(clocks) {
+                self.kept.sort_out(over);
+            } else {
+                self.kept.sorted_out();
+            }
         }
         if self.partition_by.is_some() && self.kept.len() > self.max_runs {
             self.kept.make_room(over, too_little(self.max_runs));
@@ -2546,7 +2550,7 @@ impl SaseEngine {
                     kc.extend_simple(Arc::clone(&entry.event), entry.alias.clone());
                 }
             }
-            run.kleene_capture = Some(kc);
+            run.kleene_capture = Some(Box::new(kc));
         }
     }
 
@@ -2984,7 +2988,7 @@ impl SaseEngine {
             if mode == EmissionMode::Subsets {
                 kc.needs_zdd = true;
             }
-            run.kleene_capture = Some(kc);
+            run.kleene_capture = Some(Box::new(kc));
         }
         if let Some(ref mut kc) = run.kleene_capture {
             if kc.needs_zdd {

@@ -210,6 +210,13 @@ impl Steps {
             .is_some_and(|(end, passed)| passed > end)
     }
 
+    /// Whether a run that waits for a step can be over by `clocks`: none is
+    /// before a type it needs has come.
+    pub(crate) fn any_over(&self, clocks: &StepClocks<'_>) -> bool {
+        self.passed_by(clocks)
+            .is_none_or(|passed| passed.iter().any(Option::is_some))
+    }
+
     /// The time by which every run that waits for a step is over, whichever
     /// step it is. `None` while there is one that needs a type with no clock.
     pub(crate) fn all_over_by(&self, clocks: &StepClocks<'_>) -> Option<DateTime<Utc>> {

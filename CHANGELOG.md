@@ -2122,6 +2122,9 @@ the snapshot. This holds for the snapshots this version writes.
 - `SaseEngine` alone (`varpulis-sase`) goes by its own clock here too. A host
   that knows the clock of each type calls `follow_step_clocks`, then gives
   them with each event (`process_shared_by`).
+- A `Run` (`varpulis-sase`) keeps no room for what its pattern does not use:
+  `and_state` is an `Option<Box<AndState>>` and `kleene_capture` an
+  `Option<Box<KleeneCapture>>`.
 
 ### Fixed: a snapshot of v0.11.0 restores the runs of its patterns
 

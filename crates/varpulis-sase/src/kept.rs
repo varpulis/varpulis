@@ -471,7 +471,7 @@ impl KeptRuns {
     /// The runs left are sorted out again once a quarter as many events have
     /// come. So what the silence of a source leaves behind is soon gone when
     /// it comes back.
-    fn sorted_out(&mut self) {
+    pub(crate) fn sorted_out(&mut self) {
         // After a burst: few runs are left in the room of many.
         if self.slots.len() > ROOM && self.len * 8 < self.slots.len() {
             for (key, run) in self.take_all() {
