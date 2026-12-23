@@ -25,7 +25,7 @@ evaluation that takes it. A program changes this:
   cut and count in `calls_cut`: write the patterns in the program, or give the
   engine a larger budget (`CompileOptions::eval_budget`). The compiled form of
   such a pattern takes 128 KiB at most: `\w{6}` is within it, `\w{10}` past it,
-  and `[a-z0-9]{100}` far below.
+  and `[a-z0-9]{100}` far below. The browser build takes somewhat larger ones.
 - A pattern longer than 64 KiB is refused (E052). So is a program whose
   patterns cost more than 2 147 483 648 steps to compile together: more than a
   hundred times what the 228 patterns of 2 398 detection rules cost.
@@ -78,7 +78,8 @@ them: `Any`, or none, for one that holds no `float`.
 
 `WasmEngine` runs a program as `varpulis simulate` and a host of
 `varpulis-engine` do: the same events give the same results, but for the last
-digits of a float, the sign of a zero, and calls that nest deep. The last
+digits of a float, the sign of a zero, calls that nest deep, and a large
+pattern that an event carries. The last
 digits may differ where `exp`, `log`, `log10`, `pow`, `**`, `sin`, `cos` or
 `tan` computes the float. Calls of functions nest
 [64 deep in the browser](docs/language/syntax.md#functions) and 256 in the
