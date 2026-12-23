@@ -686,8 +686,8 @@ A `let` whose value is an expression of the constants before it loads next to a
 
 - A stream with no operator, `stream Paid = Payment`, gives a join the events
   it reads as they come, whether it is declared above the join or below it:
-  moving it in the program changes neither the results nor their order.
-  `Paid.event_type` is `Payment` in both places.
+  moving it in the program changes neither the join's results nor when they
+  come. `Paid.event_type` is `Payment` in both places.
 - Two sources that read one event type with no operator, `join(Payment,
   Paid)`, are refused at load (E016) wherever they are declared. To correlate
   two events of one type, write a sequence:

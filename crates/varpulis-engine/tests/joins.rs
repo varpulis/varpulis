@@ -140,15 +140,16 @@ fn a_source_with_no_operator_is_read_the_same_wherever_it_is_declared() {
 }
 
 /// An event that two sources of a join give comes by each in turn: first by
-/// the source that fewer streams stand before, then by the one declared
-/// first. So does each event a window lets go on, as the clock closes it and
-/// at the end of the input.
+/// the source it reaches through fewer streams, and through as many, by the
+/// way of the stream declared first where the two part. So does each event a
+/// window lets go on, as the clock closes it and at the end of the input.
 #[test]
 fn an_event_that_two_sources_give_comes_by_each_in_turn() {
     const LARGE: &str = "stream Large = Order.where(n > 100)\n";
     const ONE: &str = "stream One = Order.where(n > 1)\n";
     const TWO: &str = "stream Two = Order.where(n > 2)\n";
     const FAR: &str = "stream Far = One.where(n > 1)\n";
+    const OFF: &str = "stream Off = Two.where(n > 2)\n";
     let join = |left: &str, right: &str| {
         format!(
             "stream J = left_join({left}, {right})\n    .on({left}.id == {right}.id)\n    \
@@ -164,6 +165,8 @@ fn an_event_that_two_sources_give_comes_by_each_in_turn() {
         (vec![TWO, ONE], "One", "Two", &once[..]),
         (vec![ONE, FAR, TWO], "Far", "Two", &once[..]),
         (vec![ONE, FAR, TWO], "Two", "Far", &twice[..]),
+        (vec![ONE, TWO, OFF, FAR], "Far", "Off", &twice[..]),
+        (vec![TWO, ONE, FAR, OFF], "Far", "Off", &once[..]),
     ] {
         let join = join(left, right);
         for vpl in [streams.concat() + &join, join.clone() + &streams.concat()] {
