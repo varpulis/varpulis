@@ -13,9 +13,13 @@ use crate::clock::Timestamp;
 /// without expensive deep copies.
 pub type SharedEvent = Arc<Event>;
 
-/// Safety cap on events accumulated in a single Kleene closure.
-/// With n events the ZDD enumerates up to 2^n - 1 combinations.
-/// 20 events → ~1 M combinations (safe); 30 → ~1 B (OOM risk).
+/// Safety cap on the events a single Kleene closure lists.
+///
+/// A pattern with two closures lists as many of each. With n events the ZDD
+/// enumerates up to 2^n - 1 combinations: 20 events → ~1 M (safe); 30 → ~1 B
+/// (OOM risk). The events a closure takes past them are counted
+/// ([`MatchResult::kleene_truncated`]), and the last of them is the
+/// closure's last ([`MatchResult::captured`]).
 ///
 /// Defined in `varpulis-core` next to the validator warning that tells rule
 /// authors about it (`W003`), so the documented cap and the enforced cap are
@@ -214,20 +218,28 @@ pub enum EmissionMode {
 /// Result of pattern matching
 #[derive(Debug, Clone)]
 pub struct MatchResult {
-    /// All captured events by alias (Arc for zero-copy access)
+    /// The last event each step took, by alias (Arc for zero-copy access):
+    /// of a closure that took more events than it lists, one `stack` does
+    /// not hold.
     pub captured: FxHashMap<String, SharedEvent>,
     /// The events the run took, in the order it took them: in time order, but
-    /// for those of an `and`, which come in any order.
+    /// for those of an `and`, which come in any order. A closure has
+    /// [`MAX_KLEENE_EVENTS`] of them at most.
     pub stack: Vec<StackEntry>,
     /// Match duration
     pub duration: Duration,
-    /// How many events matched this match's Kleene closure but were dropped
-    /// because the closure had already reached [`MAX_KLEENE_EVENTS`].
+    /// How many events the closures of this match took past the
+    /// [`MAX_KLEENE_EVENTS`] each lists, which are not in `stack`.
     ///
     /// Zero for every match that was not truncated. When non-zero the runtime
     /// stamps `_kleene_truncated` onto the emitted event, so a count derived
     /// from the closure is visibly a floor rather than the truth.
     pub kleene_truncated: u32,
+    /// How many events of this match are not in `stack`: those that the
+    /// closures it holds whole took past the ones they list. A match of
+    /// `.each()` holds its last closure up to one event of the list, and one of
+    /// `.subsets()` holds a subset of each list.
+    pub unlisted: u32,
     /// Whether the enumeration that produced this match stopped at
     /// [`MAX_ENUMERATION_RESULTS`] with combinations still unexplored.
     ///

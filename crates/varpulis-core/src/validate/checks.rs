@@ -986,29 +986,7 @@ fn check_stream_ops(
             StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => {
                 check_source_name(v, &clause.event_type, op_span);
                 if clause.match_all {
-                    // An unbounded Kleene closure is not unbounded: SASE+ stops
-                    // accumulating at MAX_KLEENE_EVENTS, because the ZDD it
-                    // builds enumerates up to 2^n combinations. Events past the
-                    // cap are dropped from the run, so any count derived from
-                    // the closure plateaus. This used to happen with no push, no
-                    // log and no mark on the emitted match — a rule whose header
-                    // promised "3, 15, or 1000 failures, identically" stopped
-                    // counting at 21 and never said so.
-                    v.emit_with_hint(
-                        Severity::Warning,
-                        op_span,
-                        "W003",
-                        format!(
-                            "`all {}` accumulates at most {} events per match",
-                            clause.event_type,
-                            crate::validate::MAX_KLEENE_EVENTS,
-                        ),
-                        "past the cap the closure stops accumulating, so counts \
-                         derived from it are a floor and .each() emits no further \
-                         matches for that run; under .longest()/.subsets() the match \
-                         carries `_kleene_truncated` with the number dropped"
-                            .to_string(),
-                    );
+                    warn_of_the_list_of_a_closure(v, &clause.event_type, op_span);
                 }
                 in_sequence = true;
             }
@@ -2109,29 +2087,33 @@ fn check_sase_pattern_refs(v: &mut Validator, expr: &SasePatternExpr, span: Span
             .unwrap_or(&item.event_type);
         check_source_name(v, name, span);
 
-        // Same cap, same warning, as the `-> all X` form in a stream body —
-        // see the `StreamOp::FollowedBy` arm.
         if matches!(
             item.kleene,
             Some(crate::ast::KleeneOp::Plus | crate::ast::KleeneOp::Star)
         ) {
-            v.emit_with_hint(
-                Severity::Warning,
-                span,
-                "W003",
-                format!(
-                    "Kleene closure over '{}' accumulates at most {} events per match",
-                    name,
-                    crate::validate::MAX_KLEENE_EVENTS,
-                ),
-                "past the cap the closure stops accumulating, so counts derived from \
-                 it are a floor and .each() emits no further matches for that run; \
-                 under .longest()/.subsets() the match carries `_kleene_truncated` \
-                 with the number dropped"
-                    .to_string(),
-            );
+            warn_of_the_list_of_a_closure(v, name, span);
         }
     }
+}
+
+/// A closure lists its first [`MAX_KLEENE_EVENTS`](crate::validate::MAX_KLEENE_EVENTS)
+/// events, as it enumerates up to 2^n combinations of them: what reads the
+/// list is a floor for a longer closure (W003).
+fn warn_of_the_list_of_a_closure(v: &mut Validator, event_type: &str, span: Span) {
+    v.emit_with_hint(
+        Severity::Warning,
+        span,
+        "W003",
+        format!(
+            "`all {event_type}` lists at most {} events",
+            crate::validate::MAX_KLEENE_EVENTS,
+        ),
+        "a longer closure goes on, and `b.x` reads the last event it took, but \
+         `count(b)`, `collect(b.x)` and the aggregates over it stop at those it \
+         lists, and so do the matches of .each(); the match carries \
+         `_kleene_truncated` with how many came after them"
+            .to_string(),
+    );
 }
 
 /// Where a negated step can stand (E038). `-> NOT B` is judged from the step

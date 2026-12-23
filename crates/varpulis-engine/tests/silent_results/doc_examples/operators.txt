@@ -17,8 +17,8 @@ Picked { last: 9.5 }
 losses: values_left_out 1
 
 example: stream BruteForce = AuthEvent where status == "failed" as first
-says: The Kleene event cap: `_kleene_truncated` "is absent when nothing was
-  dropped, so you can emit it directly". sase-patterns.md: "`.longest()` brings
+says: The Kleene event cap: `_kleene_truncated` "is absent when there are none,
+  so you can emit it directly". sase-patterns.md: "`.longest()` brings
   one per run, carrying the whole closure", and every failure opens a run. The
   success of another address completes none.
 events:
@@ -31,29 +31,59 @@ expect:
 BruteForce { failed_count: 3 }
 BruteForce { failed_count: 2 }
 
-statement: what a closure drops past its cap
+statement: what a closure takes past the events it lists
 program:
 stream Session = Login as l
     -> all Step as s
+    -> all Click as c
     -> Logout
     .within(30m)
     .longest()
-    .emit(user: l.user, steps: count(s), dropped: _kleene_truncated)
-says: The Kleene event cap: "accumulates **at most 20 events per match**";
-  "Events past the cap are dropped from that run, which means any count derived
-  from the closure, `count(alias)`, stops rising"; "the match itself carries
-  **`_kleene_truncated`**: the number of events dropped. It is absent when
-  nothing was dropped".
+    .emit(user: l.user, steps: count(s), at: s.n, last: last(s).n, listed: s[s.LEN - 1].n, sum: sum(s.n), clicks: count(c), past: _kleene_truncated, events: match_count)
+says: The Kleene event cap: "lists **at most 20 events per match**, each closure
+  of a pattern its own twenty"; `b.x` and `last(b).x` read "the last B it took",
+  `match_count` "every event of the match, all its Bs among them", `count(b)`,
+  `b[i]` and `sum(b.x)` "its first 20 Bs"; "The match carries
+  **`_kleene_truncated`**: how many events its closures took past their lists,
+  added up. It is absent when there are none".
 events:
 @0s Login { user: "ann" }
-@1s Step { } x23
-@2s Logout { }
+@1s Step { n: 1 } x20
+@2s Step { n: 5 } x2
+@3s Step { n: 7 }
+@4s Click { } x21
+@5s Logout { }
 @10s Login { user: "bob" }
-@11s Step { } x20
-@12s Logout { }
+@11s Step { n: 1 } x20
+@12s Click { } x20
+@13s Logout { }
 expect:
-Session { user: "ann", steps: 20, dropped: 3 }
-Session { user: "bob", steps: 20 }
+Session { user: "ann", steps: 20, at: 7, last: 7, listed: 1, sum: 20, clicks: 20, past: 4, events: 46 }
+Session { user: "bob", steps: 20, at: 1, last: 1, listed: 1, sum: 20, clicks: 20, events: 42 }
+
+statement: an absence after a closure, under .each() and .longest()
+program:
+pattern Quiet = A as a -> all B as b -> NOT C
+    within 1m
+stream Each = Quiet
+    .emit(n: count(b), last: b.x)
+stream Longest = Quiet
+    .longest()
+    .emit(n: count(b), last: b.x)
+says: Absence: "After a closure, the deadline gives the matches the emission
+  mode says, as a step after the closure would. `A -> all B as b -> NOT C` gives
+  one alert per B under the default `.each()`, and one under `.longest()`, with
+  every B in `b`." The deadline waits for "the clocks of B and C".
+events:
+@0s A { }
+@10s B { x: 1 }
+@20s B { x: 2 }
+@61s B { x: 3 }
+@62s C { }
+=> Each { n: 1, last: 1 }
+=> Each { n: 2, last: 2 }
+=> Longest { n: 2, last: 2 }
+end
 
 example: stream Combinations = Login as start
 says: The other cap: "A match from a truncated enumeration carries

@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
-use super::advance::{absence_follows_closure, negation_ends_pattern};
+use super::advance::absence_follows_closure;
 use super::nfa::{Nfa, State, StateType};
 use super::run::Run;
 
@@ -142,7 +142,7 @@ pub(crate) struct Steps {
 /// `closure_waits` (`.longest()`, `.subsets()`).
 pub(crate) fn is_wait(nfa: &Nfa, state: &State, closure_waits: bool) -> bool {
     match (&state.state_type, &state.negation_info) {
-        (StateType::Negation, Some(info)) => negation_ends_pattern(nfa, info),
+        (StateType::Negation, Some(info)) => info.ends_pattern,
         (StateType::Kleene, _) => {
             (closure_waits && state.self_loop && state.has_epsilon_to_accept)
                 || absence_follows_closure(nfa, state)

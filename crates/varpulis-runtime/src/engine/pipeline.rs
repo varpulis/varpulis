@@ -185,12 +185,18 @@ pub(super) fn sequence_match_event(
         Some(deadline) => (deadline, false),
         None => (timestamp, time_unreadable),
     };
-    let timestamp = stack
-        .iter()
-        .map(|entry| entry.event.timestamp)
+    // The last event each step took, where a closure took more than it lists:
+    // its last is not in the stack then.
+    let last_of = (match_result.kleene_truncated > 0).then_some(&match_result.captured);
+    let events = || {
+        let past = last_of.into_iter().flat_map(|last_of| last_of.values());
+        stack.iter().map(|entry| &entry.event).chain(past)
+    };
+    let timestamp = events()
+        .map(|event| event.timestamp)
         .fold(timestamp, std::cmp::max);
     let mut seq_event = Event::new_at(Arc::clone(stream_name), timestamp);
-    if time_unreadable || stack.iter().any(|entry| entry.event.time_unreadable()) {
+    if time_unreadable || events().any(|event| event.time_unreadable()) {
         varpulis_core::event_time::stamp(
             &mut seq_event,
             varpulis_core::event_time::EventTime::Unreadable,
@@ -203,21 +209,28 @@ pub(super) fn sequence_match_event(
     // either end, the first event the run took or the last, has no usable
     // time. It goes from the earliest event with one to the latest: those of
     // an `and` come in any order.
-    let readable = |entry: &&crate::sase::StackEntry| !entry.event.time_unreadable();
-    let ends = [stack.first(), stack.last()];
-    let duration_ms = ends.iter().flatten().all(readable).then(|| {
-        let times = stack.iter().filter(readable);
-        let times = times.map(|entry| entry.event.timestamp);
+    let readable = |event: &&SharedEvent| !event.time_unreadable();
+    let first = stack.first().map(|entry| &entry.event);
+    let last = stack.last().map(|entry| {
+        let past = last_of.zip(entry.alias.as_deref());
+        past.and_then(|(last_of, alias)| last_of.get(alias))
+            .unwrap_or(&entry.event)
+    });
+    let duration_ms = first.iter().chain(&last).all(readable).then(|| {
+        let times = events().filter(readable).map(|event| event.timestamp);
         let span = times.clone().max().zip(times.min());
         span.map_or(0, |(last, first)| (last - first).num_milliseconds())
     });
     if let Some(ms) = duration_ms {
         fields.insert("match_duration_ms".into(), Value::Int(ms));
     }
-    fields.insert("match_count".into(), Value::Int(stack.len() as i64));
+    // Every event of the match, those that its closures took past their lists
+    // among them.
+    let count = stack.len() as i64 + i64::from(match_result.unlisted);
+    fields.insert("match_count".into(), Value::Int(count));
 
-    // A Kleene closure that hit its event cap dropped matching events: the
-    // match says so, and `count(alias)` is then visibly a floor.
+    // A closure took more events than it lists: the match says how many
+    // more, and `count(alias)` is then visibly a floor.
     if match_result.kleene_truncated > 0 {
         fields.insert(
             "_kleene_truncated".into(),
@@ -231,7 +244,7 @@ pub(super) fn sequence_match_event(
     }
     // Events per second, none without a duration.
     if let Some(ms) = duration_ms.filter(|ms| *ms > 0) {
-        let rate = stack.len() as f64 / (ms as f64 / 1000.0);
+        let rate = count as f64 / (ms as f64 / 1000.0);
         fields.insert("match_rate".into(), Value::Float(rate));
     }
 
@@ -246,6 +259,11 @@ pub(super) fn sequence_match_event(
         let named = |step: &NamedStep| entry.alias.as_deref() == Some(&*step.alias);
         if let Some(at) = seq_cfg.steps.iter().position(named) {
             parts[at].take(Arc::clone(&entry.event), seq_cfg.steps[at].whole);
+        }
+    }
+    for part in &mut parts {
+        if let Some(last) = last_of.and_then(|last_of| last_of.get(&**part.name())) {
+            part.ends_at(last);
         }
     }
     for (part, step) in parts.iter().zip(&*seq_cfg.steps) {
@@ -271,9 +289,8 @@ pub(super) fn sequence_match_event(
     // The key of the pattern, which every event of the match has, as the
     // first one holds it, under its field's name: as each result of an
     // `.aggregate()` by key carries it.
-    let first = stack.first();
     if let Some((key, first)) = seq_cfg.key.as_ref().zip(first) {
-        if let Some(value) = first.event.read(key) {
+        if let Some(value) = first.read(key) {
             fields.insert(Arc::clone(key), value.into_owned());
         }
     }

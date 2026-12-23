@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): a closure ends at the step after it, and counts its own events
+
+- Once a closure (`all B`) has taken an event, each event is offered to the
+  next step first. The first one that step takes ends the closure, also when
+  the closure's own condition fits it: `Session as s -> all Auth as tries ->
+  Auth where status == "ok" as ok` gives its match at the first success, with
+  the failures in `tries`. It is so under every selection and emission mode,
+  and whatever comes next: a step, an `and`, an `or`, or a step past an
+  absence. The closure still takes its first event, whatever the next step
+  says of it.
+- The next step reads its condition first, so an event without a value that
+  this condition compares with an earlier event (`price > a.limit`) counts in
+  `filters_without_value`, also when the closure then takes it.
+- A next step that can take what its closure takes reads its condition for each
+  of those events, in each run that waits there. A run reads an equality with an
+  earlier step (`k == a.k`) first, wherever it stands, and no more when it does
+  not hold: give one to a condition that computes on an earlier event.
+- A rule whose next step can take what its closure takes gives other matches:
+  its closures are shorter, and the next step has the events it takes. For a
+  next step that takes only what the closure refuses, say so in that step:
+  after `all Reading where value > 10 as high`, `Reading where alarm == true
+  and value <= 10`. Where the two conditions exclude each other, nothing
+  changes. A trend (`.increasing()`, `.decreasing()`, a `where` that reads the
+  closure's own alias) takes what continues it first, as before.
+- An absence that ends the pattern completes a closure as a step does:
+  `A as a -> all B as b -> NOT C` gives a match for each `B` under `.each()`,
+  the default, one for each subset under `.subsets()`, and one under
+  `.longest()`, all dated at the deadline. It is so of any pattern with a
+  closure that ends on an absence, `A -> all B -> C -> NOT D` included. For
+  one alert per run, add `.longest()`.
+- Under `.strict()`, an event that neither the closure nor the forbidden step
+  takes ends the closure before that absence, not the match: it comes at the
+  deadline, as for `A -> B -> NOT C`. A pattern that ends on several absences,
+  `A -> B -> NOT C -> NOT D`, waits for its deadline in the same way.
+- Each closure of a pattern lists twenty events of its own, and goes on past
+  them. `b.x`, `last(b).x`, `b_x`, `match_duration_ms` and the `where` of a
+  step that reads `b.x` go by the last event it took. `count(b)`, `b[i]`,
+  `collect(b.x)`, the aggregates and the matches of `.each()` are those of the
+  list. `_kleene_truncated` is how many events the closures of the match took
+  past their lists, added up.
+- `match_count` is the number of events of the match, those a closure took past
+  its list among them, and `match_rate` is that number over
+  `match_duration_ms`. A match of `.each()` or of `.subsets()` counts the
+  events it holds, and lasts up to the latest of them.
+- A trend ends at its own first fall, however many points it has, and the
+  next one opens there.
+- `.increasing()` and `.decreasing()` find the same trends with an `as` and
+  without, in a stream and in a named pattern.
+- A run restored from a snapshot goes on with what each of its closures took.
+  One of v0.11.0 restores: the events of a closure are those it has under the
+  closure's name. Of the events past its list, `_kleene_truncated` and
+  `match_count` have those taken after the restore.
+- `RunCheckpoint` has a field `closures`. In `varpulis-sase`, `KleeneCapture`
+  holds a list for each closure: `by_closure()` gives them, `events()` is an
+  iterator over all of them, and `with_truncated()` takes the closure's alias.
+  `MatchResult` has a field `unlisted`, how many events of the match are not in
+  its `stack`, and `NegationInfo` a field `ends_pattern`.
+
 ### Changed (breaking): an evaluation pays for its regular expressions
 
 `regex_match` pays for its search in steps of the

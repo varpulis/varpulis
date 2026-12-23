@@ -945,8 +945,8 @@ fn two_keys_that_print_alike_keep_their_partitions_across_a_restore() {
     }
 }
 
-/// operators.md, "The Kleene event cap": under `.longest()` "the match
-/// itself carries `_kleene_truncated`: the number of events dropped".
+/// operators.md, "The Kleene event cap": "The match carries
+/// `_kleene_truncated`: how many events its closures took past their lists".
 #[test]
 fn a_restored_closure_still_says_what_it_dropped() {
     let vpl = "stream S = A as a -> all B as b -> C as c\n    .longest()\n    .emit(n: count(b), dropped: _kleene_truncated)\n";
