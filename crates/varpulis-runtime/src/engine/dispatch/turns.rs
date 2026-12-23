@@ -1421,7 +1421,7 @@ impl Engine {
             let seat = &mut turns.seats[turns.now];
             warn!(
                 "stream '{}' has {waiting} events waiting for one of type {}: it reads them, and \
-                 each that comes, without waiting until that type sends again",
+                 each that comes, without waiting until the clock of that type moves",
                 seat.name,
                 ty.as_deref().unwrap_or("?")
             );

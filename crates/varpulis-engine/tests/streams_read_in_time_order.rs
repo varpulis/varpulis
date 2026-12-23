@@ -370,8 +370,8 @@ stream Below = Above as a
 }
 
 /// Past the number of events that may wait, a stream reads them all, then
-/// each as it comes, until the type it waits for sends again. Each event read
-/// before what was due before it counts.
+/// each as it comes, until the clock of the type it waits for moves. Each event
+/// read before what was due before it counts.
 #[test]
 fn past_the_number_that_may_wait_a_stream_reads_on_and_counts() {
     let mut program = Program::compile(TAKEOVER).unwrap();

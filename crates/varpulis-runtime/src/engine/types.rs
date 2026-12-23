@@ -333,8 +333,9 @@ pub struct LossCounters {
     /// above can still give with an earlier time: when the type that would
     /// bring them stays behind, up to 10,000 wait, unless the host set
     /// another number. Past it the stream reads them all, then each as it
-    /// comes, until that type sends again; a result that comes later is read
-    /// after events it precedes, and a match, a join or a window can lack it.
+    /// comes, until the clock of that type moves; a result that comes later is
+    /// read after events it precedes, and a match, a join or a window can lack
+    /// it.
     ///
     /// Counted once per event at each stream that reads it so.
     pub events_read_early: u64,

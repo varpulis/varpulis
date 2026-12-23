@@ -1206,8 +1206,8 @@ impl Engine {
     /// unless changed. A stream reads what it is given in time order, so an
     /// event waits for what the streams above still have to give before it.
     /// Past `max`, the stream stops waiting: it reads what it has, then each
-    /// event as it comes, until the type it waited for sends again. What it
-    /// reads so counts in [`LossCounters::events_read_early`]. With 0, no
+    /// event as it comes, until the clock of the type it waited for moves. What
+    /// it reads so counts in [`LossCounters::events_read_early`]. With 0, no
     /// event ever waits.
     pub fn set_max_waiting(&mut self, max: usize) {
         self.max_waiting = max;
