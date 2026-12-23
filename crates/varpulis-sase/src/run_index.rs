@@ -82,6 +82,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
+use std::iter::repeat_n;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -91,6 +92,7 @@ use varpulis_core::event::every_event_has;
 use varpulis_core::{Event, Value};
 
 use crate::clock::Timestamp;
+use crate::engine::INDEX_OFF_RUNS;
 use crate::interval_tree::{IntervalTree, Slot};
 use crate::kept::Left;
 use crate::nfa::{Nfa, StateType};
@@ -533,6 +535,9 @@ pub(crate) enum Woken {
 /// A state's map of buckets is not shrunk below this many entries' room.
 const MIN_BUCKET_ROOM: usize = 64;
 
+/// The end of a run that has none.
+const NEVER: DateTime<Utc> = DateTime::<Utc>::MAX_UTC;
+
 /// Runs filed by the values their next step compares against.
 #[derive(Debug)]
 pub(crate) struct RunIndex {
@@ -549,6 +554,9 @@ pub(crate) struct RunIndex {
     len: usize,
     /// Wall-clock deadlines, for processing-time expiry.
     deadlines: BTreeSet<(Timestamp, Slot)>,
+    /// [`INDEX_OFF_RUNS`] of its runs or more end no sooner, when it is known
+    /// ([`Self::in_time`]).
+    enough_until: Option<DateTime<Utc>>,
     /// Reused between lookups.
     scratch: Vec<Slot>,
 }
@@ -620,6 +628,7 @@ impl RunIndex {
             free: Vec::new(),
             len: 0,
             deadlines: BTreeSet::new(),
+            enough_until: None,
             scratch: Vec::new(),
         }
     }
@@ -953,15 +962,25 @@ impl RunIndex {
         (text, runs)
     }
 
-    /// How many of its runs are not past their end at `own`: in each state,
-    /// those with no end, and up to `most` of the others.
-    pub(crate) fn in_time(&self, own: DateTime<Utc>, most: usize) -> usize {
-        let of_state = |filed: &Filed| {
-            let latest_first = filed.ends.iter().rev();
-            let ends = latest_first.take_while(|(end, _)| own <= *end);
-            filed.runs - filed.ends.len() + ends.take(most).count()
-        };
-        self.filed.iter().map(of_state).sum()
+    /// How many of its runs are not past their end at `own`, up to
+    /// [`INDEX_OFF_RUNS`]. As many as that stay in time until the first of
+    /// them ends or leaves, so an event seldom has to look.
+    pub(crate) fn in_time(&mut self, own: DateTime<Utc>) -> usize {
+        if self.enough_until.is_some_and(|until| own <= until) {
+            return INDEX_OFF_RUNS;
+        }
+        let ends = self.filed.iter().flat_map(|filed| {
+            let endless = repeat_n(NEVER, filed.runs - filed.ends.len());
+            let latest_first = filed.ends.iter().rev().map(|(end, _)| *end);
+            endless.chain(latest_first.take_while(|end| own <= *end))
+        });
+        let (count, first) = ends
+            .take(INDEX_OFF_RUNS)
+            .fold((0, NEVER), |(count, first), end| {
+                (count + 1, end.min(first))
+            });
+        self.enough_until = (count == INDEX_OFF_RUNS).then_some(first);
+        count
     }
 
     /// The states where a filed run waits for `event`: one that is not past
@@ -1083,6 +1102,7 @@ impl RunIndex {
         }
         self.free.clear();
         self.deadlines.clear();
+        self.enough_until = None;
         self.len = 0;
         runs
     }
@@ -1118,6 +1138,8 @@ impl RunIndex {
         self.free.push(slot);
         self.len -= 1;
         self.filed[parked.state].remove(parked.text_bounds);
+        let end = parked.run.event_time_deadline.unwrap_or(NEVER);
+        self.enough_until = self.enough_until.filter(|until| end < *until);
 
         let buckets = &mut self.buckets[parked.state];
         let now_empty = match buckets.get_mut(&parked.eq_hash) {
@@ -2085,15 +2107,29 @@ mod tests {
             candidates(&mut index, &ev("B", &[("key", Value::Int(7))])).len(),
             1
         );
-        // One that ends at the clock's time is in time, and one with no end.
-        let clock = base + chrono::Duration::seconds(6);
-        assert_eq!(index.in_time(clock, 8), 3, "those of 6, 8 and 9");
-        park(
-            &mut index,
-            run_after(&nfa, ev("A", &[("key", Value::Int(20))])),
-        );
-        assert_eq!(index.in_time(clock, 8), 4);
-        assert_eq!(index.in_time(clock, 2), 3, "two that end, one that never");
+    }
+
+    /// As many runs in time as keep the index stay so until one of them ends
+    /// or leaves. A run is in time at its end, and one with no end always is.
+    #[test]
+    fn the_runs_in_time_are_counted_again_once_one_ends_or_leaves() {
+        let nfa = seq(cref("key", CompareOp::Eq, "a", "key"));
+        let mut index = RunIndex::new(&nfa, true).expect("plannable");
+        let at = |secs| DateTime::from_timestamp(1_000 + secs, 0).expect("valid");
+        let of_key = |ty, key| ev(ty, &[("key", Value::Int(key))]);
+        for end in 0..6 {
+            let mut run = run_after(&nfa, of_key("A", end));
+            run.event_time_deadline = Some(at(end));
+            park(&mut index, run);
+        }
+        assert_eq!(index.in_time(at(2)), 4, "those of 2, 3, 4 and 5");
+        assert_eq!(index.in_time(at(3)), 3);
+        park(&mut index, run_after(&nfa, of_key("A", 9)));
+        assert_eq!(index.in_time(at(3)), 4);
+        for (key, left) in [(0, 4), (4, 3), (9, 2)] {
+            assert_eq!(candidates(&mut index, &of_key("B", key)).len(), 1);
+            assert_eq!(index.in_time(at(3)), left, "without that of {key}");
+        }
     }
 
     #[test]
