@@ -1145,11 +1145,12 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
         for round in 0..24 {
             let mut rng = Rng(round * 0x6A09_E667 + 13);
             // The `within` in dozens of events or in a few, and a lag of
-            // less or of a few times as long.
-            let (gap, most) = [(300, 3_000), (300, 40_000), (2_000, 40_000)][rng.below(3) as usize];
-            // An index that comes and goes by the number of runs has silences
-            // too: after one, its runs are past their end all at once.
-            let silence = if round % 3 == 0 { 15_000 } else { 0 };
+            // less or of a few times as long. An index that comes and goes by
+            // the number of runs has dozens, and silences: after one, its runs
+            // are past their end all at once.
+            let (inputs, silence) = if round % 3 == 0 { (2, 15_000) } else { (3, 0) };
+            let input = rng.below(inputs) as usize;
+            let (gap, most) = [(300, 3_000), (300, 40_000), (2_000, 40_000)][input];
             let mut arriving: Vec<(i64, Event)> = Vec::new();
             for (n, mut event) in (0..).zip(in_time_order(&mut rng, case.types, 200, gap)) {
                 event.timestamp += TimeDelta::milliseconds(n / 50 * silence);
