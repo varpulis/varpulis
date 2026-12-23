@@ -39,10 +39,17 @@ const UNKNOWN_ARG: &str = "E080";
 const OUT_OF_RANGE: &str = "E081";
 /// A stream whose results go nowhere.
 const NOT_OUTPUT: &str = "W004";
-/// A closure whose match nothing brings.
+/// A closure, or an absence, whose match nothing brings.
 const NEVER_ENDS: &str = "E045";
+/// A sequence whose starts nothing ends but the step they wait for.
+const NO_BOUND: &str = "W045";
 /// An operator or a type that would act on nothing the stream reads.
 const NOT_APPLIED: &str = "E024";
+
+/// The most windows of one stream that hold the same event. Each of them
+/// closes with a result of its own, so the work for one event grows with
+/// their number.
+const MAX_WINDOWS_OF_AN_EVENT: u64 = 100_000;
 
 /// What a duration argument accepts, for a hint.
 const DURATION_FORMS: &str =
@@ -199,21 +206,8 @@ pub(super) fn check_stream(
         match op {
             StreamOp::Window(w) => window(v, w, matches!(source, StreamSource::Join(_)), op_span),
             StreamOp::Watermark(named) => {
-                let mut seen: Vec<&str> = Vec::new();
-                for arg in named {
-                    if seen.contains(&arg.name.as_str()) {
-                        v.emit_with_hint(
-                            Severity::Error,
-                            op_span,
-                            UNKNOWN_ARG,
-                            format!("`.watermark()` is given `{}:` twice", arg.name),
-                            "give each argument once".to_string(),
-                        );
-                    }
-                    seen.push(&arg.name);
-                    if arg.name == "out_of_order" {
-                        duration(v, &arg.value, ".watermark(out_of_order: {})", op_span);
-                    }
+                for arg in named.iter().filter(|arg| arg.name == "out_of_order") {
+                    duration(v, &arg.value, ".watermark(out_of_order: {})", op_span);
                 }
             }
             StreamOp::Aggregate(items) => aggregate_args(v, items, op_span),
@@ -341,6 +335,12 @@ fn after_emit(v: &mut Validator, op: &StreamOp, span: Span, has_sequence: bool) 
 /// own, in its steps and its `.not()`s. A step written in the stream, or a
 /// `.not()`, that names a stream which only filters reads
 /// that stream's source, with its filter ([`only_filters`]).
+///
+/// An absence that ends a named pattern (`A -> NOT B`) is a match once the
+/// `within` has passed with no `B`: with none, the stream never emits (E045),
+/// which is said once, at the pattern.
+/// Any other sequence that nothing bounds is warned about (W045), but for one
+/// under `.strict()`, whose runs end at the first event that does not follow.
 pub(super) fn check_closure_end<'p>(
     v: &mut Validator,
     program: &'p crate::ast::Program,
@@ -356,20 +356,43 @@ pub(super) fn check_closure_end<'p>(
                 expr,
                 within,
                 ..
-            } if n == name => Some((expr, within.is_some())),
+            } if n == name => Some((expr, within.is_some(), s.span)),
             _ => None,
         })
     };
-    let Some(pattern) = Compiled::of(source, ops, &|name| declared(name).map(|(expr, _)| expr))
+    let Some(pattern) = Compiled::of(source, ops, &|name| declared(name).map(|(expr, ..)| expr))
     else {
         return;
     };
     let bounded = match &pattern {
         Compiled::Written { .. } => ops.iter().any(|op| matches!(op, StreamOp::Within(_))),
-        Compiled::Named { name, .. } => declared(name).is_some_and(|(_, within)| within),
+        Compiled::Named { name, .. } => declared(name).is_some_and(|(_, within, _)| within),
     };
     if bounded {
         return;
+    }
+    if let Compiled::Named { name, expr } = &pattern {
+        if let Some(absent) = ending_absence(expr) {
+            let span = declared(name).map_or(span, |(.., at)| at);
+            let mut said = v.diagnostics.iter();
+            if said.any(|d| d.code == Some(NEVER_ENDS) && d.span == span) {
+                return;
+            }
+            v.emit_with_hint(
+                Severity::Error,
+                span,
+                NEVER_ENDS,
+                format!(
+                    "`pattern {name} = ...` ends with `NOT {absent}` and has no `within`: an \
+                     absence is known once a time has passed with no `{absent}`, so the stream \
+                     never emits"
+                ),
+                format!(
+                    "add `within 5m` to `pattern {name} = ...`: the match comes out when it passes"
+                ),
+            );
+            return;
+        }
     }
     // What a name a step or a `.not()` of the stream reads: the type, and
     // whether it adds a condition.
@@ -436,6 +459,9 @@ pub(super) fn check_closure_end<'p>(
     let Some(closure) = pattern.ends_on_closure(&|closure| {
         !pattern.is_trend(closure) && (strict.is_none() || refuses_none(closure))
     }) else {
+        if strict.is_none() {
+            no_bound(v, &pattern, ops, op_spans, span);
+        }
         return;
     };
     let event_type = closure.event_type;
@@ -495,6 +521,72 @@ pub(super) fn check_closure_end<'p>(
         } else {
             format!("{add}: each run ends when it passes")
         },
+    );
+}
+
+/// The type of the absence that ends `expr`, `B` in `A -> NOT B`. An absence
+/// inside an `and` or an `or` is refused (E035).
+fn ending_absence(expr: &SasePatternExpr) -> Option<&str> {
+    match expr {
+        SasePatternExpr::Seq(items) => items.last()?.event_type.strip_prefix('!'),
+        SasePatternExpr::FollowedBy(parts) => ending_absence(parts.last()?),
+        SasePatternExpr::And(_) | SasePatternExpr::Or(_) => None,
+    }
+}
+
+/// Whether a match of `expr` takes more than one event.
+fn takes_several(expr: &SasePatternExpr) -> bool {
+    match expr {
+        SasePatternExpr::Seq(items) => items.len() > 1,
+        SasePatternExpr::FollowedBy(parts) | SasePatternExpr::And(parts) => {
+            parts.len() > 1 || parts.iter().any(takes_several)
+        }
+        SasePatternExpr::Or(parts) => parts.iter().any(takes_several),
+    }
+}
+
+/// W045 on a `pattern` with no bound in time. A start waits for its next step
+/// as long as the engine runs, and the engine holds so many: past that number,
+/// the program sees no new start. A trend is held once per group, whatever the
+/// events that start it.
+fn no_bound(
+    v: &mut Validator,
+    pattern: &Compiled<'_>,
+    ops: &[StreamOp],
+    op_spans: &[Span],
+    span: Span,
+) {
+    let (several, none, add) = match pattern {
+        Compiled::Written { source, clauses } => (
+            !clauses.is_empty()
+                || matches!(source, StreamSource::Sequence(decl) if decl.steps.len() > 1),
+            "the sequence has no `.within()`".to_string(),
+            "add `.within(5m)`".to_string(),
+        ),
+        Compiled::Named { name, expr } => (
+            takes_several(expr),
+            format!("`pattern {name} = ...` has no `within`"),
+            format!("add `within 5m` to `pattern {name} = ...`"),
+        ),
+    };
+    if !several || pattern.has_a_trend() {
+        return;
+    }
+    let last_arrow = ops
+        .iter()
+        .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
+    v.emit_with_hint(
+        Severity::Warning,
+        last_arrow
+            .and_then(|at| op_spans.get(at))
+            .copied()
+            .unwrap_or(span),
+        NO_BOUND,
+        format!(
+            "{none}: a start that no later step completes is kept, and once the engine holds as \
+             many as it may, it drops each new start"
+        ),
+        format!("{add}, the longest time from the first step to the last"),
     );
 }
 
@@ -714,6 +806,12 @@ fn acts_on_events(op: &StreamOp) -> Option<&'static str> {
     })
 }
 
+/// Whether `w` is a duration and nothing more, as a join reads.
+fn of_a_join(w: &WindowArgs) -> bool {
+    let by_count = args::count(&w.duration).is_some();
+    w.session_gap.is_none() && w.sliding.is_none() && !by_count
+}
+
 /// A join matches two events stamped at most its window apart, in the time
 /// they carry, and reads nothing else of the window but its lag: a join
 /// without a time window, or with a count, a session gap or a slide, is
@@ -725,13 +823,8 @@ fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Spa
     });
     let at = match window {
         None => span,
-        Some((at, w)) => {
-            let by_count = args::count(&w.duration).is_some();
-            if w.session_gap.is_none() && w.sliding.is_none() && !by_count {
-                return;
-            }
-            at
-        }
+        Some((_, w)) if of_a_join(w) => return,
+        Some((at, _)) => at,
     };
     v.emit_with_hint(
         Severity::Error,
@@ -1242,16 +1335,21 @@ fn window(v: &mut Validator, w: &WindowArgs, on_join: bool, span: Span) {
                 .to_string(),
         );
     }
+    // A join refuses a count, a slide and a session gap ([`join_window`]).
+    if on_join && !of_a_join(w) {
+        return;
+    }
     if let Some(gap) = &w.session_gap {
         if duration(v, gap, ".window(session: {})", span) == Some(0) {
             zero(v, ".window(session: {})", gap, "a session gap", span);
         }
         return;
     }
-    if args::count(&w.duration).is_some() {
+    if let Some(size) = args::count(&w.duration) {
         // A count window (`100`, `5 * 2`); its size is checked with the
         // other E013s.
         match w.sliding.as_ref().map(|slide| (slide, args::count(slide))) {
+            Some((slide, Some(n))) if n > size && size > 0 => slides_past(v, w, slide, span),
             None | Some((_, Some(1..))) => {}
             Some((slide, _)) => {
                 v.emit_with_hint(
@@ -1289,23 +1387,46 @@ fn window(v: &mut Validator, w: &WindowArgs, on_join: bool, span: Span) {
         }
         if let (Some(size), Some(step)) = (size, step) {
             if step > size {
+                slides_past(v, w, slide, span);
+            } else if step > 0 && size.div_ceil(step) > MAX_WINDOWS_OF_AN_EVENT {
+                let least = size.div_ceil(MAX_WINDOWS_OF_AN_EVENT);
                 v.emit_with_hint(
                     Severity::Error,
                     span,
                     BAD_WINDOW,
                     format!(
-                        "`.window({}, sliding: {})`: a slide longer than the window would \
-                         leave the events between two windows out of every one",
+                        "`.window({}, sliding: {})` puts each event in {} windows, and the most \
+                         is {MAX_WINDOWS_OF_AN_EVENT}",
                         args::render(&w.duration),
-                        args::render(slide)
+                        args::render(slide),
+                        size.div_ceil(step)
                     ),
-                    "make the slide at most the window's size; a slide equal to it gives \
-                     back-to-back windows, as `.window(5s)` does"
-                        .to_string(),
+                    format!(
+                        "slide by `{}` or more",
+                        args::render(&Expr::Duration(least))
+                    ),
                 );
             }
         }
     }
+}
+
+/// E013 on a window that slides by more than its size.
+fn slides_past(v: &mut Validator, w: &WindowArgs, slide: &Expr, span: Span) {
+    v.emit_with_hint(
+        Severity::Error,
+        span,
+        BAD_WINDOW,
+        format!(
+            "`.window({}, sliding: {})`: a slide longer than the window would leave the events \
+             between two windows out of every one",
+            args::render(&w.duration),
+            args::render(slide)
+        ),
+        "make the slide at most the window's size; a slide equal to it gives back-to-back \
+         windows, as `.window(5s)` does"
+            .to_string(),
+    );
 }
 
 /// `written` is the operator as written, `{}` standing for `expr`.

@@ -279,6 +279,7 @@ Per the SASE+ paper, a Kleene-bound variable like `b` in `all B as b` is concept
 ```vpl
 stream X = Start -> all Reading as b -> End
     .longest()
+    .within(1h)
     .emit(
         count:   b.LEN,            # number of captured Bs
         first_id: b[0].id,          # first captured B's id
@@ -534,6 +535,9 @@ stream Unconfirmed = UnconfirmedOrder
 3. If the negated event occurs before timeout, the pattern fails
 4. If timeout expires without the event, the pattern succeeds
 
+A pattern that ends with `NOT X` and has no `within` would never succeed, and
+is refused when the program loads (E045).
+
 The timeout is judged in event time, on the clock of the type that can cancel
 the run. Orders o1 at 10:00 and o2 at 10:05, a confirmation for o2 at 10:10,
 another order at 11:30, then its confirmation at 11:31: the alert for o1 comes
@@ -734,10 +738,14 @@ aliases one of which is the other followed by `_` are refused (E047): with
 `a` and `a_b`, `a.b_x` and `a_b.x` are both `a_b_x`, and the one written last
 was read for both. The key of the pattern has its own name on the match:
 with `.partition_by(user_id)`, `user_id` is the key, and `user.id` the field
-`id` of a step `user`. In a stream, a closure is a step of a sequence: `all A
-as b` on a stream with no `->` is refused (E020), where it ran as a plain
-stream and `count(b)` and `b.x` had no value. A closure on its own is a
-named pattern, which a stream reads:
+`id` of a step `user`. An alias names one step: after `A as a -> B as a`,
+`a.x` is that of `B` and nothing reads the event of `A`, which `varpulis
+check` warns about (W036). A step that compares its event with the one before
+under the same alias is no such case: `T as t -> T where x > t.x as t`. In a
+stream, a closure is a step of a sequence: `all A as b` on a stream with no
+`->` is refused (E020), where it ran as a plain stream and `count(b)` and
+`b.x` had no value. A closure on its own is a named pattern, which a stream
+reads:
 
 ```vpl
 pattern Burst = all A as b within 1m
@@ -785,6 +793,13 @@ counted from its first event. In `MustBeQuick` above, Start at 10:00, Middle at
 The bound is inclusive: an event stamped exactly `within` after the first one
 is inside it, and End at 10:15 still matches the Start at 10:10. The run ends
 once event time passes that instant.
+
+A sequence without a `within` keeps each start that no later step completes,
+and once it holds as many runs as it may (10,000 by default), it opens no
+other: `varpulis check` warns about one (W045). It is right on an input that
+ends, such as a file. Neither a sequence under `.strict()`, whose run ends at
+the first event that does not follow, nor a trend, which has
+[one run per group](#one-run-per-trend), is warned about.
 
 ### Timeout Handling
 

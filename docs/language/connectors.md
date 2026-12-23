@@ -179,8 +179,9 @@ MQTT or `*` and `>` in NATS, are the broker's.
 
 ## The `config` block
 
-`config mqtt { ... }` is deprecated. It parses, and a load logs a warning: it
-declares no connector, and nothing is read from it. Write a `connector`.
+`config mqtt { ... }` is deprecated. It parses, and a load logs a warning, the
+W106 of `varpulis check`: it declares no connector, and nothing is read from
+it. Write a `connector`.
 
 ## See Also
 

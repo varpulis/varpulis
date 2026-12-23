@@ -100,6 +100,14 @@ impl Declared {
             .collect()
     }
 
+    /// The names of the fields of `event` that its declaration does not let
+    /// be missing: `x: int`, and not `x: int?`.
+    pub(super) fn required(&self, event: &str) -> Vec<&str> {
+        let mut names = self.names(event);
+        names.retain(|name| !matches!(self.field(event, name), Some(Type::Optional(_))));
+        names
+    }
+
     /// The set of `event` alone; `None` when it is not declared.
     pub(super) fn one(&self, event: &str) -> Option<Types> {
         let place = *self.places.get(event)?;

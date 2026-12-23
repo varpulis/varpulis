@@ -298,10 +298,9 @@ const HOLDERS: [(&str, &str); 5] = [
 
 /// Count windows of one event, each `stream S2` reading `V` and giving its
 /// events on by `{EMIT}`: each gives an event on only as it comes.
-const OF_ONE: [&str; 4] = [
+const OF_ONE: [&str; 3] = [
     "stream S2 = V\n    .window(1)\n    {EMIT}(n: n, tag: tag)\n",
     "stream S2 = V\n    .where(n % 3 == 0)\n    .window(1, sliding: 1)\n    {EMIT}(n: n, tag: tag)\n",
-    "stream S2 = V\n    .window(1, sliding: 2)\n    {EMIT}(n: n, tag: tag)\n",
     "stream S2 = V\n    .partition_by(tag)\n    .window(1)\n    {EMIT}(n: n, tag: tag)\n",
 ];
 
@@ -581,7 +580,7 @@ fn every_stream_loses_nothing_below_a_count_window_with_an_aggregate() {
 /// comes and holds none, each stream that closes on the clock gives on
 /// each path what it gives fed alone, by the same path, the events the
 /// window gives and the `Y` of the input in the order the program gives
-/// them, and counts as many late. Each of the four windows of one is read
+/// them, and counts as many late. Each of the three windows of one is read
 /// by each of the nine streams, by name or by `.emit as` and over one of
 /// the two inputs in time order, in turn.
 #[test]
@@ -614,7 +613,7 @@ fn every_stream_on_the_clock_loses_nothing_below_a_count_window_of_one_event() {
             cases += 1;
         }
     }
-    assert_eq!(cases, 4 * 9);
+    assert_eq!(cases, 3 * 9);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

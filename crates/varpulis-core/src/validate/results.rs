@@ -241,6 +241,17 @@ fn reached_from<'a>(
     types
 }
 
+/// The functions of the program that reach an `emit`, through any chain of
+/// calls, each with the one whose `emit` it is.
+pub(super) fn functions_that_emit(program: &Program) -> BTreeMap<&str, &str> {
+    let mut bodies = function_bodies(program);
+    mark_what_gives(&mut bodies);
+    let emitting = bodies.into_iter();
+    emitting
+        .filter_map(|(name, body)| Some((name, body.gives?.1)))
+        .collect()
+}
+
 /// Each function's body, by name: a name declared twice reads both.
 fn function_bodies(program: &Program) -> BTreeMap<&str, Body<'_>> {
     let mut bodies: BTreeMap<&str, Body<'_>> = BTreeMap::new();
@@ -348,7 +359,7 @@ fn statement<'a>(stmt: &'a Stmt, body: &mut Body<'a>) {
 
 /// Push on `out` each name `expr` calls as a function, `f(...)`, at any
 /// depth, lambdas' bodies included.
-fn calls<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+pub(super) fn calls<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
     match expr {
         Expr::Null
         | Expr::Bool(_)

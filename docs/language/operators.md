@@ -41,6 +41,9 @@ naming it. The check reads the operators, not the calls: `pow(2, 70)` and
 `abs(-9223372036854775807 - 1)` load, and have no value on any event. On a
 field an operation has no value on the events where it has none, as any
 expression (see [Conditions without a value](syntax.md#conditions-without-a-value)).
+Nor does it have one between two kinds of value it does not take, a number and
+a duration for `<`: that is refused as well where the program says what the two
+are (see [What a condition is](syntax.md#what-a-condition-is)).
 
 ## Comparison Operators
 
@@ -63,7 +66,10 @@ as in `.where()`. Two strings compare in code point order (`"2026-01-15" <
 "2026-02-01"`, and `"Z" < "a"`), two timestamps or two durations in time.
 
 `==` and `!=` have a value for any two values: values of different types are
-unequal, so `"5" == 5` is false and `"5" != 5` is true. Only `<`, `<=`, `>`
+unequal, so `"5" == 5` is false and `"5" != 5` is true. Where the program says
+that the two are never of one type, the comparison says nothing, and is refused
+when the program loads (E062): for `n: count()`, `n == "none"` is true on no
+event, and `n != "none"` on every one. Only `<`, `<=`, `>`
 and `>=` have no value for a pair of
 different types (a string and an int, say): the predicate is neither true nor
 false, does not match, and counts in `filters_without_value`. A field the event
@@ -83,6 +89,9 @@ dropped the event. Write `y is null` and `y is not null`.
 | `and` | Logical AND | `a and b` |
 | `or` | Logical OR | `a or b` |
 | `not` | Logical NOT | `not a` |
+
+Each operand is a condition: `status == "failed" or "denied"` is refused
+(E060), and `status in ["failed", "denied"]` is what it means.
 
 ## Bitwise Operators
 

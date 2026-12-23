@@ -160,7 +160,33 @@ stream reads the event's field of that name instead. Nor is a `let` whose
 value is computed when the program loads, `let limit = to_int("5")`. The name
 of either is refused where the event [holds no such
 field](#the-names-an-event-holds) (E055), and warned about on an event from
-outside that is not declared with one (W055).
+outside that is not declared with one (W055), and in a function (W055), which
+keeps nothing from a call to the next.
+
+A name says one thing. Two `let`, `const` or `var` of one name at the top
+level are refused (E018), unless they are the same line twice, and so is a
+field that an `event` declares twice, with two types. So is the name of a
+constant, read where an `.aggregate()`, an `.emit()` or a
+`.select(total: ...)` above, or of the stream that is read, gives a result of
+that name:
+
+```vpl
+const highest = 100
+
+stream Sums = Sale
+    .window(5)
+    .aggregate(total: sum(amount))
+    .where(total > highest)
+    .emit(total: total)
+```
+
+Were the constant named `total`, the `total` of the `.where()` would say
+either of the two: rename one of them. A constant given on under its own name
+is the constant still: `limit: limit`, and in an `.aggregate()` also
+`limit: last(limit)`, or `first`, `min` or `max` of it. After a `join()`, a
+result of a source is read under the name of the source, `Sums.total`, and
+`total` alone is the constant. A key is the name of a field, and is refused
+where a constant has that name: `.partition_by(user)` next to a `const user`.
 
 A function's body, the branches of a `merge(...)` and every operator read
 it too: they read a field of that name before, which had no value. A
@@ -205,6 +231,53 @@ stream FilteredTrades = Trades
     .where(price > 1000 and volume > 100)
     .where(exchange == "NYSE" or exchange == "NASDAQ")
 ```
+
+### What a condition is
+
+A condition is true or false: a comparison, a call that gives one
+(`contains(name, "x")`), a field that holds one, or several of them joined by
+`and`, `or` and `not`. A program that writes something else for one is refused
+when it loads (E060), with what to write:
+
+| In place of | Write |
+|---|---|
+| `status == "failed" or "denied"` | `status in ["failed", "denied"]` |
+| `.where(len(tags))` | `.where(len(tags) > 0)` |
+| `user or "unknown"` | `coalesce(user, "unknown")` |
+| `x > 5 or null` | `x > 5 or x is null` |
+| `.where(x => x > 5)` | `.where(x > 5)` |
+
+This holds wherever a condition is written: a `.where()`, a `.having()`, the
+`where` of a source, of a step and of a `.not()`, an `if`, an `elif`, a
+`while`, and the lambda of a `.filter()` or a `.pattern()`.
+
+An operation on two values it does not take has a value on no event, and is
+refused too (E062):
+
+| In place of | Write |
+|---|---|
+| `b.timestamp - a.timestamp <= 5s` | `b.timestamp - a.timestamp <= 5000` |
+| `(x > 1) & (y > 2)` | `x > 1 and y > 2` |
+| `(1 < x) < 10` | `1 < x and x < 10` |
+| `port in 1..1024` | `port in (1..1024)` |
+| `sum(x > 7)` | `sum(if x > 7 then 1 else 0)` |
+
+So is a comparison that says the same of every event: `count() == "5"` is true
+on none, `count() != "none"` on each, and `count() in ["1", "2"]` looks for a
+number among strings.
+
+A field may hold a value of any kind, and so may what a function of the
+program gives: nothing is refused for those. A name that an `.aggregate()`, a
+`.select()` or an `.emit()` gives is what its expression gives, a number for
+`n: count()`. Where a constant decides a test, as `LIMIT == "none"` does in
+`LIMIT == "none" or n * 2 > LIMIT`, the rest of the stream, or of the function,
+may be written for another value of the constant: only the conditions of its
+`.where()`, `.having()` and `where` are judged, each as a whole.
+
+`varpulis check` warns about a field alone as a condition, `.where(active)`,
+unless its event declares it `bool` (W061), and about `not` of a number or a
+string (W060): `not len(tags)` is true on the events without `tags`, and has
+no value on the others.
 
 ### Conditions without a value
 
@@ -521,6 +594,9 @@ stream Slow = Request as req
     .emit(id: req.id, ms: resp.timestamp - req.timestamp)
 ```
 
+A difference of two times is a number of milliseconds too: one compared with a
+duration, `<= 2s`, is refused (E062), and `<= 2000` is what it means.
+
 After a join, `Order.timestamp` reads the time of the event that the source
 `Order` gave the match (see
 [The Times of a Match](../reference/joins.md#the-times-of-a-match)).
@@ -765,7 +841,13 @@ declares. So are those of a stream whose name an `event` declares too:
 declare it when events of that name also come from outside. Those of a type
 that a function emits (`emit Note(...)`) and no `event` declares may come
 from outside as well, so a name that no function gives it loads, and
-`varpulis check` warns about it (W055).
+`varpulis check` warns about it (W055). It warns in the same way about a field
+that `event Alert` declares and that an `.emit as Alert(...)` of the program
+leaves out, where a stream reads it: give it there, or declare that it may be
+missing, `score: float?`.
+
+`true`, `false` and `null` are written so. `True`, `None` and `NULL` are names
+of fields, and refused unless an event declares one (E055).
 
 ### Stream with Projection
 
@@ -1000,6 +1082,32 @@ budget is cut the same way (see
 WebAssembly has the lower limit because its frames also run on the
 JavaScript engine's stack, which wasm code cannot grow.
 
+### What a function's statement does
+
+A call gives a value and changes none of its arguments: `push(out, x)` gives a
+new list, and leaves `out` as it is. Give it a name to keep it:
+
+```vpl
+fn above(values: [float], limit: float) -> [float]:
+    var out = []
+    for x in values:
+        if x > limit:
+            out := push(out, x)
+    return out
+
+stream Peaks = Reading
+    .emit(peaks: above(values, 100.0))
+```
+
+The last statement of a body gives the call its value, as a `return` does, and
+so does the last of each branch of an `if` that ends the body. A call or an
+operation before them whose value nothing reads is refused (E019), `out.push(x)`
+above among them, unless it calls a function that emits. So are a statement
+that stands after a `return`, a `break` or a `continue` in the same block, and
+never runs; a `stream`, an `event` or another declaration in a body, where
+nothing reads it; and a `break` or a `continue` outside a loop. Two parameters
+of one name are refused (E018).
+
 ### A lambda's block
 
 A lambda is written where it is used, `prices.map(p => p * 2)`: it has no
@@ -1040,7 +1148,8 @@ arguments read that event's fields. Each `emit T(...)` statement the call
 runs, in `f` or in a function `f` calls, makes an event of type `T` with
 the fields it names, at the time of the event the call ran for. The
 events a call makes take the place of that event: a call that emits
-nothing drops it.
+nothing drops it. A `.process()` alone gives them: anywhere else, in an
+`.emit()` or a `.where()`, a call that reaches an `emit` is refused (E019).
 
 ```vpl
 event Reading:
@@ -1189,7 +1298,10 @@ A job of `steps: [20.0, 30.5, 40.0, 5.0]` and `tries: 3` gives `used: 50.5`,
 `waited: 60` and `halvings: 6`.
 
 `for` over a range (`0..n`, `0..=n`, `range(a, b)`) or over an integer `n`
-(0 to `n - 1`) counts through it without building a list. Each pass of a
+(0 to `n - 1`) counts through it without building a list. Over a string or a
+duration it would run no pass, and is refused when the program loads (E062):
+`for i in 0..len(s)` goes through the characters of `s`, each
+`substring(s, i, i + 1)`. Each pass of a
 loop is a step of the evaluation's budget, and a loop has no other bound:
 one that runs past the budget is cut. These loops go in a function: at the
 top level, a `for` is a declaration loop.
@@ -1292,11 +1404,9 @@ copy a `.score()` adds its fields to, the copy of a late event a side output
 takes. So does the text of the topic a `.to()` computes, which goes out with
 its event. Every event emitted counts once until the input event is done,
 even if a later operator drops it; the events of an evaluation that is cut
-are not emitted and do not count. An `emit` statement emits only in a
-`.process()` call: elsewhere it builds its event under the evaluation's
-budget alone, and drops it. An input event is an event given to the engine,
-a window or a session that time closes, or the matches a pattern's absences
-complete at one deadline: 128 000 000 steps and 256 MiB by default.
+are not emitted and do not count. An input event is an event given to the
+engine, a window or a session that time closes, or the matches a pattern's
+absences complete at one deadline: 128 000 000 steps and 256 MiB by default.
 An evaluation starts with the lesser of its own budget and what its input
 event has left.
 
@@ -1338,7 +1448,7 @@ stream FraudAlert = Transaction
 The engine opens no connection: it gives these declarations to its host,
 which subscribes and publishes. See [Connectors](connectors.md) for the types,
 their parameters, and what the host reads. The `config mqtt { }` block is
-deprecated, and names no connector.
+deprecated, and names no connector: `varpulis check` warns about it (W106).
 
 ## External Enrichment
 

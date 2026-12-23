@@ -56,6 +56,11 @@ const FIELD_OF_FIRST: &str = "E046";
 /// Two aliases of one pattern, one the other followed by `_` (`a` and
 /// `a_b`): the match holds `a.b_x` and `a_b.x` under one name.
 const ALIASES_COLLIDE: &str = "E047";
+/// The alias `match`, whose fields may have the names of the numbers of the
+/// match itself.
+const ALIAS_OF_THE_MATCH: &str = "W047";
+/// An alias that a later step takes again.
+const ALIAS_AGAIN: &str = "W036";
 
 /// One step of a sequence, or a `.not()` clause, in the order written.
 struct Step<'a> {
@@ -518,6 +523,66 @@ pub fn step_aliases<'a>(
     aliases
 }
 
+/// The names that stand for an event in the stream that reads `source` through
+/// `ops`: the types and the streams it reads, its branches, and their aliases.
+///
+/// Where a constant of the program has such a name, the name is the event's:
+/// the parser leaves it, and the checker reads it so.
+#[doc(hidden)]
+pub fn of_the_events<'a>(source: &'a StreamSource, ops: &'a [StreamOp]) -> BTreeSet<&'a str> {
+    let mut names = BTreeSet::new();
+    match source {
+        StreamSource::Ident(name) => {
+            names.insert(name.as_str());
+        }
+        StreamSource::IdentWithAlias { name, alias } => {
+            names.extend([name.as_str(), alias]);
+        }
+        StreamSource::IdentWithFilterAndAlias { name, alias, .. }
+        | StreamSource::AllWithAlias { name, alias } => {
+            names.insert(name);
+            names.extend(alias.as_deref());
+        }
+        StreamSource::Sequence(decl) => {
+            for step in &decl.steps {
+                names.extend([step.alias.as_str(), &step.event_type]);
+            }
+        }
+        // A branch and a joined stream are read by their names
+        // (`A.symbol == B.symbol`).
+        StreamSource::Merge(branches) => {
+            for branch in branches {
+                names.extend([branch.name.as_str(), &branch.source]);
+            }
+        }
+        StreamSource::Join(clauses) => {
+            for clause in clauses {
+                names.extend([clause.name.as_str(), &clause.source]);
+            }
+        }
+        StreamSource::FromConnector { .. } | StreamSource::Timer(_) => {}
+    }
+    for op in ops {
+        if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
+            names.insert(&clause.event_type);
+            names.extend(clause.alias.as_deref());
+        }
+    }
+    names
+}
+
+/// The names that stand for an event in a named pattern ([`of_the_events`]):
+/// each step binds its type and its alias for the whole pattern, whichever
+/// `and` or `or` it sits in.
+#[doc(hidden)]
+pub fn of_the_steps(pattern: &SasePatternExpr) -> BTreeSet<&str> {
+    let items = pattern.items().into_iter();
+    items
+        .flat_map(|item| [Some(item.event_type.as_str()), item.alias.as_deref()])
+        .flatten()
+        .collect()
+}
+
 /// The names a condition of `steps` reads a member of where no step has
 /// taken an event under them.
 fn roots_read_as_fields<'a>(steps: &[Step<'a>]) -> Vec<&'a str> {
@@ -749,6 +814,11 @@ pub(super) fn check_stream(
         }
     }
     check_alias_prefixes(v, &aliases, span);
+    let named =
+        matches!(source, StreamSource::Ident(name) if v.symbols.patterns.contains_key(name));
+    if !named {
+        check_alias_again(v, &sequence.steps);
+    }
     check_steps(v, &sequence.steps);
     check_after(v, &sequence);
     check_first_of_field(v, &sequence);
@@ -1030,7 +1100,22 @@ fn pattern_misread(v: &mut Validator, name: &str, span: Span) {
 /// two aliases one of which is the other followed by `_` share names:
 /// with `a` and `a_b`, `a.b_x` and `a_b.x` are both `a_b_x`, and the one
 /// written last was read for both. Refused (E047).
+///
+/// A match holds numbers of its own under `match_count`, `match_duration_ms`
+/// and `match_rate`: a step named `match` whose event has a field `count`,
+/// `duration_ms` or `rate` gives it that name (W047).
 fn check_alias_prefixes(v: &mut Validator, aliases: &[&str], span: Span) {
+    if aliases.contains(&"match") {
+        v.emit_with_hint(
+            Severity::Warning,
+            span,
+            ALIAS_OF_THE_MATCH,
+            "the alias `match` starts the names of the numbers of the match: `match_count` is \
+             the field `count` of that step where its event has one"
+                .to_string(),
+            "rename it".to_string(),
+        );
+    }
     for short in aliases {
         let prefix = format!("{short}_");
         if let Some(long) = aliases.iter().find(|a| a.starts_with(&prefix)) {
@@ -1050,6 +1135,37 @@ fn check_alias_prefixes(v: &mut Validator, aliases: &[&str], span: Span) {
     }
 }
 
+/// W036 on an alias that a step takes from one before it: `a.x` after
+/// `A as a -> B as a` is that of `B`, and nothing reads the event of `A`. A
+/// step whose `where` reads the alias compares its event with the one before,
+/// `T as t -> T where x > t.x as t`, and nothing is said of it.
+fn check_alias_again(v: &mut Validator, steps: &[Step<'_>]) {
+    for (i, step) in steps.iter().enumerate() {
+        let Some(alias) = step.alias.filter(|_| !step.negated) else {
+            continue;
+        };
+        let first = steps[..i].iter().rev().find(|before| before.binds(alias));
+        let (Some(first), false) = (
+            first,
+            step.filter
+                .is_some_and(|filter| filter.mentions_name(alias)),
+        ) else {
+            continue;
+        };
+        v.emit_with_hint(
+            Severity::Warning,
+            step.span,
+            ALIAS_AGAIN,
+            format!(
+                "`{alias}` names two steps, '{}' and '{}': `{alias}.x` reads the second, and \
+                 nothing reads the first",
+                first.event_type, step.event_type
+            ),
+            "give each step an alias of its own".to_string(),
+        );
+    }
+}
+
 /// The steps of a pattern declaration: what each `where` reads, and no
 /// step that names a pattern.
 pub(super) fn check_pattern_decl(v: &mut Validator, expr: &SasePatternExpr, span: Span) {
@@ -1063,6 +1179,11 @@ pub(super) fn check_pattern_decl(v: &mut Validator, expr: &SasePatternExpr, span
         }
     }
     if let Some(steps) = pattern_steps(expr, span) {
+        // The alternatives of an `or` may share an alias.
+        let in_a_row = |part: &SasePatternExpr| matches!(part, SasePatternExpr::Seq(_));
+        if !matches!(expr, SasePatternExpr::FollowedBy(parts) if !parts.iter().all(in_a_row)) {
+            check_alias_again(v, &steps);
+        }
         check_steps(v, &steps);
     }
 }
