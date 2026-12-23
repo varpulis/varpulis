@@ -34,7 +34,7 @@ pub fn compile_agg_expr(
 fn compile_agg_expr_in(
     expr: &varpulis_core::ast::Expr,
     functions: &Functions,
-    context: &SequenceContext,
+    context: &SequenceContext<'static>,
 ) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
     use varpulis_core::ast::{Arg, BinOp, Expr, UnaryOp};
 
@@ -256,7 +256,7 @@ pub(super) fn compile_aggregate(
     expr: &varpulis_core::ast::Expr,
     udf_registry: &crate::udf::UdfRegistry,
     functions: &Functions,
-    context: &SequenceContext,
+    context: &SequenceContext<'static>,
 ) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
     // Try built-in first
     if let Some(result) = compile_agg_expr_in(expr, functions, context) {

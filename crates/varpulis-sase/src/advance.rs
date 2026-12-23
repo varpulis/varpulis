@@ -1057,7 +1057,7 @@ fn advance_inner(
             if mode == EmissionMode::Subsets {
                 kc.needs_zdd = true;
             }
-            run.kleene_capture = Some(kc);
+            run.kleene_capture = Some(Box::new(kc));
         }
         if let Some(ref mut kc) = run.kleene_capture {
             if kc.needs_zdd {
@@ -1441,7 +1441,7 @@ pub(crate) fn waits_at(nfa: &Nfa, run: &Run, event_type: &str, wait: &mut impl F
     }
     let state = &nfa.states[run.current_state];
     match state.state_type {
-        StateType::And => options_waiting(state, run.and_state.as_ref(), event_type, wait),
+        StateType::And => options_waiting(state, run.and_state.as_deref(), event_type, wait),
         StateType::Negation => {
             if let Some(info) = state
                 .negation_info
@@ -1932,7 +1932,7 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
             if mode == EmissionMode::Subsets {
                 kc.needs_zdd = true;
             }
-            run.kleene_capture = Some(kc);
+            run.kleene_capture = Some(Box::new(kc));
         }
         if let Some(ref mut kc) = run.kleene_capture {
             if kc.next_var >= limits.max_events {
@@ -2033,7 +2033,7 @@ pub(crate) fn offer_to_and(
     let mut and_state = run
         .and_state
         .take()
-        .unwrap_or_else(|| AndState::after(run.latest_event_time));
+        .unwrap_or_else(|| Box::new(AndState::after(run.latest_event_time)));
 
     let mut taken = false;
     let mut waits = false;

@@ -1763,6 +1763,16 @@ An operation has a value or none. An expression without a value makes a
   follow the wall clock, which goes on while a program is stopped: a
   restore can give other matches there.
 
+### Changed (breaking): a step's condition reads the earlier events in place
+
+A condition that computes on an earlier event (`v > a.v + 1000`, a function,
+a method) reads it where the waiting run holds it: what it costs depends on
+the fields it reads, not on what else the event holds.
+
+A user of `varpulis-runtime` changes this: `SequenceContext` takes a
+lifetime, `SequenceContext<'static>` for one that holds its events itself,
+and its `captured` is a `Cow` of a map of `SharedEvent`.
+
 ### Changed (breaking): a restored program goes on as the one that never stopped
 
 In event time, a program restored from a snapshot gives what the program
@@ -2154,7 +2164,12 @@ the snapshot. This holds for the snapshots this version writes.
   (10,000 for each key). There, the runs that wait past the latest time read
   make room for the new ones, half of them at a time, the earliest deadlines
   first, so no start is refused for them. With `partition by`, a pattern
-  keeps at most as many of those in all. A restored snapshot keeps them.
+  keeps at most as many of those in all. A restored snapshot keeps them, and
+  the first event after a restart ends those that are over by then.
+- The runs that wait past the latest time read do not count towards the 8
+  that put the index on, nor the 4 under which it goes off. Near those two
+  numbers, a budget that cuts an event's work can cut it at another
+  condition than it did.
 - A step fed through a count or session window whose events go on goes by the
   latest time among the events that reach it: nothing bounds how far behind
   their sources those are dated. A snapshot keeps that time
@@ -2166,6 +2181,9 @@ the snapshot. This holds for the snapshots this version writes.
 - `SaseEngine` alone (`varpulis-sase`) goes by its own clock here too. A host
   that knows the clock of each type calls `follow_step_clocks`, then gives
   them with each event (`process_shared_by`).
+- A `Run` (`varpulis-sase`) keeps no room for what its pattern does not use:
+  `and_state` is an `Option<Box<AndState>>` and `kleene_capture` an
+  `Option<Box<KleeneCapture>>`.
 
 ### Fixed: a snapshot of v0.11.0 restores the runs of its patterns
 

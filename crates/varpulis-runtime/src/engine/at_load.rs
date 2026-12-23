@@ -107,7 +107,7 @@ fn plain_alias<'a>(source: &'a StreamSource, ops: &[StreamOp]) -> Option<&'a str
 /// What the expressions of a stream are evaluated in, once it is resolved.
 /// A function they call, and the text of an `.alert()`, read the alias of its
 /// source.
-pub(super) fn context(source: &StreamSource, ops: &[StreamOp]) -> SequenceContext {
+pub(super) fn context(source: &StreamSource, ops: &[StreamOp]) -> SequenceContext<'static> {
     let written = |alias: &str| SequenceContext {
         source: Some(alias.into()),
         ..SequenceContext::default()
