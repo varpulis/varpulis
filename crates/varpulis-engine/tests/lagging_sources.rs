@@ -345,6 +345,10 @@ fn each_form_of_a_rule_gives_the_same_whatever_its_later_logs_lag() {
 /// Handling": the second log is read behind the first.
 #[test]
 fn the_forms_where_a_lag_changes_what_is_found() {
+    /// The type, the second and the key of each event, as they are read.
+    type Read = &'static [(&'static str, i64, i64)];
+    type Found = &'static [&'static str];
+
     let pattern = |steps: &str, emit: &str| {
         format!("pattern P = {steps} within 60s\n\nstream Out = P\n    .emit({emit})\n")
     };
@@ -352,9 +356,9 @@ fn the_forms_where_a_lag_changes_what_is_found() {
         "A as a -> all B.increasing(n) as b -> C as c",
         "a: a.n, b: count(b), c: c.n",
     );
-    // The program, its events as they are read (the type, the second and the
-    // key), what they give, and what they give in time order.
-    let rows: [(String, &[(&str, i64, i64)], &[&str], &[&str]); 7] = [
+    // The program, its events, what they give, and what they give in time
+    // order.
+    let rows: [(String, Read, Found, Found); 7] = [
         (
             pattern(
                 "A as a -> NOT B where k == a.k -> C where k == a.k as c",

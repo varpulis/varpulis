@@ -50,10 +50,36 @@ const UNFILED: usize = usize::MAX;
 struct Kept {
     run: Run,
     key: Option<PartitionKey>,
-    /// Where it is in [`KeptRuns::order`], with its end.
-    bucket: u64,
+    /// Where it is in [`KeptRuns::order`].
+    place: Place,
     end: DateTime<Utc>,
     filed: bool,
+}
+
+/// The hash of what finds a run, then its end: one number, which a walk down
+/// a tree of them compares at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Place(u128);
+
+impl Place {
+    /// An instant no count of nanoseconds holds is placed at the nearest one
+    /// that has one.
+    fn new(bucket: u64, at: DateTime<Utc>) -> Self {
+        let nanos = at.timestamp_nanos_opt().unwrap_or_else(|| {
+            if at < DateTime::UNIX_EPOCH {
+                i64::MIN
+            } else {
+                i64::MAX
+            }
+        });
+        // In the order of the instants, before 1970 too.
+        let nanos = nanos.cast_unsigned() ^ (1 << 63);
+        Self(u128::from(bucket) << 64 | u128::from(nanos))
+    }
+
+    const fn bucket(self) -> u64 {
+        (self.0 >> 64) as u64
+    }
 }
 
 /// A kept run a late event may be for ([`KeptRuns::wake`]).
@@ -76,7 +102,7 @@ pub(crate) struct KeptRuns {
     /// How many of them are not filed by the values they compare with.
     unfiled: usize,
     /// Each run under the hash of what finds it, then by its end.
-    order: BTreeSet<(u64, DateTime<Utc>, Slot)>,
+    order: BTreeSet<(Place, Slot)>,
     /// The members of each `or` family.
     families: BTreeSet<(u64, Slot)>,
     /// No kept run ends after it.
@@ -134,7 +160,8 @@ impl KeptRuns {
             self.slots.push(None);
             Slot::try_from(self.slots.len() - 1).expect("more than u32::MAX kept runs")
         });
-        self.order.insert((bucket, end, slot));
+        let place = Place::new(bucket, end);
+        self.order.insert((place, slot));
         for member in &run.or_families {
             self.families.insert((member.family, slot));
         }
@@ -144,7 +171,7 @@ impl KeptRuns {
         self.slots[slot as usize] = Some(Kept {
             run,
             key,
-            bucket,
+            place,
             end,
             filed: filed.is_some(),
         });
@@ -156,6 +183,15 @@ impl KeptRuns {
         let lookup = self.lookups.as_ref()?[run.current_state].as_ref()?;
         let mut hasher = start_of_bucket(key, run.current_state);
         lookup.hash_run(run, &mut hasher).then(|| hasher.finish())
+    }
+
+    /// The runs under the hash `bucket` that do not end before `at`, the
+    /// first to end first.
+    fn in_bucket(&self, bucket: u64, at: DateTime<Utc>) -> impl Iterator<Item = Slot> + '_ {
+        self.order
+            .range((Place::new(bucket, at), 0)..)
+            .take_while(move |(place, _)| place.bucket() == bucket)
+            .map(|&(_, slot)| slot)
     }
 
     fn kept(&self, slot: Slot) -> &Kept {
@@ -177,7 +213,7 @@ impl KeptRuns {
         let kept = self.slots[slot as usize]
             .take()
             .expect("a kept run's slot is empty");
-        let found = self.order.remove(&(kept.bucket, kept.end, slot));
+        let found = self.order.remove(&(kept.place, slot));
         debug_assert!(found, "a kept run is where it was filed");
         for member in &kept.run.or_families {
             self.families.remove(&(member.family, slot));
@@ -239,19 +275,17 @@ impl KeptRuns {
             let mut hasher = start_of_bucket(key, state);
             match lookup.hash_event(event, &mut hasher) {
                 Equal::Hashed => {
-                    let bucket = hasher.finish();
-                    self.order
-                        .range((bucket, at, 0)..)
-                        .take_while(|(found, ..)| *found == bucket)
-                        .for_each(|&(.., slot)| finds(state, slot));
+                    self.in_bucket(hasher.finish(), at)
+                        .for_each(|slot| finds(state, slot));
                 }
                 Equal::ToNone => {}
                 // Each of them reads a comparison that has no value.
                 Equal::NoValue => self
                     .order
                     .iter()
-                    .filter(|(_, end, _)| *end >= at)
-                    .for_each(|&(.., slot)| finds(state, slot)),
+                    .map(|&(_, slot)| slot)
+                    .filter(|&slot| self.kept(slot).end >= at)
+                    .for_each(|slot| finds(state, slot)),
             }
         }
         for slot in gone {
@@ -274,10 +308,7 @@ impl KeptRuns {
         }
         let bucket = start_of_bucket(key, UNFILED).finish();
         let slots: Vec<Slot> = self
-            .order
-            .range((bucket, at, 0)..)
-            .take_while(|(found, ..)| *found == bucket)
-            .map(|&(.., slot)| slot)
+            .in_bucket(bucket, at)
             .filter(|&slot| !self.kept(slot).filed && self.kept(slot).key.as_ref() == key)
             .collect();
         let runs = slots.into_iter().map(|slot| self.remove(slot));
