@@ -107,6 +107,38 @@ stream Status = left_join(Paid, Shipment)
     );
 }
 
+/// A source with no operator gives a join the events its stream reads, as
+/// they come: at any place in the program, `stream Sb = B` changes nothing of
+/// what the join gives, nor of when it comes to a join that reads it beside
+/// another reader of `B`.
+#[test]
+fn a_source_with_no_operator_is_read_the_same_wherever_it_is_declared() {
+    let around = [
+        "stream J = join(A, Sb).on(A.k == Sb.k).window(10s).emit(k: A.k, b: Sb.v)\n",
+        "stream Fb = B.where(v > 0)\n",
+        "stream K = left_join(Fb, J).on(Fb.k == J.k).window(10s).emit(k: Fb.k, j: J.b)\n",
+    ];
+    let lines = "@0s A { k: 1 }\n@1s B { k: 1, v: 5 }\n@2s B { k: 2, v: 6 }\n@3s A { k: 2 }";
+    for place in 0..=around.len() {
+        let mut program = around.to_vec();
+        program.insert(place, "stream Sb = B\n");
+        let vpl = program.concat();
+        let (out, losses) = run(&vpl, lines);
+        assert_eq!(
+            out,
+            [
+                "J @1 b=5 k=1",
+                "K @1 j=5 k=1",
+                "K @2 k=2",
+                "J @3 b=6 k=2",
+                "K @3 j=6 k=2",
+            ],
+            "{vpl}"
+        );
+        assert_eq!(losses, "values_left_out 1", "{vpl}");
+    }
+}
+
 /// `Source.timestamp` is the time of the event the source gave, in the
 /// join's `.where()`, `.select()` and `.emit()`: under the source's name and
 /// under the type its stream reads. A side with no event has none, and `is

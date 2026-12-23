@@ -2530,6 +2530,19 @@ fn a_join_is_keyed_as_the_engine_reads_it_or_refused() {
                 .to_string(),
             "`A` and `Order` both read `Order` events",
         ),
+        // Declared below the join, both of them or one.
+        (
+            "stream J = join(A, B)\n    .on(A.id == B.id)\n    .window(1m)\n\
+             stream A = Order\nstream B = Order\n"
+                .to_string(),
+            "`A` and `B` both read `Order` events with no operator",
+        ),
+        (
+            "stream J = join(Order, A)\n    .on(A.id == Order.id)\n    .window(1m)\n\
+             stream A = Order\n"
+                .to_string(),
+            "`Order` and `A` both read `Order` events",
+        ),
         // Two sources read `Order`: which one `Order.id` keys is not said.
         (
             "stream A = Order.where(x > 0)\nstream B = Order.where(x < 0)\nstream J = join(A, B)\n    \
@@ -2839,6 +2852,7 @@ fn a_key_its_source_does_not_declare_gets_a_warning() {
     assert_eq!(warned(&join("", "Order", "Order.idd")), expected);
     assert_eq!(warned(&join(big, "Big", "Big.idd")), expected);
     assert_eq!(warned(&join(big, "Big", "Order.idd")), expected);
+    assert_eq!(warned(&(join("", "Big", "Big.idd") + big)), expected);
     for known in [
         join("", "Order", "Order.id"),
         join("", "Order", "Order.timestamp"),

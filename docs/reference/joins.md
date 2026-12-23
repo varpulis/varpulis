@@ -67,9 +67,9 @@ stream Settled = join(Order, Payments)
 - **`Order.timestamp`** is the time of the order's event, in epoch
   milliseconds, as `alias.timestamp` is in a sequence
   ([The Times of a Match](#the-times-of-a-match)), and `Order.event_type` its
-  type: the name of the source. A stream with no operator that is declared
-  above the join, `stream Paid = Payment`, gives the events it reads as they
-  are, and `Paid.event_type` is `Payment`.
+  type: the name of the source. A stream with no operator,
+  `stream Paid = Payment`, gives the events it reads as they are, and
+  `Paid.event_type` is `Payment`.
 
 When an event comes, it is matched with the event of each other source that
 has the same key value and that the join took last, among those the join

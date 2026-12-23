@@ -596,6 +596,19 @@ A `let` whose value is an expression of the constants before it loads next to a
   when it arrives, the shipment of an order nobody has paid included. An
   inner join takes any number of sources.
 
+### Changed (breaking): a join reads a source with no operator by its type
+
+- A stream with no operator, `stream Paid = Payment`, gives a join the events
+  it reads as they come, whether it is declared above the join or below it:
+  moving it in the program changes neither the results nor their order.
+  `Paid.event_type` is `Payment` in both places.
+- Two sources that read one event type with no operator, `join(Payment,
+  Paid)`, are refused at load (E016) wherever they are declared. To correlate
+  two events of one type, write a sequence:
+  `Payment as a -> Payment as b .where(a.id == b.id).within(10m)`.
+- A key in an `.on()` that the declared type of its source does not have gets
+  its warning (W035) wherever that source is declared.
+
 ### Changed (breaking): `alias.field` reads the field of `alias` alone
 
 - `Payment.paid` no longer reads a field named `Payment_paid` that an event
