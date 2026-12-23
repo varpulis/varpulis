@@ -1,0 +1,422 @@
+//! What a constant holds.
+//!
+//! The value of a top-level `let` or `const` is known when the program is read
+//! if its expression is made of literals, of other constants and of operators:
+//! `2 * 5s`, `PORTS[0]`, `if STRICT then 5 else 50`. The parser puts it in the
+//! place of the name, and the checker tells such a constant from one whose
+//! value is computed (`let SITE = upper("eu")`), which nothing reads. Both ask
+//! [`literal`], once the values of the other constants are in the expression.
+//!
+//! The value is the one that the evaluator gives the expression on an event:
+//! the arithmetic is [`crate::arith`], an equality is [`Value::vpl_eq`], and
+//! the comparisons, the tests, the indexes, the slices and the ranges follow
+//! its rules. A test of `varpulis-engine` gives each operator the same operands
+//! both ways, in a constant and in the fields of an event.
+
+use std::borrow::Cow;
+
+use crate::ast::{Arg, BinOp, Expr, UnaryOp};
+use crate::value::FxIndexMap;
+use crate::{arith, Value};
+
+/// The most values that the constants of a program may take from each other,
+/// and that the ranges computed for them may count, together. One constant may
+/// hold two copies of another: `let b = [a, a]`, `let c = [b, b]` doubles at
+/// each line.
+pub const MOST_VALUES: usize = 1_000_000;
+
+/// How large a literal is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Size {
+    /// How deep it nests: 1 for `5`, 2 for `[5]`.
+    pub depth: usize,
+    /// How many values it holds, itself included. A text counts one more for
+    /// each 64 bytes.
+    pub values: usize,
+}
+
+/// The size of `e` when it is a literal as it is written: a number, a text, a
+/// range of numbers, a list or a map of literals. `None` for anything else.
+pub fn size(e: &Expr) -> Option<Size> {
+    let one = |values| Size { depth: 1, values };
+    let all = |items: &mut dyn Iterator<Item = &Expr>| {
+        let mut whole = Size {
+            depth: 0,
+            values: 1,
+        };
+        for item in items {
+            let item = size(item)?;
+            whole.depth = whole.depth.max(item.depth);
+            whole.values = whole.values.saturating_add(item.values);
+        }
+        whole.depth += 1;
+        Some(whole)
+    };
+    match e {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_) => Some(one(1)),
+        Expr::Str(text) => Some(one(1 + text.len() / 64)),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } if matches!(**expr, Expr::Int(_) | Expr::Float(_)) => Some(Size {
+            depth: 2,
+            values: 2,
+        }),
+        // Its bounds alone, however long the list is.
+        Expr::Range { start, end, .. } if is_number(start) && is_number(end) => {
+            all(&mut [&**start, &**end].into_iter())
+        }
+        Expr::Array(items) => all(&mut items.iter()),
+        Expr::Map(entries) => all(&mut entries.iter().map(|(_, value)| value)),
+        _ => None,
+    }
+}
+
+/// Whether `e` is a number: `5`, `-5`.
+fn is_number(e: &Expr) -> bool {
+    match e {
+        Expr::Int(_) | Expr::Float(_) => true,
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => matches!(**expr, Expr::Int(_) | Expr::Float(_)),
+        _ => false,
+    }
+}
+
+/// Why an expression stands for no literal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NoLiteral<'e> {
+    /// This part of it, or the whole, has no value on any event:
+    /// `[1, 2][5]`, `{a: 1}.b`, `1 < "a"`.
+    WithoutValue(&'e Expr),
+    /// This part of it is a name, a call or a lambda.
+    Computed(&'e Expr),
+    /// Its ranges count more values than there is room for.
+    TooLarge,
+}
+
+/// The literal that `e` stands for: `e` itself, or the value of an expression
+/// of literals. The values of the ranges computed on the way are taken from
+/// `room`, [`MOST_VALUES`] for a program.
+pub fn literal<'e>(e: &'e Expr, room: &mut usize) -> Result<Cow<'e, Expr>, NoLiteral<'e>> {
+    if size(e).is_some() {
+        return Ok(Cow::Borrowed(e));
+    }
+    value(e, room).map(Cow::Owned)
+}
+
+/// The value of `e` as a literal without a range: `[1, 2]` for `1..3`.
+pub fn value<'e>(e: &'e Expr, room: &mut usize) -> Result<Expr, NoLiteral<'e>> {
+    let mut reading = Reading { room, lost: None };
+    let value = reading.value(e)?;
+    match reading.lost {
+        Some(entry) => Err(NoLiteral::WithoutValue(entry)),
+        None => Ok(written(value)),
+    }
+}
+
+/// Whether the literal `e` holds a range, of which [`value`] makes a list.
+pub fn has_a_range(e: &Expr) -> bool {
+    let mut found = matches!(e, Expr::Range { .. });
+    e.each_child(&mut |child| found |= has_a_range(child));
+    found
+}
+
+/// The names that `e` reads, but for the parameters of its lambdas, the names
+/// that its blocks declare and the functions it calls.
+pub fn names(e: &Expr) -> Vec<&str> {
+    fn read<'e>(e: &'e Expr, bound: &mut Vec<&'e str>, names: &mut Vec<&'e str>) {
+        let outer = bound.len();
+        match e {
+            Expr::Ident(name) => {
+                if !bound.contains(&name.as_str()) {
+                    names.push(name);
+                }
+            }
+            Expr::Lambda { params, body } => {
+                bound.extend(params.iter().map(String::as_str));
+                read(body, bound, names);
+            }
+            // Each name from its `let` on.
+            Expr::Block { stmts, result } => {
+                for (name, _, value, _) in stmts {
+                    read(value, bound, names);
+                    bound.push(name);
+                }
+                read(result, bound, names);
+            }
+            Expr::Call { func, args } => {
+                if !matches!(**func, Expr::Ident(_)) {
+                    read(func, bound, names);
+                }
+                for Arg::Positional(arg) | Arg::Named(_, arg) in args {
+                    read(arg, bound, names);
+                }
+            }
+            e => e.each_child(&mut |child| read(child, bound, names)),
+        }
+        bound.truncate(outer);
+    }
+    let mut names = Vec::new();
+    read(e, &mut Vec::new(), &mut names);
+    names
+}
+
+/// The literal that a program writes for `value`.
+fn written(value: Value) -> Expr {
+    match value {
+        Value::Null => Expr::Null,
+        Value::Bool(b) => Expr::Bool(b),
+        Value::Int(n) => Expr::Int(n),
+        Value::Float(f) => Expr::Float(f),
+        Value::Str(text) => Expr::Str(text.into()),
+        Value::Duration(ns) => Expr::Duration(ns),
+        Value::Timestamp(ns) => Expr::Timestamp(ns),
+        Value::Array(items) => Expr::Array(items.into_iter().map(written).collect()),
+        Value::Map(entries) => Expr::Map(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), written(value)))
+                .collect(),
+        ),
+    }
+}
+
+/// An expression being computed.
+struct Reading<'r, 'e> {
+    /// How many more values its ranges may count.
+    room: &'r mut usize,
+    /// The value of a key that has none: the map is without the key.
+    lost: Option<&'e Expr>,
+}
+
+impl<'e> Reading<'_, 'e> {
+    /// The value of `e`.
+    fn value(&mut self, e: &'e Expr) -> Result<Value, NoLiteral<'e>> {
+        let without = NoLiteral::WithoutValue(e);
+        match e {
+            Expr::Null => Ok(Value::Null),
+            Expr::Bool(b) => Ok(Value::Bool(*b)),
+            Expr::Int(n) => Ok(Value::Int(*n)),
+            Expr::Float(f) => Ok(Value::Float(*f)),
+            Expr::Str(text) => Ok(Value::Str(text.as_str().into())),
+            Expr::Duration(ns) => Ok(Value::Duration(*ns)),
+            Expr::Timestamp(ns) => Ok(Value::Timestamp(*ns)),
+            Expr::Array(items) => {
+                let items = items.iter().map(|item| self.value(item));
+                Ok(Value::array(items.collect::<Result<_, _>>()?))
+            }
+            Expr::Map(entries) => {
+                let mut map = FxIndexMap::default();
+                for (key, value) in entries {
+                    match self.perhaps(value)? {
+                        Some(value) => {
+                            map.insert(key.as_str().into(), value);
+                        }
+                        None => self.lost = Some(value),
+                    }
+                }
+                Ok(Value::map(map))
+            }
+            Expr::Binary { op, left, right } => match op {
+                // A side that is neither true nor false counts as false, and
+                // the first that decides is the last read.
+                BinOp::And => Ok(Value::Bool(self.holds(left)? && self.holds(right)?)),
+                BinOp::Or => Ok(Value::Bool(self.holds(left)? || self.holds(right)?)),
+                BinOp::Xor => Ok(Value::Bool(self.holds(left)? ^ self.holds(right)?)),
+                BinOp::Is => match **right {
+                    Expr::Null => {
+                        let left = self.perhaps(left)?;
+                        Ok(Value::Bool(matches!(left, None | Some(Value::Null))))
+                    }
+                    _ => Err(without),
+                },
+                op => {
+                    let (left, right) = (self.value(left)?, self.value(right)?);
+                    binary(*op, &left, &right).ok_or(without)
+                }
+            },
+            Expr::Unary { op, expr } => match op {
+                UnaryOp::Not => match self.perhaps(expr)? {
+                    Some(Value::Bool(b)) => Ok(Value::Bool(!b)),
+                    None | Some(Value::Null) => Ok(Value::Bool(true)),
+                    Some(_) => Err(without),
+                },
+                UnaryOp::Neg => arith::negate(&self.value(expr)?).ok_or(without),
+                UnaryOp::BitNot => arith::bit_not(&self.value(expr)?).ok_or(without),
+            },
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => match self.value(cond)?.as_bool() {
+                Some(true) => self.value(then_branch),
+                Some(false) => self.value(else_branch),
+                None => Err(without),
+            },
+            Expr::Coalesce { expr, default } => match self.perhaps(expr)? {
+                None | Some(Value::Null) => self.value(default),
+                Some(value) => Ok(value),
+            },
+            Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
+                match self.value(expr)? {
+                    Value::Map(entries) => entries.get(member.as_str()).cloned(),
+                    _ => None,
+                }
+                .ok_or(without)
+            }
+            Expr::Index { expr, index } => {
+                let (of, index) = (self.value(expr)?, self.value(index)?);
+                element(&of, &index).ok_or(without)
+            }
+            Expr::Slice { expr, start, end } => {
+                let of = self.value(expr)?;
+                let mut bound = |bound: &'e Option<Box<Expr>>| match bound {
+                    Some(bound) => self.value(bound)?.as_int().map(Some).ok_or(without),
+                    None => Ok(None),
+                };
+                let (start, end) = (bound(start)?, bound(end)?);
+                slice(&of, start, end).ok_or(without)
+            }
+            Expr::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let (start, end) = (self.value(start)?.as_int(), self.value(end)?.as_int());
+                let (Some(start), Some(end)) = (start, end) else {
+                    return Err(without);
+                };
+                let end = i128::from(end) + i128::from(*inclusive);
+                let count = usize::try_from((end - i128::from(start)).max(0)).ok();
+                let room = count.and_then(|count| self.room.checked_sub(count));
+                *self.room = room.ok_or(NoLiteral::TooLarge)?;
+                // The end, one past the last, may be past the integers.
+                let items = (i128::from(start)..end).filter_map(|n| i64::try_from(n).ok());
+                Ok(Value::array(items.map(Value::Int).collect()))
+            }
+            Expr::Ident(_) | Expr::Call { .. } | Expr::Lambda { .. } | Expr::Block { .. } => {
+                Err(NoLiteral::Computed(e))
+            }
+        }
+    }
+
+    /// The value of `e`, or `None` where it has none and what reads it goes on
+    /// without.
+    fn perhaps(&mut self, e: &'e Expr) -> Result<Option<Value>, NoLiteral<'e>> {
+        match self.value(e) {
+            Ok(value) => Ok(Some(value)),
+            Err(NoLiteral::WithoutValue(_)) => Ok(None),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Whether `e`, a side of an `and`, an `or` or a `xor`, holds.
+    fn holds(&mut self, e: &'e Expr) -> Result<bool, NoLiteral<'e>> {
+        let value = self.perhaps(e)?;
+        Ok(value.and_then(|value| value.as_bool()).unwrap_or(false))
+    }
+}
+
+/// `left op right`, for an operator that takes two values.
+fn binary(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
+    let holds = match op {
+        BinOp::Eq => left.vpl_eq(right),
+        BinOp::NotEq => !left.vpl_eq(right),
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            let order = order(left, right)?;
+            match op {
+                BinOp::Lt => order.is_lt(),
+                BinOp::Le => order.is_le(),
+                BinOp::Gt => order.is_gt(),
+                _ => order.is_ge(),
+            }
+        }
+        BinOp::In => is_in(left, right)?,
+        BinOp::NotIn => !is_in(left, right)?,
+        _ => return arith::binary(op, left, right),
+    };
+    Some(Value::Bool(holds))
+}
+
+/// How two values of one kind are ordered: two numbers, two texts, two
+/// durations or two times.
+fn order(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
+    match (left, right) {
+        (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+        (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
+            left.as_float()?.partial_cmp(&right.as_float()?)
+        }
+        (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
+        (Value::Duration(a), Value::Duration(b)) => Some(a.cmp(b)),
+        (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(b)),
+        _ => None,
+    }
+}
+
+/// Whether `value` is in `whole`: an element of a list, a key of a map, a part
+/// of a text.
+fn is_in(value: &Value, whole: &Value) -> Option<bool> {
+    match (value, whole) {
+        (value, Value::Array(items)) => Some(items.iter().any(|item| item.vpl_eq(value))),
+        (Value::Str(key), Value::Map(entries)) => Some(entries.contains_key(&**key)),
+        (Value::Str(part), Value::Str(text)) => Some(text.contains(&**part)),
+        _ => None,
+    }
+}
+
+/// `of[index]`: an element of a list, a character of a text, the value of a
+/// key.
+fn element(of: &Value, index: &Value) -> Option<Value> {
+    // From the start for 0 and up, from the end below 0.
+    let position = |len: usize| {
+        let (at, len) = (index.as_exact_int()?, i64::try_from(len).ok()?);
+        let at = if at < 0 { at.checked_add(len)? } else { at };
+        usize::try_from(at).ok()
+    };
+    match of {
+        Value::Array(items) => items.get(position(items.len())?).cloned(),
+        Value::Map(entries) => entries.get(index.as_str()?).cloned(),
+        Value::Str(text) => {
+            let character = text.chars().nth(position(text.chars().count())?)?;
+            Some(Value::Str(character.to_string().into()))
+        }
+        _ => None,
+    }
+}
+
+/// `of[start:end]`: elements of a list, characters of a text. A bound below 0
+/// counts from the end, and one past either end stops there.
+fn slice(of: &Value, start: Option<i64>, end: Option<i64>) -> Option<Value> {
+    let bounds = |len: usize| {
+        let last = i64::try_from(len).unwrap_or(i64::MAX);
+        let at = |bound: i64| {
+            let from_start = if bound < 0 {
+                bound.saturating_add(last)
+            } else {
+                bound
+            };
+            usize::try_from(from_start.clamp(0, last)).unwrap_or(len)
+        };
+        let start = start.map_or(0, at);
+        (start, end.map_or(len, at).max(start))
+    };
+    match of {
+        Value::Array(items) => {
+            let (start, end) = bounds(items.len());
+            Some(Value::array(items[start..end].to_vec()))
+        }
+        Value::Str(text) => {
+            let (start, end) = bounds(text.chars().count());
+            let piece: String = text.chars().skip(start).take(end - start).collect();
+            Some(Value::Str(piece.into()))
+        }
+        _ => None,
+    }
+}

@@ -14,7 +14,7 @@ use std::rc::Rc;
 use super::args::{self, NotADuration};
 use super::builtins::{AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS};
 use super::session_reads::{Closure, Compiled};
-use super::{Diagnostic, RelatedSpan, Severity, Validator};
+use super::{constants, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     AggItem, Arg, EmissionMode, Expr, SasePatternExpr, SasePatternItem, SelectionMode, Stmt,
     StreamOp, StreamSource, WindowArgs,
@@ -70,6 +70,7 @@ fn refuse_unless_duration(
 ) -> Option<u64> {
     let why = match args::duration_ns(expr) {
         Ok(ns) => return Some(ns),
+        Err(NotADuration::Name(name)) if constants::is_read(v, &name, span) => return None,
         Err(why) => why,
     };
     let what = written.replace("{}", "...");
@@ -83,16 +84,11 @@ fn refuse_unless_duration(
                      `const {name} = ...`"
                 ),
             ),
-            // The parser put the value of a constant that holds a literal,
-            // or arithmetic on literals, in place of its name.
+            // The parser puts the value of a constant in the place of its name,
+            // but where something closer has that name.
             Some(false) => (
-                format!(
-                    "`{written}`: the value of `{name}` is not one the engine can read at load"
-                ),
-                format!(
-                    "`{what}` takes {accepts}; a constant read here holds one of these, not a \
-                     call, a `var` or a duration below zero"
-                ),
+                format!("`{written}`: `{name}` is not the constant of that name there"),
+                format!("rename one of the two; `{what}` takes {accepts}"),
             ),
             None => (
                 format!("`{written}`: `{name}` is not a constant: a field has a value per event"),

@@ -4,18 +4,20 @@
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
+use super::suggest::did_you_mean;
 use super::{Severity, Validator};
 use crate::ast::{Program, Stmt};
 use crate::floats::{Floats, MOST_INHERITED};
+use crate::span::Span;
 use crate::types::Type;
 
 /// The most events that one extends, one above the other: a field is looked
 /// for in each.
 pub(crate) const MOST_EXTENDED: usize = 32;
 
-/// An event that extends more than [`MOST_EXTENDED`], or itself, or events
-/// that have too many fields from others.
-const EXTENDS_WITHOUT_END: &str = "E021";
+/// An event that extends no event, or more than [`MOST_EXTENDED`], or itself,
+/// or events that have too many fields from others.
+const EXTENDS: &str = "E021";
 
 /// The event types a program declares.
 #[derive(Debug, Default)]
@@ -130,18 +132,24 @@ impl Declared {
     }
 }
 
-/// E021 on an event that extends more events than the engine looks through:
-/// one that extends itself, by way of others or not, extends them again
-/// without end. And on the event with which those of the program have more
-/// than [`MOST_INHERITED`] fields from the ones above them.
+/// E021 on an event that extends a name that no `event` declares, that of a
+/// `type` included: it has no field of it. And on one that extends more events
+/// than the engine looks through: one that extends itself, by way of others or
+/// not, extends them again without end. And on the event with which those of
+/// the program have more than [`MOST_INHERITED`] fields from the ones above
+/// them.
 pub(super) fn check_extends(v: &mut Validator, program: &Program) {
     let declared = Rc::clone(&v.declared);
     let above = |e: &&Event| declared.get(e.extends.as_deref()?);
     let mut inherited = 0;
     for stmt in &program.statements {
-        let Stmt::EventDecl { name, .. } = &stmt.node else {
+        let Stmt::EventDecl { name, extends, .. } = &stmt.node else {
             continue;
         };
+        if let Some(parent) = extends.as_deref().filter(|name| !declared.contains(name)) {
+            extends_no_event(v, name, parent, stmt.span);
+            continue;
+        }
         let lineage = std::iter::successors(declared.get(name), above).skip(1);
         let fields: Vec<_> = lineage
             .take(MOST_EXTENDED + 1)
@@ -171,9 +179,27 @@ pub(super) fn check_extends(v: &mut Validator, program: &Program) {
         } else {
             continue;
         };
-        let (error, code) = (Severity::Error, EXTENDS_WITHOUT_END);
-        v.emit_with_hint(error, stmt.span, code, what, instead);
+        v.emit_with_hint(Severity::Error, stmt.span, EXTENDS, what, instead);
     }
+}
+
+/// E021 on the event `name`, which extends `parent`, the name of no event.
+fn extends_no_event(v: &mut Validator, name: &str, parent: &str, span: Span) {
+    let (what, instead) = if v.symbols.types.contains_key(parent) {
+        (
+            format!("event '{name}' extends `{parent}`, a `type`, and has no field of it"),
+            format!("declare it `event {parent}:`, or write its fields in '{name}'"),
+        )
+    } else {
+        let mut events: Vec<&str> = v.symbols.events.keys().map(String::as_str).collect();
+        events.sort_unstable();
+        let near = did_you_mean(parent, &events);
+        (
+            format!("event '{name}' extends `{parent}`, which no `event` declares"),
+            format!("declare `event {parent}:`, or take the `extends` out{near}"),
+        )
+    };
+    v.emit_with_hint(Severity::Error, span, EXTENDS, what, instead);
 }
 
 /// A set of declared event types, a bit for each by its place. The merges

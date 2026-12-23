@@ -57,6 +57,8 @@
 
 pub mod arith;
 pub mod ast;
+#[doc(hidden)]
+pub mod constant;
 pub mod decode;
 pub mod event;
 pub mod event_time;

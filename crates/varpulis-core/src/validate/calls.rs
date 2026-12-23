@@ -105,9 +105,6 @@ pub(super) struct At<'a, 'p> {
     /// An operand of an operation already looked at whole
     /// ([`Check::read_two_ways`]).
     operand: bool,
-    /// The grammar reads no list there, and no `if`: the `where` of a source
-    /// and that of a `->`.
-    pub(super) narrow: bool,
     /// The constants of the program decide a condition of the statement
     /// ([`super::kinds::decided`]).
     decided: bool,
@@ -182,7 +179,6 @@ impl<'a, 'p> At<'a, 'p> {
             aggregated: false,
             counted: false,
             operand: false,
-            narrow: false,
             decided: false,
             unheard: None,
         }
@@ -199,14 +195,6 @@ impl<'a, 'p> At<'a, 'p> {
     pub(super) fn unheard(self, emitting: &'a BTreeMap<&'a str, &'a str>) -> Self {
         Self {
             unheard: Some(emitting),
-            ..self
-        }
-    }
-
-    /// The same place, where the grammar reads no list and no `if`.
-    pub(super) fn narrow(self) -> Self {
-        Self {
-            narrow: true,
             ..self
         }
     }
@@ -795,12 +783,16 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 })
             }
             Expr::If {
-                then_branch,
-                else_branch,
+                then_branch: one,
+                else_branch: other,
                 ..
+            }
+            | Expr::Coalesce {
+                expr: one,
+                default: other,
             } => {
-                self.never_a_list(then_branch, over)?;
-                self.never_a_list(else_branch, over)?;
+                self.never_a_list(one, over)?;
+                self.never_a_list(other, over)?;
                 no_list()
             }
             Expr::Call { func, args } => {
@@ -826,7 +818,6 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             | Expr::Range { .. }
             | Expr::Slice { .. }
             | Expr::Index { .. }
-            | Expr::Coalesce { .. }
             | Expr::Block { .. } => None,
         }
     }

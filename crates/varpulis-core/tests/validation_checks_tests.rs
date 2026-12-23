@@ -1655,13 +1655,15 @@ fn valid_mqtt_connector_with_required_params() {
 // E061: A parameter that holds nothing the load can read
 // =============================================================================
 
-/// The constants the parameters of these programs name. Those from `N` on
-/// have a literal a parameter reads.
+/// The constants the parameters of these programs name. Those from `JOINED` on
+/// have a value a parameter holds.
 const CONSTANTS: &str = "\
 const NOPE = null
 const AT = @2026-12-01T09:00:00Z
 const HOLES = [1, null]
+const PORTS = 1..1024
 const SITE = upper(\"eu\")
+var last = \"eu\"
 const JOINED = \"in.\" + \"eu\"
 const N = 3
 const WAIT = 5s
@@ -1703,14 +1705,20 @@ topic | "x-" + PAIR | `topic: "x-" + ["a", 1]`: `+` joins strings, and `["a", 1]
 topic | NOPE | `topic: NOPE`: the constant `NOPE` is not a literal a parameter can hold
 topic | AT | `topic: AT`: the constant `AT` is not a literal a parameter can hold
 topic | HOLES | `topic: HOLES`: the constant `HOLES` is not a literal a parameter can hold
-topic | SITE | `topic: SITE`: the constant `SITE` is not a literal a parameter can hold
-topic | "x-" + JOINED | `topic: "x-" + JOINED`: the constant `JOINED` is not a literal a parameter can hold
+topic | PORTS | `topic: PORTS`: the constant `PORTS` is not a literal a parameter can hold
 qos | null | `qos: null`: a parameter cannot hold null
 qos | NOPE | `qos: NOPE`: the constant `NOPE` is not a literal a parameter can hold
 tags | ["a", null] | `tags: ["a", null]`: a parameter cannot hold null
 tags | ["a", AT] | `tags: ["a", AT]`: the constant `AT` is not a literal a parameter can hold
-base | "https://h/" + SITE | `base: "https://h/" + SITE`: the constant `SITE` is not a literal a parameter can hold
+host | last | `host: last`: `last` is a `var`, whose value can change
+tags | ["a", last] | `tags: ["a", last]`: `last` is a `var`, whose value can change
+base | "https://h/" + last | `base: "https://h/" + last`: `last` is a `var`, whose value can change
 "#;
+
+/// Whether `value` is a name that nothing declares, or holds one.
+fn holds_a_free_name(value: &str) -> bool {
+    value.contains("region") || value == "fast"
+}
 
 /// A topic that is the topic of no event, a null, and a constant that is no
 /// literal are refused, whatever the connector's type: once, at the
@@ -1738,8 +1746,36 @@ fn e061_a_parameter_that_holds_nothing_to_read_is_refused_where_it_is() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
+/// A constant whose value is computed is refused where it is declared, once,
+/// and the error says where the parameter reads it.
+#[test]
+fn e055_a_parameter_that_reads_a_computed_constant_is_refused_at_its_declaration() {
+    for (param, value) in [
+        ("topic", "SITE"),
+        ("topic", "\"x-\" + SITE"),
+        ("base", "\"https://h/\" + SITE"),
+        ("tags", "[\"a\", SITE]"),
+    ] {
+        for vpl in with_parameter(param, value) {
+            let program = parse(&vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+            let mut found = validate(&vpl, &program).diagnostics;
+            found.retain(|d| d.severity == Severity::Error);
+            let [error] = &found[..] else {
+                panic!("{vpl}{found:?}");
+            };
+            assert_eq!(error.code, Some("E055"), "{vpl}{found:?}");
+            let at = vpl.find("const SITE").unwrap();
+            assert_eq!(error.span.start, at, "{vpl}{found:?}");
+            let read = vpl.rfind(&format!("{param}: ")).unwrap();
+            assert_eq!(error.related[0].span.start, read, "{vpl}{found:?}");
+        }
+    }
+}
+
 /// What a topic can be raises nothing: a string, a number or a boolean, a
-/// name, strings and names joined, each written there or in a constant.
+/// field of the event, strings and fields joined, each written there or in a
+/// constant. There is no event to read a field of but in a `.to()`: a name that
+/// nothing declares is its own text elsewhere, and is warned about.
 #[test]
 fn a_topic_that_has_a_text_raises_nothing() {
     for value in [
@@ -1749,19 +1785,23 @@ fn a_topic_that_has_a_text_raises_nothing() {
         "true",
         "N",
         "REGION",
+        "JOINED",
         "region",
         "\"in.\" + REGION",
+        "\"in.\" + JOINED + \".x\"",
         "\"in.\" + region + \".x\"",
     ] {
-        for vpl in with_parameter("topic", value) {
+        for (i, vpl) in with_parameter("topic", value).into_iter().enumerate() {
             let found = validate_vpl(&vpl);
-            assert!(found.is_empty(), "{vpl}{found:?}");
+            let expected = usize::from(i < 3 && holds_a_free_name(value));
+            assert_eq!(found.len(), expected, "{vpl}{found:?}");
+            assert_eq!(has_warning(&found, "W082"), expected == 1, "{vpl}{found:?}");
         }
     }
 }
 
 /// Any other parameter may hold a duration, a list or a map, and a name that
-/// is no constant is its own text: none is refused.
+/// is no constant is its own text, which a warning says: none is refused.
 #[test]
 fn a_parameter_that_holds_a_value_is_not_refused() {
     for value in [
@@ -1778,6 +1818,45 @@ fn a_parameter_that_holds_a_value_is_not_refused() {
         for vpl in with_parameter("qos", value) {
             let found = validate_vpl(&vpl);
             assert!(has_no_errors(&found), "{vpl}{found:?}");
+            let said = has_warning(&found, "W082");
+            assert_eq!(said, holds_a_free_name(value), "{vpl}{found:?}");
+        }
+    }
+}
+
+/// The warning on a name that is its own text is at the parameter, and gives
+/// the text between quotes, or the constant it is near to.
+#[test]
+fn w082_a_name_that_is_its_own_text_is_said_with_what_to_write() {
+    for (value, name, hint) in [
+        (
+            "localhost",
+            "localhost",
+            "write it between quotes, `\"localhost\"`",
+        ),
+        (
+            "REGIO",
+            "REGIO",
+            "write it between quotes, `\"REGIO\"`; did you mean 'REGION'?",
+        ),
+        ("[\"a\", low]", "low", "write it between quotes, `\"low\"`"),
+    ] {
+        for vpl in with_parameter("host", value) {
+            let program = parse(&vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+            let found = validate(&vpl, &program).diagnostics;
+            let own: Vec<_> = found.iter().filter(|d| d.code == Some("W082")).collect();
+            let [own] = own[..] else {
+                panic!("{vpl}{found:?}");
+            };
+            assert_eq!(own.span.start, vpl.rfind("host: ").unwrap(), "{vpl}");
+            assert_eq!(
+                own.message,
+                format!(
+                    "`host: {value}`: nothing declares `{name}`, and the parameter holds the text \
+                     `{name}`"
+                )
+            );
+            assert_eq!(own.hint.as_deref(), Some(hint), "{vpl}");
         }
     }
 }

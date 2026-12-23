@@ -317,7 +317,7 @@ pub fn source_text(source: &StreamSource) -> String {
 /// (`(-8.0) ** 0.5`, `(a + b) * c`). A name is between backticks where the
 /// grammar reads it only that way (`` `cs-uri` ``, `` x.`if` ``), and the
 /// least integer, which has no literal, is `(-9223372036854775807 - 1)`. A
-/// lambda, a block, a range and a coalescing are `...`.
+/// block is `...`.
 pub fn render(expr: &Expr) -> String {
     match expr {
         Expr::Int(i64::MIN) => "(-9223372036854775807 - 1)".to_string(),
@@ -422,7 +422,10 @@ pub fn render(expr: &Expr) -> String {
             inclusive,
         } => {
             let to = if *inclusive { "..=" } else { ".." };
-            format!("{}{to}{}", operand(start, OR), operand(end, OR))
+            format!("{}{to}{}", operand(start, BIT_OR), operand(end, BIT_OR))
+        }
+        Expr::Coalesce { expr, default } => {
+            format!("{} ?? {}", operand(expr, COALESCE), operand(default, OR))
         }
         Expr::Lambda { params, body } => {
             let params: Vec<String> = params.iter().map(|p| name_literal(p)).collect();
@@ -431,26 +434,28 @@ pub fn render(expr: &Expr) -> String {
                 all => format!("({}) => {}", all.join(", "), render(body)),
             }
         }
-        Expr::Block { .. } | Expr::Coalesce { .. } => "...".to_string(),
+        Expr::Block { .. } => "...".to_string(),
     }
 }
 
 // How tightly an expression holds together as the grammar reads it, from
 // the loosest to an operand that needs nothing around it.
 const LOOSEST: u8 = 0;
-const OR: u8 = 1;
-const AND: u8 = 2;
-const NOT: u8 = 3;
-const COMPARISON: u8 = 4;
-const BIT_OR: u8 = 5;
-const BIT_XOR: u8 = 6;
-const BIT_AND: u8 = 7;
-const SHIFT: u8 = 8;
-const ADDITIVE: u8 = 9;
-const MULTIPLICATIVE: u8 = 10;
-const UNARY: u8 = 11;
-const POWER: u8 = 12;
-const ATOM: u8 = 13;
+const COALESCE: u8 = 1;
+const OR: u8 = 2;
+const AND: u8 = 3;
+const NOT: u8 = 4;
+const COMPARISON: u8 = 5;
+const RANGE: u8 = 6;
+const BIT_OR: u8 = 7;
+const BIT_XOR: u8 = 8;
+const BIT_AND: u8 = 9;
+const SHIFT: u8 = 10;
+const ADDITIVE: u8 = 11;
+const MULTIPLICATIVE: u8 = 12;
+const UNARY: u8 = 13;
+const POWER: u8 = 14;
+const ATOM: u8 = 15;
 
 const fn op_tightness(op: BinOp) -> u8 {
     match op {
@@ -489,11 +494,9 @@ fn tightness(e: &Expr) -> u8 {
         Expr::Int(i64::MIN) => ATOM,
         Expr::Int(n) if *n < 0 => UNARY,
         Expr::Float(f) if f.is_sign_negative() => UNARY,
-        Expr::If { .. }
-        | Expr::Lambda { .. }
-        | Expr::Range { .. }
-        | Expr::Block { .. }
-        | Expr::Coalesce { .. } => LOOSEST,
+        Expr::Range { .. } => RANGE,
+        Expr::Coalesce { .. } => COALESCE,
+        Expr::If { .. } | Expr::Lambda { .. } | Expr::Block { .. } => LOOSEST,
         _ => ATOM,
     }
 }
@@ -725,6 +728,10 @@ mod tests {
             end: Box::new(end),
             inclusive,
         };
+        let coalesce = |e: Expr, default: Expr| Expr::Coalesce {
+            expr: Box::new(e),
+            default: Box::new(default),
+        };
         let lambda = |params: &[&str], body: Expr| Expr::Lambda {
             params: params.iter().map(ToString::to_string).collect(),
             body: Box::new(body),
@@ -749,7 +756,39 @@ mod tests {
                     name("x"),
                     range(Expr::Int(1), Expr::Int(5), true),
                 ),
-                "x in (1..=5)",
+                "x in 1..=5",
+            ),
+            (
+                bin(
+                    BinOp::Add,
+                    range(Expr::Int(1), Expr::Int(5), false),
+                    name("y"),
+                ),
+                "(1..5) + y",
+            ),
+            (
+                range(
+                    bin(BinOp::In, name("x"), name("y")),
+                    bin(BinOp::BitOr, name("a"), name("b")),
+                    false,
+                ),
+                "(x in y)..a | b",
+            ),
+            (
+                coalesce(coalesce(name("a"), name("b")), Expr::Int(0)),
+                "a ?? b ?? 0",
+            ),
+            (
+                coalesce(name("a"), coalesce(name("b"), Expr::Int(0))),
+                "a ?? (b ?? 0)",
+            ),
+            (
+                coalesce(bin(BinOp::Or, name("a"), name("b")), Expr::Bool(true)),
+                "a or b ?? true",
+            ),
+            (
+                bin(BinOp::Gt, coalesce(name("a"), Expr::Int(0)), Expr::Int(1)),
+                "(a ?? 0) > 1",
             ),
             (
                 lambda(&["e"], bin(BinOp::Gt, name("e"), Expr::Int(5))),

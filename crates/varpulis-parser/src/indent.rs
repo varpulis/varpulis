@@ -16,7 +16,7 @@ use varpulis_core::validate::diagnostic_position;
 use crate::error::ParseError;
 use crate::opaque::{lines, Line};
 use crate::pest_parser::Rule;
-use crate::source_map::{OffsetMap, SourceMap};
+use crate::source_map::{first_line_start, OffsetMap, SourceMap};
 
 /// The word that `code`, all of a line's, opens a block with, or `None` when
 /// it opens none: the line starts with the word and ends with a colon.
@@ -273,8 +273,8 @@ impl<'t> Misplaced<'t> {
         // As the source has them: the copy of a loop's body leaves its own out.
         let blanks = |indentation: Indentation| {
             let end = map.position(indentation.end);
-            let start = source[..end].rfind('\n').map_or(0, |n| n + 1);
-            &source[start..end]
+            let start = source[..end].rfind('\n').map(|n| n + 1);
+            &source[start.unwrap_or_else(|| first_line_start(source))..end]
         };
         let Self {
             indentation,
@@ -472,6 +472,63 @@ pub(crate) fn mark_blocks(source: &str) -> Result<Marked, Misplaced<'_>> {
         map,
         further_in,
     })
+}
+
+/// The error for the first line that starts with `and`, `or`, `in` or `is` where
+/// a block of its own ends, or `None`.
+///
+/// No statement is open there for the line to go on with: the grammar reads the
+/// word as a name, a statement of its own, and another in the rest of the line.
+/// `text` is what the grammar ran on, and `map` leads from it to `source`.
+pub(crate) fn first_operator_after_a_block(
+    program: Pairs<'_, Rule>,
+    text: &str,
+    source: &str,
+    map: &SourceMap,
+) -> Option<ParseError> {
+    let starts_with_one = |line: Line| {
+        let word = line.code_text().split_whitespace().next();
+        word.is_some_and(is_an_operator)
+    };
+    if !lines(source).any(starts_with_one) {
+        return None;
+    }
+    let blocks = program.flatten().filter(|p| p.as_rule() == Rule::block);
+    let first = blocks.filter_map(|block| {
+        let mut statements = block.into_inner().map(|p| p.as_span().start()).peekable();
+        std::iter::from_fn(|| Some((statements.next()?, *statements.peek()?))).find_map(
+            |(at, next)| {
+                // The marker of the block that ends is before the line's code.
+                let word = lines(&text[at..next]).next().filter(|line| {
+                    text[..at].ends_with(DEDENT)
+                        && is_an_operator(line.code_text())
+                        && line.terminator == 0
+                })?;
+                Some((map.position(at), word.code_text()))
+            },
+        )
+    });
+    first.min().map(|(at, word)| {
+        ParseError::at_location(
+            source,
+            at,
+            format!(
+                "a line that starts with `{word}` would continue the statement above it, which \
+                 ends with its block"
+            ),
+            Some(
+                "to continue a statement of that block, indent it further than the line where the \
+                 statement starts"
+                    .to_string(),
+            ),
+        )
+    })
+}
+
+/// The operators that a statement's line may start with, and that a name
+/// between backticks alone is.
+fn is_an_operator(word: &str) -> bool {
+    matches!(word, "and" | "or" | "in" | "is")
 }
 
 /// The first statement of a block, field of an event or a type or item of a

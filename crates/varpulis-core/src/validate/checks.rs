@@ -9,7 +9,7 @@ use super::builtins::{
 };
 use super::scope::*;
 use super::suggest::did_you_mean;
-use super::{args, Constant, Diagnostic, RelatedSpan, Severity, Validator};
+use super::{args, constants, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::arith::integral;
 use crate::ast::*;
 use crate::span::Span;
@@ -162,6 +162,7 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
                         // The program reads the `var` under that name.
                         declared.mutable = true;
                         v.constants.remove(name);
+                        v.computed.remove(name);
                     }
                     // The same line written twice says one thing.
                     if !of_one_kind || values.get(name.as_str()) != Some(&value) {
@@ -177,17 +178,15 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
                     values.insert(name, value);
                     let declared = VarInfo { span, mutable };
                     v.symbols.variables.insert(name.clone(), declared);
-                    if !mutable && is_literal(value) {
-                        let fits_a_parameter = fits_a_parameter(value);
-                        let constant = Constant {
-                            span,
-                            fits_a_parameter,
-                        };
-                        v.constants.insert(name.clone(), constant);
+                    if !mutable {
+                        constants::declare(v, name, value, span);
                     }
                 }
             }
-            Stmt::TypeDecl { name, fields, .. } => {
+            Stmt::TypeDecl { name, fields, ty } => {
+                if let Some(ty) = ty {
+                    v.aliases.entry(name.clone()).or_insert_with(|| ty.clone());
+                }
                 if let Some(prev) = v.symbols.types.get(name) {
                     v.emit_with_related(
                         Severity::Error,
@@ -215,34 +214,6 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
             _ => {}
         }
     }
-}
-
-/// Whether `e` is a literal: the parser puts a constant that holds one in the
-/// place of its name.
-fn is_literal(e: &Expr) -> bool {
-    match e {
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Int(_)
-        | Expr::Float(_)
-        | Expr::Str(_)
-        | Expr::Duration(_)
-        | Expr::Timestamp(_) => true,
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            expr,
-        } => matches!(**expr, Expr::Int(_) | Expr::Float(_)),
-        Expr::Array(items) => items.iter().all(is_literal),
-        Expr::Map(entries) => entries.iter().all(|(_, value)| is_literal(value)),
-        _ => false,
-    }
-}
-
-/// Whether a parameter of a connector can hold the literal `e`.
-fn fits_a_parameter(e: &Expr) -> bool {
-    let mut fits = !matches!(e, Expr::Null | Expr::Timestamp(_));
-    e.each_child(&mut |child| fits &= fits_a_parameter(child));
-    fits
 }
 
 /// E018 on a field that `event` declares twice, with two types: a field has
@@ -363,6 +334,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
     super::at_load::check_floats_of_filters(v, program);
     super::at_load::check_pattern_partitions(v, program);
     super::names::check_stream_circles(v, program);
+    super::names::check_stream_types(v, program);
     super::session_reads::check_session_reads(v, program);
     super::names::check_result_types(v, program);
     super::names::check_stream_pattern_names(v, program);
@@ -1487,6 +1459,11 @@ fn check_bare_ident_refs(
             if builtins::is_known_function(name) {
                 return;
             }
+            // Skip the time of the event, which every event has and no key
+            // reads
+            if name == "timestamp" && context != ".partition_by()" {
+                return;
+            }
             // Skip boolean literals and common constants, and the words
             // refused for them (E055)
             if matches!(name.as_str(), "true" | "false" | "null")
@@ -1746,21 +1723,29 @@ fn check_connector_params(
     }
 }
 
+/// A name that is the text of a parameter.
+const ITS_OWN_TEXT: &str = "W082";
+
 /// What the parameters of a `connector`, a `.from()` or a `.to()` hold is
 /// read when the program loads: one that holds nothing the engine can read
-/// is refused at its place (E061), whatever the connector's type.
+/// is refused at its place (E061), whatever the connector's type. A name that
+/// nothing declares is its own text, which a warning says (W082); in the topic
+/// of a `.to()` it is a field of the event.
 fn check_param_values(v: &mut Validator, params: &[ConnectorParam], ctx: ParamContext, span: Span) {
-    let refused: Vec<(usize, String)> = params
+    let of_a_sink = matches!(ctx, ParamContext::Sink);
+    let said: Vec<(usize, Held<'_>)> = params
         .iter()
         .enumerate()
-        .filter_map(|(i, param)| Some((i, refused_value(v, param)?)))
+        .filter_map(|(i, param)| Some((i, held(v, param, of_a_sink)?)))
         .collect();
-    if refused.is_empty() {
+    if said.is_empty() {
         return;
     }
     let names: Vec<&str> = params.iter().map(|param| param.name.as_str()).collect();
     let at = super::outputs::written_at(v, &names, span);
-    for (i, why) in refused {
+    for (i, held) in said {
+        let value = args::render_config(&params[i].value);
+        let written = |what: &str| format!("`{}: {value}`: {what}", params[i].name);
         let holds = match ctx {
             _ if params[i].name != args::TOPIC => {
                 "a parameter holds a string, a number, a boolean, a duration, or a list or a map \
@@ -1773,43 +1758,93 @@ fn check_param_values(v: &mut Validator, params: &[ConnectorParam], ctx: ParamCo
             }
             _ => "a topic is a string, a number or a boolean, or strings joined by `+`",
         };
-        v.emit_with_hint(Severity::Error, at[i], "E061", why, holds.to_string());
+        let (severity, code, message, hint) = match held {
+            Held::Computed(name) => {
+                constants::is_read(v, name, at[i]);
+                continue;
+            }
+            Held::Nothing(why) => (Severity::Error, "E061", why, holds.to_string()),
+            Held::Unfit(name) => {
+                let why = format!("the constant `{name}` is not a literal a parameter can hold");
+                (Severity::Error, "E061", written(&why), holds.to_string())
+            }
+            Held::Var(name) => {
+                let why = format!("`{name}` is a `var`, whose value can change");
+                let hint =
+                    format!("it is read once, when the program loads: declare `let {name} = ...`");
+                (Severity::Error, "E061", written(&why), hint)
+            }
+            Held::ItsOwnText(name) => {
+                let (what, hint) = constants::own_text(v, name);
+                (Severity::Warning, ITS_OWN_TEXT, written(&what), hint)
+            }
+        };
+        v.emit_with_hint(severity, at[i], code, message, hint);
     }
 }
 
-/// Why the engine cannot read the value of `param`: a topic that is the topic
-/// of no event ([`args::topic_parts`]), and in any parameter a `null` or the
-/// name of a constant that is no literal a program writes there (null, a
-/// timestamp, what a call gives, joined strings). Such a name would be read
-/// as a text, or as a field of the event.
-fn refused_value(v: &Validator, param: &ConnectorParam) -> Option<String> {
-    let why = match unread_name(v, &param.value) {
-        Some(name) if name != args::NULL => {
-            format!("the constant `{name}` is not a literal a parameter can hold")
-        }
-        _ if param.name == args::TOPIC => return args::topic_parts(&param.value).err(),
-        Some(_) => "a parameter cannot hold null".to_string(),
-        None => return None,
-    };
-    let value = args::render_config(&param.value);
-    Some(format!("`{}: {value}`: {why}", param.name))
+/// What the value of a parameter holds, of which something is to be said.
+enum Held<'p> {
+    /// Nothing that the engine reads, for this reason.
+    Nothing(String),
+    /// The name of a constant whose value is computed.
+    Computed(&'p str),
+    /// That of a constant whose value no parameter holds.
+    Unfit(&'p str),
+    Var(&'p str),
+    /// A name that nothing declares.
+    ItsOwnText(&'p str),
 }
 
-/// The first name in `value` that is `null`, or a constant's that no parameter
-/// can hold. The parser puts the value of another in the place of its name,
-/// and a name it leaves says two things ([`super::given::check_topic`]).
-fn unread_name<'p>(v: &Validator, value: &'p ConfigValue) -> Option<&'p str> {
+/// What is to be said of the value of `param`. The parser puts the value of a
+/// constant in the place of its name, and a name it leaves says two things
+/// ([`super::given::check_topic`]).
+fn held<'p>(v: &Validator, param: &'p ConnectorParam, of_a_sink: bool) -> Option<Held<'p>> {
+    let is_a_topic = param.name == args::TOPIC;
+    let of_an_event = of_a_sink && is_a_topic;
+    let mut names = Vec::new();
+    names_of(&param.value, &mut names);
+    let unread = names.iter().find_map(|&name| {
+        let constant = v.constants.get(name);
+        if v.computed.contains_key(name) {
+            Some(Held::Computed(name))
+        } else if constant.is_some_and(|constant| !constant.fits_a_parameter) {
+            Some(Held::Unfit(name))
+        } else if constant.is_none() && !of_an_event && v.symbols.variables.contains_key(name) {
+            Some(Held::Var(name))
+        } else {
+            None
+        }
+    });
+    let nothing = || {
+        if is_a_topic {
+            return args::topic_parts(&param.value).err();
+        }
+        names.contains(&args::NULL).then(|| {
+            let value = args::render_config(&param.value);
+            format!("`{}: {value}`: a parameter cannot hold null", param.name)
+        })
+    };
+    let own_text = |name: &&str| !of_an_event && !v.constants.contains_key(*name);
+    let nothing = unread.or_else(|| nothing().map(Held::Nothing));
+    nothing.or_else(|| names.iter().copied().find(own_text).map(Held::ItsOwnText))
+}
+
+/// Adds the names in `value` to `names`, `null` included.
+fn names_of<'p>(value: &'p ConfigValue, names: &mut Vec<&'p str>) {
     match value {
-        ConfigValue::Ident(name) => {
-            let constant = v.symbols.variables.get(name).is_some_and(|c| !c.mutable);
-            let fits = v.constants.get(name).is_some_and(|c| c.fits_a_parameter);
-            ((constant && !fits) || name == args::NULL).then_some(name)
-        }
+        ConfigValue::Ident(name) => names.push(name),
         ConfigValue::Array(values) | ConfigValue::Concat(values) => {
-            values.iter().find_map(|value| unread_name(v, value))
+            for value in values {
+                names_of(value, names);
+            }
         }
-        ConfigValue::Map(entries) => entries.iter().find_map(|(_, value)| unread_name(v, value)),
-        _ => None,
+        ConfigValue::Map(entries) => {
+            for (_, value) in entries {
+                names_of(value, names);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1870,6 +1905,17 @@ fn given_twice<'a>(
 // Aggregate validation
 // ---------------------------------------------------------------------------
 
+/// E073 on the field `name`, an item of an `.aggregate()` alone.
+pub(super) fn bare_in_an_aggregate(v: &mut Validator, name: &str, span: Span) {
+    v.emit_with_hint(
+        Severity::Error,
+        span,
+        "E073",
+        format!("bare field reference '{name}' in aggregate without an aggregate function"),
+        format!("wrap in an aggregate function, e.g. last({name}), first({name}), or sum({name})"),
+    );
+}
+
 /// The items of an `.aggregate()`, in a stream where the names of `events` stand
 /// for its events.
 fn check_aggregate_items(
@@ -1880,20 +1926,12 @@ fn check_aggregate_items(
 ) {
     for item in items {
         if let Expr::Ident(name) = &item.expr {
-            // The name of a constant that a result has too (E018).
-            if v.constants.contains_key(name) && !events.contains(name.as_str()) {
-                continue;
+            // The name of a constant: of one that a result has too, and of one
+            // that is computed, `given` says what is wrong (E018, E055).
+            let a_constant = v.constants.contains_key(name) || v.computed.contains_key(name);
+            if !a_constant || events.contains(name.as_str()) {
+                bare_in_an_aggregate(v, name, span);
             }
-            // Bare field reference without aggregate function
-            v.emit_with_hint(
-                Severity::Error,
-                span,
-                "E073",
-                format!("bare field reference '{name}' in aggregate without an aggregate function"),
-                format!(
-                    "wrap in an aggregate function, e.g. last({name}), first({name}), or sum({name})"
-                ),
-            );
             continue;
         }
         let item_call = matches!(item.expr, Expr::Call { .. });

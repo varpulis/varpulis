@@ -22,7 +22,9 @@
 //! refused. A type that a function of the program emits, and that nothing
 //! declares, may also come from outside: a name no function gives it is warned
 //! about (W055). So is a `var` that a stream or a function reads, and a field
-//! that the program's own `.emit as T(...)` leaves out of the type it names.
+//! that the program's own `.emit as T(...)` leaves out of the type it names. A
+//! constant whose value is computed is refused at its declaration
+//! ([`super::constants::is_read`]).
 //!
 //! A result may have the name of a constant, and a reader may take the name for
 //! either. `varpulis-parser` alone says where that is: it puts the value of a
@@ -37,10 +39,10 @@ use std::rc::Rc;
 
 use super::args::{self, render, TopicPart};
 use super::calls::{At, Bind, Mode, Use};
-use super::checks::one_name;
+use super::checks::{bare_in_an_aggregate, one_name};
 use super::shapes::{is_no_string, By, Given, Key, Names, Shape, Taken, OF_A_MATCH};
 use super::suggest::suggest;
-use super::{Severity, Validator};
+use super::{constants, Severity, Validator};
 use crate::ast::{Arg, BinOp, ConnectorParam, Expr};
 use crate::span::Span;
 
@@ -367,11 +369,22 @@ fn check_name(v: &mut Validator, name: &str, around: Around<'_>, at: At<'_, '_>,
         // The `.where()` of a step, on an alias it does not bind yet (E022).
         Mode::Step(reads) if reads.refused_elsewhere(name, false) => return,
         Mode::Step(reads) => &*reads.event,
-        Mode::Event(shape) => shape,
-        Mode::Item(_) | Mode::AtLoad => return,
+        Mode::Event(shape) | Mode::Item(shape) => shape,
+        Mode::AtLoad => return,
     };
     if let Some(stood) = stands_for(at, name) {
         return alone(v, name, around, event, &stood, at, span);
+    }
+    let of_a_trend = matches!(around, Around::Trend);
+    if !of_a_trend && is_computed(v, name, event, at, span) {
+        return;
+    }
+    if matches!(at.mode, Mode::Item(_)) {
+        // A field that has the name of such a constant.
+        if at.held.is_none() && v.computed.contains_key(name) {
+            bare_in_an_aggregate(v, name, span);
+        }
+        return;
     }
     let named = event.holds(name) || v.symbols.variables.contains_key(name);
     if let Some(word) = meant_for(name).filter(|_| !named) {
@@ -382,7 +395,6 @@ fn check_name(v: &mut Validator, name: &str, around: Around<'_>, at: At<'_, '_>,
         event.is_named(object) || event.step(object).is_some() || event.branch(object).is_some()
     };
     let two = name.split_once('.').is_some_and(|(o, _)| read_as_two(o));
-    let of_a_trend = matches!(around, Around::Trend);
     match &event.names {
         Names::Given(given) if !two && !event.gives(name) => {
             let of_the_program = of_the_program(v, name, at).filter(|_| !of_a_trend);
@@ -552,6 +564,9 @@ fn check_member(v: &mut Validator, object: &str, member: &str, at: At<'_, '_>, s
         let hint = format!("write `{source}.{member}`");
         return say(v, Severity::Error, NOT_GIVEN, message, hint, span);
     }
+    if !itself && branch.is_none() && is_computed(v, object, event, at, span) {
+        return;
+    }
     let Names::Given(given) = &of.names else {
         return named_as_a_variable(v, &read, object, event, at, span);
     };
@@ -709,16 +724,26 @@ fn named_in(text: &str) -> impl Iterator<Item = &str> {
         .filter(is_a_name)
 }
 
+/// Whether `name` is that of a constant whose value is computed, refused at its
+/// declaration ([`constants::is_read`]), and no field of `event`. What an event
+/// that a `.process()` gives holds is not known, and the value of another
+/// constant may read any.
+fn is_computed(
+    v: &mut Validator,
+    name: &str,
+    event: &Shape<'_>,
+    at: At<'_, '_>,
+    span: Span,
+) -> bool {
+    let known = event.known || at.is_in_a_body();
+    known && !event.holds(name) && constants::is_read(v, name, span)
+}
+
 /// How to read `name`, which the program declares and which is not read where
-/// `at` says: a `let` or a `const` that holds a literal has taken the place of
-/// its name.
+/// `at` says: a constant that holds a literal has taken the place of its name,
+/// and another is refused at its declaration.
 fn of_the_program(v: &Validator, name: &str, at: At<'_, '_>) -> Option<String> {
     let declared = v.symbols.variables.get(name)?;
-    let reader = if at.is_in_a_body() {
-        "function"
-    } else {
-        "stream"
-    };
     Some(if declared.mutable && at.is_in_a_body() {
         format!(
             "a function reads no `var`, whose value changes, and keeps nothing from a call to \
@@ -726,17 +751,17 @@ fn of_the_program(v: &Validator, name: &str, at: At<'_, '_>) -> Option<String> {
         )
     } else if declared.mutable {
         format!("a stream reads no `var`, whose value changes: declare it `let {name} = ...`")
-    } else if v.constants.contains_key(name) && at.is_in_a_body() {
+    } else if !v.constants.contains_key(name) {
+        return None;
+    } else if at.is_in_a_body() {
         format!("the function gives `{name}` a value further down: rename one of the two")
-    } else if v.constants.contains_key(name) && at.names_an_event(name) {
+    } else if at.names_an_event(name) {
         format!("`{name}` is the name of an event there: rename one of the two")
-    } else if v.constants.contains_key(name) {
-        // `.select(x)`: the parser leaves no other.
-        format!("a name alone there is that of a field: write `{name}: {name}`")
     } else {
+        // `.select(x)`, where an event of the program declares `x`.
         format!(
-            "a {reader} reads a `let` whose value is a literal, and `{name}` is computed: write \
-             the expression in its place"
+            "`{name}` alone is the field that an event declares: for the constant, write \
+             `{name}: {name}`"
         )
     })
 }

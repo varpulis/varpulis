@@ -7,6 +7,7 @@
 //! than its block. What is wrong further up is said first.
 
 use varpulis_core::validate::diagnostic_position;
+use varpulis_core::Span;
 use varpulis_parser::indent::preprocess_indentation;
 use varpulis_parser::{parse, ParseError};
 
@@ -571,6 +572,120 @@ fn what_is_wrong_further_up_is_said_first() {
         ("for i in 0..0:\n    let a = 1\n  let b = 1\n", (3, 3)),
     ] {
         misplaced_at(source, place);
+    }
+}
+
+/// A block ends the statement that holds it: a line after it that starts with
+/// `and`, `or`, `in` or `is` has none to go on with. The grammar would read the
+/// word as a name and what follows it as a statement of its own.
+#[test]
+fn a_line_that_starts_with_an_operator_after_a_block_is_refused() {
+    for (word, rest) in [
+        ("and", "x == 10"),
+        ("or", "not x == 10"),
+        ("or", "/* c */ y.a"),
+        ("in", "XS"),
+        ("is", "null"),
+        ("is", "not null"),
+    ] {
+        for block in [
+            "if x > 1:\n~~return 1",
+            "if x > 1:\n~~return 1\n~else:\n~~return 2",
+            "if x > 1:\n~~for i in 0..3:\n~~~return 1",
+            "for i in 0..3:\n~~return 1\n~# note",
+            "while x > 1:\n~~return 1\n",
+        ] {
+            let above = format!("fn f(x: int) -> int:\n~let a = x\n~{block}\n");
+            let source = plain(&format!("{above}~{word} {rest}\n~return 0\n"));
+            assert_eq!(
+                refusal(&source),
+                (
+                    above.lines().count() + 1,
+                    5,
+                    format!(
+                        "a line that starts with `{word}` would continue the statement above it, \
+                         which ends with its block"
+                    ),
+                    "to continue a statement of that block, indent it further than the line where \
+                     the statement starts"
+                        .to_string()
+                ),
+                "{source}"
+            );
+            // The first of two, whichever block they are in.
+            let twice = format!("~~if x > 3:\n~~~return 3\n~~{word} {rest}\n~{word} {rest}\n");
+            let source = plain(&format!("fn f(x: int) -> int:\n~if x > 2:\n{twice}"));
+            assert_eq!(refusal(&source).0, 5, "{source}");
+        }
+        // Without a block between the two, it goes on with the statement.
+        let joined = format!("fn f(x: int) -> int:\n~let a = x\n~{word} {rest}\n~return 0\n");
+        let on_one_line = joined.replace("x\n~", "x ");
+        assert_eq!(read(&plain(&joined)), read(&plain(&on_one_line)));
+    }
+    // The word may be a name of the program's, read or given a value.
+    for statement in [
+        "in + 1",
+        "in",
+        "in := 2",
+        "in.contains(1)",
+        "return in",
+        "in in [1]",
+    ] {
+        let source = plain(&format!(
+            "fn f(in: int) -> int:\n~if in > 1:\n~~return 1\n~{statement}\n"
+        ));
+        read(&source);
+    }
+}
+
+/// An editor may write a byte order mark before the program: it is no part of
+/// the first line, whose columns do not count it.
+#[test]
+fn a_byte_order_mark_is_no_part_of_the_program() {
+    let marked = |source: &str| format!("\u{feff}{source}");
+    let whole = indented(PROGRAM, |n| " ".repeat(2 * n + 3));
+    for source in [
+        "",
+        "\n",
+        "# note\nstream S = E\n",
+        "/* note */ stream S = E",
+        "stream S = E\r\n    .emit(x: 1)\r\n",
+        "for i in 0..2:\n    stream S{i} = E\n",
+        "/* note */ for i in 0..2:\n    stream S{i} = E\n",
+        "const A = \"\"\n",
+        &plain(PROGRAM),
+        &whole,
+    ] {
+        let source_with_it = marked(source);
+        assert_eq!(read(&source_with_it), read(source), "{source}");
+        // Each statement is where it is in the text that holds the mark.
+        let spans = |source: &str| {
+            let statements = parse(source).unwrap().statements.into_iter();
+            statements.map(|stmt| stmt.span).collect::<Vec<_>>()
+        };
+        let moved = spans(source).into_iter();
+        let moved: Vec<_> = moved.map(|s| Span::new(s.start + 3, s.end + 3)).collect();
+        assert_eq!(spans(&source_with_it), moved, "{source}");
+    }
+    for source in [
+        "strem S = E\n",
+        "stream S = E .wher(x > 1)\n",
+        "event E:\n    a: int\nstream S = E\n    .wher(x > 1)\n",
+        "fn f() -> int:\n    let a = 1\n  return a\n",
+        "   fn f() -> int:\n        let a = 1\n     return a\n",
+        "for i in 3..2:\n    context c{i}\n",
+        "let a = 99999999999999999999\n",
+        "const A = \"a\n",
+    ] {
+        assert_eq!(refusal(&marked(source)), refusal(source), "{source}");
+    }
+    // It is one at the start alone.
+    for source in [
+        "event E:\n    a: int\n\u{feff}stream S = E\n",
+        "\u{feff}\u{feff}stream S = E\n",
+        " \u{feff}stream S = E\n",
+    ] {
+        assert!(parse(source).is_err(), "{source:?}");
     }
 }
 

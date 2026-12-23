@@ -55,16 +55,37 @@ fn fold_stmt(stmt: Stmt) -> Stmt {
         Stmt::StreamDecl {
             name,
             type_annotation,
-            source,
-            ops,
+            mut source,
+            mut ops,
             op_spans,
-        } => Stmt::StreamDecl {
+        } => {
+            let of_the_ops = ops.iter_mut().flat_map(StreamOp::expressions_mut);
+            for expr in source.expressions_mut().into_iter().chain(of_the_ops) {
+                fold(expr);
+            }
+            Stmt::StreamDecl {
+                name,
+                type_annotation,
+                source,
+                ops,
+                op_spans,
+            }
+        }
+        Stmt::PatternDecl {
             name,
-            type_annotation,
-            source,
-            ops: ops.into_iter().map(fold_stream_op).collect(),
-            op_spans,
-        },
+            mut expr,
+            mut within,
+            partition_by,
+        } => {
+            fold_pattern(&mut expr);
+            within.iter_mut().for_each(fold);
+            Stmt::PatternDecl {
+                name,
+                expr,
+                within,
+                partition_by,
+            }
+        }
         Stmt::If {
             cond,
             then_branch,
@@ -110,35 +131,20 @@ fn fold_named_arg(arg: NamedArg) -> NamedArg {
     }
 }
 
-fn fold_stream_op(op: StreamOp) -> StreamOp {
-    match op {
-        StreamOp::Where(expr) => StreamOp::Where(fold_expr(expr)),
-        StreamOp::Filter(expr) => StreamOp::Filter(fold_expr(expr)),
-        StreamOp::Map(expr) => StreamOp::Map(fold_expr(expr)),
-        StreamOp::Process(expr) => StreamOp::Process(fold_expr(expr)),
-        StreamOp::OnError(expr) => StreamOp::OnError(fold_expr(expr)),
-        StreamOp::Having(expr) => StreamOp::Having(fold_expr(expr)),
-        StreamOp::PartitionBy(expr) => StreamOp::PartitionBy(fold_expr(expr)),
-        StreamOp::Limit(expr) => StreamOp::Limit(fold_expr(expr)),
-        StreamOp::Distinct(opt) => StreamOp::Distinct(opt.map(fold_expr)),
-        StreamOp::On(expr) => StreamOp::On(fold_expr(expr)),
-        StreamOp::Within(expr) => StreamOp::Within(fold_expr(expr)),
-        StreamOp::AllowedLateness(expr) => StreamOp::AllowedLateness(fold_expr(expr)),
-        StreamOp::ToExpr(expr) => StreamOp::ToExpr(fold_expr(expr)),
-        StreamOp::Emit {
-            output_type,
-            fields,
-            target_context,
-        } => StreamOp::Emit {
-            output_type,
-            fields: fields.into_iter().map(fold_named_arg).collect(),
-            target_context,
-        },
-        StreamOp::Print(exprs) => StreamOp::Print(exprs.into_iter().map(fold_expr).collect()),
-        StreamOp::Log(args) => StreamOp::Log(args.into_iter().map(fold_named_arg).collect()),
-        StreamOp::Tap(args) => StreamOp::Tap(args.into_iter().map(fold_named_arg).collect()),
-        // Pass through unchanged
-        other => other,
+fn fold(expr: &mut Expr) {
+    *expr = fold_expr(std::mem::replace(expr, Expr::Null));
+}
+
+/// Fold the conditions of a pattern's steps.
+fn fold_pattern(pattern: &mut SasePatternExpr) {
+    match pattern {
+        SasePatternExpr::Seq(items) => {
+            let filters = items.iter_mut().filter_map(|item| item.filter.as_mut());
+            filters.for_each(fold);
+        }
+        SasePatternExpr::FollowedBy(parts)
+        | SasePatternExpr::And(parts)
+        | SasePatternExpr::Or(parts) => parts.iter_mut().for_each(fold_pattern),
     }
 }
 
@@ -269,6 +275,10 @@ fn fold_binary(op: BinOp, left: Expr, right: Expr) -> Expr {
             Some(Value::Float(f)) => return Expr::Float(f),
             _ => {}
         },
+
+        // Two texts that the program writes are one: `P + "[0-9]+"` is a
+        // pattern, checked as one when the program loads.
+        (BinOp::Add, Expr::Str(a), Expr::Str(b)) => return Expr::Str(format!("{a}{b}")),
 
         (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Expr::Float(a), Expr::Float(b)) => {
             if let Some(Value::Float(f)) =

@@ -46,7 +46,7 @@ const FORMS: [&str; 10] = [
 ];
 
 /// Conditions of every kind.
-const CONDITIONS: [&str; 24] = [
+const CONDITIONS: [&str; 46] = [
     "s.starts_with(\"a\")",
     "starts_with(s, \"a\")",
     "b.s.starts_with(\"a\")",
@@ -74,7 +74,66 @@ const CONDITIONS: [&str; 24] = [
     "(if x > 1 then y else z) > 2",
     // There a name after a dot is a member's, whatever it is.
     "(s.where(\"a\") and t.first() > 1) or (x.log() > 1)",
+    // Every form of an expression, without them.
+    "v in [1.0, 2.0]",
+    "not v in [1.0]",
+    "user in [\"a\", \"b\"] or port in 1..1024",
+    "x + 1 in 1..=y * 2",
+    "s == \"a\" and v ** 2.0 > 1.0",
+    "-x ** 2 < 0",
+    "items[0:2].len() > 1",
+    "s[:2] == \"ab\" or s[1:] == \"b\"",
+    "v & 1 == 1",
+    "x | 2 ^ 1 << 3 > ~y",
+    "--x > 1",
+    "[1, 2].contains(v)",
+    "{\"a\": 1}.a == v",
+    "{a: 1}[s] == v",
+    "s ?? \"none\" == \"none\"",
+    "x ?? y ?? 0",
+    "s is not null and x is null",
+    "if v > 1 then a else b",
+    "if v > 1 then s.lower() else s.upper()",
+    "if a then b else if c then d else e > 1 or f",
+    "@2026-12-01T09:00:00Z < timestamp - 5m",
+    "f(x => x.first(), xs.map(y => y.last()))",
 ];
+
+/// The operators that stand between two operands.
+const BINARY: [&str; 26] = [
+    "??", "or", "and", "==", "!=", "<=", ">=", "<", ">", "in", "not in", "is", "is not", "..",
+    "..=", "|", "^", "&", "<<", ">>", "+", "-", "*", "/", "%", "**",
+];
+
+/// Of two operators, the one that holds its operands is the one that does in
+/// `.where()`, and where that condition is refused so is the step's.
+#[test]
+fn two_operators_of_a_condition_read_as_in_where() {
+    let mut read = 0;
+    for one in BINARY {
+        for other in BINARY {
+            for text in [
+                format!("x {one} y {other} z"),
+                format!("not x {one} -y {other} ~z"),
+            ] {
+                let is_read = parse(&format!("stream S = A\n    .where({text})\n")).is_ok();
+                for form in [
+                    "stream S = A where ~\n    .emit(x: 1)\n",
+                    "stream S = A as a -> B where ~ as b\n    .within(5m)\n",
+                ] {
+                    let source = form.replace('~', &text);
+                    if is_read {
+                        assert_eq!(condition(&source), in_where(&text), "{source}");
+                        read += 1;
+                    } else {
+                        assert!(parse(&source).is_err(), "{source}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(read > 2_000, "{read}");
+}
 
 /// `text` as `.where()` reads it.
 fn in_where(text: &str) -> Expr {
@@ -261,13 +320,10 @@ fn a_name_that_is_neither_a_method_nor_an_operator_is_refused() {
     }
 }
 
-/// A condition of a source or of a step is less than an expression. Where it
-/// stops before what is refused, and between parentheses would not, the hint
-/// names them, and the operator of the stream it stops at, if any.
+/// A condition stops where an operator of the stream starts, which may have the
+/// name of a method. The hint says so, and what to write.
 #[test]
-fn a_condition_that_needs_parentheses_is_told_so() {
-    let between = "the condition of a step or a source stops before this; between parentheses, \
-                   `where (...)`, it is any expression";
+fn a_method_named_as_an_operator_is_told_so() {
     let operator = |name: &str, call: &str| {
         let hint = format!(
             "`.{name}(` after a condition is the operator of the stream: put the condition between \
@@ -280,13 +336,6 @@ fn a_condition_that_needs_parentheses_is_told_so() {
         }
     };
     for (text, expected) in [
-        ("v in [1.0, 2.0]", between.to_string()),
-        ("not v in [1.0]", between.to_string()),
-        ("s == \"a\" and v ** 2.0 > 1.0", between.to_string()),
-        ("items[0:2].len() > 1", between.to_string()),
-        ("v & 1 == 1", between.to_string()),
-        ("if v > 1 then a else b", between.to_string()),
-        ("[1, 2].contains(v)", between.to_string()),
         ("tags.first() == \"x\"", operator("first", "first(tags)")),
         ("v > 1 and a.v.log() < 2", operator("log", "log(a.v)")),
         (
@@ -298,6 +347,12 @@ fn a_condition_that_needs_parentheses_is_told_so() {
             operator("filter", ""),
         ),
         ("items.map(i => i.sku).contains(\"x\")", operator("map", "")),
+        // In the operand of an operator, and after the `else` of an `if`.
+        ("v in tags.first() + [1]", operator("first", "first(tags)")),
+        (
+            "if v > 1 then a else tags.first() == \"x\"",
+            operator("first", "first(tags)"),
+        ),
     ] {
         for form in FORMS {
             let source = form.replace('~', text);

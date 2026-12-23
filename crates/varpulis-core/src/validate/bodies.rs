@@ -11,14 +11,17 @@
 //! A body is one scope: a name holds what a statement before gave it, a
 //! parameter, a constant of the program, or else the field of the event the
 //! function is called for. A `var` of the program is none of these
-//! ([`super::given`]).
+//! ([`super::given`]). A `:=` gives any name a value: one that a `let` or a
+//! `const` of the body declares, or that nothing there does, is warned about
+//! (W040).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::args::render;
 use super::calls::{values_given, At, Use};
 use super::kinds::quoted;
 use super::shapes::Reads;
+use super::suggest::did_you_mean;
 use super::values::expr;
 use super::{kinds, results, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, Param, Stmt};
@@ -29,6 +32,8 @@ use crate::span::{Span, Spanned};
 pub(super) const DOES_NOTHING: &str = "E019";
 /// One name for two things, where the second takes the place of the first.
 pub(super) const ONE_NAME: &str = "E018";
+/// A `:=` on a name that is declared not to change, or that is not declared.
+const ASSIGNED: &str = "W040";
 
 /// The built-ins that give a changed copy of their first argument.
 const CHANGED_COPY: &[&str] = &[
@@ -61,6 +66,7 @@ pub(super) fn check(
 ) {
     let mut body = Body {
         names: params.iter().map(|p| p.name.as_str()).collect(),
+        fixed: HashMap::new(),
         emitting,
         decided,
         in_a_loop: false,
@@ -95,6 +101,8 @@ pub(super) fn parameters<'n>(
 struct Body<'p> {
     /// The names bound so far.
     names: HashSet<&'p str>,
+    /// Those of them that a `let` or a `const` declares, each with the word.
+    fixed: HashMap<&'p str, &'static str>,
     emitting: &'p BTreeMap<&'p str, &'p str>,
     decided: bool,
     in_a_loop: bool,
@@ -130,11 +138,22 @@ impl<'p> Body<'p> {
 
     fn statement(&mut self, v: &mut Validator, stmt: &'p Stmt, span: Span, last: bool) {
         match stmt {
-            Stmt::VarDecl { name, value, .. }
-            | Stmt::ConstDecl { name, value, .. }
-            | Stmt::Assignment { name, value } => {
+            Stmt::VarDecl {
+                mutable,
+                name,
+                value,
+                ..
+            } => {
                 self.value(v, value, Use::Given(None), span);
-                self.names.insert(name);
+                self.declares(name, (!mutable).then_some("let"));
+            }
+            Stmt::ConstDecl { name, value, .. } => {
+                self.value(v, value, Use::Given(None), span);
+                self.declares(name, Some("const"));
+            }
+            Stmt::Assignment { name, value } => {
+                self.value(v, value, Use::Given(None), span);
+                self.assigned(v, name, span);
             }
             Stmt::Return(Some(value)) => self.value(v, value, Use::Given(None), span),
             Stmt::Expr(e) => {
@@ -172,7 +191,7 @@ impl<'p> Body<'p> {
                     let anywhere = Reads::anywhere();
                     kinds::gone_through(v, var, iter, self.at(&anywhere), span);
                 }
-                self.names.insert(var);
+                self.declares(var, None);
                 self.of_a_for.insert(var);
                 self.repeated(v, body);
             }
@@ -194,6 +213,57 @@ impl<'p> Body<'p> {
             Stmt::Import { .. } | Stmt::ImportWasmFn { .. } => {
                 declares_nothing(v, "import", span);
             }
+        }
+    }
+
+    /// Binds `name`, which does not change when it is declared with the word
+    /// `fixed`.
+    fn declares(&mut self, name: &'p str, fixed: Option<&'static str>) {
+        self.names.insert(name);
+        match fixed {
+            Some(word) => self.fixed.insert(name, word),
+            None => self.fixed.remove(name),
+        };
+    }
+
+    /// W040 on the `:=` that gives a value to `name`, once for each name.
+    fn assigned(&mut self, v: &mut Validator, name: &'p str, span: Span) {
+        let written = render(&Expr::Ident(name.to_string()));
+        let (message, hint) = if let Some(word) = self.fixed.remove(name) {
+            (
+                format!("`{written}` is declared with `{word}`, which says it does not change"),
+                format!("declare it with `var`: `var {written} = ...`"),
+            )
+        } else if self.names.contains(name) {
+            return;
+        } else {
+            let mut names: Vec<&str> = self.names.iter().copied().collect();
+            names.sort_unstable();
+            let or = if v.symbols.variables.contains_key(name) {
+                format!("; the `{written}` of the program keeps its value")
+            } else {
+                did_you_mean(name, &names)
+            };
+            (
+                format!("nothing in the function declares `{written}`"),
+                format!("write `var {written} = ...`{or}"),
+            )
+        };
+        self.names.insert(name);
+        // `seen := seen + 1`: that `seen` has no value is said already.
+        let of_it = format!("`{written}` has no value");
+        let mut said = v.diagnostics.iter();
+        if !said.any(|d| d.span == span && d.message.starts_with(&of_it)) {
+            v.emit_with_hint(Severity::Warning, span, ASSIGNED, message, hint);
+        }
+    }
+
+    /// How to give `value` to `name`, for a hint.
+    fn how_to_assign(&self, name: &str, value: &str) -> String {
+        let assign = format!("write `{name} := {value}`");
+        match self.fixed.get(name) {
+            Some(_) => format!("declare `{name}` with `var`, and {assign}"),
+            None => assign,
         }
     }
 
@@ -256,18 +326,18 @@ impl<'p> Body<'p> {
                          `{name}` a value"
                     )
                 } else {
-                    format!("write `{name} := {call}`")
+                    self.how_to_assign(&name, &call)
                 },
             ),
             (None, Expr::Binary { op, left, right })
                 if *op == BinOp::Eq && matches!(**left, Expr::Ident(_)) =>
             {
+                let (name, value) = (render(left), render(right));
                 (
                     "nothing reads whether the two are equal".to_string(),
                     format!(
-                        "to give `{0}` a value, write `{0} := {1}`",
-                        render(left),
-                        render(right)
+                        "to give `{name}` a value, {}",
+                        self.how_to_assign(&name, &value)
                     ),
                 )
             }

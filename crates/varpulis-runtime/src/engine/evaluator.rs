@@ -704,11 +704,11 @@ fn for_pass(
     }
 }
 
-/// What a `for` loop counts through without building it as a list:
-/// `a..b`, `a..=b`, and a call of the built-in `range` (when no function of
-/// the program is named `range`). The bounds and whether the end is in it;
-/// `Some(None)` when they are not integers, which runs no pass. `None` for
-/// any other expression.
+/// What a `for` loop counts through and an `in` looks an integer up in,
+/// without building it as a list: `a..b`, `a..=b`, and a call of the built-in
+/// `range` (when no function of the program is named `range`). The bounds and
+/// whether the end is in it; `Some(None)` when they are not integers, which
+/// runs no pass. `None` for any other expression.
 #[allow(clippy::option_option)] // a range or not, and its bounds if any
 fn lazy_range(
     iter: &Expr,
@@ -4125,6 +4125,15 @@ fn eval_inner(
         Expr::Binary { op, left, right } => {
             pay_steps(1)?;
             let left_val = eval_ref(left, event, ctx, functions, bindings)?;
+            // `port in 1..1024` compares an integer with the two ends: it
+            // answers as the list of the range does, and builds none.
+            if let (BinOp::In | BinOp::NotIn, Value::Int(n), Expr::Range { .. }) =
+                (op, &*left_val, right.as_ref())
+            {
+                let (start, end, inclusive) = lazy_range(right, event, ctx, functions, bindings)??;
+                let found = start <= *n && (*n < end || (inclusive && *n == end));
+                return Some(Value::Bool(found == (*op == BinOp::In)));
+            }
             let right_val = eval_ref(right, event, ctx, functions, bindings)?;
             binary(*op, &left_val, &right_val)
         }

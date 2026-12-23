@@ -269,6 +269,35 @@ impl StreamSource {
             | Self::FromConnector { .. } => Vec::new(),
         }
     }
+
+    /// [`StreamSource::expressions`], to change them.
+    pub fn expressions_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            Self::IdentWithFilterAndAlias { filter, .. } => vec![filter],
+            Self::Sequence(decl) => {
+                let mut out: Vec<&mut Expr> = decl.timeout.iter_mut().map(|t| &mut **t).collect();
+                for step in &mut decl.steps {
+                    out.extend(step.filter.iter_mut());
+                    out.extend(step.timeout.iter_mut().map(|t| &mut **t));
+                }
+                out
+            }
+            Self::Timer(decl) => {
+                let mut out = vec![&mut decl.interval];
+                out.extend(decl.initial_delay.iter_mut().map(|d| &mut **d));
+                out
+            }
+            Self::Merge(decls) => {
+                let filters = decls.iter_mut().filter_map(|d| d.filter.as_mut());
+                filters.collect()
+            }
+            Self::Join(clauses) => clauses.iter_mut().filter_map(|c| c.on.as_mut()).collect(),
+            Self::Ident(_)
+            | Self::IdentWithAlias { .. }
+            | Self::AllWithAlias { .. }
+            | Self::FromConnector { .. } => Vec::new(),
+        }
+    }
 }
 
 impl StreamOp {

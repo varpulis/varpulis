@@ -803,6 +803,10 @@ fn on_the_step(condition: &Expr, own: &str, aliases: &[(String, String)]) -> Opt
             op: *op,
             expr: on(expr)?,
         },
+        Expr::Coalesce { expr, default } => Expr::Coalesce {
+            expr: on(expr)?,
+            default: on(default)?,
+        },
         Expr::Array(items) => Expr::Array(
             items
                 .iter()

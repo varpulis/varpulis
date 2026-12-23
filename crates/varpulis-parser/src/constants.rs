@@ -1,31 +1,24 @@
-//! Top-level constants, visible to the expressions streams evaluate.
+//! Top-level constants: the value of each in the place of its name.
 //!
-//! `let threshold = 100` then `.where(x > threshold)` used to read a field
-//! named `threshold` from the event: the engine evaluated stream expressions
-//! with no program variables in scope, and `const` values were not loaded at
-//! all. So the rule compared `x` with nothing (no alert), or with whatever an
-//! event carried under that name. A detection written with named thresholds
-//! checked "ok" and never did what it said.
+//! A `let` or a `const` declared at the top level holds a value that is known
+//! when the program is read ([`varpulis_core::constant`]): a literal, or an
+//! expression of literals, of other constants and of operators, wherever in
+//! the program those are declared. A name means that value wherever the program
+//! writes it: in what a stream evaluates (its source, its operators, a
+//! `.select(user, LIMIT)`, the branches of a merge, the `on` of a join), in a
+//! named pattern, in the body of a function, in the parameters of a
+//! `connector`, of a `.from()` and of a `.to()`, and in the value of another
+//! `let` or of a `var`. So a constant reads the same in `.within(W)` as its
+//! value in `.within(2 * 5s)`.
 //!
-//! A top-level `let` or `const` whose value folds to a literal now replaces
-//! the name wherever a stream evaluates an expression. Arithmetic on
-//! durations and numbers folds too (`const W = 2 * 5s` is `10s`), so a
-//! constant reads the same in `.within(W)` as in `.within(2 * 5s)`. Constants are gathered
-//! first, in order (one may use an earlier one), so a stream can use a
-//! constant declared below it. The name is left alone where something closer
-//! binds it: a sequence alias, a lambda parameter, a block's own `let`, and
-//! the function position of a call; and in a key, `.partition_by(user)`, which
-//! is the name of a field. A `var` is never substituted, since its value can
-//! change.
-//!
-//! The same holds in a function's body, in the branches of a merge, in a
-//! join's `on`, and in every operator (`.select()`, `.pattern()`, `.fork()`
-//! paths, ...), and in the parameters of a `connector`, of a `.from()` and of
-//! a `.to()`. A function's parameters and the names its body assigns are its
-//! own; a merge branch's and a join source's name are the stream's. These read
-//! the constant's name as a field before, so
-//! `fn f(v) return v + T` had no value, and a merge branch `.where(x > T)`
-//! dropped every event.
+//! The name is left alone where something closer binds it: a sequence alias, a
+//! lambda parameter, a block's own `let`, the parameters of a function and the
+//! names its body assigns, a merge branch's and a join source's name; in the
+//! function position of a call; and where it is the name of a field, in a key,
+//! `.partition_by(user)`, and in a `.select(user)` when an event declares
+//! `user`. A `var` is never substituted, since its value can change, nor is a
+//! constant whose value is a call, which the checker refuses where something
+//! reads it.
 //!
 //! A result is closer than a constant too: after `.aggregate(total: sum(x))`,
 //! `total` is the sum, for the operators below and for what reads the stream by
@@ -40,35 +33,31 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use varpulis_core::ast::*;
+use varpulis_core::constant::{self, NoLiteral, Size, MOST_VALUES};
 use varpulis_core::floats::Floats;
 use varpulis_core::span::Spanned;
+use varpulis_core::types::Type;
 use varpulis_core::validate::args::TOPIC;
 use varpulis_core::validate::names::{of_the_events, of_the_steps};
 
 use crate::error::{ParseError, ParseResult};
 use crate::pest_parser::MAX_EXPRESSION_DEPTH;
 
-/// The most nodes the program's constants may hold together.
-///
-/// One constant may hold two copies of another: `const k1 = [k0, k0]`,
-/// `const k2 = [k1, k1]` doubles at each line, so the values are bounded as
-/// they are built. A use in a stream is not counted: it copies a value the
-/// program already holds, so a list of 10 000 indicators read by 100
-/// streams is fine.
-const MAX_CONSTANT_NODES: usize = 1_000_000;
-
-/// Substitute top-level constants into stream expressions.
+/// Substitute top-level constants wherever the program reads them.
 ///
 /// Refused, at the declaration or the statement that would hold it: a
 /// constant deeper than [`MAX_EXPRESSION_DEPTH`] (`const k1 = [k0]`,
 /// `const k2 = [k1]`, ... nests one level per line, and the passes after the
-/// parse recurse once per level: a deep enough one overflowed the stack), an
-/// expression that a substituted constant makes deeper than that, and
-/// constants that hold more than [`MAX_CONSTANT_NODES`] together.
+/// parse recurse once per level), an expression that a substituted constant
+/// makes deeper than that, and constants that take more than [`MOST_VALUES`]
+/// from each other. A use in a stream is not counted: it copies a value the
+/// program already holds, so a list of 10 000 indicators read by 100 streams
+/// is fine.
 pub(crate) fn propagate(mut program: Program) -> ParseResult<Program> {
     let mut substitution = Substitution {
         known: HashMap::new(),
-        nodes: Cell::new(0),
+        fields: HashSet::new(),
+        room: Cell::new(MOST_VALUES),
         counting: Cell::new(true),
         overflow: Cell::new(None),
     };
@@ -78,6 +67,13 @@ pub(crate) fn propagate(mut program: Program) -> ParseResult<Program> {
     substitution.counting.set(false);
     if substitution.known.is_empty() {
         return Ok(program);
+    }
+    for s in &program.statements {
+        if let Stmt::EventDecl { fields, .. } = &s.node {
+            let names = fields.iter().map(|field| &field.name);
+            let of_constants = names.filter(|name| substitution.known.contains_key(*name));
+            substitution.fields.extend(of_constants.cloned());
+        }
     }
     let results = Results::of(&program.statements, &substitution);
     let mut statements = Vec::with_capacity(program.statements.len());
@@ -92,10 +88,7 @@ pub(crate) fn propagate(mut program: Program) -> ParseResult<Program> {
 /// A constant's literal value, measured once.
 struct Constant {
     value: Expr,
-    /// Levels of nesting, the value itself included.
-    depth: usize,
-    /// Nodes it holds.
-    nodes: usize,
+    size: Size,
 }
 
 /// What a substitution would have exceeded.
@@ -103,16 +96,19 @@ struct Constant {
 enum Overflow {
     /// The named constant, substituted where it is used, nests too deep.
     Deep(String),
-    /// The constants would hold more than [`MAX_CONSTANT_NODES`].
+    /// The constants would take more than [`MOST_VALUES`] from each other.
     Large,
 }
 
 /// The constants known so far, and what substituting them has cost.
 struct Substitution {
     known: HashMap<String, Constant>,
-    /// Nodes the constants built so far hold.
-    nodes: Cell<usize>,
-    /// Building constants, whose copies count in `nodes`.
+    /// The names of constants that are those of fields too, which events of
+    /// the program declare.
+    fields: HashSet<String>,
+    /// How many more values the constants may take.
+    room: Cell<usize>,
+    /// Building constants, whose copies are taken from `room`.
     counting: Cell<bool>,
     /// The first limit a substitution would have exceeded; it was not made.
     overflow: Cell<Option<Overflow>>,
@@ -123,24 +119,25 @@ impl Substitution {
     /// `None` when it is not a constant or the copy would exceed a limit
     /// (recorded in `overflow`).
     fn value(&self, name: &str, depth: usize) -> Option<Expr> {
-        let constant = self.known.get(name)?;
+        let Constant { value, size } = self.known.get(name)?;
         // The value takes the place of the name, at its level.
-        let overflow = if depth - 1 + constant.depth > MAX_EXPRESSION_DEPTH {
-            Some(Overflow::Deep(name.to_string()))
-        } else if self.counting.get() && self.nodes.get() + constant.nodes > MAX_CONSTANT_NODES {
-            Some(Overflow::Large)
-        } else {
-            None
-        };
-        if let Some(overflow) = overflow {
-            let first = self.overflow.take().unwrap_or(overflow);
-            self.overflow.set(Some(first));
-            return None;
+        if depth - 1 + size.depth > MAX_EXPRESSION_DEPTH {
+            return self.exceeds(Overflow::Deep(name.to_string()));
         }
         if self.counting.get() {
-            self.nodes.set(self.nodes.get() + constant.nodes);
+            let Some(room) = self.room.get().checked_sub(size.values) else {
+                return self.exceeds(Overflow::Large);
+            };
+            self.room.set(room);
         }
-        Some(constant.value.clone())
+        Some(value.clone())
+    }
+
+    /// Record `overflow`, unless another came first.
+    fn exceeds<T>(&self, overflow: Overflow) -> Option<T> {
+        let first = self.overflow.take().unwrap_or(overflow);
+        self.overflow.set(Some(first));
+        None
     }
 
     /// The error for a limit exceeded by the statement at `position`.
@@ -152,17 +149,33 @@ impl Substitution {
                  once constant `{name}` is substituted"
             ),
             Some(Overflow::Large) => format!(
-                "The constants declared up to here hold more than {MAX_CONSTANT_NODES} nodes"
+                "The constants of the program, copied in each other, hold more than \
+                 {MOST_VALUES} values"
             ),
         };
         Err(ParseError::InvalidToken { position, message })
     }
 }
 
-/// The top-level `let` and `const` values that are literals once the earlier
-/// constants are in, each as its declared type holds it: 5.0 for
-/// `const N: float = 5` ([`Floats`]). Each declaration holds its value so. A
-/// name declared `var` anywhere is left out.
+/// The name, the declared type and the value of `stmt`, when it is a `let` or
+/// a `const`.
+fn declared(stmt: &mut Stmt) -> Option<(&str, Option<&Type>, &mut Expr)> {
+    match stmt {
+        Stmt::VarDecl {
+            mutable: false,
+            name,
+            ty,
+            value,
+        }
+        | Stmt::ConstDecl { name, ty, value } => Some((name, ty.as_ref(), value)),
+        _ => None,
+    }
+}
+
+/// The top-level `let` and `const` values that are known when the program is
+/// read. Each declaration then holds its value, or, where that takes more than
+/// arithmetic, its expression with the values of the constants it reads. A name
+/// declared `var` anywhere is left out.
 fn gather(
     statements: &mut [Spanned<Stmt>],
     floats: &Floats,
@@ -179,88 +192,91 @@ fn gather(
             _ => None,
         })
         .collect();
-    let nothing = Bound::default();
-    for s in statements {
-        let (name, ty, declared) = match &mut s.node {
-            Stmt::VarDecl {
-                mutable: false,
-                name,
-                ty,
-                value,
+    // Of two of one name, which the checker refuses unless they say the same
+    // (E018), the first.
+    let mut places: HashMap<String, usize> = HashMap::new();
+    let mut path = Vec::new();
+    for (at, s) in statements.iter_mut().enumerate() {
+        if let Some((name, ..)) = declared(&mut s.node) {
+            if !mutable.contains(name) {
+                places.entry(name.to_string()).or_insert(at);
+                path.push(at);
             }
-            | Stmt::ConstDecl { name, ty, value } => (name, ty, value),
-            _ => continue,
+        }
+    }
+    // Each constant after those it reads. One of a circle is read before it is
+    // known: its name stays there.
+    path.reverse();
+    let mut seen = HashSet::new();
+    let mut known = HashSet::new();
+    while let Some(&at) = path.last() {
+        let Spanned { node, span } = &mut statements[at];
+        let Some((name, ty, value)) = declared(node) else {
+            break;
         };
-        if mutable.contains(name.as_str()) {
+        if seen.insert(at) {
+            let reads = constant::names(value).into_iter();
+            let reads = reads.filter_map(|name| places.get(name).copied());
+            path.extend(reads.filter(|at| !seen.contains(at)));
             continue;
         }
-        let written = std::mem::replace(declared, Expr::Null);
-        let value = expr(written, substitution, &nothing, 1);
-        substitution.check(s.span.start)?;
-        let value = crate::optimize::fold_expr(value);
-        // Arithmetic on a duration, or on an integer and a float, which the
-        // optimizer leaves as written, is evaluated by the rule a duration
-        // argument is read with: `const W = 2 * 5s` holds `10s`.
-        let mut value = match measure(&value) {
-            Some(_) => value,
-            None => varpulis_core::validate::args::literal(&value).unwrap_or(value),
-        };
-        if let Some(ty) = ty {
-            floats.hold_literal(&mut value, ty);
-        }
-        declared.clone_from(&value);
-        match measure(&value) {
-            Some((depth, nodes)) => {
-                if depth > MAX_EXPRESSION_DEPTH {
-                    substitution
-                        .overflow
-                        .set(Some(Overflow::Deep(name.clone())));
-                    substitution.check(s.span.start)?;
+        path.pop();
+        if known.insert(at) {
+            let literal = hold(value, ty, floats, substitution);
+            substitution.check(span.start)?;
+            if let Some(constant) = literal.filter(|_| places.get(name) == Some(&at)) {
+                if constant.size.depth > MAX_EXPRESSION_DEPTH {
+                    substitution.exceeds::<()>(Overflow::Deep(name.to_string()));
+                    substitution.check(span.start)?;
                 }
-                substitution.known.insert(
-                    name.clone(),
-                    Constant {
-                        value,
-                        depth,
-                        nodes,
-                    },
-                );
-            }
-            None => {
-                substitution.known.remove(name);
+                substitution.known.insert(name.to_string(), constant);
             }
         }
     }
     Ok(())
 }
 
-/// The depth and node count of a literal, or `None` for anything else.
-fn measure(e: &Expr) -> Option<(usize, usize)> {
-    let all = |items: &mut dyn Iterator<Item = &Expr>| {
-        let (mut depth, mut nodes) = (0, 1);
-        for item in items {
-            let (d, n) = measure(item)?;
-            depth = depth.max(d);
-            nodes += n;
-        }
-        Some((depth + 1, nodes))
+/// The literal that a constant holds, whose declaration gives it the value
+/// `declared`, as its type `ty` has it: 5.0 for `const N: float = 5`
+/// ([`Floats`]). `declared` then holds the literal, or an expression that the
+/// checker judges and the engine evaluates.
+fn hold(
+    declared: &mut Expr,
+    ty: Option<&Type>,
+    floats: &Floats,
+    sub: &Substitution,
+) -> Option<Constant> {
+    let written = std::mem::replace(declared, Expr::Null);
+    let written = crate::optimize::fold_expr(expr(written, sub, &Bound::default(), 1));
+    // Arithmetic on a duration, or on an integer and a float, which the
+    // optimizer leaves as written, is evaluated by the rule a duration
+    // argument is read with: `const W = 2 * 5s` holds `10s`.
+    *declared = match constant::size(&written) {
+        Some(_) => written,
+        None => varpulis_core::validate::args::literal(&written).unwrap_or(written),
     };
-    match e {
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Int(_)
-        | Expr::Float(_)
-        | Expr::Str(_)
-        | Expr::Duration(_)
-        | Expr::Timestamp(_) => Some((1, 1)),
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            expr,
-        } if matches!(**expr, Expr::Int(_) | Expr::Float(_)) => Some((2, 2)),
-        Expr::Array(items) => all(&mut items.iter()),
-        Expr::Map(entries) => all(&mut entries.iter().map(|(_, v)| v)),
-        _ => None,
+    let mut room = sub.room.get();
+    let mut literal = constant::literal(declared, &mut room);
+    // `const LEVELS: [float] = 1..4` holds floats: its range is a list.
+    let of_floats = ty.is_some_and(|ty| floats.holds(ty));
+    if of_floats && literal.as_deref().is_ok_and(constant::has_a_range) {
+        literal = constant::value(declared, &mut room).map(Cow::Owned);
     }
+    sub.room.set(room);
+    let mut value = match literal {
+        Ok(literal) => literal,
+        Err(NoLiteral::TooLarge) => return sub.exceeds(Overflow::Large),
+        Err(NoLiteral::WithoutValue(_) | NoLiteral::Computed(_)) => return None,
+    };
+    if let Some(ty) = ty.filter(|_| of_floats) {
+        floats.hold_literal(value.to_mut(), ty);
+    }
+    let value = value.into_owned();
+    if constant::size(declared).is_some() {
+        declared.clone_from(&value);
+    }
+    let size = constant::size(&value)?;
+    Some(Constant { value, size })
 }
 
 /// The names that are not the constants' where an expression is written.
@@ -425,7 +441,10 @@ fn given(op: &StreamOp, held: &Held, sub: &Substitution) -> Option<Held> {
         StreamOp::Select(items) => items
             .iter()
             .filter_map(|item| match item {
-                SelectItem::Field(name) => holds(held, name).then_some(name),
+                SelectItem::Field(name) => {
+                    let field = holds(held, name) || sub.fields.contains(name);
+                    field.then_some(name)
+                }
                 SelectItem::Alias(name, value) => (!is_the_constant(name, value)).then_some(name),
             })
             .collect(),
@@ -593,6 +612,22 @@ fn stmt(node: Stmt, sub: &Substitution, results: &Results) -> Stmt {
             name,
             connector_type,
             params: connector_params(params, sub, &Bound::default()),
+        },
+        // What a `var` starts with, and what the program gives it next.
+        Stmt::VarDecl {
+            mutable: true,
+            name,
+            ty,
+            value,
+        } => Stmt::VarDecl {
+            mutable: true,
+            name,
+            ty,
+            value: expr(value, sub, &Bound::default(), 1),
+        },
+        Stmt::Assignment { name, value } => Stmt::Assignment {
+            name,
+            value: expr(value, sub, &Bound::default(), 1),
         },
         other => other,
     }
@@ -915,6 +950,14 @@ fn stream_op(op: StreamOp, sub: &Substitution, bound: &Bound<'_>) -> StreamOp {
                 .into_iter()
                 .map(|item| match item {
                     SelectItem::Alias(name, x) => SelectItem::Alias(name, e(x)),
+                    // `.select(LIMIT)` gives the constant under its name, but
+                    // where an event may hold a field of that name.
+                    SelectItem::Field(name) if !sub.fields.contains(&name) => {
+                        match e(Expr::Ident(name.clone())) {
+                            Expr::Ident(_) => SelectItem::Field(name),
+                            value => SelectItem::Alias(name, value),
+                        }
+                    }
                     field => field,
                 })
                 .collect(),

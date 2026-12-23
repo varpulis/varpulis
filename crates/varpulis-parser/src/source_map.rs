@@ -284,11 +284,22 @@ impl SourceMap {
     }
 }
 
+/// Where the program starts in `source`: after the byte order mark, for one
+/// that an editor writes a mark before.
+pub(crate) fn first_line_start(source: &str) -> usize {
+    let mark = '\u{feff}';
+    if source.starts_with(mark) {
+        mark.len_utf8()
+    } else {
+        0
+    }
+}
+
 /// The lines of `source` the way [`str::lines`] splits them, with where each
 /// starts and how many bytes its terminator takes (0 for a last line without
-/// one, 1 for `\n`, 2 for `\r\n`).
+/// one, 1 for `\n`, 2 for `\r\n`). A byte order mark is in none.
 pub(crate) fn lines_with_offsets(source: &str) -> impl Iterator<Item = (usize, &str, usize)> {
-    let mut at = 0;
+    let mut at = first_line_start(source);
     std::iter::from_fn(move || {
         if at >= source.len() {
             return None;

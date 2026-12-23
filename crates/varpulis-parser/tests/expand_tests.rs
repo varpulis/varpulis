@@ -519,11 +519,11 @@ fn a_comment_may_stand_before_a_loop() {
             (line, column),
             diagnostic_position(&source, source.find("for").unwrap())
         );
-        let source = format!("{comment}for i in 0..2:\n    let a{{i}} = 1 ?? 2\n");
+        let source = format!("{comment}for i in 0..2:\n    let a{{i}} = 1 !! 2\n");
         let (line, column, ..) = refusal(&source);
         assert_eq!(
             (line, column),
-            diagnostic_position(&source, source.find("??").unwrap())
+            diagnostic_position(&source, source.find("!!").unwrap())
         );
     }
     // Nor is it one in a comment, before the end of another, or indented.
@@ -609,7 +609,7 @@ fn an_empty_line_in_a_body_is_kept_as_one() {
 /// whole or leaves out.
 #[test]
 fn an_error_in_a_copy_is_where_the_body_has_it() {
-    // The text that is wrong, the only `??` of the program.
+    // The text that is wrong, the only `!!` of the program.
     for before in [
         "",
         "    let b{i} = \"é\n  b\n\n      c\"\n",
@@ -620,12 +620,12 @@ fn an_error_in_a_copy_is_where_the_body_has_it() {
         for value in ["0", "{i}{i}", "\"\n   \" + {i}"] {
             for line_end in ["\n", "\r\n"] {
                 let source =
-                    format!("let a = 1\nfor i in 0..2:\n{before}    let d{{i}} = {value} ?? 1\n")
+                    format!("let a = 1\nfor i in 0..2:\n{before}    let d{{i}} = {value} !! 1\n")
                         .replace('\n', line_end);
                 let (line, column, message, _) = refusal(&source);
                 assert_eq!(
                     (line, column),
-                    diagnostic_position(&source, source.find("??").unwrap()),
+                    diagnostic_position(&source, source.find("!!").unwrap()),
                     "{message}\n{source}"
                 );
             }
@@ -635,11 +635,11 @@ fn an_error_in_a_copy_is_where_the_body_has_it() {
     let source = "for i in 0..2:\n  for j in 0..2:\n\tlet a = 1\n";
     let (line, column, message, _) = refusal(source);
     assert_eq!((line, column), (3, 2), "{message}");
-    let source = "for i in 0..2:\n  for j in 0..2:\n   let a{i} = '\n {j}' + {i} ?? {j}\n";
+    let source = "for i in 0..2:\n  for j in 0..2:\n   let a{i} = '\n {j}' + {i} !! {j}\n";
     let (line, column, _, _) = refusal(source);
     assert_eq!(
         (line, column),
-        diagnostic_position(source, source.find("??").unwrap())
+        diagnostic_position(source, source.find("!!").unwrap())
     );
 }
 
