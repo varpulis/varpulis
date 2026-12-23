@@ -224,6 +224,37 @@ fn each_event_a_window_passes_on_runs_through_the_streams_below_before_the_next(
     check(&src, &input, &wanted);
 }
 
+/// A stream gives two results of one event it reads, two streams copy each,
+/// and one stream reads both: the first result runs through all of them
+/// before the second.
+#[test]
+fn each_result_of_one_read_runs_through_the_streams_below_before_the_next() {
+    let src = [
+        TYPES,
+        "fn twice(g: str):\n    emit B(g: g, v: 1)\n    emit B(g: g, v: 2)\n\n",
+        &window("W", "A", 10),
+        "stream Two = W\n    .process(twice(g))\n\n",
+        "stream X = B\n    .emit(g: g, n: v)\n\n",
+        "stream Y = B\n    .emit(g: g, n: v * 10)\n\n",
+        "stream M = merge(X, Y)\n    .emit(g: g, n: n)\n\n",
+    ]
+    .concat();
+    let wanted = [
+        r#"W@9999ms g="a" n=1"#,
+        r#"B@9999ms g="a" v=1"#,
+        r#"B@9999ms g="a" v=2"#,
+        r#"X@9999ms g="a" n=1"#,
+        r#"Y@9999ms g="a" n=10"#,
+        r#"X@9999ms g="a" n=2"#,
+        r#"Y@9999ms g="a" n=20"#,
+        r#"M@9999ms g="a" n=1"#,
+        r#"M@9999ms g="a" n=10"#,
+        r#"M@9999ms g="a" n=2"#,
+        r#"M@9999ms g="a" n=20"#,
+    ];
+    check(&src, &[sale("a", 0)], &wanted);
+}
+
 /// `x` reads a batch and the end of a chain the batch has nothing to do
 /// with, `y` a copy of a copy of the batch. A sequence takes the batch
 /// through `x` first: it took one stream, and through `y` two. The names
