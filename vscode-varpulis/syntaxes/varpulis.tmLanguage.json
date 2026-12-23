@@ -10,6 +10,9 @@
             "include": "#strings"
         },
         {
+            "include": "#quoted-identifiers"
+        },
+        {
             "include": "#timestamp-literals"
         },
         {
@@ -253,6 +256,14 @@
                 {
                     "name": "keyword.operator.range.varpulis",
                     "match": "\\.\\."
+                }
+            ]
+        },
+        "quoted-identifiers": {
+            "patterns": [
+                {
+                    "name": "variable.other.quoted.varpulis",
+                    "match": "`[^`\\n]+`"
                 }
             ]
         },

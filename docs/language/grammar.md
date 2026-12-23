@@ -35,7 +35,7 @@ They are written in lower case, but for the `NOT` of a step.
 == != < <= > >=
 & | ^ ~ << >>
 = :=
-. ?. =>  ->
+. ?. ?? =>  ->
 .. ..=
 ```
 
@@ -101,7 +101,7 @@ var_decl        ::= ('let' | 'var' | 'const') IDENTIFIER (':' type)? '=' expr
 
 fn_decl         ::= 'fn' IDENTIFIER '(' param_list? ')' ('->' type)? ':' block
 
-field_decl      ::= IDENTIFIER ':' type NEWLINE
+field_decl      ::= (IDENTIFIER | QUOTED_NAME) ':' type NEWLINE
 
 param_list      ::= param (',' param)*
 param           ::= IDENTIFIER ':' type
@@ -180,7 +180,7 @@ join_clause     ::= IDENTIFIER                 (* an event type or a stream *)
                   | 'stream' IDENTIFIER '=' IDENTIFIER ('.on' '(' expr ')')?
                                                (* parsed, and refused at load (E016) *)
 
-sequence_step   ::= IDENTIFIER ':' IDENTIFIER ('where' or_expr)?
+sequence_step   ::= IDENTIFIER ':' IDENTIFIER ('where' expr)?
 
 stream_op       ::= '->' 'all'? IDENTIFIER monotonic_op?
                     ('where' step_expr)? ('as' IDENTIFIER)?
@@ -248,19 +248,16 @@ order_item      ::= expr ('asc' | 'desc')?
 [Keywords](keywords.md#stream-operators-refused-by-the-shipped-engine) says why
 each `refused_op` is, and with which code.
 
-A `step_expr` is an `or_expr` of names, literals, calls, indexes, the
-arithmetic operators but `**`, and the comparisons. Any other expression, as
-the list in `(k in ["a", "b"])`, stands between parentheses there. It ends
-where a stream operator starts, on its line or on the next (see
-[Method Calls](types.md#method-calls)). The `where` of a `pattern`'s step takes
-any `expr`.
+A `step_expr` is an `expr` that ends where a stream operator starts, on its line
+or on the next: `-> Order where amount > 5 .emit(...)`. Between parentheses it is
+read whole, a method that has an operator's name included (see
+[Method Calls](types.md#method-calls)).
 
 ### Expressions
 
 ```ebnf
-expr            ::= lambda | range
-
-range           ::= or_expr (('..' | '..=') or_expr)?
+expr            ::= lambda
+                  | or_expr
 
 or_expr         ::= and_expr ('or' and_expr)*
 
@@ -268,10 +265,17 @@ and_expr        ::= not_expr ('and' not_expr)*
 
 not_expr        ::= 'not'? comparison
 
-comparison      ::= bitwise_or (comp_op bitwise_or)?
+comparison      ::= range (comp_op range)?
+
+range           ::= coalesce (('..' | '..=') coalesce)?
 
 comp_op         ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in' | 'not' 'in'
                   | 'is' 'not' | 'is'
+
+coalesce        ::= bitwise_or ('??' bitwise_or)*
+                                               (* beside a '??', what computes stands between
+                                                  parentheses: '(a + b) ?? 0'; a literal stands
+                                                  last *)
 
 bitwise_or      ::= bitwise_xor ('|' bitwise_xor)*
 

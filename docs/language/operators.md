@@ -124,8 +124,36 @@ has no value ([Where an Integer Is Read](#where-an-integer-is-read)).
 |----------|-------------|---------|
 | `.` | Member access / chaining | `stream.where(...).select(...)` |
 | `?.` | Optional access | `user?.name` |
+| `??` | What stands in for a missing value | `amount ?? 0` |
 
-`coalesce(value, default)` gives `default` where `value` is null.
+`a ?? b` is `a` when `a` has a value, and `b` when it has none or is null: on
+an event without `amount`, `amount ?? 0` is 0. `a ?? b ?? c` is the first of
+the three that has one, as `coalesce(a, b, c)` is, and what follows it is not
+computed.
+
+It binds tighter than a range, a comparison, `not`, `and` and `or`, so a
+condition takes a default as it is written:
+
+```vpl
+const LIMITS = {FR: 10000, BE: 5000}
+
+stream Large = Transfer
+    .where(amount > LIMITS[country] ?? 1000)
+    .emit(user: user, amount: amount)
+```
+
+The amount of a transfer is compared with the limit of its country, and with
+1000 where `LIMITS` has none. `port in 1..last ?? 1024` ends at
+`last ?? 1024`, and `not ok ?? true` is `not (ok ?? true)`.
+
+Beside an operator that computes (`+`, `*`, `**`, `-x`, `<<`, `&` and the
+others of 2 to 9 [below](#operator-precedence-highest-to-lowest)), a `??`
+takes parentheses. `used + free ?? 0` is refused, with the two ways to write
+it: `(used + free) ?? 0` and `used + (free ?? 0)`. So is a literal before a
+`??`, which always has a value: write `(score > 5) ?? true` for
+`score > 5 ?? true`. A name that the event does not
+[hold](syntax.md#the-names-an-event-holds) is refused before a `??` as it is
+anywhere else (E055).
 
 ## Collection Operators
 
@@ -137,7 +165,9 @@ has no value ([Where an Integer Is Read](#where-an-integer-is-read)).
 | `not in` | Non-membership | `x not in list` |
 
 `in` and `not in` compare as `==` does: `x in [3.0]` holds for `x = 3`, as
-`x == 3.0` does.
+`x == 3.0` does. `port in 1..1024` holds for the integers of the range: see
+[Range Operators](#range-operators). For a float, write its two ends:
+`amount >= 1000 and amount < 5000`.
 
 An index of a list or a string is an integer. It counts from 0 at the
 start, and from -1 at the end: `xs[-1]` is the last element, and `s[-1]`
@@ -161,10 +191,50 @@ character.
 | `..` | Exclusive range | `0..10` (0 to 9) |
 | `..=` | Inclusive range | `0..=10` (0 to 10) |
 
+A range is the list of its integers: `0..3` is `[0, 1, 2]`. It binds tighter
+than `in` and the comparisons, and looser than `+` and `??`, so a condition
+takes one as it is written, and an end may be computed:
+
+```vpl
+const FIRST = 1024
+
+stream LowPorts = Connection
+    .where(port in 1..FIRST)
+    .emit(port: port)
+
+stream NextPorts = Connection
+    .where(port in FIRST..FIRST + 1000)
+    .emit(port: port)
+```
+
 A bound is an integer, or a float within the integers, truncated toward
 zero (`0..2.9` is `[0, 1]`). A range with a bound that has no value, or
 that is not a number, has no value, and a `for` over it runs no pass (see
-[Conditions without a value](syntax.md#conditions-without-a-value)).
+[Conditions without a value](syntax.md#conditions-without-a-value)). A bound
+that the program itself writes and that is no number is refused when it loads
+(E062): `"a".."f"`.
+
+2500.5 is no integer, so it is not in `1000..5000`. Where a field declared
+`float`, an average or another float is looked up in a range, and where a bound
+is written with a fraction, `temperature in 20.5..30.5`, a warning says it
+(W062), with the comparison that keeps what is between the two ends:
+
+```vpl
+event Transfer:
+    user: str
+    amount: float
+
+stream Unusual = Transfer
+    .where(amount >= 1000 and amount < 5000)
+    .emit(user: user, amount: amount)
+```
+
+A range is one value, a list. `port == 8000..8080` compares a port with that
+whole list: write `port in 8000..8080`. It is refused where the program says that
+the value is no list (E062), a field declared `int` or a `count()`, and gives a
+warning where nothing says what it is (W062). In a list, a range is one of its
+values, so `port in [22, 8000..8080]` gives a warning (W062): write
+`port == 22 or port in 8000..8080`.
 
 ## Where an Integer Is Read
 
@@ -536,9 +606,11 @@ In expressions (`where`, `.where()`, `.emit()`, ...). Between the steps of a
 7. `&`
 8. `^`
 9. `|`
-10. `<`, `<=`, `>`, `>=`, `==`, `!=`, `in`, `not in`, `is`, `is not`
-11. `not`: `not a == b` is `not (a == b)`
-12. `and`
-13. `or`
-14. `..`, `..=`: after `in`, a range is in parentheses, `x in (0..10)`
-15. `:=`
+10. `??`, which takes parentheses beside an operator of 2 to 9
+11. `..`, `..=`
+12. `<`, `<=`, `>`, `>=`, `==`, `!=`, `in`, `not in`, `is`, `is not`: one of
+    them between two values, as `1 < x and x < 10`
+13. `not`: `not a == b` is `not (a == b)`
+14. `and`
+15. `or`
+16. `:=`

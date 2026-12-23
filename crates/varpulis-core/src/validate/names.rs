@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::at_load::source_names;
 use super::results::{stream_results, stream_results_in_full, Results};
 use super::shapes::{self, Naming};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
@@ -28,6 +29,7 @@ use crate::ast::{
 };
 use crate::event::every_event_has;
 use crate::span::Span;
+use crate::types::Type;
 
 /// A step's `where`, a `.not()` clause or an operator after the steps reads
 /// an alias it cannot have.
@@ -41,6 +43,8 @@ const UNDECLARED_FIELD: &str = "W034";
 const SOURCE_AS_STEP: &str = "E041";
 /// Streams that read each other in a circle.
 const STREAM_CIRCLE: &str = "E042";
+/// A type that a stream is declared with and that nothing reads.
+const UNREAD_TYPE: &str = "W019";
 /// A type the results of a stream carry in place of its name (`.emit as
 /// T`, or an `emit` in a function its `.process()` calls) where its events
 /// cannot be told apart, or such a stream read by its name.
@@ -1237,6 +1241,105 @@ pub(super) fn check_stream_circles(v: &mut Validator, program: &Program) {
         circle_message(program, &circle),
         hint,
     );
+}
+
+/// The most streams gone through from one to those it reads, for the type of its
+/// events.
+const READ_THROUGH: usize = 1_000;
+
+/// W019 on the type a stream is declared with, `stream T: Stream<F> = ...`, when
+/// no event of the stream has it: nothing reads that type.
+pub(super) fn check_stream_types(v: &mut Validator, program: &Program) {
+    // What each stream and each pattern reads, its steps included.
+    let mut reads: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut typed = Vec::new();
+    for stmt in &program.statements {
+        match &stmt.node {
+            Stmt::StreamDecl {
+                name,
+                type_annotation,
+                source,
+                ops,
+                ..
+            } => {
+                let mut read = source_names(source);
+                read.extend(ops.iter().filter_map(|op| match op {
+                    StreamOp::FollowedBy(step) => Some(step.event_type.as_str()),
+                    _ => None,
+                }));
+                reads.insert(name, read);
+                typed.extend(type_annotation.as_ref().map(|ty| (name, ty, stmt.span)));
+            }
+            Stmt::PatternDecl { name, expr, .. } => {
+                let steps = expr.items().into_iter();
+                reads.insert(name, steps.map(|step| step.event_type.as_str()).collect());
+            }
+            _ => {}
+        }
+    }
+    if typed.is_empty() {
+        return;
+    }
+    let results = stream_results(program);
+    for (name, declared, span) in typed {
+        let of = match declared {
+            Type::Stream(of) => of,
+            declared => declared,
+        };
+        let event = match of {
+            Type::Named(event) => Some(event.as_str()),
+            _ => None,
+        };
+        if matches!(of, Type::Any | Type::Unknown)
+            || event.is_some_and(|ty| ty == "any" || has_events_of(name, ty, &reads, &results))
+        {
+            continue;
+        }
+        let read = match reads.get(name.as_str()).map(Vec::as_slice) {
+            Some([read]) => format!("write `Stream<{read}>`, what it reads, or take the type out"),
+            _ => "take the type out".to_string(),
+        };
+        let given = event.map_or_else(String::new, |event| {
+            format!("; `.emit as {event}(...)` gives its results that type")
+        });
+        v.emit_with_hint(
+            Severity::Warning,
+            span,
+            UNREAD_TYPE,
+            format!(
+                "stream '{name}' is declared `{declared}`, a type that none of its events has and \
+                 that nothing reads"
+            ),
+            format!("{read}{given}"),
+        );
+    }
+}
+
+/// Whether the stream `name` has events of the type `event`: its results, what
+/// it reads, or what the streams it reads do.
+fn has_events_of(
+    name: &str,
+    event: &str,
+    reads: &BTreeMap<&str, Vec<&str>>,
+    results: &BTreeMap<&str, Results<'_>>,
+) -> bool {
+    let mut to_see = vec![name];
+    let mut seen = BTreeSet::new();
+    while let Some(name) = to_see.pop() {
+        if name == event || seen.len() == READ_THROUGH {
+            return true;
+        }
+        if !seen.insert(name) {
+            continue;
+        }
+        match results.get(name) {
+            Some(Results::Emitted(ty)) if *ty == event => return true,
+            Some(Results::Made(made)) if made.contains_key(event) => return true,
+            _ => {}
+        }
+        to_see.extend(reads.get(name).into_iter().flatten());
+    }
+    false
 }
 
 /// What the validator and the engine say of a circle [`stream_circle`]

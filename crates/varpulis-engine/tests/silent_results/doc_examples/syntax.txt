@@ -2,8 +2,9 @@
 page: docs/language/syntax.md
 
 example: stream ManyFailures = AuthEvent
-says: Variable Declaration: "A top-level `let` or `const` whose value is a
-  literal ... is what a stream reads under that name"; windows-aggregations.md,
+says: Constants: "wherever the program reads its name, it reads its value,
+  above or below its declaration", `FAILURES` being 4 + 1;
+  windows-aggregations.md,
   Tumbling Windows: "`[start, start + duration)`"; Partitioned Windows: "Each
   key has its own windows, opened by its own events"; When windows close: "At
   the end of a bounded input (`varpulis simulate`), every time window closes."
@@ -32,7 +33,7 @@ expect:
 ManyFailures { ip: "10.0.0.1", failures: 5 }
 
 example: stream Sums = Sale
-says: Variable Declaration: "Were the constant named `total`, the `total` of
+says: Constants: "Were the constant named `total`, the `total` of
   the `.where()` would say either of the two": it is the one the `.aggregate()`
   gives, and `highest` is 100. windows-aggregations.md: `.window(5)` gives a
   result for five events. The first five sales make 150, the next five 50.

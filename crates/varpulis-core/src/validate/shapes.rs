@@ -102,7 +102,7 @@ impl Fields {
 
 /// Whether a value of type `ty` may be a list. A named type may be an alias
 /// of one.
-fn may_be_a_list(ty: &Type) -> bool {
+pub(super) fn may_be_a_list(ty: &Type) -> bool {
     match ty {
         Type::Array(_)
         | Type::Tuple(_)
@@ -492,6 +492,9 @@ pub(super) struct Shape<'p> {
     /// The checker follows what the event holds of a match: no name but an
     /// alias of `matched` answers for a step's events.
     pub(super) known: bool,
+    /// After a `.process()`, the names that the `emit`s of the program's
+    /// functions give: it holds no other.
+    given: Option<Rc<BTreeSet<&'p str>>>,
     pub(super) fields: Fields,
     pub(super) names: Names<'p>,
 }
@@ -521,6 +524,7 @@ impl<'p> Shape<'p> {
             made_here: false,
             matched: Rc::from([]),
             known: true,
+            given: None,
             fields: Fields::Unknown,
             names: Names::Open,
         })
@@ -587,6 +591,26 @@ impl<'p> Shape<'p> {
                 self.fields.declares(name) || self.branches.iter().any(|e| e.is_given(name))
             }
         }
+    }
+
+    /// Whether the event, of which the checker says nothing, may hold the field
+    /// `name`.
+    pub(super) fn may_be_given(&self, name: &str) -> bool {
+        !self.known && self.given.as_ref().is_none_or(|names| names.contains(name))
+    }
+
+    /// Whether what operators compute under the name `name` `is` what is looked
+    /// for, whichever of them gave the event.
+    pub(super) fn is_computed_as(&self, name: &str, is: &dyn Fn(&Expr) -> bool) -> bool {
+        let Names::Given(all) = &self.names else {
+            return false;
+        };
+        let mut giving = all.iter().filter(|given| given.holds.contains_key(name));
+        let computed = |given: &Rc<Given<'_>>| {
+            let mut items = given.items.iter();
+            items.any(|(item, e)| *item == name && e.is_some_and(is))
+        };
+        giving.clone().next().is_some() && giving.all(computed)
     }
 
     /// Whether the event holds the field `name`, for what is known of it: one
@@ -1119,6 +1143,8 @@ pub(super) struct Shapes<'p> {
     /// The names the program's functions give the events of each type they
     /// emit.
     emitted: HashMap<&'p str, Names<'p>>,
+    /// Those names, whatever the type.
+    given: Rc<BTreeSet<&'p str>>,
     /// [`Shape::left_out`] of each type.
     left_out: HashMap<&'p str, Rc<BTreeMap<String, &'p str>>>,
 }
@@ -1131,6 +1157,7 @@ impl<'p> Shapes<'p> {
             patterns: HashMap::new(),
             results: HashMap::new(),
             emitted: HashMap::new(),
+            given: Rc::default(),
             left_out: HashMap::new(),
         };
         let mut by_functions = HashMap::new();
@@ -1159,6 +1186,7 @@ impl<'p> Shapes<'p> {
                 _ => {}
             }
         }
+        shapes.given = Rc::new(by_functions.values().flatten().copied().collect());
         shapes.emitted = by_functions
             .into_iter()
             .map(|(name, names)| (name, Names::given(of_any_kind(names), By::Functions(name))))
@@ -1577,10 +1605,13 @@ impl<'p> Shapes<'p> {
                     key_at = Some(i);
                     let of = key_of(e).filter(|of| shape.is_joined() && !shape.is_named(of));
                     of_a_source = of.is_some();
-                    if let (Some(field), Some(of), true) = (key, of, of_a_source) {
+                    let of = of.filter(|_| of_a_source);
+                    // The name of a constant that is computed, too.
+                    let named = |field: &&str| of.is_some() || v.computed.contains_key(*field);
+                    if let Some(field) = key.filter(named) {
                         keys.push(Key {
                             field: field.to_string(),
-                            of: Some(of),
+                            of,
                             on: None,
                             reader: String::new(),
                             event: Rc::clone(&shape),
@@ -1617,6 +1648,9 @@ impl<'p> Shapes<'p> {
                 }
             }
             shape = after(v, name, op, shape, key);
+            if matches!(op, StreamOp::Process(_)) {
+                Rc::make_mut(&mut shape).given = Some(Rc::clone(&self.given));
+            }
         }
         StreamReads {
             source: source_reads,

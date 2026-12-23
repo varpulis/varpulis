@@ -106,12 +106,12 @@ pub(super) struct At<'a, 'p> {
     /// An operand of an operation already looked at whole
     /// ([`Check::read_two_ways`]).
     operand: bool,
-    /// The grammar reads no list there, and no `if`: the `where` of a source
-    /// and that of a `->`.
-    pub(super) narrow: bool,
     /// The constants of the program decide a condition of the statement
     /// ([`super::kinds::decided`]).
     decided: bool,
+    /// Something around it has a value when it has none: a `??`, an `is null`,
+    /// an `or`, a branch ([`answers`]).
+    answered: bool,
     /// The functions that reach an `emit`, each with the one whose `emit` it
     /// is, where no `.process()` gives its event.
     unheard: Option<&'a BTreeMap<&'a str, &'a str>>,
@@ -184,8 +184,8 @@ impl<'a, 'p> At<'a, 'p> {
             aggregated: None,
             counted: false,
             operand: false,
-            narrow: false,
             decided: false,
+            answered: false,
             unheard: None,
         }
     }
@@ -201,14 +201,6 @@ impl<'a, 'p> At<'a, 'p> {
     pub(super) fn unheard(self, emitting: &'a BTreeMap<&'a str, &'a str>) -> Self {
         Self {
             unheard: Some(emitting),
-            ..self
-        }
-    }
-
-    /// The same place, where the grammar reads no list and no `if`.
-    pub(super) fn narrow(self) -> Self {
-        Self {
-            narrow: true,
             ..self
         }
     }
@@ -238,6 +230,24 @@ impl<'a, 'p> At<'a, 'p> {
         !self.decided && matches!(self.mode, Mode::Step(_) | Mode::Event(_))
     }
 
+    /// Whether nothing around it has a value when it has none, in a stream or a
+    /// pattern: the event it is read on is dropped, or loses a field. A flag
+    /// that an `and` takes alone counts as false.
+    pub(super) fn needs_a_value(self) -> bool {
+        let is_a_flag = matches!(self.held, Some((Expr::Binary { op: BinOp::And, .. }, _)));
+        self.events.is_some()
+            && !matches!(self.mode, Mode::AtLoad)
+            && !(self.decided || self.answered || is_a_flag)
+    }
+
+    /// The same place, where what is around it answers for it as in `at`.
+    pub(super) fn answered_as(self, at: Self) -> Self {
+        Self {
+            answered: at.answered,
+            ..self
+        }
+    }
+
     /// Where the expressions that `e` holds are read. `refused`: a check of
     /// calls refused `e`.
     pub(super) fn within(self, v: &Validator, e: &'a Expr, refused: bool) -> Self {
@@ -255,6 +265,7 @@ impl<'a, 'p> At<'a, 'p> {
                     if args.len() == 1 && matches!(&**func, Expr::Ident(f) if f == "count")
             ),
             operand: takes_one_value(v, e),
+            answered: self.answered || answers(v, e),
             ..self
         };
         if let Mode::Item(shape) = self.mode {
@@ -494,6 +505,14 @@ impl<'a, 'p> At<'a, 'p> {
         }
     }
 
+    /// Whether `name` is the alias of a step, of the match or before a clause.
+    pub(super) fn is_a_step(self, name: &str) -> bool {
+        matches!(
+            self.stands_for(name, true),
+            Names::Match(_) | Names::Step(_) | Names::RefusedElsewhere
+        )
+    }
+
     /// The step whose event `e` is, by its alias: `b`, the last it took,
     /// and `b[0]`, `first(b)` or `last(b)`.
     fn event_of_a_step<'e>(self, v: &Validator, e: &'e Expr) -> Option<(&'e str, &'a Taken<'p>)> {
@@ -597,6 +616,20 @@ impl<'a, 'p> At<'a, 'p> {
         }
         let (event, field) = self.field(v, e)?;
         event.fields.declared_as(field, is)
+    }
+}
+
+/// Whether `e` has a value when one that it holds has none. A function of the
+/// program may, and so may a branch, which is not read on every event.
+fn answers(v: &Validator, e: &Expr) -> bool {
+    match e {
+        Expr::Coalesce { .. } | Expr::If { .. } => true,
+        Expr::Unary { op, .. } => *op == UnaryOp::Not,
+        Expr::Binary { op, .. } => matches!(op, BinOp::Or | BinOp::Xor | BinOp::Is),
+        Expr::Call { func, .. } => matches!(&**func, Expr::Ident(name)
+            if matches!(name.as_str(), "coalesce" | "is_null")
+                || v.symbols.functions.contains_key(name)),
+        _ => false,
     }
 }
 
@@ -820,12 +853,16 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 })
             }
             Expr::If {
-                then_branch,
-                else_branch,
+                then_branch: one,
+                else_branch: other,
                 ..
+            }
+            | Expr::Coalesce {
+                expr: one,
+                default: other,
             } => {
-                self.never_a_list(then_branch, over)?;
-                self.never_a_list(else_branch, over)?;
+                self.never_a_list(one, over)?;
+                self.never_a_list(other, over)?;
                 no_list()
             }
             Expr::Call { func, args } => {
@@ -851,7 +888,6 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             | Expr::Range { .. }
             | Expr::Slice { .. }
             | Expr::Index { .. }
-            | Expr::Coalesce { .. }
             | Expr::Block { .. } => None,
         }
     }
@@ -975,6 +1011,12 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
     /// argument, or `filter` and `map` with a lambda.
     fn method(&mut self, call: &Expr, receiver: &Expr, name: &str, args: &[Arg]) {
         if matches!(name, "filter" | "map") {
+            // The constant that holds the lambda is refused.
+            if let [Arg::Positional(Expr::Ident(held))] = args {
+                if super::constants::is_a_lambda(self.v, held) {
+                    return;
+                }
+            }
             if !matches!(args, [Arg::Positional(Expr::Lambda { .. })]) {
                 let (example, reads) = if name == "filter" {
                     ("xs.filter(x => x > 2)", "a condition")
@@ -1102,6 +1144,10 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 _ => "xs".to_string(),
             };
             format!("it is a method of a list: `{list}.{name}(x => ...)`")
+        } else if super::constants::is_a_lambda(self.v, name) {
+            format!(
+                "`{name}` is a constant, and a call takes a function: `fn {name}(x: int) -> int:`"
+            )
         } else {
             let mut known = BUILTIN_FUNCTIONS.to_vec();
             known.extend(AGGREGATE_FUNCTIONS);

@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 
 use varpulis_core::ast::{Expr, Stmt, StreamOp, StreamSource};
+use varpulis_core::validate::args::render;
 use varpulis_core::validate::validate;
 use varpulis_parser::{parse, ParseError};
 
@@ -46,7 +47,7 @@ const FORMS: [&str; 10] = [
 ];
 
 /// Conditions of every kind.
-const CONDITIONS: [&str; 24] = [
+const CONDITIONS: [&str; 50] = [
     "s.starts_with(\"a\")",
     "starts_with(s, \"a\")",
     "b.s.starts_with(\"a\")",
@@ -74,7 +75,70 @@ const CONDITIONS: [&str; 24] = [
     "(if x > 1 then y else z) > 2",
     // There a name after a dot is a member's, whatever it is.
     "(s.where(\"a\") and t.first() > 1) or (x.log() > 1)",
+    // Every form of an expression, without them.
+    "v in [1.0, 2.0]",
+    "not v in [1.0]",
+    "user in [\"a\", \"b\"] or port in 1..1024",
+    "x + 1 in 1..=y * 2",
+    "s == \"a\" and v ** 2.0 > 1.0",
+    "-x ** 2 < 0",
+    "items[0:2].len() > 1",
+    "s[:2] == \"ab\" or s[1:] == \"b\"",
+    "v & 1 == 1",
+    "x | 2 ^ 1 << 3 > ~y",
+    "--x > 1",
+    "[1, 2].contains(v)",
+    "{\"a\": 1}.a == v",
+    "{a: 1}[s] == v",
+    "s ?? \"none\" == \"none\"",
+    "x ?? y ?? 0",
+    "x > limits[s] ?? 1000 and (x + y) ?? 0 > x + (y ?? -1)",
+    "x in 1..y ?? 9 or not z ?? true",
+    "x ?? (y ?? 0) == null ?? (-z)",
+    "x ?? if y ?? z then 1 else 2",
+    "s is not null and x is null",
+    "if v > 1 then a else b",
+    "if v > 1 then s.lower() else s.upper()",
+    "if a then b else if c then d else e > 1 or f",
+    "@2026-12-01T09:00:00Z < timestamp - 5m",
+    "f(x => x.first(), xs.map(y => y.last()))",
 ];
+
+/// The operators that stand between two operands.
+const BINARY: [&str; 26] = [
+    "??", "or", "and", "==", "!=", "<=", ">=", "<", ">", "in", "not in", "is", "is not", "..",
+    "..=", "|", "^", "&", "<<", ">>", "+", "-", "*", "/", "%", "**",
+];
+
+/// Of two operators, the one that holds its operands is the one that does in
+/// `.where()`, and where that condition is refused so is the step's.
+#[test]
+fn two_operators_of_a_condition_read_as_in_where() {
+    let mut read = 0;
+    for one in BINARY {
+        for other in BINARY {
+            for text in [
+                format!("x {one} y {other} z"),
+                format!("not x {one} -y {other} ~z"),
+            ] {
+                let is_read = parse(&format!("stream S = A\n    .where({text})\n")).is_ok();
+                for form in [
+                    "stream S = A where ~\n    .emit(x: 1)\n",
+                    "stream S = A as a -> B where ~ as b\n    .within(5m)\n",
+                ] {
+                    let source = form.replace('~', &text);
+                    if is_read {
+                        assert_eq!(condition(&source), in_where(&text), "{source}");
+                        read += 1;
+                    } else {
+                        assert!(parse(&source).is_err(), "{source}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(read > 2_000, "{read}");
+}
 
 /// `text` as `.where()` reads it.
 fn in_where(text: &str) -> Expr {
@@ -103,6 +167,199 @@ fn a_condition_reads_as_in_where() {
             let program = parse(&source).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
             let tree = format!("{program:?}");
             assert!(tree.contains(&format!("{expected:?}")), "{source}\n{tree}");
+        }
+    }
+}
+
+/// `??` binds tighter than a range, a comparison, `not`, `and` and `or`: each
+/// condition reads as the same one with the parentheses.
+#[test]
+fn a_default_binds_tighter_than_what_compares() {
+    for (written, meant) in [
+        ("v ?? 0 > 5", "(v ?? 0) > 5"),
+        ("v > lim ?? 5", "v > (lim ?? 5)"),
+        ("v == lim ?? 7", "v == (lim ?? 7)"),
+        ("ok ?? false and v > 5", "(ok ?? false) and v > 5"),
+        ("v > 5 and ok ?? true", "v > 5 and (ok ?? true)"),
+        ("not ok ?? true", "not (ok ?? true)"),
+        ("v in xs ?? [7]", "v in (xs ?? [7])"),
+        ("v not in xs ?? [7]", "v not in (xs ?? [7])"),
+        ("k ?? \"none\" == \"none\"", "(k ?? \"none\") == \"none\""),
+        ("k ?? \"none\" is null", "(k ?? \"none\") is null"),
+        (
+            "v > lim ?? 5 or ok ?? false",
+            "(v > (lim ?? 5)) or (ok ?? false)",
+        ),
+        ("v ?? lim ?? 0 > 5", "((v ?? lim) ?? 0) > 5"),
+        ("v in 1..lim ?? 9", "v in 1..(lim ?? 9)"),
+        ("v in lim ?? 1..=9", "v in (lim ?? 1)..=9"),
+        ("v > lim ?? -1", "v > (lim ?? (-1))"),
+        ("v > xs[0] ?? 5", "v > (xs[0] ?? 5)"),
+        ("v > e.lim ?? len(xs)", "v > (e.lim ?? len(xs))"),
+        (
+            "if ok ?? false then true else v > lim ?? 5",
+            "if (ok ?? false) then true else (v > (lim ?? 5))",
+        ),
+        ("(xs.map(x => x ?? 0)) == ys", "xs.map(x => (x ?? 0)) == ys"),
+    ] {
+        assert_eq!(in_where(written), in_where(meant), "{written}");
+        for form in FORMS {
+            let source = form.replace('~', written);
+            assert_eq!(condition(&source), in_where(meant), "{source}");
+        }
+    }
+}
+
+/// Beside an operator that computes, `??` reads two ways and takes parentheses.
+/// A literal before it leaves its default unread. The program is refused with
+/// what to write, and what it says to write is read.
+#[test]
+fn a_default_that_reads_two_ways_is_refused_with_both() {
+    let two = |text: &str| {
+        format!("`{text}` reads two ways: beside an operator that computes, `??` takes parentheses")
+    };
+    let unread = |literal: &str| {
+        format!("`{literal}` always has a value: what follows its `??` is never read")
+    };
+    let alone = "write the literal alone, or before the `??` what may have no value";
+    for (written, column, message, hint) in [
+        (
+            "v + lim ?? 0 > 5",
+            0,
+            two("v + lim ?? 0"),
+            "write `(v + lim) ?? 0`, or `v + (lim ?? 0)`",
+        ),
+        (
+            "k == 1 and v ?? 0 + 1 > 5",
+            11,
+            two("v ?? 0 + 1"),
+            "write `v ?? (0 + 1)`, or `(v ?? 0) + 1`",
+        ),
+        (
+            "-v ?? 5 > 5",
+            0,
+            two("-v ?? 5"),
+            "write `(-v) ?? 5`, or `-(v ?? 5)`",
+        ),
+        (
+            "v > a ** b ?? c",
+            4,
+            two("a ** b ?? c"),
+            "write `(a ** b) ?? c`, or `a ** (b ?? c)`",
+        ),
+        (
+            "a + b * c ?? d ?? e",
+            0,
+            two("a + b * c ?? d ?? e"),
+            "write `(a + b * c) ?? d ?? e`, or `a + b * (c ?? d ?? e)`",
+        ),
+        (
+            "a ?? b << c ?? d",
+            0,
+            two("a ?? b << c ?? d"),
+            "write `a ?? (b << c) ?? d`, or `(a ?? b) << (c ?? d)`",
+        ),
+        (
+            "a + b ?? c * d",
+            0,
+            two("a + b ?? c * d"),
+            "write `(a + b) ?? (c * d)`, or `a + (b ?? c) * d`",
+        ),
+        // One way only: the other holds a literal before the `??`, or `-b`
+        // beside it.
+        (
+            "v + 1 ?? 0 > 5",
+            0,
+            two("v + 1 ?? 0"),
+            "write `(v + 1) ?? 0`",
+        ),
+        (
+            "a ?? -b + c > 5",
+            0,
+            two("a ?? -b + c"),
+            "write `a ?? (-b + c)`",
+        ),
+        // Told on one line, without the comment.
+        (
+            "v + # the limit\n        lim ?? 0 > 5",
+            0,
+            two("v + lim ?? 0"),
+            "write `(v + lim) ?? 0`, or `v + (lim ?? 0)`",
+        ),
+        (
+            "zz > 5 ?? true",
+            5,
+            unread("5"),
+            "for a default of the comparison, write `(zz > 5) ?? true`",
+        ),
+        (
+            "zz in 1..lim ?? 5 ?? xs",
+            16,
+            unread("5"),
+            "for a default of the comparison, write `(zz in 1..lim ?? 5) ?? xs`",
+        ),
+        ("-5 ?? v > 5", 0, unread("-5"), alone),
+        ("v > 5 and \"a\" ?? k == s", 10, unread("\"a\""), alone),
+    ] {
+        for form in [
+            "stream S = A\n    .where(~)\n",
+            "stream S = A where ~\n",
+            "stream S = A as a\n    -> B where ~ as b\n    .within(5m)\n",
+            "pattern P = A as a -> B where ~ as b within 5m\n",
+            "fn f(v: int) -> any:\n    return ~\n",
+            "const C = [~]\n",
+        ] {
+            let source = form.replace('~', written);
+            let at = form.find('~').unwrap() + column;
+            let start = form[..form.find('~').unwrap()]
+                .rfind('\n')
+                .map_or(0, |n| n + 1);
+            let line = 1 + form[..form.find('~').unwrap()].matches('\n').count();
+            assert_eq!(
+                refusal(&source),
+                (line, 1 + at - start, message.clone(), hint.to_string()),
+                "{source}"
+            );
+        }
+        // Each way is read where the condition stands.
+        for way in hint.split('`').skip(1).step_by(2) {
+            if hint != alone {
+                in_where(way);
+            }
+        }
+    }
+    // What holds together takes a default as it is, and so does `null`.
+    for read in [
+        "a.b ?? 0",
+        "f(a + b) ?? 0",
+        "(a + b) ?? 0",
+        "[a + b] ?? 0",
+        "a[b + 1]?.c ?? -5",
+        "null ?? a",
+        "(5) ?? a",
+        "a ?? null ?? b",
+    ] {
+        in_where(read);
+    }
+}
+
+/// The checker writes in its messages what the parser reads: a condition it
+/// prints is the same condition.
+#[test]
+fn a_printed_condition_reads_as_it_was() {
+    for text in CONDITIONS {
+        let read = in_where(text);
+        let printed = render(&read);
+        assert_eq!(in_where(&printed), read, "{text}\n{printed}");
+    }
+    for one in BINARY {
+        for other in BINARY {
+            for form in ["(x one y) other z", "x one (y other z)", "not (x one (-y))"] {
+                let text = form.replace("one", one).replace("other", other);
+                let read = in_where(&text);
+                let printed = render(&read);
+                assert_eq!(in_where(&printed), read, "{text}\n{printed}");
+            }
         }
     }
 }
@@ -261,13 +518,10 @@ fn a_name_that_is_neither_a_method_nor_an_operator_is_refused() {
     }
 }
 
-/// A condition of a source or of a step is less than an expression. Where it
-/// stops before what is refused, and between parentheses would not, the hint
-/// names them, and the operator of the stream it stops at, if any.
+/// A condition stops where an operator of the stream starts, which may have the
+/// name of a method. The hint says so, and what to write.
 #[test]
-fn a_condition_that_needs_parentheses_is_told_so() {
-    let between = "the condition of a step or a source stops before this; between parentheses, \
-                   `where (...)`, it is any expression";
+fn a_method_named_as_an_operator_is_told_so() {
     let operator = |name: &str, call: &str| {
         let hint = format!(
             "`.{name}(` after a condition is the operator of the stream: put the condition between \
@@ -280,13 +534,6 @@ fn a_condition_that_needs_parentheses_is_told_so() {
         }
     };
     for (text, expected) in [
-        ("v in [1.0, 2.0]", between.to_string()),
-        ("not v in [1.0]", between.to_string()),
-        ("s == \"a\" and v ** 2.0 > 1.0", between.to_string()),
-        ("items[0:2].len() > 1", between.to_string()),
-        ("v & 1 == 1", between.to_string()),
-        ("if v > 1 then a else b", between.to_string()),
-        ("[1, 2].contains(v)", between.to_string()),
         ("tags.first() == \"x\"", operator("first", "first(tags)")),
         ("v > 1 and a.v.log() < 2", operator("log", "log(a.v)")),
         (
@@ -298,6 +545,12 @@ fn a_condition_that_needs_parentheses_is_told_so() {
             operator("filter", ""),
         ),
         ("items.map(i => i.sku).contains(\"x\")", operator("map", "")),
+        // In the operand of an operator, and after the `else` of an `if`.
+        ("v in tags.first() + [1]", operator("first", "first(tags)")),
+        (
+            "if v > 1 then a else tags.first() == \"x\"",
+            operator("first", "first(tags)"),
+        ),
     ] {
         for form in FORMS {
             let source = form.replace('~', text);

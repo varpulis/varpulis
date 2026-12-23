@@ -176,7 +176,7 @@ fn the_copy_a_side_output_takes_of_a_late_event_comes_off_its_bytes() {
 }
 
 /// Compiling `\w{8}` takes more than an evaluation has: a pattern from a list
-/// that the program writes answers, and the same one built is cut.
+/// that the program writes answers, and the same one built of a field is cut.
 #[test]
 fn a_close_has_the_patterns_of_the_program_compiled() {
     let closes: [fn(&mut varpulis_runtime::Engine); 3] = [
@@ -185,7 +185,11 @@ fn a_close_has_the_patterns_of_the_program_compiled() {
         |engine| engine.tick_sync_at(Instant::now()).unwrap(),
     ];
     for (i, close) in closes.into_iter().enumerate() {
-        for (pattern, given) in [(r"['b', '\w{8}'][1]", 1), (r"'\w' + '{8}'", 0)] {
+        let patterns = [
+            (r"['b', '\w{8}'][1]", 1),
+            (r"'\w{' + to_string(len(s)) + '}'", 0),
+        ];
+        for (pattern, given) in patterns {
             let source = format!(
                 "stream S = T\n    .window(1ms)\n    .aggregate(s: first(s))\n    \
                  .where(regex_match(s, {pattern}))\n    .emit(s: s)\n"

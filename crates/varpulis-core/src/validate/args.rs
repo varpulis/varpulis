@@ -3,25 +3,25 @@
 //! A duration argument (`.within()`, a `.window()` size, slide or session
 //! gap, `.watermark(out_of_order: ...)`, `.allowed_lateness()`, the period
 //! and `initial_delay` of a `timer()`, the `within` of a named pattern) is
-//! read when the program loads and never again. It used to be read only when
-//! it was a duration literal: anything else became five minutes, one minute,
-//! one second or zero, with no word. The validator and the engine now both
-//! call [`duration_ns`], so what `varpulis check` accepts is what the engine
-//! runs, and what it refuses the engine refuses.
+//! read when the program loads and never again. The validator and the engine
+//! both call [`duration_ns`], so what `varpulis check` accepts is what the
+//! engine runs, and what it refuses the engine refuses.
 //!
 //! Accepted: a duration literal (`5s`), a `let` or `const` that holds one
 //! (the parser has put its value in place of the name by then), and an
-//! expression of those that load can evaluate (`2 * 5s`, `2s + 3s`,
-//! `1h / 4`). Refused: a number with no unit (there is no implicit one), a
-//! name that is still a name after the parser substituted the constants (a
-//! `var`, whose value can change at run time, or an event field), a value
-//! below zero or past what the engine holds, and anything else.
+//! expression of literals and operators, worked out as the value of a constant
+//! is ([`crate::constant`]): `2 * 5s`, `2s + 3s`, `1h / 4`. Refused: a number
+//! with no unit (there is no implicit one), a name that is still a name after
+//! the parser substituted the constants (a `var`, whose value can change at run
+//! time, or an event field), a value below zero or past what the engine holds,
+//! and anything else.
 //!
 //! A topic is read there too, by [`topic_parts`], for the validator and for
 //! the engine.
 
 use crate::arith::integral;
 use crate::ast::{Arg, BinOp, ConfigValue, Expr, StreamSource, UnaryOp};
+use crate::constant::{self, NoLiteral, MOST_VALUES};
 
 /// The longest duration the engine holds, in nanoseconds: an `i64`, about
 /// 292 years. Several places compute with signed nanoseconds.
@@ -62,8 +62,8 @@ impl std::fmt::Display for NotADuration {
             ),
             Self::NotConstant => write!(
                 f,
-                "the engine cannot evaluate this expression at load: only durations, numbers \
-                 and + - * / between them are"
+                "it is no duration when the program loads: a duration is one written there, or \
+                 arithmetic on durations and numbers"
             ),
         }
     }
@@ -73,34 +73,70 @@ impl std::fmt::Display for NotADuration {
 ///
 /// See the module documentation for what is accepted.
 pub fn duration_ns(expr: &Expr) -> Result<u64, NotADuration> {
-    match eval(expr)? {
-        Quantity::Duration(ns) if ns < 0 => Err(NotADuration::Negative),
-        Quantity::Duration(ns) => u64::try_from(ns)
-            .ok()
-            .filter(|ns| *ns <= MAX_DURATION_NS)
-            .ok_or(NotADuration::TooLarge),
-        Quantity::Int(_) | Quantity::Float(_) => Err(NotADuration::NoUnit),
+    match value(expr) {
+        Ok(Expr::Duration(ns)) if ns <= MAX_DURATION_NS => Ok(ns),
+        Ok(Expr::Duration(_)) => Err(NotADuration::TooLarge),
+        Ok(Expr::Int(_) | Expr::Float(_)) => Err(NotADuration::NoUnit),
+        Err(NoLiteral::Computed(Expr::Ident(name))) => Err(NotADuration::Name(name.clone())),
+        Err(NoLiteral::WithoutValue(part)) => Err(no_duration(part)),
+        Ok(_) | Err(NoLiteral::Computed(_) | NoLiteral::TooLarge) => Err(NotADuration::NotConstant),
     }
 }
 
-/// The literal a constant expression evaluates to, as a duration argument
-/// is read.
+/// The value of `expr` as that of a constant is worked out.
+fn value(expr: &Expr) -> Result<Expr, NoLiteral<'_>> {
+    let mut room = MOST_VALUES;
+    constant::value(expr, &mut room)
+}
+
+/// Why `part`, an operation on literals that has no value, is no duration.
+fn no_duration(part: &Expr) -> NotADuration {
+    use Expr::{Duration, Float, Int};
+    let (op, left, right) = match part {
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => (BinOp::Mul, value(expr), Ok(Int(-1))),
+        Expr::Binary { op, left, right } => (*op, value(left), value(right)),
+        _ => return NotADuration::NotConstant,
+    };
+    let (Ok(left), Ok(right)) = (left, right) else {
+        return NotADuration::NotConstant;
+    };
+    match (op, left, right) {
+        (BinOp::Add | BinOp::Sub, Duration(_), Int(_) | Float(_))
+        | (BinOp::Add | BinOp::Sub, Int(_) | Float(_), Duration(_)) => NotADuration::NoUnit,
+        (BinOp::Sub, Duration(_), Duration(_)) => NotADuration::Negative,
+        (BinOp::Add, Duration(_), Duration(_)) => NotADuration::TooLarge,
+        (BinOp::Mul | BinOp::Div, Duration(_), by) | (BinOp::Mul, by, Duration(_)) => {
+            let sign = match by {
+                Int(n) => n.signum() as f64,
+                Float(f) => f,
+                _ => 0.0,
+            };
+            match sign.partial_cmp(&0.0) {
+                Some(std::cmp::Ordering::Less) => NotADuration::Negative,
+                Some(std::cmp::Ordering::Greater) => NotADuration::TooLarge,
+                _ => NotADuration::NotConstant,
+            }
+        }
+        _ => NotADuration::NotConstant,
+    }
+}
+
+/// The number or the duration that `expr` evaluates to when the program loads.
 ///
-/// A duration when one takes part (`2 * 5s` is `10s`), a number otherwise
-/// (`95 / 100.0` is `0.95`). The parser puts it in place of a constant's
-/// name, as it does a literal's.
+/// It is worked out as the value of a constant is: `10s` for `2 * 5s`, `0.95`
+/// for `95 / 100.0`, and 0 for `95 / 100`, since two integers divide as
+/// integers.
 ///
-/// `None` for what load cannot evaluate, and for a duration below zero or
-/// past what the engine holds: the argument that reads the constant then
-/// refuses it, with why.
+/// `None` for what is neither, and for a duration past what the engine holds:
+/// the argument is then refused, with why.
 pub fn literal(expr: &Expr) -> Option<Expr> {
-    match eval(expr).ok()? {
-        Quantity::Duration(ns) => u64::try_from(ns)
-            .ok()
-            .filter(|ns| *ns <= MAX_DURATION_NS)
-            .map(Expr::Duration),
-        Quantity::Int(n) => i64::try_from(n).ok().map(Expr::Int),
-        Quantity::Float(f) => f.is_finite().then_some(Expr::Float(f)),
+    match value(expr).ok()? {
+        Expr::Duration(ns) if ns > MAX_DURATION_NS => None,
+        value @ (Expr::Duration(_) | Expr::Int(_) | Expr::Float(_)) => Some(value),
+        _ => None,
     }
 }
 
@@ -114,86 +150,12 @@ pub fn count(expr: &Expr) -> Option<i64> {
     }
 }
 
-/// What a constant expression evaluates to on the way to a duration.
-#[derive(Debug, Clone, Copy)]
-enum Quantity {
-    /// Nanoseconds.
-    Duration(i128),
-    Int(i128),
-    Float(f64),
-}
-
-impl Quantity {
-    fn as_f64(self) -> f64 {
-        match self {
-            Self::Duration(n) | Self::Int(n) => n as f64,
-            Self::Float(f) => f,
-        }
-    }
-}
-
-/// Nanoseconds from a float computation, rounded, or `TooLarge`.
-fn rounded(ns: f64) -> Result<Quantity, NotADuration> {
-    if !ns.is_finite() || ns.abs() > MAX_DURATION_NS as f64 {
-        return Err(NotADuration::TooLarge);
-    }
-    Ok(Quantity::Duration(ns.round() as i128))
-}
-
-/// An integer result, or `TooLarge` past what a duration could hold.
-fn checked(n: Option<i128>) -> Result<i128, NotADuration> {
-    n.filter(|n| n.unsigned_abs() <= u128::from(MAX_DURATION_NS) * 1_000_000)
-        .ok_or(NotADuration::TooLarge)
-}
-
-fn eval(expr: &Expr) -> Result<Quantity, NotADuration> {
-    use Quantity::{Duration, Float, Int};
-    match expr {
-        Expr::Duration(ns) => Ok(Duration(i128::from(*ns))),
-        Expr::Int(n) => Ok(Int(i128::from(*n))),
-        Expr::Float(f) if f.is_finite() => Ok(Float(*f)),
-        Expr::Ident(name) => Err(NotADuration::Name(name.clone())),
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            expr,
-        } => match eval(expr)? {
-            Duration(n) => Ok(Duration(-n)),
-            Int(n) => Ok(Int(-n)),
-            Float(f) => Ok(Float(-f)),
-        },
-        Expr::Binary { op, left, right } => {
-            let (l, r) = (eval(left)?, eval(right)?);
-            match (op, l, r) {
-                (BinOp::Add, Duration(a), Duration(b)) => Ok(Duration(checked(a.checked_add(b))?)),
-                (BinOp::Sub, Duration(a), Duration(b)) => Ok(Duration(checked(a.checked_sub(b))?)),
-                (BinOp::Add | BinOp::Sub, Duration(_), _)
-                | (BinOp::Add | BinOp::Sub, _, Duration(_)) => Err(NotADuration::NoUnit),
-                (BinOp::Mul, Duration(d), Int(n)) | (BinOp::Mul, Int(n), Duration(d)) => {
-                    Ok(Duration(checked(d.checked_mul(n))?))
-                }
-                (BinOp::Mul, Duration(d), Float(f)) | (BinOp::Mul, Float(f), Duration(d)) => {
-                    rounded(d as f64 * f)
-                }
-                // By an integer, exact, as the engine divides a duration.
-                (BinOp::Div, Duration(d), Int(n)) => Ok(Duration(
-                    crate::arith::rounded_quotient(d, n).ok_or(NotADuration::NotConstant)?,
-                )),
-                (BinOp::Div, Duration(d), Float(f)) if f != 0.0 => rounded(d as f64 / f),
-                (BinOp::Div, Duration(a), Duration(b)) if b != 0 => Ok(Float(a as f64 / b as f64)),
-                (_, Duration(_), _) | (_, _, Duration(_)) => Err(NotADuration::NotConstant),
-                // Numbers on both sides: a number, which only becomes a
-                // duration when a duration takes part.
-                (BinOp::Add, Int(a), Int(b)) => Ok(Int(checked(a.checked_add(b))?)),
-                (BinOp::Sub, Int(a), Int(b)) => Ok(Int(checked(a.checked_sub(b))?)),
-                (BinOp::Mul, Int(a), Int(b)) => Ok(Int(checked(a.checked_mul(b))?)),
-                (BinOp::Add, a, b) => Ok(Float(a.as_f64() + b.as_f64())),
-                (BinOp::Sub, a, b) => Ok(Float(a.as_f64() - b.as_f64())),
-                (BinOp::Mul, a, b) => Ok(Float(a.as_f64() * b.as_f64())),
-                (BinOp::Div, a, b) if b.as_f64() != 0.0 => Ok(Float(a.as_f64() / b.as_f64())),
-                _ => Err(NotADuration::NotConstant),
-            }
-        }
-        _ => Err(NotADuration::NotConstant),
+/// The number that the second argument of `percentile` or of `ema` is.
+pub fn number(expr: &Expr) -> Option<f64> {
+    match literal(expr)? {
+        Expr::Int(n) => Some(n as f64),
+        Expr::Float(f) => Some(f),
+        _ => None,
     }
 }
 
@@ -378,6 +340,38 @@ pub(super) fn render_config(value: &ConfigValue) -> String {
     }
 }
 
+/// The parameter of `.alert()` whose text reads names in braces.
+#[doc(hidden)]
+pub const MESSAGE: &str = "message";
+
+/// The names in braces in `text`, `{limit}` or `{a.x}`, as an `.alert()` looks
+/// for them, each with the place of its brace. Braces around anything else are
+/// text.
+#[doc(hidden)]
+pub fn named_in(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let is_a_name = |(_, name): &(usize, &str)| {
+        name.split('.').all(|part| {
+            let starts = |c: char| c.is_alphabetic() || c == '_';
+            part.starts_with(starts) && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+        })
+    };
+    text.match_indices('{')
+        .filter_map(move |(open, _)| Some((open, text[open + 1..].split_once('}')?.0)))
+        .filter(is_a_name)
+}
+
+/// What an expression reads by a name of a text, `a.x`: the field `x` of `a`,
+/// for which `first` stands.
+#[doc(hidden)]
+pub fn read_by(name: &str, first: impl FnOnce(&str) -> Expr) -> Expr {
+    let mut names = name.split('.');
+    let first = first(names.next().unwrap_or_default());
+    names.fold(first, |object, member| Expr::Member {
+        expr: Box::new(object),
+        member: member.to_string(),
+    })
+}
+
 /// `ns` written with the largest unit that divides it: `5s`, `1500ms`.
 pub fn format_duration(ns: u64) -> String {
     DurationText(ns).to_string()
@@ -435,7 +429,7 @@ pub fn source_text(source: &StreamSource) -> String {
 /// (`(-8.0) ** 0.5`, `(a + b) * c`). A name is between backticks where the
 /// grammar reads it only that way (`` `cs-uri` ``, `` x.`if` ``), and the
 /// least integer, which has no literal, is `(-9223372036854775807 - 1)`. A
-/// lambda, a block, a range and a coalescing are `...`.
+/// block is `...`.
 pub fn render(expr: &Expr) -> String {
     match expr {
         Expr::Int(i64::MIN) => "(-9223372036854775807 - 1)".to_string(),
@@ -540,7 +534,14 @@ pub fn render(expr: &Expr) -> String {
             inclusive,
         } => {
             let to = if *inclusive { "..=" } else { ".." };
-            format!("{}{to}{}", operand(start, OR), operand(end, OR))
+            format!("{}{to}{}", operand(start, COALESCE), operand(end, COALESCE))
+        }
+        Expr::Coalesce { expr, default } => {
+            format!(
+                "{} ?? {}",
+                beside_coalesce(expr, true),
+                beside_coalesce(default, false)
+            )
         }
         Expr::Lambda { params, body } => {
             let params: Vec<String> = params.iter().map(|p| name_literal(p)).collect();
@@ -549,7 +550,7 @@ pub fn render(expr: &Expr) -> String {
                 all => format!("({}) => {}", all.join(", "), render(body)),
             }
         }
-        Expr::Block { .. } | Expr::Coalesce { .. } => "...".to_string(),
+        Expr::Block { .. } => "...".to_string(),
     }
 }
 
@@ -560,15 +561,17 @@ const OR: u8 = 1;
 const AND: u8 = 2;
 const NOT: u8 = 3;
 const COMPARISON: u8 = 4;
-const BIT_OR: u8 = 5;
-const BIT_XOR: u8 = 6;
-const BIT_AND: u8 = 7;
-const SHIFT: u8 = 8;
-const ADDITIVE: u8 = 9;
-const MULTIPLICATIVE: u8 = 10;
-const UNARY: u8 = 11;
-const POWER: u8 = 12;
-const ATOM: u8 = 13;
+const RANGE: u8 = 5;
+const COALESCE: u8 = 6;
+const BIT_OR: u8 = 7;
+const BIT_XOR: u8 = 8;
+const BIT_AND: u8 = 9;
+const SHIFT: u8 = 10;
+const ADDITIVE: u8 = 11;
+const MULTIPLICATIVE: u8 = 12;
+const UNARY: u8 = 13;
+const POWER: u8 = 14;
+const ATOM: u8 = 15;
 
 const fn op_tightness(op: BinOp) -> u8 {
     match op {
@@ -607,11 +610,9 @@ fn tightness(e: &Expr) -> u8 {
         Expr::Int(i64::MIN) => ATOM,
         Expr::Int(n) if *n < 0 => UNARY,
         Expr::Float(f) if f.is_sign_negative() => UNARY,
-        Expr::If { .. }
-        | Expr::Lambda { .. }
-        | Expr::Range { .. }
-        | Expr::Block { .. }
-        | Expr::Coalesce { .. } => LOOSEST,
+        Expr::Range { .. } => RANGE,
+        Expr::Coalesce { .. } => COALESCE,
+        Expr::If { .. } | Expr::Lambda { .. } | Expr::Block { .. } => LOOSEST,
         _ => ATOM,
     }
 }
@@ -623,6 +624,40 @@ fn operand(e: &Expr, at: u8) -> String {
         format!("({text})")
     } else {
         text
+    }
+}
+
+/// `e` rendered as an operand of `??`, `before` it or after it. The grammar
+/// takes there what holds together, and after it a number with its sign:
+/// what computes or compares is in parentheses, and a literal before a `??`
+/// too, whose default nothing would read.
+fn beside_coalesce(e: &Expr, before: bool) -> String {
+    let is_a_literal = |e: &Expr| match e {
+        Expr::Int(n) => *n != i64::MIN,
+        Expr::Bool(_) | Expr::Float(_) | Expr::Str(_) | Expr::Duration(_) | Expr::Timestamp(_) => {
+            true
+        }
+        // `-5`, and not `-(-5)`.
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => match **expr {
+            Expr::Int(n) => n >= 0,
+            Expr::Float(f) => f.is_sign_positive(),
+            _ => false,
+        },
+        _ => false,
+    };
+    let bare = match e {
+        // It groups from left to right.
+        Expr::Coalesce { default, .. } => before && !is_a_literal(default),
+        e if is_a_literal(e) => !before,
+        e => tightness(e) == ATOM,
+    };
+    if bare {
+        render(e)
+    } else {
+        format!("({})", render(e))
     }
 }
 
@@ -935,6 +970,10 @@ mod tests {
             end: Box::new(end),
             inclusive,
         };
+        let coalesce = |e: Expr, default: Expr| Expr::Coalesce {
+            expr: Box::new(e),
+            default: Box::new(default),
+        };
         let lambda = |params: &[&str], body: Expr| Expr::Lambda {
             params: params.iter().map(ToString::to_string).collect(),
             body: Box::new(body),
@@ -959,8 +998,64 @@ mod tests {
                     name("x"),
                     range(Expr::Int(1), Expr::Int(5), true),
                 ),
-                "x in (1..=5)",
+                "x in 1..=5",
             ),
+            (
+                bin(
+                    BinOp::Add,
+                    range(Expr::Int(1), Expr::Int(5), false),
+                    name("y"),
+                ),
+                "(1..5) + y",
+            ),
+            (
+                range(
+                    bin(BinOp::In, name("x"), name("y")),
+                    bin(BinOp::BitOr, name("a"), name("b")),
+                    false,
+                ),
+                "(x in y)..a | b",
+            ),
+            (
+                coalesce(coalesce(name("a"), name("b")), Expr::Int(0)),
+                "a ?? b ?? 0",
+            ),
+            (
+                coalesce(name("a"), coalesce(name("b"), Expr::Int(0))),
+                "a ?? (b ?? 0)",
+            ),
+            (
+                coalesce(bin(BinOp::Or, name("a"), name("b")), Expr::Bool(true)),
+                "(a or b) ?? true",
+            ),
+            (
+                bin(BinOp::Gt, coalesce(name("a"), Expr::Int(0)), Expr::Int(1)),
+                "a ?? 0 > 1",
+            ),
+            (
+                bin(
+                    BinOp::In,
+                    name("x"),
+                    range(Expr::Int(1), coalesce(name("n"), Expr::Int(9)), false),
+                ),
+                "x in 1..n ?? 9",
+            ),
+            (not(coalesce(name("a"), Expr::Bool(true))), "not a ?? true"),
+            (
+                bin(
+                    BinOp::Add,
+                    name("a"),
+                    coalesce(bin(BinOp::Mul, name("b"), name("c")), Expr::Int(-1)),
+                ),
+                "a + ((b * c) ?? -1)",
+            ),
+            (coalesce(name("a"), neg(name("b"))), "a ?? (-b)"),
+            (coalesce(neg(Expr::Int(5)), name("a")), "(-5) ?? a"),
+            (
+                coalesce(coalesce(name("a"), Expr::Int(5)), name("b")),
+                "(a ?? 5) ?? b",
+            ),
+            (coalesce(Expr::Null, name("a")), "null ?? a"),
             (
                 lambda(&["e"], bin(BinOp::Gt, name("e"), Expr::Int(5))),
                 "e => e > 5",
