@@ -660,10 +660,10 @@ mod tests {
         assert!(kept.reaches(at(8)) && !kept.reaches(at(9)));
 
         let mut kept = filled(&[5, 5, 5]);
-        let first = kept.runs().map(|(_, run)| run.seq).min().unwrap();
+        let last = kept.runs().map(|(_, run)| run.seq).max().unwrap();
         assert!(kept.make_room(none, 0));
         let left: Vec<u64> = kept.runs().map(|(_, run)| run.seq).collect();
-        assert_eq!(left, [first + 2]);
+        assert_eq!(left, [last]);
         assert!(kept.make_room(none, 0) && kept.is_empty());
         assert!(!kept.make_room(none, 0), "nothing leaves an empty store");
     }
