@@ -1,6 +1,6 @@
 //! The engine against itself: two runs the documentation says give the same
 //! result. No oracle is needed, so these reach what the oracle does not
-//! model (sliding windows, count windows at the end of the input).
+//! model (sliding windows).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

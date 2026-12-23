@@ -2,7 +2,7 @@
 
 ## Comments
 
-```varpulis
+```vpl
 # Single line comment
 
 /* 
@@ -31,8 +31,10 @@ starts it. Indented further than the line where the statement above
 starts, the line continues that statement:
 
 ```vpl
-let net = gross
-    - fees
+fn net(gross: float, fees: float) -> float:
+    let net = gross
+        - fees
+    return net
 ```
 
 A line is indented further when it starts with the same blanks as the
@@ -119,7 +121,7 @@ line under it is an item, `name: value`.
 
 ## Variable Declaration
 
-```varpulis
+```vpl
 # Immutable (recommended)
 let name = "value"
 let count: int = 42
@@ -212,7 +214,7 @@ takes `lag:`, read the same way, zero or more (`.window(1m, lag: 5m)`, see
 
 ### Simple Stream
 
-```varpulis
+```vpl
 # From an event source
 stream Trades = TradeEvent
 
@@ -222,7 +224,7 @@ stream T = Trades
 
 ### Stream with Filtering
 
-```varpulis
+```vpl
 stream HighValueTrades = Trades
     .where(price > 10000)
 
@@ -556,10 +558,14 @@ the closure gives `x` a value). When the event the step before took
 carries every field the condition reads through `x`, the condition reads
 that event under `x`: `.increasing()` and `.decreasing()` compare the
 first event with it. Otherwise, and when no step comes before, a read of
-`x` is unknown. An arithmetic, bitwise, comparison or membership operator
-other than `is` has no value when an operand has none, whatever `x`
-holds, and `<`, `<=`, `>`, `>=` and the arithmetic and bitwise operators
-have none when an operand is `null`: `v > x.v` and `(v - x.v) > 0.0`
+`x` is unknown. A [key](../guides/sase-patterns.md#one-run-per-trend) of
+the closure, `t == x.t` alone or joined to the rest by `and`, is read on
+the event before whether it carries `t` or not: after an `A` without `t`,
+`A as a -> all B where t == b.t as b` takes no `B`. An arithmetic, bitwise,
+comparison or membership operator other than `is` has no value when an
+operand has none, whatever `x` holds, and `<`, `<=`, `>`, `>=` and the
+arithmetic and bitwise operators have none when an operand is `null`:
+`v > x.v` and `(v - x.v) > 0.0`
 have none for an event without `v` and for one whose `v` is `null`, and
 `(k & x.k) == 0` and `k in [x.k, 2]` have none for an event without `k`.
 Such an event is not taken, as at the closure's later events. `and`,
@@ -865,7 +871,7 @@ of fields, and refused unless an event declares one (E055).
 
 ### Stream with Projection
 
-```varpulis
+```vpl
 stream SimpleTrades = Trades
     .select(
         symbol,
@@ -876,7 +882,7 @@ stream SimpleTrades = Trades
 
 ### Stream with Temporal Window
 
-```varpulis
+```vpl
 # Tumbling window (5 minutes)
 stream WindowedTrades = Trades
     .window(5m)
@@ -940,7 +946,7 @@ A `.to()` with no `.emit()` before it gives the host the same, and a
 
 ## Multi-stream Aggregation
 
-```varpulis
+```vpl
 stream BuildingMetrics = merge(
     stream S1 = SensorEvent .where(sensor_id == "S1"),
     stream S2 = SensorEvent .where(sensor_id == "S2"),
@@ -1086,8 +1092,8 @@ refused when the program loads, in every expression of the program. See
 A function may call itself or another function, up to 256 calls deep, the
 same in every build; 64 in WebAssembly (the browser playground, wasm
 embedders). A call nested deeper is cut, and the cut
-fails the whole evaluation that made it, not only that call: no
-`coalesce`, `is_null` or `??` sees it as a value, and no `:=` keeps an old
+fails the whole evaluation that made it, not only that call: neither
+`coalesce` nor `is_null` sees it as a value, and no `:=` keeps an old
 value in its place. The `.where()` and the `.select()` drop their event,
 the `.emit()` emits nothing, a `.process()` call emits none of what it had
 emitted, and the evaluation counts in the `calls_cut` loss counter. An evaluation that spends its
@@ -1229,16 +1235,21 @@ for it (E033).
 
 ### Conditions
 
-```varpulis
-if price > 1000:
-    category = "high"
-elif price > 100:
-    category = "medium"
-else:
-    category = "low"
+```vpl
+fn category(price: float) -> str:
+    if price > 1000:
+        return "high"
+    elif price > 100:
+        return "medium"
+    else:
+        return "low"
 
 # Ternary expression
-let status = if active then "enabled" else "disabled"
+stream Listed = Product
+    .emit(
+        category: category(price),
+        status: if active then "enabled" else "disabled"
+    )
 ```
 
 When the condition of `if ... then ... else` is not `true` or `false` (it
@@ -1445,7 +1456,7 @@ in `varpulis-runtime`).
 A `connector` names a broker or a service, `.from()` reads an event type from
 it, and `.to()` sends it the events of a stream that reach it:
 
-```varpulis
+```vpl
 connector Broker = mqtt (
     host: "localhost",
     port: 1883,
@@ -1473,7 +1484,7 @@ every load refuses it (E103): the engine opens no connection. The host looks
 the values up and adds them to the event before it feeds it, and the program
 reads them as fields of the event:
 
-```varpulis
+```vpl
 stream WetCities = Temperature
     .where(forecast == "rain")
     .emit(city: city, forecast: forecast, humidity: humidity)
@@ -1490,7 +1501,7 @@ on an event stays as it is written. Braces hold a name of the event and no
 other expression: for `count(b)`, write `.select(n: count(b))` before, and
 `{n}`; for a constant `LIMIT`, `.select(limit: LIMIT)` and `{limit}`.
 
-```varpulis
+```vpl
 stream FraudAlerts = Login as l -> LargeTransfer as t
     .within(5m)
     .where(t.amount > 10000)

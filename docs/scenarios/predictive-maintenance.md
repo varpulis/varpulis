@@ -69,7 +69,7 @@ cargo test -p varpulis-runtime --test cxo_scenario_tests cxo_maintenance
 <summary>Technical Appendix</summary>
 
 ### VPL Pattern: Bearing Degradation
-```
+```vpl
 stream BearingDegradation = VibrationReading as first
     -> VibrationReading where machine_id == first.machine_id as second
     .within(2h)

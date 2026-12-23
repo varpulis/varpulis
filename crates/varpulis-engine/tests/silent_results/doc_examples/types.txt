@@ -31,6 +31,145 @@ Typed { exact: 8.0, text: "8" }
 Typed { exact: 9.0, text: "9" }
 losses: values_left_out 2
 
+example: stream Ages = Login
+says: Tuples: "It is written and read as a list", and the comment: `"alice"` and
+  30.
+events:
+@0s Login { user: "bob" }
+expect:
+Ages { name: "alice", age: 30 }
+losses: none
+
+example: stream Cities = Order
+says: Optional Types: "`coalesce` gives the first of its arguments that is not
+  null. A field that the event does not have is null: an order without a
+  `customer` ... has the city `"unknown"`"; the comment "0 if null". An event
+  file writes no object in an event: the statement below makes one.
+events:
+@0s Order { amount: 5 }
+@1s Order { amount: null }
+expect:
+Cities { amount: 5, city: "unknown" }
+Cities { amount: 0, city: "unknown" }
+losses: none
+
+statement: the city of a customer, when there is one
+program:
+stream Order = Line
+    .select(customer: if known then {"address": {"city": city}} else {"name": city})
+
+stream Cities = Order
+    .emit(city: coalesce(customer?.address?.city, "unknown"))
+says: Optional Types: "an order without a `customer`, or with one that has no
+  `address`, has the city `"unknown"`".
+events:
+@0s Line { known: true, city: "Lyon" }
+@1s Line { known: false, city: "Lyon" }
+expect:
+Cities { city: "Lyon" }
+Cities { city: "unknown" }
+losses: none
+
+example: event TradeEvent:
+states nothing: the program only declares event types, which no stream reads.
+
+example: event BaseEvent:
+states nothing: the program only declares event types, which no stream reads. The
+  statement below reads one.
+
+statement: an event has the fields of the one it extends
+program:
+type LineItem:
+    product_id: str
+    quantity: int
+
+event BaseEvent:
+    id: str
+    weight: float
+
+event OrderEvent extends BaseEvent:
+    customer_id: str
+    items: [LineItem]
+    total: float
+
+stream Orders = OrderEvent
+    .emit(id: id, half: weight / 2, customer: customer_id)
+says: Event Inheritance: "An event has the fields of the one it extends"; An
+  Integer in a `float`: "a field that the event has from the one it extends".
+events:
+@0s OrderEvent { id: "o1", weight: 5, customer_id: "c1", total: 10 }
+expect:
+Orders { id: "o1", half: 2.5, customer: "c1" }
+losses: none
+
+example: stream Trades: Stream<TradeEvent> = TradeEvent
+says: Stream Types: the comments give each stream its type: `HighValue` has no
+  `.emit()` and outputs nothing (W004), and `Summary` is of `{avg_price: float,
+  total_volume: float}`, over windows of a minute.
+events:
+@0s TradeEvent { price: 10.0, volume: 100.0 }
+@30s TradeEvent { price: 20.0, volume: 300.0 }
+@60s TradeEvent { price: 2000.0, volume: 1.0 }
+expect:
+Summary { avg_price: 15.0, total_volume: 400.0 }
+Summary { avg_price: 2000.0, total_volume: 1.0 }
+losses: none
+
+example: stream Result = Input
+states nothing: the stream has no `.emit()` and no `.to()`, so the program
+  outputs nothing (W004): the page shows the types of the values.
+
+example: type UserId = str
+states nothing: the program only declares types and an event, which no stream
+  reads.
+
+example: customer: Customer
+states nothing: the program only declares an event, which no stream reads.
+
+example: stream HighValue = Order as o
+states nothing: the page shows how a field of an object is read and gives no
+  result, and an event file writes no object in an event. The statement below
+  makes one.
+
+statement: the fields of an object in an event
+program:
+stream Order = Line
+    .select(
+        id: id,
+        total: total,
+        customer: {"name": name, "address": {"city": city}},
+        items: items
+    )
+
+stream HighValue = Order as o
+    .where(o.customer.address.city == "NYC" and o.total > 1000)
+    .emit(
+        order_id: o.id,
+        name: o.customer.name,
+        city: o.customer.address.city,
+        item_count: o.items.len()
+    )
+says: Nested Field Access: "Access nested fields using chained dot notation"; "At
+  runtime, nested structures are represented as maps".
+events:
+@0s Line { id: "a1", total: 1500.0, name: "Ann", city: "NYC", items: ["pen", "ink"] }
+@1s Line { id: "a2", total: 1500.0, name: "Bob", city: "Rome", items: ["pen"] }
+@2s Line { id: "a3", total: 900.0, name: "Cid", city: "NYC", items: ["pen"] }
+expect:
+HighValue { order_id: "a1", name: "Ann", city: "NYC", item_count: 2 }
+losses: none
+
+example: stream AdminAfterFailure = LoginFailed as f
+says: Method Calls: "In the `where` of a step (`-> B where ...`) ... a method call
+  reads as in `.where()`": `user.starts_with("adm")`.
+events:
+@0s LoginFailed { user: "ann" }
+@1s LoginOk { user: "ann" }
+@2s LoginOk { user: "admin" }
+expect:
+AdminAfterFailure { user: "admin" }
+losses: none
+
 statement: a value in the place of a text that is no number
 program:
 stream Counted = Reading

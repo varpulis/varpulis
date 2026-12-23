@@ -72,7 +72,7 @@ cargo test -p varpulis-runtime --test cxo_scenario_tests cxo_cyber
 <summary>Technical Appendix</summary>
 
 ### VPL Pattern: Brute Force + Lateral Movement
-```
+```vpl
 stream BruteForceLateral = FailedLogin as first_fail
     -> all FailedLogin where target_host == first_fail.target_host as fails
     -> SuccessfulLogin where target_host == first_fail.target_host as success

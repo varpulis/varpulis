@@ -67,7 +67,7 @@ blanks included, with a line feed between two of them.
 
 ### Arrays
 
-```varpulis
+```vpl
 let numbers: [int] = [1, 2, 3, 4, 5]
 let names: [str] = ["alice", "bob"]
 let empty: [float] = []
@@ -75,7 +75,7 @@ let empty: [float] = []
 
 ### Maps (dictionaries)
 
-```varpulis
+```vpl
 let config: {str: int} = {
     "timeout": 30,
     "retries": 3
@@ -89,30 +89,40 @@ let nested: {str: {str: int}} = {
 
 ### Tuples
 
-```varpulis
-let point: (float, float) = (3.14, 2.71)
-let record: (str, int, bool) = ("alice", 30, true)
+A tuple is a list whose elements each have a type of their own. It is written
+and read as a list:
+
+```vpl
+let point: (float, float) = [3.14, 2.71]
+let record: (str, int, bool) = ["alice", 30, true]
+
+stream Ages = Login
+    .emit(name: record[0], age: record[1])   # "alice" and 30
 ```
 
 ## Optional Types
 
-```varpulis
+```vpl
 let maybe_value: int? = null
 let maybe_values: [int]? = null   # any type takes a `?`, once
 let definitely: int = 42
 
-# Coalesce operator
-let result = maybe_value ?? 0  # 0 if null
-
-# Safe access
-let name = user?.profile?.name ?? "unknown"
+stream Cities = Order
+    .emit(
+        amount: coalesce(amount, 0),                        # 0 if null
+        city: coalesce(customer?.address?.city, "unknown")  # safe access
+    )
 ```
+
+`coalesce` gives the first of its arguments that is not null. A field that the
+event does not have is null: an order without a `customer`, or with one that
+has no `address`, has the city `"unknown"`.
 
 ## Event Types
 
 ### Declaration
 
-```varpulis
+```vpl
 event TradeEvent:
     symbol: str
     price: float
@@ -129,14 +139,18 @@ event SensorReading:
 
 ### Event Inheritance
 
-```varpulis
+```vpl
+type LineItem:
+    product_id: str
+    quantity: int
+
 event BaseEvent:
     id: str
     timestamp: timestamp
 
 event OrderEvent extends BaseEvent:
     customer_id: str
-    items: [{product_id: str, quantity: int}]
+    items: [LineItem]
     total: float
 ```
 
@@ -221,7 +235,7 @@ an error. The size of a payload is for the host to bound.
 
 ## Stream Types
 
-```varpulis
+```vpl
 # Explicitly typed stream
 stream Trades: Stream<TradeEvent> = TradeEvent
 
@@ -234,7 +248,7 @@ stream Summary = Trades
     .aggregate(
         avg_price: avg(price),
         total_volume: sum(volume)
-    )  # Stream<{avg_price: float, total_volume: int}>
+    )  # Stream<{avg_price: float, total_volume: float}>
     .emit(avg_price: avg_price, total_volume: total_volume)
 ```
 
@@ -242,7 +256,7 @@ stream Summary = Trades
 
 The compiler automatically infers types when possible:
 
-```varpulis
+```vpl
 let x = 42          # int
 let y = 3.14        # float
 let z = "hello"     # str
@@ -273,7 +287,7 @@ A reading of `{ raw: "42", count: 7 }` gives `whole: 42`, `exact: 7.0` and
 
 ## Type Aliases
 
-```varpulis
+```vpl
 type UserId = str
 type Price = float
 type Coordinates = (float, float)
@@ -290,7 +304,7 @@ event Order:
 Struct types define reusable, named object structures with typed fields. They use the
 same `type` keyword but with a colon and field list instead of `=`:
 
-```varpulis
+```vpl
 type Address:
     street: str
     city: str
@@ -310,7 +324,7 @@ type LineItem:
 
 Use struct types as field types in events:
 
-```varpulis
+```vpl
 event Order:
     id: str
     customer: Customer
@@ -323,7 +337,7 @@ event Order:
 
 Access nested fields using chained dot notation:
 
-```varpulis
+```vpl
 stream HighValue = Order as o
     .where(o.customer.address.city == "NYC" and o.total > 1000)
     .emit(
@@ -349,7 +363,7 @@ field `name` or, when it has none, the entry `name` of that object.
 Values support method-call syntax for built-in operations. Any built-in function
 can be called as a method on its first argument:
 
-```varpulis
+```vpl
 # String methods
 name.upper()                    # "ALICE"
 name.lower()                    # "alice"
@@ -385,7 +399,7 @@ items.filter(i => i.active).map(i => i.name).join(", ")
 In the `where` of a step (`-> B where ...`) or of a source (`A where ...`),
 a method call reads as in `.where()`:
 
-```varpulis
+```vpl
 stream AdminAfterFailure = LoginFailed as f
     -> LoginOk where user.starts_with("adm") as ok
     .within(5m)
