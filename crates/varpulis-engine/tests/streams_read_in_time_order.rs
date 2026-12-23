@@ -1193,3 +1193,41 @@ stream Stopped = Order as o
         ["Stopped@600 k=x v=1"]
     );
 }
+
+/// What a stream gives comes out in the order it gives it, though the event
+/// that makes the later result is dated before the one that makes the first.
+#[test]
+fn results_of_events_that_lag_come_out_in_time_order() {
+    let others = "
+stream Paid = join(Order, Payment)
+    .on(Order.k == Payment.k)
+    .window(5m)
+    .emit(k: Order.k, v: Payment.v)
+
+stream Both = merge(Burst, Paid)
+    .emit(k: k, v: v)
+
+stream Known = left_join(Both, Name)
+    .on(Both.k == Name.k)
+    .window(5m)
+    .emit(k: Both.k, v: Both.v)
+";
+    let events = "
+        0 Failed k=a v=1
+        597 Order k=x v=1
+        598 Payment k=x v=3
+        600 Order k=y v=1
+        594 Payment k=y v=7
+        660 Failed k=a v=1";
+    let mut program = Program::compile(&beside_a_burst(others)).unwrap();
+    let mut known = fed(&mut program, events);
+    known.retain(|emit| emit.starts_with("Known"));
+    assert_eq!(
+        known,
+        [
+            "Known@60- k=all v=1",
+            "Known@598 k=x v=3",
+            "Known@600 k=y v=7"
+        ]
+    );
+}

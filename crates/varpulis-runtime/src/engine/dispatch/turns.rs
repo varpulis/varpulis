@@ -14,7 +14,7 @@
 //!   itself, as in a pass (`pass`);
 //! - then closes what else is due in it;
 //! - and what it gives goes to the inboxes of the streams that read it, and
-//!   to the output, in the order it gives it ([`Turns::output`]).
+//!   to the output, in the order it gives it ([`Turns::read`]).
 //!
 //! # At the end of the input
 //!
@@ -471,6 +471,9 @@ struct Seat {
     /// after its own time, below a window whose events go on. `None` once
     /// nothing it gives can come out before.
     read_last: Option<Turn>,
+    /// Where what it gives of the item it read last comes out ([`Turn::out`]),
+    /// and in which list ([`Turns::sent`]).
+    came_out: (u64, (DateTime<Utc>, (usize, u64))),
 }
 
 /// Who reads a type, among the streams that take turns.
@@ -495,6 +498,8 @@ pub(crate) struct Turns {
     readers: FxHashMap<String, Arc<Readers>>,
     /// What goes out, with its turn and its input event.
     out: Vec<(Outgoing, Turn, InputId)>,
+    /// How many times such a list has gone out.
+    sent: u64,
     /// How many input events the turns took in and closes they did.
     count: u64,
     /// The seat of the stream whose turn it is.
@@ -605,10 +610,16 @@ impl Turns {
         let mut turn = given.turn;
         let last = seat.read_last.take();
         let later = last.filter(|last| last.out().0 > given.at && turn.out_order(last).is_lt());
-        if let Some(last) = later {
+        // Nor before what it gave in the list that goes out next: an event
+        // that lags behind comes out sooner than what it makes is dated.
+        let (list, reached) = seat.came_out;
+        let behind = seat.waits && list == self.sent && turn.out() < reached;
+        let after = later.map(|last| last.out().0);
+        if let Some(due) = after.or(behind.then_some(reached.0)) {
             self.count += 1;
-            turn.after = Some((last.out().0, (seat.place + 1, self.count)));
+            turn.after = Some((due, (seat.place + 1, self.count)));
         }
+        seat.came_out = (self.sent, turn.out());
         if seat.waits && turn.out().0 > given.at {
             seat.read_last = Some(turn.clone());
         }
@@ -663,6 +674,7 @@ impl Turns {
             return;
         }
         self.out.sort_by(|(_, a, _), (_, b, _)| a.out_order(b));
+        self.sent += 1;
         let mut out = self.out.drain(..).peekable();
         let mut reached: Option<Rank> = None;
         for given in std::mem::take(emitted) {
@@ -1158,6 +1170,7 @@ impl Engine {
                 stopped: None,
                 read_through: DateTime::<Utc>::MIN_UTC,
                 read_last: None,
+                came_out: (0, (DateTime::<Utc>::MIN_UTC, (0, 0))),
             });
         }
         let readers = self.router.all_routes().iter().filter_map(|(ty, streams)| {
@@ -1178,6 +1191,7 @@ impl Engine {
             seats,
             out: Vec::new(),
             count: 0,
+            sent: 0,
             now: 0,
             end: false,
             anew: false,
