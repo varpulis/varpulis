@@ -1424,8 +1424,9 @@ stream Followed = Login as l
     );
 }
 
-/// So does what the windows of many keys give at once: a pattern looks for the
-/// runs that are over once in a few events, here among those it reads in turn.
+/// So does what the windows of many keys give at once, of a source that lags,
+/// though the stream has read past the end of the runs: they are over once the
+/// clock of that source has passed them, and it moves after what it closes.
 #[test]
 fn what_many_windows_give_finds_the_runs_that_wait_for_it() {
     let vpl = "
@@ -1444,13 +1445,13 @@ stream Followed = Login as l
         let events = (0..20).map(|k| format!("{at} {ty} k={k}\n"));
         events.collect::<String>()
     };
-    let (failed, logins) = (of_each_key(0, "Failed"), of_each_key(30, "Login"));
+    let logins = of_each_key(30, "Login") + "200 Login k=0\n";
     let mut program = Program::compile(vpl).unwrap();
-    assert!(fed(&mut program, &(failed + &logins)).is_empty());
+    assert!(fed(&mut program, &(logins + &of_each_key(5, "Failed"))).is_empty());
     let given = fed(&mut program, "600 Failed k=0");
     let followed = given
         .iter()
-        .filter(|given| given.starts_with("Followed@60- "));
+        .filter(|given| given.starts_with("Followed@65- "));
     assert_eq!(followed.count(), 20, "{given:?}");
 }
 
