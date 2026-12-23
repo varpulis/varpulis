@@ -1980,14 +1980,17 @@ impl Engine {
                 Some(before(*clock, *behind))
             })
             .min()?;
-        let held = held_by
-            .iter()
-            .filter_map(|(pattern, behind)| {
-                let sase = self.streams.get(pattern)?.sase_engine.as_ref()?;
-                Some(before(sase.earliest_deadline()?, *behind))
-            })
-            .min();
-        Some(held.map_or(slowest, |held| held.min(slowest)))
+        Some(self.held_back(slowest, held_by))
+    }
+
+    /// `clock`, no later than the earliest deadline of each pattern of
+    /// `held_by`, held back as far as it says ([`WindowCloser::held_by`]).
+    fn held_back(&self, clock: DateTime<Utc>, held_by: &[(String, Duration)]) -> DateTime<Utc> {
+        let held = held_by.iter().filter_map(|(pattern, behind)| {
+            let sase = self.streams.get(pattern)?.sase_engine.as_ref()?;
+            Some(before(sase.earliest_deadline()?, *behind))
+        });
+        held.fold(clock, DateTime::min)
     }
 
     /// [`Self::slowest_clock`] of the stream of `closer` in a pass of several
@@ -2003,19 +2006,7 @@ impl Engine {
                 }
             }
         }
-        let slowest = slowest?;
-        if closer.held_by.is_empty() {
-            return Some(slowest);
-        }
-        let held = closer
-            .held_by
-            .iter()
-            .filter_map(|(pattern, behind)| {
-                let sase = self.streams.get(pattern)?.sase_engine.as_ref()?;
-                Some(before(sase.earliest_deadline()?, *behind))
-            })
-            .min();
-        Some(held.map_or(slowest, |held| held.min(slowest)))
+        Some(self.held_back(slowest?, &closer.held_by))
     }
 
     /// When the clocks close a stream: the event time its windows close at,

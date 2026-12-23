@@ -110,7 +110,7 @@ pub(super) struct PassOrder {
     /// ([`Engine::step_reach`]).
     capped: Vec<Option<CloseTimes>>,
     /// The clock at which its earliest close by `capped` comes due
-    /// ([`Engine::due_by`]); empty when the closes need no order.
+    /// ([`due_in`]); empty when the closes need no order.
     due: Vec<Option<DateTime<Utc>>>,
 }
 
@@ -125,7 +125,7 @@ pub(super) enum Settle {
     /// ([`Engine::collect_absences`]); the rest of the close runs it, then
     /// closes the stream's windows ([`Engine::close_collected`]).
     Close(Option<(usize, Vec<SharedEvent>)>),
-    /// A close, the earliest due then ([`Engine::due_by`]).
+    /// A close, the earliest due then ([`due_in`]).
     Due(DateTime<Utc>),
 }
 
@@ -352,15 +352,7 @@ impl Engine {
         let Some(stream) = self.streams.get_mut(&closer.stream) else {
             return Settle::Quiet;
         };
-        let mut due = closer
-            .windows
-            .then(|| window_due(stream))
-            .flatten()
-            .filter(|due| *due <= wm);
-        if closer.absences {
-            due = pattern_due(stream, due, absences_at);
-        }
-        if let Some(due) = due {
+        if let Some(due) = due_in(stream, closer, (wm, absences_at)) {
             return Settle::Due(due);
         }
         if absences_at.is_some() {
@@ -512,26 +504,10 @@ impl Engine {
         closes.then(|| before(next, span))
     }
 
-    /// The clock at which a stream's earliest close due by `times` comes
-    /// due: its first time window's next window, or its next key's; or a
-    /// nanosecond past the earliest deadline of its pattern, when time
-    /// completes it. `None` when nothing is due.
+    /// [`due_in`] the stream of `closer`.
     #[inline]
-    fn due_by(
-        &self,
-        closer: &WindowCloser,
-        (wm, absences_at): CloseTimes,
-    ) -> Option<DateTime<Utc>> {
-        let stream = self.streams.get(&closer.stream)?;
-        let mut due = closer
-            .windows
-            .then(|| window_due(stream))
-            .flatten()
-            .filter(|due| *due <= wm);
-        if closer.absences {
-            due = pattern_due(stream, due, absences_at);
-        }
-        due
+    fn due_by(&self, closer: &WindowCloser, times: CloseTimes) -> Option<DateTime<Utc>> {
+        due_in(self.streams.get(&closer.stream)?, closer, times)
     }
 
     /// Whether no stream holds anything the clocks have passed, as a pass
@@ -571,9 +547,30 @@ pub(super) fn opens_after(stream: &StreamDefinition, absences: bool) -> Duration
     }
 }
 
-/// The earliest close `stream` has due ([`Engine::due_by`]): `windows`, the
-/// one of its windows, or what time completes in its pattern by
-/// `absences_at`.
+/// The clock at which the earliest close `stream`, that of `closer`, has due
+/// by its close times comes due: its first time window's next window, or its
+/// next key's; or a nanosecond past the earliest deadline of its pattern,
+/// when time completes it. `None` when nothing is due.
+#[inline]
+fn due_in(
+    stream: &StreamDefinition,
+    closer: &WindowCloser,
+    (wm, absences_at): CloseTimes,
+) -> Option<DateTime<Utc>> {
+    let due = closer
+        .windows
+        .then(|| window_due(stream))
+        .flatten()
+        .filter(|due| *due <= wm);
+    if closer.absences {
+        pattern_due(stream, due, absences_at)
+    } else {
+        due
+    }
+}
+
+/// The earliest close `stream` has due ([`due_in`]): `windows`, the one of
+/// its windows, or what time completes in its pattern by `absences_at`.
 #[inline(never)]
 fn pattern_due(
     stream: &StreamDefinition,
