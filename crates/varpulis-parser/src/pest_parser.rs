@@ -2991,13 +2991,13 @@ fn parse_config_value(pair: pest::iterators::Pair<Rule>) -> ParseResult<ConfigVa
             let parts: Vec<ConfigValue> = inner
                 .into_inner()
                 .map(|atom| {
-                    // Each atom is a config_atom containing either string or identifier
+                    // Each atom is a config_atom: a string, a boolean or an identifier
                     let inner_atom = atom.into_inner().next().expect("config_atom child");
                     match inner_atom.as_rule() {
                         Rule::string => {
                             Ok(ConfigValue::Str(string_literal_value(inner_atom.as_str())))
                         }
-                        Rule::identifier => Ok(ConfigValue::Ident(inner_atom.as_str().to_string())),
+                        Rule::boolean => Ok(ConfigValue::Bool(inner_atom.as_str() == "true")),
                         _ => Ok(ConfigValue::Ident(inner_atom.as_str().to_string())),
                     }
                 })

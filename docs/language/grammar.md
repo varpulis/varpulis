@@ -88,7 +88,7 @@ connector_decl  ::= 'connector' IDENTIFIER '=' IDENTIFIER '(' connector_params? 
 
 connector_params ::= connector_param (',' connector_param)*
 
-connector_param ::= IDENTIFIER ':' config_value
+connector_param ::= IDENTIFIER ':' expr   (* one that computes is refused at load (E061) *)
 
 stream_decl     ::= 'stream' IDENTIFIER (':' type)? '=' stream_expr
 
@@ -381,7 +381,7 @@ config_value    ::= INTEGER | FLOAT | DURATION | STRING | 'true' | 'false' | IDE
                   | config_text ('+' config_text)+
                   | '[' config_list? ']'
 
-config_text     ::= STRING | IDENTIFIER
+config_text     ::= STRING | 'true' | 'false' | IDENTIFIER
 
 config_list     ::= config_value (',' config_value)*
 ```

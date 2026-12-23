@@ -1212,7 +1212,7 @@ const ABOVE: &[(&str, &[&str])] = &[
     (
         "stream S = Order\n    .where(id > 0)",
         &[
-            r#"Order@0 id=1 region=eu meta={"site":"par"} nope=x"#,
+            r#"Order@0 id=1 region=eu meta={"site":"par"} nope=x meta.site.deep=flat"#,
             r#"Order@1000 id=2 region=us meta={"site":"nyc"}"#,
             r#"Order@2000 id=3 Order={"region":"of-an-object"}"#,
         ],
@@ -1344,6 +1344,7 @@ const NAMES: &[&str] = &[
     "SITES.us",
     "`cs-uri`",
     "None",
+    "true",
     "Order",
     "Order.region",
     "Order.id",
@@ -1429,8 +1430,9 @@ fn a_topic_reads_a_name_as_an_emit_does() {
                 vec![]
             };
             let with_one: Vec<_> = wanted.iter().filter(|text| text.is_some()).collect();
-            let no_string =
-                with_one.is_empty() && of_the_topic.1.contains("`+` joins strings, and");
+            let no_string = with_one.is_empty()
+                && !of_the_emit.1.contains("error[E055]")
+                && of_the_topic.1.contains("`+` joins strings, and");
             if of_the_emit != of_the_topic && !no_string {
                 writeln!(
                     wrong,
@@ -1465,7 +1467,7 @@ fn a_topic_reads_a_name_as_an_emit_does() {
         assert!(values > before, "no name has a value\n{above}");
     }
     assert!(wrong.is_empty(), "{wrong}");
-    assert_eq!((values, missing, refused), (460, 1455, 568));
+    assert_eq!((values, missing, refused), (482, 1455, 582));
 }
 
 /// After an `.emit()`, the topic of a `.to()` reads the event that it made,
@@ -2386,21 +2388,23 @@ fn a_copy_is_paid_for_the_fields_it_holds() {
     }
 }
 
-/// A topic whose text is past what one evaluation may build is cut: the
-/// `.to()` does not give the event, which counts in `calls_cut` alone and
-/// goes on.
+/// A topic past what one evaluation may take is cut, by the bytes of its text
+/// or by its steps, of which each name of a path is one: the `.to()` does not
+/// give the event, which counts in `calls_cut` alone and goes on.
 #[test]
-fn a_topic_past_the_evaluations_bytes_is_cut() {
-    let options = CompileOptions::new().eval_budget(EvalBudget::new(1_000, 900));
-    let vpl = format!("{HEAD}stream S = T\n    .to(Bus, topic: s)\n    .to(Log)\n");
-    let mut program = Program::compile_with(&vpl, &options).unwrap();
-    let given = program.feed(long()).unwrap();
-    let to: Vec<_> = given
-        .iter()
-        .map(|e| &*e.sink.as_ref().unwrap().connector_name)
-        .collect();
-    assert_eq!(to, ["Log"]);
-    let mut wanted = LossCounters::default();
-    wanted.calls_cut = 1;
-    assert_eq!(program.losses(), wanted);
+fn a_topic_past_the_budget_of_an_evaluation_is_cut() {
+    for (topic, steps, bytes) in [("s", 1_000, 900), ("meta.a.b.c", 4, 1_000)] {
+        let options = CompileOptions::new().eval_budget(EvalBudget::new(steps, bytes));
+        let vpl = format!("{HEAD}stream S = T\n    .to(Bus, topic: {topic})\n    .to(Log)\n");
+        let mut program = Program::compile_with(&vpl, &options).unwrap();
+        let given = program.feed(long()).unwrap();
+        let to: Vec<_> = given
+            .iter()
+            .map(|e| &*e.sink.as_ref().unwrap().connector_name)
+            .collect();
+        assert_eq!(to, ["Log"], "{topic}");
+        let mut wanted = LossCounters::default();
+        wanted.calls_cut = 1;
+        assert_eq!(program.losses(), wanted, "{topic}");
+    }
 }

@@ -3870,6 +3870,13 @@ fn a_parameter_is_a_literal_a_name_or_an_expression() {
         ("`region`", name("region")),
         ("`null`", computed(read("null"))),
         ("null", name("null")),
+        ("\"in.\" + true", Concat(vec![text("in."), Bool(true)])),
+        ("false + region", Concat(vec![Bool(false), name("region")])),
+        ("\"in.\" + `true`", Concat(vec![text("in."), name("true")])),
+        (
+            "\"in.\" + trueish",
+            Concat(vec![text("in."), name("trueish")]),
+        ),
         ("{a: 1}", Map(vec![("a".into(), Int(1))])),
         ("Order.region", computed(order())),
         (

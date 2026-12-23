@@ -687,14 +687,11 @@ fn held(e: &Expr, sub: &Substitution, bound: &Bound<'_>, depth: usize) -> Option
     match e {
         Expr::Ident(name) if !bound.contains(name) => sub.value(name, depth),
         Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
-            match held(expr, sub, bound, depth + 1)? {
-                // The last of two under one key is the one a map holds.
-                Expr::Map(entries) => entries
-                    .into_iter()
-                    .rfind(|(key, _)| key == member)
-                    .map(|(_, value)| value),
-                _ => None,
-            }
+            let Expr::Map(entries) = held(expr, sub, bound, depth + 1)? else {
+                return None;
+            };
+            let mut entries = entries.into_iter();
+            entries.find_map(|(key, value)| (key == *member).then_some(value))
         }
         _ => None,
     }

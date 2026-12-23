@@ -1714,6 +1714,8 @@ topic | "x-" + upper(region) | `topic: "x-" + upper(region)`: a topic reads name
 topic | region + ("-" + n * 2) | `topic: region + ("-" + n * 2)`: a topic reads names, and does not compute `n * 2`
 topic | meta["site"] | `topic: meta["site"]`: a topic reads names, and does not compute `meta["site"]`
 topic | "x-" + 5 | `topic: "x-" + 5`: `+` joins strings, and `5` is not one
+topic | "x-" + true | `topic: "x-" + true`: `+` joins strings, and `true` is not one
+topic | false + region | `topic: false + region`: `+` joins strings, and `false` is not one
 topic | SITES | `topic: SITES`: the constant `SITES` is not a literal a parameter can hold
 topic | SITES.in | `topic: {"us": "nyc"}`: a map is not a topic
 topic | SITES.xx | `topic: SITES.xx`: the constant `SITES` has no value under `xx`
@@ -1725,6 +1727,7 @@ topic | "x-" + SITES.xx + region | `topic: "x-" + SITES.xx + region`: the consta
 topic | [SITES.eu, SITES.xx] | `topic: ["par", SITES.xx]`: a list is not a topic
 topic | upper(REGION) | `topic: upper(REGION)`: a topic reads names, and does not compute `upper(REGION)`
 topic | SITES["eu"] | `topic: SITES["eu"]`: a topic reads names, and does not compute `SITES["eu"]`
+topic | {"a": "b"}.a | `topic: {"a": "b"}.a`: a topic reads names, and does not compute `{"a": "b"}.a`
 topic | SITE.x | `topic: SITE.x`: the constant `SITE` is not a literal a parameter can hold
 topic | "x-" + region + SITE.x | `topic: "x-" + region + SITE.x`: the constant `SITE` is not a literal a parameter can hold
 qos | 1 + 2 | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
@@ -1848,6 +1851,7 @@ fn a_parameter_that_holds_a_value_is_not_refused() {
         "PAIR",
         "BOTH",
         "\"x\" + REGION",
+        "\"x\" + true",
         "-3",
         "(3)",
         "SITES.n",
@@ -2955,6 +2959,27 @@ fn the_time_of_an_event_is_no_undeclared_field() {
         assert!(d.is_empty(), "{read}: {d:?}");
         let other = format!("{types}{}", read.replace(".timestamp", ".stamp"));
         assert!(has_warning(&validate_vpl(&other), "W034"), "{other}");
+    }
+}
+
+/// A field that the source of a join is not declared with is said once, in the
+/// topic of a `.to()` as in an `.emit()`, whatever is said of another stream.
+#[test]
+fn an_undeclared_field_of_a_match_is_said_once() {
+    for reads in [
+        ".to(Bus, topic: Order.nope)",
+        ".to(Bus, topic: \"in.\" + Order.nope.x)",
+        ".emit(x: Order.nope)",
+    ] {
+        let vpl = format!(
+            "connector Bus = nats(url: \"nats://h:4222\")\n\n\
+             event Order:\n    id: int\n\nevent Payment:\n    id: int\n\n\
+             stream J = join(Order, Payment)\n    .on(Order.id == Payment.id)\n    \
+             .window(1m)\n    {reads}\n\nstream Unread = Order\n"
+        );
+        let found = validate_vpl(&vpl);
+        let said = found.iter().filter(|(_, code, _)| *code == Some("W034"));
+        assert_eq!(said.count(), 1, "{vpl}{found:?}");
     }
 }
 

@@ -1063,7 +1063,7 @@ fn check_stream_ops(
                     );
                 }
                 check_param_values(v, params, ParamContext::Sink, op_span);
-                if op_idx <= of_the_source {
+                if op_idx <= of_the_source && op_idx >= looked_at {
                     for e in op.expressions() {
                         check_expr_field_refs(v, e, &alias_to_event, op_span);
                     }
