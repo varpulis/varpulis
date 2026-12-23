@@ -159,8 +159,10 @@ stream Alerts = TemperatureReading
     .emit(alert_type: "High", temperature: temperature)
 ```
 
-A top-level `let` or `const` whose value is a literal is what a stream reads
-under that name, even when an event carries a field called `threshold`. A
+A top-level `let` or `const` is a constant: a stream reads its value under its
+name, even when an event carries a field called `threshold`. The value is a
+literal, or is made of literals and of other constants by operators,
+`let alarm = threshold * 2`. A
 `var` is not visible to streams: its value can change, so
 `.where(temperature > counter)` reads the event's `counter` field, and
 `varpulis check` warns about it (W055) unless the event is declared with one.

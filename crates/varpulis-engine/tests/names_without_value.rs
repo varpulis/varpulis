@@ -1080,8 +1080,11 @@ fn a_stream_reads_no_var() {
             format!("let lim = @\n{filtered}"),
             (
                 "to_int(\"2\")",
-                "4:5",
-                [of_v, "`lim` is computed: write the expression in its place"],
+                "1:1",
+                [
+                    "`lim` has no value where it is read: it is computed by `to_int(\"2\")`",
+                    "write its value in its declaration, or the expression where `lim` is read",
+                ],
             ),
             ("2", json!(5.0)),
         ),
@@ -1104,7 +1107,8 @@ fn a_stream_reads_no_var() {
 }
 
 /// A name in braces in the text of an `.alert()` reads what it reads in an
-/// expression, and one that the event does not carry is left as written.
+/// expression, a constant among them, and one that the event does not carry is
+/// left as written.
 #[test]
 fn the_text_of_an_alert_names_what_an_expression_reads() {
     let of_a_match = "stream S = A as a -> C as c\n    .within(1m)\n    \
@@ -1182,19 +1186,18 @@ fn the_text_of_an_alert_names_what_an_expression_reads() {
             ("High.low", "6:5", ["`High.low` has no value here", ""]),
             ("High.high", json!(9.0)),
         ),
-        // A constant is no name of the event.
         row(
-            "const LIMIT = 5\nstream S = A\n    .select(u: v, LIMIT: LIMIT)\n    .select(u)\n    \
+            "var limit = 5\nconst LIMIT = 5\nstream S = A\n    .select(u: v)\n    \
              .alert(message: \"over {@}\")\n    .emit(x: u)\n",
             (
-                "LIMIT",
+                "limit",
                 "5:5",
                 [
-                    "`LIMIT` has no value here: the `.select()` before gives `u` and nothing else",
-                    "give it in a `.select()` before, `LIMIT: LIMIT`",
+                    "`limit` has no value here: the `.select()` before gives `u` and nothing else",
+                    "a stream reads no `var`, whose value changes: declare it `let limit = ...`",
                 ],
             ),
-            ("u", json!(5.0)),
+            ("LIMIT", json!(5.0)),
         ),
     ]);
     for name in [
@@ -1228,15 +1231,10 @@ fn the_text_of_an_alert_names_what_an_expression_reads() {
         );
         Program::check_with_warnings(&program).unwrap().join("\n")
     };
-    let warnings = warned("LIMIT", "A");
-    for says in [
-        "3:5: warning[W055] `LIMIT` has no value here unless the event carries a field `LIMIT`",
-        "give it in a `.select()` before, `LIMIT: LIMIT`",
-    ] {
-        assert!(warnings.contains(says), "{warnings}");
-    }
-    // The event has that name.
+    // The constant, whether the event has that name or not.
     for (constant, source) in [
+        ("LIMIT", "A"),
+        ("LIMIT", "A.select(v)"),
         ("LIMIT", "A.select(LIMIT: LIMIT)"),
         ("event_type", "A"),
         ("a_v", "A as a -> C as c .within(1m)"),
@@ -2444,10 +2442,10 @@ fn a_body_reads_constants_and_its_own_names() {
             format!("let limit = @\nfn f():\n    return limit\n{streams}    .emit(x: f())\n"),
             (
                 "len([1, 2, 3])",
-                "3:5",
+                "1:1",
                 [
-                    "`limit` has no value here",
-                    "a function reads a `let` whose value is a literal, and `limit` is computed",
+                    "`limit` has no value where it is read: it is computed by `len([1, 2, 3])`",
+                    "3:5: `limit` is read here",
                 ],
             ),
             ("1 + 2", json!(3)),

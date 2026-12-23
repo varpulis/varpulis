@@ -255,8 +255,9 @@ fn a_pattern_is_the_programs_wherever_the_program_writes_it() {
         let v = emitted(&mut compile(&source), &event);
         assert_eq!(v, Some(Value::Bool(true)), "{source}");
     }
+    // The same pattern, built of what the event holds.
     let built = r"stream S = T
-    .where(regex_match(s, '\w' + '{8}'))
+    .where(regex_match(s, '\w{' + to_string(len(s)) + '}'))
     .emit(v: 1)
 ";
     let mut built = compile(built);

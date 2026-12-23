@@ -161,6 +161,30 @@ pub const fn whole(f: f64) -> Option<i64> {
     }
 }
 
+/// Whether `value` is one of the integers of `start..end`, or of `start..=end`
+/// when `inclusive`.
+///
+/// It is when `==` holds with one of them: 3 and 3.0 are in `1..5`, 3.5 and
+/// `"3"` are not. The two ends are read, however far apart they are.
+pub fn in_range(value: &Value, (start, end, inclusive): (i64, i64, bool)) -> bool {
+    match *value {
+        Value::Int(n) => start <= n && (n < end || (inclusive && n == end)),
+        // `==` compares an integer as the float nearest to it, which keeps the
+        // order of the integers past 2^53 too.
+        Value::Float(f) => {
+            let last = if inclusive {
+                Some(end)
+            } else {
+                end.checked_sub(1)
+            };
+            f.fract() == 0.0
+                && last
+                    .is_some_and(|last| start <= last && (start as f64..=last as f64).contains(&f))
+        }
+        _ => false,
+    }
+}
+
 /// The integer a float equals, when it has no fraction and an `i64` holds it.
 /// [`whole`] truncates.
 #[inline]

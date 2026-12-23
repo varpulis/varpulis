@@ -82,6 +82,23 @@ pub fn check_refused(program: &str, place: &str, code: &str, says: &[&str]) {
     assert_eq!(times, 1, "{program}\n{error}");
 }
 
+/// The warnings of a program that loads.
+pub fn warnings(program: &str) -> Vec<String> {
+    Program::check_with_warnings(program).unwrap_or_else(|e| panic!("{program}\n{e}"))
+}
+
+/// `program` loads with one warning, `code` at `place`, which says each of
+/// `says`.
+pub fn check_warned(program: &str, place: &str, code: &str, says: &[&str]) {
+    let warned = warnings(program).join("\n");
+    let at = format!("{place}: warning[{code}] ");
+    assert_eq!(warned.matches("warning[").count(), 1, "{program}\n{warned}");
+    assert!(warned.contains(&at), "{at}\n{program}\n{warned}");
+    for text in says {
+        assert!(warned.contains(text), "{text}\n{program}\n{warned}");
+    }
+}
+
 /// `program`, which is refused, with what its hint says to write in place
 /// of `call`.
 pub fn followed(program: &str, call: &str) -> String {

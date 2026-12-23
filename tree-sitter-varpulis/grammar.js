@@ -33,6 +33,8 @@ module.exports = grammar({
         [$.expression_statement, $.additive_expression],
         [$.expression_statement, $.multiplicative_expression],
         [$.expression_statement, $.comparison_expression],
+        [$.expression_statement, $.range_expression],
+        [$.expression_statement, $.coalesce_expression],
         [$.expression_statement, $.and_expression],
         [$.expression_statement, $.or_expression],
         [$.expression_statement, $.bitwise_and_expression],
@@ -51,6 +53,8 @@ module.exports = grammar({
         [$.variable_declaration, $.additive_expression],
         [$.variable_declaration, $.multiplicative_expression],
         [$.variable_declaration, $.comparison_expression],
+        [$.variable_declaration, $.range_expression],
+        [$.variable_declaration, $.coalesce_expression],
         [$.variable_declaration, $.and_expression],
         [$.variable_declaration, $.or_expression],
         [$.variable_declaration, $.power_expression],
@@ -65,6 +69,8 @@ module.exports = grammar({
         [$.constant_declaration, $.additive_expression],
         [$.constant_declaration, $.multiplicative_expression],
         [$.constant_declaration, $.comparison_expression],
+        [$.constant_declaration, $.range_expression],
+        [$.constant_declaration, $.coalesce_expression],
         [$.constant_declaration, $.and_expression],
         [$.constant_declaration, $.or_expression],
         [$.constant_declaration, $.power_expression],
@@ -84,6 +90,8 @@ module.exports = grammar({
             'bitwise_and',
             'bitwise_xor',
             'bitwise_or',
+            'coalesce',
+            'range',
             'comparison',
             'not',
             'and',
@@ -403,7 +411,7 @@ module.exports = grammar({
         ),
 
         named_argument: $ => seq(
-            field('name', $.identifier),
+            field('name', choice($.identifier, $.quoted_identifier)),
             ':',
             field('value', $._expression),
         ),
@@ -421,7 +429,7 @@ module.exports = grammar({
         )),
 
         field_declaration: $ => prec(1, seq(
-            field('name', $.identifier),
+            field('name', choice($.identifier, $.quoted_identifier)),
             ':',
             field('type', $._type),
             optional('?'),
@@ -608,10 +616,21 @@ module.exports = grammar({
 
         comparison_expression: $ => choice(
             prec.left('comparison', seq($._expression, $.comparison_operator, $._expression)),
-            $.bitwise_or_expression,
+            $.range_expression,
         ),
 
         comparison_operator: $ => choice('==', '!=', '<', '<=', '>', '>=', 'in', 'is'),
+
+        range_expression: $ => choice(
+            prec.left('range', seq($._expression, choice('..', '..='), $._expression)),
+            $.coalesce_expression,
+        ),
+
+        // The parser refuses an operand that computes, out of parentheses.
+        coalesce_expression: $ => choice(
+            prec.left('coalesce', seq($._expression, '??', $._expression)),
+            $.bitwise_or_expression,
+        ),
 
         bitwise_or_expression: $ => choice(
             prec.left('bitwise_or', seq($._expression, '|', $._expression)),
@@ -664,13 +683,13 @@ module.exports = grammar({
         member_expression: $ => prec.left(seq(
             field('object', $._expression),
             '.',
-            field('member', $.identifier),
+            field('member', choice($.identifier, $.quoted_identifier)),
         )),
 
         optional_member_expression: $ => prec.left(seq(
             field('object', $._expression),
             '?.',
-            field('member', $.identifier),
+            field('member', choice($.identifier, $.quoted_identifier)),
         )),
 
         index_expression: $ => prec.left(seq(
@@ -694,6 +713,7 @@ module.exports = grammar({
 
         primary_expression: $ => choice(
             $.identifier,
+            $.quoted_identifier,
             $.integer,
             $.float,
             $.string,
@@ -723,6 +743,9 @@ module.exports = grammar({
         // ========================================================================
 
         identifier: $ => /[a-zA-Z_][a-zA-Z0-9_]*/,
+
+        // The name of a field that is no identifier: `cs-uri-query`.
+        quoted_identifier: $ => /`[^`\n]+`/,
 
         integer: $ => /[0-9]+/,
 

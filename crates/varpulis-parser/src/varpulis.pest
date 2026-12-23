@@ -146,7 +146,7 @@ join_clause = {
 
 sequence_decl = { sequence_step ~ ("," ~ sequence_step)* }
 sequence_step = { 
-    identifier ~ ":" ~ identifier ~ (&kw_where ~ "where" ~ or_expr)? ~ within_suffix?
+    identifier ~ ":" ~ identifier ~ (&kw_where ~ "where" ~ expr)? ~ within_suffix?
 }
 within_suffix = { "." ~ "within" ~ "(" ~ expr ~ ")" }
 
@@ -188,21 +188,38 @@ subsets_op = { "subsets" ~ "(" ~ ")" }
 match_all_keyword = { &kw_all ~ "all" }
 followed_by_op = { "->" ~ match_all_keyword? ~ identifier ~ monotonic_op? ~ (&kw_where ~ "where" ~ filter_expr)? ~ (&kw_as ~ "as" ~ identifier)? }
 
-// The condition of a source or of a step. It stops where an operator of the
-// stream starts, `.emit(` or `.where(`, on its line or on the next. Between
-// parentheses it is a whole expression, where any name after a dot is a
-// member's.
+// The condition of a source or of a step: an expression that stops where an
+// operator of the stream starts, `.emit(` or `.where(`, on its line or on the
+// next. Between parentheses it is a whole expression, where any name after a
+// dot is a member's.
+//
+// These are the levels of `expr`, one for one, and the parser builds both in
+// the same functions. Two things differ: a name after a dot
+// (`filter_member_access`), and what follows the `else` of an `if`, which stops
+// at an operator too.
 filter_expr = { filter_or_expr }
 filter_or_expr = { filter_and_expr ~ (&kw_or ~ "or" ~ filter_and_expr)* }
 filter_and_expr = { filter_not_expr ~ (&kw_and ~ "and" ~ filter_not_expr)* }
 filter_not_expr = { not_keyword ~ filter_comparison_expr | filter_comparison_expr }
-filter_comparison_expr = { filter_additive_expr ~ (comparison_op ~ filter_additive_expr)? }
+filter_comparison_expr = { filter_range_expr ~ (comparison_op ~ filter_range_expr)? }
+filter_range_expr = { filter_coalesce_expr ~ (range_op ~ filter_coalesce_expr)? }
+filter_coalesce_expr = { filter_bitwise_or_expr ~ ("??" ~ filter_bitwise_or_expr)* }
+filter_bitwise_or_expr = { filter_bitwise_xor_expr ~ ("|" ~ filter_bitwise_xor_expr)* }
+filter_bitwise_xor_expr = { filter_bitwise_and_expr ~ ("^" ~ filter_bitwise_and_expr)* }
+filter_bitwise_and_expr = { filter_shift_expr ~ ("&" ~ filter_shift_expr)* }
+filter_shift_expr = { filter_additive_expr ~ (shift_op ~ filter_additive_expr)* }
 filter_additive_expr = { filter_multiplicative_expr ~ (additive_op ~ filter_multiplicative_expr)* }
 filter_multiplicative_expr = { filter_unary_expr ~ (multiplicative_op ~ filter_unary_expr)* }
-filter_unary_op = { "-" | "~" }
-filter_unary_expr = { filter_unary_op? ~ filter_postfix_expr }
+filter_unary_expr = { unary_op ~ filter_unary_expr | filter_power_expr }
+filter_power_expr = { filter_postfix_expr ~ ("**" ~ filter_unary_expr)? }
 filter_postfix_expr = { filter_primary_expr ~ filter_postfix_suffix* }
 filter_postfix_suffix = {
+    filter_member_access
+    | optional_member_access
+    | element_access
+    | call_args
+}
+filter_member_access = {
     "." ~ (
         // A field, unless what follows may make it an operator: `(`, or `as`
         (identifier | quoted_identifier) ~ !("(" | kw_as)
@@ -210,11 +227,17 @@ filter_postfix_suffix = {
         // the next suffix
         | !operator_call ~ (identifier | quoted_identifier)
     )
-    | optional_member_access
-    | index_access
-    | call_args
 }
-filter_primary_expr = { literal | identifier | quoted_identifier | "(" ~ expr ~ ")" }
+filter_primary_expr = {
+    filter_if_expr
+    | literal
+    | identifier
+    | quoted_identifier
+    | array_literal
+    | map_literal
+    | "(" ~ expr ~ ")"
+}
+filter_if_expr = { &kw_if ~ "if" ~ expr ~ &kw_then ~ "then" ~ expr ~ &kw_else ~ "else" ~ filter_expr }
 
 // What a `dot_op` starts with after its dot: its name, then its parenthesis.
 operator_call = _{ operator_name ~ "(" | &kw_emit ~ "emit" ~ emit_type_cast ~ "(" }
@@ -388,7 +411,8 @@ sase_alias_clause = { &kw_as ~ "as" ~ identifier }
 // ============================================================================
 
 event_decl = { &kw_event ~ "event" ~ identifier ~ (&kw_extends ~ "extends" ~ identifier)? ~ ":" ~ (INDENT ~ field+ ~ DEDENT | field+) }
-field = { identifier ~ ":" ~ type_expr }
+// A field is named as it is read: an identifier, or any name between backticks.
+field = { (identifier | quoted_identifier) ~ ":" ~ type_expr }
 
 // ============================================================================
 // Type Declaration
@@ -485,7 +509,7 @@ wasm_param = { identifier ~ ":" ~ type_expr }
 // Expressions (PEG handles precedence via rule ordering)
 // ============================================================================
 
-expr = { lambda_expr | range_expr }
+expr = { lambda_expr | or_expr }
 
 // Lambda: (x) => expr, x => expr, or x => { ... }, a block of `let` and `var`
 // declarations, then one expression. The block reads any statement, and the
@@ -497,18 +521,25 @@ lambda_expr = {
 lambda_block = { "{" ~ statement* ~ expr? ~ "}" }
 identifier_list = { identifier ~ ("," ~ identifier)* }
 
-// Range: 1..5 (exclusive) or 1..=5 (inclusive)
-range_expr = { or_expr ~ (range_op ~ or_expr)? }
-range_op = { "..=" | ".." }
-
 // Logical operators
 or_expr = { and_expr ~ (&kw_or ~ "or" ~ and_expr)* }
 and_expr = { not_expr ~ (&kw_and ~ "and" ~ not_expr)* }
 not_expr = { not_keyword ~ comparison_expr | comparison_expr }
 
 // Comparison
-comparison_expr = { bitwise_or_expr ~ (comparison_op ~ bitwise_or_expr)? }
+comparison_expr = { range_expr ~ (comparison_op ~ range_expr)? }
 comparison_op = { "==" | "!=" | "<=" | ">=" | "<" | ">" | (&kw_in ~ "in") | (&kw_is ~ "is" ~ &kw_not ~ "not") | (&kw_is ~ "is") | (&kw_not ~ "not" ~ &kw_in ~ "in") }
+
+// Range: 1..5 (exclusive) or 1..=5 (inclusive). Below the comparisons:
+// `port in 1..1024` looks for `port` in the range.
+range_expr = { coalesce_expr ~ (range_op ~ coalesce_expr)? }
+range_op = { "..=" | ".." }
+
+// The first of its operands that has a value: a ?? b ?? "none". Below the
+// comparisons and the ranges: `amount > limit ?? 100` compares with
+// `limit ?? 100`. Beside an operator that computes it takes parentheses: the
+// parser refuses `used + free ?? 0`, which reads two ways.
+coalesce_expr = { bitwise_or_expr ~ ("??" ~ bitwise_or_expr)* }
 
 // Bitwise operators
 bitwise_or_expr = { bitwise_xor_expr ~ ("|" ~ bitwise_xor_expr)* }
@@ -545,8 +576,6 @@ optional_member_access = { "?." ~ (identifier | quoted_identifier) }
 // the start of a slice to an arithmetic expression, as its end is.
 element_access = { "[" ~ (expr ~ slice_end? | slice_end) ~ "]" }
 slice_end = { ":" ~ additive_expr? }
-// In the condition of a stream's source, one element and no slice.
-index_access = { "[" ~ expr ~ "]" }
 call_args = { "(" ~ arg_list? ~ ")" }
 
 arg_list = { arg ~ ("," ~ arg)* }
@@ -613,7 +642,8 @@ reserved_word = _{ kw_if | kw_then | kw_else }
 
 // A field whose name is not an identifier, between backticks: `cs-uri-query`,
 // `sc-status` (W3C web and proxy logs). Accepted where an expression reads a
-// field (a bare name or after a dot), not as the name of a declaration.
+// field (a bare name or after a dot), and where an `event`, a `type` or an
+// `.emit()` names one, not as the name of a declaration.
 quoted_identifier = @{ "`" ~ (!("`" | "\n") ~ ANY)+ ~ "`" }
 
 // Other keywords are checked contextually, not blocked from identifiers,

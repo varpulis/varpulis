@@ -411,6 +411,11 @@ impl Floats {
         declared.is_none() || declared == field(by)
     }
 
+    /// Whether a value of type `ty` holds a `float`.
+    pub fn holds(&self, ty: &Type) -> bool {
+        self.held(ty).is_some()
+    }
+
     /// [`Self::hold`], for the literal that a constant declared with `ty`
     /// stands for.
     pub fn hold_literal(&self, literal: &mut Expr, ty: &Type) {

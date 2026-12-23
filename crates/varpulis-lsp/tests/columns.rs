@@ -28,7 +28,7 @@ const REFUSED: [&str; 17] = [
     // The condition of a step, and the other repairs.
     "stream S = A where s == \"é💶\" |.|log() # é💶\n",
     "stream S = A where s == \"é💶\" and s.|frobnicate|(\"é💶\")\n",
-    "stream S = A where s == \"é💶\" and v in |[|\"é💶\"]\n",
+    "stream S = A where s == \"é💶\" and v in |)|\"é💶\"\n",
     "fn f(x: str) -> int:\n    /* é💶 */~|while| x == \"é💶\"\n    return 1\n",
     "event E:\n   ~a: /* é💶 */ int?|?| # é💶\n",
 ];

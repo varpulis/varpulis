@@ -16,6 +16,61 @@ Picked { last: 6.5, ranked: 6.5 }
 Picked { last: 9.5 }
 losses: values_left_out 1
 
+example: stream Large = Transfer
+says: Chaining Operators: "It binds tighter than a range, a comparison"; "The
+  amount of a transfer is compared with the limit of its country, and with
+  1000 where `LIMITS` has none". The transfer of KP is above 1000, that of BE
+  is at its limit and not above.
+events:
+@0s Transfer { user: "ann", country: "FR", amount: 20000 }
+@1s Transfer { user: "bob", country: "FR", amount: 9000 }
+@2s Transfer { user: "cat", country: "KP", amount: 1500 }
+@3s Transfer { user: "dan", country: "KP", amount: 900 }
+@4s Transfer { user: "eve", country: "BE", amount: 5000 }
+@5s Transfer { user: "fay", amount: 1001 }
+expect:
+Large { user: "ann", amount: 20000 }
+Large { user: "cat", amount: 1500 }
+Large { user: "fay", amount: 1001 }
+losses: none
+
+example: stream LowPorts = Connection
+says: Range Operators: "A range is the list of its integers: `0..3` is
+  `[0, 1, 2]`", "It binds tighter than `in` and the comparisons, and looser
+  than `+` and `??`"; Collection Operators: "`in` and `not in` compare as `==`
+  does".
+  `1..FIRST` ends before 1024, and `FIRST..FIRST + 1000` goes from 1024 to
+  2023.
+events:
+@0s Connection { port: 0 }
+@1s Connection { port: 1 }
+@2s Connection { port: 1023.0 }
+@3s Connection { port: 1024 }
+@4s Connection { port: 2023 }
+@5s Connection { port: 2024 }
+@6s Connection { port: 80.5 }
+expect:
+LowPorts { port: 1 }
+LowPorts { port: 1023.0 }
+NextPorts { port: 1024 }
+NextPorts { port: 2023 }
+
+example: stream Unusual = Transfer
+says: Range Operators: "2500.5 is no integer, so it is not in `1000..5000`",
+  and the comparison "keeps what is between the two ends": the first of them,
+  and not the last.
+events:
+@0s Transfer { user: "ann", amount: 2500.5 }
+@1s Transfer { user: "bob", amount: 1000 }
+@2s Transfer { user: "cat", amount: 999.99 }
+@3s Transfer { user: "dan", amount: 5000.0 }
+@4s Transfer { user: "eve", amount: 4999.5 }
+expect:
+Unusual { user: "ann", amount: 2500.5 }
+Unusual { user: "bob", amount: 1000.0 }
+Unusual { user: "eve", amount: 4999.5 }
+losses: none
+
 example: stream BruteForce = AuthEvent where status == "failed" as first
 says: The Kleene event cap: `_kleene_truncated` "is absent when there are none,
   so you can emit it directly". sase-patterns.md: "`.longest()` brings

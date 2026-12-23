@@ -815,12 +815,39 @@ fn on_the_step(condition: &Expr, own: &str, aliases: &[String]) -> Option<Expr> 
             op: *op,
             expr: on(expr)?,
         },
+        Expr::Coalesce { expr, default } => Expr::Coalesce {
+            expr: on(expr)?,
+            default: on(default)?,
+        },
+        Expr::Range {
+            start,
+            end,
+            inclusive,
+        } => Expr::Range {
+            start: on(start)?,
+            end: on(end)?,
+            inclusive: *inclusive,
+        },
         Expr::Array(items) => Expr::Array(
             items
                 .iter()
                 .map(|item| on_the_step(item, own, aliases))
                 .collect::<Option<_>>()?,
         ),
+        Expr::Map(entries) => Expr::Map(
+            entries
+                .iter()
+                .map(|(key, value)| Some((key.clone(), on_the_step(value, own, aliases)?)))
+                .collect::<Option<_>>()?,
+        ),
+        // The entry of a constant that a field names, `LIMITS[t.country]`: the
+        // constant is written there. An index of a field stays on the match.
+        Expr::Index { expr, index } if matches!(**expr, Expr::Array(_) | Expr::Map(_)) => {
+            Expr::Index {
+                expr: on(expr)?,
+                index: on(index)?,
+            }
+        }
         Expr::Call { func, args } => {
             let Expr::Ident(name) = func.as_ref() else {
                 return None;
@@ -844,7 +871,15 @@ fn on_the_step(condition: &Expr, own: &str, aliases: &[String]) -> Option<Expr> 
                     .collect::<Option<_>>()?,
             }
         }
-        _ => return None,
+        // These filter the match (docs/guides/sase-patterns.md): what a field
+        // holds, read by an index, a slice or `?.`, a branch, and what binds
+        // names of its own, which may be those of the steps.
+        Expr::Index { .. }
+        | Expr::Slice { .. }
+        | Expr::OptionalMember { .. }
+        | Expr::If { .. }
+        | Expr::Lambda { .. }
+        | Expr::Block { .. } => return None,
     })
 }
 

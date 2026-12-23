@@ -13,9 +13,19 @@ mod common;
 
 use common::{emitted, refused, EVENTS};
 
-/// The constants. An `@` before the name of one says that it is the constant's:
+/// The constants, in each of the ways to write their values: the programs take
+/// them in turn. An `@` before the name of one says that it is the constant's:
 /// `@high` is `high`, or `own_high` in the program that shows what is meant.
-const CONSTANTS: &str = "const @high = 8\nconst @key = \"b\"\nconst @limits = {\"high\": 8}\n";
+const CONSTANTS: &[&str] = &[
+    "const @high = 8\nconst @key = \"b\"\nconst @limits = {\"high\": 8}\n",
+    "const @high = 2 ** 3\nlet @key = \"b\" + \"\"\nconst @limits = {\"high\": 4 + 4}\n",
+    "const @high = @limits[\"high\"]\nconst @key = @keys[1]\nconst @limits = {\"high\": 8}\n\
+     const @keys = [\"a\", \"b\"]\n",
+    "let @high = if 1 < 2 then 8 else 0\nlet @key = if not true then \"a\" else \"b\"\n\
+     let @limits = if \"a\" in \"abc\" then {\"high\": 8} else {\"high\": 0}\n",
+    "const @high = null ?? 8\nconst @key = \"abc\"[1]\n\
+     const @limits = [{\"high\": 0}, {\"high\": 8}][1:][0]\n",
+];
 
 /// What gives other values under those names, to the events of `T`.
 const OTHERS: &[&str] = &[
@@ -127,6 +137,7 @@ fn gives(program: &str) -> Vec<String> {
 fn a_program_that_loads_reads_the_constant() {
     let declared =
         ["A", "B", "C", "D"].map(|event| format!("event {event}:\n    k: str\n    v: float\n"));
+    let mut constants = CONSTANTS.iter().cycle();
     let makers = OTHERS.iter().map(|ops| (ops, false));
     for (maker, carried) in makers.chain(CARRIED.iter().map(|ops| (ops, true))) {
         for (between, head) in PATHS {
@@ -135,10 +146,11 @@ fn a_program_that_loads_reads_the_constant() {
             streams.extend(between.iter().map(|stream| format!("stream {stream}\n")));
             streams.extend(readers.iter().cloned());
             // The statements in the other order, with each type declared.
-            let written = format!("{AROUND}{CONSTANTS}{}", streams.concat());
+            let mut next = || constants.next().unwrap();
+            let written = format!("{AROUND}{}{}", next(), streams.concat());
             streams.reverse();
             let declared = declared.concat();
-            let reversed = format!("{declared}{AROUND}{}{CONSTANTS}", streams.concat());
+            let reversed = format!("{declared}{AROUND}{}{}", streams.concat(), next());
             // The fields of a match are not looked at: a name of a constant is
             // the constant's in what reads a join.
             let joined = head.starts_with("join(") || between.iter().any(|s| s.contains("join("));

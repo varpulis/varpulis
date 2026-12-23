@@ -272,7 +272,7 @@ pub fn signature(name: &str) -> Option<&'static Signature> {
 pub static LOG_PARAMS: &[&str] = &["level", "message", "data"];
 
 /// Valid parameter names for `.alert()`.
-pub static ALERT_PARAMS: &[&str] = &["webhook", "message"];
+pub static ALERT_PARAMS: &[&str] = &["webhook", super::args::MESSAGE];
 
 /// Valid parameter names for `.watermark()`.
 pub static WATERMARK_PARAMS: &[&str] = &["out_of_order"];

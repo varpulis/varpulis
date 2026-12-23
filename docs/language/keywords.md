@@ -13,9 +13,9 @@ set aside and not implemented at all.
 | `stream` | Declares a stream |
 | `event` | Declares an event type |
 | `type` | Declares a type alias |
-| `let` | Declares an immutable variable |
-| `var` | Declares a mutable variable |
-| `const` | Declares a global constant |
+| `let` | Declares a name whose value does not change: at the top level, a constant of the program |
+| `var` | Declares a variable, which `:=` gives another value. A stream reads none |
+| `const` | Declares a constant of the program |
 | `fn` | Declares a function |
 | `context` | Declares an execution context. Refused by the shipped engine (E101): one program runs on one thread |
 | `config` | Configuration block. Deprecated: no stream and no connector reads it (W106) |
@@ -106,7 +106,7 @@ within the pattern's `within`; `A or B` matches either. They bind tighter than
 | Keyword | Description |
 |---------|-------------|
 | `as` | Names what a step or a source reads, `Login as l`; gives an output its type, `.emit as Alert(...)` |
-| `extends` | Event inheritance |
+| `extends` | Event inheritance: `event B extends A:`, where `A` is an `event` (E021) |
 | `import` | Module import. Refused by the shipped engine (E100): imports are not resolved, so a program is one file. `import fn ... from "f.wasm"` loads a WASM function only in builds with the `wasm-udf` feature |
 
 ## Stream operators refused by the shipped engine

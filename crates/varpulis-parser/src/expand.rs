@@ -9,7 +9,7 @@ use crate::error::{ParseError, ParseResult};
 use crate::indent::{mark_blocks, Blocks, Step, DEDENT, INDENT};
 use crate::opaque::{lines, Kind, Line};
 use crate::pest_parser::{does_not_fit, Rule, VarpulisParser};
-use crate::source_map::{LoopEdge, OffsetMap, SourceMap};
+use crate::source_map::{first_line_start, LoopEdge, OffsetMap, SourceMap};
 
 /// The most values one loop takes.
 const MAX_LOOP_VALUES: i128 = 10_000;
@@ -110,7 +110,7 @@ impl Expansion<'_> {
     fn expand_level(&mut self, text: &str) -> ParseResult<Option<(String, OffsetMap)>> {
         // Most programs have no line that could start one.
         let starts_a_line = |(at, _): (usize, &str)| {
-            let before = &text[..at];
+            let before = &text[first_line_start(text)..at];
             before.is_empty() || before.ends_with('\n') || before.trim_end().ends_with("*/")
         };
         if !text.match_indices("for ").any(starts_a_line) {

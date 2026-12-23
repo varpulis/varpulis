@@ -159,13 +159,9 @@ fn compile_agg_expr_in(
                 (_, [_]) => None,
                 _ => return None,
             };
-            let number = |e: &Expr| match e {
-                Expr::Int(n) => Some(*n as f64),
-                Expr::Float(f) => Some(*f),
-                _ => None,
-            };
             // `ema(x, N)`: a period of N events, a whole number above zero
             // (`2.0` is 2).
+            let number = varpulis_core::validate::args::number;
             let period = second
                 .and_then(number)
                 .filter(|n| *n >= 1.0 && n.fract() == 0.0);

@@ -69,7 +69,7 @@ fn parse_error_inside_a_block() {
 
 #[test]
 fn parse_error_inside_nested_blocks() {
-    let src = "fn f(x: int) -> int:\n    if x > 1:\n        let y = x\n        return y ?? 2\n    return 0\n";
+    let src = "fn f(x: int) -> int:\n    if x > 1:\n        let y = x\n        return y !! 2\n    return 0\n";
     assert_eq!(parse_error_at(src), (4, 18));
 }
 

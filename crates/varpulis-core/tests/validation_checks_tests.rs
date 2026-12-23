@@ -3,6 +3,7 @@
 //! Each test constructs a VPL program string, parses it, and runs validation
 //! to verify that the correct diagnostic codes are emitted.
 
+use varpulis_core::validate::support::check_sync_engine_support;
 use varpulis_core::validate::{diagnostic_position, validate, Severity};
 use varpulis_parser::parse;
 
@@ -1659,13 +1660,15 @@ fn valid_mqtt_connector_with_required_params() {
 // E061: A parameter that holds nothing the load can read
 // =============================================================================
 
-/// The constants the parameters of these programs name. Those from `N` on
-/// have a literal a parameter reads.
+/// The constants the parameters of these programs name. Those from `JOINED` on
+/// have a value a parameter holds.
 const CONSTANTS: &str = "\
 const NOPE = null
 const AT = @2026-12-01T09:00:00Z
 const HOLES = [1, null]
+const PORTS = 1..1024
 const SITE = upper(\"eu\")
+var last = \"eu\"
 const JOINED = \"in.\" + \"eu\"
 const N = 3
 const WAIT = 5s
@@ -1708,8 +1711,6 @@ topic | "x-" + PAIR | `topic: "x-" + ["a", 1]`: `+` joins strings, and `["a", 1]
 topic | NOPE | `topic: NOPE`: the constant `NOPE` is not a literal a parameter can hold
 topic | AT | `topic: AT`: the constant `AT` is not a literal a parameter can hold
 topic | HOLES | `topic: HOLES`: the constant `HOLES` is not a literal a parameter can hold
-topic | SITE | `topic: SITE`: the constant `SITE` is not a literal a parameter can hold
-topic | "x-" + JOINED | `topic: "x-" + JOINED`: the constant `JOINED` is not a literal a parameter can hold
 topic | @2026-12-01T09:00:00Z | `topic: @2026-12-01T09:00:00Z`: a timestamp is not a topic
 topic | {"a": null} | `topic: {"a": null}`: a map is not a topic
 topic | {"a": region} | `topic: {"a": region}`: a map is not a topic
@@ -1733,33 +1734,49 @@ topic | "x-" + SITES.n | `topic: "x-" + 4`: `+` joins strings, and `4` is not on
 topic | "x-" + SITES.xx + region | `topic: "x-" + SITES.xx + region`: the constant `SITES` has no value under `xx`
 topic | [SITES.eu, SITES.xx] | `topic: ["par", SITES.xx]`: a list is not a topic
 topic | upper(REGION) | `topic: upper(REGION)`: a topic reads names, and does not compute `upper(REGION)`
-topic | SITES["eu"] | `topic: SITES["eu"]`: a topic reads names, and does not compute `SITES["eu"]`
-topic | {"a": "b"}.a | `topic: {"a": "b"}.a`: a topic reads names, and does not compute `{"a": "b"}.a`
-topic | SITE.x | `topic: SITE.x`: the constant `SITE` is not a literal a parameter can hold
-topic | "x-" + region + SITE.x | `topic: "x-" + region + SITE.x`: the constant `SITE` is not a literal a parameter can hold
-qos | 1 + 2 | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
-qos | T.region | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
-qos | upper(SITE) | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+topic | SITES["xx"] | `topic: SITES["xx"]`: a topic reads names, and does not compute `SITES["xx"]`
+topic | N + 2 + "-x" | `topic: 5 + "-x"`: `+` joins strings, and `5` is not one
+topic | PORTS | `topic: PORTS`: the constant `PORTS` is not a literal a parameter can hold
+qos | T.region | `qos`: a parameter is worked out when the program loads: it calls no function and reads no event
+qos | upper(SITE) | `qos`: a parameter is worked out when the program loads: it calls no function and reads no event
+qos | 1 / 0 | `qos`: it has no value: an operation does not take what it is given, or a map or a list has no such entry
+qos | 3 - N / (N - 3) | `qos`: it has no value: an operation does not take what it is given, or a map or a list has no such entry
+qos | 5s + N | `qos`: it has no value: an operation does not take what it is given, or a map or a list has no such entry
+qos | [SITES.eu * 2] | `qos`: it has no value: an operation does not take what it is given, or a map or a list has no such entry
+qos | 1..4 | `qos`: a parameter cannot hold a range
+qos | [N..4] | `qos`: a parameter cannot hold a range
 qos | @2026-12-01T09:00:00Z | `qos`: a parameter cannot hold a timestamp
 qos | {"a": [1, null]} | `qos`: a parameter cannot hold null
 qos | {"a": AT} | `qos`: the constant `AT` is not a literal a parameter can hold
-qos | [{"a": "x" + SITE}] | `qos`: the constant `SITE` is not a literal a parameter can hold
-qos | ["a", 1 + 2] | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
-qos | SITES["eu"] | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | ["a", T.n + 2] | `qos`: a parameter is worked out when the program loads: it calls no function and reads no event
+qos | SITES["xx"] | `qos`: the constant `SITES` has no value under `xx`
+qos | SITES.in["xx"] | `qos`: the constant `SITES` has no value under `in.xx`
+qos | PAIR[9] | `qos`: the constant `PAIR` has no value under `9`
 qos | SITES.xx | `qos`: the constant `SITES` has no value under `xx`
 qos | {"a": SITES.in.xx} | `qos`: the constant `SITES` has no value under `in.xx`
-qos | SITE.x | `qos`: the constant `SITE` is not a literal a parameter can hold
 qos | null | `qos`: a parameter cannot hold null
 qos | NOPE | `qos`: the constant `NOPE` is not a literal a parameter can hold
 tags | ["a", null] | `tags`: a parameter cannot hold null
 tags | ["a", AT] | `tags`: the constant `AT` is not a literal a parameter can hold
 tags | [REGION, null] | `tags`: a parameter cannot hold null
 tags | [SITES.eu, SITES.no] | `tags`: the constant `SITES` has no value under `no`
-tags | [SITES.eu, upper(REGION)] | `tags`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
-base | "https://h/" + SITE | `base`: the constant `SITE` is not a literal a parameter can hold
+tags | [SITES.eu, upper(REGION)] | `tags`: a parameter is worked out when the program loads: it calls no function and reads no event
+tags | PAIR + ["b"] | `tags`: a `+` adds two numbers or two durations, or makes one text of its sides, and takes no list
+tags | [REGION, ["a"] + "b"] | `tags`: a `+` adds two numbers or two durations, or makes one text of its sides, and takes no list
+base | "https://h/" + BOTH | `base`: a `+` adds two numbers or two durations, or makes one text of its sides, and takes no map
 base | "https://h/" + SITES.xx | `base`: the constant `SITES` has no value under `xx`
-base | "https://h/" + SITES.n | `base`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+host | last | `host`: `last` is a `var`, whose value can change
+host | last.eu | `host`: `last` is a `var`, whose value can change
+host | [fast, last] | `host`: `last` is a `var`, whose value can change
+tags | ["a", last] | `tags`: `last` is a `var`, whose value can change
+base | "https://h/" + last | `base`: `last` is a `var`, whose value can change
 "#;
+
+/// Whether `value` is a name that nothing declares, or holds one.
+fn holds_a_free_name(value: &str) -> bool {
+    let is_free = |word: &str| matches!(word, "region" | "fast");
+    value.split(|c: char| !c.is_alphanumeric()).any(is_free)
+}
 
 /// A topic that is the topic of no event, a null, a constant that is no
 /// literal and the path from one to no value are refused, whatever the
@@ -1788,8 +1805,40 @@ fn e061_a_parameter_that_holds_nothing_to_read_is_refused_where_it_is() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
+/// A constant whose value is computed is refused where it is declared, once,
+/// and the error says where the parameter reads it.
+#[test]
+fn e055_a_parameter_that_reads_a_computed_constant_is_refused_at_its_declaration() {
+    for (param, value) in [
+        ("topic", "SITE"),
+        ("topic", "SITE.x"),
+        ("topic", "\"x-\" + SITE"),
+        ("topic", "\"x-\" + region + SITE.x"),
+        ("base", "\"https://h/\" + SITE"),
+        ("base", "SITE.x"),
+        ("tags", "[\"a\", SITE]"),
+        ("tags", "[fast, {\"a\": \"x\" + SITE}]"),
+    ] {
+        for vpl in with_parameter(param, value) {
+            let program = parse(&vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+            let mut found = validate(&vpl, &program).diagnostics;
+            found.retain(|d| d.severity == Severity::Error);
+            let [error] = &found[..] else {
+                panic!("{vpl}{found:?}");
+            };
+            assert_eq!(error.code, Some("E055"), "{vpl}{found:?}");
+            let at = vpl.find("const SITE").unwrap();
+            assert_eq!(error.span.start, at, "{vpl}{found:?}");
+            let read = vpl.rfind(&format!("{param}: ")).unwrap();
+            assert_eq!(error.related[0].span.start, read, "{vpl}{found:?}");
+        }
+    }
+}
+
 /// What a topic can be raises nothing: a string, a number or a boolean, a
-/// name, strings and names joined, each written there or in a constant.
+/// field of the event, strings and fields joined, each written there or in a
+/// constant. There is no event to read a field of but in a `.to()`: a name that
+/// nothing declares is its own text elsewhere, and is warned about.
 #[test]
 fn a_topic_that_has_a_text_raises_nothing() {
     for value in [
@@ -1800,21 +1849,29 @@ fn a_topic_that_has_a_text_raises_nothing() {
         "true",
         "N",
         "REGION",
+        "JOINED",
         "region",
         "`region`",
         "(region)",
         "\"in.\" + REGION",
+        "\"in.\" + JOINED + \".x\"",
         "\"in.\" + region + \".x\"",
         "\"in.\" + (`region` + \".x\")",
         "SITES.eu",
         "SITES.in.us",
         "SITES?.eu",
+        "SITES[\"eu\"]",
+        "{\"a\": \"b\"}.a",
         "SITES.n",
+        "N * 2",
+        "N + SITES.n",
         "\"in.\" + SITES.eu + region + SITES.in.us",
     ] {
-        for vpl in with_parameter("topic", value) {
+        for (i, vpl) in with_parameter("topic", value).into_iter().enumerate() {
             let found = validate_vpl(&vpl);
-            assert!(found.is_empty(), "{vpl}{found:?}");
+            let expected = usize::from(i < 3 && holds_a_free_name(value));
+            assert_eq!(found.len(), expected, "{vpl}{found:?}");
+            assert_eq!(has_warning(&found, "W082"), expected == 1, "{vpl}{found:?}");
         }
     }
 }
@@ -1871,7 +1928,7 @@ fn a_topic_adds_nothing_to_what_is_refused_above_it() {
 }
 
 /// Any other parameter may hold a duration, a list or a map, and a name that
-/// is no constant is its own text: none is refused.
+/// is no constant is its own text, which a warning says: none is refused.
 #[test]
 fn a_parameter_that_holds_a_value_is_not_refused() {
     for value in [
@@ -1897,10 +1954,60 @@ fn a_parameter_that_holds_a_value_is_not_refused() {
         "{\"a\": SITES.in.us, \"b\": fast}",
         "{\"a\": REGION, \"b\": [fast, \"x\" + REGION]}",
         "-N",
+        "1 + 2",
+        "N + SITES.n",
+        "2 * WAIT + 1m",
+        "[\"a\", 1 + 2]",
+        "SITES[\"eu\"]",
+        "PAIR[1]",
+        "\"https://h/\" + SITES.n",
+        "if N > 2 then REGION else \"us\"",
+        "SITES.no ?? 3",
     ] {
         for vpl in with_parameter("qos", value) {
             let found = validate_vpl(&vpl);
             assert!(has_no_errors(&found), "{vpl}{found:?}");
+            let said = has_warning(&found, "W082");
+            assert_eq!(said, holds_a_free_name(value), "{vpl}{found:?}");
+        }
+    }
+}
+
+/// The warning on a name that is its own text is at the parameter. It gives the
+/// text of a topic between quotes, and says no other name, which may be a
+/// credential, but for the constant it is near to.
+#[test]
+fn w082_a_name_that_is_its_own_text_is_said_with_what_to_write() {
+    let topic = |text: &str| {
+        let why = format!("nothing declares `{text}`, and the topic is the text `{text}`");
+        let hint = format!("write it between quotes, `\"{text}\"`");
+        (format!("`topic: {text}`: {why}"), hint)
+    };
+    let other = |name: &str| {
+        let why = "it holds a name that nothing declares, which is its own text";
+        let hint = "write the name between quotes".to_string();
+        (format!("`{name}`: {why}"), hint)
+    };
+    let near = "; did you mean 'REGION'?";
+    // The topic of a `.to()` is read on the event.
+    for (param, value, programs, (message, hint), near) in [
+        ("host", "localhost", 5, other("host"), ""),
+        ("host", "REGIO", 5, other("host"), near),
+        ("tags", "[\"a\", low]", 5, other("tags"), ""),
+        ("topic", "localhost", 3, topic("localhost"), ""),
+        ("topic", "REGIO", 3, topic("REGIO"), near),
+    ] {
+        for vpl in &with_parameter(param, value)[..programs] {
+            let program = parse(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+            let found = validate(vpl, &program).diagnostics;
+            let own: Vec<_> = found.iter().filter(|d| d.code == Some("W082")).collect();
+            let [own] = own[..] else {
+                panic!("{vpl}{found:?}");
+            };
+            let at = vpl.rfind(&format!("{param}: ")).unwrap();
+            assert_eq!(own.span.start, at, "{vpl}");
+            assert_eq!(own.message, message, "{vpl}");
+            assert_eq!(own.hint, Some(format!("{hint}{near}")), "{vpl}");
         }
     }
 }
@@ -2024,9 +2131,21 @@ fn e052_is_said_of_each_call_and_of_literals_alone() {
         assert_eq!(bad_patterns(&src).len(), said, "{second}");
     }
 
-    // A constant is its literal.
-    let src = "const P = '(a'\n\nstream S = T\n    .where(regex_match(s, P))\n    .emit(v: 1)\n";
-    assert_eq!(bad_patterns(src)[0].0, "4:5");
+    // A constant is its value, and so are an entry of one and what `+` joins.
+    for (value, read) in [
+        ("'(a'", "P"),
+        ("'(' + 'a'", "P"),
+        ("'('", "P + 'a'"),
+        ("{bad: '(a'}", "P.bad"),
+        ("['a', '(a']", "P[1]"),
+    ] {
+        let src = format!(
+            "const P = {value}\n\nstream S = T\n    .where(regex_match(s, {read}))\n    .emit(v: 1)\n"
+        );
+        let found = bad_patterns(&src);
+        assert_eq!(found.len(), 1, "{src}\n{found:?}");
+        assert_eq!(found[0].0, "4:5", "{src}");
+    }
 
     // A declaration in a body is refused, and does not run.
     let src = "fn f(s: str) -> bool:\n    fn g(t: str) -> bool:\n        return regex_match(t, '(a')\n    \
@@ -4463,5 +4582,305 @@ fn a_name_is_not_looked_at_after_an_operator_that_adds_fields() {
             assert_eq!(has_error(&found, "E055"), looked_at, "{vpl}{found:?}");
             assert_eq!(has_no_errors(&found), !looked_at, "{vpl}{found:?}");
         }
+    }
+}
+
+// =============================================================================
+// A constant with the name of a field, the type of a stream, what a body
+// assigns to, and the parent of an event
+// =============================================================================
+
+/// What the checker says of `vpl`: each diagnostic with its place, its code, its
+/// message and its hint.
+fn told(vpl: &str) -> Vec<String> {
+    let program = parse(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+    let told = validate(vpl, &program).diagnostics.into_iter().map(|d| {
+        let (line, column) = diagnostic_position(vpl, d.span.start);
+        let hint = d.hint.unwrap_or_default();
+        format!("{line}:{column} {} {}; {hint}", d.code.unwrap(), d.message)
+    });
+    told.collect()
+}
+
+/// A stream that reads a name reads the constant, whatever field has it. Where
+/// the event it reads declares such a field, that is said, once, at the constant.
+#[test]
+fn w018_a_constant_read_in_the_place_of_a_declared_field_is_said() {
+    let stream = "stream S = E\n    .where(limit > 3)\n    .emit(x: limit)\n";
+    let events = "event E:\n    limit: int\n    name: str\nevent F:\n    limit: int\n";
+    let said = "W018 `limit` is a constant and a field of `event E`: a stream that reads `limit` \
+                reads the constant; rename one of them; `.select(limit)` gives the field, and so \
+                does `e.limit` where `e` is the alias of the event";
+    for (declared, at) in [
+        ("const limit = 5\n", "1:1"),
+        ("let limit = 2 + 3\n", "1:1"),
+        ("\nlet limit: int = 5\n", "2:1"),
+    ] {
+        let vpl = format!("{declared}{events}{stream}");
+        assert_eq!(told(&vpl), [format!("{at} {said}")], "{vpl}");
+        let vpl = format!("{events}{stream}{declared}{}", stream.replace("S =", "T ="));
+        assert_eq!(told(&vpl).len(), 1, "{vpl}");
+    }
+    // One that no event declares, a `var` and a name of a body.
+    for declared in [
+        "const other = 5\n",
+        "var count = 5\n",
+        "fn f() -> int:\n    let limit = 5\n    return limit\n",
+    ] {
+        let vpl = format!("{declared}{events}{stream}");
+        assert_eq!(told(&vpl), Vec::<String>::new(), "{vpl}");
+    }
+    // Wherever a stream reads the event.
+    let bus = "connector Bus = nats(url: \"nats://h\", limit: limit)\n";
+    let reads = |stream: &str| told(&format!("const limit = 5\n{events}{bus}{stream}"));
+    for stream in [
+        "stream S = E where limit > 3\n    .emit(x: 1)\n",
+        "stream S = E as e -> F where limit > 3 as f\n    .within(1m)\n    .emit(x: 1)\n",
+        "stream S = E as e\n    .where(e.limit > limit)\n    .emit(x: 1)\n",
+        "stream S = E\n    .select(limit, more: limit + 1)\n    .emit(x: 1)\n",
+        "stream S = E\n    .emit(x: [name, limit])\n",
+        "stream S = E\n    .where(name != \"a # b\" and limit > 3)\n    .emit(x: 1)\n",
+    ] {
+        let told = reads(stream);
+        assert!(
+            told.iter().any(|d| d.contains(" W018 ")),
+            "{stream}{told:?}"
+        );
+    }
+    // Nothing reads the constant where the event has the field.
+    for stream in [
+        "",
+        "stream S = E as e\n    .where(e.limit > 3)\n    .emit(limit: e.limit)\n",
+        "stream S = E\n    .select(limit)\n    .emit(x: 1)\n",
+        "stream S = E\n    .select(limit: name)\n    .emit(x: 1)\n",
+        "stream S = E\n    .where(name == \"limit\")\n    .emit(limit: 1)\n",
+        "stream S = E  # no limit\n    .where(name == \"a\")  # the limit\n    .emit(x: 1)\n",
+        "stream S = G\n    .where(limit > 3)\n    .emit(x: 1)\n",
+        "stream S = E\n    .emit(x: 1)\n    .to(Bus, topic: \"t\", limit: limit)\n",
+    ] {
+        let told = reads(stream);
+        assert!(
+            !told.iter().any(|d| d.contains(" W018 ")),
+            "{stream}{told:?}"
+        );
+    }
+}
+
+/// Nothing reads the type a stream is declared with: one that is not that of
+/// its events, its results or what it reads, by way of other streams or not, is
+/// said, and the program loads.
+#[test]
+fn w019_the_type_of_a_stream_that_none_of_its_events_has_is_said() {
+    let events = "event Trade:\n    price: float\nevent Alert:\n    price: float\n";
+    for fine in [
+        "stream S: Stream<Trade> = Trade\n",
+        "stream S: Trade = Trade\n    .where(price > 1)\n",
+        "stream S: Stream<S> = Trade\n",
+        "stream S: Stream<any> = Trade\n",
+        "stream S: Stream<Alert> = Trade\n    .emit as Alert(price: price)\n",
+        "stream S: Stream<Trade> = R\nstream R = Trade\n    .where(price > 1)\n",
+        "stream S: Stream<Alert> = merge(Trade, Alert)\n",
+        "stream S: Stream<Alert> = Trade as a -> Alert as b\n    .within(1m)\n",
+        "pattern P = Trade as a -> Alert as b within 1m\nstream S: Stream<Alert> = P\n",
+        "fn f(p: float):\n    emit Alert(price: p)\n\
+         stream S: Stream<Alert> = Trade\n    .process(f(price))\n",
+    ] {
+        let vpl = format!("{events}{fine}");
+        let told = told(&vpl);
+        assert!(
+            !told.iter().any(|said| said.contains("W019")),
+            "{vpl}{told:?}"
+        );
+    }
+    for (stream, message, hint) in [
+        (
+            "stream S: Stream<Alert> = Trade\n",
+            "stream 'S' is declared `Stream<Alert>`, a type that none of its events has and that \
+             nothing reads",
+            "write `Stream<Trade>`, what it reads, or take the type out; `.emit as Alert(...)` \
+             gives its results that type",
+        ),
+        (
+            "stream S: Stream<Aler> = R\nstream R = Trade\n",
+            "stream 'S' is declared `Stream<Aler>`, a type",
+            "write `Stream<R>`, what it reads",
+        ),
+        (
+            "stream S: int = Trade\n",
+            "stream 'S' is declared `int`, a type",
+            "or take the type out",
+        ),
+        (
+            "stream S: Stream<Quote> = merge(Trade, Alert)\n",
+            "stream 'S' is declared `Stream<Quote>`, a type",
+            "take the type out; `.emit as Quote(...)`",
+        ),
+    ] {
+        let vpl = format!("{events}{stream}");
+        let mut told = told(&vpl);
+        told.retain(|said| said.contains("W019"));
+        let [said] = &told[..] else {
+            panic!("{vpl}{told:?}");
+        };
+        assert!(said.starts_with(&format!("5:1 W019 {message}")), "{said}");
+        assert!(said.contains(hint), "{said}");
+    }
+}
+
+/// `:=` changes a `var`, and a parameter. One on a name that a `let` or a
+/// `const` of the body declares, or that nothing there does, is said, once for
+/// each name: the program loads, and the name has its new value.
+#[test]
+fn w040_an_assignment_in_a_body_is_to_a_var() {
+    let of = |body: &str| {
+        let vpl = format!(
+            "var total = 0\nfn f(x: int, count: int) -> int:\n{body}    return x\n\
+             stream S = E\n    .emit(x: f(1, 2))\n"
+        );
+        told(&vpl)
+    };
+    for fine in [
+        "    var n = 0\n    n := n + 1\n    n := n + 2\n",
+        "    x := x + 1\n",
+        "    var n = 0\n    for i in 0..x:\n        n := i\n        i := 2\n",
+        "    let n = 0\n    var n = 1\n    n := 2\n",
+    ] {
+        assert_eq!(of(fine), Vec::<String>::new(), "{fine}");
+    }
+    for (body, said) in [
+        (
+            "    let n = 0\n    n := n + 1\n    n := n + 2\n",
+            "4:5 W040 `n` is declared with `let`, which says it does not change; declare it with \
+             `var`: `var n = ...`",
+        ),
+        (
+            "    const n = 0\n    if x > 1:\n        n := 1\n",
+            "5:9 W040 `n` is declared with `const`, which says it does not change; declare it with \
+             `var`: `var n = ...`",
+        ),
+        (
+            "    n := 1\n    n := 2\n",
+            "3:5 W040 nothing in the function declares `n`; write `var n = ...`",
+        ),
+        // Its first value is that of what is made on it.
+        (
+            "    for i in 0..x:\n        n := n + i\n",
+            "4:9 W040 nothing in the function declares `n`; write `var n = 0`, its first value, \
+             above the loop",
+        ),
+        (
+            "    if x > 1:\n        n := n * 2\n",
+            "4:9 W040 nothing in the function declares `n`; write `var n = 1`, its first value, \
+             above it",
+        ),
+        (
+            "    while x > 1:\n        out := push(out, x)\n        x := x - 1\n",
+            "4:9 W040 nothing in the function declares `out`; write `var out = []`, its first \
+             value, above the loop",
+        ),
+        (
+            "    cuont := 1\n",
+            "3:5 W040 nothing in the function declares `cuont`; write `var cuont = ...`; did you \
+             mean 'count'?",
+        ),
+        (
+            "    total := 1\n",
+            "3:5 W040 nothing in the function declares `total`; write `var total = ...`; the \
+             `total` of the program keeps its value",
+        ),
+    ] {
+        assert_eq!(of(body), [said], "{body}");
+    }
+    // A near name is one that is declared.
+    let both = of("    first := 1\n    firsts := 2\n");
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert!(both[1].ends_with("; write `var firsts = ...`"), "{both:?}");
+    // At the top level, `:=` changes a `var` alone, and may give a name its
+    // first value.
+    assert_eq!(told("var a = 1\na := 2\nb := 3\n"), Vec::<String>::new());
+    assert!(told("let a = 1\na := 2\n")[0].contains("E040"));
+}
+
+/// An event has the fields of the `event` it extends. The name of anything else
+/// gives it none.
+#[test]
+fn e021_an_event_extends_an_event() {
+    let base = "event Base:\n    at: str\n";
+    let stream = "stream S = Order\n    .where(at == \"x\")\n    .emit(x: 1)\n";
+    let order = "event Order extends Base:\n    id: int\n";
+    for vpl in [
+        format!("{base}{order}{stream}"),
+        format!("{order}{stream}{base}"),
+    ] {
+        assert_eq!(told(&vpl), Vec::<String>::new(), "{vpl}");
+    }
+    for (declared, said) in [
+        (
+            "event Bases:\n    at: str\n",
+            "1:1 E021 event 'Order' extends `Base`, which no `event` declares; declare `event \
+             Base:`, or take the `extends` out; did you mean 'Bases'?",
+        ),
+        (
+            "type Base:\n    at: str\n",
+            "1:1 E021 event 'Order' extends `Base`, a `type`, and has no field of it; declare it \
+             `event Base:`, or write its fields in 'Order'",
+        ),
+        (
+            "event Trade:\n    at: str\nstream Base = Trade\n    .emit(at: at)\n",
+            "1:1 E021 event 'Order' extends `Base`, which no `event` declares",
+        ),
+    ] {
+        let vpl = format!("{order}{declared}");
+        let told = told(&vpl);
+        assert_eq!(told.len(), 1, "{vpl}{told:?}");
+        assert!(told[0].starts_with(said), "{told:?}");
+    }
+}
+
+/// A pattern that is made of texts joined, or of a constant, is judged when the
+/// program is read as one that is written whole.
+#[test]
+fn e052_a_pattern_made_of_constants_is_judged() {
+    for pattern in ["P + \"c\"", "\"(a\" + \"b\"", "P", "\"a\" + P"] {
+        let vpl = format!(
+            "const P = \"(b\"\nstream S = E\n    .where(regex_match(s, {pattern}))\n    \
+             .emit(x: 1)\n"
+        );
+        let told = told(&vpl);
+        assert_eq!(told.len(), 1, "{vpl}{told:?}");
+        assert!(told[0].starts_with("3:5 E052"), "{told:?}");
+        let fine = vpl.replace("(b", "[b]").replace("(a", "a");
+        assert_eq!(self::told(&fine), Vec::<String>::new(), "{fine}");
+    }
+}
+
+/// The fraction that a division leaves out is said of a duration. A period with no
+/// unit is refused with what the engine does not run, which says what to write.
+#[test]
+fn w063_is_said_of_a_timer_that_has_a_duration() {
+    for timer in ["timer({})", "timer(1m, initial_delay: {})"] {
+        let vpl = format!("stream S = {timer}\n    .emit(x: 1)\n");
+        let said = told(&vpl.replace("{}", "3 / 2 * 10s"));
+        assert!(
+            said.len() == 1 && said[0].starts_with("1:1 W063"),
+            "{said:?}"
+        );
+        assert_eq!(told(&vpl.replace("{}", "3 / 2")), Vec::<String>::new());
+    }
+}
+
+/// What the engine does not run is said with its value cut, as the rest is.
+#[test]
+fn e102_a_message_on_a_timer_cuts_a_long_value() {
+    let list = vec!["12345"; 500].join(", ");
+    for timer in ["timer(K)", "timer(1m, initial_delay: K)"] {
+        let vpl = format!("const K = [{list}]\nstream S = {timer}\n    .emit(x: 1)\n");
+        let said = check_sync_engine_support(&parse(&vpl).unwrap()).diagnostics;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].code, Some("E102"));
+        let message = &said[0].message;
+        assert!(message.contains("...`"), "{message}");
+        let longest = message.split('`').map(|part| part.chars().count()).max();
+        assert!(longest <= Some(163), "{message}");
     }
 }

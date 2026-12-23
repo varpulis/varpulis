@@ -18,23 +18,7 @@ pub struct SourceLocation {
 impl SourceLocation {
     /// Convert a byte position to line/column using the source text
     pub fn from_position(source: &str, position: usize) -> Self {
-        let mut line = 1;
-        let mut column = 1;
-
-        // `position` is a byte offset: compare it with byte offsets, and
-        // count columns in characters.
-        for (i, ch) in source.char_indices() {
-            if i >= position {
-                break;
-            }
-            if ch == '\n' {
-                line += 1;
-                column = 1;
-            } else {
-                column += 1;
-            }
-        }
-
+        let (line, column) = varpulis_core::validate::diagnostic_position(source, position);
         Self {
             line,
             column,
