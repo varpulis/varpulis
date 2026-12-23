@@ -1957,6 +1957,9 @@ impl Engine {
     /// `held_by`, held back as far as it says ([`WindowCloser::held_by`]).
     #[inline]
     fn held_back(&self, clock: DateTime<Utc>, held_by: &[(String, Duration)]) -> DateTime<Utc> {
+        if held_by.is_empty() {
+            return clock;
+        }
         let held = held_by.iter().filter_map(|(pattern, behind)| {
             let sase = self.streams.get(pattern)?.sase_engine.as_ref()?;
             Some(before(sase.earliest_deadline()?, *behind))
