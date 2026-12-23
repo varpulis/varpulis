@@ -1842,6 +1842,30 @@ fn a_path_is_a_topic_where_there_is_an_event() {
     }
 }
 
+/// One mistake is said once: where an operator gives a name to what is refused
+/// there, a topic that reads the name adds nothing.
+#[test]
+fn a_topic_adds_nothing_to_what_is_refused_above_it() {
+    for (value, code) in [
+        ("nofn(id)", "E050"),
+        ("upper(id, 2, 3)", "E051"),
+        ("-\"a\"", "E062"),
+        ("1 + \"a\"", "E062"),
+        ("id * \"x\"", "E062"),
+        ("nofn(id) + \"a\"", "E050"),
+    ] {
+        for topic in ["w", "\"t-\" + w", "w + \"-t\"", "id + w"] {
+            let vpl = format!(
+                "connector Bus = nats(url: \"nats://h\")\n\n\
+                 stream S = Order\n    .select(id: id, w: {value})\n    .to(Bus, topic: {topic})\n"
+            );
+            let found = validate_vpl(&vpl);
+            let codes: Vec<_> = found.iter().map(|(_, code, _)| *code).collect();
+            assert_eq!(codes, [Some(code)], "{vpl}{found:?}");
+        }
+    }
+}
+
 /// Any other parameter may hold a duration, a list or a map, and a name that
 /// is no constant is its own text: none is refused.
 #[test]
