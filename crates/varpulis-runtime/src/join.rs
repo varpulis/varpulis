@@ -12,6 +12,7 @@ use tracing::{debug, trace};
 use varpulis_core::ast::JoinType;
 use varpulis_core::event_time::{self, EventTime};
 use varpulis_core::parts::Part;
+use varpulis_core::value::joined;
 use varpulis_core::{time_range, PartitionKey, Value};
 
 use crate::event::{Event, SharedEvent};
@@ -33,7 +34,7 @@ type Names = (Arc<str>, Option<Arc<str>>);
 /// each name of the source.
 fn under<'a>((name, second): &'a Names, field: &'a str) -> impl Iterator<Item = Arc<str>> + 'a {
     let names = std::iter::once(name).chain(second);
-    names.map(move |name| [&**name, ".", field].concat().into())
+    names.map(move |name| joined(&[name, ".", field]))
 }
 
 /// One key's events of a source, in the order the join took them.

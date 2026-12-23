@@ -53,6 +53,33 @@ pub enum Value {
     Map(Arc<FxIndexMap<Arc<str>, Self>>),
 }
 
+/// `pieces`, one after another, as one text.
+#[doc(hidden)]
+pub fn joined(pieces: &[&str]) -> Arc<str> {
+    buffered(|buffer| {
+        pieces.iter().for_each(|piece| buffer.push_str(piece));
+        buffer.as_str().into()
+    })
+}
+
+/// What `make` makes of the text it writes in a buffer of the thread, empty
+/// at first: a text made of pieces then takes the one allocation that holds
+/// it. The thread keeps the buffer for the next text, but for one of more
+/// than 64 KiB.
+fn buffered<R>(make: impl FnOnce(&mut String) -> R) -> R {
+    const KEPT: usize = 64 << 10;
+    thread_local! {
+        static BUFFER: Cell<String> = const { Cell::new(String::new()) };
+    }
+    let mut buffer = BUFFER.take();
+    let made = make(&mut buffer);
+    if buffer.capacity() <= KEPT {
+        buffer.clear();
+        BUFFER.set(buffer);
+    }
+    made
+}
+
 /// Helper function to compare f64 values consistently with Hash impl.
 /// Treats NaN == NaN and -0.0 == 0.0.
 #[inline]
@@ -166,25 +193,11 @@ impl Value {
         Self::Str(s.as_ref().into())
     }
 
-    /// The text that `write` writes, piece by piece; `None` when it gives
-    /// `None`.
-    ///
-    /// The pieces go in a buffer of the thread, then the text in the one
-    /// allocation that its value takes. The thread keeps the buffer for the
-    /// next text, but for one of more than 64 KiB.
+    /// The text that `write` writes, piece by piece, in a buffer of the
+    /// thread; `None` when it gives `None`.
     #[doc(hidden)]
     pub fn written(write: impl FnOnce(&mut String) -> Option<()>) -> Option<Self> {
-        const KEPT: usize = 64 << 10;
-        thread_local! {
-            static BUFFER: Cell<String> = const { Cell::new(String::new()) };
-        }
-        let mut buffer = BUFFER.take();
-        let text = write(&mut buffer).map(|()| Self::str(&buffer));
-        if buffer.capacity() <= KEPT {
-            buffer.clear();
-            BUFFER.set(buffer);
-        }
-        text
+        buffered(|buffer| write(buffer).map(|()| Self::str(buffer)))
     }
 
     /// Extracts an integer value. A float gives the integer it truncates

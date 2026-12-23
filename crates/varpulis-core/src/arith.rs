@@ -31,6 +31,7 @@
 
 use crate::ast::BinOp;
 use crate::validate::args::MAX_DURATION_NS;
+use crate::value::joined;
 use crate::{math, Value};
 
 /// `left op right`, for the arithmetic and bit operators. `None` when the
@@ -93,12 +94,7 @@ fn binary_rest(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
         (Value::Int(a), Value::Float(b)) => floats(op, *a as f64, *b),
         (Value::Float(a), Value::Int(b)) => floats(op, *a, *b as f64),
         (Value::Duration(_), _) | (_, Value::Duration(_)) => durations(op, left, right),
-        (Value::Str(a), Value::Str(b)) if op == BinOp::Add => {
-            let mut joined = String::with_capacity(a.len() + b.len());
-            joined.push_str(a);
-            joined.push_str(b);
-            Some(Value::Str(joined.into()))
-        }
+        (Value::Str(a), Value::Str(b)) if op == BinOp::Add => Some(Value::Str(joined(&[a, b]))),
         _ => None,
     }
 }

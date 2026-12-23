@@ -24,10 +24,16 @@
 //!   emitted event at the size it takes once emitted, each allocation a
 //!   list, a map or a text grows into, the scratch space of `unique`,
 //!   `sort`, the functions that read a list's numbers and the aggregates
-//!   over a Kleene closure's events. The evaluator copies a value when it
-//!   reads one it keeps, and pays for the copy. What it allocates for its
-//!   own work on a node, whose size follows the program and not its input,
-//!   is freed when the node ends and paid for by the node's steps.
+//!   over a Kleene closure's events. A string, a list and a map are shared:
+//!   one that is read and kept, put in a list, passed or returned is none
+//!   built. A function that changes one in place (`push`, `set`, `sort`)
+//!   builds its own first when something else holds it: the slots or the
+//!   entries, whose values are shared. A text made of pieces is written in a
+//!   buffer of the thread, then takes the allocation it paid for: the
+//!   buffer is no longer than the text, and a thread keeps 64 KiB of it.
+//!   What the evaluator allocates for its own work on a node, whose size
+//!   follows the program and not its input, is freed when the node ends and
+//!   paid for by the node's steps.
 //!
 //! The lists and maps an evaluation builds nest at most
 //! [`MAX_VALUE_DEPTH`] levels. An evaluation that runs out of either budget,
@@ -46,17 +52,25 @@
 //! - **steps**: the steps each evaluation takes come off the input event's;
 //! - **bytes**: an event emitted while the input event is handled (by an
 //!   `emit` statement, an `.emit()` or a `.select()`) is held until the input
-//!   event is done, in the lists between the stages and in the output. Its
-//!   whole size comes off the input event's bytes: the event, its table of
-//!   fields and their names, and its fields' values at the bytes a copy of
-//!   them is paid. So does each copy of an event that the engine makes and
-//!   holds until the input event is done: an event a stream passes on under
+//!   event is done, in the lists between the stages and in the output. What
+//!   is allocated for it comes off the input event's bytes: the event, its
+//!   table of fields, and what the evaluation that emits it built of its
+//!   fields' values. A value it reads of another event, a literal of the
+//!   program and the names of its type and of its fields are shared, and
+//!   take nothing; an `emit` statement builds its names. So does each copy of
+//!   an event that the engine makes and holds until the input event is done,
+//!   which shares its values: an event a stream passes on under
 //!   its own name, the output's copy of an event that something else still
 //!   holds, the copy a `.score()` adds its fields to, the copy of a late
 //!   event a side output takes. Every event emitted counts once until the
 //!   input event is done, even if a later operator drops it; the events of
 //!   an evaluation that is cut are not emitted and do not count. What an
 //!   evaluation builds and frees along the way is bounded by its own bytes.
+//!
+//! A list or a map can hold one long string any number of times, which is
+//! written as many times where its event goes. An evaluation that built one
+//! emits its event only when the values of the event, written out in full,
+//! take no more bytes than the input event has left.
 //!
 //! An evaluation starts with the lesser of its own budget and what the
 //! input event has left. One that goes past what the input event has left is
@@ -100,8 +114,8 @@ use std::cell::Cell;
 /// [`LossCounters::calls_cut`](crate::LossCounters::calls_cut).
 ///
 /// An input event's budget bounds the steps of all the evaluations it
-/// causes, and the bytes of the events they emit, their values included,
-/// which are held until it is done.
+/// causes, and the bytes of the events they emit, with what the evaluations
+/// built of their values, which are held until it is done.
 ///
 /// [`EvalBudget::DEFAULT`] sits above what the rules of the repository's
 /// tests, examples and documentation take on the inputs the tests give them:

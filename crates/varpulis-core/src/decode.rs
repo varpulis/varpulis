@@ -12,7 +12,7 @@
 //!   steady-state stream (same schema on every record) performs zero key
 //!   allocations — each key is an `Arc<str>` clone of the cached entry.
 //! - String values are copied once, straight from the deserializer's borrowed
-//!   slice into the `Box<str>` the [`Value`] keeps.
+//!   slice into the `Arc<str>` the [`Value`] shares.
 //! - The resource limits are enforced as it reads
 //!   ([`limits::MAX_FIELDS_PER_EVENT`], [`limits::MAX_STRING_VALUE_BYTES`],
 //!   [`limits::MAX_JSON_DEPTH`], [`limits::MAX_ARRAY_ELEMENTS`]), and

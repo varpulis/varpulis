@@ -12,6 +12,7 @@ use rustc_hash::FxHashMap;
 use tracing::warn;
 use varpulis_core::event::TYPE_KEY;
 use varpulis_core::parts::Part;
+use varpulis_core::value::joined;
 use varpulis_core::Value;
 
 use super::dispatch::StepTimes;
@@ -274,7 +275,7 @@ pub(super) fn sequence_match_event(
         };
         for (name, value) in &last.data {
             if !varpulis_core::event_time::is_reserved(name) {
-                fields.insert([&*step.alias, "_", name].concat().into(), value.clone());
+                fields.insert(joined(&[&step.alias, "_", name]), value.clone());
             }
         }
         // As `a.timestamp` and `a.event_type` read: the event's time, not a
