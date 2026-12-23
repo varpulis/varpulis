@@ -1140,7 +1140,7 @@ fn check_alias_prefixes(v: &mut Validator, aliases: &[&str], span: Span) {
 }
 
 /// W036 on an alias that a step takes from one before it: `a.x` after
-/// `A as a -> B as a` is that of `B`, and nothing reads the event of `A`. A
+/// `A as a -> B as a` is that of `B`, though `first(a).x` is that of `A`. A
 /// step whose `where` reads the alias compares its event with the one before,
 /// `T as t -> T where x > t.x as t`, and nothing is said of it.
 fn check_alias_again(v: &mut Validator, steps: &[Step<'_>]) {
@@ -1161,8 +1161,8 @@ fn check_alias_again(v: &mut Validator, steps: &[Step<'_>]) {
             step.span,
             ALIAS_AGAIN,
             format!(
-                "`{alias}` names two steps, '{}' and '{}': `{alias}.x` reads the second, and \
-                 nothing reads the first",
+                "`{alias}` names two steps, '{}' and '{}': `{alias}.x` reads the event of the \
+                 second",
                 first.event_type, step.event_type
             ),
             "give each step an alias of its own".to_string(),

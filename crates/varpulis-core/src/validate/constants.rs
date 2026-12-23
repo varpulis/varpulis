@@ -376,7 +376,7 @@ pub(super) fn check_declaration(v: &mut Validator, stmt: &Stmt, refused: bool, s
 
 /// The most names of types that lead from one to the next: `type T = T` does
 /// without end.
-const MOST_ALIASES: usize = 32;
+pub(super) const MOST_ALIASES: usize = 32;
 
 /// Whether the literal `e` may be a value of type `ty`, to which `aliases` names
 /// led. A number may be any number, a time or a duration, and a text a time or

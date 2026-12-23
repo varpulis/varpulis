@@ -127,6 +127,8 @@ The match of the join holds them, and their steps and their sources are read
 through it: `count(b)`, `b.x`, `first(b).x`. Where two sources have a step of
 one name, or a source, `b.x` is that of the first in the join that gives `x`, as
 a bare name is; `count(b)` and `first(b)` are of the first that has a step `b`.
+In one name, `` `b.x` `` is the field of a source `b` and never that of a step,
+which the match gives as `b_x`.
 
 A step of a sequence below reads the bare fields of a match, `m.amount` in
 `Matches as m -> Refund as r`, and those of a source in one name between

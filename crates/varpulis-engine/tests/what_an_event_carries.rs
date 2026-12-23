@@ -1252,3 +1252,219 @@ fn nothing_is_said_of_the_type_nor_of_the_time_of_a_declared_event() {
         assert_eq!(warnings, Vec::<String>::new(), "{stream}");
     }
 }
+
+/// The type, the time and the names near them, each in a place that nothing
+/// else shares: what a window and an aggregate count, a step compares, a
+/// pattern is keyed by, a result has.
+#[test]
+fn a_name_that_every_event_has_is_read_in_each_place() {
+    let either = |ops: &str, r: &str| {
+        format!("stream S = merge(A, B)\n{ops}    .aggregate(r: {r})\n    .emit(r: r)\n")
+    };
+    let pair = |second: &str| format!("stream S = A as a -> {second} as b\n    .within(1m)\n");
+    let closure = |b: &str, r: &str| {
+        format!(
+            "stream S = A as a -> all B{b} as b -> C as c\n    .within(1m)\n    .longest()\n    \
+             .emit(r: {r})\n"
+        )
+    };
+    let by_type = "    .partition_by(event_type)\n";
+    let matches = "stream M = A as a -> all B as b -> C as c\n    .within(1m)\n    .longest()\n";
+    let programs: Vec<(String, Events<'_>, Value)> = vec![
+        // What a window holds.
+        (
+            either("    .window(3)\n", "count(distinct(event_type))"),
+            &[(1, "A", r#""v": 1"#), (2, "B", ""), (3, "A", "")],
+            json!([2]),
+        ),
+        (
+            either("    .window(2)\n", "last(event_type)"),
+            &[(1, "A", ""), (2, "B", "")],
+            json!(["B"]),
+        ),
+        (
+            either(&format!("{by_type}    .window(2, sliding: 1)\n"), "sum(v)"),
+            &[(1, "A", r#""v": 1"#), (2, "B", r#""v": 10"#), (3, "A", r#""v": 2"#), (4, "B", r#""v": 20"#)],
+            json!([3.0, 30.0]),
+        ),
+        (
+            either(&format!("{by_type}    .window(10s)\n"), "sum(v)"),
+            &[(1, "A", r#""v": 1"#), (2, "B", r#""v": 10"#), (3, "A", r#""v": 2"#), (30, "A", r#""v": 5"#)],
+            json!([3.0, 10.0, 5.0]),
+        ),
+        (
+            either(&format!("    .window(3)\n{by_type}"), "sum(v)"),
+            &[(1, "A", r#""v": 1"#), (2, "B", r#""v": 10"#), (3, "A", r#""v": 2"#)],
+            json!([3.0, 10.0]),
+        ),
+        // What a step compares with the event before it.
+        (
+            format!("{}    .emit(r: b.v)\n", pair("B where event_type == a.t")),
+            &[(1, "A", r#""t": "B""#), (2, "B", r#""v": 2"#)],
+            json!([2]),
+        ),
+        (
+            format!("{}    .emit(r: b.v)\n", pair("B where t == a.event_type")),
+            &[(1, "A", ""), (2, "B", r#""t": "Z", "v": 1"#), (3, "B", r#""t": "A", "v": 2"#)],
+            json!([2]),
+        ),
+        // The first event of a closure has none before it.
+        (
+            closure(" where event_type == b.event_type", "count(b)"),
+            CLOSURE,
+            json!([]),
+        ),
+        (
+            closure(".increasing(event_type)", "count(b)"),
+            &[(1, "A", ""), (2, "B", ""), (3, "C", "")],
+            json!([1]),
+        ),
+        // The key of a pattern.
+        (
+            format!(
+                "stream S = A where v == 1 as a -> A where v == 7 as b\n    .not(A where v == 9)\n    \
+                 .within(1m)\n{by_type}    .emit(r: b.v)\n"
+            ),
+            &[(1, "A", r#""v": 1"#), (2, "A", r#""v": 9"#), (3, "A", r#""v": 7"#)],
+            json!([]),
+        ),
+        (
+            format!("{}{by_type}    .emit(r: b.v)\n", pair("A")),
+            &[(1, "A", ""), (3, "A", r#""v": 7"#)],
+            json!([7]),
+        ),
+        // The type of a result is the name of its stream, in it too.
+        (
+            "stream S = A\n    .partition_by(k)\n    .window(2)\n    .aggregate(n: count())\n    \
+             .emit(r: event_type)\n"
+                .to_string(),
+            &[(1, "A", r#""k": "q""#), (2, "A", r#""k": "q""#)],
+            json!(["S"]),
+        ),
+        (
+            "stream S = A\n    .window(2)\n    .aggregate(n: count())\n    .emit(r: S.n)\n"
+                .to_string(),
+            &[(1, "A", ""), (2, "A", "")],
+            json!([2]),
+        ),
+        (
+            "stream S = join(A, B)\n    .on(A.k == B.k)\n    .window(1m)\n    .emit(r: event_type)\n"
+                .to_string(),
+            &[(1, "A", r#""k": "q""#), (2, "B", r#""k": "q""#)],
+            json!(["S"]),
+        ),
+        // A source by the name of what its stream reads.
+        (
+            "stream P = B\n    .where(k != \"\")\n\nstream J = join(A, P)\n    .on(A.k == P.k)\n    \
+             .window(1m)\n\nstream S = J\n    .window(2)\n    .aggregate(r: first(B.timestamp))\n    \
+             .emit(r: r)\n"
+                .to_string(),
+            &[(1, "A", r#""k": "q""#), (2, "B", r#""k": "q", "v": 3"#), (3, "B", r#""k": "q", "v": 4"#)],
+            json!([millis(2)]),
+        ),
+        // A field that has the name of something else.
+        (
+            closure("", "b.LEN"),
+            &[(1, "A", ""), (2, "B", r#""LEN": 77"#), (3, "B", r#""LEN": 78"#), (4, "C", "")],
+            json!([2]),
+        ),
+        (
+            "stream S = A\n    .emit(r: A.v)\n".to_string(),
+            &[(1, "A", r#""v": 1, "A.v": 5"#)],
+            json!([5]),
+        ),
+        // The condition after the last step chooses its event.
+        (
+            "stream S = A as a -> B as b\n    .where(b.v > 3)\n    .within(1m)\n    .emit(r: b.v)\n"
+                .to_string(),
+            &[(1, "A", ""), (2, "B", r#""v": 1"#), (3, "B", r#""v": 9"#)],
+            json!([9]),
+        ),
+        // A parameter comes before the alias of the source.
+        (
+            format!(
+                "fn f(s: any) -> any:\n    return s.b.v\n\n{matches}\nstream S = M as s\n    \
+                 .emit(r: f({{b: {{v: 77}}}}))\n"
+            ),
+            CLOSURE,
+            json!([77]),
+        ),
+    ];
+    on_threads(&programs, |(vpl, events, results)| {
+        let events: Vec<_> = events
+            .iter()
+            .map(|&(second, event_type, fields)| {
+                let fields = if fields.is_empty() {
+                    r#""z": 0"#
+                } else {
+                    fields
+                };
+                (second, event_type, fields)
+            })
+            .collect();
+        let of_each = results.as_array().unwrap().iter();
+        let expected: Vec<Value> = of_each.map(|r| json!({ "r": r })).collect();
+        check(vpl, &events, &expected);
+    });
+
+    // The type that a `.select()` gives a field of that name.
+    let named = "stream X = A\n    .select(k: k, event_type: \"zz\")\n\n\
+                 stream S = X as a -> B as b\n    .within(1m)\n    .emit()\n";
+    let out = given(named, &[(1, "A", r#""k": 1"#), (2, "B", r#""k": 1"#)]);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["a_event_type"], json!("zz"), "{out:?}");
+
+    // The topic of an output.
+    let topic = "connector Out = console()\n\nstream S = A\n    .to(Out, topic: event_type)\n";
+    let mut program = Program::compile(topic).unwrap();
+    let emits = program.feed_json("A", br#"{"v": 1}"#).unwrap();
+    let topics = emits
+        .iter()
+        .map(|emit| emit.sink.as_ref()?.topic.as_deref());
+    assert_eq!(topics.collect::<Vec<_>>(), [Some("A")]);
+
+    // No event is read where the program loads.
+    let at_load = "var t: any = 0\nt := timestamp\n\nstream S = A\n    .emit(r: t)\n";
+    assert!(Program::compile(at_load).is_err());
+}
+
+/// A step whose event has no usable time: its time is no value, in an
+/// aggregate too, and the match goes out with its other fields.
+#[test]
+fn a_step_without_a_usable_time_has_none_in_its_match() {
+    let steps = "stream S = A as a -> all B as b -> C as c\n    .within(1m)\n    .longest()\n";
+    for (vpl, whole) in [
+        (
+            format!("{steps}    .emit(r: max(b.timestamp), v: b.v)\n"),
+            false,
+        ),
+        (
+            "stream S = A as a -> B as b\n    .within(1m)\n    .emit()\n".to_string(),
+            true,
+        ),
+    ] {
+        let mut program = Program::compile(&vpl).unwrap();
+        let mut out = Vec::new();
+        for (event_type, second, v) in [("A", 1, 1), ("B", 0, 3), ("B", 3, 4), ("C", 4, 9)] {
+            let at = if second == 0 {
+                "no time".to_string()
+            } else {
+                clock(second)
+            };
+            let json = format!(r#"{{"@timestamp": "{at}", "v": {v}}}"#);
+            out.extend(program.feed_json(event_type, json.as_bytes()).unwrap());
+        }
+        out.extend(program.end_of_input().unwrap());
+        assert_eq!(out.len(), 1, "{vpl}");
+        let out = out[0].to_json();
+        if whole {
+            assert_eq!(out["b_v"], json!(3), "{out}");
+            let names = out.as_object().unwrap().keys();
+            let of_the_step = names.filter(|name| name.starts_with("b_"));
+            let carried = ["b_@timestamp", "b_event_type", "b_v"];
+            assert_eq!(of_the_step.collect::<Vec<_>>(), carried);
+        } else {
+            assert_eq!((&out["r"], &out["v"]), (&Value::Null, &json!(4)), "{out}");
+        }
+    }
+}

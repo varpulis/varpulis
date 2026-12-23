@@ -44,7 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `b.x` reads the field `x` of the last event the step `b` took, and has no
   value when that event has no `x`. A step that took no event has a
   `count(b)` and a `b.LEN` of 0. After the last step, a `.where()` with
-  `b.LEN` filters the match, as one with `count(b)` does.
+  `b.LEN` filters the match, as one with `count(b)` does. Below a join of two
+  matches, one with a step `b` and one with a source `b`, `b.x` is that of the
+  first in the join that gives `x`, and `` `b.x` ``, in one name, the source's.
 - `process.name`, on an event of type `process` that has no field `name`,
   reads the entry `name` of the object `process` it carries.
 - A parameter of a function or of a lambda comes before a step of its name:
@@ -245,6 +247,43 @@ of a float `sum` or `avg` change; on a machine with AVX2, nothing does.
   their lines, and the code before a comment as code. Its outline, its
   references, its completions and its hovers read no word of a comment or of a
   string.
+
+### Changed (breaking): the checker reads a name as a run does
+
+`varpulis check`, and the checks made when a program loads, look for a name in
+the events that a run reads it on.
+
+- The alternatives of an `or` may share an alias, `(Card as p or Transfer as
+  p)`: `p.x` is read where either has an `x`, whatever the kind of each, in
+  every operator, in a function and in the streams below. It is refused (E055)
+  where neither can have one.
+- A stream that reads the matches of another by an alias, `Matches as m`, names
+  a step through it in every call: `count(m.b)`, `first(m.b).x`,
+  `stddev(m.b.x)`, `collect(m.b).map(e => e.x)`.
+- A function reads the steps and the fields of the matches it is called for: a
+  `var` that has the name of a step has no part in `b.x`.
+- On an event of type `process`, or of any type that declares a field of its
+  own name, `process.name` is looked for in that field: nothing is said where it
+  is a map, and W034 is given where its type is declared without `name`.
+- A name that neither the matches nor the results of a `merge()` can hold is
+  refused (E055), and so is `` `Low.low` ``, in one name, where a stream reads
+  `Low`: its field is `low`. As a key, `` .partition_by(`b.x`) `` of a step `b`
+  is refused too, and `b_x` is the name to write.
+- W034 looks at each way to write the field of a step whose type is declared:
+  `b_x` and `S.b_x` as well as `b.x`. It looks at `Order.x` of a join of matches
+  too.
+- W034 and W035 look in every expression: `temprature ?? 0.0`, `low..hihg`, a
+  list, a map, a slice, the body of a lambda. W035 says nothing of the names that
+  a match has: `match_count` past a `merge()` or a `join()`, `` `Order.id` `` in
+  the `.where()` of a join.
+- `_count_b` and the names like it, which read nothing, are warned about (W055)
+  where an event read there comes from outside, with the call to write,
+  `count(b)`.
+- The key of a pattern may be named `match_count`, `match_rate` or
+  `match_duration_ms`: the match then has the key under that name, of any kind.
+- A function over what an aggregate gives, `.aggregate(x: round(avg(v), 1))`, is
+  refused (E070) with the operator that computes it:
+  `.aggregate(avg_v: avg(v)).emit(x: round(avg_v, 1))`.
 
 ### Changed (breaking): `.forecast()` is refused until it is rewritten
 
@@ -536,9 +575,9 @@ on any event, with its line and what to write instead.
 - a sequence or a pattern with no `within` (W045), but for one under
   `.strict()` and for a trend: it keeps each start that nothing completes, up
   to as many as the engine holds;
-- an alias that a later step takes again, whose first event nothing reads
-  (W036), and the alias `match`, which starts the names of the match's own
-  numbers (W047);
+- an alias that a later step takes again (W036), after which `a.x` reads the
+  event of the later one, and the alias `match`, which starts the names of the
+  match's own numbers (W047);
 - `not` of a number or a string (W060), which is true on the events without
   it. A field alone as a condition (W061) is no longer warned about where its
   event declares it `bool`;

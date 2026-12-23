@@ -952,6 +952,10 @@ fn join_keys(
         if declared.is_empty() || declared.contains(&field.as_str()) {
             continue;
         }
+        // A stream of that name gives what its operators do.
+        if v.symbols.streams.contains_key(event) {
+            continue;
+        }
         found.push((
             at,
             Severity::Warning,

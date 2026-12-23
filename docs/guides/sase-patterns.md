@@ -740,10 +740,14 @@ aliases one of which is the other followed by `_` are refused (E047): with
 `a` and `a_b`, `a.b_x` and `a_b.x` are both `a_b_x`, and the one written last
 was read for both. The key of the pattern has its own name on the match:
 with `.partition_by(user_id)`, `user_id` is the key, and `user.id` the field
-`id` of a step `user`. An alias names one step: after `A as a -> B as a`,
-`a.x` is that of `B` and nothing reads the event of `A`, which `varpulis
-check` warns about (W036). A step that compares its event with the one before
-under the same alias is no such case: `T as t -> T where x > t.x as t`. In a
+`id` of a step `user`. Give each step an alias of its own: after
+`A as a -> B as a`, `a.x` is the field of the last event taken under `a`, that
+of `B`, which `varpulis check` warns about (W036). `first(a).x` is that of `A`,
+and `count(a)` and `collect(a.x)` take both. A step that compares its event
+with the one before under the same alias is no such case:
+`T as t -> T where x > t.x as t`. The alternatives of an `or` may share an
+alias, which then stands for the event of the one that came: in
+`(Card as p or Transfer as p)`, `p.x` is read where either has an `x`. In a
 stream, a closure is a step of a sequence: `all A as b` on a stream with no
 `->` is refused (E020), where it ran as a plain stream and `count(b)` and
 `b.x` had no value. A closure on its own is a named pattern, which a stream

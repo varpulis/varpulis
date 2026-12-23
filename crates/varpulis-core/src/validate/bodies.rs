@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::args::render;
-use super::called::{bound, CalledFor, Events};
+use super::called::{bound, Called, CalledFor};
 use super::calls::{values_given, At, Use};
 use super::kinds::quoted;
 use super::shapes::Reads;
@@ -57,21 +57,21 @@ const CHANGED_COPY: &[&str] = &[
 
 /// The checks of the body of a function: its `statements`, where the
 /// functions of `emitting` reach an `emit`, and where the constants of the
-/// program decide a condition or not ([`kinds::decided`]). `events` are those
-/// it is called for, when one is the match of a join.
+/// program decide a condition or not ([`kinds::decided`]). `called` is where
+/// it is called.
 pub(super) fn check(
     v: &mut Validator,
     params: &[Param],
     statements: &[Spanned<Stmt>],
     emitting: &BTreeMap<&str, &str>,
-    events: Option<&Events<'_>>,
+    called: Option<&Called<'_>>,
     decided: bool,
 ) {
     let mut body = Body {
         names: params.iter().map(|p| p.name.as_str()).collect(),
         fixed: HashMap::new(),
         again: HashSet::new(),
-        events,
+        called,
         emitting,
         decided,
         in_a_loop: false,
@@ -111,7 +111,7 @@ struct Body<'p> {
     /// Those that the loops around bind: a pass reads what the one before gave
     /// them.
     again: HashSet<&'p str>,
-    events: Option<&'p Events<'p>>,
+    called: Option<&'p Called<'p>>,
     emitting: &'p BTreeMap<&'p str, &'p str>,
     decided: bool,
     in_a_loop: bool,
@@ -302,7 +302,9 @@ impl<'p> Body<'p> {
     /// join.
     fn at<'a>(&'a self, anywhere: &'a Reads<'p>) -> At<'a, 'p> {
         let at = At::of(anywhere).in_a_body(&self.names);
-        let called = self.events.map(|events| CalledFor {
+        let at = at.with_aliases(self.called.map(|called| &called.aliases));
+        let events = self.called.and_then(Called::events_of_joins);
+        let called = events.map(|events| CalledFor {
             events,
             again: &self.again,
         });

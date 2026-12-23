@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::called::{self, Events};
+use super::called::{self, Called};
 use super::calls::{self, At, Mode, Use};
 use super::kinds::WITHOUT_A_VALUE;
 use super::shapes::{Reads, Shapes};
@@ -64,11 +64,15 @@ pub(super) fn check_declarations(v: &mut Validator, program: &Program, emitting:
 }
 
 /// The checks of every other expression of `program`.
-pub(super) fn check_program(v: &mut Validator, program: &Program, emitting: &Emitting<'_>) {
-    let shapes = Shapes::of(program, v);
-    let called = called::for_events(v, program, &shapes);
+pub(super) fn check_program(
+    v: &mut Validator,
+    program: &Program,
+    shapes: &Shapes<'_>,
+    emitting: &Emitting<'_>,
+) {
+    let called = called::of_functions(v, program, shapes);
     for stmt in &program.statements {
-        statement(v, program, &shapes, emitting, &called, stmt);
+        statement(v, program, shapes, emitting, &called, stmt);
     }
 }
 
@@ -86,13 +90,13 @@ fn declaration(v: &mut Validator, emitting: &Emitting<'_>, stmt: &Spanned<Stmt>,
 
 /// The checks of `stmt`, a statement of the program, where the functions of
 /// `emitting` reach an `emit`: a `.process()` gives its event, and nothing
-/// else does. `called` has the events of those called for the match of a join.
+/// else does. `called` says where each is called.
 fn statement(
     v: &mut Validator,
     program: &Program,
     shapes: &Shapes<'_>,
     emitting: &Emitting<'_>,
-    called: &BTreeMap<&str, Events<'_>>,
+    called: &BTreeMap<&str, Called<'_>>,
     stmt: &Spanned<Stmt>,
 ) {
     let span = stmt.span;
@@ -106,8 +110,8 @@ fn statement(
         } => {
             let named = params.iter().map(|p| p.name.as_str());
             bodies::parameters(v, &format!("function '{name}'"), named, span);
-            let events = called.get(name.as_str());
-            bodies::check(v, params, body, emitting, events, decided);
+            let called = called.get(name.as_str());
+            bodies::check(v, params, body, emitting, called, decided);
         }
         Stmt::StreamDecl {
             name,

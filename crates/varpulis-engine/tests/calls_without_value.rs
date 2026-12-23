@@ -1241,3 +1241,136 @@ fn a_step_reads_the_last_event_of_a_closure() {
                .within(1m)\n    .emit(x: a.v)\n";
     check_gives(own, &json!(5.0));
 }
+
+/// A stream that reads the matches under an alias may name a step through it:
+/// `m.b` is the step `b`, in each call that takes one, wherever it is written.
+#[test]
+fn a_step_is_named_through_the_alias_of_the_matches() {
+    let above = "stream M = A as a -> all B as b -> C as c\n    .within(1m)\n    .longest()\n";
+    for alias in ["m", "b"] {
+        let of = |ops: &str| format!("{above}stream S = M as {alias}\n{ops}");
+        let places = [
+            of("    .emit(x: @)\n"),
+            of("    .select(y: @)\n    .emit(x: y)\n"),
+            of("    .window(1)\n    .aggregate(y: last(@))\n    .emit(x: y)\n"),
+            format!(
+                "fn f() -> any:\n    return @\n{}",
+                of("    .emit(x: f())\n")
+            ),
+        ];
+        for (call, value) in [
+            ("count(#.b)", json!(2)),
+            ("first(#.b).v", json!(7.0)),
+            ("last(#.b).v", json!(9.0)),
+            ("#.b[0].v", json!(7.0)),
+            ("collect(#.b.v)", json!([7.0, 9.0])),
+            ("collect(#.b).map(e => e.v)", json!([7.0, 9.0])),
+            ("collect(#.b).filter(e => e.v > 8).len()", json!(1)),
+            ("len(collect(#.b))", json!(2)),
+            ("sum(#.b.v)", json!(16.0)),
+            ("max(#.b.v) - min(#.b.v)", json!(2.0)),
+            ("stddev(#.b.v)", json!(std::f64::consts::SQRT_2)),
+            ("median(#.b.v)", json!(8.0)),
+            ("percentile(#.b.v, 0.5)", json!(8.0)),
+            ("count_distinct(#.b.v)", json!(2)),
+            ("distinct_count(#.b.v)", json!(2)),
+            ("sum(#?.b.v)", json!(16.0)),
+            ("stddev(#.b?.v)", json!(std::f64::consts::SQRT_2)),
+            // Of the list that the last event holds, and of one event.
+            ("sum(#.b.xs)", json!(6.0)),
+            ("median(#.a.v)", json!(5.0)),
+            ("count(#.a)", json!(1)),
+        ] {
+            let call = call.replace('#', alias);
+            for program in &places {
+                check_gives(&program.replace('@', &call), &value);
+            }
+        }
+        for (condition, holds) in [("count(#.b) == 2", true), ("stddev(#.b.v) > 2", false)] {
+            let condition = condition.replace('#', alias);
+            let program = of(&format!("    .where({condition})\n    .emit(x: 1)\n"));
+            assert_eq!(!results(&program, EVENTS).is_empty(), holds, "{program}");
+        }
+        let call = |call: &str| of(&format!("    .emit(x: {})\n", call.replace('#', alias)));
+        for (wrong, says) in [
+            // A step that takes one event has no deviation.
+            ("stddev(#.a.v)", "the step `a` takes one event"),
+            ("sum(#.b.v * 2)", "has no value here"),
+            ("len(#.b)", "`b` is a step of the match"),
+        ] {
+            let error = refused(&call(wrong));
+            assert!(error.contains(says), "{wrong}\n{error}");
+        }
+        // The matches of a window are counted as such.
+        let counted = of(&format!(
+            "    .window(1)\n    .aggregate(x: count({alias}.b))\n    .emit(x: x)\n"
+        ));
+        let error = refused(&counted);
+        assert!(error.contains("`sum(count(b))`"), "{error}");
+        check_gives(
+            &counted.replace(&format!("count({alias}.b)"), "sum(count(b))"),
+            &json!(2.0),
+        );
+    }
+}
+
+/// A function over what an aggregate gives is computed by the operator after
+/// the `.aggregate()`: the hint writes the two, with a name for each aggregate
+/// that no other has, and they give its value.
+#[test]
+fn a_function_over_an_aggregate_is_computed_after_it() {
+    let program = |item: &str| {
+        format!(
+            "fn half_sum(x: float) -> float:\n    return x / 2\nstream All = merge(A, B, C, D)\n\
+             stream S = All\n    .window(5)\n    .aggregate(n: count(), x: {item})\n    .emit(x: x)\n"
+        )
+    };
+    for (item, first, value) in [
+        ("round(avg(v), 1)", "avg_v: avg(v)", json!(4.6)),
+        ("coalesce(sum(v), 0)", "sum_v: sum(v)", json!(23.0)),
+        (
+            "half_sum(sum(v)) - sum(v) / 2 + 1",
+            "sum_v: sum(v)",
+            json!(1.0),
+        ),
+        (
+            "round(sum(v) / count() + sum(v), 1)",
+            "sum_v: sum(v), n2: count()",
+            json!(27.6),
+        ),
+        (
+            "round(percentile(v, 0.95) - percentile(v, 0.5), 1)",
+            "percentile_v: percentile(v, 0.95), percentile_v2: percentile(v, 0.5)",
+            json!(3.6),
+        ),
+        ("abs(sum(v * 2))", "n2: sum(v * 2)", json!(46.0)),
+    ] {
+        let program = program(item);
+        let error = refused(&program);
+        let says = "6:5: error[E070] unknown aggregate function";
+        assert!(error.contains(says), "{program}\n{error}");
+        let hint = error.lines().find(|line| line.contains("hint: "));
+        let code = hint.and_then(|hint| hint.rsplit('`').nth(1)).unwrap();
+        let written = format!(".aggregate({first}).emit(x: ");
+        assert!(code.starts_with(&written), "{written}\n{error}");
+        let ops = format!(".aggregate(n: count(), x: {item})\n    .emit(x: x)");
+        check_gives(&program.replace(&ops, code), &value);
+    }
+    // A field is read before the window, and a text may have the words of a call.
+    for item in [
+        "half_sum(v) + sum(v)",
+        r#"concat("sum(v) = ", sum(v))"#,
+        "concat('sum(v) = ', sum(v))",
+    ] {
+        let error = refused(&program(item));
+        let says = "computes the rest, as in `.aggregate(mean: avg(x)).emit(y: round(mean, 1))`";
+        assert!(error.contains(says), "{item}\n{error}");
+    }
+    let known = refused(&program("avgg(v)"));
+    for says in [
+        "known aggregate functions: count, sum, avg",
+        "did you mean 'avg'?",
+    ] {
+        assert!(known.contains(says), "{known}");
+    }
+}
