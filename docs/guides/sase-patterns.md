@@ -105,7 +105,7 @@ have no meaning on a stream with no sequence, and are refused there (E020).
 | | Named pattern | Inline stream expression |
 |---|---|---|
 | Reuse across multiple streams | Yes | No |
-| Chaining `.emit()` | Via separate `stream = Pattern.emit(...)` | Inline |
+| Chaining `.emit()` | Via separate `stream X = Pattern.emit(...)` | Inline |
 | Readability for complex logic | Good | Good for short pipelines |
 
 ---

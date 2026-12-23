@@ -118,7 +118,7 @@ says: Part 2, Tumbling Windows: "Non-overlapping, fixed-duration windows";
   windows-aggregations.md, Tumbling Windows: "`[start, start + duration)`",
   "The first event at or after its end opens the next window"; When windows
   close: a stream's clock is that of the types feeding it, and "At the end
-  of a bounded input (`varpulis simulate`), every window closes."
+  of a bounded input (`varpulis simulate`), every time window closes."
 events:
 @0s TemperatureReading { sensor_id: "S1", temperature: 10.0 }
 @0s SensorReading { value: 1.0 }
@@ -237,8 +237,8 @@ says: Part 3, Basic Sequences: "Inline sequence in a stream", the step's
   "`within` bounds the whole sequence, counted from its first event" (u2
   logs out 70 minutes after logging in). The named patterns, which no stream
   reads, give no output (sase-patterns.md: the stream form "outputs each
-  match"; chaining `.emit()` on a named pattern is "Via separate `stream =
-  Pattern.emit(...)`").
+  match"; chaining `.emit()` on a named pattern is "Via separate `stream X
+  = Pattern.emit(...)`").
 events:
 @0s Login { user_id: "u1" }
 @10m Logout { user_id: "u2" }

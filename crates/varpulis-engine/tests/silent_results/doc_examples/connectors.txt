@@ -13,3 +13,13 @@ expect in order:
 LargeTrades { symbol: "AAPL", price: 150.25, volume: 15000 }
 LargeTrades { symbol: "MSFT", price: 410.0, volume: 10001 }
 losses: none
+
+example: stream HotRooms = Temperature
+says: Several connectors: "one program can read from one broker and write to
+  another". `.where(value > 40)` lets the first room through.
+events:
+@0s Temperature { room: "boiler", value: 41.5 }
+@1s Temperature { room: "office", value: 40.0 }
+expect:
+HotRooms { room: "boiler", value: 41.5 }
+losses: none
