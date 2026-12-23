@@ -47,8 +47,7 @@ fn step<'e>(
     if by_the_alias.is_none() && is_another() {
         return None;
     }
-    let part = event.part(name)?;
-    Some((part, part.count()?))
+    event.step(name)
 }
 
 /// The event that `expr` names whole: `first(b)`, `last(b)` or `b[i]`.

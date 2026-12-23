@@ -951,16 +951,22 @@ fn a_name_that_two_sources_have_is_read_where_it_has_a_value() {
         .on(network.host == Counts.host)\n    .window(1m)\n\n\
         stream First = A as a -> B as b\n    .within(1m)\n\n\
         stream Second = A as a -> C as b\n    .within(1m)\n\n\
+        stream b = process\n\n\
+        stream Known = join(network, b)\n    \
+        .on(network.host == b.host)\n    .window(1m)\n\n\
+        stream c = A as a -> C as c\n    .within(1m)\n\n\
         fn name():\n    return Seen.name\n\n";
     let events: Events<'_> = &[
         (0, "process", r#""host": "h", "name": "curl""#),
         (1, "network", r#""host": "h", "port": 443"#),
-        (2, "A", r#""k": 1"#),
+        (2, "A", r#""k": "h""#),
         (3, "B", r#""v": 2"#),
         (4, "C", r#""w": 3"#),
     ];
     let of_sources = json!({ "name": "curl", "seen": 1, "host": "h" });
     let of_steps = json!({ "v": 2, "w": 3, "n": 1 });
+    let of_both = json!({ "name": "curl", "w": 3, "first": 3, "n": 1 });
+    let of_its_own = json!({ "first": 3, "last": 3, "n": 1 });
     let mut programs = Vec::new();
     for [one, other] in [["Explained", "Counted"], ["Counted", "Explained"]] {
         let join =
@@ -990,6 +996,23 @@ fn a_name_that_two_sources_have_is_read_where_it_has_a_value() {
         );
         programs.push((vpl, &of_steps));
     }
+    // A source of one, a step of the other: `count(b)` is of a step.
+    for (join, on) in [
+        ("join(Known, Second)", "Known.host == Second.a_k"),
+        ("join(Second, Known)", "Second.a_k == Known.host"),
+    ] {
+        let vpl = format!(
+            "{sources}stream S = {join}\n    .on({on})\n    .window(1m)\n    \
+             .emit(name: b.name, w: b.w, first: first(b).w, n: count(b))\n"
+        );
+        programs.push((vpl, &of_both));
+    }
+    // So it is where the stream that gives the match has the step's name.
+    let vpl = format!(
+        "{sources}stream S = join(c, network)\n    .on(c.a_k == network.host)\n    \
+         .window(1m)\n    .emit(first: first(c).w, last: c[0].w, n: count(c))\n"
+    );
+    programs.push((vpl, &of_its_own));
     on_threads(&programs, |(vpl, gives)| {
         check(vpl, events, std::slice::from_ref(*gives));
     });

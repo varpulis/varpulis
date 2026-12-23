@@ -149,6 +149,16 @@ impl Event {
         own.or_else(|| self.of_the_sources().find_map(|event| event.part(name)))
     }
 
+    /// The step that `name` names, and how many events it took, where
+    /// [`Self::part`] looks. A source of that name is no step: it is passed
+    /// over.
+    #[doc(hidden)]
+    pub fn step(&self, name: &str) -> Option<(&Part, usize)> {
+        let own = self.own_part(name);
+        let step = own.and_then(|part| Some((part, part.count()?)));
+        step.or_else(|| self.of_the_sources().find_map(|event| event.step(name)))
+    }
+
     /// The step, or the source, that `name` names in this very match.
     #[inline]
     fn own_part(&self, name: &str) -> Option<&Part> {
@@ -438,7 +448,12 @@ mod tests {
             let read = matched.member(name, member).map(Cow::into_owned);
             assert_eq!(read, value, "{name}.{member}");
         }
-        assert_eq!(matched.part("c").and_then(Part::count), Some(2));
+        // `A` and `B` are sources before the step `B`, and `Raised` none.
+        let count = |name: &str| matched.step(name).map(|(_, count)| count);
+        assert_eq!(
+            ["B", "c", "A", "Raised", "D"].map(count),
+            [Some(1), Some(2), None, None, None]
+        );
     }
 
     /// The parts of a match go with a copy of it, and an output leaves them.
