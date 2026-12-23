@@ -83,7 +83,9 @@ pub mod window;
 pub mod zdd_unified;
 
 pub use engine::error::EngineError;
-pub use engine::{Engine, EvalBudget, LossCounters, SinkBinding, SourceBinding, MAX_VALUE_DEPTH};
+pub use engine::{
+    Engine, EvalBudget, LossCounters, SinkBinding, SourceBinding, Waiting, MAX_VALUE_DEPTH,
+};
 pub use event::{Event, SharedEvent};
 pub use event_file::StreamingEventReader;
 pub use persistence::StoreError;

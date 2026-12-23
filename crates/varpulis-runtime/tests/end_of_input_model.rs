@@ -14,9 +14,10 @@
 //! Generated programs (tumbling, sliding and session windows, keyed or
 //! not, windows over windows, filters, projections and `.process()`
 //! between, absences, closures and sequences, chains of patterns, a
-//! `.watermark()` here and there) run over generated inputs that end
+//! `.watermark()` here and there) run over generated inputs: some end
 //! before the first window end and the first deadline, so that the end of
-//! the input closes everything: one event at a time, in one batch, and
+//! the input closes everything, and the others go on past them, so that the
+//! clocks close most of it. One event at a time, in one batch, and
 //! restored after the input, they give what the model gives, with nothing
 //! late.
 
@@ -611,10 +612,6 @@ struct Options {
     /// The first pattern forbids `F0`, a stream between `W0` and it; the
     /// second starts on its matches and forbids or takes `W0` itself.
     shape: bool,
-    /// A pattern that starts on a result forbids or takes a result too:
-    /// one that forbids an event from outside reads it, during the input,
-    /// before the result it would cancel (on the clock as well).
-    derived_needs_derived: bool,
     /// Windows over the results of earlier windows.
     window_over_window: bool,
     /// `.process()` between a window and the patterns.
@@ -682,19 +679,7 @@ fn generate(rng: &mut Rng, opts: &Options) -> (Program, Vec<Item>) {
             Some(last) if opts.chains && rng.chance(50) => last.stream.clone(),
             _ => picked,
         };
-        let derived: Vec<String> = readable
-            .iter()
-            .filter(|t| !OUTSIDE.contains(&t.as_str()))
-            .cloned()
-            .collect();
-        let other = if opts.derived_needs_derived
-            && !OUTSIDE.contains(&start.as_str())
-            && !derived.is_empty()
-        {
-            rng.pick(&derived).clone()
-        } else {
-            rng.pick(&readable).clone()
-        };
+        let other = rng.pick(&readable).clone();
         let kind = if opts.closures && rng.chance(30) {
             Kind::Closure
         } else if opts.positive && rng.chance(25) {
@@ -888,26 +873,33 @@ fn options() -> Options {
         partition: true,
         more_windows: true,
         shape: false,
-        derived_needs_derived: true,
         window_over_window: false,
         process: false,
     }
 }
 
 /// `count` cases of `opts` from `seed` give what the model gives, and at
-/// least `past` of their matches come past the last event.
-fn holds(seed: u64, count: usize, opts: &Options, past: usize) {
-    let (_, matches_past, failures) = campaign(seed, count, opts, 3);
+/// least `past` of their matches come past the last event; so do as many
+/// whose events go on once windows and waits have ended.
+fn holds(seed: u64, count: usize, opts: Options, past: usize) {
+    let (_, matches_past, failures) = campaign(seed, count, &opts, 3);
     assert!(failures.is_empty(), "{} of {count} failing", failures.len());
     assert!(
         matches_past >= past,
         "{matches_past} matches past the input"
     );
+    let opts = Options {
+        short_span: false,
+        ..opts
+    };
+    let (_, _, failures) = campaign(seed, count, &opts, 3);
+    let failing = failures.len();
+    assert!(failing == 0, "{failing} of {count} failing, on the clock");
 }
 
 #[test]
 fn absences_and_sequences_over_events_and_windows() {
-    holds(0x5EED_0001, 300, &options(), 150);
+    holds(0x5EED_0001, 300, options(), 150);
 }
 
 #[test]
@@ -917,7 +909,7 @@ fn chains_of_patterns_and_closures() {
         chains: true,
         ..options()
     };
-    holds(0x5EED_0002, 300, &opts, 40);
+    holds(0x5EED_0002, 300, opts, 40);
 }
 
 #[test]
@@ -930,7 +922,7 @@ fn streams_windows_and_process_between() {
         process: true,
         ..options()
     };
-    holds(0x5EED_0003, 300, &opts, 40);
+    holds(0x5EED_0003, 300, opts, 40);
 }
 
 /// The first pattern forbids a stream between a window and it; the second
@@ -944,5 +936,5 @@ fn a_pattern_below_reads_the_window_a_pattern_above_reads_through_a_stream_betwe
         shape: true,
         ..options()
     };
-    holds(0x5EED_0004, 300, &opts, 250);
+    holds(0x5EED_0004, 300, opts, 250);
 }

@@ -94,6 +94,13 @@ pub struct Run {
     pub fingerprint: Fingerprint,
 }
 
+/// What a run counts for among the deadlines ([`Run::held`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Held {
+    pub(crate) deadline: Option<DateTime<Utc>>,
+    pub(crate) state: usize,
+}
+
 /// A run's place in the family of runs following one `or`.
 ///
 /// The family is the run before the `or` and the copies it forked into
@@ -513,6 +520,15 @@ impl Run {
             watermark > deadline
         } else {
             false
+        }
+    }
+
+    /// Its deadline, and the state it waits for it in.
+    #[inline]
+    pub(crate) const fn held(&self) -> Held {
+        Held {
+            deadline: self.event_time_deadline,
+            state: self.current_state,
         }
     }
 

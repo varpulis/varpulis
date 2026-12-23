@@ -83,7 +83,9 @@ pub use varpulis_runtime::engine::trace::TraceEntry;
 use varpulis_runtime::engine::Output;
 use varpulis_runtime::event_file::{other_event_type, NO_EVENT_TYPE_ERROR};
 use varpulis_runtime::Engine;
-pub use varpulis_runtime::{EngineError, EvalBudget, LossCounters, SinkBinding, SourceBinding};
+pub use varpulis_runtime::{
+    EngineError, EvalBudget, LossCounters, SinkBinding, SourceBinding, Waiting,
+};
 
 /// What can go wrong between a VPL string and an emit.
 #[derive(Debug, thiserror::Error)]
@@ -478,7 +480,10 @@ impl Program {
     /// go of while a match could still take them, past the number it holds
     /// of a key (`join_events_evicted`), events a
     /// sequence's open run did not take because they are stamped before
-    /// the run's latest event (`sequence_steps_out_of_order`), and payloads
+    /// the run's latest event (`sequence_steps_out_of_order`), events a
+    /// stream read before what was due before them, once as many as may
+    /// were waiting (`events_read_early`, see
+    /// [`Program::set_max_waiting`]), and payloads
     /// that a limit of an input cut (`inputs_cut`, see
     /// [`Program::feed_json`]).
     /// Plain counters, cheap to read on every batch; a host publishes them,
@@ -561,6 +566,49 @@ impl Program {
     /// applies to each partition. Runs already open are kept.
     pub fn set_max_runs(&mut self, max: usize) {
         self.engine.set_max_runs(max);
+    }
+
+    /// The streams that have events to read, upstream first: for each, how
+    /// many wait, since what time, and the type whose next events let it
+    /// read on. Empty when nothing waits.
+    ///
+    /// A stream reads what it is given in time order: an event waits while a
+    /// window or an absence above the stream can still give it something
+    /// dated before that event, which it can until the clocks it goes by
+    /// have passed its end. A type that stays quiet holds back what waits
+    /// for it, but for the idle grace ([`Program::set_idle_grace`]) and for
+    /// the number of events that may wait ([`Program::set_max_waiting`]). A
+    /// host publishes these figures as it does [`Program::losses`]: an alert
+    /// that waits is not raised yet.
+    pub fn waiting(&self) -> Vec<Waiting> {
+        self.engine.waiting()
+    }
+
+    /// How many events at most wait for a stream to read them, 10,000 unless
+    /// [`Program::set_max_waiting`] changed it.
+    pub fn max_waiting(&self) -> usize {
+        self.engine.max_waiting()
+    }
+
+    /// Change [`Program::max_waiting`]. A stream that has more events to read
+    /// stops waiting: it reads them all, then each as it comes, until the
+    /// clock of the type it waited for moves. What it reads so counts in
+    /// [`LossCounters::events_read_early`], and a line in the log names the
+    /// stream and the type as it stops. With 0, no event waits.
+    ///
+    /// The event that ends a wait has all that waited read in its call, and so
+    /// has the one that makes them too many: up to this number of events for
+    /// each stream, each under the budget of its own input event. Most rules
+    /// read 10,000 in a fraction of a second; a closure under `.longest()` that
+    /// takes 9,900 of them reads them in about 5 seconds. A host whose calls
+    /// must stay short sets a lower number, or an idle grace
+    /// ([`Program::set_idle_grace`]).
+    ///
+    /// Each event that waits is kept in memory, once for all the streams that
+    /// have yet to read it, and in the program's snapshots: about 1.1 KB for a
+    /// small one, 11 MB for a stream where 10,000 wait.
+    pub fn set_max_waiting(&mut self, max: usize) {
+        self.engine.set_max_waiting(max);
     }
 
     /// Feed one event and return everything it caused to be emitted.
@@ -803,7 +851,9 @@ impl Program {
     /// without one.
     ///
     /// [`Program::take_trace`] gives the entries, which are kept until then,
-    /// however many they are.
+    /// however many they are. An event that waits for a stream to read it
+    /// ([`Program::waiting`]) has the entries of that stream in the call that
+    /// reads it.
     pub fn set_trace(&mut self, on: bool) {
         self.engine.set_trace_enabled(on);
     }
@@ -822,6 +872,13 @@ impl Program {
     /// A type not read yet that can cancel an absence is quiet from the
     /// first event the program read: where it never comes, the absence is
     /// raised about a grace after its deadline.
+    ///
+    /// A live host needs a grace wherever a type can stay quiet. A stream
+    /// reads what it is given in time order, so an event waits while a
+    /// window or an absence above the stream can still give it something
+    /// dated before ([`Program::waiting`]): with a grace, what waits for a
+    /// quiet type is read about a grace late, and without one, once the clock
+    /// of that type moves.
     ///
     /// `None`, the default, judges the program in event time alone, as a
     /// replay needs: the same events give the same alerts however fast they

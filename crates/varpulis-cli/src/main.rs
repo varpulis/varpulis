@@ -130,6 +130,7 @@ fn meaning(counter: &str) -> &'static str {
         "sequence_steps_out_of_order" => {
             "events a sequence did not take: stamped before the last one it took"
         }
+        "events_read_early" => "events a stream read before what was due before them",
         "inputs_cut" => "events cut to the limits of an input",
         _ => "see the documentation of the engine's loss counters",
     }
