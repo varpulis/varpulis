@@ -11,18 +11,20 @@
 //! the arithmetic is [`crate::arith`], an equality is [`Value::vpl_eq`], and
 //! the comparisons, the tests, the indexes, the slices and the ranges follow
 //! its rules. A test of `varpulis-engine` gives each operator the same operands
-//! both ways, in a constant and in the fields of an event.
+//! in a constant and in the body of a function, which the evaluator computes.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use crate::ast::{Arg, BinOp, Expr, UnaryOp};
 use crate::value::FxIndexMap;
 use crate::{arith, Value};
 
 /// The most values that the constants of a program may take from each other,
-/// and that the ranges and the texts computed for them may count, together. One
-/// constant may hold two copies of another: `let b = [a, a]`, `let c = [b, b]`
-/// doubles at each line.
+/// and that the ranges and the texts computed for them may count, together.
+///
+/// One constant may hold two copies of another: `let b = [a, a]`,
+/// `let c = [b, b]` doubles at each line.
 pub const MOST_VALUES: usize = 1_000_000;
 
 /// The bytes of a text that count as one value.
@@ -34,7 +36,7 @@ pub struct Size {
     /// How deep it nests: 1 for `5`, 2 for `[5]`.
     pub depth: usize,
     /// How many values it holds, itself included. A text counts one more for
-    /// each [`BYTES`].
+    /// each 64 bytes.
     pub values: usize,
 }
 
@@ -105,8 +107,10 @@ pub enum NoLiteral<'e> {
 }
 
 /// The literal that `e` stands for: `e` itself, or the value of an expression
-/// of literals. The values of the ranges and of the texts computed on the way
-/// are taken from `room`, [`MOST_VALUES`] for a program.
+/// of literals.
+///
+/// The values of the ranges and of the texts computed on the way are taken from
+/// `room`, [`MOST_VALUES`] for a program.
 pub fn literal<'e>(e: &'e Expr, room: &mut usize) -> Result<Cow<'e, Expr>, NoLiteral<'e>> {
     if size(e).is_some() {
         return Ok(Cow::Borrowed(e));
@@ -255,7 +259,16 @@ impl<'e> Reading<'_, 'e> {
                     _ => Err(without),
                 },
                 op => {
-                    let (left, right) = (self.value(left)?, self.value(right)?);
+                    let left = self.value(left)?;
+                    // An integer is compared with the two ends of a range, of
+                    // which no list is made.
+                    if let (BinOp::In | BinOp::NotIn, Value::Int(n), Expr::Range { .. }) =
+                        (op, &left, &**right)
+                    {
+                        let found = self.numbers(right)?.contains(&i128::from(*n));
+                        return Ok(Value::Bool(found == (*op == BinOp::In)));
+                    }
+                    let right = self.value(right)?;
                     let value = binary(*op, &left, &right).ok_or(without)?;
                     self.counted(value)
                 }
@@ -303,27 +316,37 @@ impl<'e> Reading<'_, 'e> {
                 let value = slice(of, start, end).ok_or(without)?;
                 self.counted(value)
             }
-            Expr::Range {
-                start,
-                end,
-                inclusive,
-            } => {
-                let (start, end) = (self.value(start)?.as_int(), self.value(end)?.as_int());
-                let (Some(start), Some(end)) = (start, end) else {
-                    return Err(without);
-                };
-                let end = i128::from(end) + i128::from(*inclusive);
-                let count = usize::try_from((end - i128::from(start)).max(0)).ok();
+            Expr::Range { .. } => {
+                let numbers = self.numbers(e)?;
+                let count = usize::try_from((numbers.end - numbers.start).max(0)).ok();
                 let room = count.and_then(|count| self.room.checked_sub(count));
                 *self.room = room.ok_or(NoLiteral::TooLarge)?;
-                // The end, one past the last, may be past the integers.
-                let items = (i128::from(start)..end).filter_map(|n| i64::try_from(n).ok());
+                let items = numbers.filter_map(|n| i64::try_from(n).ok());
                 Ok(Value::array(items.map(Value::Int).collect()))
             }
             Expr::Ident(_) | Expr::Call { .. } | Expr::Lambda { .. } | Expr::Block { .. } => {
                 Err(NoLiteral::Computed(e))
             }
         }
+    }
+
+    /// The numbers of the range `e`. The one past the last may be past the
+    /// integers.
+    fn numbers(&mut self, e: &'e Expr) -> Result<Range<i128>, NoLiteral<'e>> {
+        let without = NoLiteral::WithoutValue(e);
+        let Expr::Range {
+            start,
+            end,
+            inclusive,
+        } = e
+        else {
+            return Err(without);
+        };
+        let (start, end) = (self.value(start)?.as_int(), self.value(end)?.as_int());
+        let (Some(start), Some(end)) = (start, end) else {
+            return Err(without);
+        };
+        Ok(i128::from(start)..i128::from(end) + i128::from(*inclusive))
     }
 
     /// `value`, once the bytes of a text are taken from the room.

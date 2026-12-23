@@ -497,13 +497,14 @@ on any event, with its line and what to write instead.
 - An operation on two values it does not take (E062): write
   `b.timestamp - a.timestamp <= 5000` for `<= 5s`, a difference of two times
   being a number of milliseconds; `x > 1 and y > 2` for `(x > 1) & (y > 2)`;
-  `sum(if x > 7 then 1 else 0)` for `sum(x > 7)`. So is a comparison of two values that are never of one kind,
-  which says the same of every event: for `n: count()`, `n == "none"` is true
-  on none and `n != "none"` on each, and `n in ["1", "2"]` looks for a number
-  among strings. So is a `for` over a string or a duration, which runs no
-  pass. In a stream or a function where a constant decides a test
-  (`LIMIT == "none" or n > LIMIT`), of these two only the conditions of a
-  `.where()`, a `.having()` and a `where` are judged, each as a whole.
+  `sum(if x > 7 then 1 else 0)` for `sum(x > 7)`. So is a comparison of two
+  values that are never of one kind, which says the same of every event: for
+  `n: count()`, `n == "none"` is true on none and `n != "none"` on each, and
+  `n in ["1", "2"]` looks for a number among strings. So is a `for` over a
+  string or a duration, which runs no pass. In a stream or a function where a
+  constant decides a test (`LIMIT == "none" or n > LIMIT`), of these two only
+  the conditions of a `.where()`, a `.having()` and a `where` are judged, each
+  as a whole.
 - A statement of a function that does nothing (E019): a call or an operation
   before the last statement whose value nothing reads, for which a list or a
   map is kept by `out := push(out, a)` and not by `out.push(a)`; one that stands

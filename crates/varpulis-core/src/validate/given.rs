@@ -1669,9 +1669,9 @@ pub(super) fn check_topic(
 }
 
 /// Whether `name` is that of a constant whose value is computed, refused at its
-/// declaration ([`constants::is_read`]), and no field of `event`. What an event
-/// that a `.process()` gives holds is not known, and the value of another
-/// constant may read any.
+/// declaration ([`constants::is_read`]), and no field of `event`. Nothing is
+/// said where nothing is known of the event: one that a `.process()` gives may
+/// hold the field, and what a declaration reads is judged in [`constants`].
 fn is_computed(
     v: &mut Validator,
     name: &str,

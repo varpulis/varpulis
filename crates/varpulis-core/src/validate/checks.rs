@@ -1521,11 +1521,6 @@ fn check_bare_ident_refs(
             if builtins::is_known_function(name) {
                 return;
             }
-            // Skip the time of the event, which every event has and no key
-            // reads
-            if name == "timestamp" && context != ".partition_by()" {
-                return;
-            }
             // Skip boolean literals and common constants, and the words
             // refused for them (E055)
             if matches!(name.as_str(), "true" | "false" | "null")

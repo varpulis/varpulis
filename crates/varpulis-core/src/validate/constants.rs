@@ -266,12 +266,19 @@ fn no_constant(v: &Validator, name: &str) -> (String, String) {
             format!("declare `let {name} = ...`"),
         );
     }
+    // The name of a stream, an event, a function...
+    if v.symbols.is_declared(name) {
+        return (
+            format!("reads `{name}`, which is no constant"),
+            "a declaration reads constants alone: write its value".to_string(),
+        );
+    }
     let mut names: Vec<&str> = v.symbols.variables.keys().map(String::as_str).collect();
     names.sort_unstable();
     let near = did_you_mean(name, &names);
     (
         format!("reads `{name}`, which nothing declares"),
-        format!("a constant reads other constants, and no field: declare `{name}`{near}"),
+        format!("a declaration reads constants, and no field: declare `{name}`{near}"),
     )
 }
 

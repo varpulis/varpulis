@@ -1574,6 +1574,10 @@ pub(super) fn second_argument(
     written: &str,
     span: Span,
 ) {
+    // Said at its declaration.
+    if matches!(second, Expr::Ident(name) if constants::is_read(v, name, span)) {
+        return;
+    }
     let number = match second {
         Expr::Int(n) => Some(*n as f64),
         Expr::Float(f) => Some(*f),

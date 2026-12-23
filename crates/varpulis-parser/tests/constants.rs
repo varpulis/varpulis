@@ -86,7 +86,7 @@ const OPERATORS: &[&str] = &[
     ".enrich(M, key: @, fields: [z], cache_ttl: @, timeout: @)",
     "-> B where v > @ as b",
     "-> B as b\n    .where(b.v > @)",
-    "-> B as b\n    .not(C where v > @)",
+    "-> B as b\n    .not(N where v > @)",
     "-> all B as b\n    .trend_aggregate(n: sum_trends(b.v * @))",
 ];
 
@@ -100,8 +100,8 @@ const STATEMENTS: &[&str] = &[
     "stream S = timer(@)\n    .emit(x: 1)\n",
     "stream S = timer(1m, initial_delay: @)\n    .emit(x: 1)\n",
     "pattern P = A where v > @ as a -> B where v < @ within @\n",
-    "pattern P = (A where v > @ as a) AND (B where v < @ as b) within 1m\n",
-    "pattern P = (A where v > @ as a) OR (B where v < @ as b) within 1m\n",
+    "pattern P = (A where v > @ as a) and (B where v < @ as b) within 1m\n",
+    "pattern P = (A where v > @ as a) or (B where v < @ as b) within 1m\n",
     "fn f(x: int) -> any:\n    return x + @\n",
     "fn f(x: int) -> any:\n    let y = @\n    var z = @\n    z := z + @\n    return y\n",
     "fn f(x: int) -> any:\n    if x > @:\n        return @\n    elif x == @:\n        return 1\n    \
@@ -297,9 +297,9 @@ fn the_text_of_an_alert_has_the_value_of_a_constant() {
 #[test]
 fn the_texts_of_a_program_are_bounded() {
     let source = |times: usize| {
-        let list = vec!["\"0123456789\""; 5_000].join(", ");
+        let written = "0123456789".repeat(6_400);
         let text = "{IOC} ".repeat(times);
-        format!("const IOC = [{list}]\nstream S = A\n    .alert(message: \"{text}\")\n")
+        format!("const IOC = \"{written}\"\nstream S = A\n    .alert(message: \"{text}\")\n")
     };
     assert_eq!(statements(&source(10)).len(), 2);
     let error = parse(&source(2_000)).unwrap_err().to_string();

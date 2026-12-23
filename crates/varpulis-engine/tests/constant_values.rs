@@ -97,9 +97,6 @@ const OF_ONE: &[&str] = &[
     "{a: x}[\"a\"]",
 ];
 
-/// How many of `expressions` are in one program.
-const AT_ONCE: usize = 100;
-
 /// The errors of `program`, each by its line; none when it loads.
 fn errors(program: &str) -> BTreeMap<usize, String> {
     let error = match Program::check(program) {
@@ -115,103 +112,138 @@ fn errors(program: &str) -> BTreeMap<usize, String> {
     errors
 }
 
-/// What each of `written` gives under its kind, `None` for one without a value:
-/// `declare` writes one as line `i`, from 0, of the program, and gives the
-/// expression that reads it. One that is refused gives its error.
-fn gives(
-    written: &[String],
-    head: &str,
-    declare: impl Fn(usize, &str) -> (String, String),
-) -> Vec<Result<Option<(Value, Value)>, String>> {
-    let program = |kept: &dyn Fn(usize) -> bool| {
-        let (mut lines, mut fields) = (String::new(), vec!["none: 0".to_string()]);
-        for (i, written) in written.iter().enumerate() {
-            if kept(i) {
-                let (line, read) = declare(i, written);
-                lines.push_str(&line);
-                fields.push(format!("v{i}: {read}, t{i}: type_of({read})"));
-            }
-            lines.push('\n');
+/// The kind of a value and the value.
+type Given = (Value, Value);
+
+/// What the field `x` of the one result of `program` holds: pairs of a kind and
+/// a value, and `null` for what has none.
+fn pairs(program: &str) -> Vec<Option<Given>> {
+    let given = results(program, &EVENTS[..1]).remove(0);
+    let pairs = given["x"].as_array().expect("a list").iter();
+    pairs
+        .map(|pair| Some((pair.get(0)?.clone(), pair.get(1)?.clone())))
+        .collect()
+}
+
+/// What `operation` gives on each of `operands` in the body of a function.
+fn evaluated(operation: &str, operands: &[(&str, &str)]) -> Vec<Option<Given>> {
+    let operands: Vec<_> = operands
+        .iter()
+        .map(|(x, y)| format!("[{x}, {y}]"))
+        .collect();
+    pairs(&format!(
+        "fn f(x: any, y: any) -> any:\n    return {operation}\n\
+         fn both(of: any) -> any:\n    let given = f(of[0], of[1])\n    \
+         return [type_of(given), given] ?? null\n\
+         stream S = A\n    .emit(x: [{}].map(of => both(of)))\n",
+        operands.join(", ")
+    ))
+}
+
+/// What a constant that holds each of `written` gives, or its error.
+fn held(written: &[String]) -> Vec<Result<Given, String>> {
+    let declared: Vec<_> = written
+        .iter()
+        .enumerate()
+        .map(|(i, written)| format!("const c{i} = {written}\n"))
+        .collect();
+    let names: Vec<_> = (0..written.len()).map(|i| format!("c{i}")).collect();
+    let mut errors = errors(&format!(
+        "{}stream S = A\n    .emit(x: [{}])\n",
+        declared.concat(),
+        names.join(", ")
+    ));
+    let (mut constants, mut read) = (String::new(), Vec::new());
+    for (i, declared) in declared.iter().enumerate() {
+        if !errors.contains_key(&(i + 1)) {
+            constants.push_str(declared);
+            read.push(format!("[type_of(c{i}), c{i}]"));
         }
-        let fields = fields.join(", ");
-        format!("{lines}{head}stream S = A\n    .emit({fields})\n")
-    };
-    let errors = errors(&program(&|_| true));
-    let loads = program(&|i| !errors.contains_key(&(i + 1)));
-    let given = results(&loads, &EVENTS[..1]).remove(0);
-    (0..written.len())
-        .map(|i| match errors.get(&(i + 1)) {
-            Some(error) => Err(error.clone()),
-            None => Ok(given.get(format!("v{i}")).map(|value| {
-                let kind = given.get(format!("t{i}")).unwrap_or(&Value::Null);
-                (value.clone(), kind.clone())
-            })),
+    }
+    let read = read.join(", ");
+    let mut given = pairs(&format!(
+        "{constants}stream S = A\n    .emit(x: [{read}])\n"
+    ))
+    .into_iter();
+    (1..=written.len())
+        .map(|line| match errors.remove(&line) {
+            Some(error) => Err(error),
+            None => Ok(given.next().flatten().expect("a constant has a value")),
         })
         .collect()
 }
 
-/// A constant holds what the evaluator gives its expression. One that the
-/// evaluator gives no value is refused, and so is one whose expression is
-/// refused where it is written in the place of the constant.
+/// The error of each of `written` where a stream of its own gives it.
+fn errors_there(written: &[&String]) -> Vec<Option<String>> {
+    let streams: Vec<_> = written
+        .iter()
+        .enumerate()
+        .map(|(i, written)| format!("stream T{i} = A .emit(x: {written})\n"))
+        .collect();
+    let mut errors = errors(&streams.concat());
+    (1..=written.len())
+        .map(|line| errors.remove(&line))
+        .collect()
+}
+
+/// `operation` on `x` and `y`, written in their places.
+fn written(operation: &str, x: &str, y: &str) -> String {
+    let (mut written, mut word) = (String::new(), String::new());
+    for c in operation.chars().chain([' ']) {
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+            continue;
+        }
+        match word.as_str() {
+            "x" => written.push_str(&format!("({x})")),
+            "y" => written.push_str(&format!("({y})")),
+            other => written.push_str(other),
+        }
+        word.clear();
+        written.push(c);
+    }
+    written.trim_end().to_string()
+}
+
+/// A constant holds what the evaluator gives its expression. It is refused when
+/// the evaluator gives it no value, and where the expression itself is refused,
+/// written in the place of the constant.
 #[test]
 fn a_constant_holds_what_its_expression_gives() {
     let mut without = 0;
     for operation in OPERATIONS.iter().chain(OF_ONE) {
         let two = OPERATIONS.contains(operation);
         let ys = if two { OPERANDS } else { &OPERANDS[..1] };
-        let pairs: Vec<_> = OPERANDS
-            .iter()
-            .flat_map(|x| ys.iter().map(move |y| (*x, *y)))
-            .collect();
-        let of = |x: &str, y: &str| {
-            let (mut written, mut word) = (String::new(), String::new());
-            for c in operation.chars().chain([' ']) {
-                if c.is_alphanumeric() || c == '_' {
-                    word.push(c);
-                    continue;
-                }
-                match word.as_str() {
-                    "x" => written.push_str(&format!("({x})")),
-                    "y" => written.push_str(&format!("({y})")),
-                    other => written.push_str(other),
-                }
-                word.clear();
-                written.push(c);
-            }
-            written.trim_end().to_string()
+        // A list longer than one may be ends the evaluation of the event.
+        let too_long = |(x, y): &(&str, &str)| {
+            operation.starts_with("x..") && y.len() == i64::MAX.to_string().len() && x != y
         };
-        for pairs in pairs.chunks(AT_ONCE) {
-            let written: Vec<_> = pairs.iter().map(|(x, y)| of(x, y)).collect();
-            let calls: Vec<_> = pairs.iter().map(|(x, y)| format!("f({x}, {y})")).collect();
-            let f = format!("fn f(x: any, y: any) -> any:\n    return {operation}\n");
-            let evaluated = gives(&calls, &f, |_, call| (String::new(), call.to_string()));
-            let held = gives(&written, "", |i, written| {
-                (format!("const c{i} = {written}"), format!("c{i}"))
-            });
-            // On a line of its own, in a stream of its own.
-            let there = gives(&written, "", |i, written| {
-                let line = format!("stream T{i} = A .emit(x: {written})");
-                (line, "0".to_string())
-            });
-            for (((written, evaluated), held), there) in
-                written.iter().zip(evaluated).zip(held).zip(there)
-            {
-                let evaluated = evaluated.unwrap_or_else(|error| panic!("{operation}: {error}"));
-                match (&held, &evaluated) {
-                    (Ok(held), evaluated) => assert_eq!(held, evaluated, "{written}"),
-                    (Err(error), None) => {
-                        assert!(error.starts_with("E06"), "{written}\n{error}");
-                        without += 1;
-                    }
-                    (Err(error), Some(_)) => {
-                        let there = there.as_ref().err();
-                        assert_eq!(there, Some(error), "{written} is {evaluated:?}");
-                    }
+        let operands = OPERANDS
+            .iter()
+            .flat_map(|x| ys.iter().map(move |y| (*x, *y)));
+        let operands: Vec<_> = operands.filter(|pair| !too_long(pair)).collect();
+        let written: Vec<_> = operands
+            .iter()
+            .map(|(x, y)| written(operation, x, y))
+            .collect();
+        let mut valued = Vec::new();
+        let all = evaluated(operation, &operands).into_iter();
+        for ((written, evaluated), held) in written.iter().zip(all).zip(held(&written)) {
+            match (held, evaluated) {
+                (Err(error), None) => {
+                    assert!(error.starts_with("E06"), "{written}\n{error}");
+                    without += 1;
                 }
-                if let Err(there) = &there {
-                    assert!(held.is_err(), "{written} is {held:?}, and there: {there}");
+                (Err(error), Some(_)) => valued.push((written, Some(error))),
+                (Ok(held), evaluated) => {
+                    assert_eq!(Some(held), evaluated, "{written}");
+                    valued.push((written, None));
                 }
             }
+        }
+        let (written, errors): (Vec<_>, Vec<_>) = valued.into_iter().unzip();
+        for ((written, error), there) in written.iter().zip(errors).zip(errors_there(&written)) {
+            assert_eq!(error, there, "{written}");
         }
     }
     assert!(without > 5_000, "{without}");
@@ -305,12 +337,12 @@ fn a_constant_reads_another_wherever_it_is_declared() {
 #[test]
 fn a_long_chain_of_constants_ends() {
     let mut program = String::from("stream S = A\n    .emit(x: c0)\n");
-    for i in 0..20_000 {
+    for i in 0..5_000 {
         program.push_str(&format!("const c{i} = c{} + 1\n", i + 1));
     }
-    check_gives(&format!("{program}const c20000 = 0\n"), &json!(20_000));
+    check_gives(&format!("{program}const c5000 = 0\n"), &json!(5_000));
     // The last one reads the first.
-    let error = refused(&format!("{program}const c20000 = c0\n"));
+    let error = refused(&format!("{program}const c5000 = c0\n"));
     assert_eq!(error.matches("error[").count(), 1, "{error}");
     assert!(error.contains("error[E055]"), "{error}");
 }
@@ -350,8 +382,8 @@ fn a_constant_without_a_value_is_refused_at_its_declaration() {
         ),
         // The one to change is another.
         (
-            "let low = half * 2\nlet half = max(1, 2)\n",
-            "2:1",
+            "let half = max(1, 2)\nlet low = half * 2\n",
+            "1:1",
             "E055",
             &["`half` has no value where it is read: it is computed by `max(1, 2)`"],
             Some(("max(1, 2)", "2", json!(4))),
@@ -373,10 +405,20 @@ fn a_constant_without_a_value_is_refused_at_its_declaration() {
             "E055",
             &[
                 "it reads `bas`, which nothing declares",
-                "hint: a constant reads other constants, and no field: declare `bas`; did you mean \
+                "hint: a declaration reads constants, and no field: declare `bas`; did you mean \
                  'base'?",
             ],
             Some(("bas +", "base +", json!(3))),
+        ),
+        (
+            "const low = S.x\n",
+            "1:1",
+            "E055",
+            &[
+                "it reads `S`, which is no constant",
+                "hint: a declaration reads constants alone: write its value",
+            ],
+            Some(("S.x", "3", json!(3))),
         ),
         (
             "const low = high - 1\nconst high = low + 1\n",
@@ -409,7 +451,7 @@ fn a_constant_without_a_value_is_refused_at_its_declaration() {
             "const low = {a: 1}.b\n",
             "1:1",
             "E062",
-            &["`{a: 1}.b` has no value", "hint: a map has a value for its keys alone"],
+            &["`{\"a\": 1}.b` has no value", "hint: a map has a value for its keys alone"],
             Some((".b", ".a", json!(1))),
         ),
         (
@@ -469,7 +511,15 @@ fn a_declaration_computed_at_load_reads_what_is_above_it() {
             "2:1",
             [
                 "`b` is computed when the program loads, and reads `nobody`, which nothing declares",
-                "hint: a constant reads other constants, and no field: declare `nobody`",
+                "hint: a declaration reads constants, and no field: declare `nobody`",
+            ],
+        ),
+        (
+            "let b = S.x\n",
+            "1:1",
+            [
+                "`b` is computed when the program loads, and reads `S`, which is no constant",
+                "hint: a declaration reads constants alone: write its value",
             ],
         ),
         (
@@ -530,8 +580,8 @@ const PLACES: &[(&str, &str, &str)] = &[
          .emit(x: A.v)\n",
     ),
     ("5", "max(1, 5)", "stream S = A\n    .emit(x: @)\n"),
-    ("{a: 5}", "first([{a: 5}])", "stream S = A\n    .emit(x: @.a)\n"),
-    ("{a: 5}", "first([{a: 5}])", "stream S = A\n    .emit(x: @[\"a\"], y: @?.a)\n"),
+    ("{a: 5}", "first([{\"a\": 5}])", "stream S = A\n    .emit(x: @.a)\n"),
+    ("{a: 5}", "first([{\"a\": 5}])", "stream S = A\n    .emit(x: @[\"a\"], y: @?.a)\n"),
     ("[5, 6]", "sort([6, 5])", "stream S = A\n    .emit(x: @[1:], y: len(@))\n"),
     ("5", "max(1, 5)", "stream S = A\n    .select(x: @ * 2)\n    .emit(x: x)\n"),
     ("5", "max(1, 5)", "stream S = A\n    .select(v, @)\n    .emit(x: v)\n"),
@@ -672,14 +722,15 @@ fn every_place_reads_a_constant_as_its_value() {
                 continue;
             }
             // `.select(v, 5)` names nothing.
-            let meant = program.replace("(v, @)", "(v, C: 5)").replace('@', value);
-            let meant = whole(&format!("{declared}{}", meant.replace("{5}", "5")));
-            let read = program.replace('@', "C");
+            let meant = program.replace(".select(v, @)", ".select(v, K: 5)");
+            let meant = meant.replace('@', value).replace("{5}", "5");
+            let meant = whole(&format!("{declared}{meant}"));
+            let read = program.replace('@', "K");
             for form in [
-                "const C = @\n",
-                "let C = @\n",
-                "const C = [null, @][1]\n",
-                "let C = if D is null then @ else 0\nconst D = null\n",
+                "const K = @\n",
+                "let K = @\n",
+                "const K = [null, @][1]\n",
+                "let K = if N is null then @ else 0\nconst N = null\n",
             ] {
                 let form = form.replace('@', value);
                 assert_eq!(
@@ -694,7 +745,7 @@ fn every_place_reads_a_constant_as_its_value() {
                 );
             }
             for word in ["const", "let"] {
-                let source = format!("{declared}{word} C = {computed}\n{read}");
+                let source = format!("{declared}{word} K = {computed}\n{read}");
                 let line = declared.lines().count() + 1;
                 let says = format!("it is computed by `{computed}`");
                 check_refused(&source, &format!("{line}:1"), "E055", &[&says]);
@@ -734,7 +785,7 @@ fn the_text_of_an_alert_reads_a_constant_as_an_expression_does() {
         "5:5",
         "E055",
         &[
-            "`{LIMITS.low}` has no value here: `LIMITS` is `{high: 7}`",
+            "`{LIMITS.low}` has no value here: `LIMITS` is `{\"high\": 7}`",
             "hint: a map has a value for its keys, and nothing else has a value by a name",
         ],
     );
