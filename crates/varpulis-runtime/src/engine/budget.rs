@@ -235,6 +235,20 @@ impl Meter {
         }
     }
 
+    /// What is left of it: steps, then bytes.
+    pub(crate) const fn left(self) -> (u64, u64) {
+        (self.steps, self.bytes)
+    }
+
+    /// Of `budget`, `steps` and `bytes` are left.
+    pub(crate) const fn of(budget: EvalBudget, (steps, bytes): (u64, u64)) -> Self {
+        Self {
+            steps,
+            bytes,
+            budget,
+        }
+    }
+
     /// With the steps that `events` events of a window it closes add.
     const fn with_window(mut self, events: usize) -> Self {
         let more = window_steps(events);
@@ -344,6 +358,7 @@ impl Drop for Lent<'_> {
 /// The input events of a batch, each with what it has left. The events
 /// they cause carry the index of their input event, and are handled under
 /// its meter.
+#[derive(Default)]
 pub(crate) struct Inputs {
     budget: EvalBudget,
     meters: Vec<Meter>,
@@ -372,6 +387,31 @@ impl Inputs {
         self.meters
             .push(Meter::full(self.budget).with_window(events));
         self.meters.len() - 1
+    }
+
+    /// One more input event, which has `meter` left.
+    pub(crate) fn add_meter(&mut self, meter: Meter) -> InputId {
+        self.meters.push(meter);
+        self.meters.len() - 1
+    }
+
+    /// What input `id` has left.
+    pub(crate) fn left(&self, id: InputId) -> Meter {
+        self.meters[id]
+    }
+
+    /// Each input event added from here on starts with a whole `budget`.
+    pub(crate) const fn set_budget(&mut self, budget: EvalBudget) {
+        self.budget = budget;
+    }
+
+    pub(crate) const fn len(&self) -> usize {
+        self.meters.len()
+    }
+
+    /// Forget them all.
+    pub(crate) fn clear(&mut self) {
+        self.meters.clear();
     }
 
     /// Handle the events of input `id` under its meter while the guard

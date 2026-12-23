@@ -378,6 +378,15 @@ impl State {
         }
     }
 
+    /// The types of the events it takes: its own, or those of the operands of
+    /// its `and`.
+    fn takes(&self) -> impl Iterator<Item = &str> {
+        let operands = self.and_config.iter().flat_map(|and| &and.branches);
+        let options = operands.flat_map(|operand| &operand.options);
+        let own = self.event_type.as_deref().into_iter();
+        own.chain(options.map(|option| option.event_type.as_str()))
+    }
+
     /// Set the event type this state matches.
     pub fn with_event(mut self, event_type: String) -> Self {
         self.event_type = Some(event_type);
@@ -536,6 +545,44 @@ impl Nfa {
                         .iter()
                         .all(|&t| self.ends_on_absences_from(t))
         })
+    }
+
+    /// Whether an event of type `ty` can open a run.
+    pub fn opens_on(&self, ty: &str) -> bool {
+        let first = self.states[self.start_state].transitions.iter();
+        first
+            .map(|at| &self.states[*at])
+            .any(|state| state.takes().any(|taken| taken == ty))
+    }
+
+    /// The types of the events the pattern reads at its steps, those of its
+    /// absences included.
+    pub(crate) fn types_read(&self) -> impl Iterator<Item = &str> {
+        self.states.iter().flat_map(|state| {
+            let absence = state.negation_info.iter();
+            state
+                .takes()
+                .chain(absence.map(|info| info.forbidden_type.as_str()))
+        })
+    }
+
+    /// Whether an absence ends the pattern, whichever way a run takes through
+    /// it: time completes every match, at its deadline.
+    pub fn ends_on_absences(&self) -> bool {
+        let accepts = |at: &usize| self.states[*at].state_type == StateType::Accept;
+        let mut ends = false;
+        for state in &self.states {
+            match &state.negation_info {
+                Some(info) => ends |= accepts(&info.continue_state),
+                None => {
+                    let mut next = state.transitions.iter().chain(&state.epsilon_transitions);
+                    if state.has_epsilon_to_accept || next.any(accepts) {
+                        return false;
+                    }
+                }
+            }
+        }
+        ends
     }
 
     /// The alias of the last Kleene closure that another step follows

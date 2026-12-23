@@ -40,6 +40,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sequence_steps_out_of_order` no longer counts an event that only an alternative
   already started could have taken.
 
+### Changed (breaking): each stream reads what it is given in time order
+
+A stream that reads the results of a window or of an absence, and other events
+beside them, reads them all in time order as they come, and not only at the end
+of the input. An event waits while something dated before it can still be given,
+and what waits is read in time order, whatever order it came in
+([What a stream reads first](docs/reference/windows-aggregations.md#what-a-stream-reads-first)):
+over a count of failed logins a minute, `Burst as b -> Success as s` finds the
+success that follows a burst, whichever of the two comes out first. A rule
+where nothing can come out of order, such as a filter, a sequence of input
+events or a count over a count, gives the same results at the same calls, and
+so it does beside a rule where events wait: only streams joined by what one
+gives and the other reads wait for one another.
+
+- An alert that depends on what waits comes once the clock has passed what is
+  due before it. A live host sets an idle grace (`Program::set_idle_grace`)
+  wherever a type can stay quiet: what waits for such a type is then read about a
+  grace late, and without one, once the clock of that type moves.
+- At most 10,000 events wait for one stream, a number the host can change
+  (`Program::set_max_waiting`, 0 for none). Past it the stream reads on without
+  waiting, and counts what it reads so in `losses().events_read_early`. The event
+  that ends a wait has all that waited read in its call.
+  `Program::waiting` gives, for each stream, how many events wait, since what
+  time and for which type.
+- A snapshot taken while an event waits is of version 3, which an earlier
+  version of Varpulis refuses. A program where nothing can come out of order
+  always writes version 2, which it reads.
+- A stream that gives events of the type of a `timer()`, and reads that timer,
+  directly or through others, is in a circle, and the program is refused (E042).
+- Where events also come from outside under the name of a stream, declare that
+  name with an `event`: they are then put in time order among what the stream
+  gives. Without it, a stream that has nothing else to wait for reads them as
+  they come.
+- The events that a window by key, or a sliding one, gives on without an
+  `.aggregate()` reach the streams below it in time order, and not one key or one
+  window after the other. With `stream Raw =
+  F.partition_by(k).window(30s).emit(k: k, v: v)`, `Raw as a -> Raw as b` pairs
+  each event with the next one in time, of whatever key. An event that several
+  sliding windows hold comes once for each, side by side.
+- A join of two windowed streams reads their results of one instant in the order
+  the program declares the streams, whichever window closes first. Where the
+  stream that a left join keeps is declared second, its result comes once, with
+  the other's.
+- Under `.strict()`, a closure that ends its pattern under `.longest()` or
+  `.subsets()` waits at its deadline for the clocks of all the types the pattern
+  reads, since an event of any of them can end it sooner.
+
 ### Changed (breaking): a step takes the events of a filter at their source
 
 A step that names a stream which only filters takes the events of that stream's

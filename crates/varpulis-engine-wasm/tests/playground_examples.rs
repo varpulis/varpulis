@@ -49,6 +49,7 @@ fn losses(entry: &Value) -> Losses {
         times_unreadable: listed("times_unreadable"),
         late_events: listed("late_events"),
         sequence_steps_out_of_order: listed("sequence_steps_out_of_order"),
+        events_read_early: listed("events_read_early"),
         inputs_cut: listed("inputs_cut"),
     }
 }

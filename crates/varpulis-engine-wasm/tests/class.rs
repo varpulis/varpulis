@@ -377,6 +377,7 @@ fn every_counter_of_the_engine_comes_out_under_its_name() {
         &mut counters.times_unreadable,
         &mut counters.late_events,
         &mut counters.sequence_steps_out_of_order,
+        &mut counters.events_read_early,
         &mut counters.inputs_cut,
     ];
     for (counter, n) in each.into_iter().zip(1..) {

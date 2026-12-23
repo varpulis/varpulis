@@ -242,6 +242,7 @@ mod tests {
             latest_event_time: None,
             latest_event_time_by_type: Default::default(),
             made_type_clocks: Default::default(),
+            waiting: None,
         };
 
         let data = serialize(&cp, CheckpointFormat::Json).unwrap();
@@ -273,6 +274,7 @@ mod tests {
             latest_event_time: None,
             latest_event_time_by_type: Default::default(),
             made_type_clocks: Default::default(),
+            waiting: None,
         };
 
         let data = serialize(&cp, CheckpointFormat::MessagePack).unwrap();
@@ -319,6 +321,7 @@ mod tests {
             latest_event_time: None,
             latest_event_time_by_type: Default::default(),
             made_type_clocks: Default::default(),
+            waiting: None,
         };
 
         let json_data = serialize(&cp, CheckpointFormat::Json).unwrap();

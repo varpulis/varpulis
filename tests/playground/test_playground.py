@@ -48,6 +48,7 @@ LOSSES = [
     "times_unreadable",
     "late_events",
     "sequence_steps_out_of_order",
+    "events_read_early",
     "inputs_cut",
 ]
 

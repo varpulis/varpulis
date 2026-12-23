@@ -65,18 +65,6 @@ fn shown(e: &Event) -> String {
 /// time of the event that closes it on the clock.
 const LATE: i64 = 1_000;
 
-/// `input` in time order with a tick every 5 seconds, and one at [`LATE`].
-fn with_ticks(mut input: Vec<Event>) -> Vec<Event> {
-    let ticks = (0..40).map(|tick| 5 * tick).chain([LATE]);
-    input.extend(ticks.map(|secs| {
-        Event::new("T")
-            .with_timestamp(at(secs))
-            .with_field("v", 1i64)
-    }));
-    input.sort_by_key(|e| e.timestamp);
-    input
-}
-
 /// What `src` gives over `input` then the end of the input, and over
 /// `input` then one event at [`LATE`], dated before it: in order, one
 /// event at a time and in one batch.
@@ -322,12 +310,12 @@ stream {name} = Both
     )
 }
 
-/// The batch of 0 to 10 s, held open, completes a match with the sale read
-/// at 35 s, when a session ends too. The match comes from the close due at
-/// 10 s: it comes before what the close due at 35 s gives, whatever the
-/// names of the two streams.
+/// The batch of 0 to 10 s, held open, then the sale at 35 s make a match,
+/// when a session ends too. The match comes as the sale is read: it comes
+/// before what the close due at 35 s gives, whatever the names of the two
+/// streams.
 #[test]
-fn a_result_dated_later_than_its_close_comes_before_what_closes_at_its_time() {
+fn what_an_event_completes_comes_before_what_closes_at_its_time() {
     for s in ["B1", "S"] {
         let src = [
             TYPES,
@@ -359,10 +347,10 @@ fn a_result_dated_later_than_its_close_comes_before_what_closes_at_its_time() {
     }
 }
 
-/// The batch completes two matches at once, both dated at the sales they
-/// hold, after it: they run through the streams below breadth first.
+/// The batch completes two matches at once: they run through the streams
+/// below breadth first.
 #[test]
-fn two_matches_of_one_read_go_breadth_first_whatever_their_time() {
+fn two_matches_of_one_read_go_breadth_first() {
     let src = [
         TYPES,
         &held_batch("T"),
@@ -372,17 +360,17 @@ fn two_matches_of_one_read_go_breadth_first_whatever_their_time() {
         &pair("P", "X", "Y"),
     ]
     .concat();
-    let input = [sale("a", 0), sale("c", 35), sale("d", 35)];
+    let input = [sale("a", 0), sale("c", 5), sale("d", 5)];
     let wanted = [
         r#"T@9999ms g="a" n=1"#,
-        r#"M@35000ms g="c" n=1"#,
-        r#"M@35000ms g="d" n=1"#,
-        r#"X@35000ms g="c" n=1"#,
-        r#"X@35000ms g="d" n=1"#,
-        r#"Y@35000ms g="c" n=1"#,
-        r#"Y@35000ms g="d" n=1"#,
-        r#"P@35000ms x="c" y="c""#,
-        r#"P@35000ms x="d" y="c""#,
+        r#"M@9999ms g="c" n=1"#,
+        r#"M@9999ms g="d" n=1"#,
+        r#"X@9999ms g="c" n=1"#,
+        r#"X@9999ms g="d" n=1"#,
+        r#"Y@9999ms g="c" n=1"#,
+        r#"Y@9999ms g="d" n=1"#,
+        r#"P@9999ms x="c" y="c""#,
+        r#"P@9999ms x="d" y="c""#,
     ];
     check(&src, &input, &wanted);
 }
@@ -508,28 +496,11 @@ impl Rng {
 /// and one to three sequences over any of them, under names drawn at random:
 /// every length is a multiple of 10 seconds, so most of what it gives falls
 /// at one instant with something else. Some of the windows wait for late
-/// events, so the end closes several of their batches at once. A batch of
-/// `Ticks1` is due every 5 seconds, one of `Ticks2` a nanosecond before, as
-/// what a window over a window gives, and one of `Ticks3` a nanosecond before
-/// that: on the clock, each close is of one instant.
+/// events, so the end closes several of their batches at once.
 fn generated(rng: &mut Rng) -> String {
     let mut names: Vec<String> = ('C'..='R').map(|c| format!("S{c}")).collect();
     let mut name = |rng: &mut Rng| names.swap_remove(rng.below(names.len()));
     let mut src = TYPES.to_string();
-    for (stream, over) in [
-        ("Ticks1", "merge(A, T)\n    .watermark(out_of_order: 500s)"),
-        ("Ticks2", "Ticks1"),
-        ("Ticks3", "Ticks2"),
-    ] {
-        src += &format!(
-            "stream {stream} = {over}
-    .window(5s)
-    .aggregate(n: count())
-    .emit(n: n)
-
-"
-        );
-    }
     let mut streams: Vec<String> = Vec::new();
     let keyed = |rng: &mut Rng| match rng.below(3) {
         0 => "",
@@ -615,7 +586,6 @@ fn the_end_gives_the_results_of_one_instant_in_the_order_of_the_clock() {
         // sales make.
         input.insert(0, quiet(0));
         input.push(quiet(LATE / 2));
-        let input = with_ticks(input);
         let [ended, clocked] = ended_and_on_the_clock(&src, &input);
         let shown_input: Vec<String> = input.iter().map(shown).collect();
         for (path, got) in ended.iter().chain(&clocked).enumerate() {
@@ -628,7 +598,6 @@ fn the_end_gives_the_results_of_one_instant_in_the_order_of_the_clock() {
         waits += src.matches("NOT N").count();
         let instants: Vec<&str> = ended[0]
             .iter()
-            .filter(|r| !r.starts_with("Ticks"))
             .filter_map(|r| r.split(['@', ' ']).nth(1))
             .collect();
         tied += instants.windows(2).filter(|two| two[0] == two[1]).count();
