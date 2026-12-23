@@ -293,8 +293,8 @@ the last digit. No float holds the exact result of most logarithms,
 exponentials, sines, cosines, tangents and powers: the engine computes them
 itself, within one unit in the last place, where a machine's own library
 would round the last digit its own way. `x ** 2` is `x * x`. `min` and `max`,
-of two values, of a list or of a window, put -0.0 below 0.0:
-`min(0.0, -0.0)` is -0.0, and `max(-0.0, 0.0)` is 0.0.
+of two values, of a list, of a window or of the events of a step, put -0.0
+below 0.0: `min(0.0, -0.0)` is -0.0, and `max(-0.0, 0.0)` is 0.0.
 
 ### Type Functions (Implemented)
 
