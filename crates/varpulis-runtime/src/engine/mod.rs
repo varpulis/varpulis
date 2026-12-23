@@ -15,6 +15,8 @@ mod given_names_tests;
 pub mod graph;
 #[cfg(test)]
 mod idle_writings_tests;
+#[cfg(test)]
+mod live_order_tests;
 mod output;
 mod pattern_analyzer;
 mod pipeline;
@@ -45,7 +47,7 @@ use tracing::{info, warn};
 pub use types::NamedPattern;
 pub use types::{
     AggregatorState, EngineConfig, EngineMetrics, LossCounters, PartitionedAggregatorState,
-    SinkBinding, SourceBinding, UserFunction,
+    SinkBinding, SourceBinding, UserFunction, Waiting,
 };
 // Re-export internal types for use within the engine module
 use types::{RuntimeOp, RuntimeSource, StreamDefinition, WindowType};
@@ -1174,6 +1176,14 @@ impl Engine {
     /// absences complete at one deadline.
     pub fn set_event_budget(&mut self, budget: EvalBudget) {
         self.event_budget = budget;
+    }
+
+    /// The streams that have events to read, in the order they read: an
+    /// event waits while a stream above can still give something before it.
+    /// Empty when nothing waits.
+    pub fn waiting(&self) -> Vec<Waiting> {
+        let turns = self.turns.iter();
+        turns.flat_map(|turns| self.waiting_in(turns)).collect()
     }
 
     /// How many events at most wait for a stream to read them

@@ -83,7 +83,9 @@ pub use varpulis_runtime::engine::trace::TraceEntry;
 use varpulis_runtime::engine::Output;
 use varpulis_runtime::event_file::{other_event_type, NO_EVENT_TYPE_ERROR};
 use varpulis_runtime::Engine;
-pub use varpulis_runtime::{EngineError, EvalBudget, LossCounters, SinkBinding, SourceBinding};
+pub use varpulis_runtime::{
+    EngineError, EvalBudget, LossCounters, SinkBinding, SourceBinding, Waiting,
+};
 
 /// What can go wrong between a VPL string and an emit.
 #[derive(Debug, thiserror::Error)]
@@ -561,6 +563,40 @@ impl Program {
     /// applies to each partition. Runs already open are kept.
     pub fn set_max_runs(&mut self, max: usize) {
         self.engine.set_max_runs(max);
+    }
+
+    /// The streams that have events to read, in the order they read them:
+    /// for each, how many wait, since what time, and the type whose next
+    /// events let it read on. Empty when nothing waits.
+    ///
+    /// A stream reads what it is given in time order. Where it reads the
+    /// results of a window or of an absence, and events of another type, an
+    /// event waits until no result can still come before it: until the clock
+    /// of the types that window or absence goes by has passed its end. A
+    /// type that sends nothing more holds them for good, but for the idle
+    /// grace ([`Program::set_idle_grace`]) and for the number that may wait
+    /// ([`Program::set_max_waiting`]). A host publishes these figures as it
+    /// does [`Program::losses`]: an alert that waits has not been raised.
+    pub fn waiting(&self) -> Vec<Waiting> {
+        self.engine.waiting()
+    }
+
+    /// How many events at most wait for a stream to read them, 10,000 unless
+    /// [`Program::set_max_waiting`] changed it.
+    pub fn max_waiting(&self) -> usize {
+        self.engine.max_waiting()
+    }
+
+    /// Change [`Program::max_waiting`]. A stream that has more events to read
+    /// stops waiting: it reads them all, then each as it comes, until the
+    /// type it waited for sends again. What it reads so counts in
+    /// [`LossCounters::events_read_early`], and a line in the log names the
+    /// stream and the type as it stops. With 0, no event waits.
+    ///
+    /// Each event that waits is kept in memory, once for all the streams that
+    /// have yet to read it, and in the program's snapshots.
+    pub fn set_max_waiting(&mut self, max: usize) {
+        self.engine.set_max_waiting(max);
     }
 
     /// Feed one event and return everything it caused to be emitted.

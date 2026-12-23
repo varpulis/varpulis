@@ -449,6 +449,22 @@ impl LossCounters {
     }
 }
 
+/// What a stream has yet to read ([`crate::Engine::waiting`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Waiting {
+    /// The stream.
+    pub stream: String,
+    /// How many events and results wait for it to read them.
+    pub events: usize,
+    /// The time of the earliest of them.
+    pub since: DateTime<Utc>,
+    /// The type whose next events let it read on: of the types that what is
+    /// due first goes by, the one whose clock is furthest behind, or one
+    /// that has not been read yet.
+    pub awaits: Option<String>,
+}
+
 /// Source connector binding from .from() declarations
 #[derive(Debug, Clone)]
 pub struct SourceBinding {
@@ -1538,7 +1554,7 @@ mod loss_counters_tests {
         let since = counters.zip_with(base, u64::saturating_sub);
         assert_eq!(
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 4, 7, 8, 9, 10, 11, 0, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 4, 7, 8, 9, 10, 11, 0, 13, 14, 15, 16]
         );
     }
 }
