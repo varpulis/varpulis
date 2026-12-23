@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use chrono::{DateTime, Duration, Utc};
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use varpulis_core::ast::{ConfigValue, Expr, SasePatternExpr};
@@ -15,8 +16,9 @@ use crate::event::SharedEvent;
 use crate::join::JoinBuffer;
 use crate::sase::SaseEngine;
 use crate::window::{
-    CountWindow, PartitionedSessionWindow, PartitionedSlidingWindow, PartitionedTumblingWindow,
-    SessionWindow, SlidingCountWindow, SlidingWindow, TumblingWindow,
+    CountWindow, EventTimeWindow, PartitionedSessionWindow, PartitionedSlidingWindow,
+    PartitionedTumblingWindow, SessionWindow, SlidingCountWindow, SlidingWindow, TumblingWindow,
+    WindowEnd,
 };
 
 // =============================================================================
@@ -1052,6 +1054,77 @@ pub enum WindowType {
     PartitionedSliding(PartitionedSlidingWindow),
     Session(SessionWindow),
     PartitionedSession(PartitionedSessionWindow),
+}
+
+/// What the clocks do to a window. They do nothing to a count window.
+impl WindowType {
+    /// The span of event time a time window covers: its size, or a session
+    /// window's gap; `None` for a count window. A tumbling or sliding window
+    /// still open holds no event more than its size before its stream's
+    /// clock.
+    pub(super) fn span(&self) -> Option<Duration> {
+        match self {
+            Self::Tumbling(w) => Some(w.duration()),
+            Self::Sliding(w) => Some(w.window_size()),
+            Self::Session(w) => Some(w.gap()),
+            Self::PartitionedTumbling(w) => Some(w.duration()),
+            Self::PartitionedSliding(w) => Some(w.window_size()),
+            Self::PartitionedSession(w) => Some(w.gap()),
+            Self::Count(_) | Self::SlidingCount(_) => None,
+        }
+    }
+
+    /// The clock at which a close takes something from it: its next window's
+    /// end while it holds an event, or, per key, the next key's.
+    pub(super) fn next_close(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Tumbling(w) => w.next_close(),
+            Self::Sliding(w) => w.next_close(),
+            Self::Session(w) => w.next_close(),
+            Self::PartitionedTumbling(w) => w.next_close(),
+            Self::PartitionedSliding(w) => w.next_close(),
+            Self::PartitionedSession(w) => w.next_close(),
+            Self::Count(_) | Self::SlidingCount(_) => None,
+        }
+    }
+
+    /// Take the earliest of what event time `wm` has closed, `most` windows at
+    /// most, onto `closes`: one entry per window and partition, each with
+    /// where the window ends, the earliest first and by key at one end. The
+    /// clock the window was last closed at moves to `wm`, but for a session
+    /// window per key in a `pass`, which takes it once the event is read
+    /// (`Engine::move_session_clocks`).
+    pub(super) fn close_onto(
+        &mut self,
+        wm: DateTime<Utc>,
+        pass: bool,
+        closes: &mut Vec<(WindowEnd, Vec<SharedEvent>)>,
+        most: usize,
+    ) {
+        match self {
+            Self::Tumbling(w) => w.close_onto(wm, closes, most),
+            Self::Sliding(w) => w.close_onto(wm, closes, most),
+            Self::Session(w) => w.close_onto(wm, closes, most),
+            Self::PartitionedTumbling(w) => w.close_onto(wm, closes, most),
+            Self::PartitionedSliding(w) => w.close_onto(wm, closes, most),
+            Self::PartitionedSession(w) if pass => w.take_closed_onto(wm, closes, most),
+            Self::PartitionedSession(w) => w.close_onto(wm, closes, most),
+            Self::Count(_) | Self::SlidingCount(_) => {}
+        }
+    }
+
+    /// [`Self::close_onto`] of no window: the clock moves to `wm`.
+    pub(super) fn move_clock(&mut self, wm: DateTime<Utc>) {
+        match self {
+            Self::Tumbling(w) => w.move_clock(wm),
+            Self::Sliding(w) => w.move_clock(wm),
+            Self::Session(w) => w.move_clock(wm),
+            Self::PartitionedTumbling(w) => w.move_clock(wm),
+            Self::PartitionedSliding(w) => w.move_clock(wm),
+            Self::PartitionedSession(w) => w.move_clock(wm),
+            Self::Count(_) | Self::SlidingCount(_) => {}
+        }
+    }
 }
 
 /// Where one `.emit()` item's value comes from.

@@ -96,7 +96,6 @@ use chrono::{DateTime, Duration, Utc};
 
 use super::super::types::{RuntimeOp, StreamDefinition, WindowType};
 use super::{before, Engine};
-use crate::window::EventTimeWindow;
 
 /// What an event can make due, and which passes a batch may leave out,
 /// worked out once for the streams, what their clocks wait for and which
@@ -334,11 +333,8 @@ impl Engine {
             let Some((wm, _)) = self.close_times::<false>(closer) else {
                 continue;
             };
-            let window = self
-                .streams
-                .get_mut(&closer.stream)
-                .and_then(first_time_window_mut);
-            if let Some(RuntimeOp::Window(WindowType::PartitionedSession(window))) = window {
+            let stream = self.streams.get_mut(&closer.stream);
+            if let Some((_, window)) = stream.and_then(first_time_window_mut) {
                 window.move_clock(wm);
             }
         }
@@ -415,7 +411,7 @@ impl Engine {
             };
             // The least span of what this stream closes: none, and what it
             // opens could close at once.
-            let window = first_time_window(stream).and_then(Self::time_span);
+            let window = first_time_window(stream).and_then(|(_, window)| window.span());
             let within = (closer.absences.then(|| shortest_within(stream))).flatten();
             let least = |a: Option<Duration>, b: Duration| Some(a.map_or(b, |a| a.min(b)));
             if let Some(within) = within {
@@ -447,81 +443,56 @@ impl Engine {
 pub(super) fn keyed_sessions(stream: &StreamDefinition) -> bool {
     matches!(
         first_time_window(stream),
-        Some(RuntimeOp::Window(WindowType::PartitionedSession(_)))
+        Some((_, WindowType::PartitionedSession(_)))
     )
 }
 
 /// The first time window of `stream`, the one a close takes from
-/// (`Engine::collect_clock_closes`).
-pub(super) fn first_time_window(stream: &StreamDefinition) -> Option<&RuntimeOp> {
-    stream
-        .operations
-        .iter()
-        .find(|op| Engine::is_time_window(op))
+/// (`Engine::collect_clock_closes`), and its place among the ops.
+pub(super) fn first_time_window(stream: &StreamDefinition) -> Option<(usize, &WindowType)> {
+    let mut ops = stream.operations.iter().enumerate();
+    ops.find_map(|(idx, op)| match op {
+        RuntimeOp::Window(window) if window.span().is_some() => Some((idx, window)),
+        _ => None,
+    })
+}
+
+/// [`first_time_window`], to change.
+pub(super) fn first_time_window_mut(
+    stream: &mut StreamDefinition,
+) -> Option<(usize, &mut WindowType)> {
+    let mut ops = stream.operations.iter_mut().enumerate();
+    ops.find_map(|(idx, op)| match op {
+        RuntimeOp::Window(window) if window.span().is_some() => Some((idx, window)),
+        _ => None,
+    })
 }
 
 /// What a close of `stream` at `wm` that takes nothing does in a pass: the
 /// clock its first time window was last closed at moves to `wm`, but for a
 /// session window per key ([`Engine::move_session_clocks`]).
 pub(super) fn move_window_clock(stream: &mut StreamDefinition, wm: DateTime<Utc>) {
-    for op in &mut stream.operations {
-        let RuntimeOp::Window(window) = op else {
-            continue;
-        };
-        match window {
-            WindowType::Tumbling(w) => w.move_clock(wm),
-            WindowType::Sliding(w) => w.move_clock(wm),
-            WindowType::Session(w) => w.move_clock(wm),
-            WindowType::PartitionedTumbling(w) => w.move_clock(wm),
-            WindowType::PartitionedSliding(w) => w.move_clock(wm),
-            WindowType::PartitionedSession(_) => {}
-            WindowType::Count(_) | WindowType::SlidingCount(_) => continue,
-        }
-        return;
+    match first_time_window_mut(stream) {
+        None | Some((_, WindowType::PartitionedSession(_))) => {}
+        Some((_, window)) => window.move_clock(wm),
     }
 }
 
-/// [`first_time_window`], to change.
-fn first_time_window_mut(stream: &mut StreamDefinition) -> Option<&mut RuntimeOp> {
-    stream
-        .operations
-        .iter_mut()
-        .find(|op| Engine::is_time_window(op))
+/// The clock at which a close takes something from the first time window of
+/// `stream` ([`WindowType::next_close`]).
+#[inline]
+pub(super) fn window_due(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
+    first_time_window(stream)?.1.next_close()
 }
 
 /// The earliest time a close takes something from `stream`: its first time
 /// window's next close, and its pattern's earliest deadline when time
 /// completes it (`absences`).
 pub(super) fn next_close(stream: &StreamDefinition, absences: bool) -> Option<DateTime<Utc>> {
-    let window = match first_time_window(stream) {
-        Some(RuntimeOp::Window(window)) => match window {
-            WindowType::Tumbling(w) => held(w),
-            WindowType::Sliding(w) => held(w),
-            WindowType::Session(w) => held(w),
-            WindowType::PartitionedTumbling(w) => w.next_close(),
-            WindowType::PartitionedSliding(w) => w.next_close(),
-            WindowType::PartitionedSession(w) => w.next_close(),
-            WindowType::Count(_) | WindowType::SlidingCount(_) => None,
-        },
-        _ => None,
-    };
     let deadline = absences
         .then(|| stream.sase_engine.as_ref()?.earliest_deadline())
         .flatten();
-    match (window, deadline) {
-        (Some(window), Some(deadline)) => Some(window.min(deadline)),
-        (window, deadline) => window.or(deadline),
-    }
-}
-
-/// When a close takes a window from `window`: when it is due while it holds
-/// an event; never while it holds none.
-pub(super) fn held(window: &impl EventTimeWindow) -> Option<DateTime<Utc>> {
-    if window.is_empty() {
-        None
-    } else {
-        window.wake_at()
-    }
+    window_due(stream).into_iter().chain(deadline).min()
 }
 
 /// The shortest `within` of a stream's pattern: no run's deadline is

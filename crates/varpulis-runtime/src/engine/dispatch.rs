@@ -578,15 +578,14 @@ impl Upstream {
 /// how far behind its clock they are: those a count window or a session
 /// window lets go on, without an `.aggregate()`.
 fn gives_undated(stream: &StreamDefinition) -> bool {
-    let session = |op: &RuntimeOp| {
-        matches!(
-            op,
-            RuntimeOp::Window(WindowType::Session(_) | WindowType::PartitionedSession(_))
-        )
-    };
-    gate::count_window_goes_on(stream)
-        || (gate::first_time_window(stream).is_some_and(session)
-            && Engine::window_span(stream).is_some())
+    let session = matches!(
+        gate::first_time_window(stream),
+        Some((
+            _,
+            WindowType::Session(_) | WindowType::PartitionedSession(_)
+        ))
+    );
+    gate::count_window_goes_on(stream) || (session && Engine::window_span(stream).is_some())
 }
 
 /// The streams and what each reads, for [`Upstream`].
@@ -1503,7 +1502,7 @@ impl Engine {
             .filter_map(|name| {
                 let stream = self.streams.get(name)?;
                 let absences = Self::completes_on_time(stream);
-                let windows = stream.operations.iter().any(Self::is_time_window);
+                let windows = gate::first_time_window(stream).is_some();
                 (absences || windows).then_some((
                     name,
                     absences,
@@ -1698,11 +1697,6 @@ impl Engine {
         })
     }
 
-    /// Whether an op holds events for a span of event time.
-    fn is_time_window(op: &RuntimeOp) -> bool {
-        Self::time_span(op).is_some()
-    }
-
     /// How far before its stream's clock a stream may still date what it
     /// gives, past its `.watermark()`: the span of its time window when the
     /// window's events go on without an `.aggregate()`, and nothing
@@ -1710,7 +1704,7 @@ impl Engine {
     ///
     /// - A tumbling or sliding window whose events go on without an
     ///   `.aggregate()` gives each event at its own time, up to the window's
-    ///   size before the clock that closes it ([`Self::time_span`]).
+    ///   size before the clock that closes it ([`WindowType::span`]).
     /// - A session window whose events go on gives each event at its own
     ///   time when its session closes, and nothing bounds how far before
     ///   the clock that is: events out of order that join a session take
@@ -1746,37 +1740,14 @@ impl Engine {
         if stream.join_buffer.is_some() {
             return None;
         }
-        let (idx, span) = stream
-            .operations
-            .iter()
-            .enumerate()
-            .find_map(|(idx, op)| Some((idx, Self::time_span(op)?)))?;
+        let (idx, window) = gate::first_time_window(stream)?;
         let aggregated = stream.operations[idx + 1..].iter().any(|op| {
             matches!(
                 op,
                 RuntimeOp::Aggregate(_) | RuntimeOp::PartitionedAggregate(_)
             )
         });
-        (!aggregated).then_some(span)
-    }
-
-    /// The span of event time a time window covers: its size, or a session
-    /// window's gap; `None` for a count window. A tumbling or sliding window
-    /// still open holds no event more than its size before its stream's
-    /// clock.
-    fn time_span(op: &RuntimeOp) -> Option<Duration> {
-        let RuntimeOp::Window(window) = op else {
-            return None;
-        };
-        match window {
-            WindowType::Tumbling(w) => Some(w.duration()),
-            WindowType::Sliding(w) => Some(w.window_size()),
-            WindowType::Session(w) => Some(w.gap()),
-            WindowType::PartitionedTumbling(w) => Some(w.duration()),
-            WindowType::PartitionedSliding(w) => Some(w.window_size()),
-            WindowType::PartitionedSession(w) => Some(w.gap()),
-            WindowType::Count(_) | WindowType::SlidingCount(_) => None,
-        }
+        window.span().filter(|_| !aggregated)
     }
 
     /// A pass with no input event ([`Self::close_passed`]), and what it
@@ -2222,38 +2193,17 @@ impl Engine {
 
     /// Take from a stream's first time window the earliest of what event
     /// time `wm` has closed, [`CLOSES_AT_ONCE`] at most, onto `closes`, which
-    /// is empty: one emission per window and partition, each with where the
-    /// window ends, the earliest first and by key at one end. The index of
-    /// the window op, when it closed one. The clock the window was last
-    /// closed at moves to `wm`, but for a session window per key in a `pass`,
-    /// which takes it once the event is read
-    /// ([`Self::move_session_clocks`]).
+    /// is empty ([`WindowType::close_onto`]). The index of the window op, when
+    /// it closed one.
     fn collect_clock_closes(
         stream: &mut StreamDefinition,
         wm: DateTime<Utc>,
         pass: bool,
         closes: &mut Vec<DatedEvents>,
     ) -> Option<usize> {
-        const MOST: usize = CLOSES_AT_ONCE;
-        for (idx, op) in stream.operations.iter_mut().enumerate() {
-            match op {
-                RuntimeOp::Window(window) => match window {
-                    WindowType::Tumbling(w) => w.close_onto(wm, closes, MOST),
-                    WindowType::Sliding(w) => w.close_onto(wm, closes, MOST),
-                    WindowType::Session(w) => w.close_onto(wm, closes, MOST),
-                    WindowType::PartitionedTumbling(w) => w.close_onto(wm, closes, MOST),
-                    WindowType::PartitionedSliding(w) => w.close_onto(wm, closes, MOST),
-                    WindowType::PartitionedSession(w) if pass => {
-                        w.take_closed_onto(wm, closes, MOST);
-                    }
-                    WindowType::PartitionedSession(w) => w.close_onto(wm, closes, MOST),
-                    WindowType::Count(_) | WindowType::SlidingCount(_) => continue,
-                },
-                _ => continue,
-            }
-            return (!closes.is_empty()).then_some(idx);
-        }
-        None
+        let (idx, window) = gate::first_time_window_mut(stream)?;
+        window.close_onto(wm, pass, closes, CLOSES_AT_ONCE);
+        (!closes.is_empty()).then_some(idx)
     }
 
     /// Route one event to the streams that read its type, except those it

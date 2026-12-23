@@ -95,8 +95,8 @@ use std::cmp::Ordering;
 use chrono::{DateTime, Duration, Utc};
 use varpulis_core::time_range;
 
-use super::super::types::{RuntimeOp, StreamDefinition, WindowType};
-use super::gate::{first_time_window, held, move_window_clock, next_close};
+use super::super::types::{StreamDefinition, WindowType};
+use super::gate::{first_time_window, move_window_clock, next_close, window_due};
 use super::{before, Ahead, CloseTimes, Engine, WindowCloser};
 use crate::event::SharedEvent;
 
@@ -563,16 +563,10 @@ pub(super) fn opens_after(stream: &StreamDefinition, absences: bool) -> Duration
             .unwrap_or(Duration::MAX)
     };
     match first_time_window(stream) {
-        Some(RuntimeOp::Window(window)) => match window {
-            WindowType::Tumbling(w) => w.duration(),
-            WindowType::PartitionedTumbling(w) => w.duration(),
-            WindowType::Session(w) => session(w.gap()),
-            WindowType::PartitionedSession(w) => session(w.gap()),
-            WindowType::Sliding(_)
-            | WindowType::PartitionedSliding(_)
-            | WindowType::Count(_)
-            | WindowType::SlidingCount(_) => Duration::zero(),
-        },
+        Some((_, WindowType::Tumbling(w))) => w.duration(),
+        Some((_, WindowType::PartitionedTumbling(w))) => w.duration(),
+        Some((_, WindowType::Session(w))) => session(w.gap()),
+        Some((_, WindowType::PartitionedSession(w))) => session(w.gap()),
         _ => Duration::zero(),
     }
 }
@@ -588,28 +582,6 @@ fn pattern_due(
 ) -> Option<DateTime<Utc>> {
     let absences = absences_at.and_then(|at| absence_due(stream, at));
     windows.into_iter().chain(absences).min()
-}
-
-/// The clock at which a close takes something from the first time window of
-/// `stream`: its next window's end while it holds an event, or, per key,
-/// the next key's ([`crate::window::Partitioned::next_close`]).
-#[inline]
-fn window_due(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
-    for op in &stream.operations {
-        let RuntimeOp::Window(window) = op else {
-            continue;
-        };
-        return match window {
-            WindowType::Tumbling(w) => held(w),
-            WindowType::Sliding(w) => held(w),
-            WindowType::Session(w) => held(w),
-            WindowType::PartitionedTumbling(w) => w.next_close(),
-            WindowType::PartitionedSliding(w) => w.next_close(),
-            WindowType::PartitionedSession(w) => w.next_close(),
-            WindowType::Count(_) | WindowType::SlidingCount(_) => continue,
-        };
-    }
-    None
 }
 
 /// The clock at which a close completes something in the pattern of

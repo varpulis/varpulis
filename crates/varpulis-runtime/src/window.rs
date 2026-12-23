@@ -204,10 +204,18 @@ pub trait EventTimeWindow: std::fmt::Debug {
     /// ([`varpulis_core::time_range`]): past the latest time they hold, it
     /// is that time. `None` when the window holds no event.
     fn last_instant(&self) -> Option<DateTime<Utc>> {
+        self.next_close().map(time_range::just_before)
+    }
+
+    /// The clock at which a close takes a window: when it is due
+    /// ([`Self::wake_at`]) while it holds an event, never while it holds
+    /// none.
+    fn next_close(&self) -> Option<DateTime<Utc>> {
         if self.is_empty() {
-            return None;
+            None
+        } else {
+            self.wake_at()
         }
-        Some(time_range::just_before(self.wake_at()?))
     }
 
     /// [`Self::close_next`], with where the window it closes ends, which
