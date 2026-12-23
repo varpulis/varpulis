@@ -1046,10 +1046,11 @@ impl Engine {
             }
         }
         // How many types each stream reads that can come from outside: all
-        // but the names of streams.
+        // but the names of streams that no `event` declares.
+        let outside = |ty: &String| !self.streams.contains_key(ty) || self.declared.contains(ty);
         let mut inputs: Vec<usize> = vec![0; order.len()];
         let routes = self.router.all_routes().iter();
-        for (_, readers) in routes.filter(|(ty, _)| !self.streams.contains_key(ty.as_str())) {
+        for (_, readers) in routes.filter(|(ty, _)| outside(ty)) {
             for reader in readers.iter().filter_map(|name| place.get(name.as_str())) {
                 inputs[*reader] += 1;
             }

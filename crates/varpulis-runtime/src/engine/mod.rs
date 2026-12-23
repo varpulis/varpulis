@@ -216,6 +216,9 @@ pub struct Engine {
     pub(super) turns: Option<Box<dispatch::Turns>>,
     /// How many items at most wait for a stream ([`Self::set_max_waiting`]).
     pub(super) max_waiting: usize,
+    /// The types that an `event` declares: one that is the name of a stream
+    /// comes from outside too.
+    pub(super) declared: rustc_hash::FxHashSet<String>,
     /// What an event can make due itself, and which passes a batch may leave
     /// out (`dispatch::GateShape`): worked out with `window_close_order`, and
     /// forgotten with it and once a type is first read.
@@ -298,6 +301,7 @@ impl Engine {
             moved: dispatch::Moved::default(),
             turns: None,
             max_waiting: DEFAULT_MAX_WAITING,
+            declared: rustc_hash::FxHashSet::default(),
             made_unclocked: rustc_hash::FxHashSet::default(),
             window_out_of_order: FxHashMap::default(),
             late_data_configs: FxHashMap::default(),
@@ -741,6 +745,7 @@ impl Engine {
                         name,
                         fields.len()
                     );
+                    self.declared.insert(name.clone());
                 }
                 Stmt::Config { name, items } => {
                     let mut values = std::collections::HashMap::new();

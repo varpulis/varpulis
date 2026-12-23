@@ -1338,6 +1338,33 @@ stream Next = merge(Alert, Door)
     }
 }
 
+/// Events that come from outside under the name of a stream are read in time
+/// order among what the stream gives, where an `event` declares that name, and
+/// as they come where none does.
+#[test]
+fn a_stream_s_name_that_an_event_declares_comes_from_outside_too() {
+    let vpl = "
+stream Quiet = Login
+    .partition_by(k)
+    .window(session: 5s)
+    .aggregate(k: last(k), v: count())
+    .emit(k: k, v: v)
+
+stream Next = Quiet as a
+    -> Quiet as b
+    .within(10s)
+    .emit(k: a.k, v: b.v)
+";
+    let events = "
+        3 Login k=x
+        9 Quiet k=x v=7
+        39 Login k=x";
+    let event = |name| format!("event {name}:\n    k: str\n    v: int\n\n");
+    let declared = event("Login") + &event("Quiet") + vpl;
+    assert_eq!(given(&declared, events, &["Next"]), ["Next@9 k=x v=7"]);
+    assert!(given(vpl, events, &["Next"]).is_empty());
+}
+
 /// What a window gives finds the clocks no further than its own time, however
 /// far the event that closes it has moved them: the run that waits for it is
 /// not over.

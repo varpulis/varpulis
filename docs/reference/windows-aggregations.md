@@ -327,6 +327,9 @@ waited since 9:01:04: the alert comes at 9:01:30, dated 9:01:04.
   comes behind others that wait is read before them. One that comes behind what
   the stream has read is read as it comes. So are the events of a session window
   without an `.aggregate()`, since nothing bounds how far back they lie.
+- Where events also come from outside under the name of a stream, declare that
+  name with an `event`: they are then put in time order among what the stream
+  gives. Without it, they are read as they come.
 - What waits is read once the clocks that close the window or the absence have
   passed it: here, at the next failed login. Where a type can stay quiet, a live
   host sets an idle grace, and what waits for that type is read about a grace
