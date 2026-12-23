@@ -262,9 +262,11 @@ for the slowest clock of the input types feeding it, held back as the clock
 of a window below it is: by the `.watermark()` of each stream on the way,
 and by the length of a window whose events go on. A type not read yet holds
 them too, since its first event may still come stamped before a deadline. A
-type's clock is the latest time read of it across all keys: where keys lag
-differently, `.watermark(out_of_order: 30s)` holds each deadline 30 seconds
-longer. The idle grace releases a quiet type live, and a type not read yet
+type's clock is the latest time read of it across all keys. A run that an
+event behind that clock starts waits as much longer as the event came late
+([Absence](../language/operators.md#absence-not-b)), so a key whose events
+all lag alike loses none; where a key's events lag each by another time,
+`.watermark(out_of_order: 30s)` holds each deadline 30 seconds longer. The idle grace releases a quiet type live, and a type not read yet
 from the first event the program read. The end of the input releases the
 quiet types, and those not read yet, to the latest time read of the types
 feeding the pattern, or of the events and results the pattern reads, those

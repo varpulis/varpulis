@@ -435,8 +435,8 @@ A run that has not reached the absence yet does not go by that clock. In
 inside the `within` ([Timeout
 Handling](../guides/sase-patterns.md#timeout-handling)), though an `Ack` stamped
 past its deadline has been read. A C that comes then, stamped inside the
-`within`, starts the wait, and the alert follows at once: the clock of `Ack` has
-passed the deadline. The events are judged in the order they are read, so an
+`within`, starts the wait, and unless that C came behind another (below), the
+alert follows at once: the clock of `Ack` has passed the deadline. The events are judged in the order they are read, so an
 `Ack` read before that C does not cancel, though it is stamped after it and
 inside the `within`.
 
@@ -459,11 +459,32 @@ its open run counts against the maximum of
 which gives each key its own maximum, or leave that source out of the merge.
 
 A type's clock is the latest time read of that type, across all keys and
-partitions. Where one key's events lag behind another's, an `Ack` of the
-slow key stamped inside its `within` can arrive after the fast key's acks
-took the clock past its deadline, and it cancels nothing.
-`.watermark(out_of_order: 30s)` on the stream holds every deadline 30
-seconds longer, so a lag within that bound still cancels.
+partitions. Where one key's events lag behind another's, a run of the slow key
+waits as much longer as its events came late: the wait ends once the clock has
+passed the deadline by as much as an event of the run was behind the latest of
+its own type when it was read, the one furthest behind deciding. An `Order` read
+8 seconds behind another waits 8 seconds more, so an `Ack` of the same key,
+which lags as much, still cancels it:
+
+| Read, in this order | What it does |
+|---|---|
+| `Order` of site a, at 20 s | takes the clock of `Order` to 20 s |
+| `Order` of site b, at 12 s, `within 5s` | starts a wait, due at 17 s, 8 s behind |
+| `Ack` of site a, at 21 s | passes 17 s, and not 25 s |
+| `Ack` of site b, at 13 s | cancels the wait of site b |
+
+Which events cancel a run is judged by their own time against the deadline, and
+the alert is dated at the deadline: it comes after alerts of other keys with a
+later one. What a window, an absence or a timer gives comes behind nothing, and
+a run it starts waits no longer. An `Ack` that lags more than the events of its
+run did can still come after the wait has ended, and it cancels nothing.
+`.watermark(out_of_order: 30s)` on the stream holds every deadline 30 seconds
+longer, so a lag within that bound still cancels.
+
+One event stamped far ahead, from a machine whose clock is a day fast, takes the
+clock of its type with it: the others of that type then come a day behind, and
+the waits they start end a day later, or at the [maximum of open
+runs](../guides/sase-patterns.md#timeout-handling), until the type catches up.
 
 - On a live stream that goes silent after the trigger, the alert comes all
   the same where the host sets an idle grace (a Vejas detect unit does, 60

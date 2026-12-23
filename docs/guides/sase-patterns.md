@@ -899,10 +899,16 @@ a login stamped 10:25 has been read by then.
 - In `A -> B -> C`, a run that holds its A needs a B and a C: it ends once the
   clock of either has passed its deadline. One that waits for `B or C` ends once
   both clocks have, and so does one that holds one event of `B and C`.
-- A run is given up at an event the pattern itself reads past its deadline. An
-  event out of order in its own source, read after a later one of its type, may
-  still find it when a stream on the way kept that later one from the pattern.
-  How far behind events may come is what [`.watermark(out_of_order:
+- An event that comes behind another of its own type gives its run as much
+  longer as it came late: what else the run needs can lag as much, where one
+  key's events come behind another's. A login of a slow site, read eight minutes
+  behind the latest login, keeps its run for eight more minutes by the clock of
+  the uploads. Of the events a run holds, the one furthest behind decides.
+  Whether an event is inside the `within` is still judged by its own time.
+- A run is given up at an event the pattern itself reads past that. An event
+  that lags more than those its run holds, read after a later one of its type,
+  may still find it when a stream on the way kept that later one from the
+  pattern. How far behind events may come is what [`.watermark(out_of_order:
   ...)`](../reference/windows-aggregations.md#when-windows-close) declares.
 - A type not read yet has no clock, and ends no run. On a live stream, the idle
   grace moves the clock of a quiet type on with the wall clock, as for an
@@ -918,7 +924,9 @@ a login stamped 10:25 has been read by then.
   without an idle grace. Where a new run would go past it, room is made among
   the runs that wait for a step and whose deadline the latest time read of any
   type, less the pattern's `.watermark()`, has passed: an eighth of them go at
-  a time, the earliest deadlines first. With `partition by`, each key has a
+  a time, the earliest deadlines first. Before them go the waits of an absence,
+  or of a closure that ends the pattern, whose deadline the clock has passed and
+  that wait on for a slow key: each gives its match then. With `partition by`, each key has a
   maximum of its own, and the runs whose deadline that time has passed are at
   most as many over all the keys: past that, those with the earliest deadlines
   go.

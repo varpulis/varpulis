@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): what starts behind the clock waits as long as what starts in time
+
+A partial match that an event of a slow key opens, behind the latest of its type,
+waits as much longer as that event came late: it ends, or its absence completes,
+once the clock it waits for has passed its deadline by that much
+([Absence](docs/language/operators.md#absence-not-b), [Timeout
+Handling](docs/guides/sase-patterns.md#timeout-handling)). Where every event of a
+site comes ten minutes behind those of another, its sequences find their steps
+and its acknowledgements cancel its alerts, with no `.watermark()`. Which events
+join or cancel a partial match is still judged by their own time against the
+`within`. An input in time order gives the same results at the same calls.
+
+- The alert of an absence that started late comes later, dated at its deadline as
+  before: after the alerts of other keys whose deadline is later. A window below
+  waits for it.
+- One event stamped far ahead takes the clock of its type with it, and what the
+  type starts after it waits that much longer. At the maximum of open runs
+  (`Program::set_max_runs`), an absence whose deadline the clock has passed gives
+  its alert, the earliest first.
+- An event that lags more than the events before it in its partial match can
+  still find it given up: `.watermark(out_of_order: ...)` covers that lag.
+- In a pattern that ends with an absence, a partial match that waits for a step is
+  given up once the clock of that step has passed its deadline, as in any other.
+
 ### Changed (breaking): each stream reads what it is given in time order
 
 A stream that reads the results of a window or of an absence, and other events
