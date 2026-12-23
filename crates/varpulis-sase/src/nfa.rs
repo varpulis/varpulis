@@ -1529,6 +1529,35 @@ mod tests {
         assert_eq!(etype.as_deref(), Some("First"));
     }
 
+    /// A negated step ends the pattern when only negated steps follow it.
+    #[test]
+    fn a_negated_step_ends_the_pattern_when_only_such_steps_follow() {
+        let step = |event_type: &str| SasePattern::Event {
+            event_type: event_type.to_string(),
+            predicate: None,
+            alias: None,
+        };
+        let not = |event_type| SasePattern::Not(Box::new(step(event_type)));
+        for (steps, ends) in [
+            (vec![step("A"), not("B")], vec![true]),
+            (vec![step("A"), not("B"), not("C")], vec![true, true]),
+            (vec![step("A"), not("B"), step("C")], vec![false]),
+            (
+                vec![step("A"), not("B"), not("C"), step("D")],
+                vec![false, false],
+            ),
+            (
+                vec![step("A"), not("B"), step("C"), not("D")],
+                vec![false, true],
+            ),
+        ] {
+            let nfa = NfaCompiler::new().compile(&SasePattern::Seq(steps));
+            let negated = nfa.states.iter().filter_map(|s| s.negation_info.as_ref());
+            let found: Vec<bool> = negated.map(|info| info.ends_pattern).collect();
+            assert_eq!(found, ends);
+        }
+    }
+
     #[test]
     fn test_extract_alias_from_event() {
         let pattern = SasePattern::Event {

@@ -398,10 +398,12 @@ program:
 stream S = A -> all B as b -> C
     .within(1h)
     .longest()
-    .emit(field: b.v, last: last(b).v, n: count(b), listed: b[b.LEN - 1].v, past: _kleene_truncated)
+    .emit(field: b.v, last: last(b).v, n: count(b), listed: b[b.LEN - 1].v, past: _kleene_truncated, events: match_count, rate: match_rate)
 says: Kleene-bound Variables as Arrays: "after 25 Bs, `b.field` is the 25th's,
   `count(b)` is 20 and `b[b.LEN - 1].field` is the 20th's. The match then
-  carries `_kleene_truncated: 5`."
+  carries `_kleene_truncated: 5`. `match_count` is the number of events of the
+  match, which has the 25 Bs under `.longest()`, and `match_rate` is that number
+  per second of `match_duration_ms`." The A, 25 Bs and the C take 5 seconds.
 events:
 @0s A { }
 @1s B { v: 1 } x19
@@ -409,7 +411,7 @@ events:
 @3s B { v: 21 } x4
 @4s B { v: 25 }
 @5s C { }
-=> S { field: 25, last: 25, n: 20, listed: 20, past: 5 }
+=> S { field: 25, last: 25, n: 20, listed: 20, past: 5, events: 27, rate: 5.4 }
 end
 
 example: stream X = Start -> all Reading as b -> End

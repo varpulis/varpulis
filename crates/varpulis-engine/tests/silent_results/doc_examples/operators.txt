@@ -39,10 +39,11 @@ stream Session = Login as l
     -> Logout
     .within(30m)
     .longest()
-    .emit(user: l.user, steps: count(s), at: s.n, last: last(s).n, listed: s[s.LEN - 1].n, sum: sum(s.n), clicks: count(c), past: _kleene_truncated)
+    .emit(user: l.user, steps: count(s), at: s.n, last: last(s).n, listed: s[s.LEN - 1].n, sum: sum(s.n), clicks: count(c), past: _kleene_truncated, events: match_count)
 says: The Kleene event cap: "lists **at most 20 events per match**, each closure
   of a pattern its own twenty"; `b.x` and `last(b).x` read "the last B it took",
-  `count(b)`, `b[i]` and `sum(b.x)` "its first 20 Bs"; "The match carries
+  `match_count` "every event of the match, all its Bs among them", `count(b)`,
+  `b[i]` and `sum(b.x)` "its first 20 Bs"; "The match carries
   **`_kleene_truncated`**: how many events its closures took past their lists,
   added up. It is absent when there are none".
 events:
@@ -57,8 +58,8 @@ events:
 @12s Click { } x20
 @13s Logout { }
 expect:
-Session { user: "ann", steps: 20, at: 7, last: 7, listed: 1, sum: 20, clicks: 20, past: 4 }
-Session { user: "bob", steps: 20, at: 1, last: 1, listed: 1, sum: 20, clicks: 20 }
+Session { user: "ann", steps: 20, at: 7, last: 7, listed: 1, sum: 20, clicks: 20, past: 4, events: 46 }
+Session { user: "bob", steps: 20, at: 1, last: 1, listed: 1, sum: 20, clicks: 20, events: 42 }
 
 statement: an absence after a closure, under .each() and .longest()
 program:
