@@ -1497,6 +1497,8 @@ pub(super) struct Shapes<'p> {
     declared: Rc<Declared>,
     /// The source and the operators of each stream, by its name.
     streams: HashMap<&'p str, (&'p StreamSource, &'p [StreamOp])>,
+    /// What each stream reads, as a join takes it.
+    pub(super) reads: join::Reads,
     /// The named patterns, each with the key it partitions by.
     patterns: HashMap<&'p str, (&'p SasePatternExpr, Option<&'p str>)>,
     /// What the results of each stream hold, by its name.
@@ -1521,6 +1523,7 @@ impl<'p> Shapes<'p> {
         let mut shapes = Self {
             declared: Rc::clone(&v.declared),
             streams: HashMap::new(),
+            reads: join::Reads::of(program),
             patterns: HashMap::new(),
             results: HashMap::new(),
             emitted: HashMap::new(),
@@ -1672,11 +1675,7 @@ impl<'p> Shapes<'p> {
         clauses: &'p [JoinClause],
         ops: &'p [StreamOp],
     ) -> Rc<Shape<'p>> {
-        let is_pattern = |name: &str| self.patterns.contains_key(name);
-        let read_of = |name: &str| {
-            let (source, ops) = self.streams.get(name)?;
-            join::read_of(source, ops, &is_pattern)
-        };
+        let read_of = |name: &str| self.reads.get(name);
         // None where the `.on()` is refused (E016).
         let keys = join::keys(clauses, ops, &read_of).unwrap_or_default();
         let sides: Vec<Side<'p>> = clauses

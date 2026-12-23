@@ -728,6 +728,7 @@ impl Engine {
         let around = compilation::Around {
             program,
             carried_names: &carried_names,
+            reads: varpulis_core::validate::join::Reads::of(program),
             topics: declared,
             read_whole: sequence_analysis::read_whole(program),
         };

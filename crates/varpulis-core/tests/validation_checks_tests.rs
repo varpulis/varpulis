@@ -2985,6 +2985,26 @@ fn a_join_is_keyed_as_the_engine_reads_it_or_refused() {
                 .to_string(),
             "`Order` and `A` both read `Order` events",
         ),
+        // Through another stream with no operator: from the type, or from a
+        // stream with one.
+        (
+            "stream A = Order\nstream B = A\nstream J = join(A, B)\n    .on(A.id == B.id)\n    \
+             .window(1m)\n"
+                .to_string(),
+            "`A` and `B` both read `Order` events with no operator",
+        ),
+        (
+            "stream J = join(Order, C)\n    .on(Order.id == C.id)\n    .window(1m)\n\
+             stream C = B\nstream B = A\nstream A = Order\n"
+                .to_string(),
+            "`Order` and `C` both read `Order` events",
+        ),
+        (
+            "stream O = Order.where(n > 0)\nstream A = O\nstream B = A\n\
+             stream J = join(B, A)\n    .on(A.id == B.id)\n    .window(1m)\n"
+                .to_string(),
+            "`B` and `A` both read `O` events with no operator",
+        ),
         // Two sources read `Order`: which one `Order.id` keys is not said.
         (
             "stream A = Order.where(x > 0)\nstream B = Order.where(x < 0)\nstream J = join(A, B)\n    \
@@ -3425,10 +3445,10 @@ fn comparing_with_null_is_refused() {
 #[test]
 fn a_join_source_has_a_second_name_where_on_takes_it_for_it_alone() {
     use varpulis_core::ast::{Stmt, StreamSource};
-    use varpulis_core::validate::join::{declared_read, second_names};
+    use varpulis_core::validate::join::{second_names, Reads};
     let names = |vpl: &str| -> Vec<Option<String>> {
         let program = parse(vpl).expect(vpl);
-        let (join, above) = program.statements.split_last().expect(vpl);
+        let join = program.statements.last().expect(vpl);
         let Stmt::StreamDecl {
             source: StreamSource::Join(clauses),
             ..
@@ -3436,7 +3456,8 @@ fn a_join_source_has_a_second_name_where_on_takes_it_for_it_alone() {
         else {
             panic!("no join last: {vpl}");
         };
-        second_names(clauses, &|name| declared_read(above, name, &|_| false))
+        let reads = Reads::of(&program);
+        second_names(clauses, &|name| reads.get(name))
     };
     let some = |name: &str| Some(name.to_string());
     for (vpl, expected) in [
@@ -3453,6 +3474,12 @@ fn a_join_source_has_a_second_name_where_on_takes_it_for_it_alone() {
         ),
         (
             "stream P1 = Payment.where(amount > 0)\nstream P2 = P1.where(amount < 9)\n\
+             stream J = join(Order, P2)\n    .on(Order.id == P2.order_id)\n    .window(1m)\n",
+            vec![None, some("P1")],
+        ),
+        // Of a chain of streams with no operator, the one it reads itself.
+        (
+            "stream P1 = Payment\nstream P2 = P1\n\
              stream J = join(Order, P2)\n    .on(Order.id == P2.order_id)\n    .window(1m)\n",
             vec![None, some("P1")],
         ),
@@ -3668,6 +3695,26 @@ fn a_setting_of_a_join_source_with_no_operator_is_refused() {
                 "`.watermark()` on `O` would not apply to this join: `O` has no operator, so the \
                  join takes `Order` events as they come",
             ),
+        ),
+        (
+            "a lateness on a plain stream that a plain source reads",
+            join(
+                "stream First = Order\n    .allowed_lateness(5s)\nstream O = First\n",
+                "",
+            ),
+            Some(
+                "`.allowed_lateness()` on `First` would not apply to this join: `First` has no \
+                 operator, so the join takes `Order` events as they come",
+            ),
+        ),
+        (
+            "a watermark above a stream with an operator, which a plain source reads",
+            join(
+                "stream First = Order\n    .watermark(out_of_order: 10s)\n\
+                 stream Big = First.where(n > 0)\nstream O = Big\n",
+                "",
+            ),
+            None,
         ),
         (
             "a watermark on a source with an operator",

@@ -855,12 +855,7 @@ fn join_keys<'p>(
     span: Span,
 ) {
     use super::join;
-    let patterns = &v.symbols.patterns;
-    let source_of = |source: &str| {
-        join::declared_read(&program.statements, source, &|read| {
-            patterns.contains_key(read)
-        })
-    };
+    let source_of = |source: &str| shapes.reads.get(source);
     // Read for the hint of a refusal alone.
     let names = std::cell::OnceCell::new();
     let taken = |name: &str| names.get_or_init(|| names_in(program)).contains(name);
@@ -908,29 +903,25 @@ fn join_keys<'p>(
             }
         }
     }
-    // A stream with no operator passes the events it reads as they come: its
-    // own `.watermark()` and `.allowed_lateness()` say nothing of the join.
-    for clause in clauses {
-        let source = &clause.source;
-        let Some(read) = source_of(source).filter(|read| read.plain) else {
+    // A stream with no operator passes the events it reads as they come, those
+    // of another such stream too: its own `.watermark()` and
+    // `.allowed_lateness()` say nothing of the join.
+    for read in clauses.iter().filter_map(|c| source_of(&c.source)) {
+        let Some(source) = &read.sets else {
             continue;
         };
         let settings = program.statements.iter().find_map(|stmt| match &stmt.node {
             Stmt::StreamDecl { name, ops, .. } if name == source => Some(ops),
             _ => None,
         });
-        for setting in settings.into_iter().flatten().filter_map(|op| match op {
-            StreamOp::Watermark(_) => Some(".watermark()"),
-            StreamOp::AllowedLateness(_) => Some(".allowed_lateness()"),
-            _ => None,
-        }) {
+        for setting in settings.into_iter().flatten().filter_map(join::set_on_time) {
             refuse(
                 span,
                 NOT_APPLIED,
                 format!(
                     "`{setting}` on `{source}` would not apply to this join: `{source}` has no \
                      operator, so the join takes `{}` events as they come",
-                    read.reads
+                    read.takes
                 ),
                 format!(
                     "declare `{setting}` on the join, after `join(...)`, where it applies to \

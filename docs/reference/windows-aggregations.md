@@ -13,10 +13,10 @@ from its first event holds back the windows it feeds, as it would without
 the lateness. A stream's clock is the slowest clock of the types feeding
 it, through any chain of streams, less its `.watermark(out_of_order: ...)`.
 A join is the exception: it reads a source with no operator, such as
-`stream O = Order.watermark(out_of_order: 10s)`, by its event type, so that
-source's `.watermark()` and `.allowed_lateness()` would not reach the join:
-they are refused when the program loads (E024), and written on the join
-they apply. A `.watermark()` on a source with an operator holds the windows
+`stream O = Order.watermark(out_of_order: 10s)`, by its event type, through
+others with none too, so that the `.watermark()` and `.allowed_lateness()` of
+such a stream would not reach the join: they are refused when the program loads
+(E024), and written on the join they apply. A `.watermark()` on a source with an operator holds the windows
 below the join too. How far behind an event can come and still match is
 written on the join
 ([How Long a Join Waits](joins.md#how-long-a-join-waits)).

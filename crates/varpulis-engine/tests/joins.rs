@@ -1625,3 +1625,36 @@ fn an_event_given_alone_matches_nothing_that_comes_later() {
     let waits = settled("    .watermark(out_of_order: 6s)\n");
     assert_eq!(run(&waits, lines).0, ["Paid @5 order=1 paid=7"]);
 }
+
+/// A source that reads a type through streams with no operator, wherever they
+/// are declared, gives the join the events of that type: the join gives what it
+/// does of the type itself, and `event_type` is the type's.
+#[test]
+fn a_source_gives_the_events_of_its_type_through_streams_with_no_operator() {
+    let lines = "@1s A { k: 1, v: 1 }\n@2s B { k: 1, v: 2 }\n@2s A { k: 2, v: 3 }\n\
+                 @3s B { k: 3, v: 4 }\n@3s B { k: 2, v: 5 }\n@90s A { k: 9, v: 6 }\n\
+                 @91s B { k: 8, v: 7 }";
+    for kind in ["join", "left_join", "right_join", "full_join"] {
+        let of = |source: &str| {
+            format!(
+                "stream J = {kind}(A, {source})\n    .on(A.k == {source}.k)\n    .window(1m)\n    \
+                 .emit(a: A.v, b: {source}.v, type: {source}.event_type)\n"
+            )
+        };
+        let expected = run(&of("B"), lines).0;
+        assert!(expected.len() >= 2, "{kind}: {expected:?}");
+        let above = format!("stream P1 = B\nstream P2 = P1\n{}", of("P2"));
+        let below = format!("{}stream P2 = P1\nstream P1 = B\n", of("P2"));
+        for vpl in [above, below] {
+            assert_eq!(run(&vpl, lines).0, expected, "{vpl}");
+        }
+    }
+    // Events of a stream's name, declared, can come from outside too: the
+    // source that reads the stream gives them.
+    let vpl = "event A:\n    k: int\nevent B:\n    k: int\nevent P1:\n    k: int\n\
+               stream P1 = B\nstream P2 = P1\n\
+               stream J = join(A, P2)\n    .on(A.k == P2.k)\n    .window(1m)\n    \
+               .emit(k: P2.k, type: P2.event_type)\n";
+    let lines = "@1s A { k: 1 }\n@2s B { k: 1 }\n@3s P1 { k: 1 }";
+    assert_eq!(run(vpl, lines).0, ["J @2 k=1 type=P1", "J @3 k=1 type=P1"]);
+}

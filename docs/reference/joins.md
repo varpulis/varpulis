@@ -69,7 +69,10 @@ stream Settled = join(Order, Payments)
   ([The Times of a Match](#the-times-of-a-match)), and `Order.event_type` its
   type: the name of the source. A stream with no operator,
   `stream Paid = Payment`, gives the events it reads as they are, and
-  `Paid.event_type` is `Payment`.
+  `Paid.event_type` is `Payment`. So does one that reads another such stream,
+  `stream Recent = Paid`: `Recent.event_type` is `Payment`. The fields of a
+  source are read by its own name or by that of what it reads itself,
+  `Recent.amount` or `Paid.amount`, not `Payment.amount`.
 
 When an event comes, it is matched with the event of each other source that
 has the same key value and that the join took last, among those the join
@@ -208,15 +211,15 @@ engine:
 | `.on(A.k == B.k and A.n > B.n)`, `or`, a constant | `.on()` holds equalities between two sources, and nothing else | a condition on a match goes in `.where()` after the join |
 | `.on(A.k == B.k and C.k == D.k)` | nothing links `A` and `B` to `C` and `D` | link the two groups: `and B.k == C.k` |
 | `left_join(A, B, C)`, or a `right_join` or a `full_join` of more than two | an outer join has two sources, the side it keeps and the other | join the third to the result, [below](#multi-source-joins) |
-| `join(A, B)` where `A` and `B` both read `Login` with no operator, or `join(Login, Login)` | each `Login` would be on both sides | a sequence, below |
+| `join(A, B)` where `A` and `B` both read `Login` with no operator, or through others that have none, or `join(Login, Login)` | each `Login` would be on both sides | a sequence, below |
 | `.aggregate()` on a join | no window gathers the matches: it would aggregate each one alone | read the join from a stream with a time window, [below](#aggregating-matches) |
 | `.partition_by()`, `.print()`, `.log()`, `.pattern()` on a join | a join runs `.where()`, `.select()`, `.emit()`, `.to()`, `.process()` and `.alert()` on each match | read the join from another stream |
 
 A `.watermark()` or an `.allowed_lateness()` on a source with no operator,
-`stream O = Order.watermark(out_of_order: 10s)`, is refused too (E024): the
-join takes the events of such a source as they come, so the setting would not
-reach it. Write it on the join, after `join(...)`, where it applies to every
-source.
+`stream O = Order.watermark(out_of_order: 10s)`, or on such a stream that the
+source reads, is refused too (E024): the join takes the events of such a source
+as they come, so the setting would not reach it. Write it on the join, after
+`join(...)`, where it applies to every source.
 
 A refused form, for reference:
 

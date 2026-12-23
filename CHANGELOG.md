@@ -965,11 +965,14 @@ function, another declaration and the parameters of a connector. See
 - A stream with no operator, `stream Paid = Payment`, gives a join the events
   it reads as they come, whether it is declared above the join or below it:
   moving it in the program changes neither the join's results nor when they
-  come. `Paid.event_type` is `Payment` in both places.
-- Two sources that read one event type with no operator, `join(Payment,
-  Paid)`, are refused at load (E016) wherever they are declared. To correlate
-  two events of one type, write a sequence:
+  come. `Paid.event_type` is `Payment` in both places. So does a stream that
+  reads such a stream, `stream Recent = Paid`, however long the chain.
+- Two sources that read one event type with no operator, `join(Payment, Paid)`
+  or `join(Paid, Recent)`, are refused at load (E016) wherever they are
+  declared. To correlate two events of one type, write a sequence:
   `Payment as a -> Payment as b .where(a.id == b.id).within(10m)`.
+- A `.watermark()` or an `.allowed_lateness()` on any stream of that chain is
+  refused (E024), since the join would not apply it: write it on the join.
 - A key in an `.on()` that the declared type of its source does not have gets
   its warning (W035) wherever that source is declared.
 

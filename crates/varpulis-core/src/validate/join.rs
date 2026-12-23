@@ -19,8 +19,9 @@
 //!   sources on one value;
 //! - the name of an inline clause, `stream Left = LeftEvent` inside
 //!   `join(...)`: a source has the name it has outside the join;
-//! - two sources that read one event type with no operator: each event goes
-//!   to one source of a join, so one of them would have none;
+//! - two sources that read one event type with no operator, each itself or
+//!   through others that have none: each event goes to one source of a join, so
+//!   one of them would have none;
 //! - an outer join of more than two sources: it keeps the events of a side
 //!   the other has none for.
 //!
@@ -32,7 +33,6 @@ use std::fmt::Write as _;
 
 use super::shapes::{naming, Naming};
 use crate::ast::{BinOp, Expr, JoinClause, JoinType, Program, Stmt, StreamOp, StreamSource};
-use crate::span::Spanned;
 
 /// A join whose sources or `.on()` the engine does not read as written.
 pub const JOIN_ON: &str = "E016";
@@ -72,6 +72,104 @@ pub struct Read {
     /// as they come, by their type. A stream with operators gives the join
     /// its own results, by its name.
     pub plain: bool,
+    /// Whose events the join takes for it, by their name: its own when it has
+    /// operators, and otherwise those of the event type, or of the stream with
+    /// operators, that it reads itself or through others with none. Those of a
+    /// stream whose name an `event` declares can come from outside too: they go
+    /// by that name.
+    pub takes: String,
+    /// The first stream on that way, itself included, that has an event-time
+    /// setting, which would not reach the join.
+    pub(super) sets: Option<String>,
+}
+
+/// What the streams of a program read, by name ([`Read`]).
+///
+/// Those that read several events or types, a sequence, a join or a merge, a
+/// timer or a named pattern, which an `.on()` names by the stream alone, are
+/// not among them.
+#[derive(Debug)]
+pub struct Reads(BTreeMap<String, Read>);
+
+impl Reads {
+    /// What each stream of `program` reads.
+    pub fn of(program: &Program) -> Self {
+        let (mut patterns, mut events) = (BTreeSet::new(), BTreeSet::new());
+        for stmt in &program.statements {
+            match &stmt.node {
+                Stmt::PatternDecl { name, .. } => patterns.insert(name.as_str()),
+                Stmt::EventDecl { name, .. } => events.insert(name.as_str()),
+                _ => continue,
+            };
+        }
+        let mut streams = BTreeMap::new();
+        // What each stream with no operator reads, and the stream of its
+        // `sets`, as far as they are followed.
+        let mut plain: BTreeMap<&str, (&str, Option<&str>)> = BTreeMap::new();
+        for stmt in &program.statements {
+            let Stmt::StreamDecl {
+                name, source, ops, ..
+            } = &stmt.node
+            else {
+                continue;
+            };
+            let Some(reads) = one_read(source, ops).filter(|read| !patterns.contains(read)) else {
+                continue;
+            };
+            let has_none = has_no_operator(source, ops);
+            if has_none {
+                let sets = ops.iter().any(|op| set_on_time(op).is_some());
+                plain.insert(name, (reads, sets.then_some(name.as_str())));
+            }
+            let read = Read {
+                reads: reads.to_string(),
+                plain: has_none,
+                takes: name.clone(),
+                sets: None,
+            };
+            streams.insert(name.clone(), read);
+        }
+        let names: Vec<&str> = plain.keys().copied().collect();
+        for name in names {
+            // Each stream on the way then reads the end of the chain. One read
+            // twice is in a circle, which is refused (E042).
+            let (mut from, mut chain) = (name, Vec::new());
+            while let Some((read, sets)) = plain.remove(from) {
+                chain.push((from, sets));
+                from = read;
+                if events.contains(from) {
+                    break;
+                }
+            }
+            let mut first = None;
+            for (stream, sets) in chain.into_iter().rev() {
+                first = sets.or(first);
+                plain.insert(stream, (from, first));
+            }
+        }
+        for (name, (takes, sets)) in plain {
+            if let Some(read) = streams.get_mut(name) {
+                read.takes = takes.to_string();
+                read.sets = sets.map(str::to_string);
+            }
+        }
+        Self(streams)
+    }
+
+    /// What the stream `name` reads; `None` when it is not among them.
+    pub fn get(&self, name: &str) -> Option<Read> {
+        self.0.get(name).cloned()
+    }
+}
+
+/// The event-time setting `op` is, as a program writes it: it says how far
+/// behind the events of the stream can come.
+pub(super) fn set_on_time(op: &StreamOp) -> Option<&'static str> {
+    match op {
+        StreamOp::Watermark(_) => Some(".watermark()"),
+        StreamOp::AllowedLateness(_) => Some(".allowed_lateness()"),
+        _ => None,
+    }
 }
 
 /// Whether the join `stream` has the sources its type takes.
@@ -162,7 +260,7 @@ fn key_field((source, field): &(String, String)) -> String {
 /// `(source, field)`, a source named as `join(...)` names it.
 ///
 /// `source_of` says what a source reads, when it is a stream that reads one
-/// event type or stream ([`declared_read`]), and `None` for any other name.
+/// event type or stream ([`Reads::get`]), and `None` for any other name.
 ///
 /// # Errors
 ///
@@ -185,11 +283,10 @@ pub(super) fn keys_or_hint(
     taken: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, String)>, Refused> {
     let reads: Vec<Option<Read>> = clauses.iter().map(|c| source_of(&c.source)).collect();
-    // What the engine routes to each source: the events of the type a plain
-    // stream reads, or else those named as the source is.
+    // Whose events the engine routes to each source.
     let routed = |i: usize| match &reads[i] {
-        Some(Read { reads, plain: true }) => reads.as_str(),
-        _ => clauses[i].source.as_str(),
+        Some(read) => read.takes.as_str(),
+        None => clauses[i].source.as_str(),
     };
     for i in 0..clauses.len() {
         if let Some(j) = (0..i).find(|&j| routed(j) == routed(i)) {
@@ -409,57 +506,20 @@ pub fn ambiguous(
     })
 }
 
-/// What the stream `name` among `declared` reads, as [`keys`] and
-/// [`second_names`] take it.
-///
-/// `None` when none of them declares a stream `name`; when it reads several
-/// events or types, a sequence, a join or a merge, or a timer, which an
-/// `.on()` names by the stream alone; and when `is_pattern` says that what it
-/// reads is a named pattern.
-pub fn declared_read(
-    declared: &[Spanned<Stmt>],
-    name: &str,
-    is_pattern: &dyn Fn(&str) -> bool,
-) -> Option<Read> {
-    let (source, ops) = declared.iter().find_map(|stmt| match &stmt.node {
-        Stmt::StreamDecl {
-            name: declared,
-            source,
-            ops,
-            ..
-        } if declared == name => Some((source, ops)),
-        _ => None,
-    })?;
-    read_of(source, ops, is_pattern)
-}
-
-/// [`declared_read`], for the stream of this source and these operators.
-pub(super) fn read_of(
-    source: &StreamSource,
-    ops: &[StreamOp],
-    is_pattern: &dyn Fn(&str) -> bool,
-) -> Option<Read> {
-    let reads = one_read(source, ops).filter(|read| !is_pattern(read))?;
-    // The engine compiles these to no operator of the stream: a context,
-    // event-time settings, `.on()`, which only a join reads, and
-    // `.partition_by()`, which only a window, an aggregate or a sequence
-    // after it reads. A filter in the source, `Order where x > 1`, is an
-    // operator.
-    let plain = !matches!(source, StreamSource::IdentWithFilterAndAlias { .. })
+/// Whether the stream of this source and these operators passes on the events
+/// it reads as they come. The engine compiles these to no operator of the
+/// stream: a context, event-time settings, `.on()`, which only a join reads,
+/// and `.partition_by()`, which only a window, an aggregate or a sequence after
+/// it reads. A filter in the source, `Order where x > 1`, is an operator.
+fn has_no_operator(source: &StreamSource, ops: &[StreamOp]) -> bool {
+    !matches!(source, StreamSource::IdentWithFilterAndAlias { .. })
         && ops.iter().all(|op| {
-            matches!(
-                op,
-                StreamOp::Context(_)
-                    | StreamOp::Watermark(_)
-                    | StreamOp::AllowedLateness(_)
-                    | StreamOp::On(_)
-                    | StreamOp::PartitionBy(_)
-            )
-        });
-    Some(Read {
-        reads: reads.to_string(),
-        plain,
-    })
+            set_on_time(op).is_some()
+                || matches!(
+                    op,
+                    StreamOp::Context(_) | StreamOp::On(_) | StreamOp::PartitionBy(_)
+                )
+        })
 }
 
 /// The event type or stream whose events a stream reads one at a time.
@@ -480,17 +540,6 @@ fn one_read<'a>(source: &'a StreamSource, ops: &[StreamOp]) -> Option<&'a str> {
         | StreamSource::Join(_)
         | StreamSource::Timer(_) => None,
     }
-}
-
-/// What the sources of a join of `program` read: what [`second_names`] takes.
-fn reads_in(program: &Program) -> impl Fn(&str) -> Option<Read> + '_ {
-    let is_pattern = |name: &str| {
-        program
-            .statements
-            .iter()
-            .any(|stmt| matches!(&stmt.node, Stmt::PatternDecl { name: n, .. } if n == name))
-    };
-    move |name| declared_read(&program.statements, name, &is_pattern)
 }
 
 /// For each source of a join of `program`, the names its events give fields
@@ -534,7 +583,8 @@ struct PassedOn<'a> {
 
 /// The streams of `program` that make no event of their own, by name.
 fn passing_on_their_events(program: &Program) -> BTreeMap<&str, PassedOn<'_>> {
-    let source_of = reads_in(program);
+    let reads = Reads::of(program);
+    let source_of = |name: &str| reads.get(name);
     let makes_events = |op: &StreamOp| matches!(naming(op), Naming::Gives | Naming::Unknown);
     let mut streams = BTreeMap::new();
     for stmt in &program.statements {
