@@ -495,16 +495,17 @@ impl Filed {
         self.runs -= 1;
         for_each_bit(text_bounds, |at| self.text[at] -= 1);
     }
+}
 
-    /// Whether an ordering of the plan, `others[at]`, has a value for every
-    /// run filed here, with `value` on the event's side: numbers order with
-    /// numbers, strings with strings, and nothing else with either.
-    fn orders(&self, at: usize, value: &Value) -> bool {
-        match value {
-            Value::Int(_) | Value::Float(_) => self.text[at] == 0,
-            Value::Str(_) => self.text[at] == self.runs,
-            _ => false,
-        }
+/// Whether an ordering has a value for every one of `runs` runs, `text` of
+/// them filed under a string bound for it, with `value` on the event's side:
+/// numbers order with numbers, strings with strings, and nothing else with
+/// either.
+fn orders(value: &Value, text: usize, runs: usize) -> bool {
+    match value {
+        Value::Int(_) | Value::Float(_) => text == 0,
+        Value::Str(_) => text == runs,
+        _ => false,
     }
 }
 
@@ -878,7 +879,8 @@ impl RunIndex {
                 {
                     range_value = Some(value);
                 }
-                filed.orders(at, value)
+                let (text, runs) = self.bounds_in_time(state, at, left);
+                orders(value, text, runs)
             });
             if !judged {
                 bucket.slots(&mut slots);
@@ -930,6 +932,25 @@ impl RunIndex {
             }
         }
         self.scratch = slots;
+    }
+
+    /// How many runs filed at `state` have a string bound for the ordering
+    /// `at` of its plan, and how many it files, but for those `left` there
+    /// past their end where the bounds are of both kinds.
+    fn bounds_in_time(&self, state: usize, at: usize, left: Option<&Left<'_>>) -> (usize, usize) {
+        let filed = &self.filed[state];
+        let (mut text, mut runs) = (filed.text[at], filed.runs);
+        if let Some(left) = left.filter(|_| text != 0 && text != runs) {
+            let passed = filed
+                .ends
+                .iter()
+                .take_while(|(end, _)| left.is_passed(*end));
+            for parked in passed.filter_map(|&(_, slot)| self.slab[slot as usize].as_ref()) {
+                text -= usize::from(parked.text_bounds & (1 << at) != 0);
+                runs -= 1;
+            }
+        }
+        (text, runs)
     }
 
     /// The states where a filed run waits for `event`: one that is not past

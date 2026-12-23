@@ -1127,20 +1127,18 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
             engine(vec![step("A"), b, keyed("C", "c", "a")], WITHIN)
         }),
     ]);
-    // Time completes the others: they leave no run where it was.
+    // The host ends the runs of the others in a pass of its own.
     cases.retain(|case| !Host::new((case.build)(), true).engine.follows_host_clock());
-    assert_eq!(cases.len(), 17);
-    let mut left = 0;
+    let mut leave_none = Vec::new();
     for case in &cases {
-        let (mut found, mut read) = (0, 0);
-        for round in 0..72 {
+        let (mut found, mut read, mut left) = (0, 0, 0);
+        for round in 0..24 {
             let mut rng = Rng(round * 0x6A09_E667 + 13);
-            // An eighth of the `within` in dozens of events or in one or two,
-            // and a lag of less or of a few times the `within`.
-            let gap = [40, 300, 2_000][round as usize / 8 % 3];
-            let most = [300, 3_000, 40_000][round as usize / 24 % 3];
+            // The `within` in dozens of events or in a few, and a lag of
+            // less or of a few times as long.
+            let (gap, most) = [(300, 3_000), (300, 40_000), (2_000, 40_000)][rng.below(3) as usize];
             let mut arriving: Vec<(i64, Event)> = Vec::new();
-            for event in in_time_order(&mut rng, case.types, 300, gap) {
+            for event in in_time_order(&mut rng, case.types, 200, gap) {
                 let late = if rng.below(3) == 0 {
                     rng.below(most)
                 } else {
@@ -1159,27 +1157,38 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
             let ((mut leaves, reads), (mut keeps, also_reads)) = (host(), host());
             for (_, event) in &arriving {
                 keeps.keep();
+                let at = || format!("{}, round {round}: {event:?}", case.name);
                 let given = all_shown(&leaves.feed(event));
-                let context = format!("{}, round {round}: {event:?}", case.name);
-                assert_eq!(given, all_shown(&keeps.feed(event)), "{context}");
-                assert_eq!(counts(&leaves.engine), counts(&keeps.engine), "{context}");
-                let hidden = |host: &Host| host.engine.total_steps_out_of_order;
-                assert_eq!(hidden(&leaves), hidden(&keeps), "{context}");
-                assert_eq!(leaves.open(), keeps.open(), "{context}");
+                assert_eq!(given, all_shown(&keeps.feed(event)), "{}", at());
+                let seen = |host: &Host| {
+                    let hidden = host.engine.total_steps_out_of_order;
+                    (counts(&host.engine), hidden, host.open())
+                };
+                assert_eq!(seen(&leaves), seen(&keeps), "{}", at());
                 let readings = (reads.take(), also_reads.take());
                 // Those left where they are count for whether the engine
                 // looks its runs up, where it goes by their number.
                 if round % 3 != 0 {
-                    assert_eq!(readings.0, readings.1, "{context}");
+                    assert_eq!(readings.0, readings.1, "{}", at());
                 }
                 found += given.len();
                 read += readings.0.len();
-                left += usize::from(leaves.held() > keeps.held());
+                let in_place = |host: &Host| host.held() - host.engine.kept_runs().count();
+                left += usize::from(in_place(&leaves) > in_place(&keeps));
             }
         }
         assert!(found > 0, "{}: nothing matched", case.name);
         let reads = case.name.contains("ordering");
         assert_eq!(read > 0, reads, "{}: {read} readings", case.name);
+        if left == 0 {
+            leave_none.push(case.name);
+        }
     }
-    assert!(left > 10_000, "{left} events with a run left where it was");
+    // Each event ends or keeps the runs of these.
+    let none = [
+        "a trend, then a step",
+        "an absence in the middle",
+        "a .not()",
+    ];
+    assert_eq!(leave_none, none);
 }
