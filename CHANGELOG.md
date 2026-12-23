@@ -27,9 +27,9 @@ events or a count over a count, gives the same results at the same calls.
   waiting, and counts what it reads so in `losses().events_read_early`.
   `Program::waiting` gives, for each stream, how many events wait, since what
   time and for which type.
-- A snapshot in which something waits is of version 3, which an earlier version
-  of Varpulis refuses. One in which nothing waits is of version 2, which it
-  reads.
+- A snapshot taken while an event waits is of version 3, which an earlier
+  version of Varpulis refuses. A program where nothing can come out of order
+  always writes version 2, which it reads.
 - A stream that gives events of the type of a `timer()`, and reads that timer,
   directly or through others, is in a circle, and the program is refused (E042).
 

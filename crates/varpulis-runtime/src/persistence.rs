@@ -955,9 +955,9 @@ pub enum StoreError {
     },
 }
 
-/// Current checkpoint schema version: that of a checkpoint in which
-/// something waits to be read ([`EngineCheckpoint::waiting`]). One in which
-/// nothing does is written in version 2, which has no such field.
+/// Current checkpoint schema version: that of a checkpoint with an
+/// [`EngineCheckpoint::waiting`]. One without is written in version 2, which
+/// has no such field.
 pub const CHECKPOINT_VERSION: u32 = 3;
 
 /// Default version for deserialized checkpoints that lack a version field (pre-versioning).
@@ -1031,7 +1031,8 @@ pub struct EngineCheckpoint {
     /// event, and ends no run until then.
     #[serde(default)]
     pub made_type_clocks: HashMap<String, i64>,
-    /// What the streams have yet to read: `None` while nothing waits.
+    /// What the streams have yet to read, and what they keep of the order
+    /// they read in: `None` while there is neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<WaitingCheckpoint>,
 }

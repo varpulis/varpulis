@@ -624,7 +624,8 @@ impl Turns {
         self.in_order = None;
     }
 
-    /// What waits, for a snapshot: `None` while nothing does.
+    /// What waits, for a snapshot, and what a stream keeps of the order it
+    /// reads in: `None` while there is neither.
     pub(in super::super) fn checkpoint(
         &self,
         streams: &FxHashMap<String, StreamDefinition>,
