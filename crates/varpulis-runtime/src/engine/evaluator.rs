@@ -17,6 +17,8 @@
 //! ([`EvalBudget`](crate::EvalBudget)), and builds no value nested deeper
 //! than [`MAX_VALUE_DEPTH`].
 
+pub(super) mod regex;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -32,6 +34,7 @@ use varpulis_core::validate::args::TopicPart;
 use varpulis_core::value::FxIndexMap;
 use varpulis_core::{math, Stmt, Type, Value};
 
+pub(crate) use super::budget::ran_out;
 use super::budget::{self, Cut, MAX_VALUE_DEPTH};
 use super::UserFunction;
 use crate::event::SharedEvent;
@@ -2973,10 +2976,7 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             _ => None,
         },
         "regex_match" if args.len() == 2 => match (a?, b?) {
-            (Value::Str(s), Value::Str(pattern)) => {
-                pay_walk(s.len().saturating_add(pattern.len()))?;
-                regex_is_match(pattern, s).map(Value::Bool)
-            }
+            (Value::Str(s), Value::Str(pattern)) => regex::is_match(s, pattern).map(Value::Bool),
             _ => None,
         },
         "substring" if args.len() >= 2 => match a? {
@@ -3215,34 +3215,6 @@ fn flatten(list: Cow<'_, Value>) -> Option<Value> {
         _ => return None,
     }
     Some(Value::array(flat))
-}
-
-/// Compiled `regex_match` patterns, per thread. A rule's patterns are
-/// literals, so the working set is small and each compiles once; the bound is
-/// for a pattern built from event data, which would otherwise grow the cache
-/// with every distinct value.
-const REGEX_CACHE_CAPACITY: usize = 256;
-
-thread_local! {
-    static REGEX_CACHE: std::cell::RefCell<hashlink::LruCache<Box<str>, Option<regex::Regex>>> =
-        std::cell::RefCell::new(hashlink::LruCache::new(REGEX_CACHE_CAPACITY));
-}
-
-/// Whether `pattern` matches anywhere in `haystack`, with Rust's `regex`
-/// syntax (linear time, no look-around, no back-references). A pattern that
-/// does not compile answers nothing, which a `.where()` reads as false;
-/// `varpulis check` reports a literal one as E052 before it ever runs.
-fn regex_is_match(pattern: &str, haystack: &str) -> Option<bool> {
-    REGEX_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(compiled) = cache.get(pattern) {
-            return compiled.as_ref().map(|re| re.is_match(haystack));
-        }
-        let compiled = regex::Regex::new(pattern).ok();
-        let answer = compiled.as_ref().map(|re| re.is_match(haystack));
-        cache.insert(pattern.into(), compiled);
-        answer
-    })
 }
 
 /// Evaluate a call's arguments in order. An argument that yields no value, a

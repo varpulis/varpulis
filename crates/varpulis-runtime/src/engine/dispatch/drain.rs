@@ -444,7 +444,7 @@ impl Engine {
             // `drain` keeps the list's room for the next close.
             #[allow(clippy::iter_with_drain)]
             for (ended, expired) in closes.drain(..) {
-                let input = inputs.add();
+                let input = inputs.add_window(expired.len());
                 let _input = inputs.lend(input);
                 let skip = pipeline::SkipFlags::for_post_window();
                 let run = (expired, window_idx + 1, skip, Some(ended));

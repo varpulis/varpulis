@@ -1420,11 +1420,12 @@ budget:
   through (an element of a list or a map, a part `split` makes, a match
   `replace` replaces, a comparison `unique` makes) and each 256 bytes
   read, hashed, compared or copied, the pattern of a search included each
-  time it is searched for. Matching a regular expression is the one
-  exception. A list or a map given to a parameter, a result or a variable
-  whose type holds a `float` (`xs: [float]`) is
-  [gone through](types.md#an-integer-in-a-float), a step for every four
-  values in it. 1 000 000 by default.
+  time it is searched for. `regex_match` pays
+  [for its search](builtins.md#regular-expressions), and for compiling a
+  pattern that the program does not write. A list or a map given to
+  a parameter, a result or a variable whose type holds a `float`
+  (`xs: [float]`) is [gone through](types.md#an-integer-in-a-float), a step
+  for every four values in it. 1 000 000 by default.
 - **bytes**: each value it builds pays what it allocates before it is
   built: a string its bytes, a list its own allocation and 24 bytes a
   slot, a map its own allocation and an entry for each key, an emitted
@@ -1455,8 +1456,12 @@ even if a later operator drops it; the events of an evaluation that is cut
 are not emitted and do not count. An input event is an event given to the
 engine, a window or a session that time closes, or the matches a pattern's
 absences complete at one deadline: 128 000 000 steps and 256 MiB by default.
-An evaluation starts with the lesser of its own budget and what its input
-event has left.
+When a window or a session gives its events, the input event has 5 000 steps
+more for each of them, for whatever reads them next: the operators up to the
+aggregate, the arguments of the aggregate, a `.pattern()`, a stream below. The
+matcher of that `.pattern()` is one evaluation that reads them all, and has as
+many more of its own. An evaluation starts with the lesser of its own budget
+and what its input event has left.
 
 An evaluation that goes past its steps or its bytes, past what its input
 event has left, or would build a value nested deeper, is cut as a call
