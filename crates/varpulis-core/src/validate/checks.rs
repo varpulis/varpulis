@@ -1879,7 +1879,11 @@ fn unread(v: &Validator, value: &ConfigValue) -> Option<Unread> {
         ConfigValue::Array(values) | ConfigValue::Concat(values) => values.iter().find_map(part),
         ConfigValue::Map(entries) => entries.iter().find_map(|(_, value)| part(value)),
         ConfigValue::Expr(e) => Some(unread_in(v, e).unwrap_or(Unread::Computed)),
-        _ => None,
+        ConfigValue::Str(_)
+        | ConfigValue::Bool(_)
+        | ConfigValue::Int(_)
+        | ConfigValue::Float(_)
+        | ConfigValue::Duration(_) => None,
     }
 }
 

@@ -361,8 +361,20 @@ pub(super) fn render_config(value: &ConfigValue) -> String {
         ConfigValue::Str(s) => string_literal(s),
         ConfigValue::Ident(name) if name != NULL => name_literal(name),
         ConfigValue::Array(items) => format!("[{}]", all(items, ", ")),
+        ConfigValue::Map(entries) => {
+            let entries: Vec<String> = entries
+                .iter()
+                .map(|(key, value)| format!("{}: {}", string_literal(key), render_config(value)))
+                .collect();
+            format!("{{{}}}", entries.join(", "))
+        }
         ConfigValue::Concat(parts) => all(parts, " + "),
-        _ => value.to_text(),
+        ConfigValue::Ident(_)
+        | ConfigValue::Bool(_)
+        | ConfigValue::Int(_)
+        | ConfigValue::Float(_)
+        | ConfigValue::Duration(_)
+        | ConfigValue::Expr(_) => value.to_text(),
     }
 }
 
@@ -716,6 +728,13 @@ mod tests {
             (
                 Map(vec![("a".into(), Int(1))]),
                 "`topic: {\"a\": 1}`: a map is not a topic",
+            ),
+            (
+                Array(vec![Map(vec![
+                    ("a".into(), name("region")),
+                    ("b".into(), Concat(vec![text("x-"), name("region")])),
+                ])]),
+                "`topic: [{\"a\": region, \"b\": \"x-\" + region}]`: a list is not a topic",
             ),
             (
                 Concat(vec![text("x-"), Int(5)]),

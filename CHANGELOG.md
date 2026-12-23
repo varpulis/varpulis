@@ -105,7 +105,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused at load (E061), with what to write.
 - A parameter of a `connector`, of a `.from()` or of a `.to()` takes the entry
   of a constant that is a map, `url: BROKERS.eu`, in a list and joined by `+`
-  too: `brokers: [BROKERS.eu, BROKERS.us]`, `url: "nats://" + HOSTS.eu`.
+  too: `brokers: [BROKERS.eu, BROKERS.us]`, `url: "nats://" + HOSTS.eu`. It
+  takes a map written there, `options: {"host": HOST}`.
 - `ConfigValue` of `varpulis-core` has the variant `Expr`, and `TopicPart` the
   variant `Path`: a `match` on one takes an arm more.
 

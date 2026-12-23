@@ -3861,6 +3861,7 @@ fn a_parameter_is_a_literal_a_name_or_an_expression() {
         right: Box::new(right),
     };
     let computed = |e| Computed(Box::new(e));
+    let map = |value| Map(vec![("a".into(), value)]);
     let order = || member(read("Order"), "region");
     for (written, value) in [
         ("5s", Duration(5_000_000_000)),
@@ -3906,6 +3907,30 @@ fn a_parameter_is_a_literal_a_name_or_an_expression() {
                 Array(vec![Concat(vec![text("x."), text("nyc")])]),
             )]),
         ),
+        // In a map, in a list, in one inside the other, and joined there.
+        ("{a: EU}", map(text("par"))),
+        ("{a: {a: EU}}", map(map(text("par")))),
+        (
+            "{a: [EU, host]}",
+            map(Array(vec![text("par"), name("host")])),
+        ),
+        ("[{a: EU}, EU]", Array(vec![map(text("par")), text("par")])),
+        (
+            "{a: \"in.\" + EU}",
+            map(Concat(vec![text("in."), text("par")])),
+        ),
+        (
+            "[\"in.\" + EU + region]",
+            Array(vec![Concat(vec![text("in."), text("par"), name("region")])]),
+        ),
+        (
+            "{a: EU, b: SITES.deep.us, c: host}",
+            Map(vec![
+                ("a".into(), text("par")),
+                ("b".into(), text("nyc")),
+                ("c".into(), name("host")),
+            ]),
+        ),
         // A path that leads to no value stays, and so does what computes.
         ("SITES.xx", computed(member(read("SITES"), "xx"))),
         ("SITES.none", computed(member(read("SITES"), "none"))),
@@ -3937,25 +3962,36 @@ fn a_parameter_is_a_literal_a_name_or_an_expression() {
             computed(add(order(), Expr::Str("par".into()))),
         ),
     ] {
-        let source = format!(
-            "const EU = \"par\"\n\
-             const SITES = {{eu: EU, deep: {{us: \"nyc\"}}, n: 4, none: null}}\n\
-             connector C = file(at: {written}, topic: \"t\")\n\
-             stream S = A.to(C, at: {written})\n"
-        );
-        let program = parse(&source).unwrap_or_else(|e| panic!("{written}: {e}"));
-        let of_a_to = match &program.statements[3].node {
-            Stmt::StreamDecl { ops, .. } => match &ops[..] {
-                [StreamOp::To { params, .. }] => params,
-                ops => panic!("{written}: {ops:?}"),
-            },
-            other => panic!("{written}: {other:?}"),
-        };
-        let Stmt::ConnectorDecl { params, .. } = &program.statements[2].node else {
-            panic!("{written}: {:?}", program.statements[2].node)
-        };
-        for param in [&params[0], &of_a_to[0]] {
-            assert_eq!(param.value, value, "{written}");
+        let constants = "const EU = \"par\"\n\
+             const SITES = {eu: EU, deep: {us: \"nyc\"}, n: 4, none: null}\n";
+        let connector = format!("connector C = file(at: {written}, topic: \"t\")\n");
+        let stream = format!("stream S = A.from(C, at: {written}).to(C, at: {written})\n");
+        for source in [
+            format!("{constants}{connector}{stream}"),
+            format!("{connector}{stream}{constants}"),
+        ] {
+            let program = parse(&source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+            let mut held = Vec::new();
+            for statement in &program.statements {
+                match &statement.node {
+                    Stmt::ConnectorDecl { params, .. } => held.push(&params[0]),
+                    Stmt::StreamDecl { source, ops, .. } => {
+                        let StreamSource::FromConnector { params, .. } = source else {
+                            panic!("{source:?}")
+                        };
+                        held.push(&params[0]);
+                        let [StreamOp::To { params, .. }] = &ops[..] else {
+                            panic!("{ops:?}")
+                        };
+                        held.push(&params[0]);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(held.len(), 3, "{source}");
+            for param in held {
+                assert_eq!(param.value, value, "{source}");
+            }
         }
     }
 }

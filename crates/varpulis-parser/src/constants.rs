@@ -626,21 +626,26 @@ fn config_value(
     bound: &Bound<'_>,
     depth: usize,
 ) -> ConfigValue {
-    let all = |values: Vec<ConfigValue>| {
-        values
-            .into_iter()
-            .map(|value| config_value(value, sub, bound, depth + 1))
-            .collect()
-    };
+    let go = |value: ConfigValue| config_value(value, sub, bound, depth + 1);
     match value {
         ConfigValue::Ident(name) if !bound.contains(&name) => {
             let constant = sub.value(&name, depth).and_then(without_expression);
             constant.unwrap_or(ConfigValue::Ident(name))
         }
-        ConfigValue::Array(items) => ConfigValue::Array(all(items)),
-        ConfigValue::Concat(parts) => ConfigValue::Concat(all(parts)),
+        ConfigValue::Array(items) => ConfigValue::Array(items.into_iter().map(go).collect()),
+        ConfigValue::Map(entries) => {
+            let entries = entries.into_iter();
+            ConfigValue::Map(entries.map(|(key, value)| (key, go(value))).collect())
+        }
+        ConfigValue::Concat(parts) => ConfigValue::Concat(parts.into_iter().map(go).collect()),
         ConfigValue::Expr(e) => parameter(read_at_load(*e, sub, bound, depth)),
-        other => other,
+        // Each by its name: a new form is to say here what it holds.
+        ConfigValue::Ident(_)
+        | ConfigValue::Str(_)
+        | ConfigValue::Bool(_)
+        | ConfigValue::Int(_)
+        | ConfigValue::Float(_)
+        | ConfigValue::Duration(_) => value,
     }
 }
 

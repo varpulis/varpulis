@@ -1708,6 +1708,9 @@ topic | SITE | `topic: SITE`: the constant `SITE` is not a literal a parameter c
 topic | "x-" + JOINED | `topic: "x-" + JOINED`: the constant `JOINED` is not a literal a parameter can hold
 topic | @2026-12-01T09:00:00Z | `topic: @2026-12-01T09:00:00Z`: a timestamp is not a topic
 topic | {"a": null} | `topic: {"a": null}`: a map is not a topic
+topic | {"a": region} | `topic: {"a": region}`: a map is not a topic
+topic | {"a": "x-" + region} | `topic: {"a": "x-" + region}`: a map is not a topic
+topic | [{"a": REGION, "b": [region]}] | `topic: [{"a": "eu", "b": [region]}]`: a list is not a topic
 topic | ["a", upper(region)] | `topic: ["a", upper(region)]`: a list is not a topic
 topic | upper(region) | `topic: upper(region)`: a topic reads names, and does not compute `upper(region)`
 topic | "x-" + upper(region) | `topic: "x-" + upper(region)`: a topic reads names, and does not compute `upper(region)`
@@ -1735,6 +1738,8 @@ qos | T.region | `qos`: a parameter holds a literal, or strings joined by `+`, a
 qos | upper(SITE) | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
 qos | @2026-12-01T09:00:00Z | `qos`: a parameter cannot hold a timestamp
 qos | {"a": [1, null]} | `qos`: a parameter cannot hold null
+qos | {"a": AT} | `qos`: the constant `AT` is not a literal a parameter can hold
+qos | [{"a": "x" + SITE}] | `qos`: the constant `SITE` is not a literal a parameter can hold
 qos | ["a", 1 + 2] | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
 qos | SITES["eu"] | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
 qos | SITES.xx | `qos`: the constant `SITES` has no value under `xx`
@@ -1862,6 +1867,7 @@ fn a_parameter_that_holds_a_value_is_not_refused() {
         "(\"x\" + REGION)",
         "[\"x\" + SITES.eu + (\"/\" + REGION)]",
         "{\"a\": SITES.in.us, \"b\": fast}",
+        "{\"a\": REGION, \"b\": [fast, \"x\" + REGION]}",
         "-N",
     ] {
         for vpl in with_parameter("qos", value) {

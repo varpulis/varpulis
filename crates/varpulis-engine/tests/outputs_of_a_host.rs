@@ -2244,6 +2244,95 @@ fn the_connectors_are_given_as_they_are_declared() {
     assert!(!format!("{program:?}").contains("k1:9092"), "{program:?}");
 }
 
+/// A constant is its value wherever a parameter names it: alone, in a list or
+/// a map, in one inside the other, and in what `+` joins there. So is an entry
+/// of one. What stands beside it changes nothing, nor does where the constant
+/// is declared, above or below.
+#[test]
+fn a_parameter_holds_the_value_of_a_constant_at_any_depth() {
+    /// A parameter as a program writes it, as it would without a constant,
+    /// and its value.
+    #[derive(Clone)]
+    struct Form {
+        written: String,
+        literal: String,
+        value: Value,
+    }
+    let form = |written: &str, literal: &str, value: Value| Form {
+        written: written.to_string(),
+        literal: literal.to_string(),
+        value,
+    };
+    let text = |written: &str, text: &str| form(written, &format!("\"{text}\""), text.into());
+    let list = |a: &Form, b: &Form| Form {
+        written: format!("[{}, {}]", a.written, b.written),
+        literal: format!("[{}, {}]", a.literal, b.literal),
+        value: Value::array(vec![a.value.clone(), b.value.clone()]),
+    };
+    let map = |a: &Form, b: &Form| Form {
+        written: format!("{{\"a\": {}, \"b\": {}}}", a.written, b.written),
+        literal: format!("{{\"a\": {}, \"b\": {}}}", a.literal, b.literal),
+        value: Value::map(
+            [("a".into(), a.value.clone()), ("b".into(), b.value.clone())]
+                .into_iter()
+                .collect(),
+        ),
+    };
+    let mut forms = Vec::new();
+    for name in ["HOST", "SITES.eu.host"] {
+        for beside in [
+            text("HOST", "h1"),
+            text("SITES.eu.host", "h1"),
+            text("fast", "fast"),
+            form("7", "7", Value::Int(7)),
+        ] {
+            let mut inner = vec![
+                text(name, "h1"),
+                text(&format!("\"ws://\" + {name}"), "ws://h1"),
+                text(&format!("{name} + \":80/\" + {name}"), "h1:80/h1"),
+            ];
+            for _ in 0..4 {
+                forms.extend(inner.iter().cloned());
+                inner = inner
+                    .iter()
+                    .flat_map(|form| [list(form, &beside), map(form, &beside)])
+                    .collect();
+            }
+        }
+    }
+    assert_eq!(forms.len(), 2 * 4 * 3 * (1 + 2 + 4 + 8));
+
+    let params: Vec<String> = forms
+        .iter()
+        .enumerate()
+        .map(|(i, form)| format!("p{i}: {}", form.written))
+        .collect();
+    let params = params.join(", ");
+    let constants = "const HOST = \"h1\"\nconst SITES = {\"eu\": {\"host\": \"h1\"}}\n\n";
+    let rest = format!(
+        "connector Own = file({params})\n\n\
+         stream S = T.from(Own, {params})\n    .to(Own, {params})\n\n"
+    );
+    for (declared, vpl) in [
+        ("above", format!("{constants}{rest}")),
+        ("below", format!("{rest}{constants}")),
+    ] {
+        let program = compile(&vpl);
+        let own = &program.connectors()[0].params;
+        let (source, sink) = (&program.sources()[0], &program.sinks()[0]);
+        for (i, form) in forms.iter().enumerate() {
+            let at = format!("{}, declared {declared}", form.written);
+            assert_eq!(own[i], (format!("p{i}"), form.value.clone()), "{at}");
+            // A `.from()` and a `.to()` give a text: a string as it is, and a
+            // list or a map as a program writes it.
+            let given = form.value.as_str().unwrap_or(&form.literal);
+            for extra in [&source.extra_params, &*sink.extra_params] {
+                assert_eq!(extra[&format!("p{i}")], given, "{at}");
+            }
+        }
+    }
+}
+
 // --- Topics a host's own values give, and what they may take ----------------
 
 /// The text of a topic is the one `to_string` writes, and a timestamp or a

@@ -68,11 +68,11 @@ them.
 
 A parameter is a string unless the table says otherwise. Its value may be a
 [top-level constant](syntax.md#variable-declaration), `url: BROKER_URL`, or
-the entry of one that is a map, `url: BROKERS.eu`. Each may be in a list too,
-`brokers: [BROKERS.eu, BROKERS.us]`, or be a string that `+` joins to others,
-`url: "nats://" + HOSTS.eu`. Any other name written without quotes is its own
-text (`host: localhost`), except in the topic of a `.to()`, where it is read
-on the event.
+the entry of one that is a map, `url: BROKERS.eu`. Each may be in a list or in
+a map too, `brokers: [BROKERS.eu, BROKERS.us]`, or be a string that `+` joins
+to others, `url: "nats://" + HOSTS.eu`. Any other name written without quotes
+is its own text (`host: localhost`), except in the topic of a `.to()`, where it
+is read on the event.
 
 A value that no parameter can hold is refused (E061), whatever the connector's
 type: null, a constant whose value is null, a timestamp or no literal
