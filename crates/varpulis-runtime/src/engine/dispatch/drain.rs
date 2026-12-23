@@ -32,7 +32,6 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
-use smallvec::SmallVec;
 
 use super::super::budget::{InputId, Inputs};
 use super::super::output::Outgoing;
@@ -47,7 +46,7 @@ use crate::window::WindowEnd;
 /// gives breadth first through the streams below. A close comes no earlier
 /// than what its stream read for it: what a window passes on, and what the
 /// streams below make of it, comes once the window closes.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 struct Turn {
     /// When the close it comes from is due: the last instant of the window,
     /// or the deadline of the wait, or the latest due of what the stream
@@ -58,26 +57,45 @@ struct Turn {
     /// That close, by its number in what the end does: the end closes the
     /// streams upstream first, then as the program declares them.
     close: u64,
-    /// The way it took from there: its place in what the close gave, then
-    /// for each stream it passed through, the stream's place among those
-    /// that read the same type and its own in what that stream gave.
-    way: SmallVec<[(usize, usize); 2]>,
+    /// The place, in what the close gave, of the result this one is or comes
+    /// from.
+    index: usize,
+    /// How many streams it passed through from there.
+    passed: usize,
+    /// Its passage through the last of them, in [`Drain::steps`], if any.
+    step: usize,
 }
 
-impl Ord for Turn {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (self.due, self.close, self.way.len(), &self.way).cmp(&(
-            other.due,
-            other.close,
-            other.way.len(),
-            &other.way,
-        ))
-    }
+/// The passage of a result through a stream, on its way from a close.
+struct Step {
+    /// The place of the stream among those that read the same type, and that
+    /// of the result in what the stream gave.
+    at: (usize, usize),
+    /// The step before this one, if any: all that a stream gives from one
+    /// result shares the way of that result.
+    before: usize,
 }
 
-impl PartialOrd for Turn {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+impl Turn {
+    /// Which of two turns comes first, `steps` being those of both.
+    fn order(&self, other: &Self, steps: &[Step]) -> Ordering {
+        let start = |turn: &Self| (turn.due, turn.close, turn.passed, turn.index);
+        let mut order = start(self).cmp(&start(other));
+        if order.is_ne() {
+            return order;
+        }
+        // As many steps each: the first where they part decides. Read back
+        // from the last, up to the one they share.
+        let (mut step, mut other) = (self.step, other.step);
+        for _ in 0..self.passed {
+            if step == other {
+                break;
+            }
+            let (one, two) = (&steps[step], &steps[other]);
+            order = one.at.cmp(&two.at).then(order);
+            (step, other) = (one.before, two.before);
+        }
+        order
     }
 }
 
@@ -88,35 +106,31 @@ struct Given {
     turn: Turn,
     /// The place of the stream it goes to among those that read its type.
     reader: usize,
-    /// How many streams it has passed through ([`Engine::max_chain_depth`]).
-    depth: usize,
     /// The input event it comes from: the close that gave it, or what gave
     /// the result a stream read to give it.
     input: InputId,
 }
 
 /// The order a stream reads what it was given in, and the output takes it:
-/// each event with its turn, by time and at one instant by turn.
+/// each event with its turn, by time and at one instant by turn. `steps` are
+/// those of the turns.
 #[inline]
-fn in_order(a: (&Event, &Turn), b: (&Event, &Turn)) -> Ordering {
-    (a.0.timestamp.cmp(&b.0.timestamp)).then_with(|| a.1.cmp(b.1))
+fn in_order(steps: &[Step], a: (&Event, &Turn), b: (&Event, &Turn)) -> Ordering {
+    (a.0.timestamp.cmp(&b.0.timestamp)).then_with(|| a.1.order(b.1, steps))
 }
 
-/// What a stream gives results from: a close, or a result it reads.
+/// What a stream gives results from, and the input event it is part of.
 pub(super) struct Source {
     what: What,
-    /// Its number in what the end does.
-    number: u64,
-    depth: usize,
     input: InputId,
 }
 
 /// What a [`Source`] is.
 enum What {
-    /// The close of the window whose last instant this is.
-    Window(DateTime<Utc>),
-    /// The waits a close ends, each due at the time of its match.
-    Waits,
+    /// A close, by its number in what the end does: of the window whose last
+    /// instant this is or, without one, of waits, each due at the time of
+    /// its match.
+    Close(u64, Option<DateTime<Utc>>),
     /// A result read: its turn, and the place of the stream among those that
     /// read it.
     Read(Turn, usize),
@@ -137,8 +151,10 @@ pub(super) struct Drain {
     inboxes: Vec<Vec<Given>>,
     /// What goes out, with its turn and its input event.
     out: Vec<(Outgoing, Turn, InputId)>,
-    /// How many closes and reads the end has counted ([`Source::number`]).
-    count: u64,
+    /// The steps of the turns.
+    steps: Vec<Step>,
+    /// How many closes the end has done.
+    closes: u64,
     /// The place of the stream reading now.
     now: usize,
     /// The latest due ([`Turn::due`]) of what the stream reading now has
@@ -152,21 +168,12 @@ pub(super) struct Drain {
 }
 
 impl Drain {
-    fn source(&mut self, what: What, depth: usize, input: InputId) -> Source {
-        self.count += 1;
-        Source {
-            what,
-            number: self.count,
-            depth,
-            input,
-        }
-    }
-
     /// The next close of the stream whose turn it is, of the window that
     /// `ended` or of waits, as an input event of its own, `input`.
     pub(super) fn close(&mut self, ended: Option<WindowEnd>, input: InputId) -> Source {
-        let what = ended.map_or(What::Waits, |ended| What::Window(ended.last_instant()));
-        self.source(what, 0, input)
+        self.closes += 1;
+        let what = What::Close(self.closes, ended.map(WindowEnd::last_instant));
+        Source { what, input }
     }
 
     /// The event of `given`, which the stream whose turn it is reads, and
@@ -174,24 +181,34 @@ impl Drain {
     fn read(&mut self, given: Given) -> (SharedEvent, Source) {
         self.read_due = self.read_due.max(Some(given.turn.due));
         let what = What::Read(given.turn, given.reader);
-        (given.event, self.source(what, given.depth, given.input))
+        let input = given.input;
+        (given.event, Source { what, input })
     }
 
     /// The turn of `event`, the one at `index` of those `source` gave.
-    fn turn_of(&self, event: &Event, index: usize, source: &Source) -> Turn {
-        let due = match &source.what {
-            What::Read(turn, reader) => {
-                let mut turn = turn.clone();
-                turn.way.push((*reader, index));
-                return turn;
+    fn turn_of(&mut self, event: &Event, index: usize, source: &Source) -> Turn {
+        match source.what {
+            What::Close(close, ended) => {
+                let due = ended.unwrap_or(event.timestamp);
+                Turn {
+                    due: self.read_due.map_or(due, |read| read.max(due)),
+                    close,
+                    index,
+                    passed: 0,
+                    step: 0,
+                }
             }
-            What::Window(ended) => *ended,
-            What::Waits => event.timestamp,
-        };
-        Turn {
-            due: self.read_due.map_or(due, |read| read.max(due)),
-            close: source.number,
-            way: smallvec::smallvec![(0, index)],
+            What::Read(turn, reader) => {
+                self.steps.push(Step {
+                    at: (reader, index),
+                    before: turn.step,
+                });
+                Turn {
+                    passed: turn.passed + 1,
+                    step: self.steps.len() - 1,
+                    ..turn
+                }
+            }
         }
     }
 
@@ -209,9 +226,8 @@ impl Drain {
             }
             self.inboxes[place].push(Given {
                 event: Arc::clone(&event),
-                turn: turn.clone(),
+                turn,
                 reader,
-                depth: source.depth + 1,
                 input: source.input,
             });
         }
@@ -226,8 +242,9 @@ impl Drain {
 
     /// What goes out, in order.
     fn output(&mut self) -> impl Iterator<Item = Emitted> + '_ {
+        let steps = &self.steps;
         self.out
-            .sort_by(|a, b| in_order((a.0.event(), &a.1), (b.0.event(), &b.1)));
+            .sort_by(|a, b| in_order(steps, (a.0.event(), &a.1), (b.0.event(), &b.1)));
         self.out.drain(..).map(|(given, _, input)| (given, input))
     }
 
@@ -235,7 +252,8 @@ impl Drain {
     fn take_inbox(&mut self, place: usize) -> Vec<Given> {
         self.read_due = None;
         let mut items = std::mem::take(&mut self.inboxes[place]);
-        items.sort_by(|a, b| in_order((&a.event, &a.turn), (&b.event, &b.turn)));
+        let steps = &self.steps;
+        items.sort_by(|a, b| in_order(steps, (&a.event, &a.turn), (&b.event, &b.turn)));
         items
     }
 }
@@ -286,7 +304,8 @@ impl Engine {
             readers,
             inboxes: order.iter().map(|_| Vec::new()).collect(),
             out: Vec::new(),
-            count: 0,
+            steps: Vec::new(),
+            closes: 0,
             now: 0,
             read_due: None,
             behind: None,
@@ -366,7 +385,8 @@ impl Engine {
         let closer = drain.closers[place].map(|idx| &closers[idx]);
         let mut closed_before: Option<DateTime<Utc>> = None;
         for given in drain.take_inbox(place) {
-            if given.depth >= max_chain_depth {
+            // The stream that closed, and those the result passed through.
+            if 1 + given.turn.passed >= max_chain_depth {
                 continue;
             }
             if let Some(closer) = closer {
