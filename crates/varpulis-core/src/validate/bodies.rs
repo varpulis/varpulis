@@ -319,6 +319,7 @@ impl<'p> Body<'p> {
     fn at<'a>(&'a self, anywhere: &'a Reads<'p>) -> At<'a, 'p> {
         let at = At::of(anywhere).in_a_body(&self.names);
         let at = at.with_aliases(self.called.map(|called| &called.aliases));
+        let at = at.where_called(self.called);
         let events = self.called.and_then(Called::events_of_joins);
         let called = events.map(|events| CalledFor {
             events,

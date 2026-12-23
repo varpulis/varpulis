@@ -33,7 +33,7 @@ use super::bodies::DOES_NOTHING;
 use super::builtins::{
     self, Gives, Signature, AGGREGATE_FUNCTIONS, BUILTIN_FUNCTIONS, OVER_A_STEP,
 };
-use super::called::{Aliases, CalledFor};
+use super::called::{Aliases, Called, CalledFor};
 use super::kinds::Kinds;
 use super::shapes::{Reads, Shape, StepReads, Taken, MATCH_NUMBERS};
 use super::suggest::{suggest, usual_name};
@@ -98,6 +98,8 @@ pub(super) struct At<'a, 'p> {
     locals: Option<&'a HashSet<&'a str>>,
     /// In the body of a function, the aliases of the matches it is called for.
     aliases: Option<&'a Aliases<'a>>,
+    /// In the body of a function, its calls.
+    pub(super) calls: Option<&'a Called<'p>>,
     /// In a stream or a pattern, the names that stand for its events
     /// ([`super::names::of_the_events`]).
     events: Option<&'a BTreeSet<&'a str>>,
@@ -185,6 +187,7 @@ impl<'a, 'p> At<'a, 'p> {
             bound: None,
             locals: None,
             aliases: None,
+            calls: None,
             events: None,
             aggregated: None,
             counted: false,
@@ -246,6 +249,11 @@ impl<'a, 'p> At<'a, 'p> {
     /// read by these `aliases`.
     pub(super) fn with_aliases(self, aliases: Option<&'a Aliases<'a>>) -> Self {
         Self { aliases, ..self }
+    }
+
+    /// The same place, in the body of a function that is called so.
+    pub(super) fn where_called(self, calls: Option<&'a Called<'p>>) -> Self {
+        Self { calls, ..self }
     }
 
     /// Whether `name`, in the body of a function that does not bind it, is the
@@ -350,9 +358,15 @@ impl<'a, 'p> At<'a, 'p> {
 
     /// The same place, read on `event`.
     pub(super) fn on(self, event: &'a Shape<'p>) -> Self {
+        self.reading(Mode::Event(event))
+    }
+
+    /// The same place, for one of the calls of the function it is in.
+    pub(super) fn reading(self, mode: Mode<'a, 'p>) -> Self {
         Self {
-            mode: Mode::Event(event),
+            mode,
             called: None,
+            calls: None,
             ..self
         }
     }
@@ -662,6 +676,9 @@ impl<'a, 'p> At<'a, 'p> {
     pub(super) fn kinds_of(self, v: &Validator, e: &Expr) -> Kinds {
         if self.a_number(v, e) {
             return Kinds::NUMBER;
+        }
+        if self.called.is_none() && super::given::is_an_event(v, e, self) {
+            return Kinds::MAP;
         }
         // `a.LEN` can be how many events the step took, whatever its event
         // holds under that name.

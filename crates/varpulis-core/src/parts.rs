@@ -237,6 +237,21 @@ impl Event {
         }
     }
 
+    /// The event that `name` alone is, read on this one, where it is no field
+    /// of it: the last that the step of that name took, the one of that source
+    /// of the join, or this one, by its type. None where the step or the
+    /// source has no event, and for a name of nothing here.
+    ///
+    /// The program is written so at its load ([`crate::validate`]): which
+    /// names are fields is said there, once.
+    #[doc(hidden)]
+    pub fn named(&self, name: &str) -> Option<&Self> {
+        if let Some(part) = self.part(name) {
+            return part.last().map(|event| &**event);
+        }
+        (name.is_empty() || *name == *self.event_type).then_some(self)
+    }
+
     /// What the step or the source `name` of this match gives for `member`, or
     /// what the first of its sources does, in whose match a step or a source
     /// has the name.

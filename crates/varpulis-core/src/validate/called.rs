@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 
+use super::calls::{At, Mode};
 use super::results::{calls, function_bodies};
 use super::shapes::{Reads, Shape, Shapes, StepReads};
 use super::Validator;
@@ -69,6 +70,14 @@ impl<'p> Called<'p> {
         let mut events = self.events.iter();
         let of_a_join = events.any(|(event, _)| event.is_of_a_join());
         (of_a_join && self.conditions.is_empty()).then_some(&self.events)
+    }
+
+    /// The place `at`, in the body, on each event and in each condition of a step
+    /// that the function is called for.
+    pub(super) fn each<'a>(&'a self, at: At<'a, 'p>) -> impl Iterator<Item = At<'a, 'p>> {
+        let events = self.events.iter().map(|(event, _)| Mode::Event(&**event));
+        let steps = self.conditions.iter().map(Mode::Step);
+        events.chain(steps).map(move |mode| at.reading(mode))
     }
 
     /// Whether `call` is a new one.

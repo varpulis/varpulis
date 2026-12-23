@@ -440,6 +440,12 @@ pub fn render(expr: &Expr) -> String {
         Expr::Bool(b) => b.to_string(),
         Expr::Null => "null".to_string(),
         Expr::Ident(name) => name_literal(name),
+        // An event, read by its name alone ([`super::alone`]).
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member }
+            if member.is_empty() =>
+        {
+            render(expr)
+        }
         Expr::Member { expr, member } => {
             format!("{}.{}", operand(expr, ATOM), name_literal(member))
         }

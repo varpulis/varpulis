@@ -460,9 +460,17 @@ pub(super) struct Found<'a, 'p> {
     /// It is that of a step `o`, of a sequence whose matches are joined: the
     /// match has its field `id` as `o_id`, and that of a source as `Order.id`.
     pub(super) of_a_step: bool,
+    /// That step is a closure, which takes several events.
+    pub(super) several: bool,
 }
 
 impl Under<'_, '_> {
+    /// Whether the name is that of a closure, `all B as b`, in a sequence
+    /// whose matches are joined.
+    pub(super) fn takes_several(&self) -> bool {
+        self.events.first().is_some_and(|found| found.several)
+    }
+
     /// The name, or the first of the sources it could be, and a field of it:
     /// the key it is joined by, which tells whether the match has an event of
     /// it.
@@ -1058,6 +1066,7 @@ impl<'p> Shape<'p> {
                 event: &step.event,
                 key: None,
                 of_a_step: true,
+                several: step.closure,
             }));
             if of_one_match && !steps.is_empty() {
                 continue;
@@ -1069,6 +1078,7 @@ impl<'p> Shape<'p> {
                         event: &side.event,
                         key: side.key.as_deref(),
                         of_a_step: false,
+                        several: false,
                     });
                     continue;
                 }

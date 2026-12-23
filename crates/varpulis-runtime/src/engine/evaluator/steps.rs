@@ -50,6 +50,47 @@ fn step<'e>(
     event.step(name)
 }
 
+/// The event that a name alone is, `o` written `o.` at the load
+/// ([`Event::named`]): in this order, the event at hand by the alias of the
+/// stream's source, the one a run holds under an alias of the pattern, and
+/// what the event at hand has under the name. By the alias `s` of the source,
+/// `s.b` is `b` of the event at hand. `or_a_field`: what the program binds,
+/// or a field the event at hand has, comes first.
+pub(super) fn whole(
+    named: &Expr,
+    or_a_field: bool,
+    event: &Event,
+    ctx: &SequenceContext,
+    bindings: &FxHashMap<String, Value>,
+) -> Option<Value> {
+    pay_steps(1)?;
+    if let Expr::Ident(name) = named {
+        pay_walk(name.len())?;
+        if or_a_field {
+            let field = || super::read(event, name).map(Cow::into_owned);
+            if let Some(value) = bindings.get(name).cloned().or_else(field) {
+                return Some(value);
+            }
+        }
+        return alone(name, event, ctx);
+    }
+    let name = super::read_by_the_alias(named, ctx, bindings)?;
+    pay_walk(name.len())?;
+    map(event.named(name)?, MAX_VALUE_DEPTH - 1)
+}
+
+/// The event that `name` is, by itself ([`whole`]).
+pub(super) fn alone(name: &str, event: &Event, ctx: &SequenceContext) -> Option<Value> {
+    let taken = if ctx.names_the_event(name) {
+        Some(event)
+    } else if ctx.is_alias(name) {
+        ctx.get(name)
+    } else {
+        ctx.get(name).or_else(|| event.named(name))
+    };
+    map(taken?, MAX_VALUE_DEPTH - 1)
+}
+
 /// The event that `expr` names whole: `first(b)`, `last(b)` or `b[i]`.
 /// `None` when it names none of a step; `Some(None)` when the step took no
 /// such event.

@@ -30,6 +30,7 @@ use tracing::debug;
 use varpulis_core::arith::finite;
 use varpulis_core::ast::Expr;
 use varpulis_core::event::every_event_has;
+use varpulis_core::validate::alone::IN_A_TEXT;
 use varpulis_core::floats::{Asks, Floats};
 use varpulis_core::span::Spanned;
 use varpulis_core::validate::args::TopicPart;
@@ -1956,6 +1957,22 @@ fn template_pieces<'t, 'e>(
         if paid {
             pay_steps(1u64.saturating_add((name.len() / WALK) as u64))?;
         }
+        // An event by its name alone, as the load writes it.
+        if let Some(named) = name.strip_suffix(IN_A_TEXT) {
+            let of_the_source = named.split_once('.');
+            let of_the_source = of_the_source.filter(|(first, _)| ctx.names_the_event(first));
+            let alone = of_the_source.map_or(named, |(_, name)| name);
+            match steps::alone(alone, event, ctx) {
+                Some(whole) => each(Piece::Read(Cow::Owned(whole)))?,
+                None if is_cut() => return None,
+                None => {
+                    each(Piece::Text(&template[open..end - 1]))?;
+                    each(Piece::Text("}"))?;
+                }
+            }
+            at = end + 1;
+            continue;
+        }
         let mut names = name.split('.').peekable();
         if name.contains('.') {
             names.next_if(|first| ctx.names_the_event(first));
@@ -3637,6 +3654,9 @@ fn eval_inner(
             }
         }
 
+        Expr::Member { expr, member } if member.is_empty() => {
+            steps::whole(expr, false, event, ctx, bindings)
+        }
         Expr::Member {
             expr: object,
             member,
@@ -3796,6 +3816,9 @@ fn eval_inner(
         Expr::Timestamp(ns) => Some(Value::Timestamp(*ns)),
         // `a?.b` is `a.b`: member access here already answers nothing, rather
         // than failing, when `a` is missing or null.
+        Expr::OptionalMember { expr, member } if member.is_empty() => {
+            steps::whole(expr, true, event, ctx, bindings)
+        }
         Expr::OptionalMember {
             expr: object,
             member,

@@ -229,7 +229,7 @@ fn read_alias_as_event(e: &mut Expr, alias: &str) {
         _ => None,
     };
     if let Some(field) = field {
-        *e = Expr::Ident(field);
+        *e = of_the_event(field);
         return;
     }
     let go = |x: &mut Expr| read_alias_as_event(x, alias);
@@ -322,6 +322,16 @@ fn read_alias_as_event(e: &mut Expr, alias: &str) {
         | Expr::Timestamp(_)
         | Expr::Ident(_) => {}
     }
+}
+
+/// The field `field` of the event at hand, or, with no name, that event: `o`
+/// alone, which the load writes `o.` ([`varpulis_core::parts`]).
+fn of_the_event(field: String) -> Expr {
+    if field.is_empty() {
+        let expr = Box::new(Expr::Ident(field.clone()));
+        return Expr::Member { expr, member: field };
+    }
+    Expr::Ident(field)
 }
 
 /// A name for `name` that no program can write, so no field and no other
@@ -781,7 +791,7 @@ fn on_the_step(condition: &Expr, own: &str, aliases: &[String]) -> Option<Expr> 
             return None;
         }
         Some(if alias == own {
-            Expr::Ident(member.into())
+            of_the_event(member.into())
         } else {
             condition.clone()
         })
