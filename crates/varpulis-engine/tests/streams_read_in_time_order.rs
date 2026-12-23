@@ -1091,3 +1091,105 @@ fn what_starts_an_absence_holds_the_streams_below_no_sooner_than_its_end() {
     assert_eq!(fed(&mut program, events), ["Page@660- n=1"]);
     assert_eq!(fed(&mut program, "800 Login"), ["Escalated@800 n=1"]);
 }
+
+/// A count of failures a minute, which holds what reads `Both` back, and what
+/// `others` give beside it.
+fn beside_a_burst(others: &str) -> String {
+    format!(
+        "
+stream Burst = Failed
+    .window(1m)
+    .aggregate(n: count())
+    .emit(k: \"all\", v: n)
+{others}"
+    )
+}
+
+/// At one instant a result comes after what it is made of, whenever the event
+/// that completes it is dated: here a payment that comes six seconds behind.
+#[test]
+fn at_one_instant_a_result_comes_after_what_it_is_made_of() {
+    let events = "
+        0 Failed k=a v=1
+        600 Order k=x v=1
+        594 Payment k=x v=7
+        660 Failed k=a v=1
+        666 Payment k=x v=9";
+    let settled = "
+stream Both = merge(Burst, Paid)
+    .emit(k: k, v: v)
+
+stream Settled = Order as o
+    -> Both where k == o.k as p
+    .within(1h)
+    .emit(k: p.k, v: p.v)
+";
+    // A join, and a pattern that takes its events in any order.
+    for paid in [
+        "
+stream Paid = join(Order, Payment)
+    .on(Order.k == Payment.k)
+    .window(5m)
+    .emit(k: Order.k, v: Payment.v)
+",
+        "
+pattern Pair = (Order as o and Payment as p) within 5m
+
+stream Paid = Pair
+    .emit(k: o.k, v: p.v)
+",
+    ] {
+        let vpl = beside_a_burst(&format!("{paid}{settled}"));
+        assert_eq!(given(&vpl, events, &["Settled"]), ["Settled@600 k=x v=7"]);
+    }
+
+    // The order alone, then with its payment, both dated as the order.
+    let orders = "
+stream Orders = left_join(Order, Payment)
+    .on(Order.k == Payment.k)
+    .window(5m)
+    .emit(k: Order.k, v: coalesce(Payment.v, 0))
+
+stream Seen = Burst as b
+    -> Orders as o
+    .within(1h)
+    .emit(k: o.k, v: o.v)
+";
+    let vpl = beside_a_burst(orders);
+    assert_eq!(given(&vpl, events, &["Seen"]), ["Seen@600 k=x v=0"]);
+}
+
+/// What a window gives late is no other: joined to an order that came before
+/// it, it comes after that order.
+#[test]
+fn what_a_late_close_completes_comes_after_what_it_is_made_of() {
+    let others = "
+stream Alert = Refused
+    .partition_by(k)
+    .window(1m)
+    .aggregate(k: last(k), n: count())
+
+stream Hit = join(Alert, Order)
+    .on(Alert.k == Order.k)
+    .window(5m)
+    .emit(k: Order.k, v: Alert.n)
+
+stream Both = merge(Burst, Hit)
+    .emit(k: k, v: v)
+
+stream Stopped = Order as o
+    -> Both where k == o.k as h
+    .within(1h)
+    .emit(k: h.k, v: h.v)
+";
+    let events = "
+        0 Failed k=a v=1
+        600 Order k=x v=1
+        530 Refused k=x v=1
+        660 Refused k=y v=1
+        661 Failed k=a v=1";
+    assert_eq!(
+        given(&beside_a_burst(others), events, &["Stopped"]),
+        ["Stopped@600 k=x v=1"]
+    );
+}

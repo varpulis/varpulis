@@ -167,12 +167,19 @@ impl Turn {
 
     /// Which of two results comes out of a live run first.
     fn out_order(&self, other: &Self) -> Ordering {
-        (self.out().cmp(&other.out())).then_with(|| self.order(other))
+        (self.out().cmp(&other.out())).then_with(|| self.order(other, self.due))
     }
 
-    /// Which of two turns comes first.
-    fn order(&self, other: &Self) -> Ordering {
-        let start = |turn: &Self| (turn.due, turn.from, turn.passed, turn.index);
+    /// Which of two items of one time, `at`, comes first: the one due first,
+    /// and none is due sooner than its own time, for it comes after what it is
+    /// made of; of those due together, the input events and what they give, as
+    /// they came, then one close after another.
+    fn order(&self, other: &Self, at: DateTime<Utc>) -> Ordering {
+        let start = |turn: &Self| {
+            let closed = (turn.from.0 > 0).then_some(turn.due);
+            let due = turn.due.max(at);
+            (due, closed, turn.from, turn.passed, turn.index)
+        };
         let mut order = start(self).cmp(&start(other));
         if order.is_ne() {
             return order;
@@ -260,7 +267,7 @@ struct Given {
 impl Given {
     /// The order a stream reads its items in.
     fn order(&self, other: &Self) -> Ordering {
-        (self.at.cmp(&other.at)).then_with(|| self.turn.order(&other.turn))
+        (self.at.cmp(&other.at)).then_with(|| self.turn.order(&other.turn, self.at))
     }
 
     /// Whether nothing owed from `horizon` on can come before it.
@@ -1313,7 +1320,7 @@ impl Engine {
             done?;
             let at = |given: &Outgoing| given.event().timestamp;
             out.sort_by(|(a, a_turn, _), (b, b_turn, _)| {
-                at(a).cmp(&at(b)).then_with(|| a_turn.order(b_turn))
+                at(a).cmp(&at(b)).then_with(|| a_turn.order(b_turn, at(a)))
             });
             let out = out.into_iter();
             engine.send(out.map(|(given, _, input)| (given, input)), inputs);
