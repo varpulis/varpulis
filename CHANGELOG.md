@@ -290,6 +290,9 @@ the events that a run reads it on.
 - A function over what an aggregate gives, `.aggregate(x: round(avg(v), 1))`, is
   refused (E070) with the operator that computes it:
   `.aggregate(avg_v: avg(v)).emit(x: round(avg_v, 1))`.
+- The hint for a field of a match names the step that is known to hold it,
+  `m.b_x` for the step `b` of the match that the step `m` takes, or the stream
+  that is to give it, where a step takes the results of one.
 
 ### Changed (breaking): `.forecast()` is refused until it is rewritten
 

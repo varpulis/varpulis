@@ -601,14 +601,12 @@ impl<'p> Shape<'p> {
         })
     }
 
-    /// The names that the program's functions give the event of a step of which
-    /// `name` is a field, `a_x`, where they emit it, and that field, `x`: of a
-    /// match, or of one that this may be. An event of its type that comes from
-    /// outside may hold others.
-    pub(super) fn emitted_for<'s, 'n>(
-        &'s self,
-        name: &'n str,
-    ) -> Option<(&'s [Rc<Given<'p>>], &'n str)> {
+    /// The event of a step of which `name` is a field, `a_x`, and that field,
+    /// `x`, where the event has the names it was given: of a match, or of one
+    /// that this may be. Of several, one that the program's functions emit: it
+    /// may come from outside with others.
+    pub(super) fn given_to_a_step<'s, 'n>(&'s self, name: &'n str) -> Option<(&'s Self, &'n str)> {
+        let mut closed: Option<(&Self, &str)> = None;
         let mut seen = BTreeSet::new();
         let mut todo = vec![(self, name)];
         while let Some((event, name)) = todo.pop() {
@@ -616,13 +614,45 @@ impl<'p> Shape<'p> {
                 continue;
             }
             for (event, field) in event.each().into_iter().flat_map(|e| e.of_its_steps(name)) {
-                match &event.names {
-                    Names::Given(given) if !event.closed() => return Some((given, field)),
-                    _ => todo.push((event, field)),
+                if matches!(event.names, Names::Given(_)) {
+                    if !event.closed() {
+                        return Some((event, field));
+                    }
+                    // `a_b_x` is of the step `a_b` before `a`, and of the step
+                    // `b` of the match that `a` takes.
+                    if closed.is_none_or(|(_, of)| field.len() < of.len()) {
+                        closed = Some((event, field));
+                    }
                 }
+                todo.push((event, field));
             }
         }
-        None
+        closed
+    }
+
+    /// The stream whose match it is, where another reads it.
+    pub(super) fn match_of(&self) -> Option<&'p str> {
+        let Names::Given(given) = &self.names else {
+            return None;
+        };
+        given.iter().find_map(|given| match given.by {
+            By::MatchOf(stream) => Some(stream),
+            _ => None,
+        })
+    }
+
+    /// Whether a step that has an alias takes an event that is known to hold
+    /// the field `name`.
+    pub(super) fn has_a_step_with(&self, name: &str) -> bool {
+        let mut steps = self.matched.iter();
+        steps.any(|step| step.alias.is_some() && step.event.holds(name))
+    }
+
+    /// Whether a step of the match, or of one that this may be, takes the
+    /// events of type `event_type`.
+    pub(super) fn takes(&self, event_type: &str) -> bool {
+        let mut steps = self.each().into_iter().flat_map(|e| e.matched.iter());
+        steps.any(|step| step.event_type == event_type)
     }
 
     /// The events that it may be, of those that a `merge()` reads; itself

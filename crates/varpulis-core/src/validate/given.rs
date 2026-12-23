@@ -1237,7 +1237,7 @@ impl OnAMatch<'_, '_> {
                     None => {
                         let of_it = member_of(object, field);
                         let hint = how_to_read(&of_it, Some(object), field, source, given);
-                        if under.is_a_step() {
+                        if under.is_a_step() && hint == add(given, field, field) {
                             format!("{hint}, and write {}", read(field))
                         } else {
                             hint
@@ -1889,9 +1889,19 @@ fn how_to_read(
     // Of `m.x`, where `x` is a name with a dot, those of `x`.
     let of_the_field = field.contains('.') && read.ends_with(field);
     let two = if of_the_field { field } else { read }.rsplit_once('.');
+    // `m.b_x` or `m.b`, where `m` is no name of the match nor of a step's event.
+    let after = two.filter(|(of, _)| object.is_none() && !event.takes(of));
+    if let Some((_, name)) = after {
+        if event.is_of_a_step(name) {
+            return format!("write `{name}`");
+        }
+        if !event.steps(name).is_empty() {
+            return a_step(name);
+        }
+    }
     if !event.matched.is_empty() {
         return match object {
-            Some(object) => through(object, field, event),
+            Some(object) => through(&|name| quoted(&dotted(object, name)), field, event),
             None => of_a_step(read, event),
         };
     }
@@ -1945,19 +1955,48 @@ fn give_and_read(
     }
 }
 
-/// The last of `steps` that may hold the field `field`, by its alias, and that
+/// `steps`, each by its alias, with the event it reads.
+fn aliased<'s, 'p>(
+    steps: &'s [Taken<'p>],
+) -> impl DoubleEndedIterator<Item = (&'p str, &'s Shape<'p>)> + Clone {
+    let steps = steps.iter();
+    steps.filter_map(|step| Some((step.alias?, &*step.event)))
+}
+
+/// The first of `steps` that takes a match with a step that `read` names, `a`,
+/// `a.x` or `a_x`: its alias, and the name of that field in the match, `a_x`.
+fn in_a_match<'s, 'p: 's>(
+    mut steps: impl Iterator<Item = (&'p str, &'s Shape<'p>)>,
+    read: &str,
+) -> Option<(&'p str, String)> {
+    steps.find_map(|(alias, event)| {
+        let name = match event.step(read) {
+            Some(named) => format!("{read}_{}", named.event.a_field()),
+            None => read.replace('.', "_"),
+        };
+        event.is_of_a_step(&name).then_some((alias, name))
+    })
+}
+
+/// The first of `steps` that is known to hold the field `field`, or else the
+/// first that may: its alias, and that field.
+fn holding<'s, 'p: 's>(
+    steps: impl Iterator<Item = (&'p str, &'s Shape<'p>)> + Clone,
+    field: &str,
+) -> Option<(&'p str, String)> {
+    in_a_match(steps.clone(), field).or_else(|| {
+        let known = steps.clone().find(|(_, event)| event.holds(field));
+        let holding = known.or_else(|| steps.clone().find(|(_, event)| event.gives(field)));
+        holding.map(|(alias, _)| (alias, field.to_string()))
+    })
+}
+
+/// The last of `steps` that holds the field `field`, by its alias, and that
 /// field; where none does, one that the last of them has.
 fn step_with<'p>(steps: &[Taken<'p>], field: &str) -> Option<(&'p str, String)> {
-    let aliased = || {
-        let steps = steps.iter().rev();
-        steps.filter_map(|step| Some((step.alias?, &*step.event)))
-    };
-    let holding = aliased().find(|(_, event)| event.gives(field));
-    let holding = holding.map(|(alias, _)| (alias, field.to_string()));
-    holding.or_else(|| {
-        aliased()
-            .next()
-            .map(|(alias, event)| (alias, event.a_field()))
+    holding(aliased(steps).rev(), field).or_else(|| {
+        let (alias, event) = aliased(steps).next_back()?;
+        Some((alias, event.a_field()))
     })
 }
 
@@ -2030,24 +2069,37 @@ fn refuse_field(
     hint: String,
     span: Span,
 ) {
-    let (given, hint) = given_by_functions(read, name, event).unwrap_or((given, hint));
+    let (given, hint) = of_the_event_of_a_step(read, name, event).unwrap_or((given, hint));
     refuse(v, read, given, hint, span);
 }
 
 /// What gives its names to the event of a step of which `read` reads the field
-/// `name`, `a_x`, where the program's functions emit it, and what to write: one
-/// of its type may come from outside with `x`, and the match has it then.
-fn given_by_functions<'s, 'p>(
+/// `name`, `a_x`, and what to write. The program's functions may emit it: then
+/// one of its type may come from outside with `x`, and the match has it.
+fn of_the_event_of_a_step<'s, 'p>(
     read: &str,
     name: &str,
     event: &'s Shape<'p>,
 ) -> Option<(Origins<'s, 'p>, String)> {
-    let (given, field) = event.emitted_for(name)?;
+    let (taken, field) = event.given_to_a_step(name)?;
+    // An event of the outside that is read beside the match may hold `a_x`, and
+    // `order_id` may be meant for that field of another step, `pay.order_id`.
+    if taken.closed() && (!event.closed() || event.has_a_step_with(name)) {
+        return None;
+    }
+    let Names::Given(given) = &taken.names else {
+        return None;
+    };
+    // `a_`, or `m.a_`.
+    let before = read.strip_suffix(field)?;
+    let write = |name: &str| quoted(&format!("{before}{name}"));
     let names: Vec<&str> = given.iter().flat_map(|g| g.names.iter().copied()).collect();
-    let near = suggest(field, &names).zip(read.strip_suffix(field));
-    let hint = match near {
-        Some((near, before)) => format!("did you mean {}?", quoted(&format!("{before}{near}"))),
-        None => add(given, field, field),
+    let hint = if !taken.matched.is_empty() {
+        through(&write, field, taken)
+    } else if let Some(near) = suggest(field, &names) {
+        format!("did you mean {}?", write(&near))
+    } else {
+        add(given, field, field)
     };
     Some((given, hint))
 }
@@ -2188,28 +2240,29 @@ fn of_its_events(read: &str, event: &Shape<'_>) -> Option<String> {
     })
 }
 
-/// How to read the field `field` of the match `object`: it holds those of
-/// its steps under their aliases.
-fn through(object: &str, field: &str, event: &Shape<'_>) -> String {
+/// How to read the field `field` of the match `event`, which holds those of
+/// its steps under their aliases. `write` is how a name of the match is written
+/// there: `m.b_x`.
+fn through(write: &dyn Fn(&str) -> String, field: &str, event: &Shape<'_>) -> String {
     if let Some(step) = event.step(field) {
         let of_it = step.event.a_field();
-        let read = dotted(object, &format!("{field}_{of_it}"));
-        return format!(
-            "the field `{of_it}` of its step `{field}` is {}",
-            quoted(&read)
-        );
+        let read = write(&format!("{field}_{of_it}"));
+        return format!("the field `{of_it}` of its step `{field}` is {read}");
     }
     if let Some(near) = near_name_of_a_match(field) {
-        return format!("did you mean `{object}.{near}`?");
+        return format!("did you mean {}?", write(&near));
     }
     let steps: Vec<&str> = event.matched.iter().filter_map(|step| step.alias).collect();
     match step_with(&event.matched, field) {
         Some((alias, field)) => format!(
             "a match holds a step's field under its alias, {}; its steps are {}",
-            quoted(&dotted(object, &format!("{alias}_{field}"))),
+            write(&format!("{alias}_{field}")),
             listed(&steps).join(", ")
         ),
-        None => format!("end the step you mean with `as x` and read `{object}.x_{field}`"),
+        None => format!(
+            "end the step you mean with `as x` and read {}",
+            write(&format!("x_{field}"))
+        ),
     }
 }
 
@@ -2219,11 +2272,6 @@ fn through(object: &str, field: &str, event: &Shape<'_>) -> String {
 fn of_a_step(read: &str, event: &Shape<'_>) -> String {
     let steps = &event.matched;
     let (of, field) = read.rsplit_once('.').unwrap_or(("", read));
-    // `S.b`, in the operators of the stream `S`, or `` `m.b` `` of a match read
-    // by the alias `m`.
-    if event.is_named(of) && event.step(field).is_some() {
-        return a_step(field);
-    }
     if let Some(near) = near_name_of_a_match(read) {
         return format!("did you mean `{near}`?");
     }
@@ -2242,7 +2290,7 @@ fn of_a_step(read: &str, event: &Shape<'_>) -> String {
     let mut of_the_type = steps.iter().filter(|s| s.event_type == of).peekable();
     let meant = match of_the_type.peek() {
         Some(_) => of_the_type.find_map(|step| Some((step.alias?, field.to_string()))),
-        None => step_with(steps, field),
+        None => in_a_match(aliased(steps).rev(), read).or_else(|| step_with(steps, field)),
     };
     match meant {
         Some((alias, field)) => format!(
@@ -2317,17 +2365,21 @@ pub(super) fn check_key(v: &mut Validator, key: &Key<'_>, span: Span) {
     if key.event.gives(field) {
         return;
     }
-    let of_matches = given.iter().find_map(|given| match given.by {
-        By::MatchOf(stream) => Some(stream),
-        _ => None,
-    });
+    // Of the matches read here, one with a step that is known to hold it, or
+    // else the first.
+    let matches = || {
+        let events = key.event.each().into_iter();
+        events.filter_map(|event| Some((event.match_of()?, event)))
+    };
+    let known = matches().find(|(_, event)| event.has_a_step_with(field));
+    let of_a_match = known.or_else(|| matches().next());
     // `` `b.k` ``, for the field `k` of the step `b`.
     let of_a_step = field.split_once('.').and_then(|(alias, field)| {
         let steps = key.event.steps(alias);
         let is_given = steps.iter().any(|step| step.event.gives(field));
         is_given.then(|| format!("{alias}_{field}"))
     });
-    let hint = match (of_matches, of_a_step) {
+    let hint = match (of_a_match, of_a_step) {
         (_, Some(name)) => {
             format!(
                 "the match gives it under one name, `{name}`: write {}",
@@ -2335,18 +2387,18 @@ pub(super) fn check_key(v: &mut Validator, key: &Key<'_>, span: Span) {
             )
         }
         // The key is one name, and a match holds `a.k`.
-        (Some(stream), None) => {
-            let events = key.event.each().into_iter();
-            let steps = events.flat_map(|event| event.matched.iter());
-            let named = steps.filter_map(|step| Some((step.alias?, &step.event)));
-            let named: Vec<_> = named.collect();
-            let giving = named.iter().find(|(_, event)| event.gives(field));
-            let alias = giving.or(named.first()).map_or("a", |(alias, _)| alias);
-            format!("end `{stream}` with an `.emit()` that gives it: `{field}: {alias}.{field}`")
+        (Some((stream, event)), None) => {
+            let step = holding(aliased(&event.matched), field);
+            let value =
+                step.map_or_else(|| "...".to_string(), |(alias, of_it)| dotted(alias, &of_it));
+            format!(
+                "end `{stream}` with an `.emit()` that gives it: {}",
+                quoted(&format!("{field}: {value}"))
+            )
         }
         (None, None) => how_to_read(field, None, field, &key.event, given),
     };
-    let of_a_step = given_by_functions(field, field, &key.event);
+    let of_a_step = of_the_event_of_a_step(field, field, &key.event);
     let (given, hint) = of_a_step.unwrap_or((given, hint));
     let (severity, code) = how(given);
     v.emit_with_hint(

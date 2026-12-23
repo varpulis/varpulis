@@ -1300,6 +1300,18 @@ fn the_topic_of_a_to_names_fields_of_the_event() {
             "a",
         ),
         (
+            "stream M = A as a -> B as b\n    .within(1m)\nstream S = M as m -> C as c\n    \
+             .within(1m)\n    .to(Bus, topic: @)\n",
+            "b_k",
+            "6:5",
+            [
+                "`b_k` has no value here: the match does not carry it",
+                "a match holds a step's field under its alias: `m_b_k`",
+            ],
+            "m_b_k",
+            "a",
+        ),
+        (
             of_a_match,
             "a",
             "4:5",
@@ -1472,12 +1484,59 @@ fn a_key_is_a_name_of_the_events() {
             ("k", json!(5.0)),
         ),
     ]);
-    // Where no step holds it, the first is named.
-    let said = refused(&format!(
-        "{LOW_HIGH}stream M = Low as p -> High as q\n    .within(1m)\nstream S = M\n    \
-         .partition_by(zz)\n    .window(1)\n    .aggregate(n: count())\n    .emit(x: n)\n"
-    ));
-    assert!(said.contains("`zz: p.zz`"), "{said}");
+    let by = "    .partition_by(@)\n    .window(1)\n    .aggregate(n: count())\n    .emit(x: n)\n";
+    let matches = "stream M = Low as p -> High as q\n    .within(1m)\n";
+    check(vec![
+        // A field of a step that takes the results of a stream: that stream
+        // is to give it.
+        row(
+            format!("{LOW_HIGH}{matches}stream S = M\n{by}"),
+            (
+                "p_w",
+                "8:5",
+                [
+                    "by their `p_w`, and the results of `Low` hold `k` and `low`, and nothing else",
+                    "hint: give it in the last operator of `Low`: `w: w`",
+                ],
+            ),
+            ("p_low", json!(1)),
+        ),
+        // Of two streams that give matches, the one whose step holds it.
+        row(
+            format!(
+                "{LOW_HIGH}stream M = Low as p -> C as c\n    .within(1m)\n\
+                 stream N = High as q -> C as d\n    .within(1m)\nstream S = merge(M, N)\n{by}"
+            ),
+            (
+                "high",
+                "10:5",
+                [
+                    "by their `high`, and the matches of `M` and `N` do not carry it",
+                    "hint: end `N` with an `.emit()` that gives it: `high: q.high`",
+                ],
+            ),
+            ("p_low", json!(1)),
+        ),
+        // A match that a step takes holds it under the alias of its own step.
+        row(
+            format!(
+                "{LOW_HIGH}{matches}stream N = M as m -> C as c\n    .within(1m)\nstream S = N\n{by}"
+            ),
+            (
+                "q_high",
+                "10:5",
+                [
+                    "by their `q_high`, and the matches of `N` do not carry it",
+                    "hint: end `N` with an `.emit()` that gives it: `q_high: m.q_high`",
+                ],
+            ),
+            ("m_q_high", json!(1)),
+        ),
+    ]);
+    // Where no step holds it, it is to be given a value.
+    let program = format!("{LOW_HIGH}{matches}stream S = M\n{by}").replace('@', "zz");
+    let said = refused(&program);
+    assert!(said.contains("that gives it: `zz: ...`"), "{said}");
     // Every event has a time and a type, whatever names it was given.
     for key in ["timestamp", "event_type"] {
         let count = format!(
@@ -1743,7 +1802,6 @@ fn check_reads(program: &str, events: Events<'_>, value: &Value) {
     assert_eq!(&last["x"], value, "{program}\n{out:?}");
 }
 
-/// The warnings of a program that loads, without their hints.
 /// A match has the field `x` of its step `a` as `a_x`. Where a function emits
 /// what the step takes, an event of its type may come from outside with more:
 /// a name that the function does not give is warned about, as `a.x` is.
@@ -1766,6 +1824,8 @@ fn a_field_of_a_step_that_a_function_emits_is_warned_about() {
     let made = "stream S = Note as a -> B as b\n    .within(1m)\n";
     let taken = "stream S = M as m -> C as c\n    .within(1m)\n";
     let joined = "stream S = join(M, C)\n    .on(M.a_k == C.k)\n    .window(1m)\n";
+    // The step `a` of another match takes the results of a stream.
+    let beside_another = "stream O = Big as a -> C as c\n    .within(1m)\nstream S = merge(O, M)\n";
     for (stream, read) in [
         (made, "a_@"),
         (made, "S.a_@"),
@@ -1773,6 +1833,7 @@ fn a_field_of_a_step_that_a_function_emits_is_warned_about() {
         ("stream S = M as m\n", "m.a_@"),
         ("stream S = merge(M, Big)\n", "a_@"),
         ("stream S = merge(M, Big)\n", "M.a_@"),
+        (beside_another, "a_@"),
         (taken, "m.a_@"),
         (taken, "m_a_@"),
         (joined, "M.a_@"),
@@ -1807,6 +1868,20 @@ fn a_field_of_a_step_that_a_function_emits_is_warned_about() {
         assert_eq!(told(&program), Vec::<String>::new(), "{program}");
         assert_eq!(results(&program, outside), [json!({ "x": 1.0 })]);
     }
+    // An event of that type, read beside a match, may hold `a_level` itself:
+    // a step whose events have no `level` does not make it an error.
+    let beside = format!(
+        "{BIG}{matches}stream O = Big as a -> C as c\n    .within(1m)\n\
+         stream S = merge(O, Note)\n    .emit(x: a_level)\n"
+    );
+    let said = told(&beside);
+    let message = "[W055] `a_level` has no value here: the matches of `O` do not carry it, and the";
+    assert!(
+        matches!(&*said, [said] if said.contains(message)),
+        "{said:?}"
+    );
+    let holding = [("Note", r#""a_level": 4"#)];
+    assert_eq!(results(&beside, &holding), [json!({ "x": 4 })]);
     let key = format!(
         "{matches}stream S = M\n    .partition_by(a_level)\n    .window(1)\n    \
          .aggregate(n: count())\n    .emit(x: n)\n"
@@ -1824,6 +1899,7 @@ fn a_field_of_a_step_that_a_function_emits_is_warned_about() {
     assert!(said.contains(&message), "{said}");
 }
 
+/// The warnings of a program that loads, without their hints.
 fn warnings(program: &str) -> Vec<String> {
     let said = Program::check_with_warnings(program);
     let mut said = said.unwrap_or_else(|e| panic!("{program}\n{e}"));
@@ -3953,6 +4029,18 @@ fn what_a_hint_writes_has_a_value() {
     let read_as = |alias: &str| {
         format!("{types}stream M = {sequence}stream S = M as {alias}\n    .emit(x: @)\n")
     };
+    // A sequence whose first step takes the matches of another, and one whose
+    // steps take the results of two streams.
+    let nested = format!(
+        "{types}stream M = {sequence}stream S = M as m -> D as d\n    .within(1m)\n    .emit(x: @)\n"
+    );
+    let closed =
+        format!("{LOW_HIGH}stream S = Low as a -> High as b\n    .within(1m)\n    .emit(x: @)\n");
+    let of_a_type =
+        "stream M = A as a -> B as v\n    .within(1m)\nstream S = M\n    .emit(x: @)\n".to_string();
+    let branch = "stream P = A as a -> B as b\n    .within(1m)\n    .select(n: b.v, who: a.k)\n\
+                  stream F = A\n    .select(n: v)\nstream S = merge(F, P)\n    .emit(x: @)\n"
+        .to_string();
     // A join of the matches, and a text.
     let second = format!(
         "stream J = {OF_TYPES}stream S = join(J, D)\n    .on(J.k == D.k)\n    .window(1m)\n    \
@@ -4055,6 +4143,31 @@ fn what_a_hint_writes_has_a_value() {
         (read_as("b"), "b.b", "count(b)", json!(2)),
         (read_as("b"), "b.xs", "b.b.xs", json!([6])),
         (read_as("b"), "b.`b.v`", "b.b.v", json!(9.0)),
+        // The match that a step takes has the fields of its own steps.
+        (nested.clone(), "b_v", "m.b_v", json!(9.0)),
+        (nested.clone(), "b.v", "m.b_v", json!(9.0)),
+        (nested.clone(), "`b.v`", "m.b_v", json!(9.0)),
+        (nested.clone(), "b", "m.b_v", json!(9.0)),
+        (nested.clone(), "first(b).v", "m.b_v", json!(9.0)),
+        (nested.clone(), "m_b", "m_b_v", json!(9.0)),
+        (
+            nested,
+            "m_match_duration",
+            "m_match_duration_ms",
+            json!(3000),
+        ),
+        (closed.clone(), "b_hgh", "b_high", json!(7.0)),
+        (closed.clone(), "q.b_high", "b_high", json!(7.0)),
+        (closed, "q.b", "count(b)", json!(1)),
+        (of_a_type, "A.v", "a.v", json!(5.0)),
+        // One name, of what the match and a branch hold.
+        (
+            read_as("whole"),
+            "`whole.match_count`",
+            "match_count",
+            json!(4),
+        ),
+        (branch, "`P.who`", "who", json!("a")),
     ] {
         let said = said_of(&program.replace('@', read));
         let mut hints = said.lines().filter(|line| line.contains("hint: "));
@@ -4071,6 +4184,31 @@ fn what_a_hint_writes_has_a_value() {
     }
     let said = said_of(&read_as("b").replace('@', "b.b"));
     assert!(said.contains("write `count(b)`, `b.b.x`"), "{said}");
+    // The field of one step may begin as the alias of another.
+    let paid = "event Order:\n    id: str\n    total: float\nevent Pay:\n    order_id: str\n\
+                stream Big = Order\n    .select(total: total)\n\
+                stream S = Big as order -> Pay as pay -> Order as next\n    .within(1m)\n    \
+                .emit(x: @)\n";
+    let said = said_of(&paid.replace('@', "order_id"));
+    assert!(
+        said.contains("through its alias, `pay.order_id`;"),
+        "{said}"
+    );
+    let orders: Events<'_> = &[
+        ("Order", r#""id": "o1", "total": 5.0"#),
+        ("Pay", r#""order_id": "o1""#),
+        ("Order", r#""id": "o2", "total": 6.0"#),
+    ];
+    check_reads(&paid.replace('@', "pay.order_id"), orders, &json!("o1"));
+    // Of a name in backquotes, the hint that names another field is all.
+    let misspelt = format!(
+        "{LOW_HIGH}stream M = Low as a -> High as b\n    .within(1m)\n\
+         stream S = join(M, D)\n    .on(M.a_k == D.k)\n    .window(1m)\n    .emit(x: `b.hgh`)\n"
+    );
+    let said = said_of(&misspelt);
+    let whole = |line: &str| line.trim() == "hint: did you mean `high`?";
+    assert!(said.lines().any(whole), "{said}");
+    check_gives(&misspelt.replace("`b.hgh`", "b.high"), &json!(7.0));
     // A name to give first, and then to read.
     let after = format!("stream S = {OF_TYPES}    .select(k: A.k, v: A.v@)\n    .emit(x: #)\n");
     let at = format!("stream J = {OF_TYPES}@{}", step.replace("@)", "#)"));
@@ -4104,6 +4242,13 @@ fn what_a_hint_writes_has_a_value() {
         "{}stream S = J\n    .alert(message: \"{{#}}\")\n    .emit(x: low)\n",
         joined(low)
     );
+    // Of a step that takes the results of `Low`.
+    let sequence = "Low as a -> High as b\n    .within(1m)\n";
+    let of_a_step = read(&format!("{low}stream S = {sequence}"));
+    let passed_on = read(&format!("{low}stream M = {sequence}stream S = M as m\n"));
+    let of_a_match = read(&format!(
+        "{low}stream M = {sequence}stream S = M as m -> D as d\n    .within(1m)\n"
+    ));
     let by_a_source = by.replace(OF_TYPES, OF_STREAMS);
     let by_a_source = format!("{LOW_HIGH}{by_a_source}");
     let w = "give it in the last operator of `Low`: `w: w`";
@@ -4140,6 +4285,11 @@ fn what_a_hint_writes_has_a_value() {
             "name it in the `.aggregate()` of `Low`: `w: last(w)`",
             json!(2.0),
         ),
+        (&of_a_step, "a_w", [", w: w", "a_w"], w, json!(2.0)),
+        (&of_a_step, "S.a_w", [", w: w", "S.a_w"], w, json!(2.0)),
+        (&passed_on, "m.a_w", [", w: w", "m.a_w"], w, json!(2.0)),
+        (&of_a_match, "m.a_w", [", w: w", "m.a_w"], w, json!(2.0)),
+        (&of_a_match, "m_a_w", [", w: w", "m_a_w"], w, json!(2.0)),
         (
             &text,
             "Low.who.name",
@@ -4739,17 +4889,13 @@ fn a_name_that_neither_a_match_nor_a_result_has_is_refused() {
         "    .where(@ > 1)\n    .emit(x: 1)\n",
         "    .window(1)\n    .aggregate(x: last(@))\n    .emit(x: x)\n",
     ] {
-        for name in ["zz", "a_zz_"] {
-            let program = format!("{streams}stream S = merge(M, F)\n{ops}").replace('@', name);
-            let said = said_of(&program);
-            if name == "zz" {
-                assert!(
-                    said.contains("error[E055] `zz` has no value"),
-                    "{program}\n{said}"
-                );
-                assert!(said.contains(what), "{said}");
-            }
-        }
+        let program = format!("{streams}stream S = merge(M, F)\n{ops}").replace('@', "zz");
+        let said = said_of(&program);
+        assert!(
+            said.contains("error[E055] `zz` has no value"),
+            "{program}\n{said}"
+        );
+        assert!(said.contains(what), "{said}");
     }
     // With a type of the outside, which may hold it.
     let open = format!("{streams}stream S = merge(M, F, A)\n    .emit(x: zz)\n");
