@@ -8,8 +8,9 @@
 //! other, however many are kept.
 //!
 //! What opens the store is an event stamped no later than the end of a run in
-//! it, the run cap, a checkpoint, and the events of the types the runs wait
-//! for, counted, which have those that are over sorted out.
+//! it, the run cap, a checkpoint, and a count of the events the pattern reads:
+//! once as many have come as runs were left, those that are over are sorted
+//! out.
 //!
 //! # What a late event finds
 //!
@@ -76,8 +77,8 @@ pub(crate) struct KeptRuns {
     families: BTreeSet<(u64, Slot)>,
     /// No kept run ends after it.
     to: Option<DateTime<Utc>>,
-    /// How many more events of the types they wait for come before those that
-    /// are over are sorted out.
+    /// How many more events the pattern reads before those that are over are
+    /// sorted out.
     due: usize,
 }
 
@@ -279,8 +280,8 @@ impl KeptRuns {
         runs.filter(|run| !over(run)).collect()
     }
 
-    /// Whether the runs are to be sorted out now, at one more event of a type
-    /// they wait for ([`Self::sort_out`]).
+    /// Whether the runs are to be sorted out now, at one more event
+    /// ([`Self::sort_out`]).
     #[inline]
     pub(crate) fn is_due(&mut self) -> bool {
         self.due = self.due.saturating_sub(1);

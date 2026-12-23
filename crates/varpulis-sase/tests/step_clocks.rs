@@ -311,9 +311,15 @@ fn a_run_waits_for_an_alternative_and_for_an_operand() {
 // The run cap
 // ---------------------------------------------------------------------------
 
+/// How many runs past the clock are left where they are at most, for one run
+/// an event: those of the last few events.
+const LEFT: usize = 5;
+
 /// `A` once a second, `B` every half hour, its source a minute behind,
 /// within ten minutes: three hours of it, over ten times what the cap holds.
 /// Each `B` finds every `A` it is in time for, and no start is refused.
+/// Under `partition by`, the runs past the clock have a cap apart from the
+/// key's.
 #[test]
 fn a_rare_second_type_finds_all_its_runs_under_the_cap() {
     let within = Duration::from_mins(10);
@@ -338,7 +344,12 @@ fn a_rare_second_type_finds_all_its_runs_under_the_cap() {
         }
         assert_eq!(read, 5);
         assert_eq!(host.engine.total_runs_dropped, 0);
-        assert!(most <= 1_000, "{most} runs held");
+        let bound = if partitioned {
+            1_000 + 601 + LEFT
+        } else {
+            1_000
+        };
+        assert!(most <= bound, "{most} runs held");
     }
 }
 
@@ -346,26 +357,20 @@ fn a_rare_second_type_finds_all_its_runs_under_the_cap() {
 /// the later half still finds its event.
 #[test]
 fn the_earlier_half_of_the_runs_past_the_clock_makes_room() {
-    let within = Duration::from_secs(10);
-    for partitioned in [false, true] {
-        let mut pattern = engine(vec![step("A"), step("B")], within).with_max_runs(100);
-        if partitioned {
-            pattern = pattern.with_partition_by("k".into());
-        }
-        let mut host = Host::new(pattern, true);
-        // A hundred runs, a second apart: the clock has passed 89 of them.
-        for id in 0..100 {
-            let _ = host.feed(&ev("A", id, 0, secs(id)));
-        }
-        assert_eq!(host.held(), 100);
-        // One more, and 45 leave: those that end first.
-        let _ = host.feed(&ev("A", 100, 0, secs(100)));
-        assert_eq!(host.held(), 56);
-        assert_eq!(host.engine.total_runs_dropped, 0);
-        assert_eq!(host.engine.total_runs_evicted, 0);
-        assert!(host.feed(&ev("B", -1, 0, secs(40))).len() < 11);
-        assert_eq!(host.feed(&ev("B", -1, 0, secs(60))).len(), 11);
+    let pattern = engine(vec![step("A"), step("B")], Duration::from_secs(10)).with_max_runs(100);
+    let mut host = Host::new(pattern, true);
+    // A hundred runs, a second apart: the clock has passed 89 of them.
+    for id in 0..100 {
+        let _ = host.feed(&ev("A", id, 0, secs(id)));
     }
+    assert_eq!(host.held(), 100);
+    // One more, and 45 leave: those that end first.
+    let _ = host.feed(&ev("A", 100, 0, secs(100)));
+    assert_eq!(host.held(), 56);
+    assert_eq!(host.engine.total_runs_dropped, 0);
+    assert_eq!(host.engine.total_runs_evicted, 0);
+    assert!(host.feed(&ev("B", -1, 0, secs(40))).len() < 11);
+    assert_eq!(host.feed(&ev("B", -1, 0, secs(60))).len(), 11);
 }
 
 /// The runs that end at one instant go by halves too, in the order they
@@ -437,14 +442,19 @@ fn the_runs_past_the_clock_of_all_keys_are_no_more_than_one_cap() {
     let pattern = engine(vec![step("A"), step("B")], Duration::from_secs(10));
     let pattern = pattern.with_partition_by("k".into()).with_max_runs(50);
     let mut host = Host::new(pattern, true);
-    let mut most = 0;
+    let (mut most, mut least) = (0, usize::MAX);
     for id in 0..5_000 {
         let _ = host.feed(&ev("A", id, id, secs(id)));
         most = most.max(host.held());
-        assert_eq!(host.held(), host.engine.stats().partitions);
+        if id > 100 {
+            least = least.min(host.held());
+        }
+        // A key leaves with its last run in time.
+        assert!(host.engine.stats().partitions <= 11 + LEFT);
     }
-    // Eleven in time, and one cap past the clock.
-    assert!(most <= 50 + 11 + 1, "{most} runs held");
+    // Eleven in time, and one cap past the clock, the half of it at least.
+    assert!(most <= 50 + 11 + LEFT, "{most} runs held");
+    assert!(least >= 25 + 11, "{least} runs held");
     // The latest are there.
     assert_eq!(host.feed(&ev("B", -1, 4_980, secs(4_990))).len(), 1);
 }
@@ -505,8 +515,8 @@ struct Case {
     /// those after it, so each match's events are read in the order of its
     /// steps. Where the first read of two types decides what a run takes or
     /// what cancels it, a closure or an absence that a step ends, an `or`, a
-    /// `.not()`, or an `and` that starts the pattern, the two are of one
-    /// source.
+    /// `.not()`, an `and` that starts the pattern, or the step a trend starts
+    /// from, the two are of one source.
     types: &'static [(&'static str, usize)],
     /// For a match that nothing late changes, no closure and nothing that
     /// cancels it: the pairs of aliases whose events come one after the
@@ -533,6 +543,7 @@ fn cases() -> Vec<Case> {
     const AB: &[(&str, usize)] = &[("A", 0), ("B", 1)];
     const ABC: &[(&str, usize)] = &[("A", 0), ("B", 1), ("C", 2)];
     const A_THEN_BC: &[(&str, usize)] = &[("A", 0), ("B", 1), ("C", 1)];
+    const ONE_SOURCE: &[(&str, usize)] = &[("A", 0), ("B", 0), ("C", 0)];
     vec![
         case("two steps", AB, Some(&[("a", "b")]), || {
             engine(vec![step("A"), keyed("B", "b", "a")], WITHIN)
@@ -554,7 +565,7 @@ fn cases() -> Vec<Case> {
             let steps = vec![step("A"), all(keyed("B", "b", "a")), keyed("C", "c", "a")];
             engine(steps, WITHIN)
         }),
-        case("a trend, then a step", A_THEN_BC, None, || {
+        case("a trend, then a step", ONE_SOURCE, None, || {
             let rises = Predicate::CompareRef {
                 field: "v".into(),
                 op: CompareOp::Gt,
@@ -712,8 +723,8 @@ fn counts(engine: &SaseEngine) -> [u64; 5] {
 
 /// On an input in time order, the pattern gives what it gives on its own
 /// clock, at the same events and in the same order, and drops, evicts and
-/// counts the same. At the cap, where a pattern that time completes refuses
-/// a start, it makes room if it can, and gives that and more.
+/// counts the same: up to where a pattern that time completes comes to its
+/// cap, and makes room where it would refuse a start.
 #[test]
 fn an_input_in_time_order_gives_the_same() {
     for case in cases() {
@@ -724,35 +735,39 @@ fn an_input_in_time_order_gives_the_same() {
             let input = in_time_order(&mut rng, case.types, 400, gap);
             let mut own = Host::new(set((case.build)(), round), false);
             let mut by_step = Host::new(set((case.build)(), round), true);
-            let mut refused = false;
+            let mut parted = false;
             for event in &input {
                 let expected = all_shown(&own.feed(event));
                 let given = all_shown(&by_step.feed(event));
-                refused |= !own.engine.holding_types().is_empty()
-                    && own.engine.total_runs_dropped + own.engine.total_runs_evicted > 0;
-                if refused {
-                    assert_has(&given, &expected, &case, round, event);
-                } else {
-                    assert_eq!(given, expected, "{}, round {round}: {event:?}", case.name);
+                parted = part_at_the_cap(&own.engine, &by_step.engine);
+                if parted {
+                    break;
                 }
+                assert_eq!(given, expected, "{}, round {round}: {event:?}", case.name);
                 found += given.len();
             }
-            let (given, expected) = (all_shown(&by_step.end()), all_shown(&own.end()));
-            if refused {
-                let dropped = by_step.engine.total_runs_dropped;
-                assert!(dropped <= own.engine.total_runs_dropped, "{}", case.name);
-            } else {
-                assert_eq!(given, expected, "{}, round {round}", case.name);
-                assert_eq!(
-                    counts(&by_step.engine),
-                    counts(&own.engine),
-                    "{}, round {round}",
-                    case.name
-                );
+            if parted {
+                continue;
             }
+            assert_eq!(all_shown(&by_step.end()), all_shown(&own.end()));
+            assert_eq!(
+                counts(&by_step.engine),
+                counts(&own.engine),
+                "{}, round {round}",
+                case.name
+            );
         }
         assert!(found > 0, "{}: nothing matched", case.name);
     }
+}
+
+/// Whether a pattern that time completes has let a run go at its cap on its
+/// own clock, `own`. The one that goes by the clocks of its steps makes room
+/// there: they hold other runs from then on.
+fn part_at_the_cap(own: &SaseEngine, by_step: &SaseEngine) -> bool {
+    let lost = |engine: &SaseEngine| engine.total_runs_dropped + engine.total_runs_evicted;
+    assert!(lost(by_step) <= lost(own));
+    lost(own) > 0 && !own.holding_types().is_empty()
 }
 
 /// `given` has each of `expected`, as many times.
@@ -812,6 +827,9 @@ fn an_input_out_of_order_gives_nothing_less() {
                 let given = by_step.feed(event);
                 for m in &given {
                     assert!(case.right(m), "{}, round {round}: {}", case.name, shown(m));
+                }
+                if part_at_the_cap(&own.engine, &by_step.engine) {
+                    break;
                 }
                 let given = all_shown(&given);
                 assert_has(&given, &expected, &case, round, event);

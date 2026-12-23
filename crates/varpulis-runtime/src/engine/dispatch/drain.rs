@@ -495,7 +495,7 @@ impl Engine {
                 ..step_times!(self)
             };
             let trace = &mut self.trace_collector;
-            Self::record_trace_for_result(trace, stream, &result, closed, &times);
+            Self::record_trace_for_result(trace, stream, &result, closed, Some(&times));
         }
         let source = drain.close(ended, input);
         self.give_result(result, routed, &source, drain);
@@ -532,7 +532,7 @@ impl Engine {
         let result = Self::process_stream_sync(stream, event, functions, !routed, Some(&times))?;
         if self.trace_collector.is_enabled() {
             let trace = &mut self.trace_collector;
-            Self::record_trace_for_result(trace, stream, &result, None, &times);
+            Self::record_trace_for_result(trace, stream, &result, None, Some(&times));
         }
         self.give_result(result, routed, &source, drain);
         Ok(())

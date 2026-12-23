@@ -950,12 +950,17 @@ stream Pair = A as a -> Two where k == a.k as b
     .within(5m)
     .emit(k: b.k)
 ";
-    let input = events(
-        "@10s A { k: 4 }\n@1000s A { k: 2 }\n@400s B { k: 3 }\n@401s B { k: 3 }\n@20s B { k: 4 }\n@21s B { k: 3 }\n",
-    );
+    let others: Vec<String> = (1000..1008)
+        .map(|at| format!("@{at}s A {{ k: 2 }}\n"))
+        .collect();
+    let others = others.concat();
+    let input = events(&format!(
+        "@10s A {{ k: 4 }}\n{others}@400s B {{ k: 3 }}\n@401s B {{ k: 3 }}\n@20s B {{ k: 4 }}\n@21s B {{ k: 3 }}\n"
+    ));
+    let (before, [first, second]) = input.split_last_chunk().unwrap();
     for (kept, pairs) in [(true, &[][..]), (false, &["Pair k=4 @20"])] {
         let mut program = compile(vpl);
-        for event in &input[..4] {
+        for event in before {
             assert!(program.feed(event.clone()).unwrap().is_empty());
         }
         let mut snapshot: EngineCheckpoint =
@@ -967,8 +972,8 @@ stream Pair = A as a -> Two where k == a.k as b
         let snapshot = codec::serialize(&snapshot, codec::CheckpointFormat::active()).unwrap();
         let mut program = compile(vpl);
         program.restore(&snapshot).unwrap();
-        assert!(program.feed(input[4].clone()).unwrap().is_empty());
-        let given = shown(&program.feed(input[5].clone()).unwrap());
+        assert!(program.feed(first.clone()).unwrap().is_empty());
+        let given = shown(&program.feed(second.clone()).unwrap());
         assert_eq!(given, pairs, "the clock kept: {kept}");
     }
 }

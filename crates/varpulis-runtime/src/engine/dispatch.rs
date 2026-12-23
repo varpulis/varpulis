@@ -989,6 +989,15 @@ impl Engine {
         sources
     }
 
+    /// Whether the runs of a pattern wait for a step, or it is not known yet
+    /// ([`Self::work_out_step_inputs`]).
+    #[inline]
+    fn may_wait_for_steps(&self) -> bool {
+        self.step_inputs
+            .as_ref()
+            .is_none_or(|steps| !steps.by_stream.is_empty())
+    }
+
     /// What the runs of each pattern wait for at a step ([`StepInputs`]).
     /// Worked out once per set of streams, and again when a type that
     /// streams make first comes from outside ([`Self::start_clock`]).
@@ -1134,7 +1143,7 @@ impl Engine {
                 .as_mut()
                 .is_none_or(|gate| gate.due_before(at, clocked));
             if due || i == last {
-                if clocked {
+                if clocked && self.may_wait_for_steps() {
                     let moved = (Arc::clone(&event.event_type), self.clock_was);
                     self.moved.types.push(moved);
                 }
@@ -2188,7 +2197,7 @@ impl Engine {
             let closed = Some(start_idx - 1);
             let times = step_times!(self);
             let trace = &mut self.trace_collector;
-            Self::record_trace_for_result(trace, stream, &result, closed, &times);
+            Self::record_trace_for_result(trace, stream, &result, closed, Some(&times));
         }
         // What goes out does as when an event runs. A stream with no
         // `.emit()`, no `.process()` and no `.to()` gives the host nothing,
@@ -2342,6 +2351,7 @@ impl Engine {
             upto,
             ..step_times!(self)
         };
+        let times = self.may_wait_for_steps().then_some(&times);
         // Get stream names (Arc clone is O(1))
         let stream_names: Arc<[String]> = self
             .router
@@ -2373,13 +2383,13 @@ impl Engine {
                     Arc::clone(&current_event),
                     &self.functions,
                     !routed,
-                    Some(&times),
+                    times,
                 )?;
 
                 // Record trace: pipeline result
                 if self.trace_collector.is_enabled() {
                     let trace = &mut self.trace_collector;
-                    Self::record_trace_for_result(trace, stream, &result, None, &times);
+                    Self::record_trace_for_result(trace, stream, &result, None, times);
                 }
 
                 // Collect what goes out for batch sending
@@ -2519,7 +2529,7 @@ impl Engine {
         stream: &StreamDefinition,
         result: &StreamProcessResult,
         closed: Option<usize>,
-        times: &StepTimes<'_>,
+        times: Option<&StepTimes<'_>>,
     ) {
         let stream_name = stream.name.as_str();
         // Record per-operator summary based on the stream's operations
@@ -2569,7 +2579,7 @@ impl Engine {
 
         // Record SASE pattern state
         if let Some(ref sase) = stream.sase_engine {
-            let clock_of = |step| times.of(stream_name, step);
+            let clock_of = |step| times?.of(stream_name, step);
             let completed = result.output_events.len();
             trace.record(TraceEntry::PatternState {
                 stream_name: stream_name.to_string(),

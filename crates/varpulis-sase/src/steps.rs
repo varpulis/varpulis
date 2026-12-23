@@ -132,6 +132,10 @@ pub(crate) struct Steps {
     order: Box<[usize]>,
     /// Whether time completes runs of the pattern somewhere.
     pub(crate) has_waits: bool,
+    /// Whether a host ends the runs of the pattern as its clocks pass their
+    /// deadlines ([`crate::SaseEngine::completes_on_time`]): one with an
+    /// absence in the middle too, where time completes nothing.
+    pub(crate) on_time: bool,
 }
 
 /// Whether time completes a run at `state`: an absence that ends the
@@ -191,6 +195,7 @@ impl Steps {
             next,
             order: order.into_boxed_slice(),
             has_waits,
+            on_time: nfa.has_negation() || (closure_waits && nfa.has_final_kleene()),
         })
     }
 

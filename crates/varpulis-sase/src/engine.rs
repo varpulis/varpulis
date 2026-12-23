@@ -1623,7 +1623,8 @@ impl SaseEngine {
     /// moved it): what the clock has passed is over, whenever the pattern
     /// next sorts its runs out.
     pub fn end_runs_over(&mut self, clocks: &StepClocks<'_>) {
-        self.end_runs_put_off(clocks);
+        self.keep_the_passed(None, Some(clocks));
+        self.put_off = 0;
         if let Some(steps) = &self.steps {
             self.kept.sort_out(|run| steps.is_over(run, clocks));
         }
@@ -1907,33 +1908,89 @@ impl SaseEngine {
         completed
     }
 
-    /// Whether the pattern leaves the runs whose deadline `event` passes
-    /// where they are for now, [`PUT_OFF`] events in a row at most: when the
-    /// event can do nothing to an open run, and moves no clock one waits for
-    /// as a rule. The next event a run reads ends them, by the clocks it
-    /// brings. Of two sources in step, the first to pass a run's deadline
-    /// would else have each run kept for the other.
+    /// Whether the pattern leaves the runs whose deadline its clock has
+    /// passed where they are for now, [`PUT_OFF`] events in a row at most:
+    /// when `event` can do nothing to them. That is one in time order, which
+    /// is past their end (but for a condition read once per event, whatever
+    /// run waits on it), and one of a type that no open run reads. The clocks
+    /// of the steps are asked once then for the runs of a few events; and
+    /// where two sources go together, both have passed a deadline by then,
+    /// and no run is kept for the second.
+    ///
+    /// A pattern whose runs its host ends too ([`Self::completes_on_time`])
+    /// leaves none: the host goes by the deadlines it holds.
     #[inline]
     fn puts_off(&mut self, event: &varpulis_core::Event, clocks: &StepClocks<'_>) -> bool {
+        let in_time_order = || self.watermark.is_none_or(|own| own <= event.timestamp);
         let idle = self.put_off < PUT_OFF
             && clocks.are_known()
-            && self
-                .steps
-                .as_ref()
-                .is_some_and(|steps| !(steps.has_waits || steps.reads(&event.event_type)))
+            && self.steps.as_ref().is_some_and(|steps| {
+                !steps.on_time
+                    && ((in_time_order() && !self.parts.waits()) || !steps.reads(&event.event_type))
+            })
             && self.steps_decide_alone()
             && !self.trends.any();
         self.put_off = if idle { self.put_off + 1 } else { 0 };
         idle
     }
 
-    /// End the runs the last events have left past their deadline
-    /// ([`Self::puts_off`]).
-    fn end_runs_put_off(&mut self, clocks: &StepClocks<'_>) {
-        if self.put_off > 0 {
-            self.put_off = 0;
-            let completed = self.cleanup_by_watermark(Some(clocks));
-            debug_assert!(completed.is_empty(), "time completes no run put off");
+    /// Take the runs at a step that the pattern's clock has passed out of the
+    /// partition `key`, or out of every one (the list and the index, without
+    /// partitions): they are kept, but for those that are over by `clocks`.
+    /// The clock does it where it ends runs; this is for those left there
+    /// since: put off ([`Self::puts_off`]), opened or moved on by an event
+    /// behind the clock, put back for one ([`Self::list_again`]), and those a
+    /// restore brings back.
+    fn keep_the_passed(&mut self, key: Option<&PartitionKey>, clocks: Option<&StepClocks<'_>>) {
+        self.plan_kept();
+        let (Some(steps), Some(own)) = (&self.steps, self.watermark) else {
+            return;
+        };
+        let leaves = |run: &mut Run| {
+            run.is_timed_out_event_time(own)
+                && !run.invalidated
+                && steps.waits_for_a_step(run.current_state)
+        };
+        let kept = &mut self.kept;
+        let mut keep = |run: Run, key: Option<&PartitionKey>| {
+            if clocks.is_none_or(|clocks| !steps.is_over(&run, clocks)) {
+                kept.insert(run, key.cloned());
+            }
+        };
+        if self.partition_by.is_none() {
+            for run in self.runs.extract_if(.., leaves) {
+                keep(run, None);
+            }
+            if let Some(index) = self.run_index.as_mut() {
+                // Each waits for a step.
+                index.expire_event_time(own, |run| keep(run, None));
+            }
+            return;
+        }
+        let deadlines = &mut self.partition_deadlines;
+        let mut visit = |key: &PartitionKey, partition: &mut Partition| {
+            let mut leave = |run: Run| {
+                deadlines.release(&run, key);
+                keep(run, Some(key));
+            };
+            for run in partition.runs.extract_if(.., leaves) {
+                leave(run);
+            }
+            if let Some(index) = partition.index.as_mut() {
+                index.expire_event_time(own, leave);
+            }
+            !partition.is_empty()
+        };
+        match key {
+            Some(key) => {
+                let partition = self.partitioned_runs.get_mut(key);
+                if partition.is_some_and(|partition| !visit(key, partition)) {
+                    self.partitioned_runs.remove(key);
+                }
+            }
+            None => self
+                .partitioned_runs
+                .retain(|key, partition| visit(key, partition)),
         }
     }
 
@@ -1975,7 +2032,6 @@ impl SaseEngine {
 
     /// The kept runs an event can move where they are filed, among those of
     /// the partition `key` ([`KeptRuns::wake`]).
-    #[inline]
     fn wake_kept(
         &mut self,
         event: &varpulis_core::Event,
@@ -2022,13 +2078,14 @@ impl SaseEngine {
     /// without the one this engine's time semantics end it by, the
     /// constraint of each run waiting out a negated step, each closure's
     /// capture as the run took it, and the order of the partitioned runs'
-    /// deadlines.
+    /// deadlines. The runs that were kept past their end are kept again.
     pub fn resume_after_restore(&mut self) {
         self.held_at_restore = self.latest_time_held();
         self.date_restored_runs();
         self.restore_pending_negations();
         self.restore_closures();
         self.rebuild_partition_deadlines();
+        self.keep_the_passed(None, None);
         self.put_off = 0;
         let own = self.watermark;
         self.behind_from = self
@@ -3357,7 +3414,9 @@ impl SaseEngine {
     /// for time leaves with its match, never for room.
     #[cold]
     fn make_room(&mut self, key: Option<&PartitionKey>, clocks: &StepClocks<'_>) -> bool {
-        self.end_runs_put_off(clocks);
+        if self.put_off > 0 || self.behind_from.is_some() {
+            self.keep_the_passed(key, Some(clocks));
+        }
         loop {
             let Some(steps) = &self.steps else {
                 return false;
@@ -3708,7 +3767,11 @@ impl SaseEngine {
         event: SharedEvent,
         clocks: &StepClocks<'_>,
     ) -> (Vec<MatchResult>, Offered) {
-        let late = self.wake_kept(&event, Some(partition_key), clocks);
+        let late = if self.kept.is_empty() {
+            Vec::new()
+        } else {
+            self.wake_kept(&event, Some(partition_key), clocks)
+        };
         if !late.is_empty() && !self.partitioned_runs.contains_key(partition_key) {
             let partition = Partition::default();
             self.partitioned_runs
@@ -4170,7 +4233,11 @@ impl SaseEngine {
         let event_time =
             self.time_semantics == TimeSemantics::EventTime && !event.time_unreadable();
         let mut hidden = false;
-        let late = self.wake_kept(&event, None, clocks);
+        let late = if self.kept.is_empty() {
+            Vec::new()
+        } else {
+            self.wake_kept(&event, None, clocks)
+        };
 
         // The parts of each condition that read the event alone, once,
         // before any run.
