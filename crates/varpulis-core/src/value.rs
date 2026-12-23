@@ -82,6 +82,11 @@ fn buffered<R>(make: impl FnOnce(&mut String) -> R) -> R {
     made
 }
 
+/// The bytes of the longest text that is compared, or hashed, at once: a
+/// longer one is walked through ([`Value::is_walked`]).
+#[doc(hidden)]
+pub const LONG_TEXT: usize = 256;
+
 /// Helper function to compare f64 values consistently with Hash impl.
 /// Treats NaN == NaN and -0.0 == 0.0.
 #[inline]
@@ -139,6 +144,48 @@ impl Value {
             }
             _ => self == other,
         }
+    }
+
+    /// Whether comparing or hashing the value walks through it: it is a list,
+    /// a map, or a text of more than [`LONG_TEXT`] bytes. The engine pays for
+    /// such a walk, off what an evaluation or an input event may spend.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn is_walked(&self) -> bool {
+        match self {
+            Self::Str(text) => text.len() > LONG_TEXT,
+            Self::Array(_) | Self::Map(_) => true,
+            _ => false,
+        }
+    }
+
+    /// [`Self::vpl_eq`] where no walk decides it ([`Self::is_walked`]).
+    /// `None` for two lists, two maps, and two long texts of one length:
+    /// what compares them pays first.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn vpl_eq_at_once(&self, other: &Self) -> Option<bool> {
+        Some(match (self, other) {
+            (Self::Str(a), Self::Str(b)) => {
+                if a.len() > LONG_TEXT && a.len() == b.len() {
+                    return None;
+                }
+                a == b
+            }
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Int(a), Self::Float(b)) | (Self::Float(b), Self::Int(a)) => {
+                float_eq(*a as f64, *b)
+            }
+            (Self::Float(a), Self::Float(b)) => float_eq(*a, *b),
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Null, Self::Null) => true,
+            (Self::Timestamp(a), Self::Timestamp(b)) => a == b,
+            (Self::Duration(a), Self::Duration(b)) => a == b,
+            (Self::Array(_), Self::Array(_)) | (Self::Map(_), Self::Map(_)) => return None,
+            _ => false,
+        })
     }
 
     /// Creates a new Array value from a Vec.

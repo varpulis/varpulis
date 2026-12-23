@@ -77,11 +77,10 @@
 //! }
 //! ```
 
-use std::hash::{Hash, Hasher};
-
 use indexmap::IndexMap;
 use varpulis_core::Value;
 
+use crate::engine::evaluator::walks::count_distinct;
 use crate::event::{Event, SharedEvent};
 
 /// Result type for aggregation outputs.
@@ -420,34 +419,12 @@ impl AggregateFunc for CountDistinct {
 
     fn apply(&self, events: &[Event], field: Option<&str>) -> Value {
         let field = field.unwrap_or("value");
-        let mut seen_hashes = std::collections::HashSet::new();
-
-        for event in events {
-            if let Some(value) = event.get(field) {
-                // Compute hash directly without cloning the value
-                // This avoids expensive deep clones for Array/Map values
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                value.hash(&mut hasher);
-                seen_hashes.insert(hasher.finish());
-            }
-        }
-
-        Value::Int(seen_hashes.len() as i64)
+        count_distinct(events.iter().filter_map(|e| e.get(field)), events.len())
     }
 
     fn apply_refs(&self, events: &[&Event], field: Option<&str>) -> Value {
         let field = field.unwrap_or("value");
-        let mut seen_hashes = std::collections::HashSet::new();
-
-        for event in events {
-            if let Some(value) = event.get(field) {
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                value.hash(&mut hasher);
-                seen_hashes.insert(hasher.finish());
-            }
-        }
-
-        Value::Int(seen_hashes.len() as i64)
+        count_distinct(events.iter().filter_map(|e| e.get(field)), events.len())
     }
 }
 

@@ -74,6 +74,11 @@
 //!   evaluation builds and frees along the way is bounded by its own bytes,
 //!   and so are the events that it emits, all together, at that same size.
 //!
+//! To compare two values, or to hash one, is to walk through a list, a map or
+//! a long text. A walk that the engine makes outside an expression, for a
+//! sequence's step, for a key or for `count_distinct`, is an evaluation of its
+//! own (`evaluator/walks.rs`), and takes the steps that it takes in one.
+//!
 //! An evaluation starts with the lesser of its own budget and what the
 //! input event has left. One that goes past what the input event has left is
 //! cut, for the input event's budget. An `.emit()` that computes no field,
@@ -104,8 +109,10 @@ use std::cell::Cell;
 /// `.emit()` or of a `.select()` on one event, the call of a `.process()`
 /// function, a sequence step's condition, a top-level variable's initial
 /// value, an alert's message, the line `.print()` writes for one event, the
-/// text `.log()` writes, or the topic a `.to()` computes for one event; the
-/// calls it makes share its budget. A step is
+/// text `.log()` writes, or the topic a `.to()` computes for one event; or a
+/// walk through a list, a map or a long text that the engine makes for a key,
+/// for `count_distinct` or for a comparison of a step. The calls it makes share
+/// its budget. A step is
 /// a unit of work bounded by a constant: a node of an expression, a
 /// statement run, a condition of an `if` or of an `elif`, a loop pass, a
 /// user-function call, an element a built-in function or the nesting check
@@ -748,6 +755,11 @@ fn why(reason: Cut) -> String {
             )
         }
     }
+}
+
+/// Whether the latest outermost evaluation on this thread was cut.
+pub(super) fn was_cut() -> bool {
+    REASON.with(Cell::get).is_some()
 }
 
 /// Why the latest outermost evaluation on this thread was cut, in words,

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::arith::integral;
 use crate::event::{every_event_has, Event};
-use crate::value::{FxIndexMap, Value};
+use crate::value::{FxIndexMap, Value, LONG_TEXT};
 
 /// Put before the text of a key that is not a string, in a snapshot, which
 /// says its kind; and before a string key that starts with it.
@@ -54,6 +54,27 @@ impl PartitionKey {
             return Some(Self::from_value(value.into_owned()));
         }
         event.get(field).map(Self::of)
+    }
+
+    /// [`Self::read`], the walks through the key paid for: `pays` takes what
+    /// they cost, or says that it cannot, and the event then has no key. They
+    /// hash it, and compare it with the keys it is filed among; it is asked
+    /// of a list, a map and a long text alone ([`Value::is_walked`]).
+    #[doc(hidden)]
+    #[inline]
+    pub fn read_paid(event: &Event, field: &str, pays: impl Fn(&Value) -> bool) -> Option<Self> {
+        if every_event_has(field) {
+            return Self::read(event, field);
+        }
+        let value = event.get(field)?;
+        match value {
+            Value::Str(text) => {
+                (text.len() <= LONG_TEXT || pays(value)).then(|| Self(Value::Str(text.clone())))
+            }
+            Value::Int(n) => Some(Self(Value::Int(*n))),
+            Value::Array(_) | Value::Map(_) => pays(value).then(|| Self(value.clone())),
+            _ => Some(Self::of(value)),
+        }
     }
 
     /// [`Self::of`], taking the value.
@@ -358,9 +379,12 @@ impl PartialOrd for PartitionKey {
 }
 
 /// An order on values that agrees with their equality: the values
-/// `PartialEq` calls equal compare equal, and no others do.
+/// `PartialEq` calls equal compare equal, and no others do. A list or a map
+/// that both hold is equal at once.
 fn compare(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
+        (Value::Array(x), Value::Array(y)) if Arc::ptr_eq(x, y) => Ordering::Equal,
+        (Value::Map(x), Value::Map(y)) if Arc::ptr_eq(x, y) => Ordering::Equal,
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
@@ -460,9 +484,14 @@ mod tests {
     }
 
     /// Values on the edges of `==`: the kinds it tells apart, the numbers
-    /// it widens, the zeros, NaN, and arrays and maps.
+    /// it widens, the zeros, NaN, the texts it walks through and those it
+    /// does not, and arrays and maps.
     fn edges() -> Vec<Value> {
+        let short = "x".repeat(LONG_TEXT);
         vec![
+            Value::from(format!("{short}y")),
+            Value::from(format!("{short}x")),
+            Value::from(short),
             Value::Null,
             Value::str("null"),
             Value::Bool(true),
@@ -521,6 +550,27 @@ mod tests {
                     "{a:?} and {b:?}"
                 );
             }
+        }
+    }
+
+    /// A comparison that takes no walk says what `==` says, and leaves any
+    /// other to who pays for it. A key whose walk is paid for is the key, and
+    /// one whose walk is not is none.
+    #[test]
+    fn a_walk_is_asked_for_where_there_is_one() {
+        let values = edges();
+        for a in &values {
+            for b in &values {
+                match a.vpl_eq_at_once(b) {
+                    Some(equal) => assert_eq!(equal, a.vpl_eq(b), "{a:?} and {b:?}"),
+                    None => assert!(a.is_walked() && b.is_walked(), "{a:?} and {b:?}"),
+                }
+            }
+            let event = Event::new("E").with_field("k", a.clone());
+            let read = |pays| PartitionKey::read_paid(&event, "k", |_| pays);
+            assert_eq!(read(true), PartitionKey::read(&event, "k"), "{a:?}");
+            assert_eq!(read(false).is_none(), a.is_walked(), "{a:?}");
+            assert_eq!(PartitionKey::read_paid(&event, "other", |_| true), None);
         }
     }
 

@@ -14,6 +14,7 @@ use varpulis_core::event_time::{self, EventTime};
 use varpulis_core::parts::Part;
 use varpulis_core::{time_range, PartitionKey, Value};
 
+use crate::engine::evaluator::walks::key_of;
 use crate::event::{Event, SharedEvent};
 use crate::field_names::Prefix;
 
@@ -204,6 +205,9 @@ pub struct JoinBuffer {
     /// restore dropped as their field gave no key, nor the text a snapshot
     /// filed them under.
     without_key: u64,
+    /// Those among them whose key was cut
+    /// ([`LossCounters::calls_cut`](crate::LossCounters::calls_cut)).
+    keys_cut: u64,
     /// Per source, in the order of `sources`, the names a result gives its
     /// fields under: its own, and its second one when it has one, the event
     /// type its stream reads, which `.on()` also takes for it
@@ -256,6 +260,7 @@ impl JoinBuffer {
             bounds,
             join_type: JoinType::Inner,
             without_key: 0,
+            keys_cut: 0,
             names,
             carried_by_others: Vec::new(),
             clocks,
@@ -367,12 +372,13 @@ impl JoinBuffer {
 
         // Without its key, the event joins nothing: `.on()` has no value
         // for it.
-        let Some(key_value) = PartitionKey::read(&event, join_key_field) else {
+        let Some(key_value) = key_of(&event, join_key_field) else {
             debug!(
                 "Event missing join key field '{}', skipping",
                 join_key_field
             );
             self.without_key += 1;
+            self.keys_cut += u64::from(event.read(join_key_field).is_some());
             return None;
         };
 
@@ -772,6 +778,11 @@ impl JoinBuffer {
     /// snapshot filed them under.
     pub const fn events_without_key(&self) -> u64 {
         self.without_key
+    }
+
+    /// Those of [`Self::events_without_key`] whose key was cut.
+    pub(crate) const fn keys_cut(&self) -> u64 {
+        self.keys_cut
     }
 
     /// Get statistics about the buffer state (for debugging)

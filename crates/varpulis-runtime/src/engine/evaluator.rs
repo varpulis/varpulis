@@ -35,6 +35,7 @@ use varpulis_core::span::Spanned;
 use varpulis_core::validate::args::TopicPart;
 use varpulis_core::value::FxIndexMap;
 use varpulis_core::{math, Stmt, Type, Value};
+use varpulis_sase::CompareOp;
 
 pub(crate) use super::budget::ran_out;
 use super::budget::{self, Cut, MAX_VALUE_DEPTH};
@@ -44,6 +45,7 @@ use crate::sequence::SequenceContext;
 use crate::{simd, Event};
 
 pub(crate) mod steps;
+pub(crate) mod walks;
 
 // =============================================================================
 // Thread-local emit collector
@@ -1029,7 +1031,7 @@ fn pay_kept(n: u64) -> Option<()> {
 }
 
 /// The bytes of a string a built-in function walks through per step.
-const WALK: usize = 256;
+const WALK: usize = varpulis_core::value::LONG_TEXT;
 
 /// Pay for walking through `bytes` bytes of a string: a step per 256.
 #[inline]
@@ -4032,6 +4034,15 @@ pub fn pattern_events(events: &[SharedEvent]) -> Value {
     )
 }
 
+/// [`pattern_events`], for an evaluation: it takes a step for each event and
+/// for each of its fields. The maps are as large as the events, which the
+/// window holds already.
+fn paid_events(events: &[SharedEvent]) -> Option<Value> {
+    let fields = events.iter().map(|event| event.data.len() as u64);
+    pay_steps(fields.sum::<u64>().saturating_add(events.len() as u64))?;
+    Some(pattern_events(events))
+}
+
 /// What a `.pattern()` matcher reads: `pattern_vars` and the events, under
 /// the name `events` and under the lambda's parameter; and what it
 /// evaluates, the lambda's body (any other expression as it is).
@@ -4068,12 +4079,14 @@ pub fn eval_pattern_expr(
     functions: &FxHashMap<String, UserFunction>,
     pattern_vars: &FxHashMap<String, Value>,
 ) -> Option<Value> {
-    let events = pattern_vars
-        .get("events")
-        .cloned()
-        .unwrap_or_else(|| pattern_events(events));
-    let (body, bindings) = pattern_scope(expr, events, pattern_vars);
-    eval_expr_with_functions(body, &Event::new(""), ctx, functions, &bindings)
+    evaluation(None, || {
+        let events = match pattern_vars.get("events") {
+            Some(events) => events.clone(),
+            None => paid_events(events)?,
+        };
+        let (body, bindings) = pattern_scope(expr, events, pattern_vars);
+        eval_expr_with_functions(body, &Event::new(""), ctx, functions, &bindings)
+    })
 }
 
 /// The verdict of a `.pattern()` matcher on `events`.
@@ -4087,14 +4100,19 @@ pub fn pattern_verdict(
     events: &[SharedEvent],
     functions: &FxHashMap<String, UserFunction>,
 ) -> (bool, bool) {
-    let (body, bindings) = pattern_scope(matcher, pattern_events(events), &FxHashMap::default());
-    filter_verdict(
-        body,
-        &Event::new(""),
-        SequenceContext::empty(),
-        functions,
-        &bindings,
-    )
+    evaluation((false, false), || {
+        let Some(events) = paid_events(events) else {
+            return (false, false);
+        };
+        let (body, bindings) = pattern_scope(matcher, events, &FxHashMap::default());
+        filter_verdict(
+            body,
+            &Event::new(""),
+            SequenceContext::empty(),
+            functions,
+            &bindings,
+        )
+    })
 }
 
 /// Evaluate a binary operation
@@ -4197,6 +4215,18 @@ impl varpulis_sase::ExprEvaluator for RuntimeExprEvaluator {
         captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
     ) -> Option<Value> {
         uncounted(|| self.eval(expr, event, captured))
+    }
+
+    fn was_cut(&self) -> bool {
+        budget::was_cut()
+    }
+
+    fn compare(&self, left: &Value, right: &Value, op: CompareOp, counted: bool) -> Option<bool> {
+        walks::compare(left, right, op, counted)
+    }
+
+    fn hashes(&self, key: &Value) -> bool {
+        walks::hashes(key)
     }
 
     /// The semantics `ExprEvaluator::indexable_comparisons` describes are
@@ -4384,6 +4414,18 @@ impl varpulis_sase::ExprEvaluator for ProgramExprEvaluator {
                 eval_expr_with_functions(expr, event, ctx, &self.functions, bindings)
             })
         })
+    }
+
+    fn was_cut(&self) -> bool {
+        budget::was_cut()
+    }
+
+    fn compare(&self, left: &Value, right: &Value, op: CompareOp, counted: bool) -> Option<bool> {
+        walks::compare(left, right, op, counted)
+    }
+
+    fn hashes(&self, key: &Value) -> bool {
+        walks::hashes(key)
     }
 
     /// As for [`RuntimeExprEvaluator`]: names, members, arithmetic and

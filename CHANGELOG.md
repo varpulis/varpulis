@@ -1659,6 +1659,13 @@ evaluations it causes.
   documented programs, the most one input event took is 1 004 500 steps and
   6 800 000 bytes of emitted events and of the copies it held, their values
   included.
+- A comparison or a hash that walks through a list, a map or a text of more
+  than 256 bytes takes its steps wherever the engine makes it, an expression
+  aside too: two fields that a sequence's step compares, the key of a
+  `.partition_by()` and of a join's `.on()`, each value that `count_distinct`
+  counts, the fields of the events that a `.pattern()` reads. When it is cut,
+  the comparison does not hold, and neither does its `not`; the event has no
+  key, and is dropped as one that lacks the field; the count has no value.
 - An evaluation that goes past its budget, or past what its input event has
   left, is cut, as one whose calls nest too deep is: it has no value, the
   `.where()` and the `.select()` drop their event, a text `.log()` writes is

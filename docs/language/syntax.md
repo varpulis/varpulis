@@ -346,7 +346,8 @@ list or map nested past 64 levels; see
 [What an evaluation may spend](#what-an-evaluation-may-spend)) counts in
 `calls_cut` the same way, once per event at each operator. Both count
 judgments: one event that several operators judge (the `.where()` of two
-streams) can count at each of them. An event
+streams) can count at each of them. An event dropped because its key was cut
+counts in both. An event
 whose time fields hold no time in an accepted form counts once in
 `times_unreadable` (see [The time of an event](#the-time-of-an-event)).
 An event dropped for coming too late counts in `late_events`. Three places
@@ -1491,6 +1492,15 @@ aggregate, the arguments of the aggregate, a `.pattern()`, a stream below. The
 matcher of that `.pattern()` is one evaluation that reads them all, and has as
 many more of its own. An evaluation starts with the lesser of its own budget
 and what its input event has left.
+
+The engine compares and hashes values outside an expression too: two fields
+that a sequence's step compares, the key of a `.partition_by()` and of a join's
+`.on()`, each value that `count_distinct` counts, the fields of the events that
+a `.pattern()` reads. Through a list, a map or a text of more than 256 bytes,
+this is an evaluation like the others, which takes a step for each element and
+for each 256 bytes. When it is cut, the comparison does not hold, and neither
+does its `not`; the event has no key, and is dropped as one that lacks the
+field; the count has no value.
 
 An evaluation that goes past its steps or its bytes, past what its input
 event has left, or would build a value nested deeper, is cut as a call

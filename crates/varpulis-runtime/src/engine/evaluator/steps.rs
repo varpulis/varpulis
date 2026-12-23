@@ -281,15 +281,6 @@ fn over_a_window(name: &str, events: &[SharedEvent], field: &str, rest: &[Arg]) 
     if matches!(name, "median" | "p50" | "p95" | "p99" | "percentile") {
         pay_steps(n.saturating_mul(u64::from(n.max(1).ilog2())))?;
     }
-    // A distinct count hashes each value whole.
-    if name == "count_distinct" {
-        for value in events.iter().filter_map(|event| event.get(field)) {
-            match value {
-                Value::Str(text) => pay_walk(text.len())?,
-                value => nests_within(value, MAX_VALUE_DEPTH)?,
-            }
-        }
-    }
     // The aggregate's scratch, at most: a list of the events, and their
     // numbers or a table of their hashes.
     pay_bytes(

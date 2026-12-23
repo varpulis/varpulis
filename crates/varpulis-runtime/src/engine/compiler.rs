@@ -629,7 +629,10 @@ fn inherited_condition(filter: &varpulis_core::ast::Expr) -> Predicate {
 /// is an operand of the top-level `and`: a call cut past the call-depth
 /// limit fails the whole expression it is in, which only the evaluator can
 /// tell, and splitting it under an `or` or a `not` would let the other
-/// operand decide instead.
+/// operand decide instead. A comparison that the engine makes itself through
+/// a list, a map or a long text may be cut too
+/// ([`varpulis_sase::ExprEvaluator::compare`]): it does not hold then, nor
+/// does its `not`, and an `or` goes by its other operand.
 ///
 /// The validator reads a step's condition the same way on the syntax tree
 /// (`condition_reads` in `varpulis_core::validate::session_reads`, E017);

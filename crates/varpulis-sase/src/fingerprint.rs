@@ -256,7 +256,7 @@ impl Fingerprints {
     fn of_two_groups(&self, nfa: &Nfa, run: &Run, event: &Event) -> bool {
         keyed_at(&self.trends, run.current_state).is_some_and(|keyed| {
             run.fingerprint == keyed.fingerprint_of(nfa, run)
-                && !of_the_group(&nfa.states[keyed.trend], run, event)
+                && !of_the_group(&nfa.states[keyed.trend], run, event, None)
         })
     }
 }

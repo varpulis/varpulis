@@ -3,7 +3,7 @@
 **Status:** Accepted
 **Date:** 2026-12-11
 **Amended:** 2026-12-12, a budget per input event; 2026-12-23, what a
-regular expression pays, and values that are shared
+regular expression pays, values that are shared, and the walks through them
 **Authors:** Varpulis Team
 
 ## Context
@@ -237,6 +237,36 @@ events, the most that a run gives. A rule may take more on other input.
 An embedding host sets it per engine: `Engine::set_event_budget` in
 `varpulis-runtime`, `CompileOptions::event_budget` and
 `Program::set_event_budget` in `varpulis-engine`.
+
+### A walk through a value is paid for wherever it is made
+
+To compare two values, or to hash one, is to walk through a list, a map or a
+text to its end, or to where the two differ. A value that many hold takes its
+memory once, and is walked for each run of a pattern and each event of a
+window that asks. The engine makes such walks outside an expression too:
+
+- a comparison that a sequence's step makes itself, of two fields or of a
+  field and a literal, and the one that tells whether an event is of the group
+  of a trend;
+- the key of a `.partition_by()` and of a join's `.on()`, which is hashed to be
+  found among the others;
+- each value that `count_distinct` hashes, over a window or over a step;
+- the list of maps that a `.pattern()` is given: a step for each event and for
+  each of its fields. It takes about the bytes of the events, which the window
+  holds already, and they are not counted.
+
+Each takes what it takes in an expression, a step for each element and for
+each 256 bytes of a text or of a name, in an evaluation of its own: off the
+input event's steps, then. One `count_distinct` is one evaluation, with 5 000
+steps more for each event, as the matcher of a `.pattern()` has. A number, a
+time, a text of at most 256 bytes and any other value that is compared at once
+take nothing.
+
+What is cut has no value. A comparison does not hold then, and neither does the
+`not` of it; an `or` goes by its other operand. An event whose key is cut is
+dropped as one that has no such field. A `count_distinct` is left out of its
+result, and so is each aggregate of a window when it is for want of the input
+event's steps that a key was cut: it would be the number of some of the events.
 
 ### Past the budget, the evaluation is cut
 
