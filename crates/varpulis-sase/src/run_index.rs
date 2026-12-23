@@ -960,6 +960,16 @@ impl RunIndex {
         count
     }
 
+    /// The first event-time deadline the parked runs hold.
+    pub(crate) fn first_deadline(&self) -> Option<DateTime<Utc>> {
+        Some(self.event_time_deadlines.first()?.0)
+    }
+
+    /// The first one they hold at `at` or later.
+    pub(crate) fn first_deadline_from(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        Some(self.event_time_deadlines.range((at, 0)..).next()?.0)
+    }
+
     /// Take every run out, leaving the index empty.
     pub(crate) fn drain(&mut self) -> Vec<Run> {
         let runs = self
