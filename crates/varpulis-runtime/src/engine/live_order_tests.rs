@@ -186,6 +186,17 @@ impl Drop for Case {
     }
 }
 
+/// `events` in the order they come when some of them come late.
+fn late(random: &mut Random, events: &[Event]) -> Vec<Event> {
+    let delay = |event: &Event| {
+        let delay = random.of(&[0, 0, 0, 0, 1500, 4000, 11_000]);
+        event.timestamp + chrono::Duration::milliseconds(delay)
+    };
+    let mut events: Vec<_> = events.iter().map(delay).zip(events).collect();
+    events.sort_by_key(|(at, _)| *at);
+    events.into_iter().map(|(_, event)| event.clone()).collect()
+}
+
 fn sorted(lines: &[String]) -> Vec<&String> {
     let mut lines: Vec<_> = lines.iter().collect();
     lines.sort();
@@ -229,6 +240,19 @@ fn live_gives_what_the_end_of_the_input_gives() {
         let cut = random.below(events.len() as u64) as usize;
         let restored = live(vpl, events, 1, Some(cut));
         assert_eq!(restored, one, "restored before event {cut}");
+        let events = late(&mut random, events);
+        let events_as_they_come = events.iter().map(line).collect::<Vec<_>>().join("\n");
+        let one = live(vpl, &events, 1, None);
+        let batches = live(vpl, &events, batch, None);
+        assert_eq!(
+            batches, one,
+            "{batch} at a time, some late:\n{events_as_they_come}"
+        );
+        let restored = live(vpl, &events, 1, Some(cut));
+        assert_eq!(
+            restored, one,
+            "restored before event {cut}, some late:\n{events_as_they_come}"
+        );
     }
     println!("{ran} programs, {in_turns} in turns, {some} give something");
     assert!(ran > seeds / 2 && in_turns > ran / 4 && some > ran / 2);

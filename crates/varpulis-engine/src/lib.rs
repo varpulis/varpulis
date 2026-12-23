@@ -480,7 +480,10 @@ impl Program {
     /// go of while a match could still take them, past the number it holds
     /// of a key (`join_events_evicted`), events a
     /// sequence's open run did not take because they are stamped before
-    /// the run's latest event (`sequence_steps_out_of_order`), and payloads
+    /// the run's latest event (`sequence_steps_out_of_order`), events a
+    /// stream read before what was due before them, once as many as may
+    /// were waiting (`events_read_early`, see
+    /// [`Program::set_max_waiting`]), and payloads
     /// that a limit of an input cut (`inputs_cut`, see
     /// [`Program::feed_json`]).
     /// Plain counters, cheap to read on every batch; a host publishes them,
@@ -565,18 +568,18 @@ impl Program {
         self.engine.set_max_runs(max);
     }
 
-    /// The streams that have events to read, in the order they read them:
-    /// for each, how many wait, since what time, and the type whose next
-    /// events let it read on. Empty when nothing waits.
+    /// The streams that have events to read, upstream first: for each, how
+    /// many wait, since what time, and the type whose next events let it
+    /// read on. Empty when nothing waits.
     ///
-    /// A stream reads what it is given in time order. Where it reads the
-    /// results of a window or of an absence, and events of another type, an
-    /// event waits until no result can still come before it: until the clock
-    /// of the types that window or absence goes by has passed its end. A
-    /// type that sends nothing more holds them for good, but for the idle
-    /// grace ([`Program::set_idle_grace`]) and for the number that may wait
-    /// ([`Program::set_max_waiting`]). A host publishes these figures as it
-    /// does [`Program::losses`]: an alert that waits has not been raised.
+    /// A stream reads what it is given in time order: an event waits while a
+    /// window or an absence above the stream can still give it something
+    /// dated before that event, which it can until the clocks it goes by
+    /// have passed its end. A type that stays quiet holds back what waits
+    /// for it, but for the idle grace ([`Program::set_idle_grace`]) and for
+    /// the number of events that may wait ([`Program::set_max_waiting`]). A
+    /// host publishes these figures as it does [`Program::losses`]: an alert
+    /// that waits is not raised yet.
     pub fn waiting(&self) -> Vec<Waiting> {
         self.engine.waiting()
     }
@@ -858,6 +861,13 @@ impl Program {
     /// A type not read yet that can cancel an absence is quiet from the
     /// first event the program read: where it never comes, the absence is
     /// raised about a grace after its deadline.
+    ///
+    /// A live host needs a grace wherever a type can stay quiet. A stream
+    /// reads what it is given in time order, so an event waits while a
+    /// window or an absence above the stream can still give it something
+    /// dated before ([`Program::waiting`]): with a grace, what waits for a
+    /// quiet type is read about a grace late, and without one, once the type
+    /// sends again.
     ///
     /// `None`, the default, judges the program in event time alone, as a
     /// replay needs: the same events give the same alerts however fast they

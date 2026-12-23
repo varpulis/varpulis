@@ -45,11 +45,12 @@
 //! A program has turns while events come when the order can change what one
 //! of its streams gives ([`order_matters`]), and what this stream reads can
 //! come out of order ([`Comes::mixed`]): what a stream above holds, and
-//! events or other results by another way. The load makes them
+//! events or other results by another way; or the events that a window per
+//! key passes on, one key after another. The load makes them
 //! ([`Engine::turns`]): each input event goes to the inboxes of the streams
 //! that read it, and every stream takes its turn. The other programs, a
-//! chain of windows for one, have nothing to wait for, and run each event at
-//! once, after a pass.
+//! chain of aggregated windows for one, have nothing to wait for, and run
+//! each event at once, after a pass.
 //!
 //! A stream keeps at most [`Engine::set_max_waiting`] items waiting. Past
 //! them it stops waiting: it reads all it has and each item as it comes,
@@ -85,19 +86,17 @@ use crate::window::WindowEnd;
 /// gives, then one close after another, and what each gives breadth first
 /// through the streams below.
 ///
-/// In a program whose streams take turns while events come, a close at one
-/// instant comes after those of the streams above its stream, then as the
-/// program declares the streams. At the end of the input of another, the
-/// close due first comes first, as the clock gives them; a close comes no
-/// earlier than what its stream read for it: what a window passes on, and
-/// what the streams below make of it, comes once the window closes.
+/// The close due first comes first, as the clock gives them, and at one
+/// instant those of a stream come after those of the streams above it, then
+/// as the program declares the streams. What a stream gives comes no earlier
+/// than what it read for it: what a window passes on, and what the streams
+/// below make of it, comes once the window closes.
 #[derive(Clone)]
 struct Turn {
     /// When the close it comes from is due (the last instant of the window,
     /// the deadline of the wait), or the input event's place in time. The
     /// item itself can be dated later (a batch completes a match with an
-    /// event read before it) or, at the end of the input, earlier (a window's
-    /// events that go on).
+    /// event read before it) or earlier (a window's events that go on).
     due: DateTime<Utc>,
     /// The input event or the close it comes from: 0, or one more than the
     /// place of the stream that closed; and its number in all that the turns
@@ -177,7 +176,7 @@ impl Given {
     /// Whether nothing owed from `horizon` on can come before it.
     fn is_read_by(&self, horizon: Option<Owed>) -> bool {
         horizon.is_none_or(|owed| {
-            (self.at, self.turn.due, self.turn.from.0) <= (owed.at, owed.at, owed.from)
+            (self.at, self.turn.due, self.turn.from.0) <= (owed.at, owed.due, owed.from)
         })
     }
 }
@@ -281,19 +280,22 @@ pub(super) struct Source {
 /// What a [`Source`] is.
 enum What {
     /// A close, by its number: of the window whose last instant this is or,
-    /// without one, of waits, each due at the time of its match.
+    /// without one, of waits, each due at the time of its match. An item read
+    /// after one due later is as a close due then.
     Close(u64, Option<DateTime<Utc>>),
     /// An item read: its turn, and the place of the stream among those that
     /// read it.
     Read(Turn, usize),
 }
 
-/// The earliest that something not given yet can come: no item before it is
-/// still to be given, nor one at its time that comes from a stream before
-/// `from` ([`Turn::from`]) or from `from` itself.
+/// The earliest that something not given yet can come, in the order of
+/// [`Given`]: no item before it is still to be given.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Owed {
     at: DateTime<Utc>,
+    /// [`Turn::due`].
+    due: DateTime<Utc>,
+    /// As in [`Turn::from`].
     from: usize,
     /// The place of the stream that holds it.
     by: usize,
@@ -355,6 +357,10 @@ struct Seat {
     stopped: Option<Stopped>,
     /// The latest place in time of an item it read.
     read_through: DateTime<Utc>,
+    /// The latest due ([`Turn::due`]) of what it has read that comes after
+    /// its own time, below a window whose events go on: nothing it gives
+    /// comes before that. `None` once nothing can.
+    read_due: Option<DateTime<Utc>>,
 }
 
 /// The streams in the order they take their turns in, and what they give one
@@ -375,10 +381,6 @@ pub(crate) struct Turns {
     pub(super) lasting: bool,
     /// No more input comes: these are the turns of its end.
     pub(super) end: bool,
-    /// The latest due ([`Turn::due`]) of what the stream whose turn it is has
-    /// read in it, at the end of the input: later than its own next close
-    /// only below a window whose events go on.
-    read_due: Option<DateTime<Utc>>,
     /// What each input event that something waiting comes from has left.
     inputs: Inputs,
     /// The items read before what was due before them
@@ -402,14 +404,10 @@ impl Turns {
     fn turn_of(&self, event: &Event, index: usize, source: &Source) -> Turn {
         match &source.what {
             What::Close(number, ended) => {
-                let due = if self.lasting {
-                    event.timestamp
-                } else {
-                    let due = ended.unwrap_or(event.timestamp);
-                    self.read_due.map_or(due, |read| read.max(due))
-                };
+                let due = ended.unwrap_or(event.timestamp);
+                let read_due = self.seats[self.now].read_due;
                 Turn {
-                    due,
+                    due: read_due.map_or(due, |read| read.max(due)),
                     from: (self.now + 1, *number),
                     index,
                     passed: 0,
@@ -465,8 +463,13 @@ impl Turns {
     /// The event of `given`, which the stream whose turn it is reads, and
     /// the source of what the stream gives as it does.
     fn read(&mut self, given: Given) -> (SharedEvent, Source) {
-        self.read_due = self.read_due.max(Some(given.turn.due));
         let seat = &mut self.seats[self.now];
+        if seat.waits && given.turn.due > given.at {
+            seat.read_due = seat.read_due.max(Some(given.turn.due));
+        } else if seat.read_due.is_some_and(|due| due <= given.at) {
+            seat.read_due = None;
+        }
+        let after = seat.read_due.filter(|due| *due > given.turn.due);
         let any_order = !seat.waits || seat.undated || self.in_order.is_none();
         debug_assert!(
             any_order || given.at >= seat.read_through,
@@ -476,7 +479,12 @@ impl Turns {
             seat.read_through
         );
         seat.read_through = seat.read_through.max(given.at);
-        let what = What::Read(given.turn, given.reader);
+        let what = if after.is_some() {
+            self.count += 1;
+            What::Close(self.count, after)
+        } else {
+            What::Read(given.turn, given.reader)
+        };
         let input = given.input;
         (given.event, Source { what, input })
     }
@@ -509,10 +517,13 @@ impl Turns {
         self.out.push((given, turn, source.input));
     }
 
-    /// What goes out, in order.
+    /// What goes out, in the order of the clock, as a pass gives it; that of
+    /// the end of the input in time order.
     fn output(&mut self) -> Vec<Emitted> {
+        let end = self.end;
+        let at = |given: &Outgoing| end.then_some(given.event().timestamp);
         self.out.sort_by(|(a, a_turn, _), (b, b_turn, _)| {
-            (a.event().timestamp.cmp(&b.event().timestamp)).then_with(|| a_turn.order(b_turn))
+            at(a).cmp(&at(b)).then_with(|| a_turn.order(b_turn))
         });
         let out = self.out.drain(..);
         out.map(|(given, _, input)| (given, input)).collect()
@@ -559,7 +570,11 @@ impl Turns {
         let mut inputs: FxHashMap<InputId, usize> = FxHashMap::default();
         for seat in &self.seats {
             let inbox = &seat.inbox;
-            if inbox.len() == 0 && seat.seen.is_none() && seat.stopped.is_none() {
+            if inbox.len() == 0
+                && seat.seen.is_none()
+                && seat.stopped.is_none()
+                && seat.read_due.is_none()
+            {
                 continue;
             }
             let items = (inbox.events.iter())
@@ -602,6 +617,7 @@ impl Turns {
                 read_through_ns: (seat.seen.as_ref()).map(|seen| time_range::nanos(seen.through)),
                 step_clocks_ns: steps.map(|(ty, at)| (ty, time_range::nanos(at))).collect(),
                 stopped: stopped.map(|(ty, at)| (ty.clone(), at.map(time_range::nanos))),
+                read_due_ns: seat.read_due.map(time_range::nanos),
             };
             saved.streams.insert(seat.name.clone(), stream);
         }
@@ -625,6 +641,7 @@ impl Turns {
             seat.behind = false;
             seat.seen = None;
             seat.stopped = None;
+            seat.read_due = None;
         }
         let Some(saved) = saved else {
             return;
@@ -655,6 +672,7 @@ impl Turns {
             });
             let stopped = saved.stopped.as_ref();
             seat.stopped = stopped.map(|(ty, at)| (ty.clone(), at.map(time)));
+            seat.read_due = saved.read_due_ns.map(time);
             for item in &saved.items {
                 let event = &events[item.event];
                 let readers = self.readers.get(&*event.event_type);
@@ -707,9 +725,12 @@ impl Turns {
             let mut places = FxHashMap::default();
             for seat in &mut self.seats {
                 let Inbox {
-                    events, results, ..
+                    events,
+                    results,
+                    given,
+                    ..
                 } = &mut seat.inbox;
-                for given in events.iter_mut().chain(results) {
+                for given in events.iter_mut().chain(results).chain(given) {
                     let of = given.input;
                     given.input = *places
                         .entry(of)
@@ -730,7 +751,8 @@ struct Comes {
     /// Some of it any distance behind the clocks ([`super::gives_undated`]).
     undated: bool,
     /// Out of time order, unless it waits: some of it is held, and other
-    /// events come another way.
+    /// events come another way, or the closes that give it go back in time
+    /// ([`goes_back`]).
     mixed: bool,
 }
 
@@ -760,23 +782,36 @@ fn holds(stream: &StreamDefinition, closer: &WindowCloser) -> bool {
     closer.pattern_clock.is_some() || window_bounds(stream, closer)
 }
 
-/// The earliest time of what `stream`, that of `closer`, gives of what it
-/// holds without reading anything more: the last instant of the next window
-/// it has open, or the time of the first event such a window holds when its
-/// events go on, from which it gives them; and the first deadline of its
+/// Whether a close of `stream` gives events dated before those of the one
+/// before it: its events go on from a sliding window, or from one per key.
+fn goes_back(stream: &StreamDefinition, closer: Option<&WindowCloser>) -> bool {
+    closer.is_some_and(|closer| closer.goes_on.is_some())
+        && gate::first_time_window(stream).is_some_and(|(_, window)| {
+            !matches!(window, WindowType::Tumbling(_) | WindowType::Session(_))
+        })
+}
+
+/// The earliest of what `stream`, that of `closer`, gives of what it holds
+/// without reading anything more, and when that is due: the last instant of
+/// the next window it has open, or the start of that window when its events
+/// go on, for it gives them at their times; and the first deadline of its
 /// waits, which date their matches.
-fn owed(stream: &StreamDefinition, closer: &WindowCloser) -> Option<DateTime<Utc>> {
+fn owed(
+    stream: &StreamDefinition,
+    closer: &WindowCloser,
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
     let window = window_bounds(stream, closer)
         .then(|| gate::window_due(stream))
         .flatten()
-        .map(|end| match closer.goes_on {
-            Some(span) => before(end, span),
-            None => time_range::just_before(end),
+        .map(|end| {
+            let last = time_range::just_before(end);
+            (closer.goes_on.map_or(last, |span| before(end, span)), last)
         });
     let pattern = stream.sase_engine.as_ref();
     let wait = pattern
         .filter(|_| closer.pattern_clock.is_some())
-        .and_then(crate::sase::SaseEngine::earliest_deadline);
+        .and_then(crate::sase::SaseEngine::earliest_deadline)
+        .map(|deadline| (deadline, deadline));
     window.into_iter().chain(wait).min()
 }
 
@@ -838,10 +873,11 @@ impl Engine {
             }
             let waits = reads.held && order_matters(stream);
             lasting |= waits && reads.mixed;
+            let holds = closes.is_some_and(|closer| holds(stream, closer));
             gives.push(Comes {
-                held: reads.held || closes.is_some_and(|closer| holds(stream, closer)),
+                held: reads.held || holds,
                 undated: reads.undated || super::gives_undated(stream),
-                mixed: reads.mixed,
+                mixed: reads.mixed || (holds && goes_back(stream, closes)),
             });
             seats.push(Seat {
                 name: (*name).to_string(),
@@ -856,6 +892,7 @@ impl Engine {
                 seen: None,
                 stopped: None,
                 read_through: DateTime::<Utc>::MIN_UTC,
+                read_due: None,
             });
         }
         let readers = self.router.all_routes().iter().map(|(key, streams)| {
@@ -870,7 +907,6 @@ impl Engine {
             count: 0,
             now: 0,
             end: false,
-            read_due: None,
             inputs: Inputs::default(),
             read_early: 0,
             in_order: Some(DateTime::<Utc>::MIN_UTC),
@@ -939,6 +975,9 @@ impl Engine {
             self.moved.types.push(moved);
         }
         if let Lateness::Read(late_for) = &lateness {
+            if self.step_inputs.is_none() {
+                self.work_out_step_inputs();
+            }
             self.note_made(&event);
             if let Some(turns) = &mut self.turns {
                 turns.take_event(&event, late_for.as_deref(), input);
@@ -1026,7 +1065,6 @@ impl Engine {
         inputs: &mut Inputs,
     ) -> Result<(), EngineError> {
         turns.now = place;
-        turns.read_due = None;
         let horizon = turns.horizon(place);
         let seat = &mut turns.seats[place];
         seat.inbox.sort();
@@ -1094,7 +1132,8 @@ impl Engine {
             let ty = holder.and_then(|idx| self.lags_behind(&closers[idx]));
             let seat = &mut turns.seats[turns.now];
             warn!(
-                "stream '{}' has {waiting} events waiting for one of type {}: it reads them, and                  each that comes, without waiting until that type sends again",
+                "stream '{}' has {waiting} events waiting for one of type {}: it reads them, and \
+                 each that comes, without waiting until that type sends again",
                 seat.name,
                 ty.as_deref().unwrap_or("?")
             );
@@ -1127,7 +1166,7 @@ impl Engine {
     /// The type that the next close of the stream of `closer` waits for: the
     /// one furthest behind of those it goes by, one not read yet that holds
     /// back a wait before the others.
-    pub(super) fn lags_behind(&self, closer: &WindowCloser) -> Option<String> {
+    fn lags_behind(&self, closer: &WindowCloser) -> Option<String> {
         let clocks = &self.source_clocks;
         let waits = closer.pattern_clock.iter().flat_map(|clock| &*clock.types);
         let mut unread = waits.clone().filter(|(ty, _)| !clocks.contains_key(ty));
@@ -1135,9 +1174,10 @@ impl Engine {
             return Some(ty.clone());
         }
         let types = closer.sources.iter().chain(waits);
-        let reached =
-            types.filter_map(|(ty, behind)| Some((before(*clocks.get(ty)?, *behind), ty)));
-        reached.min().map(|(_, ty)| ty.clone())
+        // A window goes by the types read; where none is, any names it.
+        let reached = types.map(|(ty, behind)| (clocks.get(ty).map(|at| before(*at, *behind)), ty));
+        let read = reached.clone().filter(|(at, _)| at.is_some()).min();
+        read.or_else(|| reached.min()).map(|(_, ty)| ty.clone())
     }
 
     /// Close in the stream of `closer`, whose turn it is, what is due by its
@@ -1275,22 +1315,27 @@ impl Engine {
             window.catch_up();
         }
         let own = closer.filter(|_| !turns.end).and_then(|closer| {
-            Some(Owed {
-                at: owed(stream, closer)?,
-                from: place + 1,
-                by: place,
-            })
+            let (at, due) = owed(stream, closer)?;
+            let (from, by) = (place + 1, place);
+            Some(Owed { at, due, from, by })
         });
         // What it makes of an event out of order comes at that event's time.
         let unread = seat.inbox.oldest.front().zip(horizon);
-        let unread = unread.map(|(at, horizon)| Owed {
-            at: time_range::just_before(*at),
-            from: usize::MAX,
-            ..horizon
+        let unread = unread.map(|(at, horizon)| {
+            let at = time_range::just_before(*at);
+            Owed {
+                at,
+                due: at,
+                ..horizon
+            }
         });
-        let given = horizon.into_iter().chain(unread).min().map(|owed| Owed {
-            at: time_range::add(owed.at, seat.lift),
-            ..owed
+        let given = horizon.into_iter().chain(unread).min().map(|owed| {
+            let at = time_range::add(owed.at, seat.lift);
+            Owed {
+                at,
+                due: owed.due.max(at),
+                ..owed
+            }
         });
         let gives_from = own.into_iter().chain(given).min();
         let seen = (behind && seat.waits && seat.seen.is_none()).then(|| {
@@ -1308,6 +1353,8 @@ impl Engine {
             }
         });
         let seat = &mut turns.seats[place];
+        let read_due = |due: &DateTime<Utc>| gives_from.is_some_and(|gives| gives.at <= *due);
+        seat.read_due = seat.read_due.filter(read_due);
         seat.gives_from = gives_from;
         seat.behind = behind;
         seat.seen = seen.or_else(|| seat.seen.take().filter(|_| behind));

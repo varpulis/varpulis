@@ -195,6 +195,31 @@ fn calls(src: &str, events: &[Event], size: usize) -> Option<[Vec<Vec<String>>; 
     Some([run(1)?, run(size)?])
 }
 
+/// Whether each call, of one event, gives what is wanted, in the order
+/// wanted; or in time order where that order is not: a pass can close a
+/// stream that a wait holds back after the wait, dated later, and turns,
+/// which a program takes once a stream of it has something to wait for, do
+/// not.
+fn same(got: &[Vec<String>], wanted: &[Vec<String>]) -> bool {
+    let at = |result: &String| -> f64 {
+        let at = result.split(['@', ' ']).nth(2);
+        at.and_then(|at| at.parse().ok()).expect("a time")
+    };
+    let sorted = |call: &[String]| {
+        let mut call = call.to_vec();
+        call.sort();
+        call
+    };
+    let calls = got.iter().zip(wanted);
+    let same = |(got, wanted): (&Vec<String>, &Vec<String>)| {
+        got == wanted
+            || (got.is_sorted_by_key(at)
+                && !wanted.is_sorted_by_key(at)
+                && sorted(got) == sorted(wanted))
+    };
+    got.len() == wanted.len() && calls.into_iter().all(same)
+}
+
 /// The calls that differ, for a failure.
 fn unlike(got: &[Vec<String>], wanted: &[Vec<String>]) -> String {
     let calls = got.iter().zip(wanted).enumerate();
@@ -256,13 +281,18 @@ fn a_stream_that_nothing_reads_changes_nothing() {
             let Some(got) = calls(&src, &events, size) else {
                 continue;
             };
-            for (got, wanted) in got.iter().zip([&alone, &batches]) {
-                assert!(
-                    got == wanted,
-                    "seed {seed}, one or {size} a call\n{src}\n{}",
-                    unlike(got, wanted)
-                );
-            }
+            let [one, some] = &got;
+            assert!(
+                same(one, &alone),
+                "seed {seed}\n{src}\n{}",
+                unlike(one, &alone)
+            );
+            let sizes = |calls: &[Vec<String>]| calls.iter().map(Vec::len).collect::<Vec<_>>();
+            assert!(
+                some.concat() == one.concat() && sizes(some) == sizes(&batches),
+                "seed {seed}, {size} a call\n{src}\n{}",
+                unlike(some, &batches)
+            );
         }
     }
     assert!(

@@ -401,6 +401,13 @@ it, each event it lets go of while a match could still take it counts in
 the source, or is not found. See
 [Events Out of Order](../reference/joins.md#events-out-of-order).
 
+At most 10,000 events wait for a stream to read what is due before them, unless
+its host sets another number. Past it, the stream reads on without waiting, and
+each event it reads before a result due before it counts in
+`events_read_early`: what the two give in that order can differ from what they
+give in time order. See
+[What a stream reads first](../reference/windows-aggregations.md#what-a-stream-reads-first).
+
 An event that a `.to()` does not give the host because the topic it computes
 has no value counts in `outputs_without_topic`, once at each such `.to()`:
 an output that goes nowhere (see
@@ -1619,9 +1626,11 @@ results, each once:
   it too, and decides where it goes.
 
 An event a `.to()` takes comes before what the operators after it make of it,
-and what one input event gives comes before what the next one gives. The end
-of the input gives everything in time order, and what has the same time in
-that order.
+and what one input event gives comes before what the next one gives, but where
+it waits for a result due before it
+([What a stream reads first](../reference/windows-aggregations.md#what-a-stream-reads-first)).
+The end of the input gives everything in time order, and what has the same time
+in that order.
 
 ### The topic of a `.to()`
 

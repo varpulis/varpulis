@@ -397,9 +397,13 @@ not arrived to tell. An event whose time could not be read was placed at a
 time already read and moves no clock: a run takes it, and a `.not()`
 judges it, in the order it arrives.
 
-Events are not reordered. A step that arrives before the run that needs
+Input events are not reordered. A step that arrives before the run that needs
 it is opened is not matched, and an absence the run has already passed is
-not cancelled by an event that arrives after. An event that a run hides,
+not cancelled by an event that arrives after. The results of a window or of
+an absence above the pattern take their place among them by their time: an
+event waits for the results due before it
+([What a stream reads first](../reference/windows-aggregations.md#what-a-stream-reads-first)).
+An event that a run hides,
 and could have taken in a step, counts once in the
 `sequence_steps_out_of_order` loss counter; one hidden only from an
 absence is no step, and is not counted.

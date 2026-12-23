@@ -1,11 +1,13 @@
 //! A stream reads what it is given in time order: a result of a window or of
 //! a wait above it, the input events, and the results of other streams, each
 //! at its time, whichever comes out first. An event later than what a stream
-//! above still has to give waits for it (`windows-aggregations.md`, "When
-//! windows close").
+//! above still has to give waits for it (`windows-aggregations.md`, "What a
+//! stream reads first").
+
+use std::time::Instant;
 
 use chrono::{DateTime, Duration, Utc};
-use varpulis_engine::{Emit, Event, Program, Value};
+use varpulis_engine::{Emit, EvalBudget, Event, Program, Value};
 
 /// The time `secs` seconds into each test.
 fn at(secs: f64) -> DateTime<Utc> {
@@ -84,12 +86,7 @@ fn given(program: &str, events: &str, of: &[&str]) -> Vec<String> {
     one_at_a_time
 }
 
-/// Three failed logins of an address within a minute, then a success: the
-/// login that succeeds comes four seconds after the minute, and the next
-/// failure, which closes the minute, half a minute later.
-#[test]
-fn a_success_after_a_burst_of_failures_follows_the_burst() {
-    let program = "\
+const TAKEOVER: &str = "\
 stream Burst = Failed
     .partition_by(ip)
     .window(1m)
@@ -102,6 +99,12 @@ stream Takeover = Burst as b
     .within(5m)
     .emit(ip: b.ip, n: b.n)
 ";
+
+/// Three failed logins of an address within a minute, then a success: the
+/// login that succeeds comes four seconds after the minute, and the next
+/// failure, which closes the minute, half a minute later.
+#[test]
+fn a_success_after_a_burst_of_failures_follows_the_burst() {
     let events = "
         1 Failed ip=x
         20 Failed ip=x
@@ -111,9 +114,168 @@ stream Takeover = Burst as b
         95 Login ip=y
         200 Failed ip=y";
     assert_eq!(
-        given(program, events, &["Takeover"]),
+        given(TAKEOVER, events, &["Takeover"]),
         ["Takeover@64 ip=x n=3"]
     );
+}
+
+/// What `program` gives for `events`, in one call.
+fn fed(program: &mut Program, events: &str) -> Vec<String> {
+    let emits = program.feed_batch(read(events)).unwrap();
+    emits.iter().map(shown).collect()
+}
+
+const BURST: &str = "
+    1 Failed ip=x
+    20 Failed ip=x
+    50 Failed ip=x";
+
+/// A host reads what waits: the stream, how many events, since when, and the
+/// type whose next event lets it read on.
+#[test]
+fn a_host_reads_what_waits_and_for_which_type() {
+    let mut program = Program::compile(TAKEOVER).unwrap();
+    assert!(fed(&mut program, BURST).is_empty());
+    assert!(program.waiting().is_empty());
+    assert!(fed(&mut program, "64 Login ip=x\n 65 Login ip=y").is_empty());
+    let waiting = program.waiting();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!((&*waiting[0].stream, waiting[0].events), ("Takeover", 2));
+    assert_eq!(waiting[0].since, at(64.0));
+    assert_eq!(waiting[0].awaits.as_deref(), Some("Failed"));
+    assert_eq!(
+        fed(&mut program, "90 Failed ip=y"),
+        ["Burst@61- ip=x n=3", "Takeover@64 ip=x n=3"]
+    );
+    assert!(program.waiting().is_empty());
+    assert_eq!(program.losses().events_read_early, 0);
+}
+
+/// Past the number of events that may wait, a stream reads them all, then
+/// each as it comes, until the type it waits for sends again. Each event read
+/// before what was due before it counts.
+#[test]
+fn past_the_number_that_may_wait_a_stream_reads_on_and_counts() {
+    let mut program = Program::compile(TAKEOVER).unwrap();
+    assert_eq!(program.max_waiting(), 10_000);
+    program.set_max_waiting(2);
+    let mut feed = |events: &str| {
+        let given = fed(&mut program, events);
+        let waiting = program.waiting().iter().map(|stream| stream.events).sum();
+        (given, waiting, program.losses().events_read_early)
+    };
+    let nothing = Vec::<String>::new;
+    assert_eq!(feed(BURST), (nothing(), 0, 0));
+    assert_eq!(feed("64 Login ip=x\n 65 Login ip=x"), (nothing(), 2, 0));
+    assert_eq!(feed("66 Login ip=x"), (nothing(), 0, 3));
+    assert_eq!(feed("67 Login ip=x"), (nothing(), 0, 4));
+    // The minute is over: the logins above are read, and the next is not.
+    assert_eq!(
+        feed("90 Failed ip=y"),
+        (vec!["Burst@61- ip=x n=3".to_string()], 0, 4)
+    );
+    assert_eq!(
+        feed("91 Login ip=x"),
+        (vec!["Takeover@91 ip=x n=3".to_string()], 0, 4)
+    );
+    assert_eq!(feed("151 Login ip=x"), (nothing(), 1, 4));
+}
+
+/// With 0, no event waits.
+#[test]
+fn a_host_can_have_no_event_wait() {
+    let mut program = Program::compile(TAKEOVER).unwrap();
+    program.set_max_waiting(0);
+    fed(&mut program, BURST);
+    fed(&mut program, "55 Login ip=x\n 64 Login ip=x");
+    assert!(program.waiting().is_empty());
+    assert_eq!(program.losses().events_read_early, 1);
+}
+
+/// With an idle grace, what waits for a type that has gone quiet is read
+/// once the wall clock has moved that type past what is due before it.
+#[test]
+fn with_an_idle_grace_what_waits_for_a_quiet_type_is_read() {
+    let mut program = Program::compile(TAKEOVER).unwrap();
+    program.set_idle_grace(Some(std::time::Duration::from_secs(60)));
+    let fed_at = Instant::now();
+    fed(&mut program, BURST);
+    assert!(fed(&mut program, "64 Login ip=x").is_empty());
+    let mut tick = |secs| {
+        let emits = program.tick_at(fed_at + std::time::Duration::from_secs(secs));
+        emits.unwrap().iter().map(shown).collect::<Vec<_>>()
+    };
+    assert!(tick(50).is_empty());
+    assert_eq!(tick(90), ["Burst@61- ip=x n=3", "Takeover@64 ip=x n=3"]);
+}
+
+/// What an input event leaves waiting is read under what that event had left
+/// of its budget: two streams that read one login in two calls spend what
+/// they would in one, after a restore too.
+#[test]
+fn what_waits_is_read_under_what_its_input_event_had_left() {
+    let after = |name: &str, of: &str| {
+        format!(
+            "stream {name}s = {of}
+    .window(1m)
+    .aggregate(n: count())
+    .emit(n: n)
+
+stream After{name}s = {name}s as n
+    -> Login as l
+    .within(5m)
+    .emit(spent: spend(l.n))
+
+"
+        )
+    };
+    let spend = "\
+fn spend(n: int) -> int:
+    var i = 0
+    while i < n:
+        i := i + 1
+    return i
+
+";
+    let events = [
+        "1 Failed",
+        "2 Scan",
+        "64 Login n=1000",
+        "70 Failed",
+        "80 Scan",
+    ];
+    // What the program gives below the counts, and what it counts as cut.
+    let run = |source: &str, steps: u64, restored: bool| {
+        let mut program = Program::compile(source).unwrap();
+        program.set_event_budget(EvalBudget::new(steps, 1 << 20));
+        let (mut given, mut cut) = (Vec::new(), 0);
+        for events in events {
+            given.extend(fed(&mut program, events));
+            if restored {
+                cut += program.losses().calls_cut;
+                let snapshot = program.snapshot().unwrap();
+                program = Program::compile(source).unwrap();
+                program.set_event_budget(EvalBudget::new(steps, 1 << 20));
+                program.restore(&snapshot).unwrap();
+            }
+        }
+        given.retain(|given| given.starts_with("After"));
+        (given, cut + program.losses().calls_cut)
+    };
+    let one = spend.to_string() + &after("Failure", "Failed");
+    let two = one.clone() + &after("Scan", "Scan");
+    let mut steps = (1..).map(|thousands| thousands * 1_000);
+    let enough = steps
+        .find(|steps| run(&one, *steps, false).1 == 0)
+        .expect("a budget that one stream does not spend");
+    let first = "AfterFailures@64 spent=1000".to_string();
+    let second = "AfterScans@64 spent=1000".to_string();
+    for restored in [false, true] {
+        let given = run(&two, enough * 3 / 2, restored);
+        assert_eq!(given, (vec![first.clone()], 1), "restored: {restored}");
+        let given = run(&two, enough * 2, restored);
+        assert_eq!(given, (vec![first.clone(), second.clone()], 0));
+    }
 }
 
 const TOTALS: &str = "\

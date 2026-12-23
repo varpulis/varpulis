@@ -431,8 +431,8 @@ pattern ShippedUnpaid =
   inside it, even when it fits the forbidden filter too. So
   `A -> NOT B -> B where id == "k1"` reads "the next B for k1, with no other
   B in between": a B for k2 first cancels the run, a B for k1 completes it.
-- Events are judged in the order they arrive, as for every step: a late B
-  that arrives between A and C cancels the run, unless it is stamped before
+- Input events are judged in the order they arrive, as for every step: a late
+  B that arrives between A and C cancels the run, unless it is stamped before
   the absence began (A's time, or the closure's first event after a
   closure) or past the run's deadline, in which case the run does not see
   it (see [Sequence](../guides/sase-patterns.md#sequence)).

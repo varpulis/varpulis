@@ -1060,6 +1060,9 @@ pub(crate) struct StreamWaitingCheckpoint {
     /// The type it waited for when it stopped waiting, with the clock of the
     /// type then.
     pub(crate) stopped: Option<(String, Option<i64>)>,
+    /// When the last window whose events it read closed, in nanoseconds
+    /// since the epoch, while something it gives can still come before that.
+    pub(crate) read_due_ns: Option<i64>,
 }
 
 /// An event or a result that a stream has yet to read, and its place among

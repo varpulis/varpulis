@@ -442,6 +442,46 @@ fn test_checkpoint_without_anything_waiting_is_of_version_2() {
     assert!(cp.waiting.is_none());
 }
 
+/// Test that a checkpoint in which an event waits is written in version 3,
+/// which an engine that reads no further than version 2 refuses, and that
+/// one whose events are lost is refused.
+#[test]
+fn test_checkpoint_with_an_event_waiting_is_of_version_3() {
+    let program = parse(
+        "stream Count = A.window(10s).aggregate(n: count()).emit(n: n)\n\n\
+         stream Next = Count as c -> B as b .within(1m) .emit(n: c.n)\n",
+    )
+    .expect("Failed to parse");
+    let engine = || {
+        let mut engine = varpulis_runtime::Engine::new_sync();
+        engine.load(&program).expect("Failed to load");
+        engine
+    };
+    let event = |ty: &str, secs: i64| {
+        let at = chrono::DateTime::from_timestamp(1_600_000_000 + secs, 0).unwrap();
+        Event::new(ty).with_timestamp(at)
+    };
+    let mut first = engine();
+    first
+        .process_batch_sync(vec![event("A", 0), event("B", 12)])
+        .unwrap();
+    let cp = first.create_checkpoint();
+    assert_eq!(cp.version, 3);
+
+    let mut second = engine();
+    second.restore_checkpoint(&cp).unwrap();
+    second.process_batch_sync(vec![event("A", 20)]).unwrap();
+    let given = second.take_collected_outputs();
+    let given: Vec<&str> = given.iter().map(|event| &*event.event_type).collect();
+    assert_eq!(given, ["Count", "Next"]);
+
+    let mut lost = serde_json::to_value(&cp).unwrap();
+    lost["waiting"]["events"] = serde_json::json!([]);
+    let lost: EngineCheckpoint = serde_json::from_value(lost).unwrap();
+    let err = engine().restore_checkpoint(&lost).unwrap_err();
+    assert!(err.to_string().contains("does not hold"), "{err}");
+}
+
 /// Test that restoring a checkpoint with a future version is rejected.
 #[test]
 fn test_reject_future_checkpoint_version() {

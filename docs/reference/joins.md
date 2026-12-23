@@ -526,18 +526,16 @@ first, those of one instant in the order the program declares their streams,
 and each result reaches the join before the next window closes. So when two
 windows end together, a left join gives the result of the side it keeps
 alone, then with the other's, if the kept side's stream is declared first,
-and once, with the other's, if the other side's is. At the end of the input,
-the join reads every result the streams above it give in time order. Within
-the pass, a join below two windowed streams takes their results as it
-takes the same results fed in time order after what the earlier passes
-gave it: none comes late for it behind a later result of the other stream
-from the same pass, but for two things that come after their time. A
-window that a `.watermark()` keeps behind an absence above it closes right
-after the match or the cancellation that lets it; a window whose events go
-on gives them at their own times when it closes, with what they start or
-feed ([When windows close](windows-aggregations.md#when-windows-close)). A
-result older than a clock that an earlier pass moved is judged by that
-clock, as above.
+and once, with the other's, if the other side's is.
+
+A join below a windowed stream reads the results and the events it is given
+in time order, while they come and at the end of the input: an event waits
+for the results due before it
+([What a stream reads first](windows-aggregations.md#what-a-stream-reads-first)).
+So no result comes late for it behind an event, or behind a result of the
+other stream. The events of a session window without an `.aggregate()`, and
+an input event that comes behind the others, are read as they come, and
+judged by the join's clocks as above.
 
 ### Snapshots
 
