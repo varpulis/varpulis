@@ -562,7 +562,8 @@ fn add_filter_to_nonexistent_stream_returns_error() {
 #[test]
 fn add_filter_is_refused_on_a_stream_that_a_step_reads_through() {
     let program = parse(
-        "stream Hot = Tick\n    .where(x > 1)\n\
+        "stream Warm = Tick\n    .where(x > 0)\n\
+         stream Hot = Warm\n    .where(x > 1)\n\
          stream Kept = Tick\n    .where(x > 1)\n    .select(x)\n\
          stream S = Hot as a -> Kept as b\n    .within(1m)\n    .emit(x: b.x)\n",
     )
@@ -571,12 +572,16 @@ fn add_filter_is_refused_on_a_stream_that_a_step_reads_through() {
     let mut engine = Engine::new(tx);
     engine.load(&program).unwrap();
 
-    let refused = engine.add_filter("Hot", |_| true).unwrap_err().to_string();
-    assert!(
-        refused.contains("a step of stream 'S' reads its events through 'Hot'")
-            && refused.contains("as a `.where()` of 'Hot'"),
-        "{refused}"
-    );
+    // Each stream between the step and its events.
+    for stream in ["Hot", "Warm"] {
+        let refused = engine.add_filter(stream, |_| true).unwrap_err().to_string();
+        assert!(
+            refused.contains(&format!(
+                "a step of stream 'S' reads its events through '{stream}'"
+            )) && refused.contains(&format!("as a `.where()` of '{stream}'")),
+            "{refused}"
+        );
+    }
     // A step takes the results of `Kept`, and so what its filters let by.
     for stream in ["Kept", "S"] {
         engine.add_filter(stream, |_| true).unwrap();

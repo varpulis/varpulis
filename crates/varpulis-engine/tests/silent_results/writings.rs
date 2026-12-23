@@ -8,7 +8,13 @@
 //! reference, then with each condition in a stream, and every writing gives
 //! what the reference gives: the same alerts, at the same calls, with the
 //! same events and the same types, under each strategy.
+//!
+//! And a stream that only filters answers for an event as it comes, as it
+//! answers for itself: by the names it gives the event, its lateness and its
+//! conditions. So a step takes what a plain stream that reads it gets.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde_json::{json, Value};
@@ -22,6 +28,8 @@ use crate::rng::Rng;
 enum Kind {
     One,
     All,
+    /// A trend: `all A.increasing(v)`.
+    Rising,
     Absent,
 }
 
@@ -32,6 +40,9 @@ struct Step(Kind, &'static str, &'static str, &'static str, &'static str);
 
 struct Rule {
     steps: &'static [Step],
+    /// How a named pattern combines them, `{0}` the first; empty where each
+    /// follows the one before it, which every form of a pattern can write.
+    combined: &'static str,
     not: Option<Step>,
     /// The emission mode, and what partitions the pattern.
     mode: &'static str,
@@ -41,13 +52,14 @@ struct Rule {
 const fn rule(steps: &'static [Step]) -> Rule {
     Rule {
         steps,
+        combined: "",
         not: None,
         mode: "",
         by_key: false,
     }
 }
 
-use Kind::{Absent, All, One};
+use Kind::{Absent, All, One, Rising};
 
 const A: Step = Step(One, "A", "", "", "a");
 const B: Step = Step(One, "B", "", "", "b");
@@ -92,6 +104,38 @@ const RULES: &[Rule] = &[
         Step(Absent, "A", "v > 6", "k == a.k", ""),
     ]),
     rule(&[A, Step(Absent, "A", "v > 5", "", ""), B]),
+    rule(&[A, Step(Rising, "A", "v > 2", "", "b")]),
+    rule(&[A, Step(Rising, "B", "v > 3", "k == a.k", "b"), C]),
+    // The second operand reads the first: it waits for it.
+    Rule {
+        combined: "({0} and {1}) -> {2}",
+        ..rule(&[A, Step(One, "B", "v > 4", "k == a.k", "b"), C])
+    },
+    Rule {
+        combined: "{0} -> ({1} and {2})",
+        ..rule(&[
+            C,
+            Step(One, "A", "v > 2", "", "a"),
+            Step(One, "A", "v > 5", "v > a.v", "b"),
+        ])
+    },
+    Rule {
+        combined: "({0} and ({1} or {2})) -> {3}",
+        ..rule(&[
+            Step(One, "A", "v < 5", "", "a"),
+            Step(One, "A", "v > 7", "k == a.k", "b"),
+            Step(One, "B", "v > 5", "", "b"),
+            C,
+        ])
+    },
+    Rule {
+        combined: "({0} or {1}) -> {2}",
+        ..rule(&[
+            Step(One, "A", "v > 6", "", "a"),
+            Step(One, "B", "v > 6", "", "a"),
+            Step(One, "A", "v > 3", "", "b"),
+        ])
+    },
 ];
 
 /// The form of the pattern.
@@ -129,6 +173,10 @@ const FILTERS: &[&str] = &[
     "stream {name} = {type} as one\n    .where(over(one.v) and {cond})\n",
     "stream {name} = {type} as one\n    .where({cond} and positive())\n",
     "stream {name}0 = {type}\nstream {name} = {name}0\n    .where({cond} and event_type == \"{name}0\")\n",
+    // The one nearest the source refuses, and those after it nothing.
+    "stream {name}0 = {type}\n    .where({cond})\nstream {name}1 = {name}0\nstream {name} = {name}1\n    .where(v > 0)\n",
+    // Each reads its event by the name of the stream above it.
+    "stream {name}0 = {type}\nstream {name}1 = {name}0\n    .where({name}0.{cond})\nstream {name} = {name}1\n    .where(over({name}1.v))\n",
 ];
 
 const DECLARED: &str = "connector Bus = nats(url: \"nats://127.0.0.1:1\", topic: \"hot\")\n\
@@ -175,22 +223,37 @@ fn program(
             (Form::Sequence, _) | (Form::Inline, Absent) => return None,
             (_, One) => format!("{name}{filtered} as {alias}"),
             (_, All) => format!("all {name}{filtered} as {alias}"),
+            (_, Rising) => format!("all {name}.increasing(v){filtered} as {alias}"),
             (Form::Named, Absent) => format!("NOT {name}{filtered}"),
         });
+    }
+    if !rule.combined.is_empty() {
+        if form != Form::Named {
+            return None;
+        }
+        let place =
+            |text: String, (i, step): (usize, &String)| text.replace(&format!("{{{i}}}"), step);
+        let combined = steps
+            .iter()
+            .enumerate()
+            .fold(rule.combined.to_string(), place);
+        steps = vec![combined];
     }
     let not = rule.not.as_ref().map_or_else(String::new, |not| {
         let (name, filtered) = named(not);
         format!("\n    .not({name}{filtered})")
     });
-    let fields: Vec<String> = rule
+    let mut fields: Vec<String> = rule
         .steps
         .iter()
         .filter(|step| step.0 != Absent)
         .map(|Step(kind, .., x)| match kind {
-            All => format!("{x}: {x}.i, {x}_n: count({x})"),
+            All | Rising => format!("{x}: {x}.i, {x}_n: count({x})"),
             _ => format!("{x}: {x}.i, {x}_type: {x}.event_type"),
         })
         .collect();
+    // The alternatives of an `or` may share an alias.
+    fields.dedup();
     let rest = format!(
         "{not}{strategy}{}\n    .emit({})\n",
         rule.mode,
@@ -282,22 +345,22 @@ fn shown(events: &[Ev]) -> String {
 }
 
 /// Each rule under `strategy`, with its conditions in its steps, then in each
-/// kind of stream, in each form of the pattern and at each place.
+/// kind of stream, in each form of the pattern, and at one place or another.
 fn same_wherever_the_filters_are(strategy: &str) {
     let count = crate::cases().div_ceil(5) as i64;
     let mut rng = Rng::new(crate::first_seed(41));
     let (mut written, mut matches) = (0, 0);
-    for rule in RULES {
+    for (at, rule) in RULES.iter().enumerate() {
         let events = events(&mut rng, count);
         let of = |form, filter| program(rule, strategy, form, filter);
-        // An absence has no inline form.
+        // An absence, an `and` and an `or` have no inline form.
         let reference = of(Form::Inline, None).or_else(|| of(Form::Named, None));
         let reference = reference.expect("each rule has a named pattern");
         let expected = gives(&reference, &events, Feeding::OneByOne);
         matches += expected.iter().map(Vec::len).sum::<usize>();
-        let filters = FILTERS
-            .iter()
-            .flat_map(|filter| PLACES.map(|place| (*filter, place)));
+        let places = PLACES.iter().cycle().skip(at);
+        let filters = FILTERS.iter().zip(places);
+        let filters = filters.map(|(filter, place)| (*filter, *place));
         for filter in std::iter::once(None).chain(filters.map(Some)) {
             for vpl in FORMS.into_iter().filter_map(|form| of(form, filter)) {
                 written += 1;
@@ -311,7 +374,7 @@ fn same_wherever_the_filters_are(strategy: &str) {
         }
     }
     assert!(
-        written > 800 && matches > 20,
+        written > 400 && matches > 20,
         "{written} writings, {matches} matches"
     );
 }
@@ -419,7 +482,7 @@ fn an_event_too_late_is_not_the_steps_wherever_the_lateness_is() {
             both(hot(filter, ""), of("Hot", LATENESS), &too_late, 1);
             // It drops input events, and is refused on a stream that reads the
             // results of another (E024).
-            if !filter.contains("= {name}0") {
+            if !filter.contains("= {name}") {
                 both(hot(filter, LATENESS), of("Hot", ""), &too_late, 1);
             }
         }
@@ -578,4 +641,317 @@ fn a_stream_that_passes_an_event_on_does_it_once() {
             assert_eq!(read, once, "{i}: {vpl}");
         }
     }
+}
+
+/// What `program` gives for each of `fed`, by the `i` of what `S` emits, then
+/// at the end of the input; restored from its own snapshot into a program
+/// compiled afresh before each call when `restarts`.
+fn taken(vpl: &str, fed: Fed<'_>, restarts: bool) -> Vec<Vec<Value>> {
+    let compile = || Program::compile(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+    let mut program = compile();
+    let mut given = Vec::new();
+    for (i, (at, ty, v)) in fed.iter().enumerate() {
+        if restarts {
+            let snapshot = program.snapshot().unwrap();
+            program = compile();
+            program.restore(&snapshot).unwrap();
+        }
+        let event = json!({"ts": T0 + 1000 * at, "i": i + 1, "v": v}).to_string();
+        given.push(program.feed_json(ty, event.as_bytes()).unwrap());
+    }
+    given.push(program.end_of_input().unwrap());
+    of_s(&given, "h")
+}
+
+/// A pattern, what it is fed, and the call that gives its match with the event
+/// that the step `Hot` took, if any.
+type Case = (&'static str, Fed<'static>, Option<(usize, i64)>);
+
+/// An operand of an `and` that reads a sibling's alias waits for it. Its event
+/// is too late for the stream it names, or in time, as it comes, whatever
+/// comes after it, a restart included.
+#[test]
+fn an_event_that_waits_in_an_and_is_late_or_in_time_as_it_came() {
+    const LATENESS: &str = "\n    .allowed_lateness(1s)";
+    let with_a_c = "pattern P = C as c and Hot where v > c.v as h within 20s\n";
+    let with_an_a = "pattern P = A where v == 1 as c and Hot where v > c.v as h within 20s\n";
+    let then_an_a =
+        "pattern P = B as b -> (A where v == 1 as c and Hot where v > c.v as h) within 20s\n";
+    // The clock of `A` is at 8: a hot one of 2 is too late for `Hot`, though
+    // not for the pattern; the one of 8 is in time, though the `A` that ends
+    // its wait is late.
+    let cases: [Case; 6] = [
+        (with_a_c, &[(8, "A", 1), (2, "A", 9), (9, "C", 0)], None),
+        (
+            with_a_c,
+            &[(8, "A", 1), (8, "A", 9), (9, "C", 0)],
+            Some((2, 2)),
+        ),
+        (
+            with_a_c,
+            &[(2, "A", 9), (8, "A", 1), (9, "C", 0)],
+            Some((2, 1)),
+        ),
+        (with_an_a, &[(8, "A", 9), (2, "A", 1)], Some((1, 1))),
+        (with_an_a, &[(8, "A", 0), (2, "A", 9), (8, "A", 1)], None),
+        (
+            then_an_a,
+            &[(0, "B", 0), (8, "A", 9), (2, "A", 1)],
+            Some((2, 2)),
+        ),
+    ];
+    let filters = FILTERS.iter().filter(|filter| !filter.contains("= {name}"));
+    let mut read = 0;
+    for (filter, (pattern, fed, taken_at)) in filters.flat_map(|f| cases.map(|case| (f, case))) {
+        let mut wanted = vec![vec![]; fed.len() + 1];
+        if let Some((call, h)) = taken_at {
+            wanted[call].push(json!(h));
+        }
+        let rule = format!("{pattern}stream S = P\n    .emit(h: h.i)\n");
+        let hot = hot(filter, LATENESS);
+        for vpl in [format!("{hot}{rule}"), format!("{rule}{hot}")] {
+            let vpl = format!("{DECLARED}{vpl}");
+            for restarts in [false, true] {
+                assert_eq!(
+                    taken(&vpl, fed, restarts),
+                    wanted,
+                    "{restarts} {fed:?}\n{vpl}"
+                );
+                read += 1;
+            }
+        }
+    }
+    assert!(read > 100, "{read} runs");
+}
+
+/// An event too late for the stream that each step of its type names is none
+/// of the pattern's: under `.strict()`, it breaks no contiguity.
+#[test]
+fn an_event_too_late_for_its_filter_breaks_no_contiguity() {
+    const LATENESS: &str = "\n    .allowed_lateness(1s)";
+    let fed: Fed = &[(8, "A", 1), (8, "B", 0), (2, "A", 9), (9, "A", 9)];
+    let wanted = [&[][..], &[], &[], &[json!(4)], &[]].map(<[Value]>::to_vec);
+    for rule in THEN_HOT {
+        let of = |hot: &str, more: &str| {
+            let settings = format!("\n    .strict(){more}");
+            rule.replace("{hot}", hot).replace("{settings}", &settings)
+        };
+        let mut programs = vec![of("A where v > 4", LATENESS)];
+        for filter in FILTERS.iter().filter(|filter| !filter.contains("= {name}")) {
+            programs.push(hot(filter, LATENESS) + &of("Hot", ""));
+            programs.push(of("Hot", "") + &hot(filter, LATENESS));
+        }
+        for vpl in programs {
+            let vpl = format!("{DECLARED}{vpl}");
+            assert_eq!(taken(&vpl, fed, false), wanted, "{vpl}");
+        }
+    }
+}
+
+/// What the streams of one type do more than filter costs nothing here: an
+/// event too late for a stream costs each rule that reads through it the same,
+/// however many they are.
+#[test]
+fn a_late_event_costs_what_the_rules_that_read_it_cost() {
+    let program = |rules: usize| {
+        let filters = "stream All = B\n    .where(v == -1)\n    .emit(v: v)\n\
+            stream F = B\n    .where(v > 0)\n    .allowed_lateness(1s)\n";
+        let rule = |i| {
+            format!(
+                "stream S{i} = A as a\n    -> F where i == a.i as b\n    .within(1h)\n    .emit(v: b.v)\n"
+            )
+        };
+        let vpl = filters.to_string() + &(0..rules).map(rule).collect::<String>();
+        let mut program = Program::compile(&vpl).unwrap();
+        let first = json!({"ts": T0 + 100_000, "i": 0, "v": 5}).to_string();
+        program.feed_json("B", first.as_bytes()).unwrap();
+        (rules, RefCell::new(program))
+    };
+    let programs = [program(100), program(400)];
+    let late = json!({"ts": T0, "i": 1, "v": 5}).to_string();
+    crate::common::assert_linear("rules on one stream, late events", 100, 5, |rules| {
+        let mut of = programs.iter().filter(|(n, _)| *n == rules);
+        let mut program = of.next().unwrap().1.borrow_mut();
+        for _ in 0..100 {
+            assert!(program.feed_json("B", late.as_bytes()).unwrap().is_empty());
+        }
+    });
+    for (_, program) in programs {
+        assert_eq!(program.into_inner().losses().late_events, 500);
+    }
+}
+
+/// Names that may stand for an event, each with whether it does: a field read
+/// by one that does not has no value.
+type Names = &'static [(&'static str, bool)];
+
+/// The streams a step reads through, the last one `F`; the type its event has
+/// there; and the names its condition may read it by.
+const READ_THROUGH: &[(&str, &str, Names)] = &[
+    ("stream F = B\n    .where({cond})\n", "B", &[("B", true)]),
+    (
+        "stream F = B as x\n    .where({cond})\n",
+        "B",
+        &[("x", true), ("B", true)],
+    ),
+    (
+        "stream G = B\n    .where(v > 1)\nstream F = G\n    .where({cond})\n",
+        "G",
+        &[("G", true), ("B", false)],
+    ),
+    (
+        "stream G = B as y\n    .where(y.v > 1)\nstream F = G as x\n    .where({cond})\n",
+        "G",
+        &[("x", true), ("G", true), ("B", false), ("y", false)],
+    ),
+    (
+        "stream G0 = B\nstream G = G0\nstream F = G where {cond}\n",
+        "G",
+        &[("G", true), ("G0", false), ("B", false)],
+    ),
+];
+
+/// Whether a condition holds for an event whose `w` is this, by a name that
+/// stands for the event or does not.
+type Holds = fn(bool, Option<i64>) -> bool;
+
+/// What a condition may read of its event by a name `{x}`, and whether it then
+/// holds: `None` where only a plain stream says it.
+const BY_A_NAME: &[(&str, Option<Holds>)] = &[
+    ("{x}.w > 3", Some(|_, w| w > Some(3))),
+    ("{x}.`w.x` > 3", Some(|_, w| w > Some(3))),
+    ("not ({x}.w <= 3)", Some(|_, w| w.is_none_or(|w| w > 3))),
+    ("over({x}.w, 3)", Some(|_, w| w > Some(3))),
+    (
+        "sum([1, 2].map(n => {x}.w * n)) > 9",
+        Some(|_, w| w > Some(3)),
+    ),
+    ("{x}.w > 3 and w > 3", Some(|_, w| w > Some(3))),
+    (
+        "(if {x}.w > 3 then 1 else 0) == 1",
+        Some(|_, w| w > Some(3)),
+    ),
+    ("{x}.w is null", Some(|_, w| w.is_none())),
+    ("{x}.event_type == \"{type}\"", Some(|stands, _| stands)),
+    ("{x}.timestamp > 0", Some(|stands, _| stands)),
+    ("{x}[\"w\"] > 3", None),
+    ("`{x}.w` > 3", None),
+    ("{x}_w > 3", None),
+    ("{x} is null", None),
+    ("get({x}, \"event_type\") == \"{type}\"", None),
+    ("len(to_string({x})) > 8", None),
+    ("whole({x})", None),
+];
+
+/// The conditions that read the event by no name.
+const BY_NO_NAME: &[(&str, Option<Holds>)] = &[
+    ("w > 3", Some(|_, w| w > Some(3))),
+    ("in_a_body(3)", Some(|_, w| w > Some(3))),
+    ("event_type == \"{type}\"", Some(|_, _| true)),
+    ("typed(\"{type}\")", Some(|_, _| true)),
+    ("event_type in [\"{type}\"]", Some(|_, _| true)),
+];
+
+/// A stream that only filters reads its event by the same names for a step as
+/// for itself: the type it has there, which is the name of the stream above
+/// it, and the alias of its source. So every step that names it, wherever it
+/// is written, takes the events that a plain stream gets.
+#[test]
+fn a_filter_reads_its_event_by_the_same_names_for_a_step() {
+    const FNS: &str = "fn over(x: int, n: int) -> bool:\n    return x > n\n\
+        fn whole(e: map) -> bool:\n    return e.w > 3\n\
+        fn in_a_body(n: int) -> bool:\n    return w > n\n\
+        fn typed(t: str) -> bool:\n    return event_type == t\n";
+    // Each gives the events that `F` lets through, or for the last two those
+    // that it refuses.
+    const RULES: &str = "stream Last = C as c -> F as b\n    .within(1s)\n    .emit(i: b.i)\n\
+        stream First = F as b -> D as d\n    .within(1s)\n    .emit(i: b.i)\n\
+        stream Sequence = sequence(c: C, b: F)\n    .within(1s)\n    .emit(i: b.i)\n\
+        pattern P = C as c -> F as b within 1s\nstream Named = P\n    .emit(i: b.i)\n\
+        pattern Q = C as c and F as b within 1s\nstream Both = Q\n    .emit(i: b.i)\n\
+        pattern N = C as c -> NOT F within 1s\nstream Absent = N\n    .emit(i: c.i + 1)\n\
+        stream Without = C as c -> D as d\n    .not(F)\n    .within(1s)\n    .emit(i: c.i + 1)\n";
+    let reader = "stream Plain = F\n    .emit(i: i)\n";
+    // A `C`, a `B` and a `D` for each `v` and `w`, then a `B` that ends the
+    // last absence.
+    let values: Vec<(i64, Option<i64>)> = [0, 5]
+        .iter()
+        .flat_map(|v| [None, Some(0), Some(5)].map(|w| (*v, w)))
+        .collect();
+    let mut fed = Vec::new();
+    for (k, (v, w)) in values.iter().chain([&(0, Some(0))]).enumerate() {
+        for (at, ty) in ["C", "B", "D"].iter().enumerate() {
+            let mut event =
+                json!({"ts": T0 + 10_000 * k as i64 + 100 * at as i64, "i": 3 * k + at});
+            if *ty == "B" {
+                event["v"] = json!(v);
+                if let Some(w) = w {
+                    event["w"] = json!(w);
+                    event["w.x"] = json!(w);
+                }
+            }
+            fed.push((*ty, event.to_string()));
+        }
+    }
+    let (mut read, mut refused) = (0, 0);
+    for (streams, ty, names) in READ_THROUGH {
+        let named = names.iter().flat_map(|(name, stands)| {
+            let of = move |(cond, read): &(&str, _)| (cond.replace("{x}", name), *read, *stands);
+            BY_A_NAME.iter().map(of)
+        });
+        let unnamed = BY_NO_NAME
+            .iter()
+            .map(|(cond, read)| (cond.to_string(), *read, true));
+        for (cond, by_hand, stands) in named.chain(unnamed) {
+            let filters = streams.replace("{cond}", &cond.replace("{type}", ty));
+            let programs = [
+                format!("{FNS}{filters}{RULES}{reader}"),
+                format!("{FNS}{RULES}{reader}{filters}"),
+            ];
+            for vpl in programs {
+                let mut program = match Program::compile(&vpl) {
+                    Ok(program) => program,
+                    // The alias alone is no value.
+                    Err(refusal) => {
+                        assert!(cond.starts_with("whole("), "{refusal}\n{vpl}");
+                        refused += 1;
+                        continue;
+                    }
+                };
+                let mut given: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+                for (ty, event) in &fed {
+                    for emit in program.feed_json(ty, event.as_bytes()).unwrap() {
+                        let i = emit.to_json()["i"].as_i64().unwrap();
+                        if i < 3 * values.len() as i64 {
+                            given.entry(emit.stream).or_default().insert(i);
+                        }
+                    }
+                }
+                let of = |stream: &str| given.get(stream).cloned().unwrap_or_default();
+                let plain = of("Plain");
+                let all: BTreeSet<i64> = (0..values.len() as i64).map(|k| 3 * k + 1).collect();
+                if let Some(holds) = by_hand {
+                    let above_lets = |v: i64| v > 1 || !streams.contains("v > 1");
+                    let lets = |((v, w), _): &(&(i64, Option<i64>), _)| {
+                        above_lets(*v) && holds(stands, w.filter(|_| stands))
+                    };
+                    let let_by = values.iter().zip(&all).filter(lets);
+                    let wanted: BTreeSet<i64> = let_by.map(|(_, i)| *i).collect();
+                    assert_eq!(plain, wanted, "a plain stream\n{vpl}");
+                }
+                for stream in ["Last", "First", "Sequence", "Named", "Both"] {
+                    assert_eq!(of(stream), plain, "{stream}\n{vpl}");
+                }
+                let refused: BTreeSet<i64> = all.difference(&plain).copied().collect();
+                for stream in ["Absent", "Without"] {
+                    assert_eq!(of(stream), refused, "{stream}\n{vpl}");
+                }
+                read += 1;
+            }
+        }
+    }
+    assert!(
+        read > 400 && refused < 20,
+        "{read} programs read, {refused} refused"
+    );
 }

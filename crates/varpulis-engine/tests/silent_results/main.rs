@@ -25,6 +25,8 @@
 //! first seed.
 
 mod at_load;
+#[path = "../common/mod.rs"]
+mod common;
 mod differential;
 mod doc_examples;
 mod engine;
