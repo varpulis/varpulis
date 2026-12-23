@@ -163,8 +163,9 @@ says: Method Calls: "In the `where` of a step (`-> B where ...`) ... a method ca
   reads as in `.where()`": `user.starts_with("adm")`.
 events:
 @0s LoginFailed { user: "ann" }
-@1s LoginOk { user: "ann" }
-@2s LoginOk { user: "admin" }
+@1s LoginOk { user: "ann", country: "BE" }
+@2s LoginOk { user: "adman", country: "US" }
+@3s LoginOk { user: "admin", country: "BE" }
 expect:
 AdminAfterFailure { user: "admin" }
 losses: none

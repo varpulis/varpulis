@@ -3,12 +3,13 @@
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use rustc_hash::FxBuildHasher;
 use serde::{Deserialize, Serialize};
+
+use crate::validate::args::DurationText;
 
 /// Type alias for IndexMap with FxBuildHasher for faster key lookups.
 pub type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
@@ -261,22 +262,7 @@ impl fmt::Display for Value {
                 let dt = DateTime::<Utc>::from_timestamp_nanos(*ts);
                 write!(f, "@{}", dt.format("%Y-%m-%dT%H:%M:%SZ"))
             }
-            Self::Duration(d) => {
-                let dur = Duration::from_nanos(*d);
-                if dur.as_secs() >= 86400 {
-                    write!(f, "{}d", dur.as_secs() / 86400)
-                } else if dur.as_secs() >= 3600 {
-                    write!(f, "{}h", dur.as_secs() / 3600)
-                } else if dur.as_secs() >= 60 {
-                    write!(f, "{}m", dur.as_secs() / 60)
-                } else if dur.as_secs() > 0 {
-                    write!(f, "{}s", dur.as_secs())
-                } else if dur.as_millis() > 0 {
-                    write!(f, "{}ms", dur.as_millis())
-                } else {
-                    write!(f, "{}us", dur.as_micros())
-                }
-            }
+            Self::Duration(ns) => DurationText(*ns).fmt(f),
             Self::Array(a) => {
                 write!(f, "[")?;
                 for (i, v) in a.iter().enumerate() {
@@ -673,6 +659,22 @@ mod tests {
     #[test]
     fn test_display_duration_milliseconds() {
         assert_eq!(format!("{}", Value::Duration(500_000_000)), "500ms");
+    }
+
+    /// The largest unit that divides it, as a program writes it.
+    #[test]
+    fn a_duration_is_written_whole() {
+        for (ns, text) in [
+            (90_000_000_000, "90s"),
+            (5_400_000_000_000, "90m"),
+            (1_500_000_000, "1500ms"),
+            (1_500, "1500ns"),
+            (0, "0s"),
+        ] {
+            assert_eq!(Value::Duration(ns).to_string(), text);
+            let list = Value::array(vec![Value::Duration(ns)]);
+            assert_eq!(list.to_string(), format!("[{text}]"));
+        }
     }
 
     #[test]

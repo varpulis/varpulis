@@ -710,9 +710,9 @@ fn for_pass(
 
 /// What a `for` loop counts through without building it as a list:
 /// `a..b`, `a..=b`, and a call of the built-in `range` (when no function of
-/// the program is named `range`). The bounds and whether the end is in it;
-/// `Some(None)` when they are not integers, which runs no pass. `None` for
-/// any other expression.
+/// the program is named `range`). An `in` reads the ends of the first two from
+/// it. The bounds and whether the end is in it; `Some(None)` when they are not
+/// integers, which runs no pass. `None` for any other expression.
 #[allow(clippy::option_option)] // a range or not, and its bounds if any
 fn lazy_range(
     iter: &Expr,
@@ -3896,6 +3896,13 @@ fn eval_inner(
         Expr::Binary { op, left, right } => {
             pay_steps(1)?;
             let left_val = eval_ref(left, event, ctx, functions, bindings)?;
+            // `port in 1..1024` compares with the two ends: it answers as
+            // the list of the range does, and builds none.
+            if let (BinOp::In | BinOp::NotIn, Expr::Range { .. }) = (op, right.as_ref()) {
+                let ends = lazy_range(right, event, ctx, functions, bindings)??;
+                let found = varpulis_core::arith::in_range(&left_val, ends);
+                return Some(Value::Bool(found == (*op == BinOp::In)));
+            }
             let right_val = eval_ref(right, event, ctx, functions, bindings)?;
             binary(*op, &left_val, &right_val)
         }

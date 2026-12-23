@@ -124,8 +124,36 @@ has no value ([Where an Integer Is Read](#where-an-integer-is-read)).
 |----------|-------------|---------|
 | `.` | Member access / chaining | `stream.where(...).select(...)` |
 | `?.` | Optional access | `user?.name` |
+| `??` | What stands in for a missing value | `amount ?? 0` |
 
-`coalesce(value, default)` gives `default` where `value` is null.
+`a ?? b` is `a` when `a` has a value, and `b` when it has none or is null: on
+an event without `amount`, `amount ?? 0` is 0. `a ?? b ?? c` is the first of
+the three that has one, as `coalesce(a, b, c)` is, and what follows it is not
+computed.
+
+It binds tighter than a range, a comparison, `not`, `and` and `or`, so a
+condition takes a default as it is written:
+
+```vpl
+const LIMITS = {FR: 10000, BE: 5000}
+
+stream Large = Transfer
+    .where(amount > LIMITS[country] ?? 1000)
+    .emit(user: user, amount: amount)
+```
+
+The amount of a transfer is compared with the limit of its country, and with
+1000 where `LIMITS` has none. `port in 1..last ?? 1024` ends at
+`last ?? 1024`, and `not ok ?? true` is `not (ok ?? true)`.
+
+Beside an operator that computes (`+`, `*`, `**`, `-x`, `<<`, `&` and the
+others of 2 to 9 [below](#operator-precedence-highest-to-lowest)), a `??`
+takes parentheses. `used + free ?? 0` is refused, with the two ways to write
+it: `(used + free) ?? 0` and `used + (free ?? 0)`. So is a literal before a
+`??`, which always has a value: write `(score > 5) ?? true` for
+`score > 5 ?? true`. A name that the event does not
+[hold](syntax.md#the-names-an-event-holds) is refused before a `??` as it is
+anywhere else (E055).
 
 ## Collection Operators
 
@@ -137,7 +165,9 @@ has no value ([Where an Integer Is Read](#where-an-integer-is-read)).
 | `not in` | Non-membership | `x not in list` |
 
 `in` and `not in` compare as `==` does: `x in [3.0]` holds for `x = 3`, as
-`x == 3.0` does.
+`x == 3.0` does. `port in 1..1024` holds for the integers of the range: see
+[Range Operators](#range-operators). For a float, write its two ends:
+`amount >= 1000 and amount < 5000`.
 
 An index of a list or a string is an integer. It counts from 0 at the
 start, and from -1 at the end: `xs[-1]` is the last element, and `s[-1]`
@@ -161,10 +191,50 @@ character.
 | `..` | Exclusive range | `0..10` (0 to 9) |
 | `..=` | Inclusive range | `0..=10` (0 to 10) |
 
+A range is the list of its integers: `0..3` is `[0, 1, 2]`. It binds tighter
+than `in` and the comparisons, and looser than `+` and `??`, so a condition
+takes one as it is written, and an end may be computed:
+
+```vpl
+const FIRST = 1024
+
+stream LowPorts = Connection
+    .where(port in 1..FIRST)
+    .emit(port: port)
+
+stream NextPorts = Connection
+    .where(port in FIRST..FIRST + 1000)
+    .emit(port: port)
+```
+
 A bound is an integer, or a float within the integers, truncated toward
 zero (`0..2.9` is `[0, 1]`). A range with a bound that has no value, or
 that is not a number, has no value, and a `for` over it runs no pass (see
-[Conditions without a value](syntax.md#conditions-without-a-value)).
+[Conditions without a value](syntax.md#conditions-without-a-value)). A bound
+that the program itself writes and that is no number is refused when it loads
+(E062): `"a".."f"`.
+
+2500.5 is no integer, so it is not in `1000..5000`. Where a field declared
+`float`, an average or another float is looked up in a range, and where a bound
+is written with a fraction, `temperature in 20.5..30.5`, a warning says it
+(W062), with the comparison that keeps what is between the two ends:
+
+```vpl
+event Transfer:
+    user: str
+    amount: float
+
+stream Unusual = Transfer
+    .where(amount >= 1000 and amount < 5000)
+    .emit(user: user, amount: amount)
+```
+
+A range is one value, a list. `port == 8000..8080` compares a port with that
+whole list: write `port in 8000..8080`. It is refused where the program says that
+the value is no list (E062), a field declared `int` or a `count()`, and gives a
+warning where nothing says what it is (W062). In a list, a range is one of its
+values, so `port in [22, 8000..8080]` gives a warning (W062): write
+`port == 22 or port in 8000..8080`.
 
 ## Where an Integer Is Read
 
@@ -234,25 +304,34 @@ See [SASE+ Patterns Guide](../guides/sase-patterns.md#selection-and-emission-mod
 
 ### The Kleene event cap
 
-A Kleene closure (`all X`) accumulates **at most 20 events per
-match**. With n accumulated events the engine's ZDD enumerates up to 2^n − 1
-combinations, so the bound is what keeps an unbounded closure from exhausting
-memory.
+A Kleene closure (`all X`) lists **at most 20 events per match**, each closure of
+a pattern its own twenty. With n listed events the engine's ZDD enumerates up to
+2^n − 1 combinations, so the bound is what keeps an unbounded closure from
+exhausting memory.
 
-Events past the cap are dropped from that run, which means any count derived
-from the closure, `count(alias)`, stops rising. The engine does not do this
-quietly:
+The closure goes on past its list. It ends at the event that would end a shorter
+one, a trend at its own first fall, and it still knows the last event it took:
+
+| Read of `all B as b` | After more than 20 Bs |
+|---|---|
+| `b.x`, `last(b).x`, `b_x`, and `b.x` in the `where` of a step | the last B it took |
+| `match_count`, `match_duration_ms`, `match_rate` | every event of the match, all its Bs among them |
+| `count(b)`, `b.LEN`, `b[i]`, `collect(b.x)`, `sum(b.x)` and the other aggregates | its first 20 Bs |
+
+The matches are those of the list as well: one for each of its events under
+`.each()`, which holds the closure up to that event, and one for each of its
+subsets under `.subsets()`. `match_count` is then the number of events the match
+holds.
+
+A count that stops rising is not left unsaid:
 
 - `varpulis check` reports **W003** on every unbounded closure, naming the cap.
-- The first drop in a run is logged at `WARN`.
-- Under `.longest()` and `.subsets()`, the match itself carries
-  **`_kleene_truncated`**: the number of events dropped. It is absent when
-  nothing was dropped, so you can emit it directly. Under `.each()` (the
-  default) it depends on where the closure is. One followed by another step
-  emits its matches when that step arrives, and each of them carries the mark.
-  One that ends the pattern emits as it grows, so once the cap is reached the
-  run simply stops producing matches, and the warning and the log are the
-  signal there.
+- The first event a closure takes past its list is logged at `WARN`.
+- The match carries **`_kleene_truncated`**: how many events its closures took
+  past their lists, added up. It is absent when there are none, so you can emit
+  it directly. A closure that ends the pattern under `.each()` (the default)
+  emits as it grows, one match for each event it lists: past the twentieth the
+  run gives no more of them, and the warning and the log are the signal there.
 
 ```vpl
 stream BruteForce = AuthEvent where status == "failed" as first
@@ -264,15 +343,17 @@ stream BruteForce = AuthEvent where status == "failed" as first
     .emit(failed_count: count(fails) + 1, dropped: _kleene_truncated)
 ```
 
-If you need an exact count of an unbounded run, count it in a windowed
-aggregation rather than a Kleene closure.
+For the exact count of a long closure, read `match_count` under `.longest()`: it
+is every event of the match, those of the other steps included. An exact sum or
+average takes a windowed aggregation rather than a closure.
 
-### The other cap: how many matches one closure emits
+### The other cap: how many matches one run emits
 
 Separate from the 20-event cap, an enumeration emits **at most 10 000 matches**
-from a single closure. The two are different losses. The first drops events
-from a closure; this one drops whole matches from the result set, so what you
-receive is the first 10 000 of an unknown number rather than all of them.
+for one run, its closures together. The two are different losses. The first
+leaves events out of a closure's list; this one drops whole matches from the
+result set, so what you receive is the first 10 000 of an unknown number rather
+than all of them.
 
 A match from a truncated enumeration carries **`_enumeration_truncated`**, set
 to `true`. It is absent when the enumeration saw every combination, including
@@ -343,6 +424,11 @@ before the step it follows. In `A -> NOT B -> NOT C`, the clocks of B and C
 both hold it, and in `A -> all B -> NOT C` too: the run takes the Bs that
 come before its deadline. The alert is dated at the deadline, whichever
 event moved the clock past it.
+
+After a closure, the deadline gives the matches the [emission
+mode](#emission-mode-how-matches-are-produced) says, as a step after the closure
+would. `A -> all B as b -> NOT C` gives one alert per B under the default
+`.each()`, and one under `.longest()`, with every B in `b`.
 
 A run that has not reached the absence yet does not go by that clock. In
 `A -> C -> NOT Ack`, a run that waits for its C stays open until no C can come
@@ -520,9 +606,11 @@ In expressions (`where`, `.where()`, `.emit()`, ...). Between the steps of a
 7. `&`
 8. `^`
 9. `|`
-10. `<`, `<=`, `>`, `>=`, `==`, `!=`, `in`, `not in`, `is`, `is not`
-11. `not`: `not a == b` is `not (a == b)`
-12. `and`
-13. `or`
-14. `..`, `..=`: after `in`, a range is in parentheses, `x in (0..10)`
-15. `:=`
+10. `??`, which takes parentheses beside an operator of 2 to 9
+11. `..`, `..=`
+12. `<`, `<=`, `>`, `>=`, `==`, `!=`, `in`, `not in`, `is`, `is not`: one of
+    them between two values, as `1 < x and x < 10`
+13. `not`: `not a == b` is `not (a == b)`
+14. `and`
+15. `or`
+16. `:=`

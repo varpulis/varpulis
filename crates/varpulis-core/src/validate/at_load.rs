@@ -14,7 +14,7 @@ use std::rc::Rc;
 use super::args::{self, NotADuration};
 use super::builtins::{AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS};
 use super::session_reads::{Closure, Compiled};
-use super::{Diagnostic, RelatedSpan, Severity, Validator};
+use super::{constants, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     AggItem, Arg, EmissionMode, Expr, SasePatternExpr, SasePatternItem, SelectionMode, Stmt,
     StreamOp, StreamSource, WindowArgs,
@@ -69,7 +69,11 @@ fn refuse_unless_duration(
     span: Span,
 ) -> Option<u64> {
     let why = match args::duration_ns(expr) {
-        Ok(ns) => return Some(ns),
+        Ok(ns) => {
+            constants::warn_of_a_cut(v, expr, written, span);
+            return Some(ns);
+        }
+        Err(NotADuration::Name(name)) if constants::is_read(v, &name, span) => return None,
         Err(why) => why,
     };
     let what = written.replace("{}", "...");
@@ -83,16 +87,11 @@ fn refuse_unless_duration(
                      `const {name} = ...`"
                 ),
             ),
-            // The parser put the value of a constant that holds a literal,
-            // or arithmetic on literals, in place of its name.
+            // The parser puts the value of a constant in the place of its name,
+            // but where something closer has that name.
             Some(false) => (
-                format!(
-                    "`{written}`: the value of `{name}` is not one the engine can read at load"
-                ),
-                format!(
-                    "`{what}` takes {accepts}; a constant read here holds one of these, not a \
-                     call, a `var` or a duration below zero"
-                ),
+                format!("`{written}`: `{name}` is not the constant of that name there"),
+                format!("rename one of the two; `{what}` takes {accepts}"),
             ),
             None => (
                 format!("`{written}`: `{name}` is not a constant: a field has a value per event"),
@@ -1329,9 +1328,14 @@ fn window(v: &mut Validator, w: &WindowArgs, on_join: bool, span: Span) {
     if let Some(size) = args::count(&w.duration) {
         // A count window (`100`, `5 * 2`); its size is checked with the
         // other E013s.
+        constants::warn_of_a_cut(v, &w.duration, ".window({})", span);
+        if let Some(slide) = &w.sliding {
+            constants::warn_of_a_cut(v, slide, ".window(N, sliding: {})", span);
+        }
         match w.sliding.as_ref().map(|slide| (slide, args::count(slide))) {
             Some((slide, Some(n))) if n > size && size > 0 => slides_past(v, w, slide, span),
             None | Some((_, Some(1..))) => {}
+            Some((Expr::Ident(name), _)) if constants::is_read(v, name, span) => {}
             Some((slide, _)) => {
                 v.emit_with_hint(
                     Severity::Error,
@@ -1559,11 +1563,31 @@ pub(super) fn second_argument(
     written: &str,
     span: Span,
 ) {
-    let number = match second {
-        Expr::Int(n) => Some(*n as f64),
-        Expr::Float(f) => Some(*f),
-        _ => None,
-    };
+    // Said at its declaration.
+    if matches!(second, Expr::Ident(name) if constants::is_read(v, name, span)) {
+        return;
+    }
+    // `95 / 100` is 0, and the quantile of 0 is the least of the values.
+    let cut = constants::cut_argument(v, name, second, span).filter(|_| name == "percentile");
+    if let Some((cut, named)) = cut {
+        let mut meant = named.clone();
+        if let (Expr::Binary { right: meant, .. }, Expr::Binary { right, .. }) = (&mut meant, &cut)
+        {
+            if let Some(by) = args::number(right) {
+                **meant = Expr::Float(by);
+            }
+        }
+        let value = args::literal(&cut).unwrap_or(cut);
+        let message = format!(
+            "`{written}`: {} is {}, since two integers divide as integers",
+            super::kinds::quoted(&named),
+            args::render(&value)
+        );
+        let hint = format!("write {}", super::kinds::quoted(&meant));
+        v.emit_with_hint(Severity::Error, span, OUT_OF_RANGE, message, hint);
+        return;
+    }
+    let number = args::number(second);
     let (what, usage) = match name {
         "percentile" if !number.is_some_and(|q| (0.0..=1.0).contains(&q)) => (
             "the quantile is a number from 0 to 1",

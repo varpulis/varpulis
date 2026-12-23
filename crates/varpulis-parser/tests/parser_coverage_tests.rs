@@ -3888,6 +3888,8 @@ fn a_parameter_is_a_literal_a_name_or_an_expression() {
         ("SITES.eu", text("par")),
         ("SITES?.eu", text("par")),
         ("SITES.n", Int(4)),
+        ("SITES[\"eu\"]", text("par")),
+        ("\"n\" + SITES.n", Concat(vec![text("n"), Int(4)])),
         ("SITES.deep.us", text("nyc")),
         ("SITES.deep", Map(vec![("us".into(), text("nyc"))])),
         ("-SITES.n", Int(-4)),
@@ -3941,17 +3943,6 @@ fn a_parameter_is_a_literal_a_name_or_an_expression() {
                 Expr::Str("par".into()),
                 member(read("SITES"), "xx"),
             ])),
-        ),
-        (
-            "\"n\" + SITES.n",
-            computed(add(Expr::Str("n".into()), Expr::Int(4))),
-        ),
-        (
-            "SITES[\"eu\"]",
-            computed(Expr::Index {
-                expr: Box::new(read("SITES")),
-                index: Box::new(Expr::Str("eu".into())),
-            }),
         ),
         (
             "\"in.\" + region + EU",

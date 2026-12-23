@@ -581,18 +581,15 @@ impl<'a> Compiled<'a> {
     }
 
     /// Whether a closure of the pattern is a trend, as the engine finds one
-    /// (`is_greedy`): it takes its events as an alias, with `.increasing()`
-    /// or `.decreasing()`, or with a condition that reads that alias
-    /// ([`condition_reads`]), which knows the aliases of the pattern's steps.
+    /// (`is_greedy`): it has `.increasing()` or `.decreasing()`, or a
+    /// condition that reads the closure's own alias ([`condition_reads`]),
+    /// which knows the aliases of the pattern's steps.
     pub(super) fn is_trend(&self, closure: Closure<'_>) -> bool {
         let aliases = self.aliases();
         let is_alias = |name: &str| aliases.contains(&name);
-        closure.alias.is_some_and(|alias| {
-            closure.monotonic
-                || closure
-                    .filter
-                    .is_some_and(|filter| condition_reads(filter, alias, &is_alias))
-        })
+        let own = closure.alias.zip(closure.filter);
+        closure.monotonic
+            || own.is_some_and(|(alias, filter)| condition_reads(filter, alias, &is_alias))
     }
 
     /// The aliases its steps take their events as, which a step's condition

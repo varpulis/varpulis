@@ -108,16 +108,21 @@ let maybe_value: int? = null
 let maybe_values: [int]? = null   # any type takes a `?`, once
 let definitely: int = 42
 
+# What stands in for a missing value
+let result = maybe_value ?? 0  # 0 if null
+
+# Safe access, of a field that is a map
 stream Cities = Order
     .emit(
-        amount: coalesce(amount, 0),                        # 0 if null
-        city: coalesce(customer?.address?.city, "unknown")  # safe access
+        amount: amount ?? 0,
+        city: customer?.address?.city ?? "unknown"
     )
 ```
 
-`coalesce` gives the first of its arguments that is not null. A field that the
-event does not have is null: an order without a `customer`, or with one that
-has no `address`, has the city `"unknown"`.
+`a ?? b` is `b` when `a` is null or has no value, as on an event without the
+field: an order without a `customer`, or with one that has no `address`, has
+the city `"unknown"`. `coalesce(a, b)` gives the same: see
+[Chaining Operators](operators.md#chaining-operators).
 
 ## Event Types
 
@@ -152,7 +157,9 @@ event OrderEvent extends BaseEvent:
 ```
 
 An event has the fields of the one it extends, those of the one above it
-among them, wherever in the program each is declared. It extends 32 events at
+among them, wherever in the program each is declared. The name after `extends`
+is that of an `event`: a `type` gives no field, and neither does a name that
+nothing declares. An event extends 32 events at
 most, one above the other, and never itself. The events of a program have at
 most 1,000,000 fields, all counted, from those above them. Any other is refused
 when the program loads (E021).
@@ -393,35 +400,32 @@ text.trim().upper().contains("HELLO")
 items.filter(i => i.active).map(i => i.name).join(", ")
 ```
 
-In the `where` of a step (`-> B where ...`) or of a source (`A where ...`),
-a method call reads as in `.where()`:
+The `where` of a step (`-> B where ...`), or of a source (`A where ...`), takes
+what `.where()` takes:
 
 ```vpl
 stream AdminAfterFailure = LoginFailed as f
-    -> LoginOk where user.starts_with("adm") as ok
+    -> LoginOk where user.starts_with("adm") and country in ["FR", "BE"] as ok
     .within(5m)
     .emit(user: ok.user)
 ```
 
-Between parentheses such a condition holds any expression: a list, a slice,
-the call of a `filter`. This one matches an order from France or Belgium that
-has a tag other than `test`:
+The fields of the step itself are written bare, `country`, and those of an
+earlier step after its alias, `f.amount`.
+
+The condition ends where an operator of the stream starts, on its line or on the
+next. A name that is also an operator's, such as `first`, `log`, `map` or
+`filter`, is the operator's there: put the call between parentheses, or call the
+function by its name where there is one, `log(f.amount)`. This one matches an
+order from France or Belgium that has a tag other than `test`:
 
 ```vpl
 stream OrderAfterFailure = PaymentFailed as f
-    -> Order where (country in ["FR", "BE"] and tags.filter(t => t != "test").len() > 0) as o
+    -> Order where country in ["FR", "BE"] and (tags.filter(t => t != "test").len() > 0) as o
     .within(5m)
     .emit(order: o.id)
 ```
 
-The fields of the step itself are written bare, `tags`, and those of an
-earlier step after its alias, `f.amount`.
-
-Without parentheses, the condition ends where an operator of the stream starts,
-on its line or on the next. A name that is also an operator's, such as `first`,
-`log`, `map` or `filter`, is the operator's there: put the condition between
-parentheses, `(items.filter(i => i.active).len() > 0)`, or call the function by
-its name where there is one, `log(f.amount)`. A `.log()` without an argument on
-the line of the condition is refused; on a line of its own, it is the operator
-that logs the stream. A name that is neither a built-in function's nor an
-operator's is refused too.
+A `.log()` without an argument on the line of the condition is refused; on a line
+of its own, it is the operator that logs the stream. A name that is neither a
+built-in function's nor an operator's is refused too.

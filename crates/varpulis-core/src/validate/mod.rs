@@ -11,6 +11,7 @@ pub mod builtins;
 mod called;
 mod calls;
 mod checks;
+mod constants;
 mod declared;
 mod given;
 pub mod join;
@@ -29,19 +30,20 @@ mod values;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use constants::{Computed, Constant};
 use declared::Declared;
 pub(crate) use declared::MOST_EXTENDED;
 use scope::SymbolTable;
 
 use crate::ast::Program;
 use crate::span::Span;
+use crate::types::Type;
 
-/// Safety cap on the events a single Kleene closure accumulates.
+/// Safety cap on the events a single Kleene closure lists.
 ///
 /// With n events the pattern engine's ZDD enumerates up to 2^n - 1
-/// combinations: 20 events is ~1 M (safe), 30 is ~1 B (OOM). Events past the
-/// cap are dropped from the run, so any count derived from the closure
-/// plateaus.
+/// combinations: 20 events is ~1 M (safe), 30 is ~1 B (OOM). The closure goes
+/// on past its list, and any count derived from the list plateaus.
 ///
 /// Declared here, next to the validator that warns about it, and consumed by
 /// `varpulis-sase`, so the number a rule author is told and the number the
@@ -142,7 +144,8 @@ impl ValidationResult {
     }
 }
 
-/// Convert byte offset to 1-indexed line:column.
+/// Convert byte offset to 1-indexed line:column. A byte order mark at the start
+/// of the source takes no column.
 pub fn diagnostic_position(source: &str, position: usize) -> (usize, usize) {
     position_to_line_col(source, position)
 }
@@ -158,7 +161,7 @@ fn position_to_line_col(source: &str, position: usize) -> (usize, usize) {
         if ch == '\n' {
             line += 1;
             col = 1;
-        } else {
+        } else if (i, ch) != (0, '\u{feff}') {
             col += 1;
         }
     }
@@ -199,16 +202,10 @@ struct Validator {
     /// parser puts the value in the place of the name, but where a result has
     /// that name.
     constants: HashMap<String, Constant>,
-}
-
-/// A `let` or a `const` that holds a literal.
-#[derive(Debug, Clone, Copy)]
-struct Constant {
-    /// Its declaration.
-    span: Span,
-    /// Whether a parameter of a connector can hold its value: not null nor a
-    /// timestamp, nor a list or a map of them.
-    fits_a_parameter: bool,
+    /// The others, whose value is computed.
+    computed: HashMap<String, Computed>,
+    /// What each `type A = B` stands for.
+    aliases: HashMap<String, Type>,
 }
 
 impl Validator {
@@ -222,6 +219,8 @@ impl Validator {
             declared: Rc::default(),
             parameters: HashMap::new(),
             constants: HashMap::new(),
+            computed: HashMap::new(),
+            aliases: HashMap::new(),
         }
     }
 
@@ -321,14 +320,26 @@ fn validate_inner(
 
     // Pass 1: collect declarations and detect duplicates
     checks::pass1_declarations(&mut v, program);
+    constants::check_order(&mut v, program);
+    let emitting = results::functions_that_emit(program);
+    values::check_declarations(&mut v, program, &emitting);
 
     // Pass 2: semantic checks
     checks::pass2_semantic(&mut v, program);
-    values::check_program(&mut v, program);
+    values::check_program(&mut v, program, &emitting);
     outputs::check_program(&mut v, program);
     patterns::check_program(&mut v, program);
 
+    cut_what_is_quoted(&mut v.diagnostics);
     (v.diagnostics, v.symbols)
+}
+
+/// Cuts what each message and each hint quotes: a value may be long.
+fn cut_what_is_quoted(diagnostics: &mut [Diagnostic]) {
+    for d in diagnostics {
+        kinds::cut_what_is_quoted(&mut d.message);
+        d.hint.iter_mut().for_each(kinds::cut_what_is_quoted);
+    }
 }
 
 #[cfg(test)]

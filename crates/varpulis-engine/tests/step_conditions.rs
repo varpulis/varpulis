@@ -106,9 +106,8 @@ fn a_negated_membership_in_a_step_is_kept_too() {
 
 #[test]
 fn an_inline_step_condition_keeps_every_conjunct() {
-    // A step's own `where` cannot spell a list, but it can test membership
-    // in a captured one: `v in a.allowed` dropped the whole condition, the
-    // key comparison with it, and every B matched.
+    // The list is that of the event captured: the comparison of the keys
+    // beside it decides too.
     let mut program = compile(
         r"
 event A:
@@ -529,4 +528,301 @@ fn a_cut_counts_once_per_event_and_site() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// A condition keeps the same events wherever it is written: in a `.where()`,
+/// in the `where` of a source, of a step written with `->`, in a `pattern` or in
+/// a `sequence(...)`, in a `.where()` after the last step, and in that of a
+/// `.not()`, which drops them.
+#[test]
+fn a_condition_keeps_the_same_events_wherever_it_is_written() {
+    const EVENTS: [&str; 6] = [
+        r#""n": 3, "f": 2.5, "s": "root", "tags": ["x"]"#,
+        r#""n": 4, "f": 3.0, "s": "admin", "tags": ["x", "y"], "nick": "r""#,
+        r#""n": -7, "f": -0.5, "s": "", "tags": []"#,
+        r#""n": 22, "f": 22.0, "s": "rosa", "nick": null"#,
+        r#""s": "root""#,
+        r#""n": "3", "f": 4, "s": 5, "tags": "x""#,
+    ];
+    let conditions = [
+        "s in [\"root\", \"admin\"]",
+        "s not in [\"root\"]",
+        "not s in [\"root\"]",
+        "not (s in [\"root\"])",
+        "n in PORTS",
+        "n in PORTS or s == \"root\"",
+        "s == \"root\" and n in [3, 22]",
+        "f in 2..=LOW",
+        "n in LOW - 1..LOW * 2",
+        "n not in 1..4",
+        "n % 2 == 0",
+        "n ** 2 > 10",
+        "n & 1 == 1",
+        "~n < -3 or n | 4 == 7",
+        "n << 1 > 6",
+        "s < \"m\"",
+        "s[0:2] == \"ro\"",
+        "s[0] == \"r\"",
+        "tags[-1] == \"y\" or n == 22",
+        "tags == [\"x\"]",
+        "[n, s] == [3, \"root\"]",
+        "{a: n}.a == LOW",
+        "nick ?? s == \"root\"",
+        "n ?? 0 > LOW and f ?? 9.0 < 4",
+        "n in LOW..=f ?? 30",
+        "not nick ?? \"x\" == \"r\"",
+        "nick is null and tags is not null",
+        "if n > 3 then f > 3 else s == \"root\"",
+        "(tags.filter(t => t != \"x\").len() > 0)",
+        "tags.contains(\"x\") and s.starts_with(\"r\")",
+        "is_high(n) or f / 2 == 1.25",
+    ];
+    let head =
+        "const LOW = 3\nconst PORTS = [LOW, 22]\nfn is_high(n: int) -> bool:\n    return n > LOW\n";
+    // Each event is in a run of its own: an `A` before it, a `C` after it.
+    let mut events = Vec::new();
+    for (i, fields) in EVENTS.iter().enumerate() {
+        let i = u32::try_from(i).unwrap() * 10;
+        events.push(("A", at(i, &format!(r#""i": {i}"#))));
+        events.push(("B", at(i + 1, &format!(r#""i": {i}, {fields}"#))));
+        events.push(("C", at(i + 2, &format!(r#""i": {i}"#))));
+    }
+    let kept = |program: &str| -> Vec<i64> {
+        let mut program = compile(&format!("{head}{program}"));
+        let out = run(&mut program, "S", &events);
+        out.iter().map(|emit| emit["i"].as_i64().unwrap()).collect()
+    };
+    // The condition on the event of the step `b`.
+    let of_b = |condition: &str| {
+        let (mut written, mut word) = (String::new(), String::new());
+        for c in condition.chars().chain([' ']) {
+            if c.is_alphanumeric() || c == '_' {
+                word.push(c);
+                continue;
+            }
+            let is_a_field = matches!(&*word, "n" | "f" | "s" | "tags" | "nick");
+            written.push_str(if is_a_field { "b." } else { "" });
+            written.push_str(&word);
+            word.clear();
+            written.push(c);
+        }
+        written
+    };
+    // What a field holds in it, a branch and a function are read on the match,
+    // which filters it.
+    let is_of_the_match = |condition: &str| {
+        let forms = ["s[", "tags[", "tags.", "}.a", "if ", "is_high("];
+        forms.iter().any(|form| condition.contains(form))
+    };
+    let (mut some, mut all, mut after_the_last) = (0, 0, 0);
+    for condition in conditions {
+        let meant = kept(&format!(
+            "stream S = B\n    .where({condition})\n    .emit(i: i)\n"
+        ));
+        for written in [
+            format!("stream S = B where {condition} as b\n    .emit(i: b.i)\n"),
+            format!(
+                "stream S = A as a -> B where {condition} as b\n    .within(5s)\n    \
+                 .emit(i: b.i)\n"
+            ),
+            format!(
+                "pattern P = A as a -> B where {condition} as b within 5s\nstream S = P\n    \
+                 .emit(i: b.i)\n"
+            ),
+            format!(
+                "stream S = sequence(a: A, b: B where {condition})\n    .within(5s)\n    \
+                 .emit(i: b.i)\n"
+            ),
+        ] {
+            assert_eq!(kept(&written), meant, "{written}");
+        }
+        if !is_of_the_match(condition) {
+            // A `B` that the condition does not keep comes first.
+            let mut runs = Vec::new();
+            let is_meant = |i: usize| meant.contains(&(i as i64 * 10));
+            let other = (0..EVENTS.len()).find(|i| !is_meant(*i)).unwrap();
+            for (i, fields) in EVENTS.iter().enumerate() {
+                let i = u32::try_from(i).unwrap() * 10;
+                runs.push(("A", at(i, "\"i\": 0")));
+                runs.push(("B", at(i + 1, &format!(r#""i": -1, {}"#, EVENTS[other]))));
+                runs.push(("B", at(i + 2, &format!(r#""i": {i}, {fields}"#))));
+            }
+            let program = format!(
+                "{head}stream S = A as a -> B as b\n    .within(5s)\n    .where({})\n    \
+                 .emit(i: b.i)\n",
+                of_b(condition)
+            );
+            let given = run(&mut compile(&program), "S", &runs);
+            let given: Vec<_> = given.iter().map(|emit| emit["i"].as_i64()).collect();
+            let meant: Vec<_> = meant.iter().copied().map(Some).collect();
+            assert_eq!(given, meant, "{program}");
+            after_the_last += 1;
+        }
+        let left = kept(&format!(
+            "stream S = A as a -> C as c\n    .not(B where {condition})\n    .within(5s)\n    \
+             .emit(i: c.i)\n"
+        ));
+        let others = (0..60).step_by(10).filter(|i| !meant.contains(i));
+        assert_eq!(left, others.collect::<Vec<_>>(), "{condition}");
+        some += usize::from(!meant.is_empty());
+        all += usize::from(meant.len() == EVENTS.len());
+    }
+    assert_eq!((some, all, after_the_last), (conditions.len(), 0, 23));
+}
+
+/// A condition after the last step decides which event completes the run, as
+/// the `where` of the step does, whether it compares, looks a value up in a
+/// range or in a constant, or gives a default. The transfer of another user,
+/// which comes first, does not.
+#[test]
+fn a_condition_after_the_last_step_picks_the_event_whatever_it_is_written_with() {
+    let head = "const LOW = 1000\nconst LIMITS = {high: 5000, FR: 100}\n\
+                const STEPS = [10, 2000]\n";
+    let events = [
+        ("Login", at(0, r#""user": "bob", "rank": 1"#)),
+        (
+            "Transfer",
+            at(
+                1,
+                r#""user": "alice", "amount": 2000, "country": "FR", "rank": 1"#,
+            ),
+        ),
+        (
+            "Transfer",
+            at(
+                2,
+                r#""user": "bob", "amount": 2000, "country": "BE", "rank": 1"#,
+            ),
+        ),
+    ];
+    for condition in [
+        "t.amount >= 1000 and t.amount < 5000",
+        "t.amount in 1000..5000",
+        "t.amount in LOW..LIMITS.high",
+        "t.amount in (LOW..=2000)",
+        "t.amount not in 0..l.rank",
+        "l.rank in 0..t.amount",
+        "t.amount in [2000, 3000]",
+        "t.amount < LIMITS.high",
+        "t.amount < LIMITS[\"high\"]",
+        "t.amount == STEPS[1]",
+        "t.amount ?? 0 < 5000",
+        "t.limit ?? LOW < 5000",
+        "coalesce(t.amount, 0) < 5000",
+        "t.amount > LIMITS[t.country] ?? LOW",
+        "t.amount == STEPS[l.rank]",
+        "{paid: t.amount} == {paid: STEPS[1]}",
+    ] {
+        let after = format!("t.user == l.user and {condition}");
+        let own = after.replace("t.", "");
+        for program in [
+            format!(
+                "stream S = Login as l -> Transfer as t\n    .within(5m)\n    \
+                 .where({after})\n    .emit(user: t.user)\n"
+            ),
+            format!(
+                "pattern P = Login as l -> Transfer as t within 5m\nstream S = P\n    \
+                 .where({after})\n    .emit(user: t.user)\n"
+            ),
+            format!(
+                "stream S = Login as l -> Transfer where {own} as t\n    .within(5m)\n    \
+                 .emit(user: t.user)\n"
+            ),
+        ] {
+            let program = format!("{head}{program}");
+            let given = run(&mut compile(&program), "S", &events);
+            assert_eq!(given.len(), 1, "{program}\n{given:?}");
+            assert_eq!(given[0]["user"], "bob", "{program}");
+        }
+    }
+}
+
+/// `??` binds tighter than a range, a comparison, `not`, `and` and `or`: a
+/// default written bare keeps the events meant, in a `.where()`, in a step, in
+/// the body of a function and in a constant.
+#[test]
+fn a_default_in_a_condition_keeps_the_events_meant() {
+    // What each event has, and as constants what the condition reads.
+    const EVENTS: [(&str, &str); 5] = [
+        (r#""v": 7"#, "v = 7"),
+        (r#""v": 3"#, "v = 3"),
+        (
+            r#""v": 9, "lim": 8, "ok": false, "k": "a", "xs": [9]"#,
+            "v = 9, lim = 8, ok = false, k = \"a\", xs = [9]",
+        ),
+        (
+            r#""v": 2, "lim": 1, "ok": true, "k": "b", "xs": []"#,
+            "v = 2, lim = 1, ok = true, k = \"b\", xs = []",
+        ),
+        (r#""zz": 1"#, ""),
+    ];
+    let conditions: [(&str, &[usize]); 16] = [
+        ("v ?? 0 > 5", &[0, 2]),
+        ("v > lim ?? 5", &[0, 2, 3]),
+        ("v == lim ?? 7", &[0]),
+        ("ok ?? false and v > 5", &[]),
+        ("v > 5 and ok ?? true", &[0]),
+        ("not ok ?? true", &[2]),
+        ("v in xs ?? [7]", &[0, 2]),
+        ("k ?? \"none\" == \"none\"", &[0, 1, 4]),
+        ("v > lim ?? 5 or ok ?? false", &[0, 2, 3]),
+        ("v ?? lim ?? 0 > 5", &[0, 2]),
+        ("v in 1..lim ?? 9", &[0, 1]),
+        ("v in lim ?? 1..5", &[1, 3]),
+        ("v > lim ?? -1", &[0, 1, 2, 3]),
+        ("v > xs[0] ?? 5", &[0]),
+        ("if ok ?? false then true else v > 5", &[0, 2, 3]),
+        ("(v > lim) ?? true", &[0, 1, 2, 3, 4]),
+    ];
+    let mut events = Vec::new();
+    for (i, (fields, _)) in EVENTS.iter().enumerate() {
+        let i = u32::try_from(i).unwrap();
+        events.push(("S0", at(i * 10, &format!(r#""i": {i}"#))));
+        events.push(("A", at(i * 10 + 1, &format!(r#""i": {i}, {fields}"#))));
+    }
+    let kept = |program: &str| -> Vec<usize> {
+        let out = run(&mut compile(program), "S", &events);
+        let index = |emit: &serde_json::Value| emit["i"].as_u64().unwrap() as usize;
+        out.iter().map(index).collect()
+    };
+    for (condition, meant) in conditions {
+        for program in [
+            format!("stream S = A\n    .where({condition})\n    .emit(i: i)\n"),
+            format!("stream S = A where {condition}\n    .emit(i: i)\n"),
+            format!(
+                "stream S = S0 as s -> A where {condition} as a\n    .within(5s)\n    \
+                 .emit(i: a.i)\n"
+            ),
+            format!(
+                "fn holds(v: any, lim: any, ok: any, k: any, xs: any) -> bool:\n    \
+                 if {condition}:\n        return true\n    return false\n\
+                 stream S = A\n    .where(holds(v, lim, ok, k, xs))\n    .emit(i: i)\n"
+            ),
+        ] {
+            assert_eq!(kept(&program), meant, "{program}");
+        }
+        for (i, (_, has)) in EVENTS.iter().enumerate() {
+            // A comparison of `null`, written so, is refused (E064).
+            if condition.starts_with("v ==") && has.is_empty() {
+                continue;
+            }
+            let given: Vec<_> = has.split(", ").filter(|one| !one.is_empty()).collect();
+            let of = |name: &str| {
+                let is_it = |one: &&&str| one.split(" = ").next() == Some(name);
+                given
+                    .iter()
+                    .find(is_it)
+                    .map_or("null", |one| &one[name.len() + 3..])
+            };
+            let constants: String = ["v", "lim", "ok", "k", "xs"]
+                .map(|name| format!("const {name} = {}\n", of(name)))
+                .concat();
+            let program = format!(
+                "{constants}const HOLDS = ({condition}) ?? false\nstream S = S0\n    \
+                 .where(HOLDS and i == {i})\n    .emit(i: i)\n"
+            );
+            let expected: &[usize] = if meant.contains(&i) { &[i] } else { &[] };
+            assert_eq!(kept(&program), expected, "{program}");
+        }
+    }
 }

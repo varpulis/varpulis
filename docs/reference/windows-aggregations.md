@@ -822,6 +822,10 @@ Compute the sample standard deviation using Welford's online algorithm.
 
 Compute the q-th percentile using linear interpolation. The quantile `q` is specified as a float between 0.0 and 1.0.
 
+`q` is read once, when the program loads: a number, a constant, or arithmetic on
+them. Two integers divide as integers, so `percentile(latency, 95 / 100)`, whose
+quantile would be 0, is refused (E081): write `95 / 100.0`.
+
 **Signature:** `percentile(field: string, q: float) -> float | null`
 
 **Example:**

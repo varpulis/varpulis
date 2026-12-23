@@ -11,9 +11,10 @@ use super::builtins::{
 use super::scope::*;
 use super::shapes::{naming, Naming, OF_A_MATCH};
 use super::suggest::did_you_mean;
-use super::{args, Constant, Diagnostic, RelatedSpan, Severity, Validator};
+use super::{args, constants, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::arith::integral;
 use crate::ast::*;
+use crate::constant::{self, NoLiteral, MOST_VALUES};
 use crate::event::{every_event_has, TIME_KEY, TYPE_KEY};
 use crate::span::Span;
 
@@ -165,6 +166,7 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
                         // The program reads the `var` under that name.
                         declared.mutable = true;
                         v.constants.remove(name);
+                        v.computed.remove(name);
                     }
                     // The same line written twice says one thing.
                     if !of_one_kind || values.get(name.as_str()) != Some(&value) {
@@ -180,17 +182,15 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
                     values.insert(name, value);
                     let declared = VarInfo { span, mutable };
                     v.symbols.variables.insert(name.clone(), declared);
-                    if !mutable && args::is_literal(value) {
-                        let fits_a_parameter = fits_a_parameter(value);
-                        let constant = Constant {
-                            span,
-                            fits_a_parameter,
-                        };
-                        v.constants.insert(name.clone(), constant);
+                    if !mutable {
+                        constants::declare(v, name, value, span);
                     }
                 }
             }
-            Stmt::TypeDecl { name, fields, .. } => {
+            Stmt::TypeDecl { name, fields, ty } => {
+                if let Some(ty) = ty {
+                    v.aliases.entry(name.clone()).or_insert_with(|| ty.clone());
+                }
                 if let Some(prev) = v.symbols.types.get(name) {
                     v.emit_with_related(
                         Severity::Error,
@@ -218,13 +218,6 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
             _ => {}
         }
     }
-}
-
-/// Whether a parameter of a connector can hold the literal `e`.
-fn fits_a_parameter(e: &Expr) -> bool {
-    let mut fits = !matches!(e, Expr::Null | Expr::Timestamp(_));
-    e.each_child(&mut |child| fits &= fits_a_parameter(child));
-    fits
 }
 
 /// E018 on a field that `event` declares twice, with two types: a field has
@@ -345,6 +338,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
     super::at_load::check_floats_of_filters(v, program);
     super::at_load::check_pattern_partitions(v, program);
     super::names::check_stream_circles(v, program);
+    super::names::check_stream_types(v, program);
     super::session_reads::check_session_reads(v, program);
     super::names::check_result_types(v, program);
     super::names::check_stream_pattern_names(v, program);
@@ -458,7 +452,15 @@ fn check_stream_source(v: &mut Validator, source: &StreamSource, span: Span) {
                 check_source_name(v, &step.event_type, span);
             }
         }
-        StreamSource::Timer(_) => {}
+        StreamSource::Timer(_) => {
+            let written = ["timer({})", "timer(..., initial_delay: {})"];
+            for (read, written) in source.expressions().into_iter().zip(written) {
+                // What is no duration is refused with what the engine does not run.
+                if args::duration_ns(read).is_ok() {
+                    constants::warn_of_a_cut(v, read, written, span);
+                }
+            }
+        }
     }
 }
 
@@ -986,29 +988,7 @@ fn check_stream_ops(
             StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => {
                 check_source_name(v, &clause.event_type, op_span);
                 if clause.match_all {
-                    // An unbounded Kleene closure is not unbounded: SASE+ stops
-                    // accumulating at MAX_KLEENE_EVENTS, because the ZDD it
-                    // builds enumerates up to 2^n combinations. Events past the
-                    // cap are dropped from the run, so any count derived from
-                    // the closure plateaus. This used to happen with no push, no
-                    // log and no mark on the emitted match — a rule whose header
-                    // promised "3, 15, or 1000 failures, identically" stopped
-                    // counting at 21 and never said so.
-                    v.emit_with_hint(
-                        Severity::Warning,
-                        op_span,
-                        "W003",
-                        format!(
-                            "`all {}` accumulates at most {} events per match",
-                            clause.event_type,
-                            crate::validate::MAX_KLEENE_EVENTS,
-                        ),
-                        "past the cap the closure stops accumulating, so counts \
-                         derived from it are a floor and .each() emits no further \
-                         matches for that run; under .longest()/.subsets() the match \
-                         carries `_kleene_truncated` with the number dropped"
-                            .to_string(),
-                    );
+                    warn_of_the_list_of_a_closure(v, &clause.event_type, op_span);
                 }
                 in_sequence = true;
             }
@@ -1733,17 +1713,16 @@ fn check_connector_params(
                 }
 
                 // Check type match
-                let text = |value: &crate::ast::ConfigValue| value.as_string().is_some();
                 let type_ok = match def.param_type {
                     // `check_param_values` says what a topic is, and refuses
                     // an expression elsewhere.
                     _ if param.name == args::TOPIC => true,
                     _ if matches!(param.value, crate::ast::ConfigValue::Expr(_)) => true,
-                    // A concatenation joins strings.
-                    builtins::ParamType::Str => match &param.value {
-                        crate::ast::ConfigValue::Concat(parts) => parts.iter().all(text),
-                        value => text(value),
-                    },
+                    // What a `+` still joins is a text: the parser adds numbers.
+                    builtins::ParamType::Str => {
+                        matches!(param.value, crate::ast::ConfigValue::Concat(_))
+                            || param.value.as_string().is_some()
+                    }
                     builtins::ParamType::Int => match param.value {
                         crate::ast::ConfigValue::Int(_) => true,
                         crate::ast::ConfigValue::Float(f) => integral(f).is_some(),
@@ -1792,6 +1771,9 @@ fn check_connector_params(
     }
 }
 
+/// A name that is the text of a parameter.
+const ITS_OWN_TEXT: &str = "W082";
+
 /// What the topic of a `.to()` is, for what is none.
 pub(super) const TOPIC_OF_A_TO: &str = "\
     a topic is a string, a number or a boolean, a name read on the event (`topic: region`, \
@@ -1800,153 +1782,256 @@ pub(super) const TOPIC_OF_A_TO: &str = "\
 
 /// What the parameters of a `connector`, a `.from()` or a `.to()` hold is
 /// read when the program loads: one that holds nothing the engine can read
-/// is refused at its place (E061), whatever the connector's type.
+/// is refused at its place (E061), whatever the connector's type. A name that
+/// nothing declares is its own text, which a warning says (W082).
 fn check_param_values(v: &mut Validator, params: &[ConnectorParam], ctx: ParamContext, span: Span) {
-    let refused: Vec<(usize, String)> = params
+    let said: Vec<(usize, Held)> = params
         .iter()
         .enumerate()
-        .filter_map(|(i, param)| Some((i, refused_value(v, param, ctx)?)))
+        .filter_map(|(i, param)| Some((i, held(v, param, ctx)?)))
         .collect();
-    if refused.is_empty() {
+    if said.is_empty() {
         return;
     }
     let names: Vec<&str> = params.iter().map(|param| param.name.as_str()).collect();
     let at = super::outputs::written_at(v, &names, span);
-    for (i, why) in refused {
+    for (i, held) in said {
+        let name = &params[i].name;
+        let is_a_topic = name == args::TOPIC;
+        // The value of another may be a credential, and is not written.
+        let of = if is_a_topic {
+            format!("`{name}: {}`", args::render_config(&params[i].value))
+        } else {
+            format!("`{name}`")
+        };
         let holds = match ctx {
-            _ if params[i].name != args::TOPIC => {
+            _ if !is_a_topic => {
                 "a parameter holds a string, a number, a boolean, a duration, or a list or a map \
-                 of them, written there or as the value of a constant (`URL`) or of its entry \
-                 (`URLS.eu`)"
+                 of them, written there, or worked out from them, from a constant (`URL`) or from \
+                 its entry (`URLS.eu`)"
             }
             ParamContext::Sink => TOPIC_OF_A_TO,
             _ => "a topic is a string, a number or a boolean, or strings joined by `+`",
         };
-        v.emit_with_hint(Severity::Error, at[i], "E061", why, holds.to_string());
-    }
-}
-
-/// Why the engine cannot read the value of `param`: a topic that is the topic
-/// of no event ([`args::topic_parts`]), and in any parameter a `null`, an
-/// expression, or the name of a constant that is no literal a program writes
-/// there (null, a timestamp, what a call gives, joined strings). Such a name
-/// would be read as a text, or as a field of the event. The names in the topic
-/// of a `.to()` are for [`super::given::check_topic`].
-fn refused_value(v: &Validator, param: &ConnectorParam, ctx: ParamContext) -> Option<String> {
-    let value = &param.value;
-    if param.name == args::TOPIC {
-        return match args::topic_parts(value) {
-            Err(why) => Some(why),
-            Ok(_) if matches!(ctx, ParamContext::Sink) => None,
-            Ok(parts) => match parts.iter().find_map(|part| of_a_constant(v, part)) {
-                Some(why) => Some(format!("`topic: {}`: {why}", args::render_config(value))),
-                None => args::declared_topic(value).err(),
-            },
+        let (severity, code, message, hint) = match held {
+            Held::Computed(constant) => {
+                constants::is_read(v, &constant, at[i]);
+                continue;
+            }
+            Held::NoTopic(message) => (Severity::Error, "E061", message, holds.to_string()),
+            Held::Nothing(why) => {
+                let message = format!("{of}: {why}");
+                (Severity::Error, "E061", message, holds.to_string())
+            }
+            Held::Var(var) => {
+                let why = format!("{of}: `{var}` is a `var`, whose value can change");
+                let hint =
+                    format!("it is read once, when the program loads: declare `let {var} = ...`");
+                (Severity::Error, "E061", why, hint)
+            }
+            Held::ItsOwnText(text) => {
+                let (what, hint) = constants::own_text(v, &text, is_a_topic);
+                (
+                    Severity::Warning,
+                    ITS_OWN_TEXT,
+                    format!("{of}: {what}"),
+                    hint,
+                )
+            }
         };
+        v.emit_with_hint(severity, at[i], code, message, hint);
     }
-    let why = match unread(v, value)? {
-        Unread::OfAConstant(why) => why,
-        Unread::Null => "a parameter cannot hold null".to_string(),
-        Unread::Timestamp => "a parameter cannot hold a timestamp".to_string(),
-        Unread::Computed => {
-            "a parameter holds a literal, or strings joined by `+`, and computes nothing else"
-                .to_string()
+}
+
+/// What is to be said of the value of a parameter.
+enum Held {
+    /// It is the topic of no event: the message.
+    NoTopic(String),
+    /// The engine reads nothing of it, for this reason.
+    Nothing(String),
+    /// It reads this constant, whose value is computed.
+    Computed(String),
+    /// It reads this `var`.
+    Var(String),
+    /// This name in it is that of nothing.
+    ItsOwnText(String),
+}
+
+/// What is to be said of the value of `param`: the first thing that refuses it,
+/// or a name that is its own text. A topic is refused when it is that of no
+/// event ([`args::topic_parts`]), and the names in the topic of a `.to()` are
+/// for [`super::given::check_topic`].
+fn held(v: &Validator, param: &ConnectorParam, ctx: ParamContext) -> Option<Held> {
+    let mut all = Vec::new();
+    if param.name == args::TOPIC {
+        match args::topic_parts(&param.value) {
+            Err(message) => all.push(Held::NoTopic(message)),
+            Ok(_) if matches!(ctx, ParamContext::Sink) => {}
+            Ok(parts) => {
+                let of_parts = parts.iter().filter_map(|part| match part {
+                    TopicPart::Text(_) => None,
+                    TopicPart::Name(name) => left(v, std::slice::from_ref(name)),
+                    TopicPart::Path(names) => left(v, names),
+                });
+                all.extend(of_parts);
+                all.extend(args::declared_topic(&param.value).err().map(Held::NoTopic));
+            }
         }
-    };
-    // Its value may be a credential, and is not written.
-    Some(format!("`{}`: {why}", param.name))
+    } else {
+        held_in(v, &param.value, &mut all);
+    }
+    let is_a_text = |held: &Held| matches!(held, Held::ItsOwnText(_));
+    all.into_iter().min_by_key(is_a_text)
 }
 
-/// What a parameter cannot hold.
-enum Unread {
-    /// The name of a constant whose value is no literal of a parameter, or a
-    /// path from one that leads to no value: why.
-    OfAConstant(String),
-    Null,
-    Timestamp,
-    /// An expression that is none of what a parameter holds.
-    Computed,
-}
-
-/// The first of them in `value`. The parser puts the value of another constant
-/// in the place of its name, and that of an entry in the place of the path to
-/// it.
-fn unread(v: &Validator, value: &ConfigValue) -> Option<Unread> {
-    let part = |value| unread(v, value);
+/// Adds to `all` what is to be said of `value`, of a parameter that is no topic:
+/// it holds a literal, strings joined by `+`, or a list or a map of them.
+fn held_in(v: &Validator, value: &ConfigValue, all: &mut Vec<Held>) {
     match value {
-        ConfigValue::Ident(name) if name == args::NULL => Some(Unread::Null),
-        ConfigValue::Ident(name) => no_literal(v, name).map(Unread::OfAConstant),
-        ConfigValue::Array(values) | ConfigValue::Concat(values) => values.iter().find_map(part),
-        ConfigValue::Map(entries) => entries.iter().find_map(|(_, value)| part(value)),
-        ConfigValue::Expr(e) => Some(unread_in(v, e).unwrap_or(Unread::Computed)),
+        ConfigValue::Ident(name) if name == args::NULL => all.push(cannot_hold("null")),
+        ConfigValue::Ident(name) => all.extend(left(v, &[name.as_str().into()])),
+        ConfigValue::Array(values) => {
+            for value in values {
+                held_in(v, value, all);
+            }
+        }
+        ConfigValue::Map(entries) => {
+            for (_, value) in entries {
+                held_in(v, value, all);
+            }
+        }
+        ConfigValue::Concat(parts) => {
+            for part in parts {
+                let what = match part {
+                    ConfigValue::Array(_) => "list",
+                    ConfigValue::Map(_) => "map",
+                    part => {
+                        held_in(v, part, all);
+                        continue;
+                    }
+                };
+                all.push(Held::Nothing(format!(
+                    "a `+` adds two numbers or two durations, or makes one text of its sides, \
+                     and takes no {what}"
+                )));
+            }
+        }
+        ConfigValue::Expr(e) => {
+            let first = all.len();
+            held_in_an_expression(v, e, all);
+            let refused = |held: &Held| !matches!(held, Held::ItsOwnText(_));
+            if !all[first..].iter().any(refused) {
+                all.push(computes(e));
+            }
+        }
         ConfigValue::Str(_)
         | ConfigValue::Bool(_)
         | ConfigValue::Int(_)
         | ConfigValue::Float(_)
-        | ConfigValue::Duration(_) => None,
+        | ConfigValue::Duration(_) => {}
     }
 }
 
-/// [`unread`] of the expression `e`.
-fn unread_in(v: &Validator, e: &Expr) -> Option<Unread> {
-    let part = |e| unread_in(v, e);
+/// [`held_in`] of the expression `e`, which is not a value that a parameter
+/// holds as it stands.
+fn held_in_an_expression(v: &Validator, e: &Expr, all: &mut Vec<Held>) {
     match e {
-        Expr::Null => Some(Unread::Null),
-        Expr::Timestamp(_) => Some(Unread::Timestamp),
-        Expr::Ident(name) => no_literal(v, name).map(Unread::OfAConstant),
-        Expr::Array(items) => items.iter().find_map(part),
-        Expr::Map(entries) => entries.iter().find_map(|(_, value)| part(value)),
-        Expr::Binary {
-            op: BinOp::Add,
-            left,
-            right,
-        } => part(left).or_else(|| part(right)),
-        e if args::is_literal(e) => None,
+        Expr::Null => all.push(cannot_hold("null")),
+        Expr::Timestamp(_) => all.push(cannot_hold("a timestamp")),
+        Expr::Range { .. } => all.push(cannot_hold("a range")),
+        Expr::Array(_) | Expr::Map(_) | Expr::Binary { op: BinOp::Add, .. } => {
+            e.each_child(&mut |e| held_in_an_expression(v, e, all));
+        }
+        e if args::is_literal(e) => {}
         e => {
-            let of_a_constant = args::path(e).and_then(|names| no_value(v, &names));
-            Some(of_a_constant.map_or(Unread::Computed, Unread::OfAConstant))
+            let said = entry(e).and_then(|names| left(v, &names));
+            all.push(said.unwrap_or_else(|| computes(e)));
         }
     }
 }
 
-/// Why `part` of a topic has no text, when it is the name of a constant or the
-/// path from one.
+/// The names of `e`, the path to an entry of a constant: `SITES.eu`,
+/// `SITES["eu"]`, `PORTS[1]`.
+fn entry(e: &Expr) -> Option<Vec<Box<str>>> {
+    let Expr::Index { expr, index } = e else {
+        return args::path(e);
+    };
+    let mut room = MOST_VALUES;
+    let key = match constant::value(index, &mut room) {
+        Ok(Expr::Str(key)) => key,
+        Ok(Expr::Int(place)) => place.to_string(),
+        _ => return None,
+    };
+    let mut names = entry(expr)?;
+    names.push(key.into());
+    Some(names)
+}
+
+/// Why no parameter holds the expression `e`, without its value: it may be a
+/// credential.
+fn computes(e: &Expr) -> Held {
+    let mut room = MOST_VALUES;
+    let why = match constant::value(e, &mut room) {
+        Err(NoLiteral::WithoutValue(_)) => {
+            "it has no value: an operation does not take what it is given, or a map or a list has \
+             no such entry"
+        }
+        Ok(_) | Err(NoLiteral::Computed(_) | NoLiteral::TooLarge) => {
+            "a parameter is worked out when the program loads: it calls no function and reads no \
+             event"
+        }
+    };
+    Held::Nothing(why.to_string())
+}
+
+fn cannot_hold(what: &str) -> Held {
+    Held::Nothing(format!("a parameter cannot hold {what}"))
+}
+
+/// What is to be said of `names`, a name or a path that the parser has left where
+/// no event is read: it puts the value of a constant in the place of its name,
+/// and that of an entry in the place of the path to it. `None` for a path that
+/// starts at the name of nothing.
+fn left(v: &Validator, names: &[Box<str>]) -> Option<Held> {
+    let (first, under) = names.split_first()?;
+    let name = first.to_string();
+    if v.computed.contains_key(&name) {
+        return Some(Held::Computed(name));
+    }
+    if let Some(why) = no_value_of(v, first, under) {
+        return Some(Held::Nothing(why));
+    }
+    if v.symbols.variables.contains_key(&name) {
+        return Some(Held::Var(name));
+    }
+    under.is_empty().then_some(Held::ItsOwnText(name))
+}
+
+/// Why `part` of a topic has no text, when it is the name of a constant that
+/// holds a literal, or the path from one.
 pub(super) fn of_a_constant(v: &Validator, part: &TopicPart) -> Option<String> {
     match part {
         TopicPart::Text(_) => None,
-        TopicPart::Name(name) => no_literal(v, name),
-        TopicPart::Path(names) => no_value(v, names),
+        TopicPart::Name(name) => no_value_of(v, name, &[]),
+        TopicPart::Path(names) => {
+            let (constant, under) = names.split_first()?;
+            no_value_of(v, constant, under)
+        }
     }
 }
 
-/// Why no parameter holds `name`, when it is that of a constant whose value is
-/// none of what one holds.
-fn no_literal(v: &Validator, name: &str) -> Option<String> {
-    let fits = v.constants.get(name).is_some_and(|c| c.fits_a_parameter);
-    (is_a_constant(v, name) && !fits).then(|| is_no_literal(name))
-}
-
-/// Why no parameter holds the path `names`, when it starts at the name of a
-/// constant: the parser has put its value in the place of one that leads to
-/// one.
-fn no_value(v: &Validator, names: &[Box<str>]) -> Option<String> {
-    let (constant, under) = names.split_first()?;
-    is_a_constant(v, constant).then(|| {
-        if v.constants.contains_key(&**constant) {
-            let under = under.join(".");
-            format!("the constant `{constant}` has no value under `{under}`")
-        } else {
-            is_no_literal(constant)
-        }
-    })
-}
-
-fn is_a_constant(v: &Validator, name: &str) -> bool {
-    v.symbols.variables.get(name).is_some_and(|c| !c.mutable)
-}
-
-fn is_no_literal(constant: &str) -> String {
-    format!("the constant `{constant}` is not a literal a parameter can hold")
+/// Why no parameter holds the value of the constant `name`, or the one that it
+/// has `under` those names.
+fn no_value_of(v: &Validator, name: &str, under: &[Box<str>]) -> Option<String> {
+    let constant = v.constants.get(name)?;
+    if !under.is_empty() {
+        let under = under.join(".");
+        return Some(format!(
+            "the constant `{name}` has no value under `{under}`"
+        ));
+    }
+    let is_none = || format!("the constant `{name}` is not a literal a parameter can hold");
+    (!constants::fits_a_parameter(&constant.value)).then(is_none)
 }
 
 // ---------------------------------------------------------------------------
@@ -2006,6 +2091,17 @@ fn given_twice<'a>(
 // Aggregate validation
 // ---------------------------------------------------------------------------
 
+/// E073 on the field `name`, an item of an `.aggregate()` alone.
+pub(super) fn bare_in_an_aggregate(v: &mut Validator, name: &str, span: Span) {
+    v.emit_with_hint(
+        Severity::Error,
+        span,
+        "E073",
+        format!("bare field reference '{name}' in aggregate without an aggregate function"),
+        format!("wrap in an aggregate function, e.g. last({name}), first({name}), or sum({name})"),
+    );
+}
+
 /// The items of an `.aggregate()`, in a stream where the names of `events` stand
 /// for its events.
 fn check_aggregate_items(
@@ -2016,20 +2112,12 @@ fn check_aggregate_items(
 ) {
     for item in items {
         if let Expr::Ident(name) = &item.expr {
-            // The name of a constant that a result has too (E018).
-            if v.constants.contains_key(name) && !events.contains(name.as_str()) {
-                continue;
+            // The name of a constant: of one that a result has too, and of one
+            // that is computed, `given` says what is wrong (E018, E055).
+            let a_constant = v.constants.contains_key(name) || v.computed.contains_key(name);
+            if !a_constant || events.contains(name.as_str()) {
+                bare_in_an_aggregate(v, name, span);
             }
-            // Bare field reference without aggregate function
-            v.emit_with_hint(
-                Severity::Error,
-                span,
-                "E073",
-                format!("bare field reference '{name}' in aggregate without an aggregate function"),
-                format!(
-                    "wrap in an aggregate function, e.g. last({name}), first({name}), or sum({name})"
-                ),
-            );
             continue;
         }
         let item_call = matches!(item.expr, Expr::Call { .. });
@@ -2109,29 +2197,33 @@ fn check_sase_pattern_refs(v: &mut Validator, expr: &SasePatternExpr, span: Span
             .unwrap_or(&item.event_type);
         check_source_name(v, name, span);
 
-        // Same cap, same warning, as the `-> all X` form in a stream body —
-        // see the `StreamOp::FollowedBy` arm.
         if matches!(
             item.kleene,
             Some(crate::ast::KleeneOp::Plus | crate::ast::KleeneOp::Star)
         ) {
-            v.emit_with_hint(
-                Severity::Warning,
-                span,
-                "W003",
-                format!(
-                    "Kleene closure over '{}' accumulates at most {} events per match",
-                    name,
-                    crate::validate::MAX_KLEENE_EVENTS,
-                ),
-                "past the cap the closure stops accumulating, so counts derived from \
-                 it are a floor and .each() emits no further matches for that run; \
-                 under .longest()/.subsets() the match carries `_kleene_truncated` \
-                 with the number dropped"
-                    .to_string(),
-            );
+            warn_of_the_list_of_a_closure(v, name, span);
         }
     }
+}
+
+/// A closure lists its first [`MAX_KLEENE_EVENTS`](crate::validate::MAX_KLEENE_EVENTS)
+/// events, as it enumerates up to 2^n combinations of them: what reads the
+/// list is a floor for a longer closure (W003).
+fn warn_of_the_list_of_a_closure(v: &mut Validator, event_type: &str, span: Span) {
+    v.emit_with_hint(
+        Severity::Warning,
+        span,
+        "W003",
+        format!(
+            "`all {event_type}` lists at most {} events",
+            crate::validate::MAX_KLEENE_EVENTS,
+        ),
+        "a longer closure goes on, and `b.x` reads the last event it took, but \
+         `count(b)`, `collect(b.x)` and the aggregates over it stop at those it \
+         lists, and so do the matches of .each(); the match carries \
+         `_kleene_truncated` with how many came after them"
+            .to_string(),
+    );
 }
 
 /// Where a negated step can stand (E038). `-> NOT B` is judged from the step

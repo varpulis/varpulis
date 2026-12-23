@@ -1112,7 +1112,7 @@ mod tests {
     /// its load refuses, here a value that only the load computes.
     #[test]
     fn a_refusal_says_what_else_is_wrong() {
-        let msg = refusal("context ingest\nlet x = get([1], 5)\nstream S = A\n    .emit(x: x)\n");
+        let msg = refusal("context ingest\nlet x = get([1], 5)\nstream S = A\n    .emit(v: v)\n");
         assert_eq!(msg.matches("error[").count(), 1, "{msg}");
         assert!(msg.contains("1:1: error[E101]"), "{msg}");
         assert!(

@@ -416,6 +416,8 @@ impl Walk<'_> {
         match bytes[last] {
             b'=' | b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'!' | b'&' | b'|' | b'^'
             | b'~' | b',' | b'(' | b'[' | b'{' | b':' | b'.' => true,
+            // `??`; the mark of a type, `int?`, asks for nothing.
+            b'?' => bytes[..last].ends_with(b"?"),
             byte if byte.is_ascii_alphanumeric() || byte == b'_' => {
                 let start = bytes[..last]
                     .iter()

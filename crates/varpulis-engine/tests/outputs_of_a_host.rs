@@ -1615,12 +1615,12 @@ const CHAINS: &[&[&str]] = &[
         ".emit(region: region, n: n, took: took)",
     ],
     &[
-        "stream S = T as a\n    -> all T where region == a.region as b\n    -> T where n > 5 as c\n    .within(20s)",
+        "stream S = T as a\n    -> all T where region == a.region as b\n    -> T where region != a.region and n > 5 as c\n    .within(20s)",
         ".where(count(b) > 1)",
         ".emit(first: a.n, all: collect(b.n), second: b[1].n, total: sum(b.n))",
     ],
     &[
-        "stream S = T as a\n    -> all T where region == a.region as b\n    -> T where n > 5 as c\n    .within(20s)",
+        "stream S = T as a\n    -> all T where region == a.region as b\n    -> T where region != a.region and n > 5 as c\n    .within(20s)",
         ".where(sum(b.n) > 4)",
         ".where(b[1].n > 0)",
         ".emit(mean: avg(b.n), all: collect(b.n), last: c.n)",
@@ -1935,9 +1935,30 @@ fn an_integer_parameter_takes_a_constant_declared_float() {
     }
 }
 
-/// A topic that no event could have, and a constant that is no literal, are
-/// refused where they are written, in a `connector`, a `.from()` and a
-/// `.to()`: `check` says it, and `compile` with the same words.
+/// What `+` joins to a text is a text, and the sum of two numbers a number: the
+/// host has it so, and the type of the parameter is held to it.
+#[test]
+fn a_parameter_is_what_its_sum_is() {
+    for (param, value, warned) in [
+        ("client_id: \"edge-\" + N", Value::from("edge-3"), false),
+        ("client_id: N + 1", Value::Int(4), true),
+        ("port: 1880 + N", Value::Int(1883), false),
+        ("port: \"188\" + N", Value::from("1883"), true),
+    ] {
+        let vpl = format!(
+            "const N = 3\nconnector Bus = mqtt(host: \"h\", {param})\n\nstream S = T\n    \
+             .to(Bus, topic: \"t\")\n"
+        );
+        let warnings = Program::check_with_warnings(&vpl).unwrap().join("\n");
+        assert_eq!(warnings.contains("W081"), warned, "{param}: {warnings}");
+        let program = Program::compile(&vpl).unwrap();
+        assert_eq!(program.connectors()[0].params[1].1, value, "{param}");
+    }
+}
+
+/// A topic that no event could have is refused where it is written, in a
+/// `connector`, a `.from()` and a `.to()`, and a constant that is computed at
+/// its declaration: `check` says it, and `compile` with the same words.
 #[test]
 fn a_topic_no_event_could_have_is_refused_at_load() {
     const PER_TO: &str = "a topic is a string, a number or a boolean, a name read on the event \
@@ -1945,8 +1966,8 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
                           by `+` (`topic: \"events-\" + region`); compute another value in a \
                           `.select()` or an `.emit()` before the `.to()`, and write its name";
     const PER_PARAMETER: &str = "a parameter holds a string, a number, a boolean, a duration, or \
-                                 a list or a map of them, written there or as the value of a \
-                                 constant (`URL`) or of its entry (`URLS.eu`)";
+                                 a list or a map of them, written there, or worked out from them, \
+                                 from a constant (`URL`) or from its entry (`URLS.eu`)";
     const PER_CONNECTOR: &str =
         "a topic is a string, a number or a boolean, or strings joined by `+`";
     for (vpl, place, why, hint) in [
@@ -1977,10 +1998,10 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             PER_CONNECTOR,
         ),
         (
-            "connector Bus = nats(url: \"nats://h\")\nconst SITE = upper(\"eu\")\n\
-             stream S = T\n    .to(Bus, topic: \"in.\" + SITE)\n",
+            "connector Bus = nats(url: \"nats://h\")\nconst SITES = [\"eu\"] \n\
+             stream S = T\n    .to(Bus, topic: \"in.\" + SITES)\n",
             "4:14",
-            "`topic: \"in.\" + SITE`: the constant `SITE` is not a literal a parameter can hold",
+            "`topic: \"in.\" + [\"eu\"]`: `+` joins strings, and `[\"eu\"]` is not one",
             PER_TO,
         ),
         (
@@ -2013,10 +2034,10 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
         ),
         (
             "connector Bus = nats(url: \"nats://h\")\n\
-             stream S = T\n    .to(Bus, topic: \"in\", qos: 1 + 1)\n",
+             stream S = T\n    .to(Bus, topic: \"in\", qos: max(1, 2))\n",
             "3:27",
-            "`qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing \
-             else",
+            "`qos`: a parameter is worked out when the program loads: it calls no function and \
+             reads no event",
             PER_PARAMETER,
         ),
         // The value of such a parameter may be a credential: it is not said.
@@ -2072,6 +2093,20 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             let error = refused.unwrap_err().to_string();
             assert!(error.contains(&said), "{vpl}wanted {said}\ngot {error}");
         }
+    }
+    let site = "const SITE = upper(\"eu\")\nconnector Bus = nats(url: \"nats://h\")\n";
+    for reads in [
+        "stream S = T\n    .to(Bus, topic: \"in.\" + SITE)\n",
+        "stream S = T\n    .to(Bus, topic: SITE)\n",
+        "stream S = T.from(Bus, topic: SITE)\n    .emit(n: n)\n",
+        "connector In = nats(url: SITE)\nstream S = T.from(In)\n    .emit(n: n)\n",
+    ] {
+        let vpl = format!("{site}{reads}");
+        let error = Program::check(&vpl).unwrap_err().to_string();
+        let said = "1:1: error[E055] `SITE` has no value where it is read: it is computed by \
+                    `upper(\"eu\")`";
+        assert!(error.contains(said), "{vpl}{error}");
+        assert_eq!(error.matches("error[").count(), 1, "{vpl}{error}");
     }
 }
 

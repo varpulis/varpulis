@@ -134,4 +134,8 @@ pub struct NegationInfo {
     pub predicate: Option<Predicate>,
     /// NFA state to transition to once negation is confirmed
     pub continue_state: usize,
+    /// Whether only negated steps follow this one to the end of the pattern:
+    /// `A -> NOT B`, and `A -> NOT B -> NOT C`, where B cancels the run until
+    /// the deadline that completes it, as C does.
+    pub ends_pattern: bool,
 }

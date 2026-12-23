@@ -404,7 +404,7 @@ impl Shape {
         if self.anchor == Anchor::OrSeq {
             emit.push("y: y.i");
         }
-        emit.push("ts: collect(t.i)");
+        emit.extend(["ts: collect(t.i)", "last: t.i"]);
         if self.after != After::Nothing {
             emit.push("x: x.i");
         }
@@ -487,57 +487,76 @@ impl Point {
     }
 }
 
+/// The events a trend lists, of those it takes.
+const LISTED: usize = 20;
+
 /// Up to 17 events of two groups: T1s with values that repeat, without
 /// `v` or with a `null` one, the types the shape reads besides, gaps that
 /// `within` reaches and, where the shape allows it, events stamped before
-/// others, by no more than its watermark's lag.
-fn generated(rng: &mut Rng, shape: &Shape) -> Vec<Point> {
+/// others, by no more than its watermark's lag. When `long`, a run of 18 to
+/// 26 T1s of one group among them, a second apart, that all continue a
+/// trend.
+fn generated(rng: &mut Rng, shape: &Shape, long: bool) -> Vec<Point> {
     let n = rng.range(4, 17);
+    let mut input: Vec<Point> = Vec::new();
     let mut secs = 0;
+    let rise = long.then(|| rng.range(1, n - 1));
     let s2 = shape.anchor == Anchor::OrSingles;
     let s3 = shape.s_kind == Kind::S3;
     let u2 = (shape.anchor == Anchor::OrSeq && !shape.seq_from_t) || shape.anchor == Anchor::And;
     let x2 = shape.anchor == Anchor::OrSeq;
-    (0..n)
-        .map(|i| {
-            secs += rng.range(1, 3);
-            let late = shape.late() && rng.chance(12);
-            let kind = if shape.before && i == 0 {
-                Kind::S1
-            } else {
-                match rng.range(0, 99) {
-                    0..=9 if shape.after == After::Step => Kind::U1,
-                    10..=15 if shape.negation => Kind::X1,
-                    16..=24 if shape.before => Kind::S1,
-                    25..=35 if s2 => Kind::S2,
-                    36..=46 if s3 => Kind::S3,
-                    47..=57 if u2 => Kind::U2,
-                    58..=67 if x2 => Kind::X2,
-                    _ => Kind::T1,
-                }
-            };
-            let v = match (kind, rng.range(0, 99)) {
-                (Kind::T1, 0..=7) | (_, 0..=14) => Val::Missing,
-                (Kind::T1, 15..=21) => Val::Null,
-                _ => Val::Int(rng.range(0, 6)),
-            };
-            Point {
-                kind,
-                i,
-                g: if rng.chance(50) { "a" } else { "b" },
-                meta: shape.path() && rng.chance(88),
-                v,
-                ok: rng.pick(&[0, 1, 1, 1, 1, 1, 2, 2]),
-                secs: if late { secs - rng.range(1, 3) } else { secs },
+    for k in 0..n {
+        if rise == Some(k) {
+            for step in 1..=rng.range(18, 26) {
+                secs += 1;
+                input.push(Point {
+                    meta: shape.path(),
+                    secs,
+                    ..t1(
+                        input.len() as i64,
+                        if shape.rising() { 6 + step } else { -step },
+                    )
+                });
             }
-        })
-        .collect()
+        }
+        secs += rng.range(1, 3);
+        let late = shape.late() && rng.chance(12);
+        let kind = if shape.before && k == 0 {
+            Kind::S1
+        } else {
+            match rng.range(0, 99) {
+                0..=9 if shape.after == After::Step => Kind::U1,
+                10..=15 if shape.negation => Kind::X1,
+                16..=24 if shape.before => Kind::S1,
+                25..=35 if s2 => Kind::S2,
+                36..=46 if s3 => Kind::S3,
+                47..=57 if u2 => Kind::U2,
+                58..=67 if x2 => Kind::X2,
+                _ => Kind::T1,
+            }
+        };
+        let v = match (kind, rng.range(0, 99)) {
+            (Kind::T1, 0..=7) | (_, 0..=14) => Val::Missing,
+            (Kind::T1, 15..=21) => Val::Null,
+            _ => Val::Int(rng.range(0, 6)),
+        };
+        input.push(Point {
+            kind,
+            i: input.len() as i64,
+            g: if rng.chance(50) { "a" } else { "b" },
+            meta: shape.path() && rng.chance(88),
+            v,
+            ok: rng.pick(&[0, 1, 1, 1, 1, 1, 2, 2]),
+            secs: if late { secs - rng.range(1, 3) } else { secs },
+        });
+    }
+    input
 }
 
 // -------------------------------------------------------------- the model
 
-/// A match: the places of `p`, `s`, `r`, `u`, `y`, the trend's points and
-/// the step after it.
+/// A match: the places of `p`, `s`, `r`, `u`, `y`, of the trend's points as
+/// it lists them and of its last, and of the step after it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Found {
     p: Option<i64>,
@@ -546,6 +565,7 @@ struct Found {
     u: Option<i64>,
     y: Option<i64>,
     ts: Vec<i64>,
+    last: Option<i64>,
     x: Option<i64>,
 }
 
@@ -663,7 +683,8 @@ impl<'a> Model<'a> {
             r: r.r.map(|e| e.i),
             u: r.u.map(|e| e.i),
             y: r.y.map(|e| e.i),
-            ts: r.points.iter().map(|e| e.i).collect(),
+            ts: r.points.iter().take(LISTED).map(|e| e.i).collect(),
+            last: r.points.last().map(|e| e.i),
             x: x.map(|e| e.i),
         });
     }
@@ -1254,6 +1275,7 @@ fn t1(i: i64, v: i64) -> Point {
 fn found(f: impl FnOnce(&mut Found)) -> Found {
     let mut found = Found::default();
     f(&mut found);
+    found.last = found.ts.last().copied();
     found
 }
 
@@ -1535,6 +1557,7 @@ fn engine_found(out: &[Event]) -> Vec<Found> {
                 u: int(e.get("u")),
                 y: int(e.get("y")),
                 ts,
+                last: int(e.get("last")),
                 x: int(e.get("x")),
             }
         })
@@ -1616,7 +1639,8 @@ fn past_anchor_held(engine: &Engine, states: &[bool]) -> usize {
 /// `.stnm()`. Inputs of up to 17 events of two groups, with values that
 /// repeat, readings without `v` or with a `null` one, events without the
 /// key's path, gaps that `within` reaches and events stamped before others
-/// (with `within`, by no more than the watermark's lag), fed one event at
+/// (with `within`, by no more than the watermark's lag), one input in six
+/// with a rise longer than what a trend lists, fed one event at
 /// a time or in one batch. One event at a time, the runs past their anchor
 /// step and inside their `within` are those of the model, fewer once the
 /// clock has ended some.
@@ -1629,12 +1653,12 @@ fn the_engine_gives_what_the_rule_gives() {
         .unwrap_or(3000);
     let mut rng = Rng(0x005e_ed0f_2a3b_4c5d);
     let mut programs = BTreeSet::new();
-    let (mut events, mut matches, mut late, mut silent) = (0, 0, 0, 0);
+    let (mut events, mut matches, mut late, mut silent, mut long) = (0, 0, 0, 0, 0);
     let mut failures = Vec::new();
     for n in 0..inputs {
         let shape = Shape::drawn(&mut rng);
         let src = shape.source();
-        let input = generated(&mut rng, &shape);
+        let input = generated(&mut rng, &shape, n % 12 < 2);
         let program = varpulis_parser::parse(&src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
         let mut engine = Engine::new_sync();
         engine
@@ -1669,6 +1693,8 @@ fn the_engine_gives_what_the_rule_gives() {
         let got = engine_found(&out);
         events += input.len();
         matches += wanted.len();
+        let past_the_list = |found: &&Found| found.last != found.ts.last().copied();
+        long += wanted.iter().filter(past_the_list).count();
         let mut latest = i64::MIN;
         for p in &input {
             late += usize::from(p.secs < latest);
@@ -1684,7 +1710,8 @@ fn the_engine_gives_what_the_rule_gives() {
     }
     eprintln!(
         "{} programs, {inputs} inputs, {events} events ({late} stamped before an earlier \
-         one, {silent} readings without a value), {matches} matches",
+         one, {silent} readings without a value), {matches} matches, {long} of a trend \
+         longer than it lists",
         programs.len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));

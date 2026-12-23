@@ -112,6 +112,10 @@ With eight spaces it is in the block of the `if`, and with four, as the `if`
 is, it is after that block. With ten it is refused as well: the statements of
 that block begin with eight.
 
+A line that starts with `and`, `or`, `in` or `is` goes on with a statement. After
+the last line of a block there is none to go on with, and it is refused: to
+continue the last statement of the block, indent it further than that statement.
+
 A blank line and a line that holds only a comment may be indented in any way,
 and so may a statement of the program itself, which is in no block.
 
@@ -130,20 +134,28 @@ let count: int = 42
 var counter = 0
 counter := counter + 1
 
-# Global constant
+# A constant
 const MAX_RETRIES = 3
 const API_URL = "https://api.example.com"
 ```
 
 One declared `float` holds a float: `const LIMIT: float = 5` is 5.0
-([An Integer in a `float`](types.md#an-integer-in-a-float)).
+([An Integer in a `float`](types.md#an-integer-in-a-float)). One whose value is
+of another type than the one it is declared with, `const PORT: int = "1024"`,
+is refused (E018).
 
-A top-level `let` or `const` whose value is a literal (or folds to one, like
-`let limit = base * 2`) is what a stream reads under that name, anywhere in
-the program, above or below its declaration:
+### Constants
+
+A top-level `let` or `const` is a constant: wherever the program reads its
+name, it reads its value, above or below its declaration. The value is made of
+literals, of other constants and of operators, `ALLOWED + 1`, `PORTS[0]` or
+`if STRICT then 5 else 50`, and is worked out when the program is read. Two
+integers divide as integers there too: `95 / 100` is 0, and `95 / 100.0` is
+0.95.
 
 ```vpl
-const FAILURES = 5
+const FAILURES = ALLOWED + 1
+const ALLOWED = 4
 
 stream ManyFailures = AuthEvent
     .where(status == "failed")
@@ -154,23 +166,49 @@ stream ManyFailures = AuthEvent
     .emit(ip: ip, failures: n)
 ```
 
-A field the event carries under the same name does not change it. What binds
-the name closer wins: a sequence alias (`as a`), a lambda parameter, a
-block's own `let`; and `lower(x)` stays a call to `lower` even next to a
-`let lower`. A `var` is not visible to streams: its value can change, and a
-stream reads the event's field of that name instead. Nor is a `let` whose
-value is computed when the program loads, `let limit = to_int("5")`. The name
-of either is refused where the event [holds no such
-field](#the-names-an-event-holds) (E055), and warned about on an event from
-outside that is not declared with one (W055), and in a function (W055), which
-keeps nothing from a call to the next.
+It is read by a stream, a pattern, a function, the parameters of a `connector`,
+of a `.from()` and of a `.to()` (`url: API_URL`), and the text of an
+[`.alert()`](#alert-notifications). `.select(user, LIMIT)` gives it under its
+name, unless an event of the program declares a field `LIMIT`, which it gives
+then.
+
+An entry of a constant is its value as well: `LIMITS.high`, `LIMITS["high"]`,
+`PORTS[0]`. One that the constant does not hold, `LIMITS.hihg`, is refused where
+a stream or a pattern reads it (E062), unless what is around it answers for a
+missing value: a `??`, `coalesce()`, `is null`, an `or`, or a branch of an
+`if`.
+
+One whose value is computed, `let limit = to_int("5")`, has none to give: where
+a stream, a pattern, a function or an operator reads it, it is refused at its
+declaration (E055), and so is one that reads itself, or a `var`. Write its
+value there, `let limit = 5`, or the expression where the name is read. One
+whose expression has no value, `[1, 2][5]`, is refused as well (E062). A
+`const` that nothing reads may be computed.
+
+The engine gives each top-level `let`, `var` and `:=` its value when the program
+loads, in the order they are written. One that reads a name without a value
+yet, `let twice = base * 2` above `let base = to_int("5")`, is refused (E061).
+
+A stream reads no `var`: its value can change. Its name is refused where the
+event [holds no such field](#the-names-an-event-holds) (E055), and warned about
+on an event from outside that is not declared with one (W055), and in a
+function (W055), which keeps nothing from a call to the next.
+
+A constant comes before a field of the same name: `.where(limit > 3)` reads
+`const limit`, whatever the event carries. A stream that reads it so on an event
+whose type declares a field of that name gives a warning (W018). What binds the
+name closer wins: a sequence alias (`as a`), a lambda parameter, a function's
+parameters and the names its body gives a value, a block's own `let`; and
+`lower(x)` stays a call to `lower` even next to a `let lower`.
 
 A name says one thing. Two `let`, `const` or `var` of one name at the top
 level are refused (E018), unless they are the same line twice, and so is a
 field that an `event` declares twice, with two types. So is the name of a
 constant, read where an `.aggregate()`, an `.emit()` or a
 `.select(total: ...)` above, or of the stream that is read, gives a result of
-that name:
+that name, where the pattern or the matches that are read have a step of that
+name, and where the `emit` of a function gives a field of it, after a
+`.process()` or by the type it emits:
 
 ```vpl
 const highest = 100
@@ -190,24 +228,24 @@ result of a source is read under the name of the source, `Sums.total`, and
 `total` alone is the constant. A key is the name of a field, and is refused
 where a constant has that name: `.partition_by(user)` next to a `const user`.
 
-A function's body, the branches of a `merge(...)` and every operator read
-it too: they read a field of that name before, which had no value. A
-function's parameters, and the names its body assigns, are its own and
-hide a constant of the same name. The parameters of a `connector`, of a
-`.from()` and of a `.to()` read it as well (`url: API_URL`): one that names
-a constant whose value is null, a timestamp or no literal
-(`const SITE = upper("eu")`) is refused (E061).
+The constants of a program, copied in each other, hold at most 1,000,000
+values, and a program past that is refused when it is read.
+
+### What is read once, at load
 
 Some arguments are read once, when the program loads: a `.within()`, a
 window's size, slide and session gap, `.watermark(out_of_order: ...)`,
 `.allowed_lateness()`, a pattern's `within`, and the period and
-`initial_delay` of a `timer()`. Each is a duration literal, a `const` that
-holds one, or arithmetic on them (`2 * W`, `1h / 4`). A number with no unit
-(`.within(5)`), a `var` and a field are refused (E061, E102 for a timer):
-they used to become five minutes, one minute, one second or zero. A window's
-size may also be a whole number of events (`.window(100)`), and a count
-window slides by a count (`.window(100, sliding: 10)`). A join's window also
-takes `lag:`, read the same way, zero or more (`.window(1m, lag: 5m)`, see
+`initial_delay` of a `timer()`. Each is a duration literal, a constant that
+holds one, or arithmetic on them (`2 * W`, `1h / 4`), which goes as anywhere
+else: two integers divide as integers, `.window(3 / 2 * 2)` is a window of 2
+events, and no duration goes below zero on the way. `varpulis check` warns about
+a division that leaves a fraction out there (W063), with what keeps it:
+`3 / 2 * 10s` is 10 seconds, and `3 / 2.0 * 10s` is 15. A number with no unit
+(`.within(5)`), a `var` and a field are refused (E061, E102 for a timer). A
+window's size may also be a whole number of events (`.window(100)`), and a
+count window slides by a count (`.window(100, sliding: 10)`). A join's window
+also takes `lag:`, read the same way, zero or more (`.window(1m, lag: 5m)`, see
 [Joins](#joins)); any other window refuses it (E080).
 
 ## Stream Declaration
@@ -261,7 +299,6 @@ refused too (E062):
 | `b.timestamp - a.timestamp <= 5s` | `b.timestamp - a.timestamp <= 5000` |
 | `(x > 1) & (y > 2)` | `x > 1 and y > 2` |
 | `(1 < x) < 10` | `1 < x and x < 10` |
-| `port in 1..1024` | `port in (1..1024)` |
 | `sum(x > 7)` | `sum(if x > 7 then 1 else 0)` |
 
 So is a comparison that says the same of every event: `count() == "5"` is true
@@ -448,8 +485,9 @@ the steps takes the event. In
 `A as a -> all B where k == 1 -> B where status == "x" and price > a.limit`,
 a run that holds a B waits at both steps, and a B without `status` that
 the closure takes counts once in `filters_without_value` at the step after
-it. A step after the first that no run waits at reads nothing and counts
-nothing.
+it. That step reads its other parts before the closure takes the event, so
+a B whose `status` is `"x"` and that has no `price` counts there too. A
+step after the first that no run waits at reads nothing and counts nothing.
 
 A step reads the parts of its condition joined by `and` in one order, and
 stops at the first part that does not hold:
@@ -773,8 +811,9 @@ stream LoginThenProbe = Login as l
 ```
 
 An emitted field takes such a name between backticks too,
-`` .emit(`c-ip`: ip, `if`: flag) ``. The other names you give (streams,
-aggregates, the fields of an `event`) stay identifiers.
+`` .emit(`c-ip`: ip, `if`: flag) ``, and so does a field of an `event` or of a
+`type`, `` `cs-uri-stem`: str ``. The other names you give (streams, aggregates)
+stay identifiers.
 
 ### The names of output fields
 
@@ -1363,9 +1402,11 @@ This declares the streams `Hot1`, `Hot2` and `Hot3`.
   `END` as well. It is not indented, and nothing follows its colon but a
   comment that ends on the same line. Any other `for` at the top level is
   refused.
-- **The range** has integers for bounds, and counts up. `3..3` holds no value,
-  so the loop writes nothing. A range that ends before it starts, such as
-  `3..2` or `3..=2`, is refused, and so is a `..=` up to the largest integer.
+- **The range** has integers for bounds, written there, and counts up. The loop
+  is copied before the constants have their values, so a bound is none of them.
+  `3..3` holds no value, so the loop writes nothing. A range that ends before it
+  starts, such as `3..2` or `3..=2`, is refused, and so is a `..=` up to the
+  largest integer.
 - **The variable** is a name. `{i}` stands for its value anywhere in the
   body: in a name, in an expression, in a string.
 - **The body** is a [block](#blocks): the lines of code after the `for` line
@@ -1511,9 +1552,10 @@ on. `{name}` in the message is what an expression reads of the event by that
 name: a field, its `{timestamp}` or its `{event_type}`, and on a match
 `{a.x}`, the field `x` of the step `a`. A name that the event does not
 [hold](#the-names-an-event-holds) is refused (E055), and one without a value
-on an event stays as it is written. Braces hold a name of the event and no
-other expression: for `count(b)`, write `.select(n: count(b))` before, and
-`{n}`; for a constant `LIMIT`, `.select(limit: LIMIT)` and `{limit}`.
+on an event stays as it is written. A constant is read there as anywhere:
+`{LIMIT}` is the value of `const LIMIT`, and `{LIMITS.high}` that of a key of a
+map. Braces hold a name and no other expression: for `count(b)`, write
+`.select(n: count(b))` before, and `{n}`.
 
 ```vpl
 stream FraudAlerts = Login as l -> LargeTransfer as t
