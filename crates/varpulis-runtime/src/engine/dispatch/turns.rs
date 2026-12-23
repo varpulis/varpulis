@@ -94,11 +94,12 @@ use varpulis_core::time_range;
 
 use super::super::budget::{EvalBudget, InputId, Inputs, Meter};
 use super::super::error::EngineError;
+use super::super::evaluator::through::Through;
 use super::super::output::Outgoing;
 use super::super::types::{RuntimeOp, StreamDefinition, StreamProcessResult, Waiting, WindowType};
 use super::{
-    before, came_late_for, closes_on_time, gate, output_routed, pass, step_times, Below, Emitted,
-    Engine, Lateness, Passed, Rank, StepTimes, WindowCloser,
+    before, closes_on_time, gate, output_routed, pass, step_times, Below, Emitted, Engine,
+    Lateness, Passed, Rank, StepTimes, WindowCloser,
 };
 use crate::event::{Event, SharedEvent};
 use crate::persistence::{
@@ -270,6 +271,11 @@ impl Turn {
     }
 }
 
+/// The streams that only filter which an input event came too late for, by
+/// their places in the program ([`StreamDefinition::declared`]): no step that
+/// names one of them takes it ([`Through::refuse`]). `None` for none.
+type Refused = Option<Arc<[usize]>>;
+
 /// What a stream has to read: an input event, or a result.
 struct Given {
     event: SharedEvent,
@@ -279,16 +285,13 @@ struct Given {
     /// The input event it comes from: itself, the close that gave it, or what
     /// gave the item a stream read to give it.
     input: InputId,
+    refused: Refused,
     /// The time that what the stream makes of it has at the soonest, where
     /// that depends on its type ([`Reader::lift`]).
     makes: Option<DateTime<Utc>>,
     /// Which of the stream's close times that holds back ([`Reader::holds`]).
     holds: u8,
 }
-
-/// An inbox moves its items as it puts them in order, and up to this size a
-/// move is a few instructions, not a call.
-const _: () = assert!(size_of::<Given>() <= 128);
 
 impl Given {
     fn at(&self) -> DateTime<Utc> {
@@ -419,10 +422,11 @@ struct Owed {
 /// How far the clocks of a pattern's steps had come for it when something it
 /// had yet to read began to wait, in its inbox or in one above it: they stay
 /// no further than what it has read, and go back for nothing
-/// ([`crate::sase::StepClocks`]).
+/// ([`crate::sase::StepClocks`]). What a stream above owes counts for none of
+/// it: an event that comes late can make a result come sooner.
 pub(super) struct Seen {
     steps: Box<[Option<DateTime<Utc>>]>,
-    /// It has read all that came in dated before this time.
+    /// The latest time it has read since.
     through: DateTime<Utc>,
 }
 
@@ -510,6 +514,7 @@ impl Reader {
             turn,
             reader: self.place,
             input,
+            refused: None,
             makes: self.lift.map(makes),
             holds: self.holds,
         }
@@ -562,7 +567,7 @@ impl Turns {
     /// The next close of the stream whose turn it is, of the window that
     /// `ended` or of waits, as an input event of its own, `input`.
     pub(super) fn close(&mut self, ended: Option<WindowEnd>, input: InputId) -> Source {
-        self.count += 1;
+        self.count = self.next_number();
         let seat = &mut self.seats[self.now];
         if let Some(last) = &mut seat.read_last {
             *last = Turn::of_close(last.out().0, seat.place, self.count);
@@ -600,35 +605,42 @@ impl Turns {
         self.readers.get(ty).cloned()
     }
 
-    /// The number of the next input event they take in ([`Turn::from`]).
+    /// The number of the next input event they take in, or of the next close
+    /// ([`Turn::from`]). It stays at the last one there is, which only a
+    /// snapshot changed by hand can hold.
     pub(super) const fn next_number(&self) -> u64 {
-        self.count + 1
+        self.count.saturating_add(1)
     }
 
     /// An input event, `input`, to the inboxes of its `readers`, but those it
-    /// came too late for.
+    /// came too late for, by their places among the readers of its type.
     fn take_event(
         &mut self,
         event: &SharedEvent,
         readers: &Readers,
-        late_for: Option<&[String]>,
+        late_for: Option<&[usize]>,
+        refused: &Refused,
         input: InputId,
     ) {
-        self.count += 1;
+        self.count = self.next_number();
         let at = event.timestamp;
         for reader in &readers.seats {
-            let seat = &mut self.seats[reader.seat];
-            if came_late_for(late_for, &seat.name) {
+            if late_for.is_some_and(|late| late.binary_search(&reader.place).is_ok()) {
                 continue;
             }
             let turn = Turn::of_event(at, self.count);
-            seat.inbox.put(reader.given(event, turn, input));
+            let given = Given {
+                refused: refused.clone(),
+                ..reader.given(event, turn, input)
+            };
+            self.seats[reader.seat].inbox.put(given);
         }
     }
 
     /// The event of `given`, which the stream whose turn it is reads, and
     /// the source of what the stream gives as it does.
     fn read(&mut self, given: Given) -> (SharedEvent, Source) {
+        let number = self.next_number();
         let seat = &mut self.seats[self.now];
         let at = given.at();
         let mut turn = given.turn;
@@ -638,8 +650,8 @@ impl Turns {
         // comes out sooner than what it makes is dated.
         let reached = self.reached.filter(|last| seat.waits && turn.out() < *last);
         if let Some((due, _)) = later.map(|last| last.out()).or(reached) {
-            self.count += 1;
-            turn.after = Some((due, (seat.place + 1, self.count)));
+            self.count = number;
+            turn.after = Some((due, (seat.place + 1, number)));
         }
         self.reached = Some(turn.out());
         if seat.waits && turn.out().0 > at {
@@ -760,6 +772,7 @@ impl Turns {
     pub(in super::super) fn checkpoint(
         &self,
         streams: &FxHashMap<String, StreamDefinition>,
+        through: &Through,
     ) -> Option<WaitingCheckpoint> {
         let mut saved = WaitingCheckpoint {
             numbers: self.count,
@@ -788,10 +801,12 @@ impl Turns {
                     saved.budgets.push(self.inputs.left(given.input).left());
                     saved.budgets.len() - 1
                 });
+                let refused = given.refused.iter().flat_map(|places| &**places);
                 WaitingItem {
                     event,
                     budget,
                     turn: given.turn.saved(&self.seats),
+                    refused_by: refused.filter_map(|&place| through.name(place)).collect(),
                 }
             });
             let sase = streams.get(&seat.name).and_then(|s| s.sase_engine.as_ref());
@@ -872,7 +887,12 @@ impl Turns {
                     continue;
                 };
                 let turn = Turn::restored(&item.turn, &places);
-                seat.inbox.put(reader.given(event, turn, item.budget));
+                let by = item.refused_by.iter().filter_map(|name| streams.get(name));
+                let by: Arc<[usize]> = by.map(|stream| stream.declared).collect();
+                seat.inbox.put(Given {
+                    refused: (!by.is_empty()).then_some(by),
+                    ..reader.given(event, turn, item.budget)
+                });
             }
         }
     }
@@ -1288,9 +1308,22 @@ impl Engine {
             self.work_out_step_inputs();
         }
         self.note_made(event);
+        let late_for = late_for.as_deref();
+        let refused = late_for.and_then(|late| self.refused(event, late));
         if let Some(turns) = &mut self.turns {
-            turns.take_event(event, readers, late_for.as_deref(), input);
+            turns.take_event(event, readers, late_for, &refused, input);
         }
+    }
+
+    /// The streams that only filter among those of the type of `event` that it
+    /// came too `late` for.
+    fn refused(&self, event: &Event, late: &[usize]) -> Refused {
+        let routes = self.router.get_routes(&event.event_type)?;
+        let streams = late.iter().filter_map(|&at| self.streams.get(&routes[at]));
+        let places = streams.map(|stream| stream.declared);
+        let filters = places.filter(|&place| self.through.first(Some(place)).is_some());
+        let refused: Arc<[usize]> = filters.collect();
+        (!refused.is_empty()).then_some(refused)
     }
 
     /// A turn for the streams in the seats `below`, or, when the clocks move
@@ -1531,7 +1564,7 @@ impl Engine {
             let seat = &mut turns.seats[turns.now];
             warn!(
                 "stream '{}' has {waiting} events waiting for one of type {}: it reads them, and \
-                 each that comes, without waiting until that type sends again",
+                 each that comes, without waiting until the clock of that type moves",
                 seat.name,
                 ty.as_deref().unwrap_or("?")
             );
@@ -1642,10 +1675,15 @@ impl Engine {
         inputs: &mut Inputs,
     ) -> Result<(), EngineError> {
         let _input = inputs.lend(given.input);
-        // An input event finds the clocks as they stand, and a result no
-        // further than its time, or where they stood before the call.
+        // An input event finds the clocks as they stand where nothing waits.
+        // A result, and what has waited, finds them no further than its time,
+        // or where they stood before the call.
         let result = given.turn.from.0 > 0 || given.turn.passed > 0;
         let at = given.at();
+        self.through.at_hand(&given.event);
+        for &place in given.refused.iter().flat_map(|places| &**places) {
+            self.through.refuse(place);
+        }
         let (event, source) = turns.read(given);
         let seat = &mut turns.seats[turns.now];
         let Some(stream) = self.streams.get_mut(&seat.name) else {
@@ -1656,10 +1694,10 @@ impl Engine {
         }
         let seen = seat.seen.as_ref();
         let times = StepTimes {
-            upto: match seen {
-                Some(seen) => seen.through,
-                None if result && !turns.end => at,
-                None => DateTime::<Utc>::MAX_UTC,
+            upto: if seen.is_some() || (result && !turns.end) {
+                at
+            } else {
+                DateTime::<Utc>::MAX_UTC
             },
             from: turns.end.then_some(at),
             seen,
@@ -1752,9 +1790,16 @@ impl Engine {
         let above = above
             .filter_map(|above| Some(lifted(turns.seats[above.seat].gives_from?, above.lift?)));
         let gives_from = own.into_iter().chain(above).chain(unread).min();
-        let seen = (behind && seat.waits && seat.seen.is_none()).then(|| {
+        // Once as something begins to wait, and again where something is to be
+        // read before what the stream has read since.
+        let anew = seat.seen.as_ref().is_none_or(|seen| {
+            // `None` is after any time.
+            limit.is_some_and(|limit| limit < seen.through)
+        });
+        let seen = (behind && seat.waits && anew).then(|| {
             let times = StepTimes {
                 upto: limit.unwrap_or(DateTime::<Utc>::MAX_UTC),
+                seen: seat.seen.as_ref(),
                 ..step_times!(self)
             };
             let steps = stream
@@ -1763,7 +1808,7 @@ impl Engine {
                 .map_or(0, |s| s.step_types().len());
             Seen {
                 steps: (0..steps).map(|step| times.of(&seat.name, step)).collect(),
-                through: limit.unwrap_or(DateTime::<Utc>::MIN_UTC),
+                through: DateTime::<Utc>::MIN_UTC,
             }
         });
         let seat = &mut turns.seats[now];

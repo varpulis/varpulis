@@ -592,12 +592,21 @@ impl Program {
 
     /// Change [`Program::max_waiting`]. A stream that has more events to read
     /// stops waiting: it reads them all, then each as it comes, until the
-    /// type it waited for sends again. What it reads so counts in
+    /// clock of the type it waited for moves. What it reads so counts in
     /// [`LossCounters::events_read_early`], and a line in the log names the
     /// stream and the type as it stops. With 0, no event waits.
     ///
+    /// The event that ends a wait has all that waited read in its call, and so
+    /// has the one that makes them too many: up to this number of events for
+    /// each stream, each under the budget of its own input event. Most rules
+    /// read 10,000 in a fraction of a second; a closure under `.longest()` that
+    /// takes 9,900 of them reads them in about 5 seconds. A host whose calls
+    /// must stay short sets a lower number, or an idle grace
+    /// ([`Program::set_idle_grace`]).
+    ///
     /// Each event that waits is kept in memory, once for all the streams that
-    /// have yet to read it, and in the program's snapshots.
+    /// have yet to read it, and in the program's snapshots: about 1.1 KB for a
+    /// small one, 11 MB for a stream where 10,000 wait.
     pub fn set_max_waiting(&mut self, max: usize) {
         self.engine.set_max_waiting(max);
     }
@@ -842,7 +851,9 @@ impl Program {
     /// without one.
     ///
     /// [`Program::take_trace`] gives the entries, which are kept until then,
-    /// however many they are.
+    /// however many they are. An event that waits for a stream to read it
+    /// ([`Program::waiting`]) has the entries of that stream in the call that
+    /// reads it.
     pub fn set_trace(&mut self, on: bool) {
         self.engine.set_trace_enabled(on);
     }
@@ -866,8 +877,8 @@ impl Program {
     /// reads what it is given in time order, so an event waits while a
     /// window or an absence above the stream can still give it something
     /// dated before ([`Program::waiting`]): with a grace, what waits for a
-    /// quiet type is read about a grace late, and without one, once the type
-    /// sends again.
+    /// quiet type is read about a grace late, and without one, once the clock
+    /// of that type moves.
     ///
     /// `None`, the default, judges the program in event time alone, as a
     /// replay needs: the same events give the same alerts however fast they

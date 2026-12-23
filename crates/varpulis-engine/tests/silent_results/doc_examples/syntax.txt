@@ -612,29 +612,37 @@ stream Loud = Reading
     .where(celsius > 80.0)
     .print("hot")
 
+stream Kept = Reading
+    .where(celsius > 80.0)
+    .select(celsius)
+
 stream Inline = Hot as h -> Reset where h.event_type == "Reading" as r
     .emit(of: h.event_type)
 
 stream Printed = Loud as h -> Reset as r
     .emit(of: h.event_type)
 
-pattern Cooled = Hot as h -> Reset where h.event_type == "Hot" as r
+stream Selected = Kept as h -> Reset as r
+    .emit(of: h.event_type)
+
+pattern Cooled = Hot as h -> Reset where h.event_type == "Reading" as r
 
 stream Named = Cooled
     .emit(of: h.event_type)
 says: The type of an event: "A step on a stream that only filters takes the
   events of that stream's source: with `stream Hot =
   Reading.where(celsius > 80.0)`, `h.event_type` is `Reading` in
-  `Hot as h -> Reset`"; "With any other operator in `Hot`, a `.print()`
-  included, the step takes the results of `Hot`, and `h.event_type` is
-  `Hot`. A named pattern takes the results of `Hot` in each case."
+  `Hot as h -> Reset`, and in a pattern that has this step"; "A `.select()`,
+  an `.emit()` or a window in `Hot` gives events of its own: the step takes
+  those, and `h.event_type` is `Hot`."
 events:
 @0s Reading { celsius: 91.5 }
 @1s Reset { by: "ann" }
 expect:
 Inline { of: "Reading" }
-Printed { of: "Loud" }
-Named { of: "Hot" }
+Printed { of: "Reading" }
+Selected { of: "Kept" }
+Named { of: "Reading" }
 losses: none
 
 statement: an event given as a value, and the names of a function's body

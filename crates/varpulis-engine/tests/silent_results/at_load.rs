@@ -661,9 +661,9 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "the stream `W` emits",
     ),
     (
-        "stream W = A\n    .where(x > 0)\npattern P = B as b -> W as w within 10s\nstream S = P\n    \
-         .allowed_lateness(1s)\n    .emit(x: w.x)\n",
-        "5:5:",
+        "stream W = A\n    .where(x > 0)\n    .emit(x: x)\npattern P = B as b -> W as w within 10s\n\
+         stream S = P\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n",
+        "6:5:",
         "the stream `W` emits",
     ),
     // M8: a timestamp literal that is no time was moved to one:

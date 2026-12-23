@@ -51,10 +51,11 @@ gives and the other reads wait for one another.
 - An alert that depends on what waits comes once the clock has passed what is
   due before it. A live host sets an idle grace (`Program::set_idle_grace`)
   wherever a type can stay quiet: what waits for such a type is then read about a
-  grace late, and without one, once the type sends again.
+  grace late, and without one, once the clock of that type moves.
 - At most 10,000 events wait for one stream, a number the host can change
   (`Program::set_max_waiting`, 0 for none). Past it the stream reads on without
-  waiting, and counts what it reads so in `losses().events_read_early`.
+  waiting, and counts what it reads so in `losses().events_read_early`. The event
+  that ends a wait has all that waited read in its call.
   `Program::waiting` gives, for each stream, how many events wait, since what
   time and for which type.
 - A snapshot taken while an event waits is of version 3, which an earlier
@@ -64,7 +65,90 @@ gives and the other reads wait for one another.
   directly or through others, is in a circle, and the program is refused (E042).
 - Where events also come from outside under the name of a stream, declare that
   name with an `event`: they are then put in time order among what the stream
-  gives. Without it, they are read as they come.
+  gives. Without it, a stream that has nothing else to wait for reads them as
+  they come.
+- The events that a window by key, or a sliding one, gives on without an
+  `.aggregate()` reach the streams below it in time order, and not one key or one
+  window after the other. With `stream Raw =
+  F.partition_by(k).window(30s).emit(k: k, v: v)`, `Raw as a -> Raw as b` pairs
+  each event with the next one in time, of whatever key. An event that several
+  sliding windows hold comes once for each, side by side.
+- A join of two windowed streams reads their results of one instant in the order
+  the program declares the streams, whichever window closes first. Where the
+  stream that a left join keeps is declared second, its result comes once, with
+  the other's.
+- Under `.strict()`, a closure that ends its pattern under `.longest()` or
+  `.subsets()` waits at its deadline for the clocks of all the types the pattern
+  reads, since an event of any of them can end it sooner.
+
+### Changed (breaking): a step takes the events of a filter at their source
+
+A step that names a stream which only filters takes the events of that stream's
+source which the stream lets through, as if its conditions were written in the
+step ([Steps That Name
+Streams](docs/guides/sase-patterns.md#steps-that-name-streams)). It is so inline,
+in a named pattern and in a `sequence()`, for a `NOT` and for a `.not()`, and
+whether the stream is declared above or below. The stream may have any number of
+`.where()`s, read another stream that only filters, and have a `.print()`, a
+`.log()`, an `.alert()` or a `.to()`, which do their work once for each event.
+One event takes one step of a match, and does not start a run and cancel it. One
+that lacks the key of the `.partition_by()` counts once in
+`filters_without_value`.
+
+With `stream Big = Payment.where(amount > 1000)`:
+
+- Under `.strict()`, a payment that `Big` refuses breaks contiguity. `Order as o
+  -> Big as p .within(1h).strict()` gives no match when a payment of 10 comes
+  between the order and a payment of 5000. For the first payment above 1000
+  after the order, take `.strict()` out. A trend over `Big` (`.increasing()`,
+  `.decreasing()`) ends at such a payment too.
+- Under `.strict()` and with no `.within()`, `Big as a -> all Payment as b` is
+  refused (E045), as with the condition in the step: the closure takes each
+  payment, so nothing ends it. Write a `.within(...)`, or `within ...` in the
+  `pattern`.
+- `p.event_type` is `Payment`, the type of the event that the step took, and so
+  is `p_event_type` of the match. A rule that compares it with the name of the
+  stream writes the type, `p.event_type == "Payment"`, or what the stream says of
+  the event, `p.amount > 1000`. `varpulis check` warns about a comparison with a
+  type that the event never has (W065), and about a field and a key that the type
+  of the source does not declare (W034, W035).
+- An event fed under the name `Big` is read by the streams that read `Big`, and
+  by no step.
+
+To give a step events that have the stream's name for type, give the stream
+results of its own: `stream Big = Payment.where(amount > 1000).select(id,
+amount)`.
+
+The `.watermark()` and the `.allowed_lateness()` of such a stream hold for the
+steps that name it, and a stream with such steps may have an
+`.allowed_lateness()` in each form. With a second `.where()`, or a `.print()`,
+`.log()`, `.alert()` or `.to()`, and an `event Big` that declares a `float` which
+`event Payment` does not, `Big` gives results of its own, which hold it, and the
+step takes those. `Engine::add_filter` is refused on a stream that a step reads
+its events through. The steps that name a stream share one reading of its
+conditions for an event, beside the stream's own: past what the input event has
+left, it counts in `calls_cut` too.
+
+An evaluator of `varpulis-sase` answers for the stream:
+`ExprEvaluator::lets_through`, with `Predicate::LetThrough`, takes the place of
+`ExprEvaluator::eval_inherited` and `Predicate::inherited`. `AndState::waiting`
+holds a `WaitingEvent` for each event, with the operands that may take it. In
+`varpulis-runtime`, `DerivedStreamInfo` has `let_through` in the place of
+`filter`, and `RunCheckpoint` a field `and_waits_for`.
+
+### Changed (breaking): an operand of an `and` reads the event alone as it comes
+
+An operand whose `where` reads a sibling's alias waits for that sibling. What the
+`where` says of the event alone is read as the event comes, and an event that it
+refuses does not wait. With `(A as a and B where size > 1 and id == a.id as b) ->
+C as c`, a `B` of size 1:
+
+- opens no run, and takes none of the 20 places of the events that a run keeps
+  waiting;
+- under `.strict()`, breaks contiguity when it comes inside a match, whether the
+  `A` has come or not.
+
+A `B` without a `size` counts once in `filters_without_value`, as it comes.
 
 ### Changed (breaking): a closure ends at the step after it, and counts its own events
 

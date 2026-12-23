@@ -20,15 +20,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use super::args::render;
 use super::at_load::source_names;
+use super::filters::Filters;
 use super::results::{stream_results, stream_results_in_full, Results};
 use super::shapes::{self, Item, Naming};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
-    Arg, Expr, KleeneOp, Program, SasePatternExpr, SasePatternItem, SelectItem, Stmt, StreamOp,
-    StreamSource,
+    Arg, BinOp, Expr, KleeneOp, Program, SasePatternExpr, SasePatternItem, SelectItem, Stmt,
+    StreamOp, StreamSource,
 };
-use crate::event::every_event_has;
+use crate::event::{every_event_has, TYPE_KEY};
 use crate::span::Span;
 use crate::types::Type;
 
@@ -66,6 +68,8 @@ const ALIASES_COLLIDE: &str = "E047";
 const ALIAS_OF_THE_MATCH: &str = "W047";
 /// An alias that a later step takes again.
 const ALIAS_AGAIN: &str = "W036";
+/// The type of the event of a step is compared with one it never has.
+const NEVER_ITS_TYPE: &str = "W065";
 
 /// One step of a sequence, or a `.not()` clause, in the order written.
 struct Step<'a> {
@@ -474,13 +478,13 @@ fn sorted_roots(expr: &Expr) -> Vec<&str> {
 
 /// The conditions of each step: its `where`, and each `.where()` written
 /// after it and before the next `->`.
-fn check_steps(v: &mut Validator, steps: &[Step<'_>]) {
+fn check_steps(v: &mut Validator, filters: &Filters<'_>, steps: &[Step<'_>]) {
     for (i, step) in steps.iter().enumerate() {
         if let Some(filter) = step.filter {
-            check_condition(v, steps, i, filter, step.span, false);
+            check_condition(v, filters, steps, i, filter, step.span, false);
         }
         for &(condition, at) in &step.moved {
-            check_condition(v, steps, i, condition, at, true);
+            check_condition(v, filters, steps, i, condition, at, true);
         }
     }
 }
@@ -643,16 +647,19 @@ fn roots_read_as_fields<'a>(steps: &[Step<'a>]) -> Vec<&'a str> {
 /// refused before this (E022).
 fn check_condition(
     v: &mut Validator,
+    filters: &Filters<'_>,
     steps: &[Step<'_>],
     i: usize,
     condition: &Expr,
     span: Span,
     moved: bool,
 ) {
+    check_types_compared(v, filters, steps, Some(i), condition, span);
     let step = &steps[i];
-    let declared = v.declared.contains(step.event_type);
+    let event = filters.source(step.event_type);
+    let declared = v.declared.contains(event);
     for root in sorted_roots(condition) {
-        let is_field = v.declared.field(step.event_type, root).is_some();
+        let is_field = v.declared.field(event, root).is_some();
         let ends_run = |s: &Step<'_>| s.binds(root) && s.ends_run;
         if is_field || reads_alias(steps, i, root) {
             continue;
@@ -710,13 +717,11 @@ fn check_condition(
                 Severity::Warning,
                 UNDECLARED_FIELD,
                 format!(
-                    "no step before it is named `{root}`, and '{}' declares no field `{root}`",
-                    step.event_type
+                    "no step before it is named `{root}`, and '{event}' declares no field `{root}`"
                 ),
                 format!(
-                    "if `{root}` is a step, end it with `as {root}`; if it is a field of '{}', \
-                     declare it",
-                    step.event_type
+                    "if `{root}` is a step, end it with `as {root}`; if it is a field of \
+                     '{event}', declare it"
                 ),
             )
         } else {
@@ -735,6 +740,65 @@ fn check_condition(
             hint,
         );
     }
+}
+
+/// W065 on each comparison, in `expr`, of the type of the event that a step
+/// takes with a text that is never its type: a step reads a stream that only
+/// filters at its source. `at_hand` is the step whose event is judged, which
+/// `event_type` alone reads.
+fn check_types_compared(
+    v: &mut Validator,
+    filters: &Filters<'_>,
+    steps: &[Step<'_>],
+    at_hand: Option<usize>,
+    expr: &Expr,
+    span: Span,
+) {
+    expr.each_child(&mut |child| check_types_compared(v, filters, steps, at_hand, child, span));
+    let Expr::Binary {
+        op: BinOp::Eq | BinOp::NotEq,
+        left,
+        right,
+    } = expr
+    else {
+        return;
+    };
+    let ((read, Expr::Str(text)) | (Expr::Str(text), read)) = (&**left, &**right) else {
+        return;
+    };
+    let is_read = |i: usize, step: &Step<'_>| match read {
+        Expr::Ident(name) => name == TYPE_KEY && at_hand == Some(i),
+        Expr::Member { expr, member } if member == TYPE_KEY => {
+            matches!(&**expr, Expr::Ident(alias) if step.binds(alias))
+        }
+        _ => false,
+    };
+    let read_of = steps
+        .iter()
+        .enumerate()
+        .filter(|(i, step)| is_read(*i, step));
+    let types = read_of.map(|(_, step)| filters.source(step.event_type));
+    let types: BTreeSet<&str> = types.collect();
+    // What a stream makes may have another type, by its `.emit as`, and an
+    // event a field of that name, which comes before its type.
+    let is_known = |ty: &&str| {
+        let no_field = || v.declared.contains(ty) && v.declared.field(ty, TYPE_KEY).is_none();
+        !v.symbols.streams.contains_key(*ty) && (filters.get(text).is_some() || no_field())
+    };
+    if types.is_empty() || types.contains(text.as_str()) || !types.iter().all(is_known) {
+        return;
+    }
+    let types = Vec::from_iter(types).join("\" or \"");
+    v.emit_with_hint(
+        Severity::Warning,
+        span,
+        NEVER_ITS_TYPE,
+        format!(
+            "`{}` is never \"{text}\": the step takes events of type \"{types}\"",
+            render(read)
+        ),
+        format!("compare it with \"{types}\""),
+    );
 }
 
 /// What a `.not()` that reads the alias of the step that ends the match can
@@ -821,6 +885,7 @@ fn check_after(v: &mut Validator, sequence: &Sequence<'_>) {
 pub(super) fn check_stream(
     v: &mut Validator,
     program: &Program,
+    filters: &Filters<'_>,
     source: &StreamSource,
     ops: &[StreamOp],
     op_spans: &[Span],
@@ -845,10 +910,15 @@ pub(super) fn check_stream(
     if !named {
         check_alias_again(v, &sequence.steps);
     }
-    check_steps(v, &sequence.steps);
+    check_steps(v, filters, &sequence.steps);
     check_after(v, &sequence);
     check_first_of_field(v, &sequence);
-    check_partition_key(v, program, source, &sequence.steps, ops, op_spans, span);
+    let taken = sequence.steps.iter();
+    let taken: Vec<&str> = taken.map(|step| filters.source(step.event_type)).collect();
+    check_partition_key(v, program, source, &taken, ops, op_spans, span);
+    for &(_, expr, at) in &sequence.reads_match {
+        check_types_compared(v, filters, &sequence.steps, None, expr, at);
+    }
     check_pattern_reads(v, source, ops, op_spans, span);
     check_first_step(v, source, ops, span);
     check_group_where(v, program, source, ops, op_spans, span);
@@ -964,12 +1034,13 @@ fn items_in_flight<'a>(
 /// `.partition_by(k)`, `.partition_by(a.k)` and a pattern's `partition by k`
 /// read `k` on each event of every step: the alias only names the step the
 /// reader should think of. A step whose declared event has no field `k`
-/// joins no partition, so no run takes its events (W035).
+/// joins no partition, so no run takes its events (W035). `taken` are the
+/// types of the events that the steps take.
 fn check_partition_key(
     v: &mut Validator,
     program: &Program,
     source: &StreamSource,
-    steps: &[Step<'_>],
+    taken: &[&str],
     ops: &[StreamOp],
     op_spans: &[Span],
     span: Span,
@@ -1006,8 +1077,7 @@ fn check_partition_key(
             continue;
         }
         let mut warned: Vec<&str> = Vec::new();
-        for step in steps {
-            let event_type = step.event_type.trim_start_matches('!');
+        for &event_type in taken {
             let lacks =
                 v.declared.contains(event_type) && v.declared.field(event_type, field).is_none();
             if !lacks || warned.contains(&event_type) {
@@ -1194,7 +1264,12 @@ fn check_alias_again(v: &mut Validator, steps: &[Step<'_>]) {
 
 /// The steps of a pattern declaration: what each `where` reads, and no
 /// step that names a pattern.
-pub(super) fn check_pattern_decl(v: &mut Validator, expr: &SasePatternExpr, span: Span) {
+pub(super) fn check_pattern_decl(
+    v: &mut Validator,
+    filters: &Filters<'_>,
+    expr: &SasePatternExpr,
+    span: Span,
+) {
     let items = expr.items();
     let aliases: Vec<&str> = items.iter().filter_map(|i| i.alias.as_deref()).collect();
     check_alias_prefixes(v, &aliases, span);
@@ -1210,7 +1285,7 @@ pub(super) fn check_pattern_decl(v: &mut Validator, expr: &SasePatternExpr, span
         if !matches!(expr, SasePatternExpr::FollowedBy(parts) if !parts.iter().all(in_a_row)) {
             check_alias_again(v, &steps);
         }
-        check_steps(v, &steps);
+        check_steps(v, filters, &steps);
     }
 }
 

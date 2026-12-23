@@ -5,12 +5,12 @@
 //! ([`Earlier`]). A part of the condition that names none of those aliases,
 //! and calls nothing whose value may differ between two calls
 //! ([`ExprEvaluator::reads_only_events`]), finds nothing a run captured: it
-//! gives every run waiting at the step the same verdict. The `.where()` of
-//! the stream the step names is such a part ([`Predicate::inherited`]).
+//! gives every run waiting at the step the same verdict. The answer of the
+//! stream the step names is such a part ([`Predicate::LetThrough`]).
 //!
 //! For each condition a run waits on, the engine reads those parts once per
-//! event, before any run reads anything: the stream's `.where()` first,
-//! quietly, then the step's own parts that read the event alone, in the
+//! event, before any run reads anything: the stream's answer first, then the
+//! step's own parts that read the event alone, in the
 //! order written ([`EventParts::read_before_runs`]). When they do not all
 //! hold, no run reads more of that condition, and the predicate index
 //! looks up no run for it. Otherwise each run reads the rest, in the order
@@ -29,11 +29,11 @@ use std::cell::Cell;
 use rustc_hash::FxHashMap;
 use varpulis_core::Event;
 
-use crate::advance::{waits_at, Waiting};
+use crate::advance::{waits_at, Uncounted, Waiting};
 use crate::clock::Timestamp;
 use crate::kept::{Late, Left};
 use crate::nfa::{aliases_before, all_aliases, operand_names, Nfa, StateType};
-use crate::predicate::takes;
+use crate::predicate::{quietly, takes};
 use crate::run::Run;
 use crate::run_index::{collect_conjuncts, RunIndex};
 use crate::types::{GlobalNegation, Predicate, SharedEvent};
@@ -48,7 +48,7 @@ use crate::ExprEvaluator;
 /// A condition with parts that read the event alone.
 #[derive(Debug)]
 struct Site {
-    /// The parts read once per event: the `.where()` of the stream the step
+    /// The parts read once per event: the answer of the stream the step
     /// names, then the step's own parts that read the event alone, in the
     /// order written.
     event: Predicate,
@@ -524,14 +524,49 @@ impl EventParts {
         if !self.sited {
             return Some(whole);
         }
-        let site = self
-            .options
-            .get(state)
-            .and_then(|branches| branches.get(branch))
-            .and_then(|options| options.get(option))
-            .copied()
-            .flatten();
+        let site = self.site_of_option(state, branch, option);
         self.reading(site, whole, event, evaluator, checked)
+    }
+
+    fn site_of_option(&self, state: usize, branch: usize, option: usize) -> Option<usize> {
+        let options = self.options.get(state)?.get(branch)?;
+        options.get(option).copied().flatten()
+    }
+
+    /// What is left to read of the `where` of an option, `whole`, for an
+    /// event it did not refuse as it came ([`EventParts::option`]), once the
+    /// siblings it reads have matched. `None`: nothing, it holds.
+    pub(crate) fn rest_of_option<'a>(
+        &'a self,
+        state: usize,
+        branch: usize,
+        option: usize,
+        whole: Option<&'a Predicate>,
+    ) -> Option<&'a Predicate> {
+        match self.site_of_option(state, branch, option) {
+            Some(site) => self.sites[site].rest.as_ref(),
+            None => whole,
+        }
+    }
+
+    /// Whether an option does not refuse `event`, which a snapshot holds
+    /// waiting, on the parts of its `where` that read the event alone. They
+    /// are read now, and count nothing.
+    pub(crate) fn option_may_take(
+        &self,
+        state: usize,
+        branch: usize,
+        option: usize,
+        event: &Event,
+        evaluator: Option<&dyn ExprEvaluator>,
+    ) -> bool {
+        let site = self.site_of_option(state, branch, option);
+        site.is_none_or(|site| {
+            let evaluator = evaluator.map(Uncounted);
+            let evaluator = evaluator.as_ref().map(|e| e as &dyn ExprEvaluator);
+            let parts = &self.sites[site].event;
+            quietly(|| takes(parts, event, &FxHashMap::default(), evaluator))
+        })
     }
 
     /// [`EventParts::reading`] of the condition of the negated step whose
@@ -618,17 +653,13 @@ fn every_part_reads_the_event(
 /// under `names`, reads the event alone: it names none of them, as the
 /// evaluator resolves a name, and every function it calls computes its
 /// value from its arguments alone ([`ExprEvaluator::reads_only_events`]).
-/// The `.where()` of the stream a step names reads the event alone.
 fn reads_event_alone(
     part: &Predicate,
     names: &[String],
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
-    if part.as_inherited().is_some() {
-        return true;
-    }
     match part {
-        Predicate::Compare { .. } => true,
+        Predicate::Compare { .. } | Predicate::LetThrough(_) => true,
         Predicate::CompareRef { ref_alias, .. } => !names.contains(ref_alias),
         Predicate::And(left, right) | Predicate::Or(left, right) => {
             reads_event_alone(left, names, evaluator) && reads_event_alone(right, names, evaluator)

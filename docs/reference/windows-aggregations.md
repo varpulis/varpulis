@@ -142,8 +142,9 @@ may never happen.
     time plus the window. A window below one stays open while such an event can
     still come dated in it, and for the join's `.allowed_lateness()` too
     ([When an Event Comes Out Alone](joins.md#when-an-event-comes-out-alone)).
-- A sequence takes results and events in time order, and its steps go
-  forward in time. Over
+- A sequence takes what waits for it, results and events, in time order
+  ([What a stream reads first](#what-a-stream-reads-first)), and its steps
+  go forward in time. Over
   `W1 = A.window(1h)` and `W2 = W1.window(5m)`, each result of W1 carries
   the last instant of its hour and opens a window of W2, which comes out
   once the clock is 5 minutes past that instant: in a pass that closes
@@ -184,7 +185,9 @@ may never happen.
   the first one lets go before the second closes. What a stream does through
   `.process()` with what it reads at the end happens as it reads, stream by
   stream. Over input in time order, a program gives as its events come what
-  it would give if it had them all before it gave anything.
+  it would give if it had them all before it gave anything, but below a
+  session window without an `.aggregate()`, whose events are read as they
+  come.
 - An event that comes too late is dropped and counted in `late_events`: one
   stamped before the end of a window that has given its result (for a
   session window, within the gap of a session that has given its result),
@@ -262,7 +265,9 @@ comes late, but stamped inside the four hours, still cancels the run,
 however far the other types' clocks have gone. A closure that ends its
 pattern under `.longest()` or `.subsets()` waits likewise for the clock of
 its own type, whose late events still extend it, and so does an absence that
-follows a closure (`-> all C -> NOT B`), for C as for B. Each waits for the
+follows a closure (`-> all C -> NOT B`), for C as for B. Under `.strict()`, a
+closure that ends its pattern waits for the clocks of all the types the
+pattern reads: an event of any of them can end it sooner. Each waits for the
 type of each `.not()` clause too. When a stream makes that type, they wait
 for the slowest clock of the input types feeding it, held back as the clock
 of a window below it is: by the `.watermark()` of each stream on the way,
@@ -307,6 +312,10 @@ The minute ends at 9:01:01, and the next failed login, of any user, at 9:01:30,
 closes it. `Breach` then reads the count, and the success after it, which has
 waited since 9:01:04: the alert comes at 9:01:30, dated 9:01:04.
 
+An input event is read as it comes. In a stream that waits for a result of
+another, what waits is read in time order, the input events too, whatever order
+they came in.
+
 - An event waits while a window, an absence or an outer join above its stream,
   directly or through any chain of streams, can still give something dated before
   it. A window that holds an event can from its last instant on, or from its
@@ -317,10 +326,11 @@ waited since 9:01:04: the alert comes at 9:01:30, dated 9:01:04.
   event's time plus the window on. An inner join, a count window and a run that
   waits for a step give something only when an event comes: nothing waits for
   them.
-- A pattern that ends on an absence gives each match at its deadline. What may
-  still start one of its runs holds the streams below it from a `within` later
-  on, what may still come to a later step holds them from its own time on, and
-  what can only cancel a run does not hold them.
+- A pattern that ends on an absence gives each match at its deadline. So what a
+  stream above it can still give, and what already waits for it, holds the
+  streams below it from a `within` later on where it can start a run, from its
+  own time on where a later step can take it, and not at all where it can only
+  cancel a run. An input event still to come holds nothing.
 - A sequence, an absence, a join and a window wait, since the order can change
   what they give. A stream that only filters or emits reads each event as it
   comes, and the streams below it wait in their turn. Where nothing can come out
@@ -329,27 +339,38 @@ waited since 9:01:04: the alert comes at 9:01:30, dated 9:01:04.
   calls whatever other rules stand beside it, those that read the same input
   events included.
 - An absence is complete once what can cancel it has come past its deadline: it
-  does not wait for what can only start another.
-- This puts in order what has come in, and does not wait for what has not. What
-  waits is read in time order, whatever order it came in: an input event that
-  comes behind others that wait is read before them. One that comes behind what
-  the stream has read is read as it comes. So are the events of a session window
-  without an `.aggregate()`, since nothing bounds how far back they lie.
+  does not wait for what can only start another. An event that can cancel it,
+  dated before its deadline, may itself wait for that, and is read first.
+- This puts in order what has come in, and does not wait for what has not. An
+  input event that comes behind others that wait is read before them. One that
+  comes behind what the stream has read is read as it comes. So are the events of
+  a session window without an `.aggregate()`, since nothing bounds how far back
+  they lie.
 - Where events also come from outside under the name of a stream, declare that
   name with an `event`: they are then put in time order among what the stream
-  gives. Without it, they are read as they come.
+  gives. Without it, a stream that has nothing else to wait for reads them as
+  they come.
 - What waits is read once the clocks that close the window or the absence, or
   that let the outer join give its event, have passed it: here, at the next
   failed login. Where a type can stay quiet, a live
   host sets an idle grace, and what waits for that type is read about a grace
-  late; without one, it waits until the type sends again.
+  late; without one, it waits until the clock of that type moves.
 - At most 10,000 events wait for one stream, unless the host sets another number
   (`Program::set_max_waiting`). Past it, the stream reads all it has, then each
-  event as it comes, until the type that lags behind sends again. Each event it
-  reads so before what was due before it counts in `events_read_early`, as does
-  each that an outer join gives alone while a stream above it can still give one
-  that matches it, and a line in the log names the stream and the type. `Program::waiting` says how many
-  events wait for each stream, since what time and for which type.
+  event as it comes, until the clock of the type that lags behind moves. Each
+  event it reads so before what was due before it counts in `events_read_early`,
+  as does each that an outer join gives alone while a stream above it can still
+  give one that matches it, and a line in the log names the stream and the type.
+- The event that ends a wait has all that waited read in its call, and so has the
+  one past the maximum: up to 10,000 events for each stream, each under the
+  budget of its own input event. Most rules read them in a fraction of a second.
+  A closure under `.longest()` that takes 9,900 of them reads them in about 5
+  seconds. A host whose calls must stay short sets a lower maximum, or an idle
+  grace. A small event that waits takes about 1.1 KB of memory: 11 MB for a stream
+  where 10,000 wait.
+- `Program::waiting` says how many events wait for each stream, since what time
+  and for which type. After a restore, it gives the type again from the next event
+  or tick on.
 
 ## Window Types
 

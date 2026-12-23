@@ -40,6 +40,73 @@ events:
 => FraudAlert { alert: "Suspicious transfer", user: 1 }
 end
 
+example: stream Failed = Login.where(ok == false)
+says: Steps That Name Streams: "the step takes the events of that source which
+  the stream's conditions let through, as if they were written in the step.
+  This rule finds two failed logins, then a success"; "One event ... takes one
+  step of a match", so the single failure of user 1 is not two.
+events:
+@0s Login { user: 1, ok: false }
+@10s Login { user: 1, ok: true }
+@20s Login { user: 2, ok: false }
+@30s Login { user: 2, ok: false }
+@40s Login { user: 2, ok: true }
+=> Guessed { user: 2 }
+end
+
+example: stream Guessed = Login where ok == false as f1
+says: Steps That Name Streams: "It gives what the same rule gives with the
+  filter in its steps": the events of the example above.
+events:
+@0s Login { user: 1, ok: false }
+@10s Login { user: 1, ok: true }
+@20s Login { user: 2, ok: false }
+@30s Login { user: 2, ok: false }
+@40s Login { user: 2, ok: true }
+=> Guessed { user: 2 }
+end
+
+example: stream Large = Payment.where(amount > 1000).select(id, account)
+says: Steps That Name Streams: "Two streams over one type then give two events
+  for one of its events, and that event can take two steps"; "One payment both
+  large and abroad gives a match, with the same `id` twice".
+events:
+@0s Payment { id: 1, account: 7, amount: 5000, country: "BE" }
+=> LargeThenAbroad { account: 7, large: 1, abroad: 1 }
+@60s Payment { id: 2, account: 8, amount: 5000, country: "FR" }
+@120s Payment { id: 3, account: 8, amount: 20, country: "BE" }
+=> LargeThenAbroad { account: 8, large: 2, abroad: 3 }
+end
+
+statement: two filters over one type, without their .select()
+program:
+stream Large = Payment.where(amount > 1000)
+stream Abroad = Payment.where(country != "FR")
+stream LargeThenAbroad = Large as a
+    -> Abroad where account == a.account as b
+    .within(1h)
+    .emit(account: b.account, large: a.id, abroad: b.id)
+says: Steps That Name Streams: "For two payments, take the `.select()`s out".
+events:
+@0s Payment { id: 1, account: 7, amount: 5000, country: "BE" }
+@60s Payment { id: 2, account: 7, amount: 20, country: "BE" }
+=> LargeThenAbroad { account: 7, large: 1, abroad: 2 }
+end
+
+statement: the event a step takes through a stream that only filters
+program:
+stream Hot = Reading.where(celsius > 80.0).print("hot", celsius)
+stream S = Hot as h -> Reset
+    .within(5m)
+    .emit(kind: h.event_type)
+says: Steps That Name Streams: "The event a step took is the one of the
+  source": its type is `Reading`, not `Hot`.
+events:
+@0s Reading { celsius: 91.5 }
+@10s Reset { by: "op" }
+=> S { kind: "Reading" }
+end
+
 statement: a .where() on the first step, before the next ->
 program:
 stream S = Login.where(country != 33) -> Transfer as t

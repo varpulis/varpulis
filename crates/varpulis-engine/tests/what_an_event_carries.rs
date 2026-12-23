@@ -875,8 +875,8 @@ fn the_condition_of_a_step_reads_the_types_of_its_events() {
 }
 
 /// A step that reads the results of a stream finds the stream's name, in its
-/// condition as on the match: a pattern of its own reads those of a stream
-/// that only filters.
+/// condition as on the match, and one that names a stream which only filters
+/// the type of its source: in a sequence as in a pattern of its own.
 #[test]
 fn a_step_on_a_stream_reads_one_type_in_its_condition_and_on_the_match() {
     let streams = "stream Big = A\n    .where(v > 0)\n\n\
@@ -896,7 +896,7 @@ fn a_step_on_a_stream_reads_one_type_in_its_condition_and_on_the_match() {
         ),
         (
             "pattern P = Big as x -> B where @ as y within 1m\n\nstream S = P",
-            "Big",
+            "A",
         ),
     ] {
         let events: Events<'_> = &[(0, "A", r#""v": 1"#), (1, "B", r#""v": 2"#)];

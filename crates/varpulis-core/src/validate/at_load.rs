@@ -8,11 +8,11 @@
 //! with what the engine accepts; `Program::compile` runs this validator, so
 //! the engine refuses the same program with the same message.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::args::{self, NotADuration};
 use super::builtins::{AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS};
+use super::filters::Filters;
 use super::session_reads::{Closure, Compiled};
 use super::shapes::Shapes;
 use super::{constants, Diagnostic, RelatedSpan, Severity, Validator};
@@ -154,7 +154,7 @@ pub(super) fn check_stream<'p>(
         .iter()
         .position(|op| matches!(op, StreamOp::AllowedLateness(_)))
     {
-        lateness_on_events(v, program, source, ops, span, span_of(i));
+        lateness_on_events(v, program, &shapes.filters, source, ops, span_of(i));
     }
 
     // `all A as a` with no `->` is not a pattern: the stream read each `A`
@@ -334,9 +334,9 @@ fn after_emit(v: &mut Validator, op: &StreamOp, span: Span, has_sequence: bool) 
 /// written in it, and a named pattern's `within` the pattern: the message
 /// and its hint name the one that applies. A `.strict()` closure refuses
 /// no event when it has no condition and the pattern reads no type but its
-/// own, in its steps and its `.not()`s. A step written in the stream, or a
-/// `.not()`, that names a stream which only filters reads
-/// that stream's source, with its filter ([`only_filters`]).
+/// own, in its steps and its `.not()`s. A step, or a `.not()`, that names a
+/// stream which only filters reads that stream's source, through its
+/// conditions ([`Filters`]).
 ///
 /// An absence that ends a named pattern (`A -> NOT B`) is a match once the
 /// `within` has passed with no `B`: with none, the stream never emits (E045),
@@ -346,6 +346,7 @@ fn after_emit(v: &mut Validator, op: &StreamOp, span: Span, has_sequence: bool) 
 pub(super) fn check_closure_end<'p>(
     v: &mut Validator,
     program: &'p crate::ast::Program,
+    filters: &Filters<'p>,
     source: &'p StreamSource,
     ops: &'p [StreamOp],
     op_spans: &[Span],
@@ -396,22 +397,14 @@ pub(super) fn check_closure_end<'p>(
             return;
         }
     }
-    // What a name a step or a `.not()` of the stream reads: the type, and
-    // whether it adds a condition.
-    let validator: &Validator = v;
-    let resolved =
-        |name: &'p str| only_filters(validator, program, name, span).unwrap_or((name, false));
-    // A named pattern's items read their names as written.
-    let reads = |closure: Closure<'p>| match &pattern {
-        Compiled::Written { .. } => resolved(closure.event_type),
-        Compiled::Named { .. } => (closure.event_type, false),
-    };
-    // The types the pattern reads: its states' and its `.not()`s' (`None`:
-    // a source whose type this check cannot name).
+    // The types the pattern reads, each step and `.not()` at its source.
+    let resolved = |name: &'p str| filters.source(name);
+    // Its states' and its `.not()`s' (`None`: a source whose type this check
+    // cannot name).
     let mut read: Vec<Option<&str>> = ops
         .iter()
         .filter_map(|op| match op {
-            StreamOp::Not(clause) => Some(Some(resolved(&clause.event_type).0)),
+            StreamOp::Not(clause) => Some(Some(resolved(&clause.event_type))),
             _ => None,
         })
         .collect();
@@ -419,12 +412,16 @@ pub(super) fn check_closure_end<'p>(
         Compiled::Written { source, clauses } => {
             match source {
                 StreamSource::Sequence(decl) => {
-                    read.extend(decl.steps.iter().map(|step| Some(step.event_type.as_str())));
+                    read.extend(
+                        decl.steps
+                            .iter()
+                            .map(|step| Some(resolved(&step.event_type))),
+                    );
                 }
                 StreamSource::Ident(name)
                 | StreamSource::IdentWithAlias { name, .. }
                 | StreamSource::IdentWithFilterAndAlias { name, .. }
-                | StreamSource::AllWithAlias { name, .. } => read.push(Some(resolved(name).0)),
+                | StreamSource::AllWithAlias { name, .. } => read.push(Some(resolved(name))),
                 // Any other starts no sequence, which E041 refuses; the
                 // closure after it is read as written, its source as a type
                 // this check cannot name.
@@ -433,14 +430,14 @@ pub(super) fn check_closure_end<'p>(
             read.extend(
                 clauses
                     .iter()
-                    .map(|clause| Some(resolved(&clause.event_type).0)),
+                    .map(|clause| Some(resolved(&clause.event_type))),
             );
         }
         Compiled::Named { expr, .. } => {
             read.extend(
                 state_items(expr)
                     .into_iter()
-                    .map(|item| Some(item.event_type.as_str())),
+                    .map(|item| Some(resolved(&item.event_type))),
             );
         }
     }
@@ -452,10 +449,11 @@ pub(super) fn check_closure_end<'p>(
     // Under `.strict()`, a closure refuses an event its condition refuses,
     // and one of another type the pattern reads.
     let refuses_none = |closure: Closure<'p>| {
-        let (event_type, filtered) = reads(closure);
+        let event_type = resolved(closure.event_type);
+        let through = filters.way(closure.event_type);
         closure.filter.is_none()
             && !closure.monotonic
-            && !filtered
+            && through.iter().all(|filter| filter.conditions.is_empty())
             && read.iter().all(|t| *t == Some(event_type))
     };
     let Some(closure) = pattern.ends_on_closure(&|closure| {
@@ -467,7 +465,7 @@ pub(super) fn check_closure_end<'p>(
         return;
     };
     let event_type = closure.event_type;
-    let only_type = reads(closure).0;
+    let only_type = resolved(event_type);
     let emits_at_end = pattern.emits_at_end(ops);
     let mode = ops
         .iter()
@@ -939,10 +937,11 @@ fn join_keys<'p>(
         }
         // One that only filters gives events of its type, wherever it is
         // declared, and those of its own name where that is declared too.
-        let anywhere = Span::new(usize::MAX, usize::MAX);
-        let only = |v: &Validator| only_filters(v, program, &clause.source, anywhere);
-        let event = only(v).filter(|_| !v.declared.contains(source));
-        let event = event.map_or(source.as_str(), |(read, _)| read);
+        let event = if v.declared.contains(source) {
+            source.as_str()
+        } else {
+            shapes.filters.source(source)
+        };
         let names = read.names_known();
         let declared: Vec<&str> = names.iter().map(String::as_str).collect();
         found.push((
@@ -1046,57 +1045,42 @@ fn enrich_args(v: &mut Validator, spec: &crate::ast::EnrichSpec, span: Span) {
 
 /// `.allowed_lateness()` drops the input events that come too late, before
 /// the stream reads them. What another stream emits is not one: on a
-/// stream that reads another stream (its source, a branch of a merge, a
-/// step of its sequence, a `.not()`, a step of the named pattern it reads),
-/// it would not apply to what that stream sends, so it is refused (E024).
+/// stream that reads another stream (its source, a branch of a merge), it
+/// would not apply to what that stream sends, so it is refused (E024).
 ///
-/// The stream's own sequence is the exception. There a step or a `.not()`
-/// that names a stream which only filters an event type reads that type,
-/// with the stream's `.where()`, as the engine compiles it (`filters_only`
-/// in its compilation): the lateness drops a late event of that type, as
-/// it does when the filter is written in the step. A named pattern's steps
-/// are not: there the late event was counted and matched anyway.
+/// A step of a sequence or of a named pattern, or a `.not()`, that names a
+/// stream which only filters an event type reads the events of that type
+/// ([`Filters::source`]): the lateness drops a late one, as it does when the
+/// filter is written in the step.
 ///
 /// On a join it is the join's own, for the events of each of its sources,
 /// whatever they are: how far behind it reads their clocks.
 fn lateness_on_events(
     v: &mut Validator,
     program: &crate::ast::Program,
+    filters: &Filters<'_>,
     source: &StreamSource,
     ops: &[StreamOp],
-    stream_at: Span,
     span: Span,
 ) {
-    // A `->` makes the stream's source the first step of its sequence. The
+    // The names of the streams it reads the results of, and those of its
+    // steps and its `.not()`s. A `->` makes its source the first step. The
     // engine also takes a `.not()` or a `.within()` for one, which E020
     // refuses on a stream with no `->`.
-    let sequence = ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_)));
-    // Each name the stream reads, and how.
-    let own = if sequence {
-        Input::OwnStep
-    } else {
-        Input::Emitted
-    };
-    let mut inputs: Vec<(&str, Input)> = match source {
-        StreamSource::Ident(name)
-        | StreamSource::IdentWithAlias { name, .. }
-        | StreamSource::IdentWithFilterAndAlias { name, .. }
-        | StreamSource::AllWithAlias { name, .. } => vec![(name.as_str(), own)],
-        StreamSource::Merge(decls) => decls
-            .iter()
-            .map(|d| (d.source.as_str(), Input::Emitted))
-            .collect(),
+    let (mut read, mut steps): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+    match source {
         StreamSource::Join(_) => return,
-        StreamSource::Sequence(decl) => decl
-            .steps
-            .iter()
-            .map(|s| (s.event_type.as_str(), Input::Emitted))
-            .collect(),
-        StreamSource::FromConnector { .. } | StreamSource::Timer(_) => Vec::new(),
-    };
+        StreamSource::Merge(_) => read = source_names(source),
+        StreamSource::Sequence(_) => steps = source_names(source),
+        StreamSource::FromConnector { .. } | StreamSource::Timer(_) => {}
+        _ if ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_))) => {
+            steps = source_names(source);
+        }
+        _ => read = source_names(source),
+    }
     for op in ops {
         if let StreamOp::FollowedBy(clause) | StreamOp::Not(clause) = op {
-            inputs.push((clause.event_type.trim_start_matches('!'), Input::OwnStep));
+            steps.push(clause.event_type.trim_start_matches('!'));
         }
     }
     // The steps of a named pattern the stream reads.
@@ -1104,22 +1088,16 @@ fn lateness_on_events(
         for s in &program.statements {
             if let Stmt::PatternDecl { name: n, expr, .. } = &s.node {
                 if n == name {
-                    inputs.extend(
-                        expr.items()
-                            .into_iter()
-                            .map(|item| (item.event_type.trim_start_matches('!'), Input::Emitted)),
-                    );
+                    let items = expr.items().into_iter();
+                    steps.extend(items.map(|item| item.event_type.trim_start_matches('!')));
                 }
             }
         }
     }
-    let Some((stream, _)) = inputs.into_iter().find(|(name, input)| {
-        v.symbols.streams.contains_key(*name)
-            && match input {
-                Input::OwnStep => !filters_an_event_type(v, program, name, stream_at),
-                Input::Emitted => true,
-            }
-    }) else {
+    let given = |name: &str| v.symbols.streams.contains_key(name);
+    let mut emitted = read.into_iter().filter(|name| given(name));
+    let mut steps = steps.into_iter().filter(|name| given(filters.source(name)));
+    let Some(stream) = emitted.next().or_else(|| steps.next()) else {
         return;
     };
     v.emit_with_hint(
@@ -1137,122 +1115,32 @@ fn lateness_on_events(
     );
 }
 
-/// How a stream reads a name among its inputs, for E024.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Input {
-    /// A step or a `.not()` of the stream's own sequence.
-    OwnStep,
-    /// What the stream named so emits: a merge branch, a `sequence()` step,
-    /// a named pattern's step, or the source of a stream with no `->`.
-    Emitted,
-}
-
-/// Whether the stream `name`, declared above `stream_at`, does nothing but
-/// filter an event type, once: then a step of a sequence that names it
-/// reads that type with its filter, as the engine reads it.
-fn filters_an_event_type(
-    v: &Validator,
-    program: &crate::ast::Program,
-    name: &str,
-    stream_at: Span,
-) -> bool {
-    only_filters(v, program, name, stream_at)
-        .is_some_and(|(from, _)| !v.symbols.streams.contains_key(from))
-}
-
-/// What a step of a sequence, or a `.not()`, that names the stream `name`
-/// reads, when that stream is declared above `stream_at` and does nothing
-/// but filter, once: the name its source reads, and whether it filters.
-/// The engine reads such a step at that name, with the stream's filter
-/// (`filters_only` in its compilation). It resolves a step's name against
-/// the streams it has loaded, the ones declared above; one declared below
-/// is read by what it emits, as is a stream that reads a named pattern,
-/// which compiles the pattern. A stream name is declared once (E002).
-fn only_filters<'p>(
-    v: &Validator,
-    program: &'p crate::ast::Program,
-    name: &str,
-    stream_at: Span,
-) -> Option<(&'p str, bool)> {
-    program.statements.iter().find_map(|s| {
-        let Stmt::StreamDecl {
-            name: declared,
-            source,
-            ops,
-            ..
-        } = &s.node
-        else {
-            return None;
-        };
-        if declared != name || s.span.start >= stream_at.start {
-            return None;
-        }
-        filter_of(v, source, ops)
-    })
-}
-
-/// [`only_filters`], of a stream by its `source` and its `ops`.
-fn filter_of<'p>(
-    v: &Validator,
-    source: &'p StreamSource,
-    ops: &[StreamOp],
-) -> Option<(&'p str, bool)> {
-    let (from, mut filters) = match source {
-        StreamSource::Ident(from)
-        | StreamSource::IdentWithAlias { name: from, .. }
-        | StreamSource::FromConnector {
-            event_type: from, ..
-        } => (from, 0),
-        StreamSource::IdentWithFilterAndAlias { name: from, .. } => (from, 1),
-        _ => return None,
-    };
-    for op in ops {
-        match op {
-            StreamOp::Where(_) => filters += 1,
-            // Settings, which the engine compiles to no operator of
-            // the stream. `.partition_by()` is one where nothing after
-            // it reads its key: only a window, an aggregate or a
-            // sequence does, and each of those returns None here (N1
-            // of the recheck of #333).
-            StreamOp::Context(_)
-            | StreamOp::Watermark(_)
-            | StreamOp::AllowedLateness(_)
-            | StreamOp::PartitionBy(_) => {}
-            _ => return None,
-        }
-    }
-    (filters <= 1 && !v.symbols.patterns.contains_key(from.as_str()))
-        .then_some((from.as_str(), filters == 1))
-}
-
 /// E024 on a stream that only filters, when the `event` that has its name
 /// declares a `float` that its events would not hold. It gives the events of
 /// its source as they come, and a step of a sequence and a join read them at
 /// that source: they are those of the first stream up the chain that does
 /// more, or of the type at its end.
-pub(super) fn check_floats_of_filters(v: &mut Validator, program: &crate::ast::Program) {
-    let filters = program
-        .statements
-        .iter()
-        .filter_map(|stmt| match &stmt.node {
-            Stmt::StreamDecl {
-                name, source, ops, ..
-            } => Some((name.as_str(), filter_of(v, source, ops)?.0, stmt.span)),
-            _ => None,
-        });
-    let filters: Vec<_> = filters.collect();
-    let reads = filters.iter().map(|(name, from, _)| (*name, *from));
-    let mut reads: HashMap<&str, &str> = reads.collect();
+///
+/// One with a second condition, or an operator that passes the events on,
+/// makes its results with that `float`: it does more than filter
+/// ([`Filters`]).
+pub(super) fn check_floats_of_filters(
+    v: &mut Validator,
+    program: &crate::ast::Program,
+    filters: &Filters<'_>,
+) {
     let declared = Rc::clone(&v.declared);
-    for (name, _, span) in filters {
-        // Each stream on the way then reads the end of the chain. One read
-        // twice is in a circle (E042).
-        let (mut from, mut chain) = (name, Vec::new());
-        while let Some(next) = reads.remove(from) {
-            chain.push(from);
-            from = next;
+    if declared.floats.is_empty() {
+        return;
+    }
+    for stmt in &program.statements {
+        let Stmt::StreamDecl { name, .. } = &stmt.node else {
+            continue;
+        };
+        if filters.get(name).is_none() {
+            continue;
         }
-        reads.extend(chain.into_iter().map(|stream| (stream, from)));
+        let from = filters.source(name);
         let not_held = declared.names(name).into_iter().find_map(|field| {
             let ty = declared.field(name, field)?;
             (!declared.floats.is_held(field, name, from)).then(|| format!("{field}: {ty}"))
@@ -1260,7 +1148,7 @@ pub(super) fn check_floats_of_filters(v: &mut Validator, program: &crate::ast::P
         if let Some(field) = not_held {
             v.emit_with_hint(
                 Severity::Error,
-                span,
+                stmt.span,
                 NOT_APPLIED,
                 format!(
                     "`{field}` of `event {name}` would not apply to the stream `{name}`, which \

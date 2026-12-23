@@ -2739,18 +2739,19 @@ fn a_closure_with_no_sequence_is_refused() {
     assert!(!has_code(&d, "E020"), "{d:?}");
 }
 
-/// E024 reads every input of the stream: a sequence's later steps, its
-/// `.not()` and a named pattern's steps too, where it read the source
-/// alone. In the stream's own sequence (its first step, a later one, a
-/// `.not()`), a stream that only filters an event type, declared above, is
-/// read at that type, and the lateness applies (the review of #333, B1),
-/// with a `.partition_by()` that nothing after it reads (its recheck, N1).
+/// E024 reads every input of the stream: its source, the steps of its
+/// sequence or of the named pattern it reads, its `.not()`s. A step that
+/// names a stream which only filters reads the events of that stream's
+/// source, wherever the stream is declared: over an event type, the lateness
+/// applies.
 #[test]
 fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
     let filters = "stream W = A\n    .where(x > 0)\n";
     let emits = "stream W = A\n    .where(x > 0)\n    .emit(x: x)\n";
     let twice = "stream W = A\n    .where(x > 0)\n    .where(x < 9)\n";
-    let over_a_stream = "stream V = A\n    .where(x > 0)\nstream W = V\n    .where(x < 9)\n";
+    let over_a_filter = "stream V = A\n    .where(x > 0)\nstream W = V\n    .where(x < 9)\n";
+    let over_results =
+        "stream V = A\n    .where(x > 0)\n    .emit(x: x)\nstream W = V\n    .where(x < 9)\n";
     let later = "stream S = B as b -> W as w\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n";
     let first = "stream S = W as w -> B as b\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: b.x)\n";
     let not = "stream S = B as b -> C as c\n    .not(W)\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: c.x)\n";
@@ -2761,12 +2762,13 @@ fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
         ("a later step that filters", format!("{filters}{later}"), false),
         ("a first step that filters", format!("{filters}{first}"), false),
         ("a .not() that filters", format!("{filters}{not}"), false),
-        ("a named pattern's step", format!("{filters}{pattern}"), true),
+        ("a named pattern's step", format!("{filters}{pattern}"), false),
+        ("a named pattern's step that emits", format!("{emits}{pattern}"), true),
         ("a plain stream", format!("{filters}{plain}"), true),
         ("a later step that emits", format!("{emits}{later}"), true),
         ("a first step that emits", format!("{emits}{first}"), true),
         ("a .not() that emits", format!("{emits}{not}"), true),
-        ("a step that filters twice", format!("{twice}{later}"), true),
+        ("a step that filters twice", format!("{twice}{later}"), false),
         (
             "a step whose stream filters in its source",
             format!("stream W = A where x > 0 as a\n{later}"),
@@ -2775,10 +2777,20 @@ fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
         (
             "a step whose stream filters in its source and a .where()",
             format!("stream W = A where x > 0 as a\n    .where(x < 9)\n{later}"),
-            true,
+            false,
         ),
-        ("a step over a stream", format!("{over_a_stream}{later}"), true),
-        ("a step declared below", format!("{later}{filters}"), true),
+        ("a step over a filter of a filter", format!("{over_a_filter}{later}"), false),
+        ("a step over a filter of results", format!("{over_results}{later}"), true),
+        ("a step declared below", format!("{later}{filters}"), false),
+        ("a step that emits, declared below", format!("{later}{emits}"), true),
+        (
+            "a step that filters and passes its events on",
+            format!(
+                "connector C = console()\nstream W = A\n    .print(x)\n    .where(x > 0)\n    \
+                 .log(level: \"debug\")\n    .alert(message: \"hot\")\n    .to(C)\n{later}"
+            ),
+            false,
+        ),
         // Settings compile to no operator of `W`, and a connector's stream
         // reads its event type.
         (
@@ -2820,13 +2832,17 @@ fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
             ),
             false,
         ),
-        // A `sequence()` step and a branch read what `W` emits: the late
-        // event was counted, and matched anyway.
         (
             "a sequence() step",
             format!("{filters}stream S = sequence(b: B, w: W)\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n"),
+            false,
+        ),
+        (
+            "a sequence() step that emits",
+            format!("{emits}stream S = sequence(b: B, w: W)\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n"),
             true,
         ),
+        // A branch of a merge reads the results of `W`, whatever it does.
         (
             "a merge branch",
             format!("{filters}stream S = merge(W, B)\n    .allowed_lateness(1s)\n    .emit(x: x)\n"),
@@ -3370,6 +3386,134 @@ fn an_undeclared_field_of_a_match_is_said_once() {
     }
 }
 
+/// sase-patterns.md, "Steps That Name Streams": a step reads a stream that
+/// only filters at its source. So what is said of the fields it reads, a field
+/// that its type does not declare (W034) and a partition key it lacks (W035),
+/// is what is said of the filter written in the step, in the same words but
+/// for the name of the step.
+#[test]
+fn the_fields_of_a_step_are_those_of_the_source_of_its_filter() {
+    let types = "event Login:\n    user: str\n    ok: bool\n\n\
+                 event Reset:\n    account: str\n    done: bool\n\n";
+    let filters = [
+        "stream Failed = Login\n    .where(ok == false)\n",
+        "stream Failed = Login as l\n    .where(l.ok == false)\n    .log(level: \"debug\")\n",
+        "stream All = Login\nstream Failed = All\n    .where(ok == false)\n",
+    ];
+    let inline = |operators: &str| {
+        format!("stream S = {{failed}} as f\n    -> Reset as r\n    .within(5m)\n{operators}")
+    };
+    let named = |key: &str| {
+        format!(
+            "pattern P = {{failed}} as f -> Reset where l.ok == f.ok as r within 5m{key}\n\
+             stream S = P\n    .emit(user: f.user)\n"
+        )
+    };
+    let read = [
+        inline("    .emit(user: f.usr)\n"),
+        inline("    .emit(user: f_usr)\n"),
+        inline("    .where(f.usr == r.account)\n    .emit(user: f.user)\n"),
+        inline("    .partition_by(account)\n    .emit(user: f.user)\n"),
+        inline("    .partition_by(user)\n    .emit(user: f.usr)\n"),
+        "stream S = sequence(r: Reset, f: {failed})\n    .within(5m)\n    .emit(user: f.usr)\n"
+            .to_string(),
+        "stream S = Reset as r\n    -> {failed}{and}l.x == r.account as f\n    .within(5m)\n    \
+         .emit(user: f.user)\n"
+            .to_string(),
+        named(""),
+        named(" partition by account"),
+    ];
+    for rule in read {
+        let and = |inline| if inline { " and " } else { " where " };
+        let of = |failed, inline| {
+            rule.replace("{failed}", failed)
+                .replace("{and}", and(inline))
+        };
+        let said = |vpl: String| {
+            let said = validate_vpl(&format!("{types}{vpl}")).into_iter();
+            // What nothing reads is a stream of its own (W004).
+            let said = said.filter(|(_, code, _)| *code != Some("W004"));
+            let said = said
+                .map(|(_, code, message)| (code, message.replace("step 'Failed'", "step 'Login'")));
+            said.collect::<Vec<_>>()
+        };
+        let in_the_step = said(of("Login where ok == false", true));
+        assert!(!in_the_step.is_empty(), "{rule}");
+        for filter in filters {
+            let rule = of("Failed", false);
+            assert_eq!(
+                said(format!("{filter}{rule}")),
+                in_the_step,
+                "{filter}{rule}"
+            );
+            assert_eq!(
+                said(format!("{rule}{filter}")),
+                in_the_step,
+                "{rule}{filter}"
+            );
+        }
+    }
+}
+
+/// The type of the event that a step takes is that of its source: a comparison
+/// with another, the name of the stream that only filters it first, is never
+/// true, and is warned about (W065). Not with a type it can have, nor where a
+/// stream makes the event, or a field may have the name `event_type`.
+#[test]
+fn a_type_that_the_event_of_a_step_never_has_is_said() {
+    let types = "event A:\n    v: int\n\nevent B:\n    v: int\n\nevent C:\n    event_type: str\n\n";
+    let streams = "stream Big = B\n    .where(v > 4)\nstream Made = B\n    .select(v)\n";
+    let said = |types: &str, rule: &str| {
+        let vpl = format!("{types}{rule}{streams}");
+        let found = validate_vpl(&vpl).into_iter();
+        let said = found.filter(|(_, code, _)| *code == Some("W065"));
+        let said: Vec<String> = said.map(|(_, _, message)| message).collect();
+        assert!(said.len() < 2, "{vpl}{said:?}");
+        said.into_iter().next()
+    };
+    let after = |condition: &str| {
+        format!(
+            "stream S = A as a\n    -> Big as p\n    -> Made as m\n    -> C as c\n    .within(1h)\n    \
+             .where({condition})\n    .emit(v: p.v)\n"
+        )
+    };
+    let of_b = "`p.event_type` is never \"Big\": the step takes events of type \"B\"";
+    for (condition, wanted) in [
+        ("p.event_type == \"Big\"", Some(of_b)),
+        ("p.v > 5 and not (\"Big\" != p.event_type)", Some(of_b)),
+        ("p.event_type == \"B\"", None),
+        ("p.event_type == \"b\"", Some(&*of_b.replace("Big", "b"))),
+        ("m.event_type == \"Big\"", None),
+        ("c.event_type == \"Big2\"", None),
+        ("p.v == a.v", None),
+    ] {
+        let rule = after(condition);
+        assert_eq!(said(types, &rule).as_deref(), wanted, "{rule}");
+    }
+    // An event that nothing declares may carry a field `event_type`, but none
+    // is told from the others by the name of a stream that only filters.
+    assert_eq!(
+        said("", &after("p.event_type == \"Big\"")).as_deref(),
+        Some(of_b)
+    );
+    assert_eq!(said("", &after("p.event_type == \"b\"")), None);
+    // The event at hand, in the condition of its step.
+    for rule in [
+        "stream S = A as a\n    -> Big where event_type == \"Big\" as p\n    .within(1h)\n    \
+         .emit(v: p.v)\n",
+        "pattern P = A as a -> Big where event_type == \"Big\" as p within 1h\n\
+         stream S = P\n    .emit(v: p.v)\n",
+        "pattern P = A as a -> Big as p -> A where p.event_type == \"Big\" as b within 1h\n\
+         stream S = P\n    .emit(v: p.v)\n",
+    ] {
+        let said = said(types, rule).unwrap_or_else(|| panic!("nothing said: {rule}"));
+        assert!(
+            said.ends_with("the step takes events of type \"B\""),
+            "{said}"
+        );
+    }
+}
+
 /// `x == null`, `null == x` and `x != null` are refused (E064): for an
 /// event that does not carry `x` they have no value, and a `.where()`
 /// drops it. `is null` holds for it. A source of a join has no value on its
@@ -3909,6 +4053,27 @@ fn e045_names_the_bound_that_applies() {
                 "{e045:?}\n{vpl}"
             );
         }
+    }
+}
+
+/// Under `.strict()`, a closure refuses an event of another type. Through a
+/// stream that only filters, the type of the closure is that of the stream's
+/// source: E045 says that the pattern reads no other, and which it is.
+#[test]
+fn e045_names_the_type_that_a_closure_reads_through_a_filter() {
+    let rule = "pattern P = B as a -> all F as b\nstream S = P\n    .strict()\n    .emit(x: a.x)\n";
+    let filters = "stream E = B\nstream F = E\n";
+    for vpl in [format!("{filters}{rule}"), format!("{rule}{filters}")] {
+        let found = validate_vpl(&vpl).into_iter();
+        let e045: Vec<_> = found.filter(|(_, code, _)| *code == Some("E045")).collect();
+        let [(_, _, message)] = &e045[..] else {
+            panic!("{e045:?}\n{vpl}");
+        };
+        assert!(message.contains("`all F`"), "{message}");
+        assert!(
+            message.contains("the pattern reads no type but `B`"),
+            "{message}"
+        );
     }
 }
 

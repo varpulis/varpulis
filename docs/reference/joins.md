@@ -652,8 +652,8 @@ for the results due before it
 ([What a stream reads first](windows-aggregations.md#what-a-stream-reads-first)).
 So no result comes late for it behind an event, or behind a result of the
 other stream. The events of a session window without an `.aggregate()`, and
-an input event that comes behind the others, are read as they come, and
-judged by the join's clocks as above.
+an input event that comes behind what the join has read, are read as they
+come, and judged by the join's clocks as above.
 
 ### Snapshots
 
