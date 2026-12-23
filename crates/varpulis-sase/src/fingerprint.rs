@@ -292,7 +292,7 @@ fn keys_read_first(state: &State) -> Vec<GroupKey> {
     collect_conjuncts(condition, &mut parts);
     parts
         .into_iter()
-        .filter(|part| part.as_inherited().is_none())
+        .filter(|part| !matches!(part, Predicate::LetThrough(_)))
         .map_while(|part| {
             let Predicate::CompareRef {
                 field,
@@ -531,13 +531,8 @@ mod tests {
         let k = || cref("k", CompareOp::Eq, "s", "k");
         assert_eq!(keys(and(key(), and(k(), other()))), Some(2));
         assert_eq!(keys(and(key(), and(other(), k()))), Some(1));
-        // The `.where()` of the stream the step names reads the event alone.
-        let stream = Predicate::inherited(Predicate::Compare {
-            field: "ok".into(),
-            op: CompareOp::Eq,
-            value: Value::Int(1),
-        });
-        assert_eq!(keys(and(stream, key())), Some(1));
+        // What the stream the step names answers is read once for the event.
+        assert_eq!(keys(and(Predicate::LetThrough(0), key())), Some(1));
         // Equalities that make no group: with an alias of no earlier step,
         // and between two times.
         assert_eq!(keys(cref("g", CompareOp::Eq, "nobody", "g")), Some(0));

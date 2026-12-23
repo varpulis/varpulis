@@ -511,17 +511,16 @@ fn e017_and_the_engine_follow_a_relay_and_an_emit_as() {
 
 /// Streams the steps of [`strict_programs`] name, declared above the
 /// reader: one that does nothing but read `Visits`, and one that filters
-/// it. The engine reads a step that names one as a step of `Visits`, with
-/// the stream's filter. `Visits` is [`COUNTED`], which E017 lets any stream
+/// it. The engine reads a step that names one as a step of `Visits`, through
+/// the stream's condition. `Visits` is [`COUNTED`], which E017 lets any stream
 /// read: a stream that reads only `Click` closes on the clock as it may.
 const NAMED: &str = "stream Copy = Visits\nstream Hot = Visits\n    .where(x > 0)\n";
 
-/// A stream declared below the reader, which the engine reads by what it
-/// emits.
-const BELOW: &str = "stream Later = Visits\n";
+/// The same, declared below the reader, the second through the first.
+const BELOW: &str = "stream Later = Visits\nstream Last = Later\n    .where(x > 0)\n    .log()\n";
 
 /// The names a step of [`strict_programs`] reads.
-const NAMES: [&str; 5] = ["Visits", "Click", "Copy", "Hot", "Later"];
+const NAMES: [&str; 6] = ["Visits", "Click", "Copy", "Hot", "Later", "Last"];
 
 /// The selection modes, none included.
 const SELECTIONS: [&str; 3] = ["", "\n    .strict()", "\n    .stnm()"];
@@ -570,7 +569,7 @@ fn strict_programs() -> Vec<String> {
     }
     let mut shapes = Vec::new();
     for other in ["Visits", "Click"] {
-        for name in ["Visits", "Click", "Copy"] {
+        for name in NAMES {
             shapes.push(format!("{other} as a -> all {name} as b"));
         }
         shapes.push(format!("({other} as c and Visits as v) -> all Visits as b"));

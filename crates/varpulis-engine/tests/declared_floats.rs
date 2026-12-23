@@ -880,6 +880,41 @@ fn a_stream_that_only_filters_adds_no_float() {
     }
 }
 
+/// A stream with a second condition, or an operator that passes the events on,
+/// makes its results with the `float`s of its `event`. Where its source holds
+/// none of them, a step that names it reads those results, in each form and
+/// wherever it is declared; where its source holds them, the events of that
+/// source. The value is the same.
+#[test]
+fn a_step_has_the_floats_of_the_stream_it_names() {
+    let events = [event("U {\"n\": 0}", 0), event("T {\"n\": 5}", 1)];
+    let emit = "    .emit(half: a.n / 2, of: a.event_type)\n";
+    for (held, of) in [("int", "Low"), ("float", "T")] {
+        let declared =
+            format!("event Low:\n    n: float\nevent T:\n    n: {held}\nevent U:\n    n: int\n");
+        for more in [
+            ".where(n > 1)",
+            ".print(n)",
+            ".log(message: \"low\")",
+            ".alert(message: \"low\")",
+        ] {
+            let low = format!("stream Low = T\n    .where(n < 10)\n    {more}\n");
+            for rule in [
+                "stream S = U\n    -> Low as a\n",
+                "stream S = sequence(u: U, a: Low)\n",
+                "pattern P = U -> Low as a\nstream S = P\n",
+            ] {
+                for streams in [[&low, rule, emit], [rule, emit, &low]] {
+                    let program = declared.clone() + &streams.concat();
+                    let given = run(&program, &events, 0, false);
+                    let expected = [("S".to_string(), json!({"half": 2.5, "of": of}))];
+                    assert_eq!(given, expected, "{program}");
+                }
+            }
+        }
+    }
+}
+
 /// The `event` of a filter may write the type of a field another way than
 /// that of its source: with a `?`, or by an alias of it. A type inside another
 /// is written alike in both.

@@ -40,6 +40,19 @@ pub struct AndConfig {
     pub join_state: usize,
 }
 
+/// An event an AND holds until the siblings its operands read have matched.
+#[derive(Debug, Clone)]
+pub struct WaitingEvent {
+    /// The event.
+    pub event: SharedEvent,
+    /// The options that may take it, each by its branch and its place there:
+    /// those of its type whose `where` holds in the parts that read the event
+    /// alone, read as it came. Once its siblings have matched, an option is
+    /// judged on the rest of its `where`. Empty in a run from a snapshot that
+    /// does not hold them, until the engine resumes.
+    pub options: Vec<(usize, usize)>,
+}
+
 /// Runtime state tracking for AND pattern completion
 #[derive(Debug, Clone)]
 pub struct AndState {
@@ -52,7 +65,7 @@ pub struct AndState {
     /// arriving before any `A`. Each is judged when those siblings have
     /// matched. Bounded by the Kleene event cap; past it the oldest leaves
     /// and [`AndState::waiting_dropped`] counts it.
-    pub waiting: Vec<SharedEvent>,
+    pub waiting: Vec<WaitingEvent>,
     /// Events that left [`AndState::waiting`] at the cap, unjudged.
     pub waiting_dropped: u32,
     /// The waiting event that opened this run, when an AND at the start of
@@ -89,6 +102,18 @@ impl AndState {
     /// Check whether the branch at position `idx` has been completed.
     pub fn is_branch_completed(&self, idx: usize) -> bool {
         self.completed.get(idx).copied().unwrap_or(false)
+    }
+
+    /// Whether every sibling that `option` reads has matched.
+    pub(crate) fn siblings_matched(&self, option: &AndOption) -> bool {
+        let mut siblings = option.sibling_refs.iter();
+        siblings.all(|&sibling| self.is_branch_completed(sibling))
+    }
+
+    /// Whether `event` is the waiting event that opened the run.
+    pub(crate) fn is_anchor(&self, event: &SharedEvent) -> bool {
+        let anchor = self.anchor.as_ref();
+        anchor.is_some_and(|anchor| Arc::ptr_eq(anchor, event))
     }
 
     /// Mark branch `idx` as completed with the given event.

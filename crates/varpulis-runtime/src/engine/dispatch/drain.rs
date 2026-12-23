@@ -467,6 +467,7 @@ impl Engine {
             ..step_times!(self)
         };
         let routed = output_routed(&self.router, stream);
+        self.through.at_hand(&event);
         let result = Self::read_event(
             stream,
             event,
