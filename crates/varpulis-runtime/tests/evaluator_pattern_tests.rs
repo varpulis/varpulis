@@ -416,7 +416,7 @@ mod pattern_expr_tests {
 
     #[test]
     fn literal_str() {
-        let expr = Expr::Str("hello".to_string());
+        let expr = Expr::Str("hello".into());
         assert_eq!(
             eval_p(&expr, &FxHashMap::default()),
             Some(Value::Str("hello".into()))
@@ -1030,7 +1030,7 @@ mod pattern_expr_tests {
         let expr = Expr::Binary {
             op: BinOp::Eq,
             left: Box::new(Expr::Ident("status".to_string())),
-            right: Box::new(Expr::Str("active".to_string())),
+            right: Box::new(Expr::Str("active".into())),
         };
         assert_eq!(eval_p(&expr, &vars), Some(Value::Bool(true)));
     }
@@ -1452,8 +1452,8 @@ mod expr_with_functions_tests {
         let bindings = empty_bindings();
         let expr = Expr::Binary {
             op: BinOp::Add,
-            left: Box::new(Expr::Str("hello".to_string())),
-            right: Box::new(Expr::Str(" world".to_string())),
+            left: Box::new(Expr::Str("hello".into())),
+            right: Box::new(Expr::Str(" world".into())),
         };
         let r = eval_expr_with_functions(&expr, &event, &ctx, &functions, &bindings);
         assert_eq!(r, Some(Value::Str("hello world".into())));
@@ -1567,7 +1567,7 @@ mod expr_with_functions_tests {
         let bindings = empty_bindings();
         let expr = Expr::Call {
             func: Box::new(Expr::Ident("len".to_string())),
-            args: vec![Arg::Positional(Expr::Str("hello".to_string()))],
+            args: vec![Arg::Positional(Expr::Str("hello".into()))],
         };
         let r = eval_expr_with_functions(&expr, &event, &ctx, &functions, &bindings);
         assert_eq!(r, Some(Value::Int(5)));

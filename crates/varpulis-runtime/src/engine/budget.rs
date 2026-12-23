@@ -244,12 +244,13 @@ impl Meter {
     }
 }
 
-/// The steps an outermost evaluation started with, and whether its steps,
-/// and its bytes, were what the input event had left rather than its own
-/// budget.
+/// The steps an outermost evaluation started with, and its bytes, less those
+/// that the events it emitted took of the input event's; and whether they
+/// were what the input event had left rather than its own budget.
 #[derive(Clone, Copy)]
 struct Start {
     steps: u64,
+    bytes: u64,
     steps_by_input: bool,
     bytes_by_input: bool,
     /// Which evaluation of the thread it is.
@@ -264,12 +265,15 @@ thread_local! {
     static STEPS: Cell<u64> = const { Cell::new(EvalBudget::DEFAULT.steps) };
     /// Bytes left to the evaluation under way.
     static BYTES: Cell<u64> = const { Cell::new(EvalBudget::DEFAULT.bytes) };
+    /// Whether the evaluation under way built a list or a map.
+    static LISTED: Cell<bool> = const { Cell::new(false) };
     /// Why the evaluation under way was cut, the first reason only.
     static REASON: Cell<Option<Cut>> = const { Cell::new(None) };
     /// What the evaluation under way started with.
     static START: Cell<Start> = const {
         Cell::new(Start {
             steps: EvalBudget::DEFAULT.steps,
+            bytes: EvalBudget::DEFAULT.bytes,
             steps_by_input: false,
             bytes_by_input: false,
             number: 0,
@@ -432,12 +436,14 @@ pub(super) fn refill() {
     let input = INPUT.with(Cell::get);
     let start = Start {
         steps: budget.steps.min(input.steps),
+        bytes: budget.bytes.min(input.bytes),
         steps_by_input: input.steps < budget.steps,
         bytes_by_input: input.bytes < budget.bytes,
         number: evaluation() + 1,
     };
     STEPS.with(|s| s.set(start.steps));
-    BYTES.with(|b| b.set(budget.bytes.min(input.bytes)));
+    BYTES.with(|b| b.set(start.bytes));
+    LISTED.with(|l| l.set(false));
     START.with(|s| s.set(start));
     REASON.with(|r| r.set(None));
 }
@@ -500,53 +506,55 @@ pub(super) fn take_bytes(n: u64) -> bool {
     })
 }
 
+/// The evaluation under way builds a list or a map.
+#[inline]
+pub(super) fn build_a_list() {
+    LISTED.with(|l| l.set(true));
+}
+
+/// Whether the evaluation under way built a list or a map.
+#[inline]
+pub(super) fn built_a_list() -> bool {
+    LISTED.with(Cell::get)
+}
+
+/// The bytes the evaluation under way took for what it built, beside those
+/// that the events it emitted hold.
+#[inline]
+pub(super) fn built() -> u64 {
+    let start = START.with(Cell::get).bytes;
+    start.saturating_sub(BYTES.with(Cell::get))
+}
+
+/// Take from the input event's bytes `n` of those [`built`], which an event
+/// the evaluation emits holds. The input event has them: an evaluation
+/// starts with no more bytes than it has left, and each byte counted here is
+/// one it took of them.
+#[inline]
+pub(super) fn hold_built(n: u64) {
+    START.with(|s| {
+        let mut start = s.get();
+        start.bytes = start.bytes.saturating_sub(n);
+        s.set(start);
+    });
+    INPUT.with(|i| {
+        let mut input = i.get();
+        input.bytes = input.bytes.saturating_sub(n);
+        i.set(input);
+    });
+}
+
 /// Take `n` bytes for an event the evaluation emits, from its own bytes and
 /// from the input event's, or none and `false` when fewer are left. The
 /// evaluation never has more bytes than the input event, so one check
 /// does for both.
 #[inline]
 pub(super) fn take_kept(n: u64) -> bool {
-    if !take_bytes(n) {
-        return false;
+    let taken = take_bytes(n);
+    if taken {
+        hold_built(n);
     }
-    INPUT.with(|i| {
-        let mut input = i.get();
-        input.bytes = input.bytes.saturating_sub(n);
-        i.set(input);
-    });
-    true
-}
-
-/// Take `n` bytes from the input event's alone, for the values of an event
-/// the evaluation emits, which it paid for as it built them; or none and
-/// `false` when fewer are left. The evaluation then has no more bytes than
-/// the input event has left, so that one check still does for both in
-/// [`take_kept`].
-#[inline]
-pub(super) fn take_held(n: u64) -> bool {
-    let left = INPUT.with(|i| {
-        let mut input = i.get();
-        if n > input.bytes {
-            return None;
-        }
-        input.bytes -= n;
-        i.set(input);
-        Some(input.bytes)
-    });
-    let Some(left) = left else {
-        return false;
-    };
-    BYTES.with(|b| {
-        if b.get() > left {
-            b.set(left);
-            START.with(|s| {
-                let mut start = s.get();
-                start.bytes_by_input = true;
-                s.set(start);
-            });
-        }
-    });
-    true
+    taken
 }
 
 /// The bytes the input event handled on this thread has left.
@@ -556,7 +564,7 @@ pub(crate) fn input_bytes() -> u64 {
 }
 
 /// Give back to the input event `n` bytes taken for events which are not
-/// emitted after all: by [`keep`], or by [`take_kept`] and [`take_held`]
+/// emitted after all: by [`keep`], or by [`take_kept`] and [`hold_built`]
 /// in an evaluation that was cut.
 #[cold]
 pub(crate) fn give_back(n: u64) {
@@ -854,34 +862,43 @@ mod tests {
     }
 
     #[test]
-    fn the_values_an_evaluation_holds_come_off_the_input_events_bytes_alone() {
+    fn what_an_evaluation_built_and_an_event_holds_comes_off_the_input_events_bytes() {
         let _budget = enter(EvalBudget::new(10, 100));
-        let mut meter = Meter::full(EvalBudget::new(10, 1000));
+        let mut meter = Meter::full(EvalBudget::new(10, 130));
         {
             let _input = Lent::new(&mut meter);
             refill();
-            // 60 bytes built, then held: the evaluation has 40 left, the
-            // input event 940.
+            assert!(!built_a_list());
+            // 60 bytes built, 50 of them held: the evaluation has 40 left,
+            // the input event 80.
             assert!(take_bytes(60));
-            assert!(take_held(60));
-            assert!(!take_held(941));
-            assert!(take_bytes(40));
-            assert!(!take_bytes(1));
-            settle();
-            // Held past what it built, the evaluation keeps no more than
-            // the input event has left: 10 built, 900 held, 40 left.
-            refill();
+            assert_eq!(built(), 60);
+            hold_built(50);
+            assert_eq!(built(), 10);
+            // An event it emits is no value it built.
+            assert!(take_kept(30));
+            assert_eq!((built(), input_bytes()), (10, 50));
             assert!(take_bytes(10));
-            assert!(take_held(900));
-            assert!(!take_bytes(41));
+            assert!(!take_bytes(1));
+            hold_built(built());
+            build_a_list();
+            assert!(built_a_list());
+            settle();
+            // The next one has what the input event has left.
+            refill();
+            assert!(!built_a_list());
+            assert_eq!(built(), 0);
+            assert!(take_bytes(30));
+            assert!(!take_bytes(1));
             exhaust(Cut::Bytes);
             assert!(reason_text().unwrap().contains("input event's budget"));
             settle();
         }
-        assert_eq!(meter.bytes, 40);
+        assert_eq!(meter.bytes, 30);
         // Without an input event, nothing bounds it.
         refill();
-        assert!(take_held(u64::MAX / 2));
+        assert!(take_bytes(100));
+        hold_built(100);
     }
 
     #[test]

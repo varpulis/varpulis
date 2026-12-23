@@ -1,5 +1,7 @@
 //! Abstract Syntax Tree for VPL
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::span::{Span, Spanned};
@@ -1040,7 +1042,7 @@ pub enum Expr {
     /// Floating-point literal.
     Float(f64),
     /// String literal.
-    Str(String),
+    Str(Arc<str>),
     /// Duration literal in nanoseconds.
     Duration(u64),
     /// Timestamp literal in nanoseconds since epoch.
@@ -1765,7 +1767,7 @@ impl ConfigValue {
             Self::Int(n) => Expr::Int(*n),
             Self::Float(f) => Expr::Float(*f),
             Self::Duration(ns) => Expr::Duration(*ns),
-            Self::Str(_) | Self::Ident(_) | Self::Concat(_) => Expr::Str(self.to_text()),
+            Self::Str(_) | Self::Ident(_) | Self::Concat(_) => Expr::Str(self.to_text().into()),
             Self::Array(items) => Expr::Array(items.iter().map(Self::to_expr).collect()),
             Self::Map(entries) => Expr::Map(
                 entries
@@ -1804,7 +1806,7 @@ mod tests {
                             left: Box::new(ident("x")),
                             right: Box::new(Expr::Index {
                                 expr: Box::new(ident("m")),
-                                index: Box::new(Expr::Str("s".to_string())),
+                                index: Box::new(Expr::Str("s".into())),
                             }),
                         }),
                     },

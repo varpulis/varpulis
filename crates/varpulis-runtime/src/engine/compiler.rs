@@ -45,7 +45,7 @@ fn compile_agg_expr_in(
             let value = match expr {
                 Expr::Int(n) => varpulis_core::Value::Int(*n),
                 Expr::Float(f) => varpulis_core::Value::Float(*f),
-                Expr::Str(s) => varpulis_core::Value::str(s.as_str()),
+                Expr::Str(s) => s.clone().into(),
                 Expr::Bool(b) => varpulis_core::Value::Bool(*b),
                 _ => varpulis_core::Value::Null,
             };
@@ -975,7 +975,7 @@ fn expr_to_value(expr: &varpulis_core::ast::Expr) -> Option<varpulis_core::Value
     match expr {
         Expr::Int(n) => Some(Value::Int(*n)),
         Expr::Float(f) => Some(Value::Float(*f)),
-        Expr::Str(s) => Some(Value::Str(s.clone().into())),
+        Expr::Str(s) => Some(s.clone().into()),
         Expr::Bool(b) => Some(Value::Bool(*b)),
         _ => None,
     }

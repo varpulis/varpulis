@@ -284,7 +284,7 @@ fn test_const_decl_string() {
     match stmt {
         Stmt::ConstDecl { name, value, .. } => {
             assert_eq!(name, "NAME");
-            assert_eq!(value, Expr::Str("hello".to_string()));
+            assert_eq!(value, Expr::Str("hello".into()));
         }
         other => panic!("Expected ConstDecl, got {other:?}"),
     }

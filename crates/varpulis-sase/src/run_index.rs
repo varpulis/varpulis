@@ -363,7 +363,7 @@ impl Ord for OrdF64 {
 #[derive(Debug, Clone)]
 enum OrdKey {
     Num(OrdF64),
-    Text(Box<str>),
+    Text(Arc<str>),
 }
 
 /// What a run is filed under, computed from the run before it moves.
@@ -388,9 +388,9 @@ enum RangeKey {
     /// A numeric interval `[lo, hi]`.
     NumInterval { lo: OrdF64 },
     /// A one-sided string bound.
-    Text(Box<str>),
+    Text(Arc<str>),
     /// A string interval `[lo, hi]`.
-    TextInterval { lo: Box<str> },
+    TextInterval { lo: Arc<str> },
 }
 
 /// The runs of one state that share an equality key with an ordered
@@ -404,9 +404,9 @@ struct BucketBody {
     /// Numeric intervals.
     num_intervals: IntervalTree<OrdF64>,
     /// String bound, then slot.
-    text: BTreeSet<(Box<str>, Slot)>,
+    text: BTreeSet<(Arc<str>, Slot)>,
     /// String intervals.
-    text_intervals: IntervalTree<Box<str>>,
+    text_intervals: IntervalTree<Arc<str>>,
 }
 
 impl BucketBody {
@@ -1291,7 +1291,7 @@ fn bucket_body(buckets: &mut FxHashMap<u64, Bucket>, eq_hash: u64) -> &mut Bucke
 #[derive(Debug)]
 enum Hi {
     Num(OrdF64),
-    Text(Box<str>),
+    Text(Arc<str>),
 }
 
 /// Slots of the numeric entries of `body` that may hold `x`.
@@ -1307,12 +1307,12 @@ fn collect_num(body: &BucketBody, bounds: Bounds, x: OrdF64, out: &mut Vec<Slot>
 }
 
 /// Slots of the string entries of `body` that may hold `x`.
-fn collect_text(body: &BucketBody, bounds: Bounds, x: &str, out: &mut Vec<Slot>) {
-    let x: Box<str> = x.into();
+fn collect_text(body: &BucketBody, bounds: Bounds, x: &Arc<str>, out: &mut Vec<Slot>) {
+    let from = |slot| (x.clone(), slot);
     match bounds {
-        Bounds::Lower => out.extend(body.text.range(..=(x, Slot::MAX)).map(|(_, s)| *s)),
-        Bounds::Upper => out.extend(body.text.range((x, 0)..).map(|(_, s)| *s)),
-        Bounds::Both => body.text_intervals.stab(&x, out),
+        Bounds::Lower => out.extend(body.text.range(..=from(Slot::MAX)).map(|(_, s)| *s)),
+        Bounds::Upper => out.extend(body.text.range(from(0)..).map(|(_, s)| *s)),
+        Bounds::Both => body.text_intervals.stab(x, out),
     }
 }
 
