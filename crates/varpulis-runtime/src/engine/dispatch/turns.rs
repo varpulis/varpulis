@@ -280,10 +280,15 @@ struct Given {
     /// gave the item a stream read to give it.
     input: InputId,
     /// The time that what the stream makes of it has at the soonest, where
-    /// that depends on its type ([`Reader::lift`]), and which of the stream's
-    /// close times it holds back ([`Reader::holds`]).
-    makes: Option<(DateTime<Utc>, usize)>,
+    /// that depends on its type ([`Reader::lift`]).
+    makes: Option<DateTime<Utc>>,
+    /// Which of the stream's close times that holds back ([`Reader::holds`]).
+    holds: u8,
 }
+
+/// An inbox moves its items as it puts them in order, and up to this size a
+/// move is a few instructions, not a call.
+const _: () = assert!(size_of::<Given>() <= 128);
 
 impl Given {
     fn at(&self) -> DateTime<Utc> {
@@ -324,9 +329,7 @@ impl Inbox {
     /// Put `given` in its place among the items: the last, for an input event
     /// that does not lag.
     fn put(&mut self, given: Given) {
-        if let Some((makes, holds)) = given.makes {
-            *self.makes[holds].entry(makes).or_default() += 1;
-        }
+        note(&mut self.makes, &given);
         let last = self.items.back();
         if last.is_none_or(|last| last.order(&given).is_lt()) {
             self.items.push_back(given);
@@ -340,8 +343,8 @@ impl Inbox {
     /// Put what was given since the last turn in its place.
     fn sort(&mut self) {
         if self.given.len() > 1 + self.items.len() / 8 {
-            for (makes, holds) in self.given.iter().filter_map(|given| given.makes) {
-                *self.makes[holds].entry(makes).or_default() += 1;
+            for given in &self.given {
+                note(&mut self.makes, given);
             }
             self.items.extend(self.given.drain(..));
             self.items.make_contiguous().sort_by(Given::order);
@@ -354,8 +357,8 @@ impl Inbox {
 
     fn take_next(&mut self) -> Option<Given> {
         let given = self.items.pop_front()?;
-        let makes = given.makes;
-        let makes = makes.map(|(makes, holds)| self.makes[holds].entry(makes));
+        let of_its_side = &mut self.makes[usize::from(given.holds)];
+        let makes = given.makes.map(|makes| of_its_side.entry(makes));
         if let Some(Entry::Occupied(mut of_its_time)) = makes {
             *of_its_time.get_mut() -= 1;
             if *of_its_time.get() == 0 {
@@ -374,6 +377,13 @@ impl Inbox {
     /// `holds` ([`Given::makes`]).
     fn makes_from(&self, holds: usize) -> Option<DateTime<Utc>> {
         self.makes[holds].keys().next().copied()
+    }
+}
+
+/// Count in `makes` ([`Inbox::makes`]) what the stream makes of `given`.
+fn note(makes: &mut [BTreeMap<DateTime<Utc>, usize>; 2], given: &Given) {
+    if let Some(at) = given.makes {
+        *makes[usize::from(given.holds)].entry(at).or_default() += 1;
     }
 }
 
@@ -488,7 +498,7 @@ struct Reader {
     lift: Option<Duration>,
     /// Which close time of the stream it holds back: that of its waits, but in
     /// a full join ([`held_back`]).
-    holds: usize,
+    holds: u8,
 }
 
 impl Reader {
@@ -500,7 +510,8 @@ impl Reader {
             turn,
             reader: self.place,
             input,
-            makes: self.lift.map(makes).map(|makes| (makes, self.holds)),
+            makes: self.lift.map(makes),
+            holds: self.holds,
         }
     }
 }
@@ -976,8 +987,8 @@ fn owed(
         });
     let wait = match &stream.sase_engine {
         Some(sase) if closer.pattern_clock.is_some() => sase.earliest_wait(),
-        Some(_) => None,
-        None => super::earliest_deadline(stream),
+        None if closer.unmatched.is_some() => super::earliest_deadline(stream),
+        _ => None,
     };
     let wait = wait.map(|deadline| (deadline, deadline));
     window.into_iter().chain(wait).min()
@@ -1027,7 +1038,7 @@ fn held_back(above: &StreamDefinition, stream: &StreamDefinition) -> [bool; 2] {
     if super::outer_join(stream).is_some() {
         let mut held = [false; 2];
         for holds in carries.filter_map(|ty| matches_alone(stream, ty)) {
-            held[holds] = true;
+            held[usize::from(holds)] = true;
         }
         return held;
     }
@@ -1042,13 +1053,13 @@ fn held_back(above: &StreamDefinition, stream: &StreamDefinition) -> [bool; 2] {
 /// type `ty` can match and that would come out alone without it: 1 for those
 /// of the first side it keeps, 0 for those of the other
 /// ([`super::JoinClocks::times`]).
-fn matches_alone(stream: &StreamDefinition, ty: &str) -> Option<usize> {
+fn matches_alone(stream: &StreamDefinition, ty: &str) -> Option<u8> {
     let join = super::outer_join(stream)?;
     let source = stream.join_source(ty);
     let from = join.sources().iter().position(|name| name == source)?;
     let side = 1 - from;
     join.keeps(side)
-        .then(|| usize::from(side == 0 || !join.keeps(0)))
+        .then(|| u8::from(side == 0 || !join.keeps(0)))
 }
 
 /// The seats below those of `first`, and these, upstream first: `readers`
