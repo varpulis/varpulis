@@ -1893,6 +1893,13 @@ fn e052_is_said_of_each_call_and_of_literals_alone() {
         .collect();
     assert_eq!(places, ["2:5", "3:5"]);
 
+    // Two calls in one expression: two mistakes, or one twice.
+    for (second, said) in [("[a", 2), ("(a", 1)] {
+        let calls = format!("regex_match(s, '(a') or s.regex_match('{second}')");
+        let src = format!("stream S = T\n    .where({calls})\n    .emit(v: 1)\n");
+        assert_eq!(bad_patterns(&src).len(), said, "{second}");
+    }
+
     // A constant is its literal.
     let src = "const P = '(a'\n\nstream S = T\n    .where(regex_match(s, P))\n    .emit(v: 1)\n";
     assert_eq!(bad_patterns(src)[0].0, "4:5");
@@ -1901,6 +1908,39 @@ fn e052_is_said_of_each_call_and_of_literals_alone() {
     let src = "fn f(s: str) -> bool:\n    fn g(t: str) -> bool:\n        return regex_match(t, '(a')\n    \
                return true\n\nstream S = T\n    .where(f(s))\n    .emit(v: 1)\n";
     assert_eq!(bad_patterns(src), []);
+}
+
+/// It comes where the program has it, among the errors of the other checks.
+#[test]
+fn e052_is_said_in_the_order_of_the_program() {
+    let src = "stream A = T\n    .where(nope(k))\n    .where(regex_match(s, '(?=a)'))\n    .emit(k: k)\n\n\
+               stream B = T\n    .where(regex_match(s, '(a'))\n    .where(nope(k))\n    .emit(k: k)\n";
+    let found = validate_vpl(src);
+    let codes: Vec<_> = found.iter().filter_map(|(_, code, _)| *code).collect();
+    assert_eq!(codes, ["E050", "E052", "E052", "E050"], "{found:?}");
+}
+
+/// Any text of a program may be the pattern of a call that takes it from a
+/// value; without such a call, none is.
+#[test]
+fn the_texts_of_a_program_are_read_for_a_call_that_takes_its_pattern_from_a_value() {
+    use varpulis_core::regexes::Literals;
+
+    let texts = |first: &str, second: &str| {
+        let src = format!(
+            "stream S = T\n    .where(regex_match(s, {first}))\n    \
+             .where(s.regex_match({second}))\n    .emit(v: 'c')\n"
+        );
+        let program = parse(&src).unwrap();
+        let texts = Literals::of(&program).texts;
+        texts
+            .iter()
+            .map(|text| text.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(texts("p", "q"), ["c"]);
+    assert_eq!(texts("'a'", "q"), ["a", "c"]);
+    assert_eq!(texts("'a'", "'b'"), [""; 0]);
 }
 
 #[test]
@@ -1915,13 +1955,13 @@ fn e052_a_pattern_past_a_limit_is_refused_with_the_limit() {
             .unwrap_or_default()
     };
     let nested = |levels| format!("{}a{}", "(".repeat(levels), ")".repeat(levels));
-    for pattern in ["a".repeat(64 << 10), nested(240), r"\w{100}".into()] {
+    for pattern in ["a".repeat(300_000), nested(240), r"\w{100}".into()] {
         assert_eq!(why(&pattern), "", "{} bytes", pattern.len());
     }
     for (pattern, limit) in [
         (
-            "a".repeat((64 << 10) + 1),
-            "it is 65537 bytes long, more than 65536",
+            "a".repeat(500_000),
+            "its compiled form takes more than 10485760 bytes",
         ),
         (
             nested(260),

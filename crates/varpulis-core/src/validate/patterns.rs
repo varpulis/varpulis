@@ -9,14 +9,14 @@ use rustc_hash::FxHashMap;
 
 use super::{Diagnostic, Severity, Validator};
 use crate::ast::Program;
-use crate::regexes::{Compiler, Refused, Written, MAX_PROGRAM_STEPS, MAX_WRITTEN_BYTES};
+use crate::regexes::{Compiler, Literals, Refused, MAX_PROGRAM_STEPS, MAX_WRITTEN_BYTES};
 use crate::span::Span;
 
 /// A pattern of the program that has no compiled form.
 const BAD_REGEX: &str = "E052";
 
 pub(super) fn check_program<'p>(v: &mut Validator, program: &'p Program) {
-    let written = Written::of(program);
+    let written = Literals::of(program);
     let compiler = Compiler::new(MAX_WRITTEN_BYTES);
     let mut left = MAX_PROGRAM_STEPS;
     // Each text once, however many calls take it.
@@ -32,14 +32,14 @@ pub(super) fn check_program<'p>(v: &mut Validator, program: &'p Program) {
                 v,
                 span,
                 format!("regex_match pattern does not compile: {why}"),
-                "the engine is Rust's regex crate: no look-around, no back-references",
+                "the syntax is that of Rust's regex crate: no look-around, no back-references",
             ),
             Some(Refused::Size(why)) => refuse(
                 v,
                 span,
                 format!("regex_match pattern does not compile: {why}"),
-                "a counted repetition multiplies what it repeats, and `\\w` holds hundreds of \
-                 ranges",
+                "cut it in several patterns, or count less: a counted repetition multiplies what \
+                 it repeats, and `\\w` holds hundreds of ranges",
             ),
             Some(Refused::Unpaid) => {
                 return refuse(
@@ -77,18 +77,23 @@ pub(super) fn check_program<'p>(v: &mut Validator, program: &'p Program) {
 }
 
 fn refuse(v: &mut Validator, span: Span, message: String, hint: &str) {
+    let found = &mut v.diagnostics;
     // The same call twice in one expression is one mistake.
-    let said = v.diagnostics.last().is_some_and(|last| {
-        last.code == Some(BAD_REGEX) && last.span == span && last.message == message
-    });
-    if !said {
-        v.diagnostics.push(Diagnostic {
+    let said = |d: &Diagnostic| d.code == Some(BAD_REGEX) && d.span == span && d.message == message;
+    if found.iter().any(said) {
+        return;
+    }
+    // Before those of the other checks that the program has further on.
+    let after = found.iter().position(|d| d.span.start > span.start);
+    found.insert(
+        after.unwrap_or(found.len()),
+        Diagnostic {
             severity: Severity::Error,
             span,
             message,
             code: Some(BAD_REGEX),
             hint: Some(hint.to_string()),
             related: Vec::new(),
-        });
-    }
+        },
+    );
 }

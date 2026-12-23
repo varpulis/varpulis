@@ -17,8 +17,9 @@
 //! - for each step, the first time this search takes it, the work of the
 //!   walk ([`POSITION`], and one for each NFA state and edge it looks at)
 //!   and what the table holds of it ([`KEEP`], and one for [`KEPT`] bytes);
-//! - [`SKIP`], and one for [`SKIPPED`] bytes, each time a prefilter says
-//!   where a match may start, whatever this processor finds it with.
+//! - [`SKIP`], and one for [`SKIPPED`] bytes and each [`LITERALS`] literals,
+//!   each time a prefilter says where a match may start, whatever this
+//!   processor finds it with.
 //!
 //! Where the table keeps no step, past [`OWN`] of those prices or beside a
 //! character that is not ASCII when a word boundary looks at it, the search
@@ -26,9 +27,16 @@
 //! table for what the table holds of the state it is in.
 //!
 //! A step the table has costs what finding it costs. So what a search pays,
-//! and where it runs out, depend on the pattern and the text alone: the
-//! first search and the thousandth, on any thread and any processor, after a
-//! restore.
+//! and where it runs out, depend on the pattern, on whether the program
+//! writes it, and on the text: the same for the first search and the
+//! thousandth, on any thread and any processor, after a restore.
+//!
+//! # What is found ahead
+//!
+//! The table of a pattern that the program writes is never empty: its first
+//! steps are taken once, before any search ([`Regex::fill`]), and cost none.
+//! They follow from the pattern alone, so what a search pays still does from
+//! the pattern and the text.
 //!
 //! # Where the patterns live
 //!
@@ -39,7 +47,7 @@
 
 use std::cell::Cell;
 use std::iter::once;
-use std::mem::{size_of, size_of_val, swap};
+use std::mem::{size_of, size_of_val, swap, take};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hashlink::LruCache;
@@ -53,7 +61,7 @@ use regex_syntax::hir::literal::{Extractor, Literal};
 use regex_syntax::hir::Hir;
 use rustc_hash::FxHashMap;
 use varpulis_core::ast::Program;
-use varpulis_core::regexes::{self, Compiler, Refused};
+use varpulis_core::regexes::{self, Compiler, Literals, Refused};
 
 use super::{budget, cut, Cut};
 
@@ -65,10 +73,15 @@ const POSITION: u64 = 8;
 const KEEP: u64 = 32;
 /// Bytes the table keeps for a step.
 const KEPT: usize = 16;
+/// Bytes of a state in the table's index, beside its NFA states, about.
+const INDEXED: usize = 48;
 /// Steps of a call of the prefilter.
 const SKIP: u64 = 4;
-/// Bytes the prefilter skips for a step.
+/// Bytes the prefilter skips for a step, when it looks for one literal or up
+/// to [`LITERALS`].
 const SKIPPED: usize = 16;
+/// How many literals cost a prefilter as much again.
+const LITERALS: usize = 8;
 /// Bytes of a pattern looked up for a step.
 const LOOKED_UP: usize = 16;
 
@@ -77,9 +90,14 @@ const LOOKED_UP: usize = 16;
 const OWN: u64 = 1 << 16;
 /// The most a table holds between two searches, in bytes.
 const TABLE_BYTES: usize = 64 << 10;
+/// The most it holds before any search, in bytes, about.
+const AHEAD_BYTES: usize = 8 << 10;
 /// The most a thread holds of patterns built from values, in bytes, beside
 /// those the evaluation under way has paid for.
 const BUILT_BYTES: usize = 4 << 20;
+/// The longest pattern built from values, in bytes: one that the program does
+/// not write.
+const BUILT_PATTERN: usize = 64 << 10;
 
 /// The steps ran out.
 #[derive(Debug, PartialEq, Eq)]
@@ -110,13 +128,11 @@ pub(super) fn is_match(text: &str, pattern: &str) -> Option<bool> {
 }
 
 fn look_up(text: &str, pattern: &str, left: &mut u64) -> Result<Option<bool>, Spent> {
-    if pattern.len() > regexes::MAX_PATTERN_BYTES {
-        return Ok(None);
-    }
     pay(left, (pattern.len() / LOOKED_UP) as u64)?;
     let written = WRITTEN.take();
     let found = match written.as_ref().and_then(|written| written.get(pattern)) {
         Some(form) => form.search(text, left),
+        None if pattern.len() > BUILT_PATTERN => Ok(None),
         None => {
             let mut built = BUILT.take().unwrap_or_default();
             let found = built.search(text, pattern, left);
@@ -170,15 +186,12 @@ impl Written {
     /// form.
     pub(in crate::engine) fn add(&mut self, program: &Program) -> Result<(), String> {
         let compiler = Compiler::new(regexes::MAX_WRITTEN_BYTES);
-        let written = regexes::Written::of(program);
+        let written = Literals::of(program);
         for (pattern, _) in written.patterns {
             let form = self.0.entry(pattern.into()).or_default();
-            if form.get().is_none_or(|form| form.regex.is_err()) {
-                let made = Form::new(&compiler, pattern);
-                if let Err(why) = &made.regex {
-                    return Err(format!("regex_match pattern does not compile: {why}"));
-                }
-                *form = OnceLock::from(Arc::new(made));
+            let form = form.get_or_init(|| Form::new(&compiler, pattern).into());
+            if let Err(why) = &form.regex {
+                return Err(format!("regex_match pattern does not compile: {why}"));
             }
         }
         for text in written.texts {
@@ -206,9 +219,11 @@ impl Form {
     fn new(compiler: &Compiler, pattern: &str) -> Self {
         // No evaluation pays for it.
         let mut left = u64::MAX;
+        let regex = Regex::new(compiler, pattern, true, &mut left);
+        let table = regex.as_ref().map(|regex| regex.ahead.clone());
         Self {
-            regex: Regex::new(compiler, pattern, true, &mut left),
-            table: Mutex::default(),
+            table: Mutex::new(table.unwrap_or_default()),
+            regex,
         }
     }
 
@@ -218,9 +233,9 @@ impl Form {
         };
         let found = match self.table.try_lock() {
             Ok(mut table) => regex.search(&mut table, text, left, OWN),
-            // Another search has it, or never gave it back: without its
-            // table a pattern gives and pays the same.
-            Err(_) => regex.search(&mut Table::default(), text, left, OWN),
+            // Another search has it, or never gave it back: with a table of
+            // its own a search gives and pays the same.
+            Err(_) => regex.search(&mut regex.ahead.clone(), text, left, OWN),
         };
         found.map(Some)
     }
@@ -279,14 +294,17 @@ impl Built {
             pay(left, kept.price)?;
             kept.paid_in = evaluation;
         }
-        let Some(regex) = &kept.regex else {
-            return Ok(None);
+        let found = match &kept.regex {
+            Some(regex) => {
+                self.bytes -= kept.table.bytes();
+                let found = regex.search(&mut kept.table, text, left, OWN);
+                self.bytes += kept.table.bytes();
+                found.map(Some)
+            }
+            None => Ok(None),
         };
-        self.bytes -= kept.table.bytes();
-        let found = regex.search(&mut kept.table, text, left, OWN);
-        self.bytes += kept.table.bytes();
         self.forget(evaluation);
-        found.map(Some)
+        found
     }
 
     /// Forgets the patterns used longest ago, as many as are too many, but
@@ -316,8 +334,8 @@ impl BuiltPattern {
 struct Regex {
     nfa: NFA,
     /// Says where a match may start, for a pattern whose start is easy to
-    /// find.
-    prefix: Option<Prefilter>,
+    /// find, and how many bytes it skips for a step.
+    prefix: Option<(Prefilter, usize)>,
     looks: LookSet,
     /// The state of a search that has read nothing.
     start: StateID,
@@ -328,15 +346,20 @@ struct Regex {
     classes: [u16; 257],
     /// How many classes there are.
     width: usize,
+    /// What its table holds before any search.
+    ahead: Table,
 }
 
 impl Regex {
+    /// Compiles `pattern`. One that the program writes gets what no
+    /// evaluation pays for: a prefilter, and the first steps of its table.
     fn new(
         compiler: &Compiler,
         pattern: &str,
-        prefix: bool,
+        written: bool,
         left: &mut u64,
     ) -> Result<Self, Refused> {
+        let before = *left;
         let (hir, nfa) = compiler.compile(pattern, left)?;
         let looks = nfa.look_set_any();
         let mut width = nfa.byte_classes().alphabet_len();
@@ -350,10 +373,10 @@ impl Regex {
             classes[0x80..0x100].fill(width as u16);
             width += 1;
         }
-        let prefix = (prefix && !nfa.is_always_start_anchored())
+        let prefix = (written && !nfa.is_always_start_anchored())
             .then(|| prefix_of(&hir))
             .flatten();
-        Ok(Self {
+        let mut regex = Self {
             prefix,
             looks,
             start: nfa.start_unanchored(),
@@ -361,7 +384,56 @@ impl Regex {
             classes,
             width,
             nfa,
-        })
+            ahead: Table::default(),
+        };
+        if written {
+            regex.ahead = regex.fill(before - *left);
+        }
+        Ok(regex)
+    }
+
+    /// The steps from the states nearest to the start, for the bytes of
+    /// ASCII and the end of the text, in a fixed order: as many as
+    /// [`AHEAD_BYTES`] hold and `most` steps pay for. A search finds them for
+    /// nothing.
+    fn fill(&self, most: u64) -> Table {
+        // A byte of each kind behind a state, and none behind the first.
+        const BEHIND: [u8; 5] = [0, b'\n', b'\r', b'a', b' '];
+        let (mut table, mut walk) = (Table::default(), Walk::default());
+        walk.fit(self.nfa.states().len());
+        for text in [&b""[..], b"\n", b"\r", b"a", b" "] {
+            self.start(&mut table, text, text.len());
+        }
+        let (mut row, mut spent) = (0, 0);
+        'full: while row < table.steps.len() {
+            let behind = table.states[row / self.width][0] as usize;
+            let at = usize::from(behind > 0);
+            // The last is the end of the text.
+            for byte in 0..=0x80 {
+                let text = [BEHIND[behind], byte];
+                let text = &text[1 - at..2 - usize::from(byte == 0x80)];
+                let slot = row + self.class(text, at);
+                if table.steps[slot].to != UNKNOWN {
+                    continue;
+                }
+                if spent >= most || table.held() > AHEAD_BYTES {
+                    break 'full;
+                }
+                let mut search = Search {
+                    regex: self,
+                    table: &mut table,
+                    walk: &mut walk,
+                    text,
+                    left: &mut 0,
+                    own: 0,
+                };
+                search.take(row, slot, at);
+                spent += u64::from(take(&mut table.steps[slot].price));
+            }
+            row += self.width;
+        }
+        table.steps.shrink_to_fit();
+        table
     }
 
     /// Whether the pattern matches somewhere in `text`. The search pays at
@@ -377,7 +449,7 @@ impl Regex {
         if text.len() < self.least {
             return Ok(false);
         }
-        table.begin();
+        table.search += 1;
         let mut walk = WALK.take().unwrap_or_default();
         walk.fit(self.nfa.states().len());
         let mut search = Search {
@@ -390,10 +462,21 @@ impl Regex {
         };
         let found = search.run(text);
         WALK.set(Some(walk));
-        if table.bytes() > TABLE_BYTES {
-            *table = Table::default();
+        if table.bytes() > TABLE_BYTES || table.search == u32::MAX {
+            *table = self.ahead.clone();
         }
         found
+    }
+
+    /// The row of the start state at `at`.
+    fn start(&self, table: &mut Table, text: &[u8], at: usize) -> usize {
+        let behind = self.behind(text, at);
+        if let Some(row) = table.starts[behind as usize] {
+            return row;
+        }
+        let row = table.row(behind, &[self.start], self.width);
+        table.starts[behind as usize] = Some(row);
+        row
     }
 
     /// The class of the byte at `at`, or of the end of the text.
@@ -429,7 +512,7 @@ impl Regex {
 /// What says where a match may start, when every one starts with one of a few
 /// literals that are easy to find. The literals decide, and not what this
 /// processor finds them with: a search pays the same on any.
-fn prefix_of(hir: &Hir) -> Option<Prefilter> {
+fn prefix_of(hir: &Hir) -> Option<(Prefilter, usize)> {
     let mut literals = Extractor::new().extract(hir);
     literals.optimize_for_prefix_by_preference();
     let literals = literals.literals()?;
@@ -438,10 +521,13 @@ fn prefix_of(hir: &Hir) -> Option<Prefilter> {
     let easy = match literals.len() {
         1 => true,
         2 | 3 if most == 1 => true,
-        many => many <= 64 && least >= 3,
+        many => many <= 2 * LITERALS && least >= 3,
     };
-    easy.then(|| Prefilter::new(MatchKind::LeftmostFirst, literals))
-        .flatten()
+    if !easy {
+        return None;
+    }
+    let prefilter = Prefilter::new(MatchKind::LeftmostFirst, literals)?;
+    Some((prefilter, SKIPPED / literals.len().div_ceil(LITERALS)))
 }
 
 /// NFA states, each once, in the order they came.
@@ -500,7 +586,7 @@ const MATCH: u32 = u32::MAX - 2;
 const START: u32 = 1 << 31;
 
 /// The steps the searches of a pattern took.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Table {
     /// Each state: what a look-around tells of the byte behind it, then the
     /// NFA states.
@@ -516,24 +602,21 @@ struct Table {
 }
 
 impl Table {
-    /// Counts one more search.
-    fn begin(&mut self) {
-        if self.search == u32::MAX {
-            *self = Self::default();
-        }
-        self.search += 1;
-    }
-
+    /// The bytes it takes.
     fn bytes(&self) -> usize {
         self.steps.capacity() * size_of::<Step>() + self.keys
+    }
+
+    /// The bytes of what it holds, on any machine.
+    fn held(&self) -> usize {
+        size_of_val(&self.steps[..]) + self.keys
     }
 
     /// The row of the state `ids` make after a byte of the kind `behind`.
     fn row(&mut self, behind: u32, ids: &[StateID], width: usize) -> usize {
         let ids = ids.iter().map(|id| id.as_u32());
         let key: Box<[u32]> = once(behind).chain(ids).collect();
-        // The state, and about as much again for its place in the index.
-        let bytes = size_of_val(&*key) + 2 * size_of::<(usize, Box<[u32]>)>();
+        let bytes = size_of_val(&*key) + INDEXED;
         let (index, new) = self.states.insert_full(key);
         if new {
             self.keys += bytes;
@@ -587,7 +670,7 @@ impl Search<'_> {
         let Some(mut at) = self.skip(at)? else {
             return Ok(None);
         };
-        let mut row = self.start(at);
+        let mut row = regex.start(self.table, text, at);
         loop {
             // The steps the table has, as far as they go, when a step is left
             // for every byte: `spare` is what is left beside.
@@ -652,7 +735,7 @@ impl Search<'_> {
                     row = if next == at {
                         (to - START) as usize
                     } else {
-                        self.start(next)
+                        regex.start(self.table, text, next)
                     };
                     at = next;
                 }
@@ -666,27 +749,14 @@ impl Search<'_> {
 
     /// Where a match may start, from `at` on.
     fn skip(&mut self, at: usize) -> Result<Option<usize>, Spent> {
-        let Some(prefix) = &self.regex.prefix else {
+        let Some((prefix, skipped)) = &self.regex.prefix else {
             return Ok(Some(at));
         };
         let end = self.text.len();
         let next = prefix.find(self.text, Span { start: at, end });
         let next = next.map(|found| found.start);
-        self.pay(SKIP + ((next.unwrap_or(end) - at) / SKIPPED) as u64)?;
+        self.pay(SKIP + ((next.unwrap_or(end) - at) / skipped) as u64)?;
         Ok(next)
-    }
-
-    /// The row of the start state at `at`.
-    fn start(&mut self, at: usize) -> usize {
-        let behind = self.regex.behind(self.text, at);
-        if let Some(row) = self.table.starts[behind as usize] {
-            return row;
-        }
-        let row = self
-            .table
-            .row(behind, &[self.regex.start], self.regex.width);
-        self.table.starts[behind as usize] = Some(row);
-        row
     }
 
     /// Takes the step `slot` of the state at `row`, new to the table, as the

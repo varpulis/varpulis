@@ -12,6 +12,54 @@ pub struct Program {
     pub statements: Vec<Spanned<Stmt>>,
 }
 
+impl Program {
+    /// Calls `f` with each expression of the program, at any depth, and where
+    /// it is written: the place of its operator, or of its statement.
+    pub(crate) fn each_expr<'p>(&'p self, f: &mut dyn FnMut(&'p Expr, Span)) {
+        fn inside<'p>(e: &'p Expr, span: Span, f: &mut dyn FnMut(&'p Expr, Span)) {
+            f(e, span);
+            e.each_child(&mut |child| inside(child, span, f));
+        }
+        let mut each = |e: &'p Expr, span: Span| inside(e, span, f);
+        for Spanned { node, span } in &self.statements {
+            match node {
+                Stmt::FnDecl { body, .. } => {
+                    for stmt in body {
+                        stmt.node.each_expr(stmt.span, &mut each);
+                    }
+                }
+                Stmt::StreamDecl {
+                    source,
+                    ops,
+                    op_spans,
+                    ..
+                } => {
+                    for e in source.expressions() {
+                        each(e, *span);
+                    }
+                    for (i, op) in ops.iter().enumerate() {
+                        for e in op.expressions() {
+                            each(e, op_spans.get(i).copied().unwrap_or(*span));
+                        }
+                    }
+                }
+                Stmt::PatternDecl {
+                    expr,
+                    within,
+                    partition_by,
+                    ..
+                } => {
+                    let filters = expr.items().into_iter().filter_map(|i| i.filter.as_ref());
+                    for e in filters.chain(within).chain(partition_by) {
+                        each(e, *span);
+                    }
+                }
+                _ => node.each_expr(*span, &mut each),
+            }
+        }
+    }
+}
+
 /// Top-level statement
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Stmt {

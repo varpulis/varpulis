@@ -9,10 +9,11 @@ use crate::engine::EvalBudget;
 /// More steps than any search here takes.
 const PLENTY: u64 = 1 << 40;
 
-fn compiled(pattern: &str, prefix: bool) -> Regex {
+/// A pattern that the program writes, or one built from values.
+fn compiled(pattern: &str, written: bool) -> Regex {
     let compiler = Compiler::new(regexes::MAX_WRITTEN_BYTES);
     let mut left = PLENTY;
-    Regex::new(&compiler, pattern, prefix, &mut left)
+    Regex::new(&compiler, pattern, written, &mut left)
         .unwrap_or_else(|why| panic!("{pattern:?}: {why}"))
 }
 
@@ -23,12 +24,18 @@ fn run(regex: &Regex, table: &mut Table, text: &str, budget: u64, own: u64) -> (
     (found, budget - left)
 }
 
+/// What it takes on the table that no search has filled.
+fn first(regex: &Regex, text: &str) -> (Option<bool>, u64) {
+    run(regex, &mut regex.ahead.clone(), text, PLENTY, OWN)
+}
+
 /// Checks that a search answers as the `regex` crate does, and takes the
-/// same steps whatever the table holds: nothing, the steps of this text, or
-/// those of others (`warm`). With fewer steps it stops at the same place.
+/// same steps whatever the searches before it left in the table: nothing, the
+/// steps of this text, or those of others (`warm`). With fewer steps it stops
+/// at the same place.
 fn check(regex: &Regex, oracle: &::regex::Regex, warm: &mut Table, text: &str, own: u64) {
     let said = format!("{oracle:?} on {text:?}, own {own}");
-    let mut cold = Table::default();
+    let mut cold = regex.ahead.clone();
     let first = run(regex, &mut cold, text, PLENTY, own);
     assert_eq!(first.0, Some(oracle.is_match(text)), "{said}");
     assert_eq!(
@@ -39,7 +46,7 @@ fn check(regex: &Regex, oracle: &::regex::Regex, warm: &mut Table, text: &str, o
     assert_eq!(run(regex, warm, text, PLENTY, own), first, "warm: {said}");
     assert_eq!(run(regex, warm, text, first.1, own), first, "just: {said}");
     for budget in [first.1 - 1, first.1 / 2, first.1 / 3] {
-        let short = run(regex, &mut Table::default(), text, budget, own);
+        let short = run(regex, &mut regex.ahead.clone(), text, budget, own);
         assert_eq!(short.0, None, "{said}, {budget} steps");
         assert_eq!(run(regex, warm, text, budget, own), short, "cut: {said}");
     }
@@ -81,6 +88,8 @@ const LOOKS: &[&str] = &[
     r"\b{end}",
     r"\b{start-half}",
     r"\b{end-half}",
+    r"(?-u:\b{start})",
+    r"(?-u:\b{end})",
     r"(?-u:\b{start-half})",
     r"(?-u:\b{end-half})",
     r"\A",
@@ -161,7 +170,7 @@ fn a_search_answers_as_the_library_and_pays_the_same_on_any_table() {
         };
         let regex = compiled(&pattern, i % 5 > 0);
         let own = [OWN, 3_000, 300, 0][i % 4];
-        let mut warm = Table::default();
+        let mut warm = regex.ahead.clone();
         for _ in 0..8 {
             let text = text(&mut rng);
             check(&regex, &oracle, &mut warm, &text, own);
@@ -214,10 +223,10 @@ fn usual_patterns_answer_as_the_library() {
     ];
     for pattern in USUAL {
         let oracle = ::regex::Regex::new(pattern).unwrap();
-        for prefix in [true, false] {
-            let regex = compiled(pattern, prefix);
+        for written in [true, false] {
+            let regex = compiled(pattern, written);
             for own in [OWN, 0] {
-                let mut warm = Table::default();
+                let mut warm = regex.ahead.clone();
                 for text in texts {
                     check(&regex, &oracle, &mut warm, text, own);
                 }
@@ -226,32 +235,97 @@ fn usual_patterns_answer_as_the_library() {
     }
 }
 
-/// What some searches take, to the step, on any machine. The first: 8 for
-/// the search, 7 for the six bytes and the end of the text, and for three
-/// steps of the walk, 8 each for the position, 35 each for what the table
-/// keeps, and 2, 3 and 4 for the NFA states they look at.
+/// What some searches take, to the step, on any machine, for a pattern that
+/// the program writes, then for one built from values. The first: 8 for the
+/// search, 7 for the six bytes and the end of the text; then for three steps
+/// of the walk that the other table had, 8 each for the position, 35 each for
+/// what the table keeps, and 2, 3 and 4 for the NFA states they look at.
 #[test]
 fn a_search_takes_these_steps() {
     let searches = [
-        ("^[a-f]+$", "abcdef", 153),
+        ("^[a-f]+$", "abcdef", [15, 153]),
         (
             r"(?i)\\temp\\.*\.exe$",
             r"C:\Users\Public\Temp\setup.exe",
-            1_414,
+            [815, 1_931],
         ),
-        ("error|warning|critical", "2026-12-23 no error", 383),
-        (r"\w{1,8}\s*=\s*[0-9]+", "session opened, user = 17", 2_410),
+        ("error|warning|critical", "2026-12-23 no error", [140, 633]),
+        (
+            r"\w{1,8}\s*=\s*[0-9]+",
+            "session opened, user = 17",
+            [2_014, 2_410],
+        ),
         // Beside the letters that are not ASCII, it walks.
-        (r"\b\w+ied\b", "accès refusé à l'hôte: denied", 2_842),
+        (
+            r"\b\w+ied\b",
+            "accès refusé à l'hôte: denied",
+            [1_230, 2_842],
+        ),
         // The empty match inside `é` is none.
-        (r"(?-u:\B)", "aéa", 264),
+        (r"(?-u:\B)", "aéa", [13, 264]),
     ];
     let took = searches.map(|(pattern, text, _)| {
-        let regex = compiled(pattern, true);
-        let (_, steps) = run(&regex, &mut Table::default(), text, PLENTY, OWN);
+        let steps = [true, false].map(|written| first(&compiled(pattern, written), text).1);
         (pattern, text, steps)
     });
     assert_eq!(took, searches);
+}
+
+/// The first steps of a table are as many as its bytes hold, or as the steps
+/// of the compile pay for. They are there before any search, which finds them
+/// for nothing; a pattern built from values has none.
+#[test]
+fn the_first_steps_of_a_table_are_bounded() {
+    let known = |table: &Table| table.steps.iter().filter(|step| step.to != UNKNOWN).count();
+    // From any state, this one looks at each of its branches.
+    let branches: Vec<_> = ('a'..='z').chain('A'..='Z').chain('0'..='9').collect();
+    let branches: Vec<_> = branches.iter().map(|c| format!("{c}?")).collect();
+    let branches = format!("(?:{})=", branches.join("|"));
+    let doubling = "(?:a|b)*a(?:a|b){14}$";
+    let (mut by_bytes, mut by_steps) = (0, 0);
+    for &pattern in USUAL.iter().chain(&[doubling, &branches]) {
+        assert_eq!(compiled(pattern, false).ahead.bytes(), 0, "{pattern}");
+        let regex = compiled(pattern, true);
+        let (ahead, mut left) = (&regex.ahead, PLENTY);
+        let compiler = Compiler::new(regexes::MAX_WRITTEN_BYTES);
+        compiler.compile(pattern, &mut left).unwrap();
+        let (all, paid) = (regex.fill(u64::MAX), regex.fill(PLENTY - left));
+        assert_eq!(known(ahead), known(&paid), "{pattern}");
+        assert!(ahead.steps.iter().all(|step| step.price == 0), "{pattern}");
+        assert!(known(ahead) > 0, "{pattern}");
+        // The last step may have led to one more state.
+        let last = ahead.states.last().map_or(0, |key| size_of_val(&**key));
+        let row = regex.width * size_of::<Step>() + last + INDEXED;
+        assert!(ahead.held() <= AHEAD_BYTES + row, "{pattern}");
+        by_steps += usize::from(known(ahead) < known(&all));
+        by_bytes += usize::from(all.held() > AHEAD_BYTES);
+    }
+    assert!(by_bytes > 1 && by_steps > 0, "{by_bytes}, {by_steps}");
+}
+
+/// What the pattern, the branches of a union and an anchor make of the price.
+#[test]
+fn a_search_pays_for_its_pattern_its_branches_and_its_anchor() {
+    let long = "a".repeat(160);
+    let program = written(&format!(
+        "stream S = E\n    .where(regex_match(s, '{long}'))\n"
+    ));
+    let _program = enter(&program);
+    assert_eq!(evaluate("", &long), (Some(false), 8 + 160 / 16));
+
+    // At each of three places, 8 and what it looks at: the two NFA states of
+    // the search that goes on, the union, its three branches and their three
+    // states.
+    let regex = compiled("(?:a+|b+|c+)d", false);
+    let walked = run(&regex, &mut Table::default(), "xx", PLENTY, 0);
+    assert_eq!(walked, (Some(false), 8 + 3 * (8 + 2 + 1 + 3 + 3)));
+
+    // One byte, and one step that the table has: without it, two NFA states,
+    // and a row of eight classes.
+    let anchored = compiled("^root", true);
+    assert_eq!(first(&anchored, &long), (Some(false), 8 + 1));
+    let read = run(&anchored, &mut Table::default(), &long, PLENTY, OWN);
+    assert_eq!(read, (Some(false), 8 + 1 + (8 + 2 + 32 + 8 * 12 / 16)));
 }
 
 /// A match between two bytes of one character is none. The search goes on
@@ -267,7 +341,7 @@ fn an_empty_match_inside_a_character_is_none() {
         format!("{}a", "aé".repeat(500)),
         format!("{}aéa", "a ".repeat(500)),
     );
-    let mut warm = Table::default();
+    let mut warm = regex.ahead.clone();
     for (text, matches) in [
         ("aéa", false),
         ("aéé", true),
@@ -290,16 +364,28 @@ fn a_search_skips_to_literals_that_are_easy_to_find() {
     let text = "nothing here. ".repeat(160);
     let steps = |pattern: &str| {
         let regex = compiled(pattern, true);
-        let (found, steps) = run(&regex, &mut Table::default(), &text, PLENTY, OWN);
+        let (found, steps) = first(&regex, &text);
         assert_eq!(found, Some(false), "{pattern}");
         steps
     };
-    let skipped = SEARCH + SKIP + (text.len() / SKIPPED) as u64;
-    for pattern in ["x+", "[xyz]", "denied", "failed|refused|denied"] {
-        assert_eq!(steps(pattern), skipped, "{pattern}");
+    // Past eight of them, a jump takes twice the steps.
+    for (pattern, bytes) in [
+        ("x+", 16),
+        ("[xyz]", 16),
+        ("denied", 16),
+        ("failed|refused|denied", 16),
+        ("[xy]{3}", 16),
+        ("[xy]{3}|zzz", 8),
+        ("[xy]{4}", 8),
+    ] {
+        assert_eq!(
+            steps(pattern),
+            8 + 4 + text.len() as u64 / bytes,
+            "{pattern}"
+        );
     }
     // Too short, or too many: it reads each byte.
-    for pattern in ["x|yz", "[0-9]{3}", "[u-z]{3}"] {
+    for pattern in ["x|yz", "xy|zz", "[0-9]{3}", "[xy]{4}|zzz"] {
         assert!(steps(pattern) > text.len() as u64, "{pattern}");
     }
 }
@@ -317,12 +403,12 @@ fn a_word_boundary_beside_a_letter_that_is_not_ascii_walks_there_alone() {
     let plain = "nothing to say. ".repeat(256);
     let accent = plain.replacen("say", "saÿ", 1);
     let end = format!("{accent}é denied");
-    let mut warm = Table::default();
+    let mut warm = regex.ahead.clone();
     for text in [&plain, &accent, &end] {
         check(&regex, &oracle, &mut warm, text, OWN);
-        let steps = run(&regex, &mut Table::default(), text, PLENTY, OWN).1;
+        let steps = first(&regex, text).1;
         assert!(steps < 2 * text.len() as u64, "{steps} steps");
-        let alone = run(&regex, &mut Table::default(), text, PLENTY, 0).1;
+        let alone = run(&regex, &mut regex.ahead.clone(), text, PLENTY, 0).1;
         assert!(alone > 8 * steps, "{alone} steps alone, {steps} not");
     }
 }
@@ -343,18 +429,19 @@ fn a_search_keeps_a_megabyte_at_most_and_gives_it_back() {
         ::regex::Regex::new(pattern).unwrap(),
     );
     let long = a_and_b(6_000);
-    let mut table = Table::default();
+    let mut table = regex.ahead.clone();
     check(&regex, &oracle, &mut table, &long, OWN);
-    assert_eq!(table.bytes(), 0, "past {TABLE_BYTES} bytes, all of it");
+    let ahead = regex.ahead.bytes();
+    assert_eq!(table.bytes(), ahead, "past {TABLE_BYTES} bytes, all of it");
     check(&regex, &oracle, &mut table, &long[..60], OWN);
     assert!(
-        (1..=TABLE_BYTES).contains(&table.bytes()),
+        (ahead + 1..=TABLE_BYTES).contains(&table.bytes()),
         "{} bytes, for the next search",
         table.bytes()
     );
 
     // As `Regex::search` runs it, before it gives the table back.
-    table.begin();
+    table.search += 1;
     let mut walk = Walk::default();
     walk.fit(regex.nfa.states().len());
     let mut left = PLENTY;
@@ -370,6 +457,41 @@ fn a_search_keeps_a_megabyte_at_most_and_gives_it_back() {
     assert_eq!(search.own, 0, "it walked");
     let held = table.bytes();
     assert!((TABLE_BYTES..3 << 20).contains(&held), "{held} bytes");
+}
+
+/// Whatever a search leaves, what the table keeps of it for the next is
+/// within its bytes, counted here apart from the table's own count.
+#[test]
+fn a_table_is_within_its_bytes_between_two_searches() {
+    // Many classes of bytes, so that the steps weigh more than the states.
+    let regex = compiled("(?:a|b)*a(?:a|b){14}(?:cd|ef|gh|ij|kl)", false);
+    let long = a_and_b(1_200);
+    let (mut most, mut given_back) = (0, 0);
+    for length in (20..1_200).step_by(10) {
+        let mut table = Table::default();
+        run(&regex, &mut table, &long[..length], PLENTY, OWN);
+        let states: usize = table.states.iter().map(|key| size_of_val(&**key)).sum();
+        let held = table.steps.capacity() * size_of::<Step>() + states;
+        assert!(held <= 64 << 10, "{held} bytes after {length}");
+        most = most.max(held);
+        given_back += usize::from(held == 0);
+    }
+    assert!(most > 24 << 10 && given_back > 0, "{most}, {given_back}");
+}
+
+/// The number of a search comes round after 2^32 of them: what the table has
+/// of the searches before is not taken for paid.
+#[test]
+fn a_search_pays_the_same_when_its_number_comes_round() {
+    for written in [true, false] {
+        let regex = compiled(r"\w+\s=", written);
+        let mut table = regex.ahead.clone();
+        let first = run(&regex, &mut table, "été = 17", PLENTY, OWN);
+        table.search = u32::MAX - 1;
+        for _ in 0..3 {
+            assert_eq!(run(&regex, &mut table, "été = 17", PLENTY, OWN), first);
+        }
+    }
 }
 
 /// The steps `is_match` takes as one evaluation, and its answer.
@@ -484,6 +606,42 @@ fn a_thread_forgets_the_oldest_patterns_past_its_bytes() {
     assert!(now.contains(&patterns[0]) && !now.contains(&patterns[1]));
 }
 
+/// `n` patterns of about 2 KB that do not compile.
+fn refused(n: usize) -> impl Iterator<Item = String> {
+    (0..n).map(|i| format!("({i:02000}"))
+}
+
+/// A pattern that does not compile is kept as any other, for its price: past
+/// the thread's bytes the oldest goes, whether it compiles or not.
+#[test]
+fn a_thread_forgets_the_oldest_of_the_patterns_that_do_not_compile() {
+    for pattern in refused(2_500) {
+        assert_eq!(evaluate("abc", &pattern).0, None);
+        let built = BUILT.take().unwrap();
+        assert!(built.bytes <= BUILT_BYTES, "{} bytes", built.bytes);
+        BUILT.set(Some(built));
+    }
+    let (bytes, patterns) = kept();
+    assert!(bytes > BUILT_BYTES - 4_000, "{bytes} bytes");
+    assert_eq!(
+        patterns,
+        refused(2_500)
+            .skip(2_500 - patterns.len())
+            .collect::<Vec<_>>()
+    );
+
+    // One that compiles, then others that do not: it is forgotten in turn.
+    let last = r"\w\w\wa";
+    evaluate("abc", last);
+    assert!(kept().1.contains(&last.to_string()));
+    for pattern in refused(2_500) {
+        evaluate("abc", &pattern);
+    }
+    let (bytes, patterns) = kept();
+    assert!(bytes <= BUILT_BYTES, "{bytes} bytes");
+    assert!(!patterns.contains(&last.to_string()));
+}
+
 /// An evaluation with a large budget may take more patterns than a thread
 /// keeps: it pays for each once all the same, so none goes before its end.
 #[test]
@@ -504,18 +662,54 @@ fn a_pattern_paid_for_stays_until_the_evaluation_ends() {
     assert!(kept().0 <= BUILT_BYTES);
 }
 
+/// The limit on the text of a pattern is for one built from values: one the
+/// program writes has that of its compiled form alone.
+#[test]
+fn a_long_pattern_the_program_writes_answers() {
+    let long = "a|b".repeat(BUILT_PATTERN);
+    let program = written(&format!(
+        "stream S = E\n    .where(['{long}'].filter(p => regex_match(s, p)).len() > 0)\n"
+    ));
+    let built = evaluate("xb", &long);
+    assert_eq!(built.0, None, "from a value");
+    let _program = enter(&program);
+    let (found, steps) = evaluate("xb", &long);
+    assert_eq!(found, Some(true));
+    assert!(steps < 200 + (long.len() / LOOKED_UP) as u64, "{steps}");
+}
+
 /// A pattern the thread's patterns do not take.
 #[test]
 fn a_pattern_from_a_value_past_a_limit_has_no_value() {
     let _budget = budget::enter(EvalBudget::new(PLENTY, 1 << 20));
-    let long = "a".repeat(regexes::MAX_PATTERN_BYTES + 1);
     let deep = format!("{}a{}", "(".repeat(300), ")".repeat(300));
-    for pattern in [r"\w{10}", &long, &deep] {
+    for pattern in [r"\w{10}", "[a-z]{1819}", &deep] {
         assert_eq!(evaluate("a", pattern).0, None);
     }
-    for pattern in [r"\w{6}", "[a-z0-9]{100}", &deep[60..541]] {
+    for pattern in [r"\w{6}", "[a-z]{1818}", &deep[60..541]] {
         assert_eq!(evaluate("a", pattern).0, Some(pattern.contains("(a)")));
     }
+
+    // Past its length it is looked up, and no more: the thread keeps none.
+    let before = kept();
+    let long = "a".repeat(BUILT_PATTERN + 1);
+    let looked_up = (BUILT_PATTERN / LOOKED_UP) as u64;
+    assert_eq!(evaluate("a", &long), (None, looked_up));
+    assert_eq!(kept(), before);
+    assert!(evaluate("a", &long[1..]).1 > looked_up);
+}
+
+/// A pattern that comes from a value does not skip to its literal: it takes
+/// a step a byte at least.
+#[test]
+fn a_pattern_from_a_value_reads_each_byte() {
+    let text = "a".repeat(4_096);
+    budget::refill();
+    is_match(&text, "zq");
+    let before = budget::steps_left();
+    is_match(&text, "zq");
+    let steps = before - budget::steps_left();
+    assert!(steps > text.len() as u64, "{steps}");
 }
 
 fn written(program: &str) -> Arc<Written> {
@@ -537,24 +731,16 @@ fn a_pattern_the_program_writes_costs_its_search() {
         let form = program.0.get(pattern)?.get()?;
         Some(form.table.lock().unwrap().bytes())
     };
-    assert_eq!(table("^[a-f]+$"), Some(0), "compiled by the load");
+    assert!(table("^[a-f]+$") > Some(0), "compiled by the load");
     assert!(program.0["[0-9]{8}"].get().is_none(), "not used yet");
-    for (pattern, text) in [("^[a-f]+$", "abcdef"), ("[0-9]{8}", "on 20261222")] {
-        let first = evaluate(text, pattern);
-        let alone = run(
-            &compiled(pattern, true),
-            &mut Table::default(),
-            text,
-            PLENTY,
-            OWN,
-        );
-        assert_eq!(first, alone, "{pattern}");
-        assert_eq!(evaluate(text, pattern), first);
-        assert!(table(pattern) > Some(0), "{pattern}");
+    for (pattern, text) in [("^[a-f]+$", "abcdef"), ("[0-9]{8}", "né 20261222")] {
+        let alone = first(&compiled(pattern, true), text);
+        assert_eq!(evaluate(text, pattern), alone, "{pattern}");
+        assert_eq!(evaluate(text, pattern), alone, "{pattern}, again");
         // With its table out of reach.
         let form = program.0[pattern].get().unwrap();
         let _held = form.table.lock().unwrap();
-        assert_eq!(evaluate(text, pattern), first);
+        assert_eq!(evaluate(text, pattern), alone, "{pattern}, on another");
     }
     // It has no compiled form, and says so for nothing.
     assert_eq!(evaluate("a", "(open"), (None, 0));

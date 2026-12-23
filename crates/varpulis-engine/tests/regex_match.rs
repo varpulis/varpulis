@@ -306,6 +306,20 @@ fn a_pattern_of_an_event_costs_its_compile_at_each_evaluation() {
     );
     assert!(of_the_event < 20_000, "{of_the_event} steps");
 
+    // The other cases of its letters, and the classes in its classes, cost
+    // what they hold.
+    for p in [
+        r"(?i)[\pL0-9]+",
+        "(?i)[[a-z]_]+$",
+        r"(?i:error)\s+[\pL_]+",
+        r"(?i)^[^\s,]+\s[\W_NAME]+$",
+    ] {
+        let event = json!({"s": "ERROR name_", "p": p});
+        let v = emitted(&mut program, &event);
+        assert_eq!(v, Some(Value::Bool(true)), "{p}");
+    }
+    assert_eq!(program.losses(), Default::default());
+
     // The text of the event that the program writes too is the program's.
     let both = "stream S = T\n    .where(regex_match(s, '^user-[0-9]+$'))\n    \
                 .emit(v: regex_match(s, p))\n";
@@ -361,16 +375,15 @@ fn dear(n: usize) -> impl Iterator<Item = String> {
 
 #[test]
 fn the_patterns_of_a_program_have_a_limit_together() {
-    let calls = |n| {
-        let calls = dear(n).map(|p| format!("stream S = T\n    .where(regex_match(s, '{p}'))\n"));
-        let mut calls: Vec<_> = calls.collect();
-        for (i, call) in calls.iter_mut().enumerate() {
-            *call = call.replacen("stream S", &format!("stream S{i}"), 1);
-        }
-        calls.concat()
+    let calls = |n, times| {
+        let patterns = (0..times).flat_map(|_| dear(n)).enumerate();
+        let calls =
+            patterns.map(|(i, p)| format!("stream S{i} = T\n    .where(regex_match(s, '{p}'))\n"));
+        calls.collect::<String>()
     };
-    compile(&calls(6));
-    let why = refused(&calls(7));
+    // Each counts once, however many calls take it.
+    compile(&calls(6, 2));
+    let why = refused(&calls(7, 1));
     assert!(why.contains("E052"), "{why}");
     assert!(
         why.contains("more than 2147483648 steps to compile together"),
@@ -380,19 +393,19 @@ fn the_patterns_of_a_program_have_a_limit_together() {
 }
 
 /// Where a call takes its pattern from a value, each text the program writes
-/// may be one, and all of them count.
+/// may be one, and all of them count. The first of those calls is named.
 #[test]
 fn the_texts_of_a_program_count_where_a_call_takes_its_pattern_from_a_value() {
     let list = dear(7).map(|p| format!("'{p}'")).collect::<Vec<_>>();
-    let source = |pattern: &str| {
+    let source = |first: &str, second: &str| {
         format!(
-            "stream S = T\n    .where(s in [{}])\n    .where(regex_match(s, {pattern}))\n    \
-             .emit(v: 1)\n",
+            "stream S = T\n    .where(s in [{}])\n    .where(regex_match(s, {first}))\n    \
+             .emit(v: s.regex_match({second}))\n",
             list.join(", ")
         )
     };
-    compile(&source("'a+'"));
-    let why = refused(&source("p"));
+    compile(&source("'a+'", "'b+'"));
+    let why = refused(&source("p", "q"));
     // The line of the call, why every text counts, and how many there are.
     let said =
         "3:5: error[E052] this regex_match takes its pattern from a value, so each of the 7 \
