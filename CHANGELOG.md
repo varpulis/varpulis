@@ -17,7 +17,9 @@ in a named pattern and in a `sequence()`, for a `NOT` and for a `.not()`, and
 whether the stream is declared above or below. The stream may have any number of
 `.where()`s, read another stream that only filters, and have a `.print()`, a
 `.log()`, an `.alert()` or a `.to()`, which do their work once for each event.
-One event takes one step of a match, and does not start a run and cancel it.
+One event takes one step of a match, and does not start a run and cancel it. One
+that lacks the key of the `.partition_by()` counts once in
+`filters_without_value`.
 
 With `stream Big = Payment.where(amount > 1000)`:
 

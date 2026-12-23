@@ -507,6 +507,32 @@ fn the_watermarks_of_a_chain_hold_the_deadline_of_an_absence() {
     }
 }
 
+/// An event is offered to the pattern once, so one without the key of its
+/// `.partition_by()` counts once, whether its filter is in the step or not.
+#[test]
+fn an_event_without_the_key_counts_once() {
+    let fed: Fed = &[(0, "A", 9), (1, "B", 0)];
+    for rule in [
+        "stream S = {hot} as h\n    -> B as b\n",
+        "stream S = sequence(h: {hot}, b: B)\n",
+    ] {
+        let of = |hot: &str| {
+            rule.replace("{hot}", hot)
+                + "    .within(10s)\n    .partition_by(k)\n    .emit(h: h.i)\n"
+        };
+        let mut programs = vec![of("A")];
+        for filter in FILTERS {
+            programs.push(hot(filter, "") + &of("Hot"));
+            programs.push(of("Hot") + &hot(filter, ""));
+        }
+        for vpl in programs {
+            let vpl = format!("{DECLARED}{vpl}");
+            let (_, losses) = calls(&vpl, fed);
+            assert_eq!(losses.filters_without_value, 2, "{vpl}");
+        }
+    }
+}
+
 /// "`.print()`, `.log()`, `.alert()` and `.to()`, which do their work once for
 /// each event": the stream reads each event once, whatever the steps that name
 /// it, and what its `.to()` sends is what it gives.

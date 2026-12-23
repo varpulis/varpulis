@@ -159,11 +159,6 @@ impl<'p> Filters<'p> {
         self.filters.get(name)
     }
 
-    /// Each of them, in no order.
-    pub fn iter(&self) -> impl Iterator<Item = &Filter<'p>> {
-        self.filters.values()
-    }
-
     /// What a step that names `name` reads: the event type at the end of the
     /// chain of streams that only filter, or the first stream up that chain
     /// that does more. `name` itself when it is no such stream.
