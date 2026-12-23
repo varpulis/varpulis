@@ -397,10 +397,11 @@ struct Owed {
 /// How far the clocks of a pattern's steps had come for it when something it
 /// had yet to read began to wait, in its inbox or in one above it: they stay
 /// no further than what it has read, and go back for nothing
-/// ([`crate::sase::StepClocks`]).
+/// ([`crate::sase::StepClocks`]). What a stream above owes counts for none of
+/// it: an event that comes late can make a result come sooner.
 pub(super) struct Seen {
     steps: Box<[Option<DateTime<Utc>>]>,
-    /// It has read all that came in dated before this time.
+    /// The latest time it has read since.
     through: DateTime<Utc>,
 }
 
@@ -1522,8 +1523,9 @@ impl Engine {
         inputs: &mut Inputs,
     ) -> Result<(), EngineError> {
         let _input = inputs.lend(given.input);
-        // An input event finds the clocks as they stand, and a result no
-        // further than its time, or where they stood before the call.
+        // An input event finds the clocks as they stand where nothing waits.
+        // A result, and what has waited, finds them no further than its time,
+        // or where they stood before the call.
         let result = given.turn.from.0 > 0 || given.turn.passed > 0;
         let at = given.at();
         let (event, source) = turns.read(given);
@@ -1536,10 +1538,10 @@ impl Engine {
         }
         let seen = seat.seen.as_ref();
         let times = StepTimes {
-            upto: match seen {
-                Some(seen) => seen.through,
-                None if result && !turns.end => at,
-                None => DateTime::<Utc>::MAX_UTC,
+            upto: if seen.is_some() || (result && !turns.end) {
+                at
+            } else {
+                DateTime::<Utc>::MAX_UTC
             },
             from: turns.end.then_some(at),
             seen,
@@ -1632,9 +1634,16 @@ impl Engine {
         let above = above
             .filter_map(|above| Some(lifted(turns.seats[above.seat].gives_from?, above.lift?)));
         let gives_from = own.into_iter().chain(above).chain(unread).min();
-        let seen = (behind && seat.waits && seat.seen.is_none()).then(|| {
+        // Once as something begins to wait, and again where something is to be
+        // read before what the stream has read since.
+        let anew = seat.seen.as_ref().is_none_or(|seen| {
+            // `None` is after any time.
+            limit.is_some_and(|limit| limit < seen.through)
+        });
+        let seen = (behind && seat.waits && anew).then(|| {
             let times = StepTimes {
                 upto: limit.unwrap_or(DateTime::<Utc>::MAX_UTC),
+                seen: seat.seen.as_ref(),
                 ..step_times!(self)
             };
             let steps = stream
@@ -1643,7 +1652,7 @@ impl Engine {
                 .map_or(0, |s| s.step_types().len());
             Seen {
                 steps: (0..steps).map(|step| times.of(&seat.name, step)).collect(),
-                through: limit.unwrap_or(DateTime::<Utc>::MIN_UTC),
+                through: DateTime::<Utc>::MIN_UTC,
             }
         });
         let seat = &mut turns.seats[now];

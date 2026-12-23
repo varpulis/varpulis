@@ -249,8 +249,8 @@ pub(super) struct StepTimes<'a> {
     /// ([`turns`]): nothing it still has to read is dated before this time,
     /// and no clock is behind it.
     from: Option<DateTime<Utc>>,
-    /// For a stream that has something waiting to be read: no clock is past
-    /// `upto`, but where it stood before that began.
+    /// For a stream that has something waiting to be read: where a clock
+    /// stood before counts as far as the stream has read since that began.
     seen: Option<&'a turns::Seen>,
 }
 
@@ -312,10 +312,9 @@ impl StepTimes<'_> {
         if clock <= self.upto {
             return clock;
         }
-        if self.seen.is_some() {
-            return self.upto;
-        }
-        was().map_or(clock, |was| was.max(self.upto))
+        let stood = was().unwrap_or(clock);
+        let stood = self.seen.map_or(stood, |seen| stood.min(seen.through()));
+        stood.max(self.upto)
     }
 }
 
