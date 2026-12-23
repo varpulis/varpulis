@@ -4099,7 +4099,7 @@ impl SaseEngine {
                     continue;
                 }
                 // Past its end, the event finds it as it finds the kept runs.
-                if left.is_some_and(|left| left.misses(run)) {
+                if left.is_some_and(|left| left.skips(run, refuses)) {
                     continue;
                 }
                 // H45: hidden from a run whose latest event is later, as
@@ -4491,7 +4491,7 @@ impl SaseEngine {
                 continue;
             }
             // Past its end, the event finds it as it finds the kept runs.
-            if left.is_some_and(|left| left.misses(run)) {
+            if left.is_some_and(|left| left.skips(run, refuses)) {
                 continue;
             }
             // H45: stamped before the run's latest event, the event is not

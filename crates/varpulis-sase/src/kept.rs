@@ -138,9 +138,17 @@ impl<'a> Left<'a> {
     /// reads of the event alone is not asked.
     #[inline]
     pub(crate) fn misses(&self, run: &Run) -> bool {
+        self.skips(run, |_| false)
+    }
+
+    /// Whether the event misses `run`, or its step refuses the event for what
+    /// it carries (`refuses`, by state): a pass over the list goes on to the
+    /// next.
+    #[inline]
+    pub(crate) fn skips(&self, run: &Run, refuses: impl Fn(usize) -> bool) -> bool {
         run.is_timed_out_event_time(self.own)
             && (run.event_time_excludes(self.event.timestamp)
-                || self.kept.turns_down(run, self.event)
+                || self.kept.turns_down(run, self.event, refuses)
                 || self.steps.is_over(run, self.clocks))
     }
 }
@@ -240,12 +248,13 @@ impl KeptRuns {
         lookup.hash_run(run, &mut hasher).then(|| hasher.finish())
     }
 
-    /// Whether `run` would be filed here by its values, and `event` not find it
+    /// Whether `run` waits for one plain step, and this step refuses `event`,
+    /// or the run would be filed here by its values, and `event` not find it
     /// there by its own ([`Self::wake`]).
-    fn turns_down(&self, run: &Run, event: &Event) -> bool {
-        let lookup = self.lookups.as_ref().map(|by| &by[run.current_state]);
-        let lookup = lookup.and_then(Option::as_ref);
-        lookup.is_some_and(|lookup| lookup.turns_down(run, event))
+    fn turns_down(&self, run: &Run, event: &Event, refuses: impl Fn(usize) -> bool) -> bool {
+        let state = run.current_state;
+        let lookup = self.lookups.as_ref().and_then(|by| by[state].as_ref());
+        lookup.is_some_and(|lookup| refuses(state) || lookup.turns_down(run, event))
     }
 
     /// The runs under the hash `bucket` that do not end before `at`, the
