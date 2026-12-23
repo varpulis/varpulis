@@ -2219,6 +2219,8 @@ impl Engine {
     /// stream's name (see `execute_pipeline_sync`). One that no stream reads
     /// may keep the type it came in with, and goes to no stream below: it
     /// would loop back to the same streams.
+    #[allow(clippy::inline_always)] // each stream an event goes to costs it no call
+    #[inline(always)]
     fn read_event(
         stream: &mut StreamDefinition,
         event: SharedEvent,
