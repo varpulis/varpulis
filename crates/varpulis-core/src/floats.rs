@@ -24,6 +24,7 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 use crate::ast::{Expr, Program, Stmt};
+use crate::constant;
 use crate::decode::is_long_integer;
 use crate::event::Event;
 use crate::span::Spanned;
@@ -458,7 +459,7 @@ impl Floats {
     fn walk_literal(&self, literal: &mut Expr, held: &Held) {
         match (held, literal) {
             (Held::Float, literal) => {
-                if let Expr::Int(n) = *literal {
+                if let Some(n) = constant::integer(literal) {
                     *literal = Expr::Float(n as f64);
                 }
             }

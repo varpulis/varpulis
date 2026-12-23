@@ -94,6 +94,21 @@ fn is_number(e: &Expr) -> bool {
     }
 }
 
+/// The integer that the literal `e` is, if it is one: `5`, `-5`.
+pub(crate) fn integer(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Int(n) => Some(*n),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => match **expr {
+            Expr::Int(n) => n.checked_neg(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Why an expression stands for no literal.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NoLiteral<'e> {
