@@ -538,7 +538,8 @@ fields, paid for the same way.
   cost a step or two each, whatever the size of `xs`. `filter`, `map` and
   `unique` take time in proportion to their list.
 - A match or a join of an event that carries a large value takes no more than
-  one of an event that carries a small one: it shares the value.
+  one of an event that carries a small one: it shares the value. A result that
+  gives the value is sized and written whole.
 - The work of one step is bounded by a constant, so the step budget bounds
   the time of an evaluation, regular expressions included.
 
