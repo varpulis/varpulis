@@ -848,7 +848,18 @@ fn an_event_that_lags_is_read_at_its_time_among_those_that_wait() {
         60 Login k=x v=1
         64 Payment k=x v=2000
         130 Failed k=a v=1";
-    let cases: [(&str, &[&str]); 5] = [
+    let cases: [(&str, &[&str]); 6] = [
+        // The login of 60 comes after the payment of 66, which waits.
+        (
+            "
+stream Hit = Login as l
+    -> Burst as b
+    -> Payment as p
+    .within(10m)
+    .emit(k: l.k, v: p.v)
+",
+            &["Hit@66 k=x v=7"],
+        ),
         (
             "
 stream Hit = Payment as p
@@ -1287,28 +1298,31 @@ stream Entry = Failed as f
 /// `events` in calls of `batch`, from a snapshot taken before the call `cut`,
 /// and, with `ticks`, a tick after each call a minute and some seconds later
 /// than the calls so far, each type held quiet past a minute: what the
-/// streams of `OTHERS` give at each call.
+/// streams of `OTHERS` give at each call. The engine reads the clock of the
+/// machine as it takes an event. So the events, and what is due, are ten
+/// seconds apart, and a tick comes just before one of these times: no pause of
+/// the machine under ten seconds moves it past the one before.
 fn others_give(text: &str, batch: usize, cut: usize, ticks: bool) -> Vec<Vec<String>> {
     let events = read(
         "
-        1 Failed ip=x
-        1 Access ip=x n=1
+        0 Failed ip=x
+        0 Access ip=x n=1
         20 Failed ip=x
         20 Access ip=y n=2
-        45 Access ip=x n=3
+        40 Access ip=x n=3
         50 Failed ip=x
-        64 Login ip=x
-        70 Access ip=y n=1
-        58 Access ip=x n=2
+        70 Login ip=x
+        80 Access ip=y n=1
+        60 Access ip=x n=2
         90 Failed ip=y
         90 Login ip=y
-        131 Access ip=x n=4
-        135 Failed ip=x
+        130 Access ip=x n=4
+        140 Failed ip=x
         200 Failed ip=y
         240 Access ip=y n=2
-        241 Login ip=z
+        250 Login ip=z
         600 Access ip=z n=5
-        601 Failed ip=z",
+        610 Failed ip=z",
     );
     let compile = || {
         let mut program = Program::compile(text).unwrap();
@@ -1326,7 +1340,7 @@ fn others_give(text: &str, batch: usize, cut: usize, ticks: bool) -> Vec<Vec<Str
         }
         calls.push(program.feed_batch(events.to_vec()).unwrap());
         if ticks {
-            let quiet = std::time::Duration::from_millis(65_500 + 500 * nth as u64);
+            let quiet = std::time::Duration::from_millis(69_999 + 10_000 * nth as u64);
             calls.push(program.tick_at(fed_at + quiet).unwrap());
         }
     }

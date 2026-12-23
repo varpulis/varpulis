@@ -710,6 +710,10 @@ fn a_join_below_a_window_that_an_absence_holds_back_takes_the_pass_in_time_order
         ev("A", "z", "k", 700),
         ev("A", "z", "k", 1800),
     ];
+    // Five seconds later, the session of the third event ends at 130, just
+    // after the first result of `U1`, and cancels the wait that it starts.
+    let mut cancelled = input.clone();
+    cancelled[2] = ev("A", "c", "k", 100);
     let types = ["T1", "Q0", "QW", "J"];
     for feed in FEEDS {
         let run = run_sync(&src, &input, feed);
@@ -719,6 +723,8 @@ fn a_join_below_a_window_that_an_absence_holds_back_takes_the_pass_in_time_order
         assert_eq!(of(&pass, &["QW"]).len(), 2, "{feed:?}: {shown:?}");
         assert_eq!(of(&pass, &types), shown, "{feed:?}");
         assert_eq!(run.late, 0, "{feed:?}: {shown:?}");
+        let given = run_sync(&src, &cancelled, feed).of(&["Q0"]);
+        assert_eq!(given, ["Q0@359999999999 g=\"k\" n=1"], "{feed:?}");
     }
 }
 
@@ -1313,7 +1319,7 @@ fn each_kind_of_absence_takes_its_place_in_the_pass() {
     let above = ["X", "Y", "X2"];
     let place = |e: &Event| above.iter().position(|name| *name == &*e.event_type);
     let shown_types = ["Y", "X", "X2", "Q"];
-    for (kind, windows, below) in kinds {
+    for (kind, windows, below) in &kinds {
         let src = format!("{AB}{windows}{pattern}{below}");
         let fed = format!("{CLOSE_TOGETHER_FED}{pattern}{below}");
         for feed in FEEDS {
@@ -1339,6 +1345,14 @@ fn each_kind_of_absence_takes_its_place_in_the_pass() {
             got.sort();
             assert_eq!(got, wanted, "{what}");
         }
+    }
+    // With a count of `X2` every 30 s, one comes in each wait and cancels it.
+    let (_, windows, below) = &kinds[1];
+    let often = windows.replace("window(90s)", "window(30s)");
+    assert_ne!(often, *windows);
+    for feed in FEEDS {
+        let run = run_sync(&format!("{AB}{often}{pattern}{below}"), &input, feed);
+        assert!(run.of(&["Q"]).is_empty(), "{feed:?}: {:?}", run.of(&["Q"]));
     }
 }
 
