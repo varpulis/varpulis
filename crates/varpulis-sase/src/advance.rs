@@ -6,7 +6,7 @@ use std::sync::Arc;
 use varpulis_core::event::every_event_has;
 use varpulis_core::Value;
 
-use super::and_op::{AndConfig, AndOption, AndState, NegationInfo};
+use super::and_op::{AndConfig, AndOption, AndState, NegationInfo, WaitingEvent};
 use super::enumeration::enumerate_with_filter;
 use super::event_parts::{rest_holds, EventParts};
 use super::kleene::{KleeneCapture, KleeneLimits};
@@ -48,7 +48,7 @@ fn prev_event_has_referenced_fields(
             });
             present
         }
-        Predicate::Compare { .. } => true,
+        Predicate::Compare { .. } | Predicate::LetThrough(_) => true,
     }
 }
 
@@ -226,7 +226,7 @@ fn first_entry_verdict(
     reading: Reading,
 ) -> Verdict {
     use varpulis_core::ast::{BinOp, Expr, UnaryOp};
-    if pred.as_inherited().is_some() || !predicate_references_alias(pred, alias) {
+    if !predicate_references_alias(pred, alias) {
         return match reading {
             Reading::Condition => {
                 let (holds, without_value) = predicate_verdict(pred, event, captured, evaluator);
@@ -1444,11 +1444,10 @@ pub(crate) enum Waiting {
 /// watches, then each step its state leads to, as though none took the
 /// event: the closure's own step, the steps after its state and after
 /// each epsilon transition, past a negated step in the middle of the
-/// pattern, and the operands of an `and` the run can match now. An
-/// operand that waits for a sibling holds the event unread, and a
-/// transition a copy of the run follows is not the run's
-/// ([`plan`]). The engine reads the parts of these conditions that read
-/// the event alone before any run ([`EventParts`]).
+/// pattern, and the operands of an `and` the run has not matched. A
+/// transition a copy of the run follows is not the run's ([`plan`]). The
+/// engine reads the parts of these conditions that read the event alone
+/// before any run ([`EventParts`]).
 pub(crate) fn waits_at(nfa: &Nfa, run: &Run, event_type: &str, wait: &mut impl FnMut(Waiting)) {
     for neg in &run.pending_negations {
         if neg.forbidden_type == event_type {
@@ -1539,8 +1538,7 @@ fn steps_waiting(
 
 /// The options of the AND state `state` that [`offer_to_and`] reads an
 /// event of type `event_type` with, the run's `and` being `and_state`
-/// (`None`: entering it): in a branch not matched, each whose siblings
-/// have matched.
+/// (`None`: entering it): each in a branch not matched.
 fn options_waiting(
     state: &State,
     and_state: Option<&AndState>,
@@ -1556,7 +1554,7 @@ fn options_waiting(
             continue;
         }
         for (at, option) in branch.options.iter().enumerate() {
-            if option.event_type == event_type && option.sibling_refs.iter().all(|&r| matched(r)) {
+            if option.event_type == event_type {
                 wait(Waiting::Option(state.id, idx, at));
             }
         }
@@ -1646,7 +1644,7 @@ pub(crate) fn could_take(
 /// An evaluator that reads every expression as the one it wraps reads an
 /// expression whose losses it does not count
 /// ([`ExprEvaluator::eval_uncounted`]): [`could_take`]'s.
-struct Uncounted<'a>(&'a dyn ExprEvaluator);
+pub(crate) struct Uncounted<'a>(pub(crate) &'a dyn ExprEvaluator);
 
 impl ExprEvaluator for Uncounted<'_> {
     fn eval(
@@ -1667,12 +1665,8 @@ impl ExprEvaluator for Uncounted<'_> {
         self.0.eval_uncounted(expr, event, captured)
     }
 
-    fn eval_inherited(
-        &self,
-        expr: &varpulis_core::ast::Expr,
-        event: &varpulis_core::Event,
-    ) -> Option<varpulis_core::Value> {
-        self.0.eval_inherited(expr, event)
+    fn lets_through(&self, stream: usize, event: &varpulis_core::Event) -> bool {
+        self.0.lets_through(stream, event)
     }
 
     fn indexable_comparisons(&self) -> bool {
@@ -1703,8 +1697,8 @@ fn steps_from(
 /// Whether `state`, where `run` is or could go next, would take `event` in
 /// a step ([`could_take`]). An absence is no step: the step after it, when
 /// one follows, is. An `and` takes the event in an operand the run has not
-/// matched: an option of the event's type whose `where` holds, or reads an
-/// operand not matched yet, for which the event would wait.
+/// matched: an option of the event's type whose `where` holds, or, when it
+/// reads an operand not matched yet, for which the event would wait.
 fn could_enter(
     nfa: &Nfa,
     run: &Run,
@@ -1727,22 +1721,16 @@ fn could_enter(
             config.branches.iter().enumerate().any(|(i, branch)| {
                 !matched(i)
                     && branch.options.iter().enumerate().any(|(at, option)| {
-                        *event.event_type == option.event_type
-                            && (!option.sibling_refs.iter().all(|&r| matched(r))
-                                || rest_holds(
-                                    parts.option(
-                                        state.id,
-                                        i,
-                                        at,
-                                        option.predicate.as_ref(),
-                                        event,
-                                        evaluator,
-                                        false,
-                                    ),
-                                    event,
-                                    &run.captured,
-                                    evaluator,
-                                ))
+                        if *event.event_type != option.event_type {
+                            return false;
+                        }
+                        let whole = option.predicate.as_ref();
+                        let reading = parts.option(state.id, i, at, whole, event, evaluator, false);
+                        if option.sibling_refs.iter().all(|&r| matched(r)) {
+                            rest_holds(reading, event, &run.captured, evaluator)
+                        } else {
+                            reading.is_some()
+                        }
                     })
             })
         }),
@@ -1963,8 +1951,11 @@ pub(crate) enum AndOffer {
 /// (one of the events of an `or` operand, in source order) whose type it has
 /// and whose predicate it satisfies. An option whose predicate reads a
 /// sibling's alias (`B where id == a.id` next to `A as a`) is judged once
-/// that sibling has matched; an event of its type arriving earlier waits in
-/// [`AndState::waiting`] and is judged then, oldest first.
+/// that sibling has matched. What the predicate says of the event alone is
+/// read as the event comes, whichever sibling has matched: an event that it
+/// refuses is none of the option's. One of its type arriving earlier waits in
+/// [`AndState::waiting`] with the options that may take it, and the rest of
+/// their predicates is judged then, oldest first.
 ///
 /// A run that an AND at the start of the pattern opened with a waiting event
 /// is anchored on it: it holds no other waiting event (a later one opens a
@@ -1978,8 +1969,7 @@ pub(crate) enum AndOffer {
 ///
 /// An option reads the parts of its `where` that read the event alone as
 /// the engine read them once for the event ([`EventParts::option`]), then
-/// the rest. An event held for a sibling is read whole when the sibling
-/// has matched, as the run's own.
+/// the rest.
 ///
 /// `closure` is the closure the run is at, if any, with the AND after it.
 /// An event the AND would only hold has not ended the closure: one that the
@@ -1999,6 +1989,12 @@ pub(crate) fn offer_to_and(
     let Some(config) = nfa.states[and_id].and_config.as_ref() else {
         return AndOffer::NotTaken;
     };
+    let operands = Operands {
+        id: and_id,
+        config,
+        parts,
+        evaluator,
+    };
     // Entering the `and`: its branches come after the run's latest event.
     let mut and_state = run
         .and_state
@@ -2006,7 +2002,7 @@ pub(crate) fn offer_to_and(
         .unwrap_or_else(|| Box::new(AndState::after(run.latest_event_time)));
 
     let mut taken = false;
-    let mut waits = false;
+    let mut waits: Vec<(usize, usize)> = Vec::new();
     'branches: for (idx, branch) in config.branches.iter().enumerate() {
         if and_state.is_branch_completed(idx) {
             continue;
@@ -2015,30 +2011,16 @@ pub(crate) fn offer_to_and(
             if *event.event_type != option.event_type {
                 continue;
             }
-            if !option
-                .sibling_refs
-                .iter()
-                .all(|&r| and_state.is_branch_completed(r))
-            {
-                waits = true;
+            let whole = option.predicate.as_ref();
+            let reading = parts.option(and_id, idx, at, whole, event, evaluator, true);
+            if !and_state.siblings_matched(option) {
+                if reading.is_some() {
+                    waits.push((idx, at));
+                }
                 continue;
             }
-            let pred_matches = rest_holds(
-                parts.option(
-                    and_id,
-                    idx,
-                    at,
-                    option.predicate.as_ref(),
-                    event,
-                    evaluator,
-                    true,
-                ),
-                event,
-                &run.captured,
-                evaluator,
-            );
-            if pred_matches
-                && !refutes_anchor(run, &and_state, config, idx, option, event, evaluator)
+            if rest_holds(reading, event, &run.captured, evaluator)
+                && !operands.refute_anchor(run, &and_state, idx, option, event)
                 && admit_event_time(run, event)
             {
                 complete_and_branch(run, &mut and_state, idx, option, event, now);
@@ -2049,13 +2031,13 @@ pub(crate) fn offer_to_and(
     }
 
     if !taken {
-        let holds = waits
+        let holds = !waits.is_empty()
             && and_state.anchor.is_none()
             && fits_event_time(run, event)
             && !closure
                 .is_some_and(|c| step_matches(event, c, &run.captured, evaluator, parts, true));
         let offer = if holds {
-            hold_waiting(run, &mut and_state, event, limits)
+            hold_waiting(run, &mut and_state, event, waits, limits)
         } else {
             AndOffer::NotTaken
         };
@@ -2065,7 +2047,7 @@ pub(crate) fn offer_to_and(
     }
 
     // A completed branch may be what waiting events were waiting for.
-    if drain_and_waiting(run, &mut and_state, config, now, evaluator) {
+    if operands.drain_waiting(run, &mut and_state, now) {
         return AndOffer::Refuted;
     }
 
@@ -2078,13 +2060,14 @@ pub(crate) fn offer_to_and(
     AndOffer::Taken
 }
 
-/// Keep `event` until the siblings its branch reads have matched, within
-/// the cap; past it the oldest waiting event leaves, counted. With a cap of
-/// zero nothing waits: the event is counted and not taken.
+/// Keep `event`, which `options` may take, until the siblings they read have
+/// matched, within the cap; past it the oldest waiting event leaves, counted.
+/// With a cap of zero nothing waits: the event is counted and not taken.
 fn hold_waiting(
     run: &Run,
     and_state: &mut AndState,
     event: &SharedEvent,
+    options: Vec<(usize, usize)>,
     limits: KleeneLimits,
 ) -> AndOffer {
     let cap = limits.max_events as usize;
@@ -2101,48 +2084,70 @@ fn hold_waiting(
             return AndOffer::NotTaken;
         }
         let dropped = and_state.waiting.remove(0);
-        if and_state
-            .anchor
-            .as_ref()
-            .is_some_and(|a| Arc::ptr_eq(a, &dropped))
-        {
+        if and_state.is_anchor(&dropped.event) {
             and_state.anchor = None;
         }
     }
     if run.stack.is_empty() && and_state.waiting.is_empty() {
         and_state.anchor = Some(Arc::clone(event));
     }
-    and_state.waiting.push(Arc::clone(event));
+    and_state.waiting.push(WaitingEvent {
+        event: Arc::clone(event),
+        options,
+    });
     AndOffer::Taken
 }
 
-/// Whether taking `event` into branch `idx` (as `option`) would make the
-/// run's anchor (the waiting event that opened it) fail: the anchor's branch
-/// would then be judged, against this event, and refuse it. Such an event
-/// is left for other runs; this one keeps waiting for a sibling its anchor
-/// accepts.
-fn refutes_anchor(
-    run: &Run,
-    and_state: &AndState,
-    config: &AndConfig,
-    idx: usize,
-    option: &AndOption,
-    event: &SharedEvent,
-    evaluator: Option<&dyn ExprEvaluator>,
-) -> bool {
-    let Some(anchor) = and_state.anchor.as_ref() else {
-        return false;
-    };
-    let completed_after = |i: usize| i == idx || and_state.is_branch_completed(i);
-    let mut captured = None;
-    for (b, branch) in config.branches.iter().enumerate() {
-        if completed_after(b) {
-            continue;
+/// The operands of the AND state `id`, and what reads their conditions.
+struct Operands<'a> {
+    id: usize,
+    config: &'a AndConfig,
+    parts: &'a EventParts,
+    evaluator: Option<&'a dyn ExprEvaluator>,
+}
+
+impl Operands<'_> {
+    /// Whether the option `(branch, at)` takes `event`, which waited for it,
+    /// for a run that captured `captured`: what is left of its `where` holds.
+    fn take(
+        &self,
+        (branch, at): (usize, usize),
+        event: &SharedEvent,
+        captured: &rustc_hash::FxHashMap<String, SharedEvent>,
+    ) -> bool {
+        let whole = self.config.branches[branch].options[at].predicate.as_ref();
+        self.parts
+            .rest_of_option(self.id, branch, at, whole)
+            .is_none_or(|rest| eval_predicate(rest, event, captured, self.evaluator))
+    }
+
+    /// Whether taking `event` into branch `idx` (as `option`) would make the
+    /// run's anchor (the waiting event that opened it) fail: the anchor's
+    /// branch would then be judged, against this event, and refuse it. Such an
+    /// event is left for other runs; this one keeps waiting for a sibling its
+    /// anchor accepts.
+    fn refute_anchor(
+        &self,
+        run: &Run,
+        and_state: &AndState,
+        idx: usize,
+        option: &AndOption,
+        event: &SharedEvent,
+    ) -> bool {
+        // It waits alone.
+        let Some(anchor) = and_state.waiting.first() else {
+            return false;
+        };
+        if !and_state.is_anchor(&anchor.event) {
+            return false;
         }
-        for candidate in &branch.options {
-            if *anchor.event_type != candidate.event_type {
+        let completed_after = |i: usize| i == idx || and_state.is_branch_completed(i);
+        let mut captured = None;
+        for &(branch, at) in &anchor.options {
+            if completed_after(branch) {
                 continue;
             }
+            let candidate = &self.config.branches[branch].options[at];
             if !candidate.sibling_refs.iter().all(|&r| completed_after(r)) {
                 // Still waiting after this event: nothing is decided yet.
                 return false;
@@ -2154,59 +2159,34 @@ fn refutes_anchor(
                 }
                 c
             });
-            if candidate
-                .predicate
-                .as_ref()
-                .is_none_or(|p| eval_predicate(p, anchor, captured, evaluator))
-            {
+            if self.take((branch, at), &anchor.event, captured) {
                 return false;
             }
         }
+        true
     }
-    true
-}
 
-/// Judge the waiting events whose siblings have now matched, until none
-/// can move. `true` when the event that anchors the run failed.
-fn drain_and_waiting(
-    run: &mut Run,
-    and_state: &mut AndState,
-    config: &AndConfig,
-    now: Timestamp,
-    evaluator: Option<&dyn ExprEvaluator>,
-) -> bool {
-    'again: loop {
-        let mut i = 0;
-        while i < and_state.waiting.len() {
-            let event = Arc::clone(&and_state.waiting[i]);
-            let mut pending = false;
-            for (idx, branch) in config.branches.iter().enumerate() {
-                if and_state.is_branch_completed(idx) {
-                    continue;
-                }
-                for option in &branch.options {
-                    if *event.event_type != option.event_type {
+    /// Judge the waiting events whose siblings have now matched, until none
+    /// can move. `true` when the event that anchors the run failed.
+    fn drain_waiting(&self, run: &mut Run, and_state: &mut AndState, now: Timestamp) -> bool {
+        'again: loop {
+            let mut i = 0;
+            while let Some(waiting) = and_state.waiting.get(i) {
+                let mut pending = false;
+                for &(idx, at) in &waiting.options {
+                    if and_state.is_branch_completed(idx) {
                         continue;
                     }
-                    if !option
-                        .sibling_refs
-                        .iter()
-                        .all(|&r| and_state.is_branch_completed(r))
-                    {
+                    let option = &self.config.branches[idx].options[at];
+                    if !and_state.siblings_matched(option) {
                         pending = true;
                         continue;
                     }
-                    let pred_matches = option
-                        .predicate
-                        .as_ref()
-                        .is_none_or(|p| eval_predicate(p, &event, &run.captured, evaluator));
-                    if pred_matches && admit_event_time(run, &event) {
-                        and_state.waiting.remove(i);
-                        if and_state
-                            .anchor
-                            .as_ref()
-                            .is_some_and(|a| Arc::ptr_eq(a, &event))
-                        {
+                    if self.take((idx, at), &waiting.event, &run.captured)
+                        && admit_event_time(run, &waiting.event)
+                    {
+                        let event = and_state.waiting.remove(i).event;
+                        if and_state.is_anchor(&event) {
                             and_state.anchor = None;
                         }
                         complete_and_branch(run, and_state, idx, option, &event, now);
@@ -2214,22 +2194,18 @@ fn drain_and_waiting(
                         continue 'again;
                     }
                 }
+                if pending {
+                    i += 1;
+                    continue;
+                }
+                // Every branch it could take is judged and refuses it.
+                let event = and_state.waiting.remove(i).event;
+                if and_state.is_anchor(&event) {
+                    return true;
+                }
             }
-            if pending {
-                i += 1;
-                continue;
-            }
-            // Every branch it could take is judged and refuses it.
-            and_state.waiting.remove(i);
-            if and_state
-                .anchor
-                .as_ref()
-                .is_some_and(|a| Arc::ptr_eq(a, &event))
-            {
-                return true;
-            }
+            return false;
         }
-        return false;
     }
 }
 

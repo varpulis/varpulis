@@ -940,8 +940,8 @@ pub(crate) fn count_cuts_as(since: u64, n: u64) {
 
 /// Run `f` and forget the cuts in it, the values it left out and the
 /// statements without a value it ran: for an evaluation that another
-/// operator makes and counts too (a stream's `.where()` that a sequence step
-/// re-reads), or one that counts nothing (whether a sequence's run could
+/// operator makes and counts too (a stream's `.where()`, read for the steps
+/// that name the stream), or one that counts nothing (whether a sequence's run could
 /// have taken an event it hides).
 fn uncounted<R>(f: impl FnOnce() -> R) -> R {
     let cuts = calls_cut();
@@ -4473,22 +4473,28 @@ pub(super) fn calls_only_builtins(
 /// value while there is none ([`SequenceContext::aliases`]).
 ///
 /// A call cut past [`MAX_CALL_DEPTH`] fails the condition and counts in
-/// [`calls_cut`], as in a `.where()`. A condition the step took from the
-/// stream it names is read on the event alone, no alias in it, and counts
-/// nothing: the stream counts it.
+/// [`calls_cut`], as in a `.where()`.
 pub(crate) struct ProgramExprEvaluator {
     functions: std::sync::Arc<FxHashMap<String, UserFunction>>,
     /// Those the pattern's steps bind.
     aliases: std::sync::Arc<[String]>,
+    /// The streams that only filter, which a step asks for their answer.
+    through: std::sync::Arc<through::Through>,
 }
 
 impl ProgramExprEvaluator {
-    /// The evaluator of a pattern whose steps bind `aliases`.
-    pub(crate) const fn new(
+    /// The evaluator of a pattern whose steps bind `aliases`, and read their
+    /// sources `through` the streams they name.
+    pub(super) const fn new(
         functions: std::sync::Arc<FxHashMap<String, UserFunction>>,
         aliases: std::sync::Arc<[String]>,
+        through: std::sync::Arc<through::Through>,
     ) -> Self {
-        Self { functions, aliases }
+        Self {
+            functions,
+            aliases,
+            through,
+        }
     }
 
     /// The captured events as the evaluator reads them, where the run holds
@@ -4548,16 +4554,8 @@ impl varpulis_sase::ExprEvaluator for ProgramExprEvaluator {
         uncounted(|| self.eval(expr, event, captured))
     }
 
-    /// The stream judges the event in an evaluation of its own, and counts
-    /// what that one lacks. What the input event has left is not the same
-    /// for the two: a cut for want of it counts here too.
-    fn eval_inherited(&self, expr: &varpulis_core::ast::Expr, event: &Event) -> Option<Value> {
-        let before = ran_out();
-        let value = uncounted(|| through::value(expr, event, &self.functions));
-        if ran_out() != before {
-            CUTS.with(|c| c.set(c.get() + 1));
-        }
-        value
+    fn lets_through(&self, stream: usize, event: &Event) -> bool {
+        self.through.lets_through(stream, event)
     }
 
     /// As for [`RuntimeExprEvaluator`]: names, members, arithmetic and

@@ -49,7 +49,7 @@ mod trend_differential;
 mod types;
 
 // Re-export all public types to maintain API compatibility
-pub use and_op::{AndBranch, AndConfig, AndOption, AndState, NegationInfo};
+pub use and_op::{AndBranch, AndConfig, AndOption, AndState, NegationInfo, WaitingEvent};
 pub use backpressure::{
     BackpressureError, BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning,
     SaseExtendedStats,
@@ -145,15 +145,15 @@ pub trait ExprEvaluator: Send + Sync {
         self.eval(expr, event, captured)
     }
 
-    /// An expression in a condition a step takes from the stream it names
-    /// ([`Predicate::inherited`]): the stream's `.where()`, read on the event
-    /// alone as the stream reads it, so that no name in it is an alias of
-    /// the pattern. The stream counts its losses, and this counts nothing
-    /// but what the stream's own reading cannot meet (an evaluation cut for
-    /// want of what the input event has left). The default is
-    /// [`ExprEvaluator::eval_uncounted`] with no captured event.
-    fn eval_inherited(&self, expr: &varpulis_core::ast::Expr, event: &Event) -> Option<Value> {
-        self.eval_uncounted(expr, event, &FxHashMap::default())
+    /// Whether the stream numbered `stream`, which only filters, lets `event`
+    /// through ([`Predicate::LetThrough`]). An engine asks as the event comes.
+    /// Of one it held it asks when a snapshot gives it back without what it
+    /// waits for, and at no other time.
+    ///
+    /// The default knows no stream, and refuses the event.
+    fn lets_through(&self, stream: usize, event: &Event) -> bool {
+        let _ = (stream, event);
+        false
     }
 
     /// Whether this evaluator reads expressions the way the predicate index

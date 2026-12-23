@@ -1445,10 +1445,9 @@ impl Engine {
         }));
         let mut ways: Vec<Way> = Vec::new();
         for name in &names {
-            let through = filters.way(name).into_iter();
             let way = Way {
                 source: filters.source(name).to_string(),
-                through: through.map(|filter| filter.stream.to_string()).collect(),
+                through: filters.get(name).map(|filter| filter.place),
             };
             if !ways.contains(&way) {
                 ways.push(way);
@@ -1483,8 +1482,14 @@ impl Engine {
         let is_pattern_ref =
             matches!(source, StreamSource::Ident(name) if self.patterns.contains_key(name));
 
-        let read_through =
-            |name: &str| super::at_load::read_through(&around.filters, &self.functions, name);
+        let filters = &around.filters;
+        let read_through = |name: &str| {
+            let filter = filters.get(name)?;
+            Some(compiler::DerivedStreamInfo {
+                event_type: filters.source(name).to_string(),
+                let_through: filters.may_refuse(name).then_some(filter.place),
+            })
+        };
         // A name a condition reads as a field of the event at hand is no
         // alias there, one a later step has or not (`check` reads it so).
         let is_alias = |name: &str| step_aliases.iter().any(|alias| alias == name);

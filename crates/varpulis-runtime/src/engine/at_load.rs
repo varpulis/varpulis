@@ -9,18 +9,13 @@
 
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
 use varpulis_core::ast::{
     Arg, BinOp, Expr, NamedArg, SasePatternExpr, SasePatternItem, StreamOp, StreamSource,
     WindowArgs,
 };
 use varpulis_core::validate::args::{count, duration_ns, render, source_text};
-use varpulis_core::validate::filters::Filters;
 
-use super::compiler::DerivedStreamInfo;
 use super::error::EngineError;
-use super::evaluator::{calls_only_builtins, through};
-use super::types::UserFunction;
 use crate::sequence::SequenceContext;
 
 /// `source` and `ops` with every duration argument evaluated, and each
@@ -886,63 +881,6 @@ fn on_the_step(condition: &Expr, own: &str, aliases: &[String]) -> Option<Expr> 
         | Expr::Lambda { .. }
         | Expr::Block { .. } => return None,
     })
-}
-
-/// What a step that names the stream `name` reads in its place, when that
-/// stream only filters: the events of the source at the end of its way, that
-/// each condition on the way lets through ([`Filters`]). `functions`: those
-/// of the program.
-pub(super) fn read_through(
-    filters: &Filters<'_>,
-    functions: &FxHashMap<String, UserFunction>,
-    name: &str,
-) -> Option<DerivedStreamInfo> {
-    let way = filters.way(name);
-    let source = way.first()?.source;
-    let mut conditions = Vec::new();
-    for (at, filter) in way.iter().enumerate() {
-        // The lateness drops input events, which the first stream alone reads.
-        if at == 0 && filter.allows_lateness() {
-            conditions.push(through::in_time_for(filter.stream));
-        }
-        let alias = filter.alias.unwrap_or_default();
-        // The events a stream gives have its name for type.
-        let event_type = if at == 0 { "" } else { filter.source };
-        for condition in &filter.conditions {
-            let mut condition = (*condition).clone();
-            if !alias.is_empty() {
-                read_alias_as_event(&mut condition, alias);
-            }
-            let calls = !calls_only_builtins(&condition, functions);
-            let reads_type = condition.mentions_name("event_type");
-            let own =
-                (!alias.is_empty() && calls) || (!event_type.is_empty() && (calls || reads_type));
-            conditions.push(if own {
-                through::read_by(alias, event_type, condition)
-            } else {
-                condition
-            });
-        }
-    }
-    Some(DerivedStreamInfo {
-        event_type: source.to_string(),
-        filter: all_of(&mut conditions.into_iter()),
-    })
-}
-
-/// `conditions` as one, each read where those before it hold. A long list
-/// nests no deeper than its halves.
-fn all_of(conditions: &mut dyn ExactSizeIterator<Item = Expr>) -> Option<Expr> {
-    fn first(count: usize, conditions: &mut dyn Iterator<Item = Expr>) -> Option<Expr> {
-        if count < 2 {
-            return conditions.next();
-        }
-        let left = first(count / 2, conditions);
-        let right = first(count - count / 2, conditions)?;
-        Some(and(left, right))
-    }
-    let count = conditions.len();
-    first(count, conditions)
 }
 
 /// The functions a moved condition may call: of the values they are given,

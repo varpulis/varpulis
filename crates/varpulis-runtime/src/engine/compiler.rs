@@ -315,8 +315,9 @@ impl crate::aggregation::AggregateFunc for UdfAggregateAdapter {
 pub struct DerivedStreamInfo {
     /// The underlying event type (e.g., "Transaction")
     pub event_type: String,
-    /// Optional filter expression from the stream definition
-    pub filter: Option<varpulis_core::ast::Expr>,
+    /// The number of the stream that lets its events through to the step
+    /// ([`Predicate::LetThrough`]); `None` when each of them goes through.
+    pub let_through: Option<usize>,
 }
 
 /// Stream resolver function type: given a stream name, returns derived stream info if found
@@ -333,13 +334,13 @@ pub(crate) struct Names<'a> {
 
 impl Names<'_> {
     /// The event type that a step or a `.not()` naming `name` reads, and its
-    /// condition: what lets an event through the streams it is read through,
-    /// if `name` is a stream that only filters, then the step's own `where`.
+    /// condition: that the stream `name` lets the event through, if it is one
+    /// that only filters, then the step's own `where`.
     fn read(&self, name: &str, filter: Option<&Expr>) -> (String, Option<Predicate>) {
         let own = filter.map(|filter| step_condition(filter, self.is_alias));
         match (self.streams)(name) {
             Some(info) => {
-                let through = info.filter.as_ref().map(inherited_condition);
+                let through = info.let_through.map(Predicate::LetThrough);
                 (info.event_type, both(through, own))
             }
             None => (name.to_string(), own),
@@ -532,13 +533,6 @@ pub(crate) fn negation_condition(
 /// as the event's own field, as a `.where()` does.
 pub fn expr_to_sase_predicate(expr: &varpulis_core::ast::Expr) -> Option<Predicate> {
     Some(step_condition(expr, &|_| true))
-}
-
-/// A condition a step takes from the stream it names: the stream's
-/// `.where()`, read on the event alone and counted by the stream, not by
-/// the step (see `Predicate::inherited`).
-fn inherited_condition(filter: &varpulis_core::ast::Expr) -> Predicate {
-    Predicate::inherited(step_condition(filter, &|_| false))
 }
 
 /// A step's condition as the pattern engine holds it. It decides as the same

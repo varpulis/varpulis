@@ -103,31 +103,32 @@ pub struct LossCounters {
     /// matcher discarded, and for each event a sequence step's condition (a
     /// `where` on a step, a `-> NOT` step, a `.not()`) could not judge for a
     /// run waiting there, once however many runs it was offered to. A step
-    /// reads first, once per event and before any run, the `.where()` of the
-    /// stream it names, then the parts of its condition that read the event
-    /// alone (they name no earlier step and call only builtin functions), in
-    /// the order written. It reads them whenever a run waits at the step, even
-    /// when every run waiting hides the event (stamped before a run's latest
-    /// event). An absence reads them whenever a run watches it, and a `.not()`
-    /// whenever the sequence holds a run; in a partitioned sequence, these are
-    /// the runs of the event's partition. A run in a closure waits at the
-    /// closure and at the step after it, and a run before an `or` waits at each
-    /// alternative it is still open to: each of these steps reads its parts
-    /// that read the event alone, and they count, even when another of them
-    /// takes the event. A step after the first, an absence or a `.not()` that
-    /// has no run to read for reads nothing and counts nothing. Each run then
-    /// reads its equalities with fields of earlier events (those the steps
-    /// before it took, named by their aliases), then its other comparisons with
-    /// them, then the rest, up to the first part that does not hold or has no
-    /// value. An event counts when a part read once per event has no value on
-    /// it, or when a comparison a run reads has none, even if a part of the
-    /// rest would reject it. Every run that would read a comparison without a
-    /// value is offered the event, so, while the input event's budget lasts,
-    /// the count does not depend on how many runs wait, nor on how the engine
-    /// finds them. A step that names a stream which only filters takes that
-    /// stream's conditions too, and leaves their count to the stream, which
-    /// judges the same events. As [`LossCounters::calls_cut`], it counts
-    /// judgments per operator, so one event can count at several operators.
+    /// reads first, once per event and before any run, the parts of its
+    /// condition that read the event alone (they name no earlier step and call
+    /// only builtin functions), in the order written. It reads them whenever a
+    /// run waits at the step, even when every run waiting hides the event
+    /// (stamped before a run's latest event). An absence reads them whenever a
+    /// run watches it, and a `.not()` whenever the sequence holds a run; an
+    /// operand of an `and` reads them as the event comes, also when the rest
+    /// waits for a sibling. In a partitioned sequence, these are the runs of
+    /// the event's partition. A run in a closure waits at the closure and at
+    /// the step after it, and a run before an `or` waits at each alternative it
+    /// is still open to: each of these steps reads its parts that read the
+    /// event alone, and they count, even when another of them takes the event.
+    /// A step after the first, an absence or a `.not()` that has no run to read
+    /// for reads nothing and counts nothing. Each run then reads its equalities
+    /// with fields of earlier events (those the steps before it took, named by
+    /// their aliases), then its other comparisons with them, then the rest, up
+    /// to the first part that does not hold or has no value. An event counts
+    /// when a part read once per event has no value on it, or when a comparison
+    /// a run reads has none, even if a part of the rest would reject it. Every
+    /// run that would read a comparison without a value is offered the event,
+    /// so, while the input event's budget lasts, the count does not depend on
+    /// how many runs wait, nor on how the engine finds them. A step that names
+    /// a stream which only filters takes the events that the stream lets
+    /// through, and leaves to it the count of those it cannot judge. As
+    /// [`LossCounters::calls_cut`], it counts judgments per operator, so one
+    /// event can count at several operators.
     ///
     /// A partitioned window or aggregate, and a join, count here each event
     /// they drop for want of its key field, one that the window of a snapshot
@@ -501,12 +502,12 @@ pub struct Way {
     /// The type of the events it takes, a stream's name for the results of a
     /// stream.
     pub source: String,
-    /// The streams that only filter it reads that type through, from the one
-    /// that reads it to the one the step names. Their `.watermark()`s hold
-    /// the type back (`dispatch::Graph::steps_behind`), and the
-    /// `.allowed_lateness()` of the first drops an event for the step
-    /// (`Engine::drop_late`).
-    pub through: Box<[String]>,
+    /// The stream it names, if that one only filters, by its place
+    /// ([`StreamDefinition::declared`]). The way goes through it and those
+    /// above it (`evaluator::through`): their `.watermark()`s hold the type
+    /// back (`Engine::steps_behind`), and the `.allowed_lateness()` of the
+    /// first drops an event for the step (`Engine::drop_late`).
+    pub through: Option<usize>,
 }
 
 /// Runtime stream definition

@@ -26,6 +26,9 @@ use crate::floats::Floats;
 pub struct Filter<'p> {
     /// Its name.
     pub stream: &'p str,
+    /// Its place among the streams of the program, in the order they are
+    /// declared: the number a step asks it by.
+    pub place: usize,
     /// What its source names: an event type, or a stream.
     pub source: &'p str,
     /// The alias of its source, which its conditions may read the event by.
@@ -45,7 +48,7 @@ impl<'p> Filter<'p> {
     /// The stream `stream`, by its source and its operators, if it only
     /// filters. A stream that reads one of the program's `patterns` runs it.
     fn read(
-        stream: &'p str,
+        (place, stream): (usize, &'p str),
         source: &'p StreamSource,
         ops: &'p [StreamOp],
         patterns: &HashSet<&str>,
@@ -70,6 +73,7 @@ impl<'p> Filter<'p> {
         };
         let mut filter = Self {
             stream,
+            place,
             source,
             alias,
             conditions: condition.into_iter().collect(),
@@ -126,16 +130,17 @@ impl<'p> Filters<'p> {
                 _ => None,
             })
             .collect();
-        let mut filters = HashMap::new();
-        for stmt in statements() {
-            if let Stmt::StreamDecl {
+        let streams = statements().filter_map(|stmt| match stmt {
+            Stmt::StreamDecl {
                 name, source, ops, ..
-            } = stmt
-            {
-                if let Some(filter) = Filter::read(name, source, ops, &patterns) {
-                    // A name is declared once (E002).
-                    filters.entry(name.as_str()).or_insert(filter);
-                }
+            } => Some((name.as_str(), source, ops)),
+            _ => None,
+        });
+        let mut filters = HashMap::new();
+        for (place, (name, source, ops)) in streams.enumerate() {
+            if let Some(filter) = Filter::read((place, name), source, ops, &patterns) {
+                // A name is declared once (E002).
+                filters.entry(name).or_insert(filter);
             }
         }
         // Each stream on the way up reads the end of the way too, or that of
@@ -178,6 +183,20 @@ impl<'p> Filters<'p> {
     /// The stream `name`, if it only filters.
     pub fn get(&self, name: &str) -> Option<&Filter<'p>> {
         self.filters.get(name)
+    }
+
+    /// Each of them, in no order.
+    pub fn iter(&self) -> impl Iterator<Item = &Filter<'p>> {
+        self.filters.values()
+    }
+
+    /// Whether the streams that a step naming `name` reads its source through
+    /// may keep an event of it from the step: one has a condition, or the
+    /// first, which alone reads what comes in, an `.allowed_lateness()`.
+    pub fn may_refuse(&self, name: &str) -> bool {
+        let way = self.way(name);
+        way.first().is_some_and(|first| first.allows_lateness())
+            || way.iter().any(|filter| !filter.conditions.is_empty())
     }
 
     /// What a step that names `name` reads: the event type at the end of the

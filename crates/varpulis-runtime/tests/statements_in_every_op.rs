@@ -155,10 +155,10 @@ fn a_statement_without_a_value_counts_whatever_operator_called_its_function() {
             &two_x,
             (2, 2),
         ),
-        // The step re-reads the `.where()` of the stream it names, which
-        // that stream counts: once in all. `Big` emits nothing of its own.
+        // The step asks the stream it names, whose `.where()` counts once in
+        // all. `Big` emits nothing of its own.
         (
-            "inherited condition",
+            "a stream the step names",
             "stream Big = X\n    .where(kept(k) == 1)\n\nstream S = Big as a\n    -> Y as b\n    \
              .within(1m)\n    .emit(k: b.k)\n"
                 .to_string(),

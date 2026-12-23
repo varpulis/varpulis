@@ -199,16 +199,11 @@ impl Truth {
 /// evaluator: an operand without a value counts as false there, and `not`
 /// of a condition without a value holds (`selection and not filter` must
 /// not exclude every event that lacks the filter's field).
-///
-/// `quiet`: the condition is one a step took from the stream it names
-/// ([`Predicate::inherited`]); its expressions are evaluated as the stream
-/// reads them, without counting anything.
 fn truth<H: Held>(
     predicate: &Predicate,
     event: &Event,
     captured: &H,
     evaluator: Option<&dyn ExprEvaluator>,
-    quiet: bool,
 ) -> Truth {
     match predicate {
         Predicate::Compare { field, op, value } => match event.get(field) {
@@ -228,20 +223,15 @@ fn truth<H: Held>(
                 _ => Truth::Missing,
             }
         }
-        Predicate::And(left, right) => {
-            if let Some(condition) = predicate.as_inherited() {
-                return Truth::of(inherited_holds(condition, event, evaluator));
-            }
-            Truth::of(
-                truth(left, event, captured, evaluator, quiet) == Truth::True
-                    && truth(right, event, captured, evaluator, quiet) == Truth::True,
-            )
-        }
-        Predicate::Or(left, right) => Truth::of(
-            truth(left, event, captured, evaluator, quiet) == Truth::True
-                || truth(right, event, captured, evaluator, quiet) == Truth::True,
+        Predicate::And(left, right) => Truth::of(
+            truth(left, event, captured, evaluator) == Truth::True
+                && truth(right, event, captured, evaluator) == Truth::True,
         ),
-        Predicate::Not(inner) => match truth(inner, event, captured, evaluator, quiet) {
+        Predicate::Or(left, right) => Truth::of(
+            truth(left, event, captured, evaluator) == Truth::True
+                || truth(right, event, captured, evaluator) == Truth::True,
+        ),
+        Predicate::Not(inner) => match truth(inner, event, captured, evaluator) {
             Truth::True => Truth::False,
             Truth::False | Truth::Missing => Truth::True,
             Truth::NotBool => Truth::Missing,
@@ -249,40 +239,28 @@ fn truth<H: Held>(
         Predicate::Expr(expr) => match (expr.as_ref(), evaluator) {
             // A literal needs no evaluator.
             (varpulis_core::ast::Expr::Bool(b), _) => Truth::of(*b),
-            (_, Some(eval)) if quiet => Truth::of_value(eval.eval_inherited(expr, event)),
             (_, Some(eval)) => Truth::of_value(eval.eval(expr, event, captured.all())),
             // Without an evaluator an expression has no value.
             (_, None) => Truth::Missing,
         },
+        Predicate::LetThrough(stream) => {
+            Truth::of(evaluator.is_some_and(|eval| eval.lets_through(*stream, event)))
+        }
     }
-}
-
-/// Whether a condition a step took from the stream it names holds for
-/// `event`, read on the event alone as the stream's `.where()` reads it.
-fn inherited_holds(
-    condition: &Predicate,
-    event: &Event,
-    evaluator: Option<&dyn ExprEvaluator>,
-) -> bool {
-    let nothing: FxHashMap<String, SharedEvent> = FxHashMap::default();
-    truth(condition, event, &nothing, evaluator, true) == Truth::True
 }
 
 /// Whether `predicate` holds for `event`, and whether a condition without a
 /// true/false value decided that it does not: the verdict a `.where()` gives
 /// (the runtime's `filter_verdict`). `and` and `or` stop at the operand that
 /// decides; an operand that decides against the event for want of a value
-/// makes the event one dropped for want of a value. A condition taken from a
-/// stream ([`Predicate::inherited`]) never does: the stream counts it.
+/// makes the event one dropped for want of a value. A stream that does not let
+/// the event through ([`Predicate::LetThrough`]) never does: it counts it.
 pub(crate) fn predicate_verdict<H: Held>(
     predicate: &Predicate,
     event: &Event,
     captured: &H,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> (bool, bool) {
-    if let Some(condition) = predicate.as_inherited() {
-        return (inherited_holds(condition, event, evaluator), false);
-    }
     match predicate {
         Predicate::And(left, right) => {
             let (l, l_without_value) = predicate_verdict(left, event, captured, evaluator);
@@ -304,7 +282,7 @@ pub(crate) fn predicate_verdict<H: Held>(
             (_, Some(eval)) => eval.verdict(expr, event, captured.all()),
             (_, None) => (false, true),
         },
-        _ => match truth(predicate, event, captured, evaluator, false) {
+        _ => match truth(predicate, event, captured, evaluator) {
             Truth::True => (true, false),
             Truth::False => (false, false),
             Truth::Missing | Truth::NotBool => (false, true),
@@ -319,7 +297,7 @@ pub(crate) fn eval_predicate(
     captured: &FxHashMap<String, SharedEvent>,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
-    truth(predicate, event, captured, evaluator, false) == Truth::True
+    truth(predicate, event, captured, evaluator) == Truth::True
 }
 
 /// The value of `predicate`, as the evaluator reads an `if`'s condition:
@@ -332,7 +310,7 @@ pub(crate) fn predicate_value(
     captured: &FxHashMap<String, SharedEvent>,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> Option<bool> {
-    match truth(predicate, event, captured, evaluator, false) {
+    match truth(predicate, event, captured, evaluator) {
         Truth::True => Some(true),
         Truth::False => Some(false),
         Truth::Missing | Truth::NotBool => None,
@@ -429,13 +407,8 @@ pub enum PredicateClass {
 /// A predicate is *inconsistent* if it contains `CompareRef` nodes that
 /// reference the same alias as the Kleene variable (cross-event comparison).
 pub fn classify_predicate(pred: &Predicate, alias: Option<&str>) -> PredicateClass {
-    // A condition taken from a stream reads the event alone: a `name.f` in
-    // it is the event's own field, whatever the step's alias.
-    if pred.as_inherited().is_some() {
-        return PredicateClass::Consistent;
-    }
     match pred {
-        Predicate::Compare { .. } => PredicateClass::Consistent,
+        Predicate::Compare { .. } | Predicate::LetThrough(_) => PredicateClass::Consistent,
         Predicate::CompareRef { ref_alias, .. } => {
             if alias.is_some_and(|a| a == ref_alias) {
                 PredicateClass::Inconsistent
@@ -469,10 +442,6 @@ pub fn classify_predicate(pred: &Predicate, alias: Option<&str>) -> PredicateCla
 
 /// Check if a predicate references a specific alias (used for Kleene self-reference detection).
 pub fn predicate_references_alias(pred: &Predicate, alias: &str) -> bool {
-    // A condition taken from a stream reads the event alone.
-    if pred.as_inherited().is_some() {
-        return false;
-    }
     match pred {
         Predicate::CompareRef { ref_alias, .. } => ref_alias == alias,
         Predicate::And(l, r) | Predicate::Or(l, r) => {
@@ -481,7 +450,7 @@ pub fn predicate_references_alias(pred: &Predicate, alias: &str) -> bool {
         Predicate::Not(inner) => predicate_references_alias(inner, alias),
         // The test the validator makes of a step's condition (E017).
         Predicate::Expr(expr) => expr.reads_alias(alias),
-        Predicate::Compare { .. } => false,
+        Predicate::Compare { .. } | Predicate::LetThrough(_) => false,
     }
 }
 
@@ -819,43 +788,54 @@ mod tests {
         );
     }
 
+    /// Its stream 1 lets the events with an `x` through.
+    struct OneStream;
+
+    impl ExprEvaluator for OneStream {
+        fn eval(
+            &self,
+            _: &varpulis_core::ast::Expr,
+            _: &Event,
+            _: &FxHashMap<String, SharedEvent>,
+        ) -> Option<Value> {
+            None
+        }
+
+        fn lets_through(&self, stream: usize, event: &Event) -> bool {
+            stream == 1 && event.get("x").is_some()
+        }
+    }
+
     #[test]
-    fn an_inherited_condition_reads_the_event_alone_and_counts_nothing() {
+    fn a_stream_answers_for_the_event_and_the_step_counts_nothing_for_it() {
         let captured = FxHashMap::default();
-        let inherited = Predicate::inherited(Predicate::Compare {
-            field: "x".into(),
-            op: CompareOp::Gt,
-            value: Value::Int(1),
-        });
+        let verdict = |predicate: &Predicate, event: &Event| {
+            predicate_verdict(predicate, event, &captured, Some(&OneStream))
+        };
+        let through = Predicate::LetThrough(1);
         let with = make_event("A", "x", Value::Int(5));
         let without = Event::new("A");
+        assert_eq!(verdict(&through, &with), (true, false));
+        assert_eq!(verdict(&through, &without), (false, false));
+        assert_eq!(verdict(&Predicate::LetThrough(2), &with), (false, false));
+        // Without an evaluator no stream answers.
         assert_eq!(
-            predicate_verdict(&inherited, &with, &captured, None),
-            (true, false)
-        );
-        assert_eq!(
-            predicate_verdict(&inherited, &without, &captured, None),
+            predicate_verdict(&through, &with, &captured, None),
             (false, false)
         );
-        assert!(!predicate_references_alias(&inherited, "a"));
+        assert!(!predicate_references_alias(&through, "a"));
 
         // The step's own condition after it counts.
         let step = Predicate::And(
-            Box::new(inherited),
+            Box::new(through),
             Box::new(Predicate::Compare {
                 field: "y".into(),
                 op: CompareOp::Eq,
                 value: Value::Int(1),
             }),
         );
-        assert_eq!(
-            predicate_verdict(&step, &with, &captured, None),
-            (false, true)
-        );
-        assert_eq!(
-            predicate_verdict(&step, &without, &captured, None),
-            (false, false)
-        );
+        assert_eq!(verdict(&step, &with), (false, true));
+        assert_eq!(verdict(&step, &without), (false, false));
     }
 
     // ======================================================================
