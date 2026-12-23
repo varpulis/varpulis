@@ -2000,7 +2000,9 @@ the snapshot. This holds for the snapshots this version writes.
   (10,000 for each key). There, the runs that wait past the latest time read
   make room for the new ones, half of them at a time, the earliest deadlines
   first, so no start is refused for them. With `partition by`, a pattern
-  keeps at most as many of those in all. A restored snapshot keeps them.
+  keeps at most as many of those in all. A restored snapshot keeps them, at
+  the maximum too: a run whose step can no longer come takes the place of
+  none.
 - A step fed through a count or session window whose events go on goes by the
   latest time among the events that reach it: nothing bounds how far behind
   their sources those are dated. A snapshot keeps that time

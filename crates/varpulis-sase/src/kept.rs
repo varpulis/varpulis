@@ -414,6 +414,12 @@ impl KeptRuns {
         self.due == 0
     }
 
+    /// Sort the runs out at the next event: a restore keeps runs without the
+    /// clocks that say which are over.
+    pub(crate) const fn sort_out_next(&mut self) {
+        self.due = 1;
+    }
+
     /// Drop the runs that are `over`.
     pub(crate) fn sort_out(&mut self, over: impl Fn(&Run) -> bool) {
         self.drop_those(|kept| over(&kept.run));

@@ -2150,6 +2150,8 @@ impl SaseEngine {
         self.keep_the_passed(None, None);
         self.unswept = 0;
         self.swept_at = [None; STAYS];
+        // Those that are over go before the others are counted against the cap.
+        self.kept.sort_out_next();
         let own = self.watermark;
         self.behind_from = self
             .earliest_deadline()
