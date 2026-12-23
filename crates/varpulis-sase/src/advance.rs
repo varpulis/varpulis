@@ -1036,7 +1036,9 @@ fn advance_inner(
 /// An event that a step after the closure takes goes to that step, whether
 /// or not the closure's own condition fits it: the closure ends there. A
 /// trend is the exception, and takes what continues it: `.increasing()`,
-/// `.decreasing()`, or a `where` that reads the closure's own alias.
+/// `.decreasing()`, or a `where` that reads the closure's own alias. A closure
+/// whose events fit no step after it is asked first too
+/// ([`State::excludes_next`]).
 ///
 /// An event that neither takes leaves the run as it is, open until its
 /// `within` elapses, or ends it:
@@ -1059,7 +1061,7 @@ fn advance_in_closure(
     let closure = &nfa.states[run.current_state];
     let strict = strategy == SelectionStrategy::StrictContiguous;
     let ends_pattern = closure.has_epsilon_to_accept;
-    let steps_first = !ends_pattern && !closure.is_greedy;
+    let steps_first = !(ends_pattern || closure.is_greedy || closure.excludes_next);
 
     let mut forked = false;
     if steps_first {

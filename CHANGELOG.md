@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and whatever comes next: a step, an `and`, an `or`, or a step past an
   absence. The closure still takes its first event, whatever the next step
   says of it.
+- The next step reads its condition first, so an event without a value that
+  this condition compares with an earlier event (`price > a.limit`) counts in
+  `filters_without_value`, also when the closure then takes it.
 - A rule whose next step can take what its closure takes gives other matches:
   its closures are shorter, and the next step has the events it takes. For a
   next step that takes only what the closure refuses, say so in that step:

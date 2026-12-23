@@ -5,7 +5,7 @@ use std::time::Duration;
 use varpulis_core::event::every_event_has;
 
 use super::and_op::{AndBranch, AndConfig, AndOption, NegationInfo};
-use super::run_index::{in_reading_order, Earlier};
+use super::run_index::{exclude_each_other, in_reading_order, Earlier};
 use super::types::{Predicate, SasePattern};
 
 // ============================================================================
@@ -86,6 +86,10 @@ pub struct State {
     /// For a trend (`is_greedy`), what its condition makes of its groups
     /// and which fields it compares, read once at load ([`TrendGroup`]).
     pub(crate) trend_group: Option<TrendGroup>,
+    /// For a closure, whether no event it takes fits a step after it
+    /// ([`Nfa::excludes_next`]). It is asked first then, which gives the same
+    /// matches and reads one condition for each event it takes.
+    pub(crate) excludes_next: bool,
 }
 
 /// A key of a trend's group: a part of the top-level `and` of the trend's
@@ -377,6 +381,7 @@ impl State {
             has_epsilon_to_accept: false,
             is_greedy: false,
             trend_group: None,
+            excludes_next: false,
         }
     }
 
@@ -580,6 +585,36 @@ impl Nfa {
         steps
     }
 
+    /// Whether the state `at` is a closure, and no event it takes fits a step
+    /// after it: the two are for different types, or their conditions exclude
+    /// each other by what they compare with an earlier event (`before`). The
+    /// conditions of an `and` are not looked at: an operand may read another
+    /// one under the name of an earlier step.
+    fn excludes_next(&self, at: usize, before: Earlier<'_>) -> bool {
+        let closure = &self.states[at];
+        let other_type = |ty: Option<&String>| {
+            let types = closure.event_type.as_ref().zip(ty);
+            types.is_some_and(|(own, of)| own != of)
+        };
+        let excluded = |of: Option<&Predicate>| {
+            let conditions = closure.predicate.as_ref().zip(of);
+            conditions.is_some_and(|(own, of)| exclude_each_other(own, of, before))
+        };
+        closure.state_type == StateType::Kleene
+            && self.steps_after(at).into_iter().all(|step| {
+                let step = &self.states[step];
+                match &step.and_config {
+                    Some(and) => {
+                        let mut operands = and.branches.iter().flat_map(|b| &b.options);
+                        operands.all(|operand| other_type(Some(&operand.event_type)))
+                    }
+                    None => {
+                        other_type(step.event_type.as_ref()) || excluded(step.predicate.as_ref())
+                    }
+                }
+            })
+    }
+
     /// Mark a state as an accepting (final) state.
     pub fn set_accept(&mut self, state_id: usize) {
         if let Some(state) = self.states.get_mut(state_id) {
@@ -675,6 +710,9 @@ impl NfaCompiler {
             }
         }
         self.nfa.put_conditions_in_reading_order();
+        for (at, before) in aliases_before(&self.nfa).iter().enumerate() {
+            self.nfa.states[at].excludes_next = self.nfa.excludes_next(at, Earlier { before });
+        }
         self.nfa
     }
 
@@ -1377,6 +1415,59 @@ mod tests {
             state_with_timeout.unwrap().timeout,
             Some(Duration::from_secs(30))
         );
+    }
+
+    /// Which closures are asked for an event before the steps after them:
+    /// those whose events fit none of these steps, by the types or by the
+    /// comparisons with an earlier event.
+    #[test]
+    fn a_closure_is_asked_first_when_its_events_fit_no_step_after_it() {
+        use CompareOp::{Gt, Le};
+        let event = |ty: &str, condition: Option<(CompareOp, &str)>, alias: &str| {
+            let compared = condition.map(|(op, earlier)| Predicate::CompareRef {
+                field: "v".to_string(),
+                op,
+                ref_alias: earlier.to_string(),
+                ref_field: "v".to_string(),
+            });
+            SasePattern::Event {
+                event_type: ty.to_string(),
+                predicate: compared,
+                alias: Some(alias.to_string()),
+            }
+        };
+        // `A as a -> all B where v <= a.v as b`, then the steps given.
+        let asked_first = |after: Vec<SasePattern>| {
+            let closure = SasePattern::KleenePlus(Box::new(event("B", Some((Le, "a")), "b")));
+            let mut steps = vec![event("A", None, "a"), closure];
+            steps.extend(after);
+            let nfa = NfaCompiler::new().compile(&SasePattern::Seq(steps));
+            let mut closures = nfa
+                .states
+                .iter()
+                .filter(|s| s.state_type == StateType::Kleene);
+            closures.next().expect("the closure").excludes_next
+        };
+        let above = || event("B", Some((Gt, "a")), "c");
+        let any = || event("B", None, "c");
+        let other = || event("C", None, "d");
+        let not = |of| SasePattern::Not(Box::new(of));
+        let and = |l, r| SasePattern::And(Box::new(l), Box::new(r));
+        let or = |l, r| SasePattern::Or(Box::new(l), Box::new(r));
+
+        assert!(asked_first(vec![above()]));
+        assert!(asked_first(vec![other()]));
+        assert!(asked_first(vec![not(other()), above()]));
+        assert!(asked_first(vec![or(above(), other())]));
+        assert!(asked_first(vec![and(other(), event("A", None, "e"))]));
+
+        assert!(!asked_first(vec![any()]));
+        assert!(!asked_first(vec![event("B", Some((Le, "a")), "c")]));
+        assert!(!asked_first(vec![event("B", Some((Gt, "b")), "c")]));
+        assert!(!asked_first(vec![not(other()), any()]));
+        assert!(!asked_first(vec![or(above(), any())]));
+        // The `a` of the operand is the `and`'s own.
+        assert!(!asked_first(vec![and(event("A", None, "a"), above())]));
     }
 
     #[test]

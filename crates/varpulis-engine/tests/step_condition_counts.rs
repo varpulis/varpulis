@@ -1649,6 +1649,64 @@ fn a_step_a_run_waits_at_counts_its_parts_read_once_when_another_step_takes_the_
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The parts that read an earlier event are read for one step at a time,
+/// until a step takes the event: for the step after a closure, then for the
+/// closure. A trend comes before the step after it, and so does a closure
+/// whose events fit no step after it. With 1, 7 and 8 runs, a B without the
+/// `price` that the step after the closure compares with `a.limit` counts
+/// once in `filters_without_value` when that step is read for it, and the
+/// closure takes it: the last B completes each run, with two Bs before it.
+#[test]
+fn a_run_in_a_closure_reads_what_compares_with_an_earlier_event_step_by_step() {
+    let program = |closure: &str, next: &str| {
+        format!(
+            "event A:\n    id: int\n    limit: float\n\n\
+             event B:\n    v: float\n    price: float\n\n\
+             stream S = A as a\n    -> all B{closure} as bs\n    -> B where {next} as c\n    \
+             .within(1m)\n    .longest()\n    .emit(i: a.id, n: count(bs))\n"
+        )
+    };
+    // The closure, what the B without a price counts, the `v` of the last B.
+    let cases = [
+        ("any B", program("", "price > a.limit"), 1, 0.5),
+        (
+            "a trend",
+            program(".increasing(v)", "price > a.limit"),
+            0,
+            0.5,
+        ),
+        (
+            "no B fits both",
+            program(" where v <= a.limit", "price > a.limit and v > a.limit"),
+            0,
+            200.0,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (closure, vpl, counted, last) in cases {
+        for runs in [1, 7, 8] {
+            let mut program = compile(&vpl);
+            for i in 0..runs {
+                feed(
+                    &mut program,
+                    "A",
+                    &a_at(i, &format!(r#""id": {i}, "limit": 100.0, "#)),
+                );
+            }
+            feed(&mut program, "B", &a_at(20, r#""v": 1.0, "price": 1.0, "#));
+            let taken = matches_and_counts(&mut program, "B", &a_at(21, r#""v": 2.0, "#));
+            let last = a_at(22, &format!(r#""v": {last:.1}, "price": 1000.0, "#));
+            let (given, _) = outcome(&mut program, "B", &last);
+            let two = given.iter().filter(|m| m.contains(r#""n":2"#)).count();
+            if taken != (0, (0, counted, 0)) || (given.len(), two) != (runs as usize, runs as usize)
+            {
+                wrong.push(format!("{closure}, {runs} runs: {taken:?}, then {given:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// An event stamped before the latest event of every run, which each run
 /// hides: the part read once per event counts what it leaves out once,
 /// with 1, 7 and 8 runs, partitioned or not, and after a restore.

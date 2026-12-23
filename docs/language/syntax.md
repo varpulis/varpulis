@@ -441,8 +441,11 @@ the steps takes the event. In
 `A as a -> all B where k == 1 -> B where status == "x" and price > a.limit`,
 a run that holds a B waits at both steps, and a B without `status` that
 the closure takes counts once in `filters_without_value` at the step after
-it. A step after the first that no run waits at reads nothing and counts
-nothing.
+it. The other parts are read for one step at a time, until a step takes
+the event: here for the step after the closure first, so a B whose
+`status` is `"x"` and that has no `price` counts there too, before the
+closure takes it. A step after the first that no run waits at reads
+nothing and counts nothing.
 
 A step reads the parts of its condition joined by `and` in one order, and
 stops at the first part that does not hold:
