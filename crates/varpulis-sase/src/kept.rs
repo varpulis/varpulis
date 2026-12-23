@@ -2,10 +2,11 @@
 //!
 //! The pattern's own clock, the latest time read of any type, passes the end
 //! of a run before the clock of a type that lags does. A run that waits for
-//! such a type is still of use ([`super::steps`]): the pattern *keeps* it. It
-//! leaves the list, the index and the partition it was in for this store, so
-//! an event in time order visits the runs that are not past their end and no
-//! other, however many are kept.
+//! such a type is still of use ([`super::steps`]). It stays where it was for
+//! a while, as most sources lag by little and it is soon over; then the
+//! pattern *keeps* it. It leaves the list, the index and the partition it was
+//! in for this store, so an event in time order visits few runs past their
+//! end, however many are kept.
 //!
 //! What opens the store is an event stamped no later than the end of a run in
 //! it, the run cap, a checkpoint, and a count of the events the pattern reads:
@@ -20,6 +21,10 @@
 //! trend, an `and`, a member of an `or` family, an absence in the middle) can
 //! take part in more than that, so it goes back to the list its pattern
 //! visits, until the clock next ends runs ([`KeptRuns::take_unfiled`]).
+//!
+//! It finds the runs left where they were by the same rules ([`Left`]), and
+//! visits them in the same order: what an event does, counts and spends does
+//! not depend on when a run came here.
 
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
@@ -32,6 +37,7 @@ use super::interval_tree::Slot;
 use super::nfa::Nfa;
 use super::run::Run;
 use super::run_index::{Equal, Lookup};
+use super::steps::{StepClocks, Steps};
 
 /// The kept runs are not sorted out more often than every this many events.
 const FEW: usize = 8;
@@ -88,6 +94,85 @@ pub(crate) struct Late {
     pub(crate) state: usize,
     pub(crate) seq: u64,
     pub(crate) slot: Slot,
+}
+
+/// How an event takes a run of the list its pattern visits ([`Left::finds`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Finds {
+    /// In its place in the list.
+    Listed,
+    /// As one of the kept runs, which it visits after those of the list.
+    Kept,
+    /// Not at all.
+    Not,
+}
+
+/// What an event finds of the runs past their end that its pattern has left
+/// where they were ([`crate::SaseEngine::follow_step_clocks`]): those it would
+/// find here.
+pub(crate) struct Left<'a> {
+    event: &'a Event,
+    /// The pattern's own clock.
+    own: DateTime<Utc>,
+    kept: &'a KeptRuns,
+    steps: &'a Steps,
+    clocks: &'a StepClocks<'a>,
+}
+
+impl<'a> Left<'a> {
+    /// `None` when the pattern leaves none, and then gives no clock, `own`.
+    pub(crate) fn to(
+        event: &'a Event,
+        own: Option<DateTime<Utc>>,
+        kept: &'a KeptRuns,
+        steps: Option<&'a Steps>,
+        clocks: &'a StepClocks<'a>,
+    ) -> Option<Self> {
+        let (own, steps) = own.zip(steps)?;
+        Some(Self {
+            event,
+            own,
+            kept,
+            steps,
+            clocks,
+        })
+    }
+
+    /// Whether a run that ends at `end` is past it.
+    #[inline]
+    pub(crate) fn is_passed(&self, end: DateTime<Utc>) -> bool {
+        self.own > end
+    }
+
+    /// How the event takes `run`. Past its end, it is not for the event when
+    /// that one is past it too, when its step refuses the event for what it
+    /// carries (`refuses`, by state), when it waits for other values, or when
+    /// it is over.
+    #[inline]
+    pub(crate) fn finds(&self, run: &Run, refuses: impl Fn(usize) -> bool) -> Finds {
+        if !run.is_timed_out_event_time(self.own) {
+            return Finds::Listed;
+        }
+        if run.event_time_excludes(self.event.timestamp) {
+            return Finds::Not;
+        }
+        let found = match self.kept.finds(run, self.event, refuses) {
+            None => Finds::Listed,
+            Some(true) => Finds::Kept,
+            Some(false) => return Finds::Not,
+        };
+        if self.steps.is_over(run, self.clocks) {
+            return Finds::Not;
+        }
+        found
+    }
+
+    /// Whether `run` is past its end, and not for the event. What its step
+    /// reads of the event alone is not asked.
+    #[inline]
+    pub(crate) fn misses(&self, run: &Run) -> bool {
+        self.finds(run, |_| false) == Finds::Not
+    }
 }
 
 /// The kept runs of a pattern, those of all its partitions together.
@@ -183,6 +268,19 @@ impl KeptRuns {
         let lookup = self.lookups.as_ref()?[run.current_state].as_ref()?;
         let mut hasher = start_of_bucket(key, run.current_state);
         lookup.hash_run(run, &mut hasher).then(|| hasher.finish())
+    }
+
+    /// Whether `event`, if it did not come after the end of `run`, would find
+    /// it where it would be filed here ([`Self::wake`]), and its step not
+    /// refuse it. `None` when it would go back to the list for it
+    /// ([`Self::take_unfiled`]).
+    fn finds(&self, run: &Run, event: &Event, refuses: impl Fn(usize) -> bool) -> Option<bool> {
+        let state = run.current_state;
+        let lookup = self.lookups.as_ref()?[state].as_ref()?;
+        if refuses(state) {
+            return Some(false);
+        }
+        lookup.finds(run, event)
     }
 
     /// The runs under the hash `bucket` that do not end before `at`, the
@@ -323,6 +421,12 @@ impl KeptRuns {
         self.due == 0
     }
 
+    /// Sort the runs out at the next event: a restore keeps runs without the
+    /// clocks that say which are over.
+    pub(crate) const fn sort_out_next(&mut self) {
+        self.due = 1;
+    }
+
     /// Drop the runs that are `over`.
     pub(crate) fn sort_out(&mut self, over: impl Fn(&Run) -> bool) {
         self.drop_those(|kept| over(&kept.run));
@@ -367,7 +471,7 @@ impl KeptRuns {
     /// The runs left are sorted out again once a quarter as many events have
     /// come. So what the silence of a source leaves behind is soon gone when
     /// it comes back.
-    fn sorted_out(&mut self) {
+    pub(crate) fn sorted_out(&mut self) {
         // After a burst: few runs are left in the room of many.
         if self.slots.len() > ROOM && self.len * 8 < self.slots.len() {
             for (key, run) in self.take_all() {

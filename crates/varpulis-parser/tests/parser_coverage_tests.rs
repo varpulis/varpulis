@@ -3840,6 +3840,153 @@ stream Out = Input.to(Broker, topic: "tenant." + tenant_id + "." + category)"#,
     }
 }
 
+/// A parameter is a literal, a name, strings and names joined, or a list or a
+/// map of them; any other text is an expression, which the topic of a `.to()`
+/// reads. A constant stands for its value, and the path to an entry of one for
+/// that entry's.
+#[test]
+fn a_parameter_is_a_literal_a_name_or_an_expression() {
+    use ConfigValue::{
+        Array, Bool, Concat, Duration, Expr as Computed, Float, Ident, Int, Map, Str,
+    };
+    let (text, name) = (|s: &str| Str(s.into()), |s: &str| Ident(s.into()));
+    let read = |name: &str| Expr::Ident(name.into());
+    let member = |of: Expr, member: &str| Expr::Member {
+        expr: Box::new(of),
+        member: member.into(),
+    };
+    let add = |left, right| Expr::Binary {
+        op: BinOp::Add,
+        left: Box::new(left),
+        right: Box::new(right),
+    };
+    let computed = |e| Computed(Box::new(e));
+    let map = |value| Map(vec![("a".into(), value)]);
+    let order = || member(read("Order"), "region");
+    for (written, value) in [
+        ("5s", Duration(5_000_000_000)),
+        ("-3", Int(-3)),
+        ("-2.5", Float(-2.5)),
+        ("(true)", Bool(true)),
+        ("`region`", name("region")),
+        ("`null`", computed(read("null"))),
+        ("null", name("null")),
+        ("\"in.\" + true", Concat(vec![text("in."), Bool(true)])),
+        ("false + region", Concat(vec![Bool(false), name("region")])),
+        ("\"in.\" + `true`", Concat(vec![text("in."), name("true")])),
+        (
+            "\"in.\" + trueish",
+            Concat(vec![text("in."), name("trueish")]),
+        ),
+        ("{a: 1}", Map(vec![("a".into(), Int(1))])),
+        ("Order.region", computed(order())),
+        (
+            "\"in.\" + Order.region",
+            computed(add(Expr::Str("in.".into()), order())),
+        ),
+        // The value of a constant, and of its entries.
+        ("SITES.eu", text("par")),
+        ("SITES?.eu", text("par")),
+        ("SITES.n", Int(4)),
+        ("SITES[\"eu\"]", text("par")),
+        ("\"n\" + SITES.n", Concat(vec![text("n"), Int(4)])),
+        ("SITES.deep.us", text("nyc")),
+        ("SITES.deep", Map(vec![("us".into(), text("nyc"))])),
+        ("-SITES.n", Int(-4)),
+        (
+            "[SITES.eu, EU, host]",
+            Array(vec![text("par"), text("par"), name("host")]),
+        ),
+        ("\"in.\" + SITES.eu", Concat(vec![text("in."), text("par")])),
+        (
+            "(SITES.eu + (\"/\" + region))",
+            Concat(vec![text("par"), text("/"), name("region")]),
+        ),
+        (
+            "{a: [\"x.\" + SITES.deep.us]}",
+            Map(vec![(
+                "a".into(),
+                Array(vec![Concat(vec![text("x."), text("nyc")])]),
+            )]),
+        ),
+        // In a map, in a list, in one inside the other, and joined there.
+        ("{a: EU}", map(text("par"))),
+        ("{a: {a: EU}}", map(map(text("par")))),
+        (
+            "{a: [EU, host]}",
+            map(Array(vec![text("par"), name("host")])),
+        ),
+        ("[{a: EU}, EU]", Array(vec![map(text("par")), text("par")])),
+        (
+            "{a: \"in.\" + EU}",
+            map(Concat(vec![text("in."), text("par")])),
+        ),
+        (
+            "[\"in.\" + EU + region]",
+            Array(vec![Concat(vec![text("in."), text("par"), name("region")])]),
+        ),
+        (
+            "{a: EU, b: SITES.deep.us, c: host}",
+            Map(vec![
+                ("a".into(), text("par")),
+                ("b".into(), text("nyc")),
+                ("c".into(), name("host")),
+            ]),
+        ),
+        // A path that leads to no value stays, and so does what computes.
+        ("SITES.xx", computed(member(read("SITES"), "xx"))),
+        ("SITES.none", computed(member(read("SITES"), "none"))),
+        ("EU.x", computed(member(read("EU"), "x"))),
+        (
+            "[SITES.eu, SITES.xx]",
+            computed(Expr::Array(vec![
+                Expr::Str("par".into()),
+                member(read("SITES"), "xx"),
+            ])),
+        ),
+        (
+            "\"in.\" + region + EU",
+            Concat(vec![text("in."), name("region"), text("par")]),
+        ),
+        (
+            "Order.region + SITES.eu",
+            computed(add(order(), Expr::Str("par".into()))),
+        ),
+    ] {
+        let constants = "const EU = \"par\"\n\
+             const SITES = {eu: EU, deep: {us: \"nyc\"}, n: 4, none: null}\n";
+        let connector = format!("connector C = file(at: {written}, topic: \"t\")\n");
+        let stream = format!("stream S = A.from(C, at: {written}).to(C, at: {written})\n");
+        for source in [
+            format!("{constants}{connector}{stream}"),
+            format!("{connector}{stream}{constants}"),
+        ] {
+            let program = parse(&source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+            let mut held = Vec::new();
+            for statement in &program.statements {
+                match &statement.node {
+                    Stmt::ConnectorDecl { params, .. } => held.push(&params[0]),
+                    Stmt::StreamDecl { source, ops, .. } => {
+                        let StreamSource::FromConnector { params, .. } = source else {
+                            panic!("{source:?}")
+                        };
+                        held.push(&params[0]);
+                        let [StreamOp::To { params, .. }] = &ops[..] else {
+                            panic!("{ops:?}")
+                        };
+                        held.push(&params[0]);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(held.len(), 3, "{source}");
+            for param in held {
+                assert_eq!(param.value, value, "{source}");
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Operators (PR 5)
 // ============================================================================

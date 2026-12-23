@@ -307,6 +307,51 @@ fn a_restore_without_an_index_gives_what_a_program_that_never_stopped_gives() {
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
+/// The A read at 09:01:02 is past the runs opened in the first two seconds,
+/// and the Bs before it come after it: they find those runs, whose end they
+/// are not past, and the runs in time opened before them. Restored, under
+/// budgets that cut, a program visits them in the same order: it gives the
+/// same matches and counts, whether the index files the runs or not.
+#[test]
+fn a_restore_with_runs_past_their_end_gives_what_a_program_that_never_stopped_gives() {
+    let mut differences = Vec::new();
+    for partition in PARTITIONS {
+        let vpl = above_one_and_a_half(partition);
+        for opened in [
+            vec![0, 1, 20, 21],
+            vec![0, 1, 20, 21, 22, 23, 24, 25, 26, 27],
+            // With those past their end they are eight, without them three.
+            vec![0, 0, 1, 1, 1, 20, 21],
+        ] {
+            for steps in 1..=30 {
+                let mut program = compile(&vpl);
+                feed(&mut program, "B", &at(0, r#""price": 1.0, "#));
+                for &secs in &opened {
+                    // Every other run is out of reach of the Bs.
+                    let limit = if secs % 2 == 0 { 100.0 } else { 9_000.0 };
+                    let fields = format!(r#""limit": {limit:?}, "id": {secs}, "#);
+                    feed(&mut program, "A", &at(secs, &fields));
+                }
+                feed(&mut program, "A", &at(62, r#""limit": 100.0, "id": 62, "#));
+                let b = |secs| ("B", at(secs, r#""price": 1000.0, "#));
+                if let Some(difference) = first_difference(
+                    program,
+                    &vpl,
+                    EvalBudget::new(steps, 1 << 20),
+                    &[b(50), b(51)],
+                    b(52),
+                ) {
+                    differences.push(format!(
+                        "{partition:?}, {} runs, {steps} steps: {difference}",
+                        opened.len()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
 /// `A -> (B -> C or X -> Y) -> D where price > a.limit * 1.5`, within a
 /// minute, with `partition` before its `.emit()`.
 fn after_an_or(partition: &str) -> String {
@@ -1644,6 +1689,63 @@ fn a_step_a_run_waits_at_counts_its_parts_read_once_when_another_step_takes_the_
             wrong.push(format!(
                 "an or, {runs} runs: {alternative:?}, then the C {c:?}"
             ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The parts that read an earlier event are read for one step at a time,
+/// until a step takes the event: for the step after a closure, then for the
+/// closure. A trend comes before the step after it, and so does a closure
+/// whose events fit no step after it. With 1, 7 and 8 runs, a B without the
+/// `price` that the step after the closure compares with `a.limit` counts
+/// once in `filters_without_value` when that step is read for it, and the
+/// closure takes it: the last B gives results, with two Bs before it.
+#[test]
+fn a_run_in_a_closure_reads_what_compares_with_an_earlier_event_step_by_step() {
+    let program = |closure: &str, next: &str| {
+        format!(
+            "event A:\n    id: int\n    limit: float\n\n\
+             event B:\n    v: float\n    price: float\n\n\
+             stream S = A as a\n    -> all B{closure} as bs\n    -> B where {next} as c\n    \
+             .within(1m)\n    .longest()\n    .emit(i: a.id, n: count(bs))\n"
+        )
+    };
+    // The closure, what the B without a price counts, the `v` of the last B.
+    let cases = [
+        ("any B", program("", "price > a.limit"), 1, 0.5),
+        (
+            "a trend",
+            program(".increasing(v)", "price > a.limit"),
+            0,
+            0.5,
+        ),
+        (
+            "no B fits both",
+            program(" where v <= a.limit", "price > a.limit and v > a.limit"),
+            0,
+            200.0,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (closure, vpl, counted, last) in cases {
+        for runs in [1, 7, 8] {
+            let mut program = compile(&vpl);
+            for i in 0..runs {
+                feed(
+                    &mut program,
+                    "A",
+                    &a_at(i, &format!(r#""id": {i}, "limit": 100.0, "#)),
+                );
+            }
+            feed(&mut program, "B", &a_at(20, r#""v": 1.0, "price": 1.0, "#));
+            let taken = matches_and_counts(&mut program, "B", &a_at(21, r#""v": 2.0, "#));
+            let last = a_at(22, &format!(r#""v": {last:.1}, "price": 1000.0, "#));
+            let (given, _) = outcome(&mut program, "B", &last);
+            let two_before = given.iter().all(|m| m.contains(r#""n":2"#)) && !given.is_empty();
+            if taken != (0, (0, counted, 0)) || !two_before {
+                wrong.push(format!("{closure}, {runs} runs: {taken:?}, then {given:?}"));
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

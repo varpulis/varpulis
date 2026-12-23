@@ -204,10 +204,18 @@ pub trait EventTimeWindow: std::fmt::Debug {
     /// ([`varpulis_core::time_range`]): past the latest time they hold, it
     /// is that time. `None` when the window holds no event.
     fn last_instant(&self) -> Option<DateTime<Utc>> {
+        self.next_close().map(time_range::just_before)
+    }
+
+    /// The clock at which a close takes a window: when it is due
+    /// ([`Self::wake_at`]) while it holds an event, never while it holds
+    /// none.
+    fn next_close(&self) -> Option<DateTime<Utc>> {
         if self.is_empty() {
-            return None;
+            None
+        } else {
+            self.wake_at()
         }
-        Some(time_range::just_before(self.wake_at()?))
     }
 
     /// [`Self::close_next`], with where the window it closes ends, which
@@ -943,6 +951,9 @@ pub struct Partitioned<W> {
     /// first.
     empty: BTreeSet<(DateTime<Utc>, PartitionKey)>,
     clock: Option<DateTime<Utc>>,
+    /// Where the clock goes once the event that moves it is read
+    /// ([`Self::put_off`]).
+    next_clock: Option<DateTime<Utc>>,
     late_events: u64,
     without_key: u64,
 }
@@ -997,6 +1008,7 @@ impl<W: EventTimeWindow> Partitioned<W> {
             due: BTreeSet::new(),
             empty: BTreeSet::new(),
             clock: None,
+            next_clock: None,
             late_events: 0,
             without_key: 0,
         }
@@ -1096,14 +1108,15 @@ impl<W: EventTimeWindow> Partitioned<W> {
         self.close_each(wm, true, closed, most, |_, end, events| (end, events));
     }
 
-    /// [`Self::close_onto`], the clock left where it is: the windows take it
-    /// with [`Self::move_clock`], once the event that moved it is read.
+    /// [`Self::close_onto`], but for the clock, which moves once the event
+    /// that moves it is read ([`Self::put_off`]).
     pub(crate) fn take_closed_onto(
         &mut self,
         wm: DateTime<Utc>,
         closed: &mut Vec<(WindowEnd, Vec<SharedEvent>)>,
         most: usize,
     ) {
+        self.put_off(wm);
         self.close_each(wm, false, closed, most, |_, end, events| (end, events));
     }
 
@@ -1205,6 +1218,24 @@ impl<W: EventTimeWindow> Partitioned<W> {
         self.drop_empty(wm);
     }
 
+    /// [`Self::move_clock`], at the next [`Self::catch_up`], to the last time
+    /// put off: the clock stays where it is until then.
+    pub(crate) fn put_off(&mut self, wm: DateTime<Utc>) {
+        self.next_clock = Some(wm);
+    }
+
+    /// Move the clock to where it was [`Self::put_off`].
+    pub(crate) fn catch_up(&mut self) {
+        if let Some(wm) = self.next_clock.take() {
+            self.move_clock(wm);
+        }
+    }
+
+    /// Whether [`Self::catch_up`] leaves the clock where `wm` would.
+    pub(crate) fn catches_up_with(&self, wm: Option<DateTime<Utc>>) -> bool {
+        self.clock.max(self.next_clock) == self.clock.max(wm)
+    }
+
     pub fn checkpoint(&self) -> WindowCheckpoint {
         WindowCheckpoint {
             events: Vec::new(),
@@ -1258,6 +1289,7 @@ impl<W: EventTimeWindow> Partitioned<W> {
             }
         }
         self.clock = cp.clock();
+        self.next_clock = None;
     }
 }
 

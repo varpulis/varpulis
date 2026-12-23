@@ -1371,49 +1371,36 @@ fn sequence_with_within_and_filter() {
 }
 
 // =============================================================================
-// A second load replaces the program
+// An engine runs one program
 // =============================================================================
 
+/// An engine refuses any program after the one it runs, and runs it on. One
+/// that the checks refuse registers nothing, and another may follow it.
 #[test]
-fn engine_reload_with_new_program() {
-    let code1 = r"
-        stream S = Reading
-            .where(value > 10)
-            .emit(val: value)
-    ";
-    let code2 = r"
-        stream S = Reading
-            .where(value > 50)
-            .emit(val: value)
-    ";
-
-    let program1 = parse(code1).expect("Failed to parse");
-    let program2 = parse(code2).expect("Failed to parse");
+fn an_engine_runs_one_program() {
+    let above = |least: &str| {
+        let code =
+            format!("stream S = Reading\n    .where(value > {least})\n    .emit(v: value)\n");
+        (parse(&code).expect("Failed to parse"), code)
+    };
     let (tx, rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
+    engine.load(&above("limit()").0).expect_err("no `limit`");
+    engine.load(&above("10").0).expect("Failed to load");
 
-    // Load first version
-    engine.load(&program1).expect("Failed to load");
-    engine
-        .process(Event::new("Reading").with_field("value", Value::Int(30)))
-        .unwrap();
-
-    // Load the second version
-    engine.load(&program2).expect("Failed to load");
-    engine
-        .process(Event::new("Reading").with_field("value", Value::Int(30)))
-        .unwrap();
-    engine
-        .process(Event::new("Reading").with_field("value", Value::Int(60)))
-        .unwrap();
-
-    let mut out = Vec::new();
-    while let Ok(e) = rx.try_recv() {
-        out.push(e);
+    let (second, code) = above("50");
+    for again in [
+        engine.load(&second),
+        engine.load_with_source(&code, &second),
+    ] {
+        let why = again.expect_err("a second program").to_string();
+        let one = "an engine runs one program: make another engine for this one";
+        assert!(why.contains(one), "{why}");
     }
-    // First program: value=30 > 10 → output
-    // Second program: value=30 not > 50 → no output, value=60 > 50 → output
-    assert_eq!(out.len(), 2);
+    engine
+        .process(Event::new("Reading").with_field("value", Value::Int(30)))
+        .unwrap();
+    assert_eq!(rx.try_iter().count(), 1);
 }
 
 // =============================================================================

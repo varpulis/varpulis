@@ -1,9 +1,9 @@
 # NATS Streaming Example — Market Data Processing
 #
 # Demonstrates NATS connector with sequence pattern detection and alerting.
-# Build with: cargo build --features nats
+# The host that runs the program opens the connection.
 
-connector NatsMarket = nats(servers: "nats://localhost:4222", queue_group: "varpulis")
+connector NatsMarket = nats(url: "nats://localhost:4222", queue_group: "varpulis")
 
 event Trade:
     symbol: str

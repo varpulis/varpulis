@@ -721,7 +721,7 @@ varpulis simulate -p program.vpl -e test_events.evt --verbose
 | Window (sliding) | `.window(5m, sliding: 1m)` | Time-based sliding window |
 | Window (count) | `.window(100)` | Count-based window |
 | Aggregate | `.aggregate(name: func(), ...)` | Compute aggregations |
-| Pattern | `pattern A -> B` | Sequence detection (declaration) |
+| Pattern | `pattern P = A -> B` | Sequence detection (declaration) |
 | Partition | `.partition_by(field)` | Process per-key |
 | Emit | `.emit(field: value, ...)` | Output alert/event |
 | Print | `.print("message")` | Write a line on standard error |

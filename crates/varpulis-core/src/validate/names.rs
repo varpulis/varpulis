@@ -324,6 +324,7 @@ pub(super) fn op_exprs(op: &StreamOp) -> Option<(&'static str, Vec<&Expr>)> {
         StreamOp::OrderBy(items) => (".order_by()", items.iter().map(|i| &i.expr).collect()),
         StreamOp::Print(exprs) => (".print()", exprs.iter().collect()),
         StreamOp::Log(args) => (".log()", args.iter().map(|a| &a.value).collect()),
+        StreamOp::To { .. } => (".to()", op.expressions()),
         StreamOp::TrendAggregate(items) => (
             ".trend_aggregate()",
             items.iter().filter_map(|i| i.arg.as_ref()).collect(),

@@ -10,10 +10,10 @@ use varpulis_core::ast::{FollowedByClause, SequenceStepDecl, StreamSource};
 use varpulis_core::event::every_event_has;
 
 use crate::aggregation::{
-    AggBinOp, Avg, Count, CountDistinct, Ema, ExprAggregate, First, Last, Max, Median, Min,
+    AggBinOp, Avg, Count, CountDistinct, EmaOver, ExprAggregate, First, Last, Max, Median, Min,
     Percentile, StdDev, Sum, P50, P95, P99,
 };
-use crate::sase::{CompareOp, Predicate, SasePattern};
+use crate::sase::{CompareOp, Predicate, SasePattern, UNNAMED_CLOSURE};
 use crate::sequence::SequenceContext;
 
 /// The functions a program declares, which an aggregate's expression may
@@ -34,7 +34,7 @@ pub fn compile_agg_expr(
 fn compile_agg_expr_in(
     expr: &varpulis_core::ast::Expr,
     functions: &Functions,
-    context: &SequenceContext,
+    context: &SequenceContext<'static>,
 ) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
     use varpulis_core::ast::{Arg, BinOp, Expr, UnaryOp};
 
@@ -159,17 +159,12 @@ fn compile_agg_expr_in(
                 (_, [_]) => None,
                 _ => return None,
             };
-            let number = |e: &Expr| match e {
-                Expr::Int(n) => Some(*n as f64),
-                Expr::Float(f) => Some(*f),
-                _ => None,
-            };
             // `ema(x, N)`: a period of N events, a whole number above zero
             // (`2.0` is 2).
+            let number = varpulis_core::validate::args::number;
             let period = second
                 .and_then(number)
-                .filter(|n| *n >= 1.0 && n.fract() == 0.0 && *n <= usize::MAX as f64)
-                .map(|n| n as usize);
+                .filter(|n| *n >= 1.0 && n.fract() == 0.0);
             // `percentile(x, q)`: q between 0 and 1 (windows-aggregations.md).
             let quantile = second.and_then(number).filter(|q| (0.0..=1.0).contains(q));
 
@@ -185,7 +180,7 @@ fn compile_agg_expr_in(
                 "last" => Box::new(Last),
                 "first" => Box::new(First),
                 "stddev" => Box::new(StdDev),
-                "ema" => Box::new(Ema::new(period?)),
+                "ema" => Box::new(EmaOver(period?)),
                 "count_distinct" => Box::new(CountDistinct),
                 "median" => Box::new(Median),
                 "p50" => Box::new(P50),
@@ -261,7 +256,7 @@ pub(super) fn compile_aggregate(
     expr: &varpulis_core::ast::Expr,
     udf_registry: &crate::udf::UdfRegistry,
     functions: &Functions,
-    context: &SequenceContext,
+    context: &SequenceContext<'static>,
 ) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
     // Try built-in first
     if let Some(result) = compile_agg_expr_in(expr, functions, context) {
@@ -468,12 +463,7 @@ pub(crate) fn compile_sequence(
 
         // Monotonic operators generate self-referencing CompareRef predicates
         if let Some(ref mono) = clause.monotonic {
-            let alias = clause
-                .alias
-                .as_deref()
-                .unwrap_or(&resolved_event_type)
-                .to_string();
-            let mono_pred = monotonic_predicate(mono, alias);
+            let mono_pred = monotonic_predicate(mono, clause.alias.as_deref());
             predicate = Some(match predicate {
                 Some(existing) => Predicate::And(Box::new(existing), Box::new(mono_pred)),
                 None => mono_pred,
@@ -874,13 +864,14 @@ fn single_event(
     }
 }
 
-/// Compile a single `SasePatternItem` to a `SasePattern`, handling Kleene operators.
 /// The self-reference `.increasing(field)` or `.decreasing(field)` adds to
-/// a closure taken as `alias`: `field > alias.field`, or `<`. The event's
-/// time and its type are no fields: only the evaluator reads them, so they
-/// compile to an expression.
-fn monotonic_predicate(mono: &varpulis_core::ast::MonotonicOp, alias: String) -> Predicate {
+/// a closure taken as `alias`: `field > alias.field`, or `<`. A closure
+/// written without an alias has a name of the engine's, which the automaton
+/// puts there ([`UNNAMED_CLOSURE`]). The event's time and its type are no
+/// fields: only the evaluator reads them, so they compile to an expression.
+fn monotonic_predicate(mono: &varpulis_core::ast::MonotonicOp, alias: Option<&str>) -> Predicate {
     use varpulis_core::ast::{BinOp, Expr, MonotonicOp};
+    let alias = alias.unwrap_or(UNNAMED_CLOSURE).to_string();
     let (field, op, bin_op) = match mono {
         MonotonicOp::Increasing(f) => (f.clone(), CompareOp::Gt, BinOp::Gt),
         MonotonicOp::Decreasing(f) => (f.clone(), CompareOp::Lt, BinOp::Lt),
@@ -904,6 +895,7 @@ fn monotonic_predicate(mono: &varpulis_core::ast::MonotonicOp, alias: String) ->
     }
 }
 
+/// Compile a single `SasePatternItem` to a `SasePattern`, handling Kleene operators.
 fn compile_sase_pattern_item(
     item: &varpulis_core::ast::SasePatternItem,
     is_alias: &dyn Fn(&str) -> bool,
@@ -914,12 +906,7 @@ fn compile_sase_pattern_item(
     //   .increasing(temp) as r → where temp > r.temp  (Kleene+)
     //   .decreasing(temp) as r → where temp < r.temp  (Kleene+)
     if let Some(ref mono) = item.monotonic {
-        let alias = item
-            .alias
-            .as_deref()
-            .unwrap_or(&item.event_type)
-            .to_string();
-        let mono_pred = monotonic_predicate(mono, alias);
+        let mono_pred = monotonic_predicate(mono, item.alias.as_deref());
         // Combine with existing predicate if any
         predicate = Some(match predicate {
             Some(existing) => Predicate::And(Box::new(existing), Box::new(mono_pred)),

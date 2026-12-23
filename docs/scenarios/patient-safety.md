@@ -75,7 +75,7 @@ cargo test -p varpulis-runtime --test cxo_scenario_tests cxo_patient
 <summary>Technical Appendix</summary>
 
 ### VPL Pattern: Drug Interaction
-```
+```vpl
 stream DrugInteraction = Prescription as rx1
     -> Prescription where patient_id == rx1.patient_id as rx2
     .within(24h)
@@ -84,7 +84,7 @@ stream DrugInteraction = Prescription as rx1
 ```
 
 ### VPL Pattern: Vital Sign Deterioration
-```
+```vpl
 stream VitalDeterioration = VitalSign as reading1
     -> VitalSign where patient_id == reading1.patient_id as reading2
     .within(4h)

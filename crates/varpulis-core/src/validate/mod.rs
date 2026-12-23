@@ -18,6 +18,7 @@ pub mod join;
 mod kinds;
 pub mod names;
 mod outputs;
+mod patterns;
 pub mod results;
 pub mod scope;
 pub mod session_reads;
@@ -39,12 +40,11 @@ use crate::ast::Program;
 use crate::span::Span;
 use crate::types::Type;
 
-/// Safety cap on the events a single Kleene closure accumulates.
+/// Safety cap on the events a single Kleene closure lists.
 ///
 /// With n events the pattern engine's ZDD enumerates up to 2^n - 1
-/// combinations: 20 events is ~1 M (safe), 30 is ~1 B (OOM). Events past the
-/// cap are dropped from the run, so any count derived from the closure
-/// plateaus.
+/// combinations: 20 events is ~1 M (safe), 30 is ~1 B (OOM). The closure goes
+/// on past its list, and any count derived from the list plateaus.
 ///
 /// Declared here, next to the validator that warns about it, and consumed by
 /// `varpulis-sase`, so the number a rule author is told and the number the
@@ -322,7 +322,6 @@ fn validate_inner(
     // Pass 1: collect declarations and detect duplicates
     checks::pass1_declarations(&mut v, program);
     constants::check_order(&mut v, program);
-    constants::named_as_a_field(&mut v, program);
     let emitting = results::functions_that_emit(program);
     values::check_declarations(&mut v, program, &emitting);
 
@@ -331,8 +330,18 @@ fn validate_inner(
     checks::pass2_semantic(&mut v, program, &shapes);
     values::check_program(&mut v, program, &shapes, &emitting);
     outputs::check_program(&mut v, program);
+    patterns::check_program(&mut v, program);
 
+    cut_what_is_quoted(&mut v.diagnostics);
     (v.diagnostics, v.symbols)
+}
+
+/// Cuts what each message and each hint quotes: a value may be long.
+fn cut_what_is_quoted(diagnostics: &mut [Diagnostic]) {
+    for d in diagnostics {
+        kinds::cut_what_is_quoted(&mut d.message);
+        d.hint.iter_mut().for_each(kinds::cut_what_is_quoted);
+    }
 }
 
 #[cfg(test)]

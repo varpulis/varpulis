@@ -27,10 +27,13 @@
 //! `LIMIT` is `"none"`, and then nothing reads the comparison. In a statement
 //! that holds such a test ([`decided`]), the filters alone are judged.
 
+use std::borrow::Cow;
+
 use super::args::{self, render};
 use super::calls::{values_given, At, Mode, Use};
+use super::shapes::{may_be_a_list, Shape};
 use super::values::{is_no_integer, NO_VALUE, WRITE_AN_INTEGER};
-use super::{builtins, Severity, Validator};
+use super::{builtins, constants, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, Stmt, StreamOp, UnaryOp};
 use crate::span::{Span, Spanned};
 use crate::types::Type;
@@ -43,6 +46,8 @@ const NO_TRUTH: &str = "E060";
 const NOT_OF_A_VALUE: &str = "W060";
 /// A field alone as a condition: it holds on `true` alone.
 const BARE_FIELD: &str = "W061";
+/// A range read as what lies between its two ends.
+const IS_A_LIST: &str = "W062";
 
 /// What comes of an expression with no value, for a hint.
 pub(super) const WITHOUT_A_VALUE: &str = "an expression with no value drops every event in a \
@@ -84,7 +89,7 @@ impl Kinds {
     }
 
     /// Whether a value can be of both.
-    const fn meets(self, other: Self) -> bool {
+    pub(super) const fn meets(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
 
@@ -261,6 +266,26 @@ pub(super) fn quoted(e: &Expr) -> String {
     }
 }
 
+/// Cuts each part of `text` between backticks, what a program writes or a value,
+/// to the length that [`quoted`] gives one: a constant may hold thousands.
+pub(super) fn cut_what_is_quoted(text: &mut String) {
+    // As many bytes as characters, at least.
+    if text.len() <= QUOTED {
+        return;
+    }
+    let mut parts: Vec<Cow<'_, str>> = text.split('`').map(Cow::Borrowed).collect();
+    let mut cut = false;
+    for part in parts.iter_mut().skip(1).step_by(2) {
+        if let Some((end, _)) = part.char_indices().nth(QUOTED) {
+            *part = Cow::Owned(format!("{}...", &part[..end]));
+            cut = true;
+        }
+    }
+    if cut {
+        *text = parts.join("`");
+    }
+}
+
 /// Whether `e`, which can be `kinds`, is never true nor false. A lambda has
 /// no value; an operation that never has one is refused as such.
 fn tests_nothing(e: &Expr, kinds: Kinds) -> bool {
@@ -321,7 +346,7 @@ fn bare_field(v: &mut Validator, e: &Expr, at: At<'_, '_>, place: &str, span: Sp
         },
         _ => return,
     };
-    if at.declared_as(v, e, |ty| is_a(ty, &[Type::Bool])) {
+    if at.declared_as(v, e, |ty| is_a(ty, &[Type::Bool])).is_some() {
         return;
     }
     let field = render(e);
@@ -613,9 +638,10 @@ pub(super) fn operation(
     within: At<'_, '_>,
     span: Span,
 ) {
-    if !within.judged() {
+    if !within.judged() || equals_a_range(v, e, (left, op, right), within, span) {
         return;
     }
+    looked_up_in_a_range(v, e, (left, op, right), within, span);
     let (on_left, on_right) = (of(v, left, within), of(v, right, within));
     // A field declared a number is one beside a duration: no event of the
     // outside carries a duration, and one of the program may.
@@ -689,6 +715,190 @@ pub(super) fn operation(
         }
     });
     v.emit_with_hint(Severity::Error, span, NO_VALUE, message, hint);
+}
+
+/// What to say of `e`, the equality of a value and a range, which is the list of
+/// its integers: an error (E062) where the program says that the value is no
+/// list, and a warning (W062) where nothing says what it is. Whether it is one
+/// or the other.
+fn equals_a_range(
+    v: &mut Validator,
+    e: &Expr,
+    (left, op, right): (&Expr, BinOp, &Expr),
+    within: At<'_, '_>,
+    span: Span,
+) -> bool {
+    let is_in = match op {
+        BinOp::Eq => true,
+        BinOp::NotEq => false,
+        _ => return false,
+    };
+    let (range, value) = match (left, right) {
+        (value, range @ Expr::Range { .. }) | (range @ Expr::Range { .. }, value) => (range, value),
+        _ => return false,
+    };
+    let kinds = of(v, value, within);
+    let is_a_list = kinds != Kinds::ANY && kinds.meets(Kinds::LIST);
+    if is_a_list || within.declared_as(v, value, may_be_a_list).is_some() {
+        return false;
+    }
+    let unknown = kinds == Kinds::ANY && within.declared_as(v, value, |_| true).is_none();
+    let (severity, code) = if unknown {
+        (Severity::Warning, IS_A_LIST)
+    } else {
+        (Severity::Error, NO_VALUE)
+    };
+    let message = format!(
+        "{} compares {} with a whole list, that of the integers of {}",
+        quoted(e),
+        quoted(value),
+        quoted(range)
+    );
+    let meant = if no_integer(v, value, range, within).is_some() {
+        between(value, is_in, range)
+    } else {
+        let op = if is_in { BinOp::In } else { BinOp::NotIn };
+        binary(op, value.clone(), range.clone())
+    };
+    let hint = format!("write {}", quoted(&meant));
+    v.emit_with_hint(severity, span, code, message, hint);
+    true
+}
+
+/// Why `value` or an end of `range` is no integer, where the program says it:
+/// what lies between the two ends is meant, and a range is the list of its
+/// integers.
+fn no_integer(v: &Validator, value: &Expr, range: &Expr, within: At<'_, '_>) -> Option<String> {
+    let Expr::Range { start, end, .. } = range else {
+        return None;
+    };
+    let ends = [start, end];
+    let fraction = ends.into_iter().find(|end| constants::is_a_fraction(end));
+    match fraction {
+        Some(end) => Some(format!("{} is no integer", quoted(end))),
+        None => is_a_float(v, value, within).then(|| format!("{} is a float", quoted(value))),
+    }
+}
+
+/// `value` between the two ends of `range`, or out of them when not `is_in`:
+/// `value >= 1 and value < 8` for `1..8`.
+fn between(value: &Expr, is_in: bool, range: &Expr) -> Expr {
+    let Expr::Range {
+        start,
+        end,
+        inclusive,
+    } = range
+    else {
+        return range.clone();
+    };
+    let (join, low, high) = match (is_in, *inclusive) {
+        (true, false) => (BinOp::And, BinOp::Ge, BinOp::Lt),
+        (true, true) => (BinOp::And, BinOp::Ge, BinOp::Le),
+        (false, false) => (BinOp::Or, BinOp::Lt, BinOp::Ge),
+        (false, true) => (BinOp::Or, BinOp::Lt, BinOp::Gt),
+    };
+    let than = |op: BinOp, end: &Expr| binary(op, value.clone(), end.clone());
+    binary(join, than(low, start), than(high, end))
+}
+
+/// W062 on `e`, which looks `left` up in a range or in a list that holds one,
+/// where the range is taken for what lies between its two ends: it is the list of
+/// its integers, which holds no 2500.5, and one value of a list that holds it.
+fn looked_up_in_a_range(
+    v: &mut Validator,
+    e: &Expr,
+    (left, op, right): (&Expr, BinOp, &Expr),
+    within: At<'_, '_>,
+    span: Span,
+) {
+    let is_in = match op {
+        BinOp::In => true,
+        BinOp::NotIn => false,
+        _ => return,
+    };
+    let joined =
+        |all: Expr, one: Expr| binary(if is_in { BinOp::Or } else { BinOp::And }, all, one);
+    let (message, hint) = match right {
+        Expr::Range { .. } => {
+            let Some(why) = no_integer(v, left, right, within) else {
+                return;
+            };
+            let message = format!(
+                "{} looks for an integer: a range is the list of its integers, and {why}",
+                quoted(e)
+            );
+            (message, between(left, is_in, right))
+        }
+        Expr::Array(items) => {
+            let is_a_range = |item: &&Expr| matches!(item, Expr::Range { .. });
+            let Some(range) = items.iter().find(is_a_range) else {
+                return;
+            };
+            let (ranges, values): (Vec<_>, Vec<_>) = items.iter().partition(is_a_range);
+            let of_the_values = match values.as_slice() {
+                [] => None,
+                [one] => {
+                    let op = if is_in { BinOp::Eq } else { BinOp::NotEq };
+                    Some(binary(op, left.clone(), (*one).clone()))
+                }
+                all => {
+                    let all = all.iter().map(|value| (*value).clone()).collect();
+                    Some(binary(op, left.clone(), Expr::Array(all)))
+                }
+            };
+            let of_the_ranges = ranges.into_iter();
+            let of_the_ranges = of_the_ranges.map(|range| binary(op, left.clone(), range.clone()));
+            let mut each = of_the_values.into_iter().chain(of_the_ranges);
+            let Some(first) = each.next() else {
+                return;
+            };
+            let message = format!(
+                "{} looks for {} among the values of the list, and {} is one of them, a list \
+                 itself",
+                quoted(e),
+                quoted(left),
+                quoted(range)
+            );
+            (message, each.fold(first, joined))
+        }
+        _ => return,
+    };
+    let hint = format!("write {}", quoted(&hint));
+    v.emit_with_hint(Severity::Warning, span, IS_A_LIST, message, hint);
+}
+
+/// Whether `e` is a float for what the program says: a field declared one, an
+/// average, a result that is one, or arithmetic on one.
+fn is_a_float(v: &Validator, e: &Expr, at: At<'_, '_>) -> bool {
+    gives_a_float(e, &|read| {
+        let is_one = |ty: &Type| is_a(ty, &[Type::Float]);
+        let is_computed = |(event, field): (&Shape<'_>, &str)| {
+            event.is_computed_as(field, &|e| gives_a_float(e, &|_| false))
+        };
+        at.declared_as(v, read, is_one).is_some() || at.field(v, read).is_some_and(is_computed)
+    })
+}
+
+/// Whether `e` gives a float, `is_one` saying it of what is no operation.
+fn gives_a_float(e: &Expr, is_one: &dyn Fn(&Expr) -> bool) -> bool {
+    match e {
+        Expr::Float(_) => true,
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => gives_a_float(expr, is_one),
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div,
+            left,
+            right,
+        } => gives_a_float(left, is_one) || gives_a_float(right, is_one),
+        Expr::Call { func, .. } => matches!(&**func, Expr::Ident(name) if matches!(
+            name.as_str(),
+            "avg" | "stddev" | "variance" | "median" | "percentile" | "p50" | "p95" | "p99"
+                | "ema" | "to_float" | "sqrt" | "log" | "log10" | "exp" | "sin" | "cos" | "tan"
+        )),
+        e => is_one(e),
+    }
 }
 
 /// E062 on `e`, `-x` or `~x` (`op`) of an `operand` that is never a number.

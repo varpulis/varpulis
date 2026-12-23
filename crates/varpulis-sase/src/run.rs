@@ -22,9 +22,10 @@ use crate::ExprEvaluator;
 pub struct Run {
     /// Current NFA state
     pub current_state: usize,
-    /// Stack of matched events (for non-Kleene patterns)
+    /// The events the run took, in the order it took them, but for those a
+    /// closure took past the ones it lists ([`KleeneCapture`])
     pub stack: Vec<StackEntry>,
-    /// Captured events by alias (Arc for efficient sharing)
+    /// The last event each step took, by alias (Arc for efficient sharing)
     pub captured: FxHashMap<String, SharedEvent>,
     /// When this run started (wall-clock time for metrics)
     pub started_at: Timestamp,
@@ -51,10 +52,11 @@ pub struct Run {
     pub invalidated: bool,
     /// NEG-01: Pending negation constraints that must be confirmed
     pub pending_negations: Vec<NegationConstraint>,
-    /// AND-01: State tracking for AND operator (if in an AND state)
-    pub and_state: Option<AndState>,
+    /// AND-01: State tracking for AND operator (if in an AND state). Boxed,
+    /// as the capture below: most runs have neither, and a run is moved whole.
+    pub and_state: Option<Box<AndState>>,
     /// ZDD-KLEENE: Compact Kleene capture using ZDD (replaces branching)
-    pub kleene_capture: Option<KleeneCapture>,
+    pub kleene_capture: Option<Box<KleeneCapture>>,
     /// Creation order, unique in the process. The matches one event
     /// completes are emitted in this order, whichever structure held the
     /// runs (the visited list or the predicate index), so the order does
@@ -324,15 +326,19 @@ impl Run {
 
     /// Push a matched event onto the run's stack and update captured aliases.
     pub fn push(&mut self, event: SharedEvent, alias: Option<String>) {
-        self.took(&event);
-        self.fingerprint = Fingerprint::default();
-        if let Some(ref a) = alias {
-            self.captured.insert(a.clone(), Arc::clone(&event));
+        self.push_at(event, alias, Timestamp::now());
+    }
+
+    /// Put an event the run took on its stack. The stack has room for one at
+    /// first: most runs end with the event that opened them.
+    fn put_on_stack(&mut self, event: SharedEvent, alias: Option<String>, timestamp: Timestamp) {
+        if self.stack.is_empty() {
+            self.stack.reserve_exact(1);
         }
         self.stack.push(StackEntry {
             event,
             alias,
-            timestamp: Timestamp::now(),
+            timestamp,
         });
     }
 
@@ -426,11 +432,7 @@ impl Run {
         if let Some(ref a) = alias {
             self.captured.insert(a.clone(), Arc::clone(&event));
         }
-        self.stack.push(StackEntry {
-            event,
-            alias,
-            timestamp: ts,
-        });
+        self.put_on_stack(event, alias, ts);
     }
 
     /// PERF(Opt4): Push for Kleene self-loop where alias key already exists in captured.
@@ -445,11 +447,44 @@ impl Run {
                 self.captured.insert(a.clone(), Arc::clone(&event));
             }
         }
-        self.stack.push(StackEntry {
-            event,
-            alias: alias.clone(),
-            timestamp: ts,
-        });
+        self.put_on_stack(event, alias.clone(), ts);
+    }
+
+    /// The closure `alias`, where the run is, takes `event` past those it
+    /// lists: the event is the last the run took, and the closure's, and
+    /// the stack stays as it is.
+    pub(crate) fn take_past_the_list(&mut self, event: SharedEvent, alias: Option<&str>) {
+        self.took(&event);
+        let Some(alias) = alias else {
+            return;
+        };
+        match self.captured.get_mut(alias) {
+            Some(last) => *last = event,
+            None => {
+                self.captured.insert(alias.to_string(), event);
+            }
+        }
+    }
+
+    /// How many events the run's closures took past those they list.
+    pub(crate) fn past_the_lists(&self) -> u32 {
+        self.kleene_capture
+            .as_deref()
+            .map_or(0, KleeneCapture::truncated)
+    }
+
+    /// The event the run took last: the last of its stack, or the last of
+    /// the closure that entry is of, when it took more than it lists.
+    pub(crate) fn last_event(&self) -> Option<&SharedEvent> {
+        let entry = self.stack.last()?;
+        let past = entry.alias.as_deref().filter(|_| self.past_the_lists() > 0);
+        let last = past.and_then(|alias| self.captured.get(alias));
+        Some(last.unwrap_or(&entry.event))
+    }
+
+    /// Whether the run took one event, and no other.
+    pub(crate) fn took_one_event(&self) -> bool {
+        self.stack.len() == 1 && self.past_the_lists() == 0
     }
 
     /// Check if run has timed out based on wall-clock time (legacy mode)
@@ -528,8 +563,8 @@ mod tests {
                 next_state: 8,
                 until_next: true,
             }],
-            and_state: Some(AndState::new()),
-            kleene_capture: Some(KleeneCapture::new()),
+            and_state: Some(Box::new(AndState::new())),
+            kleene_capture: Some(Box::new(KleeneCapture::new())),
             seq: 0,
             or_families: vec![OrFamily {
                 group: 9,

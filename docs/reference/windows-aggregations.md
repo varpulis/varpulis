@@ -64,9 +64,11 @@ may never happen.
   event, the one that filled it, through any filter as well; a window
   whose events a filter all drops gives none.
 - One pass closes what the clocks have passed in every stream: before an
-  event is read, at an idle tick. When it closes the windows and absences of
-  several streams, it takes them in time order, the earliest last instant
-  first; an absence takes its place at its deadline. At one instant, a
+  event is read, and at an idle tick. Another follows an event that makes
+  something due itself: a wait that it starts behind the clocks, or a window
+  that a wait it cancels held back. When a pass closes the windows and
+  absences of several streams, it takes them in time order, the earliest last
+  instant first; an absence takes its place at its deadline. At one instant, a
   stream comes after those it reads, then in the order the program declares
   them, whatever their names, as when several streams read one event or
   several `timer()`s are due. What each close gives reaches the streams
@@ -149,7 +151,8 @@ may never happen.
   window in a stream below it does: a time window waits for the matches the
   pattern holds back, such as the absences of a type that has not been read
   yet.
-- At the end of a bounded input (`varpulis simulate`), every window closes.
+- At the end of a bounded input (`varpulis simulate`), every time window
+  closes. A count window that has not filled gives nothing.
   Every absence, and every closure that ends its pattern under `.longest()`
   or `.subsets()`, completes as well where the latest time read of the types
   feeding the pattern, or of the events and results the pattern reads, has
@@ -373,7 +376,9 @@ stream Name = EventType
 
 **Behavior:**
 - Collects exactly N events
-- Emits when count is reached
+- Emits when count is reached. A window that has not filled when the input
+  ends gives nothing: with `.window(100)`, the last 40 of 240 events are in
+  no result
 - Resets to empty after emission
 - Takes its events one at a time, those that come to it at once too, such as
   the matches one event completes: each result is of the N events of one
@@ -440,6 +445,8 @@ stream Name = EventType
 - `<slide>`: Slide size in events, at most `<size>` (E013)
 
 **Behavior:**
+- Gives its first result when it has filled, then one every `<slide>` events.
+  The events after the last result are in none when the input ends.
 - Takes its events one at a time, as a count window does: each result is of
   the events of one window.
 - With no `.aggregate()` after it, each result passes on every event the
@@ -666,7 +673,12 @@ above or below the stream: with `fn sq(v: int) -> int`, `max(sq(x))` is the
 greatest square. It was `null` on every window, the expression evaluated
 with no function. An event where the expression has no value is skipped and
 counted in `values_left_out`; one where its evaluation is cut (a call nested
-too deep, its budget spent) counts in `calls_cut`.
+too deep, its [budget](../language/syntax.md#what-an-evaluation-may-spend)
+spent) is skipped and counted in `calls_cut`. Once what the closing of the
+window may spend in all is spent, 128 000 000 steps by default and 5 000 for
+each of its events, no further event is read: a field of the aggregate that
+would miss one has no value, and is left out of the result and counted in
+`values_left_out`.
 
 Aggregates combine with `+`, `-`, `*` and `/` and with numbers, as in
 `(max(x) - min(x)) * 8` or `count() / count_distinct(k)`, computed as
@@ -751,6 +763,10 @@ Compute the sample standard deviation using Welford's online algorithm.
 ### `percentile(field, q)`
 
 Compute the q-th percentile using linear interpolation. The quantile `q` is specified as a float between 0.0 and 1.0.
+
+`q` is read once, when the program loads: a number, a constant, or arithmetic on
+them. Two integers divide as integers, so `percentile(latency, 95 / 100)`, whose
+quantile would be 0, is refused (E081): write `95 / 100.0`.
 
 **Signature:** `percentile(field: string, q: float) -> float | null`
 
@@ -854,38 +870,15 @@ Count unique values of a field.
 
 ---
 
-## Incremental Aggregations
+## What a Slide Costs
 
-For high-throughput scenarios, Varpulis supports incremental aggregation where possible.
-
-### IncrementalSum
-
-O(1) updates for sum instead of O(n) recomputation.
-
-**Supported operations:**
-- `add(value)` - Add a value: O(1)
-- `remove(value)` - Remove a value: O(1)
-- `sum()` - Get current sum: O(1)
-- `count()` - Get current count: O(1)
-- `avg()` - Get current average: O(1)
-
-**Use case:** Sliding windows where events expire frequently.
-
-**Implementation:** `IncrementalSum` in the `varpulis-simd` crate
-
----
-
-### IncrementalMinMax
-
-Maintains min/max with incremental updates.
-
-**Supported operations:**
-- `add(value)` - Add a value: O(1) amortized
-- `remove(value)` - Remove a value: O(n) worst case
-- `min()` - Get current min: O(1) after sort
-- `max()` - Get current max: O(1) after sort
-
-**Implementation:** `IncrementalMinMax` in the `varpulis-simd` crate
+Each result of a sliding window is computed from every event the window
+holds: no aggregate carries a running total from one slide to the next. So
+each aggregate reads an event once for every window it is in, the size of the
+window divided by its slide: 12 times with `.window(1h, sliding: 5m)`, 3,600
+times with `.window(1h, sliding: 1s)`, 1,000 times with
+`.window(1000, sliding: 1)`, and once in a tumbling window. Take the widest
+slide that answers the question.
 
 ---
 
@@ -896,9 +889,10 @@ array of floats, then add or compare them there. On an x86_64 processor with
 AVX2, detected when the program runs, that last pass (`sum_f64`, `min_f64`,
 `max_f64` in the `varpulis-simd` crate) takes four numbers per instruction.
 Elsewhere, the browser build included, it is a plain loop, unrolled by four
-for the sum. It makes the additions of the sum in the same order, so a `sum`
-or an `avg` is the same on every machine, to the last digit. Reading the
-events is not vectorised, and no other aggregate is.
+for the sum. It makes the additions of the sum in the same order, and both
+put -0.0 below 0.0, so the four aggregates are the same on every machine, to
+the last digit and to the sign of a zero. Reading the events is not
+vectorised, and no other aggregate is.
 
 ### Fallback
 

@@ -100,22 +100,21 @@ stream BeaconCandidate = NetworkConnect
     .where((DestinationPort == 80 or DestinationPort == 443)
         and BytesSent > 100 and BytesSent < 4096)
 
-# Kleene+ sequence: N+ candidate connections from the same (src, dst) pair
-# with inter-arrival within [target_sleep * (1-jitter), target_sleep * (1+jitter)]
-stream BeaconingDetected =
-    BeaconCandidate as b1
-    -> BeaconCandidate+ where SourceIp == b1.SourceIp
-                          and DestinationIp == b1.DestinationIp
-                          and Timestamp - prev.Timestamp < 90
-                          and Timestamp - prev.Timestamp > 30 as bs
+# A closure: N+ candidate connections from the same (src, dst) pair, each
+# within [target_sleep * (1-jitter), target_sleep * (1+jitter)] of the last
+stream BeaconingDetected = BeaconCandidate as b1
+    -> all BeaconCandidate where SourceIp == b1.SourceIp
+        and DestinationIp == b1.DestinationIp
+        and Timestamp - bs.Timestamp < 90
+        and Timestamp - bs.Timestamp > 30 as bs
     .within(30m)
-    .where(bs.LEN >= 8)
+    .where(count(bs) >= 8)
     .emit(...)
 ```
 
 Two notes for the drafter:
 
-1. The `prev.Timestamp` referencing in the Kleene predicate needs to match whatever syntax SASE+ exposes for previous-event references in Kleene+. **Verify against `crates/varpulis-sase/` and `examples/vpl-by-example/30_selection_modes.vpl` / `31_array_semantics.vpl` before publishing — the example above is illustrative, not yet syntactically validated.** If the syntax differs, adjust; the pedagogy is what matters.
+1. In the condition of a closure, its own alias reads the event before: `bs.Timestamp` is the time of the connection that `bs` took last, and `b1`'s for the first (see [One run per trend](guides/sase-patterns.md#one-run-per-trend)).
 2. Ground the article in *one* concrete sleep+jitter scenario (60s ± 30%, ≥ 8 connections, 30m window). Generalize in the conclusion.
 
 Walk the reader through what each clause does. Highlight: this is one rule, all four bypass variants fall to it, because periodicity is invariant.
@@ -183,11 +182,10 @@ Sets up the Topic-B follow-up (UEBA comparison) without committing to it.
 
 ## Open questions for the drafter (must resolve before publishing)
 
-1. **VPL syntax verification.** Confirm that the `prev.Timestamp` reference (or whatever the equivalent is) compiles against the current SASE+ implementation. If the closer-event reference is named differently (e.g., `b1.Timestamp` for first match, plus indexed array access for prior elements), adapt the example and call out the array-semantics doc (`b.LEN`, `b.field` from the SASE+ docs).
-2. **Synthetic dataset layout.** Decide upfront whether `c2_evasion_dataset.jsonl` follows Sysmon EventID 3 (NetworkConnect) or a generic netflow shape. Sysmon-3 keeps it consistent with Labs #1–#4. Pick that unless there's a reason not to.
-3. **Numbers.** Throughput numbers in §5 must be *measured*, not invented. Run the simulation, paste real output. Same standard as the prior labs.
-4. **JA3 framing.** Don't overclaim — JA3 *does* catch default Cobalt Strike. The honest pitch is "JA3 catches default-profile Cobalt Strike, fails against custom profiles or framework swaps." Match that nuance.
-5. **Length.** Labs #1–#4 are 7K–12K characters. Aim for the 10K–12K end given the topic depth (multiple bypasses, statistical bounds explanation).
+1. **Synthetic dataset layout.** Decide upfront whether `c2_evasion_dataset.jsonl` follows Sysmon EventID 3 (NetworkConnect) or a generic netflow shape. Sysmon-3 keeps it consistent with Labs #1–#4. Pick that unless there's a reason not to.
+2. **Numbers.** Throughput numbers in §5 must be *measured*, not invented. Run the simulation, paste real output. Same standard as the prior labs.
+3. **JA3 framing.** Don't overclaim — JA3 *does* catch default Cobalt Strike. The honest pitch is "JA3 catches default-profile Cobalt Strike, fails against custom profiles or framework swaps." Match that nuance.
+4. **Length.** Labs #1–#4 are 7K–12K characters. Aim for the 10K–12K end given the topic depth (multiple bypasses, statistical bounds explanation).
 
 ---
 

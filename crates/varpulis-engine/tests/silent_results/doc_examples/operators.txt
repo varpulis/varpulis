@@ -16,10 +16,29 @@ Picked { last: 6.5, ranked: 6.5 }
 Picked { last: 9.5 }
 losses: values_left_out 1
 
+example: stream Large = Transfer
+says: Chaining Operators: "It binds tighter than a range, a comparison"; "The
+  amount of a transfer is compared with the limit of its country, and with
+  1000 where `LIMITS` has none". The transfer of KP is above 1000, that of BE
+  is at its limit and not above.
+events:
+@0s Transfer { user: "ann", country: "FR", amount: 20000 }
+@1s Transfer { user: "bob", country: "FR", amount: 9000 }
+@2s Transfer { user: "cat", country: "KP", amount: 1500 }
+@3s Transfer { user: "dan", country: "KP", amount: 900 }
+@4s Transfer { user: "eve", country: "BE", amount: 5000 }
+@5s Transfer { user: "fay", amount: 1001 }
+expect:
+Large { user: "ann", amount: 20000 }
+Large { user: "cat", amount: 1500 }
+Large { user: "fay", amount: 1001 }
+losses: none
+
 example: stream LowPorts = Connection
 says: Range Operators: "A range is the list of its integers: `0..3` is
   `[0, 1, 2]`", "It binds tighter than `in` and the comparisons, and looser
-  than `+`"; Collection Operators: "`in` and `not in` compare as `==` does".
+  than `+` and `??`"; Collection Operators: "`in` and `not in` compare as `==`
+  does".
   `1..FIRST` ends before 1024, and `FIRST..FIRST + 1000` goes from 1024 to
   2023.
 events:
@@ -35,3 +54,195 @@ LowPorts { port: 1 }
 LowPorts { port: 1023.0 }
 NextPorts { port: 1024 }
 NextPorts { port: 2023 }
+
+example: stream Unusual = Transfer
+says: Range Operators: "2500.5 is no integer, so it is not in `1000..5000`",
+  and the comparison "keeps what is between the two ends": the first of them,
+  and not the last.
+events:
+@0s Transfer { user: "ann", amount: 2500.5 }
+@1s Transfer { user: "bob", amount: 1000 }
+@2s Transfer { user: "cat", amount: 999.99 }
+@3s Transfer { user: "dan", amount: 5000.0 }
+@4s Transfer { user: "eve", amount: 4999.5 }
+expect:
+Unusual { user: "ann", amount: 2500.5 }
+Unusual { user: "bob", amount: 1000.0 }
+Unusual { user: "eve", amount: 4999.5 }
+losses: none
+
+example: stream BruteForce = AuthEvent where status == "failed" as first
+says: The Kleene event cap: `_kleene_truncated` "is absent when there are none,
+  so you can emit it directly". sase-patterns.md: "`.longest()` brings
+  one per run, carrying the whole closure", and every failure opens a run. The
+  success of another address completes none.
+events:
+@0s AuthEvent { source_ip: "ip1", status: "failed" }
+@1s AuthEvent { source_ip: "ip1", status: "failed" }
+@2s AuthEvent { source_ip: "ip2", status: "success" }
+@3s AuthEvent { source_ip: "ip1", status: "failed" }
+@4s AuthEvent { source_ip: "ip1", status: "success" }
+expect:
+BruteForce { failed_count: 3 }
+BruteForce { failed_count: 2 }
+
+statement: what a closure takes past the events it lists
+program:
+stream Session = Login as l
+    -> all Step as s
+    -> all Click as c
+    -> Logout
+    .within(30m)
+    .longest()
+    .emit(user: l.user, steps: count(s), at: s.n, last: last(s).n, listed: s[s.LEN - 1].n, sum: sum(s.n), clicks: count(c), past: _kleene_truncated, events: match_count)
+says: The Kleene event cap: "lists **at most 20 events per match**, each closure
+  of a pattern its own twenty"; `b.x` and `last(b).x` read "the last B it took",
+  `match_count` "every event of the match, all its Bs among them", `count(b)`,
+  `b[i]` and `sum(b.x)` "its first 20 Bs"; "The match carries
+  **`_kleene_truncated`**: how many events its closures took past their lists,
+  added up. It is absent when there are none".
+events:
+@0s Login { user: "ann" }
+@1s Step { n: 1 } x20
+@2s Step { n: 5 } x2
+@3s Step { n: 7 }
+@4s Click { } x21
+@5s Logout { }
+@10s Login { user: "bob" }
+@11s Step { n: 1 } x20
+@12s Click { } x20
+@13s Logout { }
+expect:
+Session { user: "ann", steps: 20, at: 7, last: 7, listed: 1, sum: 20, clicks: 20, past: 4, events: 46 }
+Session { user: "bob", steps: 20, at: 1, last: 1, listed: 1, sum: 20, clicks: 20, events: 42 }
+
+statement: an absence after a closure, under .each() and .longest()
+program:
+pattern Quiet = A as a -> all B as b -> NOT C
+    within 1m
+stream Each = Quiet
+    .emit(n: count(b), last: b.x)
+stream Longest = Quiet
+    .longest()
+    .emit(n: count(b), last: b.x)
+says: Absence: "After a closure, the deadline gives the matches the emission
+  mode says, as a step after the closure would. `A -> all B as b -> NOT C` gives
+  one alert per B under the default `.each()`, and one under `.longest()`, with
+  every B in `b`." The deadline waits for "the clocks of B and C".
+events:
+@0s A { }
+@10s B { x: 1 }
+@20s B { x: 2 }
+@61s B { x: 3 }
+@62s C { }
+=> Each { n: 1, last: 1 }
+=> Each { n: 2, last: 2 }
+=> Longest { n: 2, last: 2 }
+end
+
+example: stream Combinations = Login as start
+says: The other cap: "A match from a truncated enumeration carries
+  **`_enumeration_truncated`** ... It is absent when the enumeration saw every
+  combination". Two actions make three combinations. The third action, past
+  the hour, ends the wait and is in none.
+events:
+@0s Login { user: "ann" }
+@1m Action { name: "a" }
+@2m Action { name: "b" }
+@61m Action { name: "c" }
+expect:
+Combinations { steps: 1 }
+Combinations { steps: 1 }
+Combinations { steps: 2 }
+
+example: pattern Unacked =
+says: Absence: "the alert comes with the first event that takes that type's
+  event time past the deadline"; "an order placed in the file's last four hours
+  raises no alert". o-1 has no `Ack`, o-2 has one, and o-3 comes last.
+events:
+@0m Order { id: "o-1" }
+@10m Order { id: "o-2" }
+@20m Ack { id: "o-2" }
+@239m Ack { id: "o-9" }
+@241m Ack { id: "o-8" }
+=> Alerts { order: "o-1", violation: "no acknowledgement within 4h" }
+@242m Order { id: "o-3" }
+end
+losses: none
+
+example: pattern ShippedUnpaid =
+states nothing: the program declares only a named pattern, which no stream
+  reads, so nothing emits. The statement below reads it.
+
+statement: an absence between two steps
+program:
+pattern ShippedUnpaid =
+    Order as o
+    -> NOT Payment where id == o.id
+    -> Shipment where id == o.id as s
+    within 1d
+
+stream Alerts = ShippedUnpaid
+    .emit(order: o.id, by: s.by)
+says: Between two steps: "A B that matches its `where` and arrives after A and
+  before the run takes C invalidates the run; C completes it at once, without
+  waiting for the `within`". o-1 is shipped with no payment, o-2 is paid
+  first, and o-3 is shipped first, then paid.
+events:
+@0m Order { id: "o-1" }
+@1m Order { id: "o-2" }
+@2m Order { id: "o-3" }
+@3m Payment { id: "o-2" }
+@4m Shipment { id: "o-1", by: "road" }
+=> Alerts { order: "o-1", by: "road" }
+@5m Shipment { id: "o-2", by: "road" }
+@6m Shipment { id: "o-3", by: "air" }
+=> Alerts { order: "o-3", by: "air" }
+@7m Payment { id: "o-3" }
+end
+
+example: pattern BothDocs =
+states nothing: the program declares only named patterns, which no stream
+  reads, so nothing emits. The statement below reads them.
+
+statement: both in any order, and either of two
+program:
+pattern BothDocs =
+    DocumentA as a
+    and DocumentB where case_id == a.case_id as b
+    within 1h
+
+pattern Paid =
+    Order as o
+    -> (CardPayment where order_id == o.order_id as p
+        or Transfer where order_id == o.order_id as p)
+    -> Shipped where order_id == o.order_id
+    within 1h
+
+stream Complete = BothDocs
+    .emit(case: a.case_id)
+
+stream Sent = Paid
+    .emit(order: o.order_id, by: p.by)
+says: Both and either: "`A and B` matches both events in any order within the
+  pattern's `within`; `A or B` matches either". Case c1 has A then B, c2 B then
+  A, c3 A alone. Order o1 is paid by card, o2 by transfer, o3 not at all.
+events:
+@0s DocumentA { case_id: "c1" }
+@1s DocumentB { case_id: "c1" }
+=> Complete { case: "c1" }
+@2s DocumentB { case_id: "c2" }
+@3s DocumentA { case_id: "c2" }
+=> Complete { case: "c2" }
+@4s DocumentA { case_id: "c3" }
+@10s Order { order_id: "o1" }
+@11s Order { order_id: "o2" }
+@12s Order { order_id: "o3" }
+@13s CardPayment { order_id: "o1", by: "card" }
+@14s Transfer { order_id: "o2", by: "bank" }
+@15s Shipped { order_id: "o1" }
+=> Sent { order: "o1", by: "card" }
+@16s Shipped { order_id: "o2" }
+=> Sent { order: "o2", by: "bank" }
+@17s Shipped { order_id: "o3" }
+end

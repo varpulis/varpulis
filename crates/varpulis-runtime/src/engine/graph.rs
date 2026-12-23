@@ -655,6 +655,7 @@ fn config_value_to_string(cv: &varpulis_core::ast::ConfigValue) -> String {
             let items: Vec<String> = parts.iter().map(config_value_to_string).collect();
             items.join(" + ")
         }
+        ConfigValue::Expr(_) => cv.to_text(),
     }
 }
 

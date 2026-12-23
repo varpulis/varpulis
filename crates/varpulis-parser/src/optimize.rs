@@ -4,17 +4,23 @@
 //! runtime computation. Applied after parsing, before the AST reaches
 //! the runtime engine.
 
+use std::borrow::Cow;
+
 use varpulis_core::ast::*;
 use varpulis_core::span::Spanned;
-use varpulis_core::Value;
+use varpulis_core::{constant, Value};
 
-/// Fold constants in an entire program.
+/// Fold constants in an entire program. What a constant is declared with stays
+/// as it is written: it is read when the program loads, once.
 pub fn fold_program(program: Program) -> Program {
     Program {
         statements: program
             .statements
             .into_iter()
-            .map(fold_spanned_stmt)
+            .map(|s| match s.node {
+                Stmt::ConstDecl { .. } | Stmt::VarDecl { mutable: false, .. } => s,
+                _ => fold_spanned_stmt(s),
+            })
             .collect(),
     }
 }
@@ -59,9 +65,18 @@ fn fold_stmt(stmt: Stmt) -> Stmt {
             mut ops,
             op_spans,
         } => {
-            let of_the_ops = ops.iter_mut().flat_map(StreamOp::expressions_mut);
-            for expr in source.expressions_mut().into_iter().chain(of_the_ops) {
-                fold(expr);
+            let at_load = matches!(source, StreamSource::Timer(_));
+            let of_the_source = source.expressions_mut().into_iter();
+            of_the_source.for_each(folding(at_load));
+            for op in &mut ops {
+                let at_load = matches!(
+                    op,
+                    StreamOp::Window(_)
+                        | StreamOp::Within(_)
+                        | StreamOp::Watermark(_)
+                        | StreamOp::AllowedLateness(_)
+                );
+                op.expressions_mut().into_iter().for_each(folding(at_load));
             }
             Stmt::StreamDecl {
                 name,
@@ -78,7 +93,7 @@ fn fold_stmt(stmt: Stmt) -> Stmt {
             partition_by,
         } => {
             fold_pattern(&mut expr);
-            within.iter_mut().for_each(fold);
+            within.iter_mut().for_each(fold_at_load);
             Stmt::PatternDecl {
                 name,
                 expr,
@@ -135,6 +150,33 @@ fn fold(expr: &mut Expr) {
     *expr = fold_expr(std::mem::replace(expr, Expr::Null));
 }
 
+fn folding(at_load: bool) -> fn(&mut Expr) {
+    if at_load {
+        fold_at_load
+    } else {
+        fold
+    }
+}
+
+/// Fold a duration or a count that is read once, when the program loads. A
+/// division that leaves a fraction out stays there as it is written: the checker
+/// says what it is.
+fn fold_at_load(expr: &mut Expr) {
+    let whole: &Expr = expr;
+    let is_cut = constant::cut_division(whole).map(|cut| std::ptr::eq(cut, whole));
+    match (is_cut, expr) {
+        (None, expr) => fold(expr),
+        (Some(is_cut), Expr::Binary { left, right, .. }) => {
+            for side in [left, right] {
+                if !is_cut || !matches!(**side, Expr::Binary { .. }) {
+                    fold_at_load(side);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Fold the conditions of a pattern's steps.
 fn fold_pattern(pattern: &mut SasePatternExpr) {
     match pattern {
@@ -164,8 +206,27 @@ pub(crate) fn fold_expr(expr: Expr) -> Expr {
         }
         // Recurse into function call arguments
         Expr::Call { func, args } => Expr::Call {
-            func: Box::new(fold_expr(*func)),
-            args: args.into_iter().map(fold_arg).collect(),
+            args: match (&*func, args.len()) {
+                // The quantile, read when the program loads: the checker says
+                // of `95 / 100` that it is 0.
+                (Expr::Ident(name), 2) if name == "percentile" => {
+                    let mut args = args.into_iter();
+                    args.next().map(fold_arg).into_iter().chain(args).collect()
+                }
+                _ => args.into_iter().map(fold_arg).collect(),
+            },
+            func: Box::new(match *func {
+                // A method, and no entry of that name.
+                Expr::Member { expr, member } => Expr::Member {
+                    expr: Box::new(fold_expr(*expr)),
+                    member,
+                },
+                Expr::OptionalMember { expr, member } => Expr::OptionalMember {
+                    expr: Box::new(fold_expr(*expr)),
+                    member,
+                },
+                func => fold_expr(func),
+            }),
         },
         // Recurse into array elements
         Expr::Array(elems) => Expr::Array(elems.into_iter().map(fold_expr).collect()),
@@ -207,20 +268,20 @@ pub(crate) fn fold_expr(expr: Expr) -> Expr {
             inclusive,
         },
         // Recurse into member access
-        Expr::Member { expr, member } => Expr::Member {
+        Expr::Member { expr, member } => entry(Expr::Member {
             expr: Box::new(fold_expr(*expr)),
             member,
-        },
+        }),
         // Recurse into optional member access
-        Expr::OptionalMember { expr, member } => Expr::OptionalMember {
+        Expr::OptionalMember { expr, member } => entry(Expr::OptionalMember {
             expr: Box::new(fold_expr(*expr)),
             member,
-        },
+        }),
         // Recurse into index access
-        Expr::Index { expr, index } => Expr::Index {
+        Expr::Index { expr, index } => entry(Expr::Index {
             expr: Box::new(fold_expr(*expr)),
             index: Box::new(fold_expr(*index)),
-        },
+        }),
         // Recurse into slice
         Expr::Slice { expr, start, end } => Expr::Slice {
             expr: Box::new(fold_expr(*expr)),
@@ -238,6 +299,14 @@ pub(crate) fn fold_expr(expr: Expr) -> Expr {
         // Literals and identifiers are already folded
         other => other,
     }
+}
+
+/// The entry that the path `e` reads in a literal, `LIMITS.high` in the map that
+/// `LIMITS` is. `e` itself where the literal has none there, or a null, which is
+/// no value: the checker refuses it (E062) where nothing answers for it.
+fn entry(e: Expr) -> Expr {
+    let entry = constant::entry(&e).filter(|entry| !matches!(**entry, Expr::Null));
+    entry.map(Cow::into_owned).unwrap_or(e)
 }
 
 fn fold_arg(arg: Arg) -> Arg {

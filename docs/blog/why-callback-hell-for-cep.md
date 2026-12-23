@@ -109,7 +109,7 @@ No callbacks. No manual accumulation. No type casting. The engine handles partit
 
 Sometimes you don't need aggregates — you just want to catch slow steps inside a transaction. Here's the same pattern in Varpulis, this time as a simple SASE+ detection query:
 
-```python
+```vpl
 stream SlowTransactionStep = TransactionOpen as open
     -> all ProcessingStep where duration > 5000.0 as slow_step
     .within(30m)

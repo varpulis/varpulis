@@ -3,25 +3,25 @@
 //! A duration argument (`.within()`, a `.window()` size, slide or session
 //! gap, `.watermark(out_of_order: ...)`, `.allowed_lateness()`, the period
 //! and `initial_delay` of a `timer()`, the `within` of a named pattern) is
-//! read when the program loads and never again. It used to be read only when
-//! it was a duration literal: anything else became five minutes, one minute,
-//! one second or zero, with no word. The validator and the engine now both
-//! call [`duration_ns`], so what `varpulis check` accepts is what the engine
-//! runs, and what it refuses the engine refuses.
+//! read when the program loads and never again. The validator and the engine
+//! both call [`duration_ns`], so what `varpulis check` accepts is what the
+//! engine runs, and what it refuses the engine refuses.
 //!
 //! Accepted: a duration literal (`5s`), a `let` or `const` that holds one
 //! (the parser has put its value in place of the name by then), and an
-//! expression of those that load can evaluate (`2 * 5s`, `2s + 3s`,
-//! `1h / 4`). Refused: a number with no unit (there is no implicit one), a
-//! name that is still a name after the parser substituted the constants (a
-//! `var`, whose value can change at run time, or an event field), a value
-//! below zero or past what the engine holds, and anything else.
+//! expression of literals and operators, worked out as the value of a constant
+//! is ([`crate::constant`]): `2 * 5s`, `2s + 3s`, `1h / 4`. Refused: a number
+//! with no unit (there is no implicit one), a name that is still a name after
+//! the parser substituted the constants (a `var`, whose value can change at run
+//! time, or an event field), a value below zero or past what the engine holds,
+//! and anything else.
 //!
 //! A topic is read there too, by [`topic_parts`], for the validator and for
 //! the engine.
 
 use crate::arith::integral;
 use crate::ast::{Arg, BinOp, ConfigValue, Expr, StreamSource, UnaryOp};
+use crate::constant::{self, NoLiteral, MOST_VALUES};
 
 /// The longest duration the engine holds, in nanoseconds: an `i64`, about
 /// 292 years. Several places compute with signed nanoseconds.
@@ -62,8 +62,8 @@ impl std::fmt::Display for NotADuration {
             ),
             Self::NotConstant => write!(
                 f,
-                "the engine cannot evaluate this expression at load: only durations, numbers \
-                 and + - * / between them are"
+                "it is no duration when the program loads: a duration is one written there, or \
+                 arithmetic on durations and numbers"
             ),
         }
     }
@@ -73,34 +73,70 @@ impl std::fmt::Display for NotADuration {
 ///
 /// See the module documentation for what is accepted.
 pub fn duration_ns(expr: &Expr) -> Result<u64, NotADuration> {
-    match eval(expr)? {
-        Quantity::Duration(ns) if ns < 0 => Err(NotADuration::Negative),
-        Quantity::Duration(ns) => u64::try_from(ns)
-            .ok()
-            .filter(|ns| *ns <= MAX_DURATION_NS)
-            .ok_or(NotADuration::TooLarge),
-        Quantity::Int(_) | Quantity::Float(_) => Err(NotADuration::NoUnit),
+    match value(expr) {
+        Ok(Expr::Duration(ns)) if ns <= MAX_DURATION_NS => Ok(ns),
+        Ok(Expr::Duration(_)) => Err(NotADuration::TooLarge),
+        Ok(Expr::Int(_) | Expr::Float(_)) => Err(NotADuration::NoUnit),
+        Err(NoLiteral::Computed(Expr::Ident(name))) => Err(NotADuration::Name(name.clone())),
+        Err(NoLiteral::WithoutValue(part)) => Err(no_duration(part)),
+        Ok(_) | Err(NoLiteral::Computed(_) | NoLiteral::TooLarge) => Err(NotADuration::NotConstant),
     }
 }
 
-/// The literal a constant expression evaluates to, as a duration argument
-/// is read.
+/// The value of `expr` as that of a constant is worked out.
+fn value(expr: &Expr) -> Result<Expr, NoLiteral<'_>> {
+    let mut room = MOST_VALUES;
+    constant::value(expr, &mut room)
+}
+
+/// Why `part`, an operation on literals that has no value, is no duration.
+fn no_duration(part: &Expr) -> NotADuration {
+    use Expr::{Duration, Float, Int};
+    let (op, left, right) = match part {
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => (BinOp::Mul, value(expr), Ok(Int(-1))),
+        Expr::Binary { op, left, right } => (*op, value(left), value(right)),
+        _ => return NotADuration::NotConstant,
+    };
+    let (Ok(left), Ok(right)) = (left, right) else {
+        return NotADuration::NotConstant;
+    };
+    match (op, left, right) {
+        (BinOp::Add | BinOp::Sub, Duration(_), Int(_) | Float(_))
+        | (BinOp::Add | BinOp::Sub, Int(_) | Float(_), Duration(_)) => NotADuration::NoUnit,
+        (BinOp::Sub, Duration(_), Duration(_)) => NotADuration::Negative,
+        (BinOp::Add, Duration(_), Duration(_)) => NotADuration::TooLarge,
+        (BinOp::Mul | BinOp::Div, Duration(_), by) | (BinOp::Mul, by, Duration(_)) => {
+            let sign = match by {
+                Int(n) => n.signum() as f64,
+                Float(f) => f,
+                _ => 0.0,
+            };
+            match sign.partial_cmp(&0.0) {
+                Some(std::cmp::Ordering::Less) => NotADuration::Negative,
+                Some(std::cmp::Ordering::Greater) => NotADuration::TooLarge,
+                _ => NotADuration::NotConstant,
+            }
+        }
+        _ => NotADuration::NotConstant,
+    }
+}
+
+/// The number or the duration that `expr` evaluates to when the program loads.
 ///
-/// A duration when one takes part (`2 * 5s` is `10s`), a number otherwise
-/// (`95 / 100.0` is `0.95`). The parser puts it in place of a constant's
-/// name, as it does a literal's.
+/// It is worked out as the value of a constant is: `10s` for `2 * 5s`, `0.95`
+/// for `95 / 100.0`, and 0 for `95 / 100`, since two integers divide as
+/// integers.
 ///
-/// `None` for what load cannot evaluate, and for a duration below zero or
-/// past what the engine holds: the argument that reads the constant then
-/// refuses it, with why.
+/// `None` for what is neither, and for a duration past what the engine holds:
+/// the argument is then refused, with why.
 pub fn literal(expr: &Expr) -> Option<Expr> {
-    match eval(expr).ok()? {
-        Quantity::Duration(ns) => u64::try_from(ns)
-            .ok()
-            .filter(|ns| *ns <= MAX_DURATION_NS)
-            .map(Expr::Duration),
-        Quantity::Int(n) => i64::try_from(n).ok().map(Expr::Int),
-        Quantity::Float(f) => f.is_finite().then_some(Expr::Float(f)),
+    match value(expr).ok()? {
+        Expr::Duration(ns) if ns > MAX_DURATION_NS => None,
+        value @ (Expr::Duration(_) | Expr::Int(_) | Expr::Float(_)) => Some(value),
+        _ => None,
     }
 }
 
@@ -114,86 +150,12 @@ pub fn count(expr: &Expr) -> Option<i64> {
     }
 }
 
-/// What a constant expression evaluates to on the way to a duration.
-#[derive(Debug, Clone, Copy)]
-enum Quantity {
-    /// Nanoseconds.
-    Duration(i128),
-    Int(i128),
-    Float(f64),
-}
-
-impl Quantity {
-    fn as_f64(self) -> f64 {
-        match self {
-            Self::Duration(n) | Self::Int(n) => n as f64,
-            Self::Float(f) => f,
-        }
-    }
-}
-
-/// Nanoseconds from a float computation, rounded, or `TooLarge`.
-fn rounded(ns: f64) -> Result<Quantity, NotADuration> {
-    if !ns.is_finite() || ns.abs() > MAX_DURATION_NS as f64 {
-        return Err(NotADuration::TooLarge);
-    }
-    Ok(Quantity::Duration(ns.round() as i128))
-}
-
-/// An integer result, or `TooLarge` past what a duration could hold.
-fn checked(n: Option<i128>) -> Result<i128, NotADuration> {
-    n.filter(|n| n.unsigned_abs() <= u128::from(MAX_DURATION_NS) * 1_000_000)
-        .ok_or(NotADuration::TooLarge)
-}
-
-fn eval(expr: &Expr) -> Result<Quantity, NotADuration> {
-    use Quantity::{Duration, Float, Int};
-    match expr {
-        Expr::Duration(ns) => Ok(Duration(i128::from(*ns))),
-        Expr::Int(n) => Ok(Int(i128::from(*n))),
-        Expr::Float(f) if f.is_finite() => Ok(Float(*f)),
-        Expr::Ident(name) => Err(NotADuration::Name(name.clone())),
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            expr,
-        } => match eval(expr)? {
-            Duration(n) => Ok(Duration(-n)),
-            Int(n) => Ok(Int(-n)),
-            Float(f) => Ok(Float(-f)),
-        },
-        Expr::Binary { op, left, right } => {
-            let (l, r) = (eval(left)?, eval(right)?);
-            match (op, l, r) {
-                (BinOp::Add, Duration(a), Duration(b)) => Ok(Duration(checked(a.checked_add(b))?)),
-                (BinOp::Sub, Duration(a), Duration(b)) => Ok(Duration(checked(a.checked_sub(b))?)),
-                (BinOp::Add | BinOp::Sub, Duration(_), _)
-                | (BinOp::Add | BinOp::Sub, _, Duration(_)) => Err(NotADuration::NoUnit),
-                (BinOp::Mul, Duration(d), Int(n)) | (BinOp::Mul, Int(n), Duration(d)) => {
-                    Ok(Duration(checked(d.checked_mul(n))?))
-                }
-                (BinOp::Mul, Duration(d), Float(f)) | (BinOp::Mul, Float(f), Duration(d)) => {
-                    rounded(d as f64 * f)
-                }
-                // By an integer, exact, as the engine divides a duration.
-                (BinOp::Div, Duration(d), Int(n)) => Ok(Duration(
-                    crate::arith::rounded_quotient(d, n).ok_or(NotADuration::NotConstant)?,
-                )),
-                (BinOp::Div, Duration(d), Float(f)) if f != 0.0 => rounded(d as f64 / f),
-                (BinOp::Div, Duration(a), Duration(b)) if b != 0 => Ok(Float(a as f64 / b as f64)),
-                (_, Duration(_), _) | (_, _, Duration(_)) => Err(NotADuration::NotConstant),
-                // Numbers on both sides: a number, which only becomes a
-                // duration when a duration takes part.
-                (BinOp::Add, Int(a), Int(b)) => Ok(Int(checked(a.checked_add(b))?)),
-                (BinOp::Sub, Int(a), Int(b)) => Ok(Int(checked(a.checked_sub(b))?)),
-                (BinOp::Mul, Int(a), Int(b)) => Ok(Int(checked(a.checked_mul(b))?)),
-                (BinOp::Add, a, b) => Ok(Float(a.as_f64() + b.as_f64())),
-                (BinOp::Sub, a, b) => Ok(Float(a.as_f64() - b.as_f64())),
-                (BinOp::Mul, a, b) => Ok(Float(a.as_f64() * b.as_f64())),
-                (BinOp::Div, a, b) if b.as_f64() != 0.0 => Ok(Float(a.as_f64() / b.as_f64())),
-                _ => Err(NotADuration::NotConstant),
-            }
-        }
-        _ => Err(NotADuration::NotConstant),
+/// The number that the second argument of `percentile` or of `ema` is.
+pub fn number(expr: &Expr) -> Option<f64> {
+    match literal(expr)? {
+        Expr::Int(n) => Some(n as f64),
+        Expr::Float(f) => Some(f),
+        _ => None,
     }
 }
 
@@ -207,29 +169,55 @@ pub enum TopicPart {
     /// A text of the program: a string, or a number or a boolean that is the
     /// whole topic.
     Text(Box<str>),
-    /// A name: a field of the event in a `.to()`, and its own text in a
-    /// `connector` and a `.from()`.
+    /// A name: what an expression reads by it on the event of a `.to()`, and
+    /// its own text in a `connector` and a `.from()`, which have no event.
     Name(Box<str>),
+    /// The names of a path, `Order` and `region` for `Order.region`: what an
+    /// expression reads by it on the event of a `.to()`.
+    Path(Box<[Box<str>]>),
+}
+
+impl TopicPart {
+    /// The expression that reads the part; none for a text.
+    pub(super) fn read(&self) -> Option<Expr> {
+        let names = match self {
+            Self::Text(_) => return None,
+            Self::Name(name) => std::slice::from_ref(name),
+            Self::Path(names) => names,
+        };
+        let (first, members) = names.split_first()?;
+        let first = Expr::Ident(first.to_string());
+        Some(members.iter().fold(first, |expr, member| Expr::Member {
+            expr: Box::new(expr),
+            member: member.to_string(),
+        }))
+    }
 }
 
 /// The topic `value` writes, as the parts it joins: a string, a number or a
-/// boolean, a name, or strings and names joined by `+`.
+/// boolean, a name or a path, or strings, names and paths joined by `+`.
 ///
 /// `Err`, with what is wrong, for a value that is the topic of no event:
-/// `null`, a duration, a list or a map, and in a concatenation anything but
-/// a string or a name.
+/// `null`, a duration, a list, a map or an expression that computes
+/// something, and in a concatenation anything but a string or a name.
 pub fn topic_parts(value: &ConfigValue) -> Result<Vec<TopicPart>, String> {
     let part = |value: &ConfigValue| match value {
         ConfigValue::Str(text) => Ok(TopicPart::Text(text.as_str().into())),
         ConfigValue::Ident(name) if name != NULL => Ok(TopicPart::Name(name.as_str().into())),
-        other => Err(format!(
-            "`+` joins strings, and `{}` is not one",
-            render_config(other)
-        )),
+        other => Err(no_string(&render_config(other))),
     };
     let not = |what: &str| Err(format!("{what} is not a topic"));
     let read = match value {
         ConfigValue::Concat(parts) => parts.iter().map(part).collect(),
+        ConfigValue::Expr(e) => match &**e {
+            Expr::Timestamp(_) => not("a timestamp"),
+            Expr::Array(_) => not("a list"),
+            Expr::Map(_) => not("a map"),
+            e => {
+                let mut parts = Vec::new();
+                joined(e, &mut parts).map(|()| parts)
+            }
+        },
         ConfigValue::Int(_) | ConfigValue::Float(_) | ConfigValue::Bool(_) => {
             Ok(vec![TopicPart::Text(value.to_text().into())])
         }
@@ -242,11 +230,90 @@ pub fn topic_parts(value: &ConfigValue) -> Result<Vec<TopicPart>, String> {
     read.map_err(|why| format!("`topic: {}`: {why}", render_config(value)))
 }
 
+/// Why `written`, a literal, is no part of a concatenation.
+fn no_string(written: &str) -> String {
+    format!("`+` joins strings, and `{written}` is not one")
+}
+
+/// Add to `parts` what `e` is made of: strings, names and paths, joined by
+/// `+`.
+fn joined(e: &Expr, parts: &mut Vec<TopicPart>) -> Result<(), String> {
+    parts.push(match e {
+        Expr::Binary {
+            op: BinOp::Add,
+            left,
+            right,
+        } => {
+            joined(left, parts)?;
+            return joined(right, parts);
+        }
+        Expr::Str(text) => TopicPart::Text(text.as_str().into()),
+        Expr::Ident(name) => TopicPart::Name(name.as_str().into()),
+        e if is_literal(e) => return Err(no_string(&render(e))),
+        e => {
+            let names = path(e).ok_or_else(|| {
+                format!("a topic reads names, and does not compute `{}`", render(e))
+            })?;
+            TopicPart::Path(names.into())
+        }
+    });
+    Ok(())
+}
+
+/// The names of the path `e`: `Order` and `region` for `Order.region`.
+pub(super) fn path(e: &Expr) -> Option<Vec<Box<str>>> {
+    match e {
+        Expr::Ident(name) => Some(vec![name.as_str().into()]),
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
+            let mut names = path(expr)?;
+            names.push(member.as_str().into());
+            Some(names)
+        }
+        _ => None,
+    }
+}
+
+/// The topic that `value` is in a `connector` or a `.from()`, where a name is
+/// its own text. `Err` as [`topic_parts`] gives it, and for a path.
+pub fn declared_topic(value: &ConfigValue) -> Result<String, String> {
+    let text = |part: TopicPart| match part {
+        TopicPart::Text(text) | TopicPart::Name(text) => Ok(text),
+        TopicPart::Path(names) => Err(format!(
+            "`topic: {}`: `{}` is read on an event, and there is none here",
+            render_config(value),
+            names.join(".")
+        )),
+    };
+    topic_parts(value)?.into_iter().map(text).collect()
+}
+
+/// Whether `e` is a literal: the parser puts a constant that holds one in the
+/// place of its name.
+pub(super) fn is_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_) => true,
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => matches!(**expr, Expr::Int(_) | Expr::Float(_)),
+        Expr::Array(items) => items.iter().all(is_literal),
+        Expr::Map(entries) => entries.iter().all(|(_, value)| is_literal(value)),
+        _ => false,
+    }
+}
+
 /// The word for a null, which the value of a parameter holds as a name.
 pub(super) const NULL: &str = "null";
 
-/// The value of a parameter as a program writes it, with the value of each
-/// constant in place of its name.
+/// The topic `value` as a program writes it, with the value of each constant in
+/// the place of its name. Another parameter may hold a credential: its value
+/// goes in no message.
 pub(super) fn render_config(value: &ConfigValue) -> String {
     let all = |values: &[ConfigValue], between: &str| {
         let written: Vec<String> = values.iter().map(render_config).collect();
@@ -254,9 +321,22 @@ pub(super) fn render_config(value: &ConfigValue) -> String {
     };
     match value {
         ConfigValue::Str(s) => string_literal(s),
+        ConfigValue::Ident(name) if name != NULL => name_literal(name),
         ConfigValue::Array(items) => format!("[{}]", all(items, ", ")),
+        ConfigValue::Map(entries) => {
+            let entries: Vec<String> = entries
+                .iter()
+                .map(|(key, value)| format!("{}: {}", string_literal(key), render_config(value)))
+                .collect();
+            format!("{{{}}}", entries.join(", "))
+        }
         ConfigValue::Concat(parts) => all(parts, " + "),
-        _ => value.to_text(),
+        ConfigValue::Ident(_)
+        | ConfigValue::Bool(_)
+        | ConfigValue::Int(_)
+        | ConfigValue::Float(_)
+        | ConfigValue::Duration(_)
+        | ConfigValue::Expr(_) => value.to_text(),
     }
 }
 
@@ -283,7 +363,7 @@ pub fn named_in(text: &str) -> impl Iterator<Item = (usize, &str)> {
 /// What an expression reads by a name of a text, `a.x`: the field `x` of `a`,
 /// for which `first` stands.
 #[doc(hidden)]
-pub fn path(name: &str, first: impl FnOnce(&str) -> Expr) -> Expr {
+pub fn read_by(name: &str, first: impl FnOnce(&str) -> Expr) -> Expr {
     let mut names = name.split('.');
     let first = first(names.next().unwrap_or_default());
     names.fold(first, |object, member| Expr::Member {
@@ -454,10 +534,14 @@ pub fn render(expr: &Expr) -> String {
             inclusive,
         } => {
             let to = if *inclusive { "..=" } else { ".." };
-            format!("{}{to}{}", operand(start, BIT_OR), operand(end, BIT_OR))
+            format!("{}{to}{}", operand(start, COALESCE), operand(end, COALESCE))
         }
         Expr::Coalesce { expr, default } => {
-            format!("{} ?? {}", operand(expr, COALESCE), operand(default, OR))
+            format!(
+                "{} ?? {}",
+                beside_coalesce(expr, true),
+                beside_coalesce(default, false)
+            )
         }
         Expr::Lambda { params, body } => {
             let params: Vec<String> = params.iter().map(|p| name_literal(p)).collect();
@@ -473,12 +557,12 @@ pub fn render(expr: &Expr) -> String {
 // How tightly an expression holds together as the grammar reads it, from
 // the loosest to an operand that needs nothing around it.
 const LOOSEST: u8 = 0;
-const COALESCE: u8 = 1;
-const OR: u8 = 2;
-const AND: u8 = 3;
-const NOT: u8 = 4;
-const COMPARISON: u8 = 5;
-const RANGE: u8 = 6;
+const OR: u8 = 1;
+const AND: u8 = 2;
+const NOT: u8 = 3;
+const COMPARISON: u8 = 4;
+const RANGE: u8 = 5;
+const COALESCE: u8 = 6;
 const BIT_OR: u8 = 7;
 const BIT_XOR: u8 = 8;
 const BIT_AND: u8 = 9;
@@ -540,6 +624,40 @@ fn operand(e: &Expr, at: u8) -> String {
         format!("({text})")
     } else {
         text
+    }
+}
+
+/// `e` rendered as an operand of `??`, `before` it or after it. The grammar
+/// takes there what holds together, and after it a number with its sign:
+/// what computes or compares is in parentheses, and a literal before a `??`
+/// too, whose default nothing would read.
+fn beside_coalesce(e: &Expr, before: bool) -> String {
+    let is_a_literal = |e: &Expr| match e {
+        Expr::Int(n) => *n != i64::MIN,
+        Expr::Bool(_) | Expr::Float(_) | Expr::Str(_) | Expr::Duration(_) | Expr::Timestamp(_) => {
+            true
+        }
+        // `-5`, and not `-(-5)`.
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => match **expr {
+            Expr::Int(n) => n >= 0,
+            Expr::Float(f) => f.is_sign_positive(),
+            _ => false,
+        },
+        _ => false,
+    };
+    let bare = match e {
+        // It groups from left to right.
+        Expr::Coalesce { default, .. } => before && !is_a_literal(default),
+        e if is_a_literal(e) => !before,
+        e => tightness(e) == ATOM,
+    };
+    if bare {
+        render(e)
+    } else {
+        format!("({})", render(e))
     }
 }
 
@@ -647,6 +765,13 @@ mod tests {
                 "`topic: {\"a\": 1}`: a map is not a topic",
             ),
             (
+                Array(vec![Map(vec![
+                    ("a".into(), name("region")),
+                    ("b".into(), Concat(vec![text("x-"), name("region")])),
+                ])]),
+                "`topic: [{\"a\": region, \"b\": \"x-\" + region}]`: a list is not a topic",
+            ),
+            (
                 Concat(vec![text("x-"), Int(5)]),
                 "`topic: \"x-\" + 5`: `+` joins strings, and `5` is not one",
             ),
@@ -656,6 +781,91 @@ mod tests {
             ),
         ] {
             assert_eq!(topic_parts(&value), Err(why.to_string()));
+        }
+    }
+
+    /// An expression is a topic when it is a path, or strings, names and
+    /// paths joined, whatever its parentheses. A `connector` and a `.from()`
+    /// have no event to read a path on, and a name there is its own text.
+    #[test]
+    fn a_topic_reads_the_names_an_expression_does() {
+        let text = |s: &str| Expr::Str(s.into());
+        let name = |s: &str| Expr::Ident(s.into());
+        let member = |of: Expr, member: &str| Expr::Member {
+            expr: Box::new(of),
+            member: member.into(),
+        };
+        let optional = |of: Expr, member: &str| Expr::OptionalMember {
+            expr: Box::new(of),
+            member: member.into(),
+        };
+        let add = |left, right| bin(BinOp::Add, left, right);
+        let call = Expr::Call {
+            func: Box::new(name("upper")),
+            args: vec![crate::ast::Arg::Positional(name("region"))],
+        };
+        let of_text = |s: &str| TopicPart::Text(s.into());
+        let of_name = |s: &str| TopicPart::Name(s.into());
+        let of_path =
+            |names: &[&str]| TopicPart::Path(names.iter().map(|name| Box::from(*name)).collect());
+        let region = member(name("Order"), "region");
+        let deep = member(optional(name("meta"), "site"), "code");
+        let read_here = |path: &str| {
+            Err(format!(
+                "`{path}` is read on an event, and there is none here"
+            ))
+        };
+        for (value, parts, declared) in [
+            (
+                region.clone(),
+                Ok(vec![of_path(&["Order", "region"])]),
+                read_here("Order.region"),
+            ),
+            (
+                add(text("in."), add(name("region"), deep)),
+                Ok(vec![
+                    of_text("in."),
+                    of_name("region"),
+                    of_path(&["meta", "site", "code"]),
+                ]),
+                read_here("meta.site.code"),
+            ),
+            (
+                add(add(name("in"), text(".")), name("region")),
+                Ok(vec![of_name("in"), of_text("."), of_name("region")]),
+                Ok("in.region".to_string()),
+            ),
+            (
+                add(region.clone(), Expr::Int(5)),
+                Err("`+` joins strings, and `5` is not one".to_string()),
+                Err("`+` joins strings, and `5` is not one".to_string()),
+            ),
+            (
+                add(text("in."), call),
+                Err("a topic reads names, and does not compute `upper(region)`".to_string()),
+                Err("a topic reads names, and does not compute `upper(region)`".to_string()),
+            ),
+            (
+                bin(BinOp::Mul, region, Expr::Int(2)),
+                Err("a topic reads names, and does not compute `Order.region * 2`".to_string()),
+                Err("a topic reads names, and does not compute `Order.region * 2`".to_string()),
+            ),
+        ] {
+            let value = ConfigValue::Expr(Box::new(value));
+            let at = format!("`topic: {}`: ", render_config(&value));
+            let why = |why: String| format!("{at}{why}");
+            assert_eq!(topic_parts(&value), parts.map_err(why), "{value:?}");
+            assert_eq!(declared_topic(&value), declared.map_err(why), "{value:?}");
+        }
+        for (part, read) in [
+            (of_text("in."), None),
+            (of_name("region"), Some(name("region"))),
+            (
+                of_path(&["meta", "site", "code"]),
+                Some(member(member(name("meta"), "site"), "code")),
+            ),
+        ] {
+            assert_eq!(part.read(), read, "{part:?}");
         }
     }
 
@@ -816,12 +1026,36 @@ mod tests {
             ),
             (
                 coalesce(bin(BinOp::Or, name("a"), name("b")), Expr::Bool(true)),
-                "a or b ?? true",
+                "(a or b) ?? true",
             ),
             (
                 bin(BinOp::Gt, coalesce(name("a"), Expr::Int(0)), Expr::Int(1)),
-                "(a ?? 0) > 1",
+                "a ?? 0 > 1",
             ),
+            (
+                bin(
+                    BinOp::In,
+                    name("x"),
+                    range(Expr::Int(1), coalesce(name("n"), Expr::Int(9)), false),
+                ),
+                "x in 1..n ?? 9",
+            ),
+            (not(coalesce(name("a"), Expr::Bool(true))), "not a ?? true"),
+            (
+                bin(
+                    BinOp::Add,
+                    name("a"),
+                    coalesce(bin(BinOp::Mul, name("b"), name("c")), Expr::Int(-1)),
+                ),
+                "a + ((b * c) ?? -1)",
+            ),
+            (coalesce(name("a"), neg(name("b"))), "a ?? (-b)"),
+            (coalesce(neg(Expr::Int(5)), name("a")), "(-5) ?? a"),
+            (
+                coalesce(coalesce(name("a"), Expr::Int(5)), name("b")),
+                "(a ?? 5) ?? b",
+            ),
+            (coalesce(Expr::Null, name("a")), "null ?? a"),
             (
                 lambda(&["e"], bin(BinOp::Gt, name("e"), Expr::Int(5))),
                 "e => e > 5",

@@ -679,7 +679,7 @@ fn an_aggregate_of_a_step_takes_its_alias_or_a_field_of_it() {
             "the quantile is a number from 0 to 1",
         ),
         (
-            "percentile(b.v, 1 - 0.5)",
+            "percentile(b.v, 1 + 0.5)",
             "the quantile is a number from 0 to 1",
         ),
         (

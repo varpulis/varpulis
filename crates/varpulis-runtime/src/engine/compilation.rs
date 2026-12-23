@@ -191,6 +191,14 @@ impl Engine {
 
         // Mapping from event_type to source name (for join streams)
         let mut event_type_to_source: FxHashMap<String, String> = FxHashMap::default();
+        // What a source of a join reads, as `check` reads it.
+        let source_of = |source: &str| {
+            varpulis_core::validate::join::declared_read(
+                &around.program.statements,
+                source,
+                &|name| self.patterns.contains_key(name),
+            )
+        };
 
         let runtime_source = match source {
             StreamSource::FromConnector {
@@ -270,47 +278,15 @@ impl Engine {
                     "Registering join stream {} from sources: {:?}",
                     name, sources
                 );
-                // For join sources, we register based on whether the source is a derived stream or an event type
-                // - Derived streams (with operations like aggregate, window, etc.) output events with stream name as event_type
-                // - Simple event streams need to receive the raw event type
+                // A stream with no operator, wherever it is declared, gives
+                // the join the events it reads as they come: the join reads
+                // their type. Any other source gives events of its own name.
                 for source in &sources {
-                    if let Some(stream_def) = self.streams.get(source) {
-                        // Source is a registered stream
-                        // Check if it has any transforming operations (aggregate, window, select, etc.)
-                        let has_operations = !stream_def.operations.is_empty();
-
-                        if has_operations {
-                            // Derived stream with operations - register for the stream name
-                            // because its output events have event_type = stream name
-                            info!(
-                                "Join source '{}' is a derived stream, registering for stream name",
-                                source
-                            );
-                            self.router.add_route(source, name);
-                            event_type_to_source.insert(source.clone(), source.clone());
-                        } else {
-                            // Simple passthrough stream - register for underlying event type
-                            let event_type = match &stream_def.source {
-                                RuntimeSource::EventType(et) => et.clone(),
-                                RuntimeSource::Stream(s) => s.clone(),
-                                _ => source.clone(),
-                            };
-                            info!(
-                                "Join source '{}' is a passthrough stream, registering for event type '{}'",
-                                source, event_type
-                            );
-                            self.router.add_route(&event_type, name);
-                            event_type_to_source.insert(event_type, source.clone());
-                        }
-                    } else {
-                        // Source stream not yet registered, assume it's an event type name
-                        info!(
-                            "Join source '{}' not found as stream, treating as event type",
-                            source
-                        );
-                        self.router.add_route(source, name);
-                        event_type_to_source.insert(source.clone(), source.clone());
-                    }
+                    let read = source_of(source)
+                        .filter(|read| read.plain)
+                        .map_or_else(|| source.clone(), |read| read.reads);
+                    self.router.add_route(&read, name);
+                    event_type_to_source.insert(read, source.clone());
                 }
                 RuntimeSource::Join(sources)
             }
@@ -385,21 +361,6 @@ impl Engine {
         // Create JoinBuffer for Join sources
         let join_buffer = if let StreamSource::Join(clauses) = source {
             let join_sources: Vec<String> = clauses.iter().map(|c| c.source.clone()).collect();
-            // What a source reads, as `check` reads it: a source with no
-            // operator is read at its own events when its stream is loaded,
-            // so declared above the join, and by its name otherwise.
-            let source_of = |source: &str| {
-                let is_pattern = |name: &str| self.patterns.contains_key(name);
-                let read = varpulis_core::validate::join::declared_read(
-                    &around.program.statements,
-                    source,
-                    &is_pattern,
-                )?;
-                Some(varpulis_core::validate::join::Read {
-                    plain: read.plain && self.streams.contains_key(source),
-                    ..read
-                })
-            };
             let join_keys = Self::extract_join_keys(name, clauses, ops, &source_of)?;
             // The name `.on()` also takes for a source, the type its stream
             // reads: the result reads it too.
@@ -453,8 +414,6 @@ impl Engine {
         self.forget_what_clocks_wait_for();
         let name_arc: Arc<str> = Arc::from(name);
         let gives = output::place(&name_arc, &mut runtime_ops);
-        // In the place of those it had when it is loaded again.
-        self.sinks.retain(|route| route.stream() != name);
         self.sinks
             .extend(runtime_ops.iter().filter_map(|op| match op {
                 RuntimeOp::To(to) => Some(Arc::clone(&to.route)),
@@ -821,7 +780,7 @@ impl Engine {
                                 let slide = match args.sliding.as_ref() {
                                     None => None,
                                     Some(varpulis_core::ast::Expr::Int(n)) if *n > 0 => {
-                                        Some(*n as usize)
+                                        Some(usize::try_from(*n).unwrap_or(usize::MAX))
                                     }
                                     Some(other) => {
                                         return Err(not_read(".window(N, sliding: ...)", other))

@@ -127,6 +127,7 @@ pub fn check_engine_support(program: &Program, support: EngineSupport) -> Valida
             _ => {}
         }
     }
+    super::cut_what_is_quoted(&mut diagnostics);
     ValidationResult { diagnostics }
 }
 

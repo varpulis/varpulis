@@ -726,7 +726,7 @@ struct Match<'m> {
     captured: BTreeMap<&'m str, i64>,
     stack: Taken<'m>,
     duration: Duration,
-    truncated: (u32, bool),
+    truncated: (u32, u32, bool),
     completed_at: Option<DateTime<Utc>>,
 }
 
@@ -738,6 +738,7 @@ fn matches(of: &[MatchResult]) -> Vec<Match<'_>> {
                 stack,
                 duration,
                 kleene_truncated,
+                unlisted,
                 enumeration_truncated,
                 completed_at,
             } = m;
@@ -745,7 +746,7 @@ fn matches(of: &[MatchResult]) -> Vec<Match<'_>> {
                 captured: held(captured),
                 stack: taken(stack),
                 duration: *duration,
-                truncated: (*kleene_truncated, *enumeration_truncated),
+                truncated: (*kleene_truncated, *unlisted, *enumeration_truncated),
                 completed_at: *completed_at,
             }
         })
@@ -759,6 +760,10 @@ type Absence<'r> = (&'r str, Option<Timestamp>, Option<DateTime<Utc>>, usize);
 /// The branches of an `and`: those that are done, their events, those that
 /// wait, and how many of these were dropped.
 type Branches<'r> = (&'r [bool], Vec<Option<i64>>, Vec<i64>, u32);
+
+/// What a closure took: its alias, the events it lists, and how many it took
+/// past them.
+type Closure<'r> = (Option<&'r str>, Vec<i64>, u32);
 
 /// All a run holds, but for its fingerprint, the number of its creation
 /// (its place in the list says as much) and the ids of its families, given
@@ -779,7 +784,8 @@ struct Held<'r> {
     absences: Vec<Absence<'r>>,
     and: Option<Branches<'r>>,
     and_from: Option<(Option<i64>, Option<DateTime<Utc>>)>,
-    closure: Option<(Vec<i64>, u32, bool, u32)>,
+    /// What its closures took, and whether every combination of it is kept.
+    closures: Option<(Vec<Closure<'r>>, bool)>,
     families: Vec<(usize, usize, &'r [usize], usize)>,
 }
 
@@ -839,9 +845,11 @@ fn a_run<'r>(run: &'r Run, families: &mut BTreeMap<u64, usize>) -> Held<'r> {
         and_from: and_state
             .as_ref()
             .map(|and| (and.anchor.as_deref().map(id), and.after)),
-        closure: kleene_capture.as_ref().map(|kc| {
-            let events = kc.events.iter().map(|e| id(e)).collect();
-            (events, kc.next_var, kc.needs_zdd, kc.truncated)
+        closures: kleene_capture.as_ref().map(|kc| {
+            let listed = |events: &[SharedEvent]| events.iter().map(|e| id(e)).collect();
+            let closures = kc.by_closure();
+            let closures = closures.map(|(alias, events, past)| (alias, listed(events), past));
+            (closures.collect(), kc.needs_zdd)
         }),
         families: or_families
             .iter()
@@ -982,6 +990,7 @@ fn run(seed: u64, met: &mut Met) {
                 if twin.or_families.is_empty() {
                     twin.seq = Run::next_seq();
                     engine.runs.push(twin);
+                    engine.rebuild_deadlines();
                 }
             }
         }

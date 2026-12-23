@@ -69,7 +69,10 @@ fn refuse_unless_duration(
     span: Span,
 ) -> Option<u64> {
     let why = match args::duration_ns(expr) {
-        Ok(ns) => return Some(ns),
+        Ok(ns) => {
+            constants::warn_of_a_cut(v, expr, written, span);
+            return Some(ns);
+        }
         Err(NotADuration::Name(name)) if constants::is_read(v, &name, span) => return None,
         Err(why) => why,
     };
@@ -836,9 +839,7 @@ fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Spa
 }
 
 /// A join's sources and `.on()`, as the engine reads them, or refused
-/// (E016): see [`super::join`]. A source with no operator, declared above the
-/// join, is read at the events it reads itself; one declared below, by its
-/// name.
+/// (E016): see [`super::join`].
 fn join_keys(
     v: &mut Validator,
     program: &crate::ast::Program,
@@ -850,15 +851,9 @@ fn join_keys(
 ) {
     use super::join;
     let patterns = &v.symbols.patterns;
-    let read_of = |source: &str| {
+    let source_of = |source: &str| {
         join::declared_read(&program.statements, source, &|read| {
             patterns.contains_key(read)
-        })
-    };
-    let source_of = |source: &str| {
-        read_of(source).map(|read| join::Read {
-            plain: read.plain && declared_above(program, source, name),
-            ..read
         })
     };
     // Read for the hint of a refusal alone.
@@ -912,7 +907,7 @@ fn join_keys(
     // own `.watermark()` and `.allowed_lateness()` say nothing of the join.
     for clause in clauses {
         let source = &clause.source;
-        let Some(read) = read_of(source).filter(|read| read.plain) else {
+        let Some(read) = source_of(source).filter(|read| read.plain) else {
             continue;
         };
         let settings = program.statements.iter().find_map(|stmt| match &stmt.node {
@@ -946,8 +941,11 @@ fn join_keys(
         .flatten()
         .filter(|(_, field)| field != "timestamp")
     {
+        // One that only filters gives events of its type, wherever it is
+        // declared.
+        let anywhere = Span::new(usize::MAX, usize::MAX);
         let event =
-            only_filters(v, program, source, span).map_or(source.as_str(), |(read, _)| read);
+            only_filters(v, program, source, anywhere).map_or(source.as_str(), |(read, _)| read);
         let declared = v.declared.names(event);
         if declared.is_empty() || declared.contains(&field.as_str()) {
             continue;
@@ -971,20 +969,6 @@ fn join_keys(
     for (at, severity, code, message, hint) in found {
         v.emit_with_hint(severity, at, code, message, hint);
     }
-}
-
-/// Whether the stream `name` is declared above the stream `below`: the engine
-/// loads the streams in the order they are written.
-fn declared_above(program: &crate::ast::Program, name: &str, below: &str) -> bool {
-    program
-        .statements
-        .iter()
-        .find_map(|stmt| match &stmt.node {
-            Stmt::StreamDecl { name: declared, .. } if declared == name => Some(true),
-            Stmt::StreamDecl { name: declared, .. } if declared == below => Some(false),
-            _ => None,
-        })
-        .unwrap_or(false)
 }
 
 /// The names `program` declares, reads or gives events: a stream a hint
@@ -1348,6 +1332,10 @@ fn window(v: &mut Validator, w: &WindowArgs, on_join: bool, span: Span) {
     if let Some(size) = args::count(&w.duration) {
         // A count window (`100`, `5 * 2`); its size is checked with the
         // other E013s.
+        constants::warn_of_a_cut(v, &w.duration, ".window({})", span);
+        if let Some(slide) = &w.sliding {
+            constants::warn_of_a_cut(v, slide, ".window(N, sliding: {})", span);
+        }
         match w.sliding.as_ref().map(|slide| (slide, args::count(slide))) {
             Some((slide, Some(n))) if n > size && size > 0 => slides_past(v, w, slide, span),
             None | Some((_, Some(1..))) => {}
@@ -1583,11 +1571,27 @@ pub(super) fn second_argument(
     if matches!(second, Expr::Ident(name) if constants::is_read(v, name, span)) {
         return;
     }
-    let number = match second {
-        Expr::Int(n) => Some(*n as f64),
-        Expr::Float(f) => Some(*f),
-        _ => None,
-    };
+    // `95 / 100` is 0, and the quantile of 0 is the least of the values.
+    let cut = constants::cut_argument(v, name, second, span).filter(|_| name == "percentile");
+    if let Some((cut, named)) = cut {
+        let mut meant = named.clone();
+        if let (Expr::Binary { right: meant, .. }, Expr::Binary { right, .. }) = (&mut meant, &cut)
+        {
+            if let Some(by) = args::number(right) {
+                **meant = Expr::Float(by);
+            }
+        }
+        let value = args::literal(&cut).unwrap_or(cut);
+        let message = format!(
+            "`{written}`: {} is {}, since two integers divide as integers",
+            super::kinds::quoted(&named),
+            args::render(&value)
+        );
+        let hint = format!("write {}", super::kinds::quoted(&meant));
+        v.emit_with_hint(Severity::Error, span, OUT_OF_RANGE, message, hint);
+        return;
+    }
+    let number = args::number(second);
     let (what, usage) = match name {
         "percentile" if !number.is_some_and(|q| (0.0..=1.0).contains(&q)) => (
             "the quantile is a number from 0 to 1",

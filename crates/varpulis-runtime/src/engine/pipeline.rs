@@ -185,12 +185,18 @@ pub(super) fn sequence_match_event(
         Some(deadline) => (deadline, false),
         None => (timestamp, time_unreadable),
     };
-    let timestamp = stack
-        .iter()
-        .map(|entry| entry.event.timestamp)
+    // The last event each step took, where a closure took more than it lists:
+    // its last is not in the stack then.
+    let last_of = (match_result.kleene_truncated > 0).then_some(&match_result.captured);
+    let events = || {
+        let past = last_of.into_iter().flat_map(|last_of| last_of.values());
+        stack.iter().map(|entry| &entry.event).chain(past)
+    };
+    let timestamp = events()
+        .map(|event| event.timestamp)
         .fold(timestamp, std::cmp::max);
     let mut seq_event = Event::new_at(Arc::clone(stream_name), timestamp);
-    if time_unreadable || stack.iter().any(|entry| entry.event.time_unreadable()) {
+    if time_unreadable || events().any(|event| event.time_unreadable()) {
         varpulis_core::event_time::stamp(
             &mut seq_event,
             varpulis_core::event_time::EventTime::Unreadable,
@@ -203,21 +209,28 @@ pub(super) fn sequence_match_event(
     // either end, the first event the run took or the last, has no usable
     // time. It goes from the earliest event with one to the latest: those of
     // an `and` come in any order.
-    let readable = |entry: &&crate::sase::StackEntry| !entry.event.time_unreadable();
-    let ends = [stack.first(), stack.last()];
-    let duration_ms = ends.iter().flatten().all(readable).then(|| {
-        let times = stack.iter().filter(readable);
-        let times = times.map(|entry| entry.event.timestamp);
+    let readable = |event: &&SharedEvent| !event.time_unreadable();
+    let first = stack.first().map(|entry| &entry.event);
+    let last = stack.last().map(|entry| {
+        let past = last_of.zip(entry.alias.as_deref());
+        past.and_then(|(last_of, alias)| last_of.get(alias))
+            .unwrap_or(&entry.event)
+    });
+    let duration_ms = first.iter().chain(&last).all(readable).then(|| {
+        let times = events().filter(readable).map(|event| event.timestamp);
         let span = times.clone().max().zip(times.min());
         span.map_or(0, |(last, first)| (last - first).num_milliseconds())
     });
     if let Some(ms) = duration_ms {
         fields.insert("match_duration_ms".into(), Value::Int(ms));
     }
-    fields.insert("match_count".into(), Value::Int(stack.len() as i64));
+    // Every event of the match, those that its closures took past their lists
+    // among them.
+    let count = stack.len() as i64 + i64::from(match_result.unlisted);
+    fields.insert("match_count".into(), Value::Int(count));
 
-    // A Kleene closure that hit its event cap dropped matching events: the
-    // match says so, and `count(alias)` is then visibly a floor.
+    // A closure took more events than it lists: the match says how many
+    // more, and `count(alias)` is then visibly a floor.
     if match_result.kleene_truncated > 0 {
         fields.insert(
             "_kleene_truncated".into(),
@@ -231,7 +244,7 @@ pub(super) fn sequence_match_event(
     }
     // Events per second, none without a duration.
     if let Some(ms) = duration_ms.filter(|ms| *ms > 0) {
-        let rate = stack.len() as f64 / (ms as f64 / 1000.0);
+        let rate = count as f64 / (ms as f64 / 1000.0);
         fields.insert("match_rate".into(), Value::Float(rate));
     }
 
@@ -246,6 +259,11 @@ pub(super) fn sequence_match_event(
         let named = |step: &NamedStep| entry.alias.as_deref() == Some(&*step.alias);
         if let Some(at) = seq_cfg.steps.iter().position(named) {
             parts[at].take(Arc::clone(&entry.event), seq_cfg.steps[at].whole);
+        }
+    }
+    for part in &mut parts {
+        if let Some(last) = last_of.and_then(|last_of| last_of.get(&**part.name())) {
+            part.ends_at(last);
         }
     }
     for (part, step) in parts.iter().zip(&*seq_cfg.steps) {
@@ -271,9 +289,8 @@ pub(super) fn sequence_match_event(
     // The key of the pattern, which every event of the match has, as the
     // first one holds it, under its field's name: as each result of an
     // `.aggregate()` by key carries it.
-    let first = stack.first();
     if let Some((key, first)) = seq_cfg.key.as_ref().zip(first) {
-        if let Some(value) = first.event.read(key) {
+        if let Some(value) = first.read(key) {
             fields.insert(Arc::clone(key), value.into_owned());
         }
     }
@@ -291,6 +308,42 @@ fn made_of(
     made
 }
 
+/// What an `.aggregate()` knows of the events that reach it, beside them.
+struct Gathered {
+    /// The time of the event that filled the count window that gave them.
+    filled_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The cuts for the input event's budget before the first of them was
+    /// read ([`evaluator::ran_out`]).
+    ran_out: u64,
+}
+
+impl Gathered {
+    /// The events a pipeline starts on: those of a time window, or others.
+    fn new() -> Self {
+        Self {
+            filled_at: None,
+            ran_out: evaluator::ran_out(),
+        }
+    }
+
+    /// The `events` events a count window gives on the event that filled it,
+    /// which was at `at`.
+    fn fill(&mut self, at: chrono::DateTime<chrono::Utc>, events: usize) {
+        *self = Self {
+            filled_at: Some(at),
+            ..Self::new()
+        };
+        super::budget::fill_window(events);
+    }
+
+    /// Whether every event was read: none was dropped since, by an operator
+    /// in between, for want of the input event's budget. An aggregate of
+    /// those left would be a number of some of them.
+    fn whole(&self) -> bool {
+        evaluator::ran_out() == self.ran_out
+    }
+}
+
 /// Run one operation on the events that reach it.
 #[allow(clippy::too_many_arguments)]
 fn execute_op_sync(
@@ -303,7 +356,7 @@ fn execute_op_sync(
     current_events: &mut Vec<SharedEvent>,
     functions: &FxHashMap<String, UserFunction>,
     filters_without_value: &mut u64,
-    filled_at: &mut Option<chrono::DateTime<chrono::Utc>>,
+    gathered: &mut Gathered,
     times: Option<&StepTimes<'_>>,
 ) -> Result<(), super::error::EngineError> {
     match op {
@@ -355,15 +408,15 @@ fn execute_op_sync(
                     WindowType::Count(w) => {
                         let at = event.timestamp;
                         if let Some(completed) = w.add_shared(event) {
+                            gathered.fill(at, completed.len());
                             window_results.extend(completed);
-                            *filled_at = Some(at);
                         }
                     }
                     WindowType::SlidingCount(w) => {
                         let at = event.timestamp;
                         if let Some(window_events) = w.add_shared(event) {
+                            gathered.fill(at, window_events.len());
                             window_results.extend(window_events);
-                            *filled_at = Some(at);
                         }
                     }
                 }
@@ -376,8 +429,8 @@ fn execute_op_sync(
             for event in current_events.drain(..) {
                 let at = event.timestamp;
                 if let Some(completed) = state.add(event) {
+                    gathered.fill(at, completed.len());
                     window_results.extend(completed);
-                    *filled_at = Some(at);
                 }
             }
             *current_events = window_results;
@@ -388,8 +441,8 @@ fn execute_op_sync(
             for event in current_events.drain(..) {
                 let at = event.timestamp;
                 if let Some(completed) = state.add(event) {
+                    gathered.fill(at, completed.len());
                     window_results.extend(completed);
-                    *filled_at = Some(at);
                 }
             }
             *current_events = window_results;
@@ -403,10 +456,14 @@ fn execute_op_sync(
             // event.
             let ts = state
                 .last_instant
-                .or(*filled_at)
+                .or(gathered.filled_at)
                 .or_else(|| current_events.last().map(|e| e.timestamp));
 
-            let result = state.apply(current_events);
+            let result = if gathered.whole() {
+                state.apply(current_events)
+            } else {
+                state.aggregator_template.without_value()
+            };
 
             // Pre-size the IndexMap to the exact alias count so insert_full
             // doesn't rehash/grow, and use with_capacity_at to skip the
@@ -426,9 +483,13 @@ fn execute_op_sync(
             // window's last event, else the time of the last event.
             let ts = state
                 .last_instant
-                .or(*filled_at)
+                .or(gathered.filled_at)
                 .or_else(|| current_events.last().map(|e| e.timestamp));
-            let results = state.apply(current_events);
+            let results = if gathered.whole() {
+                state.apply(current_events)
+            } else {
+                state.without_value(current_events)
+            };
             // Each result carries its key under the key field's own name, as
             // `.emit(<field>: <field>)` reads it, and under `_partition`. An
             // aggregate of the same name wins.
@@ -768,17 +829,15 @@ fn execute_op_sync(
 
                             if !values.is_empty() {
                                 let result = match info.func.as_str() {
-                                    "sum" => values.iter().sum::<f64>(),
-                                    "avg" => values.iter().sum::<f64>() / values.len() as f64,
-                                    "min" => values.iter().copied().fold(f64::INFINITY, f64::min),
-                                    "max" => {
-                                        values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-                                    }
-                                    _ => 0.0,
+                                    "sum" => Some(values.iter().sum::<f64>()),
+                                    "avg" => Some(values.iter().sum::<f64>() / values.len() as f64),
+                                    "min" => crate::simd::min_f64(&values),
+                                    "max" => crate::simd::max_f64(&values),
+                                    _ => Some(0.0),
                                 };
                                 // A result past the floats has no value: left
                                 // out, and counted, as a window's aggregate.
-                                match varpulis_core::arith::finite(result) {
+                                match result.and_then(varpulis_core::arith::finite) {
                                     Some(value) => {
                                         trend_event
                                             .data
@@ -863,6 +922,10 @@ fn execute_op_sync(
             // type mismatch) drops them and counts each; one whose call was
             // cut drops them, each counted in `calls_cut`.
             let cuts = evaluator::calls_cut();
+            // One evaluation reads all the events the window gives.
+            let _with = config
+                .windowed
+                .then(|| super::budget::enter_with(current_events.len()));
             let (keep, without_value) =
                 evaluator::pattern_verdict(&config.matcher, current_events, functions);
             if !keep {
@@ -935,7 +998,7 @@ pub(super) fn execute_pipeline_sync(
 ) -> Result<StreamProcessResult, super::error::EngineError> {
     let mut current_events = initial_events;
     let mut given = OutgoingEvents::new();
-    let mut filled_at = None;
+    let mut gathered = Gathered::new();
 
     // Iterate operations starting from start_idx
     for (idx, op) in (start_idx..).zip(&mut stream.operations[start_idx..]) {
@@ -990,7 +1053,7 @@ pub(super) fn execute_pipeline_sync(
             &mut current_events,
             functions,
             &mut stream.filters_without_value,
-            &mut filled_at,
+            &mut gathered,
             times,
         )?;
         stream.calls_cut += evaluator::calls_cut() - cuts;

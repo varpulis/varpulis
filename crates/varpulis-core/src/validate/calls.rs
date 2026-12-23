@@ -5,10 +5,9 @@
 //! A call without a value makes a `.where()` drop every event and leaves its
 //! field out of every `.emit()`: the rule loads and never fires. Refused
 //! here:
-//! - a function or a method the engine does not know (E050), one called with
-//!   more or fewer arguments than it reads, or with a name that is not that
-//!   of the parameter at its place (E051), and a `regex_match` whose pattern
-//!   does not compile (E052);
+//! - a function or a method the engine does not know (E050), and one called
+//!   with more or fewer arguments than it reads, or with a name that is not
+//!   that of the parameter at its place (E051);
 //! - an aggregate where nothing gives it several values (E053): `count()`,
 //!   `stddev(v)` or `sum(v)` of a number outside an `.aggregate()`,
 //!   `sum(b.x * 2)` of a closure's alias, which reads its last event;
@@ -48,8 +47,6 @@ use crate::types::Type;
 const UNKNOWN_FUNCTION: &str = "E050";
 /// A call with other arguments than the function reads.
 const WRONG_ARGUMENTS: &str = "E051";
-/// A regular expression that does not compile.
-const BAD_REGEX: &str = "E052";
 /// An aggregate where nothing gives it several values.
 const NOT_AGGREGATED: &str = "E053";
 /// The events of a step, read in the condition of a step.
@@ -114,6 +111,9 @@ pub(super) struct At<'a, 'p> {
     /// The constants of the program decide a condition of the statement
     /// ([`super::kinds::decided`]).
     decided: bool,
+    /// Something around it has a value when it has none: a `??`, an `is null`,
+    /// an `or`, a branch ([`answers`]).
+    answered: bool,
     /// The functions that reach an `emit`, each with the one whose `emit` it
     /// is, where no `.process()` gives its event.
     unheard: Option<&'a BTreeMap<&'a str, &'a str>>,
@@ -188,6 +188,7 @@ impl<'a, 'p> At<'a, 'p> {
             counted: false,
             operand: false,
             decided: false,
+            answered: false,
             unheard: None,
         }
     }
@@ -232,7 +233,7 @@ impl<'a, 'p> At<'a, 'p> {
 
     /// Whether `name`, in the body of a function that does not bind it, is the
     /// alias of a step of a match that the function is called for.
-    pub(super) fn is_a_step(self, name: &str) -> bool {
+    pub(super) fn is_a_step_where_called(self, name: &str) -> bool {
         self.aliases
             .is_some_and(|read_by| read_by.steps.contains(name))
     }
@@ -243,6 +244,24 @@ impl<'a, 'p> At<'a, 'p> {
     /// checks say what they hold.
     pub(super) fn judged(self) -> bool {
         !self.decided && matches!(self.mode, Mode::Step(_) | Mode::Event(_))
+    }
+
+    /// Whether nothing around it has a value when it has none, in a stream or a
+    /// pattern: the event it is read on is dropped, or loses a field. A flag
+    /// that an `and` takes alone counts as false.
+    pub(super) fn needs_a_value(self) -> bool {
+        let is_a_flag = matches!(self.held, Some((Expr::Binary { op: BinOp::And, .. }, _)));
+        self.events.is_some()
+            && !matches!(self.mode, Mode::AtLoad)
+            && !(self.decided || self.answered || is_a_flag)
+    }
+
+    /// The same place, where what is around it answers for it as in `at`.
+    pub(super) fn answered_as(self, at: Self) -> Self {
+        Self {
+            answered: at.answered,
+            ..self
+        }
     }
 
     /// Where the expressions that `e` holds are read. `refused`: a check of
@@ -262,6 +281,7 @@ impl<'a, 'p> At<'a, 'p> {
                     if args.len() == 1 && matches!(&**func, Expr::Ident(f) if f == "count")
             ),
             operand: takes_one_value(v, e),
+            answered: self.answered || answers(v, e),
             ..self
         };
         if let Mode::Item(shape) = self.mode {
@@ -538,6 +558,14 @@ impl<'a, 'p> At<'a, 'p> {
         }
     }
 
+    /// Whether `name` is the alias of a step, of the match or before a clause.
+    pub(super) fn is_a_step(self, name: &str) -> bool {
+        matches!(
+            self.stands_for(name, true),
+            Names::Match(_) | Names::Step(_) | Names::RefusedElsewhere
+        )
+    }
+
     /// The step whose event `e` is, by its alias: `b`, the last it took,
     /// and `b[0]`, `first(b)` or `last(b)`.
     fn event_of_a_step<'e>(self, v: &Validator, e: &'e Expr) -> Option<(&'e str, &'a Taken<'p>)> {
@@ -616,10 +644,15 @@ impl<'a, 'p> At<'a, 'p> {
             .map_or(Kinds::ANY, |(event, field)| event.kinds(field))
     }
 
-    /// Whether `e` reads a field that each type of its event declares with a
-    /// type that `is` one looked for, or, of a join's match, each source that
-    /// declares it.
-    pub(super) fn declared_as(self, v: &Validator, e: &Expr, is: fn(&Type) -> bool) -> bool {
+    /// The type of the field that `e` reads, when each type of its event
+    /// declares it with one that `is` one looked for, or, of a join's match,
+    /// each source that declares it.
+    pub(super) fn declared_as(
+        self,
+        v: &Validator,
+        e: &Expr,
+        is: fn(&Type) -> bool,
+    ) -> Option<&'a Type> {
         let of_a_source = match e {
             Expr::Ident(name) if !self.binds(name) => Some((None, name)),
             Expr::Member { expr, member } => match expr.as_ref() {
@@ -629,12 +662,26 @@ impl<'a, 'p> At<'a, 'p> {
             _ => None,
         };
         if let (Some(event), Some((source, field))) = (self.event(), of_a_source) {
-            if event.joined_as(source, field, is) {
-                return true;
+            if let Some(ty) = event.joined_as(source, field, is) {
+                return Some(ty);
             }
         }
-        self.field(v, e)
-            .is_some_and(|(event, field)| event.fields.declared_as(field, is).is_some())
+        let (event, field) = self.field(v, e)?;
+        event.fields.declared_as(field, is)
+    }
+}
+
+/// Whether `e` has a value when one that it holds has none. A function of the
+/// program may, and so may a branch, which is not read on every event.
+fn answers(v: &Validator, e: &Expr) -> bool {
+    match e {
+        Expr::Coalesce { .. } | Expr::If { .. } => true,
+        Expr::Unary { op, .. } => *op == UnaryOp::Not,
+        Expr::Binary { op, .. } => matches!(op, BinOp::Or | BinOp::Xor | BinOp::Is),
+        Expr::Call { func, .. } => matches!(&**func, Expr::Ident(name)
+            if matches!(name.as_str(), "coalesce" | "is_null")
+                || v.symbols.functions.contains_key(name)),
+        _ => false,
     }
 }
 
@@ -713,17 +760,14 @@ pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
     }
     let mut check = Check { v, at, span };
     match e {
-        Expr::Call { func, args } => {
-            match func.as_ref() {
-                Expr::Ident(name) => check.by_name(e, name, args),
-                Expr::Member {
-                    expr: receiver,
-                    member,
-                } => check.method(e, receiver, member, args),
-                _ => check.no_function(e, func),
-            }
-            check.regex(func, args);
-        }
+        Expr::Call { func, args } => match func.as_ref() {
+            Expr::Ident(name) => check.by_name(e, name, args),
+            Expr::Member {
+                expr: receiver,
+                member,
+            } => check.method(e, receiver, member, args),
+            _ => check.no_function(e, func),
+        },
         // The number of events a closure took; of a step that takes one,
         // a field named so.
         Expr::Member { expr, member } if member == "LEN" => {
@@ -1029,6 +1073,12 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
     /// argument, or `filter` and `map` with a lambda.
     fn method(&mut self, call: &Expr, receiver: &Expr, name: &str, args: &[Arg]) {
         if matches!(name, "filter" | "map") {
+            // The constant that holds the lambda is refused.
+            if let [Arg::Positional(Expr::Ident(held))] = args {
+                if super::constants::is_a_lambda(self.v, held) {
+                    return;
+                }
+            }
             if !matches!(args, [Arg::Positional(Expr::Lambda { .. })]) {
                 let (example, reads) = if name == "filter" {
                     ("xs.filter(x => x > 2)", "a condition")
@@ -1156,6 +1206,10 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 _ => "xs".to_string(),
             };
             format!("it is a method of a list: `{list}.{name}(x => ...)`")
+        } else if super::constants::is_a_lambda(self.v, name) {
+            format!(
+                "`{name}` is a constant, and a call takes a function: `fn {name}(x: int) -> int:`"
+            )
         } else {
             let mut known = BUILTIN_FUNCTIONS.to_vec();
             known.extend(AGGREGATE_FUNCTIONS);
@@ -1831,35 +1885,6 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 NO_VALUE,
                 format!("`{written}` has no value: `{number}` is no 64-bit integer, and {takes}"),
                 WRITE_AN_INTEGER.to_string(),
-            );
-        }
-    }
-
-    /// Report a `regex_match` whose pattern is a literal the engine cannot
-    /// compile (E052). At run time such a pattern makes every call answer
-    /// "no value", so the rule would load, run and never fire. The engine is
-    /// Rust's `regex` (linear time, no backtracking): look-around and
-    /// back-references, common in PCRE rules, are the usual reason.
-    fn regex(&mut self, func: &Expr, args: &[Arg]) {
-        let pattern = match (func, args) {
-            (Expr::Ident(name), [_, Arg::Positional(Expr::Str(pattern))])
-            | (Expr::Member { member: name, .. }, [Arg::Positional(Expr::Str(pattern))])
-                if name == "regex_match" =>
-            {
-                pattern
-            }
-            _ => return,
-        };
-        if let Err(e) = regex::Regex::new(pattern) {
-            // The regex crate's message ends with the reason on its own
-            // line, after the pattern and a caret under it.
-            let text = e.to_string();
-            let last = text.lines().last().unwrap_or(&text).trim();
-            let reason = last.strip_prefix("error: ").unwrap_or(last);
-            self.refuse(
-                BAD_REGEX,
-                format!("regex_match pattern does not compile: {reason}"),
-                "the engine is Rust's regex crate: no look-around, no back-references".to_string(),
             );
         }
     }

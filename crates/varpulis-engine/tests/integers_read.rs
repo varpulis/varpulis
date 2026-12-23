@@ -143,7 +143,7 @@ fn an_index_picks_an_event_of_a_closure_alike() {
 }
 
 /// The programs that write `number` in `place`: itself, by a constant that
-/// holds it, by arithmetic on one, and out of a list.
+/// holds it, by arithmetic on one, and by an entry of one.
 fn written(place: &str, number: &str) -> [String; 4] {
     ["(NUMBER)", "N", "(N * 1)", "AT[0]"].map(|by| {
         format!(
@@ -155,7 +155,7 @@ fn written(place: &str, number: &str) -> [String; 4] {
 }
 
 /// A number that the program writes there is read alike, and one that equals
-/// no integer is refused at load, once. A list is read on each event.
+/// no integer is refused at load, once.
 #[test]
 fn a_number_written_there_equals_an_integer_or_is_refused() {
     let event = event("0");
@@ -171,8 +171,7 @@ fn a_number_written_there_equals_an_integer_or_is_refused() {
             }
         }
         for number in ["2.5", "-0.5", "1.0e300"] {
-            let [refused_at_load @ .., by_a_list] = written(place, number);
-            for program in refused_at_load {
+            for program in written(place, number) {
                 check_refused(&program, "17:5", "E062", &["has no value: "]);
                 assert_eq!(
                     refused(&program).matches(": error[").count(),
@@ -180,7 +179,6 @@ fn a_number_written_there_equals_an_integer_or_is_refused() {
                     "{program}"
                 );
             }
-            assert_eq!(results(&by_a_list, &events), [json!({})], "{by_a_list}");
         }
     }
 }

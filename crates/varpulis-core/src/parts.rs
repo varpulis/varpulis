@@ -24,7 +24,8 @@ pub struct Part {
     name: Arc<str>,
     kind: Kind,
     /// All of its events in their order, or the first and the last of them
-    /// where the program reads no other.
+    /// where the program reads no other. After them, the last event of a
+    /// closure that took more than it counts ([`Self::ends_at`]).
     held: SmallVec<[SharedEvent; 2]>,
 }
 
@@ -70,6 +71,19 @@ impl Part {
         }
     }
 
+    /// The last event the step took is `event`: one of those it counts, or
+    /// one it took past them, as a closure does past the events it lists.
+    pub fn ends_at(&mut self, event: &SharedEvent) {
+        if self.last().is_some_and(|last| Arc::ptr_eq(last, event)) {
+            return;
+        }
+        // The last of those it counts stays where the list is whole.
+        if self.all().is_none() {
+            self.held.pop();
+        }
+        self.held.push(Arc::clone(event));
+    }
+
     /// The step's name, or the source's.
     pub const fn name(&self) -> &Arc<str> {
         &self.name
@@ -83,8 +97,9 @@ impl Part {
         }
     }
 
-    /// How many events a step took. A source of a join has no such number:
-    /// its name stands for its event, and no function reads it.
+    /// How many events a step took: of a closure, how many it lists. A source
+    /// of a join has no such number: its name stands for its event, and no
+    /// function reads it.
     pub const fn count(&self) -> Option<usize> {
         match self.kind {
             Kind::Step(count) => Some(count),
@@ -104,15 +119,15 @@ impl Part {
 
     /// Its events in their order: all of them, or the first and the last
     /// when it took more and the program reads no other ([`Self::count`]
-    /// tells).
+    /// tells). Then the last, for a closure that took more than it counts.
     pub fn held(&self) -> &[SharedEvent] {
         &self.held
     }
 
-    /// All the events of a step, `None` when it holds the first and the last
-    /// alone.
+    /// All the events a step counts, `None` when it holds the first and the
+    /// last alone.
     pub fn all(&self) -> Option<&[SharedEvent]> {
-        (self.count() == Some(self.held.len())).then_some(&self.held)
+        self.held.get(..self.count()?)
     }
 
     fn is_named(&self, name: &str) -> bool {
@@ -262,15 +277,29 @@ impl Event {
     /// [`read`](Self::read) does, the first two as [`member`](Self::member)
     /// does, and each after them in the map read so far.
     #[doc(hidden)]
-    pub fn path<'n>(&self, mut names: impl Iterator<Item = &'n str>) -> Option<Cow<'_, Value>> {
+    pub fn path<'n>(&self, names: impl Iterator<Item = &'n str>) -> Option<Cow<'_, Value>> {
+        self.path_with(names, |ty| Some(Value::str(ty)))
+    }
+
+    /// [`Self::path`], the text of an event's type built by `text`
+    /// ([`Event::read_with`]).
+    #[doc(hidden)]
+    pub fn path_with<'n>(
+        &self,
+        mut names: impl Iterator<Item = &'n str>,
+        text: impl Fn(&str) -> Option<Value>,
+    ) -> Option<Cow<'_, Value>> {
         let first = names.next()?;
         let Some(member) = names.next() else {
-            return self.read(first);
+            return self.read_with(first, text);
         };
-        names.try_fold(self.member(first, member)?, |value, name| match value {
-            Cow::Borrowed(Value::Map(entries)) => entries.get(name).map(Cow::Borrowed),
-            _ => None,
-        })
+        names.try_fold(
+            self.member_with(first, member, text)?,
+            |value, name| match value {
+                Cow::Borrowed(Value::Map(entries)) => entries.get(name).map(Cow::Borrowed),
+                _ => None,
+            },
+        )
     }
 
     /// The field `name.member`.
@@ -316,6 +345,34 @@ mod tests {
             }
             assert_eq!(whole.all().map(<[_]>::len), Some(taken.len()));
             assert_eq!(ends.all().is_some(), taken.len() < 3);
+        }
+    }
+
+    /// A closure ends at the last event it took, past those it lists too: its
+    /// count and its list are those it lists.
+    #[test]
+    fn a_step_ends_at_an_event_it_does_not_count() {
+        let events: Vec<SharedEvent> = (0..6).map(|n| event("B", n, n)).collect();
+        let end = &events[5];
+        for listed in 1..=4 {
+            for whole in [false, true] {
+                let mut part = step("b", &events[..listed], whole);
+                // The last of those it counts is its last already.
+                part.ends_at(&events[listed - 1]);
+                assert_eq!(
+                    part.held().len(),
+                    if whole { listed } else { listed.min(2) }
+                );
+                let list = part.all().map(<[_]>::len);
+                part.ends_at(end);
+                assert_eq!(part.count(), Some(listed));
+                assert!(Arc::ptr_eq(part.first().unwrap(), &events[0]));
+                assert!(Arc::ptr_eq(part.last().unwrap(), end));
+                assert_eq!(part.all().map(<[_]>::len), list, "{listed} {whole}");
+                assert_eq!(list, (whole || listed < 3).then_some(listed));
+                let restored = Part::restored("b".into(), listed, part.held().into());
+                assert_eq!(restored.all().map(<[_]>::len), list);
+            }
         }
     }
 

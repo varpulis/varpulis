@@ -34,9 +34,10 @@ Degradation detection uses SASE+ temporal sequence patterns and threshold-based 
 
 ### Compressor Degradation Pattern
 
-Temporal patterns detect progressive performance decline:
+`HVACMetrics` holds the averages of each unit over 15 minutes. A compressor
+that runs at a high pressure and draws more power shows wear:
 
-```varpulis
+```vpl
 stream CompressorDegradation = HVACMetrics
     .where(avg_pressure > 14.0 and avg_power > 3.0)
     .emit(
@@ -50,14 +51,19 @@ stream CompressorDegradation = HVACMetrics
 
 ## Health Score Calculation
 
-Each HVAC unit gets a real-time health score (0-100):
+Each HVAC unit gets a health score, 100 less a penalty for each metric out of
+its range:
 
-```varpulis
-health_score = 100
-    - (if avg_power > 5.0 then 10 else 0)           # Power consumption penalty
-    - (if pressure out of range then 15 else 0)     # Pressure penalty
-    - (if refrigerant_temp > 50 then 20 else 0)     # Temperature penalty
-    - (if runtime_hours > 5000 then 10 else 0)      # Age penalty
+```vpl
+stream HVACHealthScore = HVACMetrics
+    .emit(
+        unit_id: unit_id,
+        health_score: 100
+            - (if avg_power > 5.0 then 10 else 0)
+            - (if avg_pressure < 2.0 or avg_pressure > 4.0 then 15 else 0)
+            - (if avg_refrigerant_temp > 50 then 20 else 0)
+            - (if runtime_hours > 5000 then 10 else 0)
+    )
 ```
 
 ## Comfort Score
@@ -65,7 +71,7 @@ health_score = 100
 `ComfortIndex` joins the average temperature and the average humidity of each
 zone, five minutes by five minutes:
 
-```varpulis
+```vpl
 stream ComfortIndex = join(ZoneTemperatures, ZoneHumidity)
     .on(ZoneTemperatures.zone == ZoneHumidity.zone)
     .window(1m)

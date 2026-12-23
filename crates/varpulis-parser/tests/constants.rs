@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 
-use varpulis_core::ast::{Expr, NamedArg, SelectItem, Stmt, StreamOp};
+use varpulis_core::ast::{ConfigValue, Expr, NamedArg, SelectItem, Stmt, StreamOp, StreamSource};
 use varpulis_core::span::Spanned;
 use varpulis_parser::parse;
 
@@ -159,6 +159,125 @@ fn a_constant_is_its_value_wherever_an_expression_reads_it() {
     for value in VALUES.iter().filter(|value| !value.contains("..")) {
         for declaration in DECLARATIONS {
             check("var q = @\n", value, declaration);
+        }
+    }
+}
+
+/// An entry of a constant is its value, wherever an expression reads it: the
+/// tree has neither the map nor the list. An entry that the constant does not
+/// hold, or that is null, has no value: it stays as it is written, for the
+/// checker to say.
+#[test]
+fn an_entry_of_a_constant_is_its_value() {
+    const DECLARED: &str = "const C = {here: @, there: [0, @]}\n";
+    const PATHS: [&str; 5] = [
+        "C.here",
+        "C[\"here\"]",
+        "C?.here",
+        "C.there[1]",
+        "C[\"there\"][-1]",
+    ];
+    let operators = OPERATORS
+        .iter()
+        .map(|op| format!("stream S = A as a\n    {op}\n    .emit(z: 0)\n"));
+    let programs = operators.chain(STATEMENTS.iter().map(ToString::to_string));
+    for (i, program) in programs.enumerate() {
+        // The checker reads a quantile as it is written.
+        let program = program.replace("percentile(v, @)", "percentile(v, 1)");
+        for value in VALUES {
+            if value.contains("..") || *value == "null" {
+                continue;
+            }
+            let path = PATHS[i % PATHS.len()];
+            let width = path.len().max(value.len());
+            let of = |written: &str| program.replace('@', &format!("({written:width$})"));
+            let meant = statements(&of(value));
+            let source = format!("{}{}", of(path), DECLARED.replace('@', value));
+            assert_eq!(statements(&source)[..meant.len()], meant[..], "{source}");
+        }
+    }
+    let read = |path: &str| {
+        let source = format!("const C = {{here: 5, there: [0, 1], none: null}}\nvar q = {path}\n");
+        match statements(&source).swap_remove(1).node {
+            Stmt::VarDecl { value, .. } => value,
+            other => panic!("{other:?}"),
+        }
+    };
+    for (path, whole) in [
+        ("C.nowhere", "{here: 5, there: [0, 1], none: null}.nowhere"),
+        ("C.none", "{here: 5, there: [0, 1], none: null}.none"),
+        ("C.there[7]", "[0, 1][7]"),
+        ("C.here.x", "5.x"),
+    ] {
+        let whole = whole.replace("5.x", "(5).x");
+        assert_eq!(read(path), read(&whole), "{path}");
+        assert!(!matches!(read(path), Expr::Int(_) | Expr::Null), "{path}");
+    }
+}
+
+/// A parameter is worked out as the value of a constant is: an operation on
+/// numbers gives its number, and a `+` joins a text to what is beside it, part
+/// by part.
+#[test]
+fn a_parameter_holds_what_its_expression_gives() {
+    use ConfigValue::{Array, Bool, Concat, Duration, Float, Ident, Int, Map, Str};
+    let text = |text: &str| Str(text.to_string());
+    let declared = "const BASE = 4221\nconst PORTS = [22, 443]\nconst HALF = 0.5\n\
+                    const HOSTS = {eu: \"nats\", by: {us: \"mqtt\"}}\nconst WAIT = 5s\n";
+    for (written, held) in [
+        ("BASE + 1", Int(4222)),
+        ("4221 + 1", Int(4222)),
+        ("BASE + BASE", Int(8442)),
+        ("BASE * 2 - 1", Int(8441)),
+        ("-BASE", Int(-4221)),
+        ("BASE / 2", Int(2110)),
+        ("BASE * HALF", Float(2110.5)),
+        ("2 * WAIT", Duration(10_000_000_000)),
+        ("WAIT + WAIT", Duration(10_000_000_000)),
+        ("BASE > 1", Bool(true)),
+        ("PORTS[0]", Int(22)),
+        ("PORTS[-1] + 1", Int(444)),
+        ("HOSTS.eu", text("nats")),
+        ("HOSTS[\"eu\"]", text("nats")),
+        ("HOSTS.by.us", text("mqtt")),
+        ("HOSTS.fr ?? \"none\"", text("none")),
+        ("if BASE > 1 then \"a\" else \"b\"", text("a")),
+        (
+            "\"nats://\" + HOSTS.eu + \":\" + BASE",
+            Concat(vec![text("nats://"), text("nats"), text(":"), Int(4221)]),
+        ),
+        ("\"a\" + 1 + 2", Concat(vec![text("a"), Int(1), Int(2)])),
+        ("PORTS", Array(vec![Int(22), Int(443)])),
+        ("[BASE, PORTS[0] + 1]", Array(vec![Int(4221), Int(23)])),
+        (
+            "{base: BASE, half: HALF}",
+            Map(vec![
+                ("base".to_string(), Int(4221)),
+                ("half".to_string(), Float(0.5)),
+            ]),
+        ),
+        ("localhost", Ident("localhost".to_string())),
+    ] {
+        for program in [
+            "connector M = mqtt(one: @, other: 1)\n",
+            "stream S = E.from(M, one: @)\n",
+            "stream S = E\n    .to(M, one: @)\n",
+        ] {
+            let source = format!("{}{declared}", program.replace('@', written));
+            let first = statements(&source).swap_remove(0).node;
+            let params = match first {
+                Stmt::ConnectorDecl { params, .. } => params,
+                Stmt::StreamDecl {
+                    source: StreamSource::FromConnector { params, .. },
+                    ..
+                } => params,
+                Stmt::StreamDecl { mut ops, .. } => match ops.remove(0) {
+                    StreamOp::To { params, .. } => params,
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(params[0].value, held, "{source}");
         }
     }
 }

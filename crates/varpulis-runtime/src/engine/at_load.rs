@@ -107,7 +107,7 @@ fn plain_alias<'a>(source: &'a StreamSource, ops: &[StreamOp]) -> Option<&'a str
 /// What the expressions of a stream are evaluated in, once it is resolved.
 /// A function they call, and the text of an `.alert()`, read the alias of its
 /// source.
-pub(super) fn context(source: &StreamSource, ops: &[StreamOp]) -> SequenceContext {
+pub(super) fn context(source: &StreamSource, ops: &[StreamOp]) -> SequenceContext<'static> {
     let written = |alias: &str| SequenceContext {
         source: Some(alias.into()),
         ..SequenceContext::default()
@@ -819,12 +819,35 @@ fn on_the_step(condition: &Expr, own: &str, aliases: &[String]) -> Option<Expr> 
             expr: on(expr)?,
             default: on(default)?,
         },
+        Expr::Range {
+            start,
+            end,
+            inclusive,
+        } => Expr::Range {
+            start: on(start)?,
+            end: on(end)?,
+            inclusive: *inclusive,
+        },
         Expr::Array(items) => Expr::Array(
             items
                 .iter()
                 .map(|item| on_the_step(item, own, aliases))
                 .collect::<Option<_>>()?,
         ),
+        Expr::Map(entries) => Expr::Map(
+            entries
+                .iter()
+                .map(|(key, value)| Some((key.clone(), on_the_step(value, own, aliases)?)))
+                .collect::<Option<_>>()?,
+        ),
+        // The entry of a constant that a field names, `LIMITS[t.country]`: the
+        // constant is written there. An index of a field stays on the match.
+        Expr::Index { expr, index } if matches!(**expr, Expr::Array(_) | Expr::Map(_)) => {
+            Expr::Index {
+                expr: on(expr)?,
+                index: on(index)?,
+            }
+        }
         Expr::Call { func, args } => {
             let Expr::Ident(name) = func.as_ref() else {
                 return None;
@@ -848,7 +871,15 @@ fn on_the_step(condition: &Expr, own: &str, aliases: &[String]) -> Option<Expr> 
                     .collect::<Option<_>>()?,
             }
         }
-        _ => return None,
+        // These filter the match (docs/guides/sase-patterns.md): what a field
+        // holds, read by an index, a slice or `?.`, a branch, and what binds
+        // names of its own, which may be those of the steps.
+        Expr::Index { .. }
+        | Expr::Slice { .. }
+        | Expr::OptionalMember { .. }
+        | Expr::If { .. }
+        | Expr::Lambda { .. }
+        | Expr::Block { .. } => return None,
     })
 }
 
@@ -1230,6 +1261,12 @@ mod tests {
                 "`A` and `B` both read `Order` events",
             ),
             (
+                "stream J = join(Order, B)\n    .on(Order.id == B.id)\n    .window(1m)\n\
+                 stream B = Order\n"
+                    .to_string(),
+                "`Order` and `B` both read `Order` events",
+            ),
+            (
                 "stream S = LeftEvent\n    .on(LeftEvent.k == RightEvent.k)\n".to_string(),
                 "stream 'S': `.on()` keys a join, and this stream reads none",
             ),
@@ -1352,6 +1389,20 @@ mod tests {
             (
                 format!("{BUS}const N = 3\nstream S = T\n    .to(Bus, topic: \"x-\" + N)\n"),
                 "stream 'S': `topic: \"x-\" + 3`: `+` joins strings, and `3` is not one",
+            ),
+            (
+                "connector Own = nats(topic: \"in.\" + T.k)\n".to_string(),
+                "connector 'Own': `topic: \"in.\" + T.k`: `T.k` is read on an event, and there \
+                 is none here",
+            ),
+            (
+                format!("{BUS}stream S = T.from(Bus, topic: T.k)\n    .emit(n: n)\n"),
+                "stream 'S': `topic: T.k`: `T.k` is read on an event, and there is none here",
+            ),
+            (
+                format!("{BUS}stream S = T\n    .to(Bus, topic: upper(k))\n"),
+                "stream 'S': `topic: upper(k)`: a topic reads names, and does not compute \
+                 `upper(k)`",
             ),
         ] {
             let program = varpulis_parser::parse(&vpl).unwrap();

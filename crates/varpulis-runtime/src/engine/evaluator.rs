@@ -17,6 +17,8 @@
 //! ([`EvalBudget`](crate::EvalBudget)), and builds no value nested deeper
 //! than [`MAX_VALUE_DEPTH`].
 
+pub(super) mod regex;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -30,13 +32,14 @@ use varpulis_core::floats::Floats;
 use varpulis_core::span::Spanned;
 use varpulis_core::validate::args::TopicPart;
 use varpulis_core::value::FxIndexMap;
-use varpulis_core::{Stmt, Type, Value};
+use varpulis_core::{math, Stmt, Type, Value};
 
+pub(crate) use super::budget::ran_out;
 use super::budget::{self, Cut, MAX_VALUE_DEPTH};
 use super::UserFunction;
 use crate::event::SharedEvent;
 use crate::sequence::SequenceContext;
-use crate::Event;
+use crate::{simd, Event};
 
 pub(crate) mod steps;
 
@@ -530,7 +533,6 @@ fn pay_event<'n>(event_type: &str, names: impl ExactSizeIterator<Item = &'n str>
 /// `Arc` that shares it; its type's name; its table of fields, and each
 /// field's entry and name.
 pub(crate) const fn emitted_size(fields: usize, names: usize) -> u64 {
-    const EVENT: u64 = std::mem::size_of::<Event>() as u64;
     let table = if fields == 0 {
         0
     } else {
@@ -706,11 +708,11 @@ fn for_pass(
     }
 }
 
-/// What a `for` loop counts through and an `in` looks an integer up in,
-/// without building it as a list: `a..b`, `a..=b`, and a call of the built-in
-/// `range` (when no function of the program is named `range`). The bounds and
-/// whether the end is in it; `Some(None)` when they are not integers, which
-/// runs no pass. `None` for any other expression.
+/// What a `for` loop counts through without building it as a list:
+/// `a..b`, `a..=b`, and a call of the built-in `range` (when no function of
+/// the program is named `range`). An `in` reads the ends of the first two from
+/// it. The bounds and whether the end is in it; `Some(None)` when they are not
+/// integers, which runs no pass. `None` for any other expression.
 #[allow(clippy::option_option)] // a range or not, and its bounds if any
 fn lazy_range(
     iter: &Expr,
@@ -1073,23 +1075,29 @@ fn pay_walk(bytes: usize) -> Option<()> {
     }
 }
 
+/// The bytes of a pointer or a length. The sizes the budget counts are those
+/// of a 64-bit machine, on any machine: an evaluation is cut at the same
+/// place in the browser's build, whose pointers take 4.
+const WORD: u64 = 8;
+
 /// What one allocation takes beside the bytes asked for, about: the
 /// allocator's header, and its rounding up to a size it serves.
 const ALLOC: u64 = 16;
 
 /// The bytes of one slot of a list.
-const SLOT: u64 = std::mem::size_of::<Value>() as u64;
+const SLOT: u64 = 3 * WORD;
+
+/// The bytes of an event beside its type's name and its fields.
+const EVENT: u64 = 12 * WORD;
 
 /// The bytes of a list beside its slots: the box that holds it, and the
 /// allocations of the box and of the slots.
-const LIST: u64 = std::mem::size_of::<Vec<Value>>() as u64 + 2 * ALLOC;
+const LIST: u64 = 3 * WORD + 2 * ALLOC;
 
 /// The bytes of one entry of a map: its value's slot, its key, its hash,
 /// and its places in the map's index, of which there are up to 2.3 for
 /// each entry.
-const ENTRY: u64 = (std::mem::size_of::<Value>()
-    + std::mem::size_of::<Arc<str>>()
-    + 4 * std::mem::size_of::<usize>()) as u64;
+const ENTRY: u64 = SLOT + 2 * WORD + 4 * WORD;
 
 /// The bytes of a map's table beside its entries: the allocations of the
 /// entries and of the index, and the index's control bytes beyond its
@@ -1098,11 +1106,21 @@ const TABLE: u64 = 2 * ALLOC + 16;
 
 /// The bytes of a map beside its entries: the box that holds it, its
 /// allocation, and its table.
-const MAP: u64 = std::mem::size_of::<FxIndexMap<Arc<str>, Value>>() as u64 + ALLOC + TABLE;
+const MAP: u64 = 7 * WORD + ALLOC + TABLE;
 
 /// The bytes of a new key of a map or name of an event beside its text:
 /// the counts its `Arc` holds, and its allocation.
-const KEY: u64 = 2 * std::mem::size_of::<usize>() as u64 + ALLOC;
+const KEY: u64 = 2 * WORD + ALLOC;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+    size_of::<Value>() as u64 == SLOT
+        && size_of::<Event>() as u64 == EVENT
+        && size_of::<Vec<Value>>() as u64 == 3 * WORD
+        && size_of::<Arc<str>>() as u64 == 2 * WORD
+        && size_of::<FxIndexMap<Arc<str>, Value>>() as u64 == 7 * WORD,
+    "a value, a list, a map, a name or an event takes other than what is counted"
+);
 
 /// Pay for a new list of `n` slots.
 #[inline]
@@ -2255,9 +2273,9 @@ pub(crate) fn alert_message(
 /// `None` when a part has no such text, which `without_topic` counts, and
 /// when the evaluation was cut, which counts in [`calls_cut`].
 ///
-/// A step for each part, and for each 256 bytes of the text. The text is
-/// held until the input event is done, so its bytes come off that event's
-/// too.
+/// A step for each part, each name of a path, and each 256 bytes of the names
+/// and of the text. The text is held until the input event is done, so its
+/// bytes come off that event's too.
 pub(crate) fn topic(
     parts: &[TopicPart],
     event: &Event,
@@ -2274,9 +2292,8 @@ pub(crate) fn topic(
 
 fn topic_text(parts: &[TopicPart], event: &Event) -> Option<Box<str>> {
     pay_steps(parts.len() as u64)?;
-    if let [TopicPart::Name(name)] = parts {
-        pay_walk(name.len())?;
-        let value = read(event, name)?;
+    if let [part @ (TopicPart::Name(_) | TopicPart::Path(_))] = parts {
+        let value = topic_part(part, event)?;
         let text = value.key_text()?;
         hold_text(text.len())?;
         return Some(text.into());
@@ -2285,18 +2302,34 @@ fn topic_text(parts: &[TopicPart], event: &Event) -> Option<Box<str>> {
     for part in parts {
         texts.push(match part {
             TopicPart::Text(text) => Cow::Borrowed(&**text),
-            TopicPart::Name(name) => {
-                pay_walk(name.len())?;
-                match read(event, name)? {
-                    Cow::Borrowed(Value::Str(text)) => Cow::Borrowed(&**text),
-                    Cow::Owned(Value::Str(text)) => Cow::Owned(text.into()),
-                    _ => return None,
-                }
-            }
+            part => match topic_part(part, event)? {
+                Cow::Borrowed(Value::Str(text)) => Cow::Borrowed(&**text),
+                Cow::Owned(Value::Str(text)) => Cow::Owned(text.into()),
+                _ => return None,
+            },
         });
     }
     hold_text(texts.iter().map(|text| text.len()).sum())?;
     Some(texts.concat().into())
+}
+
+/// What a name or a path of a topic reads of `event`, as an expression reads
+/// it once the alias of the source is resolved (`at_load`).
+fn topic_part<'e>(part: &TopicPart, event: &'e Event) -> Option<Cow<'e, Value>> {
+    match part {
+        TopicPart::Text(_) => None,
+        TopicPart::Name(name) => {
+            pay_walk(name.len())?;
+            read(event, name)
+        }
+        TopicPart::Path(names) => {
+            for name in names {
+                pay_steps(1)?;
+                pay_walk(name.len())?;
+            }
+            event.path_with(names.iter().map(|name| &**name), type_text)
+        }
+    }
 }
 
 /// Pay for a text of `len` bytes that is held until the input event is done.
@@ -2371,8 +2404,7 @@ fn pay_hashed(value: &Value) -> Option<()> {
 /// to the element kept before it with the same hash, whether it is kept,
 /// and its share of a table of hashes, which holds up to 2.29 places per
 /// element (a hash, an index and a control byte each).
-const UNIQUE_PER_ITEM: u64 =
-    (std::mem::size_of::<usize>() + 1 + 5 * (std::mem::size_of::<(u64, usize)>() + 1) / 2) as u64;
+const UNIQUE_PER_ITEM: u64 = WORD + 1 + 5 * (2 * WORD + 1) / 2;
 
 /// The first of each group of elements `==` holds between, in their order:
 /// an element is kept when no element kept before it is equal to it. A
@@ -2418,6 +2450,11 @@ fn unique(mut items: Vec<Value>) -> Option<Vec<Value>> {
     Some(items)
 }
 
+/// 10 to the `n`, for the `n` decimals `round(x, n)` keeps: exact, each.
+const POWERS_OF_TEN: [f64; 16] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+];
+
 /// Evaluate a built-in function call.
 ///
 /// This centralizes all built-in function implementations including:
@@ -2458,13 +2495,13 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         // from zero as `x * 10^n` is computed. The second argument used to
         // be ignored.
         "round" if args.len() == 2 => {
-            let decimals = b?.as_exact_int().filter(|n| (0..=15).contains(n))? as i32;
+            let decimals = usize::try_from(b?.as_exact_int()?).ok()?;
+            let scale = POWERS_OF_TEN.get(decimals)?;
             let x = match a? {
                 Value::Int(n) => *n as f64,
                 Value::Float(f) => *f,
                 _ => return None,
             };
-            let scale = 10f64.powi(decimals);
             finite((x * scale).round() / scale)
         }
         "round" => a.and_then(|v| match v {
@@ -2475,50 +2512,42 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         "pow" if args.len() == 2 => {
             varpulis_core::arith::binary(varpulis_core::ast::BinOp::Pow, a?, b?)
         }
-        "log" => a.and_then(|v| number_to_float(v, f64::ln)),
-        "log10" => a.and_then(|v| number_to_float(v, f64::log10)),
-        "exp" => a.and_then(|v| number_to_float(v, f64::exp)),
-        "sin" => a.and_then(|v| number_to_float(v, f64::sin)),
-        "cos" => a.and_then(|v| number_to_float(v, f64::cos)),
-        "tan" => a.and_then(|v| number_to_float(v, f64::tan)),
-        // Of two numbers. A NaN has no order, so neither has a least or a
-        // greatest with it: `f64::min` answered the other number.
+        "log" => a.and_then(|v| number_to_float(v, math::log)),
+        "log10" => a.and_then(|v| number_to_float(v, math::log10)),
+        "exp" => a.and_then(|v| number_to_float(v, math::exp)),
+        "sin" => a.and_then(|v| number_to_float(v, math::sin)),
+        "cos" => a.and_then(|v| number_to_float(v, math::cos)),
+        "tan" => a.and_then(|v| number_to_float(v, math::tan)),
+        // Of two numbers, -0.0 below 0.0. A NaN has no order, so neither has
+        // a least or a greatest with it: `f64::min` answered the other
+        // number.
         "min" if args.len() == 2 => match (a?, b?) {
             (Value::Int(x), Value::Int(y)) => Some(Value::Int(*x.min(y))),
             (x, y) => {
                 let (x, y) = (finite_order(x)?, finite_order(y)?);
-                finite(x.min(y))
+                finite(simd::least(x, y))
             }
         },
         "max" if args.len() == 2 => match (a?, b?) {
             (Value::Int(x), Value::Int(y)) => Some(Value::Int(*x.max(y))),
             (x, y) => {
                 let (x, y) = (finite_order(x)?, finite_order(y)?);
-                finite(x.max(y))
+                finite(simd::greatest(x, y))
             }
         },
 
         // Of an array of numbers: its least and greatest, as a float; no
         // value for an empty list or one that holds anything else.
-        "min" if args.len() == 1 => {
-            let min = some_array_numbers(a?)?
-                .into_iter()
-                .fold(f64::INFINITY, f64::min);
-            finite(min)
-        }
-        "max" if args.len() == 1 => {
-            let max = some_array_numbers(a?)?
-                .into_iter()
-                .fold(f64::NEG_INFINITY, f64::max);
-            finite(max)
-        }
+        "min" if args.len() == 1 => finite(simd::min_f64(&some_array_numbers(a?)?)?),
+        "max" if args.len() == 1 => finite(simd::max_f64(&some_array_numbers(a?)?)?),
         // The population variance of an array of numbers: none when a sum
         // it takes is past the floats.
         "variance" => {
             let nums = some_array_numbers(a?)?;
             let n = nums.len() as f64;
             let mean = nums.iter().sum::<f64>() / n;
-            finite(nums.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n)
+            let square = |x: &f64| (x - mean) * (x - mean);
+            finite(nums.iter().map(square).sum::<f64>() / n)
         }
 
         // Array/Collection functions
@@ -2947,21 +2976,20 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             _ => None,
         },
         "regex_match" if args.len() == 2 => match (a?, b?) {
-            (Value::Str(s), Value::Str(pattern)) => {
-                pay_walk(s.len().saturating_add(pattern.len()))?;
-                regex_is_match(pattern, s).map(Value::Bool)
-            }
+            (Value::Str(s), Value::Str(pattern)) => regex::is_match(s, pattern).map(Value::Bool),
             _ => None,
         },
         "substring" if args.len() >= 2 => match a? {
             Value::Str(s) => {
-                let start = b?.as_exact_int()? as usize;
+                // Below 0, past every string.
+                let at = |i: i64| usize::try_from(i).unwrap_or(usize::MAX);
+                let start = at(b?.as_exact_int()?);
                 pay_walk(s.len())?;
                 let chars = s.chars().count();
                 // In characters, as `start`: the default end was the byte
                 // length, past the last character of a non-ASCII string.
                 let end = if args.len() >= 3 {
-                    c?.as_exact_int()? as usize
+                    at(c?.as_exact_int()?)
                 } else {
                     chars
                 };
@@ -3189,34 +3217,6 @@ fn flatten(list: Cow<'_, Value>) -> Option<Value> {
     Some(Value::array(flat))
 }
 
-/// Compiled `regex_match` patterns, per thread. A rule's patterns are
-/// literals, so the working set is small and each compiles once; the bound is
-/// for a pattern built from event data, which would otherwise grow the cache
-/// with every distinct value.
-const REGEX_CACHE_CAPACITY: usize = 256;
-
-thread_local! {
-    static REGEX_CACHE: std::cell::RefCell<hashlink::LruCache<Box<str>, Option<regex::Regex>>> =
-        std::cell::RefCell::new(hashlink::LruCache::new(REGEX_CACHE_CAPACITY));
-}
-
-/// Whether `pattern` matches anywhere in `haystack`, with Rust's `regex`
-/// syntax (linear time, no look-around, no back-references). A pattern that
-/// does not compile answers nothing, which a `.where()` reads as false;
-/// `varpulis check` reports a literal one as E052 before it ever runs.
-fn regex_is_match(pattern: &str, haystack: &str) -> Option<bool> {
-    REGEX_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(compiled) = cache.get(pattern) {
-            return compiled.as_ref().map(|re| re.is_match(haystack));
-        }
-        let compiled = regex::Regex::new(pattern).ok();
-        let answer = compiled.as_ref().map(|re| re.is_match(haystack));
-        cache.insert(pattern.into(), compiled);
-        answer
-    })
-}
-
 /// Evaluate a call's arguments in order. An argument that yields no value, a
 /// field the event does not carry, is `null` in its own position: dropping it
 /// made `is_null(b)` see no argument at all and shifted every later argument
@@ -3299,7 +3299,7 @@ struct Lambda<'e> {
     params: &'e [String],
     body: &'e Expr,
     event: &'e Event,
-    ctx: &'e SequenceContext,
+    ctx: &'e SequenceContext<'e>,
     functions: &'e FxHashMap<String, UserFunction>,
 }
 
@@ -3896,13 +3896,11 @@ fn eval_inner(
         Expr::Binary { op, left, right } => {
             pay_steps(1)?;
             let left_val = eval_ref(left, event, ctx, functions, bindings)?;
-            // `port in 1..1024` compares an integer with the two ends: it
-            // answers as the list of the range does, and builds none.
-            if let (BinOp::In | BinOp::NotIn, Value::Int(n), Expr::Range { .. }) =
-                (op, &*left_val, right.as_ref())
-            {
-                let (start, end, inclusive) = lazy_range(right, event, ctx, functions, bindings)??;
-                let found = start <= *n && (*n < end || (inclusive && *n == end));
+            // `port in 1..1024` compares with the two ends: it answers as
+            // the list of the range does, and builds none.
+            if let (BinOp::In | BinOp::NotIn, Expr::Range { .. }) = (op, right.as_ref()) {
+                let ends = lazy_range(right, event, ctx, functions, bindings)??;
+                let found = varpulis_core::arith::in_range(&left_val, ends);
                 return Some(Value::Bool(found == (*op == BinOp::In)));
             }
             let right_val = eval_ref(right, event, ctx, functions, bindings)?;
@@ -4352,13 +4350,8 @@ impl varpulis_sase::ExprEvaluator for RuntimeExprEvaluator {
         event: &Event,
         captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
     ) -> Option<Value> {
-        // Build SequenceContext from captured events
-        let captured_events: rustc_hash::FxHashMap<String, Event> = captured
-            .iter()
-            .map(|(k, v)| (k.clone(), (**v).clone()))
-            .collect();
         let ctx = SequenceContext {
-            captured: captured_events,
+            captured: Cow::Borrowed(captured),
             ..SequenceContext::default()
         };
         eval_filter_expr(expr, event, &ctx)
@@ -4481,42 +4474,30 @@ fn calls_only_builtins(expr: &Expr, functions: &FxHashMap<String, UserFunction>)
 /// nothing: the stream counts it.
 pub(crate) struct ProgramExprEvaluator {
     functions: std::sync::Arc<FxHashMap<String, UserFunction>>,
-    /// What a condition reads while nothing is captured: the pattern's
-    /// aliases, and no event.
-    before: SequenceContext,
+    /// Those the pattern's steps bind.
+    aliases: std::sync::Arc<[String]>,
 }
 
 impl ProgramExprEvaluator {
     /// The evaluator of a pattern whose steps bind `aliases`.
-    pub(crate) fn new(
+    pub(crate) const fn new(
         functions: std::sync::Arc<FxHashMap<String, UserFunction>>,
         aliases: std::sync::Arc<[String]>,
     ) -> Self {
-        Self {
-            functions,
-            before: SequenceContext {
-                aliases: Some(aliases).filter(|aliases| !aliases.is_empty()),
-                ..SequenceContext::default()
-            },
-        }
+        Self { functions, aliases }
     }
 
-    /// The captured events as the evaluator reads them.
-    fn context(
-        &self,
-        captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
-    ) -> std::borrow::Cow<'_, SequenceContext> {
-        if captured.is_empty() {
-            return std::borrow::Cow::Borrowed(&self.before);
-        }
-        std::borrow::Cow::Owned(SequenceContext {
-            captured: captured
-                .iter()
-                .map(|(k, v)| (k.clone(), (**v).clone()))
-                .collect(),
-            aliases: self.before.aliases.clone(),
+    /// The captured events as the evaluator reads them, where the run holds
+    /// them.
+    fn context<'a>(
+        &'a self,
+        captured: &'a rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
+    ) -> SequenceContext<'a> {
+        SequenceContext {
+            captured: Cow::Borrowed(captured),
+            aliases: &self.aliases,
             ..SequenceContext::default()
-        })
+        }
     }
 }
 
