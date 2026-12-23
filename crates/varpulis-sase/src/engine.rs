@@ -258,12 +258,6 @@ fn turn(pattern: &SasePattern) -> u8 {
     format!("{pattern:?}").bytes().fold(0, u8::wrapping_add) % SWEEP
 }
 
-/// The room, of a cap on runs, that is too little for the pass over the kept
-/// runs that makes it.
-const fn too_little(cap: usize) -> usize {
-    cap / 8
-}
-
 impl std::fmt::Debug for SaseEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SaseEngine")
@@ -1618,10 +1612,10 @@ impl SaseEngine {
     /// the latest time read of any type.
     ///
     /// At the run cap, runs the latest time read has passed make room for a
-    /// new one, half of them at a time, the earliest deadlines first; and
-    /// under `partition by`, whose keys each have a cap of their own for the
-    /// other runs, the earlier half of them goes when they are more than one
-    /// cap in all. The host sets it once the pattern has its modes.
+    /// new one, an eighth of them at a time, the earliest deadlines first;
+    /// and under `partition by`, whose keys each have a cap of their own for
+    /// the other runs, no more than one cap of them stay in all. The host
+    /// sets it once the pattern has its modes.
     pub fn follow_step_clocks(&mut self) {
         if self.time_semantics == TimeSemantics::EventTime {
             self.release_kept();
@@ -2071,12 +2065,12 @@ impl SaseEngine {
 
     /// Open the runs kept past their end to an event: drop those that are
     /// over, every so many events ([`KeptRuns::is_due`]), and, under
-    /// `partition by`, where each key has a run cap of its own, the earlier
-    /// half of them when they are more than one cap in all. Then put
-    /// back in the list those the event finds there, when it is stamped no
-    /// later than the end of one: the runs that wait for more than one plain
-    /// step ([`KeptRuns::take_unfiled`]). They leave it again where the clock
-    /// next ends runs.
+    /// `partition by`, where each key has a run cap of its own, those that
+    /// end first when they are more than one cap in all
+    /// ([`KeptRuns::make_room`]). Then put back in the list those the event
+    /// finds there, when it is stamped no later than the end of one: the runs
+    /// that wait for more than one plain step ([`KeptRuns::take_unfiled`]).
+    /// They leave it again where the clock next ends runs.
     fn open_kept(&mut self, event: &varpulis_core::Event, clocks: &StepClocks<'_>) {
         let Some(steps) = &self.steps else {
             return;
@@ -2090,7 +2084,7 @@ impl SaseEngine {
             }
         }
         if self.partition_by.is_some() && self.kept.len() > self.max_runs {
-            self.kept.make_room(over, too_little(self.max_runs));
+            self.kept.make_room(over, self.max_runs);
         }
         if !self.kept.reaches(event.timestamp) {
             return;
@@ -3554,7 +3548,7 @@ impl SaseEngine {
             }
             let made = if kept > 0 {
                 let over = |run: &Run| steps.is_over(run, clocks);
-                self.kept.make_room(over, too_little(self.max_runs))
+                self.kept.make_room(over, self.max_runs)
             } else {
                 self.make_room_among_the_passed(key, clocks)
             };
@@ -3567,7 +3561,7 @@ impl SaseEngine {
     /// Of the runs of the partition `key` (of all runs without one) that wait
     /// for a step, in a pattern that time completes, and that end before the
     /// latest time read, less the pattern's `.watermark()`: those that are
-    /// over leave, or, when they are few, the half of the others that ends
+    /// over leave, or, when they are few, the eighth of the others that ends
     /// first. Whether any did.
     fn make_room_among_the_passed(
         &mut self,
@@ -3608,7 +3602,7 @@ impl SaseEngine {
             }
         }
         let over = |run: &Run| steps.is_over(run, clocks);
-        let made = passed.make_room(over, too_little(self.max_runs));
+        let made = passed.make_room(over, self.max_runs);
         let stay = passed.dissolve().into_iter().map(|(_, run)| run);
         self.hold_runs(key, stay);
         made

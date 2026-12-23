@@ -8,7 +8,7 @@
 //! pattern's own clock gives; one out of order gives nothing less.
 //!
 //! The run cap bounds the runs held past the pattern's clock: they make room
-//! for a new run, half of them at a time, the earliest deadlines first.
+//! for a new run, an eighth of them at a time, the earliest deadlines first.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -370,10 +370,10 @@ fn a_rare_second_type_finds_all_its_runs_under_the_cap() {
     }
 }
 
-/// Room is made of the earlier half of the runs past the pattern's clock:
-/// the later half still finds its event.
+/// Room is made of the runs past the pattern's clock that end first, an
+/// eighth of them: an event still finds the others.
 #[test]
-fn the_earlier_half_of_the_runs_past_the_clock_makes_room() {
+fn the_runs_past_the_clock_that_end_first_make_room() {
     let pattern = engine(vec![step("A"), step("B")], Duration::from_secs(10)).with_max_runs(100);
     let mut host = Host::new(pattern, true);
     // A hundred runs, a second apart: the clock has passed 89 of them.
@@ -381,33 +381,33 @@ fn the_earlier_half_of_the_runs_past_the_clock_makes_room() {
         let _ = host.feed(&ev("A", id, 0, secs(id)));
     }
     assert_eq!(host.held(), 100);
-    // One more, and 45 leave: those that end first.
+    // One more, and 12 leave: those that end first.
     let _ = host.feed(&ev("A", 100, 0, secs(100)));
-    assert_eq!(host.held(), 56);
+    assert_eq!(host.held(), 89);
     assert_eq!(host.engine.total_runs_dropped, 0);
     assert_eq!(host.engine.total_runs_evicted, 0);
-    assert!(host.feed(&ev("B", -1, 0, secs(40))).len() < 11);
-    assert_eq!(host.feed(&ev("B", -1, 0, secs(60))).len(), 11);
+    assert_eq!(host.feed(&ev("B", -1, 0, secs(21))).len(), 10);
+    assert_eq!(host.feed(&ev("B", -1, 0, secs(40))).len(), 11);
 }
 
-/// The runs that end at one instant go by halves too, in the order they
+/// The runs that end at one instant go by eighths too, in the order they
 /// were created.
 #[test]
-fn runs_of_one_instant_make_room_by_halves() {
+fn runs_of_one_instant_make_room_by_eighths() {
     let pattern = engine(vec![step("A"), step("B")], Duration::from_secs(10)).with_max_runs(100);
     let mut host = Host::new(pattern, true);
     for id in 0..100 {
         let _ = host.feed(&ev("A", id, 0, 0));
     }
     let _ = host.feed(&ev("A", 100, 0, secs(1000)));
-    assert_eq!(host.held(), 51);
+    assert_eq!(host.held(), 88);
     let given = all_shown(&host.feed(&ev("B", -1, 0, secs(5))));
-    let left: Vec<String> = (50..100).map(|id| format!("{id},-1")).collect();
+    let left: Vec<String> = (13..100).map(|id| format!("{id},-1")).collect();
     assert_eq!(given, left);
 }
 
 /// One pass over the runs makes room for many starts. As many runs wait here
-/// as the cap holds, and each start finds one more that is over: the half
+/// as the cap holds, and each start finds one more that is over: the eighth
 /// that ends first goes with it.
 #[test]
 fn a_pass_at_the_cap_makes_room_for_many_starts() {
@@ -429,7 +429,7 @@ fn a_pass_at_the_cap_makes_room_for_many_starts() {
             passes += usize::from(host.held() <= held);
         }
         assert_eq!(host.engine.total_runs_dropped, 0, "{form}");
-        assert!((5..30).contains(&passes), "{form}: {passes} passes");
+        assert!((20..60).contains(&passes), "{form}: {passes} passes");
         // The latest are there.
         let found = host.feed(&ev("B", -1, 3_900, secs(3_905)));
         assert_eq!(found.len(), 1, "{form}");
@@ -469,15 +469,15 @@ fn the_runs_past_the_clock_of_all_keys_are_no_more_than_one_cap() {
         // A key leaves soon after its last run in time.
         assert!(host.engine.stats().partitions <= 11 + LEFT);
     }
-    // Eleven in time, and one cap past the clock, the half of it at least.
+    // Eleven in time, and one cap past the clock, seven eighths of it at least.
     assert!(most <= 50 + 11, "{most} runs held");
-    assert!(least >= 25 + 11, "{least} runs held");
+    assert!(least >= 44 + 11, "{least} runs held");
     // The latest are there.
     assert_eq!(host.feed(&ev("B", -1, 4_980, secs(4_990))).len(), 1);
 }
 
 /// The runs of as many keys, past the clock at one event, make room for the
-/// next at that event: those created first leave.
+/// next at that event: as many stay as the cap holds, those created last.
 #[test]
 fn the_runs_of_all_keys_past_the_clock_at_once_make_room_at_once() {
     let pattern = engine(vec![step("A"), step("B")], Duration::from_secs(10));
@@ -488,9 +488,9 @@ fn the_runs_of_all_keys_past_the_clock_at_once_make_room_at_once() {
     }
     assert_eq!(host.held(), 100);
     let _ = host.feed(&ev("A", 100, 100, secs(1000)));
-    assert_eq!(host.held(), 51);
-    assert!(host.feed(&ev("B", -1, 49, secs(5))).is_empty());
-    assert_eq!(host.feed(&ev("B", -1, 50, secs(5))).len(), 1);
+    assert_eq!(host.held(), 61);
+    assert!(host.feed(&ev("B", -1, 39, secs(5))).is_empty());
+    assert_eq!(host.feed(&ev("B", -1, 40, secs(5))).len(), 1);
 }
 
 /// Once the type they wait for has passed their deadline, the runs leave:

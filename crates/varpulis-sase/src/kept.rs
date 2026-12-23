@@ -46,6 +46,9 @@ const FEW: usize = 8;
 /// to be sorted out.
 const VISITS: usize = 4;
 
+/// At a cap, room is made by this part of the runs at least.
+const PART: usize = 8;
+
 /// A store with more room than this gives it back when few runs are left.
 const ROOM: usize = 64;
 
@@ -407,17 +410,21 @@ impl KeptRuns {
         self.sorted_out();
     }
 
-    /// Make room: drop the runs that are `over`, and where that is no more
-    /// than `too_little`, the half of the others that ends first. A pass over
-    /// the runs would else come with each new run. Whether any left.
-    pub(crate) fn make_room(&mut self, over: impl Fn(&Run) -> bool, too_little: usize) -> bool {
+    /// Make room under a cap of `most` runs: drop those that are `over`, and
+    /// where they are few, the eighth of the others that ends first. A pass
+    /// over the runs would else come with each new run. No more than `most`
+    /// stay. Whether any left.
+    pub(crate) fn make_room(&mut self, over: impl Fn(&Run) -> bool, most: usize) -> bool {
         let before = self.len;
         let mut others = Vec::with_capacity(before);
         self.drop_those_over(over, |other| others.push(other));
-        if !others.is_empty() && before - others.len() <= too_little {
-            let half = others.len().div_ceil(2);
-            others.select_nth_unstable(half - 1);
-            for (.., slot) in others.drain(..half) {
+        let mut leave = others.len().saturating_sub(most);
+        if before - others.len() <= most / PART {
+            leave = leave.max(others.len().div_ceil(PART));
+        }
+        if leave > 0 {
+            others.select_nth_unstable(leave - 1);
+            for (.., slot) in others.drain(..leave) {
                 self.remove(slot);
             }
             self.to = others.iter().map(|(end, ..)| *end).max();
@@ -712,9 +719,9 @@ mod tests {
         assert_eq!(to_the_next(&mut kept), FEW);
         kept.sort_out(none);
         assert_eq!(to_the_next(&mut kept), 25);
-        assert!(kept.make_room(none, 0));
-        assert_eq!(kept.len(), 50);
-        assert_eq!(to_the_next(&mut kept), 12);
+        assert!(kept.make_room(none, 100));
+        assert_eq!(kept.len(), 87);
+        assert_eq!(to_the_next(&mut kept), 21);
         kept.sort_out(|run| end_of(run) < 99);
         assert_eq!(kept.len(), 1);
         assert_eq!(to_the_next(&mut kept), FEW);
@@ -725,9 +732,10 @@ mod tests {
     }
 
     /// Room comes from the runs that are over; when those are few, from the
-    /// half that ends first; of one end, from those created first.
+    /// eighth that ends first; of one end, from those created first. No more
+    /// stay than the cap holds.
     #[test]
-    fn room_is_made_by_the_runs_that_are_over_then_by_the_earlier_half() {
+    fn room_is_made_by_the_runs_that_are_over_then_by_those_that_end_first() {
         let nfa = nfa();
         let filled = |ends: &[i64]| {
             let mut kept = store(&nfa);
@@ -738,17 +746,21 @@ mod tests {
         };
         let odd = |run: &Run| end_of(run) % 2 == 1;
         let mut kept = filled(&[8, 1, 4, 3, 6, 5, 2, 7]);
-        assert!(kept.make_room(odd, 3));
+        assert!(kept.make_room(odd, 24));
         assert_eq!(ends(&kept), [2, 4, 6, 8], "four were over");
-        assert!(kept.make_room(odd, 3));
-        assert_eq!(ends(&kept), [6, 8], "none was");
+        assert!(kept.make_room(odd, 24));
+        assert_eq!(ends(&kept), [4, 6, 8], "none was");
+        assert!(kept.make_room(none, 1));
+        assert_eq!(ends(&kept), [8], "the cap holds one");
         assert!(kept.reaches(at(8)) && !kept.reaches(at(9)));
 
-        let mut kept = filled(&[5, 5, 5]);
-        let last = kept.runs().map(|(_, run)| run.seq).max().unwrap();
-        assert!(kept.make_room(none, 0));
-        let left: Vec<u64> = kept.runs().map(|(_, run)| run.seq).collect();
-        assert_eq!(left, [last]);
+        let mut kept = filled(&[5; 9]);
+        let mut seqs: Vec<u64> = kept.runs().map(|(_, run)| run.seq).collect();
+        seqs.sort_unstable();
+        assert!(kept.make_room(none, 9));
+        let mut left: Vec<u64> = kept.runs().map(|(_, run)| run.seq).collect();
+        left.sort_unstable();
+        assert_eq!(left, seqs[2..]);
         assert!(kept.make_room(none, 0) && kept.is_empty());
         assert!(!kept.make_room(none, 0), "nothing leaves an empty store");
     }
