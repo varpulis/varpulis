@@ -381,12 +381,12 @@ fn the_runs_past_the_clock_that_end_first_make_room() {
         let _ = host.feed(&ev("A", id, 0, secs(id)));
     }
     assert_eq!(host.held(), 100);
-    // One more, and 12 leave: those that end first.
+    // One more, and 11 leave: those that end first.
     let _ = host.feed(&ev("A", 100, 0, secs(100)));
-    assert_eq!(host.held(), 89);
+    assert_eq!(host.held(), 90);
     assert_eq!(host.engine.total_runs_dropped, 0);
     assert_eq!(host.engine.total_runs_evicted, 0);
-    assert_eq!(host.feed(&ev("B", -1, 0, secs(21))).len(), 10);
+    assert_eq!(host.feed(&ev("B", -1, 0, secs(20))).len(), 10);
     assert_eq!(host.feed(&ev("B", -1, 0, secs(40))).len(), 11);
 }
 
@@ -400,15 +400,15 @@ fn runs_of_one_instant_make_room_by_eighths() {
         let _ = host.feed(&ev("A", id, 0, 0));
     }
     let _ = host.feed(&ev("A", 100, 0, secs(1000)));
-    assert_eq!(host.held(), 88);
+    assert_eq!(host.held(), 89);
     let given = all_shown(&host.feed(&ev("B", -1, 0, secs(5))));
-    let left: Vec<String> = (13..100).map(|id| format!("{id},-1")).collect();
+    let left: Vec<String> = (12..100).map(|id| format!("{id},-1")).collect();
     assert_eq!(given, left);
 }
 
 /// One pass over the runs makes room for many starts. As many runs wait here
-/// as the cap holds, and each start finds one more that is over: the eighth
-/// that ends first goes with it.
+/// as the cap holds, and each start finds one more that is over: those that
+/// end first go with it, an eighth of them in all.
 #[test]
 fn a_pass_at_the_cap_makes_room_for_many_starts() {
     let within = Duration::from_secs(10);
@@ -471,7 +471,7 @@ fn the_runs_past_the_clock_of_all_keys_are_no_more_than_one_cap() {
     }
     // Eleven in time, and one cap past the clock, seven eighths of it at least.
     assert!(most <= 50 + 11, "{most} runs held");
-    assert!(least >= 44 + 11, "{least} runs held");
+    assert!(least >= 45 + 11, "{least} runs held");
     // The latest are there.
     assert_eq!(host.feed(&ev("B", -1, 4_980, secs(4_990))).len(), 1);
 }

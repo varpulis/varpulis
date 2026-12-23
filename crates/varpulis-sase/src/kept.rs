@@ -46,7 +46,7 @@ const FEW: usize = 8;
 /// to be sorted out.
 const VISITS: usize = 4;
 
-/// At a cap, this part of the runs makes room.
+/// At a cap, one in this many of the runs past their end makes room.
 const PART: usize = 8;
 
 /// A store with more room than this gives it back when few runs are left.
@@ -98,9 +98,9 @@ fn instant(at: DateTime<Utc>) -> u64 {
     nanos.cast_unsigned() ^ (1 << 63)
 }
 
-/// Of the runs past their end, those that make room at a cap: the runs that
-/// are over, and where they are few, the eighth of the others that ends
-/// first. A pass over the runs would else come with each new one.
+/// Of the runs past their end, those that make room at a cap: an eighth of
+/// them, the runs that are over, then those that end first. A pass over the
+/// runs would else come with each new one.
 #[derive(Default)]
 pub(crate) struct Room {
     /// Where those that are over are, as their holder numbers them.
@@ -128,13 +128,14 @@ impl Room {
         }
     }
 
-    /// Where the runs that leave are, under a cap of `most`: no more stay.
+    /// Where the runs that leave are, under a cap of `most`: no more stay, and
+    /// one that is over does not.
     pub(crate) fn leave(self, most: usize) -> Vec<usize> {
         let (mut leave, mut others) = (self.over, self.others);
-        let mut first = others.len().saturating_sub(most);
-        if leave.len() <= most / PART {
-            first = first.max(others.len().div_ceil(PART));
-        }
+        let part = ((leave.len() + others.len()) / PART).max(1);
+        let more = part.saturating_sub(leave.len());
+        let first = more.max(others.len().saturating_sub(most));
+        let first = first.min(others.len());
         if first > 0 {
             others.select_nth_unstable_by_key(first - 1, |&(turn, _)| turn);
             leave.extend(others[..first].iter().map(|&(_, at)| at));
@@ -765,8 +766,8 @@ mod tests {
         kept.sort_out(None, none);
         assert_eq!(to_the_next(&mut kept), 25);
         assert!(kept.make_room(None, none, 100));
-        assert_eq!(kept.len(), 87);
-        assert_eq!(to_the_next(&mut kept), 21);
+        assert_eq!(kept.len(), 88);
+        assert_eq!(to_the_next(&mut kept), 22);
         kept.sort_out(Some(at(99)), |run| end_of(run) < 99);
         assert_eq!(kept.len(), 1);
         assert_eq!(to_the_next(&mut kept), FEW);
@@ -776,9 +777,8 @@ mod tests {
         assert_eq!(to_the_next(&mut kept), FEW, "as for a new store");
     }
 
-    /// Room comes from the runs that are over; when those are few, from the
-    /// eighth that ends first; of one end, from those created first. No more
-    /// stay than the cap holds.
+    /// Room is an eighth of the runs: those that are over, then those that end
+    /// first; of one end, those created first. No more stay than the cap holds.
     #[test]
     fn room_is_made_by_the_runs_that_are_over_then_by_those_that_end_first() {
         let nfa = nfa();
@@ -795,6 +795,9 @@ mod tests {
         assert_eq!(ends(&kept), [2, 4, 6, 8], "four were over");
         assert!(kept.make_room(Some(at(9)), odd, 24));
         assert_eq!(ends(&kept), [4, 6, 8], "none was");
+        let mut many = filled(&[24, 22, 20, 18, 17, 16, 14, 12, 10, 8, 6, 4, 2, 0, 26, 28]);
+        assert!(many.make_room(Some(at(29)), odd, 24));
+        assert_eq!(ends(&many)[..2], [2, 4], "one was, and one more leaves");
         assert!(kept.make_room(None, none, 1));
         assert_eq!(ends(&kept), [8], "the cap holds one");
         assert!(kept.reaches(at(8)) && !kept.reaches(at(9)));
@@ -805,7 +808,7 @@ mod tests {
         assert!(kept.make_room(None, none, 9));
         let mut left: Vec<u64> = kept.runs().map(|(_, run)| run.seq).collect();
         left.sort_unstable();
-        assert_eq!(left, seqs[2..]);
+        assert_eq!(left, seqs[1..]);
         assert!(kept.make_room(None, none, 0) && kept.is_empty());
         assert!(
             !kept.make_room(None, none, 0),
