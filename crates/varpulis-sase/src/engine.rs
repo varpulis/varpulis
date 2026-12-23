@@ -3609,24 +3609,27 @@ impl SaseEngine {
         }
         let over = |run: &Run| steps.is_over(run, clocks);
         let made = passed.make_room(over, too_little(self.max_runs));
-        for (_, run) in passed.dissolve() {
-            self.hold_run(key, run);
-        }
+        let stay = passed.dissolve().into_iter().map(|(_, run)| run);
+        self.hold_runs(key, stay);
         made
     }
 
-    /// Put `run` back with those of the partition `key`, or of the pattern
-    /// without one: in the index if it can be filed.
-    fn hold_run(&mut self, key: Option<&PartitionKey>, run: Run) {
+    /// Put `back` with the runs of the partition `key`, or of the pattern
+    /// without one: in the index those that can be filed.
+    fn hold_runs(&mut self, key: Option<&PartitionKey>, back: impl IntoIterator<Item = Run>) {
         let runs = match key {
             Some(key) => {
-                self.partition_deadlines.hold(&run, key);
                 let partition = self.partitioned_runs.entry(key.clone()).or_default();
-                partition.file_run(run);
+                for run in back {
+                    self.partition_deadlines.hold(&run, key);
+                    partition.file_run(run);
+                }
                 &mut partition.runs
             }
             None => {
-                self.file_run(run);
+                for run in back {
+                    self.file_run(run);
+                }
                 &mut self.runs
             }
         };
@@ -3785,7 +3788,7 @@ impl SaseEngine {
             return (true, None);
         }
         if self.make_room(Some(partition_key), clocks) {
-            self.hold_run(Some(partition_key), run);
+            self.hold_runs(Some(partition_key), [run]);
             return (true, None);
         }
 

@@ -403,7 +403,7 @@ impl KeptRuns {
 
     /// Drop the runs that are `over`.
     pub(crate) fn sort_out(&mut self, over: impl Fn(&Run) -> bool) {
-        self.drop_those(|kept| over(&kept.run));
+        self.drop_those_over(over, |_| {});
         self.sorted_out();
     }
 
@@ -412,31 +412,38 @@ impl KeptRuns {
     /// the runs would else come with each new run. Whether any left.
     pub(crate) fn make_room(&mut self, over: impl Fn(&Run) -> bool, too_little: usize) -> bool {
         let before = self.len;
-        self.drop_those(|kept| over(&kept.run));
-        if !self.is_empty() && before - self.len <= too_little {
-            // Of two that end at one instant, the one created first is first.
-            let place = |kept: &Kept| (kept.end, kept.run.seq);
-            let mut places: Vec<_> = self.slots.iter().flatten().map(place).collect();
-            let middle = (places.len() - 1) / 2;
-            let half = *places.select_nth_unstable(middle).1;
-            self.drop_those(|kept| place(kept) <= half);
+        let mut others = Vec::with_capacity(before);
+        self.drop_those_over(over, |other| others.push(other));
+        if !others.is_empty() && before - others.len() <= too_little {
+            let half = others.len().div_ceil(2);
+            others.select_nth_unstable(half - 1);
+            for (.., slot) in others.drain(..half) {
+                self.remove(slot);
+            }
+            self.to = others.iter().map(|(end, ..)| *end).max();
         }
         self.sorted_out();
         self.len < before
     }
 
-    fn drop_those(&mut self, gone: impl Fn(&Kept) -> bool) {
+    /// Drop the runs that are `over`, and hand `left` the place of each other
+    /// among those that end: of two that end at one instant, the one created
+    /// first is first.
+    fn drop_those_over(
+        &mut self,
+        over: impl Fn(&Run) -> bool,
+        mut left: impl FnMut((DateTime<Utc>, u64, Slot)),
+    ) {
         let mut to = None;
         for slot in 0..self.slots.len() {
-            match &self.slots[slot] {
-                Some(kept) if gone(kept) => {
-                    self.remove(slot as Slot);
-                    if self.is_empty() {
-                        return;
-                    }
-                }
-                Some(kept) => to = to.max(Some(kept.end)),
-                None => {}
+            let Some(kept) = self.slots.get(slot).and_then(Option::as_ref) else {
+                continue;
+            };
+            if over(&kept.run) {
+                self.remove(slot as Slot);
+            } else {
+                to = to.max(Some(kept.end));
+                left((kept.end, kept.run.seq, slot as Slot));
             }
         }
         self.to = to;
