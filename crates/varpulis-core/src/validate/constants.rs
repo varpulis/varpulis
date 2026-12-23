@@ -131,11 +131,14 @@ fn named_at(v: &Validator, span: Span) -> impl Iterator<Item = (&String, &Consta
     named_in(v, v.snippet(span).unwrap_or_default())
 }
 
+/// Those that `text` names, each once.
 fn named_in<'v>(
     v: &'v Validator,
     text: &'v str,
 ) -> impl Iterator<Item = (&'v String, &'v Constant)> {
+    let mut seen = HashSet::new();
     let names = text.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+    let names = names.filter(move |name| seen.insert(*name));
     names.filter_map(|name| v.constants.get_key_value(name))
 }
 

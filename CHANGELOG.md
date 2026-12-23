@@ -721,7 +721,8 @@ function, another declaration and the parameters of a connector. See
 - A byte order mark at the start of a program is a blank: the columns of the
   first line do not count it.
 - The text of a duration is whole: `90s` is written `90s` by `.print()`, by a
-  `.log()` and in the text of an `.alert()`, as `to_string` writes it.
+  `.log()`, in the text of an `.alert()` and in that of a list or a map
+  (`to_string([90s, 1500ms])`, `.join(",")`), as `to_string(90s)` writes it.
 
 ### Added: joins run in `Program`
 
