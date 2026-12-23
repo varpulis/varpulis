@@ -1391,6 +1391,36 @@ stream Followed = Login as l
     );
 }
 
+/// So does what the windows of many keys give at once: a pattern looks for the
+/// runs that are over once in a few events, here among those it reads in turn.
+#[test]
+fn what_many_windows_give_finds_the_runs_that_wait_for_it() {
+    let vpl = "
+stream Burst = Failed
+    .partition_by(k)
+    .window(1m)
+    .aggregate(k: last(k), n: count())
+    .emit(k: k, n: n)
+
+stream Followed = Login as l
+    -> Burst where k == l.k as b
+    .within(1m)
+    .emit(k: l.k, n: b.n)
+";
+    let of_each_key = |at: u32, ty: &str| {
+        let events = (0..20).map(|k| format!("{at} {ty} k={k}\n"));
+        events.collect::<String>()
+    };
+    let (failed, logins) = (of_each_key(0, "Failed"), of_each_key(30, "Login"));
+    let mut program = Program::compile(vpl).unwrap();
+    assert!(fed(&mut program, &(failed + &logins)).is_empty());
+    let given = fed(&mut program, "600 Failed k=0");
+    let followed = given
+        .iter()
+        .filter(|given| given.starts_with("Followed@60- "));
+    assert_eq!(followed.count(), 20, "{given:?}");
+}
+
 /// A count of failures a minute, which holds what reads `Both` back, and what
 /// `others` give beside it.
 fn beside_a_burst(others: &str) -> String {
