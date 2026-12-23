@@ -175,6 +175,10 @@ and what it has left. An event that comes is read first by the streams that wait
 for nothing, then by those that take turns to read in time order, under the same
 budget. So one input event takes one budget at most, however many streams read
 it and whenever they do, and where the input is cut into calls changes nothing.
+A call can take more than one: the event that ends a wait has all that waited
+read in its call, up to `Program::max_waiting` events for each stream, 10,000
+unless the host sets another number, each under its own budget. A host whose
+calls must stay short sets a lower number, or an idle grace.
 
 **The events a window gives bring their own steps.** They came one at a time,
 and what reads them once the window gives them was counted when none of them

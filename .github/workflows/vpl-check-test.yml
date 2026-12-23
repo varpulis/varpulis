@@ -134,7 +134,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: varpulis/pySigma-backend-varpulis
-          ref: 31bc6552ffcf9f15b1eb80dd08341dfc0f131362
+          ref: 34699f62db3b716150f54faf65b8279c1bd6717e
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'

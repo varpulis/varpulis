@@ -594,10 +594,11 @@ stream Pair = A as a -> Big as b
     assert_eq!(given(vpl, &read, "Pair"), [""; 0]);
 }
 
-/// The event that opens a run can be read by its next step too, through a
-/// stream. Read an hour after its time, behind a later one of its type, it
+/// What a stream makes of the event that opens a run can be read by the run's
+/// next step. Read an hour after its time, behind a later one of its type, it
 /// moves the run on all the same, though the clocks have passed the deadline
-/// of the run already.
+/// of the run already. A stream that only filters makes nothing of it: the next
+/// step waits for another event of the source.
 #[test]
 fn a_run_opened_late_takes_what_comes_with_its_first_event() {
     let activity = "stream Activity = merge(Login, Upload)\n\n";
@@ -625,7 +626,12 @@ fn a_run_opened_late_takes_what_comes_with_its_first_event() {
             "",
             &both,
         ),
-        (known, "Login as l -> Known as k -> NOT Logout", "", &both),
+        (
+            known,
+            "Login as l -> Known as k -> NOT Logout",
+            "",
+            &both[..1],
+        ),
         (two, "Login as l -> Two as t -> NOT Logout", "", &both[1..]),
         (
             activity,
@@ -1204,10 +1210,10 @@ fn the_first_event_of_a_type_brings_no_run_back() {
 }
 
 /// Live, after a silence that the wall clock went through, the events of the
-/// time before come at once, the first of the type that cancels among them:
-/// it takes the clock of the waits back, and they complete by the events. An
-/// `Upload` is late by as far as the silence took its type past it, 1140
-/// seconds, and its wait ends as much later.
+/// time before come at once, the first of the type that cancels among them: it
+/// takes the clock of the waits back. Each wait completes by the events of that
+/// type, once they are past its deadline by as much as its own came behind the
+/// clock that the silence had moved.
 #[test]
 fn the_waits_of_a_silence_complete_by_its_events() {
     for by_key in ["", "\n    partition by user"] {
@@ -1262,23 +1268,29 @@ stream Alert = P
     }
 }
 
-/// Live, what happened in a silence longer than the `within` comes at its end,
-/// behind the clocks that the wall clock took through it, whether a type was
-/// read before or not: a run opens as late, so its next step, and what cancels
-/// it, still find it. Its alert comes one `within` past where the silence took
-/// the clock.
+/// Live, what happened in a silence comes at its end, behind the clocks that the
+/// wall clock took through it, whether a type was read before or not. A run opens
+/// as late, so its next step finds it, and so does what cancels it, though the
+/// clock is past its deadline. Its alert comes later than its deadline by as much,
+/// whether the `within` is shorter than the silence or longer.
 #[test]
 fn the_runs_of_a_silence_find_the_rest_of_its_events() {
-    let forms = ["", "\n    partition by user"];
-    for (by_key, login) in forms
-        .into_iter()
-        .flat_map(|form| [(form, true), (form, false)])
-    {
+    let shorter = ("10s", ["@1149s", "@1160s"], "1160: Alert user=\"ann\" @70");
+    let longer = (
+        "30m",
+        ["@2939s", "@2950s"],
+        "2950: Alert user=\"ann\" @1860",
+    );
+    let forms = [shorter, longer].into_iter().flat_map(|times| {
+        let by_key = ["", "\n    partition by user"].into_iter();
+        by_key.flat_map(move |by_key| [(times, by_key, true), (times, by_key, false)])
+    });
+    for ((within, last, alert), by_key, login) in forms {
         let vpl = format!(
             "pattern P = Login as l
     -> Upload where user == l.user as u
     -> NOT Logout where user == l.user
-    within 10s{by_key}
+    within {within}{by_key}
 
 stream Alert = P
     .emit(user: l.user)
@@ -1298,23 +1310,25 @@ stream Alert = P
         }
         let later = Instant::now() + Duration::from_mins(20);
         assert!(program.tick_at(later).unwrap().is_empty());
-        let after = "@60s Login { user: \"ann\" }
-@61s Upload { user: \"ann\" }
-@62s Login { user: \"bob\" }
-@63s Upload { user: \"bob\" }
-@64s Logout { user: \"bob\" }
-@80s Logout { user: \"eve\" }
-@1149s Logout { user: \"eve\" }
-@1160s Logout { user: \"eve\" }
-";
+        let [still, past] = last;
+        let after = format!(
+            "@60s Login {{ user: \"ann\" }}
+@61s Upload {{ user: \"ann\" }}
+@62s Login {{ user: \"bob\" }}
+@63s Upload {{ user: \"bob\" }}
+@80s Logout {{ user: \"eve\" }}
+@64s Logout {{ user: \"bob\" }}
+{still} Logout {{ user: \"eve\" }}
+{past} Logout {{ user: \"eve\" }}
+"
+        );
         let mut given = Vec::new();
-        for event in events(after) {
+        for event in events(&after) {
             let call = event.timestamp.timestamp();
             let results = shown(&program.feed(event).unwrap());
             given.extend(results.iter().map(|result| format!("{call}: {result}")));
         }
-        let alert = ["1160: Alert user=\"ann\" @70"];
-        assert_eq!(given, alert, "a login before: {login}{by_key}");
+        assert_eq!(given, [alert], "a login before: {login}, {vpl}");
     }
 }
 
@@ -2193,6 +2207,19 @@ fn a_trend_past_its_within_ends_by_its_own_readings() {
 ";
     let rises = given(before_its_base, lines, "Rise");
     assert_eq!(rises, ["20: Rise a=6 n=2 @8"]);
+
+    // Under `.strict()` a `Q` that comes late, inside the `within`, ends the
+    // rise where it is stamped.
+    let strict = after_a_step.replace(".within(5s)", ".within(5s)\n    .strict()");
+    let lines = "@0s Q { n: 1 }
+@1s T { v: 1 }
+@2s T { v: 2 }
+@11s T { v: 5 }
+@4s Q { n: 2 }
+@30s Q { n: 3 }
+@30s T { v: 0 }
+";
+    assert_eq!(given(&strict, lines, "Rise"), ["4: Rise n=2 q=1 @4"]);
 
     // A `D` cancels a rise it is inside of, whenever it is read, and cuts none
     // short that it comes after.

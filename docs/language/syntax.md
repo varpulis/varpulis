@@ -369,14 +369,13 @@ count one:
   another stream's `.emit as`, it judges the events of that type that
   come from outside: the results of the stream above are not input
   events. It applies to input events only: on a stream that reads another
-  stream (as its source, a branch of a merge, a step of its sequence, a
-  `.not()`, or a step of the named pattern it reads), it is refused when
-  the program loads (E024). One exception reads an event type directly, and
-  the lateness drops a late event of it: a step of the stream's own
-  sequence, the first included, or a `.not()`, that names a stream declared
-  above it which only filters an event type (one `.where()`, settings such
-  as `.watermark()` and `.partition_by()` aside) reads that type with that
-  `.where()` (see below);
+  stream (as its source, or a branch of a merge), it is refused when the
+  program loads (E024). A step of a sequence or of a named pattern, or a
+  `.not()`, that names a stream which only filters an event type reads that
+  type ([Steps That Name
+  Streams](../guides/sase-patterns.md#steps-that-name-streams)): the lateness
+  drops a late event of it, and so does that of the stream it names, for the
+  steps that name it;
 - a join drops an event that comes further behind its sources' clocks than
   the join waits, whatever its sources are. Its `.watermark(out_of_order:
   ...)` and its `.allowed_lateness()` are part of that wait (see [How Long
@@ -515,9 +514,9 @@ earlier event. It gives every run waiting at the step the same verdict,
 so the step reads it once. A part that calls a function the program
 defines (`fn`) is read by each run, as one whose lambda names an earlier
 event (`tags.filter(t => t == a.tag)`). An operand of an `and` that waits
-for a sibling holds the event unread: once the sibling has matched, each
-run reads the whole condition of the event it holds, the parts that read
-the event alone with the rest.
+for a sibling reads these parts as the event comes, and an event that they
+refuse does not wait: once the sibling has matched, each run reads the
+rest of the condition on the event it holds.
 
 Each group keeps the order written. In
 `-> B where region == "eu" and price > a.limit`, the step reads
@@ -591,11 +590,17 @@ fields and its `event_type`. Its body decides as a
 A condition decides the same way in a `.where()` and on a step, user
 functions included. A step that names a stream which only filters
 (`stream Failed = Auth.where(status in ["failed", "locked"])`, then
-`Failed as f -> ...`) applies that stream's `.where()` to the events of its
-source type, and leaves the count of that `.where()` to the stream, which
-judges the same events. The `.watermark()` of such a stream holds that type
-back in the clock of the stream that has the step, the deadlines of its
-pattern included; where several steps read one type so, the longest of them
+`Failed as f -> ...`) takes the events of its source that the stream lets
+through ([Steps That Name
+Streams](../guides/sase-patterns.md#steps-that-name-streams)), and leaves to
+it the count of those it cannot judge. The steps that name the stream,
+however many they are, share one reading of its conditions for an event,
+beside the stream's own. Either one counts in `calls_cut` when it goes past
+what the input event has left ([What an evaluation may
+spend](#what-an-evaluation-may-spend)). The `.watermark()` of such a stream
+holds that type back in the clock of the stream that has the step, the
+deadlines of its pattern included. Those of a filter and of the filter it
+reads add up; where several steps read one type so, the longest of them
 holds it.
 
 A closure reads its first event once (`all B where v > x.v as x`, before
@@ -786,10 +791,12 @@ It has no `timestamp` when the event has no usable time.
 The type a step reads is that of the event it took. A step on a stream that
 only filters takes the events of that stream's source: with
 `stream Hot = Reading.where(celsius > 80.0)`, `h.event_type` is `Reading` in
-`Hot as h -> Reset`. Such a stream has at most one `.where()`, settings such
-as `.watermark()`, and nothing else. With any other operator in `Hot`, a
-`.print()` included, the step takes the results of `Hot`, and `h.event_type`
-is `Hot`. A named pattern takes the results of `Hot` in each case.
+`Hot as h -> Reset`, and in a pattern that has this step. To tell such events
+from others, name what the condition says, `h.celsius > 80.0`, and not the
+stream: `h.event_type == "Hot"` never holds, and gives a warning (W065). A
+`.select()`, an `.emit()` or a window in `Hot` gives events of its
+own: the step takes those, and `h.event_type` is `Hot` ([Steps That Name
+Streams](../guides/sase-patterns.md#steps-that-name-streams)).
 
 ### Field names that are not identifiers
 

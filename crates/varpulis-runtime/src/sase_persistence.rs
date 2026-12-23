@@ -8,8 +8,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use varpulis_core::{time_range, PartitionKey};
 use varpulis_sase::{
-    AndState, Fingerprint, KleeneCapture, OrFamily, Run, SaseEngine, SharedEvent, StackEntry,
-    Timestamp,
+    AndState, Fingerprint, KleeneCapture, OrFamily, Run, SaseEngine, StackEntry, Timestamp,
+    WaitingEvent,
 };
 
 use crate::persistence;
@@ -96,6 +96,21 @@ fn held_events(
         .chain(rc.captured.values())
         .chain(rc.kleene_events.iter().flatten())
         .chain(&rc.and_waiting)
+}
+
+/// [`held_events`] of each run of a pattern's checkpoint.
+pub(crate) fn held_events_mut(
+    cp: &mut persistence::SaseCheckpoint,
+) -> impl Iterator<Item = &mut persistence::SerializableEvent> {
+    let partitioned = cp.partitioned_runs.values_mut().flatten();
+    cp.active_runs.iter_mut().chain(partitioned).flat_map(|rc| {
+        rc.stack
+            .iter_mut()
+            .map(|entry| &mut entry.event)
+            .chain(rc.captured.values_mut())
+            .chain(rc.kleene_events.iter_mut().flatten())
+            .chain(&mut rc.and_waiting)
+    })
 }
 
 /// How many events `runs` hold stamped outside the clocks' range, each of
@@ -209,6 +224,8 @@ impl RunCheckpointExt for Run {
             )
             .collect();
 
+        let waiting = self.and_state.as_ref().map_or(&[][..], |and| &and.waiting);
+
         persistence::RunCheckpoint {
             current_state: self.current_state,
             stack,
@@ -223,16 +240,10 @@ impl RunCheckpointExt for Run {
             pending_negation_count: self.pending_negations.len(),
             kleene_events,
             and_completed: self.and_state.as_ref().map(|a| a.completed.clone()),
-            and_waiting: self
-                .and_state
-                .as_ref()
-                .map(|a| {
-                    a.waiting
-                        .iter()
-                        .map(|e| SerializableEvent::from(e.as_ref()))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            and_waiting: waiting
+                .iter()
+                .map(|w| SerializableEvent::from(w.event.as_ref()))
+                .collect(),
             and_anchored: self.and_state.as_ref().is_some_and(|a| a.anchor.is_some()),
             or_families: self
                 .or_families
@@ -266,6 +277,7 @@ impl RunCheckpointExt for Run {
             event_time_started_at_ns: self.event_time_started_at.map(time_range::nanos),
             event_time_deadline_ns: self.event_time_deadline.map(time_range::nanos),
             closures,
+            and_waits_for: waiting.iter().map(|w| w.options.clone()).collect(),
             late_ns: (!self.late.is_zero()).then(|| persistence::span_ns(self.late)),
         }
     }
@@ -435,13 +447,16 @@ fn restore_and_state(
         return None;
     }
     let mut and_state = AndState::from_completed(rc.and_completed.clone().unwrap_or_default());
-    and_state.waiting = rc
-        .and_waiting
-        .iter()
-        .map(|se| Arc::new(restored_event(se, placement)) as SharedEvent)
+    let waits_for = |at: usize| rc.and_waits_for.get(at).cloned().unwrap_or_default();
+    let waiting = rc.and_waiting.iter().enumerate();
+    and_state.waiting = waiting
+        .map(|(at, held)| WaitingEvent {
+            event: Arc::new(restored_event(held, placement)),
+            options: waits_for(at),
+        })
         .collect();
     if rc.and_anchored {
-        and_state.anchor = and_state.waiting.first().cloned();
+        and_state.anchor = and_state.waiting.first().map(|w| Arc::clone(&w.event));
     }
     and_state.after = rc.and_after_ns.map(DateTime::from_timestamp_nanos);
     Some(Box::new(and_state))

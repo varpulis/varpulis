@@ -160,13 +160,8 @@ fn is_a_field(path: &[impl AsRef<str>]) -> bool {
         .is_some_and(|name| !every_event_has(name.as_ref()))
 }
 
-/// The parts of `condition`'s top-level `and`. A condition taken from a
-/// stream ([`Predicate::inherited`]) reads the event alone: no part of it
-/// is a key.
+/// The parts of `condition`'s top-level `and`.
 fn top_level_parts<'a>(condition: &'a Predicate, parts: &mut Vec<&'a Predicate>) {
-    if condition.as_inherited().is_some() {
-        return;
-    }
     match condition {
         Predicate::And(left, right) => {
             top_level_parts(left, parts);
@@ -242,9 +237,6 @@ fn key_of(part: &Predicate, bound: &[String]) -> Option<GroupKey> {
 /// Hand `f` the path of each field `condition` reads through `alias`
 /// (`alias.v`: `v`; `alias.meta.v`: `meta`, then `v`).
 fn reads_through(condition: &Predicate, alias: &str, f: &mut dyn FnMut(&[&str])) {
-    if condition.as_inherited().is_some() {
-        return;
-    }
     match condition {
         Predicate::CompareRef {
             ref_alias,
@@ -257,7 +249,7 @@ fn reads_through(condition: &Predicate, alias: &str, f: &mut dyn FnMut(&[&str]))
         }
         Predicate::Not(inner) => reads_through(inner, alias, f),
         Predicate::Expr(expr) => paths_through(expr, alias, f),
-        Predicate::Compare { .. } | Predicate::CompareRef { .. } => {}
+        Predicate::Compare { .. } | Predicate::CompareRef { .. } | Predicate::LetThrough(_) => {}
     }
 }
 
@@ -384,6 +376,15 @@ impl State {
             trend_group: None,
             excludes_next: false,
         }
+    }
+
+    /// The types of the events it takes: its own, or those of the operands of
+    /// its `and`.
+    fn takes(&self) -> impl Iterator<Item = &str> {
+        let operands = self.and_config.iter().flat_map(|and| &and.branches);
+        let options = operands.flat_map(|operand| &operand.options);
+        let own = self.event_type.as_deref().into_iter();
+        own.chain(options.map(|option| option.event_type.as_str()))
     }
 
     /// Set the event type this state matches.
@@ -549,10 +550,19 @@ impl Nfa {
     /// Whether an event of type `ty` can open a run.
     pub fn opens_on(&self, ty: &str) -> bool {
         let first = self.states[self.start_state].transitions.iter();
-        first.map(|at| &self.states[*at]).any(|state| {
-            let operands = state.and_config.iter().flat_map(|and| &and.branches);
-            let mut options = operands.flat_map(|operand| &operand.options);
-            state.event_type.as_deref() == Some(ty) || options.any(|option| option.event_type == ty)
+        first
+            .map(|at| &self.states[*at])
+            .any(|state| state.takes().any(|taken| taken == ty))
+    }
+
+    /// The types of the events the pattern reads at its steps, those of its
+    /// absences included.
+    pub(crate) fn types_read(&self) -> impl Iterator<Item = &str> {
+        self.states.iter().flat_map(|state| {
+            let absence = state.negation_info.iter();
+            state
+                .takes()
+                .chain(absence.map(|info| info.forbidden_type.as_str()))
         })
     }
 
@@ -1023,7 +1033,7 @@ fn read_own_event_as(condition: &mut Predicate, alias: &str) {
                 **own = Expr::Ident(alias.to_string());
             }
         }
-        Predicate::Compare { .. } | Predicate::CompareRef { .. } => {}
+        Predicate::Compare { .. } | Predicate::CompareRef { .. } | Predicate::LetThrough(_) => {}
     }
 }
 
@@ -1104,13 +1114,9 @@ fn sibling_refs(predicate: Option<&Predicate>, aliases: &[Vec<String>], own: usi
 /// Whether `predicate` reads `alias`, in a comparison or anywhere in an
 /// expression (`abs(x - a.x) < 5`).
 fn predicate_mentions_alias(predicate: &Predicate, alias: &str) -> bool {
-    // A condition taken from a stream reads the event alone.
-    if predicate.as_inherited().is_some() {
-        return false;
-    }
     match predicate {
         Predicate::CompareRef { ref_alias, .. } => ref_alias == alias,
-        Predicate::Compare { .. } => false,
+        Predicate::Compare { .. } | Predicate::LetThrough(_) => false,
         Predicate::And(l, r) | Predicate::Or(l, r) => {
             predicate_mentions_alias(l, alias) || predicate_mentions_alias(r, alias)
         }

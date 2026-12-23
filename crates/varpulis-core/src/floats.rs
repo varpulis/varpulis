@@ -411,6 +411,13 @@ impl Floats {
         declared.is_none() || declared == field(by)
     }
 
+    /// Whether the events of type `by` hold a float wherever `event` declares
+    /// one ([`Self::is_held`]).
+    pub(crate) fn are_held(&self, event: &str, by: &str) -> bool {
+        let mut fields = self.events.get(event).into_iter().flat_map(|f| f.keys());
+        fields.all(|name| self.is_held(name, event, by))
+    }
+
     /// Whether a value of type `ty` holds a `float`.
     pub fn holds(&self, ty: &Type) -> bool {
         self.held(ty).is_some()

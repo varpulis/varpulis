@@ -25,6 +25,8 @@
 //! first seed.
 
 mod at_load;
+#[path = "../common/mod.rs"]
+mod common;
 mod differential;
 mod doc_examples;
 mod engine;
@@ -38,6 +40,7 @@ mod selection;
 mod shipped;
 mod time_order;
 mod timers_and_idle;
+mod writings;
 
 /// Cases per test.
 pub fn cases() -> u64 {

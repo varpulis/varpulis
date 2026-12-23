@@ -226,6 +226,40 @@ stream SoonThenLate = Soon as s
     assert_eq!(given, ["SoonThenLate@8 v=5"]);
 }
 
+/// Of the events of one instant that two windows pass on, a stream reads first
+/// that of the window which closes first, whichever comes out first.
+#[test]
+fn of_one_instant_the_window_that_closes_first_gives_first() {
+    let program = "
+stream Slow = F
+    .window(60s)
+    .emit(v: v)
+
+stream Fast = G
+    .window(30s)
+    .emit(v: v)
+
+stream S = Slow as a -> Fast as b
+    .within(10m)
+    .emit(a: a.v, b: b.v)
+
+stream T = Fast as a -> Slow as b
+    .within(10m)
+    .emit(a: a.v, b: b.v)
+";
+    // The windows close at 65 and at 35. The F of 70 closes `Slow`, whose
+    // event of 5 waits for that of `Fast`.
+    let events = "
+        5 F v=1
+        5 G v=2
+        70 F v=3
+        70 G v=4";
+    assert_eq!(
+        given(program, events, &["S", "T"]),
+        ["T@5 a=2 b=1", "S@70 a=1 b=4", "T@70 a=4 b=3"]
+    );
+}
+
 /// What `program` gives for `events`, in one call.
 fn fed(program: &mut Program, events: &str) -> Vec<String> {
     let emits = program.feed_batch(read(events)).unwrap();
@@ -250,6 +284,14 @@ fn a_host_reads_what_waits_and_for_which_type() {
     assert_eq!((&*waiting[0].stream, waiting[0].events), ("Takeover", 2));
     assert_eq!(waiting[0].since, at(64.0));
     assert_eq!(waiting[0].awaits.as_deref(), Some("Failed"));
+    // After a restore, the type is known again at the next event.
+    let snapshot = program.snapshot().unwrap();
+    program.restore(&snapshot).unwrap();
+    let restored = program.waiting();
+    assert_eq!((restored[0].events, restored[0].since), (2, at(64.0)));
+    assert_eq!(restored[0].awaits, None);
+    assert!(fed(&mut program, "66 Login ip=z").is_empty());
+    assert_eq!(program.waiting()[0].awaits.as_deref(), Some("Failed"));
     assert_eq!(
         fed(&mut program, "90 Failed ip=y"),
         ["Burst@61- ip=x n=3", "Takeover@64 ip=x n=3"]
@@ -362,8 +404,8 @@ stream Below = Above as a
 }
 
 /// Past the number of events that may wait, a stream reads them all, then
-/// each as it comes, until the type it waits for sends again. Each event read
-/// before what was due before it counts.
+/// each as it comes, until the clock of the type it waits for moves. Each event
+/// read before what was due before it counts.
 #[test]
 fn past_the_number_that_may_wait_a_stream_reads_on_and_counts() {
     let mut program = Program::compile(TAKEOVER).unwrap();
@@ -840,7 +882,18 @@ fn an_event_that_lags_is_read_at_its_time_among_those_that_wait() {
         60 Login k=x v=1
         64 Payment k=x v=2000
         130 Failed k=a v=1";
-    let cases: [(&str, &[&str]); 5] = [
+    let cases: [(&str, &[&str]); 6] = [
+        // The login of 60 comes after the payment of 66, which waits.
+        (
+            "
+stream Hit = Login as l
+    -> Burst as b
+    -> Payment as p
+    .within(10m)
+    .emit(k: l.k, v: p.v)
+",
+            &["Hit@66 k=x v=7"],
+        ),
         (
             "
 stream Hit = Payment as p
@@ -905,6 +958,336 @@ stream Hit = Payment as a
         let program = beside_a_burst(rule);
         assert_eq!(given(&program, events, &["Hit"]), expected, "{rule}");
     }
+}
+
+/// A result that comes sooner than what is above had to give, since an event
+/// came late or its type lags behind, completes the run that waits for it,
+/// whatever has begun to wait meanwhile.
+#[test]
+fn a_result_sooner_than_was_due_completes_its_run() {
+    let count = "
+    .aggregate(n: count())
+    .emit(n: n)
+";
+    let of_a = |window: &str| {
+        format!(
+            "
+stream W = A{window}{count}
+pattern P = C as c -> W as w -> NOT B
+    within 11s
+
+stream S = P
+    .emit(c: c.v, n: w.n)
+"
+        )
+    };
+    // What A opened at 31.5 is due at 41.5. B at 48 waits for it. An A of 29
+    // that comes behind makes it due at 39, where the wait for B ends.
+    let late = "
+        28 C v=1
+        31.5 A k=x
+        48 B
+        29 A k=y
+        60 A k=x";
+    let cases = [
+        (of_a("\n    .window(10s)"), "S@39 c=1 n=2"),
+        (of_a("\n    .window(10s, sliding: 5s)"), "S@39 c=1 n=2"),
+        (
+            of_a("\n    .partition_by(k)\n    .window(10s)"),
+            "S@39 c=1 n=1",
+        ),
+        (
+            of_a("\n    .partition_by(k)\n    .window(session: 10s)"),
+            "S@39 c=1 n=1",
+        ),
+    ];
+    for (program, expected) in cases {
+        assert_eq!(given(&program, late, &["S"]), [expected], "{program}");
+    }
+
+    // The deadline of an absence.
+    let program = "
+pattern Alone = A as a -> NOT K
+    within 10s
+
+stream W = Alone
+    .emit(n: a.v)
+
+pattern P = C as c -> W as w -> NOT B
+    within 11s
+
+stream S = P
+    .emit(c: c.v, n: w.n)
+";
+    let events = "
+        20 K
+        28 C v=1
+        31.5 A v=1
+        48 B
+        29 A v=2
+        60 A v=3
+        60 K";
+    assert_eq!(given(program, events, &["S"]), ["S@39 c=1 n=2"]);
+
+    // Of one user among others.
+    let program = "
+stream Burst = Failure
+    .partition_by(user)
+    .window(10s)
+    .aggregate(user: last(user), n: count())
+    .where(n >= 3)
+    .emit(user: user, n: n)
+
+pattern Broken = Login as l
+    -> Burst where user == l.user as b
+    -> NOT Logout where user == l.user
+    within 11s
+
+stream S = Broken
+    .emit(user: l.user, n: b.n)
+";
+    let events = "
+        28 Login user=bob
+        31.5 Failure user=bob
+        32 Failure user=bob
+        48 Logout user=bob
+        29 Failure user=bob
+        60 Failure user=eve";
+    assert_eq!(given(program, events, &["S"]), ["S@39 user=bob n=3"]);
+
+    // The first D comes behind B: no event is behind another of its type.
+    let program = format!(
+        "
+stream W = A
+    .window(10s){count}
+stream X = D
+    .window(5s){count}
+pattern P = W as w -> X as x -> NOT B
+    within 11s
+
+stream S = P
+    .emit(w: w.n, x: x.n)
+"
+    );
+    let events = "
+        18 A
+        36 A
+        48 B
+        33 D
+        50 D";
+    assert_eq!(given(&program, events, &["S"]), ["S@39- w=1 x=1"]);
+}
+
+/// A result that comes sooner than was due waits in its turn for another
+/// stream: what is read before it, and a restore, leave the run it completes.
+#[test]
+fn a_result_sooner_than_was_due_can_wait_in_its_turn() {
+    let program = "
+stream W = A
+    .window(10s)
+    .aggregate(n: count())
+    .emit(n: n)
+
+stream X = D
+    .window(3s)
+    .aggregate(n: count())
+    .emit(n: n)
+
+pattern P = X as x -> W as w -> NOT B
+    within 11s
+
+stream S = P
+    .emit(x: x.n, n: w.n)
+";
+    // X at 33.5 opens a run until 44.5. B at 48 waits for X, due at 45, and for
+    // W, due at 46. Late events take X back to 43.5 and W to 44, which waits
+    // for X at the second A, behind the B of 43.2.
+    let events = "
+        30.5 D
+        34 D
+        36 A
+        42 D
+        48 B
+        34 A
+        40.5 D
+        60 A
+        43.2 B
+        60 D
+        70 B";
+    assert_eq!(
+        given(program, events, &["S"]),
+        ["S@44.499999999 x=1 n=2", "S@48- x=1 n=2"]
+    );
+}
+
+/// The clock of a step never goes back for what waits: a pattern gives up the
+/// runs it has passed at its own pace, and at once after a restore.
+#[test]
+fn a_restore_changes_nothing_for_a_run_that_is_over() {
+    let program = "
+stream W = D
+    .window(10s)
+    .aggregate(n: count())
+    .having(n > 5)
+    .emit(v: n)
+
+stream M = A
+    .where(v > 0)
+    .emit(v: v)
+
+pattern P = (C as c or W as w) -> M as m
+    within 11s
+
+stream S = P
+    .emit(c: c.v, m: m.v)
+";
+    // C at 35 waits for M until 46, and M is at 60 as the seven others are
+    // read.
+    let events = "
+        35 C v=1
+        31 D
+        48 C v=2
+        48.1 C v=2
+        48.2 C v=2
+        48.3 C v=2
+        48.4 C v=2
+        48.5 C v=2
+        48.6 C v=2
+        70 C v=3
+        60 A v=4
+        45 D
+        45 A v=5
+        90 D
+        95 A v=6";
+    assert!(given(program, events, &["S"]).is_empty());
+}
+
+/// Under `.strict()` a closure that ends its pattern ends at the first event it
+/// refuses, of any type the pattern reads: it is complete at its deadline once
+/// none of them can come before.
+#[test]
+fn a_strict_closure_waits_for_every_type_that_can_end_it() {
+    let program = |first: &str, mode: &str| {
+        format!(
+            "
+stream W = B
+    .window(10s)
+    .aggregate(n: count())
+    .emit(n: n)
+
+pattern P = {first} as a -> all C as c
+    within 20s
+
+stream S = P
+    {mode}
+    .strict()
+    .emit(n: a.n, c: c.v)
+"
+        )
+    };
+    // The count at 10- opens a run until 30-. The next, at 22-, ends it, and
+    // comes out after the C of 35, which has passed the deadline.
+    let events = "
+        0 B
+        12 B
+        13 C v=3
+        35 C v=4
+        40 B";
+    for mode in [".longest()", ".subsets()"] {
+        let given = given(&program("W", mode), events, &["S"]);
+        assert_eq!(given[0], "S@22- n=1 c=3", "{mode}: {given:?}");
+    }
+    // As it comes, each C has given its match.
+    let each = given(&program("W", ".each()"), events, &["S"]);
+    assert_eq!(each[0], "S@13 n=1 c=3", "{each:?}");
+
+    // An event of the type that opens it, which lags behind the closure's.
+    let events = "
+        0 A n=1
+        1 C v=3
+        21 C v=4
+        5 A n=2
+        40 A n=3
+        61 C v=5";
+    let given = given(&program("A", ".longest()"), events, &["S"]);
+    assert_eq!(given[0], "S@5 n=1 c=3", "{given:?}");
+}
+
+/// An event that comes too late for a stream which only filters is one that no
+/// step takes through that stream, whenever the pattern reads it. A step that
+/// reads its type directly takes it.
+#[test]
+fn an_event_too_late_for_a_filter_stays_so_while_it_waits() {
+    let rule = |step: &str| {
+        format!(
+            "
+stream Recent = Payment
+    .allowed_lateness(5s)
+    .where(v > 0)
+
+stream Hit = Burst as b
+    -> {step} as p
+    -> Payment as q
+    .within(10m)
+    .emit(p: p.v, q: q.v)
+"
+        )
+    };
+    // The count of failures comes out at the failure of 130. Until then the
+    // payments wait: that of 70 came ten seconds behind that of 80.
+    let events = "
+        5 Failed k=a
+        80 Payment v=2
+        70 Payment v=1
+        90 Payment v=3
+        130 Failed k=a";
+    for (step, expected) in [("Recent", "Hit@90 p=2 q=3"), ("Payment", "Hit@80 p=1 q=2")] {
+        let given = given(&beside_a_burst(&rule(step)), events, &["Hit"]);
+        assert_eq!(given[0], expected, "{step}: {given:?}");
+    }
+}
+
+/// Of two results that one event gives an absence, the one that waits to be
+/// read holds the streams below by what it can start.
+#[test]
+fn of_two_results_given_at_once_the_one_that_waits_holds_what_is_below() {
+    let program = "
+stream First = F
+    .window(1m)
+    .aggregate(v: count())
+    .emit(v: v)
+
+stream Cancel = G
+    .window(1m)
+    .aggregate(v: count())
+    .emit(v: v)
+
+stream Second = F
+    .window(1m)
+    .aggregate(v: count())
+    .emit(v: v)
+
+pattern Alone = (First where v > 100 as a or Second as a) -> NOT Cancel
+    within 3s
+
+stream N = Alone
+    .emit(v: a.v)
+
+stream S = N as n -> X as x
+    .within(10m)
+    .emit(n: n.v, x: x.v)
+";
+    // The three counts are dated 65-, and read in the order the program
+    // declares them. The F of 70 gives the first, which is refused, and the
+    // last, which waits for the count of G and can start a wait until 68-. So
+    // the X of 100 waits too.
+    let events = "
+        5 F
+        5 G
+        70 F
+        100 X v=7
+        200 G";
+    assert_eq!(given(program, events, &["S"]), ["S@100 n=1 x=7"]);
 }
 
 /// Two waits that one event ends, and what the first makes one stream
@@ -1026,28 +1409,31 @@ stream Entry = Failed as f
 /// `events` in calls of `batch`, from a snapshot taken before the call `cut`,
 /// and, with `ticks`, a tick after each call a minute and some seconds later
 /// than the calls so far, each type held quiet past a minute: what the
-/// streams of `OTHERS` give at each call.
+/// streams of `OTHERS` give at each call. The engine reads the clock of the
+/// machine as it takes an event. So the events, and what is due, are ten
+/// seconds apart, and a tick comes just before one of these times: no pause of
+/// the machine under ten seconds moves it past the one before.
 fn others_give(text: &str, batch: usize, cut: usize, ticks: bool) -> Vec<Vec<String>> {
     let events = read(
         "
-        1 Failed ip=x
-        1 Access ip=x n=1
+        0 Failed ip=x
+        0 Access ip=x n=1
         20 Failed ip=x
         20 Access ip=y n=2
-        45 Access ip=x n=3
+        40 Access ip=x n=3
         50 Failed ip=x
-        64 Login ip=x
-        70 Access ip=y n=1
-        58 Access ip=x n=2
+        70 Login ip=x
+        80 Access ip=y n=1
+        60 Access ip=x n=2
         90 Failed ip=y
         90 Login ip=y
-        131 Access ip=x n=4
-        135 Failed ip=x
+        130 Access ip=x n=4
+        140 Failed ip=x
         200 Failed ip=y
         240 Access ip=y n=2
-        241 Login ip=z
+        250 Login ip=z
         600 Access ip=z n=5
-        601 Failed ip=z",
+        610 Failed ip=z",
     );
     let compile = || {
         let mut program = Program::compile(text).unwrap();
@@ -1065,7 +1451,7 @@ fn others_give(text: &str, batch: usize, cut: usize, ticks: bool) -> Vec<Vec<Str
         }
         calls.push(program.feed_batch(events.to_vec()).unwrap());
         if ticks {
-            let quiet = std::time::Duration::from_millis(65_500 + 500 * nth as u64);
+            let quiet = std::time::Duration::from_millis(69_999 + 10_000 * nth as u64);
             calls.push(program.tick_at(fed_at + quiet).unwrap());
         }
     }

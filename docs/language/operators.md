@@ -290,7 +290,7 @@ See [SASE+ Patterns Guide](../guides/sase-patterns.md#selection-and-emission-mod
 
 | Operator | Description | Example |
 |----------|-------------|---------|
-| `.strict()` | Strict contiguity — each step takes the very next event of the pattern's types | `stream X = A -> B.strict().emit(...)` |
+| `.strict()` | Strict contiguity — each step takes the very next event of the pattern's types; one that the step's condition or the stream it names refuses breaks it | `stream X = A -> B.strict().emit(...)` |
 | `.stnm()` | Skip-till-next-match — an event a run takes does not open a new run | `stream X = A -> B.stnm().emit(...)` |
 | `.stam()` | Skip-till-any-match — overlapping runs (default) | `stream X = A -> B.stam().emit(...)` |
 
@@ -442,12 +442,13 @@ inside the `within`.
 
 A step that reads a stream waits for the input types feeding that stream,
 through any chain of streams, and not for the stream to give something. So
-the same event passes a deadline whether the filter is in the step (`-> NOT
-Ack where id == o.id and ok == true`) or in a stream (`stream Good =
-Ack.where(ok == true)`, then `-> NOT Good where id == o.id`): the acks that
-the filter drops move the clock of `Ack` as the others do. What the streams
-on the way hold back holds the deadline too: a `.watermark()`, the length of
-a window whose events go on ([When windows
+a rule raises its alerts at the same events wherever its filter is written, in
+the step (`-> NOT Ack where id == o.id and ok == true`) or in [a stream that
+only filters](../guides/sase-patterns.md#steps-that-name-streams) (`stream Good
+= Ack.where(ok == true)`, then `-> NOT Good where id == o.id`): the acks that
+the filter drops move the clock of `Ack` as the others do. What the streams on
+the way hold back holds the deadline too: a `.watermark()`, the length of a
+window whose events go on ([When windows
 close](../reference/windows-aggregations.md#when-windows-close)).
 
 Below a `merge()`, the deadline waits for the slowest of its sources, and
@@ -497,8 +498,9 @@ runs](../guides/sase-patterns.md#timeout-handling), until the type catches up.
   that first event, on a backlog for example. What happened in a silence and
   is read at its end comes behind the clock that the grace has moved: an
   `Order` of that time waits for its `Ack` as much longer, and its alert comes
-  about one `within` after the stream is back. Without a grace (`varpulis
-  simulate`, a replay) only events move time.
+  later than its deadline by as much as the `Order` was read late, never by
+  more than the silence lasted. Without a grace (`varpulis simulate`, a
+  replay) only events move time.
 - The end of a replayed file releases the quiet types, and those not read
   yet, to the latest time read of the types feeding the pattern, or of the
   events and results the pattern reads, those of the windows the end of the
@@ -541,11 +543,13 @@ pattern ShippedUnpaid =
   inside it, even when it fits the forbidden filter too. So
   `A -> NOT B -> B where id == "k1"` reads "the next B for k1, with no other
   B in between": a B for k2 first cancels the run, a B for k1 completes it.
-- Input events are judged in the order they arrive, as for every step: a late
-  B that arrives between A and C cancels the run, unless it is stamped before
+- An input event is read as it comes, as for every step: a late B that
+  arrives between A and C cancels the run, unless it is stamped before
   the absence began (A's time, or the closure's first event after a
   closure) or past the run's deadline, in which case the run does not see
-  it (see [Sequence](../guides/sase-patterns.md#sequence)).
+  it (see [Sequence](../guides/sase-patterns.md#sequence)). Where the
+  stream waits for a result of another, it reads what waits in time order
+  ([What a stream reads first](../reference/windows-aggregations.md#what-a-stream-reads-first)).
 - The match comes out when C arrives, so the event-time tolerance
   (`.watermark(out_of_order: ...)`) does not apply to it: a late B that
   arrives after C retracts nothing. A trailing `-> NOT B` is different: it
@@ -576,7 +580,8 @@ pattern Paid =
 
 - The operands of an `and` are single events, each with its `where` and
   alias, or `or`s of single events (`(A or B) and C`). A `where` that reads a
-  sibling's alias (`b`'s above) is judged once that sibling has matched.
+  sibling's alias (`b`'s above) is judged once that sibling has matched, and
+  what it says of the event alone as the event comes.
   `NOT`, `all` and sequences do not go inside an `and`, and `NOT` and `all`
   not inside an `or` either (E035).
 - The alternatives of an `or` can be sequences or `and`s, and a run follows

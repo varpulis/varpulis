@@ -21,10 +21,11 @@ pub(crate) use turns::Turns;
 use varpulis_core::time_range;
 
 use super::budget::{InputId, Inputs};
-use super::compilation::filtered_source;
 use super::output::{Outgoing, Output};
 use super::trace::TraceEntry;
-use super::types::{RuntimeOp, RuntimeSource, StreamDefinition, StreamProcessResult, UserFunction};
+use super::types::{
+    RuntimeOp, RuntimeSource, StreamDefinition, StreamProcessResult, UserFunction, Way,
+};
 use super::{evaluator, pipeline, Engine};
 use crate::event::{Event, SharedEvent};
 use crate::sase::StepClocks;
@@ -41,10 +42,11 @@ enum Placed {
     Unreadable(Option<DateTime<Utc>>),
 }
 
-/// The streams of its type an input event came too late for, by their
-/// `.allowed_lateness()`: it skips them. `None` for every event a stream
-/// outputs.
-type LateFor = Option<Box<[String]>>;
+/// The streams of its type that skip an input event, by their places in the
+/// type's routes, in order: it came too late for their `.allowed_lateness()`,
+/// or for that of the streams a pattern reads the type through. `None` for
+/// every event a stream outputs.
+type LateFor = Option<Box<[usize]>>;
 
 /// What a stream made, waiting for the streams that read its type, with
 /// those it has passed through.
@@ -252,8 +254,9 @@ pub(super) struct StepTimes<'a> {
     /// ([`turns`]): nothing it still has to read is dated before this time,
     /// and no clock is behind it.
     from: Option<DateTime<Utc>>,
-    /// For a stream that has something waiting to be read: no clock is past
-    /// `upto`, but where it stood before that began.
+    /// For a stream that has something waiting to be read: where a clock
+    /// stood before the call counts only as far as the stream has read since
+    /// that began.
     seen: Option<&'a turns::Seen>,
     /// How late the input event at hand came, or the one that the event at
     /// hand is made of ([`Cause::late`]).
@@ -319,10 +322,9 @@ impl StepTimes<'_> {
         if clock <= self.upto {
             return clock;
         }
-        if self.seen.is_some() {
-            return self.upto;
-        }
-        was().map_or(clock, |was| was.max(self.upto))
+        let stood = was().unwrap_or(clock);
+        let stood = self.seen.map_or(stood, |seen| stood.min(seen.through()));
+        stood.max(self.upto)
     }
 }
 
@@ -389,11 +391,6 @@ enum Lateness {
     Dropped,
     /// No stream reads its type, which has no clock.
     Unread,
-}
-
-/// Whether `stream` is one of the streams an event came too late for.
-fn came_late_for(late_for: Option<&[String]>, stream: &str) -> bool {
-    late_for.is_some_and(|late| late.iter().any(|name| name == stream))
 }
 
 /// The streams that read each route: what feeds each stream, by event
@@ -672,6 +669,8 @@ struct Graph<'a> {
     /// The streams whose results carry each type ([`makers`]).
     makers: FxHashMap<&'a str, Vec<&'a str>>,
     streams: &'a FxHashMap<String, StreamDefinition>,
+    /// Those that only filter, which a step reads its source through.
+    through: &'a evaluator::through::Through,
     out_of_order: &'a FxHashMap<String, Duration>,
     /// The clock of each type read so far.
     clocks: &'a FxHashMap<String, DateTime<Utc>>,
@@ -718,22 +717,22 @@ impl<'a> Graph<'a> {
     }
 
     /// How far behind the type `input` the steps of the stream `name` that
-    /// read it through another stream stay. A step, or a `.not()`, that
-    /// names a stream that only filters reads that stream's source in its
-    /// place ([`filtered_source`]), and its `.watermark()` holds the type
-    /// back as it holds back what the stream gives: the longest of them,
-    /// for the type.
+    /// read it through other streams stay. A step, or a `.not()`, that names
+    /// a stream that only filters reads that stream's source in its place
+    /// ([`Way`]), and its `.watermark()` holds the type back as it holds back
+    /// what the stream gives: with those of the streams above it on the way,
+    /// and the longest way for the type.
     fn steps_behind(&self, name: &str, input: &str) -> Duration {
-        let Some(stream) = self.streams.get(name) else {
-            return Duration::zero();
+        let ways = self.streams.get(name).map_or(&[][..], |s| &s.ways);
+        let held = |way: &Way| {
+            let streams = self.through.way(way.through);
+            let holds = streams.filter_map(|stream| self.out_of_order.get(&*stream.name));
+            holds.fold(Duration::zero(), |behind, hold| {
+                behind.checked_add(hold).unwrap_or(Duration::MAX)
+            })
         };
-        stream
-            .filters_read
-            .iter()
-            .filter(|filter| self.streams.get(*filter).and_then(filtered_source) == Some(input))
-            .filter_map(|filter| self.out_of_order.get(filter.as_str()).copied())
-            .max()
-            .unwrap_or_else(Duration::zero)
+        let ways = ways.iter().filter(|way| way.source == input);
+        ways.map(held).max().unwrap_or_else(Duration::zero)
     }
 
     /// What the clock of the pattern of the stream `name` waits for
@@ -956,8 +955,8 @@ impl Engine {
             return Lateness::Read(None);
         };
         let sources = self.lateness_sources();
-        let mut late: Vec<String> = Vec::new();
-        for stream in routes.iter() {
+        let mut late: Vec<usize> = Vec::new();
+        for (at, stream) in routes.iter().enumerate() {
             let Some(cfg) = self.late_data_configs.get(stream) else {
                 continue;
             };
@@ -997,7 +996,28 @@ impl Engine {
                     self.late_events += 1;
                 }
             }
-            late.push(stream.clone());
+            late.push(at);
+        }
+        // A pattern takes such an event at none of the steps that read it
+        // through a stream that drops it (`evaluator::through`), and reads
+        // nothing of one that each of its steps of the type reads so. That
+        // stream counted it.
+        if !late.is_empty() {
+            let dropping = late.iter().filter_map(|&at| self.streams.get(&routes[at]));
+            let dropping: FxHashSet<usize> = dropping.map(|stream| stream.declared).collect();
+            let drops = |way: &Way| {
+                let first = self.through.first(way.through);
+                first.is_some_and(|first| dropping.contains(&first))
+            };
+            for (at, name) in routes.iter().enumerate() {
+                let ways = self.streams.get(name).map_or(&[][..], |s| &s.ways);
+                let mut ways = ways.iter().filter(|way| *way.source == *event.event_type);
+                if ways.next().is_some_and(drops) && ways.all(drops) {
+                    late.push(at);
+                }
+            }
+            late.sort_unstable();
+            late.dedup();
         }
         if late.is_empty() {
             Lateness::Read(None)
@@ -1088,6 +1108,7 @@ impl Engine {
             inputs: stream_inputs(self.router.all_routes()),
             makers: makers(&self.streams),
             streams: &self.streams,
+            through: &self.through,
             out_of_order: &self.window_out_of_order,
             clocks: &self.source_clocks,
             unclocked: Vec::new(),
@@ -2428,7 +2449,7 @@ impl Engine {
         &mut self,
         event: &SharedEvent,
         passed: Passed,
-        late_for: Option<&[String]>,
+        late_for: Option<&[usize]>,
         cause: &Cause,
         pending_events: &mut VecDeque<Queued>,
         emitted_batch: &mut Vec<Emitted>,
@@ -2460,8 +2481,16 @@ impl Engine {
             .cloned()
             .unwrap_or_else(|| Arc::from([]));
 
+        // The steps ask the streams that only filter for this event.
+        self.through.at_hand(event);
+        let mut late = late_for.unwrap_or_default().iter().copied().peekable();
+        for &at in late_for.unwrap_or_default() {
+            if let Some(stream) = self.streams.get(&stream_names[at]) {
+                self.through.refuse(stream.declared);
+            }
+        }
         for (reader, stream_name) in stream_names.iter().enumerate() {
-            if came_late_for(late_for, stream_name) {
+            if late.next_if_eq(&reader).is_some() {
                 continue;
             }
             let stream = self.streams.get_mut(stream_name);

@@ -972,20 +972,29 @@ impl Trends {
         run: &Run,
         event: &varpulis_core::Event,
         mode: EmissionMode,
+        strategy: SelectionStrategy,
     ) -> bool {
         self.site(run.current_state)
             .is_some_and(|site| of_the_group(&nfa.states[site.trend], run, event))
-            && self.ends_by(nfa, run, &event.event_type, mode)
+            && self.ends_by(nfa, run, &event.event_type, mode, strategy)
     }
 
     /// Whether an event of `event_type` and of the group of `run`, at a trend or
     /// waiting for it, ends the run where it is past its `within`. When time
     /// completes the run, one of the trend's type does: the group's readings
-    /// have come that far. One of another type says nothing of them. And where a
-    /// `.not()` clause or the absence after the trend forbids another type, no
-    /// event ends it: the clock does, once that type has come that far too
-    /// ([`SaseEngine::holding_types`]).
-    fn ends_by(&self, nfa: &Nfa, run: &Run, event_type: &str, mode: EmissionMode) -> bool {
+    /// have come that far. One of another type says nothing of them. And where
+    /// another type can still end the run or cancel it (that of a `.not()`
+    /// clause or of the absence after the trend, or under `.strict()` any the
+    /// pattern reads), no event does: the clock ends it, once each of those types
+    /// has come that far too ([`SaseEngine::holding_types`]).
+    fn ends_by(
+        &self,
+        nfa: &Nfa,
+        run: &Run,
+        event_type: &str,
+        mode: EmissionMode,
+        strategy: SelectionStrategy,
+    ) -> bool {
         let Some(site) = self.site(run.current_state) else {
             return false;
         };
@@ -993,9 +1002,12 @@ impl Trends {
         if !is_wait(nfa, state, mode != EmissionMode::Each) {
             return true;
         }
-        takes_type(&nfa.states[site.trend], event_type)
+        let trend = &nfa.states[site.trend];
+        let strict = strategy == SelectionStrategy::StrictContiguous;
+        takes_type(trend, event_type)
             && !self.forbids_another
             && !absence_follows_closure(nfa, state)
+            && (!strict || nfa.types_read().all(|ty| takes_type(trend, ty)))
     }
 }
 
@@ -1625,8 +1637,10 @@ impl SaseEngine {
     /// the type an absence waits not to see, the type of a closure that ends
     /// the pattern under `.longest()` or `.subsets()`, or that an absence
     /// follows (the run takes its events while it waits), and the types of
-    /// the `.not()` clauses. An event of one of them that comes late, but inside
-    /// a run's `within`, cancels or extends the run; so a run that time
+    /// the `.not()` clauses. Under `.strict()`, a closure that ends the pattern
+    /// ends at the first event it refuses, so every type the pattern reads is
+    /// among them. An event of one of them that comes late, but inside a run's
+    /// `within`, cancels, extends or ends the run; so a run that time
     /// completes is complete once each of their clocks has passed its
     /// deadline, and a faster type, the one that opened the run say, does
     /// not decide it. A host that knows those clocks gives the pattern the
@@ -1653,8 +1667,16 @@ impl SaseEngine {
             return Box::new([]);
         }
         let negations = self.global_negations.iter().map(|n| n.event_type.as_str());
+        let any_ends = closure_extends
+            && self.strategy == SelectionStrategy::StrictContiguous
+            && self.nfa.has_final_kleene();
+        let read = any_ends.then(|| self.nfa.types_read());
         let mut types: Vec<Arc<str>> = Vec::new();
-        for ty in ending.into_iter().chain(negations) {
+        for ty in ending
+            .into_iter()
+            .chain(negations)
+            .chain(read.into_iter().flatten())
+        {
             if !types.iter().any(|known| &**known == ty) {
                 types.push(Arc::from(ty));
             }
@@ -2343,7 +2365,8 @@ impl SaseEngine {
     /// in the runs of an older checkpoint, the deadline of each run that came back
     /// without the one this engine's time semantics end it by, the
     /// constraint of each run waiting out a negated step, each closure's
-    /// capture as the run took it, and the order of the runs' deadlines. The
+    /// capture as the run took it, the operands of an `and` that a waiting
+    /// event waits for, and the order of the runs' deadlines. The
     /// runs that were kept past their end are kept again.
     pub fn resume_after_restore(&mut self) {
         self.held_at_restore = self.latest_time_held();
@@ -2351,6 +2374,7 @@ impl SaseEngine {
         self.date_restored_runs();
         self.restore_pending_negations();
         self.restore_closures();
+        self.restore_what_waits();
         self.rebuild_deadlines();
         self.keep_the_passed(None, None);
         // Those that are over go before the others are counted against the cap.
@@ -2392,7 +2416,11 @@ impl SaseEngine {
                             .iter()
                             .flat_map(|capture| capture.events()),
                     )
-                    .chain(run.and_state.iter().flat_map(|and| &and.waiting))
+                    .chain(
+                        run.and_state
+                            .iter()
+                            .flat_map(|and| and.waiting.iter().map(|waiting| &waiting.event)),
+                    )
             })
             .filter(|event| !event.time_unreadable())
             .map(|event| event.timestamp)
@@ -2715,6 +2743,48 @@ impl SaseEngine {
                     && self.nfa.steps_after(at.state).contains(&run.current_state)
             }
             (Some(_), None) => false,
+        }
+    }
+
+    /// Find the operands of its `and` that each waiting event of a restored
+    /// run waits for, where the snapshot does not hold them: those of its type
+    /// that do not refuse it on what their `where` says of the event alone,
+    /// read now, and counted nowhere. One that none takes leaves at the next
+    /// operand to match; a run that it opened takes nothing more.
+    fn restore_what_waits(&mut self) {
+        let evaluator = self.evaluator.as_deref();
+        for run in self.runs.iter_mut().chain(
+            self.partitioned_runs
+                .values_mut()
+                .flat_map(|partition| partition.runs.iter_mut()),
+        ) {
+            let Some(and) = &mut run.and_state else {
+                continue;
+            };
+            let state = self.nfa.states.get(run.current_state);
+            let config = state.and_then(|state| state.and_config.as_ref());
+            // None in a run of another program, at a state that is no `and`.
+            let branches = config.map_or(&[][..], |config| &config.branches);
+            for waiting in &mut and.waiting {
+                let event = &waiting.event;
+                let of_its_type = |&(branch, at): &(usize, usize)| {
+                    let branch = branches.get(branch);
+                    let option = branch.and_then(|branch| branch.options.get(at));
+                    option.is_some_and(|option| *option.event_type == *event.event_type)
+                };
+                waiting.options.retain(of_its_type);
+                if waiting.options.is_empty() {
+                    let options = branches.iter().enumerate().flat_map(|(i, branch)| {
+                        (0..branch.options.len()).map(move |option| (i, option))
+                    });
+                    let may_take = |&(branch, option): &(usize, usize)| {
+                        let id = run.current_state;
+                        self.parts
+                            .option_may_take(id, branch, option, event, evaluator)
+                    };
+                    waiting.options = options.filter(of_its_type).filter(may_take).collect();
+                }
+            }
         }
     }
 
@@ -3532,7 +3602,7 @@ impl SaseEngine {
                 .filter(|r| !r.invalidated && !arrived.contains(&r.seq) && group(r))
             {
                 if ordered && run.event_time_excludes(event.timestamp) {
-                    if !trends.ends_by(&self.nfa, run, &event.event_type, mode) {
+                    if !trends.ends_by(&self.nfa, run, &event.event_type, mode, self.strategy) {
                         continue;
                     }
                     if steps.is_some_and(|steps| steps.is_of_use(run, clocks)) {
@@ -4316,7 +4386,7 @@ impl SaseEngine {
                 // thing that can promise no such event is coming.
                 if run.event_time_excludes(event.timestamp) {
                     // One run per trend, as in `process_runs_shared`.
-                    if trend && trends.ends_at(nfa, run, &event, mode) {
+                    if trend && trends.ends_at(nfa, run, &event, mode, strategy) {
                         if steps.is_some_and(|steps| steps.is_of_use(run, clocks)) {
                             offered.aside.push(run.seq);
                             continue;
@@ -4703,7 +4773,11 @@ impl SaseEngine {
             // event of its group, as the clock would end it, or is kept for
             // the step it waits for (`keep_aside`).
             if run.event_time_excludes(event.timestamp) {
-                if trend && self.trends.ends_at(&self.nfa, run, &event, mode) {
+                if trend
+                    && self
+                        .trends
+                        .ends_at(&self.nfa, run, &event, mode, self.strategy)
+                {
                     let steps = self.steps.as_ref();
                     if steps.is_some_and(|steps| steps.is_of_use(run, clocks)) {
                         offered.aside.push(run.seq);
