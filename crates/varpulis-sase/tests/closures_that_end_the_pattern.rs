@@ -308,6 +308,7 @@ fn under_processing_time_an_absence_completes_a_closure_in_every_mode() {
             SasePattern::KleenePlus(Box::new(step("B", Some("b"), None))),
             SasePattern::Not(Box::new(step("C", None, None))),
         ]);
+        at(0);
         let mut e = SaseEngine::new(SasePattern::Within(
             Box::new(absence),
             Duration::from_secs(1),

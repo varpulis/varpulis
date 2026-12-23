@@ -204,31 +204,43 @@ fn a_first_event_and_a_trend_are_the_closures() {
 /// An `or` whose alternative goes on past its first event: the run that has
 /// taken it goes on, and the closure goes on for the other alternatives, as
 /// if each were alone in the pattern. The first to complete is the match.
+/// Under `.strict()` an event that ends the one leaves it closed.
 #[test]
 fn an_alternative_that_goes_on_leaves_the_closure_open_to_the_others() {
-    let vpl = "
-        pattern P = A as a
-            -> all B as b
-            -> ((B where v > 5 as c -> D as d) or C as e)
-            within 1m
-        stream S = P
-            .longest()
-            .emit(n: count(b), last: b.v, taken: c.v, d: d.v, e: e.v)
-    ";
+    let vpl = |select: &str| {
+        format!(
+            "pattern P = A as a
+                 -> all B as b
+                 -> ((B where v > 5 as c -> D as d) or C as e)
+                 within 1m
+             stream S = P {select} .longest()
+                 .emit(n: count(b), last: b.v, taken: c.v, d: d.v, e: e.v)\n"
+        )
+    };
     let start = "
         @0s A { v: 0 }
         @1s B { v: 1 }
         @2s B { v: 7 }
-        @3s B { v: 2 }
     ";
-    for (end, matches) in [
+    let first = "d=5 last=1 n=1 taken=7 @5";
+    for (select, end, matches) in [
+        ("", "@3s B { v: 8 }\n@5s D { v: 5 }\n", vec![first]),
+        (".strict()", "@3s B { v: 8 }\n@5s D { v: 5 }\n", vec![]),
+        ("", "@5s D { v: 5 }\n@6s C { v: 6 }\n", vec![first]),
+        (".strict()", "@5s D { v: 5 }\n", vec![first]),
         (
-            "@4s D { v: 4 }\n@5s C { v: 5 }\n",
-            "d=4 last=1 n=1 taken=7 @4",
+            "",
+            "@3s B { v: 8 }\n@4s C { v: 4 }\n@5s D { v: 5 }\n",
+            vec!["e=4 last=8 n=3 @4"],
         ),
-        ("@4s C { v: 4 }\n@5s D { v: 5 }\n", "e=4 last=2 n=3 @4"),
+        (
+            ".strict()",
+            "@3s B { v: 8 }\n@4s C { v: 4 }\n",
+            vec!["e=4 last=8 n=3 @4"],
+        ),
     ] {
-        assert_eq!(given(vpl, &format!("{start}{end}")), [matches], "{end}");
+        let given = given(&vpl(select), &format!("{start}{end}"));
+        assert_eq!(given, matches, "{select} {end}");
     }
 }
 
@@ -325,6 +337,28 @@ fn past_its_list_a_closure_knows_its_last_event() {
     assert_eq!(given(step, &lines), ["at=25 more=5 n=20 page=25 @31"]);
 }
 
+/// A match that waits in a window, a restart in between too, has the last
+/// event its closure took and the count of those it lists: with the whole
+/// list, for the stream that reads it, and without.
+#[test]
+fn a_match_in_a_window_has_the_last_event_of_its_closure() {
+    for reads_the_list in ["", ".where(sum(b.v) > 0)"] {
+        let vpl = format!(
+            "stream M = A as a -> all B as b -> C as c .within(5m) .longest() {reads_the_list}
+             stream S = M
+                 .window(2)
+                 .aggregate(last: sum(b.v), fields: sum(b_v), n: sum(count(b)))
+                 .emit(last: last, fields: fields, n: n)\n"
+        );
+        let lines = format!(
+            "@0s A {{ v: 0 }}\n{}@24s C {{ v: 0 }}\n\
+             @25s A {{ v: 0 }}\n@26s B {{ v: 26 }}\n@27s C {{ v: 0 }}\n",
+            risen("B", 1, 23)
+        );
+        assert_eq!(given(&vpl, &lines), ["fields=49.0 last=49.0 n=21.0 @27"]);
+    }
+}
+
 /// `.increasing()` and `.decreasing()` compare a closure's events with the
 /// last it took, whether or not it has a name.
 #[test]
@@ -390,9 +424,9 @@ fn an_absence_completes_a_closure_as_a_step_does() {
     };
     let few = format!("@0s A {{ v: 0 }}\n{}", risen("B", 1, 3));
     let many = format!("@0s A {{ v: 0 }}\n{}", risen("B", 1, 25));
-    // Time passes on the forbidden type, or the input ends.
+    // Time passes on the forbidden type, or the input ends past the deadline.
     for clock in [
-        "",
+        "@70s A { v: 1 }\n",
         "@70s C { v: 1 }\n",
         "@60s C { v: 1 }\n@70s C { v: 1 }\n",
     ] {
@@ -418,7 +452,10 @@ fn an_absence_completes_a_closure_as_a_step_does() {
         }
     }
     assert_eq!(
-        given(&vpl("NOT C", ".longest()"), &many),
+        given(
+            &vpl("NOT C", ".longest()"),
+            &format!("{many}@70s C {{ v: 1 }}\n")
+        ),
         ["more=5 n=20 to=25 @60"]
     );
 }
@@ -434,6 +471,7 @@ fn under_strict_an_event_the_closure_refuses_ends_the_closure_alone() {
         @3s B { v: 0 }
         @4s B { v: 3 }
     ";
+    let later = "@70s A { v: 4 }\n";
     let vpl = |closure: &str, end: &str, mode: &str| {
         format!(
             "pattern P = A as a -> {closure} -> {end} within 1m
@@ -451,9 +489,9 @@ fn under_strict_an_event_the_closure_refuses_ends_the_closure_alone() {
             ("B where v > 0 as b", "", vec!["n=2 to=1 @60"]),
         ] {
             let vpl = vpl(closure, end, mode);
-            assert_eq!(given(&vpl, lines), matches, "{vpl}");
+            assert_eq!(given(&vpl, &format!("{lines}{later}")), matches, "{vpl}");
             // The forbidden event still ends the match.
-            let forbidden = format!("{lines}@10s C {{ v: 1 }}\n");
+            let forbidden = format!("{lines}@10s C {{ v: 1 }}\n{later}");
             assert_eq!(given(&vpl, &forbidden), [""; 0], "{vpl}");
         }
     }

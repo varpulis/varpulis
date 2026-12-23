@@ -1103,7 +1103,10 @@ fn a_closure_an_absence_follows_takes_what_comes_before_the_deadline() {
     ];
     let mut behind = in_order;
     behind.swap(2, 3);
-    for (mode, wanted) in [("", "31: R 1 2 3 @10"), (".longest()", "31: R 1 2 3 @10")] {
+    for (mode, wanted) in [
+        ("", vec!["31: R 1 1 2 @10", "31: R 1 2 3 @10"]),
+        (".longest()", vec!["31: R 1 2 3 @10"]),
+    ] {
         let src = format!(
             "event A:\n    k: int\n\nevent B:\n    k: int\n\nevent C:\n    k: int\n    v: int\n
 pattern Run = A as a -> all C where k == a.k as c -> NOT B where k == a.k within 10s
@@ -1112,7 +1115,7 @@ stream R = Run{mode}.emit(k: a.k, n: count(c), v: c.v)
 "
         );
         for input in [in_order, behind] {
-            assert_eq!(given(&src, &input, &["R"]), [wanted], "{mode}, {input:?}");
+            assert_eq!(given(&src, &input, &["R"]), wanted, "{mode}, {input:?}");
         }
     }
 }

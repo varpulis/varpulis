@@ -1082,8 +1082,7 @@ fn e092_not_raised_for_a_plain_or_alias_qualified_field() {
 
 #[test]
 fn w003_unbounded_kleene_reports_its_cap() {
-    // "Catches 3, 15, or 1000 failures identically" was not true: the closure
-    // stops accumulating at MAX_KLEENE_EVENTS. Say so at check time.
+    // What reads the list of a closure is a floor past MAX_KLEENE_EVENTS.
     let diags = validate_vpl(
         "event A:\n    x: int\n\nevent B:\n    x: int\n\nevent C:\n    x: int\n\n\
          stream S = A as a\n    -> all B as bs\n    -> C as c\n    .within(5m)\n    \

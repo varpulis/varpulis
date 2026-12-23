@@ -556,8 +556,9 @@ fn an_absence_after_a_closure_completes_when_its_window_ends() {
     .iter()
     .flat_map(|x| e.process(x))
     .collect();
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(stack(&got[0]), ["A 1", "B 2", "B 4"]);
+    // One match for each B.
+    let got: Vec<_> = got.iter().map(stack).collect();
+    assert_eq!(got, [vec!["A 1", "B 2"], vec!["A 1", "B 2", "B 4"]]);
 
     let mut e = SaseEngine::new(p()).with_event_time();
     let got: Vec<MatchResult> = [

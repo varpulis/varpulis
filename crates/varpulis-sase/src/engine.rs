@@ -449,8 +449,13 @@ impl OrPass {
     }
 
     /// Give the released alternatives back to the runs before their `or`.
-    fn reopen(&mut self, runs: &mut [Run]) {
-        reopen_alternatives(runs, &self.released);
+    /// Under strict contiguity they stay closed: a run that forked is still
+    /// there only in the closure before the `or`, and its alternative was to
+    /// start at the event that forked it.
+    fn reopen(&mut self, strategy: SelectionStrategy, runs: &mut [Run]) {
+        if strategy != SelectionStrategy::StrictContiguous {
+            reopen_alternatives(runs, &self.released);
+        }
         self.released.clear();
     }
 }
@@ -4128,7 +4133,7 @@ impl SaseEngine {
             // Runs of an `or` family stay visited (the index does not park
             // them), so ending a family's other members is a sweep of the
             // visited runs.
-            pass.reopen(&mut partition.runs);
+            pass.reopen(strategy, &mut partition.runs);
             if !pass.left.is_empty() {
                 let left = pass.left_seqs();
                 kept.end_families(pass.left_families());
@@ -4586,7 +4591,7 @@ impl SaseEngine {
         // Runs of an `or` family stay listed (the index does not park them),
         // so ending a family's other members is a sweep of the list.
         if !self.nfa.or_groups.is_empty() {
-            pass.reopen(&mut self.runs);
+            pass.reopen(self.strategy, &mut self.runs);
             if !pass.left.is_empty() {
                 let left = pass.left_seqs();
                 self.kept.end_families(pass.left_families());

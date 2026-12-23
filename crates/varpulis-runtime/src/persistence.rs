@@ -66,15 +66,16 @@ pub struct SerializableStep {
 
 impl SerializableStep {
     /// Whether a match at `place` in the list, or after it, holds what the
-    /// step says: all the events it took, or the first and the last of them,
-    /// each before the match.
+    /// step says: all the events it counts, or the first and the last alone,
+    /// each before the match. A closure that lists as many as it can has its
+    /// last event after them.
     fn is_held(&self, place: usize) -> bool {
+        const LISTED: usize = varpulis_core::validate::MAX_KLEENE_EVENTS as usize;
         let held = self.events.len();
         let as_many = match self.count {
             Some(0) => held == 0,
-            Some(count) => {
-                held == count || held == count.saturating_add(1) || (held == 2 && count > 2)
-            }
+            Some(LISTED) if held == LISTED + 1 => true,
+            Some(count) => held == count || (held == 2 && count > 2),
             None => held <= 1,
         };
         as_many && self.events.iter().all(|&event| event < place)

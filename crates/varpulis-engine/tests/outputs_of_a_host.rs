@@ -1174,12 +1174,12 @@ const CHAINS: &[&[&str]] = &[
         ".emit(region: region, n: n, took: took)",
     ],
     &[
-        "stream S = T as a\n    -> all T where region == a.region as b\n    -> T where n > 5 as c\n    .within(20s)",
+        "stream S = T as a\n    -> all T where region == a.region as b\n    -> T where region != a.region and n > 5 as c\n    .within(20s)",
         ".where(count(b) > 1)",
         ".emit(first: a.n, all: collect(b.n), second: b[1].n, total: sum(b.n))",
     ],
     &[
-        "stream S = T as a\n    -> all T where region == a.region as b\n    -> T where n > 5 as c\n    .within(20s)",
+        "stream S = T as a\n    -> all T where region == a.region as b\n    -> T where region != a.region and n > 5 as c\n    .within(20s)",
         ".where(sum(b.n) > 4)",
         ".where(b[1].n > 0)",
         ".emit(mean: avg(b.n), all: collect(b.n), last: c.n)",
