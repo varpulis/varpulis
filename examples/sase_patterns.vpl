@@ -65,6 +65,7 @@ stream PasswordChanges = PasswordChange
 
 stream LoginThenLargeTransaction = Logins as login
     -> Transactions where user_id == login.user_id and amount > 10000.0
+    .within(1h)
     .emit(
         alert_type: "large_transaction_after_login",
         severity: "medium"
@@ -78,6 +79,7 @@ stream LoginThenLargeTransaction = Logins as login
 stream FullSession = Logins as login
     -> Transactions where user_id == login.user_id as tx
     -> Logouts where user_id == login.user_id
+    .within(12h)
     .emit(
         alert_type: "session_complete",
         tx_amount: tx.amount
@@ -92,6 +94,7 @@ stream FraudChain = Logins as login
     -> PasswordChanges where user_id == login.user_id
     -> Transactions where user_id == login.user_id as tx
     -> Logouts where user_id == login.user_id
+    .within(1h)
     .emit(
         alert_type: "potential_fraud_chain",
         amount: tx.amount,
@@ -119,6 +122,7 @@ stream VelocityAlert = Transactions
 
 stream ImpossibleTravel = Logins as login1
     -> Logins where user_id == login1.user_id and country != login1.country as login2
+    .within(2h)
     .emit(
         alert_type: "impossible_travel",
         country1: login1.country,
@@ -152,6 +156,7 @@ stream HighSpending = Transactions
 stream SameIPMultipleUsers = Logins as login1
     -> Logins where ip_address == login1.ip_address and user_id != login1.user_id as login2
     -> Transactions where user_id == login2.user_id as tx
+    .within(1h)
     .emit(
         alert_type: "money_mule_suspect",
         severity: "high"

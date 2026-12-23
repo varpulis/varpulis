@@ -13,6 +13,8 @@ pub mod evaluator;
 #[cfg(test)]
 mod given_names_tests;
 pub mod graph;
+#[cfg(test)]
+mod idle_writings_tests;
 mod output;
 mod pattern_analyzer;
 mod pipeline;
@@ -666,12 +668,6 @@ impl Engine {
                     );
                 }
                 Stmt::Config { name, items } => {
-                    warn!(
-                        "DEPRECATED: 'config {}' block syntax is deprecated. \
-                         Use 'connector' declarations instead: \
-                         connector MyConn = {} (...)",
-                        name, name
-                    );
                     let mut values = std::collections::HashMap::new();
                     for item in items {
                         if let ConfigItem::Value(key, val) = item {

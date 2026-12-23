@@ -358,22 +358,40 @@ impl Floats {
         }
     }
 
-    /// [`Self::walk`], for the fields of an event or of a struct: those that
-    /// its type declares `float` are looked for in the value, or the value's
-    /// among them, the fewer.
+    /// [`Self::walk`], for the fields of an event or of a struct. A look for
+    /// a name is what costs, so the fewer are made: for the names that the
+    /// type declares `float`, among the values, or for those of the values
+    /// that can change, in the type.
     fn hold_fields(&self, values: &mut FxIndexMap<Arc<str>, Value>, fields: &Fields) -> u64 {
         // 256 bytes of a name are a step.
         let look = |name: &str| 1 + name.len() as u64 / (256 / IN_A_STEP);
-        if values.len() < fields.len() {
+        // The values are counted where a few of them go with each name of the
+        // type: a look costs more than that.
+        let few = values.len() / 4 < fields.len();
+        if few && values.values().filter(|v| may_change(v)).count() < fields.len() {
             let hold = |(name, value): (&Arc<str>, &mut Value)| {
+                if !may_change(value) {
+                    return 1;
+                }
                 let held = fields.get(name);
                 look(name) + held.map_or(0, |held| self.walk(value, held))
             };
             return values.iter_mut().map(hold).sum();
         }
+        // The names often come in the order that the type has them.
+        let mut next = 0;
         let hold = |(name, held): (&Arc<str>, &Arc<Held>)| {
-            let value = values.get_mut(name);
-            look(name) + value.map_or(0, |value| self.walk(value, held))
+            let is_next = values.get_index(next).is_some_and(|(at, _)| at == name);
+            let place = if is_next {
+                Some(next)
+            } else {
+                values.get_index_of(name)
+            };
+            let walked = place.map_or(0, |place| {
+                next = place + 1;
+                self.walk(&mut values[place], held)
+            });
+            look(name) + walked
         };
         fields.iter().map(hold).sum()
     }
@@ -436,6 +454,16 @@ impl Floats {
             },
             _ => {}
         }
+    }
+}
+
+/// Whether [`Floats::walk`] can change `value`. A float stays as it is.
+fn may_change(value: &Value) -> bool {
+    match value {
+        Value::Int(_) | Value::Array(_) | Value::Map(_) => true,
+        Value::Str(text) => LONG.contains(&text.len()),
+        Value::Null | Value::Bool(_) | Value::Float(_) => false,
+        Value::Timestamp(_) | Value::Duration(_) => false,
     }
 }
 

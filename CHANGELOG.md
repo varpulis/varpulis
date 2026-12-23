@@ -407,6 +407,74 @@ A stream gives its host each event a `.to()` takes, as it is where that
   build names the `connector` and the `topic` it goes to, and the playground
   shows them in a column.
 
+### Changed (breaking): what a program writes has an effect, or it is refused
+
+`varpulis check`, `varpulis simulate` and every load refuse what does nothing
+on any event, with its line and what to write instead.
+
+- A condition, or an operand of `and` or `or`, that is neither true nor false
+  (E060): write `status in ["failed", "denied"]` for
+  `status == "failed" or "denied"`, `coalesce(user, "unknown")` for
+  `user or "unknown"`, `.where(len(tags) > 0)` for `.where(len(tags))`,
+  `x > 5 or x is null` for `x > 5 or null`. A field loads, and so does what a
+  function of the program gives. See
+  [What a condition is](docs/language/syntax.md#what-a-condition-is).
+- An operation on two values it does not take (E062): write
+  `b.timestamp - a.timestamp <= 5000` for `<= 5s`, a difference of two times
+  being a number of milliseconds; `x > 1 and y > 2` for `(x > 1) & (y > 2)`;
+  `port in (1..1024)` for `port in 1..1024`; `sum(if x > 7 then 1 else 0)` for
+  `sum(x > 7)`. So is a comparison of two values that are never of one kind,
+  which says the same of every event: for `n: count()`, `n == "none"` is true
+  on none and `n != "none"` on each, and `n in ["1", "2"]` looks for a number
+  among strings. So is a `for` over a string or a duration, which runs no
+  pass. In a stream or a function where a constant decides a test
+  (`LIMIT == "none" or n > LIMIT`), of these two only the conditions of a
+  `.where()`, a `.having()` and a `where` are judged, each as a whole.
+- A statement of a function that does nothing (E019): a call or an operation
+  before the last statement whose value nothing reads, for which a list or a
+  map is kept by `out := push(out, a)` and not by `out.push(a)`; one that stands
+  after a `return`, a `break` or a `continue` in its block; a `stream`, an
+  `event` or another declaration in a body; a `break` or a `continue` in no
+  loop. So is the call of a function that emits, anywhere but in a
+  `.process()`, which alone gives what a function emits.
+- One name for two things (E018): two `let`, `const` or `var` of one name at
+  the top level, unless they are the same line twice; a field that an `event`
+  declares twice, with two types; two parameters of a function or of a lambda,
+  unless they start with `_`; the name of a constant,
+  read where an `.aggregate()`, an `.emit()` or a `.select(total: ...)` above,
+  or of the stream that is read, gives a result of that name, unless it gives
+  the constant itself (`limit: limit`, `limit: last(limit)`); and a key,
+  `.partition_by(user)` or `partition by user`, that has the name of a
+  constant. Rename one of the two. After a `join()`, a result is read under
+  the name of its source, `Sums.total`, and `total` alone is the constant.
+- A key given twice in a map (E049), and an argument given twice in a
+  `connector`, a `.from()`, a `.to()`, a `.log()` or an `.alert()` (E080).
+- `True`, `False`, `None` or `NULL` read as a field that no event declares
+  (E055): write `true`, `false` and `null`.
+- A pattern that ends with `NOT B` and has no `within` (E045): an absence is
+  known once a time has passed.
+- A count window that slides by more than its size, and a time window whose
+  slide puts each event in more than 100,000 windows (E013).
+
+`varpulis check` warns about what is right in some programs:
+
+- a sequence or a pattern with no `within` (W045), but for one under
+  `.strict()` and for a trend: it keeps each start that nothing completes, up
+  to as many as the engine holds;
+- an alias that a later step takes again, whose first event nothing reads
+  (W036), and the alias `match`, which starts the names of the match's own
+  numbers (W047);
+- `not` of a number or a string (W060), which is true on the events without
+  it. A field alone as a condition (W061) is no longer warned about where its
+  event declares it `bool`;
+- a `var` of the program read in a function, and a field that `event T`
+  declares and an `.emit as T(...)` of the program leaves out (W055);
+- a `.partition_by()` in a stream with no window, no aggregate and no sequence
+  (W002), and a `config` block (W106).
+
+A `let` whose value is an expression of the constants before it loads next to a
+`const` as next to a `let`: `const A = 5`, `let B = A * 2`.
+
 ### Added: joins run in `Program`
 
 - A join loads and runs in `Program`, and with it in `varpulis check` and

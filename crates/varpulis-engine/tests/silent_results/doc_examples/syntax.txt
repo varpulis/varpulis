@@ -31,6 +31,25 @@ events:
 expect:
 ManyFailures { ip: "10.0.0.1", failures: 5 }
 
+example: stream Sums = Sale
+says: Variable Declaration: "Were the constant named `total`, the `total` of
+  the `.where()` would say either of the two": it is the one the `.aggregate()`
+  gives, and `highest` is 100. windows-aggregations.md: `.window(5)` gives a
+  result for five events. The first five sales make 150, the next five 50.
+events:
+@0s Sale { amount: 10 }
+@1s Sale { amount: 20 }
+@2s Sale { amount: 30 }
+@3s Sale { amount: 40 }
+@4s Sale { amount: 50 }
+@5s Sale { amount: 10 }
+@6s Sale { amount: 10 }
+@7s Sale { amount: 10 }
+@8s Sale { amount: 10 }
+@9s Sale { amount: 10 }
+expect:
+Sums { total: 150 }
+
 example: stream Slow = Request as req
 says: The time of an event: "`timestamp` reads it, in epoch milliseconds, and
   `alias.timestamp` reads a captured event's, in a `.where()`, a step's
@@ -354,6 +373,17 @@ events:
 @0s Sale { cost: 2.5 }
 expect:
 Totals { named: 7.5, bare: 7.5 }
+
+example: stream Peaks = Reading
+says: What a function's statement does: "`push(out, x)` gives a new list, and
+  leaves `out` as it is. Give it a name to keep it". 120.5 and 300.0 are above
+  100.0, and none of the second reading's values is.
+events:
+@0s Reading { values: [50.0, 120.5, 300.0] }
+@1s Reading { values: [1.0] }
+expect:
+Peaks { peaks: [120.5, 300.0] }
+Peaks { peaks: [] }
 
 example: stream Report = Job
 says: Loops: "A job of `steps: [20.0, 30.5, 40.0, 5.0]` and `tries: 3` gives

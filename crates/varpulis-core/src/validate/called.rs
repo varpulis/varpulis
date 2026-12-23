@@ -7,16 +7,27 @@
 //! them gives is refused ([`super::given`]). A function called where nothing
 //! says what the event holds, or for no match of a join, is not looked at.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 
 use super::results::{calls, function_bodies};
 use super::shapes::{Reads, Shape, Shapes};
-use crate::ast::{Expr, Param, Program, Stmt, StreamOp};
+use super::Validator;
+use crate::ast::{Expr, Program, Stmt, StreamOp};
 use crate::span::{Span, Spanned};
 
 /// The events a function is called for, each with the place of a call.
 pub(super) type Events<'p> = Vec<(Rc<Shape<'p>>, Span)>;
+
+/// What an expression in the body of a function is read for.
+#[derive(Clone, Copy)]
+pub(super) struct CalledFor<'a, 'p> {
+    /// The events the function is called for.
+    pub(super) events: &'a Events<'p>,
+    /// The names that the loops around the expression bind: a pass reads what
+    /// the one before gave them, and no field of the event.
+    pub(super) again: &'a HashSet<&'a str>,
+}
 
 /// Where a function is called.
 #[derive(Clone)]
@@ -55,6 +66,7 @@ impl<'p> Called<'p> {
 /// the operators of the streams, and by the functions these call. Those of a
 /// function called for the match of a join, and in the condition of no step.
 pub(super) fn for_events<'p>(
+    v: &Validator,
     program: &'p Program,
     shapes: &Shapes<'p>,
 ) -> BTreeMap<&'p str, Events<'p>> {
@@ -83,7 +95,7 @@ pub(super) fn for_events<'p>(
                 if all.all(|e| called_in(e).is_empty()) {
                     continue;
                 }
-                let reads = shapes.stream(name, source, ops);
+                let reads = shapes.stream(v, name, source, ops);
                 let of_the_source = reads.source.iter().map(|(e, reads)| (*e, reads, stmt.span));
                 let of_the_ops = ops.iter().zip(&reads.ops).enumerate();
                 let of_the_ops = of_the_ops.flat_map(|(i, (op, reads))| {
@@ -133,11 +145,10 @@ pub(super) fn for_events<'p>(
         .collect()
 }
 
-/// The names that a function binds: its parameters, and those its statements
-/// give a value.
-pub(super) fn bound<'p>(params: &'p [Param], body: &'p [Spanned<Stmt>]) -> Vec<&'p str> {
-    let mut names: Vec<&str> = params.iter().map(|param| param.name.as_str()).collect();
-    let mut todo: Vec<&'p [Spanned<Stmt>]> = vec![body];
+/// The names that the `body` of a loop gives a value.
+pub(super) fn bound(body: &[Spanned<Stmt>]) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::new();
+    let mut todo = vec![body];
     while let Some(statements) = todo.pop() {
         for statement in statements {
             match &statement.node {
