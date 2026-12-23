@@ -149,7 +149,8 @@ may never happen.
   window in a stream below it does: a time window waits for the matches the
   pattern holds back, such as the absences of a type that has not been read
   yet.
-- At the end of a bounded input (`varpulis simulate`), every window closes.
+- At the end of a bounded input (`varpulis simulate`), every time window
+  closes. A count window that has not filled gives nothing.
   Every absence, and every closure that ends its pattern under `.longest()`
   or `.subsets()`, completes as well where the latest time read of the types
   feeding the pattern, or of the events and results the pattern reads, has
@@ -373,7 +374,9 @@ stream Name = EventType
 
 **Behavior:**
 - Collects exactly N events
-- Emits when count is reached
+- Emits when count is reached. A window that has not filled when the input
+  ends gives nothing: with `.window(100)`, the last 40 of 240 events are in
+  no result
 - Resets to empty after emission
 - Takes its events one at a time, those that come to it at once too, such as
   the matches one event completes: each result is of the N events of one
@@ -440,6 +443,8 @@ stream Name = EventType
 - `<slide>`: Slide size in events, at most `<size>` (E013)
 
 **Behavior:**
+- Gives its first result when it has filled, then one every `<slide>` events.
+  The events after the last result are in none when the input ends.
 - Takes its events one at a time, as a count window does: each result is of
   the events of one window.
 - With no `.aggregate()` after it, each result passes on every event the
@@ -854,38 +859,15 @@ Count unique values of a field.
 
 ---
 
-## Incremental Aggregations
+## What a Slide Costs
 
-For high-throughput scenarios, Varpulis supports incremental aggregation where possible.
-
-### IncrementalSum
-
-O(1) updates for sum instead of O(n) recomputation.
-
-**Supported operations:**
-- `add(value)` - Add a value: O(1)
-- `remove(value)` - Remove a value: O(1)
-- `sum()` - Get current sum: O(1)
-- `count()` - Get current count: O(1)
-- `avg()` - Get current average: O(1)
-
-**Use case:** Sliding windows where events expire frequently.
-
-**Implementation:** `IncrementalSum` in the `varpulis-simd` crate
-
----
-
-### IncrementalMinMax
-
-Maintains min/max with incremental updates.
-
-**Supported operations:**
-- `add(value)` - Add a value: O(1) amortized
-- `remove(value)` - Remove a value: O(n) worst case
-- `min()` - Get current min: O(1) after sort
-- `max()` - Get current max: O(1) after sort
-
-**Implementation:** `IncrementalMinMax` in the `varpulis-simd` crate
+Each result of a sliding window is computed from every event the window
+holds: no aggregate carries a running total from one slide to the next. So
+each aggregate reads an event once for every window it is in, the size of the
+window divided by its slide: 12 times with `.window(1h, sliding: 5m)`, 3,600
+times with `.window(1h, sliding: 1s)`, 1,000 times with
+`.window(1000, sliding: 1)`, and once in a tumbling window. Take the widest
+slide that answers the question.
 
 ---
 

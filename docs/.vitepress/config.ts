@@ -35,7 +35,6 @@ export default defineConfig({
       {
         ...vplGrammar,
         name: 'vpl',
-        aliases: ['varpulis'],
       },
     ],
   },

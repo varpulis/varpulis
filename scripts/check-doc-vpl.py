@@ -18,6 +18,10 @@ That block then passes only if the check refuses it with those codes and no
 other; a block so marked that checks clean fails, and so does one refused for
 anything else. The comment is a claim the script verifies, not an exemption.
 
+VPL has one fence name, `vpl`. A block that declares a stream, a pattern or an
+event under another name, or under none, fails: nothing here would read it. So
+does any block under the name `varpulis`.
+
 This used to check only blocks that declared an event type, but a VPL program
 needs no `event` declaration to run, so most of the documented programs were
 never checked and 47 of them did not parse: postfix `A+`/`A*`, `AND(...)`,
@@ -42,27 +46,28 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # exemption behind.
 KNOWN_BROKEN: dict[str, str] = {}
 
+FENCE = re.compile(r"^```([^\n]*)\n(.*?)^```", re.S | re.M)
 DECLARATION = re.compile(r"^(stream|pattern|event)\s+\w+", re.M)
 REFUSES = re.compile(r"<!-- engine-refuses: (E\d+(?:, *E\d+)*) -->")
 CODE = re.compile(r"error\[(E\d+)\]")
 
 
 def blocks():
-    """Yield (source location, body, codes the page says are refused) for
-    every ```vpl block."""
+    """Yield (source location, fence name, body, codes the page says are
+    refused) for every fenced block."""
     files = sorted(ROOT.glob("docs/**/*.md")) + [ROOT / "README.md"]
     for md in files:
         if not md.exists() or "node_modules" in md.parts:
             continue
         text = md.read_text(encoding="utf-8", errors="replace")
-        for m in re.finditer(r"^```vpl\n(.*?)^```", text, re.S | re.M):
+        for m in FENCE.finditer(text):
             line = text[: m.start()].count("\n") + 1
             above = text[: m.start()].rstrip("\n").rsplit("\n", 1)[-1]
             marker = REFUSES.fullmatch(above.strip())
             refused = (
                 {c.strip() for c in marker.group(1).split(",")} if marker else set()
             )
-            yield f"{md.relative_to(ROOT)}:{line}", m.group(1), refused
+            yield f"{md.relative_to(ROOT)}:{line}", m.group(1), m.group(2), refused
 
 
 def is_program(body: str) -> bool:
@@ -83,9 +88,14 @@ def main() -> int:
     skipped = 0
     broke: list[tuple[str, str]] = []
     fixed: list[str] = []
+    misnamed: list[str] = []
 
     as_said = 0
-    for where, body, refused in blocks():
+    for where, name, body, refused in blocks():
+        if name != "vpl":
+            if name == "varpulis" or DECLARATION.search(body):
+                misnamed.append(where)
+            continue
         if not is_program(body):
             skipped += 1
             continue
@@ -126,6 +136,12 @@ def main() -> int:
           f"{len(KNOWN_BROKEN)} known-broken")
 
     status = 0
+    if misnamed:
+        status = 1
+        print("\nVPL under another fence than ```vpl, which nothing checks:\n",
+              file=sys.stderr)
+        for where in misnamed:
+            print(f"  {where}", file=sys.stderr)
     if broke:
         status = 1
         print("\nDocumented VPL programs that do not check:\n", file=sys.stderr)

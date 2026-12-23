@@ -162,7 +162,7 @@ says none is an error.
 Each stream names the connector it reads or writes, so one program can read
 from one broker and write to another:
 
-```varpulis
+```vpl
 connector Sensors = mqtt (
     host: "localhost",
     port: 1883

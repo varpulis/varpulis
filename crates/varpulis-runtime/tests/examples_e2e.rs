@@ -104,6 +104,11 @@ const EXAMPLE_CASES: &[(&str, &str, usize)] = &[
         138,
     ),
     (
+        "examples/iot/heartbeat_monitor.vpl",
+        "examples/iot/heartbeat_monitor.evt",
+        4,
+    ),
+    (
         "examples/vpl-by-example/19_join.vpl",
         "examples/vpl-by-example/19_join.evt",
         4,
@@ -622,6 +627,28 @@ fn the_building_demo_scores_each_zone_and_raises_its_alerts() {
     assert_eq!(alerts, texts);
     let kinds = shown(&out, &["AllAlerts"], &["alert_type"]);
     assert_eq!(kinds.len(), texts.len(), "{kinds:?}");
+}
+
+/// A silence is an absence: the gateway that stops beating raises its alarm
+/// ten minutes after its last heartbeat, the one that beats on raises none.
+#[test]
+fn the_heartbeat_example_raises_the_gateway_that_fell_silent() {
+    let out = run_example(
+        "examples/iot/heartbeat_monitor.vpl",
+        "examples/iot/heartbeat_monitor.evt",
+    );
+    assert_eq!(
+        shown(
+            &out,
+            &["MissingHeartbeats", "LowBatteryAlarms"],
+            &["device_id", "type"]
+        ),
+        [
+            "MissingHeartbeats device_id=\"gw-1\" type=\"device_offline\"",
+            "LowBatteryAlarms device_id=\"gw-2\" type=\"low_battery\"",
+        ]
+    );
+    assert_eq!(out[0].timestamp.timestamp(), 600);
 }
 
 /// The market example's indicators, which two joins gather, against their

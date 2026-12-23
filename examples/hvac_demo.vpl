@@ -23,7 +23,7 @@ connector KafkaAlerts = kafka (
 )
 
 connector BuildingAPI = http (
-    base_url: "http://building-management.local/api"
+    url: "http://building-management.local/api"
 )
 
 # =============================================================================
@@ -362,7 +362,7 @@ stream EnergyTempCorrelation = EnergyAnomaly as energy_spike
 # Compressor Short Cycling Detection
 # Detects rapid on-off cycles indicating compressor problems
 # Pattern: Running -> Off -> Running again within short time
-stream CompressorShortCycle = HVACStatus as start_run
+stream CompressorShortCycle = HVACStatus where mode != "off" as start_run
     -> HVACStatus where unit_id == start_run.unit_id and mode == "off" as stop
     -> HVACStatus where unit_id == start_run.unit_id and mode != "off" as restart
     .within(5m)
