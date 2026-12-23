@@ -18,7 +18,7 @@ use common::{
     EVENTS,
 };
 use serde_json::{json, Value};
-use varpulis_engine::Program;
+use varpulis_engine::{CompileOptions, Program, TimerClock};
 
 /// Operands of every kind, those at the ends of the integers among them.
 const OPERANDS: &[&str] = &[
@@ -1144,6 +1144,123 @@ fn a_quantile_keeps_its_fraction() {
         let says = "the quantile is a number from 0 to 1";
         check_refused(&program("", outside), "3:5", "E081", &[says]);
     }
+}
+
+/// Where a duration is read once, when the program loads, and the line that reads
+/// it.
+const DURATIONS: &[(&str, usize)] = &[
+    ("stream S = A\n    .window({})\n    .aggregate(n: count())\n    .emit(n: n)\n", 2),
+    ("stream S = A\n    .window(1m, sliding: {})\n    .aggregate(n: count())\n    .emit(n: n)\n", 2),
+    ("stream S = A\n    .window(session: {})\n    .aggregate(n: count())\n    .emit(n: n)\n", 2),
+    ("stream S = join(A, B).on(A.k == B.k)\n    .window(5s, lag: {})\n    .emit(a: A.v, b: B.v)\n", 2),
+    ("stream S = A as a\n    -> B as b\n    .within({})\n    .emit(a: a.v, b: b.v)\n", 3),
+    ("pattern P = A as a -> B as b within {}\nstream S = P\n    .emit(a: a.v, b: b.v)\n", 1),
+    (
+        "stream S = A\n    .watermark(out_of_order: {})\n    .window(10s)\n    \
+         .aggregate(n: count())\n    .emit(n: n)\n",
+        2,
+    ),
+    ("stream S = A\n    .allowed_lateness({})\n    .emit(v: v)\n", 2),
+    ("stream S = timer({})\n    .emit(n: 1)\n", 1),
+    ("stream S = timer(20s, initial_delay: {})\n    .emit(n: 1)\n", 1),
+];
+
+/// Two integers divide as integers where a duration or a count of events is read
+/// once too. A division that leaves a fraction out there is said, written in place
+/// or in the declaration of a constant, and what the hint says to write gives the
+/// duration, or the count, that has it.
+#[test]
+fn a_fraction_left_out_of_what_is_read_at_load_is_said() {
+    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
+    let said = |program: &str| {
+        let said = Program::check_with(program, &options);
+        said.unwrap_or_else(|e| panic!("{program}\n{e}")).join("\n")
+    };
+    // The `A` of 23 comes 13 seconds late, and the `B` of 28 comes 14.
+    let events = "A0 B12 A14 A26 A36 A23 A42 B28 A58".split(' ');
+    let given = |program: &str| -> Vec<Value> {
+        let mut loaded = Program::compile_with(program, &options).unwrap();
+        let mut out = Vec::new();
+        for (event_type, second) in events.clone().map(|event| event.split_at(1)) {
+            let json = format!(
+                r#"{{"@timestamp": "2026-12-22T10:00:{second:0>2}Z", "k": "a", "v": {second}}}"#
+            );
+            out.extend(loaded.feed_json(event_type, json.as_bytes()).unwrap());
+        }
+        out.extend(loaded.end_of_input().unwrap());
+        out.retain(|emit| emit.stream == "S");
+        out.iter().map(|emit| emit.to_json()).collect()
+    };
+    let counted = "stream S = A\n    .window({})\n    .aggregate(n: count())\n    .emit(n: n)\n";
+    let slides = counted.replace("{}", "4, sliding: {}");
+    let counts = [(counted, 2), (&*slides, 2)];
+    // What is declared, what is read, and what the division there is.
+    let durations = [
+        ("", "3 / 2 * 10s", "`3 / 2` is 1"),
+        ("const W = 3 / 2 * 10s\n", "W", "`3 / 2` is 1"),
+        ("const N = 3\n", "N / 2 * 10s", "`N / 2` is 1"),
+        ("const N = 3\nconst W = N / 2 * 10s\n", "W", "`N / 2` is 1"),
+        ("", "10s + 1 / 2 * 10s", "`1 / 2` is 0"),
+        ("", "9 / 2 / 3 * 10s", "`9 / 2 / 3` is 1"),
+    ];
+    let numbers = [
+        ("", "3 / 2 * 2", "`3 / 2` is 1"),
+        ("const W = 3 / 2 * 2\n", "W", "`3 / 2` is 1"),
+        ("const N = 3\n", "N / 2 * 2", "`N / 2` is 1"),
+    ];
+    // Nothing is left out of these.
+    let whole_durations = ["4 / 2 * 5s", "1m / 4", "10s * 3 / 2", "3 / 2.0 * 10s"];
+    let whole_numbers = ["6 / 2", "3 / 2.0 * 2"];
+    for (places, written, whole, is, has) in [
+        (
+            DURATIONS,
+            &durations[..],
+            &whole_durations[..],
+            "10s",
+            "15s",
+        ),
+        (&counts, &numbers[..], &whole_numbers[..], "2", "3"),
+    ] {
+        for (form, line) in places {
+            let [now, meant] = [is, has].map(|value| given(&form.replace("{}", value)));
+            assert_ne!(now, meant, "{form}");
+            for value in whole {
+                let program = form.replace("{}", value);
+                assert_eq!(said(&program), "", "{program}");
+            }
+            for (declared, read, says) in written {
+                let program = format!("{declared}{}", form.replace("{}", read));
+                let warned = said(&program);
+                let column = if *line == 1 { 1 } else { 5 };
+                let at = format!(
+                    "{}:{column}: warning[W063] `",
+                    declared.lines().count() + line
+                );
+                assert!(warned.starts_with(&at), "{at}\n{program}\n{warned}");
+                assert_eq!(warned.matches("warning[").count(), 1, "{program}\n{warned}");
+                let says = format!("{says}, since two integers divide as integers\n");
+                assert!(warned.contains(&says), "{says}\n{program}\n{warned}");
+                assert_eq!(given(&program), now, "{program}");
+
+                // The constant says what the division says in its place.
+                let (others, whole) = declared
+                    .split_once("const W = ")
+                    .map_or((*declared, *read), |(others, whole)| (others, whole.trim()));
+                let in_place = said(&format!("{others}{}", form.replace("{}", whole)));
+                let told = |warned: &str| warned.split_once(": ").unwrap().1.to_string();
+                assert_eq!(told(&warned), told(&in_place), "{program}");
+
+                let hint = warned.split("hint: write `").nth(1).unwrap();
+                let followed = program.replace(whole, hint.split('`').next().unwrap());
+                assert_eq!(said(&followed), "", "{followed}");
+                assert_eq!(given(&followed), meant, "{followed}");
+            }
+        }
+    }
+    // No window holds three events and a half.
+    let warned = said(&counted.replace("{}", "7 / 2"));
+    assert!(warned.contains("`7 / 2` is 3, "), "{warned}");
+    assert!(warned.contains("hint: write `3` or `4`"), "{warned}");
 }
 
 /// Of the names that a constant and a result have, the text of an `.alert()`

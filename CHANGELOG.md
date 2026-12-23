@@ -717,6 +717,9 @@ function, another declaration and the parameters of a connector. See
   program loads: `.window(3 / 2 * 2)` is a window of 2 events, `3 / 2 * 1h` is
   `1h`, and no duration goes below zero on the way. `percentile(x, 95 / 100)`,
   whose quantile would be 0, is refused (E081): write `95 / 100.0`.
+- `varpulis check` warns about such a division that leaves a fraction out of a
+  duration or of a count of events (W063): `.window(3 / 2 * 10s)` is a window of
+  10 seconds, and `3 / 2.0 * 10s` one of 15.
 - A constant that is computed, `let limit = to_int("5")`, or that reads a `var`,
   itself or a name that nothing declares, has no value to give. Where a stream,
   a pattern, a function, a connector or an operator reads it, it is refused at

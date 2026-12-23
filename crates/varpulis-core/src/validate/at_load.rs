@@ -69,7 +69,10 @@ fn refuse_unless_duration(
     span: Span,
 ) -> Option<u64> {
     let why = match args::duration_ns(expr) {
-        Ok(ns) => return Some(ns),
+        Ok(ns) => {
+            constants::warn_of_a_cut(v, expr, written, span);
+            return Some(ns);
+        }
         Err(NotADuration::Name(name)) if constants::is_read(v, &name, span) => return None,
         Err(why) => why,
     };
@@ -1325,6 +1328,10 @@ fn window(v: &mut Validator, w: &WindowArgs, on_join: bool, span: Span) {
     if let Some(size) = args::count(&w.duration) {
         // A count window (`100`, `5 * 2`); its size is checked with the
         // other E013s.
+        constants::warn_of_a_cut(v, &w.duration, ".window({})", span);
+        if let Some(slide) = &w.sliding {
+            constants::warn_of_a_cut(v, slide, ".window(N, sliding: {})", span);
+        }
         match w.sliding.as_ref().map(|slide| (slide, args::count(slide))) {
             Some((slide, Some(n))) if n > size && size > 0 => slides_past(v, w, slide, span),
             None | Some((_, Some(1..))) => {}

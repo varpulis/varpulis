@@ -65,9 +65,18 @@ fn fold_stmt(stmt: Stmt) -> Stmt {
             mut ops,
             op_spans,
         } => {
-            let of_the_ops = ops.iter_mut().flat_map(StreamOp::expressions_mut);
-            for expr in source.expressions_mut().into_iter().chain(of_the_ops) {
-                fold(expr);
+            let at_load = matches!(source, StreamSource::Timer(_));
+            let of_the_source = source.expressions_mut().into_iter();
+            of_the_source.for_each(folding(at_load));
+            for op in &mut ops {
+                let at_load = matches!(
+                    op,
+                    StreamOp::Window(_)
+                        | StreamOp::Within(_)
+                        | StreamOp::Watermark(_)
+                        | StreamOp::AllowedLateness(_)
+                );
+                op.expressions_mut().into_iter().for_each(folding(at_load));
             }
             Stmt::StreamDecl {
                 name,
@@ -84,7 +93,7 @@ fn fold_stmt(stmt: Stmt) -> Stmt {
             partition_by,
         } => {
             fold_pattern(&mut expr);
-            within.iter_mut().for_each(fold);
+            within.iter_mut().for_each(fold_at_load);
             Stmt::PatternDecl {
                 name,
                 expr,
@@ -139,6 +148,33 @@ fn fold_named_arg(arg: NamedArg) -> NamedArg {
 
 fn fold(expr: &mut Expr) {
     *expr = fold_expr(std::mem::replace(expr, Expr::Null));
+}
+
+fn folding(at_load: bool) -> fn(&mut Expr) {
+    if at_load {
+        fold_at_load
+    } else {
+        fold
+    }
+}
+
+/// Fold a duration or a count that is read once, when the program loads. A
+/// division that leaves a fraction out stays there as it is written: the checker
+/// says what it is.
+fn fold_at_load(expr: &mut Expr) {
+    let whole: &Expr = expr;
+    let is_cut = constant::cut_division(whole).map(|cut| std::ptr::eq(cut, whole));
+    match (is_cut, expr) {
+        (None, expr) => fold(expr),
+        (Some(is_cut), Expr::Binary { left, right, .. }) => {
+            for side in [left, right] {
+                if !is_cut || !matches!(**side, Expr::Binary { .. }) {
+                    fold_at_load(side);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Fold the conditions of a pattern's steps.

@@ -239,7 +239,9 @@ window's size, slide and session gap, `.watermark(out_of_order: ...)`,
 `initial_delay` of a `timer()`. Each is a duration literal, a constant that
 holds one, or arithmetic on them (`2 * W`, `1h / 4`), which goes as anywhere
 else: two integers divide as integers, `.window(3 / 2 * 2)` is a window of 2
-events, and no duration goes below zero on the way. A number with no unit
+events, and no duration goes below zero on the way. `varpulis check` warns about
+a division that leaves a fraction out there (W063), with what keeps it:
+`3 / 2 * 10s` is 10 seconds, and `3 / 2.0 * 10s` is 15. A number with no unit
 (`.within(5)`), a `var` and a field are refused (E061, E102 for a timer). A
 window's size may also be a whole number of events (`.window(100)`), and a
 count window slides by a count (`.window(100, sliding: 10)`). A join's window
