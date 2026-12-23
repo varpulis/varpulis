@@ -5,6 +5,7 @@
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound;
 
 use chrono::{DateTime, Utc};
 use varpulis_core::PartitionKey;
@@ -62,6 +63,11 @@ pub(crate) struct PartitionDeadlines {
     /// Each deadline with its partition, and the number of runs of that
     /// partition that hold it.
     held: BTreeMap<(DateTime<Utc>, PartitionKey), u32>,
+    /// How many runs hold one.
+    runs: usize,
+    /// How many of them hold one before a time, and that time
+    /// ([`Self::more_passed_than`]).
+    passed: (usize, Option<DateTime<Utc>>),
 }
 
 impl PartitionDeadlines {
@@ -69,6 +75,8 @@ impl PartitionDeadlines {
     pub(crate) fn hold(&mut self, run: &Run, key: &PartitionKey) {
         if let Some(deadline) = run.event_time_deadline {
             *self.held.entry((deadline, key.clone())).or_insert(0) += 1;
+            self.runs += 1;
+            self.passed.0 += usize::from(Some(deadline) < self.passed.1);
         }
     }
 
@@ -94,14 +102,15 @@ impl PartitionDeadlines {
     /// One run less holds `deadline`: the pair goes when no run holds it.
     fn let_go(&mut self, deadline: DateTime<Utc>, key: &PartitionKey) {
         let pair: &dyn DeadlinePair = &(deadline, key);
-        match self.held.remove_entry(pair) {
+        let Some((pair, held)) = self.held.remove_entry(pair) else {
+            debug_assert!(false, "a run released a deadline no run held");
+            return;
+        };
+        if held > 1 {
             // Another run of the partition holds it too.
-            Some((pair, held)) if held > 1 => {
-                self.held.insert(pair, held - 1);
-            }
-            Some(_) => {}
-            None => debug_assert!(false, "a run released a deadline no run held"),
+            self.held.insert(pair, held - 1);
         }
+        self.left(1, deadline);
     }
 
     /// The first deadline held.
@@ -113,10 +122,35 @@ impl PartitionDeadlines {
 
     /// The first deadline held at `at` or later.
     pub(crate) fn first_from(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        // No key comes before a null.
-        let first = (at, PartitionKey::of(&varpulis_core::Value::Null));
-        let ((deadline, _), _) = self.held.range(first..).next()?;
+        let ((deadline, _), _) = self.held.range(first_pair(at)..).next()?;
         Some(*deadline)
+    }
+
+    /// `runs` runs less hold `deadline`.
+    fn left(&mut self, runs: usize, deadline: DateTime<Utc>) {
+        self.runs -= runs;
+        if Some(deadline) < self.passed.1 {
+            self.passed.0 -= runs;
+        }
+    }
+
+    /// Whether more than `room` runs hold a deadline before `at`, a time that
+    /// does not go back from one call to the next: each deadline is counted
+    /// once.
+    #[inline]
+    pub(crate) fn more_passed_than(&mut self, room: usize, at: DateTime<Utc>) -> bool {
+        self.runs > room && self.passed(at) > room
+    }
+
+    fn passed(&mut self, at: DateTime<Utc>) -> usize {
+        let (runs, by) = &mut self.passed;
+        if *by < Some(at) {
+            let from = by.replace(at).map(first_pair);
+            let from = from.map_or(Bound::Unbounded, Bound::Included);
+            let since = self.held.range((from, Bound::Excluded(first_pair(at))));
+            *runs += since.map(|(_, held)| *held as usize).sum::<usize>();
+        }
+        *runs
     }
 
     /// Take out the first deadline held, when it is before `at`: with its
@@ -126,11 +160,12 @@ impl PartitionDeadlines {
         &mut self,
         at: DateTime<Utc>,
     ) -> Option<((DateTime<Utc>, PartitionKey), u32)> {
-        if self.first()? < at {
-            self.held.pop_first()
-        } else {
-            None
+        if self.first()? >= at {
+            return None;
         }
+        let ((deadline, key), held) = self.held.pop_first()?;
+        self.left(held as usize, deadline);
+        Some(((deadline, key), held))
     }
 
     /// How many pairs of a deadline and a partition are held.
@@ -156,7 +191,21 @@ impl PartitionDeadlines {
             counted.eq(held),
             "the deadlines counted are not those the runs hold"
         );
+        let (mut runs, mut passed) = (0, 0);
+        for ((deadline, _), held) in &self.held {
+            runs += *held as usize;
+            if Some(*deadline) < self.passed.1 {
+                passed += *held as usize;
+            }
+        }
+        assert_eq!((self.runs, self.passed.0), (runs, passed));
     }
+}
+
+/// The first pair there can be of the deadline `at`: no key comes before a
+/// null.
+fn first_pair(at: DateTime<Utc>) -> (DateTime<Utc>, PartitionKey) {
+    (at, PartitionKey::of(&varpulis_core::Value::Null))
 }
 
 /// The deadlines the listed runs of a pattern without partitions hold, in

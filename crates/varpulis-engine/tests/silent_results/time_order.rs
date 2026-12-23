@@ -31,7 +31,7 @@
 //! - "The result of an `.aggregate()` over a time window carries the
 //!   window's last instant, the latest time an event of it can carry";
 //!   "Each result of `.aggregate()` carries its key under the key field's
-//!   name"; "At the end of a bounded input, every window closes."
+//!   name"; "At the end of a bounded input, every time window closes."
 //! - Partitioned session windows: a key is forgotten "once the clock is more
 //!   than three gaps past the last event of the key's last session", and
 //!   "A key's session window, opened by the key's first event or by its

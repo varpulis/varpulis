@@ -90,6 +90,8 @@ pub struct Engine {
     /// The types the program names that hold a `float`: what comes in, and
     /// what the program makes, is held to them.
     pub(super) floats: Arc<Floats>,
+    /// The patterns the program writes for `regex_match`.
+    written: Arc<evaluator::regex::Written>,
     /// What each evaluation of the program's expressions may spend.
     pub(super) eval_budget: EvalBudget,
     /// What each input event may spend across the evaluations it causes.
@@ -249,6 +251,7 @@ impl Engine {
             variables: FxHashMap::default(),
             mutable_vars: FxHashSet::default(),
             floats: Arc::default(),
+            written: Arc::default(),
             eval_budget: EvalBudget::DEFAULT,
             event_budget: EvalBudget::EVENT_DEFAULT,
             source_bindings: Vec::new(),
@@ -561,8 +564,28 @@ impl Engine {
         self.streams.len() + 1
     }
 
+    /// Makes the evaluations of an entry point, while the guards live, run
+    /// under this engine's budget, with the types that hold a `float` and the
+    /// patterns of its program.
+    fn enter(
+        &self,
+    ) -> (
+        budget::Entered,
+        evaluator::EnteredTypes,
+        evaluator::regex::Entered,
+    ) {
+        (
+            budget::enter(self.eval_budget),
+            evaluator::enter_types(&self.floats),
+            evaluator::regex::enter(&self.written),
+        )
+    }
+
     fn load_program(&mut self, program: &Program) -> Result<(), error::EngineError> {
-        let _budget = budget::enter(self.eval_budget);
+        Arc::make_mut(&mut self.written)
+            .add(program)
+            .map_err(error::EngineError::Compilation)?;
+        let _running = self.enter();
         let _outside = budget::begin_input(None);
         // Streams that read each other in a circle would pass an event round
         // it for ever: refused, before anything is registered. With no
@@ -1633,8 +1656,7 @@ impl Engine {
     /// with an idle grace set, a quiet type's clock has moved on too. What is
     /// emitted is collected like the output of a batch.
     pub fn flush_watermark_sync(&mut self) -> Result<(), error::EngineError> {
-        let _budget = budget::enter(self.eval_budget);
-        let _floats = evaluator::enter_types(&self.floats);
+        let _running = self.enter();
         let _outside = budget::begin_input(None);
         if self.idle_grace.is_some() {
             self.advance_quiet_sources(std::time::Instant::now());
@@ -1688,8 +1710,7 @@ impl Engine {
     /// windows it closes may forget what they gave, and take an event fed
     /// after it that would have come late.
     pub fn flush_end_of_input_sync(&mut self) -> Result<(), error::EngineError> {
-        let _budget = budget::enter(self.eval_budget);
-        let _floats = evaluator::enter_types(&self.floats);
+        let _running = self.enter();
         let _outside = budget::begin_input(None);
         self.drain_end_of_input()
     }

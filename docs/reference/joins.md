@@ -124,7 +124,8 @@ other name when it has one, `Payment.amount`, and under its bare name,
 `amount`, from the first source that carries it. An object that has the name
 of a source is under the name of the source that carries it alone,
 `Order.Payment`. A `.select()`, or an `.emit()` that names fields, gives
-these fields and nothing else.
+these fields and nothing else. The topic of a `.to()` reads the match by these
+names too: `topic: "paid." + Payment.region`.
 
 A source may give matches itself: those of a sequence, or of another join.
 The match of the join holds them, and their steps and their sources are read

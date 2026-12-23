@@ -9,3 +9,18 @@ states nothing: marked engine-refuses E090. Its `.trend_aggregate()` is
   aggregation mode the post describes cannot be reached from VPL until
   then"), and no engine runs its `avg_trends`, `max_trends`, `sum_trends`
   and `count_events`, so no result follows for any input.
+
+example: stream SlowTransactionStep = TransactionOpen as open
+says: "you get an alert the instant a slow step occurs — no need to wait for the
+  transaction to close". Transaction t1 has two slow steps and a fast one, t2
+  a fast one.
+events:
+@0s TransactionOpen { tx_id: "t1" }
+@1s TransactionOpen { tx_id: "t2" }
+@10s ProcessingStep { tx_id: "t1", step_name: "load", duration: 6000.0 }
+=> SlowTransactionStep { event_type: "SlowStepAlert", tx_id: "t1", step_name: "load", duration: 6000.0 }
+@20s ProcessingStep { tx_id: "t1", step_name: "check", duration: 400.0 }
+@21s ProcessingStep { tx_id: "t2", step_name: "load", duration: 300.0 }
+@30s ProcessingStep { tx_id: "t1", step_name: "post", duration: 9000.0 }
+=> SlowTransactionStep { event_type: "SlowStepAlert", tx_id: "t1", step_name: "post", duration: 9000.0 }
+end

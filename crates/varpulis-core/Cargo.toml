@@ -70,12 +70,18 @@ inherent_associated_pub_const_missing = "allow"
 serde = { workspace = true }
 chrono = { workspace = true }
 serde_json = { workspace = true }
-regex = { workspace = true }
+regex-automata = { workspace = true }
+regex-syntax = { workspace = true }
 indexmap = { workspace = true }
 rustc-hash = { workspace = true }
 smallvec = "1.13"
 tracing = { workspace = true }
 miette = { workspace = true }
+# Named by `math.rs` alone. This version exactly: another may round a last
+# digit otherwise, and a program must print the same number in every build,
+# that of a host with its own lock file included. The table of
+# `tests/playground/digits.tsv` says what a new version moves.
+libm = "=0.2.16"
 
 [dev-dependencies]
 varpulis-parser = { path = "../varpulis-parser" }

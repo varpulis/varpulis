@@ -104,6 +104,11 @@ const EXAMPLE_CASES: &[(&str, &str, usize)] = &[
         138,
     ),
     (
+        "examples/iot/heartbeat_monitor.vpl",
+        "examples/iot/heartbeat_monitor.evt",
+        4,
+    ),
+    (
         "examples/vpl-by-example/19_join.vpl",
         "examples/vpl-by-example/19_join.evt",
         4,
@@ -624,6 +629,28 @@ fn the_building_demo_scores_each_zone_and_raises_its_alerts() {
     assert_eq!(kinds.len(), texts.len(), "{kinds:?}");
 }
 
+/// A silence is an absence: the gateway that stops beating raises its alarm
+/// ten minutes after its last heartbeat, the one that beats on raises none.
+#[test]
+fn the_heartbeat_example_raises_the_gateway_that_fell_silent() {
+    let out = run_example(
+        "examples/iot/heartbeat_monitor.vpl",
+        "examples/iot/heartbeat_monitor.evt",
+    );
+    assert_eq!(
+        shown(
+            &out,
+            &["MissingHeartbeats", "LowBatteryAlarms"],
+            &["device_id", "type"]
+        ),
+        [
+            "MissingHeartbeats device_id=\"gw-1\" type=\"device_offline\"",
+            "LowBatteryAlarms device_id=\"gw-2\" type=\"low_battery\"",
+        ]
+    );
+    assert_eq!(out[0].timestamp.timestamp(), 600);
+}
+
 /// The market example's indicators, which two joins gather, against their
 /// formulas worked out here from the closes alone, and its signals.
 #[test]
@@ -668,7 +695,7 @@ fn the_market_indicators_are_what_their_formulas_give() {
         let band = |at: usize| {
             let w = last(&closes, at, 20);
             let m = average(&w);
-            let squares = w.iter().map(|x| (x - m).powi(2)).sum::<f64>();
+            let squares = w.iter().map(|x| (x - m) * (x - m)).sum::<f64>();
             m + side * 2.0 * (squares / 19.0).sqrt()
         };
         from(20).map(band).collect::<Vec<f64>>()
@@ -679,8 +706,8 @@ fn the_market_indicators_are_what_their_formulas_give() {
     let changes: Vec<f64> = closes.windows(2).map(|w| w[1] - w[0]).collect();
     let rsi = (14..=changes.len()).map(|at| {
         let w = last(&changes, at, 14);
-        let gain = average(&w.iter().map(|x| x.max(0.0)).collect::<Vec<_>>());
-        let loss = average(&w.iter().map(|x| (-x).max(0.0)).collect::<Vec<_>>());
+        let gain = w.iter().filter(|x| **x > 0.0).sum::<f64>() / 14.0;
+        let loss = -w.iter().filter(|x| **x < 0.0).sum::<f64>() / 14.0;
         100.0 - 100.0 / (1.0 + gain / (loss + 0.0001))
     });
     near("RSI", "rsi", rsi.collect());

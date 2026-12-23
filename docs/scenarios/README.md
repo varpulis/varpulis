@@ -21,9 +21,9 @@ cargo test -p varpulis-runtime --test cxo_scenario_tests
 # Run a specific scenario
 cargo test -p varpulis-runtime --test cxo_scenario_tests cxo_fraud
 
-# Run with a live event file
-varpulis simulate tests/scenarios/cxo_fraud_detection.vpl \
-    --events tests/scenarios/cxo_fraud_detection.evt
+# Run one over its event file
+varpulis simulate -p tests/scenarios/cxo_fraud_detection.vpl \
+    -e tests/scenarios/cxo_fraud_detection.evt
 ```
 
 ## Benchmark Highlights

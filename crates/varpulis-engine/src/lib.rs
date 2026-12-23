@@ -243,8 +243,9 @@ pub struct Connector {
     /// Its parameters with their values, in the order written: a string, an
     /// integer, a float, a boolean or a duration as such, a list as a
     /// [`Value::Array`], a map as a [`Value::Map`]. A bare name the program
-    /// declares as a constant is that constant's value; any other
-    /// (`acks: all`) is its own text.
+    /// declares as a constant is that constant's value, and the path to an
+    /// entry of one (`BROKERS.eu`) that entry's, in a list and in a map too;
+    /// any other name (`acks: all`) is its own text.
     pub params: Vec<(String, Value)>,
 }
 

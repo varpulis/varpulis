@@ -2,11 +2,13 @@
 //!
 //! Implements the runtime support for the `->` (followed-by) operator.
 
+use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
 
-use crate::event::Event;
+use crate::event::{Event, SharedEvent};
 
 /// Type alias for sequence filter functions
 pub type SequenceFilter = Box<dyn Fn(&Event, &SequenceContext) -> bool + Send + Sync>;
@@ -39,47 +41,50 @@ impl std::fmt::Debug for SequenceStep {
 
 /// Context for evaluating sequence filters
 #[derive(Debug, Clone, Default)]
-pub struct SequenceContext {
-    /// Captured events by alias
-    pub captured: FxHashMap<String, Event>,
+pub struct SequenceContext<'a> {
+    /// Captured events by alias: a run lends its own to each condition it
+    /// is judged by.
+    pub captured: Cow<'a, FxHashMap<String, SharedEvent>>,
     /// Previous event in sequence (accessible as $)
     pub previous: Option<Event>,
     /// The aliases of the pattern whose step is judged: one under which no
     /// event is captured has no value, whatever the event at hand carries.
-    /// `None` outside a step's condition.
+    /// Empty outside a step's condition.
     #[doc(hidden)]
-    pub aliases: Option<std::sync::Arc<[String]>>,
+    pub aliases: &'a [String],
     /// The alias of the source of a stream with no `->`, `s` in `A as s`: it
     /// names the event at hand.
     #[doc(hidden)]
-    pub source: Option<std::sync::Arc<str>>,
+    pub source: Option<Arc<str>>,
     /// The context that has that alias, for what reads it as the program
     /// writes it: the body of a function called here, the text of an alert.
     /// An operator reads the event in its place from the load on, so that a
     /// name in it is one of the event's, that of the alias too.
     #[doc(hidden)]
-    pub as_written: Option<std::sync::Arc<Self>>,
+    pub as_written: Option<Arc<Self>>,
 }
 
 /// PERF: Static empty context for read-only operations (avoids allocation)
-pub static EMPTY_CONTEXT: std::sync::LazyLock<SequenceContext> =
+pub static EMPTY_CONTEXT: std::sync::LazyLock<SequenceContext<'static>> =
     std::sync::LazyLock::new(SequenceContext::new);
 
-impl SequenceContext {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
+impl SequenceContext<'static> {
     /// Returns a reference to a shared empty context for read-only operations.
     /// PERF: Avoids allocating a new HashMap for each operation that doesn't need captured events.
     #[inline]
     pub fn empty() -> &'static Self {
         &EMPTY_CONTEXT
     }
+}
+
+impl SequenceContext<'_> {
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     pub fn with_captured(mut self, alias: String, event: Event) -> Self {
         self.previous = Some(event.clone());
-        self.captured.insert(alias, event);
+        self.captured.to_mut().insert(alias, Arc::new(event));
         self
     }
 
@@ -87,16 +92,14 @@ impl SequenceContext {
         if alias == "$" {
             self.previous.as_ref()
         } else {
-            self.captured.get(alias)
+            self.captured.get(alias).map(AsRef::as_ref)
         }
     }
 
     /// Whether `name` is an alias of the pattern whose step is judged.
     #[inline]
     pub(crate) fn is_alias(&self, name: &str) -> bool {
-        self.aliases
-            .as_ref()
-            .is_some_and(|aliases| aliases.iter().any(|alias| alias == name))
+        self.aliases.iter().any(|alias| alias == name)
     }
 
     /// Whether `name` is the alias of the source, which names the event at
@@ -120,7 +123,7 @@ pub struct ActiveCorrelation {
     /// Current step index in the sequence
     pub current_step: usize,
     /// Context with captured events
-    pub context: SequenceContext,
+    pub context: SequenceContext<'static>,
     /// When this correlation was started
     pub started_at: Instant,
     /// Timeout for current step (if any)
@@ -237,7 +240,7 @@ impl SequenceTracker {
     }
 
     /// Process an incoming event, returns completed correlations
-    pub fn process(&mut self, event: &Event) -> Vec<SequenceContext> {
+    pub fn process(&mut self, event: &Event) -> Vec<SequenceContext<'static>> {
         let mut completed = Vec::new();
 
         // First, check if this event triggers any negation condition

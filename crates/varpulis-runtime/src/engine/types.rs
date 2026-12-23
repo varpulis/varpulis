@@ -534,7 +534,7 @@ pub struct StreamDefinition {
     pub step_aliases: Arc<[String]>,
     /// What its operators evaluate their expressions in
     /// (`at_load::context`). Set at load.
-    pub context: crate::sequence::SequenceContext,
+    pub context: crate::sequence::SequenceContext<'static>,
     /// SASE+ pattern matching engine (NFA-based, primary engine for sequences)
     pub sase_engine: Option<SaseEngine>,
     /// The streams that only filter among those its source, its steps and
@@ -988,13 +988,32 @@ impl PartitionedAggregatorState {
     /// as the first of these events holds it: `7` and `7.0` are one key. The
     /// results come by key, in the order of [`PartitionKey`].
     pub fn apply(&mut self, events: &[SharedEvent]) -> Vec<(Value, IndexMap<String, Value>)> {
+        self.by_key(events, Aggregator::apply_shared)
+    }
+
+    /// The keys of `events`, each with no aggregate: some of the window's
+    /// events are missing ([`Aggregator::without_value`]).
+    pub(super) fn without_value(
+        &mut self,
+        events: &[SharedEvent],
+    ) -> Vec<(Value, IndexMap<String, Value>)> {
+        self.by_key(events, |aggregator, _| aggregator.without_value())
+    }
+
+    /// What `give` gives of each key's events, as [`Self::apply`] groups
+    /// them.
+    fn by_key(
+        &mut self,
+        events: &[SharedEvent],
+        give: impl Fn(&Aggregator, &[SharedEvent]) -> IndexMap<String, Value>,
+    ) -> Vec<(Value, IndexMap<String, Value>)> {
         // The close of a partitioned window gives the events of one key:
         // nothing to group.
         let field = &self.partition_key;
         if let Some(first) = events.first().and_then(|e| e.read(field)) {
             let key = PartitionKey::of(&first);
             if events[1..].iter().all(|e| key.is_read_on(e, field)) {
-                let result = self.aggregator_template.apply_shared(events);
+                let result = give(&self.aggregator_template, events);
                 return vec![(first.into_owned(), result)];
             }
         }
@@ -1018,7 +1037,7 @@ impl PartitionedAggregatorState {
         partitions.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         partitions
             .into_iter()
-            .map(|(_, (key, events))| (key, self.aggregator_template.apply_shared(&events)))
+            .map(|(_, (key, events))| (key, give(&self.aggregator_template, &events)))
             .collect()
     }
 }

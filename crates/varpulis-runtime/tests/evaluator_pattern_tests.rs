@@ -29,7 +29,7 @@ fn empty_bindings() -> FxHashMap<String, Value> {
     FxHashMap::default()
 }
 
-fn empty_seq_ctx() -> SequenceContext {
+fn empty_seq_ctx() -> SequenceContext<'static> {
     SequenceContext::new()
 }
 

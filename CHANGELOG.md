@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): an evaluation pays for its regular expressions
+
+`regex_match` pays for its search in steps of the
+[evaluation's budget](docs/language/syntax.md#what-an-evaluation-may-spend):
+one for each byte it reads, and more for the work its pattern makes of it. Its
+answers are the same, and a search takes the same steps each time it runs. On
+a command line, most searches take fewer than 100, and one in a hundred more
+than 500, of the million steps that an evaluation has.
+
+A pattern that the program writes, as an argument, as a constant or in a list,
+is compiled once, and costs an evaluation its searches alone. One that comes
+from an event, or that the program builds, costs its compile too to each
+evaluation that takes it. A program changes this:
+
+- An evaluation that takes many patterns from an event, or builds them, may be
+  cut and count in `calls_cut`: write the patterns in the program, or give the
+  engine a larger budget (`CompileOptions::eval_budget`). Such a pattern takes
+  64 KiB at most, and its compiled form 128 KiB: `\w{6}` is within it,
+  `\w{10}` past it, and `[a-z0-9]{100}` far below. The browser build takes
+  somewhat larger ones.
+- A program whose patterns cost more than 2 147 483 648 steps to compile
+  together is refused (E052): more than a hundred times what the 228 patterns
+  of 2 398 detection rules cost. The compiled form of one takes 10 MiB at
+  most: `\w{500}` is within it.
+- E052 leaves alone the calls of a function that the program itself declares
+  under the name `regex_match`.
+
+A window or a session that gives its events brings 5 000 steps more for each:
+to the input event that closes or fills it, for the operators, the aggregate,
+the `.pattern()` and the streams that read them next, and to the matcher of
+the `.pattern()`, one evaluation that reads them all. Once an input event has
+nothing left, a field of an aggregate that would miss an event has no value,
+and counts in `values_left_out`: it is never the value of a part of its window.
+
+[ADR-009](docs/adr/009-evaluation-budget.md#a-regular-expression-pays-for-its-search)
+gives what each part of a search and of a compile costs, and the limits.
+
 ### Changed (breaking): what an event carries
 
 - The match of a sequence, or of a join, holds the events it is made of
@@ -84,6 +121,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   constructors beside it, `Event::from_fields_with_timestamp` for the three
   fields of a literal: the events a match is made of are beside them.
 
+### Changed (breaking): a topic reads what an `.emit()` reads
+
+- A name in the topic of a `.to()` reads what it reads in an `.emit()` written
+  in its place: `Order.region` on the match of a join, `a.host` on that of a
+  sequence, `Failed.reason` after a `merge()`, `meta.site` in an object that
+  the event holds, a field by the alias of the source. Strings and such names
+  are joined by `+`, `topic: "events-" + Order.region`
+  ([The topic of a `.to()`](docs/language/syntax.md#the-topic-of-a-to)).
+- `varpulis check` says of a name there what it says of it in an `.emit()`. A
+  name that stands for an event is no topic alone (E055): an alias, a type, a
+  source of a join, or the stream that is read. To send by the field of that
+  name, write `topic: region.region` where `region` is the alias, or declare
+  the field in its `event`. A program that declares a type declares each one it
+  reads.
+- A name joined to a string is refused at load (E061) where an operator before
+  gives a number under it, `.aggregate(n: count())`, as where its type is
+  declared one: name its text, `.emit(n_text: to_string(n))`.
+- An expression that computes something is no topic: `topic: upper(region)` is
+  refused at load (E061), with what to write.
+- A parameter of a `connector`, of a `.from()` or of a `.to()` takes the entry
+  of a constant that is a map, `url: BROKERS.eu`, in a list and joined by `+`
+  too: `brokers: [BROKERS.eu, BROKERS.us]`, `url: "nats://" + HOSTS.eu`. It
+  takes a map written there, `options: {"host": HOST}`.
+- `ConfigValue` of `varpulis-core` has the variant `Expr`, and `TopicPart` the
+  variant `Path`: a `match` on one takes an arm more.
+
 ### Changed (breaking): a field declared `float` holds a float
 
 An integer that comes where a program declares a `float` is a float from there
@@ -126,10 +189,9 @@ them: `Any`, or none, for one that holds no `float`.
 ### Changed (breaking): the browser build's class reads events as a host does
 
 `WasmEngine` runs a program as `varpulis simulate` and a host of
-`varpulis-engine` do: the same events give the same results, but for the last
-digits of a float, the sign of a zero, and calls that nest deep. The last
-digits may differ where `exp`, `log`, `log10`, `pow`, `**`, `sin`, `cos` or
-`tan` computes the float. Calls of functions nest
+`varpulis-engine` do: the same events give the same results, to the last digit
+of a float, but for calls that nest deep, and for a large pattern that an event
+carries. Calls of functions nest
 [64 deep in the browser](docs/language/syntax.md#functions) and 256 in the
 command: an expression that goes deeper has no value, and a program that
 computes one as it loads is refused. A page that uses the class changes this:
@@ -172,11 +234,34 @@ A user of `varpulis-runtime` changes this: a `match` on `TraceEntry` takes a
 `_` arm, and a node that `program_to_graph` gives has the names of a
 connector's parameters, and the value of the topic alone.
 
-### Changed: a float `sum` or `avg` is the same on every machine
+### Changed: a computation gives the same number on every machine
 
-A machine without AVX2 (an ARM server, the browser) adds the numbers of a
-`sum` or an `avg` in the order that one with AVX2 does. There, the last digits
-of a float `sum` or `avg` change; on a machine with AVX2, nothing does.
+The same program over the same events gives the same numbers on every machine
+and in the browser, to the last digit and to the sign of a zero
+([Math Functions](docs/language/builtins.md#math-functions-implemented)).
+
+- `exp`, `log`, `log10`, `sin`, `cos`, `tan`, `pow` and a `**` that gives a
+  float are computed by the engine itself, within one unit in the last place.
+  Their last digit may differ from the one an earlier version gives on the
+  same machine, and the last few of a float to a whole power, `rate ** 60`.
+  From now on they are the same everywhere. A saved output that holds such a
+  number, or a rule that compares one with `==`, may need the new digits.
+- `min` and `max`, of two values, of a list, of a window or of the events of a
+  step, put -0.0 below 0.0.
+- A machine without AVX2 (an ARM server, the browser) adds the numbers of a
+  `sum` or an `avg` in the order that one with AVX2 does. There, the last
+  digits of a float `sum` or `avg` change; on a machine with AVX2, nothing
+  does.
+- What an evaluation may take in memory is counted in the sizes of a 64-bit
+  machine everywhere: the browser cuts it where the command does, but for
+  `unique`, which may compare a few elements more there, and for a large
+  pattern of `regex_match` that an event carries, which it may take where the
+  command does not. `ema(x, n)` takes in the browser every period that it
+  takes in the command.
+- `varpulis-core` depends on the crate `libm` at version 0.2.16 exactly, so
+  that a host with a lock file of its own gets the same digits. Cargo builds
+  one 0.2 of a crate: a dependency that asks for a later one of `libm` does
+  not resolve beside it.
 
 ### Changed (breaking): a line of code is in a block above it, or is refused
 
@@ -1059,6 +1144,14 @@ at load, with the line, the construct as written and what is accepted.
 extends, wherever each is declared. A field or a partition key that only
 the parent declares is read without a warning (W034, W035).
 
+### Fixed: the heartbeat example raises a device that falls silent
+
+- `examples/iot/heartbeat_monitor.vpl` raises `device_offline` ten minutes after
+  the last heartbeat of a device that sends no other. It comes with the events
+  of two gateways.
+- In `examples/hvac_demo.vpl`, a short cycle of a compressor starts on a unit
+  that runs.
+
 ### Changed (breaking): results that change, in patterns
 
 What a program gave before, and what it gives now, as the docs say.
@@ -1286,18 +1379,19 @@ evaluations it causes.
   of a list or a map, a part `split` makes, a match `replace` replaces, a
   comparison `unique` makes) and each 256 bytes read, hashed, compared or
   copied, the pattern of a search included each time it is searched for.
-  Matching a regular expression is the one exception, priced by a later
-  change. Bytes: each value the evaluation builds pays what it allocates
-  before it is built: a string its bytes, a list its own allocation and 24
-  bytes a slot, a map its own allocation, its table and an entry per key, an
-  emitted event the size it takes once emitted, each allocation a list, a
-  map or a text grows into, the line `.print()` writes and the text `.log()`
-  writes, and the scratch space of `unique`, `sort` and the functions that
-  read a list's numbers. A value it reads and keeps is copied, and pays for
-  the copy. The defaults are 1 000 000 steps and 64 MiB per evaluation
+  `regex_match` pays for its search, and for compiling a pattern that the
+  program does not write. Bytes: each value the evaluation builds pays what it
+  allocates before it is built: a string its bytes, a list its own allocation
+  and 24 bytes a slot, a map its own allocation, its table and an entry per
+  key, an emitted event the size it takes once emitted, each allocation a
+  list, a map or a text grows into, the line `.print()` writes and the text
+  `.log()` writes, and the scratch space of `unique`, `sort` and the functions
+  that read a list's numbers. A value it reads and keeps is copied, and pays
+  for the copy. The defaults are 1 000 000 steps and 64 MiB per evaluation
   (`EvalBudget::DEFAULT`). Over the repository's tests, examples and
   documented programs, run on the inputs the tests use, the most one
-  evaluation took is 10 045 steps and about 470 KB.
+  evaluation took is 247 911 steps, for a pattern that an event brings, and
+  about 470 KB.
 - Each input event runs under a budget of its own across the evaluations it
   causes, in every stream, stage and run of a pattern it reaches: their
   steps come off its steps, and the events they emit, held until it is done,
@@ -1316,7 +1410,8 @@ evaluations it causes.
   and the matches a pattern's absences complete at one deadline; each
   session that a sweep of the wall clock finds expired is one too. The
   defaults are 128 000 000 steps and 256 MiB per input event
-  (`EvalBudget::EVENT_DEFAULT`). Over the repository's tests, examples and
+  (`EvalBudget::EVENT_DEFAULT`), and 5 000 steps more for each event that a
+  window gives while it is handled. Over the repository's tests, examples and
   documented programs, the most one input event took is 1 004 500 steps and
   237 140 bytes of emitted events and of the copies it held, their values
   included.
@@ -1621,6 +1716,16 @@ An operation has a value or none. An expression without a value makes a
 - Under processing time (`VARPULIS_SASE_TIME=processing`), deadlines
   follow the wall clock, which goes on while a program is stopped: a
   restore can give other matches there.
+
+### Changed (breaking): a step's condition reads the earlier events in place
+
+A condition that computes on an earlier event (`v > a.v + 1000`, a function,
+a method) reads it where the waiting run holds it: what it costs depends on
+the fields it reads, not on what else the event holds.
+
+A user of `varpulis-runtime` changes this: `SequenceContext` takes a
+lifetime, `SequenceContext<'static>` for one that holds its events itself,
+and its `captured` is a `Cow` of a map of `SharedEvent`.
 
 ### Changed (breaking): a restored program goes on as the one that never stopped
 
@@ -2014,7 +2119,12 @@ the snapshot. This holds for the snapshots this version writes.
   (10,000 for each key). There, the runs that wait past the latest time read
   make room for the new ones, half of them at a time, the earliest deadlines
   first, so no start is refused for them. With `partition by`, a pattern
-  keeps at most as many of those in all. A restored snapshot keeps them.
+  keeps at most as many of those in all. A restored snapshot keeps them, and
+  the first event after a restart ends those that are over by then.
+- The runs that wait past the latest time read do not count towards the 8
+  that put the index on, nor the 4 under which it goes off. Near those two
+  numbers, a budget that cuts an event's work can cut it at another
+  condition than it did.
 - A step fed through a count or session window whose events go on goes by the
   latest time among the events that reach it: nothing bounds how far behind
   their sources those are dated. A snapshot keeps that time
@@ -2026,6 +2136,9 @@ the snapshot. This holds for the snapshots this version writes.
 - `SaseEngine` alone (`varpulis-sase`) goes by its own clock here too. A host
   that knows the clock of each type calls `follow_step_clocks`, then gives
   them with each event (`process_shared_by`).
+- A `Run` (`varpulis-sase`) keeps no room for what its pattern does not use:
+  `and_state` is an `Option<Box<AndState>>` and `kleene_capture` an
+  `Option<Box<KleeneCapture>>`.
 
 ### Fixed: a snapshot of v0.11.0 restores the runs of its patterns
 
@@ -3500,9 +3613,9 @@ and of `Emit::to_payload` and `Emit::to_json`.
   Web and proxy logs name their fields that way (W3C extended format), and a
   rule over them could not be written before.
 - `regex_match(s, pattern)` / `s.regex_match(pattern)`, with Rust `regex`
-  syntax: linear time, no look-around or back-references, each pattern
-  compiled once per thread. `varpulis check` reports a literal pattern that
-  does not compile as **E052** instead of loading a rule that never fires.
+  syntax: linear time, no look-around or back-references, each pattern that
+  the program writes compiled once. `varpulis check` reports a literal pattern
+  that does not compile as **E052** instead of loading a rule that never fires.
 
 ### Removed — the platform (ADR-008)
 

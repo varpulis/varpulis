@@ -109,7 +109,7 @@ is of the event, and refused.
 
 ### Aggregation Example
 
-```varpulis
+```vpl
 stream Stats = Trades
     .partition_by(symbol)
     .window(5m)
@@ -197,8 +197,8 @@ Available as both functions and methods: `len(s)` or `s.len()`.
 | Function / Method | Description |
 |----------|-------------|
 | `len(s)` / `s.len()` | Number of characters (`len("hé")` is 2) |
-| `upper(s)` / `s.upper()` | Convert to uppercase |
-| `lower(s)` / `s.lower()` | Convert to lowercase |
+| `upper(s)` / `s.upper()` | Convert to uppercase; `uppercase(s)` is the same |
+| `lower(s)` / `s.lower()` | Convert to lowercase; `lowercase(s)` is the same |
 | `trim(s)` / `s.trim()` | Remove leading/trailing whitespace |
 | `contains(s, sub)` / `s.contains(sub)` | Substring check |
 | `starts_with(s, pre)` / `s.starts_with(pre)` | Prefix check |
@@ -217,6 +217,10 @@ Available as both functions and methods: `len(s)` or `s.len()`.
 | `len(arr)` / `arr.len()` | Element count |
 | `first(arr)` / `arr.first()` | First element |
 | `last(arr)` / `arr.last()` | Last element |
+| `get(arr, i)` / `arr.get(i)` | Element at index `i`, as `arr[i]` |
+| `set(arr, i, val)` / `arr.set(i, val)` | Copy with `val` at index `i`; no value for an index outside |
+| `push(arr, val)` / `arr.push(val)` | Copy with `val` added at the end |
+| `pop(arr)` / `arr.pop()` | Copy without the last element; no value for an empty list |
 | `sort(arr)` / `arr.sort()` | Sorted copy: strings in order, numbers by value |
 | `reverse(arr)` / `arr.reverse()` | Reversed copy |
 | `unique(arr)` / `arr.unique()` | Deduplicated copy |
@@ -254,6 +258,8 @@ and count it in `values_left_out`.
 |----------|-------------|
 | `keys(m)` / `m.keys()` | Array of keys |
 | `values(m)` / `m.values()` | Array of values |
+| `get(m, key)` / `m.get(key)` | Value of `key`; none when the map lacks it |
+| `set(m, key, val)` / `m.set(key, val)` | Copy with `key` set to `val` |
 | `len(m)` / `m.len()` | Number of entries |
 
 ### Math Functions (Implemented)
@@ -264,7 +270,8 @@ and count it in `values_left_out`.
 | `round(x)` / `floor(x)` / `ceil(x)` | To an integer: nearest, down, up |
 | `round(x, n)` | To `n` decimals, `n` from 0 to 15, as a float |
 | `sqrt(x)` / `pow(x, y)` | Power functions |
-| `log(x)` / `exp(x)` | Logarithm/exponential |
+| `log(x)` / `log10(x)` / `exp(x)` | Natural logarithm, base 10 logarithm, exponential |
+| `sin(x)` / `cos(x)` / `tan(x)` | Sine, cosine and tangent of an angle in radians |
 | `min(a, b)` / `max(a, b)` | Min/max of two values: an integer for two integers, a float otherwise |
 | `clamp(x, lo, hi)` | Clamp to range |
 
@@ -280,6 +287,14 @@ decimals as written nor the float exactly: `round(2.675, 2)` is 2.68, as
 `round(x, n)` has no value when the product is past the floats
 (`round(1.0e300, 15)`). `min` and `max` have no value when
 one side is a NaN, and `abs` none for the least integer.
+
+A program computes the same number on every machine, and in the browser, to
+the last digit. No float holds the exact result of most logarithms,
+exponentials, sines, cosines, tangents and powers: the engine computes them
+itself, within one unit in the last place, where a machine's own library
+would round the last digit its own way. `x ** 2` is `x * x`. `min` and `max`,
+of two values, of a list, of a window or of the events of a step, put -0.0
+below 0.0: `min(0.0, -0.0)` is -0.0, and `max(-0.0, 0.0)` is 0.0.
 
 ### Type Functions (Implemented)
 
@@ -310,9 +325,9 @@ the replay and the live run disagree.
 
 `regex_match(s, pattern)` searches `s` for `pattern` and is true on the first
 match; anchor with `^` and `$` to match the whole value. The syntax is Rust's
-[`regex`](https://docs.rs/regex/latest/regex/#syntax): matching takes linear
-time whatever the pattern and input, which is why look-around (`(?=`, `(?!`,
-`(?<=`, `(?<!`) and back-references (`\1`) are not available. Flags go inline:
+[`regex`](https://docs.rs/regex/latest/regex/#syntax): a search goes through
+the text once, forward, which is why look-around (`(?=`, `(?!`, `(?<=`,
+`(?<!`) and back-references (`\1`) are not available. Flags go inline:
 `(?i)` ignores case, `(?s)` lets `.` match a newline, `(?m)` makes `^` and `$`
 match at line breaks. Write the pattern in single quotes, so every backslash
 reaches the regex engine as written:
@@ -324,8 +339,48 @@ stream EncodedPowershell = SysmonProcessCreate
 ```
 
 A literal pattern the engine cannot compile is an error in `varpulis check`
-(**E052**), not a rule that loads and never fires. Each distinct pattern is
-compiled once per thread.
+(**E052**), not a rule that loads and never fires.
+
+A search is paid for by the [evaluation](syntax.md#what-an-evaluation-may-spend)
+that runs it, in steps: one for each byte it reads, and more for the work the
+pattern makes of it. On a command line, most searches take fewer than 100
+steps, and one in a hundred more than 500, of the million that an evaluation
+has. Over the events of a window it takes them at each event, and the window
+[brings 5 000 steps more for each](syntax.md#what-an-evaluation-may-spend).
+
+A pattern that the program writes costs an evaluation its searches alone, and
+they jump to where a match may start when each starts with a given text. It may
+be an argument, a constant, or an element of a list:
+
+```vpl
+const TOOLS = ['(?i)\\certutil\.exe', '(?i)\\bitsadmin\.exe', '\s-enc\s']
+
+stream Tools = SysmonProcessCreate
+    .where(TOOLS.filter(p => regex_match(CommandLine, p)).len() > 0)
+    .emit(host: Hostname, cmd: CommandLine)
+```
+
+A pattern that comes from an event, or that the program builds (`'^' + name`),
+costs its compile too to each evaluation that takes it: 4 096 steps, 256 for
+each byte of the pattern, and more for its classes and its repetitions. Its
+searches take more steps than those of a pattern that the program writes, some
+1 000 on a command line. An evaluation that takes too many such patterns, or a
+large one, is cut: write them in the program, or give the engine a larger
+budget. Under `(?i)`, a class that holds most characters is large, though it is
+short to write: `(?s:.)` costs little where `(?i)[\s\S]` is cut.
+
+The compiled form of a pattern takes 10 MiB at most. `\w` alone takes 17 KB of
+it, and `\w{100}` a hundred times as much: `[a-zA-Z0-9_]` is smaller. For a
+pattern that the program does not write the limit is 128 KiB, and 64 KiB for
+its text. The patterns of a program have a limit together too: when a
+`regex_match` takes its pattern from a value, every text of the program counts,
+since any may be that pattern.
+
+Past a limit, a pattern written as an argument or as a constant is an E052, as
+one that does not compile is, and so is a program past the limit of all
+together. An element of a list is not checked, nor any other pattern that a call
+takes from a value: past a limit, or when it does not compile, it has no value,
+and neither has a `.filter()` that reads it.
 
 ### Fields the event does not carry
 
@@ -383,7 +438,7 @@ A step with the alias `match` may take these names: its field `count` is
 
 ### Sequence Pattern Example
 
-```varpulis
+```vpl
 # Detect brute force: 3+ failed logins then success
 stream BruteForce = failed_login -> all failed_login as f -> successful_login as s .within(5m)
     .where(match_count >= 4)
@@ -497,16 +552,16 @@ that reads it drops the match and counts it in `filters_without_value`.
 
 ### Kleene Aggregate Example
 
-```varpulis
+```vpl
 # Detect large cumulative transfers
 stream LargeTransfers = login as l -> all transfer as t .within(10m)
     .where(sum(t.amount) > 5000)
     .emit(user: l.user_id, total: sum(t.amount), avg: avg(t.amount))
 
-# Detect location changes: compare first and last login cities
-stream LocationChange = login -> all login as f .within(1h)
-    .where(match_count >= 2)
-    .emit(user: f.user_id, from: first(f).city, to: last(f).city)
+# Detect location changes: compare the first and last login cities of a user
+stream LocationChange = login as l -> all login where user_id == l.user_id as f .within(1h)
+    .where(last(f).city != l.city)
+    .emit(user: l.user_id, from: l.city, to: last(f).city)
 
 # Detect distributed attacks from many distinct IPs
 stream DDoS = scan -> all scan as s .within(1m)
@@ -520,7 +575,7 @@ stream DDoS = scan -> all scan as s .within(1m)
 
 The `.not(EventType)` operator invalidates active pattern runs if the forbidden event arrives. Use it for "A then B, but NOT C in between" patterns.
 
-```varpulis
+```vpl
 # Order followed by shipment, but NOT if cancellation arrives
 stream OrderShipped = order as o -> shipment as s .within(24h)
     .not(cancellation)

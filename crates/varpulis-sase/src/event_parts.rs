@@ -31,7 +31,7 @@ use varpulis_core::Event;
 
 use crate::advance::{waits_at, Waiting};
 use crate::clock::Timestamp;
-use crate::kept::Late;
+use crate::kept::{Late, Left};
 use crate::nfa::{aliases_before, all_aliases, operand_names, Nfa, StateType};
 use crate::predicate::takes;
 use crate::run::Run;
@@ -255,11 +255,12 @@ impl EventParts {
 
     /// Read, once for `event`, the parts that read the event alone of each
     /// condition a run waits on: a run of `runs` the event visits (hidden
-    /// or not), one `index` files, or one of `late`, kept past its end. They
-    /// spend from the input event's budget before any run reads anything, in
-    /// the order of the sites, and count what they leave out once. The engine
-    /// calls it for each event when a run can wait on a site
-    /// ([`EventParts::waits`]).
+    /// or not), one `index` files, or one of `late`, kept past its end. Of
+    /// those `left` past their end in `runs` and `index`, a run waits when
+    /// the event finds it ([`Left`]). They spend from the input event's
+    /// budget before any run reads anything, in the order of the sites, and
+    /// count what they leave out once. The engine calls it for each event
+    /// when a run can wait on a site ([`EventParts::waits`]).
     #[allow(clippy::inline_always)] // an event with nothing to read costs no call
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
@@ -269,6 +270,7 @@ impl EventParts {
         runs: &[Run],
         index: Option<&RunIndex>,
         late: &[Late],
+        left: Option<&Left<'_>>,
         event: &Event,
         now: Timestamp,
         evaluator: Option<&dyn ExprEvaluator>,
@@ -284,7 +286,9 @@ impl EventParts {
             .position(|(known, _)| *known == *event.event_type);
         let waited = self.every_type + typed.map_or(0, |at| self.types[at].1);
         if waited > 0 {
-            self.read_sites(nfa, runs, index, late, event, now, evaluator, waited, typed);
+            self.read_sites(
+                nfa, runs, index, late, left, event, now, evaluator, waited, typed,
+            );
         }
     }
 
@@ -299,6 +303,7 @@ impl EventParts {
         runs: &[Run],
         index: Option<&RunIndex>,
         late: &[Late],
+        left: Option<&Left<'_>>,
         event: &Event,
         now: Timestamp,
         evaluator: Option<&dyn ExprEvaluator>,
@@ -342,7 +347,8 @@ impl EventParts {
                 }
             }
         };
-        for run in runs {
+        // The latest first: those left past their end are the earliest.
+        for run in runs.iter().rev() {
             if found.get() == waited {
                 break;
             }
@@ -350,13 +356,16 @@ impl EventParts {
             if run.invalidated || run.deadline.is_some_and(|deadline| now > deadline) {
                 continue;
             }
-            if run.pending_negations.is_empty()
+            let alike = run.pending_negations.is_empty()
                 && run.and_state.is_none()
-                && run.or_families.is_empty()
-            {
-                if walked[run.current_state] == generation {
-                    continue;
-                }
+                && run.or_families.is_empty();
+            if alike && walked[run.current_state] == generation {
+                continue;
+            }
+            if left.is_some_and(|left| left.misses(run)) {
+                continue;
+            }
+            if alike {
                 walked[run.current_state] = generation;
                 if let Some(at) = typed {
                     let known = plain[run.current_state * stride + at].get_or_insert_with(|| {
@@ -378,7 +387,8 @@ impl EventParts {
                 }
             });
         }
-        let filed = index.into_iter().flat_map(|index| index.filed_states(ty));
+        let filed = index.into_iter();
+        let filed = filed.flat_map(|index| index.filed_states(event, left));
         for state in filed.chain(late.iter().map(|late| late.state)) {
             if found.get() == waited {
                 break;

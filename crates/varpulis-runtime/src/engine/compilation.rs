@@ -787,7 +787,7 @@ impl Engine {
                                 let slide = match args.sliding.as_ref() {
                                     None => None,
                                     Some(varpulis_core::ast::Expr::Int(n)) if *n > 0 => {
-                                        Some(*n as usize)
+                                        Some(usize::try_from(*n).unwrap_or(usize::MAX))
                                     }
                                     Some(other) => {
                                         return Err(not_read(".window(N, sliding: ...)", other))
