@@ -226,6 +226,40 @@ stream SoonThenLate = Soon as s
     assert_eq!(given, ["SoonThenLate@8 v=5"]);
 }
 
+/// Of the events of one instant that two windows pass on, a stream reads first
+/// that of the window which closes first, whichever comes out first.
+#[test]
+fn of_one_instant_the_window_that_closes_first_gives_first() {
+    let program = "
+stream Slow = F
+    .window(60s)
+    .emit(v: v)
+
+stream Fast = G
+    .window(30s)
+    .emit(v: v)
+
+stream S = Slow as a -> Fast as b
+    .within(10m)
+    .emit(a: a.v, b: b.v)
+
+stream T = Fast as a -> Slow as b
+    .within(10m)
+    .emit(a: a.v, b: b.v)
+";
+    // The windows close at 65 and at 35. The F of 70 closes `Slow`, whose
+    // event of 5 waits for that of `Fast`.
+    let events = "
+        5 F v=1
+        5 G v=2
+        70 F v=3
+        70 G v=4";
+    assert_eq!(
+        given(program, events, &["S", "T"]),
+        ["T@5 a=2 b=1", "S@70 a=1 b=4", "T@70 a=4 b=3"]
+    );
+}
+
 /// What `program` gives for `events`, in one call.
 fn fed(program: &mut Program, events: &str) -> Vec<String> {
     let emits = program.feed_batch(read(events)).unwrap();
@@ -1211,6 +1245,49 @@ stream Hit = Burst as b
         let given = given(&beside_a_burst(&rule(step)), events, &["Hit"]);
         assert_eq!(given[0], expected, "{step}: {given:?}");
     }
+}
+
+/// Of two results that one event gives an absence, the one that waits to be
+/// read holds the streams below by what it can start.
+#[test]
+fn of_two_results_given_at_once_the_one_that_waits_holds_what_is_below() {
+    let program = "
+stream First = F
+    .window(1m)
+    .aggregate(v: count())
+    .emit(v: v)
+
+stream Cancel = G
+    .window(1m)
+    .aggregate(v: count())
+    .emit(v: v)
+
+stream Second = F
+    .window(1m)
+    .aggregate(v: count())
+    .emit(v: v)
+
+pattern Alone = (First where v > 100 as a or Second as a) -> NOT Cancel
+    within 3s
+
+stream N = Alone
+    .emit(v: a.v)
+
+stream S = N as n -> X as x
+    .within(10m)
+    .emit(n: n.v, x: x.v)
+";
+    // The three counts are dated 65-, and read in the order the program
+    // declares them. The F of 70 gives the first, which is refused, and the
+    // last, which waits for the count of G and can start a wait until 68-. So
+    // the X of 100 waits too.
+    let events = "
+        5 F
+        5 G
+        70 F
+        100 X v=7
+        200 G";
+    assert_eq!(given(program, events, &["S"]), ["S@100 n=1 x=7"]);
 }
 
 /// Two waits that one event ends, and what the first makes one stream

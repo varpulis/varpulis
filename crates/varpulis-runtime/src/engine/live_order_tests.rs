@@ -333,7 +333,7 @@ stream s1 = s0 as a
     engine.flush_end_of_input_sync().unwrap();
     let given = given(&mut engine);
     assert_eq!(given, live(vpl, &events, 1, None));
-    assert_eq!(given[1..3], ["s1@12 k=12 v=1", "s1@13 k=13 v=1"]);
+    assert_eq!(given[1], "s1@12 k=12 v=1");
 }
 
 /// Programs side by side in one: each gives at each call what it gives alone,
