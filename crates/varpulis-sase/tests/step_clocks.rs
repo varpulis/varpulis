@@ -1181,3 +1181,53 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
     ];
     assert_eq!(leave_none, none);
 }
+
+/// A run past its end that stays where it was waits for no event that would
+/// not find it among the kept runs: none stamped past that end too, and none
+/// once the run is over. Nothing of such an event is read, not even what its
+/// step reads of it alone.
+#[test]
+fn nothing_is_read_of_an_event_for_a_run_past_its_end_that_it_does_not_find() {
+    let b = |part| where_all("B", vec![is_ok(), part]);
+    let no_less = Predicate::CompareRef {
+        field: "v".into(),
+        op: CompareOp::Ge,
+        ref_alias: "a".into(),
+        ref_field: "v".into(),
+    };
+    // The run ends at 10 s. The last `B` of each has no `ok`: read, it counts.
+    let past_the_end = || vec![ev("B", 2, 2, secs(11))];
+    let over = || {
+        let refused = ev("B", 2, 1, secs(12)).with_field("ok", Value::Int(0));
+        vec![refused, ev("B", 3, 1, secs(9))]
+    };
+    for (case, second, events) in [
+        (
+            "past the end of a run before an `or`",
+            or(b(same("k", "a")), keyed("C", "c", "a")),
+            past_the_end(),
+        ),
+        ("over, found by an ordering", b(no_less), over()),
+        ("over, found by an equality", b(same("k", "a")), over()),
+    ] {
+        let (last, others) = events.split_last().unwrap();
+        let mut stayed = 0;
+        // A pattern ends its runs every eight events, by a count of its own.
+        for before in 0..8 {
+            let pattern = engine(vec![step("A"), second.clone()], WITHIN);
+            let mut host = Host::new(pattern.with_predicate_index(true), true);
+            for id in 0..before {
+                let _ = host.feed(&ev("B", id, 0, 0));
+            }
+            let _ = host.feed(&ev("A", 1, 1, 0));
+            for event in others {
+                assert!(host.feed(event).is_empty(), "{case}");
+            }
+            stayed += host.held();
+            assert!(host.feed(last).is_empty(), "{case}");
+            let read = host.engine.total_events_without_value;
+            assert_eq!(read, 0, "{case}, after {before} events");
+        }
+        assert!(stayed > 4, "{case}: {stayed}");
+    }
+}
