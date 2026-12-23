@@ -249,7 +249,8 @@ window that asks. The engine makes such walks outside an expression too:
   field and a literal, and the one that tells whether an event is of the group
   of a trend;
 - the key of a `.partition_by()` and of a join's `.on()`, which is hashed to be
-  found among the others;
+  found among the others, once: a list or a map of more than 256 elements keeps
+  its hash, which also gives its place where the keys come in order;
 - each value that `count_distinct` hashes, over a window or over a step;
 - the list of maps that a `.pattern()` is given: a step for each event and for
   each of its fields. It takes about the bytes of the events, which the window

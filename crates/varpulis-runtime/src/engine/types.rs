@@ -1035,9 +1035,10 @@ impl PartitionedAggregatorState {
         // The close of a partitioned window gives the events of one key:
         // nothing to group. A key that takes a walk is paid for below.
         let field = &self.partition_key;
-        if let Some(first) = events.first().and_then(|e| e.read(field)) {
+        let first = events.first().and_then(|e| e.read(field));
+        if let Some(first) = first.filter(|first| !first.is_walked()) {
             let key = PartitionKey::of(&first);
-            if !first.is_walked() && events[1..].iter().all(|e| key.is_read_on(e, field)) {
+            if events[1..].iter().all(|e| key.is_read_on(e, field)) {
                 let result = give(&self.aggregator_template, events);
                 return vec![(first.into_owned(), result)];
             }

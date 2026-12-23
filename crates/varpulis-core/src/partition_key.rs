@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use crate::arith::integral;
@@ -30,17 +31,53 @@ const TYPED: char = '\u{1}';
 ///
 /// Keys are ordered, so that windows closing together give their results in
 /// one order: by kind (null, bool, number, string, timestamp, duration,
-/// array, map), then by value, numbers by their value.
+/// array, map), then by value, numbers by their value. An array or a map of
+/// more than 256 elements comes after the shorter ones of its kind, and among
+/// its like in an order that is the same from one run to the next.
 #[derive(Debug, Clone)]
-pub struct PartitionKey(Value);
+pub struct PartitionKey(Held);
+
+/// The value of a key.
+#[derive(Debug, Clone)]
+enum Held {
+    /// Hashed and compared as it is, each time.
+    Plain(Value),
+    /// A list or a map of more than [`PLAIN`] elements, with its hash. A key
+    /// is filed, found, put in order and taken out many times: this one is
+    /// walked through to be made, and to be found equal to another.
+    Hashed(Box<Hashed>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Hashed {
+    hash: u64,
+    value: Value,
+}
+
+/// The most elements that a list or a map holds, those of its own lists and
+/// maps among them and a text counting one more for each 256 bytes, to be
+/// hashed and compared each time.
+const PLAIN: usize = 256;
 
 impl PartitionKey {
     /// The key `value` gives.
     pub fn of(value: &Value) -> Self {
         match value {
             Value::Float(f) => Self::from_value(Value::Float(*f)),
-            other => Self(other.clone()),
+            Value::Array(_) | Value::Map(_) => Self::of_many(value.clone()),
+            other => Self(Held::Plain(other.clone())),
         }
+    }
+
+    /// The key a list or a map gives.
+    fn of_many(value: Value) -> Self {
+        if takes_at_most(1 + PLAIN, &value).is_some() {
+            return Self(Held::Plain(value));
+        }
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        let hash = hasher.finish();
+        Self(Held::Hashed(Box::new(Hashed { hash, value })))
     }
 
     /// The key `event` has for `.partition_by(<field>)`: what an expression
@@ -56,10 +93,9 @@ impl PartitionKey {
         event.get(field).map(Self::of)
     }
 
-    /// [`Self::read`], the walks through the key paid for: `pays` takes what
-    /// they cost, or says that it cannot, and the event then has no key. They
-    /// hash it, and compare it with the keys it is filed among; it is asked
-    /// of a list, a map and a long text alone ([`Value::is_walked`]).
+    /// [`Self::read`], the walk through the key paid for: `pays` takes what
+    /// it costs, or says that it cannot, and the event then has no key. It is
+    /// asked of a list, a map and a long text alone ([`Value::is_walked`]).
     #[doc(hidden)]
     #[inline]
     pub fn read_paid(event: &Event, field: &str, pays: impl Fn(&Value) -> bool) -> Option<Self> {
@@ -68,11 +104,10 @@ impl PartitionKey {
         }
         let value = event.get(field)?;
         match value {
-            Value::Str(text) => {
-                (text.len() <= LONG_TEXT || pays(value)).then(|| Self(Value::Str(text.clone())))
-            }
-            Value::Int(n) => Some(Self(Value::Int(*n))),
-            Value::Array(_) | Value::Map(_) => pays(value).then(|| Self(value.clone())),
+            Value::Str(text) => (text.len() <= LONG_TEXT || pays(value))
+                .then(|| Self(Held::Plain(Value::Str(text.clone())))),
+            Value::Int(n) => Some(Self(Held::Plain(Value::Int(*n)))),
+            Value::Array(_) | Value::Map(_) => pays(value).then(|| Self::of_many(value.clone())),
             _ => Some(Self::of(value)),
         }
     }
@@ -80,8 +115,9 @@ impl PartitionKey {
     /// [`Self::of`], taking the value.
     pub fn from_value(value: Value) -> Self {
         match value {
-            Value::Float(f) => Self(integral(f).map_or(Value::Float(f), Value::Int)),
-            other => Self(other),
+            Value::Float(f) => Self(Held::Plain(integral(f).map_or(Value::Float(f), Value::Int))),
+            Value::Array(_) | Value::Map(_) => Self::of_many(value),
+            other => Self(Held::Plain(other)),
         }
     }
 
@@ -101,21 +137,41 @@ impl PartitionKey {
     #[inline]
     pub fn is_key_of(&self, value: &Value) -> bool {
         match (value, &self.0) {
-            (Value::Str(v), Value::Str(k)) => v == k,
-            (Value::Int(v), Value::Int(k)) => v == k,
+            (Value::Str(v), Held::Plain(Value::Str(k))) => v == k,
+            (Value::Int(v), Held::Plain(Value::Int(k))) => v == k,
             (Value::Float(f), _) => *self == Self::from_value(Value::Float(*f)),
-            (v, k) => v == k,
+            (v, _) => v == self.value(),
         }
     }
 
     /// The key's value: the event's, an integral float as the integer.
     pub const fn value(&self) -> &Value {
-        &self.0
+        match &self.0 {
+            Held::Plain(value) => value,
+            Held::Hashed(hashed) => &hashed.value,
+        }
+    }
+
+    /// The order of two keys, one of which at least keeps its hash.
+    #[cold]
+    fn compare_hashed(&self, other: &Self) -> Ordering {
+        let kinds = rank(self.value()).cmp(&rank(other.value()));
+        kinds.then_with(|| match (&self.0, &other.0) {
+            (Held::Hashed(a), Held::Hashed(b)) => {
+                let hashes = a.hash.cmp(&b.hash);
+                hashes.then_with(|| compare(&a.value, &b.value))
+            }
+            (Held::Plain(_), _) => Ordering::Less,
+            (Held::Hashed(_), _) => Ordering::Greater,
+        })
     }
 
     /// [`Self::value`], taken.
     pub fn into_value(self) -> Value {
-        self.0
+        match self.0 {
+            Held::Plain(value) => value,
+            Held::Hashed(hashed) => hashed.value,
+        }
     }
 
     /// The text a snapshot files the partition under: one per key, and
@@ -125,7 +181,7 @@ impl PartitionKey {
     /// `[7]` and `[7.0]`, which print alike, are two texts. A string that
     /// starts with the mark is written as such a key.
     pub fn snapshot_text(&self) -> String {
-        match &self.0 {
+        match self.value() {
             Value::Str(s) if !s.starts_with(TYPED) => s.to_string(),
             Value::Str(s) => format!("{TYPED}s{s}"),
             Value::Int(n) => format!("{TYPED}n{n}"),
@@ -149,30 +205,30 @@ impl PartitionKey {
     /// at a time, and no further than `max_depth + 1` levels.
     pub fn from_snapshot_text(text: &str, max_depth: usize) -> Result<Self, KeyTooDeep> {
         let Some(rest) = text.strip_prefix(TYPED) else {
-            return Ok(Self(Value::str(text)));
+            return Ok(Self::from_value(Value::str(text)));
         };
         let mut chars = rest.chars();
         let kind = chars.next();
         let body = chars.as_str();
         Ok(match kind {
-            Some('s') => Self(Value::str(body)),
+            Some('s') => Self::from_value(Value::str(body)),
             Some('n') => body
                 .parse::<i64>()
-                .map(|n| Self(Value::Int(n)))
+                .map(|n| Self::from_value(Value::Int(n)))
                 .or_else(|_| {
                     body.parse::<f64>()
                         .map(|f| Self::from_value(Value::Float(f)))
                 })
-                .unwrap_or_else(|_| Self(Value::str(text))),
-            Some('b') if body == "true" => Self(Value::Bool(true)),
-            Some('b') if body == "false" => Self(Value::Bool(false)),
-            Some('z') if body.is_empty() => Self(Value::Null),
+                .unwrap_or_else(|_| Self::from_value(Value::str(text))),
+            Some('b') if body == "true" => Self::from_value(Value::Bool(true)),
+            Some('b') if body == "false" => Self::from_value(Value::Bool(false)),
+            Some('z') if body.is_empty() => Self::from_value(Value::Null),
             Some('v') => match read_whole(body, max_depth) {
                 Ok((value, "")) => Self::from_value(value),
                 Err(Unread::TooDeep) => return Err(KeyTooDeep { max_depth }),
-                Ok(_) | Err(Unread::NotAValue) => Self(Value::str(text)),
+                Ok(_) | Err(Unread::NotAValue) => Self::from_value(Value::str(text)),
             },
-            _ => Self(Value::str(text)),
+            _ => Self::from_value(Value::str(text)),
         })
     }
 }
@@ -326,7 +382,7 @@ fn read_sized(text: &str) -> Option<(&str, &str)> {
 impl fmt::Display for PartitionKey {
     /// A string key is its text; any other key is its value as written.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.0 {
+        match self.value() {
             Value::Str(s) => f.write_str(s),
             other => write!(f, "{other}"),
         }
@@ -341,22 +397,25 @@ impl PartialEq for PartitionKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
-            (Value::Str(a), Value::Str(b)) => a == b,
-            (Value::Int(a), Value::Int(b)) => a == b,
-            (a, b) => a == b,
+            (Held::Plain(Value::Str(a)), Held::Plain(Value::Str(b))) => a == b,
+            (Held::Plain(Value::Int(a)), Held::Plain(Value::Int(b))) => a == b,
+            (Held::Plain(a), Held::Plain(b)) => a == b,
+            (Held::Hashed(a), Held::Hashed(b)) => a == b,
+            _ => false,
         }
     }
 }
 
 impl Eq for PartitionKey {}
 
-impl std::hash::Hash for PartitionKey {
+impl Hash for PartitionKey {
     #[inline]
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    fn hash<H: Hasher>(&self, state: &mut H) {
         match &self.0 {
-            Value::Str(s) => s.hash(state),
-            Value::Int(n) => n.hash(state),
-            other => other.hash(state),
+            Held::Plain(Value::Str(s)) => s.hash(state),
+            Held::Plain(Value::Int(n)) => n.hash(state),
+            Held::Plain(other) => other.hash(state),
+            Held::Hashed(hashed) => hashed.hash.hash(state),
         }
     }
 }
@@ -365,9 +424,10 @@ impl Ord for PartitionKey {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         match (&self.0, &other.0) {
-            (Value::Str(a), Value::Str(b)) => a.cmp(b),
-            (Value::Int(a), Value::Int(b)) => a.cmp(b),
-            (a, b) => compare(a, b),
+            (Held::Plain(Value::Str(a)), Held::Plain(Value::Str(b))) => a.cmp(b),
+            (Held::Plain(Value::Int(a)), Held::Plain(Value::Int(b))) => a.cmp(b),
+            (Held::Plain(a), Held::Plain(b)) => compare(a, b),
+            _ => self.compare_hashed(other),
         }
     }
 }
@@ -375,6 +435,21 @@ impl Ord for PartitionKey {
 impl PartialOrd for PartitionKey {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+/// What `most` leaves once `value` is walked through, an element at a time, a
+/// text and a name one more for each 256 bytes: `None` when that is not enough,
+/// the walk not finished.
+fn takes_at_most(most: usize, value: &Value) -> Option<usize> {
+    let left = most.checked_sub(1)?;
+    match value {
+        Value::Str(text) => left.checked_sub(text.len() / LONG_TEXT),
+        Value::Array(items) => items.iter().try_fold(left, takes_at_most),
+        Value::Map(map) => map.iter().try_fold(left, |left, (name, item)| {
+            takes_at_most(left.checked_sub(name.len() / LONG_TEXT)?, item)
+        }),
+        _ => Some(left),
     }
 }
 
@@ -526,7 +601,70 @@ mod tests {
             map(&[("a", Value::Int(7)), ("b", Value::Int(8))]),
             map(&[("b", Value::Int(8)), ("a", Value::Int(7))]),
             map(&[("a", Value::Float(7.0)), ("b", Value::Int(8))]),
+            // The longest that keep no hash, and some past them, alike but for
+            // their end, for a name, or for the order of their names.
+            long_list(PLAIN, 0),
+            long_list(PLAIN, 1),
+            long_list(PLAIN + 1, 0),
+            long_list(PLAIN + 1, 1),
+            Value::array(vec![Value::from("x".repeat(PLAIN * LONG_TEXT))]),
+            long_map(0..=PLAIN as i64),
+            long_map((0..=PLAIN as i64).rev()),
+            long_map(1..=1 + PLAIN as i64),
         ]
+    }
+
+    /// A list of `len` numbers, which ends with `last`.
+    fn long_list(len: usize, last: i64) -> Value {
+        let mut items = vec![Value::Int(7); len];
+        items[len - 1] = Value::Int(last);
+        Value::array(items)
+    }
+
+    /// A map with a number under each of these names.
+    fn long_map(names: impl Iterator<Item = i64>) -> Value {
+        Value::map(
+            names
+                .map(|n| (n.to_string().into(), Value::Int(n)))
+                .collect(),
+        )
+    }
+
+    /// A key takes the room of its value, and one of more than [`PLAIN`]
+    /// elements keeps its hash. It comes after the shorter ones of its kind.
+    #[test]
+    fn a_long_list_is_hashed_once() {
+        assert_eq!(size_of::<PartitionKey>(), size_of::<Value>());
+        let ordered = [
+            (Value::from(vec![7]), false),
+            (long_list(PLAIN, 0), false),
+            (Value::from(vec![7, 8]), false),
+            (Value::from(vec![9]), false),
+            (long_list(PLAIN + 1, 0), true),
+            (map(&[("a", Value::Int(7))]), false),
+            (long_map(0..PLAIN as i64), false),
+            (long_map(0..=PLAIN as i64), true),
+        ];
+        for (value, long) in &ordered {
+            let key = PartitionKey::of(value);
+            assert_eq!(matches!(key.0, Held::Hashed(_)), *long, "{value:?}");
+            assert_eq!(key, PartitionKey::from_value(value.clone()));
+            assert_eq!(key.value(), value);
+        }
+        // Counted through the lists and the maps in it, and by its texts.
+        let nested = |len| Value::array(vec![Value::from("x"), long_list(len, 0)]);
+        let text = |len| Value::array(vec![Value::from("x".repeat(len * LONG_TEXT))]);
+        for (value, long) in [
+            (nested(PLAIN - 2), false),
+            (nested(PLAIN - 1), true),
+            (text(PLAIN - 1), false),
+            (text(PLAIN), true),
+            (Value::from("x".repeat(2 * PLAIN * LONG_TEXT)), false),
+        ] {
+            assert_eq!(matches!(PartitionKey::of(&value).0, Held::Hashed(_)), long);
+        }
+        let keys: Vec<_> = ordered.iter().map(|(v, _)| PartitionKey::of(v)).collect();
+        assert!(keys.windows(2).all(|w| w[0] < w[1]));
     }
 
     /// An int past 2^53 and a float: `==` rounds the int, a key does not.

@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   have one copy of the same status or of the same host. It is the decoder of a
   `Program`, in `feed_json` and `read_json`: `event_from_json` reads each payload
   with one of its own, and shares nothing between two events.
+- A list or a map of more than 256 elements that is the key of a
+  `.partition_by()` or of a join is hashed once. Where windows end together
+  their results come by key, and those of such keys after those of shorter
+  lists and maps, in an order that is the same at each run and is not that of
+  their elements.
 - `Value::Str` holds an `Arc<str>`, `Value::Array` an `Arc<Vec<Value>>` and
   `Value::Map` an `Arc` of its map. A host builds them with `Value::str`,
   `Value::array` and `Value::map`, and `Value::from` takes an `Arc<str>` as it
