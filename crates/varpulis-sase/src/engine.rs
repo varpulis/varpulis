@@ -2093,7 +2093,11 @@ impl SaseEngine {
         };
         let over = |run: &Run| steps.is_over(run, clocks);
         if self.kept.is_due() {
-            self.kept.sort_out(over);
+            if steps.any_over(clocks) {
+                self.kept.sort_out(over);
+            } else {
+                self.kept.sorted_out();
+            }
         }
         if self.partition_by.is_some() && self.kept.len() > self.max_runs {
             self.kept.make_room(over, too_little(self.max_runs));
