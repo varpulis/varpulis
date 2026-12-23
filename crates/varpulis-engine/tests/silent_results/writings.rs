@@ -643,9 +643,9 @@ fn a_stream_that_passes_an_event_on_does_it_once() {
     }
 }
 
-/// What `program` gives for each of `fed`, by the `i` of what `S` emits, then
-/// at the end of the input; restored from its own snapshot into a program
-/// compiled afresh before each call when `restarts`.
+/// What the program `vpl` gives for each of `fed`, by the `h` of what `S`
+/// emits, then at the end of the input; restored from its own snapshot into a
+/// program compiled afresh before each call when `restarts`.
 fn taken(vpl: &str, fed: Fed<'_>, restarts: bool) -> Vec<Vec<Value>> {
     let compile = || Program::compile(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
     let mut program = compile();
@@ -748,9 +748,8 @@ fn an_event_too_late_for_its_filter_breaks_no_contiguity() {
     }
 }
 
-/// What the streams of one type do more than filter costs nothing here: an
-/// event too late for a stream costs each rule that reads through it the same,
-/// however many they are.
+/// An event too late for a stream costs each rule that reads through it the
+/// same, however many they are.
 #[test]
 fn a_late_event_costs_what_the_rules_that_read_it_cost() {
     let program = |rules: usize| {
@@ -767,17 +766,17 @@ fn a_late_event_costs_what_the_rules_that_read_it_cost() {
         program.feed_json("B", first.as_bytes()).unwrap();
         (rules, RefCell::new(program))
     };
-    let programs = [program(100), program(400)];
+    let programs = [program(250), program(1000)];
     let late = json!({"ts": T0, "i": 1, "v": 5}).to_string();
-    crate::common::assert_linear("rules on one stream, late events", 100, 5, |rules| {
+    crate::common::assert_linear("rules on one stream, late events", 250, 5, |rules| {
         let mut of = programs.iter().filter(|(n, _)| *n == rules);
         let mut program = of.next().unwrap().1.borrow_mut();
-        for _ in 0..100 {
+        for _ in 0..20 {
             assert!(program.feed_json("B", late.as_bytes()).unwrap().is_empty());
         }
     });
     for (_, program) in programs {
-        assert_eq!(program.into_inner().losses().late_events, 500);
+        assert_eq!(program.into_inner().losses().late_events, 100);
     }
 }
 

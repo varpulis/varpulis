@@ -585,15 +585,16 @@ functions included. A step that names a stream which only filters
 (`stream Failed = Auth.where(status in ["failed", "locked"])`, then
 `Failed as f -> ...`) takes the events of its source that the stream lets
 through ([Steps That Name
-Streams](../guides/sase-patterns.md#steps-that-name-streams)), and leaves to it
-the count of those it cannot judge. The steps that name the stream, however
-many they are, read its conditions once for an event, beside the stream: one
-that goes past what the input event has left
-([What an evaluation may spend](#what-an-evaluation-may-spend)) counts in
-`calls_cut` for them too. The `.watermark()` of such a stream holds that
-type back in the clock of the stream that has the step, the deadlines of its
-pattern included. Those of a filter and of the filter it reads add up; where
-several steps read one type so, the longest of them holds it.
+Streams](../guides/sase-patterns.md#steps-that-name-streams)), and leaves to
+it the count of those it cannot judge. The steps that name the stream,
+however many they are, share one reading of its conditions for an event,
+beside the stream's own. Either one counts in `calls_cut` when it goes past
+what the input event has left ([What an evaluation may
+spend](#what-an-evaluation-may-spend)). The `.watermark()` of such a stream
+holds that type back in the clock of the stream that has the step, the
+deadlines of its pattern included. Those of a filter and of the filter it
+reads add up; where several steps read one type so, the longest of them
+holds it.
 
 A closure reads its first event once (`all B where v > x.v as x`, before
 the closure gives `x` a value). When the event the step before took

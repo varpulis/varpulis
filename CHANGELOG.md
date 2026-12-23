@@ -51,9 +51,9 @@ steps that name it, and a stream with such steps may have an
 `.log()`, `.alert()` or `.to()`, and an `event Big` that declares a `float` which
 `event Payment` does not, `Big` gives results of its own, which hold it, and the
 step takes those. `Engine::add_filter` is refused on a stream that a step reads
-its events through. The steps that name a stream read its conditions once for an
-event, beside the stream: past what the input event has left, that counts in
-`calls_cut` too.
+its events through. The steps that name a stream share one reading of its
+conditions for an event, beside the stream's own: past what the input event has
+left, it counts in `calls_cut` too.
 
 An evaluator of `varpulis-sase` answers for the stream:
 `ExprEvaluator::lets_through`, with `Predicate::LetThrough`, takes the place of
