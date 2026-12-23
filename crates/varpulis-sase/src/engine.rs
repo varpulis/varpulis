@@ -1585,11 +1585,13 @@ impl SaseEngine {
         self.steps.as_ref().map_or(&[], Steps::types)
     }
 
-    /// Whether a run that waits for a step can come to wait for time, as in
-    /// `A -> B -> NOT C`: with a deadline the clocks have passed, when the
-    /// step's event comes behind them ([`Self::follow_step_clocks`]).
-    pub fn waits_after_a_step(&self) -> bool {
-        self.steps.as_ref().is_some_and(|steps| steps.has_waits)
+    /// Whether an event behind the clocks can leave, among the runs the host's
+    /// passes end, one whose deadline they have passed long ago
+    /// ([`Self::follow_step_clocks`]): in `A -> B -> NOT C`, a run that waited
+    /// for its `B` and waits for time now; in `A -> NOT B -> C`, one put back
+    /// for the event.
+    pub fn leaves_runs_due(&self) -> bool {
+        self.steps.as_ref().is_some_and(|steps| steps.on_time)
     }
 
     /// How many runs are open. The engine holds a few more: those that are
@@ -1995,9 +1997,9 @@ impl SaseEngine {
     }
 
     /// Open the runs kept past their end to an event: drop those that are
-    /// over once as many events have come as were left the last time, and,
-    /// under `partition by`, where each key has a run cap of its own, the
-    /// earlier half of them when they are more than one cap in all. Then put
+    /// over, every so many events ([`KeptRuns::is_due`]), and, under
+    /// `partition by`, where each key has a run cap of its own, the earlier
+    /// half of them when they are more than one cap in all. Then put
     /// back in the list those the event finds there, when it is stamped no
     /// later than the end of one: the runs that wait for more than one plain
     /// step ([`KeptRuns::take_unfiled`]). They leave it again where the clock

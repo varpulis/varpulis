@@ -130,8 +130,6 @@ pub(crate) struct Steps {
     next: Box<[Box<[Next]>]>,
     /// The states with a next step, each after those its steps lead to.
     order: Box<[usize]>,
-    /// Whether time completes runs of the pattern somewhere.
-    pub(crate) has_waits: bool,
     /// Whether a host ends the runs of the pattern as its clocks pass their
     /// deadlines ([`crate::SaseEngine::completes_on_time`]): one with an
     /// absence in the middle too, where time completes nothing.
@@ -157,13 +155,11 @@ impl Steps {
     /// absence that ends the pattern, say.
     pub(crate) fn new(nfa: &Nfa, closure_waits: bool) -> Option<Self> {
         let mut types: Vec<Arc<str>> = Vec::new();
-        let mut has_waits = false;
         let next: Box<[Box<[Next]>]> = nfa
             .states
             .iter()
             .map(|state| {
                 if is_wait(nfa, state, closure_waits) {
-                    has_waits = true;
                     return Box::default();
                 }
                 match state.state_type {
@@ -194,7 +190,6 @@ impl Steps {
             waited,
             next,
             order: order.into_boxed_slice(),
-            has_waits,
             on_time: nfa.has_negation() || (closure_waits && nfa.has_final_kleene()),
         })
     }

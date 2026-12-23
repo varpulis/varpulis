@@ -831,7 +831,7 @@ a login stamped 10:25 has been read by then.
   most as many over all the keys: past that, the earlier half of them goes.
 
 A run takes its events in the order they are read ([Sequence](#sequence)). So
-where one source lags behind another, four forms can still find other matches
+where one source lags behind another, five forms can still find other matches
 than the same events in time order:
 
 - An absence is judged as the events come. In `A -> NOT B -> C`, where the Cs
@@ -839,8 +839,12 @@ than the same events in time order:
   that C. In `A -> C -> NOT B`, it does not: the wait starts at the C.
 - A closure or a trend that has taken an event stamped after the step that
   follows it hides that step, which counts in `sequence_steps_out_of_order`.
-- An `and` takes the first partner read, though it may be stamped before the
-  run's own first event, and has no room for the next one.
+- A trend after a step rises from the last event of that step read before its
+  first point ([One run per trend](#one-run-per-trend)). Where the step's log is
+  ahead, that event can be stamped after the trend's first points, and hides
+  them.
+- An `and` that starts the pattern takes the first partner read, though it may be
+  stamped before the run's own first event, and has no room for the next one.
 - Under `.stnm()`, a pattern that starts with a closure holds one run at a time.
   An event of the closure read once the run it belongs to is over opens the
   next one, sooner than in time order.

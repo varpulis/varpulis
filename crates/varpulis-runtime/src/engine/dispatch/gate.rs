@@ -15,7 +15,9 @@
 //!
 //! - a wait it starts with a deadline they have passed: an event behind the
 //!   latest clock by more than the `within`, or one behind it by less that
-//!   finds a run at the step before the wait;
+//!   finds a run at the step before the wait. A pattern with an absence in
+//!   the middle has a pass too, which puts aside again the runs at a step
+//!   that the event was offered;
 //! - a window that a wait held back, once the event cancels the wait: the
 //!   clock of a wait stands still until each type that can cancel it has
 //!   been read, and the window's goes on without them. Once they are read,
@@ -109,9 +111,9 @@ pub(crate) struct GateShape {
     /// starts a wait the clocks have passed: the shortest `within` of the
     /// patterns that time completes matches of, or ends runs of, with how
     /// far behind the latest clock theirs stay (`WindowCloser::lag`); that
-    /// alone when the event can find a run at a step before the wait, whose
-    /// deadline the clocks can have passed long ago. `None` without such a
-    /// pattern.
+    /// alone when the event can find a run whose deadline the clocks can have
+    /// passed long ago ([`crate::sase::SaseEngine::leaves_runs_due`]). `None`
+    /// without such a pattern.
     starts: Option<Duration>,
     /// A wait goes by the clock of a type not read yet, which an idle grace
     /// moves.
@@ -418,7 +420,7 @@ impl Engine {
             let least = |a: Option<Duration>, b: Duration| Some(a.map_or(b, |a| a.min(b)));
             if let Some(within) = within {
                 let sase = stream.sase_engine.as_ref();
-                let after = if sase.is_some_and(crate::sase::SaseEngine::waits_after_a_step) {
+                let after = if sase.is_some_and(crate::sase::SaseEngine::leaves_runs_due) {
                     Duration::zero()
                 } else {
                     within

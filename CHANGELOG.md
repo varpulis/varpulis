@@ -1736,9 +1736,9 @@ the snapshot. This holds for the snapshots this version writes.
   the runs that wait for them, and a rule over several sources can give
   matches it did not give. An event stamped past a run's deadline never joins
   it. A run still takes its events in the order they are read: "Timeout
-  Handling", in the guide to sequences, lists the four forms where a lag can
-  change what it finds. A `.watermark()` is what covers events out of order
-  inside one type.
+  Handling", in the guide to sequences, lists the forms where a lag can change
+  what it finds. A `.watermark()` is what covers events out of order inside one
+  type.
 - A pattern whose next step is rare keeps its runs longer, up to its maximum
   (10,000 for each key). There, the runs that wait past the latest time read
   make room for the new ones, half of them at a time, the earliest deadlines

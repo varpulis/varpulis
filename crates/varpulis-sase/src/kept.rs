@@ -9,8 +9,8 @@
 //!
 //! What opens the store is an event stamped no later than the end of a run in
 //! it, the run cap, a checkpoint, and a count of the events the pattern reads:
-//! once as many have come as runs were left, those that are over are sorted
-//! out.
+//! once a quarter as many have come as runs were left, those that are over are
+//! sorted out.
 //!
 //! # What a late event finds
 //!
@@ -35,6 +35,10 @@ use super::run_index::{Equal, Lookup};
 
 /// The kept runs are not sorted out more often than every this many events.
 const FEW: usize = 8;
+
+/// How many kept runs an event pays the visit of, at most, for what is over
+/// to be sorted out.
+const VISITS: usize = 4;
 
 /// A store with more room than this gives it back when few runs are left.
 const ROOM: usize = 64;
@@ -329,8 +333,9 @@ impl KeptRuns {
         self.to = to;
     }
 
-    /// The runs left are sorted out again once as many events have come: a
-    /// walk over them costs each event the visit of one run.
+    /// The runs left are sorted out again once a quarter as many events have
+    /// come. So what the silence of a source leaves behind is soon gone when
+    /// it comes back.
     fn sorted_out(&mut self) {
         // After a burst: few runs are left in the room of many.
         if self.slots.len() > ROOM && self.len * 8 < self.slots.len() {
@@ -338,7 +343,7 @@ impl KeptRuns {
                 self.insert(run, key);
             }
         }
-        self.due = self.len.max(FEW);
+        self.due = (self.len / VISITS).max(FEW);
     }
 
     /// Drop the members of `families`, of each of which another member has
@@ -581,7 +586,7 @@ mod tests {
     /// The count to the next walk starts from the runs left, whichever way
     /// they were sorted out.
     #[test]
-    fn the_runs_are_sorted_out_once_as_many_events_have_come() {
+    fn the_runs_are_sorted_out_once_a_quarter_as_many_events_have_come() {
         let nfa = nfa();
         let mut kept = store(&nfa);
         let to_the_next = |kept: &mut KeptRuns| (1..=1_000).find(|_| kept.is_due()).unwrap();
@@ -590,10 +595,10 @@ mod tests {
         }
         assert_eq!(to_the_next(&mut kept), FEW);
         kept.sort_out(none);
-        assert_eq!(to_the_next(&mut kept), 100);
+        assert_eq!(to_the_next(&mut kept), 25);
         assert!(kept.make_room(none, 0));
         assert_eq!(kept.len(), 50);
-        assert_eq!(to_the_next(&mut kept), 50);
+        assert_eq!(to_the_next(&mut kept), 12);
         kept.sort_out(|run| end_of(run) < 99);
         assert_eq!(kept.len(), 1);
         assert_eq!(to_the_next(&mut kept), FEW);

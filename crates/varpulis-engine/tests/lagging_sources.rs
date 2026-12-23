@@ -340,6 +340,103 @@ fn each_form_of_a_rule_gives_the_same_whatever_its_later_logs_lag() {
     }
 }
 
+/// A run takes its events in the order they are read. So a lag changes what
+/// these forms find, as the guide to sequences lists them under "Timeout
+/// Handling": the second log is read behind the first.
+#[test]
+fn the_forms_where_a_lag_changes_what_is_found() {
+    let pattern = |steps: &str, emit: &str| {
+        format!("pattern P = {steps} within 60s\n\nstream Out = P\n    .emit({emit})\n")
+    };
+    let trend = pattern(
+        "A as a -> all B.increasing(n) as b -> C as c",
+        "a: a.n, b: count(b), c: c.n",
+    );
+    // The program, its events as they are read (the type, the second and the
+    // key), what they give, and what they give in time order.
+    let rows: [(String, &[(&str, i64, i64)], &[&str], &[&str]); 7] = [
+        (
+            pattern(
+                "A as a -> NOT B where k == a.k -> C where k == a.k as c",
+                "c: c.n",
+            ),
+            &[("A", 10, 1), ("B", 25, 1), ("C", 20, 1)],
+            &[],
+            &["Out c=20 @20"],
+        ),
+        (
+            pattern(
+                "A as a -> C where k == a.k as c -> NOT B where k == a.k",
+                "c: c.n",
+            ),
+            &[("A", 10, 1), ("B", 25, 1), ("C", 20, 1), ("B", 100, 1)],
+            &["Out c=20 @70"],
+            &[],
+        ),
+        (
+            pattern(
+                "A as a -> all B where k == a.k as b -> C where k == a.k as c",
+                "b: count(b), c: c.n",
+            ),
+            &[("A", 10, 1), ("B", 20, 1), ("B", 30, 1), ("C", 25, 1)],
+            &[],
+            &["Out b=1 c=25 @25"],
+        ),
+        (
+            trend.clone(),
+            &[("A", 10, 1), ("B", 20, 1), ("B", 30, 1), ("C", 25, 1)],
+            &[],
+            &["Out a=10 b=1 c=25 @25"],
+        ),
+        (
+            trend,
+            &[
+                ("A", 10, 1),
+                ("A", 30, 1),
+                ("B", 20, 1),
+                ("B", 25, 1),
+                ("B", 40, 1),
+                ("C", 50, 1),
+            ],
+            &["Out a=30 b=1 c=50 @50"],
+            &["Out a=10 b=3 c=50 @50"],
+        ),
+        (
+            pattern("A as a and B where k == a.k as b", "a: a.n, b: b.n"),
+            &[("A", 10, 1), ("B", 6, 1), ("B", 12, 1)],
+            &["Out a=10 b=6 @10"],
+            &["Out a=10 b=12 @12", "Out a=10 b=6 @10"],
+        ),
+        (
+            "stream Out = all A as a -> C as c
+    .within(10s)
+    .partition_by(k)
+    .stnm()
+    .emit(a: count(a), c: c.n)
+"
+            .to_string(),
+            &[
+                ("A", 0, 1),
+                ("C", 11, 2),
+                ("A", 8, 1),
+                ("A", 12, 1),
+                ("C", 20, 1),
+            ],
+            &[],
+            &["Out a=1 c=20 @20"],
+        ),
+    ];
+    for (program, read, as_read, in_time_order) in rows {
+        let vpl = format!("{THREE_LOGS}\n{program}");
+        let line = |(ty, at, k): &(&str, i64, i64)| format!("@{at}s {ty} {{ k: {k}, n: {at} }}\n");
+        let lines: Vec<String> = read.iter().map(line).collect();
+        let mut input = events(&lines.concat());
+        assert_eq!(found(&vpl, &input, "Out"), as_read, "as read\n{vpl}");
+        input.sort_by_key(|event| event.timestamp);
+        assert_eq!(found(&vpl, &input, "Out"), in_time_order, "in order\n{vpl}");
+    }
+}
+
 /// The clock of an absence does not end a run that still waits for the step
 /// before it: a payment read after acks stamped past the deadline starts the
 /// wait, which completes at once, wherever the filter of the acks is
