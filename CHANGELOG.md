@@ -1323,8 +1323,7 @@ evaluations it causes.
   causes, in every stream, stage and run of a pattern it reaches: their
   steps come off its steps, and the events they emit, held until it is done,
   off its bytes, each at its whole size, the values in its fields included.
-  So do the matches of patterns and joins, each at the size its fields give
-  it. So do the copies of events the engine makes and holds until it is done: an
+  So do the copies of events the engine makes and holds until it is done: an
   event a stream passes on under its own name, the output's copy of an event
   that something else still holds, the copy an `.enrich()` or a `.score()`
   adds its fields to, the copy of a late event a side output takes. Every
@@ -1346,13 +1345,12 @@ evaluations it causes.
   left, is cut, as one whose calls nest too deep is: it has no value, the
   `.where()` and the `.select()` drop their event, a text `.log()` writes is
   written as `null`, as are the value a `.print()` was writing and each
-  after it in its line, and it counts in `calls_cut`. A match or a copy past
-  the bytes its input event has left is not given: the event goes no further,
-  and it counts in `calls_cut` too. That counter counts the evaluations cut
-  for any reason (calls nested too deep, steps or bytes spent, a value nested
-  too deep, the input event's budget spent), and the matches and the copies
-  not given. The engine logs the reason, at most once every ten seconds per
-  thread.
+  after it in its line, and it counts in `calls_cut`. A copy past the bytes
+  its input event has left is not made: the event goes no further, and it
+  counts in `calls_cut` too. That counter counts the evaluations cut for any
+  reason (calls nested too deep, steps or bytes spent, a value nested too
+  deep, the input event's budget spent) and the copies not made. The engine
+  logs the reason, at most once every ten seconds per thread.
 - Lists and maps nest at most 64 levels (`MAX_VALUE_DEPTH`). An evaluation
   that would build one deeper is cut. A list or a map the evaluation built
   is walked when a new one takes it in, down to the depth left, a step for

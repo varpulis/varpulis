@@ -535,12 +535,9 @@ impl Program {
     /// evaluation an input event causes, in every stream it reaches, takes
     /// its steps from the input event's too, and each event they emit, held
     /// until the input event is done, its bytes, the values in its fields
-    /// included; so do each match of a pattern or of a join and each copy of
-    /// an event the engine makes. An evaluation starts with the lesser of its
-    /// own budget and what the input event has left; one that goes past what
-    /// the input event has left is cut, and counts in
-    /// [`LossCounters::calls_cut`], as does a match or a copy past its bytes,
-    /// which is not given.
+    /// included. An evaluation starts with the lesser of its own budget and
+    /// what the input event has left; one that goes past what the input
+    /// event has left is cut, and counts in [`LossCounters::calls_cut`].
     pub fn set_event_budget(&mut self, budget: EvalBudget) {
         self.engine.set_event_budget(budget);
     }

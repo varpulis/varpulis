@@ -2,8 +2,7 @@
 
 **Status:** Accepted
 **Date:** 2026-12-11
-**Amended:** 2026-12-12, a budget per input event; 2026-12-23, the matches of
-patterns and joins count in it
+**Amended:** 2026-12-12, a budget per input event
 **Authors:** Varpulis Team
 
 ## Context
@@ -126,10 +125,6 @@ both:
   for each element and entry of a list or a map among them. An `emit`
   statement emits only in a `.process()` call, which collects its event: a
   program that reaches one from elsewhere is refused when it loads (E019).
-  The match of a sequence, a closure, a named pattern or a join is held as
-  long, and comes off the input event's bytes at the whole size of the event
-  its fields make (`a_x`, `Order.x`), each field before it is made. The events
-  it is made of are held beside them, not copied, and take nothing more.
   Each copy of an event that the engine makes while it handles the
   input event, and holds until the input event is done, comes off its bytes
   too, at its whole size, before it is made: an event a stream passes on
@@ -148,10 +143,9 @@ event has left. One that goes past what the input event has left is cut,
 for the input event's budget, and emits nothing. An `.emit()` whose fields
 are literals and field names computes nothing; its event is held all the
 same, with the values it copies, before they are copied, and one past the
-bytes the input event has left is not emitted and counts as cut. A match or
-a copy past the bytes the input event has left is not given: the event goes
-no further, and counts as cut. The pattern and the join go on as after a
-match they give: its run is over, and the join holds the event it read.
+bytes the input event has left is not emitted and counts as cut. A copy
+past the bytes the input event has left is not made: the event goes no
+further, and counts as cut.
 
 An input event is an event given to the engine (each event of a batch, each
 event a `Program` is fed, each event a timer fires), or a result that time
@@ -316,9 +310,9 @@ fields, paid for the same way.
   its input.
 - The evaluations one input event causes take at most 128 million steps
   in all, by default, however many streams, stages and runs it reaches,
-  and the events they emit, with the matches of patterns and joins and the
-  copies of events the engine holds until the input event is done, take at
-  most 256 MiB, their values included.
+  and the events they emit, with the copies of events the engine holds
+  until the input event is done, take at most 256 MiB, their values
+  included.
 - One counter and one log line tell a host that an evaluation was cut and
   why.
 - Reading a name copies nothing: `len(xs)` and `xs[i]` in a loop over `xs`
@@ -337,10 +331,9 @@ fields, paid for the same way.
   streams in the order they read the event, the runs of a pattern in the
   order they were opened.
 - The input event's bytes count the events that an `emit` statement, an
-  `.emit()` or a `.select()` emits, the matches of patterns and joins, and
-  the copies of events the engine holds until the input event is done, each
-  with its values. The events an aggregate makes are not counted against
-  them.
+  `.emit()` or a `.select()` emits, with their values, and the copies of
+  events the engine holds until the input event is done. The events an
+  aggregate, a join or a sequence match makes are not counted against them.
 - A list or map nested past 64 levels cannot be built in VPL, although the
   parser accepts expressions nested up to 256 levels.
 - A loop that copies a growing list on each pass (`xs := push(xs, v)`)
@@ -363,8 +356,9 @@ fields, paid for the same way.
   are paid.
 - `crates/varpulis-engine/tests/eval_budget.rs`: the budget, the nesting
   limit and the refused top-level variable, on a 2 MB thread.
-- `crates/varpulis-engine/tests/event_budget.rs`: the input event's budget,
-  across chained stages, open runs, the matches of patterns and joins,
-  windows and deadlines that time passes at once, the copies of events, the
-  evaluations cut, and the events of a batch.
+- `crates/varpulis-engine/tests/event_budget.rs` and
+  `crates/varpulis-runtime/tests/event_budget_async.rs`: the input event's
+  budget, across chained stages, open runs, windows closed at once, the
+  copies of events, the evaluations cut, the points where an input event
+  waits, a handling dropped where it waits, and the events of a batch.
 - [Syntax: What an evaluation may spend](../language/syntax.md#what-an-evaluation-may-spend)

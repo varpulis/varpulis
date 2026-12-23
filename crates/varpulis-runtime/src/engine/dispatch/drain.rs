@@ -41,8 +41,8 @@ use super::super::pipeline;
 use super::super::trace::TraceEntry;
 use super::super::types::StreamProcessResult;
 use super::{
-    date_aggregates, output_routed, step_times, undate_aggregates, CloseAt, CloseTimes, Emitted,
-    Engine, StepTimes, WindowCloser, CLOSES_AT_ONCE,
+    by_deadline, date_aggregates, output_routed, step_times, undate_aggregates, CloseAt,
+    CloseTimes, Emitted, Engine, StepTimes, WindowCloser, CLOSES_AT_ONCE,
 };
 use crate::event::{Event, SharedEvent};
 use crate::window::WindowEnd;
@@ -417,20 +417,13 @@ impl Engine {
                 .streams
                 .get_mut(name)
                 .and_then(|stream| Self::collect_absences(stream, absences_at));
-            if let Some(completed) = collected {
+            if let Some((sequence_idx, matches)) = collected {
                 self.pass_closes += 1;
-                for matches in completed.by_deadline() {
+                for matches in by_deadline(matches) {
                     let input = inputs.add();
                     let _input = inputs.lend(input);
-                    let Some(stream) = self.streams.get_mut(name) else {
-                        break;
-                    };
-                    let matches = completed.events(stream, matches);
-                    if matches.is_empty() {
-                        continue;
-                    }
                     let skip = pipeline::SkipFlags::none();
-                    let run = (matches, completed.op + 1, skip, None);
+                    let run = (matches, sequence_idx + 1, skip, None);
                     self.drain_closed(name, run, input, drain)?;
                 }
             }

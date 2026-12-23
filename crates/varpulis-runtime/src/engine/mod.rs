@@ -14,8 +14,6 @@ pub mod evaluator;
 mod given_names_tests;
 pub mod graph;
 #[cfg(test)]
-mod held_match_tests;
-#[cfg(test)]
 mod idle_writings_tests;
 mod output;
 mod pattern_analyzer;
@@ -1108,9 +1106,8 @@ impl Engine {
 
     /// What each input event may spend across the evaluations it causes, in
     /// every stream and every run of a pattern it reaches: their steps, and
-    /// the bytes of the events made and held until it is done, the values in
-    /// their fields included: those the evaluations emit, the matches of
-    /// patterns and joins, the copies the engine makes.
+    /// the bytes of the events they emit, the values in their fields
+    /// included, held until it is done.
     /// [`EvalBudget::EVENT_DEFAULT`] unless [`Self::set_event_budget`]
     /// changed it.
     pub const fn event_budget(&self) -> EvalBudget {
@@ -1120,8 +1117,7 @@ impl Engine {
     /// Set what each input event may spend, from the next one on. An
     /// evaluation starts with the lesser of its own budget and what its
     /// input event has left; one that goes past what the input event has
-    /// left is cut, and counts in [`LossCounters::calls_cut`], as does a
-    /// match or a copy past its bytes, which is not given. Each event
+    /// left is cut, and counts in [`LossCounters::calls_cut`]. Each event
     /// given to the engine is an input event, as is each result time gives:
     /// a time window or a session it closes, the matches a pattern's
     /// absences complete at one deadline.

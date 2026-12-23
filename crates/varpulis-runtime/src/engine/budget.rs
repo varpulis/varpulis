@@ -49,12 +49,10 @@
 //!   event is done, in the lists between the stages and in the output. Its
 //!   whole size comes off the input event's bytes: the event, its table of
 //!   fields and their names, and its fields' values at the bytes a copy of
-//!   them is paid. So does the match of a pattern or of a join, at the size
-//!   its fields give it (`a_x`, `Order.x`): the events it is made of are held
-//!   beside them, not copied. So does each copy of an event that the engine
-//!   makes and holds until the input event is done: an event a stream passes
-//!   on under its own name, the output's copy of an event that something else
-//!   still holds, the copy a `.score()` adds its fields to, the copy of a late
+//!   them is paid. So does each copy of an event that the engine makes and
+//!   holds until the input event is done: an event a stream passes on under
+//!   its own name, the output's copy of an event that something else still
+//!   holds, the copy a `.score()` adds its fields to, the copy of a late
 //!   event a side output takes. Every event emitted counts once until the
 //!   input event is done, even if a later operator drops it; the events of
 //!   an evaluation that is cut are not emitted and do not count. What an
@@ -64,9 +62,8 @@
 //! input event has left. One that goes past what the input event has left is
 //! cut, for the input event's budget. An `.emit()` that computes no field,
 //! whose event would go past the bytes the input event has left, emits
-//! nothing, and counts as a cut too. A match or a copy past the bytes the
-//! input event has left is not given: the event goes no further, and counts
-//! as a cut.
+//! nothing, and counts as a cut too. A copy past the bytes the input event
+//! has left is not made: the event goes no further, and counts as a cut.
 //!
 //! An input event is an event given to the engine, each event of a batch
 //! included, or a result that time gives: what a time window or a session
@@ -94,9 +91,8 @@ use std::cell::Cell;
 /// [`LossCounters::calls_cut`](crate::LossCounters::calls_cut).
 ///
 /// An input event's budget bounds the steps of all the evaluations it
-/// causes, and the bytes of the events made and held until it is done, their
-/// values included: those the evaluations emit, the matches of patterns and
-/// joins, the copies the engine makes.
+/// causes, and the bytes of the events they emit, their values included,
+/// which are held until it is done.
 ///
 /// [`EvalBudget::DEFAULT`] sits far above what the rules of the
 /// repository's tests, examples and documentation take on the inputs the
@@ -185,14 +181,12 @@ pub(crate) enum Cut {
     /// A value nested past [`MAX_VALUE_DEPTH`].
     Nesting,
     /// It went past what the input event that caused it had left: the
-    /// steps of its evaluations, or the bytes of the events held until it is
-    /// done.
+    /// steps of its evaluations, or the bytes of the events they emit.
     Input,
 }
 
 /// What an input event has left of its budget: the steps its evaluations
-/// may still take, and the bytes that the events made until it is done may
-/// still hold.
+/// may still take, and the bytes the events they emit may still hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Meter {
     steps: u64,
@@ -493,9 +487,9 @@ pub(crate) fn input_bytes() -> u64 {
     INPUT.with(|i| i.get().bytes)
 }
 
-/// Give back to the input event `n` bytes taken, by [`take_kept`] and
-/// [`take_held`], for the events of an evaluation that was cut, which are not
-/// emitted after all.
+/// Give back to the input event `n` bytes taken for events which are not
+/// emitted after all: by [`keep`], or by [`take_kept`] and [`take_held`]
+/// in an evaluation that was cut.
 #[cold]
 pub(crate) fn give_back(n: u64) {
     INPUT.with(|i| {
@@ -505,7 +499,7 @@ pub(crate) fn give_back(n: u64) {
     });
 }
 
-/// Take `n` bytes from the input event's for an event made outside any
+/// Take `n` bytes from the input event's for an event emitted outside any
 /// evaluation, or none and `false` when fewer are left.
 #[inline]
 pub(crate) fn keep(n: u64) -> bool {
@@ -631,7 +625,7 @@ fn why(reason: Cut) -> String {
             let budget = INPUT.with(Cell::get).budget;
             format!(
                 "the input event's budget ran out: {} steps across the evaluations it causes, \
-                 {} bytes of the events held until it is done",
+                 {} bytes of the events they emit",
                 budget.steps, budget.bytes
             )
         }
@@ -758,13 +752,15 @@ mod tests {
     }
 
     #[test]
-    fn an_event_made_outside_an_evaluation_takes_from_the_input_events_bytes() {
+    fn an_event_emitted_outside_an_evaluation_takes_from_the_input_events_bytes() {
         let mut meter = Meter::full(EvalBudget::new(10, 100));
         {
             let _input = Lent::new(&mut meter);
             assert!(keep(60));
             assert!(!keep(41));
-            assert!(keep(40));
+            // An event not emitted after all gives back what it took.
+            give_back(60);
+            assert!(keep(100));
         }
         assert_eq!(meter.bytes, 0);
         // Without an input event, nothing bounds it.

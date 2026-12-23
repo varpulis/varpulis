@@ -153,13 +153,12 @@ pub struct LossCounters {
     /// a value. A line in the log says why, at most every ten seconds per
     /// thread.
     ///
-    /// It counts too each match of a pattern or of a join, and each event to
-    /// copy, that the bytes its input event had left could not hold (ADR-009).
-    /// The engine copies an event a stream passes on under its own name, one
+    /// It counts too each event the engine did not copy because the copy
+    /// went past the bytes its input event had left (ADR-009): an event a
+    /// stream passes on under its own name, the output's copy of an event
     /// that something else still holds when it goes out (the stream's input,
-    /// a window, a pattern's run, another `.to()`), one that a `.score()`
-    /// adds its fields to, one that a side output takes. The match, or the
-    /// event, goes no further.
+    /// a window, a pattern's run, another `.to()`), the copy a `.score()`
+    /// makes, the copy a side output takes. That event goes no further.
     ///
     /// Counted once per event per operator, however many evaluations the
     /// operator made for it: one per run a sequence offered the event to,
