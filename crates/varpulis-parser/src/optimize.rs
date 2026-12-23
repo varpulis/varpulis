@@ -247,8 +247,20 @@ fn fold_arg(arg: Arg) -> Arg {
     }
 }
 
+/// The longest text, in bytes, that two written side by side make. A longer one
+/// is joined on each event.
+const LONGEST_TEXT: usize = 64 * 1024;
+
 /// Try to fold a binary operation on two (possibly constant) operands.
-fn fold_binary(op: BinOp, left: Expr, right: Expr) -> Expr {
+fn fold_binary(op: BinOp, mut left: Expr, right: Expr) -> Expr {
+    // Two texts that the program writes are one: `P + "[0-9]+"` is a pattern,
+    // checked as one when the program loads.
+    if let (BinOp::Add, Expr::Str(a), Expr::Str(b)) = (op, &mut left, &right) {
+        if a.len() + b.len() <= LONGEST_TEXT {
+            a.push_str(b);
+            return left;
+        }
+    }
     // First: try full constant folding (both operands are literals)
     match (&op, &left, &right) {
         // Two literals, as at run time (`varpulis_core::arith`). Left as
@@ -275,10 +287,6 @@ fn fold_binary(op: BinOp, left: Expr, right: Expr) -> Expr {
             Some(Value::Float(f)) => return Expr::Float(f),
             _ => {}
         },
-
-        // Two texts that the program writes are one: `P + "[0-9]+"` is a
-        // pattern, checked as one when the program loads.
-        (BinOp::Add, Expr::Str(a), Expr::Str(b)) => return Expr::Str(format!("{a}{b}")),
 
         (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Expr::Float(a), Expr::Float(b)) => {
             if let Some(Value::Float(f)) =
@@ -339,6 +347,25 @@ mod tests {
             op,
             expr: Box::new(expr),
         }
+    }
+
+    /// Two texts side by side are one, wherever they stand, up to a length.
+    #[test]
+    fn texts_are_joined() {
+        let text = |text: &str| Expr::Str(text.to_string());
+        let join = |left: Expr, right: Expr| fold_expr(bin(BinOp::Add, left, right));
+        assert_eq!(join(text("a"), text("b")), text("ab"));
+        assert_eq!(join(text(""), text("")), text(""));
+        let chain = bin(BinOp::Add, bin(BinOp::Add, text("a"), text("b")), text("c"));
+        assert_eq!(fold_expr(chain), text("abc"));
+        let s = || Expr::Ident("s".to_string());
+        assert_eq!(join(s(), text("b")), bin(BinOp::Add, s(), text("b")));
+        let of_a_number = bin(BinOp::Add, text("1"), Expr::Int(1));
+        assert_eq!(join(text("1"), Expr::Int(1)), of_a_number);
+        let almost = "x".repeat(LONGEST_TEXT - 1);
+        assert_eq!(join(text(&almost), text("y")), text(&format!("{almost}y")));
+        let longer = bin(BinOp::Add, text(&almost), text("yz"));
+        assert_eq!(join(text(&almost), text("yz")), longer);
     }
 
     #[test]

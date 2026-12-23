@@ -15,3 +15,23 @@ Picked { last: 3.5, ranked: 2.5 }
 Picked { last: 6.5, ranked: 6.5 }
 Picked { last: 9.5 }
 losses: values_left_out 1
+
+example: stream LowPorts = Connection
+says: Range Operators: "A range is the list of its integers: `0..3` is
+  `[0, 1, 2]`", "It binds tighter than `in` and the comparisons, and looser
+  than `+`"; Collection Operators: "`in` and `not in` compare as `==` does".
+  `1..FIRST` ends before 1024, and `FIRST..FIRST + 1000` goes from 1024 to
+  2023.
+events:
+@0s Connection { port: 0 }
+@1s Connection { port: 1 }
+@2s Connection { port: 1023.0 }
+@3s Connection { port: 1024 }
+@4s Connection { port: 2023 }
+@5s Connection { port: 2024 }
+@6s Connection { port: 80.5 }
+expect:
+LowPorts { port: 1 }
+LowPorts { port: 1023.0 }
+NextPorts { port: 1024 }
+NextPorts { port: 2023 }

@@ -216,14 +216,12 @@ of a float `sum` or `avg` change; on a machine with AVX2, nothing does.
 ### Added: a method in the condition of a source or of a step
 
 - `A where s.starts_with("a") as a` and `-> B where s.len() > 3 as b` read as
-  the same condition in `.where()`. Between parentheses such a condition holds
-  any expression, `(x in [1, 2])` and `(x & 1) == 1` included.
+  the same condition in `.where()`.
 - The condition ends where an operator of the stream starts. A name that is
   also an operator's (`.log(`, `.first(`, `.within(`) is the operator's, unless
   it stands between parentheses. A name that is neither a built-in function's
   nor an operator's is refused, and the hint lists the operators a program
-  loads with. Where a condition needs the parentheses, the hint of its error
-  says so.
+  loads with.
 - `.emit as T (...)` may follow such a condition on its line.
 
 ### Fixed: types, lambdas and spans read as written
@@ -446,9 +444,9 @@ A stream gives its host each event a `.to()` takes, as it is where that
   `connector`, a `.from()` and a `.to()`: null, a duration, a list, a map, and
   in a concatenation a part of the program that is not a string
   (`"shard-" + N` where `N` is a constant of 3: write `const N = "3"`). So
-  is, in any parameter of the three, a null, or a constant whose value is
-  null, a timestamp or no literal (`const SITE = upper("eu")`): write the
-  value as a string.
+  is, in any parameter of the three, a null, a timestamp or a range, written
+  there or held by a constant, and the name of a `var`: write the value as a
+  string.
 - A topic that reads a name the event does not hold where the `.to()` stands
   is refused at load (E055): `topic: region` after `.emit(n: n)`. Give the
   field in that `.emit()`.
@@ -499,8 +497,7 @@ on any event, with its line and what to write instead.
 - An operation on two values it does not take (E062): write
   `b.timestamp - a.timestamp <= 5000` for `<= 5s`, a difference of two times
   being a number of milliseconds; `x > 1 and y > 2` for `(x > 1) & (y > 2)`;
-  `port in (1..1024)` for `port in 1..1024`; `sum(if x > 7 then 1 else 0)` for
-  `sum(x > 7)`. So is a comparison of two values that are never of one kind,
+  `sum(if x > 7 then 1 else 0)` for `sum(x > 7)`. So is a comparison of two values that are never of one kind,
   which says the same of every event: for `n: count()`, `n == "none"` is true
   on none and `n != "none"` on each, and `n in ["1", "2"]` looks for a number
   among strings. So is a `for` over a string or a duration, which runs no
@@ -549,8 +546,62 @@ on any event, with its line and what to write instead.
 - a `.partition_by()` in a stream with no window, no aggregate and no sequence
   (W002), and a `config` block (W106).
 
-A `let` whose value is an expression of the constants before it loads next to a
-`const` as next to a `let`: `const A = 5`, `let B = A * 2`.
+### Changed (breaking): a constant is its value, wherever a program reads it
+
+The value of a top-level `let` or `const` is made of literals, of other
+constants, above it or below, and of operators: `BASE * 2`, `PORTS[0]`,
+`LIMITS["low"]`, `if STRICT then 5 else 50`, `PREFIX + ".exe"`. It is worked out
+when the program is read, and it is what the name says in a stream, a pattern, a
+function, another declaration and the parameters of a connector. See
+[Constants](docs/language/syntax.md#constants).
+
+- `.select(user, LIMIT)` gives the constant under its name, unless an event of
+  the program declares a field `LIMIT`, and `{LIMIT}` or `{LIMITS.high}` in the
+  text of an `.alert()` is its value.
+- A constant that is computed, `let limit = to_int("5")`, or that reads a `var`,
+  itself or a name that nothing declares, has no value to give. Where a stream,
+  a pattern, a function, a connector or an operator reads it, it is refused at
+  its declaration (E055): write its value there, or the expression where it is
+  read. One whose expression has no value, `[1, 2][5]`, is refused too (E062). A
+  `const` that nothing reads may be anything.
+- A top-level `let`, `var` or `:=` that is computed and reads a name whose value
+  comes further down is refused (E061): write what it reads above it.
+- A constant that is of another type than the one it is declared with,
+  `const PORT: int = "1024"`, is refused (E018). `5` may be a `float` and `5.0`
+  an `int`, and a text may be a time or a duration.
+- An `event` that extends a `type`, or a name that no `event` declares, has no
+  field of it, and is refused (E021).
+- A pattern made of constants, `regex_match(s, PREFIX + "[0-9]+")`, is judged
+  when the program loads, as one that is written whole (E052).
+- `varpulis check` warns about a constant that has the name of a field that an
+  `event` declares (W018): a stream reads the constant. And about a name that
+  nothing declares, written without quotes in a parameter of a `connector` or of
+  a `.from()` (W082): it is its own text, `host: localhost`, for which the
+  program can write `host: "localhost"`.
+- It warns about a `:=` in the body of a function on a name declared with `let`
+  or `const`, or that nothing there declares (W040): declare it `var`. And about
+  the type of a `stream T: Stream<Trade> = ...` that none of its events has
+  (W019): nothing reads it.
+
+### Added: ranges, `??` and every expression where a condition is written
+
+- `..` and `..=` bind tighter than `in` and the comparisons, and looser than `+`:
+  `port in 1..1024`, `n in LOW..LOW + 10`. An integer is looked up in a range by
+  its two ends, however far apart they are.
+- `a ?? b` is `a`, or `b` when `a` is null or has no value, and `a ?? b ?? c` the
+  first of the three that has one, as `coalesce(a, b, c)` is. It binds looser
+  than `or`.
+- The `where` of a step and of a source takes every expression that a
+  `.where()` takes, without parentheses: `-> B where port in [22, 23] as b`,
+  `s[0:4] == "root"`, `~flags & 1 == 1`.
+- A field of an `event` or of a `type` may be named between backticks,
+  `` `cs-uri-stem`: str ``.
+- A line that starts with `and`, `or`, `in` or `is` after the last line of a block
+  is refused with what to do: the statement it would go on with has ended.
+- A byte order mark at the start of a program is a blank: the columns of the
+  first line do not count it.
+- The text of a duration is whole: `90s` is written `90s` by `.print()`, by a
+  `.log()` and in the text of an `.alert()`, as `to_string` writes it.
 
 ### Added: joins run in `Program`
 
@@ -1014,10 +1065,10 @@ at load, with the line, the construct as written and what is accepted.
   reads, compare a field of each, and after a sequence read the event whole
   as `first(p)`. An event from outside may carry a field with the name of
   its alias: declare it where it is given or passed to a function.
-- A `var` read in a stream, or a `let` computed when the program loads, where
-  the event holds no field of that name (E055): neither gives a stream a
-  value. Declare it `let limit = 5`. On an event from outside that is not
-  declared with the field, it is warned about (W055).
+- A `var` read in a stream, where the event holds no field of that name (E055):
+  a stream reads none, since its value can change. Declare it `let limit = 5`.
+  On an event from outside that is not declared with the field, it is warned
+  about (W055).
 - A number that equals no integer, written where an integer is read (E062): an
   index, `xs[2.5]`, the bounds of `range()`, the decimals of `round(x, n)`, the
   positions of `substring()`, `get()` and `set()`, what a `for` counts to, and

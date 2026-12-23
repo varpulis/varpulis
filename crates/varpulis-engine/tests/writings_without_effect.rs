@@ -224,10 +224,10 @@ fn a_not_is_of_a_condition() {
     check_fair(&WHERE.replace('@', "not (len(xs) > 9)"), &json!(5.0));
 }
 
-/// The `where` of a source and that of a `->` take no list: the hint compares
-/// with each value.
+/// The `where` of a source, of a `->` and of a `.not()` takes what a
+/// `.where()` takes, a list included: the hint is the same.
 #[test]
-fn a_hint_is_written_in_the_grammar_of_its_place() {
+fn a_hint_is_the_same_in_the_condition_of_a_step() {
     check(
         NO_TRUTH,
         &[
@@ -235,14 +235,14 @@ fn a_hint_is_written_in_the_grammar_of_its_place() {
                 "stream S = A where @ as a\n    .emit(x: a.v)\n",
                 r#"s == "def" or "abc""#,
                 "1:1",
-                &["hint: write `s == \"def\" or s == \"abc\"`"],
+                &["hint: write `s in [\"def\", \"abc\"]`"],
                 json!(5.0),
             ),
             (
                 "stream S = A as a -> C where @ as c\n    .within(1m)\n    .emit(x: c.v)\n",
                 "v != 3 and 4",
                 "1:19",
-                &["hint: write `v != 3 and v != 4`"],
+                &["hint: write `v not in [3, 4]`"],
                 json!(1.0),
             ),
             (
@@ -448,9 +448,9 @@ const VALUES: &[&str] = &[
     "stream S = A\n    .emit(x: if v > 1 then @ else false)\n",
     "stream S = A\n    .emit(x: not (@))\n",
     "stream S = A\n    .emit(x: (@) == true)\n",
-    "let y = @\n",
+    "var xs = null\nlet y = @\n",
     "const Y = @\n",
-    "var y = @\n",
+    "var xs = null\nvar y = @\n",
 ];
 
 #[test]
@@ -514,35 +514,6 @@ fn an_operation_takes_the_values_it_is_given() {
                     "`v in 5` has no value: `5` is a number, where `in` looks in a list, or for a \
                      string in a map or a string",
                     "hint: write `v == 5`",
-                ],
-                json!(5.0),
-            ),
-            (
-                WHERE,
-                "v in 1..8",
-                "2:5",
-                &[
-                    "`v in 1..8` has no value: it is the range from `v in 1` on, which is no \
-                     number",
-                    "hint: put the range in parentheses: `v in (1..8)`",
-                ],
-                json!(5.0),
-            ),
-            (
-                "stream S = A\n    .emit(x: if @ then 1 else 0)\n",
-                "v in 1..8",
-                "2:5",
-                &["hint: put the range in parentheses: `v in (1..8)`"],
-                json!(1),
-            ),
-            (
-                "stream S = A\n    .where(v > 1 and @ and w > 1)\n    .emit(x: v)\n",
-                "v in 1..=5",
-                "2:5",
-                &[
-                    "`v > 1 and v in 1..=5 and w > 1` has no value: it is the range from \
-                     `v > 1 and v in 1` on",
-                    "hint: put the range in parentheses: `v in (1..=5)`",
                 ],
                 json!(5.0),
             ),
@@ -1058,6 +1029,115 @@ fn a_fair_operand_loads() {
     );
 }
 
+/// `in` looks a value up in a range as in the list of its integers, and the
+/// bounds of the range are the sums on either side of the `..`.
+#[test]
+fn a_value_is_looked_for_in_a_range() {
+    // On `A`, `v` is 5.0, `w` 2.0, and `xs` has three elements.
+    for (condition, holds) in [
+        ("v in 1..8", true),
+        ("v in 1..5", false),
+        ("v in 1..=5", true),
+        ("v not in 1..8", false),
+        ("v not in 1..5", true),
+        ("not v in 1..5", true),
+        ("len(xs) in 1..3", false),
+        ("len(xs) in 1..=3", true),
+        ("len(xs) in 3..=3", true),
+        ("len(xs) in 5..1", false),
+        ("-len(xs) in -3..0", true),
+        ("v + 1 in 2 * 2..3 * 3", true),
+        ("v in 1..3 or v in 5..8", true),
+        ("v > 1 and v in 1..=5 and w > 1", true),
+        ("(v in 1..8) == true", true),
+        ("v in to_int(w)..len(xs) + 3", true),
+        ("v + 0.5 in 1..8", false),
+        ("1..4 == xs", true),
+        ("xs != 1..=3", false),
+        ("len(1..8) == 7", true),
+        ("(1..8)[4] == v", true),
+    ] {
+        let program = EMIT.replace('@', &format!("if {condition} then 1 else 0"));
+        check_fair(&program, &json!(i32::from(holds)));
+        let gives = results(&WHERE.replace('@', condition), &EVENTS[..1]).len();
+        assert_eq!(gives, usize::from(holds), "{condition}");
+        // The step takes the first `A`, or none.
+        let step = "stream S = A where @ as a -> C as c\n    .within(1m)\n    .emit(x: c.v)\n";
+        let gives = results(&step.replace('@', condition), EVENTS).len();
+        assert_eq!(gives, usize::from(holds), "{condition}");
+    }
+    for range in ["1..8", "1..=8"] {
+        let count = |list: &str| {
+            let program = format!(
+                "fn f() -> int:\n    var n = 0\n    for i in {list}:\n        \
+                                   n := n + i\n    return n\nstream S = A\n    .emit(x: f())\n"
+            );
+            results(&program, &EVENTS[..1])[0]["x"].clone()
+        };
+        assert_eq!(count(range), count(&format!("({range})")));
+    }
+}
+
+/// `a ?? b` is `coalesce(a, b)`: the first of the two that the event has.
+#[test]
+fn a_value_stands_in_for_one_that_is_missing() {
+    // No event has `nick`.
+    for (written, value) in [
+        ("nick ?? \"unknown\"", json!("unknown")),
+        ("s ?? \"unknown\"", json!("abc")),
+        ("nick ?? null ?? s", json!("abc")),
+        ("nick ?? s ?? \"unknown\"", json!("abc")),
+        // Everything else binds tighter.
+        ("nick ?? v + 1", json!(6.0)),
+        ("nick ?? v > 1 and w > 1", json!(true)),
+        ("nick > 1 ?? \"none\"", json!("none")),
+        ("xs[9] ?? xs[0] ?? 0", json!(1)),
+        ("{a: 1}.b ?? 7", json!(7)),
+        ("(nick ?? v) + 1", json!(6.0)),
+        ("[nick ?? 1, v ?? 1]", json!([1, 5.0])),
+        ("if nick ?? true then 1 else 0", json!(1)),
+        ("len(nick ?? [])", json!(0)),
+        (
+            "xs.map(e => {\n        let y = null\n        y ?? e\n    })",
+            json!([1, 2, 3]),
+        ),
+        ("nick ?? if v > 1 then 1 else 0", json!(1)),
+    ] {
+        check_fair(&EMIT.replace('@', written), &value);
+        let body = "fn f(v: float, w: float, s: str, xs: [int], nick: any) -> any:\n    \
+                    let given = @\n    return given\nstream S = A\n    \
+                    .emit(x: f(v, w, s, xs, nick ?? null))\n";
+        check_gives(&body.replace('@', written), &value);
+    }
+    check_fair(&WHERE.replace('@', "nick ?? v > 1"), &json!(5.0));
+    check_fair(&WHERE.replace('@', "(nick ?? 9) > v"), &json!(5.0));
+    // A name that nothing gives is refused on either side, as in `coalesce`.
+    let given = "stream S = A\n    .select(v)\n    .emit(x: @)\n";
+    for written in ["nick ?? v", "v ?? nick", "nick.x ?? v"] {
+        let program = given.replace('@', written);
+        check_refused(
+            &program,
+            "3:5",
+            "E055",
+            &["has no value here: the `.select()`"],
+        );
+        once(&program);
+        let called = given.replace('@', &format!("coalesce({})", written.replace(" ??", ",")));
+        assert_eq!(refused(&program).replace(written, "@"), refused(&called));
+    }
+    // On the match too, for a step that took no event.
+    check_fair(
+        "stream S = A as a -> C as c\n    .within(1m)\n    .emit(x: a.nick ?? c.v)\n",
+        &json!(1.0),
+    );
+    // A condition that a later step completes.
+    check_fair(
+        "stream S = A as a -> B as b -> C as c\n    .within(1m)\n    \
+         .where(a.nick ?? b.v > c.v)\n    .emit(x: b.v)\n",
+        &json!(7.0),
+    );
+}
+
 /// A constant decides at load what a program tests: what it leaves out is
 /// not judged.
 #[test]
@@ -1085,6 +1165,17 @@ fn a_test_that_a_constant_decides_loads() {
         ),
         (
             "const ONLY = []\nstream S = A\n    .where(len(ONLY) == 0 or s in ONLY)\n    \
+             .emit(x: v)\n",
+            json!(5.0),
+        ),
+        // What the constant leaves out would have no value.
+        (
+            "const MODE = \"slow\"\nstream S = A\n    .where(MODE == \"slow\" or v > 1)\n    \
+             .emit(x: if MODE == \"slow\" then v else v * MODE)\n",
+            json!(5.0),
+        ),
+        (
+            "const STRICT = 5 > 3\nstream S = A\n    .where(STRICT or v > STRICT)\n    \
              .emit(x: v)\n",
             json!(5.0),
         ),
@@ -1809,11 +1900,14 @@ fn a_function_reads_no_var() {
     );
     check_fair(&tests.replace('@', "let"), &json!(5.0));
     let computed = tests.replace("@ limit = 2", "let limit = max([1, 2])");
-    check_warned(
+    check_refused(
         &computed,
-        "3:5",
-        "W055",
-        &["a function reads a `let` whose value is a literal, and `limit` is computed"],
+        "1:1",
+        "E055",
+        &[
+            "`limit` has no value where it is read: it is computed by `max([1, 2])`",
+            "3:5: `limit` is read here",
+        ],
     );
     // Its own variable of that name, a parameter, and that of a `for`.
     check_fair(

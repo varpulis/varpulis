@@ -1249,18 +1249,31 @@ const READ_THROUGH: usize = 1_000;
 /// W019 on the type a stream is declared with, `stream T: Stream<F> = ...`, when
 /// no event of the stream has it: nothing reads that type.
 pub(super) fn check_stream_types(v: &mut Validator, program: &Program) {
-    let mut sources = BTreeMap::new();
+    // What each stream and each pattern reads, its steps included.
+    let mut reads: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut typed = Vec::new();
     for stmt in &program.statements {
-        if let Stmt::StreamDecl {
-            name,
-            type_annotation,
-            source,
-            ..
-        } = &stmt.node
-        {
-            sources.insert(name.as_str(), source);
-            typed.extend(type_annotation.as_ref().map(|ty| (name, ty, stmt.span)));
+        match &stmt.node {
+            Stmt::StreamDecl {
+                name,
+                type_annotation,
+                source,
+                ops,
+                ..
+            } => {
+                let mut read = source_names(source);
+                read.extend(ops.iter().filter_map(|op| match op {
+                    StreamOp::FollowedBy(step) => Some(step.event_type.as_str()),
+                    _ => None,
+                }));
+                reads.insert(name, read);
+                typed.extend(type_annotation.as_ref().map(|ty| (name, ty, stmt.span)));
+            }
+            Stmt::PatternDecl { name, expr, .. } => {
+                let steps = expr.items().into_iter();
+                reads.insert(name, steps.map(|step| step.event_type.as_str()).collect());
+            }
+            _ => {}
         }
     }
     if typed.is_empty() {
@@ -1277,14 +1290,11 @@ pub(super) fn check_stream_types(v: &mut Validator, program: &Program) {
             _ => None,
         };
         if matches!(of, Type::Any | Type::Unknown)
-            || event.is_some_and(|ty| ty == "any" || has_events_of(name, ty, &sources, &results))
+            || event.is_some_and(|ty| ty == "any" || has_events_of(name, ty, &reads, &results))
         {
             continue;
         }
-        let read = sources
-            .get(name.as_str())
-            .map(|source| source_names(source));
-        let read = match read.as_deref() {
+        let read = match reads.get(name.as_str()).map(Vec::as_slice) {
             Some([read]) => format!("write `Stream<{read}>`, what it reads, or take the type out"),
             _ => "take the type out".to_string(),
         };
@@ -1309,12 +1319,12 @@ pub(super) fn check_stream_types(v: &mut Validator, program: &Program) {
 fn has_events_of(
     name: &str,
     event: &str,
-    sources: &BTreeMap<&str, &StreamSource>,
+    reads: &BTreeMap<&str, Vec<&str>>,
     results: &BTreeMap<&str, Results<'_>>,
 ) -> bool {
-    let mut read = vec![name];
+    let mut to_see = vec![name];
     let mut seen = BTreeSet::new();
-    while let Some(name) = read.pop() {
+    while let Some(name) = to_see.pop() {
         if name == event || seen.len() == READ_THROUGH {
             return true;
         }
@@ -1326,9 +1336,7 @@ fn has_events_of(
             Some(Results::Made(made)) if made.contains_key(event) => return true,
             _ => {}
         }
-        if let Some(source) = sources.get(name) {
-            read.extend(source_names(source));
-        }
+        to_see.extend(reads.get(name).into_iter().flatten());
     }
     false
 }

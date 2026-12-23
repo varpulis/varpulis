@@ -260,6 +260,38 @@ pub(super) fn render_config(value: &ConfigValue) -> String {
     }
 }
 
+/// The parameter of `.alert()` whose text reads names in braces.
+#[doc(hidden)]
+pub const MESSAGE: &str = "message";
+
+/// The names in braces in `text`, `{limit}` or `{a.x}`, as an `.alert()` looks
+/// for them, each with the place of its brace. Braces around anything else are
+/// text.
+#[doc(hidden)]
+pub fn named_in(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let is_a_name = |(_, name): &(usize, &str)| {
+        name.split('.').all(|part| {
+            let starts = |c: char| c.is_alphabetic() || c == '_';
+            part.starts_with(starts) && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+        })
+    };
+    text.match_indices('{')
+        .filter_map(move |(open, _)| Some((open, text[open + 1..].split_once('}')?.0)))
+        .filter(is_a_name)
+}
+
+/// What an expression reads by a name of a text, `a.x`: the field `x` of `a`,
+/// for which `first` stands.
+#[doc(hidden)]
+pub fn path(name: &str, first: impl FnOnce(&str) -> Expr) -> Expr {
+    let mut names = name.split('.');
+    let first = first(names.next().unwrap_or_default());
+    names.fold(first, |object, member| Expr::Member {
+        expr: Box::new(object),
+        member: member.to_string(),
+    })
+}
+
 /// `ns` written with the largest unit that divides it: `5s`, `1500ms`.
 pub fn format_duration(ns: u64) -> String {
     DurationText(ns).to_string()

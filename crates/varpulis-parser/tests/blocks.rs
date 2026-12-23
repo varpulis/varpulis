@@ -674,7 +674,6 @@ fn a_byte_order_mark_is_no_part_of_the_program() {
         "fn f() -> int:\n    let a = 1\n  return a\n",
         "   fn f() -> int:\n        let a = 1\n     return a\n",
         "for i in 3..2:\n    context c{i}\n",
-        "let a = 99999999999999999999\n",
         "const A = \"a\n",
     ] {
         assert_eq!(refusal(&marked(source)), refusal(source), "{source}");

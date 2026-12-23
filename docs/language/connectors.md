@@ -50,9 +50,9 @@ for each result that goes by none: it connects to nothing either.
 ## Types and parameters
 
 A type that is not in this table is refused (E008). A parameter its type does
-not take gives a warning (W080), and so does a value of another type than the
-parameter's (W081): the program loads, and the host decides what it does with
-them.
+not take gives a warning (W080), and so do a value of another type than the
+parameter's (W081) and a name that nothing declares (W082): the program loads,
+and the host decides what it does with them.
 
 | Type | Parameters |
 |------|------------|
@@ -67,13 +67,16 @@ them.
 | `websocket`, `file`, `database`, `redis` | not checked |
 
 A parameter is a string unless the table says otherwise. Its value may be a
-[top-level constant](syntax.md#variable-declaration): `url: BROKER_URL`. Any
-other name written without quotes is its own text (`host: localhost`), except
-in the topic of a `.to()`, where it is a field of the event.
+[top-level constant](syntax.md#variable-declaration): `url: BROKER_URL`. A name
+that nothing declares, written without quotes, is its own text
+(`host: localhost`) and gives the warning W082: write `host: "localhost"`. In
+the topic of a `.to()`, it is a field of the event.
 
 A value that no parameter can hold is refused (E061), whatever the connector's
-type: null, and a constant whose value is null, a timestamp or no literal
-(`const SITE = upper("eu")`). So is a topic that has no text. A topic is a
+type: null, a timestamp or a range, written there or held by a constant, and a
+`var`, whose value can change. A constant that is computed,
+`const SITE = upper("eu")`, has no value to give and is refused where it is
+declared (E055). A topic that has no text is refused too (E061): a topic is a
 string, strings joined by `+` (`topic: "in." + REGION`), or a number or a
 boolean, whose text is the one `to_string` writes; in a `.to()` it may name
 fields of the event too

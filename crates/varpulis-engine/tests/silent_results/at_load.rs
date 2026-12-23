@@ -1191,17 +1191,20 @@ fn a_constant_that_holds_a_duration_expression_is_honoured() {
         );
         assert_eq!(out, vec![serde_json::json!({"x": 1})], "{consts}");
     }
-    // A constant whose value load cannot compute is named as one.
+    // One that is computed by a call is refused where it is declared.
     let err = Program::check(
-        "const W = now() * 2\nstream S = A as a -> B as b\n    \
+        "const W = max(5s, 10s)\nstream S = A as a -> B as b\n    \
                               .within(W)\n    .emit(x: b.x)\n",
     )
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("`.within(W)`: the value of `W` is not one the engine can read at load"),
+        err.contains(
+            "1:1: error[E055] `W` has no value where it is read: it is computed by `max(5s, 10s)`"
+        ),
         "{err}"
     );
+    assert_eq!(err.matches("error[").count(), 1, "{err}");
 }
 
 /// M1: a `.where()` written after a step and before the next `->` is that

@@ -23,7 +23,7 @@ use super::suggest::did_you_mean;
 use super::{given, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{Expr, Program, Stmt};
 use crate::constant::{self, NoLiteral, MOST_VALUES};
-use crate::span::Span;
+use crate::span::{Span, Spanned};
 use crate::types::Type;
 
 /// A constant with no value where it is read.
@@ -100,6 +100,25 @@ pub(super) fn declare(v: &mut Validator, name: &str, value: &Expr, span: Span) {
         said: false,
     };
     v.computed.insert(name.to_string(), computed);
+}
+
+/// What the declaration of the constant `name` in `program` gives it.
+pub(super) fn declared<'p>(program: &'p Program, name: &str) -> Option<&'p Expr> {
+    let of_the_name = |stmt: &'p Spanned<Stmt>| match &stmt.node {
+        Stmt::VarDecl {
+            mutable: false,
+            name: declared,
+            value,
+            ..
+        }
+        | Stmt::ConstDecl {
+            name: declared,
+            value,
+            ..
+        } => (declared == name).then_some(value),
+        _ => None,
+    };
+    program.statements.iter().find_map(of_the_name)
 }
 
 /// Whether a parameter of a connector can hold the literal `e`.

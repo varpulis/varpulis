@@ -5,11 +5,11 @@
 //! expression of literals, of other constants and of operators, wherever in
 //! the program those are declared. A name means that value wherever the program
 //! writes it: in what a stream evaluates (its source, its operators, a
-//! `.select(user, LIMIT)`, the branches of a merge, the `on` of a join), in a
-//! named pattern, in the body of a function, in the parameters of a
-//! `connector`, of a `.from()` and of a `.to()`, and in the value of another
-//! `let` or of a `var`. So a constant reads the same in `.within(W)` as its
-//! value in `.within(2 * 5s)`.
+//! `.select(user, LIMIT)`, the text of an `.alert()` that names it in braces,
+//! the branches of a merge, the `on` of a join), in a named pattern, in the body
+//! of a function, in the parameters of a `connector`, of a `.from()` and of a
+//! `.to()`, and in the value of another `let` or of a `var`. So a constant reads
+//! the same in `.within(W)` as its value in `.within(2 * 5s)`.
 //!
 //! The name is left alone where something closer binds it: a sequence alias, a
 //! lambda parameter, a block's own `let`, the parameters of a function and the
@@ -37,7 +37,7 @@ use varpulis_core::constant::{self, NoLiteral, Size, MOST_VALUES};
 use varpulis_core::floats::Floats;
 use varpulis_core::span::Spanned;
 use varpulis_core::types::Type;
-use varpulis_core::validate::args::TOPIC;
+use varpulis_core::validate::args::{named_in, path, MESSAGE, TOPIC};
 use varpulis_core::validate::names::{of_the_events, of_the_steps};
 
 use crate::error::{ParseError, ParseResult};
@@ -50,9 +50,9 @@ use crate::pest_parser::MAX_EXPRESSION_DEPTH;
 /// `const k2 = [k1]`, ... nests one level per line, and the passes after the
 /// parse recurse once per level), an expression that a substituted constant
 /// makes deeper than that, and constants that take more than [`MOST_VALUES`]
-/// from each other. A use in a stream is not counted: it copies a value the
-/// program already holds, so a list of 10 000 indicators read by 100 streams
-/// is fine.
+/// from each other and for the texts that name them. A use in an expression of a
+/// stream is not counted: it copies a value the program already holds, so a list
+/// of 10 000 indicators read by 100 streams is fine.
 pub(crate) fn propagate(mut program: Program) -> ParseResult<Program> {
     let mut substitution = Substitution {
         known: HashMap::new(),
@@ -96,7 +96,8 @@ struct Constant {
 enum Overflow {
     /// The named constant, substituted where it is used, nests too deep.
     Deep(String),
-    /// The constants would take more than [`MOST_VALUES`] from each other.
+    /// The constants would take more than [`MOST_VALUES`] from each other, and
+    /// for the texts that name them.
     Large,
 }
 
@@ -149,8 +150,8 @@ impl Substitution {
                  once constant `{name}` is substituted"
             ),
             Some(Overflow::Large) => format!(
-                "The constants of the program, copied in each other, hold more than \
-                 {MOST_VALUES} values"
+                "The constants of the program, copied in each other and in its texts, hold \
+                 more than {MOST_VALUES} values"
             ),
         };
         Err(ParseError::InvalidToken { position, message })
@@ -1006,7 +1007,23 @@ fn stream_op(op: StreamOp, sub: &Substitution, bound: &Bound<'_>) -> StreamOp {
             matcher: e(def.matcher),
         }),
         StreamOp::Concurrent(a) => StreamOp::Concurrent(args(a)),
-        StreamOp::Alert(a) => StreamOp::Alert(args(a)),
+        StreamOp::Alert(a) => StreamOp::Alert(
+            args(a)
+                .into_iter()
+                .map(
+                    |arg: NamedArg| match crate::optimize::fold_expr(arg.value) {
+                        Expr::Str(text) if arg.name == MESSAGE => NamedArg {
+                            name: arg.name,
+                            value: Expr::Str(in_text(text, sub, bound)),
+                        },
+                        value => NamedArg {
+                            name: arg.name,
+                            value,
+                        },
+                    },
+                )
+                .collect(),
+        ),
         StreamOp::Fork(paths) => StreamOp::Fork(
             paths
                 .into_iter()
@@ -1057,6 +1074,35 @@ fn stream_op(op: StreamOp, sub: &Substitution, bound: &Bound<'_>) -> StreamOp {
         | StreamOp::SelectionMode(_)
         | StreamOp::EmissionMode(_)) => other,
     }
+}
+
+/// The message `text` of an `.alert()`, with the value of each constant that it
+/// names in braces, `{LIMIT}` or `{LIMITS.high}`, in the place of the name, as
+/// the engine writes the value of a field there. A name stays where the text
+/// that would take its place has one in braces, which the engine would read.
+fn in_text(text: String, sub: &Substitution, bound: &Bound<'_>) -> String {
+    let mut written = String::new();
+    let mut from = 0;
+    let mut room = sub.room.get();
+    for (open, name) in named_in(&text) {
+        let read = path(name, |first| {
+            expr(Expr::Ident(first.to_string()), sub, bound, 1)
+        });
+        match constant::text(&read, &mut room) {
+            Ok(value) if named_in(&value).next().is_none() => {
+                written.push_str(&text[from..open]);
+                written.push_str(&value);
+                from = open + name.len() + "{}".len();
+            }
+            Err(NoLiteral::TooLarge) => {
+                sub.exceeds::<()>(Overflow::Large);
+            }
+            Ok(_) | Err(NoLiteral::WithoutValue(_) | NoLiteral::Computed(_)) => {}
+        }
+    }
+    sub.room.set(room);
+    written.push_str(&text[from..]);
+    written
 }
 
 /// Substitute the constants of `sub` into `e`, except the names in `bound`.

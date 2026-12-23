@@ -1,0 +1,307 @@
+//! The value of a constant stands in the place of its name: a statement that
+//! names one is, once read, the statement that has the value written there.
+
+use std::cell::Cell;
+
+use varpulis_core::ast::{Expr, NamedArg, SelectItem, Stmt, StreamOp};
+use varpulis_core::span::Spanned;
+use varpulis_parser::parse;
+
+fn statements(source: &str) -> Vec<Spanned<Stmt>> {
+    let program = parse(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+    program.statements
+}
+
+/// A value of each kind.
+const VALUES: &[&str] = &[
+    "5",
+    "-5",
+    "2.5",
+    "true",
+    "null",
+    "\"k\"",
+    "\"\"",
+    "90s",
+    "@2026-12-01",
+    "[1, \"a\", [2]]",
+    "{a: 5, b: {c: \"d\"}}",
+    "1..4",
+];
+
+/// The ways to declare a constant `C` of the value `@`.
+const DECLARATIONS: &[&str] = &[
+    "const C = @\n",
+    "let C = @\n",
+    "const C = D\nconst D = @\n",
+    // Computed, each to the value.
+    "const C = [null, @][1]\n",
+    "let C = {a: @}.a\n",
+    "const C = null ?? @\n",
+    "const C = if 2 * 2 > 3 and \"a\" in \"abc\" then @ else D\nlet D = 1\n",
+    "let C = [[0], [1, D]][-1][1:][0]\nlet D = @\n",
+];
+
+/// The operators of a stream over the events of `A`, `@` standing for a value.
+const OPERATORS: &[&str] = &[
+    ".where(@)",
+    ".where(v > @ and k == @)",
+    ".where(k in @)",
+    ".where(f(v, @))",
+    ".where(k.starts_with(@))",
+    ".where(@.contains(k))",
+    ".filter(v > @)",
+    ".select(x: @)",
+    ".select(v, x: v + @)",
+    ".emit(x: @)",
+    ".emit as Out(x: @, y: v ** @)",
+    ".emit(x: [@, 1], y: {a: @})",
+    ".emit(x: xs[@], y: xs[@:@], z: xs[:@])",
+    ".emit(x: @[0], y: @[1:], z: @.a, w: @?.a)",
+    ".emit(x: if @ then @ else @)",
+    ".emit(x: not @, y: -@, z: ~@)",
+    ".emit(x: @ ?? v, y: v ?? @, z: coalesce(v, @))",
+    ".emit(x: v in @..9, y: @..=9)",
+    ".emit(x: @ is null, y: @ is not null)",
+    ".emit(x: xs.map(e => e + @))",
+    ".emit(x: xs.map(e => { let y = @\n y + @ }))",
+    ".window(@)",
+    ".window(@, sliding: @)",
+    ".window(session: @)",
+    ".window(2).aggregate(m: sum(v * @), n: percentile(v, @), o: sum(v) + @, p: @)",
+    ".window(2).aggregate(m: sum(v)).having(m > @)",
+    ".within(@)",
+    ".limit(@)",
+    ".distinct(@)",
+    ".order_by(@)",
+    ".watermark(out_of_order: @)",
+    ".allowed_lateness(@)",
+    ".pattern(p: events => events.len() > @)",
+    ".process(f(@))",
+    ".print(@, \"a\", @)",
+    ".log(level: @, message: @, data: @)",
+    ".alert(message: @)",
+    ".tap(log: @)",
+    ".map(e => @)",
+    ".concurrent(workers: @)",
+    ".enrich(M, key: @, fields: [z], cache_ttl: @, timeout: @)",
+    "-> B where v > @ as b",
+    "-> B as b\n    .where(b.v > @)",
+    "-> B as b\n    .not(C where v > @)",
+    "-> all B as b\n    .trend_aggregate(n: sum_trends(b.v * @))",
+];
+
+/// Other statements.
+const STATEMENTS: &[&str] = &[
+    "stream S = A where v > @ as a\n    .emit(x: 1)\n",
+    "stream S = A where v > @\n    .emit(x: 1)\n",
+    "stream S = sequence(a: A where v < @, b: B where v > a.v + @)\n    .within(1m)\n",
+    "stream S = merge(stream X = A.where(v > @), B)\n    .emit(x: 1)\n",
+    "stream S = join(A, B)\n    .on(A.k == B.k and A.v > @)\n    .window(@)\n",
+    "stream S = timer(@)\n    .emit(x: 1)\n",
+    "stream S = timer(1m, initial_delay: @)\n    .emit(x: 1)\n",
+    "pattern P = A where v > @ as a -> B where v < @ within @\n",
+    "pattern P = (A where v > @ as a) AND (B where v < @ as b) within 1m\n",
+    "pattern P = (A where v > @ as a) OR (B where v < @ as b) within 1m\n",
+    "fn f(x: int) -> any:\n    return x + @\n",
+    "fn f(x: int) -> any:\n    let y = @\n    var z = @\n    z := z + @\n    return y\n",
+    "fn f(x: int) -> any:\n    if x > @:\n        return @\n    elif x == @:\n        return 1\n    \
+     else:\n        return [@]\n",
+    "fn f(x: int) -> any:\n    for i in @:\n        if i == @:\n            break\n    @\n",
+    "fn f(x: int) -> any:\n    while x > @:\n        return @\n    return 0\n",
+    "fn f(x: int):\n    emit Note(v: @)\n",
+    "var q = @\n",
+    "var q = 1\nq := q + @\n",
+];
+
+/// `@` of `program` stands for `value`, and `declaration` declares a constant
+/// of that value below it: the statements of the program are the same with the
+/// name of the constant there. The name is as long as the value, which leaves
+/// each statement where it is.
+fn check(program: &str, value: &str, declaration: &str) {
+    let meant = statements(&program.replace('@', value));
+    let name = format!("{:_<1$}", "C", value.len());
+    let declaration = declaration.replace("C ", &format!("{name} "));
+    let source = format!(
+        "{}{}",
+        program.replace('@', &name),
+        declaration.replace('@', value)
+    );
+    assert_eq!(statements(&source)[..meant.len()], meant[..], "{source}");
+}
+
+/// The next of the ways to declare a constant that holds `value`. A range
+/// stays one as it is written, and is the list of its integers once computed.
+fn declaration(value: &str) -> &'static str {
+    thread_local!(static NEXT: Cell<usize> = const { Cell::new(0) });
+    loop {
+        let next = NEXT.replace(NEXT.get() + 1);
+        let declaration = DECLARATIONS[next % DECLARATIONS.len()];
+        if !value.contains("..") || declaration.starts_with("const C = @") {
+            return declaration;
+        }
+    }
+}
+
+#[test]
+fn a_constant_is_its_value_wherever_an_expression_reads_it() {
+    let operators = OPERATORS
+        .iter()
+        .map(|op| format!("stream S = A as a\n    {op}\n    .emit(z: 0)\n"));
+    for program in operators.chain(STATEMENTS.iter().map(ToString::to_string)) {
+        let program = program.replace('@', "(@)");
+        for value in VALUES {
+            check(&program, value, declaration(value));
+        }
+    }
+    // Each way to declare each value, in one place.
+    for value in VALUES.iter().filter(|value| !value.contains("..")) {
+        for declaration in DECLARATIONS {
+            check("var q = @\n", value, declaration);
+        }
+    }
+}
+
+/// The parameters of a `connector`, of a `.from()` and of a `.to()` hold a
+/// value, or what `+` joins.
+#[test]
+fn a_constant_is_its_value_in_the_parameters_of_a_connector() {
+    for program in [
+        "connector M = mqtt(host: @, port: @)\n",
+        "connector M = kafka(brokers: [@, @])\n",
+        "stream S = E.from(M, topic: @, qos: @)\n",
+        "stream S = E\n    .to(M, topic: @, partitions: @)\n",
+    ] {
+        for value in ["5", "2.5", "true", "\"k\"", "90s", "[1, \"a\"]"] {
+            check(program, value, declaration(value));
+        }
+    }
+    let joined =
+        "connector M = mqtt(host: \"in.\" + @)\nstream S = E.from(M, topic: @ + \"/x\")\n    \
+                  .to(M, topic: \"a\" + @ + \"/x\")\n";
+    check(joined, "\"eu\"", declaration("\"eu\""));
+}
+
+/// `.select(LIMIT)` gives the constant under its name, unless an event of the
+/// program declares a field of that name, which it gives then.
+#[test]
+fn a_name_alone_in_a_select_is_the_constant() {
+    let select = |event: &str, items: &str| {
+        let source = format!("const LIMIT = 5\nstream S = E\n    .select({items})\n{event}");
+        match statements(&source).swap_remove(1).node {
+            Stmt::StreamDecl { mut ops, .. } => ops.remove(0),
+            other => panic!("{other:?}"),
+        }
+    };
+    let gives = |items: Vec<SelectItem>| StreamOp::Select(items);
+    let v = || SelectItem::Field("v".to_string());
+    let constant = || SelectItem::Alias("LIMIT".to_string(), Expr::Int(5));
+    for event in ["", "event F:\n    other: int\n"] {
+        for items in ["v, LIMIT", "v, LIMIT: LIMIT", "v, LIMIT: 5"] {
+            assert_eq!(
+                select(event, items),
+                gives(vec![v(), constant()]),
+                "{items}"
+            );
+        }
+    }
+    let declared = "event F:\n    LIMIT: int\n";
+    let field = SelectItem::Field("LIMIT".to_string());
+    assert_eq!(select(declared, "v, LIMIT"), gives(vec![v(), field]));
+    assert_eq!(
+        select(declared, "v, LIMIT: LIMIT"),
+        gives(vec![v(), constant()])
+    );
+}
+
+/// What a constant names stays a name where the program says so: the key of a
+/// value, a parameter, a function, a type, the field to partition by.
+#[test]
+fn a_name_that_is_not_read_as_a_value_stays() {
+    for line in [
+        "stream S = E\n    .partition_by(k)\n    .emit(k: 1)\n",
+        "stream S = E\n    .select(k: 1)\n    .emit(x: {k: 2}, y: e.k)\n",
+        "stream S = k\n    .emit(x: k(1), y: xs.k())\n",
+        "stream S = E\n    .emit as k(x: 1)\n",
+        "stream S = E as a -> F as b\n    .partition_by(k)\n    .within(1m)\n",
+        "stream S = E as k\n    .emit(x: k.v)\n",
+        "stream S = E\n    .emit(x: xs.map(k => k + 1))\n",
+        "fn f(k: int) -> int:\n    return k + 1\n",
+        "fn f(x: int) -> int:\n    var k = 0\n    for k in 0..x:\n        k := k + 1\n    return k\n",
+        "stream S = join(k, F)\n    .on(k.v == F.v)\n    .window(1m)\n    .emit(x: k.v)\n",
+        "event k:\n    k: int\n",
+        "connector k = mqtt(k: 1)\n",
+    ] {
+        let alone = statements(line);
+        let source = format!("{line}const k = 5\n");
+        assert_eq!(statements(&source)[..alone.len()], alone[..], "{source}");
+    }
+}
+
+/// The message of the `.alert()` of a stream over `A`, beside a few constants.
+fn message(written: &str) -> String {
+    let source = format!(
+        "const LIMIT = 5\nconst LIMITS = {{high: 7.5, by_site: {{eu: \"low\"}}}}\n\
+         const WAIT = 90s\nconst NOTE = \"see {{v}}\"\nconst NOTES = [\"a\", NOTE]\n\
+         const NONE = null\nconst SITES = [\"eu\", \"us\"]\nconst AT = @2026-12-01\n\
+         let SITE = upper(\"eu\")\nvar last = 3\n\
+         stream S = A as a\n    .alert(message: {written})\n"
+    );
+    let Some(Stmt::StreamDecl { ops, .. }) = statements(&source).pop().map(|stmt| stmt.node) else {
+        panic!("no stream\n{source}");
+    };
+    let [StreamOp::Alert(args)] = &ops[..] else {
+        panic!("{ops:?}");
+    };
+    let [NamedArg {
+        value: Expr::Str(text),
+        ..
+    }] = &args[..]
+    else {
+        panic!("{args:?}");
+    };
+    text.clone()
+}
+
+/// A constant named in braces is its value, written as that of a field is.
+#[test]
+fn the_text_of_an_alert_has_the_value_of_a_constant() {
+    for (written, meant) in [
+        ("over {LIMIT}", "over 5"),
+        ("{LIMIT}{LIMIT} {v}, {a.v}: {LIMIT}.", "55 {v}, {a.v}: 5."),
+        ("{LIMITS.high} {LIMITS.by_site.eu}", "7.5 \\\"low\\\""),
+        ("{WAIT} {NONE} {AT}", "90s null @2026-12-01T00:00:00Z"),
+        ("{SITES}", "[\\\"eu\\\", \\\"us\\\"]"),
+        ("{LIMITS}", "{high: 7.5, by_site: {eu: \\\"low\\\"}}"),
+        ("{{LIMIT}} é{LIMIT}é", "{5} é5é"),
+        // Braces around anything else are text.
+        ("{ LIMIT } {LIMIT", "{ LIMIT } {LIMIT"),
+        ("{LIMIT + 1} {} {5}", "{LIMIT + 1} {} {5}"),
+        // What the event has, and what has no value the checker judges.
+        ("{a} {A} {last} {limit}", "{a} {A} {last} {limit}"),
+        (
+            "{LIMITS.low} {LIMIT.x} {SITE}",
+            "{LIMITS.low} {LIMIT.x} {SITE}",
+        ),
+        // A text that names a field is not read again.
+        ("{NOTE} {NOTES}", "{NOTE} {NOTES}"),
+    ] {
+        let meant = meant.replace("\\\"", "\"");
+        assert_eq!(message(&format!("\"{written}\"")), meant);
+    }
+    assert_eq!(message("\"over \" + \"{LIMIT}\""), "over 5");
+    assert_eq!(message("NOTE + \" over {LIMIT}\""), "see {v} over 5");
+    assert_eq!(message("NOTE"), "see {v}");
+}
+
+/// A constant read by many texts is written in each, up to a bound.
+#[test]
+fn the_texts_of_a_program_are_bounded() {
+    let source = |times: usize| {
+        let list = vec!["\"0123456789\""; 5_000].join(", ");
+        let text = "{IOC} ".repeat(times);
+        format!("const IOC = [{list}]\nstream S = A\n    .alert(message: \"{text}\")\n")
+    };
+    assert_eq!(statements(&source(10)).len(), 2);
+    let error = parse(&source(2_000)).unwrap_err().to_string();
+    assert!(error.contains("hold more than 1000000 values"), "{error}");
+}

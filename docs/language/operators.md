@@ -122,7 +122,18 @@ has no value ([Where an Integer Is Read](#where-an-integer-is-read)).
 |----------|-------------|---------|
 | `.` | Member access / chaining | `stream.where(...).select(...)` |
 | `?.` | Optional access | `user?.name` |
-| `??` | Null coalesce | `value ?? default` |
+| `??` | What stands in for a missing value | `amount ?? 0` |
+
+`a ?? b` is `a` when `a` has a value, and `b` when it has none or is null: on
+an event without `amount`, `amount ?? 0` is 0. `a ?? b ?? c` is the first of
+the three that has one, as `coalesce(a, b, c)` is, and what follows it is not
+computed.
+
+It binds looser than every operator but `:=`: `used + free ?? 0` is
+`(used + free) ?? 0`, and `amount ?? 0 > 100` is `amount ?? (0 > 100)`. Write
+the parentheses, `(amount ?? 0) > 100`. A name that the event does not
+[hold](syntax.md#the-names-an-event-holds) is refused before a `??` as it is
+anywhere else (E055).
 
 ## Collection Operators
 
@@ -134,7 +145,8 @@ has no value ([Where an Integer Is Read](#where-an-integer-is-read)).
 | `not in` | Non-membership | `x not in list` |
 
 `in` and `not in` compare as `==` does: `x in [3.0]` holds for `x = 3`, as
-`x == 3.0` does.
+`x == 3.0` does. `port in 1..1024` holds for the integers of the range: see
+[Range Operators](#range-operators).
 
 An index of a list or a string is an integer. It counts from 0 at the
 start, and from -1 at the end: `xs[-1]` is the last element, and `s[-1]`
@@ -158,10 +170,28 @@ character.
 | `..` | Exclusive range | `0..10` (0 to 9) |
 | `..=` | Inclusive range | `0..=10` (0 to 10) |
 
+A range is the list of its integers: `0..3` is `[0, 1, 2]`. It binds tighter
+than `in` and the comparisons, and looser than `+`, so a condition takes one
+as it is written, and an end may be computed:
+
+```vpl
+const FIRST = 1024
+
+stream LowPorts = Connection
+    .where(port in 1..FIRST)
+    .emit(port: port)
+
+stream NextPorts = Connection
+    .where(port in FIRST..FIRST + 1000)
+    .emit(port: port)
+```
+
 A bound is an integer, or a float within the integers, truncated toward
 zero (`0..2.9` is `[0, 1]`). A range with a bound that has no value, or
 that is not a number, has no value, and a `for` over it runs no pass (see
-[Conditions without a value](syntax.md#conditions-without-a-value)).
+[Conditions without a value](syntax.md#conditions-without-a-value)). A bound
+that the program itself writes and that is no number is refused when it loads
+(E062): `"a".."f"`.
 
 ## Where an Integer Is Read
 
@@ -500,15 +530,18 @@ In expressions (`where`, `.where()`, `.emit()`, ...). Between the steps of a
 1. `()`, `[]`, `.`, `?.`
 2. `**`, which groups to the right (`2 ** 3 ** 2` is `2 ** 9`); its right
    side may be negative (`2 ** -1`), and `-x ** 2` is `-(x ** 2)`
-3. `-` (unary), `not`, `~`
+3. `-` (unary), `~`
 4. `*`, `/`, `%`
 5. `+`, `-`
 6. `<<`, `>>`
 7. `&`
 8. `^`
 9. `|`
-10. `<`, `<=`, `>`, `>=`, `==`, `!=`, `in`, `not in`, `is`, `is not`
-11. `and`
-12. `or`
-13. `??`
-14. `:=`
+10. `..`, `..=`
+11. `<`, `<=`, `>`, `>=`, `==`, `!=`, `in`, `not in`, `is`, `is not`: one of
+    them between two values, as `1 < x and x < 10`
+12. `not`: `not a == b` is `not (a == b)`
+13. `and`
+14. `or`
+15. `??`
+16. `:=`

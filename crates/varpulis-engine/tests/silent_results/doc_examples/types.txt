@@ -16,6 +16,18 @@ events:
 expect:
 TempExec { image: "C:\Users\Bob\AppData\Local\Temp\dropper.exe", parent: "C:\Windows\explorer.exe" }
 
+example: stream North = Sighting
+says: Tuples: "A tuple is a list, with one type for each place: an event gives
+  `[48.9, 2.4]` for a `(float, float)`"; An Integer in a `float`: an integer
+  "that comes where the program declares a `float` is a float from there on".
+events:
+@0s Sighting { position: [48.9, 2.4] }
+@1s Sighting { position: [33.6, -7.6] }
+@2s Sighting { position: [60, 25] }
+expect:
+North { latitude: 48.9, longitude: 2.4 }
+North { latitude: 60.0, longitude: 25.0 }
+
 example: stream Typed = Reading
 says: Type Conversions: "A reading of `{ raw: "42", count: 7 }` gives
   `whole: 42`, `exact: 7.0` and `text: "7"`. A text that is no such number,

@@ -20,10 +20,13 @@ use crate::value::FxIndexMap;
 use crate::{arith, Value};
 
 /// The most values that the constants of a program may take from each other,
-/// and that the ranges computed for them may count, together. One constant may
-/// hold two copies of another: `let b = [a, a]`, `let c = [b, b]` doubles at
-/// each line.
+/// and that the ranges and the texts computed for them may count, together. One
+/// constant may hold two copies of another: `let b = [a, a]`, `let c = [b, b]`
+/// doubles at each line.
 pub const MOST_VALUES: usize = 1_000_000;
+
+/// The bytes of a text that count as one value.
+const BYTES: usize = 64;
 
 /// How large a literal is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +34,7 @@ pub struct Size {
     /// How deep it nests: 1 for `5`, 2 for `[5]`.
     pub depth: usize,
     /// How many values it holds, itself included. A text counts one more for
-    /// each 64 bytes.
+    /// each [`BYTES`].
     pub values: usize,
 }
 
@@ -59,7 +62,7 @@ pub fn size(e: &Expr) -> Option<Size> {
         | Expr::Float(_)
         | Expr::Duration(_)
         | Expr::Timestamp(_) => Some(one(1)),
-        Expr::Str(text) => Some(one(1 + text.len() / 64)),
+        Expr::Str(text) => Some(one(1 + text.len() / BYTES)),
         Expr::Unary {
             op: UnaryOp::Neg,
             expr,
@@ -97,13 +100,13 @@ pub enum NoLiteral<'e> {
     WithoutValue(&'e Expr),
     /// This part of it is a name, a call or a lambda.
     Computed(&'e Expr),
-    /// Its ranges count more values than there is room for.
+    /// Its ranges and its texts count more values than there is room for.
     TooLarge,
 }
 
 /// The literal that `e` stands for: `e` itself, or the value of an expression
-/// of literals. The values of the ranges computed on the way are taken from
-/// `room`, [`MOST_VALUES`] for a program.
+/// of literals. The values of the ranges and of the texts computed on the way
+/// are taken from `room`, [`MOST_VALUES`] for a program.
 pub fn literal<'e>(e: &'e Expr, room: &mut usize) -> Result<Cow<'e, Expr>, NoLiteral<'e>> {
     if size(e).is_some() {
         return Ok(Cow::Borrowed(e));
@@ -113,11 +116,25 @@ pub fn literal<'e>(e: &'e Expr, room: &mut usize) -> Result<Cow<'e, Expr>, NoLit
 
 /// The value of `e` as a literal without a range: `[1, 2]` for `1..3`.
 pub fn value<'e>(e: &'e Expr, room: &mut usize) -> Result<Expr, NoLiteral<'e>> {
+    read(e, room).map(written)
+}
+
+/// The value of `e` as an `.alert()` writes it in its text, where the value of
+/// a field is written so. A text takes from `room` what a literal that holds it
+/// counts.
+pub fn text<'e>(e: &'e Expr, room: &mut usize) -> Result<String, NoLiteral<'e>> {
+    let text = read(e, room)?.to_string();
+    let left = room.checked_sub(1 + text.len() / BYTES);
+    *room = left.ok_or(NoLiteral::TooLarge)?;
+    Ok(text)
+}
+
+fn read<'e>(e: &'e Expr, room: &mut usize) -> Result<Value, NoLiteral<'e>> {
     let mut reading = Reading { room, lost: None };
     let value = reading.value(e)?;
     match reading.lost {
         Some(entry) => Err(NoLiteral::WithoutValue(entry)),
-        None => Ok(written(value)),
+        None => Ok(value),
     }
 }
 
@@ -190,7 +207,7 @@ fn written(value: Value) -> Expr {
 
 /// An expression being computed.
 struct Reading<'r, 'e> {
-    /// How many more values its ranges may count.
+    /// How many more values its ranges and its texts may count.
     room: &'r mut usize,
     /// The value of a key that has none: the map is without the key.
     lost: Option<&'e Expr>,
@@ -239,7 +256,8 @@ impl<'e> Reading<'_, 'e> {
                 },
                 op => {
                     let (left, right) = (self.value(left)?, self.value(right)?);
-                    binary(*op, &left, &right).ok_or(without)
+                    let value = binary(*op, &left, &right).ok_or(without)?;
+                    self.counted(value)
                 }
             },
             Expr::Unary { op, expr } => match op {
@@ -266,14 +284,14 @@ impl<'e> Reading<'_, 'e> {
             },
             Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
                 match self.value(expr)? {
-                    Value::Map(entries) => entries.get(member.as_str()).cloned(),
+                    Value::Map(mut entries) => entries.swap_remove(member.as_str()),
                     _ => None,
                 }
                 .ok_or(without)
             }
             Expr::Index { expr, index } => {
                 let (of, index) = (self.value(expr)?, self.value(index)?);
-                element(&of, &index).ok_or(without)
+                element(of, &index).ok_or(without)
             }
             Expr::Slice { expr, start, end } => {
                 let of = self.value(expr)?;
@@ -282,7 +300,8 @@ impl<'e> Reading<'_, 'e> {
                     None => Ok(None),
                 };
                 let (start, end) = (bound(start)?, bound(end)?);
-                slice(&of, start, end).ok_or(without)
+                let value = slice(of, start, end).ok_or(without)?;
+                self.counted(value)
             }
             Expr::Range {
                 start,
@@ -305,6 +324,15 @@ impl<'e> Reading<'_, 'e> {
                 Err(NoLiteral::Computed(e))
             }
         }
+    }
+
+    /// `value`, once the bytes of a text are taken from the room.
+    fn counted(&mut self, value: Value) -> Result<Value, NoLiteral<'e>> {
+        if let Value::Str(text) = &value {
+            let left = self.room.checked_sub(text.len() / BYTES);
+            *self.room = left.ok_or(NoLiteral::TooLarge)?;
+        }
+        Ok(value)
     }
 
     /// The value of `e`, or `None` where it has none and what reads it goes on
@@ -373,7 +401,7 @@ fn is_in(value: &Value, whole: &Value) -> Option<bool> {
 
 /// `of[index]`: an element of a list, a character of a text, the value of a
 /// key.
-fn element(of: &Value, index: &Value) -> Option<Value> {
+fn element(of: Value, index: &Value) -> Option<Value> {
     // From the start for 0 and up, from the end below 0.
     let position = |len: usize| {
         let (at, len) = (index.as_exact_int()?, i64::try_from(len).ok()?);
@@ -381,8 +409,11 @@ fn element(of: &Value, index: &Value) -> Option<Value> {
         usize::try_from(at).ok()
     };
     match of {
-        Value::Array(items) => items.get(position(items.len())?).cloned(),
-        Value::Map(entries) => entries.get(index.as_str()?).cloned(),
+        Value::Array(mut items) => {
+            let at = position(items.len())?;
+            (at < items.len()).then(|| items.swap_remove(at))
+        }
+        Value::Map(mut entries) => entries.swap_remove(index.as_str()?),
         Value::Str(text) => {
             let character = text.chars().nth(position(text.chars().count())?)?;
             Some(Value::Str(character.to_string().into()))
@@ -393,7 +424,7 @@ fn element(of: &Value, index: &Value) -> Option<Value> {
 
 /// `of[start:end]`: elements of a list, characters of a text. A bound below 0
 /// counts from the end, and one past either end stops there.
-fn slice(of: &Value, start: Option<i64>, end: Option<i64>) -> Option<Value> {
+fn slice(of: Value, start: Option<i64>, end: Option<i64>) -> Option<Value> {
     let bounds = |len: usize| {
         let last = i64::try_from(len).unwrap_or(i64::MAX);
         let at = |bound: i64| {
@@ -408,9 +439,11 @@ fn slice(of: &Value, start: Option<i64>, end: Option<i64>) -> Option<Value> {
         (start, end.map_or(len, at).max(start))
     };
     match of {
-        Value::Array(items) => {
+        Value::Array(mut items) => {
             let (start, end) = bounds(items.len());
-            Some(Value::array(items[start..end].to_vec()))
+            items.truncate(end);
+            items.drain(..start);
+            Some(Value::Array(items))
         }
         Value::Str(text) => {
             let (start, end) = bounds(text.chars().count());

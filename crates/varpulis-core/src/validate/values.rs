@@ -74,7 +74,7 @@ pub(super) fn check_program(v: &mut Validator, program: &Program, emitting: &Emi
         {
             v.join_keys = super::join::keys_by_name(program, clauses, ops);
         }
-        statement(v, &shapes, emitting, stmt);
+        statement(v, program, &shapes, emitting, stmt);
         v.join_keys.clear();
     }
 }
@@ -96,6 +96,7 @@ fn declaration(v: &mut Validator, emitting: &Emitting<'_>, stmt: &Spanned<Stmt>,
 /// else does.
 fn statement(
     v: &mut Validator,
+    program: &Program,
     shapes: &Shapes<'_>,
     emitting: &Emitting<'_>,
     stmt: &Spanned<Stmt>,
@@ -203,8 +204,8 @@ fn statement(
                     }) => given::check_trend(v, trend.field(), at, op_span),
                     StreamOp::Alert(args) => {
                         for arg in args {
-                            if let ("message", Expr::Str(text)) = (arg.name.as_str(), &arg.value) {
-                                given::check_text(v, text, at, op_span);
+                            if let (args::MESSAGE, Expr::Str(text)) = (&*arg.name, &arg.value) {
+                                given::check_text(v, program, text, at, op_span);
                             }
                         }
                     }

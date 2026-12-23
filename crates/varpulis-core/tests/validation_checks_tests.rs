@@ -4214,3 +4214,218 @@ fn a_name_is_not_looked_at_after_an_operator_that_adds_fields() {
         }
     }
 }
+
+// =============================================================================
+// A constant with the name of a field, the type of a stream, what a body
+// assigns to, and the parent of an event
+// =============================================================================
+
+/// What the checker says of `vpl`: each diagnostic with its place, its code, its
+/// message and its hint.
+fn told(vpl: &str) -> Vec<String> {
+    let program = parse(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+    let told = validate(vpl, &program).diagnostics.into_iter().map(|d| {
+        let (line, column) = diagnostic_position(vpl, d.span.start);
+        let hint = d.hint.unwrap_or_default();
+        format!("{line}:{column} {} {}; {hint}", d.code.unwrap(), d.message)
+    });
+    told.collect()
+}
+
+/// A stream that reads a name reads the constant, whatever field has it: a
+/// field that an event declares under the name of a constant is said, once, at
+/// the constant.
+#[test]
+fn w018_a_constant_with_the_name_of_a_declared_field_is_said() {
+    let stream = "stream S = E\n    .where(limit > 3)\n    .emit(x: 1)\n";
+    let events = "event E:\n    limit: int\nevent F:\n    limit: int\n";
+    let said = "W018 `limit` is a constant and a field of `event E`: a stream that reads `limit` \
+                reads the constant; rename one of them; `.select(limit)` gives the field, and so \
+                does `e.limit` after `E as e`";
+    for (declared, at) in [
+        ("const limit = 5\n", "1:1"),
+        ("let limit = 2 + 3\n", "1:1"),
+        ("\nlet limit: int = 5\n", "2:1"),
+    ] {
+        let vpl = format!("{declared}{events}{stream}");
+        assert_eq!(told(&vpl), [format!("{at} {said}")], "{vpl}");
+        let vpl = format!("{events}{stream}{declared}");
+        assert_eq!(told(&vpl).len(), 1, "{vpl}");
+    }
+    // One that no event declares, a `var` and a name of a body.
+    for declared in [
+        "const other = 5\n",
+        "var count = 5\n",
+        "fn f() -> int:\n    let limit = 5\n    return limit\n",
+    ] {
+        let vpl = format!("{declared}{events}{stream}");
+        assert_eq!(told(&vpl), Vec::<String>::new(), "{vpl}");
+    }
+}
+
+/// Nothing reads the type a stream is declared with: one that is not that of
+/// its events, its results or what it reads, by way of other streams or not, is
+/// said, and the program loads.
+#[test]
+fn w019_the_type_of_a_stream_that_none_of_its_events_has_is_said() {
+    let events = "event Trade:\n    price: float\nevent Alert:\n    price: float\n";
+    for fine in [
+        "stream S: Stream<Trade> = Trade\n",
+        "stream S: Trade = Trade\n    .where(price > 1)\n",
+        "stream S: Stream<S> = Trade\n",
+        "stream S: Stream<any> = Trade\n",
+        "stream S: Stream<Alert> = Trade\n    .emit as Alert(price: price)\n",
+        "stream S: Stream<Trade> = R\nstream R = Trade\n    .where(price > 1)\n",
+        "stream S: Stream<Alert> = merge(Trade, Alert)\n",
+        "stream S: Stream<Alert> = Trade as a -> Alert as b\n    .within(1m)\n",
+        "pattern P = Trade as a -> Alert as b within 1m\nstream S: Stream<Alert> = P\n",
+        "fn f(p: float):\n    emit Alert(price: p)\n\
+         stream S: Stream<Alert> = Trade\n    .process(f(price))\n",
+    ] {
+        let vpl = format!("{events}{fine}");
+        let told = told(&vpl);
+        assert!(
+            !told.iter().any(|said| said.contains("W019")),
+            "{vpl}{told:?}"
+        );
+    }
+    for (stream, message, hint) in [
+        (
+            "stream S: Stream<Alert> = Trade\n",
+            "stream 'S' is declared `Stream<Alert>`, a type that none of its events has and that \
+             nothing reads",
+            "write `Stream<Trade>`, what it reads, or take the type out; `.emit as Alert(...)` \
+             gives its results that type",
+        ),
+        (
+            "stream S: Stream<Aler> = R\nstream R = Trade\n",
+            "stream 'S' is declared `Stream<Aler>`, a type",
+            "write `Stream<R>`, what it reads",
+        ),
+        (
+            "stream S: int = Trade\n",
+            "stream 'S' is declared `int`, a type",
+            "or take the type out",
+        ),
+        (
+            "stream S: Stream<Quote> = merge(Trade, Alert)\n",
+            "stream 'S' is declared `Stream<Quote>`, a type",
+            "take the type out; `.emit as Quote(...)`",
+        ),
+    ] {
+        let vpl = format!("{events}{stream}");
+        let told = told(&vpl);
+        let [said] = &told[..] else {
+            panic!("{vpl}{told:?}");
+        };
+        assert!(said.starts_with(&format!("5:1 W019 {message}")), "{said}");
+        assert!(said.contains(hint), "{said}");
+    }
+}
+
+/// `:=` changes a `var`, and a parameter. One on a name that a `let` or a
+/// `const` of the body declares, or that nothing there does, is said, once for
+/// each name: the program loads, and the name has its new value.
+#[test]
+fn w040_an_assignment_in_a_body_is_to_a_var() {
+    let of = |body: &str| {
+        let vpl = format!(
+            "var total = 0\nfn f(x: int, count: int) -> int:\n{body}    return x\n\
+             stream S = E\n    .emit(x: f(1, 2))\n"
+        );
+        told(&vpl)
+    };
+    for fine in [
+        "    var n = 0\n    n := n + 1\n    n := n + 2\n",
+        "    x := x + 1\n",
+        "    var n = 0\n    for i in 0..x:\n        n := i\n        i := 2\n",
+        "    let n = 0\n    var n = 1\n    n := 2\n",
+    ] {
+        assert_eq!(of(fine), Vec::<String>::new(), "{fine}");
+    }
+    for (body, said) in [
+        (
+            "    let n = 0\n    n := n + 1\n    n := n + 2\n",
+            "4:5 W040 `n` is declared with `let`, which says it does not change; declare it with \
+             `var`: `var n = ...`",
+        ),
+        (
+            "    const n = 0\n    if x > 1:\n        n := 1\n",
+            "5:9 W040 `n` is declared with `const`, which says it does not change; declare it with \
+             `var`: `var n = ...`",
+        ),
+        (
+            "    n := 1\n    n := 2\n",
+            "3:5 W040 nothing in the function declares `n`; write `var n = ...`",
+        ),
+        (
+            "    cuont := 1\n",
+            "3:5 W040 nothing in the function declares `cuont`; write `var cuont = ...`; did you \
+             mean 'count'?",
+        ),
+        (
+            "    total := 1\n",
+            "3:5 W040 nothing in the function declares `total`; write `var total = ...`; the \
+             `total` of the program keeps its value",
+        ),
+    ] {
+        assert_eq!(of(body), [said], "{body}");
+    }
+    // At the top level, `:=` changes a `var` alone, and may give a name its
+    // first value.
+    assert_eq!(told("var a = 1\na := 2\nb := 3\n"), Vec::<String>::new());
+    assert!(told("let a = 1\na := 2\n")[0].contains("E040"));
+}
+
+/// An event has the fields of the `event` it extends. The name of anything else
+/// gives it none.
+#[test]
+fn e021_an_event_extends_an_event() {
+    let base = "event Base:\n    at: str\n";
+    let stream = "stream S = Order\n    .where(at == \"x\")\n    .emit(x: 1)\n";
+    let order = "event Order extends Base:\n    id: int\n";
+    for vpl in [
+        format!("{base}{order}{stream}"),
+        format!("{order}{stream}{base}"),
+    ] {
+        assert_eq!(told(&vpl), Vec::<String>::new(), "{vpl}");
+    }
+    for (declared, said) in [
+        (
+            "event Bases:\n    at: str\n",
+            "1:1 E021 event 'Order' extends `Base`, which no `event` declares; declare `event \
+             Base:`, or take the `extends` out; did you mean 'Bases'?",
+        ),
+        (
+            "type Base:\n    at: str\n",
+            "1:1 E021 event 'Order' extends `Base`, a `type`, and has no field of it; declare it \
+             `event Base:`, or write its fields in 'Order'",
+        ),
+        (
+            "event Trade:\n    at: str\nstream Base = Trade\n    .emit(at: at)\n",
+            "1:1 E021 event 'Order' extends `Base`, which no `event` declares",
+        ),
+    ] {
+        let vpl = format!("{order}{declared}");
+        let told = told(&vpl);
+        assert_eq!(told.len(), 1, "{vpl}{told:?}");
+        assert!(told[0].starts_with(said), "{told:?}");
+    }
+}
+
+/// A pattern that is made of texts joined, or of a constant, is judged when the
+/// program is read as one that is written whole.
+#[test]
+fn e052_a_pattern_made_of_constants_is_judged() {
+    for pattern in ["P + \"c\"", "\"(a\" + \"b\"", "P", "\"a\" + P + \")\" + P"] {
+        let vpl = format!(
+            "const P = \"(b\"\nstream S = E\n    .where(regex_match(s, {pattern}))\n    \
+             .emit(x: 1)\n"
+        );
+        let told = told(&vpl);
+        assert_eq!(told.len(), 1, "{vpl}{told:?}");
+        assert!(told[0].starts_with("3:5 E052"), "{told:?}");
+        let fine = vpl.replace("(b", "[b]").replace("(a", "a");
+        assert_eq!(self::told(&fine), Vec::<String>::new(), "{fine}");
+    }
+}

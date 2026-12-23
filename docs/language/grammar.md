@@ -32,7 +32,7 @@ INT FLOAT BOOL STR TIMESTAMP DURATION
 + - * / % **
 == != < <= > >=
 & | ^ ~ << >>
-= += -= *= /= %=
+= :=
 . ?. ?? =>  ->
 .. ..=
 ```
@@ -89,7 +89,7 @@ var_decl        ::= ('let' | 'var' | 'const') IDENTIFIER (':' type)? '=' expr
 
 fn_decl         ::= 'fn' IDENTIFIER '(' param_list? ')' ('->' type)? ':' block
 
-field_decl      ::= IDENTIFIER ':' type NEWLINE
+field_decl      ::= (IDENTIFIER | QUOTED_NAME) ':' type NEWLINE
 
 param_list      ::= param (',' param)*
 param           ::= IDENTIFIER ':' type
@@ -200,16 +200,20 @@ order_item      ::= expr ('asc' | 'desc')?
 ### Expressions
 
 ```ebnf
-expr            ::= or_expr
+expr            ::= lambda
+                  | coalesce_expr
+
+coalesce_expr   ::= or_expr ('??' or_expr)*
 
 or_expr         ::= and_expr ('or' and_expr)*
 
 and_expr        ::= not_expr ('and' not_expr)*
 
-not_expr        ::= 'not' not_expr
-                  | comparison
+not_expr        ::= 'not'? comparison
 
-comparison      ::= bitwise_or (comp_op bitwise_or)?
+comparison      ::= range (comp_op range)?
+
+range           ::= bitwise_or (('..' | '..=') bitwise_or)?
 
 comp_op         ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in' | 'not' 'in'
                   | 'is' 'not' | 'is'
@@ -245,9 +249,7 @@ primary         ::= literal
                   | '(' expr ')'
                   | '[' expr_list? ']'
                   | '{' map_entries? '}'       (* right after '=>', see lambda_body *)
-                  | lambda
                   | if_expr
-                  | match_expr
 
 literal         ::= INTEGER | FLOAT | STRING | DURATION | TIMESTAMP
                   | 'true' | 'false' | 'null'
@@ -262,12 +264,6 @@ lambda_body     ::= '{' (('let' | 'var') IDENTIFIER (':' type)? '=' expr)* expr 
                                                   an empty map is written '({})' *)
 
 if_expr         ::= 'if' expr 'then' expr 'else' expr
-
-match_expr      ::= 'match' expr ':' NEWLINE INDENT match_arm+ DEDENT
-
-match_arm       ::= pattern '=>' expr NEWLINE
-
-pattern         ::= literal | IDENTIFIER | '_'
 
 arg_list        ::= arg (',' arg)*
 arg             ::= expr | named_arg
@@ -289,14 +285,19 @@ block, which its indentation tells: see [Blocks](syntax.md#blocks).
 block           ::= NEWLINE INDENT statement+ DEDENT
 
 statement       ::= var_decl
+                  | assign_stmt
+                  | emit_stmt
                   | if_stmt
-                  | match_stmt
                   | for_stmt
                   | while_stmt
                   | return_stmt
                   | break_stmt
                   | continue_stmt
                   | expr_stmt
+
+assign_stmt     ::= IDENTIFIER ':=' expr
+
+emit_stmt       ::= 'emit' IDENTIFIER '(' (named_arg (',' named_arg)*)? ')'
 
 if_stmt         ::= 'if' expr ':' block ('elif' expr ':' block)* ('else' ':' block)?
 
@@ -319,15 +320,14 @@ expr_stmt       ::= expr
 config_block    ::= 'config' ':' NEWLINE INDENT config_item+ DEDENT
 
 config_item     ::= IDENTIFIER ':' config_value NEWLINE
-                  | IDENTIFIER ':' NEWLINE INDENT config_item+ DEDENT
 
-config_value    ::= literal | IDENTIFIER | '[' config_list ']' | '{' config_map '}'
+config_value    ::= INTEGER | FLOAT | DURATION | STRING | 'true' | 'false' | IDENTIFIER
+                  | config_text ('+' config_text)+
+                  | '[' config_list? ']'
+
+config_text     ::= STRING | IDENTIFIER
 
 config_list     ::= config_value (',' config_value)*
-
-config_map      ::= config_entry (',' config_entry)*
-
-config_entry    ::= (STRING | IDENTIFIER) ':' config_value
 ```
 
 ### Enrichment Parameters

@@ -106,9 +106,8 @@ fn a_negated_membership_in_a_step_is_kept_too() {
 
 #[test]
 fn an_inline_step_condition_keeps_every_conjunct() {
-    // A step's own `where` cannot spell a list, but it can test membership
-    // in a captured one: `v in a.allowed` dropped the whole condition, the
-    // key comparison with it, and every B matched.
+    // The list is that of the event captured: the comparison of the keys
+    // beside it decides too.
     let mut program = compile(
         r"
 event A:
@@ -529,4 +528,97 @@ fn a_cut_counts_once_per_event_and_site() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// A condition keeps the same events wherever it is written: in a `.where()`,
+/// in the `where` of a source, of a step written with `->`, in a `pattern` or in
+/// a `sequence(...)`, and in that of a `.not()`, which drops them.
+#[test]
+fn a_condition_keeps_the_same_events_wherever_it_is_written() {
+    const EVENTS: [&str; 6] = [
+        r#""n": 3, "f": 2.5, "s": "root", "tags": ["x"]"#,
+        r#""n": 4, "f": 3.0, "s": "admin", "tags": ["x", "y"], "nick": "r""#,
+        r#""n": -7, "f": -0.5, "s": "", "tags": []"#,
+        r#""n": 22, "f": 22.0, "s": "rosa", "nick": null"#,
+        r#""s": "root""#,
+        r#""n": "3", "f": 4, "s": 5, "tags": "x""#,
+    ];
+    let conditions = [
+        "s in [\"root\", \"admin\"]",
+        "s not in [\"root\"]",
+        "not s in [\"root\"]",
+        "not (s in [\"root\"])",
+        "n in PORTS",
+        "n in PORTS or s == \"root\"",
+        "s == \"root\" and n in [3, 22]",
+        "f in 2..=LOW",
+        "n in LOW - 1..LOW * 2",
+        "n not in 1..4",
+        "n % 2 == 0",
+        "n ** 2 > 10",
+        "n & 1 == 1",
+        "~n < -3 or n | 4 == 7",
+        "n << 1 > 6",
+        "s < \"m\"",
+        "s[0:2] == \"ro\"",
+        "s[0] == \"r\"",
+        "tags[-1] == \"y\" or n == 22",
+        "tags == [\"x\"]",
+        "[n, s] == [3, \"root\"]",
+        "{a: n}.a == LOW",
+        "nick ?? s == \"root\"",
+        "(nick ?? s) == \"root\"",
+        "nick is null and tags is not null",
+        "if n > 3 then f > 3 else s == \"root\"",
+        "(tags.filter(t => t != \"x\").len() > 0)",
+        "tags.contains(\"x\") and s.starts_with(\"r\")",
+        "is_high(n) or f / 2 == 1.25",
+    ];
+    let head =
+        "const LOW = 3\nconst PORTS = [LOW, 22]\nfn is_high(n: int) -> bool:\n    return n > LOW\n";
+    // Each event is in a run of its own: an `A` before it, a `C` after it.
+    let mut events = Vec::new();
+    for (i, fields) in EVENTS.iter().enumerate() {
+        let i = u32::try_from(i).unwrap() * 10;
+        events.push(("A", at(i, &format!(r#""i": {i}"#))));
+        events.push(("B", at(i + 1, &format!(r#""i": {i}, {fields}"#))));
+        events.push(("C", at(i + 2, &format!(r#""i": {i}"#))));
+    }
+    let kept = |program: &str| -> Vec<i64> {
+        let mut program = compile(&format!("{head}{program}"));
+        let out = run(&mut program, "S", &events);
+        out.iter().map(|emit| emit["i"].as_i64().unwrap()).collect()
+    };
+    let (mut some, mut all) = (0, 0);
+    for condition in conditions {
+        let meant = kept(&format!(
+            "stream S = B\n    .where({condition})\n    .emit(i: i)\n"
+        ));
+        for written in [
+            format!("stream S = B where {condition} as b\n    .emit(i: b.i)\n"),
+            format!(
+                "stream S = A as a -> B where {condition} as b\n    .within(5s)\n    \
+                 .emit(i: b.i)\n"
+            ),
+            format!(
+                "pattern P = A as a -> B where {condition} as b within 5s\nstream S = P\n    \
+                 .emit(i: b.i)\n"
+            ),
+            format!(
+                "stream S = sequence(a: A, b: B where {condition})\n    .within(5s)\n    \
+                 .emit(i: b.i)\n"
+            ),
+        ] {
+            assert_eq!(kept(&written), meant, "{written}");
+        }
+        let left = kept(&format!(
+            "stream S = A as a -> C as c\n    .not(B where {condition})\n    .within(5s)\n    \
+             .emit(i: c.i)\n"
+        ));
+        let others = (0..60).step_by(10).filter(|i| !meant.contains(i));
+        assert_eq!(left, others.collect::<Vec<_>>(), "{condition}");
+        some += usize::from(!meant.is_empty());
+        all += usize::from(meant.len() == EVENTS.len());
+    }
+    assert_eq!((some, all), (conditions.len(), 0));
 }

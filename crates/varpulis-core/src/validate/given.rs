@@ -40,10 +40,12 @@ use std::rc::Rc;
 use super::args::{self, render, TopicPart};
 use super::calls::{At, Bind, Mode, Use};
 use super::checks::{bare_in_an_aggregate, one_name};
+use super::kinds::quoted;
 use super::shapes::{is_no_string, By, Given, Key, Names, Shape, Taken, OF_A_MATCH};
 use super::suggest::suggest;
 use super::{constants, Severity, Validator};
-use crate::ast::{Arg, BinOp, ConnectorParam, Expr};
+use crate::ast::{Arg, BinOp, ConnectorParam, Expr, Program};
+use crate::constant;
 use crate::event::{every_event_has, TIME_KEY};
 use crate::span::Span;
 
@@ -628,28 +630,31 @@ fn check_field_of(v: &mut Validator, object: &str, member: &str, event: &Shape<'
     }
 }
 
-/// The names in braces in the text of an `.alert()`: each is read of the
-/// event as an expression reads it, and left as written where it has no
-/// value. The field that has all of it for a name, `{J.Order.id}`, is read
-/// too.
-pub(super) fn check_text(v: &mut Validator, text: &str, at: At<'_, '_>, span: Span) {
+/// The names in braces in the text of an `.alert()`: each is read as an
+/// expression reads it, and left as written where it has no value. The field
+/// that has all of it for a name, `{J.Order.id}`, is read too.
+pub(super) fn check_text(
+    v: &mut Validator,
+    program: &Program,
+    text: &str,
+    at: At<'_, '_>,
+    span: Span,
+) {
     let Mode::Event(event) = at.mode else {
         return;
     };
-    for name in named_in(text).filter(|name| !event.holds(name) && !every_event_has(name)) {
-        // The value of a constant takes the place of its name in an
-        // expression, and not in a text.
-        let declared = v.symbols.variables.get(name);
-        if declared.is_some_and(|declared| !declared.mutable) {
-            let hint = format!(
-                "the text of an `.alert()` reads the event: give it in a `.select()` before, \
-                 `{name}: {name}`"
-            );
-            match &event.names {
-                Names::Given(given) if !event.gives(name) => refuse(v, name, given, hint, span),
-                Names::Given(_) => {}
-                Names::Open => may_be_carried(v, name, name, hint, event, at, span),
+    for (_, name) in args::named_in(text) {
+        let first = name.split('.').next().unwrap_or(name);
+        if v.constants.contains_key(first) && at.leaves_a_constant(first) {
+            match left_in_a_text(program, first, name) {
+                Some((message, hint)) => say(v, Severity::Error, NOT_GIVEN, message, hint, span),
+                None => {
+                    a_constant_too(v, first, at, span);
+                }
             }
+            continue;
+        }
+        if event.holds(name) || every_event_has(name) {
             continue;
         }
         if let (Names::Given(given), Some((object, _))) = (&event.names, name.split_once('.')) {
@@ -659,14 +664,36 @@ pub(super) fn check_text(v: &mut Validator, text: &str, at: At<'_, '_>, span: Sp
                 continue;
             }
         }
-        let mut names = name.split('.').map(str::to_string);
-        let first = Expr::Ident(names.next().unwrap_or_default());
-        let read = names.fold(first, |object, member| Expr::Member {
-            expr: Box::new(object),
-            member,
-        });
+        let read = args::path(name, |first| Expr::Ident(first.to_string()));
         super::values::expr(v, &read, at.using(Use::Given(None)), span);
     }
+}
+
+/// Why the parser has not put its value in the place of `name` in a text, and
+/// what to write: it reads the constant `first` of `program`, which has none by
+/// that name, or whose text has a name in braces. `None` where it has one that
+/// can stand there: a result has the name too.
+fn left_in_a_text(program: &Program, first: &str, name: &str) -> Option<(String, String)> {
+    let value = constants::declared(program, first)?;
+    let read = args::path(name, |_| value.clone());
+    let mut room = constant::MOST_VALUES;
+    let (why, hint) = match constant::text(&read, &mut room) {
+        Ok(text) => {
+            let (_, named) = args::named_in(&text).next()?;
+            (
+                format!(
+                    "the text of `{name}` names `{{{named}}}`, and what takes the place of a name \
+                     is not read again"
+                ),
+                format!("write the text of `{name}` in the message"),
+            )
+        }
+        Err(_) => (
+            format!("`{first}` is {}", quoted(value)),
+            "a map has a value for its keys, and nothing else has a value by a name".to_string(),
+        ),
+    };
+    Some((format!("`{{{name}}}` has no value here: {why}"), hint))
 }
 
 /// The names that the topic of a `.to()` reads, each a field of the event it
@@ -747,20 +774,6 @@ pub(super) fn check_topic(
         });
         refuse(v, name, given, hint, span);
     }
-}
-
-/// The names in braces in `text`, as an `.alert()` looks for them. Braces
-/// around anything else are text.
-fn named_in(text: &str) -> impl Iterator<Item = &str> {
-    let is_a_name = |name: &&str| {
-        name.split('.').all(|part| {
-            let starts = |c: char| c.is_alphabetic() || c == '_';
-            part.starts_with(starts) && part.chars().all(|c| c.is_alphanumeric() || c == '_')
-        })
-    };
-    text.match_indices('{')
-        .filter_map(move |(open, _)| Some(text[open + 1..].split_once('}')?.0))
-        .filter(is_a_name)
 }
 
 /// Whether `name` is that of a constant whose value is computed, refused at its

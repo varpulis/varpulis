@@ -1494,9 +1494,9 @@ fn an_integer_parameter_takes_a_constant_declared_float() {
     }
 }
 
-/// A topic that no event could have, and a constant that is no literal, are
-/// refused where they are written, in a `connector`, a `.from()` and a
-/// `.to()`: `check` says it, and `compile` with the same words.
+/// A topic that no event could have is refused where it is written, in a
+/// `connector`, a `.from()` and a `.to()`, and a constant that is computed at
+/// its declaration: `check` says it, and `compile` with the same words.
 #[test]
 fn a_topic_no_event_could_have_is_refused_at_load() {
     const PER_TO: &str = "a topic is a string, a number or a boolean, a field of the event \
@@ -1532,10 +1532,10 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             PER_CONNECTOR,
         ),
         (
-            "connector Bus = nats(url: \"nats://h\")\nconst SITE = upper(\"eu\")\n\
-             stream S = T\n    .to(Bus, topic: \"in.\" + SITE)\n",
+            "connector Bus = nats(url: \"nats://h\")\nconst SITES = [\"eu\"] \n\
+             stream S = T\n    .to(Bus, topic: \"in.\" + SITES)\n",
             "4:14",
-            "`topic: \"in.\" + SITE`: the constant `SITE` is not a literal a parameter can hold",
+            "`topic: \"in.\" + [\"eu\"]`: `+` joins strings, and `[\"eu\"]` is not one",
             PER_TO,
         ),
         (
@@ -1565,6 +1565,20 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             let error = refused.unwrap_err().to_string();
             assert!(error.contains(&said), "{vpl}wanted {said}\ngot {error}");
         }
+    }
+    let site = "const SITE = upper(\"eu\")\nconnector Bus = nats(url: \"nats://h\")\n";
+    for reads in [
+        "stream S = T\n    .to(Bus, topic: \"in.\" + SITE)\n",
+        "stream S = T\n    .to(Bus, topic: SITE)\n",
+        "stream S = T.from(Bus, topic: SITE)\n    .emit(n: n)\n",
+        "connector In = nats(url: SITE)\nstream S = T.from(In)\n    .emit(n: n)\n",
+    ] {
+        let vpl = format!("{site}{reads}");
+        let error = Program::check(&vpl).unwrap_err().to_string();
+        let said = "1:1: error[E055] `SITE` has no value where it is read: it is computed by \
+                    `upper(\"eu\")`";
+        assert!(error.contains(said), "{vpl}{error}");
+        assert_eq!(error.matches("error[").count(), 1, "{vpl}{error}");
     }
 }
 
