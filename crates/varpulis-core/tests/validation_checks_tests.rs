@@ -1667,6 +1667,7 @@ const N = 3
 const WAIT = 5s
 const PAIR = [\"a\", 1]
 const BOTH = {\"a\": 1}
+const SITES = {\"eu\": \"par\", \"in\": {\"us\": \"nyc\"}, \"no\": null, \"n\": 4}
 let REGION = \"eu\"
 
 ";
@@ -1705,16 +1706,61 @@ topic | AT | `topic: AT`: the constant `AT` is not a literal a parameter can hol
 topic | HOLES | `topic: HOLES`: the constant `HOLES` is not a literal a parameter can hold
 topic | SITE | `topic: SITE`: the constant `SITE` is not a literal a parameter can hold
 topic | "x-" + JOINED | `topic: "x-" + JOINED`: the constant `JOINED` is not a literal a parameter can hold
-qos | null | `qos: null`: a parameter cannot hold null
-qos | NOPE | `qos: NOPE`: the constant `NOPE` is not a literal a parameter can hold
-tags | ["a", null] | `tags: ["a", null]`: a parameter cannot hold null
-tags | ["a", AT] | `tags: ["a", AT]`: the constant `AT` is not a literal a parameter can hold
-base | "https://h/" + SITE | `base: "https://h/" + SITE`: the constant `SITE` is not a literal a parameter can hold
+topic | @2026-12-01T09:00:00Z | `topic: @2026-12-01T09:00:00Z`: a timestamp is not a topic
+topic | {"a": null} | `topic: {"a": null}`: a map is not a topic
+topic | {"a": region} | `topic: {"a": region}`: a map is not a topic
+topic | {"a": "x-" + region} | `topic: {"a": "x-" + region}`: a map is not a topic
+topic | [{"a": REGION, "b": [region]}] | `topic: [{"a": "eu", "b": [region]}]`: a list is not a topic
+topic | ["a", upper(region)] | `topic: ["a", upper(region)]`: a list is not a topic
+topic | upper(region) | `topic: upper(region)`: a topic reads names, and does not compute `upper(region)`
+topic | "x-" + upper(region) | `topic: "x-" + upper(region)`: a topic reads names, and does not compute `upper(region)`
+topic | region + ("-" + n * 2) | `topic: region + ("-" + n * 2)`: a topic reads names, and does not compute `n * 2`
+topic | meta["site"] | `topic: meta["site"]`: a topic reads names, and does not compute `meta["site"]`
+topic | "x-" + 5 | `topic: "x-" + 5`: `+` joins strings, and `5` is not one
+topic | "x-" + true | `topic: "x-" + true`: `+` joins strings, and `true` is not one
+topic | false + region | `topic: false + region`: `+` joins strings, and `false` is not one
+topic | SITES | `topic: SITES`: the constant `SITES` is not a literal a parameter can hold
+topic | SITES.in | `topic: {"us": "nyc"}`: a map is not a topic
+topic | SITES.xx | `topic: SITES.xx`: the constant `SITES` has no value under `xx`
+topic | SITES.no | `topic: SITES.no`: the constant `SITES` has no value under `no`
+topic | SITES.eu.x | `topic: SITES.eu.x`: the constant `SITES` has no value under `eu.x`
+topic | REGION.x | `topic: REGION.x`: the constant `REGION` has no value under `x`
+topic | "x-" + SITES.n | `topic: "x-" + 4`: `+` joins strings, and `4` is not one
+topic | "x-" + SITES.xx + region | `topic: "x-" + SITES.xx + region`: the constant `SITES` has no value under `xx`
+topic | [SITES.eu, SITES.xx] | `topic: ["par", SITES.xx]`: a list is not a topic
+topic | upper(REGION) | `topic: upper(REGION)`: a topic reads names, and does not compute `upper(REGION)`
+topic | SITES["eu"] | `topic: SITES["eu"]`: a topic reads names, and does not compute `SITES["eu"]`
+topic | {"a": "b"}.a | `topic: {"a": "b"}.a`: a topic reads names, and does not compute `{"a": "b"}.a`
+topic | SITE.x | `topic: SITE.x`: the constant `SITE` is not a literal a parameter can hold
+topic | "x-" + region + SITE.x | `topic: "x-" + region + SITE.x`: the constant `SITE` is not a literal a parameter can hold
+qos | 1 + 2 | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | T.region | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | upper(SITE) | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | @2026-12-01T09:00:00Z | `qos`: a parameter cannot hold a timestamp
+qos | {"a": [1, null]} | `qos`: a parameter cannot hold null
+qos | {"a": AT} | `qos`: the constant `AT` is not a literal a parameter can hold
+qos | [{"a": "x" + SITE}] | `qos`: the constant `SITE` is not a literal a parameter can hold
+qos | ["a", 1 + 2] | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | SITES["eu"] | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | SITES.xx | `qos`: the constant `SITES` has no value under `xx`
+qos | {"a": SITES.in.xx} | `qos`: the constant `SITES` has no value under `in.xx`
+qos | SITE.x | `qos`: the constant `SITE` is not a literal a parameter can hold
+qos | null | `qos`: a parameter cannot hold null
+qos | NOPE | `qos`: the constant `NOPE` is not a literal a parameter can hold
+tags | ["a", null] | `tags`: a parameter cannot hold null
+tags | ["a", AT] | `tags`: the constant `AT` is not a literal a parameter can hold
+tags | [REGION, null] | `tags`: a parameter cannot hold null
+tags | [SITES.eu, SITES.no] | `tags`: the constant `SITES` has no value under `no`
+tags | [SITES.eu, upper(REGION)] | `tags`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+base | "https://h/" + SITE | `base`: the constant `SITE` is not a literal a parameter can hold
+base | "https://h/" + SITES.xx | `base`: the constant `SITES` has no value under `xx`
+base | "https://h/" + SITES.n | `base`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
 "#;
 
-/// A topic that is the topic of no event, a null, and a constant that is no
-/// literal are refused, whatever the connector's type: once, at the
-/// parameter, with what is wrong.
+/// A topic that is the topic of no event, a null, a constant that is no
+/// literal and the path from one to no value are refused, whatever the
+/// connector's type: once, at the parameter, with what is wrong. Of a parameter
+/// that is no topic, the value is not said: it may be a credential.
 #[test]
 fn e061_a_parameter_that_holds_nothing_to_read_is_refused_where_it_is() {
     let mut wrong = Vec::new();
@@ -1745,17 +1791,77 @@ fn a_topic_that_has_a_text_raises_nothing() {
     for value in [
         "\"a.b\"",
         "3",
+        "-3",
         "2.5",
         "true",
         "N",
         "REGION",
         "region",
+        "`region`",
+        "(region)",
         "\"in.\" + REGION",
         "\"in.\" + region + \".x\"",
+        "\"in.\" + (`region` + \".x\")",
+        "SITES.eu",
+        "SITES.in.us",
+        "SITES?.eu",
+        "SITES.n",
+        "\"in.\" + SITES.eu + region + SITES.in.us",
     ] {
         for vpl in with_parameter("topic", value) {
             let found = validate_vpl(&vpl);
             assert!(found.is_empty(), "{vpl}{found:?}");
+        }
+    }
+}
+
+/// The path to a value of the event is a topic in a `.to()`, alone or joined.
+/// In a `connector` and a `.from()`, which have no event, it is refused.
+#[test]
+fn a_path_is_a_topic_where_there_is_an_event() {
+    for (value, path) in [
+        ("T.region", "T.region"),
+        ("meta.site.code", "meta.site.code"),
+        ("\"in.\" + region + \".\" + T.site", "T.site"),
+    ] {
+        let [connector, untyped, from, after_an_emit, to] = with_parameter("topic", value);
+        for vpl in [connector, untyped, from] {
+            let found = validate_vpl(&vpl);
+            let why =
+                format!("`topic: {value}`: `{path}` is read on an event, and there is none here");
+            let said: Vec<_> = found
+                .iter()
+                .map(|(_, code, m)| (*code, m.as_str()))
+                .collect();
+            assert_eq!(said, [(Some("E061"), why.as_str())], "{vpl}");
+        }
+        assert!(validate_vpl(&to).is_empty(), "{to}");
+        // What an `.emit()` before it leaves is what it reads.
+        let found = validate_vpl(&after_an_emit);
+        assert!(has_error(&found, "E055"), "{after_an_emit}{found:?}");
+    }
+}
+
+/// One mistake is said once: where an operator gives a name to what is refused
+/// there, a topic that reads the name adds nothing.
+#[test]
+fn a_topic_adds_nothing_to_what_is_refused_above_it() {
+    for (value, code) in [
+        ("nofn(id)", "E050"),
+        ("upper(id, 2, 3)", "E051"),
+        ("-\"a\"", "E062"),
+        ("1 + \"a\"", "E062"),
+        ("id * \"x\"", "E062"),
+        ("nofn(id) + \"a\"", "E050"),
+    ] {
+        for topic in ["w", "\"t-\" + w", "w + \"-t\"", "id + w"] {
+            let vpl = format!(
+                "connector Bus = nats(url: \"nats://h\")\n\n\
+                 stream S = Order\n    .select(id: id, w: {value})\n    .to(Bus, topic: {topic})\n"
+            );
+            let found = validate_vpl(&vpl);
+            let codes: Vec<_> = found.iter().map(|(_, code, _)| *code).collect();
+            assert_eq!(codes, [Some(code)], "{vpl}{found:?}");
         }
     }
 }
@@ -1774,6 +1880,19 @@ fn a_parameter_that_holds_a_value_is_not_refused() {
         "PAIR",
         "BOTH",
         "\"x\" + REGION",
+        "\"x\" + true",
+        "-3",
+        "(3)",
+        "SITES.n",
+        "SITES.in",
+        "{\"a\": [1, 5s]}",
+        "[SITES.eu, REGION, fast]",
+        "\"x\" + SITES.eu",
+        "(\"x\" + REGION)",
+        "[\"x\" + SITES.eu + (\"/\" + REGION)]",
+        "{\"a\": SITES.in.us, \"b\": fast}",
+        "{\"a\": REGION, \"b\": [fast, \"x\" + REGION]}",
+        "-N",
     ] {
         for vpl in with_parameter("qos", value) {
             let found = validate_vpl(&vpl);
@@ -1820,6 +1939,178 @@ fn e052_a_pattern_the_engine_compiles_is_not_reported() {
     let src = "stream R = T\n    .where(regex_match(Image, '(?i)^.*\\\\svc[a-z]+\\.exe$') and not regex_match(CommandLine, '-nop'))\n    .emit(i: Image)\n";
     let d = validate_vpl(src);
     assert!(!has_code(&d, "E052"), "{d:?}");
+}
+
+/// The places of the E052 of a program, `line:column`, and their messages.
+fn bad_patterns(src: &str) -> Vec<(String, String)> {
+    let program = parse(src).unwrap_or_else(|e| panic!("{src}\n{e}"));
+    let found = validate(src, &program).diagnostics.into_iter();
+    found
+        .filter(|d| d.code == Some("E052"))
+        .map(|d| {
+            let (line, column) = diagnostic_position(src, d.span.start);
+            (format!("{line}:{column}"), d.message)
+        })
+        .collect()
+}
+
+#[test]
+fn e052_a_pattern_is_compiled_wherever_it_is_written() {
+    // `BAD` is a call whose pattern does not compile, `5:1` its place.
+    let function =
+        |body: &str| format!("fn f(s: str) -> any:\n{body}\nstream S = T\n    .emit(v: f(s))\n");
+    for (src, place) in [
+        ("let x = BAD\n".into(), "1:1"),
+        ("const X = BAD\n".into(), "1:1"),
+        ("var x = 1\nx := BAD\n".into(), "2:1"),
+        (function("    return BAD\n"), "2:5"),
+        (function("    let x = BAD\n    return x\n"), "2:5"),
+        (function("    if BAD:\n        return 1\n    return 2\n"), "2:5"),
+        (function("    if s == 'a':\n        return BAD\n    return 2\n"), "3:9"),
+        (function("    if s == 'a':\n        return 1\n    elif BAD:\n        return 2\n    return 3\n"), "2:5"),
+        (function("    if s == 'a':\n        return 1\n    elif s == 'b':\n        return BAD\n    return 3\n"), "5:9"),
+        (function("    if s == 'a':\n        return 1\n    else:\n        return BAD\n"), "5:9"),
+        (function("    while BAD:\n        return 1\n    return 2\n"), "2:5"),
+        (function("    while true:\n        return BAD\n    return 2\n"), "3:9"),
+        (function("    for x in [BAD]:\n        return x\n    return 2\n"), "2:5"),
+        (function("    for x in [s]:\n        return BAD\n    return 2\n"), "3:9"),
+        ("fn f(s: str):\n    emit Out(v: BAD)\nstream S = T\n    .process(f(s))\n".into(), "2:5"),
+        ("stream S = T\n    .where(BAD)\n    .emit(v: 1)\n".into(), "2:5"),
+        ("stream S = T\n    .select(v: BAD)\n    .emit(v: v)\n".into(), "2:5"),
+        ("stream S = T\n    .emit(v: 1)\n    .print(BAD)\n".into(), "3:5"),
+        ("stream S = T where BAD\n    .emit(v: 1)\n".into(), "1:1"),
+        ("stream S = A as a\n    -> T where BAD as t\n    .within(1m)\n    .emit(v: 1)\n".into(), "2:5"),
+        ("stream S = T\n    .window(1m)\n    .aggregate(n: count(), m: max(to_int(BAD)))\n    .emit(n: n)\n".into(), "3:5"),
+        ("pattern P = A as a -> T where BAD as t within 1m\n".into(), "1:1"),
+        ("stream S = T\n    .where({k: [1, BAD]} == {})\n    .emit(v: 1)\n".into(), "2:5"),
+    ] {
+        let src: String = src;
+        for call in ["regex_match(s, '(?=a)')", "s.regex_match('(?=a)')", "lower(s).regex_match('(?=a)')"] {
+            let src = src.replace("BAD", call);
+            let found = bad_patterns(&src);
+            assert_eq!(found.len(), 1, "{src}\n{found:?}");
+            assert_eq!(found[0].0, place, "{src}");
+            assert_eq!(
+                found[0].1,
+                "regex_match pattern does not compile: look-around, including look-ahead and \
+                 look-behind, is not supported"
+            );
+        }
+    }
+}
+
+#[test]
+fn e052_is_said_of_each_call_and_of_literals_alone() {
+    // Two calls of one bad pattern, then a good one; a field, a text the
+    // program builds and the texts of a list may hold anything.
+    let src = "stream S = T\n    .where(regex_match(s, '(a') or s.regex_match('(a)'))\n    \
+               .where(s.regex_match('(a'))\n    .where(regex_match(s, p) or regex_match(s, '(' + p))\n    \
+               .where(['(a', '['].filter(p => regex_match(s, p)).len() == 0)\n    .emit(v: '(')\n";
+    let places: Vec<_> = bad_patterns(src)
+        .into_iter()
+        .map(|(place, _)| place)
+        .collect();
+    assert_eq!(places, ["2:5", "3:5"]);
+
+    // Several calls in one expression: one mistake for each pattern.
+    for (second, said) in [("[a", 2), ("(a", 1)] {
+        let calls =
+            format!("regex_match(s, '(a') or s.regex_match('{second}') or regex_match(s, '(a')");
+        let src = format!("stream S = T\n    .where({calls})\n    .emit(v: 1)\n");
+        assert_eq!(bad_patterns(&src).len(), said, "{second}");
+    }
+
+    // A constant is its literal.
+    let src = "const P = '(a'\n\nstream S = T\n    .where(regex_match(s, P))\n    .emit(v: 1)\n";
+    assert_eq!(bad_patterns(src)[0].0, "4:5");
+
+    // A declaration in a body is refused, and does not run.
+    let src = "fn f(s: str) -> bool:\n    fn g(t: str) -> bool:\n        return regex_match(t, '(a')\n    \
+               return true\n\nstream S = T\n    .where(f(s))\n    .emit(v: 1)\n";
+    assert_eq!(bad_patterns(src), []);
+}
+
+/// It comes where the program has it, among the errors of the other checks.
+#[test]
+fn e052_is_said_in_the_order_of_the_program() {
+    let src = "stream A = T\n    .where(nope(k))\n    .where(regex_match(s, '(?=a)'))\n    .emit(k: k)\n\n\
+               stream B = T\n    .where(regex_match(s, '(a'))\n    .where(nope(k))\n    .emit(k: k)\n";
+    let found = validate_vpl(src);
+    let codes: Vec<_> = found.iter().filter_map(|(_, code, _)| *code).collect();
+    assert_eq!(codes, ["E050", "E052", "E052", "E050"], "{found:?}");
+}
+
+/// Any text of a program may be the pattern of a call that takes it from a
+/// value; without such a call, none is.
+#[test]
+fn the_texts_of_a_program_are_read_for_a_call_that_takes_its_pattern_from_a_value() {
+    use varpulis_core::regexes::Literals;
+
+    let texts = |first: &str, second: &str| {
+        let src = format!(
+            "stream S = T\n    .where(regex_match(s, {first}))\n    \
+             .where(s.regex_match({second}))\n    .emit(v: 'c')\n"
+        );
+        let program = parse(&src).unwrap();
+        let texts = Literals::of(&program).texts;
+        texts
+            .iter()
+            .map(|text| text.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(texts("p", "q"), ["c"]);
+    assert_eq!(texts("'a'", "q"), ["a", "c"]);
+    assert_eq!(texts("'a'", "'b'"), [""; 0]);
+}
+
+#[test]
+fn e052_a_pattern_past_a_limit_is_refused_with_the_limit() {
+    let why = |pattern: &str| {
+        let src =
+            format!("stream S = T\n    .where(regex_match(s, '{pattern}'))\n    .emit(v: 1)\n");
+        let found = bad_patterns(&src);
+        found
+            .first()
+            .map(|(_, message)| message.clone())
+            .unwrap_or_default()
+    };
+    let nested = |levels| format!("{}a{}", "(".repeat(levels), ")".repeat(levels));
+    for pattern in ["a".repeat(300_000), nested(240), r"\w{100}".into()] {
+        assert_eq!(why(&pattern), "", "{} bytes", pattern.len());
+    }
+    for (pattern, limit) in [
+        (
+            "a".repeat(500_000),
+            "its compiled form takes more than 10485760 bytes",
+        ),
+        (
+            nested(260),
+            "exceed the maximum number of nested parentheses/brackets (250)",
+        ),
+        (
+            r"\w{1000}".into(),
+            "its compiled form takes more than 10485760 bytes",
+        ),
+        (
+            "(?:(?:(?:a{1000}){1000}){1000})".into(),
+            "its compiled form takes more than 10485760 bytes",
+        ),
+    ] {
+        assert_eq!(
+            why(&pattern),
+            format!("regex_match pattern does not compile: {limit}")
+        );
+    }
+}
+
+#[test]
+fn e052_leaves_a_call_of_the_programs_own_function_alone() {
+    let own = "fn regex_match(a: str, b: str) -> bool:\n    return a == b\n\n";
+    let by_name = "stream S = T\n    .where(regex_match(s, '('))\n    .emit(v: 1)\n";
+    let as_a_method = "stream S = T\n    .where(s.regex_match('('))\n    .emit(v: 1)\n";
+    assert_eq!(bad_patterns(&format!("{own}{by_name}")), []);
+    assert_eq!(bad_patterns(by_name).len(), 1);
+    assert_eq!(bad_patterns(&format!("{own}{as_a_method}")).len(), 1);
 }
 
 #[test]
@@ -2870,6 +3161,27 @@ fn the_time_of_an_event_is_no_undeclared_field() {
         assert!(d.is_empty(), "{read}: {d:?}");
         let other = format!("{types}{}", read.replace(".timestamp", ".stamp"));
         assert!(has_warning(&validate_vpl(&other), "W034"), "{other}");
+    }
+}
+
+/// A field that the source of a join is not declared with is said once, in the
+/// topic of a `.to()` as in an `.emit()`, whatever is said of another stream.
+#[test]
+fn an_undeclared_field_of_a_match_is_said_once() {
+    for reads in [
+        ".to(Bus, topic: Order.nope)",
+        ".to(Bus, topic: \"in.\" + Order.nope.x)",
+        ".emit(x: Order.nope)",
+    ] {
+        let vpl = format!(
+            "connector Bus = nats(url: \"nats://h:4222\")\n\n\
+             event Order:\n    id: int\n\nevent Payment:\n    id: int\n\n\
+             stream J = join(Order, Payment)\n    .on(Order.id == Payment.id)\n    \
+             .window(1m)\n    {reads}\n\nstream Unread = Order\n"
+        );
+        let found = validate_vpl(&vpl);
+        let said = found.iter().filter(|(_, code, _)| *code == Some("W034"));
+        assert_eq!(said.count(), 1, "{vpl}{found:?}");
     }
 }
 

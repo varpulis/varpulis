@@ -671,7 +671,12 @@ above or below the stream: with `fn sq(v: int) -> int`, `max(sq(x))` is the
 greatest square. It was `null` on every window, the expression evaluated
 with no function. An event where the expression has no value is skipped and
 counted in `values_left_out`; one where its evaluation is cut (a call nested
-too deep, its budget spent) counts in `calls_cut`.
+too deep, its [budget](../language/syntax.md#what-an-evaluation-may-spend)
+spent) is skipped and counted in `calls_cut`. Once what the closing of the
+window may spend in all is spent, 128 000 000 steps by default and 5 000 for
+each of its events, no further event is read: a field of the aggregate that
+would miss one has no value, and is left out of the result and counted in
+`values_left_out`.
 
 Aggregates combine with `+`, `-`, `*` and `/` and with numbers, as in
 `(max(x) - min(x)) * 8` or `count() / count_distinct(k)`, computed as
@@ -878,9 +883,10 @@ array of floats, then add or compare them there. On an x86_64 processor with
 AVX2, detected when the program runs, that last pass (`sum_f64`, `min_f64`,
 `max_f64` in the `varpulis-simd` crate) takes four numbers per instruction.
 Elsewhere, the browser build included, it is a plain loop, unrolled by four
-for the sum. It makes the additions of the sum in the same order, so a `sum`
-or an `avg` is the same on every machine, to the last digit. Reading the
-events is not vectorised, and no other aggregate is.
+for the sum. It makes the additions of the sum in the same order, and both
+put -0.0 below 0.0, so the four aggregates are the same on every machine, to
+the last digit and to the sign of a zero. Reading the events is not
+vectorised, and no other aggregate is.
 
 ### Fallback
 

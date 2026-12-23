@@ -207,29 +207,55 @@ pub enum TopicPart {
     /// A text of the program: a string, or a number or a boolean that is the
     /// whole topic.
     Text(Box<str>),
-    /// A name: a field of the event in a `.to()`, and its own text in a
-    /// `connector` and a `.from()`.
+    /// A name: what an expression reads by it on the event of a `.to()`, and
+    /// its own text in a `connector` and a `.from()`, which have no event.
     Name(Box<str>),
+    /// The names of a path, `Order` and `region` for `Order.region`: what an
+    /// expression reads by it on the event of a `.to()`.
+    Path(Box<[Box<str>]>),
+}
+
+impl TopicPart {
+    /// The expression that reads the part; none for a text.
+    pub(super) fn read(&self) -> Option<Expr> {
+        let names = match self {
+            Self::Text(_) => return None,
+            Self::Name(name) => std::slice::from_ref(name),
+            Self::Path(names) => names,
+        };
+        let (first, members) = names.split_first()?;
+        let first = Expr::Ident(first.to_string());
+        Some(members.iter().fold(first, |expr, member| Expr::Member {
+            expr: Box::new(expr),
+            member: member.to_string(),
+        }))
+    }
 }
 
 /// The topic `value` writes, as the parts it joins: a string, a number or a
-/// boolean, a name, or strings and names joined by `+`.
+/// boolean, a name or a path, or strings, names and paths joined by `+`.
 ///
 /// `Err`, with what is wrong, for a value that is the topic of no event:
-/// `null`, a duration, a list or a map, and in a concatenation anything but
-/// a string or a name.
+/// `null`, a duration, a list, a map or an expression that computes
+/// something, and in a concatenation anything but a string or a name.
 pub fn topic_parts(value: &ConfigValue) -> Result<Vec<TopicPart>, String> {
     let part = |value: &ConfigValue| match value {
         ConfigValue::Str(text) => Ok(TopicPart::Text(text.as_str().into())),
         ConfigValue::Ident(name) if name != NULL => Ok(TopicPart::Name(name.as_str().into())),
-        other => Err(format!(
-            "`+` joins strings, and `{}` is not one",
-            render_config(other)
-        )),
+        other => Err(no_string(&render_config(other))),
     };
     let not = |what: &str| Err(format!("{what} is not a topic"));
     let read = match value {
         ConfigValue::Concat(parts) => parts.iter().map(part).collect(),
+        ConfigValue::Expr(e) => match &**e {
+            Expr::Timestamp(_) => not("a timestamp"),
+            Expr::Array(_) => not("a list"),
+            Expr::Map(_) => not("a map"),
+            e => {
+                let mut parts = Vec::new();
+                joined(e, &mut parts).map(|()| parts)
+            }
+        },
         ConfigValue::Int(_) | ConfigValue::Float(_) | ConfigValue::Bool(_) => {
             Ok(vec![TopicPart::Text(value.to_text().into())])
         }
@@ -242,11 +268,90 @@ pub fn topic_parts(value: &ConfigValue) -> Result<Vec<TopicPart>, String> {
     read.map_err(|why| format!("`topic: {}`: {why}", render_config(value)))
 }
 
+/// Why `written`, a literal, is no part of a concatenation.
+fn no_string(written: &str) -> String {
+    format!("`+` joins strings, and `{written}` is not one")
+}
+
+/// Add to `parts` what `e` is made of: strings, names and paths, joined by
+/// `+`.
+fn joined(e: &Expr, parts: &mut Vec<TopicPart>) -> Result<(), String> {
+    parts.push(match e {
+        Expr::Binary {
+            op: BinOp::Add,
+            left,
+            right,
+        } => {
+            joined(left, parts)?;
+            return joined(right, parts);
+        }
+        Expr::Str(text) => TopicPart::Text(text.as_str().into()),
+        Expr::Ident(name) => TopicPart::Name(name.as_str().into()),
+        e if is_literal(e) => return Err(no_string(&render(e))),
+        e => {
+            let names = path(e).ok_or_else(|| {
+                format!("a topic reads names, and does not compute `{}`", render(e))
+            })?;
+            TopicPart::Path(names.into())
+        }
+    });
+    Ok(())
+}
+
+/// The names of the path `e`: `Order` and `region` for `Order.region`.
+pub(super) fn path(e: &Expr) -> Option<Vec<Box<str>>> {
+    match e {
+        Expr::Ident(name) => Some(vec![name.as_str().into()]),
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
+            let mut names = path(expr)?;
+            names.push(member.as_str().into());
+            Some(names)
+        }
+        _ => None,
+    }
+}
+
+/// The topic that `value` is in a `connector` or a `.from()`, where a name is
+/// its own text. `Err` as [`topic_parts`] gives it, and for a path.
+pub fn declared_topic(value: &ConfigValue) -> Result<String, String> {
+    let text = |part: TopicPart| match part {
+        TopicPart::Text(text) | TopicPart::Name(text) => Ok(text),
+        TopicPart::Path(names) => Err(format!(
+            "`topic: {}`: `{}` is read on an event, and there is none here",
+            render_config(value),
+            names.join(".")
+        )),
+    };
+    topic_parts(value)?.into_iter().map(text).collect()
+}
+
+/// Whether `e` is a literal: the parser puts a constant that holds one in the
+/// place of its name.
+pub(super) fn is_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Duration(_)
+        | Expr::Timestamp(_) => true,
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => matches!(**expr, Expr::Int(_) | Expr::Float(_)),
+        Expr::Array(items) => items.iter().all(is_literal),
+        Expr::Map(entries) => entries.iter().all(|(_, value)| is_literal(value)),
+        _ => false,
+    }
+}
+
 /// The word for a null, which the value of a parameter holds as a name.
 pub(super) const NULL: &str = "null";
 
-/// The value of a parameter as a program writes it, with the value of each
-/// constant in place of its name.
+/// The topic `value` as a program writes it, with the value of each constant in
+/// the place of its name. Another parameter may hold a credential: its value
+/// goes in no message.
 pub(super) fn render_config(value: &ConfigValue) -> String {
     let all = |values: &[ConfigValue], between: &str| {
         let written: Vec<String> = values.iter().map(render_config).collect();
@@ -254,9 +359,22 @@ pub(super) fn render_config(value: &ConfigValue) -> String {
     };
     match value {
         ConfigValue::Str(s) => string_literal(s),
+        ConfigValue::Ident(name) if name != NULL => name_literal(name),
         ConfigValue::Array(items) => format!("[{}]", all(items, ", ")),
+        ConfigValue::Map(entries) => {
+            let entries: Vec<String> = entries
+                .iter()
+                .map(|(key, value)| format!("{}: {}", string_literal(key), render_config(value)))
+                .collect();
+            format!("{{{}}}", entries.join(", "))
+        }
         ConfigValue::Concat(parts) => all(parts, " + "),
-        _ => value.to_text(),
+        ConfigValue::Ident(_)
+        | ConfigValue::Bool(_)
+        | ConfigValue::Int(_)
+        | ConfigValue::Float(_)
+        | ConfigValue::Duration(_)
+        | ConfigValue::Expr(_) => value.to_text(),
     }
 }
 
@@ -612,6 +730,13 @@ mod tests {
                 "`topic: {\"a\": 1}`: a map is not a topic",
             ),
             (
+                Array(vec![Map(vec![
+                    ("a".into(), name("region")),
+                    ("b".into(), Concat(vec![text("x-"), name("region")])),
+                ])]),
+                "`topic: [{\"a\": region, \"b\": \"x-\" + region}]`: a list is not a topic",
+            ),
+            (
                 Concat(vec![text("x-"), Int(5)]),
                 "`topic: \"x-\" + 5`: `+` joins strings, and `5` is not one",
             ),
@@ -621,6 +746,91 @@ mod tests {
             ),
         ] {
             assert_eq!(topic_parts(&value), Err(why.to_string()));
+        }
+    }
+
+    /// An expression is a topic when it is a path, or strings, names and
+    /// paths joined, whatever its parentheses. A `connector` and a `.from()`
+    /// have no event to read a path on, and a name there is its own text.
+    #[test]
+    fn a_topic_reads_the_names_an_expression_does() {
+        let text = |s: &str| Expr::Str(s.into());
+        let name = |s: &str| Expr::Ident(s.into());
+        let member = |of: Expr, member: &str| Expr::Member {
+            expr: Box::new(of),
+            member: member.into(),
+        };
+        let optional = |of: Expr, member: &str| Expr::OptionalMember {
+            expr: Box::new(of),
+            member: member.into(),
+        };
+        let add = |left, right| bin(BinOp::Add, left, right);
+        let call = Expr::Call {
+            func: Box::new(name("upper")),
+            args: vec![crate::ast::Arg::Positional(name("region"))],
+        };
+        let of_text = |s: &str| TopicPart::Text(s.into());
+        let of_name = |s: &str| TopicPart::Name(s.into());
+        let of_path =
+            |names: &[&str]| TopicPart::Path(names.iter().map(|name| Box::from(*name)).collect());
+        let region = member(name("Order"), "region");
+        let deep = member(optional(name("meta"), "site"), "code");
+        let read_here = |path: &str| {
+            Err(format!(
+                "`{path}` is read on an event, and there is none here"
+            ))
+        };
+        for (value, parts, declared) in [
+            (
+                region.clone(),
+                Ok(vec![of_path(&["Order", "region"])]),
+                read_here("Order.region"),
+            ),
+            (
+                add(text("in."), add(name("region"), deep)),
+                Ok(vec![
+                    of_text("in."),
+                    of_name("region"),
+                    of_path(&["meta", "site", "code"]),
+                ]),
+                read_here("meta.site.code"),
+            ),
+            (
+                add(add(name("in"), text(".")), name("region")),
+                Ok(vec![of_name("in"), of_text("."), of_name("region")]),
+                Ok("in.region".to_string()),
+            ),
+            (
+                add(region.clone(), Expr::Int(5)),
+                Err("`+` joins strings, and `5` is not one".to_string()),
+                Err("`+` joins strings, and `5` is not one".to_string()),
+            ),
+            (
+                add(text("in."), call),
+                Err("a topic reads names, and does not compute `upper(region)`".to_string()),
+                Err("a topic reads names, and does not compute `upper(region)`".to_string()),
+            ),
+            (
+                bin(BinOp::Mul, region, Expr::Int(2)),
+                Err("a topic reads names, and does not compute `Order.region * 2`".to_string()),
+                Err("a topic reads names, and does not compute `Order.region * 2`".to_string()),
+            ),
+        ] {
+            let value = ConfigValue::Expr(Box::new(value));
+            let at = format!("`topic: {}`: ", render_config(&value));
+            let why = |why: String| format!("{at}{why}");
+            assert_eq!(topic_parts(&value), parts.map_err(why), "{value:?}");
+            assert_eq!(declared_topic(&value), declared.map_err(why), "{value:?}");
+        }
+        for (part, read) in [
+            (of_text("in."), None),
+            (of_name("region"), Some(name("region"))),
+            (
+                of_path(&["meta", "site", "code"]),
+                Some(member(member(name("meta"), "site"), "code")),
+            ),
+        ] {
+            assert_eq!(part.read(), read, "{part:?}");
         }
     }
 

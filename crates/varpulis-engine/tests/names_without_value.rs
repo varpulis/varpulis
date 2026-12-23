@@ -1259,7 +1259,7 @@ fn the_topic_of_a_to_names_fields_of_the_event() {
         (topics, losses.outputs_without_topic)
     };
     let of_a_match = "stream S = A as a -> C as c\n    .within(1m)\n    .to(Bus, topic: @)\n";
-    let step = "a match holds a step's field under its alias: `c_k`";
+    let step = "a step's field is read through its alias, `c.k`";
     for (program, refused, place, says, works, topic) in [
         (
             "stream S = A\n    .emit(v: v)\n    .to(Bus, topic: @)\n",
@@ -1292,23 +1292,20 @@ fn the_topic_of_a_to_names_fields_of_the_event() {
             "k",
             "at.a",
         ),
-        // A step's field is read as the match holds it.
+        // A step's field is read of the step, or as the match holds it.
         (
             of_a_match,
             "k",
             "4:5",
             ["`k` has no value here: the match does not carry it", step],
-            "c_k",
+            "c.k",
             "a",
         ),
         (
             of_a_match,
             "a",
             "4:5",
-            [
-                "`a` has no value here",
-                "the field `x` of its step `a` is `a_x`",
-            ],
+            ["`a` has no value here", "`a.x` one of its fields"],
             "a_k",
             "a",
         ),
@@ -1318,7 +1315,7 @@ fn the_topic_of_a_to_names_fields_of_the_event() {
             "4:5",
             [
                 "`k` has no value here",
-                "end the step you mean with `as x` and write `x_k`",
+                "end the step you mean with `as x` and read `x.k`",
             ],
             "match_count",
             "2",
@@ -2054,9 +2051,8 @@ fn a_source_of_a_join_alone_has_no_value() {
         ),
         ("Low.last == 7", json!(5.0)),
     )]);
-    // A text reads a name as an expression does, and a topic a field alone.
+    // A text and a topic read a name as an expression does.
     let bus = "connector Bus = nats(url: \"nats://h\")\n";
-    let in_a_topic = "a topic reads a field by its name alone: give it one before, ";
     for (program, op, [alone, says, hint]) in [
         (
             &streams,
@@ -2081,17 +2077,17 @@ fn a_source_of_a_join_alone_has_no_value() {
             ".to(Bus, topic: High)",
             [
                 "error[E055] `High` has no value here",
-                in_a_topic,
-                "`.select(high_k: High.k, ...)`, and write `high_k`",
+                ": alone, it stands for an event",
+                "hint: read one of its fields: `High.k`",
             ],
         ),
         (
             &types,
             ".to(Bus, topic: B)",
             [
-                "warning[W055] `B` reads the field `B`",
-                in_a_topic,
-                "`.select(b_k: B.k, ...)`, and write `b_k`, or declare the field `B`",
+                "error[E055] `B` has no value here",
+                ": alone, it stands for an event",
+                "hint: read one of its fields: `B.k`; a field an event holds under the name `B`",
             ],
         ),
     ] {
@@ -2102,12 +2098,12 @@ fn a_source_of_a_join_alone_has_no_value() {
             "{said}"
         );
     }
-    let of_a_select = format!("{bus}{types}    .select(b_k: B.k)\n    .to(Bus, topic: b_k)\n");
-    let (sent, _) = given(&of_a_select, EVENTS);
+    let of_a_field = format!("{bus}{types}    .to(Bus, topic: B.k)\n");
+    let (sent, _) = given(&of_a_field, EVENTS);
     let topic = sent
         .last()
         .and_then(|emit| emit.sink.as_ref()?.topic.clone());
-    assert_eq!(topic.as_deref(), Some("a"), "{of_a_select}");
+    assert_eq!(topic.as_deref(), Some("a"), "{of_a_field}");
 }
 
 /// Two streams of one type: below their join, the type names neither. On the

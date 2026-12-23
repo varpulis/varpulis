@@ -17,6 +17,7 @@ pub mod join;
 mod kinds;
 pub mod names;
 mod outputs;
+mod patterns;
 pub mod results;
 pub mod scope;
 pub mod session_reads;
@@ -325,6 +326,7 @@ fn validate_inner(
     checks::pass2_semantic(&mut v, program);
     values::check_program(&mut v, program);
     outputs::check_program(&mut v, program);
+    patterns::check_program(&mut v, program);
 
     (v.diagnostics, v.symbols)
 }

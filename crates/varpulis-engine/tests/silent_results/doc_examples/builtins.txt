@@ -97,6 +97,20 @@ expect:
 EncodedPowershell { host: "ws-1", cmd: "powershell.exe -NoProfile -EncodedCommand SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAIABOAGUAdAAuAFcAZQBi" }
 EncodedPowershell { host: "ws-4", cmd: "POWERSHELL.EXE -ENC JABjAGwAaQBlAG4AdAAgAD0AIABOAGUAdwAtAE8AYgBqAGUAYwB0ACAA" }
 
+example: stream Tools = SysmonProcessCreate
+says: Regular expressions: "A pattern that the program writes [...] may be an
+  argument, a constant, or an element of a list". ws-1 runs the first tool,
+  its case aside, ws-2 gives `-enc` between blanks; ws-3 names a tool without
+  the backslash its pattern asks for, and ws-4 none.
+events:
+@0s SysmonProcessCreate { Hostname: "ws-1", CommandLine: "C:\\Windows\\CertUtil.exe -decode a.txt a.exe" }
+@1s SysmonProcessCreate { Hostname: "ws-2", CommandLine: "powershell -enc SQBFAFgA" }
+@2s SysmonProcessCreate { Hostname: "ws-3", CommandLine: "bitsadmin.exe /list" }
+@3s SysmonProcessCreate { Hostname: "ws-4", CommandLine: "notepad.exe" }
+expect:
+Tools { host: "ws-1", cmd: "C:\\Windows\\CertUtil.exe -decode a.txt a.exe" }
+Tools { host: "ws-2", cmd: "powershell -enc SQBFAFgA" }
+
 statement: conditions on a field the event does not carry
 program:
 stream Lacking = E

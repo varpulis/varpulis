@@ -33,6 +33,8 @@ description = "Rust stream processing engine for real-time detection — Apache 
 # Parsing
 logos = "0.16"
 regex = "1.12"
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "unicode", "nfa-thompson", "perf-literal", "perf-inline"] }
+regex-syntax = "0.8"
 
 # Async runtime
 tokio = { version = "1.50", features = ["full"] }

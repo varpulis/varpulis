@@ -340,7 +340,10 @@ const OPERATORS: &[(&str, Refused)] = &[
     ("A.log(message: \"m\", data: nosuch0())", Each),
     ("A.emit(a: nosuch0(), b: nosuch1())", Each),
     ("A.emit as T(a: nosuch0())", Each),
-    ("A.to(Out, topic: \"t\")", Nothing),
+    (
+        "A.to(Out, topic: \"t.\" + nosuch0(x), qos: nosuch1())",
+        ByItsOwn("E061"),
+    ),
     ("A.pattern(p: events => nosuch0() > len(events))", Each),
     ("A.concurrent(workers: nosuch0())", ByItsOwn("E090")),
     ("A.process(nosuch0())", Each),
@@ -412,7 +415,7 @@ const SOURCES: &[(&str, Refused)] = &[
     ("A", Nothing),
     ("A as a", Nothing),
     ("A where nosuch0() as a", Each),
-    ("A.from(In, topic: \"t\")", Nothing),
+    ("A.from(In, topic: nosuch0())", ByItsOwn("E061")),
     ("all A as a -> B as b\n    .within(1m)", Nothing),
     (
         "sequence(a: A where nosuch0(), b: B where a.x > nosuch1())",
@@ -454,8 +457,8 @@ fn a_call_is_looked_at_in_every_source() {
 /// expression.
 const STATEMENTS: &[(&str, Refused)] = &[
     (
-        "connector C = mqtt (host: \"localhost\", port: 1883)",
-        Nothing,
+        "connector C = mqtt (host: nosuch0(), port: 1883)",
+        ByItsOwn("E061"),
     ),
     ("stream S = A.where(nosuch0())", Each),
     ("event A:\n    x: int", Nothing),
