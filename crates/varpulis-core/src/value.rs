@@ -485,6 +485,17 @@ impl<T: Into<Self>> From<Option<T>> for Value {
 mod tests {
     use super::*;
 
+    /// A thread keeps the buffer it writes its texts in, but for one that a
+    /// long text has grown.
+    #[test]
+    fn a_thread_keeps_no_large_buffer() {
+        let kept = |buffer: &mut String| buffer.capacity();
+        for (room, wanted) in [(1 << 10, 1 << 10), (1 << 20, 0)] {
+            buffered(|buffer| buffer.reserve_exact(room));
+            assert_eq!(buffered(kept), wanted);
+        }
+    }
+
     // ==========================================================================
     // Type Name Tests
     // ==========================================================================

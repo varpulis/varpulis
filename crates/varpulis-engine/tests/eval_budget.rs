@@ -94,14 +94,57 @@ fn a_list_or_a_map_nests_64_levels_at_most() {
         assert_eq!(emitted(&mut program, 100), None);
         assert_eq!(program.losses().calls_cut, 1);
 
-        // `push` and `set` hold what they are given one level down.
-        let pushed = emitting(
-            "    var x = []\n    for i in 0..n:\n        x := push([], x)\n    return 1\n",
+        // `push`, `set` and `map` hold what they are given one level down.
+        for wrapped in ["push([], x)", "set([0], 0, x)", "[0].map(j => x)"] {
+            let body = format!(
+                "    var x: any = []\n    for i in 0..n:\n        x := {wrapped}\n    return 1\n"
+            );
+            let mut program = compile(&emitting(&body));
+            assert_eq!(emitted(&mut program, 63), Some(Value::Int(1)), "{wrapped}");
+            assert_eq!(emitted(&mut program, 100), None, "{wrapped}");
+            assert_eq!(program.losses().calls_cut, 1, "{wrapped}");
+        }
+    });
+}
+
+/// What a function builds is paid for, and what it shares is not. A row is an
+/// expression, what an evaluation of it may spend, and what it gives then,
+/// `None` when it is cut. By default, each gives something.
+#[test]
+fn a_function_pays_for_what_it_builds_and_not_for_what_it_shares() {
+    on_stack(2, || {
+        let text = "t".repeat(100_000);
+        let list: Vec<usize> = (0..5_000).rev().collect();
+        let json = format!(
+            r#"{{"n": 1, "s": "{text}", "xs": {list:?}, "a": {{"{text}": 1}}, "b": {{"{text}": 1}}}}"#
         );
-        let mut program = compile(&pushed);
-        assert_eq!(emitted(&mut program, 63), Some(Value::Int(1)));
-        assert_eq!(emitted(&mut program, 100), None);
-        assert_eq!(program.losses().calls_cut, 1);
+        for (expression, budget, wanted) in [
+            // The whole of a text is that text.
+            ("len(substring(s, 0, 100000))", bytes(50_000), Some(100_000)),
+            ("len(to_string(s))", bytes(50_000), Some(100_000)),
+            ("len(substring(s, 0, 90000))", bytes(50_000), None),
+            // 5 000 slots take 120 000 bytes.
+            ("len(xs.filter(x => x >= 0))", bytes(100_000), None),
+            ("len(xs.map(x => 1))", bytes(100_000), None),
+            ("len(pop(xs))", bytes(100_000), None),
+            ("len(sort(xs))", bytes(130_000), None),
+            ("len(flatten([xs, xs]))", bytes(200_000), None),
+            ("len(sliding_pairs(xs))", bytes(300_000), None),
+            // The name in each map is read, and each number emitted.
+            ("a == b", steps(300), None),
+            ("xs", steps(1_000), None),
+        ] {
+            let source = format!("stream S = T\n    .emit(v: {expression}, w: n + 1)\n");
+            let given = |budget| {
+                let mut program = compile_with(&source, budget);
+                let given = emitted_for(&mut program, &json);
+                let cut = u64::from(given.is_none());
+                assert_eq!(program.losses().calls_cut, cut, "{expression}");
+                given
+            };
+            assert!(given(EvalBudget::DEFAULT).is_some(), "{expression}");
+            assert_eq!(given(budget), wanted.map(Value::Int), "{expression}");
+        }
     });
 }
 
@@ -257,6 +300,9 @@ fn a_top_level_variable_whose_value_is_cut_refuses_the_program() {
         // Under the default budget, it loads.
         let mut program = compile(&source);
         assert_eq!(emitted(&mut program, 1), Some(Value::Int(1)));
+        // A list takes a step for each of its numbers once, those that it
+        // took to build.
+        compile(&source.replace("len(range(0, 1000))", "range(0, 600000)"));
         // Past the bytes or the steps of a smaller one, it is refused.
         for (budget, why) in [(bytes(1 << 10), "bytes"), (steps(100), "steps")] {
             let options = CompileOptions::new().eval_budget(budget);

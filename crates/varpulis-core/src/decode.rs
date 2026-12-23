@@ -448,6 +448,8 @@ impl EventDecoder {
             return Arc::from(raw);
         }
         match &kept.text {
+            // Two texts may have one hash: without this comparison, an event
+            // would hold the text of another.
             Some(text) if **text == *raw => {
                 name.missed = missed.saturating_sub(1);
                 kept.stays = STAYS;
