@@ -481,9 +481,10 @@ variant that is gone. A user of the other crates changes this:
 - An idle grace closes the windows of an input that goes quiet
   (`set_idle_grace`, then `tick_sync_at` from the host's own loop), in place
   of `flush_expired_sessions` and `advance_external_watermark`.
-- A changed program goes into a new engine, in place of `reload`. The state of
-  an unchanged one goes on through `create_checkpoint` and
-  `restore_checkpoint`.
+- An engine runs one program: once it has begun to register one,
+  `Engine::load` and `Engine::load_with_source` refuse any other. A changed
+  program goes into a new engine, in place of `reload`. The state of an
+  unchanged one goes on through `create_checkpoint` and `restore_checkpoint`.
 - The host stores a checkpoint's bytes, which `codec::serialize` writes and
   `codec::deserialize` reads: `StateStore`, its implementations, `Checkpoint`,
   `CheckpointManager` and encryption at rest are gone. `StoreError` has two
@@ -2056,8 +2057,7 @@ the snapshot. This holds for the snapshots this version writes.
 - At one instant, a stream comes after those it reads, then in the order the
   program declares them: when several streams read one event, when a pass
   closes several, when several `timer()`s are due, and at the end of the
-  input. Their names decide nothing. An `Engine` of `varpulis-runtime` that
-  loads a second program keeps the place of each stream it replaces.
+  input. Their names decide nothing.
 
 ### Changed (breaking): an absence waits for what feeds the type it forbids
 

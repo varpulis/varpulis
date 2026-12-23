@@ -93,11 +93,6 @@ impl Route {
         })
     }
 
-    /// The stream whose events go this way.
-    pub fn stream(&self) -> &str {
-        &self.stream
-    }
-
     /// The `.to()` as the program writes it.
     pub const fn sink(&self) -> Option<&SinkBinding> {
         self.sink.as_ref()
