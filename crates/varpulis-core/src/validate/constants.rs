@@ -445,8 +445,8 @@ fn no_constant(v: &Validator, name: &str) -> (String, String) {
             "a declaration reads constants alone: write its value".to_string(),
         );
     }
-    let mut names: Vec<&str> = v.symbols.variables.keys().map(String::as_str).collect();
-    names.sort_unstable();
+    // One that has a value to give.
+    let names: Vec<&str> = v.constants.keys().map(String::as_str).collect();
     let near = did_you_mean(name, &names);
     (
         format!("reads `{name}`, which nothing declares"),

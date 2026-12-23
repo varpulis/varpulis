@@ -4773,6 +4773,10 @@ fn w040_an_assignment_in_a_body_is_to_a_var() {
     ] {
         assert_eq!(of(body), [said], "{body}");
     }
+    // A near name is one that is declared.
+    let both = of("    first := 1\n    firsts := 2\n");
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert!(both[1].ends_with("; write `var firsts = ...`"), "{both:?}");
     // At the top level, `:=` changes a `var` alone, and may give a name its
     // first value.
     assert_eq!(told("var a = 1\na := 2\nb := 3\n"), Vec::<String>::new());

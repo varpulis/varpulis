@@ -68,8 +68,10 @@ pub(super) fn check(
     events: Option<&Events<'_>>,
     decided: bool,
 ) {
+    let declared: Vec<_> = params.iter().map(|p| p.name.as_str()).collect();
     let mut body = Body {
-        names: params.iter().map(|p| p.name.as_str()).collect(),
+        names: declared.iter().copied().collect(),
+        declared,
         fixed: HashMap::new(),
         again: HashSet::new(),
         events,
@@ -107,7 +109,9 @@ pub(super) fn parameters<'n>(
 struct Body<'p> {
     /// The names bound so far.
     names: HashSet<&'p str>,
-    /// Those of them that a `let` or a `const` declares, each with the word.
+    /// Those of them that are declared, and not only given a value by a `:=`.
+    declared: Vec<&'p str>,
+    /// Those that a `let` or a `const` declares, each with the word.
     fixed: HashMap<&'p str, &'static str>,
     /// Those that the loops around bind: a pass reads what the one before gave
     /// them.
@@ -230,6 +234,7 @@ impl<'p> Body<'p> {
     /// `fixed`.
     fn declares(&mut self, name: &'p str, fixed: Option<&'static str>) {
         self.names.insert(name);
+        self.declared.push(name);
         match fixed {
             Some(word) => self.fixed.insert(name, word),
             None => self.fixed.remove(name),
@@ -247,12 +252,10 @@ impl<'p> Body<'p> {
         } else if self.names.contains(name) {
             return;
         } else {
-            let mut names: Vec<&str> = self.names.iter().copied().collect();
-            names.sort_unstable();
             let or = if v.symbols.variables.contains_key(name) {
                 format!("; the `{written}` of the program keeps its value")
             } else {
-                did_you_mean(name, &names)
+                did_you_mean(name, &self.declared)
             };
             // `n := n + x`, which adds to what it has none of.
             let first = match value {

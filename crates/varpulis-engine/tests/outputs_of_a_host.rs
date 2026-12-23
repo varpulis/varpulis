@@ -1935,6 +1935,27 @@ fn an_integer_parameter_takes_a_constant_declared_float() {
     }
 }
 
+/// What `+` joins to a text is a text, and the sum of two numbers a number: the
+/// host has it so, and the type of the parameter is held to it.
+#[test]
+fn a_parameter_is_what_its_sum_is() {
+    for (param, value, warned) in [
+        ("client_id: \"edge-\" + N", Value::from("edge-3"), false),
+        ("client_id: N + 1", Value::Int(4), true),
+        ("port: 1880 + N", Value::Int(1883), false),
+        ("port: \"188\" + N", Value::from("1883"), true),
+    ] {
+        let vpl = format!(
+            "const N = 3\nconnector Bus = mqtt(host: \"h\", {param})\n\nstream S = T\n    \
+             .to(Bus, topic: \"t\")\n"
+        );
+        let warnings = Program::check_with_warnings(&vpl).unwrap().join("\n");
+        assert_eq!(warnings.contains("W081"), warned, "{param}: {warnings}");
+        let program = Program::compile(&vpl).unwrap();
+        assert_eq!(program.connectors()[0].params[1].1, value, "{param}");
+    }
+}
+
 /// A topic that no event could have is refused where it is written, in a
 /// `connector`, a `.from()` and a `.to()`, and a constant that is computed at
 /// its declaration: `check` says it, and `compile` with the same words.
