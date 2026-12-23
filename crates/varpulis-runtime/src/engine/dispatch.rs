@@ -727,7 +727,7 @@ impl Engine {
     /// latest time read of any type, else left at its arrival time. It
     /// feeds neither time, and it starts or moves no type's clock or
     /// watermark (see [`Self::process_batch_sync`] and
-    /// [`Self::pre_dispatch_watermark`]): windows and the watermark go by
+    /// [`Self::judge_then_move_clock`]): windows and the watermark go by
     /// type, and at a time its type has not reached, it would make the next
     /// events of that type late.
     ///
@@ -804,9 +804,9 @@ impl Engine {
         }
     }
 
-    /// Lateness, the watermark and the clock of an input event's type,
-    /// before any stream reads the event: a batch drops what its events drop
-    /// one by one.
+    /// Judge how late an input event, `id` of a batch, comes to the streams
+    /// of its type, then move the clock of its type, before any stream reads
+    /// the event: a batch drops what its events drop one by one.
     ///
     /// A stream that declares `.allowed_lateness()` drops an event stamped
     /// before its clock less that lateness (see [`Self::lateness_clock`]).
@@ -824,16 +824,27 @@ impl Engine {
     /// that judged it measures from a clock at most that one. So the first
     /// event of a type starts its clock even when every stream of the type
     /// drops it, and the idle grace counts the type's silence from then.
-    fn pre_dispatch_watermark(&mut self, event: &SharedEvent, readable: bool) -> Lateness {
-        let lateness = self.judge_lateness(event);
+    fn judge_then_move_clock(
+        &mut self,
+        event: &SharedEvent,
+        readable: bool,
+        inputs: &mut Inputs,
+        id: InputId,
+    ) -> Lateness {
+        let lateness = self.judge_lateness(event, inputs, id);
         if readable && !self.observe_source_clock(event) {
             return Lateness::Unread;
         }
         lateness
     }
 
-    /// The lateness of [`Self::pre_dispatch_watermark`], and the watermark.
-    fn judge_lateness(&mut self, event: &SharedEvent) -> Lateness {
+    /// The lateness of [`Self::judge_then_move_clock`], and the watermark.
+    fn judge_lateness(
+        &mut self,
+        event: &SharedEvent,
+        inputs: &mut Inputs,
+        id: InputId,
+    ) -> Lateness {
         // A `timer()` fire is made by the engine's host, not read from a
         // source: it is never late, and it is no source of the watermark.
         // Judged against the data's clock, a timer driven by a clock behind
@@ -846,6 +857,8 @@ impl Engine {
         let lateness = if self.late_data_configs.is_empty() {
             Lateness::Read(None)
         } else {
+            // The copy a side output takes comes off the event's bytes.
+            let _input = inputs.lend(id);
             self.drop_late(event)
         };
         // An event with no usable time is not observed: at a time its type
@@ -857,23 +870,6 @@ impl Engine {
             }
         }
         lateness
-    }
-
-    /// [`Self::pre_dispatch_watermark`] for input `id` of a batch, under its
-    /// meter: the copy a late event's side output takes comes off its
-    /// bytes.
-    fn pre_dispatch_input(
-        &mut self,
-        event: &SharedEvent,
-        readable: bool,
-        inputs: &mut Inputs,
-        id: InputId,
-    ) -> Lateness {
-        if self.late_data_configs.is_empty() {
-            return self.pre_dispatch_watermark(event, readable);
-        }
-        let _input = inputs.lend(id);
-        self.pre_dispatch_watermark(event, readable)
     }
 
     /// Drop an input event for each stream of its type that it comes too
@@ -1119,9 +1115,9 @@ impl Engine {
                 self.close_passed(&mut inputs, &mut emitted, gate.as_mut())?;
             }
             // A late event is dropped, or goes to a side output, and the
-            // clock of its type moves (see `pre_dispatch_watermark`).
+            // clock of its type moves (see `judge_then_move_clock`).
             let input = inputs.add();
-            let lateness = self.pre_dispatch_input(&event, readable, &mut inputs, input);
+            let lateness = self.judge_then_move_clock(&event, readable, &mut inputs, input);
             let clocked = readable && !matches!(lateness, Lateness::Unread);
             // Then every window and wait the clocks have passed closes, in
             // time order, whichever stream or partition it belongs to:
@@ -1268,7 +1264,7 @@ impl Engine {
 
     /// Move the clock of an input event's type to its timestamp when later,
     /// or start it there, whether a stream reads the event or every stream
-    /// of its type drops it ([`Self::pre_dispatch_watermark`]). With an idle
+    /// of its type drops it ([`Self::judge_then_move_clock`]). With an idle
     /// grace set, the type's silence counts from now. A type that no stream
     /// reads has neither (`false`): what is kept is bounded by the program,
     /// not by its input. The clock as it stood is left in `clock_was`, for the
@@ -1313,7 +1309,7 @@ impl Engine {
 
     /// Start the clock of `event_type` at `at`: at its first input event
     /// with a usable time, even one that every stream of its type drops for
-    /// coming too late ([`Self::pre_dispatch_watermark`]). Until then the
+    /// coming too late ([`Self::judge_then_move_clock`]). Until then the
     /// clocks leave out a type that streams make ([`Graph::input_of`]): they
     /// are worked out again, with it. So is what an event can make due
     /// ([`gate::GateShape`]): a wait that no longer waits for a type not
