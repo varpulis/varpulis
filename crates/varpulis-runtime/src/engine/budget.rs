@@ -108,13 +108,15 @@ use std::cell::Cell;
 /// user-function call, an element a built-in function or the nesting check
 /// works through, 256 bytes read, hashed, compared or copied, or a byte that
 /// `regex_match` searches. The bytes are what each value it builds
-/// allocates, paid before the value is allocated. An evaluation
-/// that goes past either is cut: it has no value, and it counts in
+/// allocates, paid before the value is allocated; what it gives, the events it
+/// emits all together or a value it keeps in a variable, takes no more than
+/// them either, written out in full. An evaluation that goes past any of these
+/// is cut: it has no value, and it counts in
 /// [`LossCounters::calls_cut`](crate::LossCounters::calls_cut).
 ///
 /// An input event's budget bounds the steps of all the evaluations it
 /// causes, and the bytes of the events they emit, their values included,
-/// which are held until it is done.
+/// written out in full, which are held until it is done.
 ///
 /// [`EvalBudget::DEFAULT`] sits above what the rules of the repository's
 /// tests, examples and documentation take on the inputs the tests give them:
@@ -730,7 +732,7 @@ fn why(reason: Cut) -> String {
             limit().steps
         ),
         Cut::Bytes => format!(
-            "the values it built took more than its {} bytes",
+            "the values it built, or what it gives written out in full, took more than its {} bytes",
             limit().bytes
         ),
         Cut::Nesting => format!("a list or map in it nested deeper than {MAX_VALUE_DEPTH} levels"),

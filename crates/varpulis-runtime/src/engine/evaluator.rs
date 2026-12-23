@@ -5218,7 +5218,7 @@ mod tests {
         assert_eq!(
             budget::reason_text(),
             Some(format!(
-                "the values it built took more than its {} bytes",
+                "the values it built, or what it gives written out in full, took more than its {} bytes",
                 isize::MAX
             ))
         );
