@@ -2012,9 +2012,10 @@ fn e052_is_said_of_each_call_and_of_literals_alone() {
         .collect();
     assert_eq!(places, ["2:5", "3:5"]);
 
-    // Two calls in one expression: two mistakes, or one twice.
+    // Several calls in one expression: one mistake for each pattern.
     for (second, said) in [("[a", 2), ("(a", 1)] {
-        let calls = format!("regex_match(s, '(a') or s.regex_match('{second}')");
+        let calls =
+            format!("regex_match(s, '(a') or s.regex_match('{second}') or regex_match(s, '(a')");
         let src = format!("stream S = T\n    .where({calls})\n    .emit(v: 1)\n");
         assert_eq!(bad_patterns(&src).len(), said, "{second}");
     }

@@ -697,7 +697,8 @@ fn the_close_of_a_window_has_steps_for_each_event_the_window_gives() {
 /// operators between the window and its aggregate, the aggregate, the
 /// matcher of a `.pattern()`, which reads all of them in one evaluation, the
 /// streams below. Where they run out before the last event, an aggregate of
-/// the others would be a number of some of them: it has no value.
+/// the others would be a number of some of them: it has no value, and counts
+/// as left out, as the field that reads it does.
 #[test]
 fn whatever_reads_the_events_of_a_window_has_steps_for_each_of_them() {
     on_stack(2, || {
@@ -755,9 +756,11 @@ fn whatever_reads_the_events_of_a_window_has_steps_for_each_of_them() {
                     let mut program = compile_with(&source, &options);
                     let got = given(&mut program, &twenty_then_one(n), false);
                     let got: Vec<_> = got.iter().map(|e| e["c"].as_f64()).collect();
+                    let none = wanted.iter().filter(|c| c.is_none()).count() as u64;
+                    let losses = program.losses();
                     assert_eq!(
-                        (&got, program.losses().calls_cut),
-                        (wanted, cut),
+                        (&got, losses.calls_cut, losses.values_left_out),
+                        (wanted, cut, 2 * none),
                         "n {n}\n{source}"
                     );
                 }
@@ -808,5 +811,27 @@ fn an_event_past_its_own_budget_is_left_out_of_its_window_alone() {
         assert_eq!(got, [(Some(20), Some(1900.0))]);
         let losses = program.losses();
         assert_eq!((losses.calls_cut, losses.values_left_out), (1, 0));
+    });
+}
+
+/// A cut before a count window gives its events takes none from it: the
+/// aggregate has the value of all of them.
+#[test]
+fn what_is_cut_before_a_window_gives_its_events_leaves_its_aggregate_whole() {
+    on_stack(2, || {
+        let source = windowed(
+            ".print(spin(n))\n    .window(20)",
+            ".aggregate(c: count(), s: sum(n + 1))\n    .emit(c: c, s: s)",
+        );
+        let options = per_event(EvalBudget::new(OWN as u64, 1 << 20));
+        let mut program = compile_with(&source, &options);
+        let got = given(&mut program, &twenty_then_one(400), false);
+        let got: Vec<_> = got
+            .iter()
+            .map(|e| (e["c"].as_i64(), e["s"].as_f64()))
+            .collect();
+        assert_eq!(got, [(Some(20), Some(8020.0))]);
+        let losses = program.losses();
+        assert_eq!((losses.calls_cut, losses.values_left_out), (20, 0));
     });
 }

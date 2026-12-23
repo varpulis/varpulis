@@ -366,10 +366,11 @@ for. A pattern that does not compile is kept as they are, for its price.
 | for each byte of the compiled form | 8 |
 
 The parser puts a class in order again at each item it adds, and reads the
-characters that `(?i)` folds one by one. The bytes of a compiled form are
-counted as a 64-bit machine holds them, whatever runs the engine: 24 for each
-state of the NFA, and beside them 8 for each range of bytes in a state that has
-several, 4 for each branch in one that has more than two.
+characters that `(?i)` folds one by one. Of a class by name that is negated
+(`\P{Greek}`), it folds what the class leaves out. The bytes of a compiled form
+are counted as a 64-bit machine holds them, whatever runs the engine: 24 for
+each state of the NFA, and beside them 8 for each range of bytes in a state
+that has several, 4 for each branch in one that has more than two.
 
 The limits of a pattern:
 

@@ -175,11 +175,6 @@ impl Held {
     fn len(&self) -> u64 {
         self.set.ranges().len() as u64
     }
-
-    fn negate(&mut self) {
-        self.folded |= self.len() == 0;
-        self.set.negate();
-    }
 }
 
 /// Where the characters that have another case are, with few others among
@@ -282,7 +277,7 @@ impl<'a> Classes<'a> {
         self.fold(&mut held)?;
         if negated {
             pay(self.left, READ_RANGE * held.len())?;
-            held.negate();
+            held.set.negate();
         }
         Ok(held)
     }
@@ -300,10 +295,12 @@ impl<'a> Classes<'a> {
         pay(self.left, steps)?;
         let mut held = characters(self.pattern, item);
         if folds && negated {
-            // It is folded, then negated.
-            held.negate();
+            // It is folded, then negated: what is read is what it leaves
+            // out, every character for a class that holds none.
+            held.set.negate();
+            held.folded = false;
             self.fold(&mut held)?;
-            held.negate();
+            held.set.negate();
         } else if folds {
             self.fold(&mut held)?;
         }
@@ -420,7 +417,6 @@ impl Visitor for Classes<'_> {
             ClassSetBinaryOpKind::Difference => left.set.difference(&right.set),
             ClassSetBinaryOpKind::SymmetricDifference => left.set.symmetric_difference(&right.set),
         }
-        left.folded = left.len() == 0 || left.folded && right.folded;
         self.add(&left)
     }
 }
@@ -514,12 +510,19 @@ mod tests {
             // one that holds some with another case.
             (r"(?i)\d", 4_096),
             (r"(?i)\p{Ogham}", 4_096 + 16),
+            (r"(?i)\P{Ogham}", 4_096 + 16),
+            // It leaves every character out.
+            (r"(?i)\P{any}", 4_096 + 16 + 0x11_0000 * 4),
             ("(?i)[a-f]", 4 + 16 + 6 * 4),
             ("(?i:[a-f])", 4 + 16 + 6 * 4),
             ("(?i)(?:a)[a-f]", 4 + 16 + 6 * 4),
             ("(?i)[^a-f]", 4 + 16 + 6 * 4 + 2 * 4),
             (r"(?i)[\p{Ogham}x]", 4_096 + 16 + 4 + 2 * 16 + 2 * 16 + 4),
             ("(?i)[[a-f]]", 4 + 16 + 6 * 4 + 2 * 4),
+            // What `(?i)` folds once, it folds again with what comes after.
+            ("(?i)[[0-9]0-9]", 4 + 16 + 4 + 2 * 16 + 16),
+            // Ten ranges, two of them between letters.
+            (r"(?i)[\s]", 4_096 + 10 * 4 + 10 * 16 + 2 * 4),
             // `c-z` becomes four ranges, with those of `k` and of `s`.
             (
                 "(?i)[a-f&&c-z]",
