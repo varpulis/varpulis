@@ -1482,20 +1482,22 @@ impl Engine {
     }
 
     /// The type that the next close of the stream of `closer` waits for: the
-    /// one furthest behind of those it goes by, one not read yet that holds
-    /// back a wait before the others.
+    /// one furthest behind of those that can cancel or extend its waits, while
+    /// it has one, and of those feeding its windows otherwise.
     fn lags_behind(&self, closer: &WindowCloser) -> Option<String> {
-        let clocks = &self.source_clocks;
-        let waits = closer.pattern_clock.iter().flat_map(|clock| &*clock.types);
-        let mut unread = waits.clone().filter(|(ty, _)| !clocks.contains_key(ty));
-        if let Some((ty, _)) = unread.next() {
-            return Some(ty.clone());
-        }
-        let types = closer.sources.iter().chain(waits);
-        // A window goes by the types read; where none is, any names it.
-        let reached = types.map(|(ty, behind)| (clocks.get(ty).map(|at| before(*at, *behind)), ty));
-        let read = reached.clone().filter(|(at, _)| at.is_some()).min();
-        read.or_else(|| reached.min()).map(|(_, ty)| ty.clone())
+        let pattern = self.streams.get(&closer.stream)?.sase_engine.as_ref();
+        let wait = pattern.and_then(crate::sase::SaseEngine::earliest_wait);
+        let types = match &closer.pattern_clock {
+            Some(clock) if wait.is_some() => &clock.types,
+            _ => &closer.sources,
+        };
+        let types = types.iter().map(|(ty, behind)| {
+            let clock = self.source_clocks.get(ty).map(|at| before(*at, *behind));
+            // One not read yet holds a wait back, and no window: it comes
+            // before the others there, and here after.
+            (clock.is_none() != wait.is_some(), clock, ty)
+        });
+        types.min().map(|(.., ty)| ty.clone())
     }
 
     /// Close in the stream of `closer`, whose turn it is, what is due by its

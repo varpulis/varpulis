@@ -258,6 +258,39 @@ fn a_host_reads_what_waits_and_for_which_type() {
     assert_eq!(program.losses().events_read_early, 0);
 }
 
+/// What waits for an absence waits for the type that can cancel it, however far
+/// behind the others are: its next event lets it read on, and wait again once
+/// it has read more than may wait.
+#[test]
+fn a_host_reads_which_type_an_absence_waits_for() {
+    let vpl = "
+pattern Unacked = Order as o -> NOT Ack where k == o.k
+    within 600s
+
+stream Late = Unacked
+    .emit(v: o.v)
+
+stream Seen = Late as l
+    -> Login as i
+    .within(1h)
+    .emit(v: l.v)
+";
+    let mut program = Program::compile(vpl).unwrap();
+    let events = "
+        60 Order k=x v=1
+        300 Ack k=y
+        1200 Login";
+    assert!(fed(&mut program, events).is_empty());
+    let waiting = program.waiting();
+    assert_eq!((&*waiting[0].stream, waiting[0].events), ("Seen", 1));
+    assert_eq!(waiting[0].awaits.as_deref(), Some("Ack"));
+    assert!(fed(&mut program, "1201 Order k=y v=2").is_empty());
+    assert_eq!(
+        fed(&mut program, "1202 Ack k=z"),
+        ["Late@660 v=1", "Seen@1200 v=1"]
+    );
+}
+
 /// Up to when the streams below read on, and from when they wait, by what is
 /// above them: a window until its last instant, or until its start when its
 /// events go on; an absence, and a closure that ends its pattern, until
