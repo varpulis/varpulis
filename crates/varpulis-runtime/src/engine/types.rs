@@ -13,6 +13,7 @@ use varpulis_core::{PartitionKey, Value};
 
 use crate::aggregation::Aggregator;
 use crate::event::SharedEvent;
+use crate::field_names::Prefix;
 use crate::join::JoinBuffer;
 use crate::sase::SaseEngine;
 use crate::window::{
@@ -656,6 +657,7 @@ impl SequenceMatchConfig {
     pub fn new(aliases: &[String], read_whole: &FxHashSet<&str>, key: Option<&str>) -> Self {
         let step = |alias: &String| NamedStep {
             alias: alias.as_str().into(),
+            fields: Prefix::new(format!("{alias}_")),
             time: format!("{alias}_timestamp").into(),
             ty: format!("{alias}_event_type").into(),
             whole: read_whole.contains(alias.as_str()),
@@ -672,6 +674,8 @@ impl SequenceMatchConfig {
 #[derive(Debug)]
 pub struct NamedStep {
     pub alias: Arc<str>,
+    /// `a_x` for the field `x` of its last event.
+    pub(crate) fields: Prefix,
     /// `a_timestamp`, the field that holds the time of its last event.
     pub time: Arc<str>,
     /// `a_event_type`, the field that holds the type of its last event.

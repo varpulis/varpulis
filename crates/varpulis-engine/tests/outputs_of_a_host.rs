@@ -2455,9 +2455,12 @@ fn what_the_tos_give_comes_off_the_input_events_bytes() {
     let steps = EvalBudget::EVENT_DEFAULT.steps();
     // The topics are computed as the event passes, the copies made as it goes
     // out: with a budget this small, the topics take most of it.
-    for (params, each, least) in [("", 1_000, 10), (", topic: \"p.\" + s", 2_000, 1)] {
+    for (params, bytes, each, least) in [
+        ("", 8 << 10, 500, 10),
+        (", topic: \"p.\" + s", 32 << 10, 1_500, 1),
+    ] {
         // The last one gives the event itself.
-        let budget = EvalBudget::new(steps, 64 << 10);
+        let budget = EvalBudget::new(steps, bytes);
         let options = CompileOptions::new().event_budget(budget);
         let mut few = Program::compile_with(&to_many(10, params), &options).unwrap();
         assert_eq!(few.feed(long()).unwrap().len(), 10, "{params}");
@@ -2467,7 +2470,7 @@ fn what_the_tos_give_comes_off_the_input_events_bytes() {
             let given = many.feed(long()).unwrap();
             let cut = many.losses().calls_cut;
             assert!(
-                given.len() * each < 64 << 10,
+                given.len() as u64 * each < bytes,
                 "{params}: {} given",
                 given.len()
             );
@@ -2480,8 +2483,9 @@ fn what_the_tos_give_comes_off_the_input_events_bytes() {
     }
 }
 
-/// The copy of a match that a `.to()` takes is paid for the fields it holds:
-/// not for the events of the closure, which the `.emit()` after it reads.
+/// The copy of a match that a `.to()` takes is paid for its table of fields:
+/// neither for their values, which it shares, nor for the events of the
+/// closure, which the `.emit()` after it reads.
 #[test]
 fn a_copy_is_paid_for_the_fields_it_holds() {
     let long = |ty: &str, n: i64| {
@@ -2497,9 +2501,10 @@ fn a_copy_is_paid_for_the_fields_it_holds() {
         "\n    .where(count(b) > 9)\n    .to(Log)\n    .to(Bus)\n    .emit(second: b[1].n)",
     );
     let steps = EvalBudget::EVENT_DEFAULT.steps();
-    // One copy holds three of the texts, one for each alias. With the
-    // closure's ten events it would hold twelve.
-    for (bytes, given, cut) in [(60_000, 3, 0), (20_000, 2, 1)] {
+    // The event of the `.emit()`, of one field, and one copy of the match,
+    // whose fields are its four, then the five of each of its three aliases:
+    // 480 bytes each, and 72 for a field.
+    for (bytes, given, cut) in [(552 + 1_848, 3, 0), (552 + 1_847, 2, 1)] {
         let options = CompileOptions::new().event_budget(EvalBudget::new(steps, bytes));
         let mut program = Program::compile_with(&vpl, &options).unwrap();
         let mut all = Vec::new();

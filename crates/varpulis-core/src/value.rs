@@ -57,7 +57,9 @@ pub enum Value {
 #[doc(hidden)]
 pub fn joined(pieces: &[&str]) -> Arc<str> {
     buffered(|buffer| {
-        pieces.iter().for_each(|piece| buffer.push_str(piece));
+        for piece in pieces {
+            buffer.push_str(piece);
+        }
         buffer.as_str().into()
     })
 }

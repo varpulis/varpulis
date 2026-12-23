@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): a string, a list and a map are shared
+
+- To keep a value that is already there, a string, a list or a map, counts one
+  more holder of it, whatever its size: a field that a match, a join, a window
+  or an `.emit()` passes on, an element, a literal, an argument, what a
+  function returns. An event that carries a large value costs them no more,
+  in time and in memory, than one that carries a small one.
+- `Value::Str` holds an `Arc<str>`, `Value::Array` an `Arc<Vec<Value>>` and
+  `Value::Map` an `Arc` of its map. A host builds them with `Value::str`,
+  `Value::array` and `Value::map`, and `Value::from` takes an `Arc<str>` as it
+  is. One that changes a list or a map in place takes it through
+  `Arc::make_mut`, which copies it first when something else holds it:
+  `Arc::make_mut(&mut items).push(value)`. `Expr::Str` of `varpulis-core` holds
+  an `Arc<str>` too: `Expr::Str("a".into())`.
+
 ### Changed (breaking): a closure ends at the step after it, and counts its own events
 
 - Once a closure (`all B`) has taken an event, each event is offered to the
@@ -1534,8 +1549,8 @@ evaluations it causes.
   key, an emitted event the size it takes once emitted, each allocation a
   list, a map or a text grows into, the line `.print()` writes and the text
   `.log()` writes, and the scratch space of `unique`, `sort` and the functions
-  that read a list's numbers. A value it reads and keeps is copied, and pays
-  for the copy. The defaults are 1 000 000 steps and 64 MiB per evaluation
+  that read a list's numbers. A value it reads and keeps is shared, and costs
+  no byte. The defaults are 1 000 000 steps and 64 MiB per evaluation
   (`EvalBudget::DEFAULT`). Over the repository's tests, examples and
   documented programs, run on the inputs the tests use, the most one
   evaluation took is 247 911 steps, for a pattern that an event brings, and
@@ -1543,7 +1558,9 @@ evaluations it causes.
 - Each input event runs under a budget of its own across the evaluations it
   causes, in every stream, stage and run of a pattern it reaches: their
   steps come off its steps, and the events they emit, held until it is done,
-  off its bytes, each at its whole size, the values in its fields included.
+  off its bytes, each with what was built of the values in its fields. When a
+  list or a map was, the event is emitted only if its values, written out in
+  full, fit in the bytes the input event has left.
   So do the copies of events the engine makes and holds until it is done: an
   event a stream passes on under its own name, the output's copy of an event
   that something else still holds, the copy an `.enrich()` or a `.score()`
@@ -1585,7 +1602,7 @@ evaluations it causes.
 - `for` over `a..b`, `a..=b`, `range(a, b)` or an integer counts through it
   without building a list. A range used as a value pays its steps and its
   bytes before it is built.
-- `filter` and `map` copy the names their lambda reads once per list, and
+- `filter` and `map` give their lambda the names it reads once per list, and
   `unique` hashes the values it keeps (the first of each group of equal
   values, in order): each takes time in proportion to its list.
 - An `.alert()` message puts each field's text in place of its `{field}` in
@@ -1602,8 +1619,8 @@ evaluations it causes.
   taken as `isize::MAX`.
 - An emitted event goes to the output channel, or into what
   `Program::feed` returns, as the evaluation built it: it is copied only
-  when something else holds it, and the copy comes off its input event's
-  bytes.
+  when something else holds it, and the copy, which shares its values, comes
+  off its input event's bytes.
 
 ### Changed (breaking): a restore reads back what the snapshot holds
 

@@ -1449,10 +1449,12 @@ budget:
   slot, a map its own allocation and an entry for each key, an emitted
   event the size it takes once emitted. A list, a map or a text that
   grows (`push`, `set`, `to_string`, `join`, the line `.print()` writes,
-  the text `.log()` writes) pays for each allocation it grows into. A name
-  it reads and keeps (`let ys = xs`, `push(xs, v)`) is copied and pays for
-  the copy; a name it only reads (`len(xs)`, the list in `xs[i]`,
-  `a == b`) is not copied. 64 MiB by default.
+  the text `.log()` writes) pays for each allocation it grows into. A string,
+  a list and a map are shared: one it reads (`len(xs)`, `xs[i]`), keeps
+  (`let ys = xs`), passes or returns costs no byte. A function that changes a
+  list or a map (`push(xs, v)`, `set`, `sort`) gives a new one when a name or
+  a field holds it: it pays its slots or its entries, and shares what is in
+  them. 64 MiB by default.
 
 The lists and maps it builds nest at most 64 levels (a list of numbers is
 one level, a list of such lists two); a decoded message nests 32 at most.
@@ -1462,14 +1464,17 @@ for each element and entry.
 Each input event runs under a budget of its own across all the
 evaluations it causes, in every stream, stage and run of a pattern it
 reaches: their steps come off its steps, and the events they emit, held
-until it is done, come off its bytes at their whole size, the values in
-their fields included. So do the copies of events the engine makes and
+until it is done, come off its bytes, each with what was built of the values in
+its fields. So do the copies of events the engine makes and
 holds until it is done: an event a stream passes on under its own name,
 the output's copy of an event that something else still holds when it goes
 out (the stream's input, a window, a pattern's run, another `.to()`), the
 copy a `.score()` adds its fields to, the copy of a late event a side output
 takes. So does the text of the topic a `.to()` computes, which goes out with
-its event. Every event emitted counts once until the input event is done,
+its event. What an event shares with another event or with the program takes
+nothing, but the values of an event whose evaluation built a list or a map must
+fit in the bytes its input event has left, written out in full.
+Every event emitted counts once until the input event is done,
 even if a later operator drops it; the events of an evaluation that is cut
 are not emitted and do not count. An input event is an event given to the
 engine, a window or a session that time closes, or the matches a pattern's

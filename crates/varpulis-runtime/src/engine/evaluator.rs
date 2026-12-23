@@ -2737,7 +2737,15 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
                         c.to_uppercase().map(char::len_utf8).sum::<usize>()
                     }
                 };
-                pay_string(s.chars().map(bytes).fold(0, usize::saturating_add))?;
+                let len = s.chars().map(bytes).fold(0, usize::saturating_add);
+                // It is written in a string that starts at the length of `s`
+                // and doubles.
+                let mut room = s.len();
+                pay_string(room)?;
+                while room < len {
+                    room = room.saturating_mul(2);
+                    pay_string(room)?;
+                }
                 Some(Value::from(if lower {
                     s.to_lowercase()
                 } else {
@@ -2750,17 +2758,18 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         // for each of the two searches, and a step for each part.
         "split" if args.len() == 2 => match (a?, b?) {
             (Value::Str(s), Value::Str(sep)) => {
-                let walk = s.len().saturating_add(sep.len());
+                let whole = || Value::array(vec![Value::Str(s.clone())]);
                 // A separator longer than the string is not in it.
-                let parts = if sep.len() > s.len() {
-                    1
-                } else {
-                    pay_walk(walk)?;
-                    s.split(&**sep).count()
-                };
+                if sep.len() > s.len() {
+                    pay_list(1)?;
+                    return Some(whole());
+                }
+                let walk = s.len().saturating_add(sep.len());
+                pay_walk(walk)?;
+                let parts = s.split(&**sep).count();
                 pay_items(parts, 0)?;
                 if parts == 1 {
-                    return Some(Value::array(vec![Value::Str(s.clone())]));
+                    return Some(whole());
                 }
                 let counts = (parts as u64).saturating_mul(COUNTS);
                 pay_bytes((s.len() as u64).saturating_add(counts))?;
@@ -4946,6 +4955,7 @@ mod tests {
             assert_eq!(spent(of), (Ok(size), visited, 0), "{value:?}");
         }
         // Sizing stops past the limit, and past the depth it is given.
+        budget::refill();
         let nested = Value::array(vec![Value::array(vec![])]);
         let size = |levels, limit| full_size(std::iter::once(&nested), 0, levels, limit);
         assert_eq!(size(2, u64::MAX), Ok(2 * LIST + SLOT));

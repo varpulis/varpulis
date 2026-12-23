@@ -11,8 +11,10 @@
 //! - Field names and event types are interned in per-decoder caches, so a
 //!   steady-state stream (same schema on every record) performs zero key
 //!   allocations — each key is an `Arc<str>` clone of the cached entry.
-//! - String values are copied once, straight from the deserializer's borrowed
-//!   slice into the `Arc<str>` the [`Value`] shares.
+//! - A string value is copied once, straight from the deserializer's borrowed
+//!   slice into the `Arc<str>` the [`Value`] shares. A short one read a moment
+//!   before is that one, shared: an address, a status or a host comes in many
+//!   events of a stream.
 //! - The resource limits are enforced as it reads
 //!   ([`limits::MAX_FIELDS_PER_EVENT`], [`limits::MAX_STRING_VALUE_BYTES`],
 //!   [`limits::MAX_JSON_DEPTH`], [`limits::MAX_ARRAY_ELEMENTS`]), and
@@ -30,6 +32,7 @@
 //! each source and reuse it for every record.
 
 use std::fmt;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -48,6 +51,16 @@ const MAX_INTERNED_ENTRIES: usize = 4_096;
 
 /// Keys longer than this are never interned (unlikely to repeat).
 const MAX_INTERNED_KEY_LEN: usize = 128;
+
+/// How many string values a decoder keeps, to share one that comes again.
+const TEXTS_KEPT: usize = 1_024;
+
+/// A string value longer than this is not kept.
+const MAX_KEPT_TEXT_LEN: usize = 64;
+
+/// The most entries an object inside an event, or a list, is given room for
+/// before they are read.
+const MOST_ROOM_GIVEN: usize = 64;
 
 /// The type of an event whose payload names none, up to where
 /// [`EventDecoder::decode_typed_by`] gives it one.
@@ -138,9 +151,15 @@ pub struct EventDecoder {
     /// Event-type cache (`event_type` payload values and the default types
     /// the host gives).
     types: FxHashMap<Box<str>, Arc<str>>,
+    /// The short string values read last, each at the place its hash gives.
+    /// Empty until the first.
+    texts: Vec<Option<Arc<str>>>,
     /// Field count of the last decoded event — used to pre-size the next
     /// event's map, since streams overwhelmingly carry a fixed schema.
     capacity_hint: usize,
+    /// The same for the last object inside an event, and the last list.
+    nested_hint: usize,
+    list_hint: usize,
     /// The first thing a limit cut from the payload being read.
     cut: Option<Cut>,
     /// Whether the payload being read holds a number that may be an integer
@@ -162,7 +181,10 @@ impl EventDecoder {
         Self {
             keys: FxHashMap::with_hasher(FxBuildHasher),
             types: FxHashMap::with_hasher(FxBuildHasher),
+            texts: Vec::new(),
             capacity_hint: 8,
+            nested_hint: 4,
+            list_hint: 4,
             cut: None,
             past_u64: false,
             inputs_cut: 0,
@@ -315,6 +337,23 @@ impl EventDecoder {
             self.types.insert(Box::from(raw), arc.clone());
         }
         arc
+    }
+
+    /// The text of a string value: the one read last at its place, when it is
+    /// the same.
+    fn share_text(&mut self, raw: &str) -> Arc<str> {
+        if raw.len() > MAX_KEPT_TEXT_LEN {
+            return Arc::from(raw);
+        }
+        if self.texts.is_empty() {
+            self.texts.resize(TEXTS_KEPT, None);
+        }
+        let place = FxBuildHasher.hash_one(raw) as usize % TEXTS_KEPT;
+        let kept = &mut self.texts[place];
+        if let Some(text) = kept.as_ref().filter(|text| ***text == *raw) {
+            return Arc::clone(text);
+        }
+        Arc::clone(kept.insert(Arc::from(raw)))
     }
 }
 
@@ -710,7 +749,7 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
             let truncated = &v[..v.floor_char_boundary(limits::MAX_STRING_VALUE_BYTES)];
             Ok(Some(Value::Str(truncated.into())))
         } else {
-            Ok(Some(Value::Str(v.into())))
+            Ok(Some(Value::Str(self.decoder.share_text(v))))
         }
     }
 
@@ -722,7 +761,7 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
     where
         A: SeqAccess<'de>,
     {
-        let mut values = Vec::with_capacity(seq.size_hint().unwrap_or(4).min(64));
+        let mut values = Vec::with_capacity(self.decoder.list_hint);
         let mut seen = 0usize;
         loop {
             if seen >= limits::MAX_ARRAY_ELEMENTS {
@@ -743,6 +782,7 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
                 values.push(v);
             }
         }
+        self.decoder.list_hint = values.len().min(MOST_ROOM_GIVEN);
         Ok(Some(Value::array(values)))
     }
 
@@ -751,7 +791,7 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
         A: MapAccess<'de>,
     {
         let mut nested: IndexMap<Arc<str>, Value, FxBuildHasher> =
-            IndexMap::with_capacity_and_hasher(map.size_hint().unwrap_or(4).min(64), FxBuildHasher);
+            IndexMap::with_capacity_and_hasher(self.decoder.nested_hint, FxBuildHasher);
         while let Some((key, _)) = map.next_key_seed(KeySeed {
             decoder: self.decoder,
         })? {
@@ -767,6 +807,7 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
                 nested.insert(key, v);
             }
         }
+        self.decoder.nested_hint = nested.len().min(MOST_ROOM_GIVEN);
         Ok(Some(Value::map(nested)))
     }
 }
@@ -780,6 +821,40 @@ mod tests {
         EventDecoder::new()
             .decode("KafkaEvent", payload.as_bytes())
             .unwrap()
+    }
+
+    /// A short text that comes again is shared, in one event and from one to
+    /// the next, and what an event nests has no more room than the same in
+    /// the event before it took.
+    #[test]
+    fn a_text_that_comes_again_is_shared() {
+        let mut decoder = EventDecoder::new();
+        let long = "x".repeat(MAX_KEPT_TEXT_LEN + 1);
+        let payload = format!(
+            r#"{{"host": "srv-1.example.org", "long": "{long}", "in": {{"a": 1, "host": "srv-1.example.org"}}, "l": [1, 2, 3, 4, 5]}}"#
+        );
+        let mut read = || decoder.decode("E", payload.as_bytes()).unwrap();
+        let (first, second) = (read(), read());
+        assert_eq!(first.data, second.data);
+        let text = |value: Option<&Value>| match value {
+            Some(Value::Str(text)) => Arc::clone(text),
+            other => panic!("{other:?}"),
+        };
+        let host = text(first.get("host"));
+        let Some(Value::Map(inside)) = second.get("in") else {
+            panic!("{second:?}");
+        };
+        assert!(Arc::ptr_eq(&host, &text(second.get("host"))));
+        assert!(Arc::ptr_eq(&host, &text(inside.get("host"))));
+        assert!(!Arc::ptr_eq(
+            &text(first.get("long")),
+            &text(second.get("long"))
+        ));
+        assert!(inside.capacity() < 4, "{}", inside.capacity());
+        let Some(Value::Array(items)) = second.get("l") else {
+            panic!("{second:?}");
+        };
+        assert_eq!(items.capacity(), 5);
     }
 
     /// `@timestamp`, then `timestamp` in either form, then `ts`, whatever
