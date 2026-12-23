@@ -14,7 +14,6 @@
 //! in a constant and in the body of a function, which the evaluator computes.
 
 use std::borrow::Cow;
-use std::ops::Range;
 
 use crate::ast::{Arg, BinOp, Expr, UnaryOp};
 use crate::value::FxIndexMap;
@@ -260,12 +259,10 @@ impl<'e> Reading<'_, 'e> {
                 },
                 op => {
                     let left = self.value(left)?;
-                    // An integer is compared with the two ends of a range, of
-                    // which no list is made.
-                    if let (BinOp::In | BinOp::NotIn, Value::Int(n), Expr::Range { .. }) =
-                        (op, &left, &**right)
-                    {
-                        let found = self.numbers(right)?.contains(&i128::from(*n));
+                    // Looked up by the two ends of a range, of which no list
+                    // is made.
+                    if let (BinOp::In | BinOp::NotIn, Expr::Range { .. }) = (op, &**right) {
+                        let found = arith::in_range(&left, self.ends(right)?);
                         return Ok(Value::Bool(found == (*op == BinOp::In)));
                     }
                     let right = self.value(right)?;
@@ -317,11 +314,13 @@ impl<'e> Reading<'_, 'e> {
                 self.counted(value)
             }
             Expr::Range { .. } => {
-                let numbers = self.numbers(e)?;
-                let count = usize::try_from((numbers.end - numbers.start).max(0)).ok();
-                let room = count.and_then(|count| self.room.checked_sub(count));
-                *self.room = room.ok_or(NoLiteral::TooLarge)?;
-                let items = numbers.filter_map(|n| i64::try_from(n).ok());
+                let (start, end, inclusive) = self.ends(e)?;
+                let count = i128::from(end) - i128::from(start) + i128::from(inclusive);
+                let count = usize::try_from(count.max(0)).ok();
+                let count = count.filter(|count| count <= self.room);
+                let count = count.ok_or(NoLiteral::TooLarge)?;
+                *self.room -= count;
+                let items = (start..=end).take(count);
                 Ok(Value::array(items.map(Value::Int).collect()))
             }
             Expr::Ident(_) | Expr::Call { .. } | Expr::Lambda { .. } | Expr::Block { .. } => {
@@ -330,9 +329,8 @@ impl<'e> Reading<'_, 'e> {
         }
     }
 
-    /// The numbers of the range `e`. The one past the last may be past the
-    /// integers.
-    fn numbers(&mut self, e: &'e Expr) -> Result<Range<i128>, NoLiteral<'e>> {
+    /// The two ends of the range `e`, and whether it holds the second.
+    fn ends(&mut self, e: &'e Expr) -> Result<(i64, i64, bool), NoLiteral<'e>> {
         let without = NoLiteral::WithoutValue(e);
         let Expr::Range {
             start,
@@ -346,7 +344,7 @@ impl<'e> Reading<'_, 'e> {
         let (Some(start), Some(end)) = (start, end) else {
             return Err(without);
         };
-        Ok(i128::from(start)..i128::from(end) + i128::from(*inclusive))
+        Ok((start, end, *inclusive))
     }
 
     /// `value`, once the bytes of a text are taken from the room.

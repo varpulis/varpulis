@@ -197,13 +197,13 @@ followed_by_op = { "->" ~ match_all_keyword? ~ identifier ~ monotonic_op? ~ (&kw
 // the same functions. Two things differ: a name after a dot
 // (`filter_member_access`), and what follows the `else` of an `if`, which stops
 // at an operator too.
-filter_expr = { filter_coalesce_expr }
-filter_coalesce_expr = { filter_or_expr ~ ("??" ~ filter_or_expr)* }
+filter_expr = { filter_or_expr }
 filter_or_expr = { filter_and_expr ~ (&kw_or ~ "or" ~ filter_and_expr)* }
 filter_and_expr = { filter_not_expr ~ (&kw_and ~ "and" ~ filter_not_expr)* }
 filter_not_expr = { not_keyword ~ filter_comparison_expr | filter_comparison_expr }
 filter_comparison_expr = { filter_range_expr ~ (comparison_op ~ filter_range_expr)? }
-filter_range_expr = { filter_bitwise_or_expr ~ (range_op ~ filter_bitwise_or_expr)? }
+filter_range_expr = { filter_coalesce_expr ~ (range_op ~ filter_coalesce_expr)? }
+filter_coalesce_expr = { filter_bitwise_or_expr ~ ("??" ~ filter_bitwise_or_expr)* }
 filter_bitwise_or_expr = { filter_bitwise_xor_expr ~ ("|" ~ filter_bitwise_xor_expr)* }
 filter_bitwise_xor_expr = { filter_bitwise_and_expr ~ ("^" ~ filter_bitwise_and_expr)* }
 filter_bitwise_and_expr = { filter_shift_expr ~ ("&" ~ filter_shift_expr)* }
@@ -509,7 +509,7 @@ wasm_param = { identifier ~ ":" ~ type_expr }
 // Expressions (PEG handles precedence via rule ordering)
 // ============================================================================
 
-expr = { lambda_expr | coalesce_expr }
+expr = { lambda_expr | or_expr }
 
 // Lambda: (x) => expr, x => expr, or x => { ... }, a block of `let` and `var`
 // declarations, then one expression. The block reads any statement, and the
@@ -520,9 +520,6 @@ lambda_expr = {
 }
 lambda_block = { "{" ~ statement* ~ expr? ~ "}" }
 identifier_list = { identifier ~ ("," ~ identifier)* }
-
-// The first of its operands that has a value: a ?? b ?? "none"
-coalesce_expr = { or_expr ~ ("??" ~ or_expr)* }
 
 // Logical operators
 or_expr = { and_expr ~ (&kw_or ~ "or" ~ and_expr)* }
@@ -535,8 +532,14 @@ comparison_op = { "==" | "!=" | "<=" | ">=" | "<" | ">" | (&kw_in ~ "in") | (&kw
 
 // Range: 1..5 (exclusive) or 1..=5 (inclusive). Below the comparisons:
 // `port in 1..1024` looks for `port` in the range.
-range_expr = { bitwise_or_expr ~ (range_op ~ bitwise_or_expr)? }
+range_expr = { coalesce_expr ~ (range_op ~ coalesce_expr)? }
 range_op = { "..=" | ".." }
+
+// The first of its operands that has a value: a ?? b ?? "none". Below the
+// comparisons and the ranges: `amount > limit ?? 100` compares with
+// `limit ?? 100`. Beside an operator that computes it takes parentheses: the
+// parser refuses `used + free ?? 0`, which reads two ways.
+coalesce_expr = { bitwise_or_expr ~ ("??" ~ bitwise_or_expr)* }
 
 // Bitwise operators
 bitwise_or_expr = { bitwise_xor_expr ~ ("|" ~ bitwise_xor_expr)* }

@@ -632,14 +632,21 @@ function, another declaration and the parameters of a connector. See
 ### Added: ranges, `??` and every expression where a condition is written
 
 - `..` and `..=` bind tighter than `in` and the comparisons, and looser than `+`:
-  `port in 1..1024`, `n in LOW..LOW + 10`. An integer is looked up in a range by
-  its two ends, however far apart they are.
+  `port in 1..1024`, `n in LOW..LOW + 10`. What is looked up in a range is
+  compared with its two ends, however far apart they are: a whole number between
+  them is in it, `2500.0` as `2500`.
 - `a ?? b` is `a`, or `b` when `a` is null or has no value, and `a ?? b ?? c` the
-  first of the three that has one, as `coalesce(a, b, c)` is. It binds looser
-  than `or`.
+  first of the three that has one, as `coalesce(a, b, c)` is. It binds tighter
+  than a range, a comparison, `not`, `and` and `or`:
+  `amount > LIMITS[country] ?? 1000`. Beside an operator that computes it takes
+  parentheses, `(used + free) ?? 0` or `used + (free ?? 0)`.
 - The `where` of a step and of a source takes every expression that a
   `.where()` takes, without parentheses: `-> B where port in [22, 23] as b`,
   `s[0:4] == "root"`, `~flags & 1 == 1`.
+- After the last step of a sequence, a `.where()` with a range, a `??`, a map or
+  an entry of a constant decides which event completes the run, as one with two
+  comparisons does: `.where(t.user == l.user and t.amount in 1000..5000)`,
+  `t.amount > LIMITS[t.country] ?? 1000`.
 - A field of an `event` or of a `type` may be named between backticks,
   `` `cs-uri-stem`: str ``.
 - A line that starts with `and`, `or`, `in` or `is` after the last line of a block

@@ -257,9 +257,7 @@ read whole, a method that has an operator's name included (see
 
 ```ebnf
 expr            ::= lambda
-                  | coalesce_expr
-
-coalesce_expr   ::= or_expr ('??' or_expr)*
+                  | or_expr
 
 or_expr         ::= and_expr ('or' and_expr)*
 
@@ -269,10 +267,15 @@ not_expr        ::= 'not'? comparison
 
 comparison      ::= range (comp_op range)?
 
-range           ::= bitwise_or (('..' | '..=') bitwise_or)?
+range           ::= coalesce (('..' | '..=') coalesce)?
 
 comp_op         ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in' | 'not' 'in'
                   | 'is' 'not' | 'is'
+
+coalesce        ::= bitwise_or ('??' bitwise_or)*
+                                               (* beside a '??', what computes stands between
+                                                  parentheses: '(a + b) ?? 0'; a literal stands
+                                                  last *)
 
 bitwise_or      ::= bitwise_xor ('|' bitwise_xor)*
 

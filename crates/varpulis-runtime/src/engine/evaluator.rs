@@ -3924,13 +3924,11 @@ fn eval_inner(
         Expr::Binary { op, left, right } => {
             pay_steps(1)?;
             let left_val = eval_ref(left, event, ctx, functions, bindings)?;
-            // `port in 1..1024` compares an integer with the two ends: it
-            // answers as the list of the range does, and builds none.
-            if let (BinOp::In | BinOp::NotIn, Value::Int(n), Expr::Range { .. }) =
-                (op, &*left_val, right.as_ref())
-            {
-                let (start, end, inclusive) = lazy_range(right, event, ctx, functions, bindings)??;
-                let found = start <= *n && (*n < end || (inclusive && *n == end));
+            // `port in 1..1024` compares with the two ends: it answers as
+            // the list of the range does, and builds none.
+            if let (BinOp::In | BinOp::NotIn, Expr::Range { .. }) = (op, right.as_ref()) {
+                let ends = lazy_range(right, event, ctx, functions, bindings)??;
+                let found = varpulis_core::arith::in_range(&left_val, ends);
                 return Some(Value::Bool(found == (*op == BinOp::In)));
             }
             let right_val = eval_ref(right, event, ctx, functions, bindings)?;

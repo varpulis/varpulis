@@ -273,7 +273,8 @@ fn a_range_holds_what_its_list_holds() {
     );
     let mut asked = 0;
     for x in [
-        "-3", "0", "1", "2", "5", "2.0", "2.5", "null", "\"2\"", "[2]",
+        "-3", "0", "1", "2", "5", "2.0", "2.5", "-0.0", "1.0e300", "null", "true", "\"2\"", "[2]",
+        "{a: 2}", "2s",
     ] {
         for a in ends {
             for b in ends {
@@ -298,13 +299,51 @@ fn a_range_holds_what_its_list_holds() {
         found += usize::from(of("f", n) == Some(&json!(true)));
     }
     assert!(found > 20, "{found} of {asked}");
-    // A range is compared by its two ends, whatever is between them.
-    let far = "stream S = A\n    .emit(x: 5 in 1..9000000000000000000, y: len(xs) not in \
-               -9000000000000000000..=2)\n";
-    assert_eq!(
-        results(far, &EVENTS[..1]),
-        vec![json!({ "x": true, "y": true })]
-    );
+}
+
+/// Whatever is looked up in a range, on an event and in a constant, it is by
+/// the two ends, however far apart they are: a list of what is between them
+/// would take all that an event may compute.
+#[test]
+fn a_range_of_any_width_is_read_by_its_two_ends() {
+    const LAST: i64 = i64::MAX;
+    let program = |x: &str| {
+        format!(
+            "const HELD = [{x} in 1..{LAST}, {x} not in -{LAST}..=4]\n\
+             fn f(x: any, low: any, high: any) -> any:\n    \
+             return [x in low..high, x not in -high..=low + 3]\n\
+             stream S = A\n    .emit(x: f({x}, 1, {LAST}), y: HELD)\n"
+        )
+    };
+    for (x, found, not_found) in [
+        ("5", true, true),
+        ("4", true, false),
+        ("0", false, false),
+        ("5.0", true, true),
+        ("4.0", true, false),
+        ("5.5", false, true),
+        ("9.0e18", true, true),
+        ("1.0e300", false, true),
+        ("null", false, true),
+        ("true", false, true),
+        ("\"5\"", false, true),
+        ("[5]", false, true),
+        ("{a: 5}", false, true),
+        ("5s", false, true),
+        ("@2026-12-01", false, true),
+    ] {
+        let (program, both) = (program(x), json!([found, not_found]));
+        let given = vec![json!({ "x": both, "y": both })];
+        assert_eq!(results(&program, &EVENTS[..1]), given, "{x}");
+        assert_eq!(emitted(&program, &EVENTS[..1]).1.calls_cut, 0, "{x}");
+    }
+    // A field declared `float` that holds a whole number, and one that the
+    // event does not have: no answer.
+    let typed = "event P:\n    v: float\n    w: float\n\
+                 stream S = P\n    .where(v in 1000..2000000)\n    \
+                 .emit(v: v, w: w in 1000..2000000)\n";
+    let events: Events<'_> = &[("P", r#""v": 2500"#), ("P", r#""v": 2500.5"#)];
+    assert_eq!(results(typed, events), vec![json!({ "v": 2500.0 })]);
 }
 
 /// Constants are declared in any order, and each may read any other.

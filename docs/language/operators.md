@@ -131,9 +131,27 @@ an event without `amount`, `amount ?? 0` is 0. `a ?? b ?? c` is the first of
 the three that has one, as `coalesce(a, b, c)` is, and what follows it is not
 computed.
 
-It binds looser than every operator but `:=`: `used + free ?? 0` is
-`(used + free) ?? 0`, and `amount ?? 0 > 100` is `amount ?? (0 > 100)`. Write
-the parentheses, `(amount ?? 0) > 100`. A name that the event does not
+It binds tighter than a range, a comparison, `not`, `and` and `or`, so a
+condition takes a default as it is written:
+
+```vpl
+const LIMITS = {FR: 10000, BE: 5000}
+
+stream Large = Transfer
+    .where(amount > LIMITS[country] ?? 1000)
+    .emit(user: user, amount: amount)
+```
+
+The amount of a transfer is compared with the limit of its country, and with
+1000 where `LIMITS` has none. `port in 1..last ?? 1024` ends at
+`last ?? 1024`, and `not ok ?? true` is `not (ok ?? true)`.
+
+Beside an operator that computes (`+`, `*`, `**`, `-x`, `<<`, `&` and the
+others of 2 to 9 [below](#operator-precedence-highest-to-lowest)), a `??`
+takes parentheses. `used + free ?? 0` is refused, with the two ways to write
+it: `(used + free) ?? 0` and `used + (free ?? 0)`. So is a literal before a
+`??`, which always has a value: write `(score > 5) ?? true` for
+`score > 5 ?? true`. A name that the event does not
 [hold](syntax.md#the-names-an-event-holds) is refused before a `??` as it is
 anywhere else (E055).
 
@@ -173,8 +191,8 @@ character.
 | `..=` | Inclusive range | `0..=10` (0 to 10) |
 
 A range is the list of its integers: `0..3` is `[0, 1, 2]`. It binds tighter
-than `in` and the comparisons, and looser than `+`, so a condition takes one
-as it is written, and an end may be computed:
+than `in` and the comparisons, and looser than `+` and `??`, so a condition
+takes one as it is written, and an end may be computed:
 
 ```vpl
 const FIRST = 1024
@@ -549,11 +567,11 @@ In expressions (`where`, `.where()`, `.emit()`, ...). Between the steps of a
 7. `&`
 8. `^`
 9. `|`
-10. `..`, `..=`
-11. `<`, `<=`, `>`, `>=`, `==`, `!=`, `in`, `not in`, `is`, `is not`: one of
+10. `??`, which takes parentheses beside an operator of 2 to 9
+11. `..`, `..=`
+12. `<`, `<=`, `>`, `>=`, `==`, `!=`, `in`, `not in`, `is`, `is not`: one of
     them between two values, as `1 < x and x < 10`
-12. `not`: `not a == b` is `not (a == b)`
-13. `and`
-14. `or`
-15. `??`
+13. `not`: `not a == b` is `not (a == b)`
+14. `and`
+15. `or`
 16. `:=`

@@ -1087,10 +1087,9 @@ fn a_value_stands_in_for_one_that_is_missing() {
         ("s ?? \"unknown\"", json!("abc")),
         ("nick ?? null ?? s", json!("abc")),
         ("nick ?? s ?? \"unknown\"", json!("abc")),
-        // Everything else binds tighter.
-        ("nick ?? v + 1", json!(6.0)),
+        ("nick ?? (v + 1)", json!(6.0)),
         ("nick ?? v > 1 and w > 1", json!(true)),
-        ("nick > 1 ?? \"none\"", json!("none")),
+        ("(nick > 1) ?? \"none\"", json!("none")),
         ("xs[9] ?? xs[0] ?? 0", json!(1)),
         ("{a: 1}.b ?? 7", json!(7)),
         ("(nick ?? v) + 1", json!(6.0)),

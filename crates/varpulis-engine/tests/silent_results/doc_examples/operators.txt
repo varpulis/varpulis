@@ -16,10 +16,29 @@ Picked { last: 6.5, ranked: 6.5 }
 Picked { last: 9.5 }
 losses: values_left_out 1
 
+example: stream Large = Transfer
+says: Chaining Operators: "It binds tighter than a range, a comparison"; "The
+  amount of a transfer is compared with the limit of its country, and with
+  1000 where `LIMITS` has none". The transfer of KP is above 1000, that of BE
+  is at its limit and not above.
+events:
+@0s Transfer { user: "ann", country: "FR", amount: 20000 }
+@1s Transfer { user: "bob", country: "FR", amount: 9000 }
+@2s Transfer { user: "cat", country: "KP", amount: 1500 }
+@3s Transfer { user: "dan", country: "KP", amount: 900 }
+@4s Transfer { user: "eve", country: "BE", amount: 5000 }
+@5s Transfer { user: "fay", amount: 1001 }
+expect:
+Large { user: "ann", amount: 20000 }
+Large { user: "cat", amount: 1500 }
+Large { user: "fay", amount: 1001 }
+losses: none
+
 example: stream LowPorts = Connection
 says: Range Operators: "A range is the list of its integers: `0..3` is
   `[0, 1, 2]`", "It binds tighter than `in` and the comparisons, and looser
-  than `+`"; Collection Operators: "`in` and `not in` compare as `==` does".
+  than `+` and `??`"; Collection Operators: "`in` and `not in` compare as `==`
+  does".
   `1..FIRST` ends before 1024, and `FIRST..FIRST + 1000` goes from 1024 to
   2023.
 events:

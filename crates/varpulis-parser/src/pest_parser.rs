@@ -1662,19 +1662,24 @@ fn last_term(condition: pest::iterators::Pair<Rule>, operator: usize) -> Option<
         .flatten()
         .rfind(|p| p.as_rule() == Rule::filter_postfix_expr)?;
     let span = term.as_span();
-    let mut term = String::new();
+    let text = &span.get_input()[span.start()..operator];
+    let on_its_own_line = lines(text).fold(false, |after_a_line, line| {
+        (after_a_line && line.code.is_none()) || ends_a_line(&line)
+    });
+    (!on_its_own_line).then(|| on_one_line(text))
+}
+
+/// `text` told on one line, for a message: its lines without their comments
+/// and their indentation.
+fn on_one_line(text: &str) -> String {
+    let mut told = String::new();
     let mut gap = "";
-    let mut on_its_own_line = false;
-    for line in lines(&span.get_input()[span.start()..operator]) {
-        if line.code.is_some() {
-            term.push_str(gap);
-            term.push_str(line.code_text());
-            gap = if line.ends_in_string() { "\n" } else { " " };
-            on_its_own_line = false;
-        }
-        on_its_own_line |= ends_a_line(&line);
+    for line in lines(text).filter(|line| line.code.is_some()) {
+        told.push_str(gap);
+        told.push_str(line.code_text());
+        gap = if line.ends_in_string() { "\n" } else { " " };
     }
-    (!on_its_own_line).then_some(term)
+    told
 }
 
 // ============================================================================
@@ -3187,12 +3192,12 @@ fn parse_expr_inner(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
         // A level of an expression, and the same one of a step's condition.
         Rule::expr | Rule::filter_expr => parse_expr(pair),
         Rule::lambda_expr => parse_lambda_expr(pair),
-        Rule::coalesce_expr | Rule::filter_coalesce_expr => parse_coalesce_expr(pair),
         Rule::or_expr | Rule::filter_or_expr => parse_or_expr(pair),
         Rule::and_expr | Rule::filter_and_expr => parse_and_expr(pair),
         Rule::not_expr | Rule::filter_not_expr => parse_not_expr(pair),
         Rule::comparison_expr | Rule::filter_comparison_expr => parse_comparison_expr(pair),
-        Rule::range_expr | Rule::filter_range_expr => parse_range_expr(pair),
+        Rule::range_expr | Rule::filter_range_expr => parse_range_expr(pair, None),
+        Rule::coalesce_expr | Rule::filter_coalesce_expr => parse_coalesce_expr(pair, None),
         Rule::bitwise_or_expr | Rule::filter_bitwise_or_expr => parse_bitwise_or_expr(pair),
         Rule::bitwise_xor_expr | Rule::filter_bitwise_xor_expr => parse_bitwise_xor_expr(pair),
         Rule::bitwise_and_expr | Rule::filter_bitwise_and_expr => parse_bitwise_and_expr(pair),
@@ -3653,10 +3658,20 @@ fn refuse_unknown_method(
 
 /// `a ?? b ?? c`, from left to right: `(a ?? b) ?? c`, whose value is that of
 /// the first of the three that has one.
-fn parse_coalesce_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
+///
+/// `compared` is where the comparison starts that it ends, `5 ?? 0` in
+/// `v > 5 ?? 0`, for the hint of [`refuse_unclear_default`].
+fn parse_coalesce_expr(
+    pair: pest::iterators::Pair<Rule>,
+    compared: Option<usize>,
+) -> ParseResult<Expr> {
+    let written = pair.clone();
     let mut inner = pair.into_inner();
     let mut left = parse_expr_inner(inner.expect_next("operand of ??")?)?;
 
+    if inner.peek().is_some() {
+        refuse_unclear_default(&written, compared)?;
+    }
     for right_pair in inner {
         let default = parse_expr_inner(right_pair)?;
         left = Expr::Coalesce {
@@ -3668,20 +3683,176 @@ fn parse_coalesce_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
     Ok(left)
 }
 
-fn parse_range_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
+/// What an operand of `??` is, as it is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operand {
+    /// A literal that has a value, with the sign of a number: `5`, `-5`, `"a"`.
+    Literal,
+    /// What holds together: a name, a path, a call, `null`, `(a + b)`.
+    Whole,
+    /// What an operator computes: `a + b`, `-a`, `a ** b`.
+    Computed,
+}
+
+impl Operand {
+    /// What `pair`, an operand of `??` or a part of one, is.
+    fn of(pair: pest::iterators::Pair<Rule>) -> Self {
+        let rule = pair.as_rule();
+        let mut parts = pair.into_inner();
+        let Some(first) = parts.next() else {
+            return Self::Whole;
+        };
+        let is_a_literal = match (rule, parts.next()) {
+            (Rule::primary_expr | Rule::filter_primary_expr, _) => {
+                first.as_rule() == Rule::literal && first.as_str() != "null"
+            }
+            (_, None) => return Self::of(first),
+            (Rule::postfix_expr | Rule::filter_postfix_expr, _) => false,
+            // The sign of a number.
+            (_, Some(number)) => {
+                if first.as_str() != "-" || Self::of(number) != Self::Literal {
+                    return Self::Computed;
+                }
+                true
+            }
+        };
+        if is_a_literal {
+            Self::Literal
+        } else {
+            Self::Whole
+        }
+    }
+
+    /// The part of `pair` that stands beside a `??` written after it, or
+    /// before it: `c` in `a + b * c ?? 0`, `a` in `0 ?? a * b + c`. `None` for the
+    /// `-` that starts `0 ?? -a + b`.
+    fn beside(
+        mut pair: pest::iterators::Pair<'_, Rule>,
+        written_after: bool,
+    ) -> Option<pest::iterators::Pair<'_, Rule>> {
+        while Self::of(pair.clone()) == Self::Computed {
+            let mut parts = pair.into_inner();
+            pair = if written_after {
+                parts.next_back()?
+            } else {
+                parts.next().filter(|p| p.as_rule() != Rule::unary_op)?
+            };
+        }
+        Some(pair)
+    }
+}
+
+/// Refuse a `??` beside an operator that computes, `used + free ?? 0`: it is
+/// `(used + free) ?? 0` for one reader and `used + (free ?? 0)` for another, two
+/// numbers. Refuse a literal before a `??` too, `v > 5 ?? 0`: it has a value,
+/// so nothing reads what follows, and the default was meant for more than it.
+/// Each with what to write, in the words of the program.
+fn refuse_unclear_default(
+    defaults: &pest::iterators::Pair<Rule>,
+    compared: Option<usize>,
+) -> ParseResult<()> {
+    let start = |p: &pest::iterators::Pair<Rule>| p.as_span().start();
+    // Without the blanks and the comment that the grammar reads after it.
+    let end = |p: &pest::iterators::Pair<Rule>| start(p) + code_only(p.as_str()).trim_end().len();
+    // The text from `from` to the end of the last operand, with parentheses
+    // around each of `held`.
+    let told = |mut from: usize, held: &[(usize, usize)]| {
+        let mut text = String::new();
+        for &(open, close) in held {
+            let input = defaults.get_input();
+            text += &format!("{}({})", &input[from..open], &input[open..close]);
+            from = close;
+        }
+        text += &defaults.get_input()[from..end(defaults)];
+        on_one_line(&text)
+    };
+
+    let operands: Vec<_> = defaults
+        .clone()
+        .into_inner()
+        .map(|operand| (Operand::of(operand.clone()), operand))
+        .collect();
+    let last = operands.len() - 1;
+    let computed = |(is, operand): &(Operand, _)| {
+        (*is == Operand::Computed).then(|| (start(operand), end(operand)))
+    };
+    let around: Vec<_> = operands.iter().filter_map(computed).collect();
+    if !around.is_empty() {
+        // `a + (b ?? c) + d`: each run of `??` with the parts beside it.
+        let nearest = || {
+            let mut held = Vec::new();
+            let mut open = 0;
+            for (i, (is, operand)) in operands.iter().enumerate() {
+                let ends_a_run = *is == Operand::Computed || i == last;
+                if i > 0 && ends_a_run {
+                    held.push((open, end(&Operand::beside(operand.clone(), false)?)));
+                }
+                if i < last && (i == 0 || ends_a_run) {
+                    let part = Operand::beside(operand.clone(), true)?;
+                    if Operand::of(part.clone()) == Operand::Literal {
+                        return None;
+                    }
+                    open = start(&part);
+                }
+            }
+            Some(told(start(defaults), &held))
+        };
+        let mut hint = format!("write `{}`", told(start(defaults), &around));
+        if let Some(nearest) = nearest() {
+            hint += &format!(", or `{nearest}`");
+        }
+        return Err(refused_at(
+            source_span(defaults).start,
+            format!(
+                "`{}` reads two ways: beside an operator that computes, `??` takes parentheses",
+                told(start(defaults), &[])
+            ),
+            &hint,
+        ));
+    }
+
+    let Some((_, literal)) = operands[..last]
+        .iter()
+        .find(|(is, _)| *is == Operand::Literal)
+    else {
+        return Ok(());
+    };
+    let hint = match compared {
+        Some(from) => format!(
+            "for a default of the comparison, write `{}`",
+            told(from, &[(from, end(literal))])
+        ),
+        None => "write the literal alone, or before the `??` what may have no value".to_string(),
+    };
+    Err(refused_at(
+        source_span(literal).start,
+        format!(
+            "`{}` always has a value: what follows its `??` is never read",
+            on_one_line(&literal.get_input()[start(literal)..end(literal)])
+        ),
+        &hint,
+    ))
+}
+
+/// A range, `a..b`. `compared`: see [`parse_coalesce_expr`].
+fn parse_range_expr(
+    pair: pest::iterators::Pair<Rule>,
+    compared: Option<usize>,
+) -> ParseResult<Expr> {
     let mut inner = pair.into_inner();
-    let left = parse_expr_inner(inner.expect_next("range start")?)?;
+    let start = inner.expect_next("range start")?;
 
     if let Some(op_pair) = inner.next() {
         let inclusive = op_pair.as_str() == "..=";
-        let right = parse_expr_inner(inner.expect_next("range end")?)?;
+        let start = parse_coalesce_expr(start, None)?;
+        let end = parse_coalesce_expr(inner.expect_next("range end")?, compared)?;
         Ok(Expr::Range {
-            start: Box::new(left),
-            end: Box::new(right),
+            start: Box::new(start),
+            end: Box::new(end),
             inclusive,
         })
     } else {
-        Ok(left)
+        parse_coalesce_expr(start, compared)
     }
 }
 
@@ -3733,12 +3904,14 @@ fn parse_not_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
 }
 
 fn parse_comparison_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expr> {
+    let start = pair.as_span().start();
     let mut inner = pair.into_inner();
     let left = parse_expr_inner(inner.expect_next("comparison left operand")?)?;
 
     if let Some(op_pair) = inner.next() {
         let (op, negated) = comparison_op(op_pair.as_str());
-        let right = parse_expr_inner(inner.expect_next("comparison right operand")?)?;
+        let right = inner.expect_next("comparison right operand")?;
+        let right = parse_range_expr(right, Some(start))?;
         Ok(comparison(op, negated, left, right))
     } else {
         Ok(left)

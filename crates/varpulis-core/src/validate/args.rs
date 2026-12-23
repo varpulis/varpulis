@@ -572,10 +572,14 @@ pub fn render(expr: &Expr) -> String {
             inclusive,
         } => {
             let to = if *inclusive { "..=" } else { ".." };
-            format!("{}{to}{}", operand(start, BIT_OR), operand(end, BIT_OR))
+            format!("{}{to}{}", operand(start, COALESCE), operand(end, COALESCE))
         }
         Expr::Coalesce { expr, default } => {
-            format!("{} ?? {}", operand(expr, COALESCE), operand(default, OR))
+            format!(
+                "{} ?? {}",
+                beside_coalesce(expr, true),
+                beside_coalesce(default, false)
+            )
         }
         Expr::Lambda { params, body } => {
             let params: Vec<String> = params.iter().map(|p| name_literal(p)).collect();
@@ -591,12 +595,12 @@ pub fn render(expr: &Expr) -> String {
 // How tightly an expression holds together as the grammar reads it, from
 // the loosest to an operand that needs nothing around it.
 const LOOSEST: u8 = 0;
-const COALESCE: u8 = 1;
-const OR: u8 = 2;
-const AND: u8 = 3;
-const NOT: u8 = 4;
-const COMPARISON: u8 = 5;
-const RANGE: u8 = 6;
+const OR: u8 = 1;
+const AND: u8 = 2;
+const NOT: u8 = 3;
+const COMPARISON: u8 = 4;
+const RANGE: u8 = 5;
+const COALESCE: u8 = 6;
 const BIT_OR: u8 = 7;
 const BIT_XOR: u8 = 8;
 const BIT_AND: u8 = 9;
@@ -658,6 +662,40 @@ fn operand(e: &Expr, at: u8) -> String {
         format!("({text})")
     } else {
         text
+    }
+}
+
+/// `e` rendered as an operand of `??`, `before` it or after it. The grammar
+/// takes there what holds together, and after it a number with its sign:
+/// what computes or compares is in parentheses, and a literal before a `??`
+/// too, whose default nothing would read.
+fn beside_coalesce(e: &Expr, before: bool) -> String {
+    let is_a_literal = |e: &Expr| match e {
+        Expr::Int(n) => *n != i64::MIN,
+        Expr::Bool(_) | Expr::Float(_) | Expr::Str(_) | Expr::Duration(_) | Expr::Timestamp(_) => {
+            true
+        }
+        // `-5`, and not `-(-5)`.
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => match **expr {
+            Expr::Int(n) => n >= 0,
+            Expr::Float(f) => f.is_sign_positive(),
+            _ => false,
+        },
+        _ => false,
+    };
+    let bare = match e {
+        // It groups from left to right.
+        Expr::Coalesce { default, .. } => before && !is_a_literal(default),
+        e if is_a_literal(e) => !before,
+        e => tightness(e) == ATOM,
+    };
+    if bare {
+        render(e)
+    } else {
+        format!("({})", render(e))
     }
 }
 
@@ -1026,12 +1064,36 @@ mod tests {
             ),
             (
                 coalesce(bin(BinOp::Or, name("a"), name("b")), Expr::Bool(true)),
-                "a or b ?? true",
+                "(a or b) ?? true",
             ),
             (
                 bin(BinOp::Gt, coalesce(name("a"), Expr::Int(0)), Expr::Int(1)),
-                "(a ?? 0) > 1",
+                "a ?? 0 > 1",
             ),
+            (
+                bin(
+                    BinOp::In,
+                    name("x"),
+                    range(Expr::Int(1), coalesce(name("n"), Expr::Int(9)), false),
+                ),
+                "x in 1..n ?? 9",
+            ),
+            (not(coalesce(name("a"), Expr::Bool(true))), "not a ?? true"),
+            (
+                bin(
+                    BinOp::Add,
+                    name("a"),
+                    coalesce(bin(BinOp::Mul, name("b"), name("c")), Expr::Int(-1)),
+                ),
+                "a + ((b * c) ?? -1)",
+            ),
+            (coalesce(name("a"), neg(name("b"))), "a ?? (-b)"),
+            (coalesce(neg(Expr::Int(5)), name("a")), "(-5) ?? a"),
+            (
+                coalesce(coalesce(name("a"), Expr::Int(5)), name("b")),
+                "(a ?? 5) ?? b",
+            ),
+            (coalesce(Expr::Null, name("a")), "null ?? a"),
             (
                 lambda(&["e"], bin(BinOp::Gt, name("e"), Expr::Int(5))),
                 "e => e > 5",
