@@ -16,7 +16,6 @@ use std::fmt::Write as _;
 
 use common::{check_refused, given, refused, results};
 use serde_json::{json, Value};
-use varpulis_engine::Program;
 
 /// Each place that reads an integer, the `I`, and its value for 2.
 fn places() -> Vec<(&'static str, Value)> {
@@ -432,7 +431,8 @@ fn an_event_extends_32_events_at_most_and_never_itself() {
                 they extend";
     let hint = "extend one with fewer fields";
     check_refused(&program, "3002:1", "E021", &[says, hint]);
-    // One that no `event` declares extends nothing.
+    // It extends an event, one that the program declares.
     let nothing = "event A extends B:\n    x: int\nstream S = A\n    .emit(x: x)\n";
-    Program::check(nothing).unwrap();
+    let says = "event 'A' extends `B`, which no `event` declares";
+    check_refused(nothing, "1:1", "E021", &[says]);
 }

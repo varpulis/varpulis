@@ -875,6 +875,8 @@ fn stream_source(
             for step in &mut decl.steps {
                 let bound = bound.over(results.read_as(&step.event_type));
                 step.filter = step.filter.take().map(|f| expr(f, sub, &bound, 1));
+                let within = step.timeout.take();
+                step.timeout = within.map(|w| Box::new(expr(*w, sub, &bound, 1)));
             }
             StreamSource::Sequence(decl)
         }
@@ -975,7 +977,7 @@ fn stream_op(op: StreamOp, sub: &Substitution, bound: &Bound<'_>) -> StreamOp {
         StreamOp::Window(w) => StreamOp::Window(WindowArgs {
             duration: e(w.duration),
             sliding: w.sliding.map(e),
-            policy: w.policy,
+            policy: w.policy.map(e),
             session_gap: w.session_gap.map(e),
             lag: w.lag.map(e),
         }),

@@ -745,6 +745,10 @@ fn every_place_reads_a_constant_as_its_value() {
                 );
             }
             for word in ["const", "let"] {
+                // A `let` that is computed at load reads no such `const` (E061).
+                if word == "const" && read.starts_with("let ") {
+                    continue;
+                }
                 let source = format!("{declared}{word} K = {computed}\n{read}");
                 let line = declared.lines().count() + 1;
                 let says = format!("it is computed by `{computed}`");

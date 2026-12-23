@@ -1347,6 +1347,7 @@ fn window(v: &mut Validator, w: &WindowArgs, on_join: bool, span: Span) {
         match w.sliding.as_ref().map(|slide| (slide, args::count(slide))) {
             Some((slide, Some(n))) if n > size && size > 0 => slides_past(v, w, slide, span),
             None | Some((_, Some(1..))) => {}
+            Some((Expr::Ident(name), _)) if constants::is_read(v, name, span) => {}
             Some((slide, _)) => {
                 v.emit_with_hint(
                     Severity::Error,

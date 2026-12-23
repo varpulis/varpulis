@@ -503,12 +503,13 @@ fn value_display_duration_milliseconds() {
 
 #[test]
 fn value_display_duration_microseconds() {
-    let nanos = 250u64;
-    // 250ns => 0us, but let's use a value that is in microseconds
-    let nanos2 = 750 * 1_000u64;
-    assert_eq!(format!("{}", Value::Duration(nanos2)), "750us");
-    // Zero duration
-    assert_eq!(format!("{}", Value::Duration(nanos)), "0us");
+    let nanos = 750 * 1_000u64;
+    assert_eq!(format!("{}", Value::Duration(nanos)), "750us");
+}
+
+#[test]
+fn value_display_duration_nanoseconds() {
+    assert_eq!(format!("{}", Value::Duration(250)), "250ns");
 }
 
 #[test]
