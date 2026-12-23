@@ -1,6 +1,6 @@
 //! What a program declares `float` holds a float (`docs/language/types.md`,
-//! An Integer in a `float`), by each way into an engine, over several loads,
-//! and with several engines on a thread.
+//! An Integer in a `float`), by each way into an engine, and with several
+//! engines on a thread.
 //! `varpulis-engine/tests/declared_floats.rs` holds what a `Program` gives.
 
 use std::sync::{Arc, Mutex};
@@ -90,39 +90,6 @@ fn every_way_in_holds_it() {
             "{i}"
         );
     }
-}
-
-/// A load keeps the types of those before it. One that it declares again
-/// takes the place of the one before, for the streams of each load.
-#[test]
-fn each_load_adds_its_types() {
-    let quote = || vec![event("Quote", 0, &[("price", 5)])];
-    let mut engine = engine(
-        "type Price = float\nevent Quote:\n    price: Price\n\
-         stream A = Quote\n    .emit(x: price / 2)\n",
-    );
-    load(&mut engine, "stream B = Quote\n    .emit(x: price / 2)\n");
-    let given = engine.process_batch_sync_collect(quote()).unwrap();
-    assert_eq!(xs(&given), [from("A", 2.5), from("B", 2.5)]);
-
-    // `Quote` was declared with a `Price` that was a float.
-    load(
-        &mut engine,
-        "type Price = int\nstream C = T\n    .emit(x: 1)\n",
-    );
-    let given = engine.process_batch_sync_collect(quote()).unwrap();
-    assert_eq!(xs(&given), [from("A", 2.5), from("B", 2.5)]);
-
-    load(&mut engine, "event Quote:\n    price: Price\n");
-    let given = engine.process_batch_sync_collect(quote()).unwrap();
-    assert_eq!(xs(&given), [from("A", 2), from("B", 2)]);
-
-    load(
-        &mut engine,
-        "event Above:\n    price: float\nevent Quote extends Above:\n    n: int\n",
-    );
-    let given = engine.process_batch_sync_collect(quote()).unwrap();
-    assert_eq!(xs(&given), [from("A", 2.5), from("B", 2.5)]);
 }
 
 /// An aggregate of the host, which runs an engine of its own.

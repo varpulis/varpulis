@@ -67,14 +67,20 @@ stream Settled = join(Order, Payments)
 - **`Order.timestamp`** is the time of the order's event, in epoch
   milliseconds, as `alias.timestamp` is in a sequence
   ([The Times of a Match](#the-times-of-a-match)), and `Order.event_type` its
-  type: the name of the source. A stream with no operator that is declared
-  above the join, `stream Paid = Payment`, gives the events it reads as they
-  are, and `Paid.event_type` is `Payment`.
+  type: the name of the source. A stream with no operator,
+  `stream Paid = Payment`, gives the events it reads as they are, and
+  `Paid.event_type` is `Payment`.
 
 When an event comes, it is matched with the event of each other source that
 has the same key value and that the join took last, among those the join
 holds within its window ([Window Interaction](#window-interaction)). An inner
 join emits one result per event that finds a match on every other source.
+An event that two sources give, `Order` and
+`stream Large = Order.where(amount > 100)`, comes by each in turn: first by
+the source it reaches through fewer streams. When it goes through as many to
+reach each, its two ways part at two streams, and it comes first by the way of
+the one declared first. So `left_join(Order, Large)` gives a large order
+alone, then matched.
 
 A `.where()` after the join tests the match the join made, with the event of
 each other source it took last; it does not look for another pair in the

@@ -64,9 +64,11 @@ may never happen.
   event, the one that filled it, through any filter as well; a window
   whose events a filter all drops gives none.
 - One pass closes what the clocks have passed in every stream: before an
-  event is read, at an idle tick. When it closes the windows and absences of
-  several streams, it takes them in time order, the earliest last instant
-  first; an absence takes its place at its deadline. At one instant, a
+  event is read, and at an idle tick. Another follows an event that makes
+  something due itself: a wait that it starts behind the clocks, or a window
+  that a wait it cancels held back. When a pass closes the windows and
+  absences of several streams, it takes them in time order, the earliest last
+  instant first; an absence takes its place at its deadline. At one instant, a
   stream comes after those it reads, then in the order the program declares
   them, whatever their names, as when several streams read one event or
   several `timer()`s are due. What each close gives reaches the streams

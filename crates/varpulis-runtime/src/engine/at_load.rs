@@ -1261,6 +1261,12 @@ mod tests {
                 "`A` and `B` both read `Order` events",
             ),
             (
+                "stream J = join(Order, B)\n    .on(Order.id == B.id)\n    .window(1m)\n\
+                 stream B = Order\n"
+                    .to_string(),
+                "`Order` and `B` both read `Order` events",
+            ),
+            (
                 "stream S = LeftEvent\n    .on(LeftEvent.k == RightEvent.k)\n".to_string(),
                 "stream 'S': `.on()` keys a join, and this stream reads none",
             ),

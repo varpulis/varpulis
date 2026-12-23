@@ -39,6 +39,7 @@ impl EventRouter {
 
     /// Get stream names registered for an event type.
     /// Returns `Option<&Arc<[String]>>` for zero-cost access in the hot path.
+    #[inline]
     pub fn get_routes(&self, event_type: &str) -> Option<&Arc<[String]>> {
         self.routes.get(event_type)
     }

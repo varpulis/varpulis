@@ -1111,6 +1111,18 @@ impl RunIndex {
         count
     }
 
+    /// The first event-time deadline the parked runs hold.
+    pub(crate) fn first_deadline(&self) -> Option<DateTime<Utc>> {
+        let first = self.filed.iter().filter_map(|filed| filed.ends.first());
+        first.map(|(end, _)| *end).min()
+    }
+
+    /// The first one they hold at `at` or later.
+    pub(crate) fn first_deadline_from(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let from = |filed: &Filed| Some(filed.ends.range((at, 0)..).next()?.0);
+        self.filed.iter().filter_map(from).min()
+    }
+
     /// Whether nothing is left to do for the index of a list to take runs
     /// exactly when `wanted`. One that takes none goes once it is empty.
     pub(crate) fn is_settled(index: Option<&Self>, wanted: bool) -> bool {
