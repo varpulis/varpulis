@@ -19,9 +19,9 @@ and its acknowledgements cancel its alerts, with no `.watermark()`. Which events
 join or cancel a partial match is still judged by their own time against the
 `within`. An input in time order gives the same results at the same calls.
 
-- The alert of an absence that started late comes later, dated at its deadline as
-  before: after the alerts of other keys whose deadline is later. A window below
-  waits for it.
+- The alert of an absence that started late comes later, still dated at its
+  deadline: after the alerts of other keys whose deadline is later. A window
+  below waits for it.
 - One event stamped far ahead takes the clock of its type with it, and what the
   type starts after it waits that much longer. At the maximum of open runs
   (`Program::set_max_runs`), an absence whose deadline the clock has passed gives

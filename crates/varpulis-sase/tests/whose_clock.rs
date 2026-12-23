@@ -4,11 +4,12 @@
 //! completes come in time order; those of one deadline by partition key, then
 //! in the order the waits started.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use varpulis_core::Event;
-use varpulis_sase::{EventTimeConfig, MatchResult, SaseEngine, SasePattern};
+use varpulis_sase::{EventTimeConfig, MatchResult, SaseEngine, SasePattern, StepClocks};
 
 fn at(secs: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(1_700_000_000 + secs, 0).unwrap()
@@ -209,4 +210,96 @@ fn the_matches_of_one_deadline_come_by_key_then_as_the_waits_started() {
         shown(&engine.complete_through(at(30))),
         ["b1@10", "c1@20", "b2@20", "a1@20", "b3@20", "a2@21"]
     );
+}
+
+/// A wait that an event behind its type starts is over once the clock has
+/// passed its deadline by as much as that event came late. Its match is dated
+/// at the deadline, in its place among the others. A host that says where its
+/// clock is only once that has passed what the pattern has due gets the same.
+#[test]
+fn a_late_wait_is_over_once_the_clock_has_passed_its_lateness() {
+    struct Wait {
+        id: String,
+        deadline: i64,
+        late: i64,
+    }
+    for (by_key, each_time) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut seed = 0x1A7E_u64;
+        let mut draw = |below: i64| {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as i64 % below
+        };
+        let mut engine = a_then_no_b();
+        if by_key {
+            engine = engine.with_partition_by("k".to_string());
+        }
+        engine.follow_host_clock();
+        let mut waits: Vec<Wait> = Vec::new();
+        let (mut clock, mut late_ones, mut left_out) = (0, 0, 0);
+        for n in 0..6000 {
+            let key = ["x", "y", "z"][draw(3) as usize];
+            let stamped = clock - 25 + draw(30);
+            match draw(12) {
+                0..=4 => {
+                    let late = [0, 1, 4, 15, 40, 300][draw(6) as usize];
+                    let id = format!("{key}{n}");
+                    let no_step = |_| None;
+                    let clocks = StepClocks::new(&no_step);
+                    let clocks = clocks.late_by(Duration::from_secs(late as u64));
+                    let event = Arc::new(ev("A", &id, stamped));
+                    assert!(engine.process_shared_by(event, &clocks).is_empty());
+                    let deadline = stamped + 10;
+                    waits.push(Wait { id, deadline, late });
+                }
+                5 => {
+                    assert!(engine.process(&ev("B", key, stamped)).is_empty());
+                    waits.retain(|wait| {
+                        let inside = (wait.deadline - 10..=wait.deadline).contains(&stamped);
+                        !(inside && (!by_key || wait.id.starts_with(key)))
+                    });
+                }
+                _ => {
+                    // Moved on, or said again where it stands.
+                    clock += [0, 1, 2, 7][draw(4) as usize];
+                    let due = waits.extract_if(.., |wait| wait.deadline + wait.late < clock);
+                    let mut due: Vec<Wait> = due.collect();
+                    due.sort_by_key(|wait| wait.deadline);
+                    late_ones += due.iter().filter(|wait| wait.late > 0).count();
+                    let end = engine.earliest_end();
+                    let given = if each_time || end.is_some_and(|end| end < at(clock)) {
+                        engine.end_lateness(at(clock));
+                        shown(&engine.complete_through(at(clock)))
+                    } else {
+                        left_out += 1;
+                        Vec::new()
+                    };
+                    let dates = |of: &[String]| -> Vec<String> {
+                        let dates = of.iter().map(|given| given.split_once('@').unwrap().1);
+                        dates.map(str::to_string).collect()
+                    };
+                    let due = due
+                        .iter()
+                        .map(|wait| format!("{}@{}", wait.id, wait.deadline));
+                    let mut due: Vec<String> = due.collect();
+                    assert_eq!(dates(&given), dates(&due), "in the order of the dates, {n}");
+                    let mut given = given;
+                    given.sort();
+                    due.sort();
+                    assert_eq!(given, due, "at {n}, the clock at {clock}");
+                }
+            }
+            let first = |of: fn(&Wait) -> i64| waits.iter().map(of).min().map(at);
+            assert_eq!(engine.earliest_deadline(), first(|wait| wait.deadline));
+            assert_eq!(
+                engine.earliest_end(),
+                first(|wait| wait.deadline + wait.late)
+            );
+            let late = waits.iter().any(|wait| wait.late > 0);
+            assert_eq!(engine.has_late_waits(), late, "at {n}");
+        }
+        assert!(late_ones > 300, "{late_ones}");
+        assert!(each_time || left_out > 300, "{left_out}");
+    }
 }

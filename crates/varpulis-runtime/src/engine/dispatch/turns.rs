@@ -94,8 +94,8 @@ use super::super::error::EngineError;
 use super::super::output::Outgoing;
 use super::super::types::{RuntimeOp, StreamDefinition, StreamProcessResult, Waiting, WindowType};
 use super::{
-    before, came_late_for, closes_on_time, gate, output_routed, pass, step_times, Below, Emitted,
-    Engine, Lateness, Passed, Rank, StepTimes, WindowCloser,
+    before, came_late_for, closes_on_time, gate, has_late_waits, output_routed, pass, step_times,
+    Below, Emitted, Engine, Lateness, Passed, Rank, StepTimes, WindowCloser,
 };
 use crate::event::{Event, SharedEvent};
 use crate::persistence::{
@@ -1545,7 +1545,6 @@ impl Engine {
         let result = given.turn.from.0 > 0 || given.turn.passed > 0;
         let at = given.at();
         let late = given.turn.late;
-        self.late_waits |= !late.is_zero();
         let (event, source) = turns.read(given);
         let seat = &mut turns.seats[turns.now];
         let Some(stream) = self.streams.get_mut(&seat.name) else {
@@ -1575,6 +1574,7 @@ impl Engine {
             &mut self.trace_collector,
             Some(&times),
         )?;
+        self.late_waits |= has_late_waits(stream);
         self.give_result(result, routed, &source, turns);
         Ok(())
     }

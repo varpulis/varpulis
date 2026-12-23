@@ -1310,13 +1310,16 @@ impl Engine {
     /// time as it was read ([`crate::sase::StepClocks::late_by`]), once
     /// [`Self::judge_then_move_clock`] has moved that clock. An event no
     /// stream reads has none, nor does one with no usable time; and a
-    /// `timer()` fire is not read from a source.
+    /// `timer()` fire is not read from a source. A type read for the first
+    /// time had the clock that an idle grace gives those not read yet, if any.
     fn late_by(&self, event: &SharedEvent) -> std::time::Duration {
-        if self.clock_was <= event.timestamp || self.is_timer_event(&event.event_type) {
+        let first = self.clock_was == DateTime::<Utc>::MIN_UTC;
+        let unread = self.unread_clock.filter(|_| first);
+        let was = unread.unwrap_or(self.clock_was);
+        if was <= event.timestamp || self.is_timer_event(&event.event_type) {
             return std::time::Duration::ZERO;
         }
-        let late = self.clock_was - event.timestamp;
-        late.to_std().unwrap_or_default()
+        (was - event.timestamp).to_std().unwrap_or_default()
     }
 
     /// The clock of the type of `event`, an input event, moved from where it
@@ -2437,7 +2440,6 @@ impl Engine {
         if own.is_some_and(|own| own.contains(&*event.event_type)) {
             self.move_made_clock(event);
         }
-        self.late_waits |= !cause.late.is_zero();
         let times = if self.may_wait_for_steps() || !cause.late.is_zero() {
             let upto = match cause.from {
                 (0, _) => DateTime::<Utc>::MAX_UTC,
@@ -2475,6 +2477,7 @@ impl Engine {
                 &mut self.trace_collector,
                 times.as_ref(),
             )?;
+            self.late_waits |= has_late_waits(stream);
             let passed = Passed {
                 streams: passed.streams + 1,
                 first: match passed.streams {
@@ -2730,6 +2733,15 @@ impl Engine {
 /// Whether `stream` holds a time window or an absence: what a clock closes.
 fn closes_on_time(stream: &StreamDefinition) -> bool {
     Engine::completes_on_time(stream) || gate::first_time_window(stream).is_some()
+}
+
+/// Whether the pattern of `stream` has a wait that is over later than its
+/// deadline says, which an event behind its type leaves: a pass looks at those
+/// first ([`Engine::end_lateness`]).
+#[inline]
+fn has_late_waits(stream: &StreamDefinition) -> bool {
+    let sase = stream.sase_engine.as_ref();
+    sase.is_some_and(crate::sase::SaseEngine::has_late_waits)
 }
 
 /// Whether a stream's results have readers: the streams that read a type

@@ -136,6 +136,9 @@ fn tally<K: Ord>(held: &mut BTreeMap<K, u32>, key: K, more: bool) {
     }
 }
 
+/// When a late wait is over, with its partition when runs have one.
+type LateEnd = (DateTime<Utc>, Option<PartitionKey>);
+
 /// The late waits: the runs that time completes and that are over later than
 /// their deadline says ([`Run::is_over_by`]). They are counted here and nowhere
 /// else until the pattern's clock has passed that time; then they are late no
@@ -146,8 +149,8 @@ struct LateWaits {
     /// By state, whether time completes a run there. Empty when it does at
     /// each.
     states: Arc<[bool]>,
-    /// When each is over, with its partition, and how many are.
-    ends: BTreeMap<(DateTime<Utc>, Option<PartitionKey>), u32>,
+    /// When each is over, and how many are.
+    ends: BTreeMap<LateEnd, u32>,
     /// Their deadlines, which their matches are dated at.
     deadlines: BTreeMap<DateTime<Utc>, u32>,
 }
@@ -188,10 +191,7 @@ impl LateWaits {
     /// there: they are counted out once each is found
     /// ([`Self::no_longer_late`]).
     #[inline]
-    fn over_by(
-        &mut self,
-        clock: DateTime<Utc>,
-    ) -> Option<((DateTime<Utc>, Option<PartitionKey>), u32)> {
+    fn over_by(&mut self, clock: DateTime<Utc>) -> Option<(LateEnd, u32)> {
         let ((end, _), _) = self.ends.first_key_value()?;
         if *end >= clock {
             return None;
@@ -671,9 +671,11 @@ impl ListedDeadlines {
 mod tests {
     use super::*;
 
-    /// Runs listed, moved, taken out and passed by the clock in any order:
-    /// the deadlines are those the runs hold, and the waits those of the runs
-    /// at the state that time completes.
+    /// Runs listed, moved, taken out and passed by the clock in any order, some
+    /// of them late: the deadlines are those the runs hold, and the waits those
+    /// of the runs at the state that time completes. A late one there is over
+    /// once the clock has passed its deadline by its lateness, and counts for
+    /// its deadline as the others do from then on.
     #[test]
     fn the_listed_deadlines_are_those_the_runs_hold() {
         let at = |secs: usize| DateTime::from_timestamp(secs as i64, 0).unwrap();
@@ -684,16 +686,29 @@ mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             (state >> 33) as usize % below
         };
+        let is_late = |run: &Run| run.current_state == 1 && !run.late.is_zero();
+        let end = |run: &Run| {
+            let late = if is_late(run) {
+                run.late
+            } else {
+                Duration::ZERO
+            };
+            run.event_time_deadline.map(|deadline| deadline + late)
+        };
         let mut deadlines = ListedDeadlines::default();
         deadlines.follow_waits([false, true].into());
+        deadlines.time_completes([false, true].into());
         let mut runs: Vec<Run> = Vec::new();
+        let mut late_ones = 0;
         for _ in 0..20_000 {
             let time = at(draw(30));
-            match draw(8) {
+            let late = Duration::from_secs([0, 0, 0, 1, 9][draw(5)]);
+            match draw(9) {
                 0..=2 => {
                     let mut run = Run::new(draw(2));
                     // One run in ten has no deadline.
                     run.event_time_deadline = (draw(10) > 0).then_some(time);
+                    run.late = late;
                     deadlines.hold(&run);
                     runs.push(run);
                 }
@@ -705,22 +720,47 @@ mod tests {
                     let was = runs[moved].held();
                     runs[moved].event_time_deadline = Some(time);
                     runs[moved].current_state = draw(2);
+                    runs[moved].late = runs[moved].late.max(late);
                     deadlines.moved(was, &runs[moved]);
+                }
+                7 => {
+                    let over = |run: &Run| is_late(run) && end(run).is_some_and(|end| end < time);
+                    let mut left = runs.iter().filter(|run| over(run)).count();
+                    late_ones += left;
+                    while let Some((end, held)) = deadlines.late_over_by(time) {
+                        let ends = |run: &mut Run| deadlines.no_longer_late(run, end);
+                        let found = runs.iter_mut().map(ends).filter(|found| *found).count();
+                        assert_eq!(found, held as usize);
+                        left -= found;
+                    }
+                    assert_eq!((left, runs.iter().filter(|run| over(run)).count()), (0, 0));
                 }
                 _ => {
                     let open = runs.len();
-                    runs.retain(|run| run.event_time_deadline.is_none_or(|end| end >= time));
+                    let passed = |run: &Run| run.event_time_deadline.is_some_and(|end| end < time);
+                    runs.retain(|run| is_late(run) || !passed(run));
                     assert_eq!(deadlines.take_passed(time), open - runs.len());
                 }
             }
             deadlines.check(&runs);
             let held = || runs.iter().filter_map(|run| run.event_time_deadline);
             assert_eq!(deadlines.first(), held().min());
-            let from = held().filter(|deadline| *deadline >= time).min();
+            assert_eq!(deadlines.first_end(), runs.iter().filter_map(end).min());
+            assert_eq!(
+                deadlines.has_late(),
+                runs.iter()
+                    .any(|run| { is_late(run) && run.event_time_deadline.is_some() })
+            );
+            // Every late one is still to come, whatever its deadline.
+            let from = runs
+                .iter()
+                .filter(|run| is_late(run) || end(run) >= Some(time));
+            let from = from.filter_map(|run| run.event_time_deadline).min();
             assert_eq!(deadlines.first_from(time), from);
             let waits = runs.iter().filter(|run| run.current_state == 1);
             let first = waits.filter_map(|run| run.event_time_deadline).min();
             assert_eq!(deadlines.first_wait(), first);
         }
+        assert!(late_ones > 500, "{late_ones}");
     }
 }

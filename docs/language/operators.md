@@ -494,7 +494,10 @@ runs](../guides/sase-patterns.md#timeout-handling), until the type catches up.
   read yet moves on the same way from the first event the program read, so
   where no `Ack` ever comes each alert is raised about a grace after its
   deadline, and later still by how far behind the program was when it read
-  that first event, on a backlog for example. Without a grace (`varpulis
+  that first event, on a backlog for example. What happened in a silence and
+  is read at its end comes behind the clock that the grace has moved: an
+  `Order` of that time waits for its `Ack` as much longer, and its alert comes
+  about one `within` after the stream is back. Without a grace (`varpulis
   simulate`, a replay) only events move time.
 - The end of a replayed file releases the quiet types, and those not read
   yet, to the latest time read of the types feeding the pattern, or of the

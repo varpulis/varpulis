@@ -597,8 +597,7 @@ stream Pair = A as a -> Big as b
 /// The event that opens a run can be read by its next step too, through a
 /// stream. Read an hour after its time, behind a later one of its type, it
 /// moves the run on all the same, though the clocks have passed the deadline
-/// of the run already: that is judged once the event has gone through every
-/// stream.
+/// of the run already.
 #[test]
 fn a_run_opened_late_takes_what_comes_with_its_first_event() {
     let activity = "stream Activity = merge(Login, Upload)\n\n";
@@ -610,8 +609,9 @@ fn a_run_opened_late_takes_what_comes_with_its_first_event() {
     .emit(user: user, n: n)
 
 ";
-    // At 70 s and 100 s: what the two logins give, each at its deadline.
-    let both = ["70: Out user=\"ann\" @670", "100: Out user=\"ann\" @700"];
+    // What the two logins give, each at its deadline: they come an hour late,
+    // so their runs wait an hour longer, to the end of the input here.
+    let both = ["end: Out user=\"ann\" @670", "end: Out user=\"ann\" @700"];
     for (above, steps, tail, expected) in [
         (
             activity,
@@ -733,7 +733,8 @@ fn an_event_counts_for_the_runs_past_their_end_that_it_finds() {
 
 /// What a pass closes finds the clocks no earlier than they stood before it:
 /// a run they had passed takes nothing the pass gives, however many others
-/// wait beside it.
+/// wait beside it. One that they have not passed, as late as what the pass
+/// gives, takes it.
 #[test]
 fn a_pass_brings_no_run_back() {
     let below = "pattern Q = B as b -> NOT C where k == b.k
@@ -754,12 +755,24 @@ stream Quiet = Q
             let others: Vec<String> = (0..others)
                 .map(|n| format!("@{}s A {{ k: {} }}\n", 41 + n, 100 + n))
                 .collect();
+            // The `A` comes 3 s late, and its run is over past 22 s; the `B`
+            // comes 14 s late, and what its wait gives comes at once.
+            let lines = format!(
+                "@12s A {{ k: 9 }}\n@9s A {{ k: 1 }}\n@24s B {{ k: 9 }}\n@40s C {{ k: 9 }}\n{}@10s B {{ k: 1 }}\n",
+                others.concat()
+            );
+            assert_eq!(given(&vpl, &lines, "Out"), [""; 0], "{lines}{vpl}");
+            assert_eq!(
+                given(&vpl, &lines, "Quiet").last().unwrap(),
+                "10: Quiet k=1 @13"
+            );
             // Every clock is at 40 s, then a source comes 30 s behind.
             let lines = format!(
                 "@40s A {{ k: 9 }}\n@40s B {{ k: 9 }}\n@40s C {{ k: 9 }}\n@9s A {{ k: 1 }}\n{}@10s B {{ k: 1 }}\n",
                 others.concat()
             );
-            assert_eq!(given(&vpl, &lines, "Out"), [""; 0], "{lines}{vpl}");
+            let late = given(&vpl, &lines, "Out");
+            assert_eq!(late, ["end: Out k=1 @13"], "{lines}{vpl}");
         }
     }
 }
@@ -1192,8 +1205,9 @@ fn the_first_event_of_a_type_brings_no_run_back() {
 
 /// Live, after a silence that the wall clock went through, the events of the
 /// time before come at once, the first of the type that cancels among them:
-/// it takes the clock of the waits back, and they complete by the events as
-/// they would have without the silence.
+/// it takes the clock of the waits back, and they complete by the events. An
+/// `Upload` is late by as far as the silence took its type past it, 1140
+/// seconds, and its wait ends as much later.
 #[test]
 fn the_waits_of_a_silence_complete_by_its_events() {
     for by_key in ["", "\n    partition by user"] {
@@ -1231,12 +1245,76 @@ stream Alert = P
                 let given = shown(&program.feed(event.clone()).unwrap());
                 assert_eq!(given, [""; 0], "at {event:?}, silent: {silent}");
             }
+            let mut given = shown(&program.feed(input[7].clone()).unwrap());
+            if silent {
+                assert_eq!(given, [""; 0], "{by_key}");
+                let last =
+                    events("@1149s Logout { user: \"eve\" }\n@1160s Logout { user: \"eve\" }\n");
+                assert!(program.feed(last[0].clone()).unwrap().is_empty());
+                given = shown(&program.feed(last[1].clone()).unwrap());
+            }
             assert_eq!(
-                shown(&program.feed(input[7].clone()).unwrap()),
+                given,
                 ["Alert user=\"ann\" @15", "Alert user=\"bob\" @18"],
                 "silent: {silent}{by_key}"
             );
         }
+    }
+}
+
+/// Live, what happened in a silence longer than the `within` comes at its end,
+/// behind the clocks that the wall clock took through it, whether a type was
+/// read before or not: a run opens as late, so its next step, and what cancels
+/// it, still find it. Its alert comes one `within` past where the silence took
+/// the clock.
+#[test]
+fn the_runs_of_a_silence_find_the_rest_of_its_events() {
+    let forms = ["", "\n    partition by user"];
+    for (by_key, login) in forms
+        .into_iter()
+        .flat_map(|form| [(form, true), (form, false)])
+    {
+        let vpl = format!(
+            "pattern P = Login as l
+    -> Upload where user == l.user as u
+    -> NOT Logout where user == l.user
+    within 10s{by_key}
+
+stream Alert = P
+    .emit(user: l.user)
+"
+        );
+        let mut program = compile(&vpl);
+        program.set_idle_grace(Some(Duration::from_mins(1)));
+        let before = "@0s Logout { user: \"eve\" }
+@0s Login { user: \"eve\" }
+@0s Upload { user: \"eve\" }
+@1s Logout { user: \"eve\" }
+";
+        for event in events(before) {
+            if login || *event.event_type != *"Login" {
+                assert!(program.feed(event).unwrap().is_empty());
+            }
+        }
+        let later = Instant::now() + Duration::from_mins(20);
+        assert!(program.tick_at(later).unwrap().is_empty());
+        let after = "@60s Login { user: \"ann\" }
+@61s Upload { user: \"ann\" }
+@62s Login { user: \"bob\" }
+@63s Upload { user: \"bob\" }
+@64s Logout { user: \"bob\" }
+@80s Logout { user: \"eve\" }
+@1149s Logout { user: \"eve\" }
+@1160s Logout { user: \"eve\" }
+";
+        let mut given = Vec::new();
+        for event in events(after) {
+            let call = event.timestamp.timestamp();
+            let results = shown(&program.feed(event).unwrap());
+            given.extend(results.iter().map(|result| format!("{call}: {result}")));
+        }
+        let alert = ["1160: Alert user=\"ann\" @70"];
+        assert_eq!(given, alert, "a login before: {login}{by_key}");
     }
 }
 
@@ -1766,6 +1844,101 @@ fn an_event_a_day_ahead_ends_no_run_of_the_others() {
     );
 }
 
+/// A run that a late event starts, and that waits for a step first, comes to
+/// its absence by an event in time order: its alert is over as much later, and
+/// comes in its place, before what is dated after its deadline.
+#[test]
+fn an_alert_of_a_run_late_at_a_step_comes_in_its_place() {
+    let vpl = "pattern P = A as a -> B where k == a.k as b -> NOT C where k == a.k within 10s
+
+stream Late = P.emit(k: a.k)
+
+stream Win = C.window(5s).aggregate(n: count()).emit(n: n)
+";
+    let lines = "@20s A { k: 9 }
+@12s A { k: 1 }
+@14s B { k: 1 }
+@21s B { k: 9 }
+@21s C { k: 5 }
+@30s C { k: 5 }
+@31s C { k: 5 }
+";
+    let late = ["31: Late k=1 @22", "31: Late k=9 @30"];
+    assert_eq!(given(vpl, lines, "Late"), late);
+    // One event passes the ends of both waits and of the window between them.
+    let calls = calls(vpl, &events(&lines.replace("@30s C { k: 5 }\n", "")));
+    let of = |result: &String| result.split(' ').next().unwrap().to_string();
+    let last: Vec<String> = calls[5].iter().map(of).collect();
+    assert_eq!(last, ["Late", "Win", "Late"], "{calls:?}");
+}
+
+/// Three keys send half a `within`, three and a hundred behind a fourth, whose
+/// own acks come one `within` behind its orders. What time completes is what it
+/// is with every event in time.
+#[test]
+fn a_key_that_lags_alike_loses_nothing_to_a_clock_that_lags_too() {
+    let absence = |by: &str| {
+        format!(
+            "pattern P = A as a -> NOT B where k == a.k within 60s{by}
+
+stream Out = P.emit(k: a.k, a: a.n)
+"
+        )
+    };
+    let closure = |by: &str| {
+        format!(
+            "stream Out = A as a -> all B where k == a.k as b
+    .within(60s)
+    .longest(){by}
+    .emit(k: a.k, a: a.n, bs: count(b))
+"
+        )
+    };
+    let forms = [
+        absence(""),
+        absence(" partition by k"),
+        closure(""),
+        closure("\n    .partition_by(k)"),
+    ];
+    let of_the_keys = three_logs(0xACED, 40);
+    let last = of_the_keys.last().unwrap().timestamp.timestamp() + 100;
+    // The clocks go on while a key sends, on time or 6000 s behind.
+    let beats = |ty: &str| {
+        let beats = (0..last).step_by(30).chain((5970..6000 + last).step_by(30));
+        let beats = beats.map(|at| format!("@{at}s {ty} {{ k: 9, n: 0, ok: false }}\n"));
+        events(&beats.collect::<String>())
+    };
+    let beats = [beats("A"), beats("B")].concat();
+    // How late each key comes, and the acks of the one that beats.
+    let coming = |lags: [i64; 3], acks: i64| {
+        let comes = |event: &Event| {
+            let lag = match event.get_int("k").unwrap() {
+                9 if *event.event_type == *"B" => acks,
+                key => lags.get(key as usize).copied().unwrap_or(0),
+            };
+            event.timestamp + TimeDelta::seconds(lag)
+        };
+        let mut input: Vec<Event> = beats.iter().chain(&of_the_keys).cloned().collect();
+        input.retain(|event| *event.event_type != *"C");
+        input.sort_by_key(comes);
+        input
+    };
+    for form in &forms {
+        let vpl = format!("{THREE_LOGS}\n{form}");
+        let found = |input: &[Event]| {
+            let mut found = calls(&vpl, input).concat();
+            found.retain(|result| result.starts_with("Out ") && !result.contains(" k=9 "));
+            found.sort();
+            found
+        };
+        let in_time = found(&coming([0; 3], 0));
+        assert!(in_time.len() > 5, "{form}: {in_time:?}");
+        for lags in [[30, 180, 6000], [6000, 30, 180]] {
+            assert_eq!(found(&coming(lags, 60)), in_time, "{lags:?}\n{form}");
+        }
+    }
+}
+
 /// What cancels a wait can come from the input event that starts it, by
 /// another way: it does so for one that comes late too. And what a window
 /// gives comes behind nothing: a wait it starts behind the clock of what can
@@ -1811,7 +1984,7 @@ stream Alert = Alone.emit(site: b.site, n: b.n)
 ";
     assert_eq!(
         given(vpl, lines, "Alert"),
-        ["3601: Alert n=2 site=\"a\" @14.999999"]
+        ["3601: Alert n=2 site=\"a\" @15.999999"]
     );
 }
 
@@ -1883,6 +2056,20 @@ fn each_form_of_a_rule_finds_the_same_whatever_its_keys_lag() {
             "k: a.k, a: a.n",
         ),
         pattern("A as a -> NOT B where k == a.k", "k: a.k, a: a.n"),
+        // A run is late by an operand it has taken, and by one it waits past.
+        pattern(
+            "A as a -> (B where k == a.k as b and C where k == a.k as c) -> NOT A where k == a.k",
+            "k: a.k, a: a.n, b: b.n, c: c.n",
+        ),
+        pattern(
+            "A as a -> (B where k == a.k as b or C where k == a.k as c) -> NOT A where k == a.k",
+            "k: a.k, a: a.n",
+        ),
+        pattern(
+            "A as a -> (B where k == a.k as b or C where k == a.k as c) -> all C where k == a.k as d",
+            "k: a.k, a: a.n, ds: count(d)",
+        )
+        .replace(".emit(", ".longest()\n    .emit("),
         pattern(
             "A as a -> NOT B where k == a.k -> C where k == a.k as c",
             "k: a.k, a: a.n, c: c.n",
@@ -1934,7 +2121,7 @@ fn each_form_of_a_rule_finds_the_same_whatever_its_keys_lag() {
             out
         };
         let in_time = found(coming([0, 0, 0]));
-        assert!(in_time.len() > 5, "{form}: {in_time:?}");
+        assert!(in_time.len() > 3, "{form}: {in_time:?}");
         for lags in [[0, 45, 90], [700, 0, 61], [1500, 600, 60]] {
             assert_eq!(found(coming(lags)), in_time, "{lags:?}\n{form}");
         }

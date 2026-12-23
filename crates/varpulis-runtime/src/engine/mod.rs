@@ -207,9 +207,9 @@ pub struct Engine {
     /// The clock of the last input event's type before that event moved it:
     /// the first time there is when it had none.
     pub(super) clock_was: DateTime<Utc>,
-    /// Whether a wait can be over later than its deadline says
-    /// (`Engine::end_lateness`): an event that came behind its type
-    /// has been read since a pass found none, or a restore brought runs back.
+    /// Whether a pattern can have a wait that is over later than its deadline
+    /// says (`Engine::end_lateness`): one had one as it read an event, or a
+    /// restore brought its runs back, since a pass found none.
     pub(super) late_waits: bool,
     /// The clocks that the pass or the turns in progress follow, as they
     /// stood before (`dispatch::StepTimes`). Empty between two of them.

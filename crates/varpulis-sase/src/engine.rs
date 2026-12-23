@@ -1679,11 +1679,13 @@ impl SaseEngine {
         };
         let kept = self.kept.runs().map(|(_, run)| run);
         let over = kept.filter(|run| steps.is_over(run, clocks)).count();
-        let left = self.leaves_the_passed(clocks).map_or(0, |own| {
+        let past = self.leaves_the_passed(clocks);
+        let past = past.or_else(|| self.over_at_a_step(clocks));
+        let left = past.map_or(0, |past| {
             let partitioned = self.partitioned_runs.values();
             let held = self.runs.iter().chain(self.parked_runs());
             held.chain(partitioned.flat_map(Partition::all_runs))
-                .filter(|run| run.is_timed_out_event_time(own) && steps.is_over(run, clocks))
+                .filter(|run| run.is_timed_out_event_time(past) && steps.is_over(run, clocks))
                 .count()
         });
         self.total_run_count() - over - left
@@ -2087,11 +2089,22 @@ impl SaseEngine {
         if let Some(own) = self.leaves_the_passed(clocks) {
             return Some(PastEnd::Left(own));
         }
-        if clocks.late().is_zero() || !clocks.are_known() || self.trends.any() {
+        if clocks.late().is_zero() {
+            return None;
+        }
+        self.over_at_a_step(clocks).map(PastEnd::Over)
+    }
+
+    /// In a pattern whose host ends its runs, none that waits for a step and
+    /// that ends at this time or later is over. `None` when none is over at all
+    /// before the host's clock has passed it.
+    #[inline]
+    fn over_at_a_step(&self, clocks: &StepClocks<'_>) -> Option<DateTime<Utc>> {
+        if !clocks.are_known() || self.trends.any() {
             return None;
         }
         let steps = self.steps.as_ref().filter(|steps| steps.on_time)?;
-        steps.over_before(clocks).map(PastEnd::Over)
+        steps.over_before(clocks)
     }
 
     /// Every [`SWEEP`] events, end the runs that are over in a pattern that
@@ -4183,10 +4196,12 @@ impl SaseEngine {
 
             // The matches of the runs a `within` ends at this event, by run.
             let mut ended = Vec::new();
-            // Advance one run: whether it lives on, and moved.
+            // Advance one run: whether it lives on, and moved. `deadlines` are
+            // those it is counted in: `None` for a kept run, counted once it
+            // is back in the partition.
             let mut advance = |run: &mut Run,
                                pass: &mut OrPass,
-                               deadlines: &mut PartitionDeadlines,
+                               deadlines: Option<&mut PartitionDeadlines>,
                                offered: &mut Offered|
              -> Visit {
                 // An `and` that takes an event stamped before the run's start
@@ -4207,7 +4222,9 @@ impl SaseEngine {
                 if !effects.is_empty() {
                     pass.take(&mut effects);
                 }
-                deadlines.moved(was, run, partition_key);
+                if let Some(deadlines) = deadlines {
+                    deadlines.moved(was, run, partition_key);
+                }
                 if matches!(advanced, RunAdvanceResult::Invalidate) && !run.or_families.is_empty() {
                     pass.release(nfa, run);
                 }
@@ -4301,7 +4318,7 @@ impl SaseEngine {
                     continue;
                 }
 
-                if advance(run, &mut pass, deadlines, &mut offered) == Visit::Ended {
+                if advance(run, &mut pass, Some(deadlines), &mut offered) == Visit::Ended {
                     leaving.end(i);
                     continue;
                 }
@@ -4349,7 +4366,8 @@ impl SaseEngine {
                     hidden = hidden || could_take(nfa, run, &event, evaluator, parts);
                     continue;
                 }
-                let visit = advance(run, &mut pass, deadlines, &mut offered);
+                let counted = matches!(at, Woken::Filed(_)).then_some(&mut *deadlines);
+                let visit = advance(run, &mut pass, counted, &mut offered);
                 if visit == Visit::Unmoved {
                     continue;
                 }
