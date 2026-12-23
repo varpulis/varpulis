@@ -1312,6 +1312,58 @@ fn a_step_is_named_through_the_alias_of_the_matches() {
             &json!(2.0),
         );
     }
+    // A step may have the name of the time of the match, or of its number.
+    for step in ["timestamp", "match_count"] {
+        let named = above.replace("B as b", &format!("B as {step}"));
+        for (call, value) in [("count(m.#)", json!(2)), ("first(m.#).v", json!(7.0))] {
+            let call = call.replace('#', step);
+            let program = format!("{named}stream S = M as m\n    .emit(x: {call})\n");
+            check_gives(&program, &value);
+        }
+    }
+    // The matches come through a merge, or joined.
+    for from in [
+        "merge(M, D)\n",
+        "join(M, D)\n    .on(M.a_k == D.k)\n    .window(1m)\n",
+    ] {
+        for (call, value) in [
+            ("stddev(m.b.v)", json!(std::f64::consts::SQRT_2)),
+            ("median(m.b.v)", json!(8.0)),
+            ("collect(m.b.v)", json!([7.0, 9.0])),
+            ("count(m.b)", json!(2)),
+        ] {
+            let read = format!("    .where(a_k == \"a\")\n    .emit(x: {call})\n");
+            let program = format!("{above}stream N = {from}stream S = N as m\n{read}");
+            check_gives(&program, &value);
+        }
+    }
+    // A function reads the aliases of the matches it is called for, and no
+    // other.
+    for call in ["stddev(q.b.v)", "stddev(m.q.v)"] {
+        let program = format!(
+            "fn f() -> any:\n    return {call}\n{above}stream S = M as m\n    .emit(x: f())\n"
+        );
+        check_refused(&program, "2:5", "E053", &["has no value here"]);
+    }
+    // The events of the list are those of the step, and the parameter of a
+    // lambda is no alias.
+    let of_a_stream = |call: &str| {
+        format!(
+            "stream Y = B\n    .select(w: v, b: b)\nstream M = A as a -> Y as b\n    \
+             .within(1m)\nstream S = M as m\n    .emit(x: {call})\n"
+        )
+    };
+    let error = refused(&of_a_stream("collect(m.b).map(e => e.v)"));
+    let says = "`e.v` has no value here: the results of `Y` hold `w` and `b`, and nothing else";
+    assert!(error.contains(says), "{error}");
+    let events: Events<'_> = &[("A", "\"v\": 1.0"), ("B", r#""v": 7.0, "b": [{"zz": 3}]"#)];
+    for (call, value) in [
+        ("collect(m.b).map(e => e.w)", json!([7.0])),
+        ("collect(m.b).map(m => first(m.b).zz)", json!([3])),
+    ] {
+        let out = results(&of_a_stream(call), events);
+        assert_eq!(out, [json!({ "x": value })], "{call}");
+    }
 }
 
 /// A function over what an aggregate gives is computed by the operator after
@@ -1321,7 +1373,8 @@ fn a_step_is_named_through_the_alias_of_the_matches() {
 fn a_function_over_an_aggregate_is_computed_after_it() {
     let program = |item: &str| {
         format!(
-            "fn half_sum(x: float) -> float:\n    return x / 2\nstream All = merge(A, B, C, D)\n\
+            "fn half_sum(x: float) -> float:\n    return x / 2\nfn a_count() -> int:\n    return 2\n\
+             stream All = merge(A, B, C, D)\n    .emit(v: v, `v.1`: v)\n\
              stream S = All\n    .window(5)\n    .aggregate(n: count(), x: {item})\n    .emit(x: x)\n"
         )
     };
@@ -1344,10 +1397,11 @@ fn a_function_over_an_aggregate_is_computed_after_it() {
             json!(3.6),
         ),
         ("abs(sum(v * 2))", "n2: sum(v * 2)", json!(46.0)),
+        ("a_count() + count()", "n2: count()", json!(7)),
     ] {
         let program = program(item);
         let error = refused(&program);
-        let says = "6:5: error[E070] unknown aggregate function";
+        let says = "9:5: error[E070] unknown aggregate function";
         assert!(error.contains(says), "{program}\n{error}");
         let hint = error.lines().find(|line| line.contains("hint: "));
         let code = hint.and_then(|hint| hint.rsplit('`').nth(1)).unwrap();
@@ -1356,6 +1410,13 @@ fn a_function_over_an_aggregate_is_computed_after_it() {
         let ops = format!(".aggregate(n: count(), x: {item})\n    .emit(x: x)");
         check_gives(&program.replace(&ops, code), &value);
     }
+    // The name of an item is made of a field's where that is a plain one.
+    let quoted = "round(sum(`v.1`), 1)";
+    let written = ".aggregate(n2: sum(`v.1`)).emit(x: round(n2, 1))";
+    let error = refused(&program(quoted));
+    assert!(error.contains(&format!("`{written}`")), "{error}");
+    let ops = format!(".aggregate(n: count(), x: {quoted})\n    .emit(x: x)");
+    check_gives(&program(quoted).replace(&ops, written), &json!(23.0));
     // A field is read before the window, and a text may have the words of a call.
     for item in [
         "half_sum(v) + sum(v)",

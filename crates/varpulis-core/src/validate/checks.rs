@@ -1104,6 +1104,7 @@ fn check_stream_ops<'p>(
                                 event: known.event,
                                 bare: !known.looks_at_bare_names(),
                             }),
+                            shapes,
                         };
                         check_expr_field_refs(v, expr, &events, op_span);
                     }
@@ -1129,6 +1130,7 @@ fn check_stream_ops<'p>(
                             event: &event,
                             bare: true,
                         }),
+                        shapes,
                     };
                     for field in fields {
                         check_expr_field_refs(v, &field.value, &events, op_span);
@@ -1381,6 +1383,9 @@ struct Events<'a, 'p> {
     of: &'a HashMap<String, String>,
     /// Where the operator reads the match of a sequence.
     matched: Option<Matched<'a, 'p>>,
+    /// A stream may have the name of one of these types: its results are read
+    /// under that name too.
+    shapes: &'a Shapes<'p>,
 }
 
 /// The match of a sequence, which has the field `x` of its step `b` as `b_x`
@@ -1397,14 +1402,18 @@ impl Events<'_, '_> {
     /// declared without that field, and is not given otherwise.
     fn undeclared(&self, v: &Validator, name: &str) -> Option<(String, String)> {
         let matched = self.matched.as_ref()?;
-        let undeclared = self.of.iter().filter_map(|(alias, event)| {
+        let of_a_step = self.of.iter().filter_map(|(alias, event)| {
             let field = name.strip_prefix(&**alias)?.strip_prefix('_')?;
-            Some((alias, undeclared_field(v, event, field)?))
+            Some((alias, event, field))
         });
-        let (alias, said) = undeclared.max_by_key(|(alias, _)| alias.len())?;
-        let event = (matched.event)(v);
-        let is_given = v.symbols.variables.contains_key(name) || event.is_given(name);
-        (event.step(alias).is_some() && !is_given).then_some(said)
+        let (alias, event, field) = of_a_step.max_by_key(|(alias, ..)| alias.len())?;
+        let said = undeclared_field(v, event, field)?;
+        // A constant that is computed is refused as such.
+        if v.computed.contains_key(name) || self.shapes.may_give(event, field) {
+            return None;
+        }
+        let read = (matched.event)(v);
+        (read.step(alias).is_some() && !read.is_given(name)).then_some(said)
     }
 }
 
@@ -1497,7 +1506,11 @@ fn check_expr_field_refs(v: &mut Validator, expr: &Expr, events: &Events<'_, '_>
     let stream = events.matched.as_ref().map(|matched| matched.stream);
     each_name_read(expr, &mut Vec::new(), &mut |root, chain| {
         if let Some(event) = events.of.get(root) {
-            return check_chain(v, root, event, chain, span);
+            let given = |field: &&str| events.shapes.may_give(event, field);
+            if !chain.first().is_some_and(given) {
+                check_chain(v, root, event, chain, span);
+            }
+            return;
         }
         let name = match chain.first() {
             // `S.b_x`, in the stream `S`.
@@ -1605,7 +1618,9 @@ fn check_bare_names(
     if known.has_enrich {
         candidates.extend(builtins::ENRICH_BUILTIN_VARS);
     }
-    for name in unknown.into_iter().filter(|name| event.lacks(name)) {
+    // `b` in `count(b)` or `b[0].x`: a step of a match, or a source of a join.
+    let is_unknown = |name: &&str| event.lacks(name) && event.under(name).is_none();
+    for name in unknown.into_iter().filter(is_unknown) {
         let suggestion = did_you_mean(name, &candidates);
         v.emit_with_hint(
             Severity::Warning,

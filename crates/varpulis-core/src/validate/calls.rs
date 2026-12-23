@@ -230,13 +230,11 @@ impl<'a, 'p> At<'a, 'p> {
         Self { aliases, ..self }
     }
 
-    /// Whether `name`, in the body of a function, is the alias of a step of a
-    /// match that it is called for, and nothing there binds it.
+    /// Whether `name`, in the body of a function that does not bind it, is the
+    /// alias of a step of a match that the function is called for.
     pub(super) fn is_a_step(self, name: &str) -> bool {
-        let is_one = self
-            .aliases
-            .is_some_and(|read_by| read_by.steps.contains(name));
-        is_one && !self.binds(name)
+        self.aliases
+            .is_some_and(|read_by| read_by.steps.contains(name))
     }
 
     /// Whether what is read there may be judged by its kind
@@ -1378,11 +1376,10 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
     /// `sum(x)`, `count(x)`, `first(x)`: of a step's alias, or of a list.
     fn over_a_list(&mut self, call: &Expr, name: &str, of: &Expr) {
         let written = render(call);
-        // A field of the step `b` may hold a list, `m.b.x`.
-        let through = |e: &Expr| self.at.through_the_source(e).is_some();
         match of {
-            Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. }
-                if through(expr) || (matches!(name, "count" | "first" | "last") && through(of)) =>
+            // The events of the step `b`, `m.b`.
+            _ if matches!(name, "count" | "first" | "last")
+                && self.at.through_the_source(of).is_some() =>
             {
                 return;
             }

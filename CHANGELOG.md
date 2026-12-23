@@ -276,6 +276,12 @@ the events that a run reads it on.
   list, a map, a slice, the body of a lambda. W035 says nothing of the names that
   a match has: `match_count` past a `merge()` or a `join()`, `` `Order.id` `` in
   the `.where()` of a join.
+- `a_x`, for a step `a` that takes the events a function emits, is warned about
+  (W055) as `a.x` is where the function gives no `x`: an event of that type may
+  come from outside with it.
+- A stream may have the name of a declared event, and what reads that name gets
+  its results and the events of the type: W034 and W035 name what neither gives,
+  and say nothing of what either does.
 - `_count_b` and the names like it, which read nothing, are warned about (W055)
   where an event read there comes from outside, with the call to write,
   `count(b)`.

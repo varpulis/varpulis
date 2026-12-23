@@ -713,7 +713,7 @@ fn check_name(v: &mut Validator, name: &str, around: Around<'_>, at: At<'_, '_>,
             let hint = of_the_program
                 .or_else(of_two)
                 .unwrap_or_else(|| how_to_read(name, None, name, event, given));
-            refuse(v, name, given, hint, span);
+            refuse_field(v, name, (name, event), given, hint, span);
         }
         Names::Open if !of_a_trend => {
             let looked_at = matches!(around, Around::Looked) && at.is_a_step(name);
@@ -728,8 +728,8 @@ fn check_name(v: &mut Validator, name: &str, around: Around<'_>, at: At<'_, '_>,
 /// What to write for `` `object.field` ``, one name in backquotes, where
 /// `event` has no field of that name, and has the one that two names read.
 fn without_backquotes((object, field): (&str, &str), event: &Shape<'_>) -> Option<String> {
-    let itself = event.is_named(object) || event.is_made_by(object);
-    if (itself || event.branch(object).is_some()) && event.gives(field) {
+    let itself = event.is_named(object) || event.branch(object).is_some();
+    if itself && event.gives(field) {
         let field = render(&Expr::Ident(field.to_string()));
         return Some(format!("write {}", quoted(&field)));
     }
@@ -1244,7 +1244,7 @@ impl OnAMatch<'_, '_> {
                         }
                     }
                 };
-                refuse(v, self.read, given, hint, self.span);
+                refuse_field(v, self.read, (field, source), given, hint, self.span);
             }
         } else if !under.has_a_field(field) {
             self.refuse(v, &no_field_of_an_event(field), write);
@@ -1400,7 +1400,7 @@ fn check_own_field(
             "; the entry `{member}` of a map given as `{alias}` is `{alias}.{read}`"
         ));
     }
-    refuse(v, &read, given, hint, span);
+    refuse_field(v, &read, (member, event), given, hint, span);
 }
 
 /// `m.b.x`, for `` m.`b.x` `` of a match read by the alias `m`, where its step
@@ -1512,7 +1512,7 @@ fn check_member(v: &mut Validator, object: &str, member: &str, at: At<'_, '_>, s
     let field = if itself { member } else { object };
     let hint = of_the_program(v, object, at)
         .unwrap_or_else(|| how_to_read(&read, branch.map(|_| object), field, of, given));
-    refuse(v, &read, given, hint, span);
+    refuse_field(v, &read, (field, of), given, hint, span);
 }
 
 /// Whether `object` is the type of the event that a step of the match took,
@@ -1542,7 +1542,7 @@ fn check_field_of(
     if let Names::Given(given) = &event.names {
         let read = format!("{object}.{member}");
         let hint = how_to_read(&read, Some(object), member, event, given);
-        refuse(v, &read, given, hint, span);
+        refuse_field(v, &read, (member, event), given, hint, span);
     }
 }
 
@@ -1594,7 +1594,7 @@ fn check_field_of_a_source(
 /// give it other names.
 fn undeclared_of_a_source(v: &mut Validator, member: &str, under: &Under<'_, '_>, span: Span) {
     let mut said = None;
-    for event in under.events.iter().map(|found| found.event) {
+    for event in under.events.iter().flat_map(|found| found.event.each()) {
         if event.closed() {
             if event.gives(member) {
                 return;
@@ -1778,7 +1778,7 @@ pub(super) fn check_topic(
                 None => how_to_read(name, None, name, event, given),
             }
         });
-        refuse(v, name, given, hint, span);
+        refuse_field(v, name, (name, event), given, hint, span);
     }
 }
 
@@ -2020,6 +2020,38 @@ fn refuse(v: &mut Validator, read: &str, given: Origins<'_, '_>, hint: String, s
     say(v, severity, code, message, hint, span);
 }
 
+/// `read` reads the field `name` of `event`, to which `given` gives its names,
+/// without it.
+fn refuse_field(
+    v: &mut Validator,
+    read: &str,
+    (name, event): (&str, &Shape<'_>),
+    given: Origins<'_, '_>,
+    hint: String,
+    span: Span,
+) {
+    let (given, hint) = given_by_functions(read, name, event).unwrap_or((given, hint));
+    refuse(v, read, given, hint, span);
+}
+
+/// What gives its names to the event of a step of which `read` reads the field
+/// `name`, `a_x`, where the program's functions emit it, and what to write: one
+/// of its type may come from outside with `x`, and the match has it then.
+fn given_by_functions<'s, 'p>(
+    read: &str,
+    name: &str,
+    event: &'s Shape<'p>,
+) -> Option<(Origins<'s, 'p>, String)> {
+    let (given, field) = event.emitted_for(name)?;
+    let names: Vec<&str> = given.iter().flat_map(|g| g.names.iter().copied()).collect();
+    let near = suggest(field, &names).zip(read.strip_suffix(field));
+    let hint = match near {
+        Some((near, before)) => format!("did you mean {}?", quoted(&format!("{before}{near}"))),
+        None => add(given, field, field),
+    };
+    Some((given, hint))
+}
+
 /// Say `message`, once: a name read twice in one expression is one mistake.
 fn say(
     v: &mut Validator,
@@ -2189,8 +2221,7 @@ fn of_a_step(read: &str, event: &Shape<'_>) -> String {
     let (of, field) = read.rsplit_once('.').unwrap_or(("", read));
     // `S.b`, in the operators of the stream `S`, or `` `m.b` `` of a match read
     // by the alias `m`.
-    let of_the_match = event.is_made_by(of) || event.is_named(of);
-    if of_the_match && event.step(field).is_some() {
+    if event.is_named(of) && event.step(field).is_some() {
         return a_step(field);
     }
     if let Some(near) = near_name_of_a_match(read) {
@@ -2306,12 +2337,17 @@ pub(super) fn check_key(v: &mut Validator, key: &Key<'_>, span: Span) {
         // The key is one name, and a match holds `a.k`.
         (Some(stream), None) => {
             let events = key.event.each().into_iter();
-            let mut steps = events.flat_map(|event| event.matched.iter());
-            let alias = steps.find_map(|step| step.alias).unwrap_or("a");
+            let steps = events.flat_map(|event| event.matched.iter());
+            let named = steps.filter_map(|step| Some((step.alias?, &step.event)));
+            let named: Vec<_> = named.collect();
+            let giving = named.iter().find(|(_, event)| event.gives(field));
+            let alias = giving.or(named.first()).map_or("a", |(alias, _)| alias);
             format!("end `{stream}` with an `.emit()` that gives it: `{field}: {alias}.{field}`")
         }
         (None, None) => how_to_read(field, None, field, &key.event, given),
     };
+    let of_a_step = given_by_functions(field, field, &key.event);
+    let (given, hint) = of_a_step.unwrap_or((given, hint));
     let (severity, code) = how(given);
     v.emit_with_hint(
         severity,

@@ -999,6 +999,34 @@ fn what_follows_a_forecast_may_read_its_fields() {
     assert!(has_warning(&diags, "W035"), "{diags:?}");
 }
 
+/// Below a `merge()`, a name is called unknown (W035) where none of its events
+/// has it, those that another `merge()` gives included; not where an operator
+/// added fields to one of them, a match or not.
+#[test]
+fn what_an_operator_adds_is_not_called_unknown_below_a_merge() {
+    let types = "event A:\n    k: str\nevent B:\n    k: str\nevent C:\n    k: str\n\
+                 connector H = http (\n    url: \"http://127.0.0.1:9/\"\n)\n";
+    let join = "join(A, B)\n    .on(A.k == B.k)\n    .window(1m)\n";
+    for stream in [
+        "stream N = A\n".to_string(),
+        format!("stream N = {join}"),
+        format!("stream J = {join}stream N = merge(J, B)\n"),
+        "stream M = A as a -> B as b\n    .within(1m)\nstream N = merge(M, B)\n".to_string(),
+        "stream F = A\n    .select(k: k)\nstream N = merge(F, B)\n".to_string(),
+    ] {
+        let read = |added: &str| {
+            validate_vpl(&format!(
+                "{types}{stream}{added}stream S = merge(N, C)\n    .where(tier == \"gold\")\n    \
+                 .emit(k: k)\n"
+            ))
+        };
+        let diags = read("    .enrich(H, key: k, fields: [tier])\n");
+        assert!(!has_code(&diags, "W035"), "{stream}{diags:?}");
+        let diags = read("");
+        assert!(has_warning(&diags, "W035"), "{stream}{diags:?}");
+    }
+}
+
 #[test]
 fn e091_concurrent_unknown_param() {
     let diags = validate_vpl("event A:\n    x: int\n\nstream S = A\n    .concurrent(bogus: 4)");
