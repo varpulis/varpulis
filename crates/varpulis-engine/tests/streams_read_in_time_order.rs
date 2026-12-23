@@ -694,24 +694,20 @@ pattern NoReply = Call as c -> NOT Reply where k == c.k
 stream Missed = NoReply
     .emit(k: c.k, v: 0)
 
-stream Twos = merge(stream A1 = Alarm, stream M1 = Missed)
+stream Twos = merge(stream A = Alarm, stream M = Missed)
     .window(2s)
     .aggregate(n: count())
     .emit(n: n)
 
-stream Passed = merge(stream A2 = Alarm, stream M2 = Missed)
-    .emit(v: v)
-
-pattern Next = Passed as p -> Visit as v
-    within 5s
-stream Seen = Next
-    .emit(p: p.v, v: v.v)
-
-pattern Pair = Open as o -> Shut where k == o.k as s
+pattern Pair = (Open as o or Missed as o) -> Shut where k == o.k as s
     within 10s
 stream Pairs = Pair
-    .not(Missed where k == o.k)
     .emit(k: o.k, v: s.v)
+
+pattern After = Pairs as p -> Visit as v
+    within 5s
+stream Seen = After
+    .emit(p: p.v, v: v.v)
 
 stream Sessions = Visit
     .partition_by(k)
@@ -721,15 +717,18 @@ stream Sessions = Visit
 ";
     let alarms = "
         10 Call k=9
-        11 Alarm v=11
-        20 Alarm v=20
-        12 Alarm v=12
+        11 Alarm
+        11 Open k=1
+        20 Alarm
+        20 Shut k=3 v=20
+        12 Alarm
+        12 Shut k=1 v=12
         13 Visit k=1 v=13
         14 Call k=8
         14 Reply k=8
         30 Call k=7
         30 Reply k=7
-        31 Alarm v=31";
+        31 Alarm";
     let shut = "
         0 Open k=1
         3 Call k=9
@@ -744,12 +743,29 @@ stream Sessions = Visit
         9 Shut k=1 v=9
         31 Call k=7
         31 Reply k=7";
+    // Eight results, after which a pattern looks for the runs that are over.
+    let shut_behind = "
+        0 Open k=1
+        1 Shut k=9 v=1
+        30 Open k=2
+        3 Call k=11
+        3 Call k=12
+        3 Call k=13
+        3 Call k=14
+        3 Call k=15
+        3 Call k=16
+        3 Call k=17
+        3 Call k=18
+        9 Shut k=1 v=9
+        31 Shut k=3 v=31
+        32 Call k=7
+        32 Reply k=7";
     let visits = "
         0 Visit k=1
         20 Visit k=1
         5 Visit k=2
         22 Visit k=2";
-    let cases: [(&str, &str, &[&str]); 5] = [
+    let cases: [(&str, &str, &[&str]); 6] = [
         (
             "Twos",
             alarms,
@@ -760,9 +776,10 @@ stream Sessions = Visit
                 "Twos@33- n=1",
             ],
         ),
-        ("Seen", alarms, &["Seen@13 p=11 v=13", "Seen@13 p=12 v=13"]),
+        ("Seen", alarms, &["Seen@13 p=12 v=13"]),
         ("Pairs", shut, &["Pairs@9 k=1 v=9"]),
         ("Pairs", shut_before, &[]),
+        ("Pairs", shut_behind, &["Pairs@9 k=1 v=9"]),
         (
             "Sessions",
             visits,

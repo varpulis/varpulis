@@ -14,7 +14,7 @@
 //!   itself, as in a pass (`pass`);
 //! - then closes what else is due in it;
 //! - and what it gives goes to the inboxes of the streams that read it, and
-//!   to the output, which takes it in the same order.
+//!   to the output, in the order it gives it ([`Turns::output`]).
 //!
 //! # At the end of the input
 //!
@@ -579,8 +579,8 @@ impl Turns {
         self.out.push((given, turn, source.input));
     }
 
-    /// What goes out, in the order of the clock, as a pass gives it; that of
-    /// the end of the input in time order.
+    /// What goes out: in a live run in the order of the clock, as a pass
+    /// gives it ([`Turn::out_order`]), at the end of the input in time order.
     fn output(&mut self) -> Vec<Emitted> {
         if self.end {
             let at = |given: &Outgoing| given.event().timestamp;
