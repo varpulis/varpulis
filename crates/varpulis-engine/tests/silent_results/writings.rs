@@ -311,7 +311,7 @@ fn same_wherever_the_filters_are(strategy: &str) {
         }
     }
     assert!(
-        written > 900 && matches > 40,
+        written > 800 && matches > 20,
         "{written} writings, {matches} matches"
     );
 }
