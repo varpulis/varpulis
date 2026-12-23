@@ -291,6 +291,42 @@ fn made_of(
     made
 }
 
+/// What an `.aggregate()` knows of the events that reach it, beside them.
+struct Gathered {
+    /// The time of the event that filled the count window that gave them.
+    filled_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The cuts for the input event's budget before the first of them was
+    /// read ([`evaluator::ran_out`]).
+    ran_out: u64,
+}
+
+impl Gathered {
+    /// The events a pipeline starts on: those of a time window, or others.
+    fn new() -> Self {
+        Self {
+            filled_at: None,
+            ran_out: evaluator::ran_out(),
+        }
+    }
+
+    /// The `events` events a count window gives on the event that filled it,
+    /// which was at `at`.
+    fn fill(&mut self, at: chrono::DateTime<chrono::Utc>, events: usize) {
+        *self = Self {
+            filled_at: Some(at),
+            ..Self::new()
+        };
+        super::budget::fill_window(events);
+    }
+
+    /// Whether every event was read: none was dropped since, by an operator
+    /// in between, for want of the input event's budget. An aggregate of
+    /// those left would be a number of some of them.
+    fn whole(&self) -> bool {
+        evaluator::ran_out() == self.ran_out
+    }
+}
+
 /// Run one operation on the events that reach it.
 #[allow(clippy::too_many_arguments)]
 fn execute_op_sync(
@@ -303,7 +339,7 @@ fn execute_op_sync(
     current_events: &mut Vec<SharedEvent>,
     functions: &FxHashMap<String, UserFunction>,
     filters_without_value: &mut u64,
-    filled_at: &mut Option<chrono::DateTime<chrono::Utc>>,
+    gathered: &mut Gathered,
     times: Option<&StepTimes<'_>>,
 ) -> Result<(), super::error::EngineError> {
     match op {
@@ -355,15 +391,15 @@ fn execute_op_sync(
                     WindowType::Count(w) => {
                         let at = event.timestamp;
                         if let Some(completed) = w.add_shared(event) {
+                            gathered.fill(at, completed.len());
                             window_results.extend(completed);
-                            *filled_at = Some(at);
                         }
                     }
                     WindowType::SlidingCount(w) => {
                         let at = event.timestamp;
                         if let Some(window_events) = w.add_shared(event) {
+                            gathered.fill(at, window_events.len());
                             window_results.extend(window_events);
-                            *filled_at = Some(at);
                         }
                     }
                 }
@@ -376,8 +412,8 @@ fn execute_op_sync(
             for event in current_events.drain(..) {
                 let at = event.timestamp;
                 if let Some(completed) = state.add(event) {
+                    gathered.fill(at, completed.len());
                     window_results.extend(completed);
-                    *filled_at = Some(at);
                 }
             }
             *current_events = window_results;
@@ -388,8 +424,8 @@ fn execute_op_sync(
             for event in current_events.drain(..) {
                 let at = event.timestamp;
                 if let Some(completed) = state.add(event) {
+                    gathered.fill(at, completed.len());
                     window_results.extend(completed);
-                    *filled_at = Some(at);
                 }
             }
             *current_events = window_results;
@@ -403,10 +439,14 @@ fn execute_op_sync(
             // event.
             let ts = state
                 .last_instant
-                .or(*filled_at)
+                .or(gathered.filled_at)
                 .or_else(|| current_events.last().map(|e| e.timestamp));
 
-            let result = state.apply(current_events);
+            let result = if gathered.whole() {
+                state.apply(current_events)
+            } else {
+                state.aggregator_template.without_value()
+            };
 
             // Pre-size the IndexMap to the exact alias count so insert_full
             // doesn't rehash/grow, and use with_capacity_at to skip the
@@ -426,9 +466,13 @@ fn execute_op_sync(
             // window's last event, else the time of the last event.
             let ts = state
                 .last_instant
-                .or(*filled_at)
+                .or(gathered.filled_at)
                 .or_else(|| current_events.last().map(|e| e.timestamp));
-            let results = state.apply(current_events);
+            let results = if gathered.whole() {
+                state.apply(current_events)
+            } else {
+                state.without_value(current_events)
+            };
             // Each result carries its key under the key field's own name, as
             // `.emit(<field>: <field>)` reads it, and under `_partition`. An
             // aggregate of the same name wins.
@@ -861,6 +905,10 @@ fn execute_op_sync(
             // type mismatch) drops them and counts each; one whose call was
             // cut drops them, each counted in `calls_cut`.
             let cuts = evaluator::calls_cut();
+            // One evaluation reads all the events the window gives.
+            let _with = config
+                .windowed
+                .then(|| super::budget::enter_with(current_events.len()));
             let (keep, without_value) =
                 evaluator::pattern_verdict(&config.matcher, current_events, functions);
             if !keep {
@@ -933,7 +981,7 @@ pub(super) fn execute_pipeline_sync(
 ) -> Result<StreamProcessResult, super::error::EngineError> {
     let mut current_events = initial_events;
     let mut given = OutgoingEvents::new();
-    let mut filled_at = None;
+    let mut gathered = Gathered::new();
 
     // Iterate operations starting from start_idx
     for (idx, op) in (start_idx..).zip(&mut stream.operations[start_idx..]) {
@@ -988,7 +1036,7 @@ pub(super) fn execute_pipeline_sync(
             &mut current_events,
             functions,
             &mut stream.filters_without_value,
-            &mut filled_at,
+            &mut gathered,
             times,
         )?;
         stream.calls_cut += evaluator::calls_cut() - cuts;

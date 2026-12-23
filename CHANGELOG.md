@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): an evaluation pays for its regular expressions
+
+`regex_match` pays for its search in steps of the
+[evaluation's budget](docs/language/syntax.md#what-an-evaluation-may-spend):
+one for each byte it reads, and more for the work its pattern makes of it. Its
+answers are the same, and a search takes the same steps each time it runs. On
+a command line, most searches take fewer than 100, and one in a hundred more
+than 500, of the million steps that an evaluation has.
+
+A pattern that the program writes, as an argument, as a constant or in a list,
+is compiled once, and costs an evaluation its searches alone. One that comes
+from an event, or that the program builds, costs its compile too to each
+evaluation that takes it. A program changes this:
+
+- An evaluation that takes many patterns from an event, or builds them, may be
+  cut and count in `calls_cut`: write the patterns in the program, or give the
+  engine a larger budget (`CompileOptions::eval_budget`). Such a pattern takes
+  64 KiB at most, and its compiled form 128 KiB: `\w{6}` is within it,
+  `\w{10}` past it, and `[a-z0-9]{100}` far below. The browser build takes
+  somewhat larger ones.
+- A program whose patterns cost more than 2 147 483 648 steps to compile
+  together is refused (E052): more than a hundred times what the 228 patterns
+  of 2 398 detection rules cost. The compiled form of one takes 10 MiB at
+  most: `\w{500}` is within it.
+- E052 leaves alone the calls of a function that the program itself declares
+  under the name `regex_match`.
+
+A window or a session that gives its events brings 5 000 steps more for each:
+to the input event that closes or fills it, for the operators, the aggregate,
+the `.pattern()` and the streams that read them next, and to the matcher of
+the `.pattern()`, one evaluation that reads them all. Once an input event has
+nothing left, a field of an aggregate that would miss an event has no value,
+and counts in `values_left_out`: it is never the value of a part of its window.
+
+[ADR-009](docs/adr/009-evaluation-budget.md#a-regular-expression-pays-for-its-search)
+gives what each part of a search and of a compile costs, and the limits.
+
 ### Changed (breaking): what an event carries
 
 - The match of a sequence, or of a join, holds the events it is made of
@@ -153,7 +190,8 @@ them: `Any`, or none, for one that holds no `float`.
 
 `WasmEngine` runs a program as `varpulis simulate` and a host of
 `varpulis-engine` do: the same events give the same results, to the last digit
-of a float, but for calls that nest deep. Calls of functions nest
+of a float, but for calls that nest deep, and for a large pattern that an event
+carries. Calls of functions nest
 [64 deep in the browser](docs/language/syntax.md#functions) and 256 in the
 command: an expression that goes deeper has no value, and a program that
 computes one as it loads is refused. A page that uses the class changes this:
@@ -216,8 +254,10 @@ and in the browser, to the last digit and to the sign of a zero
   does.
 - What an evaluation may take in memory is counted in the sizes of a 64-bit
   machine everywhere: the browser cuts it where the command does, but for
-  `unique`, which may compare a few elements more there. `ema(x, n)` takes in
-  the browser every period that it takes in the command.
+  `unique`, which may compare a few elements more there, and for a large
+  pattern of `regex_match` that an event carries, which it may take where the
+  command does not. `ema(x, n)` takes in the browser every period that it
+  takes in the command.
 - `varpulis-core` depends on the crate `libm` at version 0.2.16 exactly, so
   that a host with a lock file of its own gets the same digits. Cargo builds
   one 0.2 of a crate: a dependency that asks for a later one of `libm` does
@@ -1326,18 +1366,19 @@ evaluations it causes.
   of a list or a map, a part `split` makes, a match `replace` replaces, a
   comparison `unique` makes) and each 256 bytes read, hashed, compared or
   copied, the pattern of a search included each time it is searched for.
-  Matching a regular expression is the one exception, priced by a later
-  change. Bytes: each value the evaluation builds pays what it allocates
-  before it is built: a string its bytes, a list its own allocation and 24
-  bytes a slot, a map its own allocation, its table and an entry per key, an
-  emitted event the size it takes once emitted, each allocation a list, a
-  map or a text grows into, the line `.print()` writes and the text `.log()`
-  writes, and the scratch space of `unique`, `sort` and the functions that
-  read a list's numbers. A value it reads and keeps is copied, and pays for
-  the copy. The defaults are 1 000 000 steps and 64 MiB per evaluation
+  `regex_match` pays for its search, and for compiling a pattern that the
+  program does not write. Bytes: each value the evaluation builds pays what it
+  allocates before it is built: a string its bytes, a list its own allocation
+  and 24 bytes a slot, a map its own allocation, its table and an entry per
+  key, an emitted event the size it takes once emitted, each allocation a
+  list, a map or a text grows into, the line `.print()` writes and the text
+  `.log()` writes, and the scratch space of `unique`, `sort` and the functions
+  that read a list's numbers. A value it reads and keeps is copied, and pays
+  for the copy. The defaults are 1 000 000 steps and 64 MiB per evaluation
   (`EvalBudget::DEFAULT`). Over the repository's tests, examples and
   documented programs, run on the inputs the tests use, the most one
-  evaluation took is 10 045 steps and about 470 KB.
+  evaluation took is 247 911 steps, for a pattern that an event brings, and
+  about 470 KB.
 - Each input event runs under a budget of its own across the evaluations it
   causes, in every stream, stage and run of a pattern it reaches: their
   steps come off its steps, and the events they emit, held until it is done,
@@ -1356,7 +1397,8 @@ evaluations it causes.
   and the matches a pattern's absences complete at one deadline; each
   session that a sweep of the wall clock finds expired is one too. The
   defaults are 128 000 000 steps and 256 MiB per input event
-  (`EvalBudget::EVENT_DEFAULT`). Over the repository's tests, examples and
+  (`EvalBudget::EVENT_DEFAULT`), and 5 000 steps more for each event that a
+  window gives while it is handled. Over the repository's tests, examples and
   documented programs, the most one input event took is 1 004 500 steps and
   237 140 bytes of emitted events and of the copies it held, their values
   included.
@@ -3528,9 +3570,9 @@ and of `Emit::to_payload` and `Emit::to_json`.
   Web and proxy logs name their fields that way (W3C extended format), and a
   rule over them could not be written before.
 - `regex_match(s, pattern)` / `s.regex_match(pattern)`, with Rust `regex`
-  syntax: linear time, no look-around or back-references, each pattern
-  compiled once per thread. `varpulis check` reports a literal pattern that
-  does not compile as **E052** instead of loading a rule that never fires.
+  syntax: linear time, no look-around or back-references, each pattern that
+  the program writes compiled once. `varpulis check` reports a literal pattern
+  that does not compile as **E052** instead of loading a rule that never fires.
 
 ### Removed — the platform (ADR-008)
 

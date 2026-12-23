@@ -122,7 +122,8 @@ serde = { workspace = true }
 # is read again with no limit, once the reader has checked its nesting
 # itself (codec.rs).
 serde_json = { workspace = true, features = ["unbounded_depth"] }
-regex = { workspace = true }
+regex-automata = { workspace = true }
+regex-syntax = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
@@ -154,6 +155,8 @@ wasm-udf = ["varpulis-wasm"]
 tempfile = "3"
 criterion = { version = "0.8", features = ["html_reports"] }
 proptest = "1.10"
+# What `regex_match` answers, for the tests to compare.
+regex = { workspace = true }
 insta = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
