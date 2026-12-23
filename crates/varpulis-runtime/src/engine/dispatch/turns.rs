@@ -1299,7 +1299,11 @@ impl Engine {
                 let input = inputs.add();
                 let lateness = engine.judge_then_move_clock(&event, readable, inputs, input);
                 let clocked = readable && !matches!(lateness, Lateness::Unread);
-                let late = clocked.then(|| engine.late_by(&event)).unwrap_or_default();
+                let late = if clocked {
+                    engine.late_by(&event)
+                } else {
+                    std::time::Duration::ZERO
+                };
                 let turns = engine.turns.as_deref();
                 if let Some(readers) = turns.and_then(|turns| turns.readers(&event.event_type)) {
                     engine.file_event(&event, &lateness, late, &readers, input);

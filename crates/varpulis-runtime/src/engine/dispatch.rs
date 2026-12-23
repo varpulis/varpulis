@@ -2019,9 +2019,10 @@ impl Engine {
         let Some(clock) = &closer.pattern_clock else {
             return false;
         };
-        let clock = match end {
-            true => Some(DateTime::<Utc>::MAX_UTC),
-            false => clock.slowest(&self.source_clocks, self.unread_clock),
+        let clock = if end {
+            Some(DateTime::<Utc>::MAX_UTC)
+        } else {
+            clock.slowest(&self.source_clocks, self.unread_clock)
         };
         let stream = self.streams.get_mut(&closer.stream);
         let Some(sase) = stream.and_then(|stream| stream.sase_engine.as_mut()) else {
