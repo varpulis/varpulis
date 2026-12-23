@@ -3299,7 +3299,7 @@ struct Lambda<'e> {
     params: &'e [String],
     body: &'e Expr,
     event: &'e Event,
-    ctx: &'e SequenceContext,
+    ctx: &'e SequenceContext<'e>,
     functions: &'e FxHashMap<String, UserFunction>,
 }
 
@@ -4343,13 +4343,8 @@ impl varpulis_sase::ExprEvaluator for RuntimeExprEvaluator {
         event: &Event,
         captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
     ) -> Option<Value> {
-        // Build SequenceContext from captured events
-        let captured_events: rustc_hash::FxHashMap<String, Event> = captured
-            .iter()
-            .map(|(k, v)| (k.clone(), (**v).clone()))
-            .collect();
         let ctx = SequenceContext {
-            captured: captured_events,
+            captured: Cow::Borrowed(captured),
             ..SequenceContext::default()
         };
         eval_filter_expr(expr, event, &ctx)
@@ -4472,42 +4467,30 @@ fn calls_only_builtins(expr: &Expr, functions: &FxHashMap<String, UserFunction>)
 /// nothing: the stream counts it.
 pub(crate) struct ProgramExprEvaluator {
     functions: std::sync::Arc<FxHashMap<String, UserFunction>>,
-    /// What a condition reads while nothing is captured: the pattern's
-    /// aliases, and no event.
-    before: SequenceContext,
+    /// Those the pattern's steps bind.
+    aliases: std::sync::Arc<[String]>,
 }
 
 impl ProgramExprEvaluator {
     /// The evaluator of a pattern whose steps bind `aliases`.
-    pub(crate) fn new(
+    pub(crate) const fn new(
         functions: std::sync::Arc<FxHashMap<String, UserFunction>>,
         aliases: std::sync::Arc<[String]>,
     ) -> Self {
-        Self {
-            functions,
-            before: SequenceContext {
-                aliases: Some(aliases).filter(|aliases| !aliases.is_empty()),
-                ..SequenceContext::default()
-            },
-        }
+        Self { functions, aliases }
     }
 
-    /// The captured events as the evaluator reads them.
-    fn context(
-        &self,
-        captured: &rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
-    ) -> std::borrow::Cow<'_, SequenceContext> {
-        if captured.is_empty() {
-            return std::borrow::Cow::Borrowed(&self.before);
-        }
-        std::borrow::Cow::Owned(SequenceContext {
-            captured: captured
-                .iter()
-                .map(|(k, v)| (k.clone(), (**v).clone()))
-                .collect(),
-            aliases: self.before.aliases.clone(),
+    /// The captured events as the evaluator reads them, where the run holds
+    /// them.
+    fn context<'a>(
+        &'a self,
+        captured: &'a rustc_hash::FxHashMap<String, varpulis_sase::SharedEvent>,
+    ) -> SequenceContext<'a> {
+        SequenceContext {
+            captured: Cow::Borrowed(captured),
+            aliases: &self.aliases,
             ..SequenceContext::default()
-        })
+        }
     }
 }
 

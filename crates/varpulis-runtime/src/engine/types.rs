@@ -532,7 +532,7 @@ pub struct StreamDefinition {
     pub step_aliases: Arc<[String]>,
     /// What its operators evaluate their expressions in
     /// (`at_load::context`). Set at load.
-    pub context: crate::sequence::SequenceContext,
+    pub context: crate::sequence::SequenceContext<'static>,
     /// SASE+ pattern matching engine (NFA-based, primary engine for sequences)
     pub sase_engine: Option<SaseEngine>,
     /// The streams that only filter among those its source, its steps and
