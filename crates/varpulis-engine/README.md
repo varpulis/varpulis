@@ -60,7 +60,10 @@ also tries a rule from a script, in any language.
   the fields hold. The hint costs no second reading.
 - **`Program::read_json`**: the event of a payload that says its own type,
   for a host that has no type to give, or that feeds several payloads
-  together with `feed_batch`. It feeds nothing.
+  together with `feed_batch`. It feeds nothing. The events that a program reads,
+  here and in `feed_json`, share the field names and the short texts that come
+  again; those that a host reads one by one with `event_from_json` share none,
+  and take more memory in a window.
 - **`Emit::to_json`** — the payload to publish,
   `{"event_type", "timestamp", …fields}`.
 - **`Emit::sink`**: the `.to()` that took the event, with its connector, the

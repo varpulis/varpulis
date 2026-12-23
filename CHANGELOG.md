@@ -14,10 +14,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or an `.emit()` passes on, an element, a literal, an argument, what a
   function returns. A match, a join and a window of events that carry a large
   value take no more time or memory than those of events that carry a small
-  one.
+  one, where no result gives that value: one that does is measured and written
+  whole.
+- An evaluation takes a step for each element of a list that it builds, and one
+  for each element of a list that it emits: with a list that it keeps, it may
+  give up to twice as many events as with one that it builds each time. What it
+  gives to an event, to a top-level variable or to an aggregate counts whole, as
+  it is written ([ADR-009](docs/adr/009-evaluation-budget.md)): the names of a
+  map at their length, wherever the map stands, and a step for each element.
+  `sliding_pairs` of 350 000 numbers gives as many lists of two, past the
+  1 000 000 steps that a variable or an aggregate may take.
 - The decoder keeps a few short strings, of up to 64 bytes, that come again
   and again, and shares them: the events that a window or a pattern holds
-  have one copy of the same status or of the same host.
+  have one copy of the same status or of the same host. It is the decoder of a
+  `Program`, in `feed_json` and `read_json`: `event_from_json` reads each payload
+  with one of its own, and shares nothing between two events.
 - `Value::Str` holds an `Arc<str>`, `Value::Array` an `Arc<Vec<Value>>` and
   `Value::Map` an `Arc` of its map. A host builds them with `Value::str`,
   `Value::array` and `Value::map`, and `Value::from` takes an `Arc<str>` as it
