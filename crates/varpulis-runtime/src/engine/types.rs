@@ -64,14 +64,15 @@ pub struct EngineMetrics {
 /// `Program` was built, whatever is restored.
 ///
 /// In event time, a program restored from a snapshot goes on as the
-/// program that never stopped, under any budget: each later event adds the
-/// same to each counter, and gives the same results in the same order,
-/// whether the program was just compiled or went on past the snapshot. This
-/// holds for the snapshots this version writes, which keep the times of
-/// sequences, windows and joins to the nanosecond. One written by an
-/// earlier version keeps some of them to the millisecond, and a restore
-/// from it can take, refuse or order otherwise the events of one
-/// millisecond. Sequences under processing time
+/// program that never stopped: each later event adds the same to each
+/// counter, and gives the same results in the same order, whether the
+/// program was just compiled or went on past the snapshot. Where the budget
+/// of an event runs out, it can do so at another run in each of the two, and
+/// each counts the cut. This holds for the snapshots this version writes,
+/// which keep the times of sequences, windows and joins to the nanosecond.
+/// One written by an earlier version keeps some of them to the millisecond,
+/// and a restore from it can take, refuse or order otherwise the events of
+/// one millisecond. Sequences under processing time
 /// (`VARPULIS_SASE_TIME=processing`) follow the wall clock, which goes on
 /// while a program is stopped, and are left out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

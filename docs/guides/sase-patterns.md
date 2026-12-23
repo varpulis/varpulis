@@ -911,10 +911,11 @@ a login stamped 10:25 has been read by then.
   that wait for a type never read do too, up to that maximum, on a live stream
   without an idle grace. Where a new run would go past it, room is made among
   the runs that wait for a step and whose deadline the latest time read of any
-  type, less the pattern's `.watermark()`, has passed: half of them go at a
-  time, the earliest deadlines first. With `partition by`, each key has a
+  type, less the pattern's `.watermark()`, has passed: an eighth of them go at
+  a time, the earliest deadlines first. With `partition by`, each key has a
   maximum of its own, and the runs whose deadline that time has passed are at
-  most as many over all the keys: past that, the earlier half of them goes.
+  most as many over all the keys: past that, those with the earliest deadlines
+  go.
 
 A run takes its events in the order they are read ([Sequence](#sequence)): a
 step read before the run that needs it is not matched. So where the log of an

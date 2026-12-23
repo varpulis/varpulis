@@ -1,5 +1,7 @@
 //! AND operator state tracking (AND-01)
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 
 use super::types::{Predicate, SharedEvent};
@@ -12,8 +14,8 @@ pub struct AndOption {
     pub event_type: String,
     /// Optional predicate
     pub predicate: Option<Predicate>,
-    /// Alias for the captured event
-    pub alias: Option<String>,
+    /// Alias for the captured event, which each run shares
+    pub alias: Option<Arc<str>>,
     /// The other branches whose alias `predicate` reads
     /// (`B where id == a.id as b` next to `A as a`). The option is judged
     /// only once all of them have matched; an event that arrives earlier
