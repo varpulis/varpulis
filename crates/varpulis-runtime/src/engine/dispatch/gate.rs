@@ -95,7 +95,7 @@
 use chrono::{DateTime, Duration, Utc};
 
 use super::super::types::{RuntimeOp, StreamDefinition, WindowType};
-use super::{before, CloseAt, Engine};
+use super::{before, Engine};
 use crate::window::EventTimeWindow;
 
 /// What an event can make due, and which passes a batch may leave out,
@@ -331,7 +331,7 @@ impl Engine {
     pub(super) fn move_session_clocks(&mut self) {
         let order = self.window_close_order();
         for closer in order.iter().filter(|closer| closer.keyed_sessions) {
-            let Some((wm, _)) = self.close_times::<false>(closer, CloseAt::Clock) else {
+            let Some((wm, _)) = self.close_times::<false>(closer) else {
                 continue;
             };
             let window = self

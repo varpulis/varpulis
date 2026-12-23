@@ -1639,7 +1639,7 @@ impl Engine {
         if self.idle_grace.is_some() {
             self.advance_quiet_sources(std::time::Instant::now());
         }
-        self.close_windows_sync(dispatch::CloseAt::Clock)
+        self.close_windows_sync()
     }
 
     /// The same as [`Self::flush_end_of_input_sync`], kept for hosts that call
@@ -1691,7 +1691,7 @@ impl Engine {
         let _budget = budget::enter(self.eval_budget);
         let _floats = evaluator::enter_types(&self.floats);
         let _outside = budget::begin_input(None);
-        self.close_windows_sync(dispatch::CloseAt::EndOfInput)
+        self.drain_end_of_input()
     }
 
     /// Set the side-output stream for a stream's late-data config.

@@ -13,10 +13,9 @@
 //!   waits of its pattern whose deadline that time has passed, then its
 //!   windows that end by it, as the clock at that time would. A result
 //!   completes no wait itself, as in a pass (`pass`);
-//! - then closes everything the end of the input closes in it
-//!   ([`Engine::close_times`]): every window, and every wait whose deadline
-//!   the latest time its stream read has passed, the results it read at the
-//!   end included;
+//! - then closes everything the end of the input closes in it: every window,
+//!   and every wait whose deadline the latest time its stream read has passed,
+//!   the results it read at the end included ([`Engine::end_of_waits`]);
 //! - and what it gives goes to the streams that read it, and to the output.
 //!
 //! So each stream reads its inputs in time order: it reads a result only once
@@ -40,7 +39,7 @@ use super::super::output::Outgoing;
 use super::super::trace::TraceEntry;
 use super::super::types::StreamProcessResult;
 use super::{
-    output_routed, step_times, Below, CloseAt, CloseTimes, Emitted, Engine, StepTimes, WindowCloser,
+    output_routed, step_times, Below, CloseTimes, Emitted, Engine, StepTimes, WindowCloser,
 };
 use crate::event::{Event, SharedEvent};
 use crate::window::WindowEnd;
@@ -318,21 +317,21 @@ impl Engine {
     }
 
     /// The end of the input: drain the streams in order (see the module's
-    /// comment), and collect what goes out into
-    /// `emitted`, in order. Each close is an input event of `inputs`.
-    pub(super) fn drain_end_of_input(
+    /// comment), and collect what goes out, in order. Each close is an input
+    /// event.
+    pub(in super::super) fn drain_end_of_input(
         &mut self,
-        inputs: &mut Inputs,
-        emitted: &mut Vec<Emitted>,
     ) -> Result<(), super::super::error::EngineError> {
         if self.step_inputs.is_none() {
             self.work_out_step_inputs();
         }
         let closers = self.window_close_order();
         let mut drain = self.drain_order(&closers);
-        let ran = self.drain_streams(&closers, &mut drain, inputs);
-        emitted.extend(drain.output());
-        ran
+        let mut inputs = Inputs::new(self.event_budget, 0);
+        self.drain_streams(&closers, &mut drain, &mut inputs)?;
+        let mut emitted = drain.output().collect();
+        self.send_emitted(&mut emitted, &mut inputs);
+        Ok(())
     }
 
     /// Every stream's turn at the end of the input, in order.
@@ -397,18 +396,37 @@ impl Engine {
         drain: &mut Drain,
         inputs: &mut Inputs,
     ) -> Result<(), super::super::error::EngineError> {
-        match self.due_times(closer, due) {
-            Some(times) => self.close_stream(closer, times, inputs, &mut Below::InTurn(drain)),
-            None => Ok(()),
-        }
+        let times = self.due_times(closer, due);
+        self.close_stream(closer, times, inputs, &mut Below::InTurn(drain))
     }
 
     /// The close times of the stream of `closer` that `due` calls for.
-    fn due_times(&self, closer: &WindowCloser, due: Due) -> Option<CloseTimes> {
+    fn due_times(&self, closer: &WindowCloser, due: Due) -> CloseTimes {
         match due {
-            Due::Before(at) => Some((at, closer.absences.then_some(at))),
-            Due::End => self.close_times::<false>(closer, CloseAt::EndOfInput),
+            Due::Before(at) => (at, closer.absences.then_some(at)),
+            Due::End => {
+                let absences_at = closer.absences.then(|| self.end_of_waits(closer)).flatten();
+                (DateTime::<Utc>::MAX_UTC, absences_at)
+            }
         }
+    }
+
+    /// The time the waits of the stream of `closer` complete at at the end
+    /// of the input, which releases the quiet types to the latest time read
+    /// of the types feeding the stream or of the events and results its
+    /// pattern has read, those the end of the input gives included, and no
+    /// earlier than the latest time read of the events the runs a restore
+    /// brought back hold: a snapshot written before the engine kept its
+    /// clocks holds no other. Nothing comes after the end of the input, so
+    /// no `.watermark()` holds that release back.
+    fn end_of_waits(&self, closer: &WindowCloser) -> Option<DateTime<Utc>> {
+        let latest = closer
+            .sources
+            .iter()
+            .filter_map(|(source, _)| self.source_clocks.get(source.as_str()).copied())
+            .max();
+        let sase = self.streams.get(&closer.stream)?.sase_engine.as_ref()?;
+        latest.max(sase.held_at_restore()).max(sase.max_timestamp)
     }
 
     /// The stream whose turn it is reads `given`, under the meter of its

@@ -97,7 +97,7 @@ use varpulis_core::time_range;
 
 use super::super::types::{RuntimeOp, StreamDefinition, WindowType};
 use super::gate::{first_time_window, held, move_window_clock, next_close};
-use super::{before, Ahead, CloseAt, CloseTimes, Engine, WindowCloser};
+use super::{before, Ahead, CloseTimes, Engine, WindowCloser};
 use crate::event::SharedEvent;
 
 /// Where each stream of a pass stands, by its place in close order.
@@ -264,7 +264,6 @@ impl Engine {
         idx: usize,
         due: DateTime<Utc>,
         limit: DateTime<Utc>,
-        at: CloseAt,
         ahead_of: &mut Option<usize>,
     ) -> DateTime<Utc> {
         // What a close of its own can make due below it comes due no sooner:
@@ -287,7 +286,7 @@ impl Engine {
             let times = if ahead_of.is_some_and(|ahead| other > ahead) && closer.steady() {
                 self.pass_times[other].times
             } else {
-                self.close_times::<true>(closer, at)
+                self.close_times::<true>(closer)
             };
             self.pass_times[other] = Ahead {
                 times,
@@ -371,13 +370,13 @@ impl Engine {
         Settle::Quiet
     }
 
-    /// The close times of every stream a pass `at` closes, and when each
-    /// one's earliest close is due; no due at all when what they close needs
-    /// no order after all.
-    pub(super) fn pass_order(&mut self, order: &[WindowCloser], at: CloseAt) -> PassOrder {
+    /// The close times of every stream a pass closes, and when each one's
+    /// earliest close is due; no due at all when what they close needs no
+    /// order after all.
+    pub(super) fn pass_order(&mut self, order: &[WindowCloser]) -> PassOrder {
         let times: Vec<Option<CloseTimes>> = order
             .iter()
-            .map(|closer| self.close_times::<true>(closer, at))
+            .map(|closer| self.close_times::<true>(closer))
             .collect();
         let mut pass = PassOrder {
             times,
@@ -404,7 +403,6 @@ impl Engine {
         order: &[WindowCloser],
         pass: &mut PassOrder,
         step: PassStep,
-        at: CloseAt,
     ) -> bool {
         let idx = step.idx;
         let was = pass.due[idx];
@@ -420,7 +418,7 @@ impl Engine {
             // close times in a pass: the clocks of the types feeding it do
             // not move.
             if closer.absences || !closer.held_by.is_empty() {
-                pass.times[below] = self.close_times::<true>(closer, at);
+                pass.times[below] = self.close_times::<true>(closer);
             }
             self.work_out_due(order, pass, below);
         }
@@ -542,7 +540,7 @@ impl Engine {
     pub(super) fn nothing_due(&self) -> bool {
         let order = self.window_close_order.iter();
         order.flat_map(|order| order.iter()).all(|closer| {
-            self.close_times::<false>(closer, CloseAt::Clock)
+            self.close_times::<false>(closer)
                 .is_none_or(|times| self.due_by(closer, times).is_none())
         })
     }
