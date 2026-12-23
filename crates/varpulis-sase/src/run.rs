@@ -325,15 +325,19 @@ impl Run {
 
     /// Push a matched event onto the run's stack and update captured aliases.
     pub fn push(&mut self, event: SharedEvent, alias: Option<String>) {
-        self.took(&event);
-        self.fingerprint = Fingerprint::default();
-        if let Some(ref a) = alias {
-            self.captured.insert(a.clone(), Arc::clone(&event));
+        self.push_at(event, alias, Timestamp::now());
+    }
+
+    /// Put an event the run took on its stack. The stack has room for one at
+    /// first: most runs end with the event that opened them.
+    fn put_on_stack(&mut self, event: SharedEvent, alias: Option<String>, timestamp: Timestamp) {
+        if self.stack.is_empty() {
+            self.stack.reserve_exact(1);
         }
         self.stack.push(StackEntry {
             event,
             alias,
-            timestamp: Timestamp::now(),
+            timestamp,
         });
     }
 
@@ -427,11 +431,7 @@ impl Run {
         if let Some(ref a) = alias {
             self.captured.insert(a.clone(), Arc::clone(&event));
         }
-        self.stack.push(StackEntry {
-            event,
-            alias,
-            timestamp: ts,
-        });
+        self.put_on_stack(event, alias, ts);
     }
 
     /// PERF(Opt4): Push for Kleene self-loop where alias key already exists in captured.
@@ -446,11 +446,7 @@ impl Run {
                 self.captured.insert(a.clone(), Arc::clone(&event));
             }
         }
-        self.stack.push(StackEntry {
-            event,
-            alias: alias.clone(),
-            timestamp: ts,
-        });
+        self.put_on_stack(event, alias.clone(), ts);
     }
 
     /// Check if run has timed out based on wall-clock time (legacy mode)
