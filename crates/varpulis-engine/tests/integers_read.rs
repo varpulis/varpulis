@@ -118,6 +118,31 @@ fn a_float_that_equals_an_integer_is_that_integer() {
     }
 }
 
+/// `b[i]` is the event of the closure `b` that `i` gives.
+#[test]
+fn an_index_picks_an_event_of_a_closure_alike() {
+    let program = "event A:\n    v: int\nevent B:\n    v: int\nevent C:\n    at: float\n\n\
+                   stream S = A as a\n    -> all B as b\n    -> C as c\n    \
+                   .emit(v: b[c.at].v, whole: get(b[c.at], \"v\"))\n";
+    let of = |v: i64| json!({"v": v, "whole": v});
+    for (at, wanted) in [
+        ("1", [json!({}), of(2)]),
+        ("1.0", [json!({}), of(2)]),
+        ("-1.0", [of(1), of(2)]),
+        ("0.5", [json!({}), json!({})]),
+        ("1e300", [json!({}), json!({})]),
+    ] {
+        let at = format!("\"at\": {at}");
+        let events = [
+            ("A", "\"v\": 0"),
+            ("B", "\"v\": 1"),
+            ("B", "\"v\": 2"),
+            ("C", &*at),
+        ];
+        assert_eq!(results(program, &events), wanted, "{at}");
+    }
+}
+
 /// The programs that write `number` in `place`: itself, by a constant that
 /// holds it, by arithmetic on one, and out of a list.
 fn written(place: &str, number: &str) -> [String; 4] {

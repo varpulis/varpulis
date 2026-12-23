@@ -287,6 +287,37 @@ fn a_to_in_the_middle_of_a_stream_changes_nothing_its_trace_says() {
     }
 }
 
+/// A trace writes the fields of the event that the host gets, a match that an
+/// `.emit()` with no field outputs as any other.
+#[test]
+fn a_trace_writes_the_fields_of_a_match_that_goes_out() {
+    let program = parse_program("stream S = A as a -> B as b\n    .partition_by(k)\n    .emit()\n");
+    let (tx, results) = mpsc::channel();
+    let mut engine = Engine::new(tx);
+    engine.load(&program).unwrap();
+    engine.set_trace_enabled(true);
+    for (ty, second) in [("A", 0), ("B", 2)] {
+        let at = chrono::DateTime::from_timestamp(second, 0).unwrap();
+        let event = Event::new_at(ty, at).with_field("k", "x");
+        engine.process(event).unwrap();
+    }
+    let written = engine
+        .drain_trace()
+        .into_iter()
+        .find_map(|entry| match entry {
+            TraceEntry::EventEmitted { fields, .. } => Some(fields),
+            _ => None,
+        });
+    let written: Vec<String> = written.unwrap().into_iter().map(|(name, _)| name).collect();
+    let given = results.recv().unwrap();
+    assert!(given.data.keys().map(|name| &**name).eq(written.iter()));
+    assert_eq!(
+        written.join(" "),
+        "stream match_duration_ms match_count match_rate a_k a_timestamp a_event_type \
+         b_k b_timestamp b_event_type k"
+    );
+}
+
 #[test]
 fn test_trace_disabled_produces_no_entries() {
     let source = r"

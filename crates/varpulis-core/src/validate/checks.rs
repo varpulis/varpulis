@@ -1,6 +1,6 @@
 //! Semantic check implementations for Pass 1 and Pass 2.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::bodies::ONE_NAME;
 use super::builtins::{
@@ -8,10 +8,12 @@ use super::builtins::{
     ALERT_PARAMS, LOG_PARAMS, WATERMARK_PARAMS,
 };
 use super::scope::*;
+use super::shapes::OF_A_MATCH;
 use super::suggest::did_you_mean;
 use super::{args, Constant, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::arith::integral;
 use crate::ast::*;
+use crate::event::{every_event_has, TIME_KEY, TYPE_KEY};
 use crate::span::Span;
 
 // ---------------------------------------------------------------------------
@@ -597,6 +599,11 @@ fn check_stream_ops(
     // event; those after it, the names it gives ([`super::given`]).
     let names_given = |op: &StreamOp| matches!(op, StreamOp::Select(_) | StreamOp::Aggregate(_));
     let of_the_source = ops.iter().position(names_given).unwrap_or(ops.len());
+    // Those after the last step read the match.
+    let last_step = ops
+        .iter()
+        .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
+    let of_the_match = |at| is_sequence_source(source) || last_step.is_some_and(|step| step < at);
 
     // What keeps its events by the key of `.partition_by()`. A join refuses
     // one (E016).
@@ -1081,10 +1088,17 @@ fn check_stream_ops(
             StreamOp::Where(expr) => {
                 if op_idx <= of_the_source {
                     check_expr_field_refs(v, expr, &alias_to_event, op_span);
+                    let of_a_match;
+                    let names = if of_the_match(op_idx) {
+                        of_a_match = names_of_a_match(v, &bare_fields, &alias_to_event);
+                        &of_a_match
+                    } else {
+                        &bare_fields
+                    };
                     check_bare_ident_refs(
                         v,
                         expr,
-                        &bare_fields,
+                        names,
                         &alias_to_event,
                         has_enrich,
                         ".where()",
@@ -1276,8 +1290,9 @@ fn collect_member_chain(expr: &Expr) -> Option<(String, Vec<String>)> {
 }
 
 /// W034 on a field that `event`, which declares some, is not declared with.
+/// Every event has a time and a type, declared or not.
 fn check_declared_field(v: &mut Validator, event: &str, field: &str, span: Span) {
-    if v.declared.field(event, field).is_some() {
+    if every_event_has(field) || v.declared.field(event, field).is_some() {
         return;
     }
     let fields = v.declared.names(event);
@@ -1451,6 +1466,29 @@ fn check_expr_field_refs(
 // Bare identifier validation
 // ---------------------------------------------------------------------------
 
+/// The names that `.where()` knows on the match of `steps`, each an alias and
+/// the type of its event: `declared`, the fields of their types, which
+/// [`super::given`] refuses there; the match's own; and `a_x` for each field
+/// of a step. None when a step takes what a stream gives, which nothing
+/// declares.
+fn names_of_a_match(
+    v: &Validator,
+    declared: &[String],
+    steps: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut names = declared.to_vec();
+    names.extend(OF_A_MATCH.map(String::from));
+    for (alias, event) in steps.iter().collect::<BTreeMap<_, _>>() {
+        let fields = v.declared.names(event);
+        if fields.is_empty() {
+            return Vec::new();
+        }
+        let fields = fields.into_iter().chain([TIME_KEY, TYPE_KEY]);
+        names.extend(fields.map(|field| format!("{alias}_{field}")));
+    }
+    names
+}
+
 /// Walk an expression and warn about bare identifiers that don't match any
 /// known event field, alias, variable, or built-in variable.
 ///
@@ -1475,8 +1513,8 @@ fn check_bare_ident_refs(
             if alias_to_event.contains_key(name) {
                 return;
             }
-            // Skip if it's a known bare event field
-            if bare_fields.iter().any(|f| f == name) {
+            // Skip if it's a known bare event field, or what every event has
+            if every_event_has(name) || bare_fields.iter().any(|f| f == name) {
                 return;
             }
             // Skip if it's a declared variable/constant

@@ -35,6 +35,83 @@ evaluation that takes it. A program changes this:
 [ADR-009](docs/adr/009-evaluation-budget.md#a-regular-expression-pays-for-its-search)
 gives what each part of a search and of a compile costs, and the limits.
 
+### Changed (breaking): what an event carries
+
+- The match of a sequence, or of a join, holds the events it is made of
+  wherever it goes as it is: in a window, a `merge()`, the body of a
+  function, a stream below. An expression reads them there as in the
+  pattern's own stream: `count(b)`, `b[0].x`, `collect(b)`, `sum(b.x)`, and
+  `Order.timestamp` of a join. The argument of an aggregate, a `.log()` and
+  an `.alert()` read them too.
+- A match that goes out whole, by a `.to()`, a `.print()`, a `.log()` or an
+  `.emit()` with no field, has its own fields (`stream`, `match_count` and
+  its kin), then those of its steps in the order of the pattern (`a_x`,
+  `a_timestamp`, `a_event_type`), then its key. It does not have `_count_b`,
+  `_first_b`, `_last_b`, `_events_b` nor `_agg_sum_b_x` and its kin: name
+  what the host reads,
+  `.emit(n: count(b), first: first(b).x, total: sum(b.x))`.
+- `.emit()` with no field outputs each event as it is, under the stream's
+  name: with its fields and its time. A stream that reads this one finds the
+  same, the events of a match included. To output fewer fields, name them.
+- An event given as a value, by `first(b)`, `last(b)`, `b[0]` or
+  `collect(b)`, is a map of its fields that always has the event's time
+  under `timestamp`, in milliseconds, and its type under `event_type`. An
+  event with no usable time has no `timestamp` there, and a field named
+  `event_type` comes before the type.
+- A match carries the key of its pattern's `.partition_by()`, or of a named
+  pattern's `partition by`, under the key's name: `.partition_by(user)`
+  gives `user` to what comes after the pattern, the topic of a `.to()`
+  included, and to the streams below. A `.window()` or an `.aggregate()`
+  over the matches, in the pattern's own stream, is by that key, after a
+  `.process()` too, whose events have to carry it. To count the matches of
+  every key together, read them in another stream: `stream Pairs = P`, then
+  `stream All = Pairs.window(1h).aggregate(n: count())`.
+- With a key `user_id`, `user_id` reads the key on the match, and `user.id`
+  the field `id` of a step `user`. A key named `stream`, `match_count` or
+  `event_type` takes the place of what the match has under that name.
+- `b.x` reads the field `x` of the last event the step `b` took, and has no
+  value when that event has no `x`. A step that took no event has a
+  `count(b)` and a `b.LEN` of 0. After the last step, a `.where()` with
+  `b.LEN` filters the match, as one with `count(b)` does.
+- `process.name`, on an event of type `process` that has no field `name`,
+  reads the entry `name` of the object `process` it carries.
+- A parameter of a function or of a lambda comes before a step of its name:
+  in `collect(b).map(b => b.x)`, `b.x` is of each event of the list.
+- `event_type` is read wherever `timestamp` is: in a condition, a step's
+  included, as the key of a `.partition_by()`, in what an aggregate reads,
+  in the topic of a `.to()`, of an event that a step took, and of the source
+  of a join, `Order.event_type`. Both are keys. The type of a match, of an
+  aggregate's result and of a join's is the name of their stream, in that
+  stream too: `.print()` and `.log()` write it. A field named `event_type`
+  comes before the type.
+- The braces of an `.alert()` read what an expression reads of the event by
+  that name: `{timestamp}`, `{event_type}`, `{a.x}`. The `data:` of a
+  `.log()` is any expression, and `.print()` and `data:` call the program's
+  functions.
+- The alias of a source, `s` in `Reading as s`, names its event in the body
+  of a function that the stream calls, too: `s.x`, and of a match `s.b.x`.
+- `varpulis check` says nothing of `event_type` nor of `timestamp` on an
+  event declared without them (W034, W035), nor of the names that a match
+  has, `match_count` or `a_x`, in a `.where()` after the pattern (W035). A
+  name such as `_count_b` is refused (E055), with `count(b)` to write.
+- Refused at load too (E055): `count(b)`, `first(b)` and `last(b)` as an
+  aggregate of a window, which goes over the matches: `sum(count(b))` is the
+  number of events. And in the matcher of a `.pattern()`, `timestamp` or
+  `event_type` alone: write `events[0].timestamp`.
+- `meta.timestamp == first.meta.timestamp`, in the condition of a trend, is
+  a key of its group, as any path into a field is.
+- A run restored from an earlier snapshot gives its match all of this. The
+  matches that such a snapshot holds, in a window or in a run, stay as the
+  version that wrote it made them: they have its fields, `b_x` among them,
+  and neither the events of their steps, or of a join's sources, nor their
+  key. `b.x` and `count(b)` have no value on them, counted as any other, and
+  one that a window takes by the pattern's key counts in
+  `filters_without_value`. In a window of their own stream, their
+  `event_type` is `SequenceMatch`.
+- A user of the crates builds an `Event` with `Event::new` or the
+  constructors beside it, `Event::from_fields_with_timestamp` for the three
+  fields of a literal: the events a match is made of are beside them.
+
 ### Changed (breaking): a field declared `float` holds a float
 
 An integer that comes where a program declares a `float` is a float from there
@@ -1331,30 +1408,24 @@ depth error (below), and the engine is left as it was.
   `JoinBuffer::restore` drops an event filed under such a key when its own
   field gives no key either, and counts it in `events_without_key`, which
   an engine adds to `filters_without_value`.
-- The maps a pattern's match builds of the events it took, which
-  `first(a)`, `last(a)`, `a[i]` and `collect(a.f)` read, nest at most 64
-  levels: a field nests at most 63 levels in the map of `first(a)` or
-  `last(a)`, and 62 in a map of `a[i]`, which `collect(a.f)` reads too. A
-  deeper field is left out of the map: reading it there has no value, and
-  `collect(a.f)` leaves it out of its list; `a.f` reads it on the match. A
-  field left out counts in `values_left_out`, once for each event the
-  match took when a map the match builds of that event leaves it out,
-  whether an event or time completed the match. For a field 63 levels
-  deep, `a[i].f` has no value and `collect(a.f)` leaves the field out of
-  its list.
-- A snapshot's checkpoint nests at most 203 levels in JSON: 10 levels of
-  structs, from the checkpoint down to the fields of an event an open run
-  holds, 3 for each of 64 nested maps, and 1 for the value at the bottom.
-  It is 205 in a store's `Checkpoint`. A checkpoint nested deeper is
-  refused with `a document nested deeper than 203 levels`. The reader
-  first reads a document under serde_json's own limit of 128 levels. A
-  document this read refuses is checked in one pass that skips strings,
-  and, within the bound, read again with no limit of serde_json's own,
-  which gives the value or the error. With `binary-codec`, the MessagePack
-  reader has the same bound, 138 levels (140 in a `Checkpoint`), a map
-  taking 2 levels there and the value at the bottom none; a checkpoint
-  nested deeper holds a value nested past 64 levels, and is refused with
-  `a list or a map nested deeper than 64 levels`.
+- An event that a step took, given as a value, nests at most 64 levels: a
+  field nests at most 63 in the map of `first(a)`, `last(a)` or `a[i]` and
+  in the list of `collect(a.f)`, and 62 in a map of `collect(a)`. A deeper
+  field is left out there, and counts in `values_left_out` each time a map
+  or a list leaves it out; `a.f`, `first(a).f` and `a[i].f` read it on the
+  event itself.
+- A snapshot's checkpoint nests at most 205 levels in JSON: 12 levels of
+  structs, from the checkpoint down to the fields of an event that a match
+  an open run holds is made of, 3 for each of 64 nested maps, and 1 for the
+  value at the bottom. A checkpoint nested deeper is refused with `a
+  document nested deeper than 205 levels`. The reader first reads a document
+  under serde_json's own limit of 128 levels. A document this read refuses
+  is checked in one pass that skips strings, and, within the bound, read
+  again with no limit of serde_json's own, which gives the value or the
+  error. With `binary-codec`, the MessagePack reader has the same bound, 140
+  levels, a map taking 2 levels there and the value at the bottom none; a
+  checkpoint nested deeper holds a value nested past 64 levels, and is
+  refused with `a list or a map nested deeper than 64 levels`.
 - A restore refused for any of these leaves the engine as it was.
 - An event's fields, and the events an open run holds under its aliases,
   are written and read back in their order. The JSON is an object, so a
