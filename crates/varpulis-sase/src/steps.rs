@@ -6,12 +6,12 @@
 //! its host does ([`crate::SaseEngine::follow_step_clocks`]).
 //!
 //! They are asked where the answer counts, once for all the runs an event
-//! asks for: where the pattern's own clock ends runs, those that are over end
-//! and the others are kept ([`super::kept`]); an event behind that clock
-//! finds the kept runs that are not over; and the kept runs are sorted out
-//! now and then, and when a new run needs room. A run that an event opens or
-//! moves on past its end is judged where the pattern's clock next ends runs:
-//! it is there until then for what else comes with that event.
+//! asks for: every few events, for the runs that are over to end; where an
+//! event behind the pattern's own clock meets one that clock has passed; and
+//! when a new run needs room. In a pattern that time completes, the runs are
+//! judged where the pattern's clock ends them: one that an event opens or
+//! moves on past its end is there until then for what else comes with that
+//! event.
 //!
 //! The clock of a type grows, but for once: a type that streams make, or
 //! that the host's own clock moved while it was quiet, goes by its own
@@ -20,6 +20,7 @@
 
 use std::cell::OnceCell;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
@@ -119,12 +120,9 @@ struct Next {
 /// What the runs of a pattern wait for, read once from its states.
 #[derive(Debug)]
 pub(crate) struct Steps {
-    /// The types of the events that can do something to an open run: those
-    /// the steps after the first take, which the runs wait for, then the
-    /// others (of an absence, of a closure that starts the pattern).
-    reads: Box<[Arc<str>]>,
-    /// How many of them, from the first, the runs wait for.
-    waited: usize,
+    /// The types of the events the runs wait for: those the steps after the
+    /// first take.
+    types: Box<[Arc<str>]>,
     /// By state, the steps a run there can take next. Empty where time
     /// completes the run (a wait), and where no run stays.
     next: Box<[Box<[Next]>]>,
@@ -134,6 +132,9 @@ pub(crate) struct Steps {
     /// deadlines ([`crate::SaseEngine::completes_on_time`]): one with an
     /// absence in the middle too, where time completes nothing.
     pub(crate) on_time: bool,
+    /// How long past its end a run of use stays where it is, at the least
+    /// ([`crate::SaseEngine::follow_step_clocks`]): an eighth of the `within`.
+    pub(crate) stays: Duration,
 }
 
 /// Whether time completes a run at `state`: an absence that ends the
@@ -171,38 +172,24 @@ impl Steps {
         if next.iter().all(|steps| steps.is_empty()) {
             return None;
         }
-        let waited = types.len();
-        for state in &nfa.states {
-            let forbidden = state.negation_info.as_ref();
-            let forbidden = forbidden.map(|absence| absence.forbidden_type.as_str());
-            let again = state.event_type.as_deref().filter(|_| state.self_loop);
-            for ty in forbidden.into_iter().chain(again) {
-                position(&mut types, ty);
-            }
-        }
         let mut order = Vec::new();
         let mut seen = vec![false; next.len()];
         for state in 0..next.len() {
             in_order(&next, state, &mut seen, &mut order);
         }
+        let within = nfa.states.iter().filter_map(|state| state.timeout).max();
         Some(Self {
-            reads: types.into_boxed_slice(),
-            waited,
+            types: types.into_boxed_slice(),
             next,
             order: order.into_boxed_slice(),
             on_time: nfa.has_negation() || (closure_waits && nfa.has_final_kleene()),
+            stays: within.unwrap_or_default() / 8,
         })
     }
 
     /// The types the runs wait for: those the steps after the first take.
     pub(crate) fn types(&self) -> &[Arc<str>] {
-        &self.reads[..self.waited]
-    }
-
-    /// Whether an event of type `ty` can do something to an open run.
-    #[inline]
-    pub(crate) fn reads(&self, ty: &str) -> bool {
-        self.reads.iter().any(|known| **known == *ty)
+        &self.types
     }
 
     /// Whether a run at `state` waits for a step.
@@ -215,13 +202,27 @@ impl Steps {
     /// before its end.
     #[inline]
     pub(crate) fn is_over(&self, run: &Run, clocks: &StepClocks<'_>) -> bool {
-        let Some(of) = clocks.of else {
+        let Some(passed) = self.passed_by(clocks) else {
             return true;
         };
-        let passed = clocks.passed.get_or_init(|| self.passed(of));
         run.event_time_deadline
-            .zip(passed.by_state()[run.current_state])
+            .zip(passed[run.current_state])
             .is_some_and(|(end, passed)| passed > end)
+    }
+
+    /// The time by which every run that waits for a step is over, whichever
+    /// step it is. `None` while there is one that needs a type with no clock.
+    pub(crate) fn all_over_by(&self, clocks: &StepClocks<'_>) -> Option<DateTime<Utc>> {
+        let passed = self.passed_by(clocks)?;
+        let waited = self.order.iter().map(|&state| passed[state]);
+        waited.min().flatten()
+    }
+
+    /// [`Self::passed`] by `clocks`. `None` when no host gives them.
+    fn passed_by<'c>(&self, clocks: &'c StepClocks<'_>) -> Option<&'c [Option<DateTime<Utc>>]> {
+        let of = clocks.of?;
+        let passed = clocks.passed.get_or_init(|| self.passed(of));
+        Some(passed.by_state())
     }
 
     /// Whether `run`, past its end, is still of use: it waits for a step
@@ -337,8 +338,6 @@ fn in_order(next: &[Box<[Next]>], state: usize, seen: &mut [bool], order: &mut V
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use crate::nfa::NfaCompiler;
     use crate::types::SasePattern;
@@ -382,6 +381,26 @@ mod tests {
 
     fn not(ty: &str) -> SasePattern {
         SasePattern::Not(Box::new(step(ty)))
+    }
+
+    /// All the runs are over by the time that ends the last of them, by none
+    /// while the clock of one is not there, and by none without a host.
+    #[test]
+    fn all_are_over_once_the_last_of_them_is() {
+        let steps = Steps::new(&within(vec![step("A"), step("B"), step("C")]), false).unwrap();
+        let by = |clocks: &[(&str, i64)]| {
+            let of = |ty: usize| {
+                let of = clocks.iter().find(|(name, _)| *name == &*steps.types()[ty]);
+                of.map(|(_, secs)| DateTime::from_timestamp(*secs, 0).unwrap())
+            };
+            let by = steps.all_over_by(&StepClocks::new(&of));
+            by.map(|by| by.timestamp())
+        };
+        assert_eq!(by(&[("B", 7), ("C", 5)]), Some(5));
+        assert_eq!(by(&[("B", 3), ("C", 5)]), Some(5));
+        assert_eq!(by(&[("B", 7)]), None);
+        assert_eq!(steps.all_over_by(&StepClocks::own()), None);
+        assert_eq!(steps.stays, Duration::from_millis(1_250));
     }
 
     /// Every step left is needed: the first clock past the end is enough.
@@ -463,27 +482,5 @@ mod tests {
         let nfa = within(vec![step("A"), not("B"), step("C")]);
         let over = over_by(&nfa, false, &[("B", 9), ("C", 5)]);
         assert!(over.iter().all(|by| *by == Some(5)), "{over:?}");
-    }
-
-    /// The events an open run reads: those its steps wait for, asked of the
-    /// host, then those of an absence and of a closure that starts the
-    /// pattern. One that only starts a run is none of them.
-    #[test]
-    fn an_open_run_reads_what_its_steps_closures_and_absences_take() {
-        let read = |nfa: &Nfa| {
-            let steps = Steps::new(nfa, false).unwrap();
-            let reads: Vec<String> = steps.reads.iter().map(ToString::to_string).collect();
-            assert!(reads.iter().all(|ty| steps.reads(ty)));
-            (reads.join(" "), steps.types().len())
-        };
-        let nfa = within(vec![step("A"), not("N"), step("B")]);
-        assert_eq!(read(&nfa), ("B N".into(), 1));
-        let nfa = within(vec![all("A"), step("B"), not("N")]);
-        assert_eq!(read(&nfa), ("B A N".into(), 1));
-        let nfa = within(vec![step("A"), all("B"), step("A")]);
-        assert_eq!(read(&nfa), ("B A".into(), 2));
-        assert!(!Steps::new(&within(vec![step("A"), step("B")]), false)
-            .unwrap()
-            .reads("A"));
     }
 }
