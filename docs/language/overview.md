@@ -11,7 +11,7 @@
 
 ## Quick Example
 
-```varpulis
+```vpl
 # Simple stream definition
 stream Trades = TradeEvent
 
@@ -25,12 +25,14 @@ stream HighValueTrades = Trades
     )
     .emit(total: total, count: count)
 
-# SASE+ pattern detection
-stream FraudAlert = Trades
-    .where(amount > 10000)
+# A sequence: two large trades of one account within 5 minutes
+stream FraudAlert = TradeEvent where price > 10000 as first
+    -> TradeEvent where price > 10000 and account == first.account as second
+    .within(5m)
     .emit(
         alert_type: "fraud",
-        severity: "high"
+        severity: "high",
+        account: first.account
     )
 ```
 

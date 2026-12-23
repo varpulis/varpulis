@@ -1,0 +1,44 @@
+# docs/examples/hvac-building.md, read on 23/12; expected results from the docs only.
+# The programs of the page read the streams of `examples/hvac_demo.vpl`: the
+# fixtures give the events of these streams.
+page: docs/examples/hvac-building.md
+
+example: stream CompressorDegradation = HVACMetrics
+says: Compressor Degradation Pattern: "A compressor that runs at a high
+  pressure and draws more power shows wear": above 14 bar and 3 kW.
+events:
+@0s HVACMetrics { unit_id: "ahu_01", zone: "server_room", avg_pressure: 15.0, avg_power: 3.5 }
+@1s HVACMetrics { unit_id: "ahu_02", zone: "office", avg_pressure: 15.0, avg_power: 3.0 }
+@2s HVACMetrics { unit_id: "ahu_03", zone: "office", avg_pressure: 14.0, avg_power: 3.5 }
+expect:
+CompressorDegradation { alert_type: "COMPRESSOR_DEGRADATION", severity: "warning", unit_id: "ahu_01", zone: "server_room", recommendation: "Schedule preventive maintenance" }
+losses: none
+
+example: stream HVACHealthScore = HVACMetrics
+says: Health Score Calculation: "100 less a penalty for each metric out of its
+  range": 10 for the power, 15 for the pressure, 20 for the temperature, 10
+  for the age.
+events:
+@0s HVACMetrics { unit_id: "good", avg_power: 3.0, avg_pressure: 3.0, avg_refrigerant_temp: 40.0, runtime_hours: 100 }
+@1s HVACMetrics { unit_id: "old", avg_power: 3.0, avg_pressure: 5.0, avg_refrigerant_temp: 40.0, runtime_hours: 6000 }
+@2s HVACMetrics { unit_id: "bad", avg_power: 6.0, avg_pressure: 1.0, avg_refrigerant_temp: 60.0, runtime_hours: 6000 }
+expect:
+HVACHealthScore { unit_id: "good", health_score: 100 }
+HVACHealthScore { unit_id: "old", health_score: 75 }
+HVACHealthScore { unit_id: "bad", health_score: 45 }
+losses: none
+
+example: stream ComfortIndex = join(ZoneTemperatures, ZoneHumidity)
+says: Comfort Score: "A zone at 22 degrees and 50 % of humidity scores 100. Its
+  temperature and its humidity match when their five minutes end at most a
+  minute apart". The office's come 30 seconds apart, the lobby's 2 minutes.
+events:
+@0s ZoneTemperatures { zone: "office", avg_temp: 22.0 }
+@10s ZoneTemperatures { zone: "lobby", avg_temp: 22.0 }
+@30s ZoneHumidity { zone: "office", avg_humidity: 50.0 }
+@130s ZoneHumidity { zone: "lobby", avg_humidity: 50.0 }
+@140s ZoneTemperatures { zone: "lobby", avg_temp: 24.0 }
+expect:
+ComfortIndex { zone: "office", temperature: 22.0, humidity: 50.0, comfort_score: 100.0 }
+ComfortIndex { zone: "lobby", temperature: 24.0, humidity: 50.0, comfort_score: 90.0 }
+losses: none

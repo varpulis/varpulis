@@ -13,7 +13,6 @@ stream Heartbeats = DeviceHeartbeat
     .from(NatsBus, topic: "varpulis/+/device/telemetry/#")
 
 # ─── Track last heartbeat per device ─────────────────────────
-# If no heartbeat within 2x the expected interval, raise alarm.
 
 stream HeartbeatWindow = Heartbeats
     .partition_by(device_id)
@@ -31,18 +30,25 @@ stream HeartbeatWindow = Heartbeats
     )
 
 # ─── Detect missing heartbeats ───────────────────────────────
+# A heartbeat that no other of its device follows within 10 minutes. A window
+# would not tell: it gives a result only when it holds an event.
 
-stream MissingHeartbeats = HeartbeatWindow
-    .where(heartbeat_count == 0)
+pattern HeartbeatLost =
+    Heartbeats as beat
+    -> NOT Heartbeats where device_id == beat.device_id
+    within 10m
+    partition by device_id
+
+stream MissingHeartbeats = HeartbeatLost
     .emit(
-        tenant_id: tenant_id,
-        device_id: device_id,
+        tenant_id: beat.tenant_id,
+        device_id: beat.device_id,
         type: "device_offline",
-        text: "No heartbeat received in monitoring window",
+        text: "No heartbeat for 10 minutes",
         severity: "major",
-        source_id: device_id,
+        source_id: beat.device_id,
         active: true,
-        protocol: protocol,
+        protocol: beat.protocol,
         connector_id: ""
     )
 

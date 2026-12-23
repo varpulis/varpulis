@@ -15,16 +15,18 @@ This grammar uses simplified EBNF notation:
 ### Keywords
 
 ```
-STREAM EVENT TYPE LET VAR CONST FN CONFIG CONTEXT
-IF THEN ELSE ELIF MATCH FOR WHILE BREAK CONTINUE RETURN
-FROM WHERE SELECT JOIN MERGE WINDOW AGGREGATE PARTITION_BY ORDER_BY LIMIT DISTINCT EMIT TO
-PATTERN
+STREAM EVENT TYPE CONNECTOR LET VAR CONST FN CONFIG CONTEXT
+IF THEN ELSE ELIF FOR WHILE BREAK CONTINUE RETURN
+JOIN LEFT_JOIN RIGHT_JOIN FULL_JOIN MERGE SEQUENCE TIMER
+FROM WHERE SELECT WINDOW AGGREGATE HAVING PARTITION_BY EMIT TO
+PATTERN ALL WITHIN PARTITION BY
 TRUE FALSE NULL
 AND OR NOT IN IS
-TRY CATCH FINALLY RAISE
-AS EXTENDS IMPORT EXPORT
+AS EXTENDS IMPORT
 INT FLOAT BOOL STR TIMESTAMP DURATION
 ```
+
+They are written in lower case, but for the `NOT` of a step.
 
 ### Operators
 
@@ -32,8 +34,8 @@ INT FLOAT BOOL STR TIMESTAMP DURATION
 + - * / % **
 == != < <= > >=
 & | ^ ~ << >>
-= += -= *= /= %=
-. ?. ?? =>  ->
+= :=
+. ?. =>  ->
 .. ..=
 ```
 
@@ -55,9 +57,10 @@ QUOTED_NAME : '`' [^`\n]+ '`'                  # a field's name, any text
 ### Program
 
 ```ebnf
-program         ::= statement*
+program         ::= declaration*
 
-statement       ::= context_decl
+declaration     ::= context_decl
+                  | connector_decl
                   | stream_decl
                   | event_decl
                   | type_decl
@@ -66,19 +69,28 @@ statement       ::= context_decl
                   | pattern_decl
                   | config_block
                   | import_stmt
+                  | assign_stmt
 ```
+
+A [declaration loop](syntax.md#declaration-loops) stands for the declarations
+its body makes, one copy for each value.
 
 ### Declarations
 
 ```ebnf
-context_decl    ::= 'context' IDENTIFIER context_params?
+context_decl    ::= 'context' IDENTIFIER context_params?   (* refused at load (E101) *)
 
 context_params  ::= '(' context_param (',' context_param)* ')'
 
 context_param   ::= 'cores' ':' '[' INTEGER (',' INTEGER)* ']'
 
+connector_decl  ::= 'connector' IDENTIFIER '=' IDENTIFIER '(' connector_params? ')'
+
+connector_params ::= connector_param (',' connector_param)*
+
+connector_param ::= IDENTIFIER ':' config_value
+
 stream_decl     ::= 'stream' IDENTIFIER (':' type)? '=' stream_expr
-                  | 'stream' IDENTIFIER 'from' IDENTIFIER
 
 event_decl      ::= 'event' IDENTIFIER ('extends' IDENTIFIER)? ':' NEWLINE INDENT field_decl+ DEDENT
 
@@ -93,13 +105,17 @@ field_decl      ::= IDENTIFIER ':' type NEWLINE
 
 param_list      ::= param (',' param)*
 param           ::= IDENTIFIER ':' type
+
+import_stmt     ::= 'import' STRING ('as' IDENTIFIER)?     (* refused at load (E100) *)
+                  | 'import' 'fn' IDENTIFIER '(' param_list? ')' ('->' type)? 'from' STRING
+                                               (* in a build with the `wasm-udf` feature *)
 ```
 
 ### Pattern Declarations
 
 ```ebnf
 pattern_decl    ::= 'pattern' IDENTIFIER '=' pattern_expr
-                    ('within' DURATION)? ('partition' 'by' IDENTIFIER)?
+                    ('within' expr)? ('partition' 'by' IDENTIFIER)?
 
 pattern_expr    ::= pattern_or ('->' pattern_or)*          (* followed by: loosest *)
 pattern_or      ::= pattern_and ('or' pattern_and)*        (* either *)
@@ -146,40 +162,75 @@ stream_type     ::= 'Stream' '<' type '>'
 ```ebnf
 stream_expr     ::= stream_source stream_op*
 
-stream_source   ::= IDENTIFIER
-                  | 'merge' '(' stream_list ')'
+stream_source   ::= IDENTIFIER ('where' step_expr)? ('as' IDENTIFIER)?
+                  | 'all' IDENTIFIER ('as' IDENTIFIER)?
+                  | IDENTIFIER '.from' '(' IDENTIFIER (',' connector_params)? ')'
+                  | 'merge' '(' merge_branch (',' merge_branch)* ')'
                   | 'join' '(' join_clause (',' join_clause)* ')'
+                  | 'left_join' '(' join_clause (',' join_clause)* ')'
+                  | 'right_join' '(' join_clause (',' join_clause)* ')'
+                  | 'full_join' '(' join_clause (',' join_clause)* ')'
+                  | 'sequence' '(' sequence_step (',' sequence_step)* ')'
+                  | 'timer' '(' expr (',' named_arg)? ')'
 
-stream_list     ::= stream_decl (',' stream_decl)*
+merge_branch    ::= IDENTIFIER                 (* an event type or a stream *)
+                  | 'stream' IDENTIFIER '=' IDENTIFIER ('.where' '(' expr ')')?
 
 join_clause     ::= IDENTIFIER                 (* an event type or a stream *)
                   | 'stream' IDENTIFIER '=' IDENTIFIER ('.on' '(' expr ')')?
                                                (* parsed, and refused at load (E016) *)
 
-stream_op       ::= '.context' '(' IDENTIFIER ')'
+sequence_step   ::= IDENTIFIER ':' IDENTIFIER ('where' or_expr)?
+
+stream_op       ::= '->' 'all'? IDENTIFIER monotonic_op?
+                    ('where' step_expr)? ('as' IDENTIFIER)?
                   | '.where' '(' expr ')'
                   | '.select' '(' select_list ')'
                   | '.window' '(' window_args ')'
                   | '.aggregate' '(' agg_list ')'
+                  | '.having' '(' expr ')'
                   | '.partition_by' '(' expr ')'
+                  | '.on' '(' expr ')'
+                  | '.within' '(' expr ')'
+                  | '.not' '(' IDENTIFIER ('where' expr)? ')'
+                  | '.strict' '(' ')' | '.stnm' '(' ')' | '.stam' '(' ')'
+                  | '.each' '(' ')' | '.longest' '(' ')' | '.subsets' '(' ')'
+                  | '.watermark' '(' named_args ')'
+                  | '.allowed_lateness' '(' expr ')'
+                  | '.pattern' '(' IDENTIFIER ':' lambda ')'
+                  | '.process' '(' expr ')'
+                  | '.print' '(' expr_list? ')'
+                  | '.log' '(' named_args? ')'
+                  | '.alert' '(' named_args ')'
+                  | '.emit' ('as' IDENTIFIER)? '(' emit_args? ')'
+                  | '.to' '(' IDENTIFIER (',' connector_params)? ')'
+                  | refused_op
+
+refused_op      ::= '.context' '(' IDENTIFIER ')'          (* parsed, and refused at load *)
+                  | enrich_op
                   | '.order_by' '(' order_list ')'
                   | '.limit' '(' expr ')'
                   | '.distinct' '(' expr? ')'
-                  | '.map' '(' lambda ')'
-                  | '.filter' '(' lambda ')'
-                  | '.tap' '(' tap_args ')'   (* parsed, refused by the engine: counters belong to the host *)
-                  | '.emit' '(' emit_args? ')'
-                  | '.to' '(' connector_target ')'
-                  | '.pattern' '(' pattern_def ')'
-                  | '.concurrent' '(' concurrent_args ')'
-                  | '.process' '(' lambda ')'
-                  | '.on_error' '(' lambda ')'
+                  | '.map' '(' expr ')'
+                  | '.filter' '(' expr ')'
+                  | '.first' '(' ')'
+                  | '.all' '(' ')'
+                  | '.any' '(' INTEGER? ')'
                   | '.collect' '(' ')'
-                  | '.forecast' '(' arg_list? ')'   (* parsed, refused by the engine until it is rewritten *)
+                  | '.fork' '(' IDENTIFIER ':' stream_op+ (',' IDENTIFIER ':' stream_op+)* ')'
+                  | '.concurrent' '(' named_args ')'
+                  | '.on_error' '(' expr ')'
+                  | '.tap' '(' named_args ')'
+                  | '.score' '(' named_args ')'
+                  | '.trend_aggregate' '(' named_args ')'
+                  | '.forecast' '(' arg_list? ')'
 
-window_args     ::= expr (',' named_arg)*
-concurrent_args ::= named_arg (',' named_arg)*
-tap_args        ::= named_arg (',' named_arg)*
+window_args     ::= expr (',' 'sliding' ':' expr)?
+                  | 'session' ':' expr
+                  | expr ',' 'lag' ':' expr    (* of a join *)
+
+named_args      ::= named_arg (',' named_arg)*
+
 emit_args       ::= emit_field (',' emit_field)*
 emit_field      ::= (IDENTIFIER | QUOTED_NAME) ':' expr
 
@@ -188,26 +239,34 @@ select_item     ::= IDENTIFIER
                   | IDENTIFIER ':' expr
 
 agg_list        ::= agg_item (',' agg_item)*
-agg_item        ::= IDENTIFIER ':' agg_call
-                  | agg_call
-
-agg_call        ::= IDENTIFIER '(' expr? ')'
+agg_item        ::= IDENTIFIER ':' expr
 
 order_list      ::= order_item (',' order_item)*
 order_item      ::= expr ('asc' | 'desc')?
 ```
 
+[Keywords](keywords.md#stream-operators-refused-by-the-shipped-engine) says why
+each `refused_op` is, and with which code.
+
+A `step_expr` is an `or_expr` of names, literals, calls, indexes, the
+arithmetic operators but `**`, and the comparisons. Any other expression, as
+the list in `(k in ["a", "b"])`, stands between parentheses there. It ends
+where a stream operator starts, on its line or on the next (see
+[Method Calls](types.md#method-calls)). The `where` of a `pattern`'s step takes
+any `expr`.
+
 ### Expressions
 
 ```ebnf
-expr            ::= or_expr
+expr            ::= lambda | range
+
+range           ::= or_expr (('..' | '..=') or_expr)?
 
 or_expr         ::= and_expr ('or' and_expr)*
 
 and_expr        ::= not_expr ('and' not_expr)*
 
-not_expr        ::= 'not' not_expr
-                  | comparison
+not_expr        ::= 'not'? comparison
 
 comparison      ::= bitwise_or (comp_op bitwise_or)?
 
@@ -234,7 +293,7 @@ power           ::= postfix ('**' unary)?
 postfix         ::= primary (postfix_op)*
 
 postfix_op      ::= '.' (IDENTIFIER | QUOTED_NAME)
-                  | '?.' IDENTIFIER
+                  | '?.' (IDENTIFIER | QUOTED_NAME)
                   | '[' expr ']'
                   | '[' additive? ':' additive? ']'
                   | '(' arg_list? ')'
@@ -245,15 +304,13 @@ primary         ::= literal
                   | '(' expr ')'
                   | '[' expr_list? ']'
                   | '{' map_entries? '}'       (* right after '=>', see lambda_body *)
-                  | lambda
                   | if_expr
-                  | match_expr
 
 literal         ::= INTEGER | FLOAT | STRING | DURATION | TIMESTAMP
                   | 'true' | 'false' | 'null'
 
 lambda          ::= IDENTIFIER '=>' lambda_body
-                  | '(' param_list? ')' '=>' lambda_body
+                  | '(' (IDENTIFIER (',' IDENTIFIER)*)? ')' '=>' lambda_body
 
 lambda_body     ::= '{' (('let' | 'var') IDENTIFIER (':' type)? '=' expr)* expr '}'
                   | expr
@@ -262,12 +319,6 @@ lambda_body     ::= '{' (('let' | 'var') IDENTIFIER (':' type)? '=' expr)* expr 
                                                   an empty map is written '({})' *)
 
 if_expr         ::= 'if' expr 'then' expr 'else' expr
-
-match_expr      ::= 'match' expr ':' NEWLINE INDENT match_arm+ DEDENT
-
-match_arm       ::= pattern '=>' expr NEWLINE
-
-pattern         ::= literal | IDENTIFIER | '_'
 
 arg_list        ::= arg (',' arg)*
 arg             ::= expr | named_arg
@@ -289,14 +340,19 @@ block, which its indentation tells: see [Blocks](syntax.md#blocks).
 block           ::= NEWLINE INDENT statement+ DEDENT
 
 statement       ::= var_decl
+                  | assign_stmt
+                  | emit_stmt
                   | if_stmt
-                  | match_stmt
                   | for_stmt
                   | while_stmt
                   | return_stmt
                   | break_stmt
                   | continue_stmt
                   | expr_stmt
+
+assign_stmt     ::= IDENTIFIER ':=' expr
+
+emit_stmt       ::= 'emit' IDENTIFIER '(' (named_arg (',' named_arg)*)? ')'
 
 if_stmt         ::= 'if' expr ':' block ('elif' expr ':' block)* ('else' ':' block)?
 
@@ -317,17 +373,17 @@ expr_stmt       ::= expr
 
 ```ebnf
 config_block    ::= 'config' ':' NEWLINE INDENT config_item+ DEDENT
+                  | 'config' IDENTIFIER '{' config_item* '}'
 
-config_item     ::= IDENTIFIER ':' config_value NEWLINE
-                  | IDENTIFIER ':' NEWLINE INDENT config_item+ DEDENT
+config_item     ::= IDENTIFIER ':' config_value ','?
 
-config_value    ::= literal | IDENTIFIER | '[' config_list ']' | '{' config_map '}'
+config_value    ::= INTEGER | FLOAT | DURATION | STRING | 'true' | 'false' | IDENTIFIER
+                  | config_text ('+' config_text)+
+                  | '[' config_list? ']'
+
+config_text     ::= STRING | IDENTIFIER
 
 config_list     ::= config_value (',' config_value)*
-
-config_map      ::= config_entry (',' config_entry)*
-
-config_entry    ::= (STRING | IDENTIFIER) ':' config_value
 ```
 
 ### Enrichment Parameters
@@ -337,10 +393,10 @@ enrich_op       ::= '.enrich(' IDENTIFIER ',' enrich_params ')'
 
 enrich_params   ::= enrich_param (',' enrich_param)*
 
-enrich_param    ::= 'key' ':' expression
+enrich_param    ::= 'key' ':' expr
                   | 'fields' ':' '[' IDENTIFIER (',' IDENTIFIER)* ']'
-                  | 'cache_ttl' ':' duration
-                  | 'timeout' ':' duration
+                  | 'cache_ttl' ':' expr
+                  | 'timeout' ':' expr
                   | 'fallback' ':' literal
 ```
 

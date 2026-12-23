@@ -57,9 +57,9 @@ last a `return`, which returned on every call.
 | `window` | Time window |
 | `aggregate` | Aggregation |
 | `partition_by` | Partitioning |
-| `order_by` | Sorting |
-| `limit` | Limitation |
-| `distinct` | Deduplication |
+| `order_by` | Sorting. Refused at load: not implemented (E090) |
+| `limit` | Limitation. Refused at load: not implemented (E090) |
+| `distinct` | Deduplication. Refused at load: not implemented (E090) |
 | `emit` | Emit output events |
 | `forecast` | Pattern forecasting. Refused at load until it is rewritten (E090): a stream on the first steps of the pattern warns before its last one |
 
@@ -90,6 +90,8 @@ last a `return`, which returned on every call.
 | `and` | Logical AND, in an expression; in a `pattern`, both events in any order |
 | `or` | Logical OR, in an expression; in a `pattern`, either event |
 | `not` | Logical NOT, in an expression |
+| `in` | Membership |
+| `is` | Null test: `x is null`, `x is not null`. Anything but `null` on its right is refused (E063) |
 
 `and` and `or` combine conditions inside a `.where()`. In a `pattern`
 declaration they also combine events: `A and B` matches both, in any order,
@@ -98,14 +100,12 @@ within the pattern's `within`; `A or B` matches either. They bind tighter than
 `X -> (A or (B and C))`. A sequence is written with `->`, an absence with
 `-> NOT B` (uppercase, a step of its own). See
 [SASE+ patterns](../guides/sase-patterns.md#both-in-any-order-and).
-| `in` | Membership |
-| `is` | Null test: `x is null`, `x is not null`. Anything but `null` on its right is refused (E063) |
 
 ## Other
 
 | Keyword | Description |
 |---------|-------------|
-| `as` | Alias/cast |
+| `as` | Names what a step or a source reads, `Login as l`; gives an output its type, `.emit as Alert(...)` |
 | `extends` | Event inheritance |
 | `import` | Module import. Refused by the shipped engine (E100): imports are not resolved, so a program is one file. `import fn ... from "f.wasm"` loads a WASM function only in builds with the `wasm-udf` feature |
 
@@ -117,6 +117,9 @@ Not keywords, but parsed and then refused at load, for the same reason:
 |----------|------|-----|
 | `.enrich(...)` | E103 | The lookup is not performed. The host enriches the event before feeding it |
 | `.alert(webhook: ...)` | E104 | The webhook is not called. Route the stream with `.to()`; `.alert(message: ...)` without a webhook only logs |
+| `.trend_aggregate(...)` | E090 | Refused until it is rewritten, as `.forecast()` is |
+| `.map()`, `.filter()`, `.first()`, `.all()`, `.any()`, `.collect()`, `.fork()`, `.concurrent()`, `.on_error()` | E090 | Not implemented |
+| `.tap()`, `.score(...)` | none | `.tap()` is not implemented. `.score()` runs in a build of `varpulis-runtime` with the `onnx` feature |
 
 `timer(5s)` as a stream source is run when the host says what drives it.
 A library host compiles with
