@@ -11,6 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, info, warn};
 use varpulis_core::ast::{Expr, StreamOp, StreamSource};
 use varpulis_core::validate::filters::Filters;
+use varpulis_core::validate::match_conditions::{and, settle, Bodies};
 
 use super::types::{
     AlertConfig, EmitConfig, EmitExprConfig, EmitSource, FieldAggregateInfo, LogConfig,
@@ -57,6 +58,8 @@ pub(super) struct Around<'p> {
     pub program: &'p varpulis_core::Program,
     /// Its streams that only filter, which a step reads through.
     pub filters: Filters<'p>,
+    /// What its functions read of the event they are called for.
+    pub bodies: Bodies<'p>,
     /// The names each stream's events give fields under, for a join that
     /// reads it ([`varpulis_core::validate::join::carried_names`]).
     pub carried_names: &'p dyn Fn(&str) -> std::collections::BTreeSet<String>,
@@ -84,16 +87,14 @@ impl Engine {
                 .collect();
         // Every argument read at load evaluated, or the load refused; a
         // `.where()` before the first `->` made the first step's condition.
-        let (source, mut ops) = super::at_load::resolve(name, source, ops)?;
-        // A `.where()` after a named pattern's last step, on that step: the
-        // pattern this stream runs.
-        let completed = match &source {
-            StreamSource::Ident(pattern) => self
-                .patterns
-                .get(pattern)
-                .and_then(|p| super::at_load::completing_pattern(&p.expr, &mut ops)),
-            _ => None,
+        let (mut source, mut ops) = super::at_load::resolve(name, source, ops)?;
+        // Each part of a `.where()` after the pattern, on the step that judges
+        // it: with one, a named pattern is this stream's own.
+        let declared = |name: &str| {
+            let pattern = self.patterns.get(name)?;
+            Some((&pattern.expr, pattern.partition_by.as_ref()))
         };
+        let completed = settle(&around.bodies, &declared, &mut source, &mut ops);
         let (source, ops) = (&source, ops.as_slice());
         // How far behind a join reads its sources' clocks: its
         // `.watermark(out_of_order:)` and its `.allowed_lateness()`, one on
@@ -543,10 +544,8 @@ impl Engine {
         for op in ops {
             match op {
                 StreamOp::Where(condition) if has_arrow && !seen_arrow => {
-                    first_step_condition = Some(super::at_load::and(
-                        first_step_condition.take(),
-                        condition.clone(),
-                    ));
+                    first_step_condition =
+                        Some(and(first_step_condition.take(), condition.clone()));
                     continue;
                 }
                 StreamOp::FollowedBy(clause) => {
@@ -1587,7 +1586,7 @@ impl Engine {
 
             // Compile the named pattern expression to a SASE pattern: the
             // stream's copy when a `.where()` after it completes its last
-            // step (`at_load::completing_pattern`).
+            // step (`match_conditions::settle`).
             let expr = completed.unwrap_or(&named_pattern.expr);
             if let Some(pattern) = compiler::compile_named_pattern(expr, within_duration, names) {
                 let mut engine = time_semantics.apply(SaseEngine::new(pattern));

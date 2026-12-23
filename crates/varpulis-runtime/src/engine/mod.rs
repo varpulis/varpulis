@@ -726,6 +726,7 @@ impl Engine {
         let around = compilation::Around {
             program,
             filters: varpulis_core::validate::filters::Filters::of(program, &self.floats),
+            bodies: varpulis_core::validate::match_conditions::Bodies::of(program),
             carried_names: &carried_names,
             topics: declared,
             read_whole: sequence_analysis::read_whole(program),

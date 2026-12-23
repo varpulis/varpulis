@@ -653,13 +653,13 @@ fn ends_on_closure<'a>(
 /// Whether the engine compiles an item of a named pattern as a closure: one
 /// that repeats, unless it is negated, which the engine compiles as an
 /// absence.
-fn is_closure(item: &SasePatternItem) -> bool {
+pub(super) fn is_closure(item: &SasePatternItem) -> bool {
     item.kleene.is_some() && !item.event_type.starts_with('!')
 }
 
 /// Whether the engine compiles a `->` step as a closure: `all`, or a trend
 /// operator, which takes each event that keeps the trend.
-fn is_step_closure(clause: &FollowedByClause) -> bool {
+pub(super) fn is_step_closure(clause: &FollowedByClause) -> bool {
     clause.match_all || clause.monotonic.is_some()
 }
 

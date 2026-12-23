@@ -56,29 +56,61 @@ stream BruteForce = LoginFailed as f
     .emit(failures: count(fails) + 1)
 ```
 
-The operators written after the steps act on the match, with one case
-read as the rule means it: a `.where()` after the last step that compares
-that step's event with the steps before it, as `FraudAlert` above does,
-decides which event completes the run, as the step's own `where` would. A
-run closes with the event that completes it, so a filter on the match would
-lose the user's transfer that follows another user's; the condition is
-judged on each transfer instead. `t.timestamp` there is the time the engine
-placed the transfer at, which the match carries too. A `.where()` that
-reads anything else (a bare name, `count(b)`, `b.LEN`, `match_count`, or a part
-of a field, `t.card.country` and `t.tags[0]`), that calls a function of the
-program or a method, that is written with `if` or `?.`, or that follows a
-closure or an operator that acts on the match, filters the match. Where such a
-condition should decide which event completes the run, write it in the step:
-`-> Transfer where same(user_id, l.user_id) as t`.
+A condition after the last step says which event the run takes, as the
+`where` of that step does. A run takes the first event that fits each step, and
+closes with the one that completes it: judged on the match, the condition
+of `FraudAlert` above would lose the user's transfer that follows another user's.
+So a `.where()` there is split at its `and`s, and each part is judged on the
+events of the last step it reads:
 
-The same holds after a named pattern, in the stream that reads it:
-`pattern P = Login as l -> Transfer as t within 5m` read by
+```vpl
+fn is_large(amount: float) -> bool:
+    return amount > 1000
+
+stream Abroad = Login as l -> Purchase as p
+    .within(1h)
+    .where(p.user == l.user and is_large(p.amount))
+    .where(p.card.country != l.country and match_duration_ms > 2000)
+    .emit(user: l.user, amount: p.amount)
+```
+
+Here each purchase is judged on the four parts, and the run waits for the first
+that passes them all. The form of a part does not matter: a comparison, a
+function of the program or a method, what a field holds (`p.card.country`,
+`p.tags[0]`), an `if`, an `or`. One that compares two steps before the last is
+judged on the later of the two. `match_duration_ms` is the time from the
+first event to the one at hand, when the first step takes one event and has a
+name; `p.timestamp` is the time the engine placed the purchase at, as in the
+match.
+
+What no single event answers filters the match, and holds back no other part:
+
+- the events of a step as a whole: `count(b)`, `b.LEN`, `first(b)`, `b[0]`,
+  `sum(b.x)`;
+- what the match alone has: `match_count`, `match_rate`, `timestamp`, the key of
+  `.partition_by()`, and what a function reads of the match in its body
+  (give it `p.amount` as an argument instead);
+- the event of a step in an `and` or an `or`, and of the step that a trend goes
+  from;
+- the event of a closure: `b.x` of the closure that ends the pattern, and, under
+  `.each()` and `.subsets()`, one that a later step is compared with otherwise
+  than field by field (`c.geo.city == b.geo.city`);
+- the event of the first step alone, which loses nothing: each such event starts
+  a run of its own;
+- everything after a `.print()`, `.log()`, `.alert()` or `.to()`, which act on
+  each match.
+
+Where such a part reads an event that the run waited for, the next one could
+have passed it, and gives no match: `check` warns about it (W039), and says what
+to write.
+
+The same holds after a `sequence(...)`, and after a named pattern in the stream
+that reads it: `pattern P = Login as l -> Transfer as t within 5m` read by
 `stream S = P .where(t.user_id == l.user_id)` judges the condition on each
-transfer, for `S` only; another stream that reads `P` is not affected. A
-pattern that ends with an `and` or an `or` has no last step. There the
-`.where()` filters the match, and a run ends with the first events that
-complete the group, so `check` warns about one that reads an event of the
-group (W039): write the condition in that step's `where`, in the pattern.
+transfer, for `S` only; another stream that reads `P` is not affected. A stream
+that reads the matches of another filters them: `check` warns (W039) about a
+condition that would choose an event in the stream above, when nothing else
+reads that stream.
 
 A `.where()`
 written after a step and before the next `->` reads that step's events, and

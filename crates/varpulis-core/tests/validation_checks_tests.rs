@@ -1132,6 +1132,20 @@ fn w003_unbounded_kleene_reports_its_cap() {
             "W003 must name the actual cap: {diags:?}\n{sequence}"
         );
     }
+    // Its hint names what stops at the list, and what counts the whole closure.
+    let vpl =
+        "stream S = A as a -> all B as b -> C as c\n    .within(5m)\n    .emit(n: count(b))\n";
+    let found = validate(vpl, &parse(vpl).unwrap()).diagnostics;
+    let of_the_list = found.iter().find(|d| d.code == Some("W003"));
+    let hint = of_the_list.and_then(|d| d.hint.as_deref()).unwrap();
+    for part in [
+        "`b.x` reads the last event",
+        "`count(b)`, `collect(b.x)` and the aggregates over it stop",
+        "under .longest(), `match_count` counts every event of the match",
+        "`_kleene_truncated`",
+    ] {
+        assert!(hint.contains(part), "{part}: {hint}");
+    }
 }
 
 #[test]

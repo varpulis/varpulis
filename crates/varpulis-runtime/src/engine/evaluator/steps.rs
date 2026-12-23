@@ -13,6 +13,7 @@ use varpulis_core::ast::Arg;
 use varpulis_core::event::TYPE_KEY;
 use varpulis_core::parts::Part;
 use varpulis_core::validate::builtins::OVER_A_STEP;
+use varpulis_core::validate::match_conditions::DURATION_SINCE;
 
 use super::*;
 
@@ -103,6 +104,9 @@ pub(super) fn call(
     ctx: &SequenceContext,
     bindings: &FxHashMap<String, Value>,
 ) -> Option<Option<Value>> {
+    if name == DURATION_SINCE {
+        return Some(since(args, event, ctx));
+    }
     let (Arg::Positional(of) | Arg::Named(_, of), rest) = args.split_first()?;
     if !rest.is_empty() && !matches!(name, "percentile" | "ema") {
         return None;
@@ -153,6 +157,21 @@ pub(super) fn call(
         ),
         _ => Some(over_a_window(name, events, field, rest)),
     }
+}
+
+/// How long after the event that starts the run, whose time is the argument, the
+/// event at hand comes, in milliseconds: the `match_duration_ms` of the match
+/// that it would complete ([`DURATION_SINCE`]).
+fn since(args: &[Arg], event: &Event, ctx: &SequenceContext) -> Option<Value> {
+    let start = match args {
+        [Arg::Positional(Expr::Member { expr, .. })] => match &**expr {
+            Expr::Ident(alias) => ctx.get(alias)?,
+            _ => return None,
+        },
+        _ => event,
+    };
+    let readable = !start.time_unreadable() && !event.time_unreadable();
+    readable.then(|| Value::Int((event.timestamp - start.timestamp).num_milliseconds()))
 }
 
 /// `event` as a value: a map of its fields, its time under `timestamp`, in

@@ -532,7 +532,7 @@ fn a_cut_counts_once_per_event_and_site() {
 
 /// A condition keeps the same events wherever it is written: in a `.where()`,
 /// in the `where` of a source, of a step written with `->`, in a `pattern` or in
-/// a `sequence(...)`, in a `.where()` after the last step, and in that of a
+/// a `sequence(...)`, in a `.where()` after each of these, and in that of a
 /// `.not()`, which drops them.
 #[test]
 fn a_condition_keeps_the_same_events_wherever_it_is_written() {
@@ -608,13 +608,7 @@ fn a_condition_keeps_the_same_events_wherever_it_is_written() {
         }
         written
     };
-    // What a field holds in it, a branch and a function are read on the match,
-    // which filters it.
-    let is_of_the_match = |condition: &str| {
-        let forms = ["s[", "tags[", "tags.", "}.a", "if ", "is_high("];
-        forms.iter().any(|form| condition.contains(form))
-    };
-    let (mut some, mut all, mut after_the_last) = (0, 0, 0);
+    let (mut some, mut all) = (0, 0);
     for condition in conditions {
         let meant = kept(&format!(
             "stream S = B\n    .where({condition})\n    .emit(i: i)\n"
@@ -636,27 +630,31 @@ fn a_condition_keeps_the_same_events_wherever_it_is_written() {
         ] {
             assert_eq!(kept(&written), meant, "{written}");
         }
-        if !is_of_the_match(condition) {
-            // A `B` that the condition does not keep comes first.
-            let mut runs = Vec::new();
-            let is_meant = |i: usize| meant.contains(&(i as i64 * 10));
-            let other = (0..EVENTS.len()).find(|i| !is_meant(*i)).unwrap();
-            for (i, fields) in EVENTS.iter().enumerate() {
-                let i = u32::try_from(i).unwrap() * 10;
-                runs.push(("A", at(i, "\"i\": 0")));
-                runs.push(("B", at(i + 1, &format!(r#""i": -1, {}"#, EVENTS[other]))));
-                runs.push(("B", at(i + 2, &format!(r#""i": {i}, {fields}"#))));
-            }
+        // After the pattern: a `B` that the condition does not keep comes first.
+        let mut runs = Vec::new();
+        let is_meant = |i: usize| meant.contains(&(i as i64 * 10));
+        let other = (0..EVENTS.len()).find(|i| !is_meant(*i)).unwrap();
+        for (i, fields) in EVENTS.iter().enumerate() {
+            let i = u32::try_from(i).unwrap() * 10;
+            runs.push(("A", at(i, "\"i\": 0")));
+            runs.push(("B", at(i + 1, &format!(r#""i": -1, {}"#, EVENTS[other]))));
+            runs.push(("B", at(i + 2, &format!(r#""i": {i}, {fields}"#))));
+            runs.push(("C", at(i + 3, "\"i\": 0")));
+        }
+        for pattern in [
+            "stream S = A as a -> B as b\n    .within(5s)",
+            "stream S = A as a -> B as b -> C as c\n    .within(5s)",
+            "stream S = sequence(a: A, b: B)\n    .within(5s)",
+            "pattern P = A as a -> B as b within 5s\nstream S = P",
+        ] {
             let program = format!(
-                "{head}stream S = A as a -> B as b\n    .within(5s)\n    .where({})\n    \
-                 .emit(i: b.i)\n",
+                "{head}{pattern}\n    .where({})\n    .emit(i: b.i)\n",
                 of_b(condition)
             );
             let given = run(&mut compile(&program), "S", &runs);
             let given: Vec<_> = given.iter().map(|emit| emit["i"].as_i64()).collect();
             let meant: Vec<_> = meant.iter().copied().map(Some).collect();
             assert_eq!(given, meant, "{program}");
-            after_the_last += 1;
         }
         let left = kept(&format!(
             "stream S = A as a -> C as c\n    .not(B where {condition})\n    .within(5s)\n    \
@@ -667,7 +665,7 @@ fn a_condition_keeps_the_same_events_wherever_it_is_written() {
         some += usize::from(!meant.is_empty());
         all += usize::from(meant.len() == EVENTS.len());
     }
-    assert_eq!((some, all, after_the_last), (conditions.len(), 0, 23));
+    assert_eq!((some, all), (conditions.len(), 0));
 }
 
 /// A condition after the last step decides which event completes the run, as

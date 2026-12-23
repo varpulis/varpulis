@@ -1001,10 +1001,10 @@ fn a_where_after_the_last_step_picks_the_event_that_completes_the_run() {
         ("Transfer", 3, r#""user":"u","amount":7000"#),
     ];
     assert_eq!(all(fraud, &events), vec![serde_json::json!({"amt": 7000})]);
-    // A condition on the match itself still filters the match: the run
-    // closes with the first transfer.
+    // A condition on the events of a step as a whole filters the match: the
+    // run closes with the first transfer.
     let on_the_match = "stream S = Login as l -> Transfer as t\n    .within(5m)\n    \
-                        .where(match_duration_ms >= 2000)\n    .emit(amt: t.amount)\n";
+                        .where(first(t).amount < 5000)\n    .emit(amt: t.amount)\n";
     assert_eq!(all(on_the_match, &events), Vec::<serde_json::Value>::new());
 }
 

@@ -17,6 +17,8 @@ pub mod filters;
 mod given;
 pub mod join;
 mod kinds;
+#[doc(hidden)]
+pub mod match_conditions;
 pub mod names;
 mod outputs;
 mod patterns;
@@ -332,6 +334,7 @@ fn validate_inner(
     values::check_program(&mut v, program, &shapes, &emitting);
     outputs::check_program(&mut v, program);
     patterns::check_program(&mut v, program);
+    match_conditions::check_program(&mut v, program, &shapes.filters);
 
     cut_what_is_quoted(&mut v.diagnostics);
     (v.diagnostics, v.symbols)
