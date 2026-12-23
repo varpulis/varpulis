@@ -375,7 +375,7 @@ name of the stream.
 |----------|------|-------------|
 | `stream` | `str` | Name of the stream whose pattern matched |
 | `match_count` | `int` | Total events in the matched sequence |
-| `match_duration_ms` | `int` | Duration from first to last matched event (milliseconds) |
+| `match_duration_ms` | `int` | Duration from the earliest matched event to the latest (milliseconds) |
 | `match_rate` | `float` | Events per second within the match (`match_count / duration_seconds`) |
 
 A step with the alias `match` may take these names: its field `count` is

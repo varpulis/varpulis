@@ -840,6 +840,42 @@ stream Alert = NoAck.emit(id: o.id, n: o.n)
     }
 }
 
+/// An event can free a window with no clock moving. The wait of the first
+/// `A` stands while no `B` has been read, and holds the window below it back,
+/// whose own clock has passed its end; the `C` that ends the wait, behind the
+/// others of its type, lets the window go, and its result comes in that
+/// call.
+#[test]
+fn an_event_that_ends_a_wait_frees_the_window_below_in_its_call() {
+    let src = "
+pattern P = A as a -> NOT B where k == a.k within 1m
+
+stream S = P
+    .not(C where k == a.k)
+    .emit(k: a.k)
+
+stream M = merge(S, D).emit(k: k)
+
+stream W = M
+    .window(20s)
+    .aggregate(n: count())
+    .emit(n: n)
+";
+    let input = [
+        ("A", 0.0, "k:1"),
+        ("D", 50.0, "k:5"),
+        ("A", 80.0, "k:2"),
+        ("C", 80.0, "k:9"),
+        ("D", 80.0, "k:6"),
+        ("C", 55.0, "k:1"),
+        ("D", 81.0, "k:7"),
+    ];
+    assert_eq!(
+        given(src, &input, &["W"]),
+        ["55: W 1 @69.999999999", "end: W 2 @99.999999999"]
+    );
+}
+
 /// A beat with no other within five seconds, ten beats long, with room for
 /// one open wait: each beat past the deadline completes the wait before it
 /// takes its room. A window over the beats, or an absence, changes nothing.

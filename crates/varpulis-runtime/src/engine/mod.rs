@@ -182,16 +182,31 @@ pub struct Engine {
     /// a clock (`made_unclocked`). An input type is in it before it has a
     /// clock, and holds nothing back until then.
     pub(super) lateness_sources: Option<Arc<FxHashMap<String, dispatch::Upstream>>>,
+    /// What the runs of each pattern wait for at a step
+    /// (`dispatch::StepInputs`); `None` once the streams have changed, after a
+    /// restore, and once a type that streams make gets a clock
+    /// (`made_unclocked`).
+    pub(super) step_inputs: Option<dispatch::StepInputs>,
+    /// The latest time of an event of each type that a step takes and that
+    /// streams make with nothing to bound how far back they date it: its
+    /// clock for that step (`dispatch::StepClock`).
+    pub(super) made_type_clocks: FxHashMap<String, DateTime<Utc>>,
+    /// The clock of the last input event's type before that event moved it:
+    /// the first time there is when it had none.
+    pub(super) clock_was: DateTime<Utc>,
+    /// The clocks the pass in progress follows, as they stood before
+    /// (`dispatch::StepTimes`). Empty between two passes.
+    pub(super) moved: dispatch::Moved,
     /// What an event can make due itself, and which passes a batch may leave
     /// out (`dispatch::GateShape`): worked out with `window_close_order`, and
     /// forgotten with it and once a type is first read.
     pub(super) batch_gate_shape: Option<dispatch::GateShape>,
     /// The types that streams make, that a stream reads, and that
-    /// `window_close_order` or `lateness_sources` left out for having no
-    /// clock yet: the first event of one from outside with a usable time
-    /// starts its clock, whether a stream reads that event or every stream
-    /// of the type drops it for coming too late, and both are worked out
-    /// again with it.
+    /// `window_close_order`, `lateness_sources` or `step_inputs` left out for
+    /// having no clock yet: the first event of one from outside with a usable
+    /// time starts its clock, whether a stream reads that event or every
+    /// stream of the type drops it for coming too late, and all three are
+    /// worked out again with it.
     pub(super) made_unclocked: rustc_hash::FxHashSet<String>,
     /// What a stream declared with `.watermark(out_of_order: X)`: its windows
     /// close that much later on the clock.
@@ -255,6 +270,10 @@ impl Engine {
             pass_sources: Vec::new(),
             pass_clocks: Vec::new(),
             lateness_sources: None,
+            step_inputs: None,
+            made_type_clocks: FxHashMap::default(),
+            clock_was: DateTime::<Utc>::MIN_UTC,
+            moved: dispatch::Moved::default(),
             made_unclocked: rustc_hash::FxHashSet::default(),
             window_out_of_order: FxHashMap::default(),
             late_data_configs: FxHashMap::default(),
@@ -1370,6 +1389,11 @@ impl Engine {
                 .iter()
                 .map(|(event_type, at)| (event_type.to_string(), time_range::nanos(*at)))
                 .collect(),
+            made_type_clocks: self
+                .made_type_clocks
+                .iter()
+                .map(|(event_type, at)| (event_type.clone(), time_range::nanos(*at)))
+                .collect(),
         }
     }
 
@@ -1567,6 +1591,14 @@ impl Engine {
                 .insert(Arc::from(event_type.as_str()), at);
         }
         self.latest_event_time = latest_of_any;
+
+        // Of the types this program reads too.
+        self.made_type_clocks = cp
+            .made_type_clocks
+            .iter()
+            .filter(|(event_type, _)| self.router.get_routes(event_type).is_some())
+            .map(|(event_type, ns)| (event_type.clone(), DateTime::from_timestamp_nanos(*ns)))
+            .collect();
 
         info!(
             "Engine restored: {} events processed, {} streams with state (schema v{})",

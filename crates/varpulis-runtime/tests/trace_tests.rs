@@ -243,6 +243,43 @@ stream Quiet = Alone.emit(k: l.k)
     );
 }
 
+/// A run is open while an event it needs can come: until the clock of its
+/// step has passed its deadline, and that of the latest time read has too.
+#[test]
+fn a_run_is_open_until_the_clock_of_its_step_has_passed_its_end() {
+    for by_key in ["", "\n    .partition_by(k)"] {
+        let program = parse_program(&format!(
+            "stream Pair = A as a -> B where v > a.v as b
+    .within(10s){by_key}
+    .emit(k: a.k)
+"
+        ));
+        let (tx, _rx) = mpsc::channel();
+        let mut engine = Engine::new(tx);
+        engine.load(&program).unwrap();
+        engine.set_trace_enabled(true);
+        let mut open = |ty: &str, v: i64, secs: i64| {
+            let at = chrono::DateTime::from_timestamp(1_600_000_000 + secs, 0).unwrap();
+            let event = Event::new(ty).with_field("k", 1).with_field("v", v);
+            engine.process(event.with_timestamp(at)).unwrap();
+            let entries = engine.drain_trace();
+            let open = entries.iter().find_map(|entry| match entry {
+                TraceEntry::PatternState { active_runs, .. } => Some(*active_runs),
+                _ => None,
+            });
+            open.unwrap()
+        };
+        assert_eq!(open("A", 5, 0), 1);
+        // Past the end of the first, whose B can still come.
+        assert_eq!(open("A", 5, 20), 2);
+        assert_eq!(open("B", 0, 10), 2);
+        // No B at 10 s or before comes any more.
+        assert_eq!(open("B", 0, 11), 1);
+        assert_eq!(open("B", 0, 30), 1);
+        assert_eq!(open("B", 0, 31), 0);
+    }
+}
+
 /// A trace says of a stream with a `.to()` in its middle what it says of the
 /// stream without it: whether its results passed each filter, and the event
 /// its `.emit()` made. What the `.to()` takes is no entry, and without an

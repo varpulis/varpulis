@@ -1444,10 +1444,12 @@ fn one_event_at_a_time_a_closure_the_clock_has_passed_takes_no_late_event() {
     }
 }
 
-/// A step whose `within` the latest time read, `A` at 20 s, has passed:
-/// `B` at 5 s does not take it, and nothing matches.
+/// A run waits for the clock of the type it needs: `B` at 5 s finds the run
+/// of `A` at 0 s, whose `within` the latest time read, `A` at 20 s, has
+/// passed. Once `B` has been read past it, at 11 s, a `B` that comes behind
+/// that one finds nothing.
 #[test]
-fn one_event_at_a_time_a_run_the_clock_has_passed_takes_no_late_step() {
+fn one_event_at_a_time_a_run_waits_for_the_clock_of_its_step() {
     let src = format!(
         "{AB}pattern P =
     A as x
@@ -1463,7 +1465,17 @@ stream R = P
         ev("A", "a", "k", 0),
         ev("B", "a", "k", 5),
     ];
-    assert_eq!(calls_one_by_one(&src, &input, &["R"]), calls_giving(4, &[]));
+    assert_eq!(
+        calls_one_by_one(&src, &input, &["R"]),
+        calls_giving(4, &[(2, "R@5000000000 u=\"a\"")])
+    );
+    let input = [
+        ev("A", "a", "k", 0),
+        ev("A", "z", "k", 20),
+        ev("B", "b", "k", 11),
+        ev("B", "a", "k", 5),
+    ];
+    assert_eq!(calls_one_by_one(&src, &input, &["R"]), calls_giving(5, &[]));
 }
 
 /// A window over a window whose events go on, beside an absence of their

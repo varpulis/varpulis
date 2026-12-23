@@ -408,7 +408,9 @@ rest, and counts once in `inputs_cut`. See
 A pattern holds at most 10,000 open runs, for each key with
 `.partition_by()`, unless its host sets another number. Past it, each run
 it does not open counts in `runs_dropped`: the match that run would have
-led to is not found. A `timer()` whose clock jumps over several of its
+led to is not found. A run past its `within` that still waits for a step
+gives its place first, and counts nowhere ([Timeout
+Handling](../guides/sase-patterns.md#timeout-handling)). A `timer()` whose clock jumps over several of its
 deadlines fires once, for the latest, and each of the others counts in
 `timer_periods_skipped`. Two counters stay at 0 under `varpulis simulate`
 and in a host of `Program`: `runs_evicted`, the open runs closed early to
