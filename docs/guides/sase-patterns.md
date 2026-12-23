@@ -711,6 +711,8 @@ stream Delivered = Paid
 - **An alternative can be a sequence or an `and`**, in parentheses:
   `A -> ((B -> C) or D) -> E` takes B then C, or D alone, before E. Without
   the inner parentheses, `A -> (B -> C or D) -> E` is `A -> B -> (C or D) -> E`.
+  `NOT` and `all` are steps of their own, before the `or` or after it, and do
+  not go in an alternative (E035).
 - **Aliases**: only the alternative that matched binds its aliases. Give the
   alternatives the same alias, as `p` above, to read whichever came. A later
   step that reads an alias only some alternatives bind is flagged (W037): after
@@ -725,8 +727,7 @@ stream Delivered = Paid
   one event completes several alternatives at once, the leftmost in the
   source wins. After a closure (`X -> all B -> ((B where v > 5 -> C) or D)`),
   a B with `v: 7` starts the first alternative on the copy, and is in the
-  closure of the run that waits for D. A closure (`all B`) at the start of an alternative commits
-  the run to it.
+  closure of the run that waits for D.
 - **Under `.strict()`** the event that forks the run is the run's next
   event: a later one cannot start another alternative.
   `X -> ((B -> C) or (D -> E))` matches X, B, C and X, D, E, not X, B, D, E.

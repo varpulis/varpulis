@@ -495,14 +495,6 @@ fn reopen_alternatives(runs: &mut [Run], released: &[(u64, usize)]) {
     }
 }
 
-/// Build the match a run produces when a deadline completes it.
-///
-/// Drains `captured` and `stack`, so a run cannot emit twice: the retain that
-/// follows drops it, and if it somehow survived it would carry nothing.
-///
-/// No Kleene bookkeeping, because a negated step takes no Kleene operator —
-/// "not B, repeated" is not a thing the grammar offers or the engine could act
-/// on.
 /// The copies a pass forked, in the order of the runs they were forked
 /// from (`parent`, by `seq`), each numbered afresh in that order.
 ///
@@ -1205,11 +1197,13 @@ fn confirm_absences(
     completes
 }
 
-fn match_from_completed_run(run: &mut Run) -> MatchResult {
+/// The match of a run that the event which opened it completes: that of a
+/// single step (`A or B`), which is no closure.
+fn match_of_one_event(run: Run) -> MatchResult {
     MatchResult {
         completed_at: None,
-        captured: std::mem::take(&mut run.captured),
-        stack: std::mem::take(&mut run.stack),
+        captured: run.captured,
+        stack: run.stack,
         duration: run.started_at.elapsed(),
         kleene_truncated: 0,
         enumeration_truncated: false,
@@ -3456,13 +3450,13 @@ impl SaseEngine {
     /// match: there is nothing left for a run to wait for.
     fn admit_new_run(
         &mut self,
-        mut run: Run,
+        run: Run,
         partition_key: Option<&PartitionKey>,
         clocks: &StepClocks<'_>,
         completed: &mut Vec<MatchResult>,
     ) -> (bool, Option<ProcessWarning>) {
         if self.nfa.states[run.current_state].state_type == StateType::Accept {
-            completed.push(match_from_completed_run(&mut run));
+            completed.push(match_of_one_event(run));
             return (true, None);
         }
         match partition_key {
