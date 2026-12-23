@@ -477,6 +477,7 @@ pub(super) fn first_time_window_mut(
 
 /// What a close of `stream` at `wm` that takes nothing does in a pass
 /// ([`WindowType::move_clock`]).
+#[inline]
 pub(super) fn move_window_clock(stream: &mut StreamDefinition, wm: DateTime<Utc>) {
     if let Some((_, window)) = first_time_window_mut(stream) {
         window.move_clock(wm);

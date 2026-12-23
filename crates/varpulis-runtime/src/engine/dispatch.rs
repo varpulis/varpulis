@@ -2240,11 +2240,11 @@ impl Engine {
                 event_type: event.event_type.to_string(),
             });
         }
-        let result = Self::process_stream_sync(stream, event, functions, !routed, times)?;
-        if trace.is_enabled() {
-            Self::record_trace_for_result(trace, stream, &result, None, times);
+        let result = Self::process_stream_sync(stream, event, functions, !routed, times);
+        if let (true, Ok(result)) = (trace.is_enabled(), &result) {
+            Self::record_trace_for_result(trace, stream, result, None, times);
         }
-        Ok(result)
+        result
     }
 
     /// Take in the time of `event`, of a type whose clock is its own
