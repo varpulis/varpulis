@@ -1955,6 +1955,7 @@ impl Engine {
 
     /// `clock`, no later than the earliest deadline of each pattern of
     /// `held_by`, held back as far as it says ([`WindowCloser::held_by`]).
+    #[inline]
     fn held_back(&self, clock: DateTime<Utc>, held_by: &[(String, Duration)]) -> DateTime<Utc> {
         let held = held_by.iter().filter_map(|(pattern, behind)| {
             let sase = self.streams.get(pattern)?.sase_engine.as_ref()?;
@@ -2190,11 +2191,12 @@ impl Engine {
                 continue;
             }
             if let Some(stream) = self.streams.get_mut(stream_name) {
-                let (result, routed) = Self::read_event(
+                let routed = output_routed(&self.router, stream);
+                let result = Self::read_event(
                     stream,
                     Arc::clone(&current_event),
                     &self.functions,
-                    &self.router,
+                    routed,
                     &mut self.trace_collector,
                     times,
                 )?;
@@ -2214,33 +2216,32 @@ impl Engine {
     }
 
     /// One stream reads one event ([`Self::process_stream_sync`]), with what
-    /// the trace says of it. What it gives, and whether streams read its
-    /// results: a result that a stream or the output can see takes the
-    /// stream's name (see `execute_pipeline_sync`). One that no stream reads
-    /// may keep the type it came in with, and goes to no stream below: it
-    /// would loop back to the same streams.
+    /// the trace says of it. `routed`: streams read its results
+    /// ([`output_routed`]). A result that a stream or the output can see takes
+    /// the stream's name (see `execute_pipeline_sync`). One that no stream
+    /// reads may keep the type it came in with, and goes to no stream below:
+    /// it would loop back to the same streams.
     #[allow(clippy::inline_always)] // each stream an event goes to costs it no call
     #[inline(always)]
     fn read_event(
         stream: &mut StreamDefinition,
         event: SharedEvent,
         functions: &FxHashMap<String, UserFunction>,
-        router: &super::router::EventRouter,
+        routed: bool,
         trace: &mut super::trace::TraceCollector,
         times: Option<&StepTimes<'_>>,
-    ) -> Result<(StreamProcessResult, bool), super::error::EngineError> {
+    ) -> Result<StreamProcessResult, super::error::EngineError> {
         if trace.is_enabled() {
             trace.record(TraceEntry::StreamMatched {
                 stream_name: stream.name.clone(),
                 event_type: event.event_type.to_string(),
             });
         }
-        let routed = output_routed(router, stream);
         let result = Self::process_stream_sync(stream, event, functions, !routed, times)?;
         if trace.is_enabled() {
             Self::record_trace_for_result(trace, stream, &result, None, times);
         }
-        Ok((result, routed))
+        Ok(result)
     }
 
     /// Take in the time of `event`, of a type whose clock is its own

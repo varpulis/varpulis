@@ -36,7 +36,9 @@ use rustc_hash::FxHashMap;
 use super::super::budget::{InputId, Inputs};
 use super::super::output::Outgoing;
 use super::super::types::StreamProcessResult;
-use super::{step_times, Below, CloseTimes, Emitted, Engine, StepTimes, WindowCloser};
+use super::{
+    output_routed, step_times, Below, CloseTimes, Emitted, Engine, StepTimes, WindowCloser,
+};
 use crate::event::{Event, SharedEvent};
 use crate::window::WindowEnd;
 
@@ -464,11 +466,12 @@ impl Engine {
             from: Some(event.timestamp),
             ..step_times!(self)
         };
-        let (result, routed) = Self::read_event(
+        let routed = output_routed(&self.router, stream);
+        let result = Self::read_event(
             stream,
             event,
             &self.functions,
-            &self.router,
+            routed,
             &mut self.trace_collector,
             Some(&times),
         )?;
