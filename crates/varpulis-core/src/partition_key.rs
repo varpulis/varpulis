@@ -34,11 +34,13 @@ const TYPED: char = '\u{1}';
 /// array, map), then by value, numbers by their value. An array or a map of
 /// more than 256 elements comes after the shorter ones of its kind, and among
 /// its like in an order that is the same from one run to the next.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PartitionKey(Held);
 
-/// The value of a key.
-#[derive(Debug, Clone)]
+/// The value of a key. Most are strings or integers, cloned and compared at
+/// each event: a [`PartitionKey`] looks for these two first, one test for
+/// each, and leaves the others to functions out of line.
+#[derive(Debug, Clone, PartialEq)]
 enum Held {
     /// Hashed and compared as it is, each time.
     Plain(Value),
@@ -52,6 +54,43 @@ enum Held {
 struct Hashed {
     hash: u64,
     value: Value,
+}
+
+impl Held {
+    const fn value(&self) -> &Value {
+        match self {
+            Self::Plain(value) => value,
+            Self::Hashed(hashed) => &hashed.value,
+        }
+    }
+
+    /// The order of two keys ([`PartitionKey`]).
+    #[inline(never)]
+    fn compare(&self, other: &Self) -> Ordering {
+        if let (Self::Plain(a), Self::Plain(b)) = (self, other) {
+            return compare(a, b);
+        }
+        let kinds = rank(self.value()).cmp(&rank(other.value()));
+        kinds.then_with(|| match (self, other) {
+            (Self::Hashed(a), Self::Hashed(b)) => {
+                let hashes = a.hash.cmp(&b.hash);
+                hashes.then_with(|| compare(&a.value, &b.value))
+            }
+            (Self::Plain(_), _) => Ordering::Less,
+            (Self::Hashed(_), _) => Ordering::Greater,
+        })
+    }
+}
+
+impl Clone for PartitionKey {
+    #[inline]
+    fn clone(&self) -> Self {
+        match &self.0 {
+            Held::Plain(Value::Str(s)) => Self(Held::Plain(Value::Str(s.clone()))),
+            Held::Plain(Value::Int(n)) => Self(Held::Plain(Value::Int(*n))),
+            _ => self.clone_other(),
+        }
+    }
 }
 
 /// The most elements that a list or a map holds, those of its own lists and
@@ -69,7 +108,13 @@ impl PartitionKey {
         }
     }
 
+    #[inline(never)]
+    fn clone_other(&self) -> Self {
+        Self(self.0.clone())
+    }
+
     /// The key a list or a map gives.
+    #[inline(never)]
     fn of_many(value: Value) -> Self {
         if takes_at_most(1 + PLAIN, &value).is_some() {
             return Self(Held::Plain(value));
@@ -146,24 +191,7 @@ impl PartitionKey {
 
     /// The key's value: the event's, an integral float as the integer.
     pub const fn value(&self) -> &Value {
-        match &self.0 {
-            Held::Plain(value) => value,
-            Held::Hashed(hashed) => &hashed.value,
-        }
-    }
-
-    /// The order of two keys, one of which at least keeps its hash.
-    #[cold]
-    fn compare_hashed(&self, other: &Self) -> Ordering {
-        let kinds = rank(self.value()).cmp(&rank(other.value()));
-        kinds.then_with(|| match (&self.0, &other.0) {
-            (Held::Hashed(a), Held::Hashed(b)) => {
-                let hashes = a.hash.cmp(&b.hash);
-                hashes.then_with(|| compare(&a.value, &b.value))
-            }
-            (Held::Plain(_), _) => Ordering::Less,
-            (Held::Hashed(_), _) => Ordering::Greater,
-        })
+        self.0.value()
     }
 
     /// [`Self::value`], taken.
@@ -396,13 +424,20 @@ impl fmt::Display for PartitionKey {
 impl PartialEq for PartitionKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (Held::Plain(Value::Str(a)), Held::Plain(Value::Str(b))) => a == b,
-            (Held::Plain(Value::Int(a)), Held::Plain(Value::Int(b))) => a == b,
-            (Held::Plain(a), Held::Plain(b)) => a == b,
-            (Held::Hashed(a), Held::Hashed(b)) => a == b,
-            _ => false,
+        match &self.0 {
+            Held::Plain(Value::Str(a)) => {
+                if let Held::Plain(Value::Str(b)) = &other.0 {
+                    return a == b;
+                }
+            }
+            Held::Plain(Value::Int(a)) => {
+                if let Held::Plain(Value::Int(b)) = &other.0 {
+                    return a == b;
+                }
+            }
+            _ => {}
         }
+        self.0 == other.0
     }
 }
 
@@ -423,12 +458,20 @@ impl Hash for PartitionKey {
 impl Ord for PartitionKey {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        match (&self.0, &other.0) {
-            (Held::Plain(Value::Str(a)), Held::Plain(Value::Str(b))) => a.cmp(b),
-            (Held::Plain(Value::Int(a)), Held::Plain(Value::Int(b))) => a.cmp(b),
-            (Held::Plain(a), Held::Plain(b)) => compare(a, b),
-            _ => self.compare_hashed(other),
+        match &self.0 {
+            Held::Plain(Value::Str(a)) => {
+                if let Held::Plain(Value::Str(b)) = &other.0 {
+                    return a.cmp(b);
+                }
+            }
+            Held::Plain(Value::Int(a)) => {
+                if let Held::Plain(Value::Int(b)) = &other.0 {
+                    return a.cmp(b);
+                }
+            }
+            _ => {}
         }
+        self.0.compare(&other.0)
     }
 }
 
