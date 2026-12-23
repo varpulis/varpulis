@@ -6,12 +6,12 @@
 //! nothing. So a `.where()` after a pattern is split at its `and`s, and each
 //! part is judged on the last step whose event it reads, as the `where` of that
 //! step is: it says which event the step takes. What no step can answer filters
-//! the match ([`Place`]).
+//! the match.
 //!
-//! One function says which is which ([`Pattern::conditions`]). The engine makes
-//! the parts the conditions of their steps by it ([`settle`]), and the validator
-//! warns by it of those that filter the match where a run could have waited for
-//! another event ([`check_program`], W039).
+//! One function says which is which (`Pattern::conditions`). The engine makes the
+//! parts the conditions of their steps by it ([`settle`]), and the validator warns
+//! by it of those that filter the match where a run could have waited for another
+//! event (W039).
 
 use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
