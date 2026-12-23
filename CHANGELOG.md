@@ -1008,12 +1008,25 @@ at load, with the line, the construct as written and what is accepted.
   of the source's event. A type that a function emits and no `event`
   declares may come from outside too: a name that no function gives it is
   warned about (W055).
-- An alias read alone, or the name of an event's type or of a stream
-  (E055): `is_valid(o)`, `a == b`, `p is null`, `.emit(order: o)`. It
-  stands for the event, which is no value: give a function the fields it
-  reads, compare a field of each, and after a sequence read the event whole
-  as `first(p)`. An event from outside may carry a field with the name of
-  its alias: declare it where it is given or passed to a function.
+- A name that no match of a join gives (E055), in the join, in the streams
+  below that read its matches as they are and in the functions they call:
+  `Paymnt.amount`, where no source is `Paymnt`; `Payment.amount`, where two
+  sources read `Payment`; a field that a source does not give, in the `.on()`
+  too; and `m.Payment.amount` in a step that takes the matches as `m`: write
+  ``m.`Payment.amount` ``. An event from outside may carry an object `Paymnt`
+  or `Payment`: where a source is one, the first two load, and are warned
+  about (W055) where they look like a mistake. `varpulis check` warns about a
+  field that a source is not declared with (W034) in the operators of the join
+  and in those of a stream below it, and about a bare name in the `.where()` of
+  a join (W035) only where every source is declared.
+- An alias read alone, or the name of an event's type, of a stream or of a
+  source of a join (E055): `is_valid(o)`, `a == b`, `p is null`,
+  `.emit(order: o)`, `Payment is null`. It stands for the event, which is no
+  value: give a function the fields it reads, compare a field of each, after a
+  sequence read the event whole as `first(p)`, and on a join test the key of
+  the source, `Payment.id is null`. An event from outside may carry a field
+  with the name of its alias: declare it where it is given or passed to a
+  function.
 - A `var` read in a stream, or a `let` computed when the program loads, where
   the event holds no field of that name (E055): neither gives a stream a
   value. Declare it `let limit = 5`. On an event from outside that is not

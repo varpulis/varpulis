@@ -513,3 +513,57 @@ fn a_slice_starts_with_an_arithmetic_expression() {
         assert!(read(&format!("{start}:")).is_ok(), "{start}");
     }
 }
+
+/// An operator that takes the name of a field, given a name in two: what to
+/// write is said, wherever the item stands in the list.
+#[test]
+fn a_name_in_two_where_an_operator_takes_one() {
+    let said = |op: &str| {
+        let err = parse(&format!("stream K = J\n    {op}\n")).unwrap_err();
+        let varpulis_parser::ParseError::Located { message, hint, .. } = err else {
+            panic!("{op}: {err}");
+        };
+        (message, hint.unwrap_or_default())
+    };
+    for select in [
+        ".select(Payment.region)",
+        ".select(id, Payment.region)",
+        ".select(id: Order.id, Payment.region)",
+        ".select(id, total: max(a, b), n, Payment.region, x: 1)",
+        ".select(\n        id: Order.id,\n        Payment.region,\n    )",
+    ] {
+        let (message, hint) = said(select);
+        assert!(
+            message.ends_with("not `Payment.region`"),
+            "{select}: {message}"
+        );
+        assert_eq!(hint, "write `region: Payment.region`", "{select}");
+    }
+    for (select, writes) in [
+        (".select(m.Order.id)", "write `id: m.Order.id`"),
+        (".select(m.`Order.id`)", "write id: m.`Order.id`"),
+        (".select(x: 1, `Order.id`)", "write id: `Order.id`"),
+    ] {
+        assert_eq!(said(select).1, writes, "{select}");
+    }
+    let (message, hint) = said("-> all Tick.increasing(Payment.amount) as t");
+    assert!(message.ends_with("not `Payment.amount`"), "{message}");
+    assert!(hint.contains("`.increasing(amount)`"), "{hint}");
+    assert!(
+        hint.contains("`.select(amount: Payment.amount, ...)`"),
+        "{hint}"
+    );
+    // Where something else is wrong, or in another operator.
+    for other in [
+        ".select(x: 1 +, b.c)",
+        ".select(x: f(a, b.c, d) e)",
+        ".select(x: 1 +) .emit(a.b)",
+        ".select(x: f(1 e, b.c))",
+        ".shuffle(Payment.region)",
+        ".emit(id: id, Payment.region)",
+        ".select(3)",
+    ] {
+        let (message, _) = said(other);
+        assert!(!message.contains("takes the name"), "{other}: {message}");
+    }
+}
