@@ -590,11 +590,12 @@ stream Pair = A as a -> Big as b
     assert_eq!(given(vpl, &read, "Pair"), [""; 0]);
 }
 
-/// The event that opens a run can be read by its next step too, through a
-/// stream. Read an hour after its time, behind a later one of its type, it
+/// What a stream makes of the event that opens a run can be read by the run's
+/// next step. Read an hour after its time, behind a later one of its type, it
 /// moves the run on all the same, though the clocks have passed the deadline
 /// of the run already: that is judged once the event has gone through every
-/// stream.
+/// stream. A stream that only filters makes nothing of it: the next step waits
+/// for another event of the source, and the run is over before it comes.
 #[test]
 fn a_run_opened_late_takes_what_comes_with_its_first_event() {
     let activity = "stream Activity = merge(Login, Upload)\n\n";
@@ -621,7 +622,7 @@ fn a_run_opened_late_takes_what_comes_with_its_first_event() {
             "",
             &both,
         ),
-        (known, "Login as l -> Known as k -> NOT Logout", "", &both),
+        (known, "Login as l -> Known as k -> NOT Logout", "", &[]),
         (two, "Login as l -> Two as t -> NOT Logout", "", &both[1..]),
         (
             activity,

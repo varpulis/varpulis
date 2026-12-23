@@ -2711,18 +2711,19 @@ fn a_closure_with_no_sequence_is_refused() {
     assert!(!has_code(&d, "E020"), "{d:?}");
 }
 
-/// E024 reads every input of the stream: a sequence's later steps, its
-/// `.not()` and a named pattern's steps too, where it read the source
-/// alone. In the stream's own sequence (its first step, a later one, a
-/// `.not()`), a stream that only filters an event type, declared above, is
-/// read at that type, and the lateness applies (the review of #333, B1),
-/// with a `.partition_by()` that nothing after it reads (its recheck, N1).
+/// E024 reads every input of the stream: its source, the steps of its
+/// sequence or of the named pattern it reads, its `.not()`s. A step that
+/// names a stream which only filters reads the events of that stream's
+/// source, wherever the stream is declared: over an event type, the lateness
+/// applies.
 #[test]
 fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
     let filters = "stream W = A\n    .where(x > 0)\n";
     let emits = "stream W = A\n    .where(x > 0)\n    .emit(x: x)\n";
     let twice = "stream W = A\n    .where(x > 0)\n    .where(x < 9)\n";
-    let over_a_stream = "stream V = A\n    .where(x > 0)\nstream W = V\n    .where(x < 9)\n";
+    let over_a_filter = "stream V = A\n    .where(x > 0)\nstream W = V\n    .where(x < 9)\n";
+    let over_results =
+        "stream V = A\n    .where(x > 0)\n    .emit(x: x)\nstream W = V\n    .where(x < 9)\n";
     let later = "stream S = B as b -> W as w\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n";
     let first = "stream S = W as w -> B as b\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: b.x)\n";
     let not = "stream S = B as b -> C as c\n    .not(W)\n    .within(10s)\n    .allowed_lateness(1s)\n    .emit(x: c.x)\n";
@@ -2733,12 +2734,13 @@ fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
         ("a later step that filters", format!("{filters}{later}"), false),
         ("a first step that filters", format!("{filters}{first}"), false),
         ("a .not() that filters", format!("{filters}{not}"), false),
-        ("a named pattern's step", format!("{filters}{pattern}"), true),
+        ("a named pattern's step", format!("{filters}{pattern}"), false),
+        ("a named pattern's step that emits", format!("{emits}{pattern}"), true),
         ("a plain stream", format!("{filters}{plain}"), true),
         ("a later step that emits", format!("{emits}{later}"), true),
         ("a first step that emits", format!("{emits}{first}"), true),
         ("a .not() that emits", format!("{emits}{not}"), true),
-        ("a step that filters twice", format!("{twice}{later}"), true),
+        ("a step that filters twice", format!("{twice}{later}"), false),
         (
             "a step whose stream filters in its source",
             format!("stream W = A where x > 0 as a\n{later}"),
@@ -2747,10 +2749,20 @@ fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
         (
             "a step whose stream filters in its source and a .where()",
             format!("stream W = A where x > 0 as a\n    .where(x < 9)\n{later}"),
-            true,
+            false,
         ),
-        ("a step over a stream", format!("{over_a_stream}{later}"), true),
-        ("a step declared below", format!("{later}{filters}"), true),
+        ("a step over a filter of a filter", format!("{over_a_filter}{later}"), false),
+        ("a step over a filter of results", format!("{over_results}{later}"), true),
+        ("a step declared below", format!("{later}{filters}"), false),
+        ("a step that emits, declared below", format!("{later}{emits}"), true),
+        (
+            "a step that filters and passes its events on",
+            format!(
+                "connector C = console()\nstream W = A\n    .print(x)\n    .where(x > 0)\n    \
+                 .log(level: \"debug\")\n    .alert(message: \"hot\")\n    .to(C)\n{later}"
+            ),
+            false,
+        ),
         // Settings compile to no operator of `W`, and a connector's stream
         // reads its event type.
         (
@@ -2792,13 +2804,17 @@ fn lateness_is_refused_on_a_stream_that_reads_what_a_stream_emits() {
             ),
             false,
         ),
-        // A `sequence()` step and a branch read what `W` emits: the late
-        // event was counted, and matched anyway.
         (
             "a sequence() step",
             format!("{filters}stream S = sequence(b: B, w: W)\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n"),
+            false,
+        ),
+        (
+            "a sequence() step that emits",
+            format!("{emits}stream S = sequence(b: B, w: W)\n    .allowed_lateness(1s)\n    .emit(x: w.x)\n"),
             true,
         ),
+        // A branch of a merge reads the results of `W`, whatever it does.
         (
             "a merge branch",
             format!("{filters}stream S = merge(W, B)\n    .allowed_lateness(1s)\n    .emit(x: x)\n"),

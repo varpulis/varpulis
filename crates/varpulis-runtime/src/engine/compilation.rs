@@ -10,12 +10,13 @@ use chrono::Duration;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, info, warn};
 use varpulis_core::ast::{Expr, StreamOp, StreamSource};
+use varpulis_core::validate::filters::Filters;
 
 use super::types::{
     AlertConfig, EmitConfig, EmitExprConfig, EmitSource, FieldAggregateInfo, LogConfig,
     MergeSource, NamedPattern, PartitionedAggregatorState, PartitionedSlidingCountWindowState,
     PartitionedWindowState, PatternConfig, PrintConfig, RuntimeOp, RuntimeSource, SelectConfig,
-    SequenceMatchConfig, SourceBinding, StreamDefinition, TimerConfig, TrendAggregateConfig,
+    SequenceMatchConfig, SourceBinding, StreamDefinition, TimerConfig, TrendAggregateConfig, Way,
     WindowType,
 };
 use super::{compiler, output, pattern_analyzer, Engine};
@@ -34,28 +35,6 @@ use crate::window::{
 /// routes both compile submitted source. Ten million events is far beyond any
 /// real detection window and still only tens of megabytes if genuinely filled.
 const MAX_COUNT_WINDOW_EVENTS: u64 = 10_000_000;
-
-/// Whether a sequence step naming this stream can read the stream's source
-/// directly, with the stream's filter as the step's predicate: only when the
-/// stream does nothing but filter, once. Read that way, a window or an
-/// aggregate would give the step its raw events instead of its results, and
-/// a second `.where()` would be lost.
-fn filters_only(stream: &StreamDefinition) -> bool {
-    matches!(stream.operations.as_slice(), [] | [RuntimeOp::WhereExpr(_)])
-}
-
-/// The type a sequence step naming `stream` reads in its place, its source,
-/// when the stream only filters ([`filters_only`]); `None` when the step
-/// reads what the stream outputs, under its name.
-pub(super) fn filtered_source(stream: &StreamDefinition) -> Option<&str> {
-    if !filters_only(stream) {
-        return None;
-    }
-    match &stream.source {
-        RuntimeSource::EventType(source) | RuntimeSource::Stream(source) => Some(source),
-        _ => None,
-    }
-}
 
 /// A duration of the program, in nanoseconds, as a span, exact however
 /// long: `as i64` turned one past 292 years into a negative span.
@@ -76,6 +55,8 @@ fn not_read(what: &str, expr: &Expr) -> super::error::EngineError {
 /// What the compilation of a stream reads of the rest of its program.
 pub(super) struct Around<'p> {
     pub program: &'p varpulis_core::Program,
+    /// Its streams that only filter, which a step reads through.
+    pub filters: Filters<'p>,
     /// The names each stream's events give fields under, for a join that
     /// reads it ([`varpulis_core::validate::join::carried_names`]).
     pub carried_names: &'p dyn Fn(&str) -> std::collections::BTreeSet<String>,
@@ -172,7 +153,7 @@ impl Engine {
         }
 
         // Check if we have sequence operations and build SASE+ engine
-        let (mut runtime_ops, mut sase_engine, sequence_event_types, hamlet_aggregator) = self
+        let (mut runtime_ops, mut sase_engine, hamlet_aggregator) = self
             .compile_ops_with_sequences(
                 name,
                 source,
@@ -188,6 +169,12 @@ impl Engine {
             sase.follow_host_clock();
             sase.follow_step_clocks();
         }
+
+        // What each step of its pattern reads. The pattern gets those types and
+        // no other: an event comes to it once, whichever steps name it.
+        let ways = self.ways(source, ops, &around.filters);
+        // The names a stream without a pattern reads.
+        let mut read: Vec<String> = Vec::new();
 
         // Mapping from event_type to source name (for join streams)
         let mut event_type_to_source: FxHashMap<String, String> = FxHashMap::default();
@@ -222,7 +209,7 @@ impl Engine {
                     topic_override: topic,
                     extra_params: output::other_params(params),
                 });
-                self.router.add_route(event_type, name);
+                read.push(event_type.clone());
                 RuntimeSource::EventType(event_type.clone())
             }
             StreamSource::Ident(stream_name) => {
@@ -231,14 +218,11 @@ impl Engine {
                     let event_types = compiler::extract_event_types_from_pattern_expr(
                         &self.patterns[stream_name].expr,
                     );
-                    for et in &event_types {
-                        self.router.add_route(et, name);
-                    }
                     let first_type = event_types.first().cloned().unwrap_or_default();
                     RuntimeSource::EventType(first_type)
                 } else {
                     // Regular stream reference
-                    self.router.add_route(stream_name, name);
+                    read.push(stream_name.clone());
                     RuntimeSource::Stream(stream_name.clone())
                 }
             }
@@ -249,21 +233,17 @@ impl Engine {
                 name: event_type, ..
             } => {
                 // Register for the event type (alias is handled in sequence)
-                self.router.add_route(event_type, name);
+                read.push(event_type.clone());
                 RuntimeSource::EventType(event_type.clone())
             }
             StreamSource::AllWithAlias {
                 name: event_type, ..
             } => {
                 // Register for the event type (all + alias handled in sequence)
-                self.router.add_route(event_type, name);
+                read.push(event_type.clone());
                 RuntimeSource::EventType(event_type.clone())
             }
             StreamSource::Sequence(decl) => {
-                // Register for all event types in the sequence
-                for step in &decl.steps {
-                    self.router.add_route(&step.event_type, name);
-                }
                 // Use first event type as the primary source
                 let first_type = decl
                     .steps
@@ -347,15 +327,17 @@ impl Engine {
             }
         };
 
-        // Register for all event types in sequence (avoid duplicates)
-        for event_type in &sequence_event_types {
-            self.router.add_route(event_type, name);
-        }
-        if !sequence_event_types.is_empty() {
+        // Register for each type the pattern reads, or for what the stream
+        // does (avoid duplicates).
+        if !ways.is_empty() {
+            read = ways.iter().map(|way| way.source.clone()).collect();
             debug!(
-                "Stream {} registered for sequence event types: {:?}",
-                name, sequence_event_types
+                "Stream {} registered for its pattern's types: {:?}",
+                name, read
             );
+        }
+        for event_type in &read {
+            self.router.add_route(event_type, name);
         }
 
         // Create JoinBuffer for Join sources
@@ -433,7 +415,7 @@ impl Engine {
             step_aliases,
             context: super::at_load::context(source, ops),
             sase_engine,
-            filters_read: self.filters_read(source, ops),
+            ways,
             join_buffer,
             event_type_to_source,
             hamlet_aggregator,
@@ -464,13 +446,11 @@ impl Engine {
         (
             Vec<RuntimeOp>,
             Option<SaseEngine>,
-            Vec<String>,
             Option<crate::hamlet::HamletAggregator>,
         ),
         super::error::EngineError,
     > {
         let mut runtime_ops = Vec::new();
-        let mut sequence_event_types: Vec<String> = Vec::new();
         // The key the operators below read: a named pattern's own from the
         // start, which its matches carry (`SequenceMatchConfig::key`).
         let mut partition_key: Option<String> = match source {
@@ -524,68 +504,6 @@ impl Engine {
             }
         }
 
-        // Helper closure to resolve a stream/event name to the underlying event type
-        let resolve_event_type = |name: &str| -> String {
-            // A stream that only filters is read at its source, its filter
-            // becoming the step's predicate. Any other stream is read by
-            // what it outputs, under its own name; an event type is itself.
-            let source = self.streams.get(name).and_then(filtered_source);
-            source.unwrap_or(name).to_string()
-        };
-
-        // Collect sequence event types from source (with stream resolution)
-        // Only add source event types when there are actual sequence operations
-        // (followedBy, not, within). Without this guard, a derived stream like
-        // `HighTempAlert = Temperatures .where(...)` would incorrectly register
-        // for the underlying event type (TemperatureReading) in addition to the
-        // stream name (Temperatures), causing duplicate processing.
-        let has_sequence_ops = ops.iter().any(|op| {
-            matches!(
-                op,
-                StreamOp::FollowedBy(_) | StreamOp::Not(_) | StreamOp::Within(_)
-            )
-        });
-
-        match source {
-            StreamSource::Sequence(decl) => {
-                for step in &decl.steps {
-                    let resolved = resolve_event_type(&step.event_type);
-                    if !sequence_event_types.contains(&resolved) {
-                        sequence_event_types.push(resolved);
-                    }
-                }
-            }
-            StreamSource::Ident(name) if self.patterns.contains_key(name) => {
-                // Named pattern reference - extract event types from pattern
-                let event_types =
-                    compiler::extract_event_types_from_pattern_expr(&self.patterns[name].expr);
-                for et in event_types {
-                    let resolved = resolve_event_type(&et);
-                    if !sequence_event_types.contains(&resolved) {
-                        sequence_event_types.push(resolved);
-                    }
-                }
-            }
-            StreamSource::Ident(name) if has_sequence_ops => {
-                // Initial source for a sequence pattern - resolve to underlying event type
-                let resolved = resolve_event_type(name);
-                if !sequence_event_types.contains(&resolved) {
-                    sequence_event_types.push(resolved);
-                }
-            }
-            StreamSource::IdentWithAlias { name, .. }
-            | StreamSource::IdentWithFilterAndAlias { name, .. }
-            | StreamSource::AllWithAlias { name, .. }
-                if has_sequence_ops =>
-            {
-                let resolved = resolve_event_type(name);
-                if !sequence_event_types.contains(&resolved) {
-                    sequence_event_types.push(resolved);
-                }
-            }
-            _ => {}
-        }
-
         // Every alias this stream's pattern binds: the source alias, each
         // `-> Event as alias` step, and — for a named-pattern reference — the
         // aliases the pattern declaration binds. `.partition_by()` finds there
@@ -635,11 +553,6 @@ impl Engine {
                     seen_arrow = true;
                     // Store raw clause for SASE+ compilation
                     followed_by_clauses.push(clause.clone());
-                    // Resolve event type for routing registration
-                    let resolved = resolve_event_type(&clause.event_type);
-                    if !sequence_event_types.contains(&resolved) {
-                        sequence_event_types.push(resolved);
-                    }
                     continue;
                 }
                 StreamOp::Within(expr) => {
@@ -654,11 +567,6 @@ impl Engine {
                 StreamOp::Not(clause) => {
                     // Store negation clause for SASE+ engine
                     negation_clauses.push(clause.clone());
-                    // Add negation event type to sequence event types so it gets routed
-                    let resolved = resolve_event_type(&clause.event_type);
-                    if !sequence_event_types.contains(&resolved) {
-                        sequence_event_types.push(resolved);
-                    }
                     continue;
                 }
                 StreamOp::TrendAggregate(items) => {
@@ -1229,7 +1137,6 @@ impl Engine {
                 &followed_by_clauses,
                 within_expr_for_hamlet.as_ref(),
                 runtime_ops,
-                sequence_event_types,
             );
         }
 
@@ -1250,7 +1157,7 @@ impl Engine {
             sase_time,
         )?;
 
-        Ok((runtime_ops, sase_engine, sequence_event_types, None))
+        Ok((runtime_ops, sase_engine, None))
     }
 
     /// Compile Hamlet trend aggregation mode.
@@ -1266,12 +1173,10 @@ impl Engine {
         followed_by_clauses: &[varpulis_core::ast::FollowedByClause],
         within_expr: Option<&varpulis_core::ast::Expr>,
         mut runtime_ops: Vec<RuntimeOp>,
-        sequence_event_types: Vec<String>,
     ) -> Result<
         (
             Vec<RuntimeOp>,
             Option<SaseEngine>,
-            Vec<String>,
             Option<crate::hamlet::HamletAggregator>,
         ),
         super::error::EngineError,
@@ -1505,29 +1410,51 @@ impl Engine {
             kleene_info.len()
         );
 
-        Ok((runtime_ops, None, sequence_event_types, Some(aggregator)))
+        Ok((runtime_ops, None, Some(aggregator)))
     }
 
-    /// The streams that only filter among those that a stream's `source`,
-    /// its steps and its `.not()`s name ([`StreamDefinition::filters_read`]).
-    fn filters_read(&self, source: &StreamSource, ops: &[StreamOp]) -> Box<[String]> {
-        let first = match source {
+    /// How the steps and the `.not()`s of a stream's pattern read the types
+    /// their names stand for, each way once, in the order they are written.
+    /// None for a stream with no pattern, which reads what its source names.
+    fn ways(&self, source: &StreamSource, ops: &[StreamOp], filters: &Filters<'_>) -> Box<[Way]> {
+        let sequence = ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_)));
+        let named = match source {
+            StreamSource::Ident(name) if !sequence => self.patterns.get(name),
+            _ => None,
+        };
+        let mut names: Vec<String> = match source {
+            StreamSource::Sequence(decl) => {
+                decl.steps.iter().map(|s| s.event_type.clone()).collect()
+            }
             StreamSource::Ident(name)
             | StreamSource::IdentWithAlias { name, .. }
             | StreamSource::IdentWithFilterAndAlias { name, .. }
-            | StreamSource::AllWithAlias { name, .. } => Some(name),
-            _ => None,
+            | StreamSource::AllWithAlias { name, .. }
+                if sequence =>
+            {
+                vec![name.clone()]
+            }
+            _ => match named {
+                Some(pattern) => compiler::extract_event_types_from_pattern_expr(&pattern.expr),
+                None => return Box::default(),
+            },
         };
-        let next = ops.iter().filter_map(|op| match op {
-            StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => Some(&clause.event_type),
+        names.extend(ops.iter().filter_map(|op| match op {
+            StreamOp::FollowedBy(clause) | StreamOp::Not(clause) => Some(clause.event_type.clone()),
             _ => None,
-        });
-        first
-            .into_iter()
-            .chain(next)
-            .filter(|name| self.streams.get(*name).is_some_and(filters_only))
-            .cloned()
-            .collect()
+        }));
+        let mut ways: Vec<Way> = Vec::new();
+        for name in &names {
+            let through = filters.way(name).into_iter();
+            let way = Way {
+                source: filters.source(name).to_string(),
+                through: through.map(|filter| filter.stream.to_string()).collect(),
+            };
+            if !ways.contains(&way) {
+                ways.push(way);
+            }
+        }
+        ways.into_boxed_slice()
     }
 
     /// Build the SASE+ detection engine from sequence patterns or named pattern references.
@@ -1556,29 +1483,15 @@ impl Engine {
         let is_pattern_ref =
             matches!(source, StreamSource::Ident(name) if self.patterns.contains_key(name));
 
-        // Create stream resolver for derived streams
-        let stream_resolver = |name: &str| -> Option<compiler::DerivedStreamInfo> {
-            let stream_def = self.streams.get(name)?;
-            // Only a stream that does nothing but filter can be read at
-            // its source; any other (a window, an aggregate, a second
-            // filter, a merge...) is read by what it outputs, under its own
-            // name.
-            let event_type = filtered_source(stream_def)?.to_string();
-
-            // Find the first WhereExpr in operations (the stream's filter)
-            let filter = stream_def.operations.iter().find_map(|op| {
-                if let RuntimeOp::WhereExpr(expr) = op {
-                    Some(expr.clone())
-                } else {
-                    None
-                }
-            });
-
-            Some(compiler::DerivedStreamInfo { event_type, filter })
-        };
+        let read_through =
+            |name: &str| super::at_load::read_through(&around.filters, &self.functions, name);
         // A name a condition reads as a field of the event at hand is no
         // alias there, one a later step has or not (`check` reads it so).
         let is_alias = |name: &str| step_aliases.iter().any(|alias| alias == name);
+        let names = compiler::Names {
+            is_alias: &is_alias,
+            streams: &read_through,
+        };
 
         if !followed_by_clauses.is_empty() || matches!(source, StreamSource::Sequence(_)) {
             // The matches come before the other operators.
@@ -1587,13 +1500,9 @@ impl Engine {
             runtime_ops.insert(0, RuntimeOp::Sequence(matches));
 
             // Compile to SASE+ pattern with stream resolution
-            if let Some(pattern) = compiler::compile_sequence(
-                source,
-                followed_by_clauses,
-                global_within,
-                &stream_resolver,
-                &is_alias,
-            ) {
+            if let Some(pattern) =
+                compiler::compile_sequence(source, followed_by_clauses, global_within, names)
+            {
                 let pattern = match first_step_condition {
                     Some(condition) => compiler::with_first_step_condition(
                         pattern,
@@ -1617,8 +1526,7 @@ impl Engine {
 
                 // Add global negation conditions
                 for clause in negation_clauses {
-                    let (event_type, predicate) =
-                        compiler::negation_condition(clause, &is_alias, &stream_resolver);
+                    let (event_type, predicate) = compiler::negation_condition(clause, names);
                     engine.add_negation(event_type, predicate);
                 }
                 refuse_never_ending(&engine)?;
@@ -1676,8 +1584,7 @@ impl Engine {
             // stream's copy when a `.where()` after it completes its last
             // step (`at_load::completing_pattern`).
             let expr = completed.unwrap_or(&named_pattern.expr);
-            if let Some(pattern) = compiler::compile_named_pattern(expr, within_duration, &is_alias)
-            {
+            if let Some(pattern) = compiler::compile_named_pattern(expr, within_duration, names) {
                 let mut engine = time_semantics.apply(SaseEngine::new(pattern));
 
                 // Wire up expression evaluator for Predicate::Expr support
@@ -1693,8 +1600,7 @@ impl Engine {
                 // `.not(C)` on the stream cancels the pattern's runs, as it
                 // does an inline sequence's.
                 for clause in negation_clauses {
-                    let (event_type, predicate) =
-                        compiler::negation_condition(clause, &is_alias, &stream_resolver);
+                    let (event_type, predicate) = compiler::negation_condition(clause, names);
                     engine.add_negation(event_type, predicate);
                 }
                 refuse_never_ending(&engine)?;

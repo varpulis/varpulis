@@ -404,10 +404,24 @@ impl Engine {
 
     /// Add a programmatic filter to a stream using a closure, in front of
     /// its operations: the stream runs as with a `.where()` written first.
+    ///
+    /// Refused on a stream that a step of a pattern reads its events through
+    /// (one that only filters): the pattern has its conditions from the load.
+    /// Write the filter in the program there.
     pub fn add_filter<F>(&mut self, stream_name: &str, filter: F) -> Result<(), error::EngineError>
     where
         F: Fn(&Event) -> bool + Send + Sync + 'static,
     {
+        let through = |way: &types::Way| way.through.iter().any(|name| name == stream_name);
+        let mut readers = self.streams.values().filter(|s| s.ways.iter().any(through));
+        if let Some(reader) = readers.next() {
+            return Err(error::EngineError::Compilation(format!(
+                "a step of stream '{}' reads its events through '{stream_name}', with the \
+                 conditions the program gives it: write this one there, as a `.where()` of \
+                 '{stream_name}'",
+                reader.name
+            )));
+        }
         if let Some(stream) = self.streams.get_mut(stream_name) {
             let wrapped = move |e: &SharedEvent| filter(e.as_ref());
             stream
@@ -705,6 +719,7 @@ impl Engine {
         let carried_names = varpulis_core::validate::join::carried_names(program);
         let around = compilation::Around {
             program,
+            filters: varpulis_core::validate::filters::Filters::of(program),
             carried_names: &carried_names,
             topics: declared,
             read_whole: sequence_analysis::read_whole(program),

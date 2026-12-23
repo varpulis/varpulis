@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): a step takes the events of a filter at their source
+
+A step that names a stream which only filters takes the events of that stream's
+source, through the stream's conditions, as if they were written in the step
+([Steps That Name
+Streams](docs/guides/sase-patterns.md#steps-that-name-streams)). It is so inline,
+in a named pattern and in a `sequence()`, for a `NOT` and for a `.not()`, and
+whether the stream is declared above or below. The stream may have any number of
+`.where()`s, read another stream that only filters, and have a `.print()`, a
+`.log()`, an `.alert()` or a `.to()`, which do their work once for each event.
+One event takes one step of a match, and does not start a run and cancel it.
+
+With `stream Big = Payment.where(amount > 1000)`:
+
+- Under `.strict()`, a payment that `Big` refuses breaks contiguity. `Order as o
+  -> Big as p .within(1h).strict()` gives no match when a payment of 10 comes
+  between the order and a payment of 5000. For the first payment above 1000
+  after the order, take `.strict()` out. A trend over `Big` (`.increasing()`,
+  `.decreasing()`) ends at such a payment too.
+- `p.event_type` is `Payment`, the type of the event that the step took, and so
+  is `p_event_type` of the match. A rule that compares it with the name of the
+  stream writes the type, `p.event_type == "Payment"`, or what the stream says of
+  the event, `p.amount > 1000`.
+
+To give a step events that have the stream's name for type, give the stream
+results of its own: `stream Big = Payment.where(amount > 1000).select(id,
+amount)`.
+
+The `.watermark()` and the `.allowed_lateness()` of such a stream hold for the
+steps that name it, and a stream with such steps may have an
+`.allowed_lateness()` in each form. A `float` that `event Big` declares and that
+`event Payment` does not is refused (E024) where a step names `Big`: declare it
+in `event Payment`. `Engine::add_filter` is refused on a stream that a step reads
+its events through. A step that reads a condition of the stream past what the
+input event has left counts it in `calls_cut`.
+
 ### Changed (breaking): a closure ends at the step after it, and counts its own events
 
 - Once a closure (`all B`) has taken an event, each event is offered to the

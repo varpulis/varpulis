@@ -369,14 +369,13 @@ count one:
   another stream's `.emit as`, it judges the events of that type that
   come from outside: the results of the stream above are not input
   events. It applies to input events only: on a stream that reads another
-  stream (as its source, a branch of a merge, a step of its sequence, a
-  `.not()`, or a step of the named pattern it reads), it is refused when
-  the program loads (E024). One exception reads an event type directly, and
-  the lateness drops a late event of it: a step of the stream's own
-  sequence, the first included, or a `.not()`, that names a stream declared
-  above it which only filters an event type (one `.where()`, settings such
-  as `.watermark()` and `.partition_by()` aside) reads that type with that
-  `.where()` (see below);
+  stream (as its source, or a branch of a merge), it is refused when the
+  program loads (E024). A step of a sequence or of a named pattern, or a
+  `.not()`, that names a stream which only filters an event type reads that
+  type ([Steps That Name
+  Streams](../guides/sase-patterns.md#steps-that-name-streams)): the lateness
+  drops a late event of it, and so does that of the stream it names, for the
+  steps that name it;
 - a join drops an event that comes further behind its sources' clocks than
   the join waits, whatever its sources are. Its `.watermark(out_of_order:
   ...)` and its `.allowed_lateness()` are part of that wait (see [How Long
@@ -584,12 +583,16 @@ fields and its `event_type`. Its body decides as a
 A condition decides the same way in a `.where()` and on a step, user
 functions included. A step that names a stream which only filters
 (`stream Failed = Auth.where(status in ["failed", "locked"])`, then
-`Failed as f -> ...`) applies that stream's `.where()` to the events of its
-source type, and leaves the count of that `.where()` to the stream, which
-judges the same events. The `.watermark()` of such a stream holds that type
-back in the clock of the stream that has the step, the deadlines of its
-pattern included; where several steps read one type so, the longest of them
-holds it.
+`Failed as f -> ...`) applies that stream's conditions to the events of its
+source ([Steps That Name
+Streams](../guides/sase-patterns.md#steps-that-name-streams)), and leaves their
+count to the stream, which judges the same events. Each of the two evaluates
+the condition, and an evaluation that goes past what its input event has left
+([What an evaluation may spend](#what-an-evaluation-may-spend)) counts in
+`calls_cut` at the step too. The `.watermark()` of such a stream holds that
+type back in the clock of the stream that has the step, the deadlines of its
+pattern included. Those of a filter and of the filter it reads add up; where
+several steps read one type so, the longest of them holds it.
 
 A closure reads its first event once (`all B where v > x.v as x`, before
 the closure gives `x` a value). When the event the step before took
@@ -777,10 +780,11 @@ It has no `timestamp` when the event has no usable time.
 The type a step reads is that of the event it took. A step on a stream that
 only filters takes the events of that stream's source: with
 `stream Hot = Reading.where(celsius > 80.0)`, `h.event_type` is `Reading` in
-`Hot as h -> Reset`. Such a stream has at most one `.where()`, settings such
-as `.watermark()`, and nothing else. With any other operator in `Hot`, a
-`.print()` included, the step takes the results of `Hot`, and `h.event_type`
-is `Hot`. A named pattern takes the results of `Hot` in each case.
+`Hot as h -> Reset`, and in a pattern that has this step. To tell such events
+from others, name what the condition says, `h.celsius > 80.0`, and not the
+stream. A `.select()`, an `.emit()` or a window in `Hot` gives events of its
+own: the step takes those, and `h.event_type` is `Hot` ([Steps That Name
+Streams](../guides/sase-patterns.md#steps-that-name-streams)).
 
 ### Field names that are not identifiers
 

@@ -107,7 +107,9 @@ impl Predicate {
     /// The engine takes an event for the step only where `condition` holds,
     /// reads it on the event alone (no captured event), and counts nothing
     /// for it: neither an event it could not judge nor a call cut in it. The
-    /// stream itself runs on the same events and counts those once.
+    /// stream itself runs on the same events and counts those once. The
+    /// evaluator counts what it alone meets
+    /// ([`ExprEvaluator::eval_inherited`](crate::ExprEvaluator::eval_inherited)).
     ///
     /// The mark is an `and` whose left operand is an expression no VPL can
     /// spell: code that walks the tree without knowing the mark sees a

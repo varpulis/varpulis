@@ -267,6 +267,7 @@ pub(super) fn one_name(v: &mut Validator, message: String, hint: String, span: S
 // ---------------------------------------------------------------------------
 
 pub fn pass2_semantic(v: &mut Validator, program: &Program) {
+    let filters = super::filters::Filters::of(program);
     super::declared::check_extends(v, program);
     for stmt in &program.statements {
         let span = stmt.span;
@@ -280,8 +281,12 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
             } => {
                 check_stream_source(v, source, span);
                 check_stream_ops(v, ops, op_spans, source, span);
-                super::at_load::check_stream(v, program, name, source, ops, op_spans, span);
-                super::at_load::check_closure_end(v, program, source, ops, op_spans, span);
+                super::at_load::check_stream(
+                    v, program, &filters, name, source, ops, op_spans, span,
+                );
+                super::at_load::check_closure_end(
+                    v, program, &filters, source, ops, op_spans, span,
+                );
                 super::names::check_stream(v, program, source, ops, op_spans, span);
             }
             Stmt::ConnectorDecl {
@@ -335,7 +340,7 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
         }
     }
     super::at_load::check_unread_streams(v, program);
-    super::at_load::check_floats_of_filters(v, program);
+    super::at_load::check_floats_of_filters(v, program, &filters);
     super::at_load::check_pattern_partitions(v, program);
     super::names::check_stream_circles(v, program);
     super::names::check_stream_types(v, program);

@@ -148,9 +148,10 @@ pub trait ExprEvaluator: Send + Sync {
     /// An expression in a condition a step takes from the stream it names
     /// ([`Predicate::inherited`]): the stream's `.where()`, read on the event
     /// alone as the stream reads it, so that no name in it is an alias of
-    /// the pattern. The stream counts its losses, and this counts nothing.
-    /// The default is [`ExprEvaluator::eval_uncounted`] with no captured
-    /// event.
+    /// the pattern. The stream counts its losses, and this counts nothing
+    /// but what the stream's own reading cannot meet (an evaluation cut for
+    /// want of what the input event has left). The default is
+    /// [`ExprEvaluator::eval_uncounted`] with no captured event.
     fn eval_inherited(&self, expr: &varpulis_core::ast::Expr, event: &Event) -> Option<Value> {
         self.eval_uncounted(expr, event, &FxHashMap::default())
     }

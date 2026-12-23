@@ -1547,6 +1547,23 @@ fn each_name_read<'a>(
     }
 }
 
+/// The names the steps of the program's sequences read, those of the named
+/// patterns its streams read, and their `.not()`s.
+pub(super) fn steps_read(program: &Program) -> BTreeSet<&str> {
+    let patterns = named_patterns(program);
+    let mut read = BTreeSet::new();
+    for stmt in &program.statements {
+        if let Stmt::StreamDecl { source, ops, .. } = &stmt.node {
+            each_name_read(&patterns, source, ops, |name, place| {
+                if matches!(place, Place::Step | Place::Not | Place::Pattern(_)) {
+                    read.insert(name);
+                }
+            });
+        }
+    }
+    read
+}
+
 /// What each stream reads, by name, and the types its results carry: its
 /// name, the type its `.emit as T` names, or the types the functions its
 /// `.process()` calls `emit` ([`stream_results`]). A stream that reads a

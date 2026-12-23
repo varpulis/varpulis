@@ -125,7 +125,7 @@ pub struct LossCounters {
     /// value is offered the event, so, while the input event's budget lasts,
     /// the count does not depend on how many runs wait, nor on how the engine
     /// finds them. A step that names a stream which only filters takes that
-    /// stream's `.where()` too, and leaves its count to the stream, which
+    /// stream's conditions too, and leaves their count to the stream, which
     /// judges the same events. As [`LossCounters::calls_cut`], it counts
     /// judgments per operator, so one event can count at several operators.
     ///
@@ -494,6 +494,21 @@ pub struct NamedPattern {
 // Internal Types (crate-visible)
 // =============================================================================
 
+/// How a step, or a `.not()`, of a pattern reads the type it takes
+/// (`varpulis_core::validate::filters`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Way {
+    /// The type of the events it takes, a stream's name for the results of a
+    /// stream.
+    pub source: String,
+    /// The streams that only filter it reads that type through, from the one
+    /// that reads it to the one the step names. Their `.watermark()`s hold
+    /// the type back (`dispatch::Graph::steps_behind`), and the
+    /// `.allowed_lateness()` of the first drops an event for the step
+    /// (`Engine::drop_late`).
+    pub through: Box<[String]>,
+}
+
 /// Runtime stream definition
 #[allow(dead_code)]
 pub struct StreamDefinition {
@@ -538,11 +553,9 @@ pub struct StreamDefinition {
     pub context: crate::sequence::SequenceContext<'static>,
     /// SASE+ pattern matching engine (NFA-based, primary engine for sequences)
     pub sase_engine: Option<SaseEngine>,
-    /// The streams that only filter among those its source, its steps and
-    /// its `.not()`s name. A step reads such a stream at the stream's own
-    /// source, held back by its `.watermark()`
-    /// (`dispatch::Graph::steps_behind`).
-    pub filters_read: Box<[String]>,
+    /// How the steps and the `.not()`s of its pattern read their types.
+    /// Empty for a stream with no pattern.
+    pub ways: Box<[Way]>,
     /// Join buffer for correlating events from multiple sources
     pub join_buffer: Option<JoinBuffer>,
     /// Mapping from event type to join source name (for join streams)

@@ -21,11 +21,10 @@ use tracing::{debug, warn};
 use varpulis_core::time_range;
 
 use super::budget::{InputId, Inputs};
-use super::compilation::filtered_source;
 use super::output::{Outgoing, Output};
 use super::trace::TraceEntry;
 use super::types::{
-    RuntimeOp, RuntimeSource, StreamDefinition, StreamProcessResult, UserFunction, WindowType,
+    RuntimeOp, RuntimeSource, StreamDefinition, StreamProcessResult, UserFunction, Way, WindowType,
 };
 use super::{evaluator, pipeline, Engine};
 use crate::event::{Event, SharedEvent};
@@ -638,22 +637,21 @@ impl<'a> Graph<'a> {
     }
 
     /// How far behind the type `input` the steps of the stream `name` that
-    /// read it through another stream stay. A step, or a `.not()`, that
-    /// names a stream that only filters reads that stream's source in its
-    /// place ([`filtered_source`]), and its `.watermark()` holds the type
-    /// back as it holds back what the stream gives: the longest of them,
-    /// for the type.
+    /// read it through other streams stay. A step, or a `.not()`, that names
+    /// a stream that only filters reads that stream's source in its place
+    /// ([`Way`]), and its `.watermark()` holds the type back as it holds back
+    /// what the stream gives: with those of the streams above it on the way,
+    /// and the longest way for the type.
     fn steps_behind(&self, name: &str, input: &str) -> Duration {
-        let Some(stream) = self.streams.get(name) else {
-            return Duration::zero();
+        let ways = self.streams.get(name).map_or(&[][..], |s| &s.ways);
+        let held = |way: &Way| {
+            let holds = way.through.iter().filter_map(|f| self.out_of_order.get(f));
+            holds.fold(Duration::zero(), |behind, hold| {
+                behind.checked_add(hold).unwrap_or(Duration::MAX)
+            })
         };
-        stream
-            .filters_read
-            .iter()
-            .filter(|filter| self.streams.get(*filter).and_then(filtered_source) == Some(input))
-            .filter_map(|filter| self.out_of_order.get(filter.as_str()).copied())
-            .max()
-            .unwrap_or_else(Duration::zero)
+        let ways = ways.iter().filter(|way| way.source == input);
+        ways.map(held).max().unwrap_or_else(Duration::zero)
     }
 
     /// What the clock of the pattern of the stream `name` waits for
@@ -918,6 +916,20 @@ impl Engine {
                 }
             }
             late.push(stream.clone());
+        }
+        // A pattern takes such an event at none of the steps that read it
+        // through a stream that drops it (`evaluator::through`), and reads
+        // nothing of one that each of its steps of the type reads so. That
+        // stream counted it.
+        if !late.is_empty() {
+            let drops = |way: &Way| way.through.iter().any(|filter| late.contains(filter));
+            let through = routes.iter().filter(|name| {
+                let ways = self.streams.get(*name).map_or(&[][..], |s| &s.ways);
+                let mut ways = ways.iter().filter(|way| *way.source == *event.event_type);
+                !late.contains(name) && ways.clone().next().is_some() && ways.all(drops)
+            });
+            let through: Vec<String> = through.cloned().collect();
+            late.extend(through);
         }
         if late.is_empty() {
             Lateness::Read(None)
@@ -2180,6 +2192,7 @@ impl Engine {
             ..step_times!(self)
         };
         let times = self.may_wait_for_steps().then_some(&times);
+        let _late = late_for.map(evaluator::through::Late::new);
         // Get stream names (Arc clone is O(1))
         let stream_names: Arc<[String]> = self
             .router

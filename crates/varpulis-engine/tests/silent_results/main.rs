@@ -38,6 +38,7 @@ mod selection;
 mod shipped;
 mod time_order;
 mod timers_and_idle;
+mod writings;
 
 /// Cases per test.
 pub fn cases() -> u64 {

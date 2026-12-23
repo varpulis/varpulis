@@ -42,6 +42,7 @@ use crate::sequence::SequenceContext;
 use crate::{simd, Event};
 
 pub(crate) mod steps;
+pub(super) mod through;
 
 // =============================================================================
 // Thread-local emit collector
@@ -4396,7 +4397,10 @@ impl varpulis_sase::ExprEvaluator for RuntimeExprEvaluator {
 /// receiver first, or `filter` and `map` with a lambda, whose body is walked
 /// like the rest. Any other call, a function a host registers included, is
 /// not one of them.
-fn calls_only_builtins(expr: &Expr, functions: &FxHashMap<String, UserFunction>) -> bool {
+pub(super) fn calls_only_builtins(
+    expr: &Expr,
+    functions: &FxHashMap<String, UserFunction>,
+) -> bool {
     use varpulis_core::ast::Arg;
     use varpulis_core::validate::builtins::{BUILTIN_FUNCTIONS, OVER_A_STEP};
     let walk = |e: &Expr| calls_only_builtins(e, functions);
@@ -4544,13 +4548,16 @@ impl varpulis_sase::ExprEvaluator for ProgramExprEvaluator {
         uncounted(|| self.eval(expr, event, captured))
     }
 
+    /// The stream judges the event in an evaluation of its own, and counts
+    /// what that one lacks. What the input event has left is not the same
+    /// for the two: a cut for want of it counts here too.
     fn eval_inherited(&self, expr: &varpulis_core::ast::Expr, event: &Event) -> Option<Value> {
-        let ctx = SequenceContext::empty();
-        uncounted(|| {
-            NO_BINDINGS.with(|bindings| {
-                eval_expr_with_functions(expr, event, ctx, &self.functions, bindings)
-            })
-        })
+        let before = ran_out();
+        let value = uncounted(|| through::value(expr, event, &self.functions));
+        if ran_out() != before {
+            CUTS.with(|c| c.set(c.get() + 1));
+        }
+        value
     }
 
     /// As for [`RuntimeExprEvaluator`]: names, members, arithmetic and

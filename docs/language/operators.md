@@ -290,7 +290,7 @@ See [SASE+ Patterns Guide](../guides/sase-patterns.md#selection-and-emission-mod
 
 | Operator | Description | Example |
 |----------|-------------|---------|
-| `.strict()` | Strict contiguity — each step takes the very next event of the pattern's types | `stream X = A -> B.strict().emit(...)` |
+| `.strict()` | Strict contiguity — each step takes the very next event of the pattern's types; one that the step's condition or the stream it names refuses breaks it | `stream X = A -> B.strict().emit(...)` |
 | `.stnm()` | Skip-till-next-match — an event a run takes does not open a new run | `stream X = A -> B.stnm().emit(...)` |
 | `.stam()` | Skip-till-any-match — overlapping runs (default) | `stream X = A -> B.stam().emit(...)` |
 
@@ -442,12 +442,13 @@ inside the `within`.
 
 A step that reads a stream waits for the input types feeding that stream,
 through any chain of streams, and not for the stream to give something. So
-the same event passes a deadline whether the filter is in the step (`-> NOT
-Ack where id == o.id and ok == true`) or in a stream (`stream Good =
-Ack.where(ok == true)`, then `-> NOT Good where id == o.id`): the acks that
-the filter drops move the clock of `Ack` as the others do. What the streams
-on the way hold back holds the deadline too: a `.watermark()`, the length of
-a window whose events go on ([When windows
+a rule raises its alerts at the same events wherever its filter is written, in
+the step (`-> NOT Ack where id == o.id and ok == true`) or in [a stream that
+only filters](../guides/sase-patterns.md#steps-that-name-streams) (`stream Good
+= Ack.where(ok == true)`, then `-> NOT Good where id == o.id`): the acks that
+the filter drops move the clock of `Ack` as the others do. What the streams on
+the way hold back holds the deadline too: a `.watermark()`, the length of a
+window whose events go on ([When windows
 close](../reference/windows-aggregations.md#when-windows-close)).
 
 Below a `merge()`, the deadline waits for the slowest of its sources, and

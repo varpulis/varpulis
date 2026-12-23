@@ -833,6 +833,17 @@ fn a_stream_that_only_filters_adds_no_float() {
 
     let reads = "event U:\n    n: int\nstream S = U\n    -> Low as a\n    .emit(half: a.n / 2)\n";
     let events = [event("U {\"n\": 0}", 0), event("T {\"n\": 5}", 1)];
+    // One with a second `.where()`, or a `.print()`, holds the `float` in what
+    // it gives another stream. A step takes the events of `T`, without it.
+    for more in [".where(n > 1)", ".print(n)"] {
+        let low = adds("float") + "stream Low = T\n    .where(n < 10)\n    " + more + "\n";
+        let below = low.clone() + "stream S = Low\n    .emit(half: n / 2)\n";
+        let given = run(&below, &events[1..], 0, false);
+        assert_eq!(given, [("S".to_string(), json!({"half": 2.5}))], "{below}");
+        let says = "gives the events of `T` as they come";
+        let hint = "declare it with the same type in `event T`: `n: float`";
+        check_refused(&(low + reads), "5:1", "E024", &[says, hint]);
+    }
     for (declared, stream, half) in [
         (
             "event Low:\n    n: float\nevent T:\n    n: float\n",
@@ -862,11 +873,6 @@ fn a_stream_that_only_filters_adds_no_float() {
         (
             "event Low:\n    n: float\nevent T:\n    n: int\n",
             "stream Low = T\n    .where(n < 10)\n    .select(n: n)\n",
-            json!(2.5),
-        ),
-        (
-            "event Low:\n    n: float\nevent T:\n    n: int\n",
-            "stream Low = T\n    .where(n < 10)\n    .where(n > 1)\n",
             json!(2.5),
         ),
     ] {

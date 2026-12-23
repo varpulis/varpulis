@@ -556,6 +556,33 @@ fn add_filter_to_nonexistent_stream_returns_error() {
     assert!(result.is_err(), "add_filter on missing stream should fail");
 }
 
+/// A step reads its events through a stream that only filters with the
+/// conditions the program gives it: a filter added to that stream would not be
+/// one of them.
+#[test]
+fn add_filter_is_refused_on_a_stream_that_a_step_reads_through() {
+    let program = parse(
+        "stream Hot = Tick\n    .where(x > 1)\n\
+         stream Kept = Tick\n    .where(x > 1)\n    .select(x)\n\
+         stream S = Hot as a -> Kept as b\n    .within(1m)\n    .emit(x: b.x)\n",
+    )
+    .expect("parse");
+    let (tx, _rx) = mpsc::channel();
+    let mut engine = Engine::new(tx);
+    engine.load(&program).unwrap();
+
+    let refused = engine.add_filter("Hot", |_| true).unwrap_err().to_string();
+    assert!(
+        refused.contains("a step of stream 'S' reads its events through 'Hot'")
+            && refused.contains("as a `.where()` of 'Hot'"),
+        "{refused}"
+    );
+    // A step takes the results of `Kept`, and so what its filters let by.
+    for stream in ["Kept", "S"] {
+        engine.add_filter(stream, |_| true).unwrap();
+    }
+}
+
 // ===========================================================================
 // 14. Variables — immutable assignment error
 // ===========================================================================

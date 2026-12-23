@@ -108,6 +108,69 @@ have no meaning on a stream with no sequence, and are refused there (E020).
 | Chaining `.emit()` | Via separate `stream X = Pattern.emit(...)` | Inline |
 | Readability for complex logic | Good | Good for short pipelines |
 
+### Steps That Name Streams
+
+A step names an event type or a stream. A stream that only filters is read at
+its source: the step takes the events of that source which the stream's
+conditions let through, as if they were written in the step. This rule finds two
+failed logins, then a success:
+
+```vpl
+stream Failed = Login.where(ok == false)
+
+stream Guessed = Failed as f1
+    -> Failed where user == f1.user as f2
+    -> Login where user == f1.user and ok == true as won
+    .within(5m)
+    .emit(user: won.user)
+```
+
+It gives what the same rule gives with the filter in its steps:
+
+```vpl
+stream Guessed = Login where ok == false as f1
+    -> Login where user == f1.user and ok == false as f2
+    -> Login where user == f1.user and ok == true as won
+    .within(5m)
+    .emit(user: won.user)
+```
+
+- It is so for each step, the first included, inline, in a named pattern or in a
+  `sequence()`, for a `NOT` and for a `.not()`, and whether the stream is
+  declared above or below.
+- A stream only filters when it has `.where()`s, as many as it takes, and
+  operators that pass each event on as it came: `.print()`, `.log()`,
+  `.alert()` and `.to()`, which do their work once for each event. A filter of
+  such a stream only filters too, and the step goes up to the first source that
+  does more, or to the event type. Its settings hold for the step as well: a
+  `.watermark()` holds the type back, and an event too late for its
+  `.allowed_lateness()` is none of the step's.
+- One event is then one event of the pattern: it takes one step of a match, and
+  does not start a run and cancel it.
+- The event a step took is the one of the source: `f1.event_type` is `Login`,
+  not `Failed`.
+- Under `.strict()`, an event of the type that the stream refuses breaks
+  contiguity, as one that the step's own `where` refuses does.
+
+A stream that does anything else (a window, an aggregate, a `.select()`, an
+`.emit()`) gives results, events of its own that have its name for type, and the
+step takes those. Two streams over one type then give two events for one of its
+events, and that event can take two steps:
+
+```vpl
+stream Large = Payment.where(amount > 1000).select(id, account)
+stream Abroad = Payment.where(country != "FR").select(id, account)
+
+stream LargeThenAbroad = Large as a
+    -> Abroad where account == a.account as b
+    .within(1h)
+    .emit(account: b.account, large: a.id, abroad: b.id)
+```
+
+One payment both large and abroad gives a match, with the same `id` twice. For
+two payments, take the `.select()`s out, or add `and id != a.id` to the second
+step.
+
 ---
 
 ## Selection and Emission Modes
@@ -134,7 +197,7 @@ Selection controls **how runs are spawned and which events extend them** when mu
 
 #### `.strict()` — Strict Contiguity
 
-Each step must take the **very next event the pattern receives**. A pattern receives only the event types it names, so contiguity is judged among those: in `A -> B`, a `C` between the A and the B does not break it, while a B that fails the step's condition does. Use for regex-like matching where order and adjacency both matter.
+Each step must take the **very next event the pattern receives**. A pattern receives only the event types it names, so contiguity is judged among those: in `A -> B`, a `C` between the A and the B does not break it, while a B that fails the step's condition does, written in the step or in [a stream that only filters](#steps-that-name-streams). Use for regex-like matching where order and adjacency both matter.
 
 ```vpl
 # Match only when A is immediately followed by B (no events between)
