@@ -121,7 +121,7 @@ use std::cell::Cell;
 /// tests, examples and documentation take on the inputs the tests give them:
 /// one million steps where the most any of them takes is 247 911, for a
 /// pattern that an event brings, and 64 MiB where the most any of them builds
-/// is about 470 KB.
+/// is about 520 KB.
 /// An engine evaluates under its own budget
 /// ([`Engine::set_eval_budget`](crate::Engine::set_eval_budget)), and
 /// handles each input event under its own

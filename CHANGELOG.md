@@ -1557,7 +1557,7 @@ evaluations it causes.
   (`EvalBudget::DEFAULT`). Over the repository's tests, examples and
   documented programs, run on the inputs the tests use, the most one
   evaluation took is 247 911 steps, for a pattern that an event brings, and
-  about 470 KB.
+  about 520 KB.
 - Each input event runs under a budget of its own across the evaluations it
   causes, in every stream, stage and run of a pattern it reaches: their
   steps come off its steps, and the events they emit, held until it is done,
@@ -1581,8 +1581,8 @@ evaluations it causes.
   (`EvalBudget::EVENT_DEFAULT`), and 5 000 steps more for each event that a
   window gives while it is handled. Over the repository's tests, examples and
   documented programs, the most one input event took is 1 004 500 steps and
-  237 140 bytes of emitted events and of the copies it held, their values
-  included.
+  6 240 000 bytes of emitted events, of the copies it held and of what was
+  built of their values.
 - An evaluation that goes past its budget, or past what its input event has
   left, is cut, as one whose calls nest too deep is: it has no value, the
   `.where()` and the `.select()` drop their event, a text `.log()` writes is

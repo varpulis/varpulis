@@ -104,13 +104,15 @@ the examples' event files give them, and leaving out the tests of the
 limits themselves, the most one evaluation took was 247 911 steps, nearly
 all for the compile of a pattern that an event brings,
 `(?i)^[^\s,]+\s[\W_NAME]+$`. A line searched for each of 200 patterns that
-a program writes took 163 423. Without a regular expression, the most was
-10 045 steps and 468 946 bytes: a constant list of 10 000 strings that `in`
-reads, which builds the list as a literal at each evaluation. Next came
-1 681 steps, a recursive Fibonacci, and 1 571 steps, a loop that computes a
-fractal tile. The examples took at most 78 steps and 4 631 bytes, and the
-documented programs at most 4 742 steps, a pattern searched in a command
-line, and 3 266 bytes. A rule may take more on other input.
+a program writes took 163 197. Without a regular expression, the most was
+57 855 steps and 520 136 bytes: an `.emit()` of 4 441 fields, each of which
+looks a value up in a range. A constant list of 10 000 strings that `in`
+reads took 10 045 steps and 240 056 bytes: it is built at each evaluation,
+of the strings of the program. A recursive Fibonacci took 1 681 steps, and a
+loop that computes a fractal tile 1 571. The examples took at most 76 steps
+and 2 056 bytes, and the documented programs at most 4 742 steps, a pattern
+searched in a command line, and 2 864 bytes. A rule may take more on other
+input.
 
 No value takes more than `isize::MAX` bytes, the most one allocation may
 take: a budget's bytes past it are taken as `isize::MAX`. A budget past
@@ -213,23 +215,24 @@ aggregate dropped it, then has no value, rather than that of a part of the
 window, and counts in `values_left_out`.
 
 The defaults are 128 000 000 steps and 256 MiB per input event
-(`EvalBudget::EVENT_DEFAULT`), more than a hundred times what an input
-event of the repository's rules takes. Measured as for an evaluation,
+(`EvalBudget::EVENT_DEFAULT`), more than a hundred times the steps, and
+forty times the bytes, that an input event of the repository's rules
+takes. Measured as for an evaluation,
 over the workspace's tests (leaving out the tests of the limits
 themselves), the examples and the documented programs, on the inputs
 their tests and event files give them:
 
 | programs | most steps | most bytes of emitted events, of what was built of their values, and of the copies held |
 |---|---:|---:|
-| the workspace's tests | 1 004 500 | 237 140 |
-| the examples | 78 | 9 420 |
-| the documented programs | 4 742 | 8 150 |
+| the workspace's tests | 1 004 500 | 6 240 000 |
+| the examples | 116 | 17 304 |
+| the documented programs | 4 742 | 6 864 |
 
 The most steps came from one event read by 100 streams, each of which
 reads a constant list of 10 000 strings with `in`, 10 045 steps each; the
-next most was the 247 911 above. The most bytes came from one event that
-completes a pattern which emits a match for each subset of its closure's
-events. A rule may take more on other input.
+next most was the 247 911 above. The most bytes came from a deadline that
+completes 10 000 matches of a pattern, one for each subset of a closure's
+events, the most that a run gives. A rule may take more on other input.
 
 An embedding host sets it per engine: `Engine::set_event_budget` in
 `varpulis-runtime`, `CompileOptions::event_budget` and

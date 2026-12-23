@@ -58,8 +58,11 @@ const TEXTS_KEPT: usize = 1_024;
 /// A string value longer than this is not kept.
 const MAX_KEPT_TEXT_LEN: usize = 64;
 
-/// The most entries an object inside an event, or a list, is given room for
-/// before they are read.
+/// The entries that an object inside an event, or a list, is given room for
+/// before they are read, when it is the first or stands inside another. Any
+/// other is given the room that the last one took, up to the most: a payload
+/// has to fill that room to have it given again.
+const ROOM_GIVEN: usize = 4;
 const MOST_ROOM_GIVEN: usize = 64;
 
 /// The type of an event whose payload names none, up to where
@@ -152,12 +155,12 @@ pub struct EventDecoder {
     /// the host gives).
     types: FxHashMap<Box<str>, Arc<str>>,
     /// The short string values read last, each at the place its hash gives.
-    /// Empty until the first.
+    /// Empty for the first payload: a decoder that reads one keeps none.
     texts: Vec<Option<Arc<str>>>,
     /// Field count of the last decoded event — used to pre-size the next
     /// event's map, since streams overwhelmingly carry a fixed schema.
     capacity_hint: usize,
-    /// The same for the last object inside an event, and the last list.
+    /// The same for the next object inside an event, and for the next list.
     nested_hint: usize,
     list_hint: usize,
     /// The first thing a limit cut from the payload being read.
@@ -183,8 +186,8 @@ impl EventDecoder {
             types: FxHashMap::with_hasher(FxBuildHasher),
             texts: Vec::new(),
             capacity_hint: 8,
-            nested_hint: 4,
-            list_hint: 4,
+            nested_hint: ROOM_GIVEN,
+            list_hint: ROOM_GIVEN,
             cut: None,
             past_u64: false,
             inputs_cut: 0,
@@ -266,6 +269,10 @@ impl EventDecoder {
         payload: &[u8],
         hint: TimeHint,
     ) -> Result<(Event, TimeTaken), serde_json::Error> {
+        // The first payload leaves the type of its event.
+        if self.texts.is_empty() && !self.types.is_empty() {
+            self.texts.resize(TEXTS_KEPT, None);
+        }
         let mut decoded = self.read(default_event_type, payload, hint);
         // The JSON reader gives an integer that no `u64` holds as a float,
         // which has lost its last digits, and refuses one past the floats.
@@ -342,11 +349,8 @@ impl EventDecoder {
     /// The text of a string value: the one read last at its place, when it is
     /// the same.
     fn share_text(&mut self, raw: &str) -> Arc<str> {
-        if raw.len() > MAX_KEPT_TEXT_LEN {
+        if raw.len() > MAX_KEPT_TEXT_LEN || self.texts.is_empty() {
             return Arc::from(raw);
-        }
-        if self.texts.is_empty() {
-            self.texts.resize(TEXTS_KEPT, None);
         }
         let place = FxBuildHasher.hash_one(raw) as usize % TEXTS_KEPT;
         let kept = &mut self.texts[place];
@@ -761,7 +765,8 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
     where
         A: SeqAccess<'de>,
     {
-        let mut values = Vec::with_capacity(self.decoder.list_hint);
+        let room = std::mem::replace(&mut self.decoder.list_hint, ROOM_GIVEN);
+        let mut values = Vec::with_capacity(room);
         let mut seen = 0usize;
         loop {
             if seen >= limits::MAX_ARRAY_ELEMENTS {
@@ -790,8 +795,9 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
     where
         A: MapAccess<'de>,
     {
+        let room = std::mem::replace(&mut self.decoder.nested_hint, ROOM_GIVEN);
         let mut nested: IndexMap<Arc<str>, Value, FxBuildHasher> =
-            IndexMap::with_capacity_and_hasher(self.decoder.nested_hint, FxBuildHasher);
+            IndexMap::with_capacity_and_hasher(room, FxBuildHasher);
         while let Some((key, _)) = map.next_key_seed(KeySeed {
             decoder: self.decoder,
         })? {
@@ -824,8 +830,8 @@ mod tests {
     }
 
     /// A short text that comes again is shared, in one event and from one to
-    /// the next, and what an event nests has no more room than the same in
-    /// the event before it took.
+    /// the next. What an event nests has the room that the same took in the
+    /// event before it, but for what stands inside it.
     #[test]
     fn a_text_that_comes_again_is_shared() {
         let mut decoder = EventDecoder::new();
@@ -834,6 +840,7 @@ mod tests {
             r#"{{"host": "srv-1.example.org", "long": "{long}", "in": {{"a": 1, "host": "srv-1.example.org"}}, "l": [1, 2, 3, 4, 5]}}"#
         );
         let mut read = || decoder.decode("E", payload.as_bytes()).unwrap();
+        read();
         let (first, second) = (read(), read());
         assert_eq!(first.data, second.data);
         let text = |value: Option<&Value>| match value {
@@ -855,6 +862,15 @@ mod tests {
             panic!("{second:?}");
         };
         assert_eq!(items.capacity(), 5);
+        let payload = format!(r#"{{"l": [{}1], "deep": [[[]]]}}"#, "1, ".repeat(63));
+        let event = decoder.decode("E", payload.as_bytes()).unwrap();
+        let mut rooms = Vec::new();
+        let mut at = event.get("deep");
+        while let Some(Value::Array(items)) = at {
+            rooms.push(items.capacity());
+            at = items.first();
+        }
+        assert_eq!(rooms, [MOST_ROOM_GIVEN, ROOM_GIVEN, ROOM_GIVEN]);
     }
 
     /// `@timestamp`, then `timestamp` in either form, then `ts`, whatever
