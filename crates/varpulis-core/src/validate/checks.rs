@@ -1904,7 +1904,7 @@ fn held_in(v: &Validator, value: &ConfigValue, all: &mut Vec<Held>) {
     match value {
         ConfigValue::Ident(name) if name == args::NULL => all.push(cannot_hold("null")),
         ConfigValue::Ident(name) => all.extend(left(v, &[name.as_str().into()])),
-        ConfigValue::Array(values) | ConfigValue::Concat(values) => {
+        ConfigValue::Array(values) => {
             for value in values {
                 held_in(v, value, all);
             }
@@ -1912,6 +1912,22 @@ fn held_in(v: &Validator, value: &ConfigValue, all: &mut Vec<Held>) {
         ConfigValue::Map(entries) => {
             for (_, value) in entries {
                 held_in(v, value, all);
+            }
+        }
+        ConfigValue::Concat(parts) => {
+            for part in parts {
+                let what = match part {
+                    ConfigValue::Array(_) => "list",
+                    ConfigValue::Map(_) => "map",
+                    part => {
+                        held_in(v, part, all);
+                        continue;
+                    }
+                };
+                all.push(Held::Nothing(format!(
+                    "a `+` adds two numbers or two durations, or makes one text of its sides, \
+                     and takes no {what}"
+                )));
             }
         }
         ConfigValue::Expr(e) => {

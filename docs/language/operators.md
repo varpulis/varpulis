@@ -230,8 +230,10 @@ stream Unusual = Transfer
 ```
 
 A range is one value, a list. `port == 8000..8080` compares a port with that
-whole list and is refused (E062): write `port in 8000..8080`. In a list, a range
-is one of its values, so `port in [22, 8000..8080]` gives a warning (W062): write
+whole list: write `port in 8000..8080`. It is refused where the program says that
+the value is no list (E062), a field declared `int` or a `count()`, and gives a
+warning where nothing says what it is (W062). In a list, a range is one of its
+values, so `port in [22, 8000..8080]` gives a warning (W062): write
 `port == 22 or port in 8000..8080`.
 
 ## Where an Integer Is Read

@@ -651,8 +651,9 @@ function, another declaration and the parameters of a connector. See
   value.
 - A parameter of a `connector`, of a `.from()` and of a `.to()` is worked out as
   a constant is: `port: BASE + 1`, `max_len: 2 * SIZE`, `url: HOSTS["eu"]`. A `+`
-  adds two numbers or two durations, and joins a text to what is beside it; in a
-  topic, it joins strings alone.
+  adds two numbers or two durations, and joins a text to a number, a boolean, a
+  duration or another text; in a topic, it joins strings alone. A list or a map
+  beside one is refused (E061).
 - Two integers divide as integers wherever a value is worked out when the
   program loads: `.window(3 / 2 * 2)` is a window of 2 events, `3 / 2 * 1h` is
   `1h`, and no duration goes below zero on the way. `percentile(x, 95 / 100)`,
@@ -696,8 +697,9 @@ function, another declaration and the parameters of a connector. See
   written with a fraction (W062): 2500.5 is no integer of `1000..5000`. Write
   `amount >= 1000 and amount < 5000`. And about a range among the values of a
   list, `port in [22, 8000..8080]`: write `port == 22 or port in 8000..8080`.
-- A range compared with a value that is no list, `port == 8000..8080`, is refused
-  (E062): write `port in 8000..8080`.
+- A range compared with a value that is no list, `port == 8000..8080` for a field
+  declared `int`, is refused (E062), and where nothing says what the value is,
+  warned about (W062): write `port in 8000..8080`.
 - `a ?? b` is `a`, or `b` when `a` is null or has no value, and `a ?? b ?? c` the
   first of the three that has one, as `coalesce(a, b, c)` is. It binds tighter
   than a range, a comparison, `not`, `and` and `or`:

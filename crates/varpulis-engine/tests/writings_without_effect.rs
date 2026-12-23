@@ -1067,13 +1067,15 @@ fn a_value_is_looked_for_in_a_range() {
 #[test]
 fn a_range_is_equal_to_a_list_alone() {
     let says = "with a whole list, that of the integers of";
+    let declared = "event A:\n    v: int\n    f: float\n    xs: [int]\nstream S = A\n    \
+                    .where(@)\n    .emit(x: v)\n";
     check(
         NO_VALUE,
         &[
             (
-                WHERE,
+                declared,
                 "v == 1..8",
-                "2:5",
+                "6:5",
                 &[
                     "`v == 1..8` compares `v` with a whole list, that of the integers of `1..8`",
                     "hint: write `v in 1..8`",
@@ -1081,19 +1083,20 @@ fn a_range_is_equal_to_a_list_alone() {
                 json!(5.0),
             ),
             (
-                WHERE,
+                declared,
                 "v != 6..=8",
-                "2:5",
+                "6:5",
                 &[says, "write `v not in 6..=8`"],
                 json!(5.0),
             ),
             (
-                WHERE,
+                declared,
                 "(1..8) == v",
-                "2:5",
+                "6:5",
                 &[says, "write `v in 1..8`"],
                 json!(5.0),
             ),
+            // A number, whatever the event.
             (
                 WHERE,
                 "len(xs) == 1..5",
@@ -1101,26 +1104,52 @@ fn a_range_is_equal_to_a_list_alone() {
                 &[says, "write `len(xs) in 1..5`"],
                 json!(5.0),
             ),
+            // No integer: what lies between the two ends is meant.
+            (
+                declared,
+                "v * 0.5 == 1..8",
+                "6:5",
+                &[says, "write `v * 0.5 >= 1 and v * 0.5 < 8`"],
+                json!(5.0),
+            ),
+            (
+                declared,
+                "v != 6.5..=8",
+                "6:5",
+                &[says, "write `v < 6.5 or v > 8`"],
+                json!(5.0),
+            ),
         ],
     );
-    // A constant that holds the range, beside a number for what the event declares.
-    let read = "stream S = A\n    .where(v == PORTS)\n    .emit(x: v)\n";
-    let held = |declared: &str| format!("const PORTS = 1..8\n{declared}{read}");
-    let number = held("event A:\n    v: float\n");
-    check_refused(&number, "5:5", NO_VALUE, &[says, "hint: write `v in 1..8`"]);
+    // Nothing says what `v` and `xs` are, and one of them is a list.
+    let ports = |condition: &str| format!("const PORTS = 1..4\n{}", WHERE.replace('@', condition));
+    for (condition, meant, keeps) in [
+        ("v == 1..8", "v in 1..8", 0),
+        ("v == PORTS", "v in 1..4", 0),
+        ("v != PORTS", "v not in 1..4", 1),
+        ("xs == 1..4", "xs in 1..4", 1),
+        ("PORTS == xs", "xs in 1..4", 1),
+    ] {
+        let program = ports(condition);
+        let hint = format!("hint: write `{meant}`");
+        check_warned(&program, "3:5", "W062", &[says, &hint]);
+        let kept = results(&program, &EVENTS[..1]).len();
+        assert_eq!(kept, keeps, "{program}");
+    }
+    // A constant that holds the range, and a field that is declared.
+    let number = format!(
+        "const PORTS = 1..8\n{}",
+        declared.replace('@', "v == PORTS")
+    );
+    check_refused(&number, "7:5", NO_VALUE, &[says, "hint: write `v in 1..8`"]);
     once(&number);
-    // Nothing says that `v` is no list.
-    let says = "`v == 1..8` compares `v` with a whole list";
-    check_warned(&held(""), "3:5", "W062", &[says, "hint: write `v in 1..8`"]);
-    // It is one here.
     for condition in [
         "xs == 1..4",
         "xs == PORTS",
         "PORTS != xs",
         "[1, 2, 3] == PORTS",
     ] {
-        let read = WHERE.replace('@', condition);
-        let list = format!("const PORTS = 1..4\nevent A:\n    v: float\n    xs: [int]\n{read}");
+        let list = format!("const PORTS = 1..4\n{}", declared.replace('@', condition));
         assert_eq!(warnings(&list), Vec::<String>::new(), "{list}");
         let gives = results(&list, &EVENTS[..1]).len();
         assert_eq!(gives, usize::from(!condition.contains("!=")), "{condition}");

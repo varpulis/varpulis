@@ -1945,8 +1945,8 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
                           by `+` (`topic: \"events-\" + region`); compute another value in a \
                           `.select()` or an `.emit()` before the `.to()`, and write its name";
     const PER_PARAMETER: &str = "a parameter holds a string, a number, a boolean, a duration, or \
-                                 a list or a map of them, written there or as the value of a \
-                                 constant (`URL`) or of its entry (`URLS.eu`)";
+                                 a list or a map of them, written there, or worked out from them, \
+                                 from a constant (`URL`) or from its entry (`URLS.eu`)";
     const PER_CONNECTOR: &str =
         "a topic is a string, a number or a boolean, or strings joined by `+`";
     for (vpl, place, why, hint) in [
@@ -2013,10 +2013,10 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
         ),
         (
             "connector Bus = nats(url: \"nats://h\")\n\
-             stream S = T\n    .to(Bus, topic: \"in\", qos: 1 + 1)\n",
+             stream S = T\n    .to(Bus, topic: \"in\", qos: max(1, 2))\n",
             "3:27",
-            "`qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing \
-             else",
+            "`qos`: a parameter is worked out when the program loads: it calls no function and \
+             reads no event",
             PER_PARAMETER,
         ),
         // The value of such a parameter may be a credential: it is not said.

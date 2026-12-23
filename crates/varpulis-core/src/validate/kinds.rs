@@ -717,10 +717,10 @@ pub(super) fn operation(
     v.emit_with_hint(Severity::Error, span, NO_VALUE, message, hint);
 }
 
-/// E062 on `e`, the equality of a value and a range, which is the list of its
-/// integers, where nothing says that the value is a list. A warning (W062) where
-/// the range is a constant's and nothing says what the value is. Whether it is
-/// one or the other.
+/// What to say of `e`, the equality of a value and a range, which is the list of
+/// its integers: an error (E062) where the program says that the value is no
+/// list, and a warning (W062) where nothing says what it is. Whether it is one
+/// or the other.
 fn equals_a_range(
     v: &mut Validator,
     e: &Expr,
@@ -728,9 +728,9 @@ fn equals_a_range(
     within: At<'_, '_>,
     span: Span,
 ) -> bool {
-    let looked_up = match op {
-        BinOp::Eq => BinOp::In,
-        BinOp::NotEq => BinOp::NotIn,
+    let is_in = match op {
+        BinOp::Eq => true,
+        BinOp::NotEq => false,
         _ => return false,
     };
     let (range, value) = match (left, right) {
@@ -742,11 +742,7 @@ fn equals_a_range(
     if is_a_list || within.declared_as(v, value, may_be_a_list).is_some() {
         return false;
     }
-    let mut constants = constants::named_at(v, span);
-    let unknown = kinds == Kinds::ANY
-        && within.declared_as(v, value, |_| true).is_none()
-        && constants.any(|(_, constant)| constant.value == *range);
-    drop(constants);
+    let unknown = kinds == Kinds::ANY && within.declared_as(v, value, |_| true).is_none();
     let (severity, code) = if unknown {
         (Severity::Warning, IS_A_LIST)
     } else {
@@ -758,10 +754,51 @@ fn equals_a_range(
         quoted(value),
         quoted(range)
     );
-    let hint = binary(looked_up, value.clone(), range.clone());
-    let hint = format!("write {}", quoted(&hint));
+    let meant = if no_integer(v, value, range, within).is_some() {
+        between(value, is_in, range)
+    } else {
+        let op = if is_in { BinOp::In } else { BinOp::NotIn };
+        binary(op, value.clone(), range.clone())
+    };
+    let hint = format!("write {}", quoted(&meant));
     v.emit_with_hint(severity, span, code, message, hint);
     true
+}
+
+/// Why `value` or an end of `range` is no integer, where the program says it:
+/// what lies between the two ends is meant, and a range is the list of its
+/// integers.
+fn no_integer(v: &Validator, value: &Expr, range: &Expr, within: At<'_, '_>) -> Option<String> {
+    let Expr::Range { start, end, .. } = range else {
+        return None;
+    };
+    let ends = [start, end];
+    let fraction = ends.into_iter().find(|end| constants::is_a_fraction(end));
+    match fraction {
+        Some(end) => Some(format!("{} is no integer", quoted(end))),
+        None => is_a_float(v, value, within).then(|| format!("{} is a float", quoted(value))),
+    }
+}
+
+/// `value` between the two ends of `range`, or out of them when not `is_in`:
+/// `value >= 1 and value < 8` for `1..8`.
+fn between(value: &Expr, is_in: bool, range: &Expr) -> Expr {
+    let Expr::Range {
+        start,
+        end,
+        inclusive,
+    } = range
+    else {
+        return range.clone();
+    };
+    let (join, low, high) = match (is_in, *inclusive) {
+        (true, false) => (BinOp::And, BinOp::Ge, BinOp::Lt),
+        (true, true) => (BinOp::And, BinOp::Ge, BinOp::Le),
+        (false, false) => (BinOp::Or, BinOp::Lt, BinOp::Ge),
+        (false, true) => (BinOp::Or, BinOp::Lt, BinOp::Gt),
+    };
+    let than = |op: BinOp, end: &Expr| binary(op, value.clone(), end.clone());
+    binary(join, than(low, start), than(high, end))
 }
 
 /// W062 on `e`, which looks `left` up in a range or in a list that holds one,
@@ -782,31 +819,15 @@ fn looked_up_in_a_range(
     let joined =
         |all: Expr, one: Expr| binary(if is_in { BinOp::Or } else { BinOp::And }, all, one);
     let (message, hint) = match right {
-        Expr::Range {
-            start,
-            end,
-            inclusive,
-        } => {
-            let fraction = [start, end]
-                .into_iter()
-                .find(|end| constants::is_a_fraction(end));
-            let why = match fraction {
-                Some(end) => format!("{} is no integer", quoted(end)),
-                None if is_a_float(v, left, within) => format!("{} is a float", quoted(left)),
-                None => return,
-            };
-            let than = |op: BinOp, end: &Expr| binary(op, left.clone(), end.clone());
-            let between = match (is_in, *inclusive) {
-                (true, false) => binary(BinOp::And, than(BinOp::Ge, start), than(BinOp::Lt, end)),
-                (true, true) => binary(BinOp::And, than(BinOp::Ge, start), than(BinOp::Le, end)),
-                (false, false) => binary(BinOp::Or, than(BinOp::Lt, start), than(BinOp::Ge, end)),
-                (false, true) => binary(BinOp::Or, than(BinOp::Lt, start), than(BinOp::Gt, end)),
+        Expr::Range { .. } => {
+            let Some(why) = no_integer(v, left, right, within) else {
+                return;
             };
             let message = format!(
                 "{} looks for an integer: a range is the list of its integers, and {why}",
                 quoted(e)
             );
-            (message, between)
+            (message, between(left, is_in, right))
         }
         Expr::Array(items) => {
             let is_a_range = |item: &&Expr| matches!(item, Expr::Range { .. });

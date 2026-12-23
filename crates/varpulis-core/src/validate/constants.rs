@@ -6,8 +6,8 @@
 //! operators on them ([`crate::constant`]). One that is computed otherwise,
 //! `let SITE = upper("eu")`, or `base + 1` where `base` is a `var`, has no value
 //! where a stream, a function or an operator reads it: it is refused then, at
-//! its declaration, which is what to change (E055). One that nothing reads may
-//! be anything.
+//! its declaration, which is what to change (E055). One that nothing reads is
+//! left alone.
 //!
 //! The engine computes the value of each `let`, `var` and `:=` of the program
 //! when it loads it, in the order they are written, and that of no `const`. One
@@ -127,7 +127,7 @@ pub(super) fn cut_division(e: &Expr) -> Option<&Expr> {
 }
 
 /// The constants that the text at `span` names, in the order it names them.
-pub(super) fn named_at(v: &Validator, span: Span) -> impl Iterator<Item = (&String, &Constant)> {
+fn named_at(v: &Validator, span: Span) -> impl Iterator<Item = (&String, &Constant)> {
     named_in(v, v.snippet(span).unwrap_or_default())
 }
 

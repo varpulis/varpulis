@@ -1757,6 +1757,9 @@ tags | ["a", AT] | `tags`: the constant `AT` is not a literal a parameter can ho
 tags | [REGION, null] | `tags`: a parameter cannot hold null
 tags | [SITES.eu, SITES.no] | `tags`: the constant `SITES` has no value under `no`
 tags | [SITES.eu, upper(REGION)] | `tags`: a parameter is worked out when the program loads: it calls no function and reads no event
+tags | PAIR + ["b"] | `tags`: a `+` adds two numbers or two durations, or makes one text of its sides, and takes no list
+tags | [REGION, ["a"] + "b"] | `tags`: a `+` adds two numbers or two durations, or makes one text of its sides, and takes no list
+base | "https://h/" + BOTH | `base`: a `+` adds two numbers or two durations, or makes one text of its sides, and takes no map
 base | "https://h/" + SITES.xx | `base`: the constant `SITES` has no value under `xx`
 host | last | `host`: `last` is a `var`, whose value can change
 host | last.eu | `host`: `last` is a `var`, whose value can change
@@ -2124,9 +2127,21 @@ fn e052_is_said_of_each_call_and_of_literals_alone() {
         assert_eq!(bad_patterns(&src).len(), said, "{second}");
     }
 
-    // A constant is its literal.
-    let src = "const P = '(a'\n\nstream S = T\n    .where(regex_match(s, P))\n    .emit(v: 1)\n";
-    assert_eq!(bad_patterns(src)[0].0, "4:5");
+    // A constant is its value, and so are an entry of one and what `+` joins.
+    for (value, read) in [
+        ("'(a'", "P"),
+        ("'(' + 'a'", "P"),
+        ("'('", "P + 'a'"),
+        ("{bad: '(a'}", "P.bad"),
+        ("['a', '(a']", "P[1]"),
+    ] {
+        let src = format!(
+            "const P = {value}\n\nstream S = T\n    .where(regex_match(s, {read}))\n    .emit(v: 1)\n"
+        );
+        let found = bad_patterns(&src);
+        assert_eq!(found.len(), 1, "{src}\n{found:?}");
+        assert_eq!(found[0].0, "4:5", "{src}");
+    }
 
     // A declaration in a body is refused, and does not run.
     let src = "fn f(s: str) -> bool:\n    fn g(t: str) -> bool:\n        return regex_match(t, '(a')\n    \
