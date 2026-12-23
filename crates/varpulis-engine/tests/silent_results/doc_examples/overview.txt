@@ -1,0 +1,20 @@
+# docs/language/overview.md, read on 23/12; expected results from the docs only.
+page: docs/language/overview.md
+
+example: stream HighValueTrades = Trades
+says: Quick Example: "A sequence: two large trades of one account within 5
+  minutes"; `HighValueTrades` counts and adds up the trades above 10 000 of
+  each window of 5 minutes. windows-aggregations.md: "The window opens with its
+  first event". Account a1 makes its second large trade 90 seconds after the
+  first, a2 almost 10 minutes after.
+events:
+@0s TradeEvent { account: "a1", price: 20000.0 }
+@30s TradeEvent { account: "a2", price: 15000.0 }
+@60s TradeEvent { account: "a1", price: 500.0 }
+@90s TradeEvent { account: "a1", price: 12000.0 }
+@600s TradeEvent { account: "a2", price: 11000.0 }
+expect:
+FraudAlert { alert_type: "fraud", severity: "high", account: "a1" }
+HighValueTrades { total: 47000.0, count: 3 }
+HighValueTrades { total: 11000.0, count: 1 }
+losses: none

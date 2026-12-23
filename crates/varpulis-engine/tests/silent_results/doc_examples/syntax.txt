@@ -7,7 +7,7 @@ says: Constants: "wherever the program reads its name, it reads its value,
   windows-aggregations.md,
   Tumbling Windows: "`[start, start + duration)`"; Partitioned Windows: "Each
   key has its own windows, opened by its own events"; When windows close: "At
-  the end of a bounded input (`varpulis simulate`), every window closes."
+  the end of a bounded input (`varpulis simulate`), every time window closes."
   10.0.0.1 fails 5 times in one window (5 >= FAILURES); 10.0.0.2 fails 4
   times, its two successes are filtered out; 10.0.0.3 fails 3 times in each
   of two windows.
@@ -155,6 +155,148 @@ events:
 @0s Sale { amount: 2.5 }
 expect:
 Sales { total: 2.5 }
+
+statement: the key of a closure, after an event that does not carry it
+program:
+stream Same = A as a
+    -> all B where t == b.t as b
+    .within(1m)
+    .emit(id: a.id, n: count(b))
+says: Conditions without a value: "A key of the closure, `t == x.t` ..., is
+  read on the event before whether it carries `t` or not: after an `A` without
+  `t`, `A as a -> all B where t == b.t as b` takes no `B`". After an `A` of
+  `t: 1`, it takes the two B's of 1 and not the one of 2.
+events:
+@0s A { id: "none" }
+@1s B { t: 1 }
+@2s B { t: 1 }
+@10m A { id: "one", t: 1 }
+@601s B { t: 1 }
+@602s B { t: 1 }
+@603s B { t: 2 }
+@20m B { t: 3 }
+expect:
+Same { id: "one", n: 2 }
+
+example: stream T = Trades
+states nothing: the streams of Simple Stream have no `.emit()` and no `.to()`, so
+  the program outputs nothing (W004): the page shows how a stream is declared.
+
+example: stream FilteredTrades = Trades
+states nothing: the streams of Stream with Filtering have no `.emit()` and no
+  `.to()`, so the program outputs nothing (W004). The statement below reads the
+  second.
+
+statement: two conditions on a stream
+program:
+stream FilteredTrades = Trades
+    .where(price > 1000 and volume > 100)
+    .where(exchange == "NYSE" or exchange == "NASDAQ")
+
+stream Seen = FilteredTrades
+    .emit(id: id)
+says: Stream with Filtering: "Multiple conditions": an event passes when each
+  holds.
+events:
+@0s Trades { id: 1, price: 2000.0, volume: 200, exchange: "NYSE" }
+@1s Trades { id: 2, price: 2000.0, volume: 200, exchange: "LSE" }
+@2s Trades { id: 3, price: 2000.0, volume: 100, exchange: "NYSE" }
+@3s Trades { id: 4, price: 1000.0, volume: 200, exchange: "NASDAQ" }
+@4s Trades { id: 5, price: 1001.0, volume: 101, exchange: "NASDAQ" }
+expect:
+Seen { id: 1 }
+Seen { id: 5 }
+
+example: stream SimpleTrades = Trades
+states nothing: the stream of Stream with Projection has no `.emit()` and no
+  `.to()`, so the program outputs nothing (W004).
+
+example: stream WindowedTrades = Trades
+says: Stream with Temporal Window: "Tumbling window (5 minutes)", "Sliding window
+  (5 min, slide 1 min)". windows-aggregations.md, Sliding Windows: "The first
+  window opens at the time of the earliest event and lasts `<size>`; the next
+  opens `<slide>` later ... an event counts in every window of the series that
+  covers it"; Tumbling Windows: "The window opens with its first event". The
+  first trade is in one window of the slide, the second, at 1 minute, in two,
+  and the third, at 5 minutes, in the five that open from 1 minute to 5.
+events:
+@0s Trades { price: 10.0, volume: 100 }
+@1m Trades { price: 20.0, volume: 200 }
+@5m Trades { price: 30.0, volume: 400 }
+expect:
+WindowedTrades { count: 2, avg_price: 15.0 }
+WindowedTrades { count: 1, avg_price: 30.0 }
+SlidingMetrics { volume: 300.0 }
+SlidingMetrics { volume: 600.0 }
+SlidingMetrics { volume: 400.0 }
+SlidingMetrics { volume: 400.0 }
+SlidingMetrics { volume: 400.0 }
+SlidingMetrics { volume: 400.0 }
+
+example: stream BuildingMetrics = merge(
+says: Multi-stream Aggregation: three branches, one per sensor, over windows of a
+  minute that slide by 10 seconds. The fourth sensor is in no branch. The third
+  reading, at 15 seconds, is in the windows that open at 0 and at 10 seconds.
+events:
+@0s SensorEvent { sensor_id: "S1", temperature: 20.0 }
+@1s SensorEvent { sensor_id: "S2", temperature: 22.0 }
+@2s SensorEvent { sensor_id: "S9", temperature: 99.0 }
+@15s SensorEvent { sensor_id: "S3", temperature: 30.0 }
+expect:
+BuildingMetrics { avg_temp: 24.0, min_temp: 20.0, max_temp: 30.0, sensor_count: 3 }
+BuildingMetrics { avg_temp: 30.0, min_temp: 30.0, max_temp: 30.0, sensor_count: 1 }
+losses: none
+
+example: stream Listed = Product
+says: Conditions: the body of `category`, `if active then "enabled" else
+  "disabled"`; "When the condition of `if ... then ... else` ... has no value
+  ... the `if` has no value ... In an `.emit()` the field is left out and
+  counted in `values_left_out`". The last product has no `active`.
+events:
+@0s Product { price: 1500.0, active: true }
+@1s Product { price: 500.0, active: false }
+@2s Product { price: 100.0, active: true }
+@3s Product { price: 5.0 }
+expect:
+Listed { category: "high", status: "enabled" }
+Listed { category: "medium", status: "disabled" }
+Listed { category: "low", status: "enabled" }
+Listed { category: "low" }
+losses: values_left_out 1
+
+example: stream FraudAlert = Transaction
+says: Connectors: "`.from()` reads an event type from it, and `.to()` sends it the
+  events of a stream that reach it". The second transaction is not pending, the
+  third is not above 10 000.
+events:
+@0s Transaction { user_id: "u1", amount: 15000.0, status: "pending" }
+@1s Transaction { user_id: "u2", amount: 15000.0, status: "settled" }
+@2s Transaction { user_id: "u3", amount: 10000.0, status: "pending" }
+expect:
+FraudAlert { alert_type: "high_value_transaction", user_id: "u1", amount: 15000.0 }
+losses: none
+
+example: stream WetCities = Temperature
+says: External Enrichment: "The host looks the values up and adds them to the
+  event before it feeds it, and the program reads them as fields of the event".
+events:
+@0s Temperature { city: "Lyon", forecast: "rain", humidity: 80 }
+@1s Temperature { city: "Nice", forecast: "sun", humidity: 40 }
+expect:
+WetCities { city: "Lyon", forecast: "rain", humidity: 80 }
+losses: none
+
+example: stream FraudAlerts = Login as l
+says: Alert Notifications: "`.alert(message: "...")` logs a message for each event
+  and passes the event on". Ann's transfer is above 10 000, Bob's is not.
+events:
+@0s Login { user_id: "ann" }
+@1m LargeTransfer { amount: 12000.0 }
+@20m Login { user_id: "bob" }
+@21m LargeTransfer { amount: 9000.0 }
+expect:
+FraudAlerts { user: "ann", amount: 12000.0 }
+losses: none
 
 example: stream EnrichedOrders = join(OrderEvent, CustomerEvent)
 says: Joins: "The result gives
@@ -453,7 +595,7 @@ says: The type of an event: "`event_type` reads the type of an event, in
   a `.partition_by()`"; windows-aggregations.md, Partitioned Windows:
   "`.partition_by(event_type)` has a window for each type a `merge()` gives";
   When windows close: "At the end of a bounded input (`varpulis simulate`),
-  every window closes."
+  every time window closes."
 events:
 @0s Login { user: "ann" }
 @1m Logout { user: "ann" }

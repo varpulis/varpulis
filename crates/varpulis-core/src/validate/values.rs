@@ -177,6 +177,7 @@ fn statement(
                         filter(v, e, at, &place, op_span);
                     }
                     StreamOp::Having(e) => filter(v, e, at, "the `.having()`", op_span),
+                    StreamOp::To { params, .. } => given::check_topic(v, params, at, op_span),
                     op => {
                         for e in op.expressions() {
                             match reads {
@@ -204,7 +205,6 @@ fn statement(
                             }
                         }
                     }
-                    StreamOp::To { params, .. } => given::check_topic(v, params, at, op_span),
                     _ => {}
                 }
             }

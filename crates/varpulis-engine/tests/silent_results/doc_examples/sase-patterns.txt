@@ -5,7 +5,7 @@ page: docs/guides/sase-patterns.md
 example: pattern BruteForce = AuthEvent where status == "failed" as first
 states nothing: the program declares only a named pattern, which no stream
   reads, so nothing emits: a pattern's matches reach the output through a
-  stream that reads it ("Via separate `stream = Pattern.emit(...)`", When to
+  stream that reads it ("Via separate `stream X = Pattern.emit(...)`", When to
   Use Which; "A closure on its own is a named pattern, which a stream
   reads", Reference Comparisons).
 
@@ -329,7 +329,7 @@ end
 example: pattern ThreeStep = A -> B -> C within 5m
 states nothing: the program declares only a named pattern, which no stream
   reads, so nothing emits (When to Use Which: `.emit()` "Via separate
-  `stream = Pattern.emit(...)`"). Its stream form, the next block, has a
+  `stream X = Pattern.emit(...)`"). Its stream form, the next block, has a
   fixture.
 
 example: stream ThreeStep = A -> B -> C
@@ -684,7 +684,7 @@ end
 example: pattern HighValue =
 states nothing: the program declares only named patterns, which no stream
   reads, so nothing emits (When to Use Which: `.emit()` "Via separate
-  `stream = Pattern.emit(...)`").
+  `stream X = Pattern.emit(...)`").
 
 example: pattern SameUser =
 states nothing: the program declares only a named pattern, which no stream

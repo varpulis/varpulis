@@ -440,16 +440,21 @@ pub(super) fn named_as_a_field(v: &mut Validator, program: &Program) {
 }
 
 /// What a `name` alone, the value of a parameter of a connector, is when it is
-/// that of no constant, and what to write.
-pub(super) fn own_text(v: &Validator, name: &str) -> (String, String) {
+/// that of no constant, and what to write. It may be a credential, and is
+/// `said` in a topic alone.
+pub(super) fn own_text(v: &Validator, name: &str, said: bool) -> (String, String) {
     let mut names: Vec<&str> = v.constants.keys().map(String::as_str).collect();
     names.sort_unstable();
+    let near = did_you_mean(name, &names);
+    if said {
+        let text = quoted(&Expr::Str(name.to_string()));
+        return (
+            format!("nothing declares `{name}`, and the topic is the text `{name}`"),
+            format!("write it between quotes, {text}{near}"),
+        );
+    }
     (
-        format!("nothing declares `{name}`, and the parameter holds the text `{name}`"),
-        format!(
-            "write it between quotes, {}{}",
-            quoted(&Expr::Str(name.to_string())),
-            did_you_mean(name, &names)
-        ),
+        "it holds a name that nothing declares, which is its own text".to_string(),
+        format!("write the name between quotes{near}"),
     )
 }

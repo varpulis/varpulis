@@ -581,15 +581,14 @@ fn kleene_fields(
             // sase-patterns.md, "Kleene-bound Variables as Arrays".
             KEmit::Count(_) => Some(Val::Int(closure.len() as i64)),
             KEmit::Sum(a, f) => Some(Val::Float(nums(a, f)?.iter().sum())),
-            KEmit::Min(a, f) => Some(Val::Float(
-                nums(a, f)?.iter().copied().fold(f64::INFINITY, f64::min),
-            )),
-            KEmit::Max(a, f) => Some(Val::Float(
-                nums(a, f)?
-                    .iter()
-                    .copied()
-                    .fold(f64::NEG_INFINITY, f64::max),
-            )),
+            KEmit::Min(a, f) => nums(a, f)?
+                .into_iter()
+                .min_by(f64::total_cmp)
+                .map(Val::Float),
+            KEmit::Max(a, f) => nums(a, f)?
+                .into_iter()
+                .max_by(f64::total_cmp)
+                .map(Val::Float),
             KEmit::First(_, f) => closure.first().and_then(|e| e.fields.get(f).cloned()),
             KEmit::Last(_, f) => closure.last().and_then(|e| e.fields.get(f).cloned()),
         };
@@ -825,8 +824,14 @@ fn aggregate(aggs: &[(String, Agg)], events: &[Ev]) -> R<Ev> {
                 let v = nums(f)?;
                 Val::Float(v.iter().sum::<f64>() / v.len() as f64)
             }
-            Agg::Min(f) => Val::Float(nums(f)?.iter().copied().fold(f64::INFINITY, f64::min)),
-            Agg::Max(f) => Val::Float(nums(f)?.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
+            Agg::Min(f) => {
+                let least = nums(f)?.into_iter().min_by(f64::total_cmp);
+                Val::Float(least.unwrap_or(f64::INFINITY))
+            }
+            Agg::Max(f) => {
+                let greatest = nums(f)?.into_iter().max_by(f64::total_cmp);
+                Val::Float(greatest.unwrap_or(f64::NEG_INFINITY))
+            }
             Agg::First(f) => events
                 .first()
                 .and_then(|e| e.fields.get(f).cloned())
@@ -880,14 +885,12 @@ fn aggregate(aggs: &[(String, Agg)], events: &[Ev]) -> R<Ev> {
 /// own. The next event of the stream opens the next window." "A program
 /// keeps a clock per input event type, the latest timestamp read of that
 /// type", so an event the `.where()` drops still moves it. "At the end of a
-/// bounded input, every window closes." Partitioned: "independent windows
+/// bounded input, every time window closes." Partitioned: "independent windows
 /// per unique partition key. Each partition emits separately."
 ///
 /// Count: "Collects exactly N events. Emits when count is reached. Resets
-/// to empty after emission." A count window that holds fewer than N events
-/// when the input ends has not reached its count; whether "every window
-/// closes" at the end of the input includes it is not said, so such a case
-/// is ambiguous.
+/// to empty after emission." At the end of the input, "a count window that
+/// has not filled gives nothing."
 #[allow(clippy::too_many_arguments)]
 fn window(
     src: &str,
@@ -957,11 +960,9 @@ fn window(
         trace.push(out);
     }
     let mut end = Vec::new();
-    for w in &open {
-        if matches!(win, Win::Time(_)) {
+    if matches!(win, Win::Time(_)) {
+        for w in &open {
             close(w, &mut end)?;
-        } else {
-            return Err(Ambiguous("a count window not full at the end of the input"));
         }
     }
     trace.push(end);
@@ -974,7 +975,7 @@ struct AbsenceRun {
     key: Option<Val>,
 }
 
-/// operators.md, "Absence: `-> NOT B`". Trailing: "A negated step matches
+/// operators.md, "Absence: `NOT B`". Trailing: "A negated step matches
 /// when its event does **not** arrive before the pattern's `within`
 /// deadline." "It waits for the clock of the type that can cancel it ...
 /// the alert comes with the first event that takes that type's event time

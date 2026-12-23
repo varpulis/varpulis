@@ -67,19 +67,23 @@ and the host decides what it does with them.
 | `websocket`, `file`, `database`, `redis` | not checked |
 
 A parameter is a string unless the table says otherwise. Its value may be a
-[top-level constant](syntax.md#variable-declaration): `url: BROKER_URL`. A name
-that nothing declares, written without quotes, is its own text
-(`host: localhost`) and gives the warning W082: write `host: "localhost"`. In
-the topic of a `.to()`, it is a field of the event.
+[top-level constant](syntax.md#variable-declaration), `url: BROKER_URL`, or
+the entry of one that is a map, `url: BROKERS.eu`. Each may be in a list or in
+a map too, `brokers: [BROKERS.eu, BROKERS.us]`, or be a string that `+` joins
+to others, `url: "nats://" + HOSTS.eu`. A name that nothing declares, written
+without quotes, is its own text (`host: localhost`) and gives the warning W082:
+write `host: "localhost"`. In the topic of a `.to()`, it is read on the event.
 
 A value that no parameter can hold is refused (E061), whatever the connector's
-type: null, a timestamp or a range, written there or held by a constant, and a
-`var`, whose value can change. A constant that is computed,
+type: null, a timestamp or a range, written there or held by a constant, an
+entry that the constant does not hold, a `var`, whose value can change, and an
+expression that computes something (`qos: 1 + 1`). A constant that is computed,
 `const SITE = upper("eu")`, has no value to give and is refused where it is
-declared (E055). A topic that has no text is refused too (E061): a topic is a
+declared (E055). A topic that has no text is refused too (E061). A topic is a
 string, strings joined by `+` (`topic: "in." + REGION`), or a number or a
-boolean, whose text is the one `to_string` writes; in a `.to()` it may name
-fields of the event too
+boolean, whose text is the one `to_string` writes; in a `.to()` it may read the
+event too, by the names an `.emit()` reads it by: `topic: region`,
+`topic: "eu." + Order.region`
 ([The topic of a `.to()`](syntax.md#the-topic-of-a-to)).
 
 ## What the host reads
@@ -160,7 +164,7 @@ says none is an error.
 Each stream names the connector it reads or writes, so one program can read
 from one broker and write to another:
 
-```varpulis
+```vpl
 connector Sensors = mqtt (
     host: "localhost",
     port: 1883

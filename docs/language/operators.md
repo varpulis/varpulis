@@ -25,7 +25,9 @@ A float is finite. An operation on floats has no value when its result is
 past the floats, about 1.8e308 on either side of zero (`1.0e200 * 1.0e200`,
 `2.0 ** 4294967297`), or is not a number (`(-8.0) ** 0.5`), as it has none
 when it divides by zero. The built-ins and the aggregates follow the same
-rule (see [Built-in Functions](builtins.md)).
+rule (see [Built-in Functions](builtins.md)). An operation gives the same
+float on every machine, `**` included
+([Math Functions](builtins.md#math-functions-implemented)).
 
 Durations add to durations and subtract from them (`1s + 500ms`), and
 multiply or divide by a number (`2 * 5s`, `10s / 4`); a duration divided by
@@ -281,7 +283,7 @@ quietly:
   run simply stops producing matches, and the warning and the log are the
   signal there.
 
-```varpulis
+```vpl
 stream BruteForce = AuthEvent where status == "failed" as first
     -> all AuthEvent where status == "failed" as fails
     -> AuthEvent where status == "success" as success
@@ -309,7 +311,7 @@ incomplete.
 There is deliberately no count. Knowing how many matches were dropped would
 mean enumerating them, which is the work the cap exists to avoid.
 
-```varpulis
+```vpl
 stream Combinations = Login as start
     -> all Action as steps
     .within(1h)
@@ -317,7 +319,7 @@ stream Combinations = Login as start
     .emit(steps: count(steps), partial: _enumeration_truncated)
 ```
 
-### Absence: `-> NOT B`
+### Absence: `NOT B`
 
 A negated step matches when its event does **not** arrive before the pattern's
 `within` deadline. "A happened, and B did not follow."
@@ -325,7 +327,7 @@ A negated step matches when its event does **not** arrive before the pattern's
 It lives in a `pattern` declaration, and takes `where` and `within` without a
 leading dot:
 
-```varpulis
+```vpl
 event Order:
     id: str
 event Ack:
@@ -441,7 +443,7 @@ between". A B that matches its `where` and arrives after A and before the
 run takes C invalidates the run; C completes it at once, without waiting
 for the `within`, which still bounds the whole run.
 
-```varpulis
+```vpl
 pattern ShippedUnpaid =
     Order as o
     -> NOT Payment where id == o.id
@@ -464,9 +466,9 @@ pattern ShippedUnpaid =
   closure) or past the run's deadline, in which case the run does not see
   it (see [Sequence](../guides/sase-patterns.md#sequence)).
 - The match comes out when C arrives, so the event-time tolerance
-  (`max_out_of_orderness`) does not apply to it: a late B that arrives after
-  C retracts nothing. A trailing `-> NOT B` is different: it waits for the
-  watermark, which lags by that tolerance.
+  (`.watermark(out_of_order: ...)`) does not apply to it: a late B that
+  arrives after C retracts nothing. A trailing `-> NOT B` is different: it
+  waits for the watermark, which lags by that tolerance.
 - A pattern cannot start with `NOT B`, which has no step to be judged from,
   and `all NOT B` repeats nothing (E038).
 
@@ -477,7 +479,7 @@ both events in any order within the pattern's `within`; `A or B` matches
 either. They bind tighter than `->`, and `and` tighter than `or`:
 `X -> A or B and C -> Y` is `X -> (A or (B and C)) -> Y`. Parentheses group.
 
-```varpulis
+```vpl
 pattern BothDocs =
     DocumentA as a
     and DocumentB where case_id == a.case_id as b
@@ -514,13 +516,13 @@ that reads an event type's name as a value (W038). The full account is in
 
 | Operator | Description | Example |
 |----------|-------------|---------|
-| `.increasing(field)` | Sugar for `where field > self.field` Kleene+; auto-implies `.longest()` | `all TempReading.increasing(temperature) as rising` |
-| `.decreasing(field)` | Sugar for `where field < self.field` Kleene+; auto-implies `.longest()` | `all Sensor.decreasing(pressure) as falling` |
+| `.increasing(field)` | A closure of events whose `field` is each above that of the event before; implies `.longest()` | `all TempReading.increasing(temperature) as rising` |
+| `.decreasing(field)` | A closure of events whose `field` is each below that of the event before; implies `.longest()` | `all Sensor.decreasing(pressure) as falling` |
 
 
 ## Duration Operators
 
-```varpulis
+```vpl
 # Duration suffixes
 5s      # 5 seconds
 10m     # 10 minutes

@@ -136,7 +136,7 @@ ApiLatency { alert: "high_latency", endpoint: "/a", p99_ms: 600.0, request_count
 example: stream DeviceMinutes = SensorReading
 says: Multi-Level Aggregation; When windows close: "What a window emits
   reaches the streams below it before their own windows close"; "At the end
-  of a bounded input (`varpulis simulate`), every window closes."
+  of a bounded input (`varpulis simulate`), every time window closes."
 events:
 @0s SensorReading { device_id: "d1", value: 10.0 }
 @10s SensorReading { device_id: "d2", value: 30.0 }
@@ -183,7 +183,7 @@ says: "With an `.aggregate()` after the count window, each batch of three
   gives one result, at the time of the transaction that filled it, and the
   minute window counts it in the minute that holds that instant"; "A window
   opens at the time of its earliest event"; "At the end of a bounded input,
-  every window closes."
+  every time window closes."
 events:
 @0s Transaction { amount: 10 }
 @20s Transaction { amount: 20 }

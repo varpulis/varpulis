@@ -21,7 +21,7 @@ connector MqttBroker = mqtt (
 )
 
 connector AlertWebhook = http (
-    base_url: "https://api.example.com"
+    url: "https://api.example.com"
 )
 
 # =============================================================================

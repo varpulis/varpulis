@@ -2,7 +2,7 @@
 
 ## Comments
 
-```varpulis
+```vpl
 # Single line comment
 
 /* 
@@ -31,8 +31,10 @@ starts it. Indented further than the line where the statement above
 starts, the line continues that statement:
 
 ```vpl
-let net = gross
-    - fees
+fn net(gross: float, fees: float) -> float:
+    let net = gross
+        - fees
+    return net
 ```
 
 A line is indented further when it starts with the same blanks as the
@@ -123,7 +125,7 @@ line under it is an item, `name: value`.
 
 ## Variable Declaration
 
-```varpulis
+```vpl
 # Immutable (recommended)
 let name = "value"
 let count: int = 42
@@ -236,7 +238,7 @@ also takes `lag:`, read the same way, zero or more (`.window(1m, lag: 5m)`, see
 
 ### Simple Stream
 
-```varpulis
+```vpl
 # From an event source
 stream Trades = TradeEvent
 
@@ -246,7 +248,7 @@ stream T = Trades
 
 ### Stream with Filtering
 
-```varpulis
+```vpl
 stream HighValueTrades = Trades
     .where(price > 10000)
 
@@ -579,10 +581,14 @@ the closure gives `x` a value). When the event the step before took
 carries every field the condition reads through `x`, the condition reads
 that event under `x`: `.increasing()` and `.decreasing()` compare the
 first event with it. Otherwise, and when no step comes before, a read of
-`x` is unknown. An arithmetic, bitwise, comparison or membership operator
-other than `is` has no value when an operand has none, whatever `x`
-holds, and `<`, `<=`, `>`, `>=` and the arithmetic and bitwise operators
-have none when an operand is `null`: `v > x.v` and `(v - x.v) > 0.0`
+`x` is unknown. A [key](../guides/sase-patterns.md#one-run-per-trend) of
+the closure, `t == x.t` alone or joined to the rest by `and`, is read on
+the event before whether it carries `t` or not: after an `A` without `t`,
+`A as a -> all B where t == b.t as b` takes no `B`. An arithmetic, bitwise,
+comparison or membership operator other than `is` has no value when an
+operand has none, whatever `x` holds, and `<`, `<=`, `>`, `>=` and the
+arithmetic and bitwise operators have none when an operand is `null`:
+`v > x.v` and `(v - x.v) > 0.0`
 have none for an event without `v` and for one whose `v` is `null`, and
 `(k & x.k) == 0` and `k in [x.k, 2]` have none for an event without `k`.
 Such an event is not taken, as at the closure's later events. `and`,
@@ -888,7 +894,7 @@ of fields, and refused unless an event declares one (E055).
 
 ### Stream with Projection
 
-```varpulis
+```vpl
 stream SimpleTrades = Trades
     .select(
         symbol,
@@ -899,7 +905,7 @@ stream SimpleTrades = Trades
 
 ### Stream with Temporal Window
 
-```varpulis
+```vpl
 # Tumbling window (5 minutes)
 stream WindowedTrades = Trades
     .window(5m)
@@ -963,7 +969,7 @@ A `.to()` with no `.emit()` before it gives the host the same, and a
 
 ## Multi-stream Aggregation
 
-```varpulis
+```vpl
 stream BuildingMetrics = merge(
     stream S1 = SensorEvent .where(sensor_id == "S1"),
     stream S2 = SensorEvent .where(sensor_id == "S2"),
@@ -1252,16 +1258,21 @@ for it (E033).
 
 ### Conditions
 
-```varpulis
-if price > 1000:
-    category = "high"
-elif price > 100:
-    category = "medium"
-else:
-    category = "low"
+```vpl
+fn category(price: float) -> str:
+    if price > 1000:
+        return "high"
+    elif price > 100:
+        return "medium"
+    else:
+        return "low"
 
 # Ternary expression
-let status = if active then "enabled" else "disabled"
+stream Listed = Product
+    .emit(
+        category: category(price),
+        status: if active then "enabled" else "disabled"
+    )
 ```
 
 When the condition of `if ... then ... else` is not `true` or `false` (it
@@ -1468,7 +1479,7 @@ in `varpulis-runtime`).
 A `connector` names a broker or a service, `.from()` reads an event type from
 it, and `.to()` sends it the events of a stream that reach it:
 
-```varpulis
+```vpl
 connector Broker = mqtt (
     host: "localhost",
     port: 1883,
@@ -1496,7 +1507,7 @@ every load refuses it (E103): the engine opens no connection. The host looks
 the values up and adds them to the event before it feeds it, and the program
 reads them as fields of the event:
 
-```varpulis
+```vpl
 stream WetCities = Temperature
     .where(forecast == "rain")
     .emit(city: city, forecast: forecast, humidity: humidity)
@@ -1514,7 +1525,7 @@ on an event stays as it is written. A constant is read there as anywhere:
 map. Braces hold a name and no other expression: for `count(b)`, write
 `.select(n: count(b))` before, and `{n}`.
 
-```varpulis
+```vpl
 stream FraudAlerts = Login as l -> LargeTransfer as t
     .within(5m)
     .where(t.amount > 10000)
@@ -1635,11 +1646,17 @@ The topic is the one the `.to()` names, else the one its connector declares:
 `.to(AlertKafka)` goes to `alerts`. When neither names one, the host decides.
 
 A string (`topic: "alerts.high"`) is the topic of every event, and so is a
-[top-level constant](#variable-declaration). A field (`topic: region`) or a
-concatenation of strings and fields (`topic: "events-" + region`) is computed
-for each event, from the event as the `.to()` takes it. With a field alone the
-event chooses the whole topic, so a rule starts it with a string of its own:
-`topic: "events-" + region`.
+[top-level constant](#variable-declaration), or the entry of one that is a map
+(`topic: SITES.eu`). A name (`topic: region`), or strings and names joined by
+`+` (`topic: "events-" + region`), is computed for each event, from the event
+as the `.to()` takes it. With a name alone the event chooses the whole topic,
+so a rule starts it with a string of its own: `topic: "events-" + region`.
+
+A name reads what it reads in an `.emit()` written in the place of the `.to()`:
+a field of the event, `meta.site` in one that is an object, `a.host` of a step
+on the match of a sequence, `Order.region` of a source on that of a join, and
+of a branch after a `merge()`. The key of `.partition_by(k)` is `k` on the
+match of a pattern: `topic: "alerts." + k` is a topic for each key.
 
 A topic is text: a string gives it as it is, and an integer, a float or a
 boolean gives the text `to_string` writes for it (`topic: shard` on a `shard`
@@ -1660,20 +1677,18 @@ that read this one, get it all the same.
 
 A topic that no event could have is refused when the program loads (E061),
 in a `connector` and a `.from()` too: null, a duration, a list or a map
-(`topic: 5s`), and in a concatenation a part of the program that is not a
-string (`topic: "shard-" + N` where `N` is a constant of 3: write
-`const N = "3"`). So is a name that the event does not
-[hold](#the-names-an-event-holds) where the `.to()` stands (E055): after
-`.emit(n: n)`, `topic: region` reads a field that is no longer there. On the
-match of a sequence, the field `x` of the step `a` is `a_x`, and the key of
-`.partition_by(k)` is `k`: `topic: "alerts." + k` is a topic for each key. On
-the match of a join, a topic reads a field by its bare name, from the first
-source that carries it: name another source's in a `.select()` before the
-`.to()`, `.select(site: Badge.site)` for `topic: "site." + site`.
+(`topic: 5s`), an entry that its constant does not hold, and in a
+concatenation a part of the program that is not a string (`topic: "shard-" + N`
+where `N` is a constant of 3: write `const N = "3"`). So is a name that the
+event does not [hold](#the-names-an-event-holds) where the `.to()` stands
+(E055): after `.emit(n: n)`, `topic: region` reads a field that is no longer
+there.
 
-Nor does a concatenation join a field that holds no string (E061). Where
+Nor does a concatenation join a name that holds no string (E061). Where
 `shard` is declared `int`, `float` or `bool`, or as a list, a tuple or a map,
-`topic: "shard-" + shard` is refused, and so is `topic: "at-" + timestamp`
-everywhere: the time of an event is an integer. A topic calls no function:
-name the text in the operator before the `.to()`,
-`.emit(shard_text: to_string(shard))`, and join that name.
+`topic: "shard-" + shard` is refused, and so are `topic: "by-" + n` after an
+`.aggregate(n: count())` and `topic: "at-" + timestamp` everywhere: the time
+of an event is an integer. A topic computes nothing else, and calls no
+function: `topic: upper(region)` is refused (E061). Name the value in the
+operator before the `.to()`, `.emit(shard_text: to_string(shard))`, and write
+that name.

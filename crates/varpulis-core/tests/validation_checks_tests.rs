@@ -1669,6 +1669,7 @@ const N = 3
 const WAIT = 5s
 const PAIR = [\"a\", 1]
 const BOTH = {\"a\": 1}
+const SITES = {\"eu\": \"par\", \"in\": {\"us\": \"nyc\"}, \"no\": null, \"n\": 4}
 let REGION = \"eu\"
 
 ";
@@ -1705,24 +1706,68 @@ topic | "x-" + PAIR | `topic: "x-" + ["a", 1]`: `+` joins strings, and `["a", 1]
 topic | NOPE | `topic: NOPE`: the constant `NOPE` is not a literal a parameter can hold
 topic | AT | `topic: AT`: the constant `AT` is not a literal a parameter can hold
 topic | HOLES | `topic: HOLES`: the constant `HOLES` is not a literal a parameter can hold
+topic | @2026-12-01T09:00:00Z | `topic: @2026-12-01T09:00:00Z`: a timestamp is not a topic
+topic | {"a": null} | `topic: {"a": null}`: a map is not a topic
+topic | {"a": region} | `topic: {"a": region}`: a map is not a topic
+topic | {"a": "x-" + region} | `topic: {"a": "x-" + region}`: a map is not a topic
+topic | [{"a": REGION, "b": [region]}] | `topic: [{"a": "eu", "b": [region]}]`: a list is not a topic
+topic | ["a", upper(region)] | `topic: ["a", upper(region)]`: a list is not a topic
+topic | upper(region) | `topic: upper(region)`: a topic reads names, and does not compute `upper(region)`
+topic | "x-" + upper(region) | `topic: "x-" + upper(region)`: a topic reads names, and does not compute `upper(region)`
+topic | region + ("-" + n * 2) | `topic: region + ("-" + n * 2)`: a topic reads names, and does not compute `n * 2`
+topic | meta["site"] | `topic: meta["site"]`: a topic reads names, and does not compute `meta["site"]`
+topic | "x-" + 5 | `topic: "x-" + 5`: `+` joins strings, and `5` is not one
+topic | "x-" + true | `topic: "x-" + true`: `+` joins strings, and `true` is not one
+topic | false + region | `topic: false + region`: `+` joins strings, and `false` is not one
+topic | SITES | `topic: SITES`: the constant `SITES` is not a literal a parameter can hold
+topic | SITES.in | `topic: {"us": "nyc"}`: a map is not a topic
+topic | SITES.xx | `topic: SITES.xx`: the constant `SITES` has no value under `xx`
+topic | SITES.no | `topic: SITES.no`: the constant `SITES` has no value under `no`
+topic | SITES.eu.x | `topic: SITES.eu.x`: the constant `SITES` has no value under `eu.x`
+topic | REGION.x | `topic: REGION.x`: the constant `REGION` has no value under `x`
+topic | "x-" + SITES.n | `topic: "x-" + 4`: `+` joins strings, and `4` is not one
+topic | "x-" + SITES.xx + region | `topic: "x-" + SITES.xx + region`: the constant `SITES` has no value under `xx`
+topic | [SITES.eu, SITES.xx] | `topic: ["par", SITES.xx]`: a list is not a topic
+topic | upper(REGION) | `topic: upper(REGION)`: a topic reads names, and does not compute `upper(REGION)`
+topic | SITES["eu"] | `topic: SITES["eu"]`: a topic reads names, and does not compute `SITES["eu"]`
+topic | {"a": "b"}.a | `topic: {"a": "b"}.a`: a topic reads names, and does not compute `{"a": "b"}.a`
 topic | PORTS | `topic: PORTS`: the constant `PORTS` is not a literal a parameter can hold
-qos | null | `qos: null`: a parameter cannot hold null
-qos | NOPE | `qos: NOPE`: the constant `NOPE` is not a literal a parameter can hold
-tags | ["a", null] | `tags: ["a", null]`: a parameter cannot hold null
-tags | ["a", AT] | `tags: ["a", AT]`: the constant `AT` is not a literal a parameter can hold
-host | last | `host: last`: `last` is a `var`, whose value can change
-tags | ["a", last] | `tags: ["a", last]`: `last` is a `var`, whose value can change
-base | "https://h/" + last | `base: "https://h/" + last`: `last` is a `var`, whose value can change
+qos | 1 + 2 | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | T.region | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | upper(SITE) | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | @2026-12-01T09:00:00Z | `qos`: a parameter cannot hold a timestamp
+qos | {"a": [1, null]} | `qos`: a parameter cannot hold null
+qos | {"a": AT} | `qos`: the constant `AT` is not a literal a parameter can hold
+qos | ["a", 1 + 2] | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | SITES["eu"] | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | SITES.xx | `qos`: the constant `SITES` has no value under `xx`
+qos | {"a": SITES.in.xx} | `qos`: the constant `SITES` has no value under `in.xx`
+qos | null | `qos`: a parameter cannot hold null
+qos | NOPE | `qos`: the constant `NOPE` is not a literal a parameter can hold
+tags | ["a", null] | `tags`: a parameter cannot hold null
+tags | ["a", AT] | `tags`: the constant `AT` is not a literal a parameter can hold
+tags | [REGION, null] | `tags`: a parameter cannot hold null
+tags | [SITES.eu, SITES.no] | `tags`: the constant `SITES` has no value under `no`
+tags | [SITES.eu, upper(REGION)] | `tags`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+base | "https://h/" + SITES.xx | `base`: the constant `SITES` has no value under `xx`
+base | "https://h/" + SITES.n | `base`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+host | last | `host`: `last` is a `var`, whose value can change
+host | last.eu | `host`: `last` is a `var`, whose value can change
+host | [fast, last] | `host`: `last` is a `var`, whose value can change
+tags | ["a", last] | `tags`: `last` is a `var`, whose value can change
+base | "https://h/" + last | `base`: `last` is a `var`, whose value can change
 "#;
 
 /// Whether `value` is a name that nothing declares, or holds one.
 fn holds_a_free_name(value: &str) -> bool {
-    value.contains("region") || value == "fast"
+    let is_free = |word: &str| matches!(word, "region" | "fast");
+    value.split(|c: char| !c.is_alphanumeric()).any(is_free)
 }
 
-/// A topic that is the topic of no event, a null, and a constant that is no
-/// literal are refused, whatever the connector's type: once, at the
-/// parameter, with what is wrong.
+/// A topic that is the topic of no event, a null, a constant that is no
+/// literal and the path from one to no value are refused, whatever the
+/// connector's type: once, at the parameter, with what is wrong. Of a parameter
+/// that is no topic, the value is not said: it may be a credential.
 #[test]
 fn e061_a_parameter_that_holds_nothing_to_read_is_refused_where_it_is() {
     let mut wrong = Vec::new();
@@ -1752,9 +1797,13 @@ fn e061_a_parameter_that_holds_nothing_to_read_is_refused_where_it_is() {
 fn e055_a_parameter_that_reads_a_computed_constant_is_refused_at_its_declaration() {
     for (param, value) in [
         ("topic", "SITE"),
+        ("topic", "SITE.x"),
         ("topic", "\"x-\" + SITE"),
+        ("topic", "\"x-\" + region + SITE.x"),
         ("base", "\"https://h/\" + SITE"),
+        ("base", "SITE.x"),
         ("tags", "[\"a\", SITE]"),
+        ("tags", "[fast, {\"a\": \"x\" + SITE}]"),
     ] {
         for vpl in with_parameter(param, value) {
             let program = parse(&vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
@@ -1781,21 +1830,81 @@ fn a_topic_that_has_a_text_raises_nothing() {
     for value in [
         "\"a.b\"",
         "3",
+        "-3",
         "2.5",
         "true",
         "N",
         "REGION",
         "JOINED",
         "region",
+        "`region`",
+        "(region)",
         "\"in.\" + REGION",
         "\"in.\" + JOINED + \".x\"",
         "\"in.\" + region + \".x\"",
+        "\"in.\" + (`region` + \".x\")",
+        "SITES.eu",
+        "SITES.in.us",
+        "SITES?.eu",
+        "SITES.n",
+        "\"in.\" + SITES.eu + region + SITES.in.us",
     ] {
         for (i, vpl) in with_parameter("topic", value).into_iter().enumerate() {
             let found = validate_vpl(&vpl);
             let expected = usize::from(i < 3 && holds_a_free_name(value));
             assert_eq!(found.len(), expected, "{vpl}{found:?}");
             assert_eq!(has_warning(&found, "W082"), expected == 1, "{vpl}{found:?}");
+        }
+    }
+}
+
+/// The path to a value of the event is a topic in a `.to()`, alone or joined.
+/// In a `connector` and a `.from()`, which have no event, it is refused.
+#[test]
+fn a_path_is_a_topic_where_there_is_an_event() {
+    for (value, path) in [
+        ("T.region", "T.region"),
+        ("meta.site.code", "meta.site.code"),
+        ("\"in.\" + region + \".\" + T.site", "T.site"),
+    ] {
+        let [connector, untyped, from, after_an_emit, to] = with_parameter("topic", value);
+        for vpl in [connector, untyped, from] {
+            let found = validate_vpl(&vpl);
+            let why =
+                format!("`topic: {value}`: `{path}` is read on an event, and there is none here");
+            let said: Vec<_> = found
+                .iter()
+                .map(|(_, code, m)| (*code, m.as_str()))
+                .collect();
+            assert_eq!(said, [(Some("E061"), why.as_str())], "{vpl}");
+        }
+        assert!(validate_vpl(&to).is_empty(), "{to}");
+        // What an `.emit()` before it leaves is what it reads.
+        let found = validate_vpl(&after_an_emit);
+        assert!(has_error(&found, "E055"), "{after_an_emit}{found:?}");
+    }
+}
+
+/// One mistake is said once: where an operator gives a name to what is refused
+/// there, a topic that reads the name adds nothing.
+#[test]
+fn a_topic_adds_nothing_to_what_is_refused_above_it() {
+    for (value, code) in [
+        ("nofn(id)", "E050"),
+        ("upper(id, 2, 3)", "E051"),
+        ("-\"a\"", "E062"),
+        ("1 + \"a\"", "E062"),
+        ("id * \"x\"", "E062"),
+        ("nofn(id) + \"a\"", "E050"),
+    ] {
+        for topic in ["w", "\"t-\" + w", "w + \"-t\"", "id + w"] {
+            let vpl = format!(
+                "connector Bus = nats(url: \"nats://h\")\n\n\
+                 stream S = Order\n    .select(id: id, w: {value})\n    .to(Bus, topic: {topic})\n"
+            );
+            let found = validate_vpl(&vpl);
+            let codes: Vec<_> = found.iter().map(|(_, code, _)| *code).collect();
+            assert_eq!(codes, [Some(code)], "{vpl}{found:?}");
         }
     }
 }
@@ -1814,6 +1923,19 @@ fn a_parameter_that_holds_a_value_is_not_refused() {
         "PAIR",
         "BOTH",
         "\"x\" + REGION",
+        "\"x\" + true",
+        "-3",
+        "(3)",
+        "SITES.n",
+        "SITES.in",
+        "{\"a\": [1, 5s]}",
+        "[SITES.eu, REGION, fast]",
+        "\"x\" + SITES.eu",
+        "(\"x\" + REGION)",
+        "[\"x\" + SITES.eu + (\"/\" + REGION)]",
+        "{\"a\": SITES.in.us, \"b\": fast}",
+        "{\"a\": REGION, \"b\": [fast, \"x\" + REGION]}",
+        "-N",
     ] {
         for vpl in with_parameter("qos", value) {
             let found = validate_vpl(&vpl);
@@ -1824,39 +1946,41 @@ fn a_parameter_that_holds_a_value_is_not_refused() {
     }
 }
 
-/// The warning on a name that is its own text is at the parameter, and gives
-/// the text between quotes, or the constant it is near to.
+/// The warning on a name that is its own text is at the parameter. It gives the
+/// text of a topic between quotes, and says no other name, which may be a
+/// credential, but for the constant it is near to.
 #[test]
 fn w082_a_name_that_is_its_own_text_is_said_with_what_to_write() {
-    for (value, name, hint) in [
-        (
-            "localhost",
-            "localhost",
-            "write it between quotes, `\"localhost\"`",
-        ),
-        (
-            "REGIO",
-            "REGIO",
-            "write it between quotes, `\"REGIO\"`; did you mean 'REGION'?",
-        ),
-        ("[\"a\", low]", "low", "write it between quotes, `\"low\"`"),
+    let topic = |text: &str| {
+        let why = format!("nothing declares `{text}`, and the topic is the text `{text}`");
+        let hint = format!("write it between quotes, `\"{text}\"`");
+        (format!("`topic: {text}`: {why}"), hint)
+    };
+    let other = |name: &str| {
+        let why = "it holds a name that nothing declares, which is its own text";
+        let hint = "write the name between quotes".to_string();
+        (format!("`{name}`: {why}"), hint)
+    };
+    let near = "; did you mean 'REGION'?";
+    // The topic of a `.to()` is read on the event.
+    for (param, value, programs, (message, hint), near) in [
+        ("host", "localhost", 5, other("host"), ""),
+        ("host", "REGIO", 5, other("host"), near),
+        ("tags", "[\"a\", low]", 5, other("tags"), ""),
+        ("topic", "localhost", 3, topic("localhost"), ""),
+        ("topic", "REGIO", 3, topic("REGIO"), near),
     ] {
-        for vpl in with_parameter("host", value) {
-            let program = parse(&vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
-            let found = validate(&vpl, &program).diagnostics;
+        for vpl in &with_parameter(param, value)[..programs] {
+            let program = parse(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+            let found = validate(vpl, &program).diagnostics;
             let own: Vec<_> = found.iter().filter(|d| d.code == Some("W082")).collect();
             let [own] = own[..] else {
                 panic!("{vpl}{found:?}");
             };
-            assert_eq!(own.span.start, vpl.rfind("host: ").unwrap(), "{vpl}");
-            assert_eq!(
-                own.message,
-                format!(
-                    "`host: {value}`: nothing declares `{name}`, and the parameter holds the text \
-                     `{name}`"
-                )
-            );
-            assert_eq!(own.hint.as_deref(), Some(hint), "{vpl}");
+            let at = vpl.rfind(&format!("{param}: ")).unwrap();
+            assert_eq!(own.span.start, at, "{vpl}");
+            assert_eq!(own.message, message, "{vpl}");
+            assert_eq!(own.hint, Some(format!("{hint}{near}")), "{vpl}");
         }
     }
 }
@@ -2949,6 +3073,27 @@ fn the_time_of_an_event_is_no_undeclared_field() {
         assert!(d.is_empty(), "{read}: {d:?}");
         let other = format!("{types}{}", read.replace(".timestamp", ".stamp"));
         assert!(has_warning(&validate_vpl(&other), "W034"), "{other}");
+    }
+}
+
+/// A field that the source of a join is not declared with is said once, in the
+/// topic of a `.to()` as in an `.emit()`, whatever is said of another stream.
+#[test]
+fn an_undeclared_field_of_a_match_is_said_once() {
+    for reads in [
+        ".to(Bus, topic: Order.nope)",
+        ".to(Bus, topic: \"in.\" + Order.nope.x)",
+        ".emit(x: Order.nope)",
+    ] {
+        let vpl = format!(
+            "connector Bus = nats(url: \"nats://h:4222\")\n\n\
+             event Order:\n    id: int\n\nevent Payment:\n    id: int\n\n\
+             stream J = join(Order, Payment)\n    .on(Order.id == Payment.id)\n    \
+             .window(1m)\n    {reads}\n\nstream Unread = Order\n"
+        );
+        let found = validate_vpl(&vpl);
+        let said = found.iter().filter(|(_, code, _)| *code == Some("W034"));
+        assert_eq!(said.count(), 1, "{vpl}{found:?}");
     }
 }
 

@@ -768,17 +768,15 @@ fn execute_op_sync(
 
                             if !values.is_empty() {
                                 let result = match info.func.as_str() {
-                                    "sum" => values.iter().sum::<f64>(),
-                                    "avg" => values.iter().sum::<f64>() / values.len() as f64,
-                                    "min" => values.iter().copied().fold(f64::INFINITY, f64::min),
-                                    "max" => {
-                                        values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-                                    }
-                                    _ => 0.0,
+                                    "sum" => Some(values.iter().sum::<f64>()),
+                                    "avg" => Some(values.iter().sum::<f64>() / values.len() as f64),
+                                    "min" => crate::simd::min_f64(&values),
+                                    "max" => crate::simd::max_f64(&values),
+                                    _ => Some(0.0),
                                 };
                                 // A result past the floats has no value: left
                                 // out, and counted, as a window's aggregate.
-                                match varpulis_core::arith::finite(result) {
+                                match result.and_then(varpulis_core::arith::finite) {
                                     Some(value) => {
                                         trend_event
                                             .data

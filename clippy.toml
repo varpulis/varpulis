@@ -1,0 +1,36 @@
+# A program prints the same number on every machine. The machine's own
+# library, behind these methods, rounds the last digit its own way: a value
+# is computed with `varpulis_core::math`, which takes a function more where
+# one is missing. Of 0.0 and -0.0, `max` and `min` give either: the greatest
+# and the least of two values are `varpulis_simd::greatest` and `least`, and
+# those of a list `max_by` and `min_by` with `f64::total_cmp`.
+disallowed-methods = [
+    "f64::acos",
+    "f64::acosh",
+    "f64::asin",
+    "f64::asinh",
+    "f64::atan",
+    "f64::atan2",
+    "f64::atanh",
+    "f64::cbrt",
+    "f64::cos",
+    "f64::cosh",
+    "f64::exp",
+    "f64::exp2",
+    "f64::exp_m1",
+    "f64::hypot",
+    "f64::ln",
+    "f64::ln_1p",
+    "f64::log",
+    "f64::log10",
+    "f64::log2",
+    "f64::max",
+    "f64::min",
+    "f64::powf",
+    "f64::powi",
+    "f64::sin",
+    "f64::sin_cos",
+    "f64::sinh",
+    "f64::tan",
+    "f64::tanh",
+]

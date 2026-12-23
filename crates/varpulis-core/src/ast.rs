@@ -360,7 +360,8 @@ impl StreamSource {
 
 impl StreamOp {
     /// The expressions the operator holds, those of the operators nested in
-    /// it included (a `.fork()` path's).
+    /// it included (a `.fork()` path's). The topic of a `.to()` is one where
+    /// it reads a path, and none where strings and names make it.
     pub fn expressions(&self) -> Vec<&Expr> {
         fn named(args: &[NamedArg]) -> Vec<&Expr> {
             args.iter().map(|a| &a.value).collect()
@@ -423,8 +424,14 @@ impl StreamOp {
                 );
                 out
             }
-            Self::To { .. }
-            | Self::Collect
+            Self::To { params, .. } => {
+                let held = params.iter().filter_map(|param| match &param.value {
+                    ConfigValue::Expr(e) => Some(&**e),
+                    _ => None,
+                });
+                held.collect()
+            }
+            Self::Collect
             | Self::Any(_)
             | Self::All
             | Self::First
@@ -502,8 +509,16 @@ impl StreamOp {
                 );
                 out
             }
-            Self::To { .. }
-            | Self::Collect
+            Self::To { params, .. } => {
+                let held = params
+                    .iter_mut()
+                    .filter_map(|param| match &mut param.value {
+                        ConfigValue::Expr(e) => Some(&mut **e),
+                        _ => None,
+                    });
+                held.collect()
+            }
+            Self::Collect
             | Self::Any(_)
             | Self::All
             | Self::First
@@ -1606,6 +1621,11 @@ pub enum ConfigValue {
     /// String concatenation: `"prefix-" + field_name + "-suffix"`
     /// Elements are `Str` or `Ident`, or the value of a top-level constant.
     Concat(Vec<Self>),
+    /// An expression that is none of the above. The topic of a `.to()` can be
+    /// one: a path, `Order.region`, alone or joined by `+` to strings, names
+    /// and paths. Any other, and one in another parameter, is refused when the
+    /// program loads (E061).
+    Expr(Box<Expr>),
 }
 
 impl ConfigValue {
@@ -1647,8 +1667,8 @@ impl ConfigValue {
     }
 
     /// The value as an event holds one: a list is a list, and a duration a
-    /// duration. A name written without quotes is its own text, and a
-    /// concatenation the texts of its parts, joined.
+    /// duration. A name written without quotes is its own text, an
+    /// expression too, and a concatenation the texts of its parts, joined.
     pub fn to_value(&self) -> crate::Value {
         use crate::Value;
         match self {
@@ -1656,7 +1676,9 @@ impl ConfigValue {
             Self::Int(n) => Value::Int(*n),
             Self::Float(f) => Value::Float(*f),
             Self::Duration(ns) => Value::Duration(*ns),
-            Self::Str(_) | Self::Ident(_) | Self::Concat(_) => Value::from(self.to_text()),
+            Self::Str(_) | Self::Ident(_) | Self::Concat(_) | Self::Expr(_) => {
+                Value::from(self.to_text())
+            }
             Self::Array(items) => Value::array(items.iter().map(Self::to_value).collect()),
             Self::Map(entries) => {
                 let entries = entries.iter();
@@ -1670,9 +1692,10 @@ impl ConfigValue {
     }
 
     /// The value as one text: a string as it is, a number or a boolean as
-    /// VPL's `to_string` writes it, and a duration, a list or a map as a
-    /// program writes it (`5s`, `["a", "b"]`). A name written without quotes
-    /// is its own text, and a concatenation the texts of its parts, joined.
+    /// VPL's `to_string` writes it, and a duration, a list, a map or an
+    /// expression as a program writes it (`5s`, `["a", "b"]`). A name written
+    /// without quotes is its own text, and a concatenation the texts of its
+    /// parts, joined.
     pub fn to_text(&self) -> String {
         match self {
             Self::Bool(b) => b.to_string(),
@@ -1680,7 +1703,7 @@ impl ConfigValue {
             Self::Float(f) => f.to_string(),
             Self::Str(s) | Self::Ident(s) => s.clone(),
             Self::Concat(parts) => parts.iter().map(Self::to_text).collect(),
-            Self::Duration(_) | Self::Array(_) | Self::Map(_) => {
+            Self::Duration(_) | Self::Array(_) | Self::Map(_) | Self::Expr(_) => {
                 crate::validate::args::render(&self.to_expr())
             }
         }
@@ -1701,6 +1724,7 @@ impl ConfigValue {
                     .map(|(key, value)| (key.clone(), value.to_expr()))
                     .collect(),
             ),
+            Self::Expr(e) => (**e).clone(),
         }
     }
 }

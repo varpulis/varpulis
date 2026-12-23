@@ -1657,6 +1657,20 @@ const RESULTS: &[(&str, &str, &str)] = &[
         "5:5",
         "what the `.select()` before gives",
     ),
+    (
+        "connector Out = nats(url: \"nats://localhost:4222\")\nstream S = A\n    \
+         .select(total: k)\n    .to(Out, topic: total.x)\n",
+        "5:5",
+        "what the `.select()` before gives",
+    ),
+    // A field that the type of the event declares, where the constant has no
+    // value to give: the topic may be meant for either.
+    (
+        "connector Out = nats(url: \"nats://localhost:4222\")\nevent D:\n    \
+         total: {str: str}\nstream S = D\n    .to(Out, topic: total.x)\n",
+        "6:5",
+        "a field of the event",
+    ),
     // Where several streams give the events, or one that gives no such result
     // too, who gives it is not said.
     (

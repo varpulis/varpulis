@@ -1353,6 +1353,20 @@ mod tests {
                 format!("{BUS}const N = 3\nstream S = T\n    .to(Bus, topic: \"x-\" + N)\n"),
                 "stream 'S': `topic: \"x-\" + 3`: `+` joins strings, and `3` is not one",
             ),
+            (
+                "connector Own = nats(topic: \"in.\" + T.k)\n".to_string(),
+                "connector 'Own': `topic: \"in.\" + T.k`: `T.k` is read on an event, and there \
+                 is none here",
+            ),
+            (
+                format!("{BUS}stream S = T.from(Bus, topic: T.k)\n    .emit(n: n)\n"),
+                "stream 'S': `topic: T.k`: `T.k` is read on an event, and there is none here",
+            ),
+            (
+                format!("{BUS}stream S = T\n    .to(Bus, topic: upper(k))\n"),
+                "stream 'S': `topic: upper(k)`: a topic reads names, and does not compute \
+                 `upper(k)`",
+            ),
         ] {
             let program = varpulis_parser::parse(&vpl).unwrap();
             assert!(

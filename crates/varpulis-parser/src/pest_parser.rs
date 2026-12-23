@@ -1543,7 +1543,10 @@ fn parse_connector_params(pair: pest::iterators::Pair<Rule>) -> ParseResult<Vec<
             let mut inner = p.into_inner();
             let name = inner.expect_next("param name")?.as_str().to_string();
             let value_pair = inner.expect_next("param value")?;
-            let value = parse_config_value(value_pair)?;
+            let value = match value_pair.as_rule() {
+                Rule::expr => crate::constants::parameter(parse_expr(value_pair)?),
+                _ => parse_config_value(value_pair)?,
+            };
             params.push(ConnectorParam { name, value });
         }
     }
@@ -2981,13 +2984,13 @@ fn parse_config_value(pair: pest::iterators::Pair<Rule>) -> ParseResult<ConfigVa
             let parts: Vec<ConfigValue> = inner
                 .into_inner()
                 .map(|atom| {
-                    // Each atom is a config_atom containing either string or identifier
+                    // Each atom is a config_atom: a string, a boolean or an identifier
                     let inner_atom = atom.into_inner().next().expect("config_atom child");
                     match inner_atom.as_rule() {
                         Rule::string => {
                             Ok(ConfigValue::Str(string_literal_value(inner_atom.as_str())))
                         }
-                        Rule::identifier => Ok(ConfigValue::Ident(inner_atom.as_str().to_string())),
+                        Rule::boolean => Ok(ConfigValue::Bool(inner_atom.as_str() == "true")),
                         _ => Ok(ConfigValue::Ident(inner_atom.as_str().to_string())),
                     }
                 })
