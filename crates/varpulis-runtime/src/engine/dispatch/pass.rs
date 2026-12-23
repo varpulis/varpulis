@@ -88,7 +88,7 @@
 //!
 //! The end of the input takes no pass: it takes the streams one after
 //! another, upstream first, each once the streams above have given all
-//! they give at the end (`drain`).
+//! they give at the end (`turns`).
 
 use std::cmp::Ordering;
 

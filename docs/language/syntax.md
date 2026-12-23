@@ -438,6 +438,13 @@ it, each event it lets go of while a match could still take it counts in
 the source, or is not found. See
 [Events Out of Order](../reference/joins.md#events-out-of-order).
 
+At most 10,000 events wait for a stream to read what is due before them, unless
+its host sets another number. Past it, the stream reads on without waiting, and
+each event it reads before a result due before it counts in
+`events_read_early`: what the two give in that order can differ from what they
+give in time order. See
+[What a stream reads first](../reference/windows-aggregations.md#what-a-stream-reads-first).
+
 An event that a `.to()` does not give the host because the topic it computes
 has no value counts in `outputs_without_topic`, once at each such `.to()`:
 an output that goes nowhere (see
@@ -757,7 +764,9 @@ an aggregate reads, of an event that a step took (`req.event_type`,
 `first(b).event_type`, `b[0].event_type`), and of the event that the source
 of a join gave (`Order.event_type`). The type of a result is the name of its
 stream. The event of a `timer()` has the type `Timer_` and the name of its
-stream, `Timer_Beat` in `stream Beat = timer(1m)`.
+stream, `Timer_Beat` in `stream Beat = timer(1m)`. `Beat` reads that type:
+a stream below it that gives `Timer_Beat` events is in a circle with it,
+which is refused (E042).
 
 ```vpl
 stream PerType = merge(Login, Logout)
@@ -1497,7 +1506,9 @@ more for each of them, for whatever reads them next: the operators up to the
 aggregate, the arguments of the aggregate, a `.pattern()`, a stream below. The
 matcher of that `.pattern()` is one evaluation that reads them all, and has as
 many more of its own. An evaluation starts with the lesser of its own budget
-and what its input event has left.
+and what its input event has left. An event that waits until the results due
+before it have come is read under what its input event has left, in whichever
+call that is.
 
 The engine compares and hashes values outside an expression too: two fields
 that a sequence's step compares, the key of a `.partition_by()` and of a join's
@@ -1686,9 +1697,11 @@ results, each once:
   it too, and decides where it goes.
 
 An event a `.to()` takes comes before what the operators after it make of it,
-and what one input event gives comes before what the next one gives. The end
-of the input gives everything in time order, and what has the same time in
-that order.
+and what one input event gives comes before what the next one gives, but where
+it waits for a result due before it
+([What a stream reads first](../reference/windows-aggregations.md#what-a-stream-reads-first)).
+The end of the input gives everything in time order, and what has the same time
+in that order.
 
 ### The topic of a `.to()`
 

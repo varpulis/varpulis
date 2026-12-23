@@ -1493,14 +1493,31 @@ fn own_type<'a>(program: &'a Program, name: &str) -> Option<OwnType<'a>> {
                 }
             }
             made.iter()
-                .find(|(ty, _)| **ty != name && read.contains(*ty))
+                .find(|(ty, _)| {
+                    **ty != name && (read.contains(*ty) || timer_of(program, ty) == Some(name))
+                })
                 .and_then(|(ty, functions)| Some(OwnType::Made(ty, functions.first()?)))
         }
     }
 }
 
+/// The stream whose `timer()` fires events of type `ty`: `Timer_S` is that
+/// of `stream S = timer(...)`, which reads them.
+fn timer_of<'a>(program: &'a Program, ty: &str) -> Option<&'a str> {
+    let stream = ty.strip_prefix("Timer_")?;
+    program.statements.iter().find_map(|stmt| match &stmt.node {
+        Stmt::StreamDecl {
+            name,
+            source: StreamSource::Timer(_),
+            ..
+        } if name == stream => Some(name.as_str()),
+        _ => None,
+    })
+}
+
 /// A circle of streams, each reading what the one before it outputs, from
-/// a stream back to itself; `None` when there is none.
+/// a stream back to itself; `None` when there is none. A stream whose source
+/// is a `timer()` reads the type of the timer's events.
 ///
 /// `[S, S]` is a stream that reads its own events. One depth-first search
 /// over the whole program, which explores each stream once: its time grows
@@ -1522,6 +1539,7 @@ pub fn stream_circle(program: &Program) -> Option<Vec<String>> {
             if let Some(r) = readers.get(out) {
                 targets.extend(r.iter().copied());
             }
+            targets.extend(timer_of(program, out));
         }
         targets.into_iter().collect::<Vec<_>>().into_iter()
     };

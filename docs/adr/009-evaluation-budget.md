@@ -3,7 +3,8 @@
 **Status:** Accepted
 **Date:** 2026-12-11
 **Amended:** 2026-12-12, a budget per input event; 2026-12-23, what a
-regular expression pays, values that are shared, and the walks through them
+regular expression pays, values that are shared, the walks through them, and
+what waits to be read
 **Authors:** Varpulis Team
 
 ## Context
@@ -191,6 +192,20 @@ the input, is an input event of its own, however many close at once, and so
 are the matches a pattern's absences complete at one deadline. Each starts
 with its whole budget; two engines on one thread each handle theirs under
 their own.
+
+**What waits keeps the budget of its input event.** An event that a stream has
+yet to read, because something due before it can still come
+([What a stream reads first](../reference/windows-aggregations.md#what-a-stream-reads-first)),
+waits with what its input event has left, and is read under that in a later
+call, or after a restore: a snapshot keeps which events came of one input event,
+and what it has left. An event that comes is read first by the streams that wait
+for nothing, then by those that take turns to read in time order, under the same
+budget. So one input event takes one budget at most, however many streams read
+it and whenever they do, and where the input is cut into calls changes nothing.
+A call can take more than one: the event that ends a wait has all that waited
+read in its call, up to `Program::max_waiting` events for each stream, 10,000
+unless the host sets another number, each under its own budget. A host whose
+calls must stay short sets a lower number, or an idle grace.
 
 **The events a window gives bring their own steps.** They came one at a time,
 and what reads them once the window gives them was counted when none of them

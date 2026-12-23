@@ -211,3 +211,19 @@ expect in order:
 SessionsPerHour { sessions: 2, clicks: 3 }
 SessionsPerHour { sessions: 1, clicks: 1 }
 losses: none
+
+example: stream Breach = Burst as b
+says: "A user fails to log in three times from 9:00:01 on, and succeeds at
+  9:01:04. The minute ends at 9:01:01, and the next failed login, of any
+  user, at 9:01:30, closes it. `Breach` then reads the count, and the
+  success after it."
+events:
+@1s Failed { user: "a" }
+@10s Failed { user: "a" }
+@20s Failed { user: "a" }
+@64s Success { user: "a" }
+@90s Failed { user: "b" }
+expect in order:
+Burst { user: "a", n: 3 }
+Breach { user: "a", failed: 3 }
+losses: none
