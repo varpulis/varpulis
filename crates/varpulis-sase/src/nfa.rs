@@ -18,6 +18,10 @@ use super::types::{Predicate, SasePattern};
 /// number: `.each()` tells the closure's events apart by their alias, to give
 /// one match per event. It is not an identifier, so no program reads it, and
 /// a match event leaves it out ([`is_unnamed_closure`]).
+///
+/// The condition of a closure written without an alias reads the closure's
+/// own event under this name alone, as `.increasing()` and `.decreasing()`
+/// do: the engine puts the closure's alias there.
 pub const UNNAMED_CLOSURE: &str = "#closure";
 
 /// Whether `alias` is the one the engine gave a closure written without
@@ -888,9 +892,43 @@ impl NfaCompiler {
             state.state_type = StateType::Kleene;
             state.self_loop = true;
             if state.alias.is_none() {
-                state.alias = Some(format!("{UNNAMED_CLOSURE}{state_id}"));
+                let alias = format!("{UNNAMED_CLOSURE}{state_id}");
+                if let Some(condition) = &mut state.predicate {
+                    read_own_event_as(condition, &alias);
+                }
+                state.alias = Some(alias);
             }
         }
+    }
+}
+
+/// Have `condition`, of a closure written without an alias, read the
+/// closure's own event under `alias`, where it reads it under
+/// [`UNNAMED_CLOSURE`]: a comparison with a field of it, or, for the time
+/// that every event has, an expression (`.increasing(timestamp)`).
+fn read_own_event_as(condition: &mut Predicate, alias: &str) {
+    use varpulis_core::ast::Expr;
+    match condition {
+        Predicate::CompareRef { ref_alias, .. } if ref_alias == UNNAMED_CLOSURE => {
+            *ref_alias = alias.to_string();
+        }
+        Predicate::And(left, right) | Predicate::Or(left, right) => {
+            read_own_event_as(left, alias);
+            read_own_event_as(right, alias);
+        }
+        Predicate::Not(inner) => read_own_event_as(inner, alias),
+        Predicate::Expr(expr) => {
+            let Expr::Binary { right, .. } = expr.as_mut() else {
+                return;
+            };
+            let Expr::Member { expr: own, .. } = right.as_mut() else {
+                return;
+            };
+            if matches!(own.as_ref(), Expr::Ident(name) if name == UNNAMED_CLOSURE) {
+                **own = Expr::Ident(alias.to_string());
+            }
+        }
+        Predicate::Compare { .. } | Predicate::CompareRef { .. } => {}
     }
 }
 

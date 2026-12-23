@@ -191,11 +191,22 @@ impl RunCheckpointExt for Run {
             .collect();
 
         let kleene_events = self.kleene_capture.as_ref().map(|kc| {
-            kc.events
-                .iter()
+            kc.events()
                 .map(|e| SerializableEvent::from(e.as_ref()))
                 .collect()
         });
+        let closures = self
+            .kleene_capture
+            .iter()
+            .flat_map(KleeneCapture::by_closure)
+            .map(
+                |(alias, events, truncated)| persistence::ClosureCheckpoint {
+                    alias: alias.map(str::to_string),
+                    listed: events.len(),
+                    truncated,
+                },
+            )
+            .collect();
 
         persistence::RunCheckpoint {
             current_state: self.current_state,
@@ -255,6 +266,7 @@ impl RunCheckpointExt for Run {
                 .map(|within| u64::try_from(within.as_nanos()).unwrap_or(u64::MAX)),
             event_time_started_at_ns: self.event_time_started_at.map(time_range::nanos),
             event_time_deadline_ns: self.event_time_deadline.map(time_range::nanos),
+            closures,
         }
     }
 
@@ -277,24 +289,47 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
         })
         .collect();
 
+    // The last event a step took is one its stack holds, unless a closure
+    // took more than it lists: the run holds it once.
     let captured = rc
         .captured
         .iter()
-        .map(|(k, se)| {
-            (
-                k.clone(),
-                Arc::new(restored_event(se, placement)) as SharedEvent,
-            )
+        .map(|(alias, se)| {
+            let is = |named: &Option<String>| named.as_ref() == Some(alias);
+            let past_its_list =
+                |c: &persistence::ClosureCheckpoint| is(&c.alias) && c.truncated > 0;
+            let held = if rc.closures.iter().any(past_its_list) {
+                None
+            } else {
+                stack.iter().rfind(|entry| is(&entry.alias))
+            };
+            let event = held.map_or_else(
+                || Arc::new(restored_event(se, placement)),
+                |entry| Arc::clone(&entry.event),
+            );
+            (alias.clone(), event)
         })
         .collect();
 
     let kleene_capture = rc.kleene_events.as_ref().map(|events| {
         let mut kc = KleeneCapture::new();
-        for se in events {
-            let event = Arc::new(restored_event(se, placement));
+        let events = events.iter();
+        let mut events = events.map(|se| Arc::new(restored_event(se, placement)));
+        for closure in &rc.closures {
+            for event in events.by_ref().take(closure.listed) {
+                kc.extend(event, closure.alias.clone());
+            }
+            kc = kc.with_truncated(closure.alias.as_deref(), closure.truncated);
+        }
+        // An older checkpoint does not say whose its events are, and has one
+        // count for the run (`SaseEngine::resume_after_restore`).
+        for event in events {
             kc.extend(event, None);
         }
-        kc.with_truncated(rc.kleene_truncated)
+        if rc.closures.is_empty() {
+            kc = kc.with_truncated(None, rc.kleene_truncated);
+        }
+        kc
     });
 
     // A checkpoint written before the fields: the latest and the

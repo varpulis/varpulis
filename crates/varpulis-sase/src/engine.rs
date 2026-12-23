@@ -8,8 +8,9 @@ use rustc_hash::FxHashMap;
 use varpulis_core::PartitionKey;
 
 use super::advance::{
-    advance_run_shared, complete_at_deadline, could_take, of_the_group, passes_over, same_group,
-    says_nothing, step_matches, takes_on_first_entry, OrEffects, OrLeft, RunAdvanceResult,
+    advance_run_shared, complete_at_deadline, complete_run, could_take, of_the_group, passes_over,
+    same_group, says_nothing, step_matches, takes_on_first_entry, OrEffects, OrLeft,
+    RunAdvanceResult,
 };
 use super::and_op::AndConfig;
 use super::backpressure::{
@@ -23,7 +24,8 @@ use super::fingerprint::Fingerprints;
 use super::kept::{KeptRuns, Late};
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::metrics::SaseMetrics;
-use super::nfa::{Nfa, NfaCompiler, State, StateType};
+use super::negation::NegationConstraint;
+use super::nfa::{is_unnamed_closure, Nfa, NfaCompiler, State, StateType};
 use super::partition::Partition;
 use super::predicate::take_without_value;
 use super::run::{OrFamily, Run};
@@ -1078,7 +1080,7 @@ impl Offered {
         if !of_the_group(trend, run, event) {
             return;
         }
-        let base_only = site.waiting || (site.first_is_base && run.stack.len() == 1);
+        let base_only = site.waiting || (site.first_is_base && run.took_one_event());
         if !base_only || says_nothing(trend, event) {
             self.group_holds |= site.first;
             return;
@@ -1152,20 +1154,50 @@ impl Ending<'_> {
     /// Add to `keyed` the matches the watermark completes on `run`, each
     /// dated at the deadline that completed it.
     fn end(&self, run: &mut Run, keyed: &mut Vec<(u64, MatchResult)>) {
-        if let Some(m) =
-            SaseEngine::confirm_run_negations_event_time_static(run, self.nfa, self.watermark)
-        {
-            keyed.push((run.seq, m));
+        let mut add = |seq: u64, deadline, done: Vec<MatchResult>| {
+            keyed.extend(done.into_iter().map(|mut m| {
+                m.completed_at = deadline;
+                (seq, m)
+            }));
+        };
+        let passed = |of: &NegationConstraint| of.is_confirmed_event_time(self.watermark);
+        if let Some(absence) = confirm_absences(self.nfa, run, passed) {
+            let done = complete_run(run, self.limits, self.evaluator, self.mode, self.nfa);
+            add(run.seq, absence.event_time_deadline, done.into_matches());
         }
         if run.is_timed_out_event_time(self.watermark) {
             let deadline = run.event_time_deadline;
             let done = complete_at_deadline(self.nfa, run, self.limits, self.evaluator, self.mode);
-            keyed.extend(done.into_iter().map(|mut m| {
-                m.completed_at = deadline;
-                (run.seq, m)
-            }));
+            add(run.seq, deadline, done);
         }
     }
+}
+
+/// Take from `run` each absence whose deadline has `passed`, the run moving
+/// on to where it leads. Returns the one that completes the pattern: landing
+/// on Accept means the pattern completed *because time passed*, which is the
+/// whole point of a negated step: "A happened, and B did not follow within
+/// D". The run then gives the matches it would give had an event completed
+/// it ([`complete_run`]): one per event of its closure under `.each()`, one
+/// per subset under `.subsets()`, one under `.longest()`.
+fn confirm_absences(
+    nfa: &Nfa,
+    run: &mut Run,
+    passed: impl Fn(&NegationConstraint) -> bool,
+) -> Option<NegationConstraint> {
+    let mut completes = None;
+    // The last watched first: the run ends where the first of them leads.
+    for at in (0..run.pending_negations.len()).rev() {
+        if !passed(&run.pending_negations[at]) {
+            continue;
+        }
+        let absence = run.pending_negations.remove(at);
+        run.current_state = absence.next_state;
+        if nfa.states[absence.next_state].state_type == StateType::Accept {
+            completes = Some(absence);
+        }
+    }
+    completes
 }
 
 fn match_from_completed_run(run: &mut Run) -> MatchResult {
@@ -2076,13 +2108,15 @@ impl SaseEngine {
 
     /// Rebuild what a checkpoint does not keep, after its runs were put back:
     /// the latest time read of the events they hold
-    /// ([`Self::held_at_restore`]), the deadline of each run that came back
+    /// ([`Self::held_at_restore`]), the name of a closure written without one
+    /// in the runs of an older checkpoint, the deadline of each run that came back
     /// without the one this engine's time semantics end it by, the
     /// constraint of each run waiting out a negated step, each closure's
     /// capture as the run took it, and the order of the partitioned runs'
     /// deadlines. The runs that were kept past their end are kept again.
     pub fn resume_after_restore(&mut self) {
         self.held_at_restore = self.latest_time_held();
+        self.name_closures_of_older_runs();
         self.date_restored_runs();
         self.restore_pending_negations();
         self.restore_closures();
@@ -2124,13 +2158,60 @@ impl SaseEngine {
                     .chain(
                         run.kleene_capture
                             .iter()
-                            .flat_map(|capture| &capture.events),
+                            .flat_map(|capture| capture.events()),
                     )
                     .chain(run.and_state.iter().flat_map(|and| &and.waiting))
             })
             .filter(|event| !event.time_unreadable())
             .map(|event| event.timestamp)
             .max()
+    }
+
+    /// Put the events of a closure written without an alias under the name the
+    /// engine gives it, in the runs of a checkpoint of v0.11.0, which holds
+    /// them under none. They are those of the closure's type, unless another
+    /// step without an alias takes that type: a run that holds such an event
+    /// keeps it without a name.
+    fn name_closures_of_older_runs(&mut self) {
+        // The steps without an alias, by type: the name of each closure.
+        let mut unnamed: FxHashMap<&str, Vec<Option<&str>>> = FxHashMap::default();
+        for state in &self.nfa.states {
+            let ty = state.event_type.as_deref();
+            let ty = ty.filter(|_| state.state_type != StateType::Negation);
+            let alias = state.alias.as_deref();
+            if let Some(ty) = ty.filter(|_| alias.is_none_or(is_unnamed_closure)) {
+                unnamed.entry(ty).or_default().push(alias);
+            }
+            let operands = state.and_config.iter().flat_map(|and| &and.branches);
+            for option in operands.flat_map(|operand| &operand.options) {
+                if option.alias.is_none() {
+                    unnamed.entry(&option.event_type).or_default().push(None);
+                }
+            }
+        }
+        let names: FxHashMap<&str, &str> = unnamed
+            .into_iter()
+            .filter_map(|(ty, steps)| match steps[..] {
+                [Some(closure)] => Some((ty, closure)),
+                _ => None,
+            })
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        for run in self.runs.iter_mut().chain(
+            self.partitioned_runs
+                .values_mut()
+                .flat_map(|partition| partition.runs.iter_mut()),
+        ) {
+            for entry in run.stack.iter_mut().filter(|entry| entry.alias.is_none()) {
+                if let Some(&name) = names.get(&*entry.event.event_type) {
+                    entry.alias = Some(name.to_string());
+                    run.captured
+                        .insert(name.to_string(), Arc::clone(&entry.event));
+                }
+            }
+        }
     }
 
     /// Date each restored run that came back without the deadline this
@@ -2405,64 +2486,51 @@ impl SaseEngine {
         }
     }
 
-    /// Give each restored run's closure the capture the run took: the
-    /// events of the stack the closures bound, with their aliases and the
-    /// same `Arc` as the stack, and under `.subsets()` every combination of
-    /// them. A checkpoint keeps a closure's events without their aliases,
-    /// and the capture rebuilt from them alone enumerated no event taken
-    /// after the restore: a `.subsets()` closure restored between its events
-    /// and its deadline lost matches, and the others read no alias.
-    ///
-    /// A run whose stack does not hold as many closure events as its capture
-    /// keeps the capture it has.
+    /// Give each restored run what its closures took: the events its stack
+    /// holds under their aliases, the same `Arc` as the stack, and under
+    /// `.subsets()` every combination of them. A checkpoint keeps how many
+    /// each closure took past those it lists, but for one written before
+    /// each closure counted its own, which keeps one number for the run: the
+    /// last closure to take an event has it.
     fn restore_closures(&mut self) {
-        let closures: FxHashMap<&str, Option<&Predicate>> = self
+        let mode = self.resolved_emission_mode();
+        let closures: Vec<&State> = self
             .nfa
             .states
             .iter()
-            .filter(|state| state.state_type == StateType::Kleene)
-            .filter_map(|state| {
-                let alias = state.alias.as_deref()?;
-                Some((alias, state.postponed_predicate.as_ref()))
-            })
+            .filter(|state| state.state_type == StateType::Kleene && state.alias.is_some())
             .collect();
         if closures.is_empty() {
             return;
         }
-        let subsets = self.resolved_emission_mode() == EmissionMode::Subsets;
         for run in self.runs.iter_mut().chain(
             self.partitioned_runs
                 .values_mut()
                 .flat_map(|partition| partition.runs.iter_mut()),
         ) {
-            let Some(kept) = run.kleene_capture.as_ref() else {
+            let mut restored: Option<KleeneCapture> = None;
+            for entry in &run.stack {
+                let Some(closure) = closures.iter().find(|closure| closure.alias == entry.alias)
+                else {
+                    continue;
+                };
+                restored
+                    .get_or_insert_with(|| KleeneCapture::entering(closure, mode))
+                    .take(&entry.event, entry.alias.as_deref(), u32::MAX);
+            }
+            let Some(mut restored) = restored else {
                 continue;
             };
-            let entries: Vec<_> = run
-                .stack
+            let last = restored.by_closure().last();
+            let last = last.and_then(|(alias, ..)| alias.map(str::to_string));
+            for (alias, _, past) in run
+                .kleene_capture
                 .iter()
-                .filter_map(|entry| {
-                    let postponed = closures.get(entry.alias.as_deref()?)?;
-                    Some((entry, *postponed))
-                })
-                .collect();
-            if entries.len() != kept.event_count() {
-                continue;
+                .flat_map(KleeneCapture::by_closure)
+            {
+                restored = restored.with_truncated(alias.or(last.as_deref()), past);
             }
-            let mut kc = KleeneCapture::new().with_truncated(kept.truncated());
-            if let Some(postponed) = entries.first().and_then(|(_, postponed)| *postponed) {
-                kc.deferred_predicate = Some(postponed.clone());
-                kc.needs_zdd = true;
-            }
-            kc.needs_zdd |= subsets;
-            for (entry, _) in entries {
-                if kc.needs_zdd {
-                    kc.extend(Arc::clone(&entry.event), entry.alias.clone());
-                } else {
-                    kc.extend_simple(Arc::clone(&entry.event), entry.alias.clone());
-                }
-            }
-            run.kleene_capture = Some(kc);
+            run.kleene_capture = Some(restored);
         }
     }
 
@@ -2508,7 +2576,8 @@ impl SaseEngine {
     /// The run watches them from the time it began to ([`Run::absences_from`]).
     /// On a negated step, that is its latest event: the step before took
     /// it, and the run takes none while it waits, so watching again gives
-    /// the time back. After a closure, it is the closure's first event,
+    /// the time back. After a closure, in it or on the negated step once
+    /// strict contiguity has ended it, it is the closure's first event,
     /// which the run's times do not give: the checkpoint keeps it, and an
     /// older checkpoint, written without it, gives the run's earliest event.
     ///
@@ -2535,7 +2604,12 @@ impl SaseEngine {
                 .get(run.current_state)
                 .is_some_and(|state| state.state_type == StateType::Negation)
             {
-                super::advance::watch_negations(nfa, run, run.current_state);
+                let negated = run.current_state;
+                super::advance::watch_negations(nfa, run, negated);
+                let left = |state| super::advance::absence_after_closure(nfa, state);
+                if nfa.states.iter().any(|state| left(state) == Some(negated)) {
+                    run.absences_from = absences_from;
+                }
             } else {
                 super::advance::enter_negation_if_next(nfa, run);
             }
@@ -2891,24 +2965,9 @@ impl SaseEngine {
 
         // Initialize kleene_capture and add the first event so Subsets/Longest
         // modes can enumerate or capture later.
-        if run.kleene_capture.is_none() {
-            let mut kc = crate::kleene::KleeneCapture::new();
-            if state.postponed_predicate.is_some() {
-                kc.deferred_predicate = state.postponed_predicate.clone();
-                kc.needs_zdd = true;
-            }
-            if mode == EmissionMode::Subsets {
-                kc.needs_zdd = true;
-            }
-            run.kleene_capture = Some(kc);
-        }
-        if let Some(ref mut kc) = run.kleene_capture {
-            if kc.needs_zdd {
-                kc.extend(Arc::clone(event), state.alias.clone());
-            } else {
-                kc.extend_simple(Arc::clone(event), state.alias.clone());
-            }
-        }
+        run.kleene_capture
+            .get_or_insert_with(|| KleeneCapture::entering(state, mode))
+            .take(event, state.alias.as_deref(), self.max_kleene_events);
 
         // For Each mode, emit immediately with current bindings, when the
         // closure ends the pattern
@@ -2918,7 +2977,7 @@ impl SaseEngine {
                 captured: run.captured.clone(),
                 stack: run.stack.clone(),
                 duration: run.started_at.elapsed(),
-                kleene_truncated: run.kleene_capture.as_ref().map_or(0, |kc| kc.truncated),
+                kleene_truncated: run.past_the_lists(),
                 enumeration_truncated: false,
             });
         }
@@ -3248,7 +3307,7 @@ impl SaseEngine {
                     continue;
                 }
                 let site = at(run).unwrap_or(site);
-                let base_only = site.waiting || (site.first_is_base && run.stack.len() == 1);
+                let base_only = site.waiting || (site.first_is_base && run.took_one_event());
                 stays |= !base_only
                     || says_nothing(trend, event)
                     || (ordered && run.hides(event.timestamp));
@@ -4687,6 +4746,7 @@ impl SaseEngine {
             self.kleene_limits(),
             self.evaluator.as_deref(),
             &self.parts,
+            None,
         ) {
             super::advance::AndOffer::Taken | super::advance::AndOffer::Completed => Some(run),
             super::advance::AndOffer::NotTaken | super::advance::AndOffer::Refuted => None,
@@ -4886,9 +4946,11 @@ impl SaseEngine {
         let (limits, mode) = (self.kleene_limits(), self.resolved_emission_mode());
         let nfa = &self.nfa;
         let evaluator = self.evaluator.as_deref();
+        let passed = |of: &NegationConstraint| of.is_confirmed_processing_time();
         let end = |run: &mut Run, keyed: &mut Vec<(u64, MatchResult)>| {
-            if let Some(m) = Self::confirm_run_negations_processing_time_static(run, nfa) {
-                keyed.push((run.seq, m));
+            if confirm_absences(nfa, run, passed).is_some() {
+                let done = complete_run(run, limits, evaluator, mode, nfa).into_matches();
+                keyed.extend(done.into_iter().map(|m| (run.seq, m)));
             }
             if run.is_timed_out() {
                 let done = complete_at_deadline(nfa, run, limits, evaluator, mode);
@@ -4913,32 +4975,6 @@ impl SaseEngine {
         }
         out.extend(in_key_order(by_key));
         out
-    }
-
-    fn confirm_run_negations_processing_time_static(
-        run: &mut Run,
-        nfa: &Nfa,
-    ) -> Option<MatchResult> {
-        // Check each pending negation
-        let mut confirmed_indices = Vec::new();
-        for (idx, neg) in run.pending_negations.iter().enumerate() {
-            if neg.is_confirmed_processing_time() {
-                confirmed_indices.push((idx, neg.next_state));
-            }
-        }
-
-        // Process confirmations in reverse order to maintain indices
-        let mut completed = None;
-        for (idx, next_state) in confirmed_indices.into_iter().rev() {
-            run.pending_negations.remove(idx);
-            // Transition to the continue state
-            run.current_state = next_state;
-
-            if nfa.states[next_state].state_type == StateType::Accept {
-                completed = Some(match_from_completed_run(run));
-            }
-        }
-        completed
     }
 
     /// Cleanup runs based on watermark (for event-time processing)
@@ -5092,41 +5128,6 @@ impl SaseEngine {
         }
         completed.extend(in_key_order(by_key));
         completed.sort_by_key(|completed| completed.completed_at);
-        completed
-    }
-
-    fn confirm_run_negations_event_time_static(
-        run: &mut Run,
-        nfa: &Nfa,
-        watermark: DateTime<Utc>,
-    ) -> Option<MatchResult> {
-        let mut confirmed_indices = Vec::new();
-        for (idx, neg) in run.pending_negations.iter().enumerate() {
-            if neg.is_confirmed_event_time(watermark) {
-                confirmed_indices.push((idx, neg.next_state, neg.event_time_deadline));
-            }
-        }
-
-        let mut completed = None;
-        for (idx, next_state, deadline) in confirmed_indices.into_iter().rev() {
-            run.pending_negations.remove(idx);
-            run.current_state = next_state;
-
-            // Landing on Accept means the pattern completed *because time
-            // passed*, which is the whole point of a negated step: "A
-            // happened, and B did not follow within D".
-            //
-            // This used to read `// Will be handled by the main processing
-            // loop`, and it was not: that loop advances runs on an incoming
-            // event, and an absence produces none. The match was built, moved
-            // to Accept, and dropped by the retain that follows.
-            if nfa.states[next_state].state_type == StateType::Accept {
-                completed = Some(MatchResult {
-                    completed_at: deadline,
-                    ..match_from_completed_run(run)
-                });
-            }
-        }
         completed
     }
 

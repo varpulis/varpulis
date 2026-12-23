@@ -1,0 +1,526 @@
+//! Where a closure of a pattern (`all B`) ends, and what it counts.
+//!
+//! - Once it holds an event, an event that the step after it takes goes to
+//!   that step, whether or not the closure's own condition fits it. A trend
+//!   takes what continues it.
+//! - It lists twenty events of its own, whatever the other closures of the
+//!   pattern took. Past them it still knows the last event it took.
+//! - A trend gives the same with a name or without.
+//! - An absence that ends the pattern completes it as a step does: one match
+//!   per event of the closure under `.each()`, one per subset under
+//!   `.subsets()`, one under `.longest()`, `.strict()` included.
+//!
+//! Each program here is fed one event at a time, restarted from its snapshot
+//! after every event, and in batches: the results are the same.
+
+use varpulis_engine::{Emit, Program};
+use varpulis_runtime::persistence::{EngineCheckpoint, RunCheckpoint};
+use varpulis_runtime::{codec, Event, StreamingEventReader};
+
+/// The events of an event file's lines, `@60s Order { id: 1 }`.
+fn events(lines: &str) -> Vec<Event> {
+    StreamingEventReader::new(lines.as_bytes())
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|e| panic!("{e}\n{lines}"))
+}
+
+fn compile(vpl: &str) -> Program {
+    Program::compile(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"))
+}
+
+/// Each result as `field=value ... @second`, the fields by name, a field
+/// without a value left out.
+fn shown(emits: &[Emit]) -> Vec<String> {
+    let line = |emit: &Emit| {
+        let at = emit.event.timestamp.timestamp_millis() as f64 / 1e3;
+        let json = emit.to_json();
+        let fields = json.as_object().unwrap().iter();
+        let fields = fields.filter(|(name, value)| {
+            !matches!(name.as_str(), "event_type" | "timestamp") && !value.is_null()
+        });
+        let fields: Vec<String> = fields.map(|(name, v)| format!("{name}={v} ")).collect();
+        format!("{}@{at}", fields.concat())
+    };
+    emits.iter().map(line).collect()
+}
+
+/// What `vpl` gives for the events of `lines`, then at the end of the input.
+fn given(vpl: &str, lines: &str) -> Vec<String> {
+    let input = events(lines);
+    let mut program = compile(vpl);
+    let mut restarted = compile(vpl);
+    let mut given = Vec::new();
+    for event in &input {
+        let results = shown(&program.feed(event.clone()).unwrap());
+        let snapshot = restarted.snapshot().unwrap();
+        restarted = compile(vpl);
+        restarted.restore(&snapshot).unwrap();
+        let after_a_restore = shown(&restarted.feed(event.clone()).unwrap());
+        assert_eq!(after_a_restore, results, "restarted, at {event:?}\n{vpl}");
+        given.extend(results);
+    }
+    let last = shown(&program.end_of_input().unwrap());
+    let after_a_restore = shown(&restarted.end_of_input().unwrap());
+    assert_eq!(after_a_restore, last, "restarted, at the end\n{vpl}");
+    given.extend(last);
+    for size in [2, 3, input.len()] {
+        let mut batches = compile(vpl);
+        let mut out = Vec::new();
+        for batch in input.chunks(size) {
+            out.extend(shown(&batches.feed_batch(batch.to_vec()).unwrap()));
+        }
+        out.extend(shown(&batches.end_of_input().unwrap()));
+        assert_eq!(out, given, "{size} events at a time\n{vpl}");
+    }
+    given
+}
+
+/// `n` events of the type `ty`, a second apart from `from` on, each with its
+/// second in `v`.
+fn risen(ty: &str, from: usize, n: usize) -> String {
+    let lines = (from..from + n).map(|second| format!("@{second}s {ty} {{ v: {second} }}\n"));
+    lines.collect()
+}
+
+const SELECTIONS: [&str; 3] = ["", ".stnm()", ".strict()"];
+
+/// `steps` as a pattern that a stream reads, and, where a stream can write
+/// them in its own sequence, as that; each with `ops`.
+fn written(steps: &str, within: &str, ops: &str) -> Vec<String> {
+    let mut written = vec![format!(
+        "pattern P = {steps} within {within}\nstream S = P {ops}\n"
+    )];
+    let of_a_pattern = steps.contains("NOT ") || steps.contains('(') && !steps.contains("ing(");
+    if !of_a_pattern && !steps.starts_with("all ") {
+        written.push(format!("stream S = {steps} .within({within}) {ops}\n"));
+    }
+    written
+}
+
+/// The first event that the step after a closure takes ends the closure,
+/// also when the closure's own condition fits it: before a step, an `and`,
+/// an `or` and an absence, in a stream and in a named pattern, under every
+/// mode and selection.
+#[test]
+fn the_step_after_a_closure_comes_first() {
+    let lines = "
+        @0s A { v: 0 }
+        @1s B { v: 1 }
+        @2s B { v: 2 }
+        @3s B { v: 7 }
+        @4s C { v: 4 }
+        @5s B { v: 8 }
+    ";
+    let after = [
+        ("B where v > 5 as c", 3),
+        ("(B where v > 5 as c and C as d)", 4),
+        ("(B where v > 5 as c or C as d)", 3),
+        ("NOT D -> B where v > 5 as c", 3),
+        ("NOT D -> (C as d and B where v > 5 as c)", 4),
+    ];
+    let modes = [
+        (".each()", vec![(1, 1), (2, 2)]),
+        (".longest()", vec![(2, 2)]),
+        (".subsets()", vec![(2, 1), (1, 1), (2, 2)]),
+    ];
+    let emit = ".emit(n: count(b), last: b.v, taken: c.v)";
+    for (step, at) in after {
+        for (mode, of) in &modes {
+            let matches = of.iter();
+            let matches: Vec<String> = matches
+                .map(|(last, n)| format!("last={last} n={n} taken=7 @{at}"))
+                .collect();
+            for selection in SELECTIONS {
+                let steps = format!("A as a -> all B as b -> {step}");
+                let ops = format!("{selection} {mode} {emit}");
+                for vpl in written(&steps, "1m", &ops) {
+                    let mut given = given(&vpl, lines);
+                    let mut matches = matches.clone();
+                    if *mode == ".subsets()" {
+                        // In any order: the subsets are what is asked.
+                        given.sort();
+                        matches.sort();
+                    }
+                    assert_eq!(given, matches, "{vpl}");
+                }
+            }
+        }
+    }
+}
+
+/// The attempts of a session, then the one that succeeds: a closure without
+/// a condition has the failures, and the first success ends it.
+#[test]
+fn the_first_success_ends_the_attempts() {
+    let vpl = r#"
+        stream Told = Session as s
+            -> all Auth where user == s.user as tries
+            -> Auth where user == s.user and status == "ok" as ok
+            .within(10m)
+            .longest()
+            .emit(user: s.user, failed: count(tries), first: first(tries).n, ok: ok.n)
+    "#;
+    let lines = r#"
+        @0s Session { user: "ada" }
+        @1s Auth { user: "ada", n: 1, status: "failed" }
+        @2s Auth { user: "bob", n: 2, status: "ok" }
+        @3s Auth { user: "ada", n: 3, status: "failed" }
+        @4s Auth { user: "ada", n: 4, status: "ok" }
+        @5s Auth { user: "ada", n: 5, status: "ok" }
+    "#;
+    assert_eq!(
+        given(vpl, lines),
+        [r#"failed=2 first=1 ok=4 user="ada" @4"#]
+    );
+}
+
+/// A closure takes its first event whatever the step after it says, and a
+/// trend every event that continues it.
+#[test]
+fn a_first_event_and_a_trend_are_the_closures() {
+    let emit = ".longest() .emit(n: count(b), last: b.v, taken: c.v)";
+    let lines = "
+        @0s A { v: 0 }
+        @1s B { v: 6 }
+        @2s B { v: 7 }
+        @3s B { v: 9 }
+        @4s B { v: 8 }
+    ";
+    for (closure, matches) in [
+        ("all B as b", "last=6 n=1 taken=7 @2"),
+        ("all B.increasing(v) as b", "last=9 n=3 taken=8 @4"),
+        ("all B where v > b.v as b", "last=9 n=3 taken=8 @4"),
+        ("all B where v > b.v - 1 as b", "last=9 n=3 taken=8 @4"),
+    ] {
+        let steps = format!("A as a -> {closure} -> B where v > 5 as c");
+        for selection in SELECTIONS {
+            for vpl in written(&steps, "1m", &format!("{selection} {emit}")) {
+                assert_eq!(given(&vpl, lines), [matches], "{vpl}");
+            }
+        }
+    }
+}
+
+/// An `or` whose alternative goes on past its first event: the run that has
+/// taken it goes on, and the closure goes on for the other alternatives, as
+/// if each were alone in the pattern. The first to complete is the match.
+#[test]
+fn an_alternative_that_goes_on_leaves_the_closure_open_to_the_others() {
+    let vpl = "
+        pattern P = A as a
+            -> all B as b
+            -> ((B where v > 5 as c -> D as d) or C as e)
+            within 1m
+        stream S = P
+            .longest()
+            .emit(n: count(b), last: b.v, taken: c.v, d: d.v, e: e.v)
+    ";
+    let start = "
+        @0s A { v: 0 }
+        @1s B { v: 1 }
+        @2s B { v: 7 }
+        @3s B { v: 2 }
+    ";
+    for (end, matches) in [
+        (
+            "@4s D { v: 4 }\n@5s C { v: 5 }\n",
+            "d=4 last=1 n=1 taken=7 @4",
+        ),
+        ("@4s C { v: 4 }\n@5s D { v: 5 }\n", "e=4 last=2 n=3 @4"),
+    ] {
+        assert_eq!(given(vpl, &format!("{start}{end}")), [matches], "{end}");
+    }
+}
+
+/// An event that an `and` after the closure would only hold, for the operand
+/// that it reads, is the closure's when the closure's condition fits it.
+#[test]
+fn an_event_an_and_would_hold_stays_in_the_closure() {
+    let vpl = "
+        pattern P = A as a
+            -> all B as b
+            -> (C as c and B where v == c.v as d)
+            within 1m
+        stream S = P
+            .longest()
+            .emit(n: count(b), last: b.v, c: c.v, d: d.v)
+    ";
+    let lines = "
+        @0s A { v: 0 }
+        @1s B { v: 1 }
+        @2s B { v: 3 }
+        @3s C { v: 3 }
+        @4s B { v: 2 }
+        @5s B { v: 3 }
+    ";
+    assert_eq!(given(vpl, lines), ["c=3 d=3 last=3 n=2 @5"]);
+}
+
+/// Each closure of a pattern lists twenty events of its own. The match says
+/// how many its closures took past them.
+#[test]
+fn each_closure_lists_twenty_events_of_its_own() {
+    let vpl = |mode: &str| {
+        format!(
+            "stream S = A as a -> all B as b -> all C as c -> D as d .within(5m) {mode}
+                .emit(b: count(b), c: count(c), from: first(c).v, to: c.v, more: _kleene_truncated)\n"
+        )
+    };
+    let lines = |b, c| {
+        let (bs, cs) = (risen("B", 1, b), risen("C", 101, c));
+        format!("@0s A {{ v: 0 }}\n{bs}{cs}@200s D {{ v: 0 }}\n")
+    };
+    for (b, c, matches) in [
+        (20, 1, "b=20 c=1 from=101 to=101 @200"),
+        (20, 3, "b=20 c=3 from=101 to=103 @200"),
+        (20, 20, "b=20 c=20 from=101 to=120 @200"),
+        (24, 1, "b=20 c=1 from=101 more=4 to=101 @200"),
+        (22, 23, "b=20 c=20 from=101 more=5 to=123 @200"),
+    ] {
+        assert_eq!(
+            given(&vpl(".longest()"), &lines(b, c)),
+            [matches],
+            "{b} {c}"
+        );
+    }
+    let each: Vec<String> = (1..=3)
+        .map(|n| format!("b=20 c={n} from=101 more=1 to={} @200", 100 + n))
+        .collect();
+    assert_eq!(given(&vpl(".each()"), &lines(21, 3)), each);
+}
+
+/// A closure that took more events than it lists has the last it took: a
+/// trend ends at its own fall, the next one opens there, and a step reads the
+/// last event. The list, and `count()` and the last of the list with it, stop
+/// at the twentieth.
+#[test]
+fn past_its_list_a_closure_knows_its_last_event() {
+    let trend = "
+        pattern P = all R.increasing(v) as r
+        stream S = P
+            .emit(n: count(r), from: first(r).v, to: r.v, last: last(r).v, listed: r[r.LEN - 1].v,
+                ms: match_duration_ms, more: _kleene_truncated)
+    ";
+    let lines = risen("R", 1, 30) + "@31s R { v: 5 }\n@32s R { v: 6 }\n@33s R { v: 3 }\n";
+    assert_eq!(
+        given(trend, &lines),
+        [
+            "from=1 last=30 listed=20 more=10 ms=29000 n=20 to=30 @31",
+            "from=5 last=6 listed=6 ms=1000 n=2 to=6 @33",
+        ]
+    );
+
+    let step = "
+        stream S = Enter as e
+            -> all Page as p
+            -> Leave where page == p.v as l
+            .within(5m)
+            .longest()
+            .emit(n: count(p), at: p.v, page: l.page, more: _kleene_truncated)
+    ";
+    let lines = format!(
+        "@0s Enter {{ v: 0 }}\n{}@30s Leave {{ page: 20 }}\n@31s Leave {{ page: 25 }}\n",
+        risen("Page", 1, 25)
+    );
+    assert_eq!(given(step, &lines), ["at=25 more=5 n=20 page=25 @31"]);
+}
+
+/// `.increasing()` and `.decreasing()` compare a closure's events with the
+/// last it took, whether or not it has a name.
+#[test]
+fn a_trend_gives_the_same_without_a_name() {
+    let lines = "
+        @0s A { v: 0 }
+        @1s R { v: 1 }
+        @2s R { v: 3 }
+        @3s R { v: 7 }
+        @4s R { v: 5 }
+        @5s R { v: 4 }
+        @6s R { v: 6 }
+        @7s A { v: 9 }
+    ";
+    let emit = ".emit(n: match_count, ms: match_duration_ms)";
+    for (pattern, matches) in [
+        ("all R.increasing(v)", vec!["ms=2000 n=3 @4", "ms=0 n=1 @5"]),
+        (
+            "all R.decreasing(v)",
+            vec!["ms=0 n=1 @2", "ms=0 n=1 @3", "ms=2000 n=3 @6"],
+        ),
+        ("all R.increasing(timestamp)", vec![]),
+        ("A as a -> all R.increasing(v)", vec!["ms=3000 n=4 @4"]),
+        (
+            "A as a -> all R.increasing(v) -> R as c",
+            vec!["ms=4000 n=5 @4"],
+        ),
+        (
+            "A as a -> all R.increasing(v) -> all R.decreasing(v) -> R as c",
+            vec!["ms=6000 n=7 @6"],
+        ),
+    ] {
+        for name in ["", "r"] {
+            let named = |pattern: &str| {
+                let mut parts = pattern.split("ing(").enumerate();
+                let first = parts.next().unwrap().1.to_string();
+                parts.fold(first, |text, (i, part)| {
+                    let (field, rest) = part.split_once(')').unwrap();
+                    let alias = match name {
+                        "" => String::new(),
+                        name => format!(" as {name}{i}"),
+                    };
+                    format!("{text}ing({field}){alias}{rest}")
+                })
+            };
+            for vpl in written(&named(pattern), "1m", emit) {
+                assert_eq!(given(&vpl, lines), matches, "{vpl}");
+            }
+        }
+    }
+}
+
+/// An absence completes a closure at its deadline as a step completes it when
+/// it comes: a match for each event the closure lists, for each subset, or one,
+/// with how many events the closure took past them.
+#[test]
+fn an_absence_completes_a_closure_as_a_step_does() {
+    let vpl = |end: &str, mode: &str| {
+        format!(
+            "pattern P = A as a -> all B as b -> {end} within 1m
+            stream S = P {mode} .emit(n: count(b), to: b.v, more: _kleene_truncated)\n"
+        )
+    };
+    let few = format!("@0s A {{ v: 0 }}\n{}", risen("B", 1, 3));
+    let many = format!("@0s A {{ v: 0 }}\n{}", risen("B", 1, 25));
+    // Time passes on the forbidden type, or the input ends.
+    for clock in [
+        "",
+        "@70s C { v: 1 }\n",
+        "@60s C { v: 1 }\n@70s C { v: 1 }\n",
+    ] {
+        for (mode, few_matches, many_matches) in [
+            (".each()", 3, 20),
+            (".longest()", 1, 1),
+            (".subsets()", 7, 0),
+        ] {
+            for (lines, count) in [(&few, few_matches), (&many, many_matches)] {
+                if count == 0 {
+                    continue;
+                }
+                let absent = given(&vpl("NOT C", mode), &format!("{lines}{clock}"));
+                let step = given(&vpl("C as c", mode), &format!("{lines}@60s C {{ v: 1 }}\n"));
+                assert_eq!(step.len(), count, "{mode} {step:?}");
+                if clock.starts_with("@60s") {
+                    // One in the wait: no match.
+                    assert_eq!(absent, [""; 0], "{mode} {clock}");
+                } else {
+                    assert_eq!(absent, step, "{mode} {clock}");
+                }
+            }
+        }
+    }
+    assert_eq!(
+        given(&vpl("NOT C", ".longest()"), &many),
+        ["more=5 n=20 to=25 @60"]
+    );
+}
+
+/// Under `.strict()` the event that a closure refuses ends the closure, and
+/// the absence after it completes the match as after a step.
+#[test]
+fn under_strict_an_event_the_closure_refuses_ends_the_closure_alone() {
+    let lines = "
+        @0s A { v: 0 }
+        @1s B { v: 1 }
+        @2s B { v: 2 }
+        @3s B { v: 0 }
+        @4s B { v: 3 }
+    ";
+    let vpl = |closure: &str, end: &str, mode: &str| {
+        format!(
+            "pattern P = A as a -> {closure} -> {end} within 1m
+            stream S = P .strict() {mode} .emit(n: match_count, to: b.v)\n"
+        )
+    };
+    for end in ["NOT C", "NOT C -> NOT D"] {
+        for (closure, mode, matches) in [
+            (
+                "all B where v > 0 as b",
+                ".each()",
+                vec!["n=2 to=1 @60", "n=3 to=2 @60"],
+            ),
+            ("all B where v > 0 as b", ".longest()", vec!["n=3 to=2 @60"]),
+            ("B where v > 0 as b", "", vec!["n=2 to=1 @60"]),
+        ] {
+            let vpl = vpl(closure, end, mode);
+            assert_eq!(given(&vpl, lines), matches, "{vpl}");
+            // The forbidden event still ends the match.
+            let forbidden = format!("{lines}@10s C {{ v: 1 }}\n");
+            assert_eq!(given(&vpl, &forbidden), [""; 0], "{vpl}");
+        }
+    }
+}
+
+/// The checkpoint of a program, changed by `change` in each of its runs.
+fn with_runs(program: &Program, change: impl Fn(&mut RunCheckpoint)) -> Vec<u8> {
+    let snapshot = program.snapshot().unwrap();
+    let mut checkpoint: EngineCheckpoint = codec::deserialize(&snapshot).unwrap();
+    for sase in checkpoint.sase_states.values_mut() {
+        let partitions = sase.partitioned_runs.values_mut().flatten();
+        sase.active_runs
+            .iter_mut()
+            .chain(partitions)
+            .for_each(&change);
+    }
+    codec::serialize(&checkpoint, codec::CheckpointFormat::active()).unwrap()
+}
+
+/// A checkpoint of v0.11.0 says which events a run holds and under which
+/// alias, not what each of its closures took. It lists the first twenty that
+/// its closures took, a second closure's first event past them on the stack
+/// alone, and gives no name to the events of a closure written without one.
+#[test]
+fn a_run_of_v0_11_0_goes_on_with_what_each_closure_holds() {
+    let lines = |b, c| {
+        let (bs, cs) = (risen("B", 1, b), risen("C", 101, c));
+        format!("@0s A {{ v: 0 }}\n{bs}{cs}")
+    };
+    for (names, mode, matches) in [
+        ((" as b", " as c"), ".longest()", vec!["n=25 @200"]),
+        (("", ""), ".longest()", vec!["n=25 @200"]),
+        (
+            (" as b", " as c"),
+            ".each()",
+            vec!["n=23 @200", "n=24 @200", "n=25 @200"],
+        ),
+        (
+            ("", ""),
+            ".each()",
+            vec!["n=23 @200", "n=24 @200", "n=25 @200"],
+        ),
+    ] {
+        let (b, c) = names;
+        let vpl = format!(
+            "stream S = A as a -> all B{b} -> all C{c} -> D as d .within(5m) {mode}
+                .emit(n: match_count, more: _kleene_truncated)\n"
+        );
+        let mut written = compile(&vpl);
+        for event in events(&lines(20, 1)) {
+            assert!(written.feed(event).unwrap().is_empty());
+        }
+        let snapshot = with_runs(&written, |run| {
+            run.closures.clear();
+            run.kleene_truncated = 0;
+            run.kleene_events.as_mut().unwrap().truncate(20);
+            run.captured.retain(|alias, _| !alias.starts_with('#'));
+            for entry in &mut run.stack {
+                entry.alias = entry.alias.take().filter(|alias| !alias.starts_with('#'));
+            }
+        });
+        let mut restored = compile(&vpl);
+        restored.restore(&snapshot).unwrap();
+        let mut out = Vec::new();
+        for event in events(&(risen("C", 102, 2) + "@200s D { v: 0 }\n")) {
+            out.extend(shown(&restored.feed(event).unwrap()));
+        }
+        assert_eq!(out, matches, "{vpl}");
+    }
+}

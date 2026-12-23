@@ -53,12 +53,14 @@ pub struct SerializableEvent {
 pub struct SerializableStep {
     /// Its name.
     pub name: String,
-    /// How many events the step took: `None` for a source of a join.
+    /// How many events the step took, of a closure how many it lists:
+    /// `None` for a source of a join.
     pub count: Option<usize>,
     /// The other name of a source.
     pub second: Option<String>,
     /// The events of it that the match holds, in their order: their places
-    /// in [`SerializableEvent::taken`].
+    /// in [`SerializableEvent::taken`]. The last one is not in the count
+    /// when a closure took more events than it lists.
     pub events: Vec<usize>,
 }
 
@@ -69,7 +71,10 @@ impl SerializableStep {
     fn is_held(&self, place: usize) -> bool {
         let held = self.events.len();
         let as_many = match self.count {
-            Some(count) => held == count || (held == 2 && count > 2),
+            Some(0) => held == 0,
+            Some(count) => {
+                held == count || held == count.saturating_add(1) || (held == 2 && count > 2)
+            }
             None => held <= 1,
         };
         as_many && self.events.iter().all(|&event| event < place)
@@ -1258,6 +1263,7 @@ fn run_within(run: &RunCheckpoint) -> Result<(), StoreError> {
         event_time_within_ns: _,
         event_time_started_at_ns: _,
         event_time_deadline_ns: _,
+        closures: _,
     } = run;
     let stacked = stack
         .iter()
@@ -1366,7 +1372,8 @@ pub struct RunCheckpoint {
     pub invalidated: bool,
     /// Number of pending negation constraints
     pub pending_negation_count: usize,
-    /// Kleene capture events (ZDD rebuilt on restore)
+    /// The events the run's closures list, one closure after the other (the
+    /// combinations of them are rebuilt on restore)
     pub kleene_events: Option<Vec<SerializableEvent>>,
     // The fields above are the ones v0.11.0 writes, in its order.
     /// Wall-clock WITHIN deadline (ms since epoch) of a run under processing
@@ -1407,9 +1414,10 @@ pub struct RunCheckpoint {
     /// Absent from older checkpoints, which fall back to `started_at_ms`.
     #[serde(default)]
     pub started_at_ns: Option<i64>,
-    /// How many events the run's closure dropped past its cap, which its
-    /// match carries as `_kleene_truncated`. Absent from older checkpoints,
-    /// which restore with none dropped.
+    /// How many events the run's closures took past those they list, which
+    /// its match carries as `_kleene_truncated`: the sum of those of
+    /// `closures`, whose restore reads each closure's own. Absent from older
+    /// checkpoints, which restore with none.
     #[serde(default)]
     pub kleene_truncated: u32,
     /// The time of the latest event the run took whose time was read, to
@@ -1467,6 +1475,25 @@ pub struct RunCheckpoint {
     /// checkpoints, which fall back to the milliseconds.
     #[serde(default)]
     pub event_time_deadline_ns: Option<i64>,
+    /// What each closure of the run took, in the order they took their first
+    /// event. Absent from older checkpoints, whose restore reads whose the
+    /// events are from their aliases in `stack`.
+    #[serde(default)]
+    pub closures: Vec<ClosureCheckpoint>,
+}
+
+/// What a closure of a run took, in a [`RunCheckpoint`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ClosureCheckpoint {
+    /// Its alias, or the name the engine gives a closure written without one.
+    pub alias: Option<String>,
+    /// How many events it lists: those of [`RunCheckpoint::kleene_events`]
+    /// after those of the closures before it.
+    pub listed: usize,
+    /// How many events it took past them. The last of these is the one
+    /// [`RunCheckpoint::captured`] holds under its alias.
+    pub truncated: u32,
 }
 
 /// [`RunCheckpoint::absences_from_ns`] of a run that watches its absences

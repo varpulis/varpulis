@@ -22,9 +22,10 @@ use crate::ExprEvaluator;
 pub struct Run {
     /// Current NFA state
     pub current_state: usize,
-    /// Stack of matched events (for non-Kleene patterns)
+    /// The events the run took, in the order it took them, but for those a
+    /// closure took past the ones it lists ([`KleeneCapture`])
     pub stack: Vec<StackEntry>,
-    /// Captured events by alias (Arc for efficient sharing)
+    /// The last event each step took, by alias (Arc for efficient sharing)
     pub captured: FxHashMap<String, SharedEvent>,
     /// When this run started (wall-clock time for metrics)
     pub started_at: Timestamp,
@@ -450,6 +451,43 @@ impl Run {
             alias: alias.clone(),
             timestamp: ts,
         });
+    }
+
+    /// The closure `alias`, where the run is, takes `event` past those it
+    /// lists: the event is the last the run took, and the closure's, and
+    /// the stack stays as it is.
+    pub(crate) fn take_past_the_list(&mut self, event: SharedEvent, alias: Option<&str>) {
+        self.took(&event);
+        let Some(alias) = alias else {
+            return;
+        };
+        match self.captured.get_mut(alias) {
+            Some(last) => *last = event,
+            None => {
+                self.captured.insert(alias.to_string(), event);
+            }
+        }
+    }
+
+    /// How many events the run's closures took past those they list.
+    pub(crate) fn past_the_lists(&self) -> u32 {
+        self.kleene_capture
+            .as_ref()
+            .map_or(0, KleeneCapture::truncated)
+    }
+
+    /// The event the run took last: the last of its stack, or the last of
+    /// the closure that entry is of, when it took more than it lists.
+    pub(crate) fn last_event(&self) -> Option<&SharedEvent> {
+        let entry = self.stack.last()?;
+        let past = entry.alias.as_deref().filter(|_| self.past_the_lists() > 0);
+        let last = past.and_then(|alias| self.captured.get(alias));
+        Some(last.unwrap_or(&entry.event))
+    }
+
+    /// Whether the run took one event, and no other.
+    pub(crate) fn took_one_event(&self) -> bool {
+        self.stack.len() == 1 && self.past_the_lists() == 0
     }
 
     /// Check if run has timed out based on wall-clock time (legacy mode)
