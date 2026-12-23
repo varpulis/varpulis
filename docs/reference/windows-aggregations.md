@@ -331,7 +331,8 @@ they came in.
   calls whatever other rules stand beside it, those that read the same input
   events included.
 - An absence is complete once what can cancel it has come past its deadline: it
-  does not wait for what can only start another.
+  does not wait for what can only start another. An event that can cancel it,
+  dated before its deadline, may itself wait for that, and is read first.
 - This puts in order what has come in, and does not wait for what has not. An
   input event that comes behind others that wait is read before them. One that
   comes behind what the stream has read is read as it comes. So are the events of

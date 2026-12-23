@@ -1082,7 +1082,7 @@ stream S = P
         70 B";
     assert_eq!(
         given(program, events, &["S"]),
-        ["S@44.5- x=1 n=2", "S@48- x=1 n=2"]
+        ["S@44.499999999 x=1 n=2", "S@48- x=1 n=2"]
     );
 }
 

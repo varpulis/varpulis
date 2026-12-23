@@ -252,7 +252,8 @@ pub(super) struct StepTimes<'a> {
     /// and no clock is behind it.
     from: Option<DateTime<Utc>>,
     /// For a stream that has something waiting to be read: where a clock
-    /// stood before counts as far as the stream has read since that began.
+    /// stood before the call counts only as far as the stream has read since
+    /// that began.
     seen: Option<&'a turns::Seen>,
 }
 
