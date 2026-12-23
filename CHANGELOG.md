@@ -1662,6 +1662,16 @@ An operation has a value or none. An expression without a value makes a
   follow the wall clock, which goes on while a program is stopped: a
   restore can give other matches there.
 
+### Changed (breaking): a step's condition reads the earlier events in place
+
+A condition that computes on an earlier event (`v > a.v + 1000`, a function,
+a method) reads it where the waiting run holds it: what it costs depends on
+the fields it reads, not on what else the event holds.
+
+A user of `varpulis-runtime` changes this: `SequenceContext` takes a
+lifetime, `SequenceContext<'static>` for one that holds its events itself,
+and its `captured` is a `Cow` of a map of `SharedEvent`.
+
 ### Changed (breaking): a restored program goes on as the one that never stopped
 
 In event time, a program restored from a snapshot gives what the program

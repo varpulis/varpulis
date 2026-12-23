@@ -515,7 +515,7 @@ pub struct ProjectedAggregate {
     /// (H38).
     functions: std::sync::Arc<rustc_hash::FxHashMap<String, crate::engine::UserFunction>>,
     /// What the stream evaluates its expressions in.
-    context: crate::sequence::SequenceContext,
+    context: crate::sequence::SequenceContext<'static>,
 }
 
 impl std::fmt::Debug for ProjectedAggregate {
@@ -550,7 +550,7 @@ impl ProjectedAggregate {
 
     /// Evaluated in the `context` of its stream.
     #[must_use]
-    pub(crate) fn within(mut self, context: &crate::sequence::SequenceContext) -> Self {
+    pub(crate) fn within(mut self, context: &crate::sequence::SequenceContext<'static>) -> Self {
         self.context = context.clone();
         self
     }
