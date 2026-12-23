@@ -1091,8 +1091,7 @@ impl Engine {
         &mut self,
         events: Vec<Event>,
     ) -> Result<(), super::error::EngineError> {
-        let _budget = super::budget::enter(self.eval_budget);
-        let _floats = evaluator::enter_types(&self.floats);
+        let _running = self.enter();
         let _outside = super::budget::begin_input(None);
         if events.is_empty() {
             return Ok(());
@@ -1450,8 +1449,7 @@ impl Engine {
         &mut self,
         now: std::time::Instant,
     ) -> Result<(), super::error::EngineError> {
-        let _budget = super::budget::enter(self.eval_budget);
-        let _floats = evaluator::enter_types(&self.floats);
+        let _running = self.enter();
         let _outside = super::budget::begin_input(None);
         self.advance_quiet_sources(now);
         self.close_windows_sync(CloseAt::Clock)
@@ -2028,7 +2026,7 @@ impl Engine {
             // `drain` keeps the list's room for the next close.
             #[allow(clippy::iter_with_drain)]
             for (ended, expired) in closes.drain(..) {
-                let input = inputs.add();
+                let input = inputs.add_window(expired.len());
                 let _input = inputs.lend(input);
                 self.run_closed(
                     stream_name,

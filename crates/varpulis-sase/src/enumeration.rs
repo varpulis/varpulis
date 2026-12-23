@@ -153,7 +153,7 @@ mod tests {
             kc.extend(ev(i), Some("k".into()));
         }
         let mut run = Run::new(0);
-        run.kleene_capture = Some(kc);
+        run.kleene_capture = Some(Box::new(kc));
         run
     }
 
@@ -171,7 +171,7 @@ mod tests {
             kc.extend(Arc::clone(b), Some("b".into()));
         }
         run.push(Arc::clone(&c), Some("c".into()));
-        run.kleene_capture = Some(kc);
+        run.kleene_capture = Some(Box::new(kc));
         let mut held: Vec<Vec<i64>> = enumerate_with_filter(&mut run, 10, None)
             .iter()
             .map(|m| {
@@ -201,7 +201,7 @@ mod tests {
                 kc.extend(e, Some((*alias).into()));
             }
         }
-        run.kleene_capture = Some(kc);
+        run.kleene_capture = Some(Box::new(kc));
         run
     }
 
@@ -269,7 +269,7 @@ mod tests {
             run.push(Arc::clone(&e), Some(alias.into()));
             kc.extend(e, Some(alias.into()));
         }
-        run.kleene_capture = Some(kc);
+        run.kleene_capture = Some(Box::new(kc));
         let results = enumerate_with_filter(&mut run, 1, None);
         assert_eq!(results.len(), 1);
         assert!(!results[0].enumeration_truncated);

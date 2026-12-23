@@ -103,7 +103,8 @@ also tries a rule from a script, in any language.
   each evaluation of the program may spend: 1 000 000 steps (a node of an
   expression, a statement, a condition of an `if` or an `elif`, a loop
   pass, a call, an element a built-in function or the nesting check works
-  through, 256 bytes read, hashed, compared or copied) and 64 MiB of values
+  through, 256 bytes read, hashed, compared or copied, a byte that
+  `regex_match` searches) and 64 MiB of values
   built, by default (`EvalBudget::DEFAULT`). One that goes
   past it is cut and counted in `calls_cut`; a top-level variable whose
   initial value is cut refuses the program. `CompileOptions::event_budget`
@@ -112,7 +113,8 @@ also tries a rule from a script, in any language.
   once) may spend across all the evaluations it causes: 128 000 000 steps,
   and 256 MiB of emitted events, the values in their fields included, and
   of the copies of events held until it is done, by default
-  (`EvalBudget::EVENT_DEFAULT`). An evaluation starts with the lesser of
+  (`EvalBudget::EVENT_DEFAULT`). The events a window gives bring 5 000 steps
+  more each. An evaluation starts with the lesser of
   its own budget and what its input event has left. A copy past the bytes
   its input event has left is not made, and counts in `calls_cut`.
 - **`Program::compile_with` / `next_deadline` / `fire_due`**: `timer()`

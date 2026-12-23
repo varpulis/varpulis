@@ -1940,6 +1940,178 @@ fn e052_a_pattern_the_engine_compiles_is_not_reported() {
     assert!(!has_code(&d, "E052"), "{d:?}");
 }
 
+/// The places of the E052 of a program, `line:column`, and their messages.
+fn bad_patterns(src: &str) -> Vec<(String, String)> {
+    let program = parse(src).unwrap_or_else(|e| panic!("{src}\n{e}"));
+    let found = validate(src, &program).diagnostics.into_iter();
+    found
+        .filter(|d| d.code == Some("E052"))
+        .map(|d| {
+            let (line, column) = diagnostic_position(src, d.span.start);
+            (format!("{line}:{column}"), d.message)
+        })
+        .collect()
+}
+
+#[test]
+fn e052_a_pattern_is_compiled_wherever_it_is_written() {
+    // `BAD` is a call whose pattern does not compile, `5:1` its place.
+    let function =
+        |body: &str| format!("fn f(s: str) -> any:\n{body}\nstream S = T\n    .emit(v: f(s))\n");
+    for (src, place) in [
+        ("let x = BAD\n".into(), "1:1"),
+        ("const X = BAD\n".into(), "1:1"),
+        ("var x = 1\nx := BAD\n".into(), "2:1"),
+        (function("    return BAD\n"), "2:5"),
+        (function("    let x = BAD\n    return x\n"), "2:5"),
+        (function("    if BAD:\n        return 1\n    return 2\n"), "2:5"),
+        (function("    if s == 'a':\n        return BAD\n    return 2\n"), "3:9"),
+        (function("    if s == 'a':\n        return 1\n    elif BAD:\n        return 2\n    return 3\n"), "2:5"),
+        (function("    if s == 'a':\n        return 1\n    elif s == 'b':\n        return BAD\n    return 3\n"), "5:9"),
+        (function("    if s == 'a':\n        return 1\n    else:\n        return BAD\n"), "5:9"),
+        (function("    while BAD:\n        return 1\n    return 2\n"), "2:5"),
+        (function("    while true:\n        return BAD\n    return 2\n"), "3:9"),
+        (function("    for x in [BAD]:\n        return x\n    return 2\n"), "2:5"),
+        (function("    for x in [s]:\n        return BAD\n    return 2\n"), "3:9"),
+        ("fn f(s: str):\n    emit Out(v: BAD)\nstream S = T\n    .process(f(s))\n".into(), "2:5"),
+        ("stream S = T\n    .where(BAD)\n    .emit(v: 1)\n".into(), "2:5"),
+        ("stream S = T\n    .select(v: BAD)\n    .emit(v: v)\n".into(), "2:5"),
+        ("stream S = T\n    .emit(v: 1)\n    .print(BAD)\n".into(), "3:5"),
+        ("stream S = T where BAD\n    .emit(v: 1)\n".into(), "1:1"),
+        ("stream S = A as a\n    -> T where BAD as t\n    .within(1m)\n    .emit(v: 1)\n".into(), "2:5"),
+        ("stream S = T\n    .window(1m)\n    .aggregate(n: count(), m: max(to_int(BAD)))\n    .emit(n: n)\n".into(), "3:5"),
+        ("pattern P = A as a -> T where BAD as t within 1m\n".into(), "1:1"),
+        ("stream S = T\n    .where({k: [1, BAD]} == {})\n    .emit(v: 1)\n".into(), "2:5"),
+    ] {
+        let src: String = src;
+        for call in ["regex_match(s, '(?=a)')", "s.regex_match('(?=a)')", "lower(s).regex_match('(?=a)')"] {
+            let src = src.replace("BAD", call);
+            let found = bad_patterns(&src);
+            assert_eq!(found.len(), 1, "{src}\n{found:?}");
+            assert_eq!(found[0].0, place, "{src}");
+            assert_eq!(
+                found[0].1,
+                "regex_match pattern does not compile: look-around, including look-ahead and \
+                 look-behind, is not supported"
+            );
+        }
+    }
+}
+
+#[test]
+fn e052_is_said_of_each_call_and_of_literals_alone() {
+    // Two calls of one bad pattern, then a good one; a field, a text the
+    // program builds and the texts of a list may hold anything.
+    let src = "stream S = T\n    .where(regex_match(s, '(a') or s.regex_match('(a)'))\n    \
+               .where(s.regex_match('(a'))\n    .where(regex_match(s, p) or regex_match(s, '(' + p))\n    \
+               .where(['(a', '['].filter(p => regex_match(s, p)).len() == 0)\n    .emit(v: '(')\n";
+    let places: Vec<_> = bad_patterns(src)
+        .into_iter()
+        .map(|(place, _)| place)
+        .collect();
+    assert_eq!(places, ["2:5", "3:5"]);
+
+    // Several calls in one expression: one mistake for each pattern.
+    for (second, said) in [("[a", 2), ("(a", 1)] {
+        let calls =
+            format!("regex_match(s, '(a') or s.regex_match('{second}') or regex_match(s, '(a')");
+        let src = format!("stream S = T\n    .where({calls})\n    .emit(v: 1)\n");
+        assert_eq!(bad_patterns(&src).len(), said, "{second}");
+    }
+
+    // A constant is its literal.
+    let src = "const P = '(a'\n\nstream S = T\n    .where(regex_match(s, P))\n    .emit(v: 1)\n";
+    assert_eq!(bad_patterns(src)[0].0, "4:5");
+
+    // A declaration in a body is refused, and does not run.
+    let src = "fn f(s: str) -> bool:\n    fn g(t: str) -> bool:\n        return regex_match(t, '(a')\n    \
+               return true\n\nstream S = T\n    .where(f(s))\n    .emit(v: 1)\n";
+    assert_eq!(bad_patterns(src), []);
+}
+
+/// It comes where the program has it, among the errors of the other checks.
+#[test]
+fn e052_is_said_in_the_order_of_the_program() {
+    let src = "stream A = T\n    .where(nope(k))\n    .where(regex_match(s, '(?=a)'))\n    .emit(k: k)\n\n\
+               stream B = T\n    .where(regex_match(s, '(a'))\n    .where(nope(k))\n    .emit(k: k)\n";
+    let found = validate_vpl(src);
+    let codes: Vec<_> = found.iter().filter_map(|(_, code, _)| *code).collect();
+    assert_eq!(codes, ["E050", "E052", "E052", "E050"], "{found:?}");
+}
+
+/// Any text of a program may be the pattern of a call that takes it from a
+/// value; without such a call, none is.
+#[test]
+fn the_texts_of_a_program_are_read_for_a_call_that_takes_its_pattern_from_a_value() {
+    use varpulis_core::regexes::Literals;
+
+    let texts = |first: &str, second: &str| {
+        let src = format!(
+            "stream S = T\n    .where(regex_match(s, {first}))\n    \
+             .where(s.regex_match({second}))\n    .emit(v: 'c')\n"
+        );
+        let program = parse(&src).unwrap();
+        let texts = Literals::of(&program).texts;
+        texts
+            .iter()
+            .map(|text| text.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(texts("p", "q"), ["c"]);
+    assert_eq!(texts("'a'", "q"), ["a", "c"]);
+    assert_eq!(texts("'a'", "'b'"), [""; 0]);
+}
+
+#[test]
+fn e052_a_pattern_past_a_limit_is_refused_with_the_limit() {
+    let why = |pattern: &str| {
+        let src =
+            format!("stream S = T\n    .where(regex_match(s, '{pattern}'))\n    .emit(v: 1)\n");
+        let found = bad_patterns(&src);
+        found
+            .first()
+            .map(|(_, message)| message.clone())
+            .unwrap_or_default()
+    };
+    let nested = |levels| format!("{}a{}", "(".repeat(levels), ")".repeat(levels));
+    for pattern in ["a".repeat(300_000), nested(240), r"\w{100}".into()] {
+        assert_eq!(why(&pattern), "", "{} bytes", pattern.len());
+    }
+    for (pattern, limit) in [
+        (
+            "a".repeat(500_000),
+            "its compiled form takes more than 10485760 bytes",
+        ),
+        (
+            nested(260),
+            "exceed the maximum number of nested parentheses/brackets (250)",
+        ),
+        (
+            r"\w{1000}".into(),
+            "its compiled form takes more than 10485760 bytes",
+        ),
+        (
+            "(?:(?:(?:a{1000}){1000}){1000})".into(),
+            "its compiled form takes more than 10485760 bytes",
+        ),
+    ] {
+        assert_eq!(
+            why(&pattern),
+            format!("regex_match pattern does not compile: {limit}")
+        );
+    }
+}
+
+#[test]
+fn e052_leaves_a_call_of_the_programs_own_function_alone() {
+    let own = "fn regex_match(a: str, b: str) -> bool:\n    return a == b\n\n";
+    let by_name = "stream S = T\n    .where(regex_match(s, '('))\n    .emit(v: 1)\n";
+    let as_a_method = "stream S = T\n    .where(s.regex_match('('))\n    .emit(v: 1)\n";
+    assert_eq!(bad_patterns(&format!("{own}{by_name}")), []);
+    assert_eq!(bad_patterns(by_name).len(), 1);
+    assert_eq!(bad_patterns(&format!("{own}{as_a_method}")).len(), 1);
+}
+
 #[test]
 fn a_backticked_field_name_is_a_field_like_any_other() {
     let src = "stream WebShell = Proxy\n    .where(`cs-method` == 'POST' and contains(lower(`cs-uri-query`), 'cmd='))\n    .emit(query: `cs-uri-query`)\n\nstream Seq = Login as l\n    -> Proxy where `c-ip` == l.ip as p\n    .within(1m)\n    .emit(q: p.`cs-uri-query`)\n";

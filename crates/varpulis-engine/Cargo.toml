@@ -27,6 +27,8 @@ thiserror = { workspace = true }
 rmp-serde = "1.3"
 # Reads the steps of examples/host.rs.
 serde = { workspace = true }
+# What `regex_match` answers, for the tests to compare.
+regex = { workspace = true }
 
 [[example]]
 name = "host"

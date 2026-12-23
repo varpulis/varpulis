@@ -69,6 +69,8 @@ pub mod partition_key;
 #[doc(hidden)]
 pub mod parts;
 pub mod plan;
+#[doc(hidden)]
+pub mod regexes;
 pub mod span;
 pub mod time_range;
 pub mod types;

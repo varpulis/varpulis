@@ -55,11 +55,11 @@ impl<K> Default for IntervalTree<K> {
 }
 
 impl<K: Ord> IntervalTree<K> {
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }

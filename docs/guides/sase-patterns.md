@@ -909,9 +909,12 @@ a login stamped 10:25 has been read by then.
   maximum of its own, and the runs whose deadline that time has passed are at
   most as many over all the keys: past that, the earlier half of them goes.
 
-A run takes its events in the order they are read ([Sequence](#sequence)). So
-where one source lags behind another, five forms can still find other matches
-than the same events in time order:
+A run takes its events in the order they are read ([Sequence](#sequence)): a
+step read before the run that needs it is not matched. So where the log of an
+earlier step lags behind that of a later one, as in `A -> B` where the As lag
+behind the Bs, the pairs whose B is read first are missed, and nothing counts
+them. Besides that, where one source lags behind another, five forms can find
+other matches than the same events in time order:
 
 - An absence is judged as the events come. In `A -> NOT B -> C`, where the Cs
   lag behind the Bs, a B stamped after a C cancels the run when it is read before

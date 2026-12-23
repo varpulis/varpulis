@@ -1163,7 +1163,7 @@ fn leave_closure(
 /// `.subsets()`, or a deferred predicate, to enumerate at completion.
 fn take_in_closure(ctx: &Step<'_>, run: &mut Run, closure: &State) -> bool {
     run.kleene_capture
-        .get_or_insert_with(|| KleeneCapture::entering(closure, ctx.mode))
+        .get_or_insert_with(|| Box::new(KleeneCapture::entering(closure, ctx.mode)))
         .take(ctx.event, closure.alias.as_deref(), ctx.limits.max_events)
 }
 
@@ -1472,7 +1472,7 @@ pub(crate) fn waits_at(nfa: &Nfa, run: &Run, event_type: &str, wait: &mut impl F
     }
     let state = &nfa.states[run.current_state];
     match state.state_type {
-        StateType::And => options_waiting(state, run.and_state.as_ref(), event_type, wait),
+        StateType::And => options_waiting(state, run.and_state.as_deref(), event_type, wait),
         StateType::Negation => {
             if let Some(info) = state
                 .negation_info
@@ -2018,7 +2018,7 @@ pub(crate) fn offer_to_and(
     let mut and_state = run
         .and_state
         .take()
-        .unwrap_or_else(|| AndState::after(run.latest_event_time));
+        .unwrap_or_else(|| Box::new(AndState::after(run.latest_event_time)));
 
     let mut taken = false;
     let mut waits = false;

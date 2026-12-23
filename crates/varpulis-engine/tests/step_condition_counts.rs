@@ -307,6 +307,51 @@ fn a_restore_without_an_index_gives_what_a_program_that_never_stopped_gives() {
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
+/// The A read at 09:01:02 is past the runs opened in the first two seconds,
+/// and the Bs before it come after it: they find those runs, whose end they
+/// are not past, and the runs in time opened before them. Restored, under
+/// budgets that cut, a program visits them in the same order: it gives the
+/// same matches and counts, whether the index files the runs or not.
+#[test]
+fn a_restore_with_runs_past_their_end_gives_what_a_program_that_never_stopped_gives() {
+    let mut differences = Vec::new();
+    for partition in PARTITIONS {
+        let vpl = above_one_and_a_half(partition);
+        for opened in [
+            vec![0, 1, 20, 21],
+            vec![0, 1, 20, 21, 22, 23, 24, 25, 26, 27],
+            // With those past their end they are eight, without them three.
+            vec![0, 0, 1, 1, 1, 20, 21],
+        ] {
+            for steps in 1..=30 {
+                let mut program = compile(&vpl);
+                feed(&mut program, "B", &at(0, r#""price": 1.0, "#));
+                for &secs in &opened {
+                    // Every other run is out of reach of the Bs.
+                    let limit = if secs % 2 == 0 { 100.0 } else { 9_000.0 };
+                    let fields = format!(r#""limit": {limit:?}, "id": {secs}, "#);
+                    feed(&mut program, "A", &at(secs, &fields));
+                }
+                feed(&mut program, "A", &at(62, r#""limit": 100.0, "id": 62, "#));
+                let b = |secs| ("B", at(secs, r#""price": 1000.0, "#));
+                if let Some(difference) = first_difference(
+                    program,
+                    &vpl,
+                    EvalBudget::new(steps, 1 << 20),
+                    &[b(50), b(51)],
+                    b(52),
+                ) {
+                    differences.push(format!(
+                        "{partition:?}, {} runs, {steps} steps: {difference}",
+                        opened.len()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
 /// `A -> (B -> C or X -> Y) -> D where price > a.limit * 1.5`, within a
 /// minute, with `partition` before its `.emit()`.
 fn after_an_or(partition: &str) -> String {

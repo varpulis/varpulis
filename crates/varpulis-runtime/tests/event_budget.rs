@@ -1,11 +1,13 @@
 //! An input event's budget (ADR-009): each event of a batch has its own, in
 //! a run through a batch-safe stream too. The copies of events the engine
 //! outputs come off the input event's bytes, and so does the copy a side
-//! output takes of a late event.
+//! output takes of a late event. What time or the end of the input closes
+//! takes the program's patterns compiled, as an event does.
 
 mod common;
 
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use common::Engine;
 use varpulis_core::Value;
@@ -170,5 +172,34 @@ fn the_copy_a_side_output_takes_of_a_late_event_comes_off_its_bytes() {
         let side = output(&out, "Late", "s");
         assert_eq!(side, vec![Value::str("x".repeat(4000)); sent], "{bytes}");
         assert_eq!(engine.loss_counters().calls_cut, 1 - sent as u64, "{bytes}");
+    }
+}
+
+/// Compiling `\w{8}` takes more than an evaluation has: a pattern from a list
+/// that the program writes answers, and the same one built is cut.
+#[test]
+fn a_close_has_the_patterns_of_the_program_compiled() {
+    let closes: [fn(&mut varpulis_runtime::Engine); 3] = [
+        |engine| engine.flush_watermark_sync().unwrap(),
+        |engine| engine.flush_end_of_input_sync().unwrap(),
+        |engine| engine.tick_sync_at(Instant::now()).unwrap(),
+    ];
+    for (i, close) in closes.into_iter().enumerate() {
+        for (pattern, given) in [(r"['b', '\w{8}'][1]", 1), (r"'\w' + '{8}'", 0)] {
+            let source = format!(
+                "stream S = T\n    .window(1ms)\n    .aggregate(s: first(s))\n    \
+                 .where(regex_match(s, {pattern}))\n    .emit(s: s)\n"
+            );
+            let mut engine = varpulis_runtime::Engine::new_sync();
+            engine.load(&parse(&source).expect("parse")).expect("load");
+            engine.set_idle_grace(Some(Duration::ZERO));
+            let one = vec![Event::new("T").with_field("s", "abcdefgh")];
+            assert!(engine.process_batch_sync_collect(one).unwrap().is_empty());
+            std::thread::sleep(Duration::from_millis(5));
+            close(&mut engine);
+            let sent = engine.take_collected_outputs().len();
+            let cut = engine.loss_counters().calls_cut;
+            assert_eq!((sent, cut), (given, 1 - given as u64), "{i}: {pattern}");
+        }
     }
 }

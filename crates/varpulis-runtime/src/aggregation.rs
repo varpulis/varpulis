@@ -478,7 +478,8 @@ pub enum AggBinOp {
 ///
 /// An [`ExprAggregate`] whose operation has none gives it, as
 /// `count() / count_distinct(k)` over no `k`, and so does one with a side
-/// that is not finite, as `1.0 / sum(x)` with a sum past the floats. The
+/// that is not finite, as `1.0 / sum(x)` with a sum past the floats, and a
+/// [`ProjectedAggregate`] the input event's budget ran out in. The
 /// [`Aggregator`] leaves an aggregate whose value is NaN out of its result,
 /// and counts it in `values_left_out`, as an `.emit()` leaves out a field
 /// without a value. NaN is no value anywhere: an operation on it is NaN.
@@ -506,7 +507,9 @@ const PROJECTION_FIELD: &str = "__vpl_projection";
 /// a division by zero, an integer past 64 bits) contribute no value, as an
 /// event without a real field does, and each counts in the
 /// `values_left_out` loss counter: `max(x ** 2)` over 3, 5000000000 and 4
-/// is 16, and says that one value was left out.
+/// is 16, and says that one value was left out. When the budget of the
+/// input event runs out before the last event, the aggregate has no value:
+/// it is never that of the events before.
 pub struct ProjectedAggregate {
     inner: Box<dyn AggregateFunc>,
     expr: varpulis_core::ast::Expr,
@@ -515,7 +518,7 @@ pub struct ProjectedAggregate {
     /// (H38).
     functions: std::sync::Arc<rustc_hash::FxHashMap<String, crate::engine::UserFunction>>,
     /// What the stream evaluates its expressions in.
-    context: crate::sequence::SequenceContext,
+    context: crate::sequence::SequenceContext<'static>,
 }
 
 impl std::fmt::Debug for ProjectedAggregate {
@@ -550,41 +553,45 @@ impl ProjectedAggregate {
 
     /// Evaluated in the `context` of its stream.
     #[must_use]
-    pub(crate) fn within(mut self, context: &crate::sequence::SequenceContext) -> Self {
+    pub(crate) fn within(mut self, context: &crate::sequence::SequenceContext<'static>) -> Self {
         self.context = context.clone();
         self
     }
 
     /// The value of `expr` on each event that has one. An event where it
-    /// has none counts in `values_left_out`, and one where a call in it was
-    /// cut short in `calls_cut`: the evaluation counts that cut, once for
-    /// the event, and the event is not counted again here.
-    fn project(&self, events: &[&Event]) -> Vec<Event> {
+    /// has none counts in `values_left_out`, and one where the evaluation
+    /// was cut in `calls_cut`: the evaluation counts that cut, once for the
+    /// event, and the event is not counted again here. `None` when an
+    /// evaluation is cut for the input event's budget, at the first one: the
+    /// events after it would find no more of it.
+    fn project(&self, events: &[&Event]) -> Option<Vec<Event>> {
         use crate::engine::evaluator;
-        events
-            .iter()
-            .filter_map(|e| {
-                let cuts = evaluator::calls_cut();
-                let value = evaluator::eval_expr_with_functions(
-                    &self.expr,
-                    e,
-                    &self.context,
-                    &self.functions,
-                    &EMPTY_BINDINGS,
-                );
-                if evaluator::calls_cut() != cuts {
+        let mut values = Vec::with_capacity(events.len());
+        for e in events {
+            let (cuts, ran_out) = (evaluator::calls_cut(), evaluator::ran_out());
+            let value = evaluator::eval_expr_with_functions(
+                &self.expr,
+                e,
+                &self.context,
+                &self.functions,
+                &EMPTY_BINDINGS,
+            );
+            if evaluator::calls_cut() != cuts {
+                if evaluator::ran_out() != ran_out {
                     return None;
                 }
-                let Some(value) = value else {
-                    evaluator::count_left_out(1);
-                    return None;
-                };
-                let mut projected =
-                    Event::with_capacity_at(std::sync::Arc::clone(&e.event_type), 1, e.timestamp);
-                projected.data.insert(PROJECTION_FIELD.into(), value);
-                Some(projected)
-            })
-            .collect()
+                continue;
+            }
+            let Some(value) = value else {
+                evaluator::count_left_out(1);
+                continue;
+            };
+            let mut projected =
+                Event::with_capacity_at(std::sync::Arc::clone(&e.event_type), 1, e.timestamp);
+            projected.data.insert(PROJECTION_FIELD.into(), value);
+            values.push(projected);
+        }
+        Some(values)
     }
 }
 
@@ -602,9 +609,10 @@ impl AggregateFunc for ProjectedAggregate {
     }
 
     fn apply_refs(&self, events: &[&Event], _field: Option<&str>) -> Value {
-        let projected = self.project(events);
-        self.inner
-            .apply_refs(&refs(&projected), Some(PROJECTION_FIELD))
+        self.project(events).map_or(NO_VALUE, |projected| {
+            self.inner
+                .apply_refs(&refs(&projected), Some(PROJECTION_FIELD))
+        })
     }
 
     fn apply_shared(&self, events: &[SharedEvent], _field: Option<&str>) -> Value {
@@ -947,6 +955,13 @@ impl Aggregator {
             );
         }
         result
+    }
+
+    /// The result over events some of which are missing for want of budget:
+    /// each aggregate is left out of it, and counted in `values_left_out`.
+    pub(crate) fn without_value(&self) -> AggResult {
+        crate::engine::evaluator::count_left_out(self.aggregations.len() as u64);
+        IndexMap::new()
     }
 }
 
