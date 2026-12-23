@@ -1578,7 +1578,9 @@ fn past_anchor_states(src: &str) -> Vec<bool> {
         .collect()
 }
 
-/// The runs the program's pattern holds past its anchor step.
+/// The runs the program's pattern holds past its anchor step and inside
+/// their `within`: one whose deadline the latest time read has passed waits
+/// only for events stamped before that time.
 fn past_anchor_held(engine: &Engine, states: &[bool]) -> usize {
     engine
         .create_checkpoint()
@@ -1589,6 +1591,10 @@ fn past_anchor_held(engine: &Engine, states: &[bool]) -> usize {
                 .iter()
                 .chain(s.partitioned_runs.values().flatten())
                 .filter(|r| states.get(r.current_state).copied().unwrap_or(false))
+                .filter(|r| {
+                    let deadline = r.event_time_deadline_ms.zip(s.max_timestamp_ms);
+                    deadline.is_none_or(|(deadline, latest)| deadline >= latest)
+                })
                 .count()
         })
         .sum()
@@ -1612,7 +1618,8 @@ fn past_anchor_held(engine: &Engine, states: &[bool]) -> usize {
 /// key's path, gaps that `within` reaches and events stamped before others
 /// (with `within`, by no more than the watermark's lag), fed one event at
 /// a time or in one batch. One event at a time, the runs past their anchor
-/// step are those of the model, fewer once the clock has ended some.
+/// step and inside their `within` are those of the model, fewer once the
+/// clock has ended some.
 /// `VARPULIS_TREND_MODEL_INPUTS` sets the number of inputs.
 #[test]
 fn the_engine_gives_what_the_rule_gives() {

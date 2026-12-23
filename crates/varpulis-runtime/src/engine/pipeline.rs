@@ -14,10 +14,12 @@ use varpulis_core::event::TYPE_KEY;
 use varpulis_core::parts::Part;
 use varpulis_core::{event_time, Value};
 
+use super::dispatch::StepTimes;
 use super::output::OutgoingEvents;
 use super::types::*;
 use super::{evaluator, PROGRAM_LOG_TARGET};
 use crate::event::{Event, SharedEvent};
+use crate::sase::StepClocks;
 use crate::sequence::SequenceContext;
 
 /// PERF: Static empty variables map for read-only operations (avoids allocation per call)
@@ -234,17 +236,17 @@ pub(super) fn sequence_match_event(
     own("stream", Value::str(stream_name.as_ref()))?;
 
     // The duration is that of the events, not of the wall clock: none when
-    // either end has no usable time.
-    let duration_ms = match (stack.first(), stack.last()) {
-        (Some(first), Some(last)) => {
-            (!first.event.time_unreadable() && !last.event.time_unreadable()).then(|| {
-                (last.event.timestamp - first.event.timestamp)
-                    .num_milliseconds()
-                    .max(0)
-            })
-        }
-        _ => Some(0),
-    };
+    // either end, the first event the run took or the last, has no usable
+    // time. It goes from the earliest event with one to the latest: those of
+    // an `and` come in any order.
+    let readable = |entry: &&crate::sase::StackEntry| !entry.event.time_unreadable();
+    let ends = [stack.first(), stack.last()];
+    let duration_ms = ends.iter().flatten().all(readable).then(|| {
+        let times = stack.iter().filter(readable);
+        let times = times.map(|entry| entry.event.timestamp);
+        let span = times.clone().max().zip(times.min());
+        span.map_or(0, |(last, first)| (last - first).num_milliseconds())
+    });
     if let Some(ms) = duration_ms {
         own("match_duration_ms", Value::Int(ms))?;
     }
@@ -342,6 +344,7 @@ fn execute_op_sync(
     functions: &FxHashMap<String, UserFunction>,
     filters_without_value: &mut u64,
     filled_at: &mut Option<chrono::DateTime<chrono::Utc>>,
+    times: Option<&StepTimes<'_>>,
 ) -> Result<(), super::error::EngineError> {
     match op {
         RuntimeOp::WhereClosure(predicate) => {
@@ -671,11 +674,13 @@ fn execute_op_sync(
             let mut sequence_results = Vec::with_capacity(8);
 
             if let Some(ref mut sase) = sase_engine {
+                let clock_of = |step| times?.of(stream_name, step);
+                let clocks = StepClocks::new(&clock_of);
                 for event in current_events.iter() {
                     // However many runs the event is offered to, a cut
                     // counts it once, as a condition without a value does.
                     let cuts = evaluator::calls_cut();
-                    let matches = sase.process_shared(Arc::clone(event));
+                    let matches = sase.process_shared_by(Arc::clone(event), &clocks);
                     evaluator::count_cuts_as(cuts, 1);
                     // Stamped with the event that completed them. One past
                     // the bytes left is not given, and counts in `calls_cut`.
@@ -959,13 +964,17 @@ fn execute_op_sync(
 /// without the copy that gives them the stream's name, unless they go out
 /// ([`StreamDefinition::gives`]), where they carry its name. The events a
 /// `.process()` made keep the types their `emit` names.
-pub fn execute_pipeline_sync(
+///
+/// `times`: the clocks the steps of the stream's pattern go by; `None` past
+/// the pattern.
+pub(super) fn execute_pipeline_sync(
     stream: &mut StreamDefinition,
     initial_events: Vec<SharedEvent>,
     start_idx: usize,
     skip_flags: SkipFlags,
     functions: &FxHashMap<String, UserFunction>,
     unread: bool,
+    times: Option<&StepTimes<'_>>,
 ) -> Result<StreamProcessResult, super::error::EngineError> {
     let mut current_events = initial_events;
     let mut given = OutgoingEvents::new();
@@ -993,6 +1002,7 @@ pub fn execute_pipeline_sync(
                     skip_flags,
                     functions,
                     unread,
+                    times,
                 )?);
             }
             return Ok(all);
@@ -1024,6 +1034,7 @@ pub fn execute_pipeline_sync(
             functions,
             &mut stream.filters_without_value,
             &mut filled_at,
+            times,
         )?;
         stream.calls_cut += evaluator::calls_cut() - cuts;
         stream.values_left_out += evaluator::values_left_out() - left_out;

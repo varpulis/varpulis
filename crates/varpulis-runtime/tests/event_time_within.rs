@@ -228,10 +228,10 @@ fn watermark_out_of_order_reaches_the_sase_engine() {
     // were culled the instant the newest event's timestamp passed their
     // deadline — with no tolerance for out-of-order arrival.
     //
-    // Here the second Login drags the max timestamp to 10:02:30, past the
-    // first Login's 10:01:00 deadline. Without the 2m tolerance the u1 run is
-    // culled and the out-of-order Purchase (10:00:30, comfortably inside the
-    // 1-minute window) finds nothing left to complete.
+    // Here u2's Purchase takes the clock of the purchases, which the run
+    // waits for, to 10:02:30, past the Login's 10:01:00 deadline. Without the
+    // 2m tolerance the u1 run is over and the out-of-order Purchase (10:00:30,
+    // comfortably inside the 1-minute window) finds nothing left to complete.
     let vpl = r"
         stream OutOfOrderPurchase = Login as l
             -> Purchase where user == l.user as p
@@ -244,7 +244,7 @@ fn watermark_out_of_order_reaches_the_sase_engine() {
         vpl,
         vec![
             login("u1", at(10, 0, 0)),
-            login("u2", at(10, 2, 30)),
+            purchase("u2", at(10, 2, 30)),
             purchase("u1", at(10, 0, 30)),
         ],
     );
@@ -260,8 +260,9 @@ fn watermark_out_of_order_reaches_the_sase_engine() {
 #[test]
 fn without_watermark_the_bound_has_no_out_of_order_tolerance() {
     // The counterpart, and the guard against over-correction: with no
-    // `.watermark()` declared, the watermark is the newest timestamp seen and
-    // the u1 run is legitimately gone by the time its Purchase shows up.
+    // `.watermark()` declared, the clock of the purchases is the newest
+    // Purchase seen, and the u1 run is legitimately gone by the time its own
+    // shows up. A Login is no Purchase: one stamped as late ends nothing.
     let vpl = r"
         stream StrictPurchase = Login as l
             -> Purchase where user == l.user as p
@@ -273,7 +274,7 @@ fn without_watermark_the_bound_has_no_out_of_order_tolerance() {
         vpl,
         vec![
             login("u1", at(10, 0, 0)),
-            login("u2", at(10, 2, 30)),
+            purchase("u2", at(10, 2, 30)),
             purchase("u1", at(10, 0, 30)),
         ],
     );
@@ -282,6 +283,20 @@ fn without_watermark_the_bound_has_no_out_of_order_tolerance() {
         alerts.len(),
         0,
         "with zero tolerance the watermark has already passed the deadline, got {alerts:?}"
+    );
+
+    let alerts = run_vpl(
+        vpl,
+        vec![
+            login("u1", at(10, 0, 0)),
+            login("u2", at(10, 2, 30)),
+            purchase("u1", at(10, 0, 30)),
+        ],
+    );
+    assert_eq!(
+        alerts.len(),
+        1,
+        "the clock of the logins ends no run that waits for a Purchase, got {alerts:?}"
     );
 }
 

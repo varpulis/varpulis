@@ -150,6 +150,7 @@ fn clocks(program: &Program) -> Value {
         "engine": pick(&snapshot, &[
             "latest_event_time",
             "latest_event_time_by_type",
+            "made_type_clocks",
             "source_clocks",
             "watermark_state",
         ]),

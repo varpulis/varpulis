@@ -216,7 +216,8 @@ pub enum EmissionMode {
 pub struct MatchResult {
     /// All captured events by alias (Arc for zero-copy access)
     pub captured: FxHashMap<String, SharedEvent>,
-    /// The event stack (ordered sequence of matches)
+    /// The events the run took, in the order it took them: in time order, but
+    /// for those of an `and`, which come in any order.
     pub stack: Vec<StackEntry>,
     /// Match duration
     pub duration: Duration,
@@ -270,7 +271,9 @@ pub enum TimeSemantics {
 /// Engine statistics snapshot.
 #[derive(Debug, Clone)]
 pub struct SaseStats {
-    /// Number of currently active partial-match runs.
+    /// Number of partial-match runs held. Where a host keeps the runs that
+    /// wait for a step (`SaseEngine::follow_step_clocks`), a few of them can be
+    /// over: `SaseEngine::open_run_count` leaves those out.
     pub active_runs: usize,
     /// Number of partition buckets in use.
     pub partitions: usize,

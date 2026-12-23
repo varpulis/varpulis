@@ -2015,6 +2015,40 @@ the snapshot. This holds for the snapshots this version writes.
   each type calls `follow_host_clock`, then says what its clock has passed
   (`complete_through`).
 
+### Changed (breaking): a run waits for the types it needs
+
+- A run that waits for a step ends once no event it still needs can come
+  inside its `within`: once the clock of a type it waits for has passed its
+  deadline. That clock is the one an absence waits for: the slowest of the
+  input types feeding the step, through any chain of streams, less what the
+  streams on the way hold back. The latest time read of another type alone
+  does not end the run. It holds for each run at a step: in a plain sequence,
+  an `and`, an `or`, a closure or a trend that a step follows, and before an
+  absence.
+- So the events of a source that lags behind those of the earlier steps find
+  the runs that wait for them, and a rule over several sources can give
+  matches it did not give. An event stamped past a run's deadline never joins
+  it. A run still takes its events in the order they are read: "Timeout
+  Handling", in the guide to sequences, lists the forms where a lag can change
+  what it finds. A `.watermark()` is what covers events out of order inside one
+  type.
+- A pattern whose next step is rare keeps its runs longer, up to its maximum
+  (10,000 for each key). There, the runs that wait past the latest time read
+  make room for the new ones, half of them at a time, the earliest deadlines
+  first, so no start is refused for them. With `partition by`, a pattern
+  keeps at most as many of those in all. A restored snapshot keeps them.
+- A step fed through a count or session window whose events go on goes by the
+  latest time among the events that reach it: nothing bounds how far behind
+  their sources those are dated. A snapshot keeps that time
+  (`made_type_clocks`); one without it restores, and the type has no clock
+  until its next event.
+- `match_duration_ms`, and `match_rate` with it, run from the earliest event of
+  the match to the latest, in whatever order an `and` took them. An event with
+  no usable time between the first and the last does not count in them.
+- `SaseEngine` alone (`varpulis-sase`) goes by its own clock here too. A host
+  that knows the clock of each type calls `follow_step_clocks`, then gives
+  them with each event (`process_shared_by`).
+
 ### Fixed: a snapshot of v0.11.0 restores the runs of its patterns
 
 - A MessagePack snapshot (`binary-codec`) that v0.11.0 wrote restores with

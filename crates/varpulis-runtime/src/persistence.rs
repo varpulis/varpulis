@@ -1016,6 +1016,13 @@ pub struct EngineCheckpoint {
     /// placed.
     #[serde(default)]
     pub latest_event_time_by_type: HashMap<String, i64>,
+    /// The clock of each type that a step of a sequence takes and that a
+    /// count window or a session window makes: the latest time of an event
+    /// of it (nanoseconds since the epoch). A type without one, as in a
+    /// snapshot written before it was kept, has no clock until its next
+    /// event, and ends no run until then.
+    #[serde(default)]
+    pub made_type_clocks: HashMap<String, i64>,
 }
 
 /// Where a program's `timer()` sources stand: the clock they were last
@@ -1102,6 +1109,7 @@ impl EngineCheckpoint {
             timers: _,
             latest_event_time: _,
             latest_event_time_by_type: _,
+            made_type_clocks: _,
         } = self;
         window_states.values().try_for_each(window_within)?;
         for pattern in sase_states.values() {

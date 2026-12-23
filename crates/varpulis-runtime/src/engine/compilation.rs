@@ -182,9 +182,11 @@ impl Engine {
                 around,
             )?;
         // The engine knows what feeds each type the pattern reads: it gives
-        // it its clock (`dispatch::PatternClock`).
+        // it its clock (`dispatch::PatternClock`), and those of its steps
+        // (`dispatch::StepTimes`).
         if let Some(sase) = &mut sase_engine {
             sase.follow_host_clock();
+            sase.follow_step_clocks();
         }
 
         // Mapping from event_type to source name (for join streams)

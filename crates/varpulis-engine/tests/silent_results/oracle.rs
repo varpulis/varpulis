@@ -990,6 +990,9 @@ struct AbsenceRun {
 /// "The event that takes the step after the absence closes the gap and is
 /// not inside it, even when it fits the forbidden filter too." A B whose
 /// "stamp is past the run's deadline" is one "the run does not see".
+/// sase-patterns.md, "Timeout Handling": such a run "ends, and emits
+/// nothing, once ... the clock of a type it waits for has passed its
+/// deadline".
 fn absence(
     first: &Step,
     not: &Step,
@@ -1043,17 +1046,15 @@ fn absence(
         }
         let clock = clocks.entry(ev.ty.clone()).or_insert(ev.ts);
         *clock = (*clock).max(ev.ts);
-        let latest = clocks.values().copied().max().unwrap_or(ev.ts);
         // A trailing absence waits for B's clock, B not read yet included;
-        // between two steps, the latest time read drops a run past its
-        // deadline.
-        let held = match (then, clocks.get(&not.ty)) {
-            (None, held) => held.copied(),
-            (Some(_), held) => Some(held.copied().unwrap_or(latest)),
-        };
+        // with a step after the absence, a run waits for that step's, C's.
+        let waited_for = then.unwrap_or(not);
         let mut kept = Vec::new();
         for run in std::mem::take(&mut runs) {
-            if held.is_some_and(|held| held > run.deadline) {
+            if clocks
+                .get(&waited_for.ty)
+                .is_some_and(|clock| *clock > run.deadline)
+            {
                 if then.is_none() {
                     out.push(emit_fields(emit, None, &run.bound)?);
                 }
