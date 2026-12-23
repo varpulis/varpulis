@@ -3344,6 +3344,17 @@ and of `Emit::to_payload` and `Emit::to_json`.
   checkpoint does not keep: the negated steps' constraints and the order of
   the deadlines.
 
+### Changed: the deadlines of a pattern with no `partition_by`, and the end of the input
+
+- A pattern with no `partition_by` keeps the deadlines of its open runs in
+  order, as one with `partition_by` does: with thousands of absences open,
+  the next one due is at hand, and time reads the runs only once it has
+  passed one.
+- At the end of a bounded input, what a stream makes of a result keeps a
+  link to the way that result came by. The memory grows with the number of
+  results, however long the chain of streams they go down: 250,000 results
+  through 200 streams below a window take 200 MiB.
+
 ### Fixed — a cancellation that did not cancel
 
 - `.not(C)` on a stream that reads a named pattern (`stream X = AThenB.not(C)`)
