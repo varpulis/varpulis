@@ -11,7 +11,8 @@
 //! for a new run, half of them at a time, the earliest deadlines first.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -986,18 +987,9 @@ fn a_run_past_its_end_stays_where_it_was_for_a_while() {
     }
 }
 
-/// Reads `field > alias.field`, and writes down each reading: the event, and
-/// the one the run holds. What an event's budget is spent on, in order.
+/// Reads `field > alias.field`, and counts the readings.
 #[derive(Default)]
-struct Readings {
-    done: Mutex<Vec<(Value, Value)>>,
-}
-
-impl Readings {
-    fn take(&self) -> Vec<(Value, Value)> {
-        std::mem::take(&mut self.done.lock().unwrap())
-    }
-}
+struct Readings(AtomicUsize);
 
 impl ExprEvaluator for Readings {
     fn eval(
@@ -1015,10 +1007,8 @@ impl ExprEvaluator for Readings {
         let Expr::Ident(alias) = &**alias else {
             panic!("{expr:?}");
         };
-        let held = &captured[alias];
-        let id = |event: &Event| event.get("id").cloned().unwrap();
-        self.done.lock().unwrap().push((id(event), id(held)));
-        match (event.get(field)?, held.get(field)?) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        match (event.get(field)?, captured[alias].get(field)?) {
             (Value::Int(a), Value::Int(b)) => Some(Value::Bool(a > b)),
             _ => None,
         }
@@ -1097,9 +1087,9 @@ fn releases(engine: &SaseEngine) -> bool {
 }
 
 /// Whether its pattern has kept a run past its end or left it where it was,
-/// an event does the same to it: the same matches in the same order, the
-/// same counts, and the same readings in the same order. One engine leaves
-/// the runs where they are for a while, the other keeps them at once.
+/// an event does the same to it: the same matches in the same order, and the
+/// same counts. One engine leaves the runs where they are for a while, the
+/// other keeps them at once.
 #[test]
 fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
     fn conditions(name: &'static str, build: fn() -> SaseEngine) -> Case {
@@ -1169,7 +1159,7 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
                 engine.set_evaluator(readings.clone());
                 (Host::new(engine, true), readings)
             };
-            let ((mut leaves, reads), (mut keeps, also_reads)) = (host(), host());
+            let ((mut leaves, reads), (mut keeps, _)) = (host(), host());
             for (_, event) in &arriving {
                 keeps.keep();
                 let at = || format!("{}, round {round}: {event:?}", case.name);
@@ -1180,14 +1170,12 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
                     (counts(&host.engine), hidden, host.open())
                 };
                 assert_eq!(seen(&leaves), seen(&keeps), "{}", at());
-                let readings = (reads.take(), also_reads.take());
-                assert_eq!(readings.0, readings.1, "{}", at());
                 found += given.len();
-                read += readings.0.len();
                 let in_place = |host: &Host| host.held() - host.engine.kept_runs().count();
                 left += usize::from(in_place(&leaves) > in_place(&keeps));
                 released[round as usize % 2] += usize::from(releases(&leaves.engine));
             }
+            read += reads.0.load(Ordering::Relaxed);
         }
         assert!(found > 0, "{}: nothing matched", case.name);
         let reads = case.name.contains("ordering");

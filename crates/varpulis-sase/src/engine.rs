@@ -21,8 +21,7 @@ use super::event_index::EventTypeIndex;
 use super::event_parts::{rest_holds, EventParts};
 use super::event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
 use super::fingerprint::Fingerprints;
-use super::interval_tree::Slot;
-use super::kept::{Finds, KeptRuns, Late, Left};
+use super::kept::{KeptRuns, Late, Left};
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
@@ -590,13 +589,6 @@ struct Leaving {
 }
 
 impl Leaving {
-    /// The place of the run at `at`, the last visited, once the others have
-    /// left.
-    fn place(&self, at: usize) -> Woken {
-        let at = at - self.at.len();
-        Woken::Listed(Slot::try_from(at).expect("more than u32::MAX listed runs"))
-    }
-
     /// The run at `at` ended: it is dropped.
     fn end(&mut self, at: usize) {
         self.at.push(at);
@@ -640,22 +632,16 @@ impl Leaving {
 }
 
 /// The runs an event can be for that it visits after the list: those in the
-/// list's index, those kept past their end, and those left past it in the
-/// list.
+/// list's index, and those kept past their end.
 struct Apart<'a> {
-    runs: &'a mut Vec<Run>,
     index: Option<&'a mut RunIndex>,
     kept: &'a mut KeptRuns,
-    /// Whether a run has left the list: another holds its place, until
-    /// [`Self::close_up`].
-    gone: bool,
 }
 
 impl Apart<'_> {
     #[inline]
     fn run_mut(&mut self, at: Woken) -> &mut Run {
         match (at, &mut self.index) {
-            (Woken::Listed(at), _) => &mut self.runs[at as usize],
             (Woken::Filed(slot), Some(index)) => index.run_mut(slot),
             (Woken::Filed(slot) | Woken::Kept(slot), _) => self.kept.run_mut(slot),
         }
@@ -664,21 +650,8 @@ impl Apart<'_> {
     #[inline]
     fn remove(&mut self, at: Woken) -> Run {
         match (at, &mut self.index) {
-            (Woken::Listed(at), _) => {
-                self.gone = true;
-                let mut none = Run::new(0);
-                none.invalidated = true;
-                std::mem::replace(&mut self.runs[at as usize], none)
-            }
             (Woken::Filed(slot), Some(index)) => index.remove(slot),
             (Woken::Filed(slot) | Woken::Kept(slot), _) => self.kept.remove(slot),
-        }
-    }
-
-    /// Once they are all visited.
-    fn close_up(self) {
-        if self.gone {
-            self.runs.retain(|run| !run.invalidated);
         }
     }
 }
@@ -4156,13 +4129,8 @@ impl SaseEngine {
                     continue;
                 }
                 // Past its end, the event finds it as it finds the kept runs.
-                match left.map_or(Finds::Listed, |left| left.finds(run, refuses)) {
-                    Finds::Listed => {}
-                    Finds::Kept => {
-                        woken.push((run.seq, leaving.place(i)));
-                        continue;
-                    }
-                    Finds::Not => continue,
+                if left.is_some_and(|left| left.misses(run)) {
+                    continue;
                 }
                 // H45: hidden from a run whose latest event is later, as
                 // in `process_runs_shared`.
@@ -4208,16 +4176,14 @@ impl SaseEngine {
             woken.sort_unstable();
             let mut moved = Vec::new();
             let mut apart = Apart {
-                runs: &mut partition.runs,
                 index: partition.index.as_deref_mut(),
                 kept,
-                gone: false,
             };
             for &(_, at) in &woken {
                 let run = apart.run_mut(at);
                 if run.is_timed_out() || run.invalidated {
                     let run = apart.remove(at);
-                    if !matches!(at, Woken::Kept(_)) {
+                    if matches!(at, Woken::Filed(_)) {
                         deadlines.release(&run, partition_key);
                     }
                     continue;
@@ -4238,16 +4204,13 @@ impl SaseEngine {
                 let run = apart.remove(at);
                 match (visit, at) {
                     (Visit::Moved, Woken::Kept(_)) => deadlines.hold(&run, partition_key),
-                    (Visit::Ended, Woken::Filed(_) | Woken::Listed(_)) => {
-                        deadlines.release(&run, partition_key);
-                    }
+                    (Visit::Ended, Woken::Filed(_)) => deadlines.release(&run, partition_key),
                     _ => {}
                 }
                 if visit == Visit::Moved {
                     moved.push(run);
                 }
             }
-            apart.close_up();
             let listed = partition.runs.len();
             for run in moved {
                 partition.file_run(run);
@@ -4558,13 +4521,8 @@ impl SaseEngine {
                 continue;
             }
             // Past its end, the event finds it as it finds the kept runs.
-            match left.map_or(Finds::Listed, |left| left.finds(run, refuses)) {
-                Finds::Listed => {}
-                Finds::Kept => {
-                    woken.push((run.seq, leaving.place(i)));
-                    continue;
-                }
-                Finds::Not => continue,
+            if left.is_some_and(|left| left.misses(run)) {
+                continue;
             }
             // H45: stamped before the run's latest event, the event is not
             // after it in time. Hidden from the run, it neither extends nor
@@ -4664,23 +4622,13 @@ impl SaseEngine {
         woken.sort_unstable();
         let mut moved = Vec::new();
         let mut apart = Apart {
-            runs: &mut self.runs,
             index: self.run_index.as_deref_mut(),
             kept: &mut self.kept,
-            gone: false,
-        };
-        let listed_deadlines = &mut self.listed_deadlines;
-        let mut leave = |apart: &mut Apart<'_>, at| {
-            let run = apart.remove(at);
-            if let Woken::Listed(_) = at {
-                listed_deadlines.release(&run);
-            }
-            run
         };
         for &(seq, at) in &woken {
             let run = apart.run_mut(at);
             if run.is_timed_out() || run.invalidated {
-                drop(leave(&mut apart, at));
+                drop(apart.remove(at));
                 continue;
             }
             if run.event_time_excludes(event.timestamp)
@@ -4735,11 +4683,10 @@ impl SaseEngine {
             completed_seq.resize(completed.len(), seq);
             match Visit::of(keep, unmoved) {
                 Visit::Unmoved => {}
-                Visit::Moved => moved.push(leave(&mut apart, at)),
-                Visit::Ended => drop(leave(&mut apart, at)),
+                Visit::Moved => moved.push(apart.remove(at)),
+                Visit::Ended => drop(apart.remove(at)),
             }
         }
-        apart.close_up();
         let listed = self.runs.len();
         for run in moved {
             self.file_run(run);

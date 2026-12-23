@@ -1760,11 +1760,10 @@ An operation has a value or none. An expression without a value makes a
   without that record restores each index on when it holds 8 runs or
   more.
 - In event time, a program restored from a snapshot gives what the program
-  that never stopped gives, under any budget: the same results, in the
-  same order, and the same counts (for windows and joins, below). An event
-  visits the runs the engine lists, then the runs the index wakes, each in
-  the order the engine created them. A run that leaves an `or` is filed in
-  the index when the pass that settles its families ends.
+  that never stopped gives, while the budget of each event lasts: the same
+  results, in the same order, and the same counts (for windows and joins,
+  below). A run that leaves an `or` is filed in the index when the pass that
+  settles its families ends.
 - A snapshot keeps a pattern's times to the nanosecond: its watermark, its
   latest time, and each run's start and deadline, in `_ns` fields beside
   the millisecond ones, which stay. Each event a snapshot holds keeps its
@@ -1789,9 +1788,10 @@ and its `captured` is a `Cow` of a map of `SharedEvent`.
 ### Changed (breaking): a restored program goes on as the one that never stopped
 
 In event time, a program restored from a snapshot gives what the program
-that never stopped gives, under any budget: the same results, in the same
-order, and the same counts, whether it was just compiled or went on past
-the snapshot. This holds for the snapshots this version writes.
+that never stopped gives: the same results, in the same order, and the same
+counts, whether it was just compiled or went on past the snapshot. Where the
+budget of an event runs out, it can do so at another run in each of the two,
+and each counts the cut. This holds for the snapshots this version writes.
 
 - A restore replaces the state a program holds, whatever it did since the
   snapshot: the clock of each event type,

@@ -22,9 +22,9 @@
 //! take part in more than that, so it goes back to the list its pattern
 //! visits, until the clock next ends runs ([`KeptRuns::take_unfiled`]).
 //!
-//! It finds the runs left where they were by the same rules ([`Left`]), and
-//! visits them in the same order: what an event does, counts and spends does
-//! not depend on when a run came here.
+//! It finds the runs left where they were by the same rules ([`Left`]): while
+//! its budget lasts, what an event gives and counts does not depend on when a
+//! run came here. What it spends can: it visits those among the runs in time.
 
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
@@ -96,17 +96,6 @@ pub(crate) struct Late {
     pub(crate) slot: Slot,
 }
 
-/// How an event takes a run of the list its pattern visits ([`Left::finds`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Finds {
-    /// In its place in the list.
-    Listed,
-    /// As one of the kept runs, which it visits after those of the list.
-    Kept,
-    /// Not at all.
-    Not,
-}
-
 /// What an event finds of the runs past their end that its pattern has left
 /// where they were ([`crate::SaseEngine::follow_step_clocks`]): those it would
 /// find here.
@@ -144,34 +133,15 @@ impl<'a> Left<'a> {
         self.own > end
     }
 
-    /// How the event takes `run`. Past its end, it is not for the event when
-    /// that one is past it too, when its step refuses the event for what it
-    /// carries (`refuses`, by state), when it waits for other values, or when
-    /// it is over.
-    #[inline]
-    pub(crate) fn finds(&self, run: &Run, refuses: impl Fn(usize) -> bool) -> Finds {
-        if !run.is_timed_out_event_time(self.own) {
-            return Finds::Listed;
-        }
-        if run.event_time_excludes(self.event.timestamp) {
-            return Finds::Not;
-        }
-        let found = match self.kept.finds(run, self.event, refuses) {
-            None => Finds::Listed,
-            Some(true) => Finds::Kept,
-            Some(false) => return Finds::Not,
-        };
-        if self.steps.is_over(run, self.clocks) {
-            return Finds::Not;
-        }
-        found
-    }
-
-    /// Whether `run` is past its end, and not for the event. What its step
+    /// Whether `run` is past its end, and not for the event: that one is past
+    /// it too, the run waits for other values, or it is over. What its step
     /// reads of the event alone is not asked.
     #[inline]
     pub(crate) fn misses(&self, run: &Run) -> bool {
-        self.finds(run, |_| false) == Finds::Not
+        run.is_timed_out_event_time(self.own)
+            && (run.event_time_excludes(self.event.timestamp)
+                || self.kept.turns_down(run, self.event)
+                || self.steps.is_over(run, self.clocks))
     }
 }
 
@@ -270,17 +240,12 @@ impl KeptRuns {
         lookup.hash_run(run, &mut hasher).then(|| hasher.finish())
     }
 
-    /// Whether `event`, if it did not come after the end of `run`, would find
-    /// it where it would be filed here ([`Self::wake`]), and its step not
-    /// refuse it. `None` when it would go back to the list for it
-    /// ([`Self::take_unfiled`]).
-    fn finds(&self, run: &Run, event: &Event, refuses: impl Fn(usize) -> bool) -> Option<bool> {
-        let state = run.current_state;
-        let lookup = self.lookups.as_ref()?[state].as_ref()?;
-        if refuses(state) {
-            return Some(false);
-        }
-        lookup.finds(run, event)
+    /// Whether `run` would be filed here by its values, and `event` not find it
+    /// there by its own ([`Self::wake`]).
+    fn turns_down(&self, run: &Run, event: &Event) -> bool {
+        let lookup = self.lookups.as_ref().map(|by| &by[run.current_state]);
+        let lookup = lookup.and_then(Option::as_ref);
+        lookup.is_some_and(|lookup| lookup.turns_down(run, event))
     }
 
     /// The runs under the hash `bucket` that do not end before `at`, the
