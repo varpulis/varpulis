@@ -344,9 +344,9 @@ stream Tools = SysmonProcessCreate
 ```
 
 A pattern that comes from an event, or that the program builds (`'^' + name`),
-is compiled for each evaluation that takes it, which pays for it: 4 096 steps,
-256 for each byte of the pattern, and more for its classes and its repetitions.
-An evaluation that takes too many of them, or a large one, is cut: write the
+costs its compile too to each evaluation that takes it: 4 096 steps, 256 for
+each byte of the pattern, and more for its classes and its repetitions. An
+evaluation that takes too many of them, or a large one, is cut: write the
 patterns in the program, or give the engine a larger budget.
 
 A pattern takes 64 KiB at most, and its compiled form 10 MiB (128 KiB for one

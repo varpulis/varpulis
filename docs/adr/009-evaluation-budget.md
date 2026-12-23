@@ -275,7 +275,7 @@ cut once is cut every time.
 | a search pays | steps |
 |---|---:|
 | to start, whatever it reads | 8, and 1 for each 16 bytes of the pattern |
-| for each byte it reads | 1 |
+| for each byte it reads, and for the end of the text | 1 |
 | for each step of the walk, the first time it takes it | 40, and 1 for each NFA state and edge it looks at, and for each 16 bytes the table keeps of it |
 | for each byte it walks without the table | 8, and 1 for each NFA state and edge it looks at |
 | to come back to the table after that | 32, and 1 for each 16 bytes the table keeps of the state it is in |
