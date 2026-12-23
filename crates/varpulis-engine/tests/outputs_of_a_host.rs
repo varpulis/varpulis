@@ -1187,7 +1187,7 @@ fn a_to_of_a_join_takes_its_matches() {
 }
 
 /// What the streams of [`ABOVE`] declare.
-const DECLARED: &str = r#"event Order:
+const TYPES: &str = r#"event Order:
     id: int
     region: str
     meta: {str: str}
@@ -1196,7 +1196,10 @@ event Failed:
     reason: str
     tries: int
 
-const ZONE = "eu"
+"#;
+
+/// What it declares beside its types.
+const VALUES: &str = r#"const ZONE = "eu"
 const SITES = {"eu": "par", "us": "nyc"}
 var live = "a"
 
@@ -1222,12 +1225,12 @@ const ABOVE: &[(&str, &[&str])] = &[
             r#"Order@1000 id=2 meta={"other":"nyc"}"#,
         ],
     ),
-    // One of a type that nothing declares.
+    // One of a type that nothing declares, in a program that declares none.
     (
-        "stream S = Order2\n    .where(id > 0)",
+        "stream S = Thing\n    .where(id > 0)",
         &[
-            r#"Order2@0 id=1 region=eu meta={"site":"par"} live={"x":"y"} o={"region":"o"}"#,
-            r#"Order2@1000 id=2 n=2 zone=z f={"reason":"f"} Order={"region":"m"} x={"y":true}"#,
+            r#"Thing@0 id=1 region=eu meta={"site":"par"} live={"x":"y"} o={"region":"o"}"#,
+            r#"Thing@1000 id=2 n=2 zone=z f={"reason":"f"} Order={"region":"m"} x={"y":true}"#,
         ],
     ),
     (
@@ -1274,6 +1277,24 @@ const ABOVE: &[(&str, &[&str])] = &[
             "Failed@500 reason=denied tries=3",
             "Order@1800 id=3 region=eu",
             "Paid@2000 id=3 zone=z",
+        ],
+    ),
+    // The matches of a join, read by the stream below it, and by a step.
+    (
+        "stream J = join(Order, Failed)\n    .on(Order.id == Failed.tries)\n    .window(1m)\n\n\
+         stream S = J as m\n    .where(m.id > 0)",
+        &[
+            r#"Order@0 id=3 region=eu meta={"site":"par"}"#,
+            "Failed@1000 reason=denied tries=3",
+        ],
+    ),
+    (
+        "stream J = join(Order, Failed)\n    .on(Order.id == Failed.tries)\n    .window(1m)\n\n\
+         stream S = J as m\n    -> Order as a\n    .within(1h)",
+        &[
+            r#"Order@0 id=3 region=eu meta={"site":"par"}"#,
+            "Failed@1000 reason=denied tries=3",
+            "Order@2000 id=4 region=us",
         ],
     ),
     (
@@ -1326,6 +1347,13 @@ const NAMES: &[&str] = &[
     "I.region",
     "K.region",
     "K.Order.region",
+    "Paymnt.region",
+    "m",
+    "m.region",
+    "m.Order.region",
+    "m.`Order.region`",
+    "`Order.region`",
+    "m_region",
     "M.a.region",
     "o",
     "o.region",
@@ -1368,15 +1396,17 @@ fn a_topic_reads_a_name_as_an_emit_does() {
     let (mut values, mut missing, mut refused) = (0, 0, 0);
     let mut wrong = String::new();
     for (above, fed) in ABOVE {
+        let types = if above.contains("Thing") { "" } else { TYPES };
+        let head = format!("{HEAD}{types}{VALUES}");
         let before = values;
         let fed: Vec<Event> = fed.iter().map(|line| event(line)).collect();
         for (name, join) in NAMES
             .iter()
             .flat_map(|name| [(name, ""), (name, "\"t-\" + ")])
         {
-            let emit = format!("{HEAD}{DECLARED}{above}\n    .emit(x: {join}{name}, one: 1)\n");
+            let emit = format!("{head}{above}\n    .emit(x: {join}{name}, one: 1)\n");
             let to = format!("{above}\n    .to(Bus, topic: {join}{name})\n");
-            let topic = format!("{HEAD}{DECLARED}{to}");
+            let topic = format!("{head}{to}");
             let [of_the_emit, of_the_topic] = [said(&emit, ".emit()"), said(&topic, ".to()")];
             let wanted: Vec<Option<String>> = if of_the_emit.0 {
                 let (given, _) = run(&emit, &fed, PATHS[0]);
@@ -1424,7 +1454,7 @@ fn a_topic_reads_a_name_as_an_emit_does() {
         assert!(values > before, "no name has a value\n{above}");
     }
     assert!(wrong.is_empty(), "{wrong}");
-    assert_eq!((values, missing, refused), (293, 711, 570));
+    assert_eq!((values, missing, refused), (416, 1271, 558));
 }
 
 /// After an `.emit()`, the topic of a `.to()` reads the event that it made,
@@ -1459,8 +1489,9 @@ fn a_topic_after_an_emit_reads_the_event_it_made() {
         ("S", None),
         ("o", None),
     ] {
-        let to = format!("{HEAD}{DECLARED}{above}\n    .to(Bus, topic: {name})\n");
-        let print = format!("{HEAD}{DECLARED}{above}\n    .print({name})\n");
+        let above = format!("{HEAD}{TYPES}{VALUES}{above}");
+        let to = format!("{above}\n    .to(Bus, topic: {name})\n");
+        let print = format!("{above}\n    .print({name})\n");
         let of_the_topic = said(&to, ".to()");
         assert_eq!(of_the_topic, said(&print, ".print()"), "{name}");
         assert_eq!(of_the_topic.0, topics.is_some(), "{name}: {of_the_topic:?}");

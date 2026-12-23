@@ -34,6 +34,7 @@ use super::bodies::DOES_NOTHING;
 use super::builtins::{
     self, Gives, Signature, AGGREGATE_FUNCTIONS, BUILTIN_FUNCTIONS, OVER_A_STEP,
 };
+use super::called::CalledFor;
 use super::kinds::Kinds;
 use super::shapes::{Reads, Shape, StepReads, Taken, MATCH_NUMBERS};
 use super::suggest::{suggest, usual_name};
@@ -87,6 +88,9 @@ const OF_NUMBERS: &[&str] = &[
 #[derive(Clone, Copy)]
 pub(super) struct At<'a, 'p> {
     pub(super) mode: Mode<'a, 'p>,
+    /// In the body of a function, the events it is called for, whose fields
+    /// it reads ([`super::called`]): `mode` tells nothing of them.
+    pub(super) called: Option<CalledFor<'a, 'p>>,
     /// The expression that holds it, and whether the checks of its calls
     /// refused it.
     pub(super) held: Option<(&'a Expr, bool)>,
@@ -174,6 +178,7 @@ impl<'a, 'p> At<'a, 'p> {
                 Reads::Item(shape) => Mode::Item(shape),
                 Reads::AtLoad => Mode::AtLoad,
             },
+            called: None,
             held: None,
             used: Use::Read,
             bound: None,
@@ -286,6 +291,21 @@ impl<'a, 'p> At<'a, 'p> {
     /// The same place, for a value used so.
     pub(super) fn using(self, used: Use<'a>) -> Self {
         Self { used, ..self }
+    }
+
+    /// The same place, in the body of a function called for the events of
+    /// `called`.
+    pub(super) fn called_for(self, called: Option<CalledFor<'a, 'p>>) -> Self {
+        Self { called, ..self }
+    }
+
+    /// The same place, read on `event`.
+    pub(super) fn on(self, event: &'a Shape<'p>) -> Self {
+        Self {
+            mode: Mode::Event(event),
+            called: None,
+            ..self
+        }
     }
 
     /// The names of `names`, bound in what is walked next.
@@ -527,7 +547,8 @@ impl<'a, 'p> At<'a, 'p> {
                 }
                 // The time of the event a source of a join gave.
                 (Expr::Ident(name), "timestamp")
-                    if !self.binds(name) && self.event().is_some_and(|e| e.joins(name)) =>
+                    if !self.binds(name)
+                        && self.event().is_some_and(|e| e.names_a_source(name)) =>
                 {
                     return true;
                 }

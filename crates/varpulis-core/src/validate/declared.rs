@@ -30,6 +30,7 @@ pub(super) struct Declared {
 
 #[derive(Debug)]
 struct Event {
+    name: String,
     /// The names of its own fields, in the order written.
     names: Vec<String>,
     types: HashMap<String, Type>,
@@ -56,6 +57,7 @@ impl Declared {
             let place = declared.events.len();
             declared.places.insert(name.clone(), place);
             declared.events.push(Event {
+                name: name.clone(),
                 names: fields.iter().map(|f| f.name.clone()).collect(),
                 types: fields
                     .iter()
@@ -114,6 +116,13 @@ impl Declared {
         let mut bits = vec![0_u64; place / 64 + 1];
         bits[place / 64] = 1 << (place % 64);
         Some(Types(bits.into()))
+    }
+
+    /// The type in `types`, when there is one and no other.
+    pub(super) fn only(&self, types: &Types) -> Option<&str> {
+        let mut places = types.places();
+        let first = self.events.get(places.next()?)?;
+        places.next().is_none().then_some(&*first.name)
     }
 
     /// For each type of `types`, in the order declared, the type it is
@@ -271,5 +280,8 @@ mod tests {
         assert_eq!(declared.fields(&some, "x").flatten().count(), 3);
         assert_eq!(declared.fields(&some, "y").collect::<Vec<_>>(), [None; 3]);
         assert_eq!(some.with(&some).0.len(), 3);
+        // The one of a set of one.
+        assert_eq!(declared.only(&one("E129")), Some("E129"));
+        assert_eq!(declared.only(&some), None);
     }
 }

@@ -8,6 +8,7 @@ pub mod args;
 mod at_load;
 mod bodies;
 pub mod builtins;
+mod called;
 mod calls;
 mod checks;
 mod declared;
@@ -197,10 +198,6 @@ struct Validator {
     /// parser puts the value in the place of the name, but where a result has
     /// that name.
     constants: HashMap<String, Constant>,
-    /// While the values of a join's operators are checked, the key of each
-    /// of its sources, by each name the source has
-    /// ([`join::keys_by_name`]).
-    join_keys: Vec<(String, String)>,
 }
 
 /// A `let` or a `const` that holds a literal.
@@ -224,7 +221,6 @@ impl Validator {
             declared: Rc::default(),
             parameters: HashMap::new(),
             constants: HashMap::new(),
-            join_keys: Vec::new(),
         }
     }
 

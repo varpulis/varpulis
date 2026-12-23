@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::args::render;
+use super::called::{bound, CalledFor, Events};
 use super::calls::{values_given, At, Use};
 use super::kinds::quoted;
 use super::shapes::Reads;
@@ -51,16 +52,20 @@ const CHANGED_COPY: &[&str] = &[
 
 /// The checks of the body of a function: its `statements`, where the
 /// functions of `emitting` reach an `emit`, and where the constants of the
-/// program decide a condition or not ([`kinds::decided`]).
+/// program decide a condition or not ([`kinds::decided`]). `events` are those
+/// it is called for, when one is the match of a join.
 pub(super) fn check(
     v: &mut Validator,
     params: &[Param],
     statements: &[Spanned<Stmt>],
     emitting: &BTreeMap<&str, &str>,
+    events: Option<&Events<'_>>,
     decided: bool,
 ) {
     let mut body = Body {
         names: params.iter().map(|p| p.name.as_str()).collect(),
+        again: HashSet::new(),
+        events,
         emitting,
         decided,
         in_a_loop: false,
@@ -95,6 +100,10 @@ pub(super) fn parameters<'n>(
 struct Body<'p> {
     /// The names bound so far.
     names: HashSet<&'p str>,
+    /// Those that the loops around bind: a pass reads what the one before gave
+    /// them.
+    again: HashSet<&'p str>,
+    events: Option<&'p Events<'p>>,
     emitting: &'p BTreeMap<&'p str, &'p str>,
     decided: bool,
     in_a_loop: bool,
@@ -200,6 +209,7 @@ impl<'p> Body<'p> {
     /// The body of a loop: the value of its last statement is not that of
     /// the call.
     fn repeated(&mut self, v: &mut Validator, body: &'p [Spanned<Stmt>]) {
+        self.again.extend(bound(body));
         let around = std::mem::replace(&mut self.in_a_loop, true);
         self.statements(v, body, false);
         self.in_a_loop = around;
@@ -218,10 +228,15 @@ impl<'p> Body<'p> {
     }
 
     /// A function is called for any event: what a name that no statement
-    /// binds holds is not known.
+    /// binds holds is not known, but where it is called for the match of a
+    /// join.
     fn at<'a>(&'a self, anywhere: &'a Reads<'p>) -> At<'a, 'p> {
         let at = At::of(anywhere).in_a_body(&self.names);
-        at.decided(self.decided)
+        let called = self.events.map(|events| CalledFor {
+            events,
+            again: &self.again,
+        });
+        at.called_for(called).decided(self.decided)
     }
 
     /// E019 on the statement `e`, which is not the last. A name or a literal
