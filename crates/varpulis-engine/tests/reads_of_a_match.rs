@@ -730,9 +730,6 @@ fn a_match_is_read_through_the_alias_of_its_source() {
         ("first(b).v + last(b).v", json!(5)),
         ("b[1].timestamp", json!(3000)),
         ("len(collect(b))", json!(3)),
-    ];
-    // `check` takes a step alone by its own name in an operator.
-    let in_a_function = [
         ("count(@.b)", json!(3)),
         ("first(@.b).v", json!(2)),
         ("@.b[1].v", json!(4)),
@@ -768,7 +765,7 @@ fn a_match_is_read_through_the_alias_of_its_source() {
                 ),
             ]);
         }
-        for (read, gives) in anywhere.iter().chain(&in_a_function) {
+        for (read, gives) in &anywhere {
             let body = format!(
                 "fn f() -> any:\n    return {}\n\n",
                 read.replace('@', alias)

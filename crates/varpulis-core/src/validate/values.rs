@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::called::{self, Events};
+use super::called::{self, Called};
 use super::calls::{self, At, Mode, Use};
 use super::kinds::WITHOUT_A_VALUE;
 use super::shapes::{Reads, Shapes};
@@ -64,11 +64,15 @@ pub(super) fn check_declarations(v: &mut Validator, program: &Program, emitting:
 }
 
 /// The checks of every other expression of `program`.
-pub(super) fn check_program(v: &mut Validator, program: &Program, emitting: &Emitting<'_>) {
-    let shapes = Shapes::of(program, v);
-    let called = called::for_events(v, program, &shapes);
+pub(super) fn check_program<'p>(
+    v: &mut Validator,
+    program: &'p Program,
+    shapes: &Shapes<'p>,
+    emitting: &Emitting<'_>,
+) {
+    let called = called::of_functions(v, program, shapes);
     for stmt in &program.statements {
-        statement(v, &shapes, emitting, &called, stmt);
+        statement(v, shapes, emitting, &called, stmt);
     }
 }
 
@@ -86,13 +90,13 @@ fn declaration(v: &mut Validator, emitting: &Emitting<'_>, stmt: &Spanned<Stmt>,
 
 /// The checks of `stmt`, a statement of the program, where the functions of
 /// `emitting` reach an `emit`: a `.process()` gives its event, and nothing
-/// else does. `called` has the events of those called for the match of a join.
-fn statement(
+/// else does. `called` says where each is called.
+fn statement<'p>(
     v: &mut Validator,
-    shapes: &Shapes<'_>,
+    shapes: &Shapes<'p>,
     emitting: &Emitting<'_>,
-    called: &BTreeMap<&str, Events<'_>>,
-    stmt: &Spanned<Stmt>,
+    called: &BTreeMap<&str, Called<'_>>,
+    stmt: &'p Spanned<Stmt>,
 ) {
     let span = stmt.span;
     let decided = kinds::decided(v, &stmt.node);
@@ -105,8 +109,8 @@ fn statement(
         } => {
             let named = params.iter().map(|p| p.name.as_str());
             bodies::parameters(v, &format!("function '{name}'"), named, span);
-            let events = called.get(name.as_str());
-            bodies::check(v, params, body, emitting, events, decided);
+            let called = called.get(name.as_str());
+            bodies::check(v, params, body, emitting, called, decided);
         }
         Stmt::StreamDecl {
             name,
@@ -179,7 +183,7 @@ fn statement(
                             Reads::Step(step) => step.place(),
                             _ => "the `.where()`".to_string(),
                         };
-                        filter(v, e, at, &place, op_span);
+                        filter(v, e, at.filtering(), &place, op_span);
                     }
                     StreamOp::Having(e) => filter(v, e, at, "the `.having()`", op_span),
                     StreamOp::To { params, .. } => given::check_topic(v, params, at, op_span),

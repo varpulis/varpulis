@@ -18,10 +18,11 @@
 //! They are refused here; the load runs this validator first.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use super::at_load::source_names;
 use super::results::{stream_results, stream_results_in_full, Results};
-use super::shapes::{self, Naming};
+use super::shapes::{self, Item, Naming};
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     Arg, Expr, KleeneOp, Program, SasePatternExpr, SasePatternItem, SelectItem, Stmt, StreamOp,
@@ -114,6 +115,9 @@ struct Sequence<'a> {
     /// ([`super::given`]): the match, or what a `.select()` made of it, and
     /// not an event that a function or an enrichment gave fields to.
     names_known: Vec<bool>,
+    /// What the last operator before gave each of `after` its names, where one
+    /// did: a field may have the name of a type.
+    given: Vec<Rc<[Item<'a>]>>,
     /// The expressions after the last step that read the match event,
     /// where a bare name is one of its fields: up to the operator that
     /// makes another event of it (`.emit()`, `.aggregate()`, `.select()`,
@@ -202,6 +206,8 @@ fn stream_steps<'a>(
     }
     let mut after = Vec::new();
     let mut names_known = Vec::new();
+    let mut given = Vec::new();
+    let mut last_given: Rc<[Item<'_>]> = Rc::from([]);
     let mut reads_match = Vec::new();
     let mut is_match = true;
     let mut known = true;
@@ -249,6 +255,10 @@ fn stream_steps<'a>(
                     // The key of a pattern is read on each step's event.
                     let of_a_step = matches!(op, StreamOp::PartitionBy(_));
                     names_known.resize(after.len(), known && !of_a_step);
+                    given.resize(after.len(), Rc::clone(&last_given));
+                }
+                if naming == Naming::Gives {
+                    last_given = shapes::items(op);
                 }
                 if naming == Naming::Gives || matches!(op, StreamOp::Emit { .. }) {
                     is_match = false;
@@ -272,6 +282,7 @@ fn stream_steps<'a>(
         steps,
         after,
         names_known,
+        given,
         reads_match,
     }
 }
@@ -409,8 +420,9 @@ fn firsts_of_fields<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, &'a str, &'a str
 }
 
 /// `first(b.x)` and `last(b.x)` on a step's alias `b`, a closure's
-/// included, have no value: they take an event of `b`, and `first(b).x`
-/// reads that event's field (E046). They are refused rather than read as
+/// included, take an element of the list that `x` holds, and an `x` declared
+/// as no list has none: `first(b).x` reads the field of an event (E046). They
+/// are refused rather than read as
 /// `first(b).x`, since `first(x)` over a window skips the events whose `x`
 /// is null, and the two would not mean the same. Read where the operators
 /// after the last step read the match, outside `.aggregate()` and
@@ -428,6 +440,13 @@ fn check_first_of_field(v: &mut Validator, sequence: &Sequence<'_>) {
         firsts_of_fields(expr, &mut calls);
         for (func, alias, field) in calls {
             if !aliases.contains(&alias) {
+                continue;
+            }
+            // An `x` that nothing declares is looked at with the call.
+            let mut steps = sequence.steps.iter().filter(|step| step.binds(alias));
+            let field_of = |step: &Step<'_>| v.declared.field(step.event_type, field);
+            let is_no_list = |step| field_of(step).map(|ty| !shapes::may_be_a_list(ty));
+            if !steps.all(|step| is_no_list(step) == Some(true)) {
                 continue;
             }
             v.emit_with_hint(
@@ -753,12 +772,14 @@ fn check_after(v: &mut Validator, sequence: &Sequence<'_>) {
         .filter(|s| !s.negated)
         .filter_map(|s| s.alias.map(|a| format!("`{a}`")))
         .collect();
-    for (&(op, expr, span), &known) in sequence.after.iter().zip(&sequence.names_known) {
+    let known = sequence.names_known.iter().zip(&sequence.given);
+    for (&(op, expr, span), (&known, given)) in sequence.after.iter().zip(known) {
         let trend = op == ".trend_aggregate()";
         for root in sorted_roots(expr) {
             let is_type = steps.iter().any(|s| !s.negated && s.event_type == root);
             if steps.iter().any(|s| s.binds(root))
                 || v.symbols.variables.contains_key(root)
+                || given.iter().any(|(name, _)| *name == root)
                 || (if is_type { trend } else { known && !trend })
             {
                 continue;
@@ -1141,7 +1162,7 @@ fn check_alias_prefixes(v: &mut Validator, aliases: &[&str], span: Span) {
 }
 
 /// W036 on an alias that a step takes from one before it: `a.x` after
-/// `A as a -> B as a` is that of `B`, and nothing reads the event of `A`. A
+/// `A as a -> B as a` is that of `B`, though `first(a).x` is that of `A`. A
 /// step whose `where` reads the alias compares its event with the one before,
 /// `T as t -> T where x > t.x as t`, and nothing is said of it.
 fn check_alias_again(v: &mut Validator, steps: &[Step<'_>]) {
@@ -1162,8 +1183,8 @@ fn check_alias_again(v: &mut Validator, steps: &[Step<'_>]) {
             step.span,
             ALIAS_AGAIN,
             format!(
-                "`{alias}` names two steps, '{}' and '{}': `{alias}.x` reads the second, and \
-                 nothing reads the first",
+                "`{alias}` names two steps, '{}' and '{}': `{alias}.x` reads the event of the \
+                 second",
                 first.event_type, step.event_type
             ),
             "give each step an alias of its own".to_string(),

@@ -542,29 +542,30 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "`.window()` after `.emit()`",
     ),
     // `first(b.x)` on a closure had no value: the field was dropped from
-    // the emit. `first(b).x` reads the field of the closure's first event.
+    // the emit. `first(b).x` reads the field of the closure's first event. So
+    // it is where the field is declared as no list.
     (
-        "stream S = A as a -> all B as b\n    .within(10s)\n    .longest()\n    \
+        "event A:\n    x: int\nevent B:\n    x: int\nstream S = A as a -> all B as b\n    .within(10s)\n    .longest()\n    \
          .emit(n: count(b), f: first(b.x))\n",
-        "4:5:",
+        "8:5:",
         "reads `first(b.x)`, which has no value",
     ),
     (
-        "stream S = A as a -> all B as b\n    .within(10s)\n    .longest()\n    \
+        "event A:\n    x: int\nevent B:\n    x: int\nstream S = A as a -> all B as b\n    .within(10s)\n    .longest()\n    \
          .where(last(b.x) > 3)\n    .emit(n: count(b))\n",
-        "4:5:",
+        "8:5:",
         "reads `last(b.x)`, which has no value",
     ),
     (
-        "pattern P = A as a -> all B as b within 10s\nstream S = P\n    .longest()\n    \
+        "event A:\n    x: int\nevent B:\n    x: int\npattern P = A as a -> all B as b within 10s\nstream S = P\n    .longest()\n    \
          .emit(l: last(b.x) + 1)\n",
-        "4:5:",
+        "8:5:",
         "hint: read the field of that event: `last(b).x`",
     ),
     // The same on a step that takes one event.
     (
-        "stream S = A as a -> B as b\n    .within(10s)\n    .emit(f: first(b.x))\n",
-        "3:5:",
+        "event A:\n    x: int\nevent B:\n    x: int\nstream S = A as a -> B as b\n    .within(10s)\n    .emit(f: first(b.x))\n",
+        "7:5:",
         "reads `first(b.x)`, which has no value",
     ),
     // What `check` refused and the load ran: a function the engine does not
