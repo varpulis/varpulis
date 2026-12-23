@@ -8,10 +8,8 @@
 //! non-partitioned one, counted on the partition's runs: a partition of two
 //! runs never builds one, a partition of a thousand does.
 
-use crate::engine::make_room;
 use crate::run::Run;
 use crate::run_index::RunIndex;
-use crate::steps::{Kept, StepClocks};
 
 /// The runs of one partition: those every event of the partition visits,
 /// and those its predicate index holds.
@@ -24,17 +22,11 @@ pub struct Partition {
     /// Boxed: most partitions never have one, and a partition is moved each
     /// time the map of partitions takes it in or lets it go.
     pub(crate) index: Option<Box<RunIndex>>,
-    /// The first of `runs` that are kept past their end ([`Kept`]): no event
-    /// the pattern's clock has not passed visits them.
-    pub(crate) kept_first: usize,
 }
 
 impl From<Vec<Run>> for Partition {
     fn from(runs: Vec<Run>) -> Self {
-        Self {
-            runs,
-            ..Self::default()
-        }
+        Self { runs, index: None }
     }
 }
 
@@ -47,29 +39,6 @@ impl Partition {
     /// No run left, visited or parked.
     pub fn is_empty(&self) -> bool {
         self.runs.is_empty() && self.parked_run_count() == 0
-    }
-
-    /// Set the runs whose end the pattern's clock has passed apart from the
-    /// others, for an event that visits only those.
-    #[inline]
-    pub(crate) fn set_kept_apart(&mut self, kept: Kept<'_>) {
-        if let Some(index) = self.index.as_mut() {
-            index.keep_passed(kept.at);
-        }
-        kept.count_first(&self.runs, &mut self.kept_first);
-    }
-
-    /// Room for one more run at the run cap ([`make_room`]).
-    pub(crate) fn make_room(&mut self, kept: Option<Kept<'_>>, clocks: &StepClocks<'_>) -> bool {
-        let index = self.index.as_deref_mut();
-        kept.is_some_and(|kept| {
-            make_room(&mut self.runs, &mut self.kept_first, index, kept, clocks)
-        })
-    }
-
-    /// The runs set apart, as far as they are told.
-    pub(crate) fn kept(&self) -> usize {
-        self.kept_first + self.index.as_ref().map_or(0, |index| index.kept())
     }
 
     /// Number of runs held by the partition's index.
@@ -113,7 +82,6 @@ impl Partition {
         if let Some(mut index) = self.index.take() {
             self.runs.extend(index.drain());
             self.runs.sort_by_key(|r| r.seq);
-            self.kept_first = 0;
         }
     }
 
@@ -139,7 +107,6 @@ impl Partition {
                 .filter(|((spared, _), _)| !spared)
                 .map(|((_, k), slot)| (k, slot))
         });
-        self.kept_first = 0;
         match (listed, parked) {
             (Some((lk, _)), Some((pk, slot))) if pk < lk => Some(self.index.as_mut()?.remove(slot)),
             (Some((_, i)), _) => Some(self.runs.remove(i)),

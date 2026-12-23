@@ -182,6 +182,87 @@ struct EqTerm {
     captured: CapturedRef,
 }
 
+/// Feed `hasher` the values the equalities `eq` compare with on `run`.
+/// `false` when one has no value there, or one the index does not file.
+#[inline]
+fn hash_captured(eq: &[EqTerm], run: &Run, hasher: &mut FxHasher) -> bool {
+    eq.iter().all(|term| {
+        let value = term.captured.value(run);
+        value.is_some_and(|value| hash_eq_value(&value, hasher))
+    })
+}
+
+/// What an event gives the equalities of a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Equal {
+    /// A value for each, that a filed run can hold.
+    Hashed,
+    /// One that equals no filed run's (a list, a null, a time): an equality
+    /// is false for every run, and none reads further.
+    ToNone,
+    /// None for one of them: every run of the state reads it without a
+    /// value.
+    NoValue,
+}
+
+/// Feed `hasher` the values `event` gives the equalities `eq`.
+#[inline]
+fn hash_read(eq: &[EqTerm], event: &Event, hasher: &mut FxHasher) -> Equal {
+    let mut read = Equal::Hashed;
+    for term in eq {
+        let Some(value) = event.get(&term.event_field) else {
+            return Equal::NoValue;
+        };
+        if read == Equal::Hashed && !hash_eq_value(value, hasher) {
+            read = Equal::ToNone;
+        }
+    }
+    read
+}
+
+/// How an event finds the runs that wait in one state for one plain step
+/// ([`plain_step`]), where they are filed by its equalities alone
+/// ([`super::kept`]).
+#[derive(Debug)]
+pub(crate) struct Lookup {
+    event_type: String,
+    eq: Vec<EqTerm>,
+}
+
+impl Lookup {
+    /// `None` for a state whose runs do not wait for one plain step.
+    /// `expressions` as for [`IndexPlan::new`], and `before` the aliases of
+    /// the steps before each state.
+    pub(crate) fn of(
+        nfa: &Nfa,
+        state: usize,
+        expressions: bool,
+        before: &[Vec<String>],
+    ) -> Option<Self> {
+        let event_type = nfa.states[plain_step(nfa, state)?].event_type.clone()?;
+        let eq = plan_state(nfa, state, expressions, before).map(|(_, plan)| plan.eq);
+        Some(Self {
+            event_type,
+            eq: eq.unwrap_or_default(),
+        })
+    }
+
+    /// Whether the step takes events of type `ty`.
+    pub(crate) fn takes(&self, ty: &str) -> bool {
+        self.event_type == ty
+    }
+
+    /// Feed `hasher` what `run` is filed by. `false` when it cannot be.
+    pub(crate) fn hash_run(&self, run: &Run, hasher: &mut FxHasher) -> bool {
+        waits_for_its_step_alone(run) && hash_captured(&self.eq, run, hasher)
+    }
+
+    /// Feed `hasher` what the runs `event` can be for are filed by.
+    pub(crate) fn hash_event(&self, event: &Event, hasher: &mut FxHasher) -> Equal {
+        hash_read(&self.eq, event, hasher)
+    }
+}
+
 /// Which side(s) of an event field the step's predicate bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Bounds {
@@ -372,18 +453,12 @@ struct Parked {
     plain_pos: usize,
     /// See [`ParkKey::text_bounds`].
     text_bounds: u64,
-    /// The run's end ([`Run::end`]) as it was filed.
-    end: Option<DateTime<Utc>>,
-    /// Kept past its end ([`RunIndex::keep_passed`]).
-    kept: bool,
 }
 
 /// The runs filed in one NFA state, and the kind of their bounds.
 #[derive(Debug, Default)]
 struct Filed {
     runs: usize,
-    /// Those kept past their end ([`RunIndex::keep_passed`]).
-    kept: usize,
     /// For each ordering of the state's plan (`StatePlan::others`), the
     /// runs filed under a string bound for it; the other runs are filed
     /// under a number.
@@ -421,6 +496,16 @@ fn for_each_bit(mut bits: u64, mut f: impl FnMut(usize)) {
     }
 }
 
+/// Where a run an event may be for is, among those the event does not find
+/// in the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Woken {
+    /// In the index of its list.
+    Filed(Slot),
+    /// Kept past its end ([`super::kept`]).
+    Kept(Slot),
+}
+
 /// A state's map of buckets is not shrunk below this many entries' room.
 const MIN_BUCKET_ROOM: usize = 64;
 
@@ -439,11 +524,8 @@ pub(crate) struct RunIndex {
     len: usize,
     /// Wall-clock deadlines, for processing-time expiry.
     deadlines: BTreeSet<(Timestamp, Slot)>,
-    /// Event-time ends, for watermark expiry: those of the kept runs left out.
+    /// Event-time deadlines, for watermark expiry.
     event_time_deadlines: BTreeSet<(DateTime<Utc>, Slot)>,
-    /// The kept runs, each with its end. One that left since leaves its entry
-    /// here until they are sorted out ([`RunIndex::drop_kept`]).
-    kept: Vec<(DateTime<Utc>, Slot)>,
     /// Reused between lookups.
     scratch: Vec<Slot>,
 }
@@ -506,7 +588,6 @@ impl RunIndex {
                 .iter()
                 .map(|state| Filed {
                     runs: 0,
-                    kept: 0,
                     text: vec![0; state.as_ref().map_or(0, |plan| plan.others.len())].into(),
                 })
                 .collect(),
@@ -516,7 +597,6 @@ impl RunIndex {
             len: 0,
             deadlines: BTreeSet::new(),
             event_time_deadlines: BTreeSet::new(),
-            kept: Vec::new(),
             scratch: Vec::new(),
         }
     }
@@ -560,22 +640,9 @@ impl RunIndex {
     /// event, as the run hides any other, so it moves neither.
     pub(crate) fn key_for(&self, run: &Run) -> Option<ParkKey> {
         let plan = self.plan.plans.get(run.current_state)?.as_ref()?;
-        if run.invalidated
-            || !run.pending_negations.is_empty()
-            || run.and_state.is_some()
-            || run.kleene_capture.is_some()
-            // A member of an `or` family stays listed, where the member
-            // that leaves the `or` first can end it.
-            || !run.or_families.is_empty()
-        {
-            return None;
-        }
-
         let mut hasher = FxHasher::default();
-        for term in &plan.eq {
-            if !hash_eq_value(&*term.captured.value(run)?, &mut hasher) {
-                return None;
-            }
+        if !waits_for_its_step_alone(run) || !hash_captured(&plan.eq, run, &mut hasher) {
+            return None;
         }
         let eq_hash = hasher.finish();
 
@@ -641,7 +708,7 @@ impl RunIndex {
     pub(crate) fn insert(&mut self, run: Run, key: ParkKey) {
         let state = run.current_state;
         let deadline = run.deadline;
-        let end = run.end();
+        let event_time_deadline = run.event_time_deadline;
         let ParkKey {
             eq_hash,
             range,
@@ -655,8 +722,6 @@ impl RunIndex {
             range: range.clone(),
             plain_pos: 0,
             text_bounds,
-            end,
-            kept: false,
         });
         self.filed[state].add(text_bounds);
 
@@ -703,8 +768,8 @@ impl RunIndex {
         if let Some(deadline) = deadline {
             self.deadlines.insert((deadline, slot));
         }
-        if let Some(end) = end {
-            self.event_time_deadlines.insert((end, slot));
+        if let Some(deadline) = event_time_deadline {
+            self.event_time_deadlines.insert((deadline, slot));
         }
         self.len += 1;
     }
@@ -732,7 +797,7 @@ impl RunIndex {
         &mut self,
         event: &Event,
         refuses: impl Fn(usize) -> bool,
-        out: &mut Vec<(u64, Slot)>,
+        out: &mut Vec<(u64, Woken)>,
     ) {
         if self.len == 0 {
             return;
@@ -753,30 +818,17 @@ impl RunIndex {
             }
             let buckets = &self.buckets[state];
 
-            // The equalities, read first. One without a value on the event
-            // is one every run of the state reads without a value.
+            // The equalities, read first.
             let mut hasher = FxHasher::default();
-            let mut hashed = true;
-            if plan
-                .eq
-                .iter()
-                .any(|term| match event.get(&term.event_field) {
-                    None => true,
-                    Some(value) => {
-                        hashed = hashed && hash_eq_value(value, &mut hasher);
-                        false
+            match hash_read(&plan.eq, event, &mut hasher) {
+                Equal::Hashed => {}
+                Equal::ToNone => continue,
+                Equal::NoValue => {
+                    for bucket in buckets.values() {
+                        bucket.slots(&mut slots);
                     }
-                })
-            {
-                for bucket in buckets.values() {
-                    bucket.slots(&mut slots);
+                    continue;
                 }
-                continue;
-            }
-            // A value that equals no filed run's (a list, a null, a time)
-            // makes an equality false for every run: none reads further.
-            if !hashed {
-                continue;
             }
             let Some(bucket) = buckets.get(&hasher.finish()) else {
                 continue;
@@ -834,27 +886,23 @@ impl RunIndex {
         }
 
         out.reserve(slots.len());
-        out.extend(slots.iter().map(|&slot| (self.run(slot).seq, slot)));
+        out.extend(
+            slots
+                .iter()
+                .map(|&slot| (self.run(slot).seq, Woken::Filed(slot))),
+        );
         self.scratch = slots;
     }
 
-    /// The states whose filed runs wait for an event of type `event_type`:
-    /// for the `kept` runs too, or only for the others.
-    pub(crate) fn filed_states<'a>(
-        &'a self,
-        event_type: &str,
-        kept: bool,
-    ) -> impl Iterator<Item = usize> + 'a {
+    /// The states whose filed runs wait for an event of type `event_type`.
+    pub(crate) fn filed_states<'a>(&'a self, event_type: &str) -> impl Iterator<Item = usize> + 'a {
         self.plan
             .by_type
             .get(event_type)
             .into_iter()
             .flatten()
             .copied()
-            .filter(move |&state| {
-                let filed = &self.filed[state];
-                filed.runs > if kept { 0 } else { filed.kept }
-            })
+            .filter(|&state| self.filed[state].runs > 0)
     }
 
     /// The run filed at `slot`, as [`RunIndex::candidates`] hands it.
@@ -911,81 +959,6 @@ impl RunIndex {
         count
     }
 
-    /// Keep the runs whose end the watermark has passed, for the events
-    /// behind it: each filed run waits for a step ([`crate::steps::Kept`]).
-    /// They stay where they are filed.
-    #[inline]
-    pub(crate) fn keep_passed(&mut self, watermark: DateTime<Utc>) {
-        self.keep_passed_each(watermark, |_| {});
-    }
-
-    /// [`Self::keep_passed`], each run it keeps handed to `keeps`.
-    #[inline]
-    pub(crate) fn keep_passed_each(
-        &mut self,
-        watermark: DateTime<Utc>,
-        mut keeps: impl FnMut(&Run),
-    ) {
-        while let Some(&(end, slot)) = self.event_time_deadlines.first() {
-            if watermark <= end {
-                break;
-            }
-            self.event_time_deadlines.pop_first();
-            if let Some(parked) = self.slab[slot as usize].as_mut() {
-                parked.kept = true;
-                self.filed[parked.state].kept += 1;
-                self.kept.push((end, slot));
-                keeps(&parked.run);
-            }
-        }
-    }
-
-    /// How many runs are kept past their end, those that left since they
-    /// were last sorted out included.
-    pub(crate) fn kept(&self) -> usize {
-        self.kept.len()
-    }
-
-    /// The runs kept past their end.
-    pub(crate) fn kept_runs(&self) -> impl Iterator<Item = &Run> {
-        self.kept
-            .iter()
-            .filter_map(|&(end, slot)| self.kept_at(end, slot))
-    }
-
-    /// The run kept at `slot` since `end`, if it is still there.
-    fn kept_at(&self, end: DateTime<Utc>, slot: Slot) -> Option<&Run> {
-        let parked = self.slab.get(slot as usize)?.as_ref()?;
-        (parked.kept && parked.end == Some(end)).then_some(&parked.run)
-    }
-
-    /// Drop the kept runs for which `gone` holds.
-    pub(crate) fn drop_kept(&mut self, gone: impl Fn(&Run) -> bool) {
-        let mut kept = std::mem::take(&mut self.kept);
-        // A slot filed again since, at the same end, is there twice.
-        kept.sort_unstable();
-        kept.dedup();
-        kept.retain(|&(end, slot)| match self.kept_at(end, slot).map(&gone) {
-            None => false,
-            Some(true) => {
-                drop(self.take(slot));
-                false
-            }
-            Some(false) => true,
-        });
-        self.kept = kept;
-    }
-
-    /// The first end of the runs filed, those kept past theirs left out: at
-    /// `from` or later, if there is one.
-    pub(crate) fn first_end(&self, from: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
-        let first = match from {
-            Some(from) => self.event_time_deadlines.range((from, 0)..).next(),
-            None => self.event_time_deadlines.first(),
-        };
-        first.map(|(end, _)| *end)
-    }
-
     /// Take every run out, leaving the index empty.
     pub(crate) fn drain(&mut self) -> Vec<Run> {
         let runs = self
@@ -999,13 +972,11 @@ impl RunIndex {
         }
         for filed in &mut self.filed {
             filed.runs = 0;
-            filed.kept = 0;
             filed.text.fill(0);
         }
         self.free.clear();
         self.deadlines.clear();
         self.event_time_deadlines.clear();
-        self.kept.clear();
         self.len = 0;
         runs
     }
@@ -1090,11 +1061,12 @@ impl RunIndex {
             let found = self.deadlines.remove(&(deadline, slot));
             debug_assert!(found, "a filed run's deadline moved while it was filed");
         }
-        if parked.kept {
-            self.filed[parked.state].kept -= 1;
-        } else if let Some(end) = parked.end {
-            let found = self.event_time_deadlines.remove(&(end, slot));
-            debug_assert!(found, "a filed run's end is not in order");
+        if let Some(deadline) = parked.run.event_time_deadline {
+            let found = self.event_time_deadlines.remove(&(deadline, slot));
+            debug_assert!(
+                found,
+                "a filed run's event-time deadline moved while it was filed"
+            );
         }
         parked.run
     }
@@ -1386,14 +1358,21 @@ fn captured_term(expr: &Expr, step: Earlier<'_>) -> Option<CapturedRef> {
     })
 }
 
-/// How runs waiting in `state_id` can be filed, and the event type they
-/// wait for; `None` when they cannot be.
-fn plan_state(
-    nfa: &Nfa,
-    state_id: usize,
-    expressions: bool,
-    before: &[Vec<String>],
-) -> Option<(String, StatePlan)> {
+/// Whether the step `run` waits for decides alone what an event does to it,
+/// where that step is a plain one ([`plain_step`]): it watches no absence, is
+/// in no `and` or closure, and follows no alternative of an `or`, where the
+/// member of its family that leaves the `or` first ends it.
+fn waits_for_its_step_alone(run: &Run) -> bool {
+    !run.invalidated
+        && run.pending_negations.is_empty()
+        && run.and_state.is_none()
+        && run.kleene_capture.is_none()
+        && run.or_families.is_empty()
+}
+
+/// The one step the runs waiting in `state_id` can take next, when an event's
+/// type and that step's condition decide alone whether the event moves them.
+fn plain_step(nfa: &Nfa, state_id: usize) -> Option<usize> {
     let state = &nfa.states[state_id];
     if state.state_type != StateType::Normal
         || state.self_loop
@@ -1415,6 +1394,19 @@ fn plan_state(
     {
         return None;
     }
+    next.event_type.is_some().then_some(next_id)
+}
+
+/// How runs waiting in `state_id` can be filed, and the event type they
+/// wait for; `None` when they cannot be.
+fn plan_state(
+    nfa: &Nfa,
+    state_id: usize,
+    expressions: bool,
+    before: &[Vec<String>],
+) -> Option<(String, StatePlan)> {
+    let next_id = plain_step(nfa, state_id)?;
+    let next = &nfa.states[next_id];
     let event_type = next.event_type.clone()?;
 
     let mut conjuncts = Vec::new();
@@ -1740,7 +1732,9 @@ mod tests {
         index.candidates(event, |_| false, &mut woken);
         woken
             .into_iter()
-            .map(|(_, slot)| index.remove(slot))
+            .map(|(_, at)| match at {
+                Woken::Filed(slot) | Woken::Kept(slot) => index.remove(slot),
+            })
             .collect()
     }
 

@@ -300,7 +300,9 @@ inside the `within` ([Timeout
 Handling](../guides/sase-patterns.md#timeout-handling)), though an `Ack` stamped
 past its deadline has been read. A C that comes then, stamped inside the
 `within`, starts the wait, and the alert follows at once: the clock of `Ack` has
-passed the deadline.
+passed the deadline. The events are judged in the order they are read, so an
+`Ack` read before that C does not cancel, though it is stamped after it and
+inside the `within`.
 
 A step that reads a stream waits for the input types feeding that stream,
 through any chain of streams, and not for the stream to give something. So

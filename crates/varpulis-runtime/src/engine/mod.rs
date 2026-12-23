@@ -104,10 +104,8 @@ pub struct Engine {
     /// reads, `timer()` fires aside: where an event with no usable time is
     /// placed when none of its type has been read (see `Engine::place`).
     pub(super) latest_event_time: Option<DateTime<Utc>>,
-    /// The same per type: where an event with no usable time is placed, and
-    /// the clock of a type that streams make with nothing to bound how far
-    /// back they date it, which the events they make move too
-    /// (`dispatch::StepInputs`). Only the types the program reads have one.
+    /// The same per type: where an event with no usable time is placed.
+    /// Only the types the program reads have one.
     pub(super) latest_event_time_by_type: FxHashMap<Arc<str>, DateTime<Utc>>,
     /// Events dropped behind the watermark ([`LossCounters::late_events`]);
     /// the windows count their own.
@@ -183,6 +181,16 @@ pub struct Engine {
     /// restore, and once a type that streams make gets a clock
     /// (`made_unclocked`).
     pub(super) step_inputs: Option<dispatch::StepInputs>,
+    /// The latest time of an event of each type that a step takes and that
+    /// streams make with nothing to bound how far back they date it: its
+    /// clock for that step (`dispatch::StepClock`).
+    pub(super) made_type_clocks: FxHashMap<String, DateTime<Utc>>,
+    /// The clock of the last input event's type before that event moved it:
+    /// the first time there is when it had none.
+    pub(super) clock_was: DateTime<Utc>,
+    /// The clocks the pass in progress follows, as they stood before
+    /// (`dispatch::StepTimes`). Empty between two passes.
+    pub(super) moved: dispatch::Moved,
     /// What an event can make due itself, and which passes a batch may leave
     /// out (`dispatch::GateShape`): worked out with `window_close_order`, and
     /// forgotten with it and once a type is first read.
@@ -256,6 +264,9 @@ impl Engine {
             pass_clocks: Vec::new(),
             lateness_sources: None,
             step_inputs: None,
+            made_type_clocks: FxHashMap::default(),
+            clock_was: DateTime::<Utc>::MIN_UTC,
+            moved: dispatch::Moved::default(),
             made_unclocked: rustc_hash::FxHashSet::default(),
             window_out_of_order: FxHashMap::default(),
             late_data_configs: FxHashMap::default(),
@@ -1371,6 +1382,11 @@ impl Engine {
                 .iter()
                 .map(|(event_type, at)| (event_type.to_string(), time_range::nanos(*at)))
                 .collect(),
+            made_type_clocks: self
+                .made_type_clocks
+                .iter()
+                .map(|(event_type, at)| (event_type.clone(), time_range::nanos(*at)))
+                .collect(),
         }
     }
 
@@ -1565,6 +1581,14 @@ impl Engine {
                 .insert(Arc::from(event_type.as_str()), at);
         }
         self.latest_event_time = latest_of_any;
+
+        // Of the types this program reads too.
+        self.made_type_clocks = cp
+            .made_type_clocks
+            .iter()
+            .filter(|(event_type, _)| self.router.get_routes(event_type).is_some())
+            .map(|(event_type, ns)| (event_type.clone(), DateTime::from_timestamp_nanos(*ns)))
+            .collect();
 
         info!(
             "Engine restored: {} events processed, {} streams with state (schema v{})",

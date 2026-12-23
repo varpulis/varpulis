@@ -1278,6 +1278,112 @@ stream F = E
     assert_eq!(losses.filters_without_value, 1);
 }
 
+/// A match lasts from the earliest time of its events to the latest, in
+/// whatever order an `and` took them. An event with no usable time gives
+/// none, wherever the engine placed it: between two others it changes
+/// nothing, and as the first event the run took, or the last, it leaves the
+/// match without a duration.
+#[test]
+fn a_match_lasts_between_the_usable_times_of_its_events() {
+    let steps = "A as a -> B where k == a.k as b -> C where k == a.k as c";
+    let both = "A as a -> (B where k == a.k as b and C where k == a.k as c)";
+    let of = |second: u32| at(second, r#""k": "x""#);
+    let other = |second: u32| at(second, r#""k": "y""#);
+    let (none, ten) = (None, Some(10_000));
+    for (pattern, events, lasts) in [
+        (steps, [("A", of(0)), ("B", of(5)), ("C", of(10))], ten),
+        (
+            steps,
+            [("A", of(0)), ("B", no_time("x")), ("C", of(10))],
+            ten,
+        ),
+        (
+            steps,
+            [("A", of(0)), ("B", of(5)), ("C", no_time("x"))],
+            none,
+        ),
+        (
+            steps,
+            [("A", no_time("x")), ("B", of(5)), ("C", of(10))],
+            none,
+        ),
+        (both, [("A", of(0)), ("C", of(10)), ("B", of(5))], ten),
+        (
+            both,
+            [("A", of(0)), ("B", no_time("x")), ("C", of(10))],
+            ten,
+        ),
+        (
+            both,
+            [("A", of(0)), ("C", of(10)), ("B", no_time("x"))],
+            none,
+        ),
+    ] {
+        // Where an event of `B` with no usable time is placed.
+        for read_before in [3, 50] {
+            let mut program = compile(&format!(
+                "
+event A:
+    k: str
+
+event B:
+    k: str
+
+event C:
+    k: str
+
+pattern P = {pattern} within 100s
+
+stream S = P
+    .emit(ms: match_duration_ms, rate: match_rate)
+"
+            ));
+            let mut input = vec![("B", other(read_before))];
+            input.extend(events.clone());
+            let out = run(&mut program, "S", &input);
+            assert_eq!(out.len(), 1, "{pattern}, {events:?}: {out:?}");
+            let ms = out[0].get("ms").and_then(|ms| ms.as_i64());
+            assert_eq!(ms, lasts, "{pattern}, {events:?}: {out:?}");
+            assert_eq!(out[0].get("rate").is_some(), lasts.is_some(), "{out:?}");
+        }
+    }
+}
+
+/// An event with no usable time goes at the latest time read of an input
+/// event of its type, whatever the program does with the type: a pattern
+/// that waits for one a stream makes of it, by the times of those, moves
+/// nothing.
+#[test]
+fn a_step_on_a_made_type_moves_no_unreadable_time() {
+    let seen = "
+stream T = A
+    .window(2)
+    .select(k: k)
+
+stream Seen = T
+    .emit(k: k)
+";
+    let step = "
+stream Pair = Z as z -> T as t
+    .within(1000s)
+    .emit(k: t.k)
+";
+    for vpl in [seen.to_string(), format!("{seen}{step}")] {
+        for (raw, goes) in [(true, 10), (false, 500)] {
+            let mut program = compile(&vpl);
+            let mut input = vec![("Z", at(0, r#""k": "z""#))];
+            if raw {
+                input.push(("T", at(10, r#""k": "raw""#)));
+            }
+            input.push(("A", at(400, r#""k": "a""#)));
+            input.push(("A", at(500, r#""k": "b""#)));
+            assert_eq!(run(&mut program, "Seen", &input).len(), input.len() - 1);
+            let out = placed(&mut program, "T", &no_time("t"));
+            assert_eq!(time_in(&out, "Seen"), time(goes), "a raw T: {raw}{vpl}");
+        }
+    }
+}
+
 /// The events a `.process()` function emits take the time of the event it
 /// ran for, and its state: none usable when that event had none.
 #[test]

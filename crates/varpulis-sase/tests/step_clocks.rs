@@ -42,11 +42,12 @@ fn at(ms: i64) -> DateTime<Utc> {
 }
 
 /// An event of `event_type` with the key `k`, `ms` after the start; `id`
-/// tells it in the matches.
+/// tells it in the matches, and `v` is a number a trend compares.
 fn ev(event_type: &str, id: i64, k: i64, ms: i64) -> Event {
     let mut event = Event::new(event_type)
         .with_field("id", Value::Int(id))
-        .with_field("k", Value::Int(k));
+        .with_field("k", Value::Int(k))
+        .with_field("v", Value::Int(id * id % 7));
     event.timestamp = at(ms);
     event
 }
@@ -466,6 +467,32 @@ fn runs_that_are_over_do_not_pile_up() {
     }
 }
 
+/// A source that falls silent has the runs that wait for it kept, up to the
+/// cap. They leave once it is back and in step with the other: what is held
+/// then is what it was before.
+#[test]
+fn what_a_silence_kept_leaves_once_the_source_is_back() {
+    for partitioned in [false, true] {
+        let steps = vec![step("A"), keyed("B", "b", "a")];
+        let mut pattern = engine(steps, Duration::from_secs(10)).with_max_runs(1_000);
+        if partitioned {
+            pattern = pattern.with_partition_by("k".into());
+        }
+        let mut host = Host::new(pattern, true);
+        let _ = host.feed(&ev("B", -1, -1, 0));
+        for id in 0..3_000 {
+            let _ = host.feed(&ev("A", id, id % 7, secs(id)));
+        }
+        assert!(host.held() > 500, "{} runs kept", host.held());
+        for id in 3_000..5_000 {
+            let _ = host.feed(&ev("A", id, id % 7, secs(id)));
+            let _ = host.feed(&ev("B", id, -1, secs(id)));
+        }
+        assert!(host.held() <= 11 + 8, "{} runs held", host.held());
+        assert_eq!(host.engine.total_runs_dropped, 0);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Against the pattern's own clock, and against an input in time order
 // ---------------------------------------------------------------------------
@@ -525,6 +552,21 @@ fn cases() -> Vec<Case> {
         ),
         case("a closure in the middle", A_THEN_BC, None, || {
             let steps = vec![step("A"), all(keyed("B", "b", "a")), keyed("C", "c", "a")];
+            engine(steps, WITHIN)
+        }),
+        case("a trend, then a step", A_THEN_BC, None, || {
+            let rises = Predicate::CompareRef {
+                field: "v".into(),
+                op: CompareOp::Gt,
+                ref_alias: "b".into(),
+                ref_field: "v".into(),
+            };
+            let rising = SasePattern::Event {
+                event_type: "B".into(),
+                predicate: Some(rises),
+                alias: Some("b".into()),
+            };
+            let steps = vec![step("A"), all(rising), keyed("C", "c", "a")];
             engine(steps, WITHIN)
         }),
         case("a closure at the end", AB, None, || {
@@ -670,7 +712,8 @@ fn counts(engine: &SaseEngine) -> [u64; 5] {
 
 /// On an input in time order, the pattern gives what it gives on its own
 /// clock, at the same events and in the same order, and drops, evicts and
-/// counts the same.
+/// counts the same. At the cap, where a pattern that time completes refuses
+/// a start, it makes room if it can, and gives that and more.
 #[test]
 fn an_input_in_time_order_gives_the_same() {
     for case in cases() {
@@ -681,21 +724,46 @@ fn an_input_in_time_order_gives_the_same() {
             let input = in_time_order(&mut rng, case.types, 400, gap);
             let mut own = Host::new(set((case.build)(), round), false);
             let mut by_step = Host::new(set((case.build)(), round), true);
+            let mut refused = false;
             for event in &input {
                 let expected = all_shown(&own.feed(event));
                 let given = all_shown(&by_step.feed(event));
-                assert_eq!(given, expected, "{}, round {round}: {event:?}", case.name);
+                refused |= !own.engine.holding_types().is_empty()
+                    && own.engine.total_runs_dropped + own.engine.total_runs_evicted > 0;
+                if refused {
+                    assert_has(&given, &expected, &case, round, event);
+                } else {
+                    assert_eq!(given, expected, "{}, round {round}: {event:?}", case.name);
+                }
                 found += given.len();
             }
-            assert_eq!(all_shown(&by_step.end()), all_shown(&own.end()));
-            assert_eq!(
-                counts(&by_step.engine),
-                counts(&own.engine),
-                "{}, round {round}",
-                case.name
-            );
+            let (given, expected) = (all_shown(&by_step.end()), all_shown(&own.end()));
+            if refused {
+                let dropped = by_step.engine.total_runs_dropped;
+                assert!(dropped <= own.engine.total_runs_dropped, "{}", case.name);
+            } else {
+                assert_eq!(given, expected, "{}, round {round}", case.name);
+                assert_eq!(
+                    counts(&by_step.engine),
+                    counts(&own.engine),
+                    "{}, round {round}",
+                    case.name
+                );
+            }
         }
         assert!(found > 0, "{}: nothing matched", case.name);
+    }
+}
+
+/// `given` has each of `expected`, as many times.
+fn assert_has(given: &[String], expected: &[String], case: &Case, round: u64, event: &Event) {
+    let has = counted(given.to_vec());
+    for (m, times) in counted(expected.to_vec()) {
+        assert!(
+            has.get(&m).copied().unwrap_or(0) >= times,
+            "{}, round {round}, at {event:?}: {m} {times} times, given {given:?}",
+            case.name
+        );
     }
 }
 
@@ -711,10 +779,15 @@ fn counted(matches: Vec<String>) -> BTreeMap<String, usize> {
 /// Whatever the order events come in, inside a type too, the pattern gives
 /// at each event all it gives on its own clock, and what it gives beyond
 /// that is right by the events' times. The cap refuses no start that it does
-/// not refuse otherwise.
+/// not refuse otherwise. A trend aside: its groups hold one run each, and an
+/// event that comes late can go on with the one kept for it, where it would
+/// open another.
 #[test]
 fn an_input_out_of_order_gives_nothing_less() {
     for case in cases() {
+        if case.name == "a trend, then a step" {
+            continue;
+        }
         let mut more = 0;
         for round in 0..64 {
             let mut rng = Rng(round * 0x51_7CC1 + 3);
@@ -741,15 +814,7 @@ fn an_input_out_of_order_gives_nothing_less() {
                     assert!(case.right(m), "{}, round {round}: {}", case.name, shown(m));
                 }
                 let given = all_shown(&given);
-                let has = counted(given.clone());
-                for (m, times) in counted(expected.clone()) {
-                    let has = has.get(&m).copied().unwrap_or(0);
-                    assert!(
-                        has >= times,
-                        "{}, round {round}, at {event:?}: {m} {times} times, given {given:?}",
-                        case.name
-                    );
-                }
+                assert_has(&given, &expected, &case, round, event);
                 all_given.extend(given);
                 all_expected.extend(expected);
             }
@@ -760,7 +825,7 @@ fn an_input_out_of_order_gives_nothing_less() {
                 by_step.engine.total_runs_dropped,
                 own.engine.total_runs_dropped,
             );
-            assert_eq!(dropped, own_dropped, "{}, round {round}", case.name);
+            assert!(dropped <= own_dropped, "{}, round {round}", case.name);
         }
         // A pattern whose waits hold its clock back to the types of all its
         // steps has nothing more to wait for.

@@ -304,13 +304,6 @@ impl Run {
         }
     }
 
-    /// The instant the clocks have to pass before the run ends: its
-    /// deadline.
-    #[inline]
-    pub(crate) const fn end(&self) -> Option<DateTime<Utc>> {
-        self.event_time_deadline
-    }
-
     /// Under event time, start the run's WITHIN at `at` when `at` is before
     /// its start, the deadline moving with it: the window starts at the
     /// earliest event the run takes. An `and` takes its events in any order
@@ -481,7 +474,11 @@ impl Run {
 
     /// Check if run has timed out based on event-time watermark
     pub fn is_timed_out_event_time(&self, watermark: DateTime<Utc>) -> bool {
-        self.end().is_some_and(|end| watermark > end)
+        if let Some(deadline) = self.event_time_deadline {
+            watermark > deadline
+        } else {
+            false
+        }
     }
 
     /// Clone run for Kleene branching

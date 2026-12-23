@@ -1,17 +1,19 @@
 //! A run of a sequence waits for the types it needs: it ends once the clock
 //! of one of them has passed its deadline, and what is read of another type
-//! does not end it. So a rule over several sources gives the same matches
-//! whatever the source of a later step lags behind those of the steps before
-//! it, each source in its own order, as windows and absences do.
+//! alone does not end it. So the events of a source that lags behind those of
+//! the steps before find the runs that wait for them, each source in its own
+//! order, as windows and absences do.
 //!
 //! Each program here is fed one event at a time, in batches, and restarted
-//! from its snapshot after every event: the results are the same.
+//! from its snapshot after every event: the results and the losses are the
+//! same.
 
 use std::time::{Duration, Instant};
 
 use chrono::TimeDelta;
-use varpulis_engine::{Emit, Program};
-use varpulis_runtime::{Event, StreamingEventReader};
+use varpulis_engine::{Emit, LossCounters, Program};
+use varpulis_runtime::persistence::EngineCheckpoint;
+use varpulis_runtime::{codec, Event, StreamingEventReader};
 
 /// The events of an event file's lines, `@60s Order { id: 1 }`.
 fn events(lines: &str) -> Vec<Event> {
@@ -40,38 +42,72 @@ fn shown(emits: &[Emit]) -> Vec<String> {
 
 /// What each event of `input` gives, then the end of the input.
 fn calls(vpl: &str, input: &[Event]) -> Vec<Vec<String>> {
-    let mut program = compile(vpl);
-    let mut restarted = compile(vpl);
+    calls_at_most(None, vpl, input).0
+}
+
+/// As [`calls`], with at most `max_runs` open runs, and what was lost.
+fn calls_at_most(
+    max_runs: Option<usize>,
+    vpl: &str,
+    input: &[Event],
+) -> (Vec<Vec<String>>, LossCounters) {
+    let load = || {
+        let mut program = compile(vpl);
+        if let Some(max_runs) = max_runs {
+            program.set_max_runs(max_runs);
+        }
+        program
+    };
+    let mut program = load();
+    let mut restarted = load();
+    // What the programs before each restart lost.
+    let mut carried = LossCounters::default();
     let mut given: Vec<Vec<String>> = Vec::new();
     for event in input {
         given.push(shown(&program.feed(event.clone()).unwrap()));
         let snapshot = restarted.snapshot().unwrap();
-        restarted = compile(vpl);
+        carried = carried.zip_with(restarted.losses(), u64::saturating_add);
+        restarted = load();
         restarted.restore(&snapshot).unwrap();
         let after_a_restore = shown(&restarted.feed(event.clone()).unwrap());
         assert_eq!(Some(&after_a_restore), given.last(), "restarted\n{vpl}");
+        let losses = carried.zip_with(restarted.losses(), u64::saturating_add);
+        assert_eq!(losses, program.losses(), "restarted, at {event:?}\n{vpl}");
     }
     given.push(shown(&program.end_of_input().unwrap()));
     let after_a_restore = shown(&restarted.end_of_input().unwrap());
     assert_eq!(Some(&after_a_restore), given.last(), "restarted\n{vpl}");
     for size in [2, 3, input.len()] {
-        let mut batches = compile(vpl);
+        let mut batches = load();
         let mut out = Vec::new();
         for batch in input.chunks(size) {
             out.extend(shown(&batches.feed_batch(batch.to_vec()).unwrap()));
         }
         out.extend(shown(&batches.end_of_input().unwrap()));
         assert_eq!(out, given.concat(), "{size} events at a time\n{vpl}");
+        let losses = batches.losses();
+        assert_eq!(losses, program.losses(), "{size} events at a time\n{vpl}");
     }
-    given
+    (given, program.losses())
 }
 
 /// The results of the stream `of`, each with the second of the event whose
 /// call gives it, or `end`.
 fn given(vpl: &str, lines: &str, of: &str) -> Vec<String> {
+    given_at_most(None, vpl, lines, of).0
+}
+
+/// As [`given`], with at most `max_runs` open runs, and what was lost.
+fn given_at_most(
+    max_runs: Option<usize>,
+    vpl: &str,
+    lines: &str,
+    of: &str,
+) -> (Vec<String>, LossCounters) {
     let input = events(lines);
     let mut given = Vec::new();
-    for (i, results) in calls(vpl, &input).into_iter().enumerate() {
+    let (calls, losses) = calls_at_most(max_runs, vpl, &input);
+    for (i, results) in calls.into_iter().enumerate() {
         let call = input.get(i).map_or("end".to_string(), |event| {
             (event.timestamp.timestamp_millis() as f64 / 1e3).to_string()
         });
@@ -80,7 +116,7 @@ fn given(vpl: &str, lines: &str, of: &str) -> Vec<String> {
             .filter(|result| result.split(' ').next() == Some(of));
         given.extend(results.map(|result| format!("{call}: {result}")));
     }
-    given
+    (given, losses)
 }
 
 /// What `input` gives of the stream `of`, in no particular order.
@@ -361,6 +397,252 @@ stream Alert = Unacked
             ["70: Alert id=1 @60"],
             "{vpl}"
         );
+    }
+}
+
+/// Which clock ends a run, by hand: at an operand of an `and` that two types
+/// can take, the slower of the two; past a trend, that of the step that
+/// follows it, though the group of the run goes on, with a tolerance too.
+#[test]
+fn a_run_waits_for_the_slower_of_the_types_that_can_take_its_step() {
+    let trend = |tolerance: &str| {
+        format!(
+            "stream Out = A as a -> all A.increasing(v) as b -> C as c
+    .within(10s)
+    .partition_by(k){tolerance}
+    .longest()
+    .emit(a: a.v, n: count(b), c: c.v)
+"
+        )
+    };
+    let rows = [
+        (
+            "pattern P = A as a
+    -> ((B where k == a.k as b or C where k == a.k as c) and D where k == a.k as d)
+    within 10s
+
+stream Out = P
+    .emit(a: a.v, d: d.v)
+"
+            .to_string(),
+            "\
+@10s A { k: 1, v: 0 }
+@5s D { k: 8, v: 1 }
+@5s C { k: 8, v: 2 }
+@110s B { k: 9, v: 3 }
+@110s A { k: 9, v: 4 }
+@15s C { k: 1, v: 5 }
+@16s D { k: 1, v: 6 }
+",
+            "16: Out a=0 d=6 @16",
+        ),
+        (
+            trend(""),
+            "\
+@10s C { k: 1, v: 0 }
+@60s A { k: 1, v: 1 }
+@61s A { k: 1, v: 2 }
+@160s A { k: 1, v: 1 }
+@161s A { k: 1, v: 5 }
+@68s C { k: 1, v: 8 }
+",
+            "68: Out a=1 c=8 n=1 @68",
+        ),
+        // The later rise comes before the deadline and its tolerance.
+        (
+            trend("\n    .watermark(out_of_order: 30s)"),
+            "\
+@10s C { k: 1, v: 0 }
+@60s A { k: 1, v: 1 }
+@61s A { k: 1, v: 2 }
+@75s A { k: 1, v: 1 }
+@76s A { k: 1, v: 5 }
+@68s C { k: 1, v: 8 }
+",
+            "68: Out a=1 c=8 n=1 @68",
+        ),
+    ];
+    for (vpl, lines, expected) in rows {
+        assert_eq!(given(&vpl, lines, "Out"), [expected], "{vpl}");
+    }
+}
+
+/// A run stays until its pattern reads an event past its deadline: one that
+/// is behind a later one of its own type finds it, where a stream on the way
+/// kept that later one from the pattern.
+#[test]
+fn a_run_is_given_up_at_an_event_its_pattern_reads() {
+    let vpl = "stream Big = C
+    .where(v > 10)
+    .select(v: v)
+
+stream Pair = A as a -> Big as b
+    .within(10s)
+    .emit(a: a.v, b: b.v)
+";
+    let (first, last) = ("@0s A { v: 0 }\n@20s C { v: 1 }\n", "@5s C { v: 20 }\n");
+    assert_eq!(
+        given(vpl, &format!("{first}{last}"), "Pair"),
+        ["5: Pair a=0 b=20 @5"]
+    );
+    let read = format!("{first}@30s A {{ v: 2 }}\n{last}");
+    assert_eq!(given(vpl, &read, "Pair"), [""; 0]);
+}
+
+/// The event that opens a run can be read by its next step too, through a
+/// stream. Read an hour after its time, behind a later one of its type, it
+/// moves the run on all the same, though the clocks have passed the deadline
+/// of the run already: that is judged once the event has gone through every
+/// stream.
+#[test]
+fn a_run_opened_late_takes_what_comes_with_its_first_event() {
+    let activity = "stream Activity = merge(Login, Upload)\n\n";
+    let known = "stream Known = Login\n    .where(user != \"root\")\n\n";
+    let two = "stream Two = Login
+    .partition_by(user)
+    .window(2)
+    .aggregate(user: last(user), n: count())
+    .emit(user: user, n: n)
+
+";
+    // At 70 s and 100 s: what the two logins give, each at its deadline.
+    let both = ["70: Out user=\"ann\" @670", "100: Out user=\"ann\" @700"];
+    for (above, steps, tail, expected) in [
+        (
+            activity,
+            "Login as l -> all Activity as a",
+            "\n    .longest()",
+            &both[..],
+        ),
+        (
+            activity,
+            "Login as l -> Activity as a -> NOT Logout",
+            "",
+            &both,
+        ),
+        (known, "Login as l -> Known as k -> NOT Logout", "", &both),
+        (two, "Login as l -> Two as t -> NOT Logout", "", &both[1..]),
+        (
+            activity,
+            "(Login as l and Activity as a) -> NOT Logout",
+            "",
+            &both,
+        ),
+        (
+            activity,
+            "Login as l -> (Activity as a or Upload as a) -> NOT Logout",
+            "",
+            &both,
+        ),
+    ] {
+        let vpl = format!(
+            "{above}pattern P = {steps}
+    within 10m
+    partition by user
+
+stream Out = P{tail}
+    .emit(user: l.user)
+"
+        );
+        let input = "\
+@3700s Logout { user: \"bob\" }
+@3700s Upload { user: \"bob\" }
+@3700s Login { user: \"bob\" }
+@3730s Logout { user: \"bob\" }
+@40s Upload { user: \"ann\" }
+@70s Login { user: \"ann\" }
+@100s Login { user: \"ann\" }
+";
+        assert_eq!(given(&vpl, input, "Out"), expected, "{vpl}");
+    }
+}
+
+/// An event counts as out of order when a run that is open hides it. One
+/// that is over hides none, whether it has left yet or not: a restart does
+/// not change the count.
+#[test]
+fn a_run_that_is_over_hides_no_event() {
+    let hidden =
+        "@0s A { k: 1 }\n@0s D { k: 8 }\n@9s B { k: 1 }\n@100s A { k: 9 }\n@100s D { k: 8 }\n";
+    for wait in ["", " -> NOT D where k == a.k"] {
+        let vpl = format!(
+            "pattern P = A as a -> B where k == a.k as b -> C where k == a.k as c{wait}
+    within 10s
+
+stream Out = P
+    .emit(k: a.k)
+"
+        );
+        for (between, count) in [("", 1), ("@50s C { k: 9 }\n", 0)] {
+            let lines = format!("{hidden}{between}@5s C {{ k: 1 }}\n");
+            let (given, losses) = given_at_most(None, &vpl, &lines, "Out");
+            assert_eq!(given, [""; 0], "{vpl}");
+            assert_eq!(
+                losses.sequence_steps_out_of_order, count,
+                "after {between:?}\n{vpl}"
+            );
+        }
+    }
+}
+
+/// What a pass closes finds the clocks no earlier than they stood before it:
+/// a run they had passed takes nothing the pass gives, however many others
+/// wait beside it.
+#[test]
+fn a_pass_brings_no_run_back() {
+    let below = "pattern Q = B as b -> NOT C where k == b.k
+    within 3s
+
+stream Quiet = Q
+    .emit(k: b.k)
+
+";
+    for (key, by_key) in [(" where k == a.k", ""), ("", "\n    .partition_by(k)")] {
+        let vpl = format!(
+            "{below}stream Out = A as a -> Quiet{key} as q
+    .within(10s){by_key}
+    .emit(k: a.k)
+"
+        );
+        for others in [0, 1, 20] {
+            let others: Vec<String> = (0..others)
+                .map(|n| format!("@{}s A {{ k: {} }}\n", 41 + n, 100 + n))
+                .collect();
+            // Every clock is at 40 s, then a source comes 30 s behind.
+            let lines = format!(
+                "@40s A {{ k: 9 }}\n@40s B {{ k: 9 }}\n@40s C {{ k: 9 }}\n@9s A {{ k: 1 }}\n{}@10s B {{ k: 1 }}\n",
+                others.concat()
+            );
+            assert_eq!(given(&vpl, &lines, "Out"), [""; 0], "{lines}{vpl}");
+        }
+    }
+}
+
+/// A type that streams make goes by the clocks of the types feeding them,
+/// until it comes from outside too: from then on its own clock counts with
+/// theirs, and can be behind them. The runs they had passed end first,
+/// however many others wait.
+#[test]
+fn a_type_that_first_comes_from_outside_brings_no_run_back() {
+    let vpl = "stream T = A
+    .where(v > 5)
+    .select(k: k)
+
+stream Out = Z as z -> T where k == z.k as t
+    .within(10s)
+    .emit(k: z.k)
+";
+    for others in [0, 20] {
+        let others: Vec<String> = (0..others)
+            .map(|n| format!("@{}s Z {{ k: {} }}\n", 200 + n, 100 + n))
+            .collect();
+        for (before, expected) in [("", &[][..]), ("@1s T { k: 8 }\n", &["5: Out k=1 @5"])] {
+            let lines = format!(
+                "@0s Z {{ k: 1 }}\n{before}@5s A {{ k: 9, v: 1 }}\n{}@400s Z {{ k: 2 }}\n@300s A {{ k: 9, v: 1 }}\n@5s T {{ k: 1 }}\n",
+                others.concat()
+            );
+            assert_eq!(given(vpl, &lines, "Out"), expected, "{lines}");
+        }
     }
 }
 
@@ -656,6 +938,41 @@ stream Pair = A as a -> Some where k == a.k as b
     }
 }
 
+/// A snapshot keeps the clock of a type that a count window makes. One that
+/// does not hold it restores: the type has no clock until its next event,
+/// and ends no run until then.
+#[test]
+fn a_snapshot_without_the_clock_of_a_made_type_ends_no_run_by_it() {
+    let vpl = "stream Two = B
+    .window(2)
+
+stream Pair = A as a -> Two where k == a.k as b
+    .within(5m)
+    .emit(k: b.k)
+";
+    let input = events(
+        "@10s A { k: 4 }\n@1000s A { k: 2 }\n@400s B { k: 3 }\n@401s B { k: 3 }\n@20s B { k: 4 }\n@21s B { k: 3 }\n",
+    );
+    for (kept, pairs) in [(true, &[][..]), (false, &["Pair k=4 @20"])] {
+        let mut program = compile(vpl);
+        for event in &input[..4] {
+            assert!(program.feed(event.clone()).unwrap().is_empty());
+        }
+        let mut snapshot: EngineCheckpoint =
+            codec::deserialize(&program.snapshot().unwrap()).unwrap();
+        assert_eq!(snapshot.made_type_clocks.len(), 1);
+        if !kept {
+            snapshot.made_type_clocks.clear();
+        }
+        let snapshot = codec::serialize(&snapshot, codec::CheckpointFormat::active()).unwrap();
+        let mut program = compile(vpl);
+        program.restore(&snapshot).unwrap();
+        assert!(program.feed(input[4].clone()).unwrap().is_empty());
+        let given = shown(&program.feed(input[5].clone()).unwrap());
+        assert_eq!(given, pairs, "the clock kept: {kept}");
+    }
+}
+
 /// Live, a type gone quiet past the idle grace moves on with the wall clock,
 /// and ends the runs that wait for it; without a grace they wait. The
 /// grace does not move the clock of a step fed through a count window: the
@@ -686,6 +1003,89 @@ stream Pair = A as a -> {step} where k == a.k as b
         assert!(program.tick_at(later).unwrap().is_empty());
         let given = shown(&program.feed(input[3].clone()).unwrap());
         assert_eq!(given, pairs, "{step}, {grace:?}");
+    }
+}
+
+/// Live, a type not read yet moves on with the wall clock too, and its first
+/// event takes its clock back. The runs that clock had passed end first,
+/// however many others wait; without a grace they wait for that event.
+#[test]
+fn the_first_event_of_a_type_brings_no_run_back() {
+    let vpl = "stream Pair = A as a -> B where k == a.k as b
+    .within(5m)
+    .emit(k: b.k)
+";
+    for others in [0, 20] {
+        for (grace, pairs) in [
+            (None, &["Pair k=1 @5"][..]),
+            (Some(Duration::from_mins(1)), &[]),
+        ] {
+            let mut program = compile(vpl);
+            program.set_idle_grace(grace);
+            let mut lines = "@0s A { k: 1 }\n".to_string();
+            for n in 0..others {
+                lines += &format!("@{n}s A {{ k: {} }}\n", 100 + n);
+            }
+            lines += "@1000s A { k: 2 }\n";
+            for event in events(&lines) {
+                assert!(program.feed(event).unwrap().is_empty());
+            }
+            let later = Instant::now() + Duration::from_mins(20);
+            assert!(program.tick_at(later).unwrap().is_empty());
+            let first = events("@5s B { k: 1 }\n").remove(0);
+            let given = shown(&program.feed(first).unwrap());
+            assert_eq!(given, pairs, "{others} others, {grace:?}");
+        }
+    }
+}
+
+/// Live, after a silence that the wall clock went through, the events of the
+/// time before come at once, the first of the type that cancels among them:
+/// it takes the clock of the waits back, and they complete by the events as
+/// they would have without the silence.
+#[test]
+fn the_waits_of_a_silence_complete_by_its_events() {
+    for by_key in ["", "\n    partition by user"] {
+        let vpl = format!(
+            "pattern P = Login as l
+    -> Upload where user == l.user as u
+    -> NOT Logout where user == l.user
+    within 10s{by_key}
+
+stream Alert = P
+    .emit(user: l.user)
+"
+        );
+        let input = events(
+            "\
+@0s Upload { user: \"eve\" }
+@4s Logout { user: \"eve\" }
+@5s Login { user: \"ann\" }
+@6s Upload { user: \"ann\" }
+@7s Logout { user: \"bob\" }
+@8s Login { user: \"bob\" }
+@9s Upload { user: \"bob\" }
+@20s Logout { user: \"eve\" }
+",
+        );
+        for silent in [false, true] {
+            let mut program = compile(&vpl);
+            program.set_idle_grace(Some(Duration::from_mins(1)));
+            assert!(program.feed(input[0].clone()).unwrap().is_empty());
+            if silent {
+                let later = Instant::now() + Duration::from_mins(20);
+                assert!(program.tick_at(later).unwrap().is_empty());
+            }
+            for event in &input[1..7] {
+                let given = shown(&program.feed(event.clone()).unwrap());
+                assert_eq!(given, [""; 0], "at {event:?}, silent: {silent}");
+            }
+            assert_eq!(
+                shown(&program.feed(input[7].clone()).unwrap()),
+                ["Alert user=\"ann\" @15", "Alert user=\"bob\" @18"],
+                "silent: {silent}{by_key}"
+            );
+        }
     }
 }
 
@@ -721,4 +1121,89 @@ fn a_rare_type_that_lags_finds_its_runs_under_the_cap() {
         }
         assert_eq!(program.losses().runs_dropped, 0);
     }
+}
+
+/// At its cap, a pattern that time completes makes room as another does,
+/// among its runs that wait for a step and that the latest time read of any
+/// type has passed: whether what completes it is read or not, the latest
+/// starts are there when their step comes, and none is refused.
+#[test]
+fn a_pattern_that_time_completes_makes_room_at_the_cap() {
+    let forms = [
+        ("A as a -> C where id == a.id as c", ""),
+        (
+            "A as a -> C where id == a.id as c -> NOT Ack where id == a.id",
+            "",
+        ),
+        ("A as a -> all C where id == a.id as c", "\n    .longest()"),
+        (
+            "A as a -> C where id == a.id as c",
+            "\n    .not(Ack where id == a.id)",
+        ),
+    ];
+    let c = |at: i64, id: i64| format!("@{at}s C {{ id: {id} }}\n");
+    let a = |at: i64, id: i64| format!("@{at}s A {{ id: {id} }}\n");
+    let ack = |at: i64| format!("@{at}s Ack {{ id: 99 }}\n");
+    for (steps, tail) in forms {
+        let vpl = format!(
+            "pattern P = {steps}
+    within 10s
+
+stream Out = P{tail}
+    .emit(id: a.id)
+"
+        );
+        for acks in ["never read", "as late as the Cs", "in step with the As"] {
+            let mut lines = c(0, 99);
+            let mut late = String::new();
+            for id in 0..20 {
+                let at = 20 * id;
+                lines += &a(at, id);
+                late += &c(at + 5, id);
+                match acks {
+                    "as late as the Cs" => late += &ack(at + 6),
+                    "in step with the As" => lines += &ack(at),
+                    _ => {}
+                }
+            }
+            late += &c(1_000, 99);
+            if acks != "never read" {
+                late += &ack(1_000);
+            }
+            let (mut given, losses) = given_at_most(Some(4), &vpl, &(lines + &late), "Out");
+            for result in &mut given {
+                let from = result.find("id=").unwrap();
+                result.replace_range(..from, "");
+                let to = result.find(' ').unwrap();
+                result.truncate(to);
+            }
+            assert_eq!(
+                given,
+                ["id=16", "id=17", "id=18", "id=19"],
+                "Acks {acks}\n{vpl}"
+            );
+            assert_eq!(losses.runs_dropped, 0, "Acks {acks}\n{vpl}");
+        }
+    }
+}
+
+/// An alternative of an `or` that goes on past its first step is a run of its
+/// own, which the cap counts: it makes room as a start does.
+#[test]
+fn an_alternative_makes_room_at_the_cap() {
+    let vpl = "pattern P = A as a
+    -> (B where k == a.k as b or (D where k == a.k as d -> E where k == a.k as e))
+    within 10s
+
+stream Out = P
+    .emit(k: a.k)
+";
+    let mut lines = "@0s B { k: 99 }\n@0s D { k: 99 }\n@0s E { k: 99 }\n".to_string();
+    for k in 0..4 {
+        lines += &format!("@{}s A {{ k: {k} }}\n", 50 + k);
+    }
+    lines += "@150s A { k: 100 }\n@151s A { k: 101 }\n@152s D { k: 100 }\n@153s B { k: 100 }\n";
+    let (given, losses) = given_at_most(Some(4), vpl, &lines, "Out");
+    assert_eq!(given, ["153: Out k=100 @153"]);
+    assert_eq!(losses.runs_dropped, 0);
 }

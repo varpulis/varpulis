@@ -600,7 +600,9 @@ six orders.
 - **The window** counts from the earliest of the events, whichever came first.
   Under event time an operand may arrive after a later-stamped sibling and
   still match, as long as all the events fit in the `within`.
-- **Each run completes once**, with the first partner that comes after it.
+- **Each run completes once**, with the first partner read after it. Where one
+  of the logs lags behind the other, that one can be stamped before the event
+  that opened the run ([Timeout Handling](#timeout-handling)).
   Under the default `.stam()` every `DocumentA` and every `DocumentB` opens a
   run, so A1, A2, B gives two matches, (A1, B) and (A2, B); A, B1, B2 gives
   one, (A, B1), as `A -> B` does. `.stnm()` and `.strict()` behave as they do
@@ -788,8 +790,8 @@ passed its deadline. A type's clock is the latest time read of it. For a step
 that reads a stream, it is the slowest clock of the input types feeding that
 stream, less what the streams on the way hold back, as for an
 [absence](../language/operators.md#absence-not-b). What is read of another type
-does not end the run. So the events of a source that lags behind those of the
-earlier steps find the runs that wait for them, whatever the lag.
+alone does not end the run. So the events of a source that lags behind those of
+the earlier steps find the runs that wait for them, however far behind they are.
 
 ```vpl
 stream Exfiltration = Login as l
@@ -805,6 +807,11 @@ a login stamped 10:25 has been read by then.
 - In `A -> B -> C`, a run that holds its A needs a B and a C: it ends once the
   clock of either has passed its deadline. One that waits for `B or C` ends once
   both clocks have, and so does one that holds one event of `B and C`.
+- A run is given up at an event the pattern itself reads past its deadline. An
+  event out of order in its own source, read after a later one of its type, may
+  still find it when a stream on the way kept that later one from the pattern.
+  How far behind events may come is what [`.watermark(out_of_order:
+  ...)`](../reference/windows-aggregations.md#when-windows-close) declares.
 - A type not read yet has no clock, and ends no run. On a live stream, the idle
   grace moves the clock of a quiet type on with the wall clock, as for an
   absence.
@@ -813,16 +820,30 @@ a login stamped 10:25 has been read by then.
   it, less what a `.watermark()` on the way holds back. Nothing bounds how far
   behind their sources those events are dated, so no source says when they have
   all come, and no idle grace moves that clock.
-- What cancels a run is judged in the order the events are read
-  ([Sequence](#sequence)). In `A -> NOT B -> C`, where the Cs lag behind the Bs,
-  a B stamped after a C cancels the run when it is read before that C.
 - Runs that wait for a rare type stay open, and count against the pattern's
-  maximum of [10,000](../language/syntax.md#conditions-without-a-value). Where a
-  new run would go past it, room is made among those whose deadline the latest
-  time read of any type, less the pattern's `.watermark()`, has passed: half of
-  them go at a time, the earliest deadlines first. With `partition by`, each key
-  has a maximum of its own, and the runs whose deadline that time has passed are
-  at most as many over all the keys: past that, the earlier half of them goes.
+  maximum of [10,000](../language/syntax.md#conditions-without-a-value). Those
+  that wait for a type never read do too, up to that maximum, on a live stream
+  without an idle grace. Where a new run would go past it, room is made among
+  the runs that wait for a step and whose deadline the latest time read of any
+  type, less the pattern's `.watermark()`, has passed: half of them go at a
+  time, the earliest deadlines first. With `partition by`, each key has a
+  maximum of its own, and the runs whose deadline that time has passed are at
+  most as many over all the keys: past that, the earlier half of them goes.
+
+A run takes its events in the order they are read ([Sequence](#sequence)). So
+where one source lags behind another, four forms can still find other matches
+than the same events in time order:
+
+- An absence is judged as the events come. In `A -> NOT B -> C`, where the Cs
+  lag behind the Bs, a B stamped after a C cancels the run when it is read before
+  that C. In `A -> C -> NOT B`, it does not: the wait starts at the C.
+- A closure or a trend that has taken an event stamped after the step that
+  follows it hides that step, which counts in `sequence_steps_out_of_order`.
+- An `and` takes the first partner read, though it may be stamped before the
+  run's own first event, and has no room for the next one.
+- Under `.stnm()`, a pattern that starts with a closure holds one run at a time.
+  An event of the closure read once the run it belongs to is over opens the
+  next one, sooner than in time order.
 
 Two runs are matches when their `within` passes:
 

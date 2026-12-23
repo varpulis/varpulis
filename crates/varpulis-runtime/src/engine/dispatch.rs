@@ -160,64 +160,105 @@ pub(crate) struct StepInputs {
 enum StepClock {
     /// That of the input types feeding it.
     Fed(PatternClock),
-    /// The latest time of an event of the type itself, less what the
-    /// `.watermark()`s on the way hold back. A stream on the way dates what
-    /// it gives with nothing to bound how far behind its inputs that is
-    /// ([`gives_undated`]), so no clock of theirs says that the events of a
-    /// time have all come.
+    /// The latest time of an event of the type itself
+    /// (`Engine::made_type_clocks`), less what the `.watermark()`s on the way
+    /// hold back. A stream on the way dates what it gives with nothing to
+    /// bound how far behind its inputs that is ([`gives_undated`]), so no
+    /// clock of theirs says that the events of a time have all come.
     Own(String, Duration),
+}
+
+/// The clocks a pass follows, as they stood before what moved them: the input
+/// event the pass goes before, or the wall clock. What the pass gives finds
+/// them there, or as far as the instant that closes ([`StepTimes`]).
+#[derive(Default)]
+pub(crate) struct Moved {
+    /// Each type whose clock moved, with that clock before: the first time
+    /// there is when it had none.
+    types: Vec<(Arc<str>, DateTime<Utc>)>,
+    /// The clock of a type not read yet before it moved, the same way.
+    unread: Option<DateTime<Utc>>,
+}
+
+impl Moved {
+    /// The clock of `source` before it moved, when it did.
+    fn before(&self, source: &str) -> Option<DateTime<Utc>> {
+        let mut types = self.types.iter();
+        types.find(|(ty, _)| **ty == *source).map(|(_, was)| *was)
+    }
+
+    fn clear(&mut self) {
+        self.types.clear();
+        self.unread = None;
+    }
 }
 
 /// What a pattern can still take at its steps when it reads an event:
 /// nothing dated before the clock of the step's type
 /// ([`crate::sase::StepClocks`]).
-pub(super) enum StepTimes<'a> {
-    /// The clocks, as an input event or a close finds them.
-    Clocks {
-        steps: Option<&'a StepInputs>,
-        /// The clock of each input type read.
-        read: &'a FxHashMap<String, DateTime<Utc>>,
-        /// The latest time of each type, for [`StepClock::Own`].
-        latest: &'a FxHashMap<Arc<str>, DateTime<Utc>>,
-        /// The clock of a type not read yet, as for
-        /// [`PatternClock::slowest`].
-        unread: Option<DateTime<Utc>>,
-        /// No clock is past it. A pass gives what the clocks have passed in
-        /// time order: what a close gives finds them no further than the
-        /// instant it closes, since the rest is still to come. An input
-        /// event finds nothing due, and the last time there is here.
-        upto: DateTime<Utc>,
-    },
-    /// The end of the input, which a stream reads in time order
-    /// ([`drain`]): nothing it still has to read is dated before this time.
-    From(DateTime<Utc>),
+pub(super) struct StepTimes<'a> {
+    steps: Option<&'a StepInputs>,
+    /// The clock of each input type read.
+    read: &'a FxHashMap<String, DateTime<Utc>>,
+    /// The clock of each type that has one of its own ([`StepClock::Own`]).
+    made: &'a FxHashMap<String, DateTime<Utc>>,
+    /// The clock of a type not read yet, as for [`PatternClock::slowest`].
+    unread: Option<DateTime<Utc>>,
+    moved: &'a Moved,
+    /// The instant of what a pass gives, in time order: the rest of what the
+    /// clocks it follows (`moved`) have passed is still to come, so it finds
+    /// those no further than this, and where they stood before if that is
+    /// later. An input event finds nothing due, and the last time there is
+    /// here.
+    upto: DateTime<Utc>,
+    /// At the end of the input, which a stream reads in time order
+    /// ([`drain`]): nothing it still has to read is dated before this time,
+    /// and no clock is behind it.
+    from: Option<DateTime<Utc>>,
 }
 
-/// For the operations that follow a window or a pattern: none of them is a
-/// pattern.
-const NO_STEP: StepTimes<'static> = StepTimes::From(DateTime::<Utc>::MAX_UTC);
+/// The clocks as they stand, for the steps of the patterns of `$engine`,
+/// whose streams stay free to change: [`StepTimes`] of an input event.
+macro_rules! step_times {
+    ($engine:ident) => {
+        StepTimes {
+            steps: $engine.step_inputs.as_ref(),
+            read: &$engine.source_clocks,
+            made: &$engine.made_type_clocks,
+            unread: $engine.unread_clock,
+            moved: &$engine.moved,
+            upto: DateTime::<Utc>::MAX_UTC,
+            from: None,
+        }
+    };
+}
+use step_times;
 
 impl StepTimes<'_> {
     /// The clock of the `step`th type the runs of the pattern of `stream`
     /// wait for. `None` while a type feeding it has none: it ends no run.
     pub(super) fn of(&self, stream: &str, step: usize) -> Option<DateTime<Utc>> {
-        let (steps, read, latest, unread, upto) = match *self {
-            Self::Clocks {
-                steps,
-                read,
-                latest,
-                unread,
-                upto,
-            } => (steps?, read, latest, unread, upto),
-            Self::From(at) => return Some(at),
+        let clock = || match self.steps?.by_stream.get(stream)?.get(step)? {
+            StepClock::Fed(clock) => clock.slowest_of(|source| self.clock_of(source)),
+            StepClock::Own(ty, behind) => Some(before(*self.made.get(ty.as_str())?, *behind)),
         };
-        match steps.by_stream.get(stream)?.get(step)? {
-            StepClock::Fed(clock) => clock.slowest_of(|source| {
-                let clock = read.get(source).copied().or(unread)?;
-                Some(clock.min(upto))
-            }),
-            StepClock::Own(ty, behind) => Some(before(*latest.get(ty.as_str())?, *behind)),
+        // `None` is before any time.
+        clock().max(self.from)
+    }
+
+    /// The clock of the input type `source`.
+    #[inline]
+    fn clock_of(&self, source: &str) -> Option<DateTime<Utc>> {
+        let read = self.read.get(source).copied();
+        let clock = read.or(self.unread)?;
+        if clock <= self.upto {
+            return Some(clock);
         }
+        let was = match read {
+            Some(_) => self.moved.before(source),
+            None => self.moved.unread,
+        };
+        Some(was.map_or(clock, |was| was.max(self.upto)))
     }
 }
 
@@ -721,19 +762,6 @@ impl Engine {
                 .or(self.latest_event_time);
             return Placed::Unreadable(at.filter(|at| *at != event.timestamp));
         }
-        if self.note_latest(event) && self.latest_event_time.is_none_or(|t| event.timestamp > t) {
-            self.latest_event_time = Some(event.timestamp);
-        }
-        Placed::AtItsTime
-    }
-
-    /// Take in the time of `event` as the latest of its type, when it is and
-    /// the program reads the type ([`Self::reads_time_of`]): `false` when it
-    /// does not. The caller asks for each input event with a usable time, and
-    /// for each event a stream makes of a type whose clock is its own
-    /// ([`StepClock::Own`]).
-    #[inline]
-    fn note_latest(&mut self, event: &Event) -> bool {
         match self.latest_event_time_by_type.get_mut(&*event.event_type) {
             Some(latest) => {
                 if event.timestamp > *latest {
@@ -742,13 +770,16 @@ impl Engine {
             }
             None => {
                 if !self.reads_time_of(&event.event_type) {
-                    return false;
+                    return Placed::AtItsTime;
                 }
                 self.latest_event_time_by_type
                     .insert(Arc::clone(&event.event_type), event.timestamp);
             }
         }
-        true
+        if self.latest_event_time.is_none_or(|t| event.timestamp > t) {
+            self.latest_event_time = Some(event.timestamp);
+        }
+        Placed::AtItsTime
     }
 
     /// Whether the events of a type feed the times [`Self::place`] keeps:
@@ -1103,6 +1134,10 @@ impl Engine {
                 .as_mut()
                 .is_none_or(|gate| gate.due_before(at, clocked));
             if due || i == last {
+                if clocked {
+                    let moved = (Arc::clone(&event.event_type), self.clock_was);
+                    self.moved.types.push(moved);
+                }
                 self.close_passed(&mut inputs, &mut emitted, gate.as_mut())?;
             }
             // Then the event runs, and what it made due itself closes.
@@ -1192,6 +1227,9 @@ impl Engine {
         }
         if due {
             self.close_passed(inputs, emitted, gate)?;
+        } else {
+            // No pass follows what the wall clock moved.
+            self.moved.clear();
         }
         if self.gate_shape().sessions {
             self.move_session_clocks();
@@ -1200,7 +1238,8 @@ impl Engine {
     }
 
     /// A pass: what the clocks have passed closes, collected into
-    /// `emitted`. Then what `gate` waits for.
+    /// `emitted`. Then what `gate` waits for. The clocks it follows (`moved`)
+    /// are forgotten.
     fn close_passed(
         &mut self,
         inputs: &mut Inputs,
@@ -1208,7 +1247,9 @@ impl Engine {
         gate: Option<&mut CloseGate>,
     ) -> Result<(), super::error::EngineError> {
         let closes = self.pass_closes;
-        self.close_windows_into(CloseAt::Clock, inputs, emitted)?;
+        let closed = self.close_windows_into(CloseAt::Clock, inputs, emitted);
+        self.moved.clear();
+        closed?;
         if let Some(gate) = gate {
             self.note_pass(gate, self.pass_closes != closes);
         }
@@ -1234,16 +1275,19 @@ impl Engine {
     /// of its type drops it ([`Self::pre_dispatch_watermark`]). With an idle
     /// grace set, the type's silence counts from now. A type that no stream
     /// reads has neither (`false`): what is kept is bounded by the program,
-    /// not by its input.
+    /// not by its input. The clock as it stood is left in `clock_was`, for the
+    /// pass that follows.
     fn observe_source_clock(&mut self, event: &SharedEvent) -> bool {
         let has_clock = match self.source_clocks.get_mut(&*event.event_type) {
             Some(clock) => {
+                self.clock_was = *clock;
                 if event.timestamp > *clock {
                     *clock = event.timestamp;
                 }
                 true
             }
             None => {
+                self.clock_was = DateTime::<Utc>::MIN_UTC;
                 let read = self.router.get_routes(&event.event_type).is_some();
                 if read {
                     self.start_clock(&event.event_type, event.timestamp);
@@ -1278,11 +1322,36 @@ impl Engine {
     /// are worked out again, with it. So is what an event can make due
     /// ([`gate::GateShape`]): a wait that no longer waits for a type not
     /// read yet holds no window back.
+    ///
+    /// The clock of a step can go back then, this once: that of a type
+    /// streams make went by the types feeding them, and that of a type not
+    /// read yet by the wall clock, past the idle grace. The runs it had
+    /// passed end first ([`Self::end_runs_over`]).
     pub(super) fn start_clock(&mut self, event_type: &str, at: DateTime<Utc>) {
+        if self.step_inputs.is_none() {
+            self.work_out_step_inputs();
+        }
+        let made = self.made_unclocked.contains(event_type);
+        if made || self.unread_clock.is_some() {
+            self.end_runs_over();
+        }
         self.source_clocks.insert(event_type.to_string(), at);
         self.batch_gate_shape = None;
-        if !self.made_unclocked.is_empty() && self.made_unclocked.contains(event_type) {
+        if made {
             self.forget_what_clocks_wait_for();
+        }
+    }
+
+    /// End, in every pattern, the runs that no event they wait for can
+    /// complete any more, by the clocks as they stand
+    /// ([`crate::sase::SaseEngine::end_runs_over`]).
+    fn end_runs_over(&mut self) {
+        let times = step_times!(self);
+        for (name, stream) in &mut self.streams {
+            if let Some(sase) = &mut stream.sase_engine {
+                let clock_of = |step| times.of(name, step);
+                sase.end_runs_over(&StepClocks::new(&clock_of));
+            }
         }
     }
 
@@ -1333,6 +1402,7 @@ impl Engine {
         let Some(grace) = self.idle_grace else {
             return false;
         };
+        self.moved.clear();
         let mut any_moved = false;
         for (source, (latest, seen_at)) in &self.source_seen {
             let silent = now.saturating_duration_since(*seen_at);
@@ -1340,20 +1410,16 @@ impl Engine {
                 continue;
             };
             let moved = time_range::add_std(*latest, beyond);
-            match self.source_clocks.get_mut(source) {
-                Some(clock) => {
-                    if moved > *clock {
-                        *clock = moved;
-                        any_moved = true;
-                    }
-                }
-                None => {
-                    self.source_clocks.insert(source.clone(), moved);
-                    any_moved = true;
-                }
+            let was = self.source_clocks.get(source).copied();
+            if was.is_none_or(|was| moved > was) {
+                self.source_clocks.insert(source.clone(), moved);
+                let was = was.unwrap_or(DateTime::<Utc>::MIN_UTC);
+                self.moved.types.push((Arc::from(source.as_str()), was));
+                any_moved = true;
             }
         }
         // A type not read yet has been quiet since the first event read.
+        self.moved.unread = Some(self.unread_clock.unwrap_or(DateTime::<Utc>::MIN_UTC));
         self.unread_clock = self.first_read.and_then(|(first, read_at)| {
             let beyond = now.saturating_duration_since(read_at).checked_sub(grace)?;
             Some(time_range::add_std(first, beyond))
@@ -1728,7 +1794,9 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         let mut inputs = Inputs::new(self.event_budget, 0);
         let mut emitted_batch = Vec::new();
-        self.close_windows_into(at, &mut inputs, &mut emitted_batch)?;
+        let closed = self.close_windows_into(at, &mut inputs, &mut emitted_batch);
+        self.moved.clear();
+        closed?;
         if at == CloseAt::Clock && self.gate_shape().sessions {
             self.move_session_clocks();
         }
@@ -2110,7 +2178,7 @@ impl Engine {
             skip_flags,
             &self.functions,
             false,
-            &NO_STEP,
+            None,
         );
         if let Some(from) = dated {
             undate_aggregates(stream, from);
@@ -2118,13 +2186,7 @@ impl Engine {
         let result = result?;
         if self.trace_collector.is_enabled() {
             let closed = Some(start_idx - 1);
-            let times = StepTimes::Clocks {
-                steps: self.step_inputs.as_ref(),
-                read: &self.source_clocks,
-                latest: &self.latest_event_time_by_type,
-                unread: self.unread_clock,
-                upto: DateTime::<Utc>::MAX_UTC,
-            };
+            let times = step_times!(self);
             let trace = &mut self.trace_collector;
             Self::record_trace_for_result(trace, stream, &result, closed, &times);
         }
@@ -2257,7 +2319,7 @@ impl Engine {
     /// came too late for, run each of them, and queue what they output for
     /// the streams below, as caused by the same input event, `input`. It
     /// completes no wait by its time: a pass does ([`pass`]). What a pass
-    /// gives finds the clocks no further than `upto` ([`StepTimes`]).
+    /// gives at `upto` finds the clocks it follows there ([`StepTimes`]).
     #[allow(clippy::too_many_arguments)]
     fn dispatch_sync_event(
         &mut self,
@@ -2273,17 +2335,12 @@ impl Engine {
             self.work_out_step_inputs();
         }
         let own = self.step_inputs.as_ref().map(|steps| &steps.own);
-        if own.is_some_and(|own| own.contains(&*current_event.event_type))
-            && !current_event.time_unreadable()
-        {
-            self.note_latest(&current_event);
+        if own.is_some_and(|own| own.contains(&*current_event.event_type)) {
+            self.move_made_clock(&current_event);
         }
-        let times = StepTimes::Clocks {
-            steps: self.step_inputs.as_ref(),
-            read: &self.source_clocks,
-            latest: &self.latest_event_time_by_type,
-            unread: self.unread_clock,
+        let times = StepTimes {
             upto,
+            ..step_times!(self)
         };
         // Get stream names (Arc clone is O(1))
         let stream_names: Arc<[String]> = self
@@ -2316,7 +2373,7 @@ impl Engine {
                     Arc::clone(&current_event),
                     &self.functions,
                     !routed,
-                    &times,
+                    Some(&times),
                 )?;
 
                 // Record trace: pipeline result
@@ -2341,6 +2398,23 @@ impl Engine {
         Ok(())
     }
 
+    /// Take in the time of `event`, of a type whose clock is its own
+    /// ([`StepClock::Own`]): one a stream made, or an input event.
+    #[cold]
+    fn move_made_clock(&mut self, event: &Event) {
+        if event.time_unreadable() {
+            return;
+        }
+        let at = event.timestamp;
+        match self.made_type_clocks.get_mut(&*event.event_type) {
+            Some(clock) => *clock = at.max(*clock),
+            None => {
+                self.made_type_clocks
+                    .insert(event.event_type.to_string(), at);
+            }
+        }
+    }
+
     /// Run one event through a stream: past the filter of its source in a
     /// merge, matched with what the other sources gave in a join, then
     /// through its pipeline. `unread`: no stream reads the stream's results
@@ -2351,7 +2425,7 @@ impl Engine {
         event: SharedEvent,
         functions: &FxHashMap<String, UserFunction>,
         unread: bool,
-        times: &StepTimes<'_>,
+        times: Option<&StepTimes<'_>>,
     ) -> Result<StreamProcessResult, super::error::EngineError> {
         // For merge sources, check if the event passes the appropriate filter
         if let RuntimeSource::Merge(ref sources) = stream.source {

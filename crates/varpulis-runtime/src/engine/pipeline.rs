@@ -372,21 +372,18 @@ pub(super) fn sequence_match_event(
     let match_count = match_result.stack.len() as i64;
 
     // Compute duration from event timestamps (not wall-clock): none when
-    // either end has no usable time. The run took its events in time order,
-    // but for those of an `and`, which come in any order.
-    let time = |entry: &&crate::sase::StackEntry| entry.event.timestamp;
-    let first = match_result.stack.iter().min_by_key(time);
-    let last = match_result.stack.iter().max_by_key(time);
-    let event_duration_ms = match (first, last) {
-        (Some(first), Some(last)) => {
-            (!first.event.time_unreadable() && !last.event.time_unreadable()).then(|| {
-                (last.event.timestamp - first.event.timestamp)
-                    .num_milliseconds()
-                    .max(0)
-            })
-        }
-        _ => Some(0),
-    };
+    // either end, the first event the run took or the last, has no usable
+    // time. It goes from the earliest event with one to the latest: those of
+    // an `and` come in any order.
+    let stack = &match_result.stack;
+    let readable = |entry: &&crate::sase::StackEntry| !entry.event.time_unreadable();
+    let ends = [stack.first(), stack.last()];
+    let event_duration_ms = ends.iter().flatten().all(readable).then(|| {
+        let times = stack.iter().filter(readable);
+        let times = times.map(|entry| entry.event.timestamp);
+        let span = times.clone().max().zip(times.min());
+        span.map_or(0, |(last, first)| (last - first).num_milliseconds())
+    });
 
     if let Some(ms) = event_duration_ms {
         seq_event
@@ -670,7 +667,7 @@ fn execute_op_sync(
     filters_without_value: &mut u64,
     values_left_out: &mut u64,
     filled_at: &mut Option<chrono::DateTime<chrono::Utc>>,
-    times: &StepTimes<'_>,
+    times: Option<&StepTimes<'_>>,
 ) -> Result<(), super::error::EngineError> {
     match op {
         RuntimeOp::WhereClosure(predicate) => {
@@ -991,7 +988,7 @@ fn execute_op_sync(
             let mut sequence_results = Vec::with_capacity(8);
 
             if let Some(ref mut sase) = sase_engine {
-                let clock_of = |step| times.of(stream_name, step);
+                let clock_of = |step| times?.of(stream_name, step);
                 let clocks = StepClocks::new(&clock_of);
                 for event in current_events.iter() {
                     // However many runs the event is offered to, a cut
@@ -1285,7 +1282,8 @@ fn execute_op_sync(
 /// ([`StreamDefinition::gives`]), where they carry its name. The events a
 /// `.process()` made keep the types their `emit` names.
 ///
-/// `times`: the clocks the steps of the stream's pattern go by.
+/// `times`: the clocks the steps of the stream's pattern go by; `None` past
+/// the pattern.
 pub(super) fn execute_pipeline_sync(
     stream: &mut StreamDefinition,
     initial_events: Vec<SharedEvent>,
@@ -1293,7 +1291,7 @@ pub(super) fn execute_pipeline_sync(
     skip_flags: SkipFlags,
     functions: &FxHashMap<String, UserFunction>,
     unread: bool,
-    times: &StepTimes<'_>,
+    times: Option<&StepTimes<'_>>,
 ) -> Result<StreamProcessResult, super::error::EngineError> {
     let mut current_events = initial_events;
     let mut given = OutgoingEvents::new();
