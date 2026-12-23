@@ -134,7 +134,7 @@ fn test_per_source_watermark_with_engine() {
 
 // =============================================================================
 // A batch moves the watermark, and drops what is late, before its events are
-// dispatched (`pre_dispatch_watermark`).
+// dispatched (`judge_then_move_clock`).
 // =============================================================================
 
 /// Fixed event-time clock (deterministic, no `Utc::now()`).

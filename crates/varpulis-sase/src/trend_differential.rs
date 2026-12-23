@@ -990,6 +990,7 @@ fn run(seed: u64, met: &mut Met) {
                 if twin.or_families.is_empty() {
                     twin.seq = Run::next_seq();
                     engine.runs.push(twin);
+                    engine.rebuild_deadlines();
                 }
             }
         }

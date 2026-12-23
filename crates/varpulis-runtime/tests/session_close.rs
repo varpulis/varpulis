@@ -2,7 +2,9 @@
 //! into an engine just loaded or into one that went on, it closes the
 //! sessions the engine that never stopped closes, and the streams that read
 //! it give the same results in the same order, counted in the same counters.
-//! And many sessions closed at once each give their result at their time.
+//! Many sessions closed at once each give their result at their time. A
+//! session of a key goes back over late events, and an input may follow the
+//! end of another.
 
 mod common;
 
@@ -166,6 +168,83 @@ impl Running {
         let bytes = serialize(&self.engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
         deserialize(&bytes).unwrap()
     }
+}
+
+/// A session window of 2 seconds per user.
+const SESSIONS: &str = "
+stream S = A
+    .partition_by(u)
+    .window(session: 2s)
+    .aggregate(n: count())
+    .emit(u: u, n: n)
+";
+
+/// What `src` gives over each of `inputs`, its end included, and how many
+/// events of them all came too late.
+fn over(src: &str, inputs: &[&[Event]]) -> (Vec<Vec<String>>, u64) {
+    let mut engine = engine(src);
+    let mut given = Vec::new();
+    for events in inputs {
+        let mut results = Vec::new();
+        for event in *events {
+            results.extend(engine.feed(event.clone()).0);
+        }
+        results.extend(engine.end().0);
+        given.push(results);
+    }
+    (given, engine.losses.late_events)
+}
+
+/// What [`Running::gives`] shows of a result of `fields` at `secs`.
+fn result(stream: &str, secs: i64, fields: &str) -> String {
+    format!("{stream}@{:?} {fields}", at(secs).timestamp_nanos_opt())
+}
+
+/// The clock of a session window per key moves once the event that moves it
+/// is read: the session this event opens then takes late events, each no
+/// more than a gap before the one above it.
+#[test]
+fn a_session_of_a_key_goes_back_a_gap_at_a_time() {
+    let input = [0, 10, 8, 6, 4].map(|secs| a("a", secs, 1));
+    let sessions = vec![
+        result("S", 2, r#"n=1 u="a""#),
+        result("S", 12, r#"n=4 u="a""#),
+    ];
+    assert_eq!(over(SESSIONS, &[&input]), (vec![sessions], 0));
+}
+
+/// An input that follows the end of another goes by the clocks as that one
+/// left them: a session behind them is late, unless the absence it is of
+/// starts behind them too, and holds them back for the window.
+#[test]
+fn a_session_window_reads_on_after_the_end_of_the_input() {
+    let first = [a("a", 1, 1), a("b", 10, 1)];
+    let late = a("c", 2, 1);
+    let sessions = vec![
+        vec![
+            result("S", 3, r#"n=1 u="a""#),
+            result("S", 12, r#"n=1 u="b""#),
+        ],
+        vec![result("S", 14, r#"n=1 u="d""#)],
+    ];
+    let second = [late.clone(), a("d", 12, 1)];
+    assert_eq!(over(SESSIONS, &[&first, &second]), (sessions, 1));
+
+    let silent = "
+pattern Silent =
+    A as a
+    -> NOT X where u == a.u
+    within 1s
+
+stream P = Silent
+    .emit(u: a.u)
+";
+    let below = [silent, &SESSIONS.replace("= A", "= P")].concat();
+    let sessions = vec![
+        vec![result("P", 2, r#"u="a""#), result("S", 4, r#"n=1 u="a""#)],
+        vec![result("P", 3, r#"u="c""#), result("S", 5, r#"n=1 u="c""#)],
+    ];
+    assert_eq!(over(&below, &[&first, &[late]]), (sessions, 0));
 }
 
 /// A snapshot at every cut, restored into an engine just loaded and into

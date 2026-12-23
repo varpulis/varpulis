@@ -840,9 +840,7 @@ fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Spa
 }
 
 /// A join's sources and `.on()`, as the engine reads them, or refused
-/// (E016): see [`super::join`]. A source with no operator, declared above the
-/// join, is read at the events it reads itself; one declared below, by its
-/// name.
+/// (E016): see [`super::join`].
 fn join_keys(
     v: &mut Validator,
     program: &crate::ast::Program,
@@ -854,15 +852,9 @@ fn join_keys(
 ) {
     use super::join;
     let patterns = &v.symbols.patterns;
-    let read_of = |source: &str| {
+    let source_of = |source: &str| {
         join::declared_read(&program.statements, source, &|read| {
             patterns.contains_key(read)
-        })
-    };
-    let source_of = |source: &str| {
-        read_of(source).map(|read| join::Read {
-            plain: read.plain && declared_above(program, source, name),
-            ..read
         })
     };
     // Read for the hint of a refusal alone.
@@ -916,7 +908,7 @@ fn join_keys(
     // own `.watermark()` and `.allowed_lateness()` say nothing of the join.
     for clause in clauses {
         let source = &clause.source;
-        let Some(read) = read_of(source).filter(|read| read.plain) else {
+        let Some(read) = source_of(source).filter(|read| read.plain) else {
             continue;
         };
         let settings = program.statements.iter().find_map(|stmt| match &stmt.node {
@@ -950,8 +942,11 @@ fn join_keys(
         .flatten()
         .filter(|(_, field)| field != "timestamp")
     {
+        // One that only filters gives events of its type, wherever it is
+        // declared.
+        let anywhere = Span::new(usize::MAX, usize::MAX);
         let event =
-            only_filters(v, program, source, span).map_or(source.as_str(), |(read, _)| read);
+            only_filters(v, program, source, anywhere).map_or(source.as_str(), |(read, _)| read);
         let declared = v.declared.names(event);
         if declared.is_empty() || declared.contains(&field.as_str()) {
             continue;
@@ -971,20 +966,6 @@ fn join_keys(
     for (at, severity, code, message, hint) in found {
         v.emit_with_hint(severity, at, code, message, hint);
     }
-}
-
-/// Whether the stream `name` is declared above the stream `below`: the engine
-/// loads the streams in the order they are written.
-fn declared_above(program: &crate::ast::Program, name: &str, below: &str) -> bool {
-    program
-        .statements
-        .iter()
-        .find_map(|stmt| match &stmt.node {
-            Stmt::StreamDecl { name: declared, .. } if declared == name => Some(true),
-            Stmt::StreamDecl { name: declared, .. } if declared == below => Some(false),
-            _ => None,
-        })
-        .unwrap_or(false)
 }
 
 /// The names `program` declares, reads or gives events: a stream a hint
