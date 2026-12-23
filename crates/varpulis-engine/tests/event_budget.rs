@@ -273,6 +273,41 @@ fn open_runs_whose_condition_loops_are_cut_past_the_input_events_budget() {
     });
 }
 
+/// An event whose condition is cut is one that the condition does not hold
+/// for, and is counted: a `.where()` drops it, a step does not take it, and an
+/// absence holds, whose match comes out.
+#[test]
+fn a_condition_that_is_cut_does_not_hold_in_a_where_a_step_and_an_absence() {
+    on_stack(2, || {
+        let declared = format!("event A:\n    k: int\n\nevent B:\n    n: int\n\n{SPIN}\n");
+        let sources = [
+            ("stream P = B\n    .where(spin(n) > 0)\n    .emit(n: 1)\n", 0),
+            ("pattern Q = A as a -> B where spin(n) > a.k\n    within 1m\nstream P = Q\n    .emit(n: 1)\n", 0),
+            ("pattern Q = A as a -> NOT B where spin(n) > a.k\n    within 1m\nstream P = Q\n    .emit(n: 1)\n", 1),
+        ];
+        for (source, matches) in sources {
+            let budget = per_event(EvalBudget::new(2_000, 1 << 20));
+            let mut program = compile_with(&format!("{declared}{source}"), &budget);
+            let mut out = fed(
+                &mut program,
+                "A",
+                r#"{"@timestamp": "2026-12-12T10:00:00Z", "k": 0}"#,
+                "P",
+            );
+            // The first goes past the budget; the second is past the `within`.
+            for (minute, n) in [(0, 100_000), (5, 0)] {
+                let b = format!(r#"{{"@timestamp": "2026-12-12T10:0{minute}:30Z", "n": {n}}}"#);
+                out.extend(fed(&mut program, "B", &b, "P"));
+            }
+            assert_eq!(
+                (out.len(), program.losses().calls_cut),
+                (matches, 1),
+                "{source}"
+            );
+        }
+    });
+}
+
 /// A step that names a stream which only filters evaluates the stream's
 /// condition, and the stream does too: whichever of the two goes past what
 /// the input event has left is cut and counted, once.

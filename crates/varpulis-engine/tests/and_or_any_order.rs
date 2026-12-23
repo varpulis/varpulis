@@ -1,0 +1,335 @@
+//! What an `and` and an `or` take, in whatever order the events come.
+//!
+//! An event of an operand that reads a sibling (`B where id == a.id` beside
+//! `A as a`) waits for it, in the run it opened and in every run that is open
+//! by then. It is taken once an operand takes it, not before: until then an
+//! absence before the `and` goes on, and under `.stnm()` it opens a run.
+
+use serde_json::{json, Value};
+use varpulis_engine::{CompileOptions, Program, TimerClock};
+
+/// The pattern over events of seven types, each with a user `u` and a number `n`.
+fn program(pattern: &str, more: &str, emit: &str) -> String {
+    let types = ["Vpn", "Badge", "Copy", "Print", "Order", "Cancel", "Other"];
+    let declared = types.map(|t| format!("event {t}:\n    u: str\n    n: int\n"));
+    format!(
+        "{}\npattern P = {pattern}\n    within 1h\nstream S = P{more}\n    .emit({emit})\n",
+        declared.concat()
+    )
+}
+
+/// `(type, user, n)` as the fields of an event.
+fn events(of: &[(&'static str, &str, i64)]) -> Vec<(&'static str, String)> {
+    of.iter()
+        .map(|(kind, u, n)| (*kind, format!(r#""u": "{u}", "n": {n}"#)))
+        .collect()
+}
+
+/// What `program` gives for these events, a second after each other, then at
+/// the end of the input.
+fn gives(program: &str, of: &[(&'static str, &str, i64)]) -> Vec<Value> {
+    let mut loaded = Program::compile(program).unwrap_or_else(|e| panic!("{program}\n{e}"));
+    let mut out = Vec::new();
+    for (at, (kind, fields)) in events(of).iter().enumerate() {
+        let (minute, second) = (at / 60, at % 60);
+        let time = format!("2026-12-22T10:{minute:02}:{second:02}Z");
+        let json = format!(r#"{{"@timestamp": "{time}", {fields}}}"#);
+        out.extend(loaded.feed_json(kind, json.as_bytes()).unwrap());
+    }
+    out.extend(loaded.end_of_input().unwrap());
+    out.iter().map(fields_of).collect()
+}
+
+fn fields_of(emit: &varpulis_engine::Emit) -> Value {
+    let mut json = emit.to_json();
+    let map = json.as_object_mut().unwrap();
+    map.remove("event_type");
+    map.remove("timestamp");
+    json
+}
+
+/// Every order of `of`, each once.
+fn orders<T: Copy + PartialEq>(of: &[T]) -> Vec<Vec<T>> {
+    if of.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut all: Vec<Vec<T>> = Vec::new();
+    for (at, first) in of.iter().enumerate() {
+        if of[..at].contains(first) {
+            continue;
+        }
+        let rest: Vec<T> = [&of[..at], &of[at + 1..]].concat();
+        all.extend(orders(&rest).into_iter().map(|mut order| {
+            order.insert(0, *first);
+            order
+        }));
+    }
+    all
+}
+
+const THREE: &str = "Vpn as v and Badge where u == v.u as b and Copy where u == v.u as c";
+
+/// Three operands, two of which read the third: one match in each of the six
+/// orders, and in each of the twenty-four of four operands.
+#[test]
+fn an_and_matches_in_every_order_of_its_events() {
+    let three = program(THREE, "", "v: v.n, b: b.n, c: c.n");
+    let of_three = [("Vpn", "ann", 1), ("Badge", "ann", 2), ("Copy", "ann", 3)];
+    for order in orders(&of_three) {
+        assert_eq!(
+            gives(&three, &order),
+            [json!({"v": 1, "b": 2, "c": 3})],
+            "{order:?}"
+        );
+    }
+    // `d` reads `c`, which reads `v`, as `b` does.
+    let chain = format!("{THREE} and Print where n > c.n and u == v.u as d");
+    let four = program(&chain, "", "v: v.n, b: b.n, c: c.n, d: d.n");
+    let of_four = [of_three[0], of_three[1], of_three[2], ("Print", "ann", 4)];
+    for order in orders(&of_four) {
+        let expected = [json!({"v": 1, "b": 2, "c": 3, "d": 4})];
+        assert_eq!(gives(&four, &order), expected, "{order:?}");
+    }
+}
+
+/// Events of another user, which the operands refuse, change nothing: each
+/// user's three events give that user's match, once.
+#[test]
+fn each_match_holds_the_event_that_opened_its_run_and_comes_once() {
+    let vpl = program(THREE, "", "v: v.n, b: b.n, c: c.n");
+    let of = [
+        ("Badge", "ann", 1),
+        ("Copy", "bob", 2),
+        ("Copy", "ann", 3),
+        ("Vpn", "ann", 4),
+        ("Badge", "bob", 5),
+    ];
+    for order in orders(&of) {
+        assert_eq!(
+            gives(&vpl, &order),
+            [json!({"v": 4, "b": 1, "c": 3})],
+            "{order:?}"
+        );
+    }
+    // Both users' three events, the logins last.
+    let both = [
+        ("Badge", "ann", 1),
+        ("Copy", "bob", 2),
+        ("Badge", "bob", 3),
+        ("Copy", "ann", 4),
+        ("Vpn", "bob", 5),
+        ("Vpn", "ann", 6),
+    ];
+    let expected = [
+        json!({"v": 5, "b": 3, "c": 2}),
+        json!({"v": 6, "b": 1, "c": 4}),
+    ];
+    assert_eq!(gives(&vpl, &both), expected);
+}
+
+/// Where the run's first event reads a sibling that reads another, a sibling
+/// it refuses is left out, and the next one that it accepts is taken.
+#[test]
+fn a_waiting_event_that_the_first_one_refuses_is_left_out() {
+    let vpl = program(
+        "Vpn as v and Badge where u == v.u as b and Copy where n == b.n as c",
+        "",
+        "b: b.n, c: c.n",
+    );
+    let of = [
+        ("Copy", "ann", 2),
+        ("Badge", "ann", 1),
+        ("Badge", "ann", 2),
+        ("Vpn", "ann", 0),
+    ];
+    assert_eq!(gives(&vpl, &of), [json!({"b": 2, "c": 2})]);
+}
+
+/// Twenty events wait in a run at most: past it the oldest leaves, and the
+/// one that opened the run stays.
+#[test]
+fn the_event_that_opened_the_run_stays_when_others_leave_at_the_cap() {
+    let vpl = program(THREE, "", "v: v.n, b: b.n, c: c.n");
+    let mut of = vec![("Badge", "ann", 1)];
+    of.extend((0..30).map(|n| ("Copy", "bob", n)));
+    of.extend([("Copy", "ann", 40), ("Vpn", "ann", 50)]);
+    assert_eq!(gives(&vpl, &of), [json!({"v": 50, "b": 1, "c": 40})]);
+}
+
+const INVOICED: &str =
+    "Order as o -> NOT Cancel where u == o.u -> (Vpn where u == o.u as v and Badge where n == v.n as b)";
+
+/// An absence before an `and` ends with the first event an operand takes. An
+/// event that waits for a sibling is taken, or not, once the sibling is there:
+/// what the absence forbids, read since, cancels the run when it is not.
+#[test]
+fn an_event_that_waits_ends_the_absence_before_the_and_only_if_it_is_taken() {
+    let vpl = program(INVOICED, "", "o: o.n, v: v.n, b: b.n");
+    let order = ("Order", "ann", 0);
+    let cancel = ("Cancel", "ann", 0);
+    let (mine, other) = (("Badge", "ann", 7), ("Badge", "bob", 9));
+    let login = ("Vpn", "ann", 7);
+    let matched = [json!({"o": 0, "v": 7, "b": 7})];
+    // Another's badge waits, and no operand takes it: the order was cancelled first.
+    assert_eq!(
+        gives(&vpl, &[order, other, cancel, login, mine]),
+        [] as [Value; 0]
+    );
+    assert_eq!(
+        gives(&vpl, &[order, other, cancel, mine, login]),
+        [] as [Value; 0]
+    );
+    // The order's own badge came before the cancellation, and is taken.
+    assert_eq!(gives(&vpl, &[order, mine, cancel, login]), matched);
+    assert_eq!(gives(&vpl, &[order, other, mine, cancel, login]), matched);
+    assert_eq!(gives(&vpl, &[order, other, mine, login]), matched);
+    // A cancellation after an operand took an event is past the absence.
+    assert_eq!(gives(&vpl, &[order, login, cancel, mine]), matched);
+}
+
+/// The same in an alternative of an `or`, and in a program put back from its
+/// snapshot between the forbidden event and the one that decides.
+#[test]
+fn a_snapshot_keeps_what_the_absence_before_the_and_has_seen() {
+    let alternative = format!("{} or Other as x)", INVOICED.replace("-> (", "-> (("));
+    for pattern in [INVOICED, &alternative] {
+        let vpl = program(pattern, "", "o: o.n, b: b.n");
+        let first = [
+            ("Order", "ann", 0),
+            ("Badge", "bob", 9),
+            ("Cancel", "ann", 0),
+        ];
+        let kept = [
+            ("Order", "ann", 0),
+            ("Badge", "ann", 7),
+            ("Cancel", "ann", 0),
+        ];
+        let last = [("Vpn", "ann", 7), ("Badge", "ann", 7)];
+        assert_eq!(
+            across_a_restore(&vpl, &first, &last),
+            [] as [Value; 0],
+            "{pattern}"
+        );
+        assert_eq!(
+            across_a_restore(&vpl, &kept, &last),
+            [json!({"o": 0, "b": 7})],
+            "{pattern}"
+        );
+    }
+}
+
+fn across_a_restore(
+    vpl: &str,
+    first: &[(&'static str, &str, i64)],
+    last: &[(&'static str, &str, i64)],
+) -> Vec<Value> {
+    let options = CompileOptions::new().timer_clock(TimerClock::Host);
+    let load = || Program::compile_with(vpl, &options).unwrap_or_else(|e| panic!("{vpl}\n{e}"));
+    let (mut program, mut out) = (load(), Vec::new());
+    for (at, (kind, fields)) in events(&[first, last].concat()).iter().enumerate() {
+        if at == first.len() {
+            let snapshot = program.snapshot().unwrap();
+            program = load();
+            program.restore(&snapshot).unwrap();
+        }
+        let json = format!(r#"{{"@timestamp": "2026-12-22T10:00:{at:02}Z", {fields}}}"#);
+        out.extend(program.feed_json(kind, json.as_bytes()).unwrap());
+    }
+    out.extend(program.end_of_input().unwrap());
+    out.iter().map(fields_of).collect()
+}
+
+/// Under `.strict()` each event a run reads is in one of its steps: an event
+/// that waited in an `and`, and that no operand takes, ends the run.
+#[test]
+fn under_strict_an_event_that_no_operand_takes_at_last_ends_the_run() {
+    let vpl = program(
+        "Order as o -> (Vpn as v and Badge where u == v.u as b)",
+        "\n    .strict()",
+        "v: v.n, b: b.n",
+    );
+    let (order, login) = (("Order", "ann", 0), ("Vpn", "ann", 1));
+    let (mine, other) = (("Badge", "ann", 2), ("Badge", "bob", 3));
+    assert_eq!(
+        gives(&vpl, &[order, mine, login]),
+        [json!({"v": 1, "b": 2})]
+    );
+    assert_eq!(gives(&vpl, &[order, other, mine, login]), [] as [Value; 0]);
+    assert_eq!(gives(&vpl, &[order, mine, other, login]), [] as [Value; 0]);
+}
+
+/// Under `.strict()` an event stamped more than the `within` before those a
+/// run holds is hidden from it, as from a run past its first step.
+#[test]
+fn under_strict_an_event_stamped_too_long_before_does_not_end_a_starting_and() {
+    let declared = "event A:\n    n: int\nevent B:\n    n: int\n";
+    let vpl = format!(
+        "{declared}pattern P = A as a and B where n == a.n as b\n    within 10s\n\
+         stream S = P\n    .strict()\n    .emit(a: a.n, b: b.n)\n"
+    );
+    let mut program = Program::compile(&vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"));
+    let mut out = Vec::new();
+    // The As are read thirty seconds behind the Bs.
+    for (kind, second, n) in [("B", 40, 1), ("A", 10, 0), ("A", 41, 1)] {
+        let json = format!(r#"{{"@timestamp": "2026-12-22T10:00:{second}Z", "n": {n}}}"#);
+        out.extend(program.feed_json(kind, json.as_bytes()).unwrap());
+    }
+    let out: Vec<Value> = out.iter().map(fields_of).collect();
+    assert_eq!(out, [json!({"a": 1, "b": 1})]);
+}
+
+/// Under `.stnm()` an event that a run takes opens no run, and one that waits
+/// is not taken yet: it opens one, whose match is its own.
+#[test]
+fn under_stnm_an_event_that_waits_opens_a_run() {
+    let vpl = program(
+        "Vpn as v and Badge where u == v.u as b and Copy where n == b.n as c",
+        "\n    .stnm()",
+        "v: v.n, b: b.n, c: c.n",
+    );
+    let of = [
+        ("Vpn", "ann", 0),
+        ("Copy", "bob", 5),
+        ("Vpn", "bob", 1),
+        ("Badge", "bob", 5),
+    ];
+    assert_eq!(gives(&vpl, &of), [json!({"v": 1, "b": 5, "c": 5})]);
+}
+
+/// Under `.stnm()` an event that starts an alternative of an `or` opens no
+/// run, though the absence before the `or` forbids it to the others.
+#[test]
+fn under_stnm_an_event_that_a_copy_takes_opens_no_run() {
+    let vpl = program(
+        "Badge as p -> NOT Badge -> (Copy where u == p.u as c or (Badge where n < p.n as w -> Print as d))",
+        "\n    .stnm()",
+        "p: p.n, w: w.n, c: c.n, d: d.n",
+    );
+    let of = [
+        ("Badge", "ann", 4),
+        ("Badge", "bob", 3),
+        ("Print", "ann", 1),
+        ("Copy", "bob", 2),
+    ];
+    let expected = [json!({"p": 4, "w": 3, "c": null, "d": 1})];
+    assert_eq!(gives(&vpl, &of), expected);
+}
+
+/// An `or` inside an `or`, one event completing two alternatives of the inner
+/// one: the leftmost gives the match, once, whichever started first.
+#[test]
+fn an_event_that_completes_two_alternatives_of_an_inner_or_gives_one_match() {
+    let vpl = program(
+        "Vpn as v -> (Cancel as k or (Order as o -> ((Badge as b -> Print as p) \
+         or (Copy as c -> Print as q))))",
+        "",
+        "b: b.n, c: c.n, p: p.n, q: q.n",
+    );
+    let (login, order, print) = (("Vpn", "ann", 0), ("Order", "ann", 1), ("Print", "ann", 9));
+    let (badge, copy) = (("Badge", "ann", 2), ("Copy", "ann", 3));
+    let left = [json!({"b": 2, "c": null, "p": 9, "q": null})];
+    assert_eq!(gives(&vpl, &[login, order, badge, copy, print]), left);
+    assert_eq!(gives(&vpl, &[login, order, copy, badge, print]), left);
+    let right = [json!({"b": null, "c": 3, "p": null, "q": 9})];
+    assert_eq!(gives(&vpl, &[login, order, copy, print]), right);
+}

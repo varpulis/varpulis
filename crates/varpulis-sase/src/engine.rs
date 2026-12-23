@@ -8,9 +8,9 @@ use rustc_hash::FxHashMap;
 use varpulis_core::PartitionKey;
 
 use super::advance::{
-    advance_run_shared, complete_at_deadline, complete_run, could_take, of_the_group, passes_over,
-    same_group, says_nothing, step_matches, takes_on_first_entry, OrEffects, OrLeft,
-    RunAdvanceResult,
+    advance_run_shared, complete_at_deadline, complete_run, could_take, of_the_group, offer_to_and,
+    only_holds, passes_over, same_group, says_nothing, step_matches, takes_on_first_entry,
+    AndOffer, OrEffects, OrLeft, RunAdvanceResult, Step,
 };
 use super::and_op::AndConfig;
 use super::backpressure::{
@@ -392,9 +392,11 @@ impl OrPass {
 
     /// End the families a member left during the pass. The member that left
     /// first wins; members that left on the same event tie, and the one in
-    /// the leftmost alternative (lowest rank) wins, the one created first
-    /// among equals, so the outcome depends neither on the order the pass
-    /// visited them in nor on how the run forked. Every other member ends:
+    /// the leftmost alternative (lowest rank) wins. Two that leave from one
+    /// alternative are told apart by the `or` inside it, which they leave too;
+    /// the one created first wins among equals. So the outcome depends neither
+    /// on the order the pass visited them in nor on how the run forked, and one
+    /// member wins every `or` it left. Every other member ends:
     /// marked invalidated in `runs` (the caller sweeps them out), dropped
     /// from the forks. Returns the `seq` of the members whose matches this
     /// pass must take back, the losers of a tie.
@@ -402,14 +404,26 @@ impl OrPass {
         if self.left.is_empty() {
             return Vec::new();
         }
-        let mut winners: Vec<OrLeft> = Vec::new();
-        for &left in &self.left {
-            match winners.iter_mut().find(|w| w.family == left.family) {
-                Some(w) if (left.rank, left.seq) < (w.rank, w.seq) => *w = left,
-                Some(_) => {}
-                None => winners.push(left),
+        // The ranks of a member from an `or` it left inwards: what it left on
+        // one event stands together, outermost first.
+        let all = &self.left;
+        let ranks = |at: usize| {
+            let same = move |l: &&OrLeft| l.seq == all[at].seq;
+            all[at..].iter().take_while(same).map(|l| l.rank)
+        };
+        let mut winners: Vec<usize> = Vec::new();
+        for (at, left) in all.iter().enumerate() {
+            match (winners.iter_mut()).find(|w| all[**w].family == left.family) {
+                Some(w) => {
+                    let by_seq = left.seq.cmp(&all[*w].seq);
+                    if ranks(at).cmp(ranks(*w)).then(by_seq).is_lt() {
+                        *w = at;
+                    }
+                }
+                None => winners.push(at),
             }
         }
+        let winners: Vec<OrLeft> = winners.into_iter().map(|at| all[at]).collect();
         let losers: Vec<u64> = self
             .left
             .iter()
@@ -1213,6 +1227,28 @@ fn confirm_absences(
         }
     }
     completes
+}
+
+/// What the wall clock completes on `run`, whose deadline it may have passed:
+/// an absence, and a closure that ends the pattern.
+fn end_on_the_wall_clock(
+    nfa: &Nfa,
+    run: &mut Run,
+    limits: KleeneLimits,
+    evaluator: Option<&dyn ExprEvaluator>,
+    mode: EmissionMode,
+) -> Vec<MatchResult> {
+    let mut done = Vec::new();
+    if run.invalidated {
+        return done;
+    }
+    if confirm_absences(nfa, run, NegationConstraint::is_confirmed_processing_time).is_some() {
+        done = complete_run(run, limits, evaluator, mode, nfa).into_matches();
+    }
+    if run.is_timed_out() {
+        done.extend(complete_at_deadline(nfa, run, limits, evaluator, mode));
+    }
+    done
 }
 
 /// The match of a run that the event which opened it completes: that of a
@@ -2673,7 +2709,8 @@ impl SaseEngine {
     ///
     /// A run at the step before a negated step, where v0.11.0 keeps a run
     /// until its next event comes, enters the negated step as a run that
-    /// takes the step before it does (`advance::enter_negation_if_next`).
+    /// takes the step before it does (`advance::enter_negation_if_next`). One
+    /// in an `and` that only holds events is still in the gap before it.
     fn restore_pending_negations(&mut self) {
         let nfa = &self.nfa;
         for run in self.runs.iter_mut().chain(
@@ -2700,6 +2737,11 @@ impl SaseEngine {
                 if nfa.states.iter().any(|state| left(state) == Some(negated)) {
                     run.absences_from = absences_from;
                 }
+            } else if only_holds(run) {
+                for negated in nfa.absences_before(run.current_state) {
+                    super::advance::watch_negations(nfa, run, negated);
+                }
+                run.absences_from = absences_from;
             } else {
                 super::advance::enter_negation_if_next(nfa, run);
             }
@@ -4019,12 +4061,12 @@ impl SaseEngine {
                 index.candidates(&event, refuses, left, &mut woken);
             }
             wake_late(&late, refuses, &mut woken);
-            // A closure that ends the pattern gives its match as its `within`
-            // ends it, before the pass below drops it (the index parks no
-            // run with a closure).
+            // An absence, or a closure, that ends the pattern gives its match
+            // as its `within` ends it, before the pass below drops the run (the
+            // index parks no run at one).
             if processing_time {
                 for run in partition.runs.iter_mut().filter(|r| r.is_timed_out()) {
-                    let done = complete_at_deadline(nfa, run, limits, evaluator, mode);
+                    let done = end_on_the_wall_clock(nfa, run, limits, evaluator, mode);
                     completed_seq.resize(completed_seq.len() + done.len(), run.seq);
                     completed.extend(done);
                 }
@@ -4055,6 +4097,7 @@ impl SaseEngine {
                     &mut effects,
                 );
                 if !effects.is_empty() {
+                    offered.consumed |= effects.took();
                     pass.take(&mut effects);
                 }
                 deadlines.moved(deadline_before, run, partition_key);
@@ -4449,10 +4492,10 @@ impl SaseEngine {
             next = i + 1;
             let run = &mut self.runs[i];
             if run.is_timed_out() || run.invalidated {
-                // A closure that ends the pattern gives its match as its
-                // `within` ends it (the index parks no run with a closure).
+                // An absence, or a closure, that ends the pattern gives its
+                // match as its `within` ends it (the index parks no run at one).
                 if run.is_timed_out() {
-                    let done = complete_at_deadline(
+                    let done = end_on_the_wall_clock(
                         &self.nfa,
                         run,
                         limits,
@@ -4569,6 +4612,7 @@ impl SaseEngine {
                 &mut effects,
             );
             if !effects.is_empty() {
+                offered.consumed |= effects.took();
                 pass.take(&mut effects);
             }
             if matches!(advanced, RunAdvanceResult::Invalidate) && !run.or_families.is_empty() {
@@ -4663,6 +4707,7 @@ impl SaseEngine {
                 &mut effects,
             );
             if !effects.is_empty() {
+                offered.consumed |= effects.took();
                 pass.take(&mut effects);
             }
             if run.invalidated {
@@ -4780,7 +4825,8 @@ impl SaseEngine {
                 false
             }
             RunAdvanceResult::Invalidate => false,
-            RunAdvanceResult::NoMatch => true,
+            // An event that waits in an `and` is not taken.
+            RunAdvanceResult::Held | RunAdvanceResult::NoMatch => true,
         }
     }
 
@@ -4854,19 +4900,19 @@ impl SaseEngine {
     /// A run opened by `event` in the AND state `and_id`, if a branch takes it.
     fn start_in_and(&self, and_id: usize, event: &SharedEvent) -> Option<Run> {
         let mut run = self.new_run_at(and_id, event);
-        match super::advance::offer_to_and(
-            &self.nfa,
-            &mut run,
-            and_id,
+        let step = Step {
+            nfa: &self.nfa,
             event,
-            Timestamp::now(),
-            self.kleene_limits(),
-            self.evaluator.as_deref(),
-            &self.parts,
-            None,
-        ) {
-            super::advance::AndOffer::Taken | super::advance::AndOffer::Completed => Some(run),
-            super::advance::AndOffer::NotTaken | super::advance::AndOffer::Refuted => None,
+            limits: self.kleene_limits(),
+            now: Timestamp::now(),
+            evaluator: self.evaluator.as_deref(),
+            parts: &self.parts,
+            mode: self.resolved_emission_mode(),
+            strict: self.strategy == SelectionStrategy::StrictContiguous,
+        };
+        match offer_to_and(&step, &mut run, and_id, None) {
+            AndOffer::Held | AndOffer::Taken | AndOffer::Completed => Some(run),
+            AndOffer::NotTaken | AndOffer::Refuted => None,
         }
     }
 
@@ -5066,16 +5112,9 @@ impl SaseEngine {
         let (limits, mode) = (self.kleene_limits(), self.resolved_emission_mode());
         let nfa = &self.nfa;
         let evaluator = self.evaluator.as_deref();
-        let passed = |of: &NegationConstraint| of.is_confirmed_processing_time();
         let end = |run: &mut Run, keyed: &mut Vec<(u64, MatchResult)>| {
-            if confirm_absences(nfa, run, passed).is_some() {
-                let done = complete_run(run, limits, evaluator, mode, nfa).into_matches();
-                keyed.extend(done.into_iter().map(|m| (run.seq, m)));
-            }
-            if run.is_timed_out() {
-                let done = complete_at_deadline(nfa, run, limits, evaluator, mode);
-                keyed.extend(done.into_iter().map(|m| (run.seq, m)));
-            }
+            let done = end_on_the_wall_clock(nfa, run, limits, evaluator, mode);
+            keyed.extend(done.into_iter().map(|m| (run.seq, m)));
         };
         let mut keyed = Vec::new();
         for run in &mut self.runs {

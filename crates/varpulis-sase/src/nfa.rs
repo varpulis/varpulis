@@ -1,6 +1,6 @@
 //! NFA state machine and compiler
 
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use varpulis_core::event::every_event_has;
@@ -559,6 +559,27 @@ impl Nfa {
             .position(|g| g.entries.contains(&next) && g.prevs.contains(&split))
     }
 
+    /// The negated steps in the middle of the pattern that lead to `step`, right
+    /// before it or before each other (`X -> NOT N -> NOT M -> step`).
+    pub(crate) fn absences_before(&self, step: usize) -> Vec<usize> {
+        let mut found = Vec::new();
+        let mut next = vec![step];
+        while let Some(to) = next.pop() {
+            for (id, state) in self.states.iter().enumerate() {
+                let Some(info) = state.negation_info.as_ref().filter(|i| !i.ends_pattern) else {
+                    continue;
+                };
+                if self.states[info.continue_state].transitions.contains(&to)
+                    && !found.contains(&id)
+                {
+                    found.push(id);
+                    next.push(id);
+                }
+            }
+        }
+        found
+    }
+
     /// The states an event can take a run at `state` into, as the run
     /// follows them on an event: the transitions of the state and of those
     /// its epsilon transitions lead to, and past a negated step in the
@@ -803,6 +824,7 @@ impl NfaCompiler {
                 and_state.and_config = Some(AndConfig {
                     branches,
                     join_state: join,
+                    cap_told: Arc::new(Once::new()),
                 });
 
                 let and_state_id = self.nfa.add_state(and_state);

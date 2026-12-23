@@ -1266,6 +1266,7 @@ fn run_within(run: &RunCheckpoint) -> Result<(), StoreError> {
         event_time_deadline_ns: _,
         closures: _,
         and_waits_for: _,
+        and_before_forbidden: _,
     } = run;
     let stacked = stack
         .iter()
@@ -1488,6 +1489,11 @@ pub struct RunCheckpoint {
     /// again what the operands say of the event alone.
     #[serde(default)]
     pub and_waits_for: Vec<Vec<(usize, usize)>>,
+    /// How many of `and_waiting` had come once an event came that the absence
+    /// before the `and` forbids. Absent when none has, and from older
+    /// checkpoints.
+    #[serde(default)]
+    pub and_before_forbidden: Option<usize>,
 }
 
 /// What a closure of a run took, in a [`RunCheckpoint`].

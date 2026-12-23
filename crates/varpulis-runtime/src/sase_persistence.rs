@@ -280,6 +280,7 @@ impl RunCheckpointExt for Run {
             event_time_deadline_ns: self.event_time_deadline.map(time_range::nanos),
             closures,
             and_waits_for: waiting.iter().map(|w| w.options.clone()).collect(),
+            and_before_forbidden: self.and_state.as_ref().and_then(|and| and.before_forbidden),
         }
     }
 
@@ -459,6 +460,7 @@ fn restore_and_state(
         and_state.anchor = and_state.waiting.first().map(|w| Arc::clone(&w.event));
     }
     and_state.after = rc.and_after_ns.map(DateTime::from_timestamp_nanos);
+    and_state.before_forbidden = rc.and_before_forbidden;
     Some(Box::new(and_state))
 }
 

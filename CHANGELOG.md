@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): an `and` and an `or` take their events in whatever order they come
+
+- `A and B and C` matches in each of its six orders, also when `B` and `C` read
+  `A` and `A` comes last. An event that waits for a sibling waits in the run it
+  opens and in those already open. A match comes once, from the run that its
+  first event opened, and that event is always in it ([Both, in any
+  order](docs/guides/sase-patterns.md#both-in-any-order-and)). A run holds at most
+  20 waiting events; past that the oldest leaves, but for the one that opened the
+  run, and the log says so once for each `and` of a program.
+- An event that waits in an `and` is not taken until an operand takes it. In
+  `Order as o -> NOT Cancel where id == o.id -> (Invoice where id == o.id as i and
+  Shipment where invoice == i.no as s)`, a shipment of another invoice does not
+  end the absence: the order cancelled after it gives no match. Under
+  `.strict()`, an event that waited and that no operand takes ends the run. Under
+  `.stnm()`, an event that waits opens a run.
+- Under `.strict()`, an event stamped more than the `within` before those that a
+  starting `and` holds is hidden from the run, as an event out of order is.
+- An `or` inside an `or` gives its match when one event completes two of its
+  alternatives: that of the leftmost.
+- Under `.stnm()`, an event that starts an alternative of an `or` opens no run,
+  though an absence before the `or` forbids it to the other alternatives.
+- Under processing time, an absence gives its match at the first event after its
+  deadline, however busy the stream.
+- `sequence_steps_out_of_order` no longer counts an event that only an alternative
+  already started could have taken.
+
 ### Changed (breaking): a step takes the events of a filter at their source
 
 A step that names a stream which only filters takes the events of that stream's

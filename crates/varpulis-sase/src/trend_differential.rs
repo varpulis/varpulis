@@ -764,7 +764,7 @@ type Absence<'r> = (&'r str, Option<Timestamp>, Option<DateTime<Utc>>, usize);
 
 /// The branches of an `and`: those that are done, their events, those that
 /// wait, and how many of these were dropped.
-type Branches<'r> = (&'r [bool], Vec<Option<i64>>, Vec<i64>, u32);
+type Branches<'r> = (&'r [bool], Vec<Option<i64>>, Vec<i64>, (u32, Option<usize>));
 
 /// What a closure took: its alias, the events it lists, and how many it took
 /// past them.
@@ -845,7 +845,8 @@ fn a_run<'r>(run: &'r Run, families: &mut BTreeMap<u64, usize>) -> Held<'r> {
             let taken = and.branch_events.iter();
             let branches = taken.map(|e| e.as_deref().map(id)).collect();
             let waiting = and.waiting.iter().map(|w| id(&w.event)).collect();
-            (&and.completed[..], branches, waiting, and.waiting_dropped)
+            let left = (and.waiting_dropped, and.before_forbidden);
+            (&and.completed[..], branches, waiting, left)
         }),
         and_from: and_state
             .as_ref()

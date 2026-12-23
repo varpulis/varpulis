@@ -221,7 +221,7 @@ In a closure, the event that breaks contiguity is the first that neither the clo
 
 #### `.stnm()` — Skip-Till-Next-Match
 
-An event that a run takes, to extend it or to complete it, does **not also open a new run**. That is the only difference from the default. Runs that were already open can still take the same later event: with `A -> B` and events A1, A2, B1, both runs complete with B1 and give two matches.
+An event that a run takes, to extend it or to complete it, does **not also open a new run**, whichever alternative of an `or` takes it. That is the only difference from the default. An event that [waits in an `and`](#both-in-any-order-and) is not taken yet, and opens one. Runs that were already open can still take the same later event: with `A -> B` and events A1, A2, B1, both runs complete with B1 and give two matches.
 
 It matters when one event type both starts and extends a pattern, as failed logins do in a brute-force rule. Under the default every failure also opens a run of its own; under `.stnm()` a failure that a run takes does not, so with `.longest()` an attack gives one alert:
 
@@ -663,6 +663,11 @@ stream Unconfirmed = UnconfirmedOrder
 A pattern that ends with `NOT X` and has no `within` would never succeed, and
 is refused when the program loads (E045).
 
+An event whose `where` runs out of [what an evaluation may
+spend](../language/syntax.md#what-an-evaluation-may-spend) is one that the
+`where` does not hold for, in a `NOT` as in a step or a `.where()`: the absence
+holds, its match comes out, and `calls_cut` counts the event.
+
 The timeout is judged in event time, on the clock of the type that can cancel
 the run. Orders o1 at 10:00 and o2 at 10:05, a confirmation for o2 at 10:10,
 another order at 11:30, then its confirmation at 11:31: the alert for o1 comes
@@ -696,8 +701,10 @@ pattern ShippedUnpaid =
 Two absences in a row forbid both until the next step. After a closure
 (`A -> all X -> NOT B -> C`) the absence is watched from the closure's
 first event; before an `or` or an `and` it ends with the first event of
-the alternative or operand the run takes. A pattern that starts with
-`NOT B`, and `all NOT B`, are refused (E038).
+the alternative or operand the run takes. An event that an `and` holds until
+a sibling comes ([below](#both-in-any-order-and)) ends it if an operand takes it
+then: a B read after it cancels the run when none does. A pattern that starts
+with `NOT B`, and `all NOT B`, are refused (E038).
 
 **Implementation:** See `NegationInfo` in `crates/varpulis-sase/src/and_op.rs`
 and `follow_past_negation` in `crates/varpulis-sase/src/advance.rs`
@@ -733,20 +740,31 @@ six orders.
   first waits, and is judged when a `DocumentA` arrives. What its `where` says
   of the event alone is read as the event comes, as the filter of a stream is:
   with `where pages > 1 and case_id == a.case_id`, a `DocumentB` of one page
-  does not wait. The engine keeps at most 20 waiting events per run, the Kleene
-  cap. Two operands that read each other cannot be judged in any order (E037).
+  does not wait. Two operands that read each other cannot be judged in any order
+  (E037).
+- **An event waits in the run it opens and in those already open**, so three
+  operands match whichever comes last, the one that the two others read too. It
+  is taken once an operand takes it, and not before: until then an absence before
+  the `and` goes on, and under `.stnm()` it opens a run of its own. A run holds
+  at most 20 waiting events, the Kleene cap: past it the oldest leaves, but for
+  the one that opened the run. With `partition by`, the events of other keys do
+  not wait in it.
 - **Each operand takes a different event.** `A as x and A as y` needs two As.
   An event takes the first operand, in source order, that it satisfies.
 - **The window** counts from the earliest of the events, whichever came first.
   Under event time an operand may arrive after a later-stamped sibling and
   still match, as long as all the events fit in the `within`.
-- **Each run completes once**, with the first partner read after it. Where one
+- **Each run completes once**, with the first partner read after it, and its
+  match holds the event that opened it. A partner that would leave that event
+  without an operand is left to the other runs. Where one
   of the logs lags behind the other, that one can be stamped before the event
   that opened the run ([Timeout Handling](#timeout-handling)).
   Under the default `.stam()` every `DocumentA` and every `DocumentB` opens a
   run, so A1, A2, B gives two matches, (A1, B) and (A2, B); A, B1, B2 gives
   one, (A, B1), as `A -> B` does. `.stnm()` and `.strict()` behave as they do
-  for a sequence.
+  for a sequence: under `.strict()`, an event that waited and that no operand
+  takes ends the run. One stamped more than the `within` before those the run
+  holds is hidden from it.
 
 An `and` can sit anywhere in a sequence, and an absence can follow it. The
 absence is watched from the moment the `and` completes to the pattern's
@@ -806,7 +824,7 @@ stream Delivered = Paid
   the others, so a run gives at most one match through an `or`; with
   `X -> ((B -> C) or (B -> D))`, X, B, D matches through the second. When
   one event completes several alternatives at once, the leftmost in the
-  source wins. After a closure (`X -> all B -> ((B where v > 5 -> C) or D)`),
+  source wins, and in an `or` inside an `or` too. After a closure (`X -> all B -> ((B where v > 5 -> C) or D)`),
   a B with `v: 7` starts the first alternative on the copy, and is in the
   closure of the run that waits for D.
 - **Under `.strict()`** the event that forks the run is the run's next
