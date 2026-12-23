@@ -21,9 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   this condition compares with an earlier event (`price > a.limit`) counts in
   `filters_without_value`, also when the closure then takes it.
 - A next step that can take what its closure takes reads its condition for each
-  of those events, in each run that waits there. An equality with an earlier step
-  (`k == a.k`) is read first, wherever it stands, and a run that it refuses reads
-  no more: give one to a condition that computes on an earlier event.
+  of those events, in each run that waits there. A run reads an equality with an
+  earlier step (`k == a.k`) first, wherever it stands, and no more when it does
+  not hold: give one to a condition that computes on an earlier event.
 - A rule whose next step can take what its closure takes gives other matches:
   its closures are shorter, and the next step has the events it takes. For a
   next step that takes only what the closure refuses, say so in that step:
