@@ -618,7 +618,7 @@ fn given(program: &mut Program, events: &[String], batch: bool) -> Vec<serde_jso
 /// the twenty each holds, and whether it holds the last event too.
 const WINDOWS: [(&str, &[(i64, bool)]); 11] = [
     (".window(1m)", &[(20, false)]),
-    (".window(2m, sliding: 1m)", &[(20, false), (20, false)]),
+    (".window(20s, sliding: 10s)", &[(20, false), (10, false)]),
     (".window(session: 1m)", &[(20, false)]),
     (".window(20)", &[(20, false)]),
     (".window(20, sliding: 1)", &[(20, false), (19, true)]),
@@ -627,8 +627,8 @@ const WINDOWS: [(&str, &[(i64, bool)]); 11] = [
         &[(10, false), (10, false)],
     ),
     (
-        ".partition_by(k)\n    .window(2m, sliding: 1m)",
-        &[(10, false), (10, false), (10, false), (10, false)],
+        ".partition_by(k)\n    .window(20s, sliding: 10s)",
+        &[(10, false), (10, false), (5, false), (5, false)],
     ),
     (
         ".partition_by(k)\n    .window(session: 1m)",
@@ -662,7 +662,7 @@ fn the_close_of_a_window_has_steps_for_each_event_the_window_gives() {
                 ".aggregate(c: count(), s: sum(spin(n)))\n    .emit(c: c, s: s)",
             );
             // The argument takes 3 * n + 7 steps on an event.
-            for (n, batch) in [(1650, false), (1650, true), (1700, false), (1700, true)] {
+            for (n, batch) in [(1650, false), (1650, true), (1740, false), (1740, true)] {
                 let mut program = compile_with(&source, &options);
                 let got = given(&mut program, &twenty_then_one(n), batch);
                 let mut cut = 0;

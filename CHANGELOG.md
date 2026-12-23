@@ -1330,7 +1330,8 @@ evaluations it causes.
   for the copy. The defaults are 1 000 000 steps and 64 MiB per evaluation
   (`EvalBudget::DEFAULT`). Over the repository's tests, examples and
   documented programs, run on the inputs the tests use, the most one
-  evaluation took is 10 045 steps and about 470 KB.
+  evaluation took is 247 911 steps, for a pattern that an event brings, and
+  about 470 KB.
 - Each input event runs under a budget of its own across the evaluations it
   causes, in every stream, stage and run of a pattern it reaches: their
   steps come off its steps, and the events they emit, held until it is done,

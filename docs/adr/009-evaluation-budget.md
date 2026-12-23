@@ -80,17 +80,20 @@ makes) share:
   ends; the node's steps pay for it.
 
 The defaults are one million steps and 64 MiB per evaluation
-(`EvalBudget::DEFAULT`). They sit far above what the repository's rules
+(`EvalBudget::DEFAULT`). They sit above what the repository's rules
 take on the inputs the repository gives them. Over the workspace's tests,
 the examples and the documented programs, run on the inputs the tests and
 the examples' event files give them, and leaving out the tests of the
-limits themselves, the most one evaluation took was 10 045 steps and
-468 946 bytes: a constant list of 10 000 strings that `in` reads, which
-builds the list as a literal at each evaluation. Next came 1 681 steps, a
-recursive Fibonacci, and 1 571 steps, a loop that computes a fractal tile.
-The examples took at most 78 steps and 4 631 bytes, and the documented
-programs at most 98 steps and 2 300 bytes. A rule may take more on other
-input.
+limits themselves, the most one evaluation took was 247 911 steps, nearly
+all for the compile of a pattern that an event brings,
+`(?i)^[^\s,]+\s[\W_NAME]+$`. A line searched for each of 200 patterns that
+a program writes took 163 423. Without a regular expression, the most was
+10 045 steps and 468 946 bytes: a constant list of 10 000 strings that `in`
+reads, which builds the list as a literal at each evaluation. Next came
+1 681 steps, a recursive Fibonacci, and 1 571 steps, a loop that computes a
+fractal tile. The examples took at most 78 steps and 4 631 bytes, and the
+documented programs at most 4 742 steps, a pattern searched in a command
+line, and 3 266 bytes. A rule may take more on other input.
 
 No value takes more than `isize::MAX` bytes, the most one allocation may
 take: a budget's bytes past it are taken as `isize::MAX`. A budget past
@@ -191,11 +194,11 @@ their tests and event files give them:
 |---|---:|---:|
 | the workspace's tests | 1 004 500 | 237 140 |
 | the examples | 78 | 9 420 |
-| the documented programs | 2 309 | 7 758 |
+| the documented programs | 4 742 | 8 150 |
 
 The most steps came from one event read by 100 streams, each of which
 reads a constant list of 10 000 strings with `in`, 10 045 steps each; the
-next most was 55 416. The most bytes came from one event that
+next most was the 247 911 above. The most bytes came from one event that
 completes a pattern which emits a match for each subset of its closure's
 events. A rule may take more on other input.
 

@@ -103,10 +103,11 @@ use std::cell::Cell;
 /// causes, and the bytes of the events they emit, their values included,
 /// which are held until it is done.
 ///
-/// [`EvalBudget::DEFAULT`] sits far above what the rules of the
-/// repository's tests, examples and documentation take on the inputs the
-/// tests give them: one million steps where the most any of them takes is
-/// 10 045, and 64 MiB where the most any of them builds is about 470 KB.
+/// [`EvalBudget::DEFAULT`] sits above what the rules of the repository's
+/// tests, examples and documentation take on the inputs the tests give them:
+/// one million steps where the most any of them takes is 247 911, for a
+/// pattern that an event brings, and 64 MiB where the most any of them builds
+/// is about 470 KB.
 /// An engine evaluates under its own budget
 /// ([`Engine::set_eval_budget`](crate::Engine::set_eval_budget)), and
 /// handles each input event under its own

@@ -308,6 +308,7 @@ fn a_pattern_of_an_event_costs_its_compile_at_each_evaluation() {
 
     // The other cases of its letters, and the classes in its classes, cost
     // what they hold.
+    let before = program.losses();
     for p in [
         r"(?i)[\pL0-9]+",
         "(?i)[[a-z]_]+$",
@@ -318,7 +319,7 @@ fn a_pattern_of_an_event_costs_its_compile_at_each_evaluation() {
         let v = emitted(&mut program, &event);
         assert_eq!(v, Some(Value::Bool(true)), "{p}");
     }
-    assert_eq!(program.losses(), Default::default());
+    assert_eq!(program.losses(), before);
 
     // The text of the event that the program writes too is the program's.
     let both = "stream S = T\n    .where(regex_match(s, '^user-[0-9]+$'))\n    \

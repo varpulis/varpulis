@@ -479,17 +479,21 @@ fn a_table_is_within_its_bytes_between_two_searches() {
     assert!(most > 24 << 10 && given_back > 0, "{most}, {given_back}");
 }
 
-/// The number of a search comes round after 2^32 of them: what the table has
-/// of the searches before is not taken for paid.
+/// The number of a search comes round after 2^32 of them. What the table has
+/// of the searches before is not taken for paid, nor is a step new to it.
 #[test]
 fn a_search_pays_the_same_when_its_number_comes_round() {
     for written in [true, false] {
         let regex = compiled(r"\w+\s=", written);
+        let texts = ["été = 17", "né à =", "où ça ="];
+        let alone = texts.map(|text| first(&regex, text));
         let mut table = regex.ahead.clone();
-        let first = run(&regex, &mut table, "été = 17", PLENTY, OWN);
+        // The first number, the last, then those that come after it.
+        assert_eq!(run(&regex, &mut table, texts[0], PLENTY, OWN), alone[0]);
         table.search = u32::MAX - 1;
-        for _ in 0..3 {
-            assert_eq!(run(&regex, &mut table, "été = 17", PLENTY, OWN), first);
+        for i in [1, 2, 0, 1, 2] {
+            let again = run(&regex, &mut table, texts[i], PLENTY, OWN);
+            assert_eq!(again, alone[i], "{}, {written}", texts[i]);
         }
     }
 }
