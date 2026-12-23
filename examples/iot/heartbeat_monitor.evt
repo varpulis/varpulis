@@ -1,16 +1,15 @@
-# Two gateways that beat every 5 minutes or so. gw-1 falls silent after its
-# first heartbeat and comes back after 34 minutes; gw-2 beats on, and its
+# Two gateways that send a heartbeat every 5 minutes. gw-1 falls silent after
+# its first one and comes back 14 minutes later. gw-2 sends them all, and its
 # battery reads 5% once.
 #
 # Expected, 4 results: each alarm, and the copy of it that goes to the broker.
 #
-#   MissingHeartbeats    gw-1, at 10 minutes: no heartbeat since the first
-#   LowBatteryAlarms     gw-2, over the 10 minutes from 21:40
+#   MissingHeartbeats    gw-1, ten minutes after its first heartbeat
+#   LowBatteryAlarms     gw-2, for the ten minutes from its first heartbeat
 
 @0s DeviceHeartbeat { tenant_id: "acme", device_id: "gw-1", device_name: "Gateway 1", protocol: "MQTT", interval_sec: 300, rssi: -60.0, battery_pct: 90.0, ts: 0 }
-@60s DeviceHeartbeat { tenant_id: "acme", device_id: "gw-2", device_name: "Gateway 2", protocol: "MQTT", interval_sec: 300, rssi: -71.0, battery_pct: 40.0, ts: 60 }
-@360s DeviceHeartbeat { tenant_id: "acme", device_id: "gw-2", device_name: "Gateway 2", protocol: "MQTT", interval_sec: 300, rssi: -70.0, battery_pct: 38.0, ts: 360 }
-@700s DeviceHeartbeat { tenant_id: "acme", device_id: "gw-2", device_name: "Gateway 2", protocol: "MQTT", interval_sec: 300, rssi: -72.0, battery_pct: 30.0, ts: 700 }
-@1300s DeviceHeartbeat { tenant_id: "acme", device_id: "gw-2", device_name: "Gateway 2", protocol: "MQTT", interval_sec: 300, rssi: -72.0, battery_pct: 5.0, ts: 1300 }
-@1900s DeviceHeartbeat { tenant_id: "acme", device_id: "gw-2", device_name: "Gateway 2", protocol: "MQTT", interval_sec: 300, rssi: -70.0, battery_pct: 95.0, ts: 1900 }
-@2040s DeviceHeartbeat { tenant_id: "acme", device_id: "gw-1", device_name: "Gateway 1", protocol: "MQTT", interval_sec: 300, rssi: -61.0, battery_pct: 88.0, ts: 2040 }
+@60s DeviceHeartbeat { tenant_id: "acme", device_id: "gw-2", device_name: "Gateway 2", protocol: "MQTT", interval_sec: 300, rssi: -71.0, battery_pct: 5.0, ts: 60 }
+@360s DeviceHeartbeat { tenant_id: "acme", device_id: "gw-2", device_name: "Gateway 2", protocol: "MQTT", interval_sec: 300, rssi: -70.0, battery_pct: 95.0, ts: 360 }
+@660s DeviceHeartbeat { tenant_id: "acme", device_id: "gw-2", device_name: "Gateway 2", protocol: "MQTT", interval_sec: 300, rssi: -72.0, battery_pct: 95.0, ts: 660 }
+@840s DeviceHeartbeat { tenant_id: "acme", device_id: "gw-1", device_name: "Gateway 1", protocol: "MQTT", interval_sec: 300, rssi: -61.0, battery_pct: 88.0, ts: 840 }
+@960s DeviceHeartbeat { tenant_id: "acme", device_id: "gw-2", device_name: "Gateway 2", protocol: "MQTT", interval_sec: 300, rssi: -72.0, battery_pct: 94.0, ts: 960 }
