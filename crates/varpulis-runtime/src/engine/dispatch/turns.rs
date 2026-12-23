@@ -42,8 +42,9 @@
 //! What only an event can turn into a result holds nothing: a run that waits
 //! for a step, a count window, a join. Nor does what nothing bounds, a
 //! session window whose events go on: the streams below take those events as
-//! they come. The input events keep their order among themselves, and an
-//! event that comes behind its time is read as it comes.
+//! they come. What waits is read in time order, the input events too,
+//! whatever order they came in; an event that comes behind what the stream
+//! has read is read as it comes.
 //!
 //! A stream has something to wait for when the order can change what it
 //! gives ([`order_matters`]), and what it reads can come out of order
@@ -198,11 +199,20 @@ impl Turn {
         order
     }
 
+    /// That of the input event numbered `number`, of the time `at`.
+    const fn of_event(at: DateTime<Utc>, number: u64) -> Self {
+        Self::of(at, (0, number))
+    }
+
     /// That of the close numbered `number` of the stream at `place`.
     const fn of_close(due: DateTime<Utc>, place: usize, number: u64) -> Self {
+        Self::of(due, (place + 1, number))
+    }
+
+    const fn of(due: DateTime<Utc>, from: (usize, u64)) -> Self {
         Self {
             due,
-            from: (place + 1, number),
+            from,
             index: 0,
             passed: 0,
             way: None,
@@ -254,9 +264,6 @@ impl Turn {
 /// What a stream has to read: an input event, or a result.
 struct Given {
     event: SharedEvent,
-    /// Its place in time: its own, but for an input event dated before one
-    /// that came before it and still waits, which it stays behind.
-    at: DateTime<Utc>,
     turn: Turn,
     /// The place of the stream it goes to among those that read its type.
     reader: usize,
@@ -268,15 +275,20 @@ struct Given {
 }
 
 impl Given {
+    fn at(&self) -> DateTime<Utc> {
+        self.event.timestamp
+    }
+
     /// The order a stream reads its items in.
     fn order(&self, other: &Self) -> Ordering {
-        (self.at.cmp(&other.at)).then_with(|| self.turn.order(&other.turn, self.at))
+        let at = self.at();
+        (at.cmp(&other.at())).then_with(|| self.turn.order(&other.turn, at))
     }
 
     /// Whether nothing owed from `horizon` on can come before it.
     fn is_read_by(&self, horizon: Option<Owed>) -> bool {
         horizon.is_none_or(|owed| {
-            (self.at, self.turn.due, self.turn.from.0) <= (owed.at, owed.due, owed.from)
+            (self.at(), self.turn.due, self.turn.from.0) <= (owed.at, owed.due, owed.from)
         })
     }
 }
@@ -284,14 +296,10 @@ impl Given {
 /// The items a stream has not read.
 #[derive(Default)]
 struct Inbox {
-    /// The input events, in the order they came.
-    events: VecDeque<Given>,
-    /// The results of streams, in order.
-    results: VecDeque<Given>,
-    /// Those given since the stream's last turn.
+    /// In the order it reads them, whatever order they came in.
+    items: VecDeque<Given>,
+    /// The results given since the stream's last turn.
     given: Vec<Given>,
-    /// The times of `events`, but for those that a later one is before.
-    oldest: VecDeque<DateTime<Utc>>,
     /// The times of the items that start a wait ([`Reader::starts`]), but for
     /// those of `given`, and how many are of each.
     starts: BTreeMap<DateTime<Utc>, usize>,
@@ -299,85 +307,51 @@ struct Inbox {
 
 impl Inbox {
     fn len(&self) -> usize {
-        self.events.len() + self.results.len() + self.given.len()
+        self.items.len() + self.given.len()
     }
 
-    /// The input event of `given` comes last, and no earlier than the one
-    /// before it.
-    fn take_event(&mut self, mut given: Given) {
-        if let Some(last) = self.events.back() {
-            given.at = given.at.max(last.at);
-            given.turn.due = given.at;
-        }
-        let own = given.event.timestamp;
-        while self.oldest.back().is_some_and(|last| *last > own) {
-            self.oldest.pop_back();
-        }
-        self.oldest.push_back(own);
+    /// Put `given` in its place among the items: the last, for an input event
+    /// that does not lag.
+    fn put(&mut self, given: Given) {
         self.note_start(&given);
-        self.events.push_back(given);
+        let last = self.items.back();
+        if last.is_none_or(|last| last.order(&given).is_lt()) {
+            self.items.push_back(given);
+        } else {
+            let before = |other: &Given| other.order(&given).is_lt();
+            let at = self.items.partition_point(before);
+            self.items.insert(at, given);
+        }
     }
 
     fn note_start(&mut self, given: &Given) {
         if given.starts {
-            *self.starts.entry(given.event.timestamp).or_default() += 1;
+            *self.starts.entry(given.at()).or_default() += 1;
         }
     }
 
-    /// Put what was given since the last turn in its place among the results.
+    /// Put what was given since the last turn in its place.
     fn sort(&mut self) {
-        if self.given.is_empty() {
-            return;
-        }
-        let given = std::mem::take(&mut self.given);
-        for given in &given {
-            self.note_start(given);
-        }
-        if self.results.is_empty() {
-            self.results = given.into();
-            self.results.make_contiguous().sort_by(Given::order);
-        } else if given.len() > self.results.len() / 8 {
-            self.results.extend(given);
-            self.results.make_contiguous().sort_by(Given::order);
+        let mut given = std::mem::take(&mut self.given);
+        if given.len() > 1 + self.items.len() / 8 {
+            for given in &given {
+                self.note_start(given);
+            }
+            self.items.extend(given.drain(..));
+            self.items.make_contiguous().sort_by(Given::order);
         } else {
-            for given in given {
-                let at = self
-                    .results
-                    .partition_point(|other| other.order(&given).is_lt());
-                self.results.insert(at, given);
+            for given in given.drain(..) {
+                self.put(given);
             }
         }
-    }
-
-    /// Whether an input event is what the stream reads next.
-    fn event_is_next(&self) -> bool {
-        match (self.events.front(), self.results.front()) {
-            (Some(event), Some(result)) => event.order(result).is_lt(),
-            (event, _) => event.is_some(),
-        }
-    }
-
-    /// What the stream reads next.
-    fn next(&self) -> Option<&Given> {
-        if self.event_is_next() {
-            self.events.front()
-        } else {
-            self.results.front()
-        }
+        // Its room serves again.
+        self.given = given;
     }
 
     fn take_next(&mut self) -> Option<Given> {
-        let given = if self.event_is_next() {
-            let given = self.events.pop_front()?;
-            if self.oldest.front() == Some(&given.event.timestamp) {
-                self.oldest.pop_front();
-            }
-            given
-        } else {
-            self.results.pop_front()?
-        };
+        let given = self.items.pop_front()?;
         if given.starts {
-            let of_its_time = self.starts.entry(given.event.timestamp);
+            let of_its_time = self.starts.entry(given.at());
             if let Entry::Occupied(mut of_its_time) = of_its_time {
                 *of_its_time.get_mut() -= 1;
                 if *of_its_time.get() == 0 {
@@ -390,8 +364,7 @@ impl Inbox {
 
     /// The earliest time of an item in it.
     fn oldest(&self) -> Option<DateTime<Utc>> {
-        let result = self.results.front().map(|given| given.at);
-        self.oldest.front().copied().into_iter().chain(result).min()
+        self.items.front().map(Given::at)
     }
 }
 
@@ -472,11 +445,6 @@ struct Seat {
     closer: Option<usize>,
     /// The streams whose results it reads.
     above: Vec<Above>,
-    /// How much later than what it reads it dates what it gives, at the
-    /// least: the size of a tumbling window, the gap of a session window,
-    /// whose events feed an `.aggregate()`; nothing otherwise
-    /// ([`pass::opens_after`]).
-    lift: Duration,
     /// The `within` of its pattern when that ends on an absence
     /// ([`ends_on_absence`]).
     within: Option<Duration>,
@@ -623,17 +591,9 @@ impl Turns {
             if came_late_for(late_for, &seat.name) {
                 continue;
             }
-            seat.inbox.take_event(Given {
+            seat.inbox.put(Given {
                 event: Arc::clone(event),
-                at,
-                turn: Turn {
-                    due: at,
-                    from: (0, self.count),
-                    index: 0,
-                    passed: 0,
-                    way: None,
-                    after: None,
-                },
+                turn: Turn::of_event(at, self.count),
                 reader: reader.place,
                 input,
                 starts: reader.starts,
@@ -645,9 +605,10 @@ impl Turns {
     /// the source of what the stream gives as it does.
     fn read(&mut self, given: Given) -> (SharedEvent, Source) {
         let seat = &mut self.seats[self.now];
+        let at = given.at();
         let mut turn = given.turn;
         let last = seat.read_last.take();
-        let later = last.filter(|last| last.out().0 > given.at && turn.out_order(last).is_lt());
+        let later = last.filter(|last| last.out().0 > at && turn.out_order(last).is_lt());
         // Nor before what it gave in this turn: an event that lags behind
         // comes out sooner than what it makes is dated.
         let reached = self.reached.filter(|last| seat.waits && turn.out() < *last);
@@ -656,18 +617,17 @@ impl Turns {
             turn.after = Some((due, (seat.place + 1, self.count)));
         }
         self.reached = Some(turn.out());
-        if seat.waits && turn.out().0 > given.at {
+        if seat.waits && turn.out().0 > at {
             seat.read_last = Some(turn.clone());
         }
         let any_order = !seat.waits || seat.undated || self.in_order.is_none();
         debug_assert!(
-            any_order || given.at >= seat.read_through,
-            "'{}' reads an item of {} once it has read one of {}",
+            any_order || at >= seat.read_through,
+            "'{}' reads an item of {at} once it has read one of {}",
             seat.name,
-            given.at,
             seat.read_through
         );
-        seat.read_through = seat.read_through.max(given.at);
+        seat.read_through = seat.read_through.max(at);
         let what = What::Read(turn, given.reader);
         let input = given.input;
         (given.event, Source { what, input })
@@ -687,7 +647,6 @@ impl Turns {
             debug_assert!(seat > self.now, "a stream reads what comes after it");
             self.seats[seat].inbox.given.push(Given {
                 event: Arc::clone(event),
-                at: event.timestamp,
                 turn: turn.clone(),
                 reader: reader.place,
                 input: source.input,
@@ -793,9 +752,7 @@ impl Turns {
             {
                 continue;
             }
-            let items = (inbox.events.iter())
-                .chain(&inbox.results)
-                .chain(&inbox.given);
+            let items = inbox.items.iter().chain(&inbox.given);
             let items = items.map(|given| {
                 let event = Arc::as_ptr(&given.event);
                 let event = *events.entry(event).or_insert_with(|| {
@@ -809,7 +766,6 @@ impl Turns {
                 WaitingItem {
                     event,
                     budget,
-                    at_ns: time_range::nanos(given.at),
                     turn: given.turn.saved(&self.seats),
                 }
             });
@@ -891,19 +847,13 @@ impl Turns {
                 let Some(reader) = readers.find(|reader| reader.seat == at) else {
                     continue;
                 };
-                let given = Given {
+                seat.inbox.put(Given {
                     event: Arc::clone(event),
-                    at: time(item.at_ns),
                     turn: Turn::restored(&item.turn, &places),
                     reader: reader.place,
                     input: item.budget,
                     starts: reader.starts,
-                };
-                if item.turn.start.closed_by.is_none() && item.turn.way.is_empty() {
-                    seat.inbox.take_event(given);
-                } else {
-                    seat.inbox.given.push(given);
-                }
+                });
             }
         }
     }
@@ -925,13 +875,8 @@ impl Turns {
             let mut kept = Inputs::default();
             let mut places = FxHashMap::default();
             for seat in &mut self.seats {
-                let Inbox {
-                    events,
-                    results,
-                    given,
-                    ..
-                } = &mut seat.inbox;
-                for given in events.iter_mut().chain(results).chain(given) {
+                let Inbox { items, given, .. } = &mut seat.inbox;
+                for given in items.iter_mut().chain(given) {
                     let of = given.input;
                     given.input = *places
                         .entry(of)
@@ -1023,7 +968,9 @@ fn owed(
     window.into_iter().chain(wait).min()
 }
 
-/// [`Seat::lift`] of `stream`.
+/// How much later than what it reads `stream` dates what it gives, at the
+/// least: the size of a tumbling window, the gap of a session window, whose
+/// events feed an `.aggregate()`; nothing otherwise ([`pass::opens_after`]).
 fn lift(stream: &StreamDefinition) -> Duration {
     if Engine::window_span(stream).is_some() || !window_bounds(stream) {
         return Duration::zero();
@@ -1053,8 +1000,8 @@ fn ends_on_absence(stream: &StreamDefinition) -> Option<(&crate::sase::Nfa, Dura
 }
 
 /// How much later than what `above` gives `stream` dates what it makes of it,
-/// at the least, and `None` when it makes nothing of it: [`Seat::lift`], but
-/// for a pattern that ends on an absence ([`ends_on_absence`]).
+/// at the least, and `None` when it makes nothing of it: [`lift`], but for a
+/// pattern that ends on an absence ([`ends_on_absence`]).
 fn lift_from(above: &StreamDefinition, stream: &StreamDefinition) -> Option<Duration> {
     let Some((nfa, within)) = ends_on_absence(stream) else {
         return Some(lift(stream));
@@ -1205,7 +1152,6 @@ impl Engine {
                 place,
                 closer: closes_on_time(stream).then(|| closers.next()).flatten(),
                 above,
-                lift: lift(stream),
                 within: ends_on_absence(stream).map(|(_, within)| within),
                 waits: reads.held && order_matters(stream),
                 undated: reads.undated,
@@ -1440,22 +1386,18 @@ impl Engine {
         let closer = seat.closer.map(|idx| &closers[idx]);
         let mut closed_to: Option<DateTime<Utc>> = None;
         while self.reads_next(closers, turns, horizon, &mut waits) {
-            let inbox = &mut turns.seats[now].inbox;
-            let Some(given) = inbox.take_next() else {
+            let Some(given) = turns.seats[now].inbox.take_next() else {
                 break;
             };
-            // Nothing it has still to read is dated before this.
-            let own = given.event.timestamp;
-            let from = inbox.oldest().map_or(own, |rest| rest.min(own));
             if let Some(closer) = closer {
-                if closed_to.is_none_or(|last| last < from)
+                if closed_to.is_none_or(|last| last < given.at())
                     && !(turns.end && given.event.time_unreadable())
                 {
-                    closed_to = Some(from);
+                    closed_to = Some(given.at());
                     self.close_in_turn(closer, (closed_to, closed_to), turns, inputs)?;
                 }
             }
-            self.read_in_turn(given, from, turns, inputs)?;
+            self.read_in_turn(given, turns, inputs)?;
         }
         let unread = turns.seats[now].inbox.oldest();
         let before = |horizon: Option<Owed>| {
@@ -1482,7 +1424,7 @@ impl Engine {
         waits: &mut bool,
     ) -> bool {
         let seat = &mut turns.seats[turns.now];
-        let Some(next) = seat.inbox.next() else {
+        let Some(next) = seat.inbox.items.front() else {
             return false;
         };
         if turns.end || !seat.waits || next.is_read_by(horizon) {
@@ -1595,11 +1537,10 @@ impl Engine {
     }
 
     /// The stream whose turn it is reads `given`, under the meter of its
-    /// input event. It has read all that is dated before `from`.
+    /// input event. It has read all that came in dated before it.
     fn read_in_turn(
         &mut self,
         given: Given,
-        from: DateTime<Utc>,
         turns: &mut Turns,
         inputs: &mut Inputs,
     ) -> Result<(), EngineError> {
@@ -1607,22 +1548,23 @@ impl Engine {
         // An input event finds the clocks as they stand, and a result no
         // further than its time, or where they stood before the call.
         let result = given.turn.from.0 > 0 || given.turn.passed > 0;
+        let at = given.at();
         let (event, source) = turns.read(given);
         let seat = &mut turns.seats[turns.now];
         let Some(stream) = self.streams.get_mut(&seat.name) else {
             return Ok(());
         };
         if let Some(seen) = &mut seat.seen {
-            seen.through = seen.through.max(from);
+            seen.through = seen.through.max(at);
         }
         let seen = seat.seen.as_ref();
         let times = StepTimes {
             upto: match seen {
                 Some(seen) => seen.through,
-                None if result && !turns.end => from,
+                None if result && !turns.end => at,
                 None => DateTime::<Utc>::MAX_UTC,
             },
-            from: turns.end.then_some(from),
+            from: turns.end.then_some(at),
             seen,
             ..step_times!(self)
         };
@@ -1692,15 +1634,13 @@ impl Engine {
             let (from, by) = (seat.place + 1, now);
             Some(Owed { at, due, from, by })
         });
-        // What it makes of an event out of order comes at that event's time,
-        // and what a pattern that ends on an absence makes of what opens a
-        // run, a `within` later.
-        let unread = match seat.within {
-            None => seat.inbox.oldest.front().map(|at| (at, seat.lift)),
-            Some(within) => seat.inbox.starts.keys().next().map(|at| (at, within)),
-        };
-        let unread = unread.zip(horizon).map(|((at, lift), horizon)| {
-            let at = time_range::add(time_range::just_before(*at), lift);
+        // What it has yet to read is dated no sooner than its horizon, that of
+        // what the streams above give it; but that can make nothing sooner in
+        // a pattern that ends on an absence.
+        let starts = seat.inbox.starts.keys().next();
+        let unread = starts.zip(seat.within).zip(horizon);
+        let unread = unread.map(|((at, within), horizon)| {
+            let at = time_range::add(time_range::just_before(*at), within);
             Owed {
                 at,
                 due: at,

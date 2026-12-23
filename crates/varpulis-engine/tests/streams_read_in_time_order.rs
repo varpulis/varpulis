@@ -795,6 +795,86 @@ stream Sessions = Visit
     }
 }
 
+/// What waits is read in time order, the input events too: one that comes
+/// behind others that wait is read before them, and before what a stream makes
+/// of it.
+#[test]
+fn an_event_that_lags_is_read_at_its_time_among_those_that_wait() {
+    // The count of failures is dated 65-, and holds what comes after it.
+    let events = "
+        5 Failed k=a v=1
+        62 Call k=x v=0
+        66 Payment k=y v=7
+        60 Login k=x v=1
+        64 Payment k=x v=2000
+        130 Failed k=a v=1";
+    let cases: [(&str, &[&str]); 5] = [
+        (
+            "
+stream Hit = Payment as p
+    -> Burst as b
+    .within(10m)
+    .emit(k: p.k, v: p.v)
+",
+            &["Hit@65- k=x v=2000", "Hit@190- k=y v=7"],
+        ),
+        (
+            "
+pattern First = (Payment as p or Login as p) -> Burst as b within 10m
+
+stream Hit = First
+    .where(p.k == \"x\")
+    .emit(k: p.k, v: p.v)
+",
+            &["Hit@65- k=x v=1", "Hit@65- k=x v=2000"],
+        ),
+        (
+            "
+stream Hit = Login as l
+    -> Payment as p
+    -> Burst as b
+    .within(10m)
+    .emit(k: l.k, v: p.v)
+",
+            &["Hit@65- k=x v=2000"],
+        ),
+        // A payment never follows what is made of it.
+        (
+            "
+stream Big = Payment
+    .where(v > 1000)
+
+stream Hit = Big as a
+    -> Payment where k == a.k as b
+    .within(10s)
+    .not(Burst where v > 100)
+    .emit(k: a.k, v: b.v)
+",
+            &[],
+        ),
+        // And what it completes follows it.
+        (
+            "
+stream Alert = Call as c
+    -> Payment where k == c.k as p
+    .within(10s)
+    .emit(k: c.k, v: p.v)
+
+stream Hit = Payment as a
+    -> Alert where k == a.k as b
+    .within(10s)
+    .not(Burst where v > 100)
+    .emit(k: a.k, v: b.v)
+",
+            &["Hit@64 k=x v=2000"],
+        ),
+    ];
+    for (rule, expected) in cases {
+        let program = beside_a_burst(rule);
+        assert_eq!(given(&program, events, &["Hit"]), expected, "{rule}");
+    }
+}
+
 /// Two waits that one event ends, and what the first makes one stream
 /// further down: the wait it starts there reads the second.
 #[test]

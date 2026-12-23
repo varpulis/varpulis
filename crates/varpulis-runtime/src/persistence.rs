@@ -1057,8 +1057,7 @@ pub struct WaitingCheckpoint {
 /// What one stream has yet to read ([`WaitingCheckpoint`]).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct StreamWaitingCheckpoint {
-    /// The input events in the order they came, and the results in the order
-    /// it reads them.
+    /// In the order it reads them.
     pub(crate) items: Vec<WaitingItem>,
     /// How far it has read, in nanoseconds since the epoch, once something
     /// waits for it.
@@ -1082,9 +1081,6 @@ pub(crate) struct WaitingItem {
     pub(crate) event: usize,
     /// The place of its input event in [`WaitingCheckpoint::budgets`].
     pub(crate) budget: usize,
-    /// When it is read, in nanoseconds since the epoch: its time, or that of
-    /// the event before it.
-    pub(crate) at_ns: i64,
     pub(crate) turn: WaitingTurn,
 }
 

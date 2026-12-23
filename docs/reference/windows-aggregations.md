@@ -317,10 +317,11 @@ waited since 9:01:04: the alert comes at 9:01:30, dated 9:01:04.
   events included.
 - An absence is complete once what can cancel it has come past its deadline: it
   does not wait for what can only start another.
-- This puts in order what has come in, and does not wait for what has not. The
-  input events keep the order they come in: one that comes behind the others is
-  read as it comes. So are the events of a session window without an
-  `.aggregate()`, since nothing bounds how far back they lie.
+- This puts in order what has come in, and does not wait for what has not. What
+  waits is read in time order, whatever order it came in: an input event that
+  comes behind others that wait is read before them. One that comes behind what
+  the stream has read is read as it comes. So are the events of a session window
+  without an `.aggregate()`, since nothing bounds how far back they lie.
 - What waits is read once the clocks that close the window or the absence have
   passed it: here, at the next failed login. Where a type can stay quiet, a live
   host sets an idle grace, and what waits for that type is read about a grace

@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 A stream that reads the results of a window or of an absence, and other events
 beside them, reads them all in time order as they come, and not only at the end
-of the input. An event waits while something dated before it can still be given
+of the input. An event waits while something dated before it can still be given,
+and what waits is read in time order, whatever order it came in
 ([What a stream reads first](docs/reference/windows-aggregations.md#what-a-stream-reads-first)):
 over a count of failed logins a minute, `Burst as b -> Success as s` finds the
 success that follows a burst, whichever of the two comes out first. A rule
