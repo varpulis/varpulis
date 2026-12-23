@@ -1184,6 +1184,8 @@ impl Engine {
     }
 
     /// The events of [`Self::process_batch_sync`], one after another.
+    #[allow(clippy::inline_always)] // a call of one event costs it no other
+    #[inline(always)]
     fn run_batch(
         &mut self,
         events: Vec<Event>,
@@ -2371,14 +2373,18 @@ impl Engine {
         if own.is_some_and(|own| own.contains(&*event.event_type)) {
             self.move_made_clock(event);
         }
-        let times = StepTimes {
-            upto: match cause.from {
+        let times = if self.may_wait_for_steps() {
+            let upto = match cause.from {
                 (0, _) => DateTime::<Utc>::MAX_UTC,
                 _ => cause.due,
-            },
-            ..step_times!(self)
+            };
+            Some(StepTimes {
+                upto,
+                ..step_times!(self)
+            })
+        } else {
+            None
         };
-        let times = self.may_wait_for_steps().then_some(&times);
         // Get stream names (Arc clone is O(1))
         let stream_names: Arc<[String]> = self
             .router
@@ -2401,7 +2407,7 @@ impl Engine {
                 &self.functions,
                 routed,
                 &mut self.trace_collector,
-                times,
+                times.as_ref(),
             )?;
             let passed = Passed {
                 streams: passed.streams + 1,
@@ -2411,9 +2417,11 @@ impl Engine {
                 },
             };
             // Collect what goes out for batch sending
-            self.output_events_emitted += result.given.len() as u64;
-            let rank = (cause.due, cause.from, passed);
-            emitted_batch.extend(result.given.into_iter().map(|e| (e, cause.input, rank)));
+            if !result.given.is_empty() {
+                self.output_events_emitted += result.given.len() as u64;
+                let rank = (cause.due, cause.from, passed);
+                emitted_batch.extend(result.given.into_iter().map(|e| (e, cause.input, rank)));
+            }
             // Queue output events for downstream routing, when a stream
             // reads them.
             if routed {
