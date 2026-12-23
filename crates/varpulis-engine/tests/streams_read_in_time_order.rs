@@ -151,6 +151,142 @@ fn a_host_reads_what_waits_and_for_which_type() {
     assert_eq!(program.losses().events_read_early, 0);
 }
 
+/// Up to when the streams below read on, and from when they wait, by what is
+/// above them: a window until its last instant, or until its start when its
+/// events go on; an absence, and a closure that ends its pattern, until
+/// their deadline; and nothing waits for what only an event completes. What
+/// is on the way adds its own span.
+#[test]
+fn an_event_waits_from_the_time_that_what_is_above_can_give() {
+    const WAIT: &str = "\
+pattern Alone = A as a -> NOT B within 10s
+
+stream Quiet = Alone.emit(k: a.k)
+
+";
+    let of_a = |rest: &str| format!("stream Above = A{rest}");
+    let of_wait = |rest: &str| format!("{WAIT}stream Above = Quiet{rest}");
+    let folded = ".aggregate(k: last(k)).emit(k: k)";
+    // What `Above` is, what it holds, and the times, one after the other, of
+    // an event that is read as it comes and of one that waits.
+    let forms: Vec<(String, &str, f64, Option<f64>)> = vec![
+        (
+            of_a(&format!(".window(20s){folded}")),
+            "1 A k=1",
+            20.9,
+            Some(21.0),
+        ),
+        (
+            of_a(&format!(".window(20s, sliding: 5s){folded}")),
+            "1 A k=1",
+            20.9,
+            Some(21.0),
+        ),
+        (
+            of_a(&format!(".window(session: 20s){folded}")),
+            "1 A k=1\n 3 A k=1",
+            23.0,
+            Some(23.1),
+        ),
+        (
+            of_a(".window(20s).emit(k: k)"),
+            "1 A k=1\n 3 A k=1",
+            1.0,
+            Some(3.0),
+        ),
+        (
+            of_a(".window(20s, sliding: 5s).emit(k: k)"),
+            "1 A k=1\n 3 A k=1",
+            1.0,
+            Some(3.0),
+        ),
+        (of_wait(".where(k > 0)"), "1 A k=1", 11.0, Some(11.1)),
+        (
+            of_wait(&format!(".window(20s){folded}")),
+            "1 A k=1",
+            30.9,
+            Some(31.0),
+        ),
+        (
+            of_wait(&format!(".window(session: 20s){folded}")),
+            "1 A k=1",
+            31.0,
+            Some(31.1),
+        ),
+        (
+            of_wait(".window(20s).emit(k: k)"),
+            "1 A k=1",
+            11.0,
+            Some(11.1),
+        ),
+        (
+            of_a(" as a -> all B as b .within(10s) .longest() .emit(k: a.k)"),
+            "1 A k=1\n 3 B",
+            11.0,
+            Some(11.1),
+        ),
+        (
+            of_a(" as a -> all B as b .within(10s) .subsets() .emit(k: a.k)"),
+            "1 A k=1\n 3 B",
+            11.0,
+            Some(11.1),
+        ),
+        (
+            of_a(" as a -> B as b .within(10s) .emit(k: a.k)"),
+            "1 A k=1",
+            300.0,
+            None,
+        ),
+        (
+            of_a(&format!(".window(3){folded}")),
+            "1 A k=1\n 3 A k=1",
+            300.0,
+            None,
+        ),
+        (
+            of_a(".window(session: 20s).emit(k: k)"),
+            "1 A k=1",
+            300.0,
+            None,
+        ),
+        (
+            "stream Above = join(A, B).on(A.k == B.k).window(20s).emit(k: A.k)".to_string(),
+            "1 A k=1",
+            300.0,
+            None,
+        ),
+    ];
+    for (above, holds, read, waits) in forms {
+        // `Other` holds nothing, and `Below` could wait for it.
+        let source = format!(
+            "{above}
+
+stream Other = Never.window(20s).aggregate(n: count()).emit(n: n)
+
+stream Below = Above as a
+    -> Other as o
+    -> X as x
+    .within(1h)
+    .emit(k: a.k)
+"
+        );
+        let mut program = Program::compile(&source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        fed(&mut program, holds);
+        fed(&mut program, &format!("{read} X"));
+        assert!(
+            program.waiting().is_empty(),
+            "{read}, {:?}\n{source}",
+            program.waiting()
+        );
+        let Some(waits) = waits else { continue };
+        fed(&mut program, &format!("{waits} X"));
+        let waiting = program.waiting();
+        assert_eq!(waiting.len(), 1, "{waits}\n{source}");
+        assert_eq!((&*waiting[0].stream, waiting[0].events), ("Below", 1));
+        assert_eq!(waiting[0].since, at(waits));
+    }
+}
+
 /// Past the number of events that may wait, a stream reads them all, then
 /// each as it comes, until the type it waits for sends again. Each event read
 /// before what was due before it counts.
@@ -197,7 +333,7 @@ fn a_host_can_have_no_event_wait() {
 #[test]
 fn with_an_idle_grace_what_waits_for_a_quiet_type_is_read() {
     let mut program = Program::compile(TAKEOVER).unwrap();
-    program.set_idle_grace(Some(std::time::Duration::from_secs(60)));
+    program.set_idle_grace(Some(std::time::Duration::from_mins(1)));
     let fed_at = Instant::now();
     fed(&mut program, BURST);
     assert!(fed(&mut program, "64 Login ip=x").is_empty());

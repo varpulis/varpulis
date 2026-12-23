@@ -1488,7 +1488,9 @@ more for each of them, for whatever reads them next: the operators up to the
 aggregate, the arguments of the aggregate, a `.pattern()`, a stream below. The
 matcher of that `.pattern()` is one evaluation that reads them all, and has as
 many more of its own. An evaluation starts with the lesser of its own budget
-and what its input event has left.
+and what its input event has left. An event that waits until the results due
+before it have come is read under what its input event has left, in whichever
+call that is.
 
 An evaluation that goes past its steps or its bytes, past what its input
 event has left, or would build a value nested deeper, is cut as a call
