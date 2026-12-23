@@ -410,11 +410,15 @@ struct BucketBody {
 
 impl BucketBody {
     fn is_empty(&self) -> bool {
-        self.plain.is_empty()
-            && self.num.is_empty()
-            && self.num_intervals.is_empty()
-            && self.text.is_empty()
-            && self.text_intervals.is_empty()
+        self.len() == 0
+    }
+
+    fn len(&self) -> usize {
+        self.plain.len()
+            + self.num.len()
+            + self.num_intervals.len()
+            + self.text.len()
+            + self.text_intervals.len()
     }
 
     /// Append the slot of every run filed here.
@@ -929,13 +933,26 @@ impl RunIndex {
                 None => body.slots(&mut slots),
             }
             if let Some(left) = left {
+                // Those left whose equalities hold: sought among all that are
+                // left at the state, or in the bucket if it holds fewer runs.
                 let ends = filed.ends.range((event.timestamp, 0)..);
                 let passed = ends.take_while(|(end, _)| left.is_passed(*end));
+                let (from, in_bucket) = (slots.len(), body.len());
+                slots.extend(passed.take(in_bucket).map(|&(_, slot)| slot));
+                if slots.len() - from == in_bucket {
+                    slots.truncate(from);
+                    body.slots(&mut slots);
+                }
                 let eq_hash = hasher.finish();
-                slots.extend(passed.map(|&(_, slot)| slot).filter(|&slot| {
+                let is_left = |slot: Slot| {
                     let parked = self.slab[slot as usize].as_ref();
-                    parked.is_some_and(|parked| parked.eq_hash == eq_hash)
-                }));
+                    parked.is_some_and(|parked| {
+                        let end = parked.run.event_time_deadline;
+                        parked.eq_hash == eq_hash && end.is_some_and(|end| left.is_passed(end))
+                    })
+                };
+                let others = slots.extract_if(from.., |slot| !is_left(*slot));
+                others.for_each(drop);
                 slots.sort_unstable();
                 slots.dedup();
             }
