@@ -139,12 +139,15 @@ stream CriticalToWebhook = ZoneOverheating
     .to(AlertWebhook)
 
 # =============================================================================
-# That's it! Run with:
-#   varpulis run --file examples/hvac_quickstart.vpl
+# That's it! Check it with:
+#   varpulis check examples/hvac_quickstart.vpl
 #
-# Key syntax changes from old version:
-# - connector Name = type (params...)  instead of config block
-# - EventType.from(Connector, topic)   instead of stream from EventType
-# - Stream name IS the output type     no redundant event_type in emit
-# - .to(Connector)                     routes output to external systems
+# To run it over a file of events:
+#   varpulis simulate -p examples/hvac_quickstart.vpl -e events.evt
+#
+# Key syntax:
+# - connector Name = type (params...)  names an external system
+# - EventType.from(Connector, topic)   reads an event type from it
+# - Stream name IS the output type     no event_type in emit
+# - .to(Connector)                     routes output to it
 # =============================================================================

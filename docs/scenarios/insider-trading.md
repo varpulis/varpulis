@@ -62,7 +62,7 @@ cargo test -p varpulis-runtime --test cxo_scenario_tests cxo_insider
 <summary>Technical Appendix</summary>
 
 ### VPL Pattern: Trade Before News
-```
+```vpl
 stream TradeBeforeNews = TradeOrder as trade
     -> NewsRelease where symbol == trade.symbol as news
     .within(48h)
@@ -70,7 +70,7 @@ stream TradeBeforeNews = TradeOrder as trade
 ```
 
 ### VPL Pattern: Abnormal Position Building (Kleene)
-```
+```vpl
 stream AbnormalPositionBuilding = TradeOrder as first
     -> all TradeOrder where trader_id == first.trader_id as orders
     .within(48h)

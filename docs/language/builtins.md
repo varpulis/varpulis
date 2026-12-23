@@ -109,7 +109,7 @@ is of the event, and refused.
 
 ### Aggregation Example
 
-```varpulis
+```vpl
 stream Stats = Trades
     .partition_by(symbol)
     .window(5m)
@@ -197,8 +197,8 @@ Available as both functions and methods: `len(s)` or `s.len()`.
 | Function / Method | Description |
 |----------|-------------|
 | `len(s)` / `s.len()` | Number of characters (`len("hé")` is 2) |
-| `upper(s)` / `s.upper()` | Convert to uppercase |
-| `lower(s)` / `s.lower()` | Convert to lowercase |
+| `upper(s)` / `s.upper()` | Convert to uppercase; `uppercase(s)` is the same |
+| `lower(s)` / `s.lower()` | Convert to lowercase; `lowercase(s)` is the same |
 | `trim(s)` / `s.trim()` | Remove leading/trailing whitespace |
 | `contains(s, sub)` / `s.contains(sub)` | Substring check |
 | `starts_with(s, pre)` / `s.starts_with(pre)` | Prefix check |
@@ -217,6 +217,10 @@ Available as both functions and methods: `len(s)` or `s.len()`.
 | `len(arr)` / `arr.len()` | Element count |
 | `first(arr)` / `arr.first()` | First element |
 | `last(arr)` / `arr.last()` | Last element |
+| `get(arr, i)` / `arr.get(i)` | Element at index `i`, as `arr[i]` |
+| `set(arr, i, val)` / `arr.set(i, val)` | Copy with `val` at index `i`; no value for an index outside |
+| `push(arr, val)` / `arr.push(val)` | Copy with `val` added at the end |
+| `pop(arr)` / `arr.pop()` | Copy without the last element; no value for an empty list |
 | `sort(arr)` / `arr.sort()` | Sorted copy: strings in order, numbers by value |
 | `reverse(arr)` / `arr.reverse()` | Reversed copy |
 | `unique(arr)` / `arr.unique()` | Deduplicated copy |
@@ -254,6 +258,8 @@ and count it in `values_left_out`.
 |----------|-------------|
 | `keys(m)` / `m.keys()` | Array of keys |
 | `values(m)` / `m.values()` | Array of values |
+| `get(m, key)` / `m.get(key)` | Value of `key`; none when the map lacks it |
+| `set(m, key, val)` / `m.set(key, val)` | Copy with `key` set to `val` |
 | `len(m)` / `m.len()` | Number of entries |
 
 ### Math Functions (Implemented)
@@ -423,7 +429,7 @@ A step with the alias `match` may take these names: its field `count` is
 
 ### Sequence Pattern Example
 
-```varpulis
+```vpl
 # Detect brute force: 3+ failed logins then success
 stream BruteForce = failed_login -> all failed_login as f -> successful_login as s .within(5m)
     .where(match_count >= 4)
@@ -537,16 +543,16 @@ that reads it drops the match and counts it in `filters_without_value`.
 
 ### Kleene Aggregate Example
 
-```varpulis
+```vpl
 # Detect large cumulative transfers
 stream LargeTransfers = login as l -> all transfer as t .within(10m)
     .where(sum(t.amount) > 5000)
     .emit(user: l.user_id, total: sum(t.amount), avg: avg(t.amount))
 
-# Detect location changes: compare first and last login cities
-stream LocationChange = login -> all login as f .within(1h)
-    .where(match_count >= 2)
-    .emit(user: f.user_id, from: first(f).city, to: last(f).city)
+# Detect location changes: compare the first and last login cities of a user
+stream LocationChange = login as l -> all login where user_id == l.user_id as f .within(1h)
+    .where(last(f).city != l.city)
+    .emit(user: l.user_id, from: l.city, to: last(f).city)
 
 # Detect distributed attacks from many distinct IPs
 stream DDoS = scan -> all scan as s .within(1m)
@@ -560,7 +566,7 @@ stream DDoS = scan -> all scan as s .within(1m)
 
 The `.not(EventType)` operator invalidates active pattern runs if the forbidden event arrives. Use it for "A then B, but NOT C in between" patterns.
 
-```varpulis
+```vpl
 # Order followed by shipment, but NOT if cancellation arrives
 stream OrderShipped = order as o -> shipment as s .within(24h)
     .not(cancellation)

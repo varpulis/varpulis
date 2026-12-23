@@ -1084,6 +1084,14 @@ at load, with the line, the construct as written and what is accepted.
 extends, wherever each is declared. A field or a partition key that only
 the parent declares is read without a warning (W034, W035).
 
+### Fixed: the heartbeat example raises a device that falls silent
+
+- `examples/iot/heartbeat_monitor.vpl` raises `device_offline` ten minutes after
+  the last heartbeat of a device that sends no other. It comes with the events
+  of two gateways.
+- In `examples/hvac_demo.vpl`, a short cycle of a compressor starts on a unit
+  that runs.
+
 ### Changed (breaking): results that change, in patterns
 
 What a program gave before, and what it gives now, as the docs say.

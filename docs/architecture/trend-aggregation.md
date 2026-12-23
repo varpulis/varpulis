@@ -101,7 +101,7 @@ Extracts structural information from VPL AST nodes for Hamlet setup:
 
 ### `hamlet/aggregator.rs`
 
-Path: `crates/varpulis-runtime/src/hamlet/aggregator.rs`
+Path: `crates/varpulis-hamlet/src/aggregator.rs`
 
 Core executor. `HamletAggregator` combines:
 
@@ -123,7 +123,7 @@ Processing modes within a graphlet:
 
 ### `hamlet/template.rs`
 
-Path: `crates/varpulis-runtime/src/hamlet/template.rs`
+Path: `crates/varpulis-hamlet/src/template.rs`
 
 `MergedTemplate` is a Finite State Automaton where:
 
@@ -135,7 +135,7 @@ Path: `crates/varpulis-runtime/src/hamlet/template.rs`
 
 ### `hamlet/graphlet.rs`
 
-Path: `crates/varpulis-runtime/src/hamlet/graphlet.rs`
+Path: `crates/varpulis-hamlet/src/graphlet.rs`
 
 A `Graphlet` is a sub-graph containing events of a single type during an interval where no events of other pattern types arrive. It is the atomic unit of sharing in Hamlet.
 
@@ -151,7 +151,7 @@ Key properties:
 
 ### `hamlet/snapshot.rs`
 
-Path: `crates/varpulis-runtime/src/hamlet/snapshot.rs`
+Path: `crates/varpulis-hamlet/src/snapshot.rs`
 
 Snapshots capture intermediate aggregation state at graphlet boundaries:
 
@@ -163,7 +163,7 @@ Snapshots capture intermediate aggregation state at graphlet boundaries:
 
 ### `hamlet/optimizer.rs`
 
-Path: `crates/varpulis-runtime/src/hamlet/optimizer.rs`
+Path: `crates/varpulis-hamlet/src/optimizer.rs`
 
 `HamletOptimizer` makes runtime split/merge decisions based on a benefit model:
 
