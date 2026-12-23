@@ -408,19 +408,23 @@ impl<'p> Shape<'p> {
         self.joined.iter().any(|(source, _)| *source == name)
     }
 
-    /// Whether the sources of the join that declare `field`, or `source`
-    /// alone, do so with a type that `is` one looked for.
+    /// The type that the sources of the join declare `field` with, or `source`
+    /// alone, when that of each which declares it `is` one looked for.
     pub(super) fn joined_as(
         &self,
         source: Option<&str>,
         field: &str,
         is: fn(&Type) -> bool,
-    ) -> bool {
+    ) -> Option<&Type> {
         let read = |(name, _): &&(&str, _)| source.is_none_or(|source| source == *name);
-        let declares = |event: &&Rc<Self>| event.fields.declares(field);
-        let read = self.joined.iter().filter(read).map(|(_, event)| event);
-        let mut read = read.filter(declares).peekable();
-        read.peek().is_some() && read.all(|event| event.fields.declared_as(field, is).is_some())
+        let mut first = None;
+        for (_, event) in self.joined.iter().filter(read) {
+            if event.fields.declares(field) {
+                let ty = event.fields.declared_as(field, is)?;
+                first.get_or_insert(ty);
+            }
+        }
+        first
     }
 
     /// Whether the event holds the names it was given and no other. One of a

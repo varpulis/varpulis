@@ -1233,7 +1233,7 @@ fn the_topic_of_a_to_names_fields_of_the_event() {
         (topics, losses.outputs_without_topic)
     };
     let of_a_match = "stream S = A as a -> C as c\n    .within(1m)\n    .to(Bus, topic: @)\n";
-    let step = "a match holds a step's field under its alias: `c_k`";
+    let step = "a step's field is read through its alias, `c.k`";
     for (program, refused, place, says, works, topic) in [
         (
             "stream S = A\n    .emit(v: v)\n    .to(Bus, topic: @)\n",
@@ -1266,23 +1266,20 @@ fn the_topic_of_a_to_names_fields_of_the_event() {
             "k",
             "at.a",
         ),
-        // A step's field is read as the match holds it.
+        // A step's field is read of the step, or as the match holds it.
         (
             of_a_match,
             "k",
             "4:5",
             ["`k` has no value here: the match does not carry it", step],
-            "c_k",
+            "c.k",
             "a",
         ),
         (
             of_a_match,
             "a",
             "4:5",
-            [
-                "`a` has no value here",
-                "the field `x` of its step `a` is `a_x`",
-            ],
+            ["`a` has no value here", "`a.x` one of its fields"],
             "a_k",
             "a",
         ),
@@ -1292,7 +1289,7 @@ fn the_topic_of_a_to_names_fields_of_the_event() {
             "4:5",
             [
                 "`k` has no value here",
-                "end the step you mean with `as x` and write `x_k`",
+                "end the step you mean with `as x` and read `x.k`",
             ],
             "match_count",
             "2",

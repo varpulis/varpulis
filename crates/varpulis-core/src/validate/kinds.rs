@@ -84,7 +84,7 @@ impl Kinds {
     }
 
     /// Whether a value can be of both.
-    const fn meets(self, other: Self) -> bool {
+    pub(super) const fn meets(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
 
@@ -315,7 +315,7 @@ fn bare_field(v: &mut Validator, e: &Expr, at: At<'_, '_>, place: &str, span: Sp
         },
         _ => return,
     };
-    if at.declared_as(v, e, |ty| is_a(ty, &[Type::Bool])) {
+    if at.declared_as(v, e, |ty| is_a(ty, &[Type::Bool])).is_some() {
         return;
     }
     let field = render(e);

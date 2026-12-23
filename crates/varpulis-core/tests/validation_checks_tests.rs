@@ -1667,6 +1667,7 @@ const N = 3
 const WAIT = 5s
 const PAIR = [\"a\", 1]
 const BOTH = {\"a\": 1}
+const SITES = {\"eu\": \"par\", \"in\": {\"us\": \"nyc\"}, \"no\": null, \"n\": 4}
 let REGION = \"eu\"
 
 ";
@@ -1705,6 +1706,29 @@ topic | AT | `topic: AT`: the constant `AT` is not a literal a parameter can hol
 topic | HOLES | `topic: HOLES`: the constant `HOLES` is not a literal a parameter can hold
 topic | SITE | `topic: SITE`: the constant `SITE` is not a literal a parameter can hold
 topic | "x-" + JOINED | `topic: "x-" + JOINED`: the constant `JOINED` is not a literal a parameter can hold
+topic | @2026-12-01T09:00:00Z | `topic: @2026-12-01T09:00:00Z`: a timestamp is not a topic
+topic | {"a": null} | `topic: {"a": null}`: a map is not a topic
+topic | ["a", upper(region)] | `topic: ["a", upper(region)]`: a list is not a topic
+topic | upper(region) | `topic: upper(region)`: a topic reads names, and does not compute `upper(region)`
+topic | "x-" + upper(region) | `topic: "x-" + upper(region)`: a topic reads names, and does not compute `upper(region)`
+topic | region + ("-" + n * 2) | `topic: region + ("-" + n * 2)`: a topic reads names, and does not compute `n * 2`
+topic | meta["site"] | `topic: meta["site"]`: a topic reads names, and does not compute `meta["site"]`
+topic | "x-" + 5 | `topic: "x-" + 5`: `+` joins strings, and `5` is not one
+topic | SITES | `topic: SITES`: the constant `SITES` is not a literal a parameter can hold
+topic | SITES.in | `topic: {"us": "nyc"}`: a map is not a topic
+topic | SITES.xx | `topic: null`: null is not a topic
+topic | SITES.no | `topic: null`: null is not a topic
+topic | SITES.eu.x | `topic: "par".x`: a topic reads names, and does not compute `"par".x`
+topic | "x-" + SITES.n | `topic: "x-" + 4`: `+` joins strings, and `4` is not one
+topic | "x-" + SITES.xx + region | `topic: "x-" + null + region`: `+` joins strings, and `null` is not one
+topic | SITE.x | `topic: SITE.x`: the constant `SITE` is not a literal a parameter can hold
+topic | "x-" + region + SITE.x | `topic: "x-" + region + SITE.x`: the constant `SITE` is not a literal a parameter can hold
+qos | 1 + 2 | `qos: 1 + 2`: a parameter holds a literal, and computes nothing
+qos | T.region | `qos: T.region`: a parameter holds a literal, and computes nothing
+qos | upper(SITE) | `qos: upper(SITE)`: the constant `SITE` is not a literal a parameter can hold
+qos | @2026-12-01T09:00:00Z | `qos: @2026-12-01T09:00:00Z`: a parameter cannot hold a timestamp
+qos | {"a": [1, null]} | `qos: {"a": [1, null]}`: a parameter cannot hold null
+qos | ["a", 1 + 2] | `qos: ["a", 1 + 2]`: a parameter holds a literal, and computes nothing
 qos | null | `qos: null`: a parameter cannot hold null
 qos | NOPE | `qos: NOPE`: the constant `NOPE` is not a literal a parameter can hold
 tags | ["a", null] | `tags: ["a", null]`: a parameter cannot hold null
@@ -1745,18 +1769,54 @@ fn a_topic_that_has_a_text_raises_nothing() {
     for value in [
         "\"a.b\"",
         "3",
+        "-3",
         "2.5",
         "true",
         "N",
         "REGION",
         "region",
+        "`region`",
+        "(region)",
         "\"in.\" + REGION",
         "\"in.\" + region + \".x\"",
+        "\"in.\" + (`region` + \".x\")",
+        "SITES.eu",
+        "SITES.in.us",
+        "SITES?.eu",
+        "SITES.n",
+        "\"in.\" + SITES.eu + region + SITES.in.us",
     ] {
         for vpl in with_parameter("topic", value) {
             let found = validate_vpl(&vpl);
             assert!(found.is_empty(), "{vpl}{found:?}");
         }
+    }
+}
+
+/// The path to a value of the event is a topic in a `.to()`, alone or joined.
+/// In a `connector` and a `.from()`, which have no event, it is refused.
+#[test]
+fn a_path_is_a_topic_where_there_is_an_event() {
+    for (value, path) in [
+        ("T.region", "T.region"),
+        ("meta.site.code", "meta.site.code"),
+        ("\"in.\" + region + \".\" + T.site", "T.site"),
+    ] {
+        let [connector, untyped, from, after_an_emit, to] = with_parameter("topic", value);
+        for vpl in [connector, untyped, from] {
+            let found = validate_vpl(&vpl);
+            let why =
+                format!("`topic: {value}`: `{path}` is read on an event, and there is none here");
+            let said: Vec<_> = found
+                .iter()
+                .map(|(_, code, m)| (*code, m.as_str()))
+                .collect();
+            assert_eq!(said, [(Some("E061"), why.as_str())], "{vpl}");
+        }
+        assert!(validate_vpl(&to).is_empty(), "{to}");
+        // What an `.emit()` before it leaves is what it reads.
+        let found = validate_vpl(&after_an_emit);
+        assert!(has_error(&found, "E055"), "{after_an_emit}{found:?}");
     }
 }
 
@@ -1774,6 +1834,11 @@ fn a_parameter_that_holds_a_value_is_not_refused() {
         "PAIR",
         "BOTH",
         "\"x\" + REGION",
+        "-3",
+        "(3)",
+        "SITES.n",
+        "SITES.in",
+        "{\"a\": [1, 5s]}",
     ] {
         for vpl in with_parameter("qos", value) {
             let found = validate_vpl(&vpl);

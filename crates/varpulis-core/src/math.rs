@@ -50,10 +50,12 @@ pub fn tan(x: f64) -> f64 {
     libm::tan(x)
 }
 
-/// `x` to the power `y`, whole or not. For a `y` of 2 it is `x * x`, bit for
-/// bit: the crate multiplies there, and the table's rows `x ** 2 - x * x` hold
-/// it. A product repeated for another whole `y`, as [`f64::powi`] makes it,
-/// rounds at each step, in an order that each compiler picks.
+/// `x` to the power `y`, whole or not.
+///
+/// For a `y` of 2 it is `x * x`, bit for bit: the crate multiplies there, and
+/// the table's rows `x ** 2 - x * x` hold it. A product repeated for another
+/// whole `y`, as [`f64::powi`] makes it, rounds at each step, in an order that
+/// each compiler picks.
 #[inline]
 pub fn pow(x: f64, y: f64) -> f64 {
     libm::pow(x, y)

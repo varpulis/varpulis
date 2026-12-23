@@ -168,6 +168,7 @@ fn statement(
                         filter(v, e, at, &place, op_span);
                     }
                     StreamOp::Having(e) => filter(v, e, at, "the `.having()`", op_span),
+                    StreamOp::To { params, .. } => given::check_topic(v, params, at, op_span),
                     op => {
                         let of_an_arrow = matches!(op, StreamOp::FollowedBy(_));
                         let at = if of_an_arrow { at.narrow() } else { at };
@@ -197,7 +198,6 @@ fn statement(
                             }
                         }
                     }
-                    StreamOp::To { params, .. } => given::check_topic(v, params, at, op_span),
                     _ => {}
                 }
             }

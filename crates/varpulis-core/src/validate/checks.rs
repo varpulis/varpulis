@@ -8,7 +8,7 @@ use super::builtins::{
     ALERT_PARAMS, LOG_PARAMS, WATERMARK_PARAMS,
 };
 use super::scope::*;
-use super::shapes::OF_A_MATCH;
+use super::shapes::{naming, Naming, OF_A_MATCH};
 use super::suggest::did_you_mean;
 use super::{args, Constant, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::arith::integral;
@@ -179,7 +179,7 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
                     values.insert(name, value);
                     let declared = VarInfo { span, mutable };
                     v.symbols.variables.insert(name.clone(), declared);
-                    if !mutable && is_literal(value) {
+                    if !mutable && args::is_literal(value) {
                         let fits_a_parameter = fits_a_parameter(value);
                         let constant = Constant {
                             span,
@@ -216,27 +216,6 @@ pub fn pass1_declarations(v: &mut Validator, program: &Program) {
             }
             _ => {}
         }
-    }
-}
-
-/// Whether `e` is a literal: the parser puts a constant that holds one in the
-/// place of its name.
-fn is_literal(e: &Expr) -> bool {
-    match e {
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Int(_)
-        | Expr::Float(_)
-        | Expr::Str(_)
-        | Expr::Duration(_)
-        | Expr::Timestamp(_) => true,
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            expr,
-        } => matches!(**expr, Expr::Int(_) | Expr::Float(_)),
-        Expr::Array(items) => items.iter().all(is_literal),
-        Expr::Map(entries) => entries.iter().all(|(_, value)| is_literal(value)),
-        _ => false,
     }
 }
 
@@ -597,7 +576,7 @@ fn check_stream_ops(
 
     // The operators up to the first of these read the fields of the source's
     // event; those after it, the names it gives ([`super::given`]).
-    let names_given = |op: &StreamOp| matches!(op, StreamOp::Select(_) | StreamOp::Aggregate(_));
+    let names_given = |op: &StreamOp| naming(op) == Naming::Gives;
     let of_the_source = ops.iter().position(names_given).unwrap_or(ops.len());
     // Those after the last step read the match.
     let last_step = ops
@@ -1070,6 +1049,11 @@ fn check_stream_ops(
                     );
                 }
                 check_param_values(v, params, ParamContext::Sink, op_span);
+                if op_idx <= of_the_source {
+                    for e in op.expressions() {
+                        check_expr_field_refs(v, e, &alias_to_event, op_span);
+                    }
+                }
             }
             StreamOp::Context(name) => {
                 if !v.symbols.contexts.contains_key(name) {
@@ -1729,8 +1713,10 @@ fn check_connector_params(
                 // Check type match
                 let text = |value: &crate::ast::ConfigValue| value.as_string().is_some();
                 let type_ok = match def.param_type {
-                    // `check_param_values` says what a topic is.
+                    // `check_param_values` says what a topic is, and refuses
+                    // an expression elsewhere.
                     _ if param.name == args::TOPIC => true,
+                    _ if matches!(param.value, crate::ast::ConfigValue::Expr(_)) => true,
                     // A concatenation joins strings.
                     builtins::ParamType::Str => match &param.value {
                         crate::ast::ConfigValue::Concat(parts) => parts.iter().all(text),
@@ -1791,7 +1777,7 @@ fn check_param_values(v: &mut Validator, params: &[ConnectorParam], ctx: ParamCo
     let refused: Vec<(usize, String)> = params
         .iter()
         .enumerate()
-        .filter_map(|(i, param)| Some((i, refused_value(v, param)?)))
+        .filter_map(|(i, param)| Some((i, refused_value(v, param, ctx)?)))
         .collect();
     if refused.is_empty() {
         return;
@@ -1805,9 +1791,10 @@ fn check_param_values(v: &mut Validator, params: &[ConnectorParam], ctx: ParamCo
                  of them, written there or as the value of a constant"
             }
             ParamContext::Sink => {
-                "a topic is a string, a number or a boolean, a field of the event \
-                 (`topic: region`), or strings and fields joined by `+` \
-                 (`topic: \"events-\" + region`)"
+                "a topic is a string, a number or a boolean, a name read on the event \
+                 (`topic: region`, `topic: Order.region`), or strings and names joined by `+` \
+                 (`topic: \"events-\" + region`); compute another value in a `.select()` or an \
+                 `.emit()` before the `.to()`, and write its name"
             }
             _ => "a topic is a string, a number or a boolean, or strings joined by `+`",
         };
@@ -1815,40 +1802,86 @@ fn check_param_values(v: &mut Validator, params: &[ConnectorParam], ctx: ParamCo
     }
 }
 
-/// Why the engine cannot read the value of `param`: a topic that is the topic
-/// of no event ([`args::topic_parts`]), and in any parameter a `null` or the
-/// name of a constant that is no literal a program writes there (null, a
-/// timestamp, what a call gives, joined strings). Such a name would be read
-/// as a text, or as a field of the event.
-fn refused_value(v: &Validator, param: &ConnectorParam) -> Option<String> {
-    let why = match unread_name(v, &param.value) {
-        Some(name) if name != args::NULL => {
+/// Why the engine cannot read the value of `param`, of a `.to()` when `ctx`
+/// says so: a topic that is the topic of no event ([`args::topic_parts`]), and
+/// in any parameter a `null`, an expression, or the name of a constant that is
+/// no literal a program writes there (null, a timestamp, what a call gives,
+/// joined strings). Such a name would be read as a text, or as a field of the
+/// event.
+fn refused_value(v: &Validator, param: &ConnectorParam, ctx: ParamContext) -> Option<String> {
+    let value = &param.value;
+    let why = match unread(v, value) {
+        Some(Unread::Constant(name)) => {
             format!("the constant `{name}` is not a literal a parameter can hold")
         }
-        _ if param.name == args::TOPIC => return args::topic_parts(&param.value).err(),
-        Some(_) => "a parameter cannot hold null".to_string(),
+        _ if param.name == args::TOPIC => {
+            return match ctx {
+                ParamContext::Sink => args::topic_parts(value).err(),
+                _ => args::declared_topic(value).err(),
+            };
+        }
+        Some(Unread::Null) => "a parameter cannot hold null".to_string(),
+        Some(Unread::Timestamp) => "a parameter cannot hold a timestamp".to_string(),
+        Some(Unread::Computed) => "a parameter holds a literal, and computes nothing".to_string(),
         None => return None,
     };
-    let value = args::render_config(&param.value);
-    Some(format!("`{}: {value}`: {why}", param.name))
+    let written = args::render_config(value);
+    Some(format!("`{}: {written}`: {why}", param.name))
 }
 
-/// The first name in `value` that is `null`, or a constant's that no parameter
-/// can hold. The parser puts the value of another in the place of its name,
-/// and a name it leaves says two things ([`super::given::check_topic`]).
-fn unread_name<'p>(v: &Validator, value: &'p ConfigValue) -> Option<&'p str> {
+/// What a parameter that names no topic cannot hold.
+enum Unread<'p> {
+    /// The name of a constant whose value is no literal of a parameter.
+    Constant(&'p str),
+    Null,
+    Timestamp,
+    /// An expression that is no literal.
+    Computed,
+}
+
+/// The first of them in `value`. The parser puts the value of another constant
+/// in the place of its name, and a name it leaves says two things
+/// ([`super::given::check_topic`]).
+fn unread<'p>(v: &Validator, value: &'p ConfigValue) -> Option<Unread<'p>> {
+    let no_literal = |name: &str| {
+        let constant = v.symbols.variables.get(name).is_some_and(|c| !c.mutable);
+        constant && !v.constants.get(name).is_some_and(|c| c.fits_a_parameter)
+    };
     match value {
-        ConfigValue::Ident(name) => {
-            let constant = v.symbols.variables.get(name).is_some_and(|c| !c.mutable);
-            let fits = v.constants.get(name).is_some_and(|c| c.fits_a_parameter);
-            ((constant && !fits) || name == args::NULL).then_some(name)
-        }
+        ConfigValue::Ident(name) if name == args::NULL => Some(Unread::Null),
+        ConfigValue::Ident(name) => no_literal(name).then_some(Unread::Constant(name)),
         ConfigValue::Array(values) | ConfigValue::Concat(values) => {
-            values.iter().find_map(|value| unread_name(v, value))
+            values.iter().find_map(|value| unread(v, value))
         }
-        ConfigValue::Map(entries) => entries.iter().find_map(|(_, value)| unread_name(v, value)),
+        ConfigValue::Map(entries) => entries.iter().find_map(|(_, value)| unread(v, value)),
+        ConfigValue::Expr(e) => {
+            let constant = |e: &'p Expr| match e {
+                Expr::Ident(name) if no_literal(name) => Some(Unread::Constant(name)),
+                _ => None,
+            };
+            let literal = |e: &'p Expr| match e {
+                Expr::Null => Some(Unread::Null),
+                Expr::Timestamp(_) => Some(Unread::Timestamp),
+                _ => None,
+            };
+            let why = first(e, &constant)
+                .or_else(|| args::is_literal(e).then(|| first(e, &literal)).flatten());
+            Some(why.unwrap_or(Unread::Computed))
+        }
         _ => None,
     }
+}
+
+/// What `of` gives of `e`, or of the first expression in it that it gives
+/// something of.
+fn first<'e, T>(e: &'e Expr, of: &dyn Fn(&'e Expr) -> Option<T>) -> Option<T> {
+    let mut found = of(e);
+    e.each_child(&mut |child| {
+        if found.is_none() {
+            found = first(child, of);
+        }
+    });
+    found
 }
 
 // ---------------------------------------------------------------------------

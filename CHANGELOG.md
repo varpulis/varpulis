@@ -84,6 +84,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   constructors beside it, `Event::from_fields_with_timestamp` for the three
   fields of a literal: the events a match is made of are beside them.
 
+### Changed (breaking): a topic reads what an `.emit()` reads
+
+- A name in the topic of a `.to()` reads what it reads in an `.emit()` written
+  in its place: `Order.region` on the match of a join, `a.host` on that of a
+  sequence, `Failed.reason` after a `merge()`, `meta.site` in an object that
+  the event holds, a field by the alias of the source. Strings and such names
+  are joined by `+`, `topic: "events-" + Order.region`
+  ([The topic of a `.to()`](docs/language/syntax.md#the-topic-of-a-to)).
+- `varpulis check` says of a name there what it says of it in an `.emit()`. An
+  alias, or the name of a type, stands for an event, and is no topic alone
+  (E055): write `o.region`.
+- A name joined to a string is refused at load (E061) where an operator before
+  gives a number under it, `.aggregate(n: count())`, as where its type is
+  declared one: name its text, `.emit(n_text: to_string(n))`.
+- An expression that computes something is no topic: `topic: upper(region)` is
+  refused at load (E061), with what to write.
+- A parameter of a `connector`, of a `.from()` or of a `.to()` takes the entry
+  of a constant that is a map: `url: BROKERS.eu`.
+- `ConfigValue` of `varpulis-core` has the variant `Expr`, and `TopicPart` the
+  variant `Path`: a `match` on one takes an arm more.
+
 ### Changed (breaking): a field declared `float` holds a float
 
 An integer that comes where a program declares a `float` is a float from there

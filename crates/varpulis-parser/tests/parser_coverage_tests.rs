@@ -3840,6 +3840,78 @@ stream Out = Input.to(Broker, topic: "tenant." + tenant_id + "." + category)"#,
     }
 }
 
+/// A parameter is a literal, a name, or strings and names joined; any other
+/// text is an expression, which the topic of a `.to()` reads. What stands for
+/// a constant is its value, and the value of an entry of one is that entry's.
+#[test]
+fn a_parameter_is_a_literal_a_name_or_an_expression() {
+    use ConfigValue::{Bool, Concat, Duration, Expr as Computed, Float, Ident, Int, Map, Str};
+    let (text, name) = (|s: &str| Str(s.into()), |s: &str| Ident(s.into()));
+    let read = |name: &str| Expr::Ident(name.into());
+    let member = |of: Expr, member: &str| Expr::Member {
+        expr: Box::new(of),
+        member: member.into(),
+    };
+    let add = |left, right| Expr::Binary {
+        op: BinOp::Add,
+        left: Box::new(left),
+        right: Box::new(right),
+    };
+    let computed = |e| Computed(Box::new(e));
+    let order = || member(read("Order"), "region");
+    for (written, value) in [
+        ("5s", Duration(5_000_000_000)),
+        ("-3", Int(-3)),
+        ("-2.5", Float(-2.5)),
+        ("(true)", Bool(true)),
+        ("`region`", name("region")),
+        ("`null`", computed(read("null"))),
+        ("null", name("null")),
+        ("{a: 1}", Map(vec![("a".into(), Int(1))])),
+        ("Order.region", computed(order())),
+        (
+            "\"in.\" + Order.region",
+            computed(add(Expr::Str("in.".into()), order())),
+        ),
+        // The value of a constant, and of its entries.
+        ("SITES.eu", text("par")),
+        ("SITES?.eu", text("par")),
+        ("SITES.n", Int(4)),
+        ("SITES.deep.us", text("nyc")),
+        ("SITES.deep", Map(vec![("us".into(), text("nyc"))])),
+        ("SITES.xx", name("null")),
+        (
+            "\"in.\" + region + EU",
+            Concat(vec![text("in."), name("region"), text("par")]),
+        ),
+        (
+            "Order.region + SITES.eu",
+            computed(add(order(), Expr::Str("par".into()))),
+        ),
+    ] {
+        let source = format!(
+            "const EU = \"par\"\n\
+             const SITES = {{eu: EU, deep: {{us: \"nyc\"}}, n: 4}}\n\
+             connector C = file(at: {written}, topic: \"t\")\n\
+             stream S = A.to(C, at: {written})\n"
+        );
+        let program = parse(&source).unwrap_or_else(|e| panic!("{written}: {e}"));
+        let of_a_to = match &program.statements[3].node {
+            Stmt::StreamDecl { ops, .. } => match &ops[..] {
+                [StreamOp::To { params, .. }] => params,
+                ops => panic!("{written}: {ops:?}"),
+            },
+            other => panic!("{written}: {other:?}"),
+        };
+        let Stmt::ConnectorDecl { params, .. } = &program.statements[2].node else {
+            panic!("{written}: {:?}", program.statements[2].node)
+        };
+        for param in [&params[0], &of_a_to[0]] {
+            assert_eq!(param.value, value, "{written}");
+        }
+    }
+}
+
 // ============================================================================
 // Operators (PR 5)
 // ============================================================================

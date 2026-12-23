@@ -639,7 +639,50 @@ fn config_value(
         }
         ConfigValue::Array(items) => ConfigValue::Array(all(items)),
         ConfigValue::Concat(parts) => ConfigValue::Concat(all(parts)),
+        ConfigValue::Expr(e) => parameter(entries(expr(*e, sub, bound, depth))),
         other => other,
+    }
+}
+
+/// `e`, a path or what `+` joins, with the value of an entry in the place of
+/// each path into a literal map: that of `SITES.eu`, once the map is in the
+/// place of the constant.
+fn entries(e: Expr) -> Expr {
+    match e {
+        Expr::Binary {
+            op: BinOp::Add,
+            left,
+            right,
+        } => Expr::Binary {
+            op: BinOp::Add,
+            left: Box::new(entries(*left)),
+            right: Box::new(entries(*right)),
+        },
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
+            match entries(*expr) {
+                Expr::Map(held) => {
+                    // The last of two under one key is the one a map holds.
+                    let held = held.into_iter().rfind(|(key, _)| *key == member);
+                    held.map_or(Expr::Null, |(_, value)| value)
+                }
+                expr => Expr::Member {
+                    expr: Box::new(expr),
+                    member,
+                },
+            }
+        }
+        e => e,
+    }
+}
+
+/// The value of the parameter that `e` is written for: a name or a literal,
+/// as it is where no expression is read, and `e` itself when it is another.
+pub(crate) fn parameter(e: Expr) -> ConfigValue {
+    match e {
+        // A field named `null`, between backticks, is no null.
+        Expr::Ident(name) if name != "null" => ConfigValue::Ident(name),
+        Expr::Null => ConfigValue::Ident("null".to_string()),
+        e => config_literal(e.clone()).unwrap_or_else(|| ConfigValue::Expr(Box::new(e))),
     }
 }
 

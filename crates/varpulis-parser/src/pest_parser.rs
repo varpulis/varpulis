@@ -1477,7 +1477,10 @@ fn parse_connector_params(pair: pest::iterators::Pair<Rule>) -> ParseResult<Vec<
             let mut inner = p.into_inner();
             let name = inner.expect_next("param name")?.as_str().to_string();
             let value_pair = inner.expect_next("param value")?;
-            let value = parse_config_value(value_pair)?;
+            let value = match value_pair.as_rule() {
+                Rule::expr => crate::constants::parameter(parse_expr(value_pair)?),
+                _ => parse_config_value(value_pair)?,
+            };
             params.push(ConnectorParam { name, value });
         }
     }

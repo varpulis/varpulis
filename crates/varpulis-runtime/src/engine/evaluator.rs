@@ -2270,9 +2270,9 @@ pub(crate) fn alert_message(
 /// `None` when a part has no such text, which `without_topic` counts, and
 /// when the evaluation was cut, which counts in [`calls_cut`].
 ///
-/// A step for each part, and for each 256 bytes of the text. The text is
-/// held until the input event is done, so its bytes come off that event's
-/// too.
+/// A step for each part, each name of a path, and each 256 bytes of the names
+/// and of the text. The text is held until the input event is done, so its
+/// bytes come off that event's too.
 pub(crate) fn topic(
     parts: &[TopicPart],
     event: &Event,
@@ -2289,9 +2289,8 @@ pub(crate) fn topic(
 
 fn topic_text(parts: &[TopicPart], event: &Event) -> Option<Box<str>> {
     pay_steps(parts.len() as u64)?;
-    if let [TopicPart::Name(name)] = parts {
-        pay_walk(name.len())?;
-        let value = read(event, name)?;
+    if let [part @ (TopicPart::Name(_) | TopicPart::Path(_))] = parts {
+        let value = topic_part(part, event)?;
         let text = value.key_text()?;
         hold_text(text.len())?;
         return Some(text.into());
@@ -2300,18 +2299,34 @@ fn topic_text(parts: &[TopicPart], event: &Event) -> Option<Box<str>> {
     for part in parts {
         texts.push(match part {
             TopicPart::Text(text) => Cow::Borrowed(&**text),
-            TopicPart::Name(name) => {
-                pay_walk(name.len())?;
-                match read(event, name)? {
-                    Cow::Borrowed(Value::Str(text)) => Cow::Borrowed(&**text),
-                    Cow::Owned(Value::Str(text)) => Cow::Owned(text.into()),
-                    _ => return None,
-                }
-            }
+            part => match topic_part(part, event)? {
+                Cow::Borrowed(Value::Str(text)) => Cow::Borrowed(&**text),
+                Cow::Owned(Value::Str(text)) => Cow::Owned(text.into()),
+                _ => return None,
+            },
         });
     }
     hold_text(texts.iter().map(|text| text.len()).sum())?;
     Some(texts.concat().into())
+}
+
+/// What a name or a path of a topic reads of `event`, as an expression reads
+/// it once the alias of the source is resolved (`at_load`).
+fn topic_part<'e>(part: &TopicPart, event: &'e Event) -> Option<Cow<'e, Value>> {
+    match part {
+        TopicPart::Text(_) => None,
+        TopicPart::Name(name) => {
+            pay_walk(name.len())?;
+            read(event, name)
+        }
+        TopicPart::Path(names) => {
+            for name in names {
+                pay_steps(1)?;
+                pay_walk(name.len())?;
+            }
+            event.path_with(names.iter().map(|name| &**name), type_text)
+        }
+    }
 }
 
 /// Pay for a text of `len` bytes that is held until the input event is done.

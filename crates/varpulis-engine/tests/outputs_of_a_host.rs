@@ -521,6 +521,92 @@ T@1000 a=x b=y
   S@1000 > Bus:xy a=x b=y
 without topic: 1
 
+# a value of a nested object, and the fields of the event by its type and
+# by the alias of the source
+stream S = T as t
+    .to(Bus, topic: meta.site)
+    .to(Bus, topic: "at." + t.meta.site)
+    .to(Bus, topic: T.region + "." + t.region)
+    .to(Bus, topic: t.timestamp)
+--
+shows: n
+T@0 n=1 region=eu meta={"site":"par"}
+  S@0 > Bus:par n=1
+  S@0 > Bus:at.par n=1
+  S@0 > Bus:eu.eu n=1
+  S@0 > Bus:1796115600000 n=1
+T@1000 n=2 region=us meta={"site":7}
+  S@1000 > Bus:7 n=2
+  S@1000 > Bus:us.us n=2
+  S@1000 > Bus:1796115601000 n=2
+T@2000 n=3 meta=par
+  S@2000 > Bus:1796115602000 n=3
+without topic: 4
+
+# the fields of a branch of a merge, by its name
+stream S = merge(T, U)
+    .to(Bus, topic: "t." + T.region)
+    .to(Log, topic: U.region)
+    .emit(n: n)
+    .to(Bus, topic: "of." + event_type)
+--
+shows: n
+T@0 n=1 region=eu
+  S@0 > Bus:t.eu n=1
+  S@0 > Bus:of.S n=1
+U@1000 n=2 region=us
+  S@1000 > Log:us n=2
+  S@1000 > Bus:of.S n=2
+without topic: 2
+
+# the fields of each step, the last event of one that takes several, in a
+# topic at the end and in one before other operators
+stream S = A as a
+    -> all B as b
+    -> C as c
+    .within(10s)
+    .to(Bus, topic: "from." + a.host)
+    .where(count(b) > 1)
+    .to(Log, topic: b.host + "." + c.event_type)
+    .to(Bus, topic: b.meta.site)
+--
+shows: c_n
+A@0 host=h1
+B@1000 host=h2 meta={"site":"par"}
+C@2000 n=1
+  S@2000 > Bus:from.h1 c_n=1
+B@3000 host=h3 meta={"site":"lon"}
+C@4000 n=2
+
+# a match read by its stream's name, with the alias of the source and without
+stream M = A as a
+    -> B as b
+    .within(10s)
+
+stream S = M as m
+    .to(Bus, topic: "from." + m.a.host)
+    .to(Log, topic: b.host)
+--
+shows: b_n
+A@0 host=h1
+B@1000 host=h2 n=1
+  S@1000 > Bus:from.h1 b_n=1
+  S@1000 > Log:h2 b_n=1
+
+# the entries of a constant
+const SITES = {"eu": "par", "us": "nyc", "shard": 3}
+
+stream S = T
+    .to(Bus, topic: SITES.eu)
+    .to(Bus, topic: "at." + SITES.us + "." + meta.site)
+    .to(Bus, topic: SITES.shard)
+--
+shows: n
+T@0 n=1 meta={"site":"a1"}
+  S@0 > Bus:par n=1
+  S@0 > Bus:at.nyc.a1 n=1
+  S@0 > Bus:3 n=1
+
 # from the event as each `.to()` takes it
 stream S = T
     .to(Bus, topic: region)
@@ -827,6 +913,23 @@ U@1000 k=a region=us
   S@1000 > Bus:of.eu T.k=a T.region=eu U.k=a U.region=us k=a region=eu
   S@1000 > Bus:of.us there=us
 
+# by the fields of each source, its type and its time
+stream S = join(T, U)
+    .on(T.k == U.k)
+    .window(10s)
+    .to(Bus, topic: "of." + U.region)
+    .to(Bus, topic: T.region + "." + U.region)
+    .to(Bus, topic: U.event_type)
+    .to(Log, topic: T.timestamp)
+--
+shows: k
+T@0 k=a region=eu
+U@1000 k=a region=us
+  S@1000 > Bus:of.us k=a
+  S@1000 > Bus:eu.us k=a
+  S@1000 > Bus:U k=a
+  S@1000 > Log:1796115600000 k=a
+
 # in an outer join, by a field of the side that has no event: that topic has
 # no value, and what follows gets the match
 stream S = left_join(T, U)
@@ -1075,11 +1178,305 @@ fn a_topic_is_that_of_the_event() {
 }
 
 /// A `.to()` among the operators of a join takes its match as the operator
-/// after it reads it, by the names of its sources. Its topic reads a bare
-/// field of the match, the first source's that carries it.
+/// after it reads it, by the names of its sources. Its topic reads the match
+/// so too: `U.region`, and under a bare name the field of the first source
+/// that carries it.
 #[test]
 fn a_to_of_a_join_takes_its_matches() {
     holds(JOINS);
+}
+
+/// What the streams of [`ABOVE`] declare.
+const DECLARED: &str = r#"event Order:
+    id: int
+    region: str
+    meta: {str: str}
+
+event Failed:
+    reason: str
+    tries: int
+
+const ZONE = "eu"
+const SITES = {"eu": "par", "us": "nyc"}
+var live = "a"
+
+"#;
+
+/// What can stand above a `.to()`: the source of its stream and its
+/// operators, and what the program is fed.
+const ABOVE: &[(&str, &[&str])] = &[
+    // An event of a declared type, after a filter.
+    (
+        "stream S = Order\n    .where(id > 0)",
+        &[
+            r#"Order@0 id=1 region=eu meta={"site":"par"} nope=x"#,
+            r#"Order@1000 id=2 region=us meta={"site":"nyc"}"#,
+            r#"Order@2000 id=3 Order={"region":"of-an-object"}"#,
+        ],
+    ),
+    // The same, read by an alias.
+    (
+        "stream S = Order as o\n    .where(o.id > 0)",
+        &[
+            r#"Order@0 id=1 region=eu meta={"site":"par"} o=1 a=x"#,
+            r#"Order@1000 id=2 meta={"other":"nyc"}"#,
+        ],
+    ),
+    // One of a type that nothing declares.
+    (
+        "stream S = Order2\n    .where(id > 0)",
+        &[
+            r#"Order2@0 id=1 region=eu meta={"site":"par"} live={"x":"y"} o={"region":"o"}"#,
+            r#"Order2@1000 id=2 n=2 zone=z f={"reason":"f"} Order={"region":"m"} x={"y":true}"#,
+        ],
+    ),
+    (
+        "stream S = merge(Order, Failed)\n    .where(id > 0 or tries > 0)",
+        &[
+            r#"Order@0 id=1 region=eu meta={"site":"par"}"#,
+            "Failed@1000 reason=denied tries=3",
+        ],
+    ),
+    (
+        "stream S = Order as a\n    -> all Failed as f\n    -> Order as c\n    .within(1h)",
+        &[
+            r#"Order@0 id=1 region=eu meta={"site":"par"}"#,
+            "Failed@1000 reason=denied tries=3",
+            "Failed@2000 reason=late tries=4",
+            r#"Order@3000 id=2 region=us meta={"site":"nyc"}"#,
+        ],
+    ),
+    // The match of another stream, by its name.
+    (
+        "stream M = Order as a\n    -> Failed as f\n    .within(1h)\n\n\
+         stream S = M as o\n    .where(o.a.id > 0)",
+        &[
+            r#"Order@0 id=1 region=eu meta={"site":"par"}"#,
+            "Failed@1000 reason=denied tries=3",
+        ],
+    ),
+    (
+        "stream S = join(Order, Failed)\n    .on(Order.id == Failed.tries)\n    .window(1m)",
+        &[
+            r#"Order@0 id=3 region=eu meta={"site":"par"}"#,
+            "Failed@1000 reason=denied tries=3 region=us",
+        ],
+    ),
+    // The matches of two joins: a name is read on the first that gives it a
+    // value.
+    (
+        "event Paid:\n    id: int\n    zone: str\n\n\
+         stream I = join(Order, Failed)\n    .on(Order.id == Failed.tries)\n    .window(1s)\n\n\
+         stream K = join(Order, Paid)\n    .on(Order.id == Paid.id)\n    .window(1m)\n\n\
+         stream S = join(I, K)\n    .on(I.id == K.id)\n    .window(1m)",
+        &[
+            r#"Order@0 id=3 meta={"site":"par"}"#,
+            "Failed@500 reason=denied tries=3",
+            "Order@1800 id=3 region=eu",
+            "Paid@2000 id=3 zone=z",
+        ],
+    ),
+    (
+        "stream S = Order\n    .window(2)\n    .aggregate(n: count(), region: last(region))",
+        &["Order@0 id=1 region=eu", "Order@1000 id=2 region=us"],
+    ),
+    (
+        "stream S = Order as o\n    .select(id, zone: region)",
+        &["Order@0 id=1 region=eu", "Order@1000 id=2"],
+    ),
+    (
+        "stream S = Order\n    .process(again(id))",
+        &["Order@0 id=1 region=eu"],
+    ),
+];
+
+/// The forms of a name.
+const NAMES: &[&str] = &[
+    "region",
+    "id",
+    "nope",
+    "timestamp",
+    "event_type",
+    "meta",
+    "meta.site",
+    "meta?.site",
+    "meta.site.deep",
+    "zone",
+    "n",
+    "match_count",
+    "live",
+    "live.x",
+    "x.y",
+    "x.y.z",
+    "ZONE",
+    "SITES.us",
+    "`cs-uri`",
+    "None",
+    "Order",
+    "Order.region",
+    "Order.id",
+    "Order.timestamp",
+    "Order.event_type",
+    "Order.nope",
+    "Order.meta.site",
+    "Failed.reason",
+    "Failed.region",
+    "Failed.timestamp",
+    "S.id",
+    "I.region",
+    "K.region",
+    "K.Order.region",
+    "M.a.region",
+    "o",
+    "o.region",
+    "o.nope",
+    "o.timestamp",
+    "o.event_type",
+    "o.meta.site",
+    "o.a.region",
+    "o.f.LEN",
+    "a",
+    "a.region",
+    "a.id",
+    "a.nope",
+    "a.timestamp",
+    "a.event_type",
+    "a.meta.site",
+    "a_region",
+    "f",
+    "f.reason",
+    "f.LEN",
+    "f_reason",
+];
+
+/// Whether `vpl` loads, and what `check` says of it, `op` being written as
+/// any operator.
+fn said(vpl: &str, op: &str) -> (bool, String) {
+    let (loads, said) = match Program::check_with_warnings(vpl) {
+        Ok(warnings) => (true, warnings.join("\n")),
+        Err(refused) => (false, refused.to_string()),
+    };
+    (loads, said.replace(op, "the operator"))
+}
+
+/// A name in a topic reads what it reads in an `.emit()` written there: the
+/// same value or none, and `check` says of it the same thing. Joined to a
+/// string by `+`, one that can be no string is refused in the topic, where
+/// the `.emit()` has no value.
+#[test]
+fn a_topic_reads_a_name_as_an_emit_does() {
+    let (mut values, mut missing, mut refused) = (0, 0, 0);
+    let mut wrong = String::new();
+    for (above, fed) in ABOVE {
+        let before = values;
+        let fed: Vec<Event> = fed.iter().map(|line| event(line)).collect();
+        for (name, join) in NAMES
+            .iter()
+            .flat_map(|name| [(name, ""), (name, "\"t-\" + ")])
+        {
+            let emit = format!("{HEAD}{DECLARED}{above}\n    .emit(x: {join}{name}, one: 1)\n");
+            let to = format!("{above}\n    .to(Bus, topic: {join}{name})\n");
+            let topic = format!("{HEAD}{DECLARED}{to}");
+            let [of_the_emit, of_the_topic] = [said(&emit, ".emit()"), said(&topic, ".to()")];
+            let wanted: Vec<Option<String>> = if of_the_emit.0 {
+                let (given, _) = run(&emit, &fed, PATHS[0]);
+                let given = given.concat();
+                let of_s = given.iter().filter(|given| given.stream == "S");
+                of_s.map(|given| Some(given.event.get("x")?.key_text()?.into_owned()))
+                    .collect()
+            } else {
+                vec![]
+            };
+            let with_one: Vec<_> = wanted.iter().filter(|text| text.is_some()).collect();
+            let no_string =
+                with_one.is_empty() && of_the_topic.1.contains("`+` joins strings, and");
+            if of_the_emit != of_the_topic && !no_string {
+                writeln!(
+                    wrong,
+                    "{to}said {of_the_topic:?}\nof the emit {of_the_emit:?}, {wanted:?}\n"
+                )
+                .unwrap();
+                continue;
+            }
+            if !of_the_topic.0 {
+                refused += 1;
+                continue;
+            }
+            let (given, lost) = run(&topic, &fed, PATHS[0]);
+            let topics: Vec<Option<String>> = given
+                .concat()
+                .into_iter()
+                .filter_map(|given| Some(given.sink?.topic))
+                .collect();
+            let without = wanted.len() - with_one.len();
+            if topics.iter().collect::<Vec<_>>() != with_one
+                || lost.outputs_without_topic != without as u64
+            {
+                writeln!(
+                    wrong,
+                    "{to}gives {topics:?}, {lost:?}\nthe emit {wanted:?}\n"
+                )
+                .unwrap();
+            }
+            values += with_one.len();
+            missing += without;
+        }
+        assert!(values > before, "no name has a value\n{above}");
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    assert_eq!((values, missing, refused), (293, 711, 570));
+}
+
+/// After an `.emit()`, the topic of a `.to()` reads the event that it made,
+/// and `check` says of a name what it says of it in a `.print()` there.
+#[test]
+fn a_topic_after_an_emit_reads_the_event_it_made() {
+    let above = "stream S = Order as o\n    .emit(id: id, zone: region, meta: meta)";
+    let fed = [
+        r#"Order@0 id=1 region=eu meta={"site":"par"}"#,
+        "Order@1000 id=2",
+    ]
+    .map(event);
+    for (name, topics) in [
+        ("id", Some([Some("1"), Some("2")])),
+        ("o.id", Some([Some("1"), Some("2")])),
+        ("S.id", Some([Some("1"), Some("2")])),
+        ("zone", Some([Some("eu"), None])),
+        ("\"t-\" + S.zone", Some([Some("t-eu"), None])),
+        ("meta.site", Some([Some("par"), None])),
+        ("S.meta.site", Some([Some("par"), None])),
+        ("\"t-\" + meta.other", Some([None, None])),
+        ("event_type", Some([Some("S"), Some("S")])),
+        (
+            "timestamp",
+            Some([Some("1796115600000"), Some("1796115601000")]),
+        ),
+        ("region", None),
+        ("o.region", None),
+        ("o.nope", None),
+        ("Order.id", None),
+        ("S.region", None),
+        ("S", None),
+        ("o", None),
+    ] {
+        let to = format!("{HEAD}{DECLARED}{above}\n    .to(Bus, topic: {name})\n");
+        let print = format!("{HEAD}{DECLARED}{above}\n    .print({name})\n");
+        let of_the_topic = said(&to, ".to()");
+        assert_eq!(of_the_topic, said(&print, ".print()"), "{name}");
+        assert_eq!(of_the_topic.0, topics.is_some(), "{name}: {of_the_topic:?}");
+        let Some(topics) = topics else {
+            continue;
+        };
+        for path in PATHS {
+            let (given, lost) = run(&to, &fed, path);
+            let sent = given.concat().into_iter().filter_map(|given| given.sink);
+            let sent: Vec<String> = sent.filter_map(|sink| sink.topic).collect();
+            let wanted: Vec<&str> = topics.into_iter().flatten().collect();
+            assert_eq!(sent, wanted, "{name}, {path:?}");
+            let without = topics.len() - wanted.len();
+            assert_eq!(lost.outputs_without_topic, without as u64, "{name}");
+        }
+    }
 }
 
 /// What time alone gives, by a timer the host fires or in a window an idle
@@ -1499,9 +1896,13 @@ fn an_integer_parameter_takes_a_constant_declared_float() {
 /// `.to()`: `check` says it, and `compile` with the same words.
 #[test]
 fn a_topic_no_event_could_have_is_refused_at_load() {
-    const PER_TO: &str = "a topic is a string, a number or a boolean, a field of the event \
-                          (`topic: region`), or strings and fields joined by `+` \
-                          (`topic: \"events-\" + region`)";
+    const PER_TO: &str = "a topic is a string, a number or a boolean, a name read on the event \
+                          (`topic: region`, `topic: Order.region`), or strings and names joined \
+                          by `+` (`topic: \"events-\" + region`); compute another value in a \
+                          `.select()` or an `.emit()` before the `.to()`, and write its name";
+    const PER_PARAMETER: &str = "a parameter holds a string, a number, a boolean, a duration, or \
+                                 a list or a map of them, written there or as the value of a \
+                                 constant";
     const PER_CONNECTOR: &str =
         "a topic is a string, a number or a boolean, or strings joined by `+`";
     for (vpl, place, why, hint) in [
@@ -1539,6 +1940,41 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             PER_TO,
         ),
         (
+            "connector Bus = nats(url: \"nats://h\")\n\
+             stream S = T\n    .to(Bus, topic: upper(region))\n",
+            "3:14",
+            "`topic: upper(region)`: a topic reads names, and does not compute `upper(region)`",
+            PER_TO,
+        ),
+        (
+            "connector Bus = nats(url: \"nats://h\")\nconst P = \"in.\"\n\
+             stream S = T\n    .to(Bus, topic: P + T.region + \"-\" + (n + 1))\n",
+            "4:14",
+            "`topic: \"in.\" + T.region + \"-\" + (n + 1)`: `+` joins strings, and `1` is not one",
+            PER_TO,
+        ),
+        (
+            "connector Bus = nats(url: \"nats://h\")\nconst SITES = {\"eu\": \"par\"}\n\
+             stream S = T\n    .to(Bus, topic: \"in.\" + SITES.us)\n",
+            "4:14",
+            "`topic: \"in.\" + null`: `+` joins strings, and `null` is not one",
+            PER_TO,
+        ),
+        (
+            "connector Bus = nats(url: \"nats://h\", topic: T.region)\n\
+             stream S = T\n    .to(Bus)\n",
+            "1:39",
+            "`topic: T.region`: `T.region` is read on an event, and there is none here",
+            PER_CONNECTOR,
+        ),
+        (
+            "connector Bus = nats(url: \"nats://h\")\n\
+             stream S = T\n    .to(Bus, topic: \"in\", qos: 1 + 1)\n",
+            "3:27",
+            "`qos: 1 + 1`: a parameter holds a literal, and computes nothing",
+            PER_PARAMETER,
+        ),
+        (
             "connector Bus = nats(url: \"nats://h\")\nevent T:\n    n: int?\n\
              stream S = T\n    .to(Bus, topic: \"shard-\" + n)\n",
             "5:14",
@@ -1554,6 +1990,24 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
              event, an integer",
             "a topic calls no function: give its text a name in the operator before the `.to()`, \
              `timestamp_text: to_string(timestamp)`, and join that name",
+        ),
+        (
+            "connector Bus = nats(url: \"nats://h\")\n\
+             event A:\n    n: int\nevent B:\n    n: int\n\
+             stream S = A as a\n    -> B as b\n    .to(Bus, topic: \"shard-\" + b.n)\n",
+            "8:14",
+            "`topic: \"shard-\" + b.n`: `+` joins strings, and `b.n` is declared `int`",
+            "a topic calls no function: give its text a name in the operator before the `.to()`, \
+             `n_text: to_string(b.n)`, and join that name",
+        ),
+        (
+            "connector Bus = nats(url: \"nats://h\")\n\
+             stream S = T\n    .window(5)\n    .aggregate(c: count())\n    \
+             .to(Bus, topic: \"by-\" + c)\n",
+            "5:14",
+            "`topic: \"by-\" + c`: `+` joins strings, and `c` is a number",
+            "a topic calls no function: give its text a name in the operator before the `.to()`, \
+             `c_text: to_string(c)`, and join that name",
         ),
     ] {
         let said = format!("{place}: error[E061] {why}\n  hint: {hint}");
