@@ -43,7 +43,8 @@ pub(super) fn read_whole(program: &Program) -> FxHashSet<&str> {
             }
             Stmt::FnDecl { body, .. } => {
                 for stmt in body {
-                    stmt.node.each_expr(&mut |expr| walk(expr, &mut names));
+                    stmt.node
+                        .each_expr(stmt.span, &mut |expr, _| walk(expr, &mut names));
                 }
             }
             // Any other statement evaluates its expressions on no match.

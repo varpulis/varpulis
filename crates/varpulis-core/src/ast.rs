@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::span::Spanned;
+use crate::span::{Span, Spanned};
 use crate::types::Type;
 
 /// A complete VPL program
@@ -192,13 +192,14 @@ pub enum Stmt {
 }
 
 impl Stmt {
-    /// Calls `f` with each expression the statement evaluates in a function's
-    /// body: its own, and those of the statements in its blocks.
+    /// Calls `f` with each expression that the statement, written at `span`,
+    /// evaluates in a function's body, and the place of the statement that
+    /// has it: this one, or one in its blocks.
     #[doc(hidden)]
-    pub fn each_expr<'s>(&'s self, f: &mut dyn FnMut(&'s Expr)) {
-        fn block<'s>(body: &'s [Spanned<Stmt>], f: &mut dyn FnMut(&'s Expr)) {
+    pub fn each_expr<'s>(&'s self, span: Span, f: &mut dyn FnMut(&'s Expr, Span)) {
+        fn block<'s>(body: &'s [Spanned<Stmt>], f: &mut dyn FnMut(&'s Expr, Span)) {
             for stmt in body {
-                stmt.node.each_expr(f);
+                stmt.node.each_expr(stmt.span, f);
             }
         }
         match self {
@@ -206,30 +207,30 @@ impl Stmt {
             | Self::ConstDecl { value, .. }
             | Self::Assignment { value, .. }
             | Self::Expr(value)
-            | Self::Return(Some(value)) => f(value),
+            | Self::Return(Some(value)) => f(value, span),
             Self::If {
                 cond,
                 then_branch,
                 elif_branches,
                 else_branch,
             } => {
-                f(cond);
+                f(cond, span);
                 block(then_branch, f);
                 for (cond, branch) in elif_branches {
-                    f(cond);
+                    f(cond, span);
                     block(branch, f);
                 }
                 block(else_branch.as_deref().unwrap_or_default(), f);
             }
             Self::For { iter, body, .. } => {
-                f(iter);
+                f(iter, span);
                 block(body, f);
             }
             Self::While { cond, body } => {
-                f(cond);
+                f(cond, span);
                 block(body, f);
             }
-            Self::Emit { fields, .. } => fields.iter().for_each(|field| f(&field.value)),
+            Self::Emit { fields, .. } => fields.iter().for_each(|field| f(&field.value, span)),
             // These evaluate nothing, and a declaration in a body does not
             // run.
             Self::Return(None)

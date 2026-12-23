@@ -1896,6 +1896,11 @@ fn e052_is_said_of_each_call_and_of_literals_alone() {
     // A constant is its literal.
     let src = "const P = '(a'\n\nstream S = T\n    .where(regex_match(s, P))\n    .emit(v: 1)\n";
     assert_eq!(bad_patterns(src)[0].0, "4:5");
+
+    // A declaration in a body is refused, and does not run.
+    let src = "fn f(s: str) -> bool:\n    fn g(t: str) -> bool:\n        return regex_match(t, '(a')\n    \
+               return true\n\nstream S = T\n    .where(f(s))\n    .emit(v: 1)\n";
+    assert_eq!(bad_patterns(src), []);
 }
 
 #[test]

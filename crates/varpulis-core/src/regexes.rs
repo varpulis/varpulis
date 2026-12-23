@@ -258,7 +258,7 @@ impl<'p> Written<'p> {
             .iter()
             .any(|s| matches!(&s.node, Stmt::FnDecl { name, .. } if name == REGEX_MATCH));
         let mut written = Self::default();
-        each_expr(&program.statements, &mut |e, span| match e {
+        each_expr(program, &mut |e, span| match e {
             Expr::Str(text) => {
                 written.texts.insert(text);
             }
@@ -286,46 +286,19 @@ impl<'p> Written<'p> {
     }
 }
 
-/// Calls `f` with each expression of `stmts`, at any depth, and where it is
+/// Calls `f` with each expression of `program`, at any depth, and where it is
 /// written: the place of its operator, or of its statement.
-fn each_expr<'p>(stmts: &'p [Spanned<Stmt>], f: &mut dyn FnMut(&'p Expr, Span)) {
+fn each_expr<'p>(program: &'p Program, f: &mut dyn FnMut(&'p Expr, Span)) {
     fn inside<'p>(e: &'p Expr, span: Span, f: &mut dyn FnMut(&'p Expr, Span)) {
         f(e, span);
         e.each_child(&mut |child| inside(child, span, f));
     }
-    for Spanned { node, span } in stmts {
+    let mut each = |e: &'p Expr, span: Span| inside(e, span, f);
+    for Spanned { node, span } in &program.statements {
         match node {
-            Stmt::VarDecl { value, .. }
-            | Stmt::ConstDecl { value, .. }
-            | Stmt::Assignment { value, .. }
-            | Stmt::Expr(value)
-            | Stmt::Return(Some(value)) => inside(value, *span, f),
-            Stmt::FnDecl { body, .. } => each_expr(body, f),
-            Stmt::While { cond, body } => {
-                inside(cond, *span, f);
-                each_expr(body, f);
-            }
-            Stmt::For { iter, body, .. } => {
-                inside(iter, *span, f);
-                each_expr(body, f);
-            }
-            Stmt::If {
-                cond,
-                then_branch,
-                elif_branches,
-                else_branch,
-            } => {
-                inside(cond, *span, f);
-                each_expr(then_branch, f);
-                for (cond, branch) in elif_branches {
-                    inside(cond, *span, f);
-                    each_expr(branch, f);
-                }
-                each_expr(else_branch.as_deref().unwrap_or_default(), f);
-            }
-            Stmt::Emit { fields, .. } => {
-                for field in fields {
-                    inside(&field.value, *span, f);
+            Stmt::FnDecl { body, .. } => {
+                for stmt in body {
+                    stmt.node.each_expr(stmt.span, &mut each);
                 }
             }
             Stmt::StreamDecl {
@@ -335,11 +308,11 @@ fn each_expr<'p>(stmts: &'p [Spanned<Stmt>], f: &mut dyn FnMut(&'p Expr, Span)) 
                 ..
             } => {
                 for e in source.expressions() {
-                    inside(e, *span, f);
+                    each(e, *span);
                 }
                 for (i, op) in ops.iter().enumerate() {
                     for e in op.expressions() {
-                        inside(e, op_spans.get(i).copied().unwrap_or(*span), f);
+                        each(e, op_spans.get(i).copied().unwrap_or(*span));
                     }
                 }
             }
@@ -351,19 +324,10 @@ fn each_expr<'p>(stmts: &'p [Spanned<Stmt>], f: &mut dyn FnMut(&'p Expr, Span)) 
             } => {
                 let filters = expr.items().into_iter().filter_map(|i| i.filter.as_ref());
                 for e in filters.chain(within).chain(partition_by) {
-                    inside(e, *span, f);
+                    each(e, *span);
                 }
             }
-            Stmt::ConnectorDecl { .. }
-            | Stmt::ContextDecl { .. }
-            | Stmt::EventDecl { .. }
-            | Stmt::TypeDecl { .. }
-            | Stmt::Config { .. }
-            | Stmt::Import { .. }
-            | Stmt::ImportWasmFn { .. }
-            | Stmt::Return(None)
-            | Stmt::Break
-            | Stmt::Continue => {}
+            _ => node.each_expr(*span, &mut each),
         }
     }
 }
