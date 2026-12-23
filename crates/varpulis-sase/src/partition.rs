@@ -8,8 +8,6 @@
 //! non-partitioned one, counted on the partition's runs: a partition of two
 //! runs never builds one, a partition of a thousand does.
 
-use chrono::{DateTime, Utc};
-
 use crate::run::Run;
 use crate::run_index::RunIndex;
 
@@ -52,7 +50,7 @@ impl Partition {
     /// A checkpoint keeps it, and a restore puts it back
     /// (`SaseEngine::restore_predicate_indexes`).
     pub fn is_indexed(&self) -> bool {
-        self.index.as_ref().is_some_and(|index| index.is_open())
+        self.index.is_some()
     }
 
     /// The runs held by the partition's index, in no particular order. A
@@ -78,14 +76,12 @@ impl Partition {
         self.runs.push(run);
     }
 
-    /// Have the index take no more runs, and put its runs back with the
-    /// visited runs, in the order they were created, but for those past
-    /// their end at `own`: they stay in it, and it goes with the last.
-    pub(crate) fn release_index(&mut self, own: Option<DateTime<Utc>>) {
+    /// Drop the index, its runs put back with the visited runs, in the
+    /// order they were created.
+    pub(crate) fn release_index(&mut self) {
         if let Some(mut index) = self.index.take() {
-            self.runs.extend(index.close(own));
+            self.runs.extend(index.drain());
             self.runs.sort_by_key(|r| r.seq);
-            self.index = Some(index).filter(|index| index.len() > 0);
         }
     }
 

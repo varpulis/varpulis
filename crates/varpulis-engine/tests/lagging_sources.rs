@@ -1357,7 +1357,7 @@ stream Out = P
 
 /// At the cap, the runs that make room are past their end and wait for a step:
 /// not one that waits for time alone, which leaves with its match, nor one the
-/// pattern's `.watermark()` still leaves time to. The later half of them stays.
+/// pattern's `.watermark()` still leaves time to. Those that end last stay.
 /// One whose step can no longer come takes the place of none that waits.
 #[test]
 fn the_runs_that_make_room_wait_for_a_step_past_their_end() {
@@ -1398,13 +1398,13 @@ fn the_runs_that_make_room_wait_for_a_step_past_their_end() {
             &[8],
             0,
         ),
-        // Two of the first three leave, and the third is still there.
+        // One of the first three leaves, and the two others are still there.
         (
-            "the later half",
+            "those that end last",
             "A as a -> B where id > a.id as b -> NOT C within 5s|".to_string(),
             3,
             starts(&[4, 5, 6, 20]) + &b(7, 99),
-            &[2],
+            &[1, 2],
             0,
         ),
         // The late `B` opens a run past its end, beside two that are not.

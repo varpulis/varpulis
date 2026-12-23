@@ -8,10 +8,11 @@
 //! pattern's own clock gives; one out of order gives nothing less.
 //!
 //! The run cap bounds the runs held past the pattern's clock: they make room
-//! for a new run, half of them at a time, the earliest deadlines first.
+//! for a new run, an eighth of them at a time, the earliest deadlines first.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -369,10 +370,10 @@ fn a_rare_second_type_finds_all_its_runs_under_the_cap() {
     }
 }
 
-/// Room is made of the earlier half of the runs past the pattern's clock:
-/// the later half still finds its event.
+/// Room is made of the runs past the pattern's clock that end first, an
+/// eighth of them: an event still finds the others.
 #[test]
-fn the_earlier_half_of_the_runs_past_the_clock_makes_room() {
+fn the_runs_past_the_clock_that_end_first_make_room() {
     let pattern = engine(vec![step("A"), step("B")], Duration::from_secs(10)).with_max_runs(100);
     let mut host = Host::new(pattern, true);
     // A hundred runs, a second apart: the clock has passed 89 of them.
@@ -380,34 +381,34 @@ fn the_earlier_half_of_the_runs_past_the_clock_makes_room() {
         let _ = host.feed(&ev("A", id, 0, secs(id)));
     }
     assert_eq!(host.held(), 100);
-    // One more, and 45 leave: those that end first.
+    // One more, and 11 leave: those that end first.
     let _ = host.feed(&ev("A", 100, 0, secs(100)));
-    assert_eq!(host.held(), 56);
+    assert_eq!(host.held(), 90);
     assert_eq!(host.engine.total_runs_dropped, 0);
     assert_eq!(host.engine.total_runs_evicted, 0);
-    assert!(host.feed(&ev("B", -1, 0, secs(40))).len() < 11);
-    assert_eq!(host.feed(&ev("B", -1, 0, secs(60))).len(), 11);
+    assert_eq!(host.feed(&ev("B", -1, 0, secs(20))).len(), 10);
+    assert_eq!(host.feed(&ev("B", -1, 0, secs(40))).len(), 11);
 }
 
-/// The runs that end at one instant go by halves too, in the order they
+/// The runs that end at one instant go by eighths too, in the order they
 /// were created.
 #[test]
-fn runs_of_one_instant_make_room_by_halves() {
+fn runs_of_one_instant_make_room_by_eighths() {
     let pattern = engine(vec![step("A"), step("B")], Duration::from_secs(10)).with_max_runs(100);
     let mut host = Host::new(pattern, true);
     for id in 0..100 {
         let _ = host.feed(&ev("A", id, 0, 0));
     }
     let _ = host.feed(&ev("A", 100, 0, secs(1000)));
-    assert_eq!(host.held(), 51);
+    assert_eq!(host.held(), 89);
     let given = all_shown(&host.feed(&ev("B", -1, 0, secs(5))));
-    let left: Vec<String> = (50..100).map(|id| format!("{id},-1")).collect();
+    let left: Vec<String> = (12..100).map(|id| format!("{id},-1")).collect();
     assert_eq!(given, left);
 }
 
 /// One pass over the runs makes room for many starts. As many runs wait here
-/// as the cap holds, and each start finds one more that is over: the half
-/// that ends first goes with it.
+/// as the cap holds, and each start finds one more that is over: those that
+/// end first go with it, an eighth of them in all.
 #[test]
 fn a_pass_at_the_cap_makes_room_for_many_starts() {
     let within = Duration::from_secs(10);
@@ -428,7 +429,7 @@ fn a_pass_at_the_cap_makes_room_for_many_starts() {
             passes += usize::from(host.held() <= held);
         }
         assert_eq!(host.engine.total_runs_dropped, 0, "{form}");
-        assert!((5..30).contains(&passes), "{form}: {passes} passes");
+        assert!((20..60).contains(&passes), "{form}: {passes} passes");
         // The latest are there.
         let found = host.feed(&ev("B", -1, 3_900, secs(3_905)));
         assert_eq!(found.len(), 1, "{form}");
@@ -468,15 +469,15 @@ fn the_runs_past_the_clock_of_all_keys_are_no_more_than_one_cap() {
         // A key leaves soon after its last run in time.
         assert!(host.engine.stats().partitions <= 11 + LEFT);
     }
-    // Eleven in time, and one cap past the clock, the half of it at least.
+    // Eleven in time, and one cap past the clock, seven eighths of it at least.
     assert!(most <= 50 + 11, "{most} runs held");
-    assert!(least >= 25 + 11, "{least} runs held");
+    assert!(least >= 45 + 11, "{least} runs held");
     // The latest are there.
     assert_eq!(host.feed(&ev("B", -1, 4_980, secs(4_990))).len(), 1);
 }
 
 /// The runs of as many keys, past the clock at one event, make room for the
-/// next at that event: those created first leave.
+/// next at that event: as many stay as the cap holds, those created last.
 #[test]
 fn the_runs_of_all_keys_past_the_clock_at_once_make_room_at_once() {
     let pattern = engine(vec![step("A"), step("B")], Duration::from_secs(10));
@@ -487,9 +488,9 @@ fn the_runs_of_all_keys_past_the_clock_at_once_make_room_at_once() {
     }
     assert_eq!(host.held(), 100);
     let _ = host.feed(&ev("A", 100, 100, secs(1000)));
-    assert_eq!(host.held(), 51);
-    assert!(host.feed(&ev("B", -1, 49, secs(5))).is_empty());
-    assert_eq!(host.feed(&ev("B", -1, 50, secs(5))).len(), 1);
+    assert_eq!(host.held(), 61);
+    assert!(host.feed(&ev("B", -1, 39, secs(5))).is_empty());
+    assert_eq!(host.feed(&ev("B", -1, 40, secs(5))).len(), 1);
 }
 
 /// Once the type they wait for has passed their deadline, the runs leave:
@@ -986,18 +987,9 @@ fn a_run_past_its_end_stays_where_it_was_for_a_while() {
     }
 }
 
-/// Reads `field > alias.field`, and writes down each reading: the event, and
-/// the one the run holds. What an event's budget is spent on, in order.
+/// Reads `field > alias.field`, and counts the readings.
 #[derive(Default)]
-struct Readings {
-    done: Mutex<Vec<(Value, Value)>>,
-}
-
-impl Readings {
-    fn take(&self) -> Vec<(Value, Value)> {
-        std::mem::take(&mut self.done.lock().unwrap())
-    }
-}
+struct Readings(AtomicUsize);
 
 impl ExprEvaluator for Readings {
     fn eval(
@@ -1015,10 +1007,8 @@ impl ExprEvaluator for Readings {
         let Expr::Ident(alias) = &**alias else {
             panic!("{expr:?}");
         };
-        let held = &captured[alias];
-        let id = |event: &Event| event.get("id").cloned().unwrap();
-        self.done.lock().unwrap().push((id(event), id(held)));
-        match (event.get(field)?, held.get(field)?) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        match (event.get(field)?, captured[alias].get(field)?) {
             (Value::Int(a), Value::Int(b)) => Some(Value::Bool(a > b)),
             _ => None,
         }
@@ -1089,17 +1079,10 @@ fn with_gaps(rng: &mut Rng, event: &Event) -> Event {
     gaps
 }
 
-/// Whether an index of `engine` takes no more runs and still holds some.
-fn releases(engine: &SaseEngine) -> bool {
-    let mut partitions = engine.partitioned_runs.values();
-    (!engine.is_indexed() && engine.parked_runs().next().is_some())
-        || partitions.any(|each| !each.is_indexed() && each.parked_run_count() > 0)
-}
-
 /// Whether its pattern has kept a run past its end or left it where it was,
-/// an event does the same to it: the same matches in the same order, the
-/// same counts, and the same readings in the same order. One engine leaves
-/// the runs where they are for a while, the other keeps them at once.
+/// an event does the same to it: the same matches in the same order, and the
+/// same counts. One engine leaves the runs where they are for a while, the
+/// other keeps them at once.
 #[test]
 fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
     fn conditions(name: &'static str, build: fn() -> SaseEngine) -> Case {
@@ -1137,9 +1120,6 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
     // The host ends the runs of the others in a pass of its own.
     cases.retain(|case| !Host::new((case.build)(), true).engine.follows_host_clock());
     let mut leave_none = Vec::new();
-    // How often an index takes no more runs and holds some, without
-    // partitions and in one.
-    let mut released = [0, 0];
     for case in &cases {
         let (mut found, mut read, mut left) = (0, 0, 0);
         for round in 0..24 {
@@ -1169,7 +1149,7 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
                 engine.set_evaluator(readings.clone());
                 (Host::new(engine, true), readings)
             };
-            let ((mut leaves, reads), (mut keeps, also_reads)) = (host(), host());
+            let ((mut leaves, reads), (mut keeps, _)) = (host(), host());
             for (_, event) in &arriving {
                 keeps.keep();
                 let at = || format!("{}, round {round}: {event:?}", case.name);
@@ -1180,14 +1160,11 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
                     (counts(&host.engine), hidden, host.open())
                 };
                 assert_eq!(seen(&leaves), seen(&keeps), "{}", at());
-                let readings = (reads.take(), also_reads.take());
-                assert_eq!(readings.0, readings.1, "{}", at());
                 found += given.len();
-                read += readings.0.len();
                 let in_place = |host: &Host| host.held() - host.engine.kept_runs().count();
                 left += usize::from(in_place(&leaves) > in_place(&keeps));
-                released[round as usize % 2] += usize::from(releases(&leaves.engine));
             }
+            read += reads.0.load(Ordering::Relaxed);
         }
         assert!(found > 0, "{}: nothing matched", case.name);
         let reads = case.name.contains("ordering");
@@ -1203,5 +1180,54 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
         "a .not()",
     ];
     assert_eq!(leave_none, none);
-    assert!(!released.contains(&0), "{released:?}");
+}
+
+/// A run past its end that stays where it was waits for no event that would
+/// not find it among the kept runs: none stamped past that end too, and none
+/// once the run is over. Nothing of such an event is read, not even what its
+/// step reads of it alone.
+#[test]
+fn nothing_is_read_of_an_event_for_a_run_past_its_end_that_it_does_not_find() {
+    let b = |part| where_all("B", vec![is_ok(), part]);
+    let no_less = Predicate::CompareRef {
+        field: "v".into(),
+        op: CompareOp::Ge,
+        ref_alias: "a".into(),
+        ref_field: "v".into(),
+    };
+    // The run ends at 10 s. The last `B` of each has no `ok`: read, it counts.
+    let past_the_end = || vec![ev("B", 2, 2, secs(11))];
+    let over = || {
+        let refused = ev("B", 2, 1, secs(12)).with_field("ok", Value::Int(0));
+        vec![refused, ev("B", 3, 1, secs(9))]
+    };
+    for (case, second, events) in [
+        (
+            "past the end of a run before an `or`",
+            or(b(same("k", "a")), keyed("C", "c", "a")),
+            past_the_end(),
+        ),
+        ("over, found by an ordering", b(no_less), over()),
+        ("over, found by an equality", b(same("k", "a")), over()),
+    ] {
+        let (last, others) = events.split_last().unwrap();
+        let mut stayed = 0;
+        // A pattern ends its runs every eight events, by a count of its own.
+        for before in 0..8 {
+            let pattern = engine(vec![step("A"), second.clone()], WITHIN);
+            let mut host = Host::new(pattern.with_predicate_index(true), true);
+            for id in 0..before {
+                let _ = host.feed(&ev("B", id, 0, 0));
+            }
+            let _ = host.feed(&ev("A", 1, 1, 0));
+            for event in others {
+                assert!(host.feed(event).is_empty(), "{case}");
+            }
+            stayed += host.held();
+            assert!(host.feed(last).is_empty(), "{case}");
+            let read = host.engine.total_events_without_value;
+            assert_eq!(read, 0, "{case}, after {before} events");
+        }
+        assert!(stayed > 4, "{case}: {stayed}");
+    }
 }
