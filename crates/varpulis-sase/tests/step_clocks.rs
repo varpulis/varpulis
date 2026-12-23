@@ -1079,13 +1079,6 @@ fn with_gaps(rng: &mut Rng, event: &Event) -> Event {
     gaps
 }
 
-/// Whether an index of `engine` takes no more runs and still holds some.
-fn releases(engine: &SaseEngine) -> bool {
-    let mut partitions = engine.partitioned_runs.values();
-    (!engine.is_indexed() && engine.parked_runs().next().is_some())
-        || partitions.any(|each| !each.is_indexed() && each.parked_run_count() > 0)
-}
-
 /// Whether its pattern has kept a run past its end or left it where it was,
 /// an event does the same to it: the same matches in the same order, and the
 /// same counts. One engine leaves the runs where they are for a while, the
@@ -1127,9 +1120,6 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
     // The host ends the runs of the others in a pass of its own.
     cases.retain(|case| !Host::new((case.build)(), true).engine.follows_host_clock());
     let mut leave_none = Vec::new();
-    // How often an index takes no more runs and holds some, without
-    // partitions and in one.
-    let mut released = [0, 0];
     for case in &cases {
         let (mut found, mut read, mut left) = (0, 0, 0);
         for round in 0..24 {
@@ -1173,7 +1163,6 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
                 found += given.len();
                 let in_place = |host: &Host| host.held() - host.engine.kept_runs().count();
                 left += usize::from(in_place(&leaves) > in_place(&keeps));
-                released[round as usize % 2] += usize::from(releases(&leaves.engine));
             }
             read += reads.0.load(Ordering::Relaxed);
         }
@@ -1191,5 +1180,4 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
         "a .not()",
     ];
     assert_eq!(leave_none, none);
-    assert!(!released.contains(&0), "{released:?}");
 }

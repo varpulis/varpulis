@@ -258,23 +258,6 @@ fn turn(pattern: &SasePattern) -> u8 {
     format!("{pattern:?}").bytes().fold(0, u8::wrapping_add) % SWEEP
 }
 
-/// How many runs of a list and of its `index` call for one, up to the number
-/// that settles it ([`IndexMode::wants`]): those in time. Those past their end
-/// at `own`, where the pattern leaves them, count for nothing: a restore puts
-/// them elsewhere.
-fn in_time(runs: &[Run], index: Option<&mut RunIndex>, own: Option<DateTime<Utc>>) -> usize {
-    let Some(own) = own else {
-        return runs.len() + index.map_or(0, |index| index.len());
-    };
-    let (filed, enough) = match index.filter(|index| index.is_open()) {
-        Some(index) => (index.in_time(own), INDEX_OFF_RUNS),
-        None => (0, INDEX_ON_RUNS),
-    };
-    let latest_first = runs.iter().rev();
-    let listed = latest_first.filter(|run| !run.is_timed_out_event_time(own));
-    filed + listed.take(enough - filed).count()
-}
-
 /// The room, of a cap on runs, that is too little for the pass over the kept
 /// runs that makes it.
 const fn too_little(cap: usize) -> usize {
@@ -348,22 +331,23 @@ fn retain_and_evict_empty_partitions<F: Fn(&Run) -> bool>(
     });
 }
 
-/// IDX-02, IDX-03: build, open or release the index of `partition` so that it
-/// takes runs exactly when `wanted`: released, it holds the runs past their
-/// end at `own` until they leave. The plan is computed on the first build,
-/// from `nfa`, and shared by every index of the engine; when no state can be
+/// IDX-02, IDX-03: build or release the index of `partition` so that it has
+/// one exactly when `wanted`. The plan is computed on the first build, from
+/// `nfa`, and shared by every index of the engine; when no state can be
 /// planned, `unplannable` is set and no index is built.
 fn sync_index(
     partition: &mut Partition,
     wanted: bool,
-    own: Option<DateTime<Utc>>,
     plan: &mut Option<Arc<IndexPlan>>,
     unplannable: &mut bool,
     nfa: &Nfa,
     expressions: bool,
 ) {
     if !wanted {
-        partition.release_index(own);
+        partition.release_index();
+        return;
+    }
+    if partition.is_indexed() {
         return;
     }
     if plan.is_none() {
@@ -374,9 +358,7 @@ fn sync_index(
         *unplannable = true;
         return;
     };
-    let index = partition.index.take();
-    let mut index = index.unwrap_or_else(|| Box::new(RunIndex::with_plan(Arc::clone(plan))));
-    index.open();
+    let mut index = RunIndex::with_plan(Arc::clone(plan));
     // The runs already waiting move in, as far as they can, with room for
     // half as many again (the threshold is crossed one run at a time).
     let waiting = partition.runs.len();
@@ -391,7 +373,7 @@ fn sync_index(
     // The list keeps its capacity otherwise: as many whole runs again, empty,
     // in every partition that moved its runs in.
     partition.runs.shrink_to(partition.runs.len());
-    partition.index = Some(index);
+    partition.index = Some(Box::new(index));
 }
 
 /// What happened to `or` families during one pass over the runs: the
@@ -1418,7 +1400,7 @@ impl SaseEngine {
             self.listed_deadlines.list(&self.runs);
         }
         for partition in self.partitioned_runs.values_mut() {
-            partition.release_index(None);
+            partition.release_index();
         }
     }
 
@@ -1468,7 +1450,7 @@ impl SaseEngine {
     /// checkpoint keeps it, and [`SaseEngine::restore_predicate_indexes`]
     /// puts it back.
     pub fn is_indexed(&self) -> bool {
-        self.run_index.as_ref().is_some_and(|index| index.is_open())
+        self.run_index.is_some()
     }
 
     /// IDX-02: once a restore has put the runs back
@@ -1496,7 +1478,7 @@ impl SaseEngine {
         if self.partition_by.is_none() {
             let runs = self.runs.len() + self.listed_parked_count();
             let on = self.index_usable() && wanted(listed, runs);
-            self.set_run_index(on, None);
+            self.set_run_index(on);
             return;
         }
         let shape_allows = self.steps_decide_alone();
@@ -1506,7 +1488,6 @@ impl SaseEngine {
             sync_index(
                 part,
                 on,
-                None,
                 &mut self.index_plan,
                 &mut self.index_unplannable,
                 &self.nfa,
@@ -1516,21 +1497,16 @@ impl SaseEngine {
     }
 
     /// IDX-02: build the index if it was asked for and the engine allows it;
-    /// release it if the engine no longer does. `own` as for [`in_time`].
-    fn sync_run_index(&mut self, own: Option<DateTime<Utc>>) {
+    /// release it if the engine no longer does.
+    fn sync_run_index(&mut self) {
         let usable = self.index_usable() && self.partition_by.is_none();
-        let indexed = self.is_indexed();
-        let index = self.run_index.as_deref_mut();
-        let wanted = usable
-            && self
-                .index_mode
-                .wants(in_time(&self.runs, index, own), indexed);
-        self.set_run_index(wanted, own);
+        let runs = self.runs.len() + self.listed_parked_count();
+        self.set_run_index(usable && self.index_mode.wants(runs, self.is_indexed()));
     }
 
     /// IDX-02: [`sync_index`] for the runs not partitioned.
-    fn set_run_index(&mut self, wanted: bool, own: Option<DateTime<Utc>>) {
-        if RunIndex::is_settled(self.run_index.as_deref(), wanted) {
+    fn set_run_index(&mut self, wanted: bool) {
+        if wanted == self.is_indexed() {
             return;
         }
         let expressions = self.plans_expressions();
@@ -1541,7 +1517,6 @@ impl SaseEngine {
         sync_index(
             &mut all,
             wanted,
-            own,
             &mut self.index_plan,
             &mut self.index_unplannable,
             &self.nfa,
@@ -3966,16 +3941,11 @@ impl SaseEngine {
             // IDX-03: the partition's own index, under the same thresholds as
             // the non-partitioned one, counted on this partition's runs.
             let indexed = partition.is_indexed();
-            let index = partition.index.as_deref_mut();
-            let wanted = usable
-                && self
-                    .index_mode
-                    .wants(in_time(&partition.runs, index, own), indexed);
-            if !RunIndex::is_settled(partition.index.as_deref(), wanted) {
+            let wanted = usable && self.index_mode.wants(partition.len(), indexed);
+            if wanted != indexed {
                 sync_index(
                     partition,
                     wanted,
-                    own,
                     &mut self.index_plan,
                     &mut self.index_unplannable,
                     nfa,
@@ -4369,7 +4339,7 @@ impl SaseEngine {
         clocks: &StepClocks<'_>,
     ) -> (Vec<MatchResult>, Offered) {
         let own = self.leaves_the_passed(clocks);
-        self.sync_run_index(own);
+        self.sync_run_index();
         // IDX-02: under processing time a listed run whose deadline has
         // passed leaves when this pass reaches it. A parked run must leave at
         // the same point, not when `cleanup_timeouts` next runs (it is
