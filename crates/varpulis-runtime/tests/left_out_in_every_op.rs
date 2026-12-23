@@ -144,10 +144,10 @@ fn a_key_a_map_literal_leaves_out_counts_whatever_operator_evaluated_it() {
             &x_then_y,
             (1, 2),
         ),
-        // The step re-reads the `.where()` of the stream it names, which
-        // that stream counts: once in all. `Big` emits nothing of its own.
+        // The step asks the stream it names, whose `.where()` counts once in
+        // all. `Big` emits nothing of its own.
         (
-            "inherited condition",
+            "a stream the step names",
             format!(
                 "stream Big = X\n    .where({MAP} == 1)\n\nstream S = Big as a\n    -> Y as b\n    \
                  .within(1m)\n    .emit(k: b.k)\n"
