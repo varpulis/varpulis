@@ -62,7 +62,9 @@ makes) share:
   its table and an entry per key with the key's bytes, an emitted event the
   size it takes once emitted. The sizes are those of a 64-bit machine, on
   any machine, so that an evaluation is cut at the same place in WebAssembly,
-  where a value takes less. A list, a map or a text that
+  where a value takes less. The exception is `unique`: the hash it finds an
+  element by is shorter there, so more elements share one, and each comparison
+  between them is a step. A list, a map or a text that
   grows pays for each allocation it grows into: `push` on a full list, `set`
   of a new key, the text `to_string`, `join`, `lower` and `upper` write, the
   line `.print()` writes and the text `.log()` writes. The text of a number,
