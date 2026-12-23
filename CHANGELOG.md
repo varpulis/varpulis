@@ -400,11 +400,26 @@ the events that a run reads it on.
   p)`: `p.x` is read where either has an `x`, whatever the kind of each, in
   every operator, in a function and in the streams below. It is refused (E055)
   where neither can have one.
+- An object that the event of a step holds is read through the match as it is on
+  the event: `p.login_source.ip` for a step `p` that takes the matches of a step
+  `login`, in every operator, in a topic and in the condition of a step, past a
+  `merge()`, a `join()` or another match. `` p.`login_source.ip` ``, in one name,
+  is the field `source.ip` of the step: it is refused (E055), with the name to
+  write, where the event can have none, and W034 is given where its type is
+  declared without it.
 - A stream that reads the matches of another by an alias, `Matches as m`, names
   a step through it in every call: `count(m.b)`, `first(m.b).x`,
-  `stddev(m.b.x)`, `collect(m.b).map(e => e.x)`.
-- A function reads the steps and the fields of the matches it is called for: a
-  `var` that has the name of a step has no part in `b.x`.
+  `stddev(m.b.x)`, `collect(m.b).map(e => e.x)`. One that has no value is
+  refused as on `b` (E053): `stddev(m.a.x)` of a step that takes one event,
+  `sum(m.b[0].x)`, a field of one event. `sum(b?.x)` and `sum(m.b?.x)` are
+  `sum(b.x)`, over each event of the step.
+- `first(b.xs)` and `last(b.xs)`, for a step `b`, are the first and the last
+  element of the list `xs`. `check` refuses them where `xs` is declared as no
+  list (E046, E053), and warns (W055) where nothing says what it is, with
+  `first(b).xs`, the field of an event, and `b.xs[0]`, the element, to write.
+- A function reads the events it is called for, by the alias of the source, the
+  type or the stream, and the steps and the fields of a match: a `var` that has
+  such a name has no part in `b.x`.
 - On an event of type `process`, or of any type that declares a field of its
   own name, `process.name` is looked for in that field: nothing is said where it
   is a map, and W034 is given where its type is declared without `name`.
@@ -412,9 +427,15 @@ the events that a run reads it on.
   refused (E055), and so is `` `Low.low` ``, in one name, where a stream reads
   `Low`: its field is `low`. As a key, `` .partition_by(`b.x`) `` of a step `b`
   is refused too, and `b_x` is the name to write.
-- W034 looks at each way to write the field of a step whose type is declared:
-  `b_x` and `S.b_x` as well as `b.x`. It looks at `Order.x` of a join of matches
-  too.
+- `.partition_by(p.source.ip)`, a path of three names or more, is refused (E092):
+  a key is the name of one field, and the hint says where to give it one.
+- After `.select(process: ...)`, `process.name` is the entry `name` of that
+  field, whatever type has its name.
+- In the stream of a pattern, `b_x` and `S.b_x` are looked for in the type of the
+  step `b` as `b.x` is, in an `.emit()`, a `.where()` and the topic of a `.to()`
+  (W034, W035). W034 is given too where two events may have the name and neither
+  is declared with it: `Order.x` on a join of two matches that each have a source
+  `Order`, `b.x` past a `merge()` of two matches that each have a step `b`.
 - W034 and W035 look in every expression: `temprature ?? 0.0`, `low..hihg`, a
   list, a map, a slice, the body of a lambda. W035 says nothing of the names that
   a match has: `match_count` past a `merge()` or a `join()`, `` `Order.id` `` in
@@ -423,8 +444,8 @@ the events that a run reads it on.
   (W055) as `a.x` is where the function gives no `x`: an event of that type may
   come from outside with it.
 - A stream may have the name of a declared event, and what reads that name gets
-  its results and the events of the type: W034 and W035 name what neither gives,
-  and say nothing of what either does.
+  its results and the events of the type: W034 and W035, the key of an `.on()`
+  included, name what neither gives, and say nothing of what either does.
 - `_count_b` and the names like it, which read nothing, are warned about (W055)
   where an event read there comes from outside, with the call to write,
   `count(b)`.
@@ -435,7 +456,10 @@ the events that a run reads it on.
   `.aggregate(avg_v: avg(v)).emit(x: round(avg_v, 1))`.
 - The hint for a field of a match names the step that is known to hold it,
   `m.b_x` for the step `b` of the match that the step `m` takes, or the stream
-  that is to give it, where a step takes the results of one.
+  that is to give it, where a step takes the results of one. What a hint writes
+  in the operator of a stream is what that one can read: `x: b.x` where it gets
+  a match, and first `x: x` in the stream before it where that one drops the
+  field. A field that has no plain name is given one: `` c_ip: `c-ip` ``.
 
 ### Changed (breaking): `.forecast()` is refused until it is rewritten
 

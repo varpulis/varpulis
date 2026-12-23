@@ -46,6 +46,8 @@ pub(super) struct Aliases<'p> {
     pub(super) steps: BTreeSet<&'p str>,
     /// Those of the sources that give them, `m` in `M as m`.
     pub(super) sources: BTreeSet<&'p str>,
+    /// The names of the events themselves: such an alias, a type, a stream.
+    pub(super) events: BTreeSet<&'p str>,
 }
 
 /// The calls of a function.
@@ -77,6 +79,7 @@ impl<'p> Called<'p> {
                 if new {
                     self.aliases.steps.extend(event.aliases());
                     self.aliases.sources.extend(event.alias);
+                    self.aliases.events.extend(event.names_of_itself());
                     self.events.push((Rc::clone(event), *span));
                 }
                 new
@@ -85,6 +88,7 @@ impl<'p> Called<'p> {
                 let new = self.seen.insert((Rc::as_ptr(&step.steps).cast(), step.at));
                 if new {
                     self.aliases.steps.extend(step.aliases());
+                    self.aliases.events.extend(step.event.names_of_itself());
                     self.conditions.push(step.clone());
                 }
                 new

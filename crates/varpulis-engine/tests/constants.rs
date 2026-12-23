@@ -5,6 +5,9 @@
 //! A rule with a named threshold compared against nothing, or against
 //! whatever an event carried under that name.
 
+mod common;
+
+use common::assert_linear;
 use varpulis_engine::Program;
 
 fn fires(src: &str, json: &str) -> bool {
@@ -80,31 +83,6 @@ fn chain(n: usize, wrap: &str) -> String {
         src.push_str(&format!("const k{i} = {}\n", wrap.replace('K', &previous)));
     }
     src
-}
-
-/// Runs `work(n)` for `small` and for `4 * small`, interleaved, `rounds`
-/// times each, and asserts that the fastest run of the larger size takes less
-/// than 8 times the fastest run of the smaller one: linear work gives about 4,
-/// quadratic about 16. Comparing two sizes measured together holds whatever
-/// the load of the machine, which a bound in seconds does not.
-fn assert_linear(what: &str, small: usize, rounds: usize, work: impl Fn(usize)) {
-    let large = 4 * small;
-    let (mut best_small, mut best_large) = (std::time::Duration::MAX, std::time::Duration::MAX);
-    for _ in 0..rounds {
-        for (n, best) in [(small, &mut best_small), (large, &mut best_large)] {
-            let started = std::time::Instant::now();
-            work(n);
-            *best = (*best).min(started.elapsed());
-        }
-    }
-    let ratio = best_large.as_secs_f64() / best_small.as_secs_f64();
-    eprintln!(
-        "{what}: {small} lines {best_small:?}, {large} lines {best_large:?}, ratio {ratio:.2}"
-    );
-    assert!(
-        ratio < 8.0,
-        "{what}: {small} lines {best_small:?}, {large} lines {best_large:?}, ratio {ratio:.2}"
-    );
 }
 
 #[test]

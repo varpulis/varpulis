@@ -38,7 +38,7 @@ use super::kinds::Kinds;
 use super::shapes::{Reads, Shape, StepReads, Taken, MATCH_NUMBERS};
 use super::suggest::{suggest, usual_name};
 use super::values::{is_no_integer, NO_VALUE, WRITE_AN_INTEGER};
-use super::{Diagnostic, RelatedSpan, Severity, Validator};
+use super::{given, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, UnaryOp};
 use crate::span::Span;
 use crate::types::Type;
@@ -108,6 +108,8 @@ pub(super) struct At<'a, 'p> {
     /// An operand of an operation already looked at whole
     /// ([`Check::read_two_ways`]).
     operand: bool,
+    /// It is in a `.where()`, which may be the condition of the last step.
+    filters: bool,
     /// The constants of the program decide a condition of the statement
     /// ([`super::kinds::decided`]).
     decided: bool,
@@ -187,10 +189,25 @@ impl<'a, 'p> At<'a, 'p> {
             aggregated: None,
             counted: false,
             operand: false,
+            filters: false,
             decided: false,
             answered: false,
             unheard: None,
         }
+    }
+
+    /// The same place, in a `.where()`.
+    pub(super) fn filtering(self) -> Self {
+        Self {
+            filters: true,
+            ..self
+        }
+    }
+
+    /// Whether `` `b.x` ``, one name, may be the field `x` of the event that
+    /// `b`, the last step, is judged on.
+    pub(super) fn may_judge(self, alias: &str) -> bool {
+        self.filters && self.event().is_some_and(|event| event.ends_with(alias))
     }
 
     /// The same place, in a statement of which a constant decides a
@@ -236,6 +253,14 @@ impl<'a, 'p> At<'a, 'p> {
     pub(super) fn is_a_step_where_called(self, name: &str) -> bool {
         self.aliases
             .is_some_and(|read_by| read_by.steps.contains(name))
+    }
+
+    /// Whether `name`, before a dot in the body of a function that does not bind
+    /// it, stands for an event that the function is called for: a step, or the
+    /// event itself.
+    pub(super) fn is_an_event_where_called(self, name: &str) -> bool {
+        self.aliases
+            .is_some_and(|read_by| read_by.steps.contains(name) || read_by.events.contains(name))
     }
 
     /// Whether what is read there may be judged by its kind
@@ -569,10 +594,11 @@ impl<'a, 'p> At<'a, 'p> {
     /// The step whose event `e` is, by its alias: `b`, the last it took,
     /// and `b[0]`, `first(b)` or `last(b)`.
     fn event_of_a_step<'e>(self, v: &Validator, e: &'e Expr) -> Option<(&'e str, &'a Taken<'p>)> {
-        let Expr::Ident(alias) = element_of(v, e).unwrap_or(e) else {
-            return None;
+        let (alias, names) = match element_of(v, e).unwrap_or(e) {
+            Expr::Ident(alias) => (&**alias, self.stands_for(alias, true)),
+            e => self.through_the_source(e)?,
         };
-        match self.stands_for(alias, true) {
+        match names {
             Names::Match(step) | Names::Step(step) => Some((alias, step)),
             Names::RefusedElsewhere | Names::Event | Names::None | Names::Unknown => None,
         }
@@ -906,6 +932,8 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 if let Some(ty) = event.fields.never_a_list(member) {
                     return Some(declared(ty));
                 }
+                // `m.b.x` is of the last event of `b`, and may be a list there.
+                self.at.through_the_source(expr).is_none().then_some(())?;
                 let (alias, step) = self.event_of_a_step(expr)?;
                 (over && step.closure && !step.event.fields.declares_a_list(member)).then(|| {
                     format!(
@@ -1388,8 +1416,10 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             _ => None,
         };
         if let Some((alias, names)) = whole().or_else(of_a_field) {
+            let is_a_step = || self.event().is_some_and(|event| event.has_a_step(alias));
             match names {
-                Names::Match(_) => {
+                Names::Unknown if !is_a_step() => return,
+                Names::Match(_) | Names::Unknown => {
                     let several = self.event().is_some_and(|e| e.takes_several(alias));
                     if name == "stddev" && !several {
                         self.refuse(
@@ -1404,7 +1434,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                     return;
                 }
                 Names::Step(_) => return self.on_a_step(&written, alias, &written, None),
-                Names::RefusedElsewhere | Names::Unknown => return,
+                Names::RefusedElsewhere => return,
                 Names::Event | Names::None => {}
             }
         }
@@ -1437,6 +1467,16 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             {
                 return;
             }
+            // The field of each of them, `b.x`, `m.b.x`.
+            Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. }
+                if matches!(name, "sum" | "avg" | "min" | "max")
+                    && matches!(
+                        self.step_named(expr, true),
+                        Some((_, Names::Match(_) | Names::Unknown))
+                    ) =>
+            {
+                return;
+            }
             Expr::Ident(alias) if matches!(name, "count" | "first" | "last") => {
                 match self.names(alias, false) {
                     Names::Match(_) | Names::RefusedElsewhere | Names::Unknown => return,
@@ -1454,13 +1494,15 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                         Names::Match(step) => {
                             let one = !step.closure || step.event.fields.declares_a_list(member);
                             match name {
-                                "sum" | "avg" | "min" | "max" => return,
                                 "first" | "last" if self.refused_as(FIRST_OF_A_FIELD) => return,
+                                "first" | "last" => {
+                                    return match self.never_a_list(of, false) {
+                                        Some(why) => self.no_list(call, name, of, &why),
+                                        None => self.first_of_a_field(name, alias, member, step),
+                                    };
+                                }
                                 "count" if !one => {
                                     return self.count_of_a_field(&written, alias, member);
-                                }
-                                "first" | "last" if !one => {
-                                    return self.first_of_a_field(name, alias, member);
                                 }
                                 _ => {}
                             }
@@ -1722,18 +1764,33 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
         );
     }
 
-    /// `first(b.x)` of a closure's alias, where `x` is not declared a list.
-    fn first_of_a_field(&mut self, name: &str, alias: &str, field: &str) {
-        self.refuse(
-            NOT_AGGREGATED,
+    /// `first(b.x)`, an element of `x` where that is a list. Where nothing says
+    /// what `x` holds, it may be meant for that field of an event of `b`: so of
+    /// a closure, and in the stream that makes the match.
+    fn first_of_a_field(&mut self, name: &str, alias: &str, member: &str, step: &Taken<'p>) {
+        let is_meant = step.closure || self.event().is_some_and(Shape::is_made_here);
+        let mut is_a_list = |event: &Shape<'p>, field: &str| {
+            let is_one = event.kinds(field) == Kinds::LIST || event.fields.declares_a_list(field);
+            is_one.then_some(true)
+        };
+        let known = step.event.answers(member, &mut is_a_list);
+        if !is_meant || known || !step.event.gives(member) {
+            return;
+        }
+        let element = if name == "first" { "0" } else { "-1" };
+        given::say(
+            self.v,
+            Severity::Warning,
+            given::MAY_BE_CARRIED,
             format!(
-                "`{name}({alias}.{field})` takes no event: `{alias}.{field}` is a field of the \
-                 last event `{alias}` took"
+                "`{name}({alias}.{member})` has no value here unless `{member}` is a list: \
+                 `{name}()` takes an event of `{alias}`, or an element of a list"
             ),
             format!(
-                "`{name}({alias}).{field}` reads the field of the {name} event `{alias}` took, \
-                 and `{alias}.{field}.{name}()` the {name} element of a list the last event holds"
+                "read the field of that event: `{name}({alias}).{member}`; of a list, write \
+                 `{alias}.{member}[{element}]`"
             ),
+            self.span,
         );
     }
 

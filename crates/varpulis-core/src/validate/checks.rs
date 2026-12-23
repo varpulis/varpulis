@@ -284,7 +284,7 @@ pub(super) fn pass2_semantic<'p>(v: &mut Validator, program: &'p Program, shapes
             } => {
                 check_stream_source(v, source, span);
                 check_stream_ops(v, shapes, name, ops, op_spans, source, span);
-                super::at_load::check_stream(v, program, name, source, ops, op_spans, span);
+                super::at_load::check_stream(v, program, shapes, name, source, ops, op_spans, span);
                 super::at_load::check_closure_end(v, program, source, ops, op_spans, span);
                 super::names::check_stream(v, program, source, ops, op_spans, span);
             }
@@ -947,7 +947,12 @@ fn check_stream_ops<'p>(
                 // an unpartitioned pattern engine; the engine now refuses it, so
                 // `varpulis check` must say so too rather than passing a program
                 // that will not load.
-                if !matches!(
+                let is_a_step = |name: &str| alias_to_event.contains_key(name);
+                if let Some((why, hint)) =
+                    super::given::not_one_name(expr, in_sequence, is_a_step)
+                {
+                    v.emit_with_hint(Severity::Error, op_span, "E092", why, hint);
+                } else if !matches!(
                     expr,
                     crate::ast::Expr::Ident(_)
                         | crate::ast::Expr::Member { .. }
@@ -2145,7 +2150,8 @@ fn after_the_aggregate(v: &Validator, item: &AggItem, items: &[AggItem]) -> Opti
         .map(|(name, of)| format!("{name}: {of}"))
         .collect();
     let (first, alias) = (first.join(", "), &item.alias);
-    say(&format!("`.aggregate({first}).emit({alias}: {computed})`"))
+    let written = format!(".aggregate({first}).emit({alias}: {computed})");
+    say(&super::given::quoted(&written))
 }
 
 /// `text`, an expression as a program writes it, with `name` in the place of

@@ -64,10 +64,10 @@ pub(super) fn check_declarations(v: &mut Validator, program: &Program, emitting:
 }
 
 /// The checks of every other expression of `program`.
-pub(super) fn check_program(
+pub(super) fn check_program<'p>(
     v: &mut Validator,
-    program: &Program,
-    shapes: &Shapes<'_>,
+    program: &'p Program,
+    shapes: &Shapes<'p>,
     emitting: &Emitting<'_>,
 ) {
     let called = called::of_functions(v, program, shapes);
@@ -91,12 +91,12 @@ fn declaration(v: &mut Validator, emitting: &Emitting<'_>, stmt: &Spanned<Stmt>,
 /// The checks of `stmt`, a statement of the program, where the functions of
 /// `emitting` reach an `emit`: a `.process()` gives its event, and nothing
 /// else does. `called` says where each is called.
-fn statement(
+fn statement<'p>(
     v: &mut Validator,
-    shapes: &Shapes<'_>,
+    shapes: &Shapes<'p>,
     emitting: &Emitting<'_>,
     called: &BTreeMap<&str, Called<'_>>,
-    stmt: &Spanned<Stmt>,
+    stmt: &'p Spanned<Stmt>,
 ) {
     let span = stmt.span;
     let decided = kinds::decided(v, &stmt.node);
@@ -183,7 +183,7 @@ fn statement(
                             Reads::Step(step) => step.place(),
                             _ => "the `.where()`".to_string(),
                         };
-                        filter(v, e, at, &place, op_span);
+                        filter(v, e, at.filtering(), &place, op_span);
                     }
                     StreamOp::Having(e) => filter(v, e, at, "the `.having()`", op_span),
                     StreamOp::To { params, .. } => given::check_topic(v, params, at, op_span),
