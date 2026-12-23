@@ -60,9 +60,15 @@ makes) share:
   ([below](#a-regular-expression-pays-for-its-search)).
 - **Bytes.** Each value the evaluation builds pays what it allocates, before
   it is allocated: a string its bytes, a list its own allocation and a slot
-  per element (the size of a `Value`, 24 bytes on 64-bit targets), a map its
-  own allocation, its table and an entry per key with the key's bytes, an
-  emitted event the size it takes once emitted. A list, a map or a text that
+  per element (24 bytes, the size of a `Value`), a map its own allocation,
+  its table and an entry per key with the key's bytes, an emitted event the
+  size it takes once emitted. The sizes are those of a 64-bit machine, on
+  any machine, so that an evaluation is cut at the same place in WebAssembly,
+  where a value takes less. There are two exceptions. The hash by which
+  `unique` finds an element is shorter there, so more elements share one, and
+  each comparison between them is a step. The other is the
+  [limit of a pattern](#a-regular-expression-pays-for-its-search) that an
+  event carries. A list, a map or a text that
   grows pays for each allocation it grows into: `push` on a full list, `set`
   of a new key, the text `to_string`, `join`, `lower` and `upper` write, the
   line `.print()` writes and the text `.log()` writes. The text of a number,
@@ -385,9 +391,10 @@ past the 128 KiB does.
 
 The limit of a compiled form is on what its compiler holds as it builds it:
 from 1.2 to three times the form, and less in the browser, whose pointers are
-half as large. What the patterns of a program hold follows: 256 MiB of
-compiled forms at most, by their limit together, and for each its table, 64 KiB
-at most between two searches, and what is taken ahead of it, about 8 KiB.
+half as large, so that it takes somewhat larger patterns there. What the
+patterns of a program hold follows: 256 MiB of compiled forms at most, by their
+limit together, and for each its table, 64 KiB at most between two searches,
+and what is taken ahead of it, about 8 KiB.
 
 ### Alert messages
 

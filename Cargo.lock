@@ -3197,6 +3197,7 @@ version = "0.11.0"
 dependencies = [
  "chrono",
  "indexmap",
+ "libm",
  "miette",
  "regex-automata",
  "regex-syntax",

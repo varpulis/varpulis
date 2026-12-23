@@ -829,24 +829,26 @@ impl<'p> Shape<'p> {
         self.left_out.get(name).copied()
     }
 
-    /// Whether the sources of the join that declare `field`, or `source`
-    /// alone, do so with a type that `is` one looked for.
+    /// The type that the sources of the join declare `field` with, or `source`
+    /// alone, when that of each which declares it `is` one looked for.
     pub(super) fn joined_as(
         &self,
         source: Option<&str>,
         field: &str,
         is: fn(&Type) -> bool,
-    ) -> bool {
+    ) -> Option<&Type> {
         if !self.is_of_one_join() {
-            return false;
+            return None;
         }
         let read: Vec<&Side<'p>> = match source {
             Some(source) => self.joins.iter().flat_map(|s| named(s, source)).collect(),
             None => self.sides().collect(),
         };
         let fields = read.into_iter().map(|side| &side.event.fields);
-        let mut declared = fields.filter(|fields| fields.declares(field)).peekable();
-        declared.peek().is_some() && declared.all(|fields| fields.declared_as(field, is).is_some())
+        let declared = fields.filter(|fields| fields.declares(field));
+        let mut types = declared.map(|fields| fields.declared_as(field, is));
+        let first = types.next()??;
+        types.all(|ty| ty.is_some()).then_some(first)
     }
 
     /// Whether the event holds the names it was given and no other. One of a

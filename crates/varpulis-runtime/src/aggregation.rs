@@ -459,6 +459,12 @@ pub struct Ema {
     pub period: usize,
 }
 
+/// [`Ema`] over the period that a program writes, `ema(x, 12)`: a whole number
+/// above zero, as large as a program writes one. A `usize` holds fewer of them
+/// in a browser than elsewhere.
+#[derive(Debug)]
+pub(crate) struct EmaOver(pub(crate) f64);
+
 /// Binary operation for expression aggregates
 #[derive(Debug, Clone, Copy)]
 pub enum AggBinOp {
@@ -728,7 +734,21 @@ impl AggregateFunc for Ema {
     }
 
     fn apply_refs(&self, events: &[&Event], field: Option<&str>) -> Value {
-        let k = 2.0 / (self.period as f64 + 1.0);
+        EmaOver(self.period as f64).apply_refs(events, field)
+    }
+}
+
+impl AggregateFunc for EmaOver {
+    fn name(&self) -> &'static str {
+        "ema"
+    }
+
+    fn apply(&self, events: &[Event], field: Option<&str>) -> Value {
+        self.apply_refs(&refs(events), field)
+    }
+
+    fn apply_refs(&self, events: &[&Event], field: Option<&str>) -> Value {
+        let k = 2.0 / (self.0 + 1.0);
         numbers(events, field.unwrap_or("value"))
             .into_iter()
             .reduce(|ema, value| value.mul_add(k, ema * (1.0 - k)))
