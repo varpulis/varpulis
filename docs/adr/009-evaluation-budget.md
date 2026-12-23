@@ -213,10 +213,9 @@ window, and counts in `values_left_out`.
 The defaults are 128 000 000 steps and 256 MiB per input event
 (`EvalBudget::EVENT_DEFAULT`), more than a hundred times the steps, and
 nearly forty times the bytes, that an input event of the repository's rules
-takes.
-Measured as for an evaluation, over the workspace's tests (leaving out the
-tests of the limits themselves), the examples and the documented programs, on
-the inputs their tests and event files give them:
+takes. Measured as for an evaluation, over the workspace's tests (leaving out
+the tests of the limits themselves), the examples and the documented
+programs, on the inputs their tests and event files give them:
 
 | programs | most steps | most bytes of emitted events and of the copies held, their values included |
 |---|---:|---:|
@@ -261,8 +260,8 @@ a list or a map is built, on what it takes in, never by walking the list it
 extends: a value put in it is walked down to the depth left. The walk pays a
 step for each element and each entry it visits, before it visits them; a
 number, a string or another scalar is not walked. Past 64 levels, the
-evaluation is cut. A decoded message nests 32 levels at most, so a message's values can be
-wrapped in the lists and maps of a rule and still be carried.
+evaluation is cut. A decoded message nests 32 levels at most, so a message's
+values can be wrapped in the lists and maps of a rule and still be carried.
 
 ### Values that outlive an evaluation
 
