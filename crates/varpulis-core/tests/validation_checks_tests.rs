@@ -4182,6 +4182,56 @@ fn a_stream_that_reads_itself_is_not_the_window_above_it() {
     }
 }
 
+/// A stream whose source is a `timer()` reads the type of the timer's
+/// events, `Timer_` and its name: a stream that gives this type is in a
+/// circle with it (E042), whether `.emit as` or a function names the type,
+/// and whatever lies between the two. The type of no timer of the program
+/// is a type as any other.
+#[test]
+fn a_stream_that_gives_the_type_of_a_timer_is_in_a_circle_with_it() {
+    const TIMER: &str = "stream X = timer(1s)\n";
+    let gives = "fn again(n: int):\n    emit Timer_X(n: n + 1)\n";
+    let refused = [
+        (
+            format!("{TIMER}    .emit as Timer_X(n: 1)\n"),
+            "stream 'X' reads `Timer_X`, the type it emits",
+        ),
+        (
+            format!("{gives}{TIMER}    .process(again(1))\n"),
+            "stream 'X' reads `Timer_X`, which function 'again' emits",
+        ),
+        (
+            format!("{TIMER}    .emit(n: 1)\nstream S = X\n    .emit as Timer_X(n: n + 1)\n"),
+            "a circle: S -> X -> S",
+        ),
+        (
+            format!("{gives}{TIMER}    .emit(n: 1)\nstream S = X\n    .process(again(n))\n"),
+            "a circle: S -> X -> S",
+        ),
+        (
+            format!(
+                "event Timer_X:\n    n: int\n{TIMER}    .window(2s)\n    .aggregate(n: count())\n\
+                 stream S = X\n    .where(n > 1)\n    .emit(n: n)\n\
+                 stream T = S\n    .emit as Timer_X(n: n + 1)\n"
+            ),
+            "a circle: S -> T -> X -> S",
+        ),
+    ];
+    for (vpl, says) in &refused {
+        let found = validate_vpl(vpl);
+        let circle = found.iter().find(|(_, code, _)| *code == Some("E042"));
+        let (_, _, message) = circle.unwrap_or_else(|| panic!("{vpl}: {found:?}"));
+        assert!(message.contains(says), "{vpl}: {message}");
+    }
+    for vpl in [
+        format!("{TIMER}    .emit(n: 1)\nstream S = X\n    .emit as Timer_Y(n: n + 1)\n"),
+        "stream X = A\n    .emit(n: 1)\nstream S = X\n    .emit as Timer_X(n: n + 1)\n".to_string(),
+    ] {
+        let found = validate_vpl(&vpl);
+        assert!(!has_code(&found, "E042"), "{vpl}: {found:?}");
+    }
+}
+
 /// The events a `.process()` makes keep the type their `emit` names, and
 /// E017 follows them: a count window whose events go on, made into other
 /// events by its own `.process()` or by the `.process()` of a stream below

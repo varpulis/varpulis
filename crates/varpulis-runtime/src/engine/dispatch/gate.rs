@@ -454,6 +454,18 @@ pub(super) fn keyed_sessions(stream: &StreamDefinition) -> bool {
     )
 }
 
+/// Whether the first time window of `stream` is a session window, per key or
+/// not.
+pub(super) fn is_session(stream: &StreamDefinition) -> bool {
+    matches!(
+        first_time_window(stream),
+        Some((
+            _,
+            WindowType::Session(_) | WindowType::PartitionedSession(_)
+        ))
+    )
+}
+
 /// The first time window of `stream`, the one a close takes from
 /// (`Engine::collect_clock_closes`), and its place among the ops.
 pub(super) fn first_time_window(stream: &StreamDefinition) -> Option<(usize, &WindowType)> {

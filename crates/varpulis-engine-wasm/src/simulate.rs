@@ -93,6 +93,9 @@ pub struct Losses {
     /// before the latest event the run had taken, when the run could have
     /// taken them in a step. Once per event at each pattern.
     pub sequence_steps_out_of_order: u64,
+    /// Events a stream read without waiting for what was due before them, as
+    /// many already waiting as may (10,000). Once per event at each stream.
+    pub events_read_early: u64,
     /// JSON events that came in without all they were written with, for
     /// going past a limit of an input: 1,024 fields, a text of 262,144
     /// bytes, a list of 10,000 elements, 32 levels. Once per event.
@@ -114,6 +117,7 @@ impl From<LossCounters> for Losses {
             times_unreadable: l.times_unreadable,
             late_events: l.late_events,
             sequence_steps_out_of_order: l.sequence_steps_out_of_order,
+            events_read_early: l.events_read_early,
             inputs_cut: l.inputs_cut,
         }
     }

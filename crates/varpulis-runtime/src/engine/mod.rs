@@ -71,6 +71,10 @@ pub const PROGRAM_LOG_TARGET: &str = "varpulis_runtime::program";
 /// ([`varpulis_core::validate::validate_hosted`]).
 pub const VALIDATOR_LOG_TARGET: &str = "varpulis_runtime::validator";
 
+/// How many events at most wait for a stream to read them
+/// ([`Engine::set_max_waiting`]).
+const DEFAULT_MAX_WAITING: usize = 10_000;
+
 /// The main Varpulis engine
 pub struct Engine {
     /// Whether it has begun to register a program: it runs one.
@@ -201,6 +205,11 @@ pub struct Engine {
     /// The clocks the pass in progress follows, as they stood before
     /// (`dispatch::StepTimes`). Empty between two passes.
     pub(super) moved: dispatch::Moved,
+    /// The streams in turns, with what waits to be read (`dispatch::Turns`),
+    /// when one of them can have something to wait for: set at load.
+    pub(super) turns: Option<Box<dispatch::Turns>>,
+    /// How many items at most wait for a stream ([`Self::set_max_waiting`]).
+    pub(super) max_waiting: usize,
     /// What an event can make due itself, and which passes a batch may leave
     /// out (`dispatch::GateShape`): worked out with `window_close_order`, and
     /// forgotten with it and once a type is first read.
@@ -280,6 +289,8 @@ impl Engine {
             made_type_clocks: FxHashMap::default(),
             clock_was: DateTime::<Utc>::MIN_UTC,
             moved: dispatch::Moved::default(),
+            turns: None,
+            max_waiting: DEFAULT_MAX_WAITING,
             made_unclocked: rustc_hash::FxHashSet::default(),
             window_out_of_order: FxHashMap::default(),
             late_data_configs: FxHashMap::default(),
@@ -886,6 +897,8 @@ impl Engine {
         // Phase 2: Detect multi-query Hamlet sharing opportunities
         self.setup_hamlet_sharing();
 
+        self.give_turns();
+
         Ok(())
     }
 
@@ -1063,6 +1076,7 @@ impl Engine {
             times_unreadable: self.times_unreadable,
             late_events: self.late_events,
             calls_cut: self.copies_cut,
+            events_read_early: self.turns.as_ref().map_or(0, |turns| turns.read_early),
             ..LossCounters::default()
         };
         for stream in self.streams.values() {
@@ -1160,6 +1174,23 @@ impl Engine {
     /// absences complete at one deadline.
     pub fn set_event_budget(&mut self, budget: EvalBudget) {
         self.event_budget = budget;
+    }
+
+    /// How many events at most wait for a stream to read them
+    /// ([`Self::set_max_waiting`]).
+    pub const fn max_waiting(&self) -> usize {
+        self.max_waiting
+    }
+
+    /// Set how many events at most wait for a stream to read them: 10 000
+    /// unless changed. A stream reads what it is given in time order, so an
+    /// event waits for what the streams above still have to give before it.
+    /// Past `max`, the stream stops waiting: it reads what it has, then each
+    /// event as it comes, until the type it waited for sends again. What it
+    /// reads so counts in [`LossCounters::events_read_early`]. With 0, no
+    /// event ever waits.
+    pub const fn set_max_waiting(&mut self, max: usize) {
+        self.max_waiting = max;
     }
 
     /// The cap on concurrent runs of the program's patterns: on each
@@ -1726,7 +1757,7 @@ impl Engine {
     pub fn flush_end_of_input_sync(&mut self) -> Result<(), error::EngineError> {
         let _running = self.enter();
         let _outside = budget::begin_input(None);
-        self.drain_end_of_input()
+        self.end_in_turns()
     }
 
     /// Set the side-output stream for a stream's late-data config.

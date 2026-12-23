@@ -325,6 +325,18 @@ pub struct LossCounters {
     /// its `.strict()` contiguity, is not counted: the run is right to
     /// ignore it. A pattern under processing time hides nothing.
     pub sequence_steps_out_of_order: u64,
+    /// Events and results a stream read without waiting for what was due
+    /// before them, as many already waiting as may
+    /// ([`crate::Engine::set_max_waiting`]). A stream reads what it is given
+    /// in time order, so an event waits for the results that the streams
+    /// above can still give with an earlier time: when the type that would
+    /// bring them stays behind, up to 10,000 wait, unless the host set
+    /// another number. Past it the stream reads them all, then each as it
+    /// comes, until that type sends again; a result that comes later is read
+    /// after events it precedes, and a match, a join or a window can lack it.
+    ///
+    /// Counted once per event at each stream that reads it so.
+    pub events_read_early: u64,
     /// Input events that a limit of an input cut ([`varpulis_core::limits`]):
     /// the fields of an object past the first 1,024, the end of a text past
     /// 262,144 bytes, the elements of a list past 10,000 or a value nested
@@ -364,6 +376,7 @@ impl LossCounters {
             late_events,
             streams_reset,
             sequence_steps_out_of_order,
+            events_read_early,
             inputs_cut,
         } = *self;
         [
@@ -381,6 +394,7 @@ impl LossCounters {
             ("late_events", late_events),
             ("streams_reset", streams_reset),
             ("sequence_steps_out_of_order", sequence_steps_out_of_order),
+            ("events_read_early", events_read_early),
             ("inputs_cut", inputs_cut),
         ]
         .into_iter()
@@ -405,6 +419,7 @@ impl LossCounters {
             late_events,
             streams_reset,
             sequence_steps_out_of_order,
+            events_read_early,
             inputs_cut,
         } = self;
         Self {
@@ -428,6 +443,7 @@ impl LossCounters {
                 sequence_steps_out_of_order,
                 other.sequence_steps_out_of_order,
             ),
+            events_read_early: f(events_read_early, other.events_read_early),
             inputs_cut: f(inputs_cut, other.inputs_cut),
         }
     }
@@ -1479,7 +1495,8 @@ mod loss_counters_tests {
             late_events: 12,
             streams_reset: 13,
             sequence_steps_out_of_order: 14,
-            inputs_cut: 15,
+            events_read_early: 15,
+            inputs_cut: 16,
         }
     }
 
@@ -1500,9 +1517,9 @@ mod loss_counters_tests {
         }
         assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
         let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
-        assert_eq!(counts, (1..=15).collect::<Vec<u64>>());
+        assert_eq!(counts, (1..=16).collect::<Vec<u64>>());
         assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
-        assert_eq!(LossCounters::default().iter().count(), 15);
+        assert_eq!(LossCounters::default().iter().count(), 16);
     }
 
     /// `zip_with` combines two counters kind by kind.

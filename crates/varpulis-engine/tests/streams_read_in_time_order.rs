@@ -1,0 +1,425 @@
+//! A stream reads what it is given in time order: a result of a window or of
+//! a wait above it, the input events, and the results of other streams, each
+//! at its time, whichever comes out first. An event later than what a stream
+//! above still has to give waits for it (`windows-aggregations.md`, "When
+//! windows close").
+
+use chrono::{DateTime, Duration, Utc};
+use varpulis_engine::{Emit, Event, Program, Value};
+
+/// The time `secs` seconds into each test.
+fn at(secs: f64) -> DateTime<Utc> {
+    let start = DateTime::from_timestamp(1_600_010_000, 0).unwrap();
+    start + Duration::microseconds((secs * 1e6) as i64)
+}
+
+/// `events`, one a line: its time in seconds, its type and its fields.
+fn read(events: &str) -> Vec<Event> {
+    let field = |field: &str| {
+        let (name, value) = field.split_once('=').unwrap();
+        let value = value.parse().map_or_else(|_| value.into(), Value::Int);
+        (name.to_string(), value)
+    };
+    let lines = events.lines().filter(|line| !line.trim().is_empty());
+    lines
+        .map(|line| {
+            let mut words = line.split_whitespace();
+            let secs = words.next().unwrap().parse().unwrap();
+            let mut event = Event::new(words.next().unwrap()).with_timestamp(at(secs));
+            for (name, value) in words.map(field) {
+                event = event.with_field(name.as_str(), value);
+            }
+            event
+        })
+        .collect()
+}
+
+/// A result as `Stream@seconds field=value ...`, the last instant before a
+/// second as `seconds-`.
+fn shown(emit: &Emit) -> String {
+    let nanos = (emit.event.timestamp - at(0.0)).num_nanoseconds().unwrap();
+    let time = match nanos % 1_000_000_000 {
+        999_999_999 => format!("{}-", nanos / 1_000_000_000 + 1),
+        _ => format!("{}", nanos as f64 / 1e9),
+    };
+    let mut shown = format!("{}@{time}", emit.stream);
+    for (name, value) in &emit.event.data {
+        let value = value.to_string();
+        shown.push_str(&format!(" {name}={}", value.trim_matches('"')));
+    }
+    shown
+}
+
+/// What the streams `of` give for `events`: the same read one at a time, in
+/// batches, and from a snapshot taken before any of them.
+fn given(program: &str, events: &str, of: &[&str]) -> Vec<String> {
+    let events = read(events);
+    let run = |batch: usize, cut: usize| {
+        let mut program = Program::compile(program).unwrap();
+        let mut emits = Vec::new();
+        for (nth, events) in events.chunks(batch).enumerate() {
+            if nth == cut {
+                let snapshot = program.snapshot().unwrap();
+                let source = program.source_text().to_string();
+                program = Program::compile(&source).unwrap();
+                program.restore(&snapshot).unwrap();
+            }
+            emits.extend(program.feed_batch(events.to_vec()).unwrap());
+        }
+        emits.extend(program.end_of_input().unwrap());
+        emits.retain(|emit| of.contains(&&*emit.stream));
+        emits.iter().map(shown).collect::<Vec<_>>()
+    };
+    let one_at_a_time = run(1, usize::MAX);
+    for batch in 2..=events.len() {
+        assert_eq!(
+            run(batch, usize::MAX),
+            one_at_a_time,
+            "in batches of {batch}"
+        );
+    }
+    for cut in 0..events.len() {
+        assert_eq!(run(1, cut), one_at_a_time, "restored before event {cut}");
+    }
+    one_at_a_time
+}
+
+/// Three failed logins of an address within a minute, then a success: the
+/// login that succeeds comes four seconds after the minute, and the next
+/// failure, which closes the minute, half a minute later.
+#[test]
+fn a_success_after_a_burst_of_failures_follows_the_burst() {
+    let program = "\
+stream Burst = Failed
+    .partition_by(ip)
+    .window(1m)
+    .aggregate(ip: last(ip), n: count())
+    .where(n >= 3)
+    .emit(ip: ip, n: n)
+
+stream Takeover = Burst as b
+    -> Login where ip == b.ip as l
+    .within(5m)
+    .emit(ip: b.ip, n: b.n)
+";
+    let events = "
+        1 Failed ip=x
+        20 Failed ip=x
+        50 Failed ip=x
+        64 Login ip=x
+        90 Failed ip=y
+        95 Login ip=y
+        200 Failed ip=y";
+    assert_eq!(
+        given(program, events, &["Takeover"]),
+        ["Takeover@64 ip=x n=3"]
+    );
+}
+
+const TOTALS: &str = "\
+stream Total = Sale
+    .window(20s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+";
+
+const SALES: &str = "
+    1 Sale g=n v=1
+    2 Visit g=n v=2
+    22 Visit g=n v=22
+    24 Sale g=n v=24
+    25 Visit g=n v=25
+    30 Sale g=n v=30
+    31 Visit g=n v=31";
+
+/// The step after a window's result is the first event after the window,
+/// of the type that closes it or of another.
+#[test]
+fn a_sequence_takes_the_first_event_after_a_result() {
+    let steps = "
+stream Visited = Total as t
+    -> Visit as v
+    .within(30s)
+    .emit(n: t.n, v: v.v)
+
+stream Sold = Total as t
+    -> Sale as s
+    .within(30s)
+    .emit(n: t.n, v: s.v)
+";
+    let program = format!("{TOTALS}{steps}");
+    let given_by = |program: &str| given(program, SALES, &["Visited", "Sold"]);
+    assert_eq!(
+        given_by(&program),
+        ["Visited@22 n=1 v=22", "Sold@24 n=1 v=24"]
+    );
+    // The window closes 5 s later on the clock, and what follows waits as
+    // much longer.
+    let later = program.replace(
+        "Sale\n    .window",
+        "Sale\n    .watermark(out_of_order: 5s)\n    .window",
+    );
+    assert_eq!(
+        given_by(&later),
+        ["Visited@22 n=1 v=22", "Sold@24 n=1 v=24"]
+    );
+}
+
+/// A window over a result and events of another type takes the result
+/// first: a window by time and one by number.
+#[test]
+fn a_window_over_results_and_events_takes_them_in_order() {
+    let program = "\
+stream Total = Sale
+    .window(20s)
+    .aggregate(v: count())
+    .emit(v: v)
+
+stream Tens = merge(stream T = Total, stream V = Visit)
+    .window(10s)
+    .aggregate(n: count(), first: first(v), last: last(v))
+    .emit(n: n, first: first, last: last)
+
+stream Threes = merge(stream T3 = Total, stream V3 = Visit)
+    .window(3)
+    .aggregate(n: count(), first: first(v), last: last(v))
+    .emit(n: n, first: first, last: last)
+";
+    let events = "
+        1 Sale
+        22 Visit v=22
+        23 Sale
+        24 Visit v=24
+        27 Visit v=27
+        45 Sale
+        47 Visit v=47";
+    assert_eq!(
+        given(program, events, &["Threes"]),
+        [
+            "Threes@24 n=3 first=1 last=24",
+            "Threes@47 n=3 first=27 last=47"
+        ]
+    );
+    let tens = given(program, events, &["Tens"]);
+    assert_eq!(tens[0], "Tens@30.999999998 n=4 first=1 last=27");
+}
+
+/// A result joins the first event after it, which its key names.
+#[test]
+fn a_join_of_a_result_and_an_event_after_it() {
+    let program = format!(
+        "{TOTALS}
+stream Joined = join(Total, Visit)
+    .on(Total.g == Visit.g)
+    .window(5s)
+    .emit(n: Total.n, v: Visit.v)
+"
+    );
+    let events = "
+        1 Sale g=n
+        22 Visit g=n v=22
+        40 Visit g=n v=40
+        41 Sale g=n
+        60 Visit g=n v=60";
+    assert_eq!(
+        given(&program, events, &["Joined"]),
+        ["Joined@22 n=1 v=22", "Joined@61- n=1 v=60"]
+    );
+}
+
+const BATCHES: &str = "\
+stream Batch = Sale
+    .partition_by(g)
+    .window(20s)
+    .aggregate(g: last(g), n: count())
+    .emit(g: g, n: n)
+
+pattern Unbatched =
+    Ship as s
+    -> NOT Batch where g == s.g
+    within 25s
+";
+
+/// An alert that a batch did not come in time, and a second one that none
+/// came in the 10 s after it: a batch that comes after the first alert
+/// stops the second, whatever makes the clock pass it.
+#[test]
+fn a_result_after_an_alert_answers_it() {
+    let below = "
+stream Alert = Unbatched
+    .emit(g: s.g)
+
+pattern Unanswered =
+    Alert as a
+    -> NOT Batch where g == a.g
+    within 10s
+
+stream Stale = Unanswered
+    .emit(g: a.g)
+";
+    let program = format!("{BATCHES}{below}");
+    let of = &["Alert", "Stale"];
+    let events = "
+        3 Ship g=n
+        10 Sale g=n
+        35 Ship g=z
+        45 Sale g=z
+        46 Ship g=z
+        47 Sale g=z";
+    assert_eq!(
+        given(&program, events, of),
+        ["Alert@28 g=n", "Alert@60 g=z"]
+    );
+    // `Ship` comes 10 s and more behind `Sale`.
+    let behind = "
+        1 Sale g=q
+        22 Sale g=q
+        23 Ship g=n
+        30 Sale g=n
+        51 Sale g=z
+        61 Ship g=z
+        62 Sale g=z
+        63 Ship g=z";
+    assert_eq!(given(&program, behind, of), ["Alert@48 g=n"]);
+    // The alert comes 15 s later on the clock, after the batch that answers
+    // it.
+    let held = program.replace(
+        "Unbatched\n    .emit",
+        "Unbatched\n    .watermark(out_of_order: 15s)\n    .emit",
+    );
+    let events = "
+        1 Sale g=q
+        2 Ship g=q
+        22 Sale g=q
+        23 Ship g=n
+        30 Sale g=n
+        49 Ship g=z
+        51 Sale g=z
+        75 Ship g=z
+        76 Sale g=z";
+    assert_eq!(given(&held, events, of), ["Alert@48 g=n"]);
+}
+
+/// The same where the second alert waits for the first of another stream.
+#[test]
+fn an_alert_answers_the_alert_of_another_stream() {
+    let below = "
+stream Alert = Unbatched
+    .emit(g: s.g)
+
+pattern Unpaid =
+    Order as o
+    -> NOT Batch where g == o.g
+    within 10s
+
+stream Overdue = Unpaid
+    .emit(g: o.g)
+
+pattern Unanswered =
+    Overdue as x
+    -> NOT Alert where g == x.g
+    within 5s
+
+stream Stale = Unanswered
+    .emit(g: x.g)
+";
+    let events = "
+        3 Ship g=n
+        15 Order g=n
+        16 Sale g=m
+        40 Ship g=z
+        41 Sale g=z
+        42 Order g=z
+        43 Sale g=z";
+    assert_eq!(
+        given(
+            &format!("{BATCHES}{below}"),
+            events,
+            &["Alert", "Overdue", "Stale"]
+        ),
+        ["Overdue@25 g=n", "Alert@28 g=n", "Overdue@52 g=z"]
+    );
+}
+
+/// Two waits that one event ends, and what the first makes one stream
+/// further down: the wait it starts there reads the second.
+#[test]
+fn what_one_result_makes_is_read_before_the_next() {
+    let program = "\
+pattern Unseen = Sent as s
+    -> NOT Seen where k == s.k
+    within 5s
+
+stream Missed = Unseen
+    .emit(k: s.k, v: s.v)
+
+stream Copied = Missed
+    .emit(k: k, v: v)
+
+pattern Alone = Copied as c
+    -> NOT Missed where k == c.k
+    within 20s
+
+stream Lost = Alone
+    .emit(k: c.k, v: c.v)
+";
+    let events = |second: &str| {
+        format!(
+            "
+        0 Seen k=9
+        10 Sent k=1 v=1
+        11 Sent k=1 v=2
+        {second} Seen k=9
+        18 Seen k=9
+        60 Sent k=9
+        60 Seen k=9"
+        )
+    };
+    for second in ["15.5", "17"] {
+        assert_eq!(
+            given(program, &events(second), &["Lost"]),
+            ["Lost@36 k=1 v=2"],
+            "{second}"
+        );
+    }
+}
+
+/// The event that ends a wait comes after it: the stream below reads the
+/// match, then the event.
+#[test]
+fn the_event_that_ends_a_wait_is_the_next_step_below() {
+    let program = "\
+pattern NoAck = Order as o
+    -> NOT Ack where id == o.id
+    within 10s
+
+stream Unacked = NoAck
+    .emit(id: o.id)
+
+stream LateAck = Unacked as u
+    -> Ack where id == u.id as k
+    .within(1h)
+    .emit(id: u.id)
+
+pattern Unanswered = Unacked as w
+    -> NOT Ack where id == w.id
+    within 30s
+
+stream Page = Unanswered
+    .emit(id: w.id)
+";
+    let events = "
+        0 Ack id=99
+        1 Order id=1
+        30 Ack id=1
+        60 Ack id=97";
+    assert_eq!(
+        given(program, events, &["LateAck", "Page"]),
+        ["LateAck@30 id=1"]
+    );
+    let between = events.replace("        30 ", "        29 Ack id=97\n        30 ");
+    assert_eq!(
+        given(program, &between, &["LateAck", "Page"]),
+        ["LateAck@30 id=1"]
+    );
+}

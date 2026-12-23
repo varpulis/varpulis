@@ -4,29 +4,27 @@
 //! `process_batch_sync()`, `tick_sync_at()`, the clocks that close windows
 //! and absences, and their helpers.
 
-mod drain;
 mod gate;
 mod pass;
+mod turns;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
-use drain::Drain;
 use gate::CloseGate;
 pub(crate) use gate::GateShape;
 use pass::Settle;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, warn};
+pub(crate) use turns::Turns;
 use varpulis_core::time_range;
 
 use super::budget::{InputId, Inputs};
 use super::compilation::filtered_source;
 use super::output::{Outgoing, Output};
 use super::trace::TraceEntry;
-use super::types::{
-    RuntimeOp, RuntimeSource, StreamDefinition, StreamProcessResult, UserFunction, WindowType,
-};
+use super::types::{RuntimeOp, RuntimeSource, StreamDefinition, StreamProcessResult, UserFunction};
 use super::{evaluator, pipeline, Engine};
 use crate::event::{Event, SharedEvent};
 use crate::sase::StepClocks;
@@ -61,8 +59,19 @@ enum Below<'a> {
     /// At once, before the next close: a pass (`pass`). What the stream and
     /// they emit goes on this list.
     AtOnce(&'a mut Vec<Emitted>),
-    /// Each at its turn: the end of the input ([`drain`]).
-    InTurn(&'a mut Drain),
+    /// Each at its turn ([`turns`]).
+    InTurn(&'a mut Turns),
+}
+
+impl Below<'_> {
+    /// Whether the close is one of the clocks', and not of the end of the
+    /// input.
+    const fn on_the_clock(&self) -> bool {
+        match self {
+            Self::AtOnce(_) => true,
+            Self::InTurn(turns) => !turns.end,
+        }
+    }
 }
 
 /// The streams below a stream that hold a time window or an absence, by
@@ -159,18 +168,33 @@ pub(crate) struct Moved {
     types: Vec<(Arc<str>, DateTime<Utc>)>,
     /// The clock of a type not read yet before it moved, the same way.
     unread: Option<DateTime<Utc>>,
+    /// Each type whose own clock moved ([`StepClock::Own`]), the same way.
+    made: Vec<(Arc<str>, DateTime<Utc>)>,
 }
 
 impl Moved {
     /// The clock of `source` before it moved, when it did.
     fn before(&self, source: &str) -> Option<DateTime<Utc>> {
-        let mut types = self.types.iter();
+        Self::first(&self.types, source)
+    }
+
+    fn first(moved: &[(Arc<str>, DateTime<Utc>)], source: &str) -> Option<DateTime<Utc>> {
+        let mut types = moved.iter();
         types.find(|(ty, _)| **ty == *source).map(|(_, was)| *was)
+    }
+
+    /// The own clock of `ty` moves, from where it `was`.
+    fn note_made(&mut self, ty: &Arc<str>, was: Option<DateTime<Utc>>) {
+        if Self::first(&self.made, ty).is_none() {
+            let was = was.unwrap_or(DateTime::<Utc>::MIN_UTC);
+            self.made.push((Arc::clone(ty), was));
+        }
     }
 
     fn clear(&mut self) {
         self.types.clear();
         self.unread = None;
+        self.made.clear();
     }
 }
 
@@ -193,9 +217,12 @@ pub(super) struct StepTimes<'a> {
     /// here.
     upto: DateTime<Utc>,
     /// At the end of the input, which a stream reads in time order
-    /// ([`drain`]): nothing it still has to read is dated before this time,
+    /// ([`turns`]): nothing it still has to read is dated before this time,
     /// and no clock is behind it.
     from: Option<DateTime<Utc>>,
+    /// For a stream that has something waiting to be read: no clock is past
+    /// `upto`, but where it stood before that began.
+    seen: Option<&'a turns::Seen>,
 }
 
 /// The clocks as they stand, for the steps of the patterns of `$engine`,
@@ -210,6 +237,7 @@ macro_rules! step_times {
             moved: &$engine.moved,
             upto: DateTime::<Utc>::MAX_UTC,
             from: None,
+            seen: None,
         }
     };
 }
@@ -221,10 +249,16 @@ impl StepTimes<'_> {
     pub(super) fn of(&self, stream: &str, step: usize) -> Option<DateTime<Utc>> {
         let clock = || match self.steps?.by_stream.get(stream)?.get(step)? {
             StepClock::Fed(clock) => clock.slowest_of(|source| self.clock_of(source)),
-            StepClock::Own(ty, behind) => Some(before(*self.made.get(ty.as_str())?, *behind)),
+            StepClock::Own(ty, behind) => {
+                let made = *self.made.get(ty.as_str())?;
+                let made = self.come_to(made, || Moved::first(&self.moved.made, ty));
+                Some(before(made, *behind))
+            }
         };
+        let clock = clock();
+        let seen = self.seen.and_then(|seen| seen.of(step));
         // `None` is before any time.
-        clock().max(self.from)
+        clock.max(self.from).max(seen)
     }
 
     /// The clock of the input type `source`.
@@ -232,14 +266,27 @@ impl StepTimes<'_> {
     fn clock_of(&self, source: &str) -> Option<DateTime<Utc>> {
         let read = self.read.get(source).copied();
         let clock = read.or(self.unread)?;
-        if clock <= self.upto {
-            return Some(clock);
-        }
-        let was = match read {
+        Some(self.come_to(clock, || match read {
             Some(_) => self.moved.before(source),
             None => self.moved.unread,
-        };
-        Some(was.map_or(clock, |was| was.max(self.upto)))
+        }))
+    }
+
+    /// How far a clock that stands at `clock` has come for the event at
+    /// hand. `was`: where it stood before it moved, when it did.
+    #[inline]
+    fn come_to(
+        &self,
+        clock: DateTime<Utc>,
+        was: impl FnOnce() -> Option<DateTime<Utc>>,
+    ) -> DateTime<Utc> {
+        if clock <= self.upto {
+            return clock;
+        }
+        if self.seen.is_some() {
+            return self.upto;
+        }
+        was().map_or(clock, |was| was.max(self.upto))
     }
 }
 
@@ -576,14 +623,8 @@ impl Upstream {
 /// how far behind its clock they are: those a count window or a session
 /// window lets go on, without an `.aggregate()`.
 fn gives_undated(stream: &StreamDefinition) -> bool {
-    let session = matches!(
-        gate::first_time_window(stream),
-        Some((
-            _,
-            WindowType::Session(_) | WindowType::PartitionedSession(_)
-        ))
-    );
-    gate::count_window_goes_on(stream) || (session && Engine::window_span(stream).is_some())
+    let session = gate::is_session(stream) && Engine::window_span(stream).is_some();
+    gate::count_window_goes_on(stream) || session
 }
 
 /// The streams and what each reads, for [`Upstream`].
@@ -1075,6 +1116,9 @@ impl Engine {
 
         let batch_size = events.len();
         self.events_processed += batch_size as u64;
+        if self.turns.is_some() {
+            return self.process_in_turns(events);
+        }
 
         // Each event of the batch is an input event with a budget of its own.
         let mut inputs = Inputs::new(self.event_budget, batch_size);
@@ -1325,12 +1369,21 @@ impl Engine {
     /// complete any more, by the clocks as they stand
     /// ([`crate::sase::SaseEngine::end_runs_over`]).
     fn end_runs_over(&mut self) {
-        let times = step_times!(self);
+        let turns = self.turns.as_deref();
         for (name, stream) in &mut self.streams {
             if let Some(sase) = &mut stream.sase_engine {
+                let seen = turns.and_then(|turns| turns.seen_by(name));
+                let times = StepTimes {
+                    upto: seen.map_or(DateTime::<Utc>::MAX_UTC, turns::Seen::through),
+                    seen,
+                    ..step_times!(self)
+                };
                 let clock_of = |step| times.of(name, step);
                 sase.end_runs_over(&StepClocks::new(&clock_of));
             }
+        }
+        if let Some(turns) = &mut self.turns {
+            turns.let_clocks_go_back();
         }
     }
 
@@ -1721,6 +1774,9 @@ impl Engine {
     /// A pass with no input event ([`Self::close_passed`]), and what it
     /// emitted collected.
     pub(super) fn close_windows_sync(&mut self) -> Result<(), super::error::EngineError> {
+        if self.turns.is_some() {
+            return self.process_in_turns(Vec::new());
+        }
         let mut inputs = Inputs::new(self.event_budget, 0);
         let mut emitted_batch = Vec::new();
         self.close_passed(&mut inputs, &mut emitted_batch, None)?;
@@ -1904,7 +1960,7 @@ impl Engine {
         }
         // The windows close a few at a time, and what each gives is dated at
         // its last instant.
-        let pass = matches!(below, Below::AtOnce(_));
+        let pass = below.on_the_clock();
         let mut closed = false;
         while let Some(stream) = self.streams.get_mut(name) {
             let Some(window_idx) = Self::collect_clock_closes(stream, wm, pass, &mut self.closes)
@@ -2053,7 +2109,7 @@ impl Engine {
         if self.trace_collector.is_enabled() {
             let closed = Some(start_idx - 1);
             let times = StepTimes {
-                from: first.filter(|_| matches!(below, Below::InTurn(_))),
+                from: first.filter(|_| !below.on_the_clock()),
                 ..step_times!(self)
             };
             let trace = &mut self.trace_collector;
@@ -2061,9 +2117,9 @@ impl Engine {
         }
         let emitted_batch = match below {
             Below::AtOnce(emitted_batch) => emitted_batch,
-            Below::InTurn(drain) => {
-                let source = drain.close(ended, input);
-                self.give_result(result, routed, &source, drain);
+            Below::InTurn(turns) => {
+                let source = turns.close(ended, input);
+                self.give_result(result, routed, &source, turns);
                 return Ok(());
             }
         };

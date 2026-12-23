@@ -714,7 +714,9 @@ an aggregate reads, of an event that a step took (`req.event_type`,
 `first(b).event_type`, `b[0].event_type`), and of the event that the source
 of a join gave (`Order.event_type`). The type of a result is the name of its
 stream. The event of a `timer()` has the type `Timer_` and the name of its
-stream, `Timer_Beat` in `stream Beat = timer(1m)`.
+stream, `Timer_Beat` in `stream Beat = timer(1m)`. `Beat` reads that type:
+a stream below it that gives `Timer_Beat` events is in a circle with it,
+which is refused (E042).
 
 ```vpl
 stream PerType = merge(Login, Logout)
