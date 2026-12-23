@@ -299,7 +299,7 @@ fn joined(e: &Expr, parts: &mut Vec<TopicPart>) -> Result<(), String> {
 }
 
 /// The names of the path `e`: `Order` and `region` for `Order.region`.
-fn path(e: &Expr) -> Option<Vec<Box<str>>> {
+pub(super) fn path(e: &Expr) -> Option<Vec<Box<str>>> {
     match e {
         Expr::Ident(name) => Some(vec![name.as_str().into()]),
         Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
@@ -349,8 +349,9 @@ pub(super) fn is_literal(e: &Expr) -> bool {
 /// The word for a null, which the value of a parameter holds as a name.
 pub(super) const NULL: &str = "null";
 
-/// The value of a parameter as a program writes it, with the value of each
-/// constant in place of its name.
+/// The topic `value` as a program writes it, with the value of each constant in
+/// the place of its name. Another parameter may hold a credential: its value
+/// goes in no message.
 pub(super) fn render_config(value: &ConfigValue) -> String {
     let all = |values: &[ConfigValue], between: &str| {
         let written: Vec<String> = values.iter().map(render_config).collect();

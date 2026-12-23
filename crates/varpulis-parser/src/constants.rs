@@ -634,20 +634,25 @@ fn config_value(
     };
     match value {
         ConfigValue::Ident(name) if !bound.contains(&name) => {
-            let constant = sub.value(&name, depth).and_then(config_literal);
+            let constant = sub.value(&name, depth).and_then(without_expression);
             constant.unwrap_or(ConfigValue::Ident(name))
         }
         ConfigValue::Array(items) => ConfigValue::Array(all(items)),
         ConfigValue::Concat(parts) => ConfigValue::Concat(all(parts)),
-        ConfigValue::Expr(e) => parameter(entries(expr(*e, sub, bound, depth))),
+        ConfigValue::Expr(e) => parameter(read_at_load(*e, sub, bound, depth)),
         other => other,
     }
 }
 
-/// `e`, a path or what `+` joins, with the value of an entry in the place of
-/// each path into a literal map: that of `SITES.eu`, once the map is in the
-/// place of the constant.
-fn entries(e: Expr) -> Expr {
+/// `e`, the expression of a parameter, with the value of a constant in the
+/// place of its name, and that of an entry of one in the place of the path to
+/// it, `SITES.eu`: alone, in a list or a map, and in what `+` joins.
+///
+/// The rest stays as the program writes it, and the validator refuses it
+/// (E061): what computes something, and the path to an entry that the constant
+/// does not hold, or holds as a null.
+fn read_at_load(e: Expr, sub: &Substitution, bound: &Bound<'_>, depth: usize) -> Expr {
+    let go = |e: Expr| read_at_load(e, sub, bound, depth + 1);
     match e {
         Expr::Binary {
             op: BinOp::Add,
@@ -655,43 +660,62 @@ fn entries(e: Expr) -> Expr {
             right,
         } => Expr::Binary {
             op: BinOp::Add,
-            left: Box::new(entries(*left)),
-            right: Box::new(entries(*right)),
+            left: Box::new(go(*left)),
+            right: Box::new(go(*right)),
         },
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => Expr::Unary {
+            op: UnaryOp::Neg,
+            expr: Box::new(go(*expr)),
+        },
+        Expr::Array(items) => Expr::Array(items.into_iter().map(go).collect()),
+        Expr::Map(entries) => {
+            let entries = entries.into_iter();
+            Expr::Map(entries.map(|(key, value)| (key, go(value))).collect())
+        }
+        e => match held(&e, sub, bound, depth) {
+            None | Some(Expr::Null) => e,
+            Some(value) => value,
+        },
+    }
+}
+
+/// The value of the constant that `e` names, or of the entry it is the path to.
+fn held(e: &Expr, sub: &Substitution, bound: &Bound<'_>, depth: usize) -> Option<Expr> {
+    match e {
+        Expr::Ident(name) if !bound.contains(name) => sub.value(name, depth),
         Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
-            match entries(*expr) {
-                Expr::Map(held) => {
-                    // The last of two under one key is the one a map holds.
-                    let held = held.into_iter().rfind(|(key, _)| *key == member);
-                    held.map_or(Expr::Null, |(_, value)| value)
-                }
-                expr => Expr::Member {
-                    expr: Box::new(expr),
-                    member,
-                },
+            match held(expr, sub, bound, depth + 1)? {
+                // The last of two under one key is the one a map holds.
+                Expr::Map(entries) => entries
+                    .into_iter()
+                    .rfind(|(key, _)| key == member)
+                    .map(|(_, value)| value),
+                _ => None,
             }
         }
-        e => e,
+        _ => None,
     }
 }
 
-/// The value of the parameter that `e` is written for: a name or a literal,
-/// as it is where no expression is read, and `e` itself when it is another.
+/// The value of the parameter that `e` is written for: `e` itself when it is no
+/// value [`without_expression`].
 pub(crate) fn parameter(e: Expr) -> ConfigValue {
     match e {
-        // A field named `null`, between backticks, is no null.
-        Expr::Ident(name) if name != "null" => ConfigValue::Ident(name),
         Expr::Null => ConfigValue::Ident("null".to_string()),
-        e => config_literal(e.clone()).unwrap_or_else(|| ConfigValue::Expr(Box::new(e))),
+        e => without_expression(e.clone()).unwrap_or_else(|| ConfigValue::Expr(Box::new(e))),
     }
 }
 
-/// A constant's literal as the value of a parameter, or `None` for `null`
-/// and a timestamp, which a parameter cannot hold: the name then stays, and
-/// the validator refuses it (E061), as the name of a constant that is no
-/// literal.
-fn config_literal(literal: Expr) -> Option<ConfigValue> {
-    Some(match literal {
+/// `e` as the value of a parameter that holds no expression: a literal, a name,
+/// strings and names joined by `+`, or a list or a map of them. `None` for
+/// another expression, and for `null` and a timestamp, which a parameter cannot
+/// hold: the name of a constant that is one stays, and the validator refuses it
+/// (E061), as the name of a constant that is no literal.
+fn without_expression(e: Expr) -> Option<ConfigValue> {
+    Some(match e {
         Expr::Bool(b) => ConfigValue::Bool(b),
         Expr::Int(n) => ConfigValue::Int(n),
         Expr::Float(f) => ConfigValue::Float(f),
@@ -705,18 +729,32 @@ fn config_literal(literal: Expr) -> Option<ConfigValue> {
             Expr::Float(f) => ConfigValue::Float(-f),
             _ => return None,
         },
-        Expr::Array(items) => ConfigValue::Array(
-            items
-                .into_iter()
-                .map(config_literal)
-                .collect::<Option<_>>()?,
-        ),
-        Expr::Map(entries) => ConfigValue::Map(
-            entries
-                .into_iter()
-                .map(|(key, value)| Some((key, config_literal(value)?)))
-                .collect::<Option<_>>()?,
-        ),
+        // A field named `null`, between backticks, is no null.
+        Expr::Ident(name) if name != "null" => ConfigValue::Ident(name),
+        Expr::Binary {
+            op: BinOp::Add,
+            left,
+            right,
+        } => {
+            let mut parts = Vec::new();
+            for side in [*left, *right] {
+                match without_expression(side)? {
+                    ConfigValue::Concat(joined) => parts.extend(joined),
+                    part @ (ConfigValue::Str(_) | ConfigValue::Ident(_)) => parts.push(part),
+                    _ => return None,
+                }
+            }
+            ConfigValue::Concat(parts)
+        }
+        Expr::Array(items) => {
+            let items = items.into_iter().map(without_expression);
+            ConfigValue::Array(items.collect::<Option<_>>()?)
+        }
+        Expr::Map(entries) => {
+            let entries = entries.into_iter();
+            let entries = entries.map(|(key, value)| Some((key, without_expression(value)?)));
+            ConfigValue::Map(entries.collect::<Option<_>>()?)
+        }
         _ => return None,
     })
 }

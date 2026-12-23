@@ -1309,6 +1309,17 @@ const ABOVE: &[(&str, &[&str])] = &[
         "stream S = Order\n    .process(again(id))",
         &["Order@0 id=1 region=eu"],
     ),
+    // Constants of the names that the event has: a stream reads none that a
+    // call gives.
+    (
+        "const o = upper(\"x\")\nconst Order = upper(\"y\")\nlet region = upper(\"z\")\n\
+         let meta = upper(\"w\")\n\n\
+         stream S = Order as o\n    .where(o.id > 0)",
+        &[
+            r#"Order@0 id=1 region=eu meta={"site":"par"}"#,
+            "Order@1000 id=2",
+        ],
+    ),
 ];
 
 /// The forms of a name.
@@ -1454,7 +1465,7 @@ fn a_topic_reads_a_name_as_an_emit_does() {
         assert!(values > before, "no name has a value\n{above}");
     }
     assert!(wrong.is_empty(), "{wrong}");
-    assert_eq!((values, missing, refused), (416, 1271, 558));
+    assert_eq!((values, missing, refused), (460, 1455, 568));
 }
 
 /// After an `.emit()`, the topic of a `.to()` reads the event that it made,
@@ -1933,7 +1944,7 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
                           `.select()` or an `.emit()` before the `.to()`, and write its name";
     const PER_PARAMETER: &str = "a parameter holds a string, a number, a boolean, a duration, or \
                                  a list or a map of them, written there or as the value of a \
-                                 constant";
+                                 constant (`URL`) or of its entry (`URLS.eu`)";
     const PER_CONNECTOR: &str =
         "a topic is a string, a number or a boolean, or strings joined by `+`";
     for (vpl, place, why, hint) in [
@@ -1988,7 +1999,7 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             "connector Bus = nats(url: \"nats://h\")\nconst SITES = {\"eu\": \"par\"}\n\
              stream S = T\n    .to(Bus, topic: \"in.\" + SITES.us)\n",
             "4:14",
-            "`topic: \"in.\" + null`: `+` joins strings, and `null` is not one",
+            "`topic: \"in.\" + SITES.us`: the constant `SITES` has no value under `us`",
             PER_TO,
         ),
         (
@@ -2002,7 +2013,16 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             "connector Bus = nats(url: \"nats://h\")\n\
              stream S = T\n    .to(Bus, topic: \"in\", qos: 1 + 1)\n",
             "3:27",
-            "`qos: 1 + 1`: a parameter holds a literal, and computes nothing",
+            "`qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing \
+             else",
+            PER_PARAMETER,
+        ),
+        // The value of such a parameter may be a credential: it is not said.
+        (
+            "const URLS = {\"eu\": \"nats://ann:pw@h\"}\n\
+             connector Bus = nats(url: URLS.us, topic: \"in\")\nstream S = T\n    .to(Bus)\n",
+            "2:22",
+            "`url`: the constant `URLS` has no value under `us`",
             PER_PARAMETER,
         ),
         (
@@ -2148,15 +2168,18 @@ fn the_topic_of_a_source_is_its_own_or_the_one_its_connector_declares() {
 
 /// `Program::connectors` gives each declared connector in the order written,
 /// used or not, with the parameters the program writes and their values: a
-/// list is a list, and a constant its value.
+/// list is a list, a constant its value, and an entry of one that entry's.
 #[test]
 fn the_connectors_are_given_as_they_are_declared() {
     let program = Program::compile(
-        "let URL = \"https://hooks.example/\"\nconst PORT = 1883\n\n\
+        "let URL = \"https://hooks.example/\"\nconst PORT = 1883\n\
+         const HOSTS = {\"a\": \"k1:9092\", \"b\": {\"name\": \"k2\"}, \"port\": 9092}\n\n\
          connector Hook = http(url: URL, method: \"PUT\", timeout: 1500ms)\n\
          connector Bus = kafka(brokers: [\"k1:9092\", \"k2:9092\"], topic: \"alerts\")\n\
          connector Cells = mqtt(host: localhost, port: PORT, tls: true, ratio: 0.5, url: URL + \"cells\")\n\
-         connector Log = console()\n\n\
+         connector Log = console()\n\
+         connector Own = kafka(brokers: [HOSTS.a, HOSTS.b.name + \":9092\"], at: HOSTS.port, \
+         url: \"kafka://\" + HOSTS.a)\n\n\
          stream S = T\n    .to(Bus)\n",
     )
     .unwrap();
@@ -2187,7 +2210,10 @@ fn the_connectors_are_given_as_they_are_declared() {
             (
                 "Bus",
                 "kafka",
-                params(vec![("brokers", brokers), ("topic", "alerts".into())])
+                params(vec![
+                    ("brokers", brokers.clone()),
+                    ("topic", "alerts".into())
+                ])
             ),
             (
                 "Cells",
@@ -2201,6 +2227,15 @@ fn the_connectors_are_given_as_they_are_declared() {
                 ])
             ),
             ("Log", "console", Vec::new()),
+            (
+                "Own",
+                "kafka",
+                params(vec![
+                    ("brokers", brokers),
+                    ("at", Value::Int(9092)),
+                    ("url", "kafka://k1:9092".into()),
+                ])
+            ),
         ]
     );
     // A declaration may hold a credential.

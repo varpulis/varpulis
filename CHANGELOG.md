@@ -101,7 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An expression that computes something is no topic: `topic: upper(region)` is
   refused at load (E061), with what to write.
 - A parameter of a `connector`, of a `.from()` or of a `.to()` takes the entry
-  of a constant that is a map: `url: BROKERS.eu`.
+  of a constant that is a map, `url: BROKERS.eu`, in a list and joined by `+`
+  too: `brokers: [BROKERS.eu, BROKERS.us]`, `url: "nats://" + HOSTS.eu`.
 - `ConfigValue` of `varpulis-core` has the variant `Expr`, and `TopicPart` the
   variant `Path`: a `match` on one takes an arm more.
 

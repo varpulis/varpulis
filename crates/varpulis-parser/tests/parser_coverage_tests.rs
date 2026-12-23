@@ -3840,12 +3840,15 @@ stream Out = Input.to(Broker, topic: "tenant." + tenant_id + "." + category)"#,
     }
 }
 
-/// A parameter is a literal, a name, or strings and names joined; any other
-/// text is an expression, which the topic of a `.to()` reads. What stands for
-/// a constant is its value, and the value of an entry of one is that entry's.
+/// A parameter is a literal, a name, strings and names joined, or a list or a
+/// map of them; any other text is an expression, which the topic of a `.to()`
+/// reads. A constant stands for its value, and the path to an entry of one for
+/// that entry's.
 #[test]
 fn a_parameter_is_a_literal_a_name_or_an_expression() {
-    use ConfigValue::{Bool, Concat, Duration, Expr as Computed, Float, Ident, Int, Map, Str};
+    use ConfigValue::{
+        Array, Bool, Concat, Duration, Expr as Computed, Float, Ident, Int, Map, Str,
+    };
     let (text, name) = (|s: &str| Str(s.into()), |s: &str| Ident(s.into()));
     let read = |name: &str| Expr::Ident(name.into());
     let member = |of: Expr, member: &str| Expr::Member {
@@ -3879,7 +3882,45 @@ fn a_parameter_is_a_literal_a_name_or_an_expression() {
         ("SITES.n", Int(4)),
         ("SITES.deep.us", text("nyc")),
         ("SITES.deep", Map(vec![("us".into(), text("nyc"))])),
-        ("SITES.xx", name("null")),
+        ("-SITES.n", Int(-4)),
+        (
+            "[SITES.eu, EU, host]",
+            Array(vec![text("par"), text("par"), name("host")]),
+        ),
+        ("\"in.\" + SITES.eu", Concat(vec![text("in."), text("par")])),
+        (
+            "(SITES.eu + (\"/\" + region))",
+            Concat(vec![text("par"), text("/"), name("region")]),
+        ),
+        (
+            "{a: [\"x.\" + SITES.deep.us]}",
+            Map(vec![(
+                "a".into(),
+                Array(vec![Concat(vec![text("x."), text("nyc")])]),
+            )]),
+        ),
+        // A path that leads to no value stays, and so does what computes.
+        ("SITES.xx", computed(member(read("SITES"), "xx"))),
+        ("SITES.none", computed(member(read("SITES"), "none"))),
+        ("EU.x", computed(member(read("EU"), "x"))),
+        (
+            "[SITES.eu, SITES.xx]",
+            computed(Expr::Array(vec![
+                Expr::Str("par".into()),
+                member(read("SITES"), "xx"),
+            ])),
+        ),
+        (
+            "\"n\" + SITES.n",
+            computed(add(Expr::Str("n".into()), Expr::Int(4))),
+        ),
+        (
+            "SITES[\"eu\"]",
+            computed(Expr::Index {
+                expr: Box::new(read("SITES")),
+                index: Box::new(Expr::Str("eu".into())),
+            }),
+        ),
         (
             "\"in.\" + region + EU",
             Concat(vec![text("in."), name("region"), text("par")]),
@@ -3891,7 +3932,7 @@ fn a_parameter_is_a_literal_a_name_or_an_expression() {
     ] {
         let source = format!(
             "const EU = \"par\"\n\
-             const SITES = {{eu: EU, deep: {{us: \"nyc\"}}, n: 4}}\n\
+             const SITES = {{eu: EU, deep: {{us: \"nyc\"}}, n: 4, none: null}}\n\
              connector C = file(at: {written}, topic: \"t\")\n\
              stream S = A.to(C, at: {written})\n"
         );

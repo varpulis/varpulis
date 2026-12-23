@@ -68,17 +68,20 @@ them.
 
 A parameter is a string unless the table says otherwise. Its value may be a
 [top-level constant](syntax.md#variable-declaration), `url: BROKER_URL`, or
-the entry of one that is a map, `url: BROKERS.eu`. Any other name written
-without quotes is its own text (`host: localhost`), except in the topic of a
-`.to()`, where it is read on the event.
+the entry of one that is a map, `url: BROKERS.eu`. Each may be in a list too,
+`brokers: [BROKERS.eu, BROKERS.us]`, or be a string that `+` joins to others,
+`url: "nats://" + HOSTS.eu`. Any other name written without quotes is its own
+text (`host: localhost`), except in the topic of a `.to()`, where it is read
+on the event.
 
 A value that no parameter can hold is refused (E061), whatever the connector's
 type: null, a constant whose value is null, a timestamp or no literal
-(`const SITE = upper("eu")`), and an expression that computes something
-(`qos: 1 + 1`). So is a topic that has no text. A topic is a string, strings
-joined by `+` (`topic: "in." + REGION`), or a number or a boolean, whose text
-is the one `to_string` writes; in a `.to()` it may read the event too, by the
-names an `.emit()` reads it by: `topic: region`, `topic: "eu." + Order.region`
+(`const SITE = upper("eu")`), an entry that the constant does not hold, and an
+expression that computes something (`qos: 1 + 1`). So is a topic that has no
+text. A topic is a string, strings joined by `+` (`topic: "in." + REGION`), or
+a number or a boolean, whose text is the one `to_string` writes; in a `.to()`
+it may read the event too, by the names an `.emit()` reads it by:
+`topic: region`, `topic: "eu." + Order.region`
 ([The topic of a `.to()`](syntax.md#the-topic-of-a-to)).
 
 ## What the host reads

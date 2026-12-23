@@ -1716,29 +1716,43 @@ topic | meta["site"] | `topic: meta["site"]`: a topic reads names, and does not 
 topic | "x-" + 5 | `topic: "x-" + 5`: `+` joins strings, and `5` is not one
 topic | SITES | `topic: SITES`: the constant `SITES` is not a literal a parameter can hold
 topic | SITES.in | `topic: {"us": "nyc"}`: a map is not a topic
-topic | SITES.xx | `topic: null`: null is not a topic
-topic | SITES.no | `topic: null`: null is not a topic
-topic | SITES.eu.x | `topic: "par".x`: a topic reads names, and does not compute `"par".x`
+topic | SITES.xx | `topic: SITES.xx`: the constant `SITES` has no value under `xx`
+topic | SITES.no | `topic: SITES.no`: the constant `SITES` has no value under `no`
+topic | SITES.eu.x | `topic: SITES.eu.x`: the constant `SITES` has no value under `eu.x`
+topic | REGION.x | `topic: REGION.x`: the constant `REGION` has no value under `x`
 topic | "x-" + SITES.n | `topic: "x-" + 4`: `+` joins strings, and `4` is not one
-topic | "x-" + SITES.xx + region | `topic: "x-" + null + region`: `+` joins strings, and `null` is not one
+topic | "x-" + SITES.xx + region | `topic: "x-" + SITES.xx + region`: the constant `SITES` has no value under `xx`
+topic | [SITES.eu, SITES.xx] | `topic: ["par", SITES.xx]`: a list is not a topic
+topic | upper(REGION) | `topic: upper(REGION)`: a topic reads names, and does not compute `upper(REGION)`
+topic | SITES["eu"] | `topic: SITES["eu"]`: a topic reads names, and does not compute `SITES["eu"]`
 topic | SITE.x | `topic: SITE.x`: the constant `SITE` is not a literal a parameter can hold
 topic | "x-" + region + SITE.x | `topic: "x-" + region + SITE.x`: the constant `SITE` is not a literal a parameter can hold
-qos | 1 + 2 | `qos: 1 + 2`: a parameter holds a literal, and computes nothing
-qos | T.region | `qos: T.region`: a parameter holds a literal, and computes nothing
-qos | upper(SITE) | `qos: upper(SITE)`: the constant `SITE` is not a literal a parameter can hold
-qos | @2026-12-01T09:00:00Z | `qos: @2026-12-01T09:00:00Z`: a parameter cannot hold a timestamp
-qos | {"a": [1, null]} | `qos: {"a": [1, null]}`: a parameter cannot hold null
-qos | ["a", 1 + 2] | `qos: ["a", 1 + 2]`: a parameter holds a literal, and computes nothing
-qos | null | `qos: null`: a parameter cannot hold null
-qos | NOPE | `qos: NOPE`: the constant `NOPE` is not a literal a parameter can hold
-tags | ["a", null] | `tags: ["a", null]`: a parameter cannot hold null
-tags | ["a", AT] | `tags: ["a", AT]`: the constant `AT` is not a literal a parameter can hold
-base | "https://h/" + SITE | `base: "https://h/" + SITE`: the constant `SITE` is not a literal a parameter can hold
+qos | 1 + 2 | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | T.region | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | upper(SITE) | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | @2026-12-01T09:00:00Z | `qos`: a parameter cannot hold a timestamp
+qos | {"a": [1, null]} | `qos`: a parameter cannot hold null
+qos | ["a", 1 + 2] | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | SITES["eu"] | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | SITES.xx | `qos`: the constant `SITES` has no value under `xx`
+qos | {"a": SITES.in.xx} | `qos`: the constant `SITES` has no value under `in.xx`
+qos | SITE.x | `qos`: the constant `SITE` is not a literal a parameter can hold
+qos | null | `qos`: a parameter cannot hold null
+qos | NOPE | `qos`: the constant `NOPE` is not a literal a parameter can hold
+tags | ["a", null] | `tags`: a parameter cannot hold null
+tags | ["a", AT] | `tags`: the constant `AT` is not a literal a parameter can hold
+tags | [REGION, null] | `tags`: a parameter cannot hold null
+tags | [SITES.eu, SITES.no] | `tags`: the constant `SITES` has no value under `no`
+tags | [SITES.eu, upper(REGION)] | `tags`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+base | "https://h/" + SITE | `base`: the constant `SITE` is not a literal a parameter can hold
+base | "https://h/" + SITES.xx | `base`: the constant `SITES` has no value under `xx`
+base | "https://h/" + SITES.n | `base`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
 "#;
 
-/// A topic that is the topic of no event, a null, and a constant that is no
-/// literal are refused, whatever the connector's type: once, at the
-/// parameter, with what is wrong.
+/// A topic that is the topic of no event, a null, a constant that is no
+/// literal and the path from one to no value are refused, whatever the
+/// connector's type: once, at the parameter, with what is wrong. Of a parameter
+/// that is no topic, the value is not said: it may be a credential.
 #[test]
 fn e061_a_parameter_that_holds_nothing_to_read_is_refused_where_it_is() {
     let mut wrong = Vec::new();
@@ -1839,6 +1853,12 @@ fn a_parameter_that_holds_a_value_is_not_refused() {
         "SITES.n",
         "SITES.in",
         "{\"a\": [1, 5s]}",
+        "[SITES.eu, REGION, fast]",
+        "\"x\" + SITES.eu",
+        "(\"x\" + REGION)",
+        "[\"x\" + SITES.eu + (\"/\" + REGION)]",
+        "{\"a\": SITES.in.us, \"b\": fast}",
+        "-N",
     ] {
         for vpl in with_parameter("qos", value) {
             let found = validate_vpl(&vpl);

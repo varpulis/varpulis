@@ -47,7 +47,7 @@ use std::rc::Rc;
 use super::args::{self, render, TopicPart};
 use super::called::CalledFor;
 use super::calls::{At, Bind, Mode, Use};
-use super::checks::{one_name, undeclared_field};
+use super::checks::{of_a_constant, one_name, undeclared_field, TOPIC_OF_A_TO};
 use super::join::{free_name, JOIN_ON};
 use super::kinds::{self, Kinds};
 use super::shapes::{is_no_string, By, Given, Key, Names, Reads, Shape, Taken, Under, OF_A_MATCH};
@@ -384,6 +384,10 @@ fn a_constant_too(v: &mut Validator, name: &str, at: At<'_, '_>, span: Span) -> 
         }
         (_, Some(By::Operator(op))) => format!("what the `{op}` before gives"),
         (_, Some(By::Stream(stream, _))) => format!("a result of `{stream}`"),
+        // In a topic, the constant holds nothing that has a text.
+        _ if at.event().is_some_and(|event| event.fields.declares(name)) => {
+            "a field of the event".to_string()
+        }
         _ => "a result that the stream reads".to_string(),
     };
     let message = format!("`{name}` says two things here: a constant, and {other}");
@@ -1548,8 +1552,8 @@ fn path(names: &str) -> Expr {
 }
 
 /// The names that the topic of a `.to()` reads: what is said of one in an
-/// `.emit()` is said here, and one joined by `+` that holds no string is
-/// refused (E061).
+/// `.emit()` is said here. Refused (E061) are one joined by `+` that holds no
+/// string, and that of a constant, or the path from one, that has no text.
 pub(super) fn check_topic(
     v: &mut Validator,
     params: &[ConnectorParam],
@@ -1559,8 +1563,7 @@ pub(super) fn check_topic(
     let Some(topic) = params.iter().find(|param| param.name == args::TOPIC) else {
         return;
     };
-    // What is no topic is refused as such (E061), and so is a constant whose
-    // value no topic can hold.
+    // What is no topic is refused as such (E061).
     let Ok(parts) = args::topic_parts(&topic.value) else {
         return;
     };
@@ -1568,6 +1571,12 @@ pub(super) fn check_topic(
     let used = match parts.len() {
         1 => Use::Given(None),
         _ => Use::Read,
+    };
+    let written = args::render_config(&topic.value);
+    let refuse = |v: &mut Validator, why: &str, hint: String| {
+        let at = super::outputs::written_at(v, &[args::TOPIC], span)[0];
+        let message = format!("`topic: {written}`: {why}");
+        say(v, Severity::Error, NOT_A_TOPIC, message, hint, at);
     };
     for part in &parts {
         let Some(read) = part.read() else {
@@ -1577,36 +1586,36 @@ pub(super) fn check_topic(
             TopicPart::Path(names) => (&names[0], &names[names.len() - 1]),
             TopicPart::Name(name) | TopicPart::Text(name) => (name, name),
         };
-        let constant = v.constants.get(&**name).copied();
-        let is_constant = v.symbols.variables.get(&**name).is_some_and(|c| !c.mutable);
-        let no_topic = is_constant && !constant.is_some_and(|c| c.fits_a_parameter);
-        if no_topic || a_constant_too(v, name, at, span) {
+        // A name that the event is known to have is read on it, as in an
+        // `.emit()`. Another that a constant has too is meant for the constant.
+        let of_the_event =
+            at.names_an_event(name) || at.event().is_some_and(|event| event.is_given(name));
+        if let (Some(why), false) = (of_a_constant(v, part), of_the_event) {
+            refuse(v, &why, TOPIC_OF_A_TO.to_string());
             continue;
         }
-        if let (TopicPart::Name(_), Some(constant)) = (part, constant) {
-            // A constant whose name the parser left: an alias, or the name
-            // of a type or a stream that is read here.
-            let message =
-                format!("`{name}` says two things here: a constant, and the name of an event");
-            one_name(
-                v,
-                message,
-                "rename one of them".to_string(),
-                span,
-                constant.span,
-            );
-            continue;
+        if let TopicPart::Name(name) = part {
+            if a_constant_too(v, name, at, span) {
+                continue;
+            }
+            if let Some(constant) = v.constants.get(&**name).copied() {
+                // A constant whose name the parser left: an alias, or the name
+                // of a type or a stream that is read here.
+                let message =
+                    format!("`{name}` says two things here: a constant, and the name of an event");
+                let hint = "rename one of them".to_string();
+                one_name(v, message, hint, span, constant.span);
+                continue;
+            }
         }
         if let (Some(what), true) = (no_string(v, &read, last, at), parts.len() > 1) {
-            let topic = args::render_config(&topic.value);
             let read = render(&read);
-            let message = format!("`topic: {topic}`: `+` joins strings, and `{read}` is {what}");
             let hint = format!(
                 "a topic calls no function: give its text a name in the operator before the \
                  `.to()`, `{last}_text: to_string({read})`, and join that name"
             );
-            let at = super::outputs::written_at(v, &[args::TOPIC], span)[0];
-            say(v, Severity::Error, NOT_A_TOPIC, message, hint, at);
+            let why = format!("`+` joins strings, and `{read}` is {what}");
+            refuse(v, &why, hint);
             continue;
         }
         super::values::expr(v, &read, at.using(used), span);

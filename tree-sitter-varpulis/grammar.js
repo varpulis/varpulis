@@ -167,23 +167,7 @@ module.exports = grammar({
         connector_param: $ => seq(
             field('name', $.identifier),
             ':',
-            field('value', $._config_value),
-        ),
-
-        _config_value: $ => choice(
-            $.config_array,
-            $.float,
-            $.duration,
-            $.integer,
-            $.string,
-            $.boolean,
-            $.identifier,
-        ),
-
-        config_array: $ => seq(
-            '[',
-            optional(commaSep1($._config_value)),
-            ']',
+            field('value', $._expression),
         ),
 
         // ========================================================================

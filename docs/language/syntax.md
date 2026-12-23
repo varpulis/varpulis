@@ -1642,11 +1642,12 @@ that read this one, get it all the same.
 
 A topic that no event could have is refused when the program loads (E061),
 in a `connector` and a `.from()` too: null, a duration, a list or a map
-(`topic: 5s`), and in a concatenation a part of the program that is not a
-string (`topic: "shard-" + N` where `N` is a constant of 3: write
-`const N = "3"`). So is a name that the event does not
-[hold](#the-names-an-event-holds) where the `.to()` stands (E055): after
-`.emit(n: n)`, `topic: region` reads a field that is no longer there.
+(`topic: 5s`), an entry that its constant does not hold, and in a
+concatenation a part of the program that is not a string (`topic: "shard-" + N`
+where `N` is a constant of 3: write `const N = "3"`). So is a name that the
+event does not [hold](#the-names-an-event-holds) where the `.to()` stands
+(E055): after `.emit(n: n)`, `topic: region` reads a field that is no longer
+there.
 
 Nor does a concatenation join a name that holds no string (E061). Where
 `shard` is declared `int`, `float` or `bool`, or as a list, a tuple or a map,
