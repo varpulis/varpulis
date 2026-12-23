@@ -84,7 +84,7 @@ pub struct SaseEngine {
     /// above, so an event in time order visits none of them.
     kept: KeptRuns,
     /// How many events the pattern has read since its last sweep
-    /// ([`Self::sweep`]).
+    /// ([`Self::sweep`]), counted from its [`turn`] before the first.
     unswept: u8,
     /// The watermark at the last sweeps, the latest first.
     swept_at: [Option<DateTime<Utc>>; STAYS],
@@ -247,6 +247,13 @@ const SWEEP: u8 = 8;
 
 /// For how many sweeps a run stays where it is past its end, at the least.
 const STAYS: usize = 4;
+
+/// At which event of [`SWEEP`] a pattern sweeps, by what it says. So those of a
+/// program do not all end their runs at one event, and the memory that the runs
+/// of one leave serves the next.
+fn turn(pattern: &SasePattern) -> u8 {
+    format!("{pattern:?}").bytes().fold(0, u8::wrapping_add) % SWEEP
+}
 
 /// The room, of a cap on runs, that is too little for the pass over the kept
 /// runs that makes it.
@@ -1232,7 +1239,7 @@ impl SaseEngine {
             partition_deadlines: PartitionDeadlines::default(),
             steps: None,
             kept: KeptRuns::default(),
-            unswept: 0,
+            unswept: turn(&pattern),
             swept_at: [None; STAYS],
             global_negations: Vec::new(),
             // WITHIN measures the distance between the events themselves, not
@@ -1655,7 +1662,6 @@ impl SaseEngine {
     /// next sorts its runs out.
     pub fn end_runs_over(&mut self, clocks: &StepClocks<'_>) {
         self.keep_the_passed(None, Some(clocks));
-        self.unswept = 0;
         if let Some(steps) = &self.steps {
             self.kept.sort_out(|run| steps.is_over(run, clocks));
         }
@@ -2148,8 +2154,6 @@ impl SaseEngine {
         self.restore_closures();
         self.rebuild_partition_deadlines();
         self.keep_the_passed(None, None);
-        self.unswept = 0;
-        self.swept_at = [None; STAYS];
         // Those that are over go before the others are counted against the cap.
         self.kept.sort_out_next();
         let own = self.watermark;
@@ -3488,7 +3492,7 @@ impl SaseEngine {
     /// for time leaves with its match, never for room.
     #[cold]
     fn make_room(&mut self, key: Option<&PartitionKey>, clocks: &StepClocks<'_>) -> bool {
-        if self.unswept > 0 || self.behind_from.is_some() {
+        if self.leaves_the_passed(clocks).is_some() || self.behind_from.is_some() {
             self.keep_the_passed(key, Some(clocks));
         }
         loop {
@@ -3928,19 +3932,12 @@ impl SaseEngine {
             let parts = &*parts;
             // The parked runs this event may advance, and those past their
             // end, judged where they are after the listed runs.
+            let refuses = |state| parts.waits() && refuses_after(nfa, parts, state);
             let mut woken = Vec::new();
             if let Some(index) = partition.index.as_mut() {
-                if parts.waits() {
-                    let refuses = |state| refuses_after(nfa, parts, state);
-                    index.candidates(&event, refuses, left, &mut woken);
-                } else {
-                    index.candidates(&event, |_| false, left, &mut woken);
-                }
+                index.candidates(&event, refuses, left, &mut woken);
             }
-            if !late.is_empty() {
-                let refuses = |state| parts.waits() && refuses_after(nfa, parts, state);
-                wake_late(&late, refuses, &mut woken);
-            }
+            wake_late(&late, refuses, &mut woken);
             // A closure that ends the pattern gives its match as its `within`
             // ends it, before the pass below drops it (the index parks no
             // run with a closure).
@@ -4053,7 +4050,7 @@ impl SaseEngine {
                     continue;
                 }
                 // Past its end, the event finds it as it finds the kept runs.
-                match left.map_or(Finds::Listed, |left| left.finds(run)) {
+                match left.map_or(Finds::Listed, |left| left.finds(run, refuses)) {
                     Finds::Listed => {}
                     Finds::Kept => {
                         woken.push((run.seq, leaving.place(i)));
@@ -4351,20 +4348,13 @@ impl SaseEngine {
         }
         // IDX-02: the parked runs this event may advance, and those past
         // their end, judged where they are after the listed runs.
-        let mut woken = Vec::new();
         let (nfa, parts) = (&self.nfa, &self.parts);
+        let refuses = |state| parts.waits() && refuses_after(nfa, parts, state);
+        let mut woken = Vec::new();
         if let Some(index) = self.run_index.as_mut() {
-            if parts.waits() {
-                let refuses = |state| refuses_after(nfa, parts, state);
-                index.candidates(&event, refuses, left, &mut woken);
-            } else {
-                index.candidates(&event, |_| false, left, &mut woken);
-            }
+            index.candidates(&event, refuses, left, &mut woken);
         }
-        if !late.is_empty() {
-            let refuses = |state| parts.waits() && refuses_after(nfa, parts, state);
-            wake_late(&late, refuses, &mut woken);
-        }
+        wake_late(&late, refuses, &mut woken);
         let mut pass = OrPass::default();
         // Filled only by a run at an `or`; reused across the pass.
         let mut effects = OrEffects::default();
@@ -4459,7 +4449,7 @@ impl SaseEngine {
                 continue;
             }
             // Past its end, the event finds it as it finds the kept runs.
-            match left.map_or(Finds::Listed, |left| left.finds(run)) {
+            match left.map_or(Finds::Listed, |left| left.finds(run, refuses)) {
                 Finds::Listed => {}
                 Finds::Kept => {
                     woken.push((run.seq, leaving.place(i)));

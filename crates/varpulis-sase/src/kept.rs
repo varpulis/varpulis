@@ -145,17 +145,18 @@ impl<'a> Left<'a> {
     }
 
     /// How the event takes `run`. Past its end, it is not for the event when
-    /// that one is past it too, when the run waits for other values, or when
+    /// that one is past it too, when its step refuses the event for what it
+    /// carries (`refuses`, by state), when it waits for other values, or when
     /// it is over.
     #[inline]
-    pub(crate) fn finds(&self, run: &Run) -> Finds {
+    pub(crate) fn finds(&self, run: &Run, refuses: impl Fn(usize) -> bool) -> Finds {
         if !run.is_timed_out_event_time(self.own) {
             return Finds::Listed;
         }
         if run.event_time_excludes(self.event.timestamp) {
             return Finds::Not;
         }
-        let found = match self.kept.finds(run, self.event) {
+        let found = match self.kept.finds(run, self.event, refuses) {
             None => Finds::Listed,
             Some(true) => Finds::Kept,
             Some(false) => return Finds::Not,
@@ -166,10 +167,11 @@ impl<'a> Left<'a> {
         found
     }
 
-    /// Whether `run` is past its end, and not for the event.
+    /// Whether `run` is past its end, and not for the event. What its step
+    /// reads of the event alone is not asked.
     #[inline]
     pub(crate) fn misses(&self, run: &Run) -> bool {
-        self.finds(run) == Finds::Not
+        self.finds(run, |_| false) == Finds::Not
     }
 }
 
@@ -269,10 +271,15 @@ impl KeptRuns {
     }
 
     /// Whether `event`, if it did not come after the end of `run`, would find
-    /// it where it would be filed here ([`Self::wake`]). `None` when it would
-    /// go back to the list for it ([`Self::take_unfiled`]).
-    fn finds(&self, run: &Run, event: &Event) -> Option<bool> {
-        let lookup = self.lookups.as_ref()?[run.current_state].as_ref()?;
+    /// it where it would be filed here ([`Self::wake`]), and its step not
+    /// refuse it. `None` when it would go back to the list for it
+    /// ([`Self::take_unfiled`]).
+    fn finds(&self, run: &Run, event: &Event, refuses: impl Fn(usize) -> bool) -> Option<bool> {
+        let state = run.current_state;
+        let lookup = self.lookups.as_ref()?[state].as_ref()?;
+        if refuses(state) {
+            return Some(false);
+        }
         lookup.finds(run, event)
     }
 
