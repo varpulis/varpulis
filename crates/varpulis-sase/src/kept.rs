@@ -55,13 +55,15 @@ const ROOM: usize = 64;
 /// The state of the runs found by their partition and their end alone.
 const UNFILED: usize = usize::MAX;
 
+/// The turn of no run ([`turn`]).
+const NO_RUN: u128 = u128::MAX;
+
 #[derive(Debug)]
 struct Kept {
     run: Run,
     key: Option<PartitionKey>,
     /// Where it is in [`KeptRuns::order`].
     place: Place,
-    end: DateTime<Utc>,
     filed: bool,
 }
 
@@ -98,6 +100,17 @@ fn instant(at: DateTime<Utc>) -> u64 {
     nanos.cast_unsigned() ^ (1 << 63)
 }
 
+/// The turn at which a run makes room, as one number: its end
+/// ([`instant`]), then its place among the runs created.
+const fn turn(end: u64, seq: u64) -> u128 {
+    (end as u128) << 64 | seq as u128
+}
+
+/// The end of the run that has this `turn`.
+const fn end_of(turn: u128) -> u64 {
+    (turn >> 64) as u64
+}
+
 /// Of the runs past their end, those that make room at a cap: an eighth of
 /// them, the runs that are over, then those that end first. A pass over the
 /// runs would else come with each new one.
@@ -105,8 +118,7 @@ fn instant(at: DateTime<Utc>) -> u64 {
 pub(crate) struct Room {
     /// Where those that are over are, as their holder numbers them.
     over: Vec<usize>,
-    /// Where the others are, each after its turn: its end, then its place
-    /// among the runs created.
+    /// Where the others are, each after its [`turn`].
     others: Vec<(u128, usize)>,
 }
 
@@ -114,16 +126,15 @@ impl Room {
     /// Count in `run`, which is at `at`.
     pub(crate) fn offer(&mut self, run: &Run, is_over: bool, at: usize) {
         if let Some(end) = run.event_time_deadline {
-            self.count(instant(end), run.seq, is_over, at);
+            self.count(turn(instant(end), run.seq), is_over, at);
         }
     }
 
     #[inline]
-    fn count(&mut self, end: u64, seq: u64, is_over: bool, at: usize) {
+    fn count(&mut self, turn: u128, is_over: bool, at: usize) {
         if is_over {
             self.over.push(at);
         } else {
-            let turn = u128::from(end) << 64 | u128::from(seq);
             self.others.push((turn, at));
         }
     }
@@ -216,6 +227,10 @@ pub(crate) struct KeptRuns {
     /// plain step. `None` before the pattern keeps its first run.
     lookups: Option<Box<[Option<Lookup>]>>,
     slots: Vec<Option<Kept>>,
+    /// By slot, the [`turn`] of its run, or [`NO_RUN`]: what a pass over the
+    /// runs reads of each. It goes to the runs themselves for those that can
+    /// be over.
+    turns: Vec<u128>,
     free: Vec<Slot>,
     len: usize,
     /// How many of them are not filed by the values they compare with.
@@ -277,6 +292,7 @@ impl KeptRuns {
         let bucket = filed.unwrap_or_else(|| start_of_bucket(key.as_ref(), UNFILED).finish());
         let slot = self.free.pop().unwrap_or_else(|| {
             self.slots.push(None);
+            self.turns.push(NO_RUN);
             Slot::try_from(self.slots.len() - 1).expect("more than u32::MAX kept runs")
         });
         let place = Place::new(bucket, end);
@@ -287,11 +303,11 @@ impl KeptRuns {
         self.to = self.to.max(Some(end));
         self.len += 1;
         self.unfiled += usize::from(filed.is_none());
+        self.turns[slot as usize] = turn(instant(end), run.seq);
         self.slots[slot as usize] = Some(Kept {
             run,
             key,
             place,
-            end,
             filed: filed.is_some(),
         });
     }
@@ -343,6 +359,8 @@ impl KeptRuns {
             .expect("a kept run's slot is empty");
         let found = self.order.remove(&(kept.place, slot));
         debug_assert!(found, "a kept run is where it was filed");
+        let seq = self.turns[slot as usize] as u64;
+        debug_assert_eq!(seq, kept.run.seq, "a kept run has its turn");
         for member in &kept.run.or_families {
             self.families.remove(&(member.family, slot));
         }
@@ -351,6 +369,7 @@ impl KeptRuns {
         if self.len == 0 {
             self.clear();
         } else {
+            self.turns[slot as usize] = NO_RUN;
             self.free.push(slot);
         }
         kept.run
@@ -360,6 +379,8 @@ impl KeptRuns {
     pub(crate) fn clear(&mut self) {
         self.slots.clear();
         self.slots.shrink_to(ROOM);
+        self.turns.clear();
+        self.turns.shrink_to(ROOM);
         self.free.clear();
         self.free.shrink_to(ROOM);
         self.order.clear();
@@ -411,9 +432,8 @@ impl KeptRuns {
                 Equal::NoValue => self
                     .order
                     .iter()
-                    .map(|&(_, slot)| slot)
-                    .filter(|&slot| self.kept(slot).end >= at)
-                    .for_each(|slot| finds(state, slot)),
+                    .filter(|(place, _)| place.end() >= instant(at))
+                    .for_each(|&(_, slot)| finds(state, slot)),
             }
         }
         for slot in gone {
@@ -461,18 +481,20 @@ impl KeptRuns {
     /// without one there is none.
     pub(crate) fn sort_out(&mut self, before: Option<DateTime<Utc>>, over: impl Fn(&Run) -> bool) {
         if let Some(before) = before.map(instant) {
-            let mut to = None;
-            for slot in 0..self.slots.len() {
-                let Some(kept) = self.slots.get(slot).and_then(Option::as_ref) else {
+            let mut last = None;
+            for slot in 0..self.turns.len() {
+                // None is left once the last run has gone.
+                let Some(&turn) = self.turns.get(slot).filter(|turn| **turn != NO_RUN) else {
                     continue;
                 };
-                if kept.place.end() < before && over(&kept.run) {
-                    self.remove(slot as Slot);
+                let slot = slot as Slot;
+                if end_of(turn) < before && over(&self.kept(slot).run) {
+                    self.remove(slot);
                 } else {
-                    to = to.max(Some(kept.end));
+                    last = last.max(Some((turn, slot)));
                 }
             }
-            self.to = to;
+            self.to = last.and_then(|(_, slot)| self.kept(slot).run.event_time_deadline);
         }
         self.sorted_out();
     }
@@ -487,11 +509,11 @@ impl KeptRuns {
     ) -> bool {
         let before = before.map(instant);
         let mut room = Room::default();
-        for (slot, kept) in self.slots.iter().enumerate() {
-            if let Some(Kept { run, place, .. }) = kept {
-                let end = place.end();
-                let is_over = before.is_some_and(|before| end < before) && over(run);
-                room.count(end, run.seq, is_over, slot);
+        for (slot, &turn) in self.turns.iter().enumerate() {
+            if turn != NO_RUN {
+                let can_be = before.is_some_and(|before| end_of(turn) < before);
+                let is_over = can_be && over(&self.kept(slot as Slot).run);
+                room.count(turn, is_over, slot);
             }
         }
         let leave = room.leave(most);
