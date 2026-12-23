@@ -628,7 +628,9 @@ fn emits<'s>(stmt: &'s Stmt, f: &mut dyn FnMut(&'s str, &'s NamedArg)) {
             ..
         } => {
             block(then_branch);
-            elif_branches.iter().for_each(|(_, branch)| block(branch));
+            for (_, branch) in elif_branches {
+                block(branch);
+            }
             block(else_branch.as_deref().unwrap_or_default());
         }
         Stmt::For { body, .. } | Stmt::While { body, .. } => block(body),

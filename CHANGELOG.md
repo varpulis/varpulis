@@ -662,7 +662,7 @@ function, another declaration and the parameters of a connector. See
   a pattern, a function, a connector or an operator reads it, it is refused at
   its declaration (E055): write its value there, or the expression where it is
   read. One whose expression has no value, `[1, 2][5]`, is refused too (E062). A
-  `const` that nothing reads may be anything.
+  `const` that nothing reads may be computed.
 - A top-level `let`, `var` or `:=` that is computed and reads a name whose value
   comes further down is refused (E061): write what it reads above it.
 - A constant that is of another type than the one it is declared with,

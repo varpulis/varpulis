@@ -495,6 +495,21 @@ fn a_constant_without_a_value_is_refused_at_its_declaration() {
             ],
             Some(("[5]", "[1]", json!(2))),
         ),
+        // Each of its steps has a value, or it has none.
+        (
+            "const low = (9223372036854775807 + 1) / 2\n",
+            "1:1",
+            "E062",
+            &["`9223372036854775807 + 1` has no value: the result is past the 64-bit integers"],
+            Some(("9223372036854775807 + 1", "8", json!(4))),
+        ),
+        (
+            "const low = (10s - 20s) / 5s\n",
+            "1:1",
+            "E062",
+            &["`10s - 20s` has no value", "the result is not below zero"],
+            Some(("10s - 20s", "20s - 10s", json!(2.0))),
+        ),
         (
             "const low = {a: 1, b: [1, 2][5]}.a\n",
             "1:1",
@@ -528,11 +543,79 @@ fn a_constant_without_a_value_is_refused_at_its_declaration() {
             assert_eq!(declared.matches(old).count(), 1, "{declared}");
             check_gives(&format!("{}{read}", declared.replace(old, new)), low);
         }
-        // A `const` that nothing reads may be anything.
-        if declared.starts_with("const") && !declared.contains("low = low") {
+        // A `const` that nothing reads may be computed, or have no value but
+        // by an operation on numbers, refused wherever it is written.
+        let of_numbers = declared.contains("low = (");
+        if declared.starts_with("const") && !declared.contains("low = low") && !of_numbers {
             let unread = declared.replace("let ", "const ");
             let program = format!("{unread}stream S = A\n    .emit(x: v)\n");
             check_gives(&program, &json!(5.0));
+        }
+    }
+}
+
+/// A `let` whose expression has no value is refused, whether anything reads it
+/// or not: the engine gives it one when the program loads.
+#[test]
+fn a_let_without_a_value_is_refused_when_nothing_reads_it() {
+    for (value, says) in [
+        ("[1, 2][5]", "`[1, 2][5]` has no value"),
+        ("{a: 1}.b", "`{\"a\": 1}.b` has no value"),
+        ("\"abc\"[7]", "`\"abc\"[7]` has no value"),
+    ] {
+        let program = format!("let low = {value}\nstream S = A\n    .emit(x: v)\n");
+        check_refused(&program, "1:1", "E062", &[says]);
+        assert_eq!(refused(&program).matches("error[").count(), 1, "{program}");
+        check_gives(&program.replace("let", "const"), &json!(5.0));
+    }
+}
+
+/// A message quotes the first 160 characters of a value: a constant may hold
+/// thousands.
+#[test]
+fn a_message_cuts_a_long_value() {
+    let list = format!("[{}]", vec!["12345"; 2_000].join(", "));
+    let text = format!("\"{}\"", "abcde".repeat(2_000));
+    let window = |of: &str| {
+        format!("stream S = A\n    .window({of})\n    .aggregate(x: count())\n    .emit(x: x)\n")
+    };
+    let within = "stream S = A as a -> B as b\n    .within(K)\n    .emit(x: 1)\n";
+    for (code, program) in [
+        ("E018", "stream S = A\n    .emit(x: v)\n".to_string()),
+        (
+            "E060",
+            "stream S = A\n    .where(K)\n    .emit(x: v)\n".to_string(),
+        ),
+        ("E061", within.to_string()),
+        (
+            "E061",
+            "connector M = nats(url: \"nats://h\", topic: [K])\n".to_string(),
+        ),
+        (
+            "E062",
+            "stream S = A\n    .where(count_of(xs) - K > 1)\n    .emit(x: v)\n".to_string(),
+        ),
+        (
+            "E064",
+            "stream S = A\n    .where(K == null)\n    .emit(x: v)\n".to_string(),
+        ),
+        ("E013", window("5, sliding: K")),
+        ("E080", window("5, lag: K")),
+        ("E081", window("5").replace("count()", "percentile(v, K)")),
+    ] {
+        for value in [&list, &text] {
+            let ty = if code == "E018" { ": bool" } else { "" };
+            let count = "fn count_of(xs: [int]) -> int:\n    return len(xs)\n";
+            let program = format!("const K{ty} = {value}\n{count}{program}");
+            let error = refused(&program);
+            assert!(
+                error.contains(&format!("error[{code}]")),
+                "{code}\n{error:.2000}"
+            );
+            assert!(error.contains("...`"), "{code}\n{error:.2000}");
+            let quoted = error.split('`').skip(1).step_by(2);
+            let longest = quoted.map(|part| part.chars().count()).max();
+            assert!(longest <= Some(163), "{code} {longest:?}\n{error:.2000}");
         }
     }
 }
@@ -565,7 +648,7 @@ fn a_constant_that_holds_a_lambda_is_said_once() {
         check_refused(&program, place, code, &[says]);
         assert_eq!(refused(&program).matches("error[").count(), 1, "{program}");
     }
-    check_gives(&program("", "xs.map(x => x * 2)"), &json!([2, 4]));
+    check_gives(&program("", "xs.map(x => x * 2)"), &json!([2, 4, 6]));
     let function = "fn twice(x: float) -> float:\n    return x * 2\n";
     check_gives(&program(function, "twice(v)"), &json!(10.0));
 }
@@ -590,12 +673,16 @@ fn a_stream_reads_no_value_of_a_var() {
         }
         let program = format!("{declared}stream S = A\n    .emit(x: limit)\n");
         assert_eq!(results(&program, &EVENTS[..1]), [json!({})], "{program}");
-        // Over an event that is declared without it, it is refused.
-        let declared_event = "event A:\n    v: float\n";
-        let program = format!("{declared}{declared_event}stream S = A\n    .where(v > limit)\n");
-        let line = program.lines().count();
-        let hint = "hint: ";
-        check_refused(&program, &format!("{line}:5"), "E055", &["`limit`", hint]);
+        // Over the results of a stream, which hold none, it is refused.
+        let given = "stream T = A\n    .emit(v: v)\nstream S = T\n    .where(v > limit)\n";
+        let line = declared.lines().count() + 4;
+        let says = "hint: a stream reads no `var`";
+        check_refused(
+            &format!("{declared}{given}"),
+            &format!("{line}:5"),
+            "E055",
+            &[says],
+        );
     }
 }
 

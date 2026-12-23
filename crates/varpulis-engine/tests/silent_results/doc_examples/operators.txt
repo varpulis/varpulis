@@ -55,6 +55,22 @@ LowPorts { port: 1023.0 }
 NextPorts { port: 1024 }
 NextPorts { port: 2023 }
 
+example: stream Unusual = Transfer
+says: Range Operators: "2500.5 is no integer, so it is not in `1000..5000`",
+  and the comparison "keeps what is between the two ends": the first of them,
+  and not the last.
+events:
+@0s Transfer { user: "ann", amount: 2500.5 }
+@1s Transfer { user: "bob", amount: 1000 }
+@2s Transfer { user: "cat", amount: 999.99 }
+@3s Transfer { user: "dan", amount: 5000.0 }
+@4s Transfer { user: "eve", amount: 4999.5 }
+expect:
+Unusual { user: "ann", amount: 2500.5 }
+Unusual { user: "bob", amount: 1000.0 }
+Unusual { user: "eve", amount: 4999.5 }
+losses: none
+
 example: stream BruteForce = AuthEvent where status == "failed" as first
 says: The Kleene event cap: `_kleene_truncated` "is absent when nothing was
   dropped, so you can emit it directly". sase-patterns.md: "`.longest()` brings

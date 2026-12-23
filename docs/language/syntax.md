@@ -183,7 +183,7 @@ a stream, a pattern, a function or an operator reads it, it is refused at its
 declaration (E055), and so is one that reads itself, or a `var`. Write its
 value there, `let limit = 5`, or the expression where the name is read. One
 whose expression has no value, `[1, 2][5]`, is refused as well (E062). A
-`const` that nothing reads may be anything.
+`const` that nothing reads may be computed.
 
 The engine gives each top-level `let`, `var` and `:=` its value when the program
 loads, in the order they are written. One that reads a name without a value

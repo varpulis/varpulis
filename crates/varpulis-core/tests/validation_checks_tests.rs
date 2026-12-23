@@ -3,6 +3,7 @@
 //! Each test constructs a VPL program string, parses it, and runs validation
 //! to verify that the correct diagnostic codes are emitted.
 
+use varpulis_core::validate::support::check_sync_engine_support;
 use varpulis_core::validate::{diagnostic_position, validate, Severity};
 use varpulis_parser::parse;
 
@@ -4813,5 +4814,21 @@ fn e052_a_pattern_made_of_constants_is_judged() {
         assert!(told[0].starts_with("3:5 E052"), "{told:?}");
         let fine = vpl.replace("(b", "[b]").replace("(a", "a");
         assert_eq!(self::told(&fine), Vec::<String>::new(), "{fine}");
+    }
+}
+
+/// What the engine does not run is said with its value cut, as the rest is.
+#[test]
+fn e102_a_message_on_a_timer_cuts_a_long_value() {
+    let list = vec!["12345"; 500].join(", ");
+    for timer in ["timer(K)", "timer(1m, initial_delay: K)"] {
+        let vpl = format!("const K = [{list}]\nstream S = {timer}\n    .emit(x: 1)\n");
+        let said = check_sync_engine_support(&parse(&vpl).unwrap()).diagnostics;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].code, Some("E102"));
+        let message = &said[0].message;
+        assert!(message.contains("...`"), "{message}");
+        let longest = message.split('`').map(|part| part.chars().count()).max();
+        assert!(longest <= Some(163), "{message}");
     }
 }

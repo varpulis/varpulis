@@ -331,11 +331,16 @@ fn validate_inner(
     outputs::check_program(&mut v, program);
     patterns::check_program(&mut v, program);
 
-    for d in &mut v.diagnostics {
+    cut_what_is_quoted(&mut v.diagnostics);
+    (v.diagnostics, v.symbols)
+}
+
+/// Cuts what each message and each hint quotes: a value may be long.
+fn cut_what_is_quoted(diagnostics: &mut [Diagnostic]) {
+    for d in diagnostics {
         kinds::cut_what_is_quoted(&mut d.message);
         d.hint.iter_mut().for_each(kinds::cut_what_is_quoted);
     }
-    (v.diagnostics, v.symbols)
 }
 
 #[cfg(test)]

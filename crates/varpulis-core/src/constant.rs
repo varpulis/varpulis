@@ -449,8 +449,9 @@ fn position(index: &Value, len: usize) -> Option<usize> {
     usize::try_from(from_start).ok().filter(|at| *at < len)
 }
 
-/// What `e`, the path to an entry of a literal, reads there as it is written,
-/// without a copy of the rest: `{high: 5000}.high`, `[80, 443][0]`, `"abc"[0]`.
+/// The entry of a literal that the path `e` reads, as it is written there.
+///
+/// `{high: 5000}.high`, `[80, 443][0]`, `"abc"[0]`: without a copy of the rest.
 /// `None` where the literal holds nothing there, and for any other expression.
 pub fn entry(e: &Expr) -> Option<Cow<'_, Expr>> {
     let (of, key) = match e {

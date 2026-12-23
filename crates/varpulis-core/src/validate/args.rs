@@ -124,9 +124,11 @@ fn no_duration(part: &Expr) -> NotADuration {
     }
 }
 
-/// The number or the duration that `expr` evaluates to when the program loads,
-/// as the value of a constant is worked out: `10s` for `2 * 5s`, `0.95` for
-/// `95 / 100.0`, and 0 for `95 / 100`, since two integers divide as integers.
+/// The number or the duration that `expr` evaluates to when the program loads.
+///
+/// It is worked out as the value of a constant is: `10s` for `2 * 5s`, `0.95`
+/// for `95 / 100.0`, and 0 for `95 / 100`, since two integers divide as
+/// integers.
 ///
 /// `None` for what is neither, and for a duration past what the engine holds:
 /// the argument is then refused, with why.
