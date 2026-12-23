@@ -157,12 +157,15 @@ pub struct Engine {
     /// idle grace since [`Self::first_read`]: it releases the absences that
     /// type would hold back. None while it holds them.
     pub(super) unread_clock: Option<DateTime<Utc>>,
-    /// The streams holding a time window or an absence, upstream first, with
-    /// the types feeding them (`dispatch::WindowCloser`); `None` once the
-    /// streams have changed, after a restore, and once a type that streams
-    /// make gets a clock (`made_unclocked`). An input type is in it before
-    /// it has a clock, and holds nothing back until then.
+    /// The streams holding a time window or an absence that a pass closes,
+    /// upstream first, with the types feeding them
+    /// (`dispatch::WindowCloser`); `None` once the streams have changed,
+    /// after a restore, and once a type that streams make gets a clock
+    /// (`made_unclocked`). An input type is in it before it has a clock, and
+    /// holds nothing back until then.
     pub(super) window_close_order: Option<Arc<[dispatch::WindowCloser]>>,
+    /// The same of the streams that take turns, which no pass closes.
+    pub(super) turns_close_order: Option<Arc<[dispatch::WindowCloser]>>,
     /// The list a clock's close runs a stream's closed time windows from, a
     /// few at a time (`dispatch::CLOSES_AT_ONCE`), kept from one close to
     /// the next so that a close takes no allocation for it; empty between
@@ -204,11 +207,12 @@ pub struct Engine {
     /// The clock of the last input event's type before that event moved it:
     /// the first time there is when it had none.
     pub(super) clock_was: DateTime<Utc>,
-    /// The clocks the pass in progress follows, as they stood before
-    /// (`dispatch::StepTimes`). Empty between two passes.
+    /// The clocks that the pass or the turns in progress follow, as they
+    /// stood before (`dispatch::StepTimes`). Empty between two of them.
     pub(super) moved: dispatch::Moved,
-    /// The streams in turns, with what waits to be read (`dispatch::Turns`),
-    /// when one of them can have something to wait for: set at load.
+    /// The streams that take turns while events come, with what waits to be
+    /// read (`dispatch::Turns`), when a stream of the program can have
+    /// something to wait for: set at load.
     pub(super) turns: Option<Box<dispatch::Turns>>,
     /// How many items at most wait for a stream ([`Self::set_max_waiting`]).
     pub(super) max_waiting: usize,
@@ -280,6 +284,7 @@ impl Engine {
             first_read: None,
             unread_clock: None,
             window_close_order: None,
+            turns_close_order: None,
             batch_gate_shape: None,
             closes: Vec::new(),
             pass_times: Vec::new(),
@@ -1199,8 +1204,11 @@ impl Engine {
     /// event as it comes, until the type it waited for sends again. What it
     /// reads so counts in [`LossCounters::events_read_early`]. With 0, no
     /// event ever waits.
-    pub const fn set_max_waiting(&mut self, max: usize) {
+    pub fn set_max_waiting(&mut self, max: usize) {
         self.max_waiting = max;
+        if let Some(turns) = &mut self.turns {
+            turns.anew = true;
+        }
     }
 
     /// The cap on concurrent runs of the program's patterns: on each
@@ -1689,7 +1697,7 @@ impl Engine {
         if let Some(turns) = &mut self.turns {
             turns.restore(cp.waiting.as_ref(), &self.streams, self.event_budget);
             // For the figures, before the next event works it out.
-            self.window_close_order();
+            self.turns_close_order();
         }
 
         info!(

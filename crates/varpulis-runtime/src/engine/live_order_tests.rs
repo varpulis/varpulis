@@ -41,15 +41,17 @@ impl Random {
     }
 }
 
-/// The stream `s{nth}`, which gives a key `k` and a value `v` made of those
-/// of what it reads and of their order.
-fn stream(random: &mut Random, nth: u64) -> String {
+/// The stream `nth` of a program whose streams are named from `s{first}` on,
+/// which gives a key `k` and a value `v` made of those of what it reads and of
+/// their order.
+fn stream(random: &mut Random, first: u64, nth: u64) -> String {
     // A stream before it as often as an input.
     let read = |random: &mut Random| match random.below(2 * nth.max(1)) {
-        before if before < nth => format!("s{before}"),
+        before if before < nth => format!("s{}", first + before),
         _ => random.of(&["A", "B", "C"]).to_string(),
     };
     let (one, two, three) = (read(random), read(random), read(random));
+    let nth = first + nth;
     let key = random.sometimes(3, "    .partition_by(k)\n");
     let same = |step: &str, random: &mut Random| match random.below(2) {
         0 => format!(" where k == {step}.k"),
@@ -101,10 +103,12 @@ fn stream(random: &mut Random, nth: u64) -> String {
     }
 }
 
-/// A program of the seed.
-fn program(random: &mut Random) -> String {
+/// A program of the seed, its streams named from `s{first}` on.
+fn program(random: &mut Random, first: u64) -> String {
     let streams = 2 + random.below(5);
-    (0..streams).map(|nth| stream(random, nth) + "\n").collect()
+    (0..streams)
+        .map(|nth| stream(random, first, nth) + "\n")
+        .collect()
 }
 
 /// Events in time order, many at one instant.
@@ -145,8 +149,13 @@ fn given(engine: &mut Engine) -> Vec<String> {
 /// What `vpl` gives for `events`, `batch` at a time, and at the end of the
 /// input; from a snapshot of it from the event `cut` on.
 fn live(vpl: &str, events: &[Event], batch: usize, cut: Option<usize>) -> Vec<String> {
+    calls(vpl, events, batch, cut).concat()
+}
+
+/// What each call of [`live`] gives, the end of the input last.
+fn calls(vpl: &str, events: &[Event], batch: usize, cut: Option<usize>) -> Vec<Vec<String>> {
     let mut engine = loaded(vpl).unwrap();
-    let mut lines = Vec::new();
+    let mut calls = Vec::new();
     for (nth, events) in events.chunks(batch).enumerate() {
         if cut == Some(nth) {
             let bytes = serde_json::to_vec(&engine.create_checkpoint()).unwrap();
@@ -155,11 +164,11 @@ fn live(vpl: &str, events: &[Event], batch: usize, cut: Option<usize>) -> Vec<St
             engine.restore_checkpoint(&checkpoint).unwrap();
         }
         engine.process_batch_sync(events.to_vec()).unwrap();
-        lines.extend(given(&mut engine));
+        calls.push(given(&mut engine));
     }
     engine.flush_end_of_input_sync().unwrap();
-    lines.extend(given(&mut engine));
-    lines
+    calls.push(given(&mut engine));
+    calls
 }
 
 /// What `vpl` gives for `events` when each stream has all it reads before it
@@ -216,7 +225,7 @@ fn live_gives_what_the_end_of_the_input_gives() {
     let (mut ran, mut in_turns, mut some) = (0, 0, 0);
     for seed in first..first + seeds {
         let mut random = Random(seed);
-        let vpl = program(&mut random);
+        let vpl = program(&mut random, 0);
         let events = events(&mut random);
         let Some(engine) = loaded(&vpl) else {
             continue;
@@ -266,7 +275,7 @@ fn what_a_stream_reads_before_its_time_is_counted() {
     let (mut early, mut changed) = (0, 0);
     for seed in 0..200 {
         let mut random = Random(seed);
-        let vpl = program(&mut random);
+        let vpl = program(&mut random, 0);
         let events = events(&mut random);
         let Some(mut engine) = loaded(&vpl) else {
             continue;
@@ -291,4 +300,74 @@ fn what_a_stream_reads_before_its_time_is_counted() {
     }
     println!("{early} programs read early, {changed} give something else");
     assert!(early > 30 && changed > 10);
+}
+
+/// Programs side by side in one: each gives at each call what it gives alone,
+/// in the same order, whether its streams take turns or not. And the call
+/// gives it all in the order of the clock, as when every stream takes turns.
+#[test]
+fn programs_side_by_side_give_what_each_gives_alone() {
+    let (mut ran, mut both, mut merged) = (0, 0, 0);
+    for seed in 0..250 {
+        let mut random = Random(seed + 1_000_000);
+        let programs = 2 + random.below(3);
+        let programs: Vec<_> = (0..programs)
+            .map(|nth| (nth, program(&mut random, 10 * nth)))
+            .filter(|(_, vpl)| loaded(vpl).is_some())
+            .collect();
+        let whole: String = programs.iter().map(|(_, vpl)| vpl.as_str()).collect();
+        let Some(engine) = loaded(&whole).filter(|_| programs.len() > 1) else {
+            continue;
+        };
+        let mut events = events(&mut random);
+        if random.below(2) == 0 {
+            events = late(&mut random, &events);
+        }
+        let case = Case {
+            seed,
+            vpl: whole,
+            events,
+        };
+        let (whole, events) = (&case.vpl, &case.events);
+        let batch = 1 + random.below(3) as usize;
+        let cut = random.below(events.len() as u64) as usize;
+        for (batch, cut) in [(1, None), (batch, None), (1, Some(cut))] {
+            let given = calls(whole, events, batch, cut);
+            for (nth, vpl) in &programs {
+                let alone = calls(vpl, events, batch, None);
+                let its = |line: &&String| {
+                    let (stream, _) = line[1..].split_once('@').unwrap();
+                    stream.parse::<u64>().unwrap() / 10 == *nth
+                };
+                for (call, (given, alone)) in given.iter().zip(&alone).enumerate() {
+                    let given: Vec<_> = given.iter().filter(its).collect();
+                    let alone: Vec<_> = alone.iter().collect();
+                    assert_eq!(given, alone, "s{nth}0 on, call {call}, {batch} at a time");
+                }
+            }
+        }
+        ran += 1;
+        let streams = engine.streams.values();
+        let in_turns = streams.filter(|stream| stream.in_turns).count();
+        if (1..engine.streams.len()).contains(&in_turns) {
+            both += 1;
+            merged += u32::from(all_in_turns(whole, events) == calls(whole, events, 1, None));
+        }
+    }
+    println!("{ran} ran, {both} with streams of both kinds, {merged} in the order of turns");
+    assert!(ran > 150 && both > 40 && merged > both * 9 / 10);
+}
+
+/// [`calls`] of `vpl` one event at a time, each of its streams in turns.
+fn all_in_turns(vpl: &str, events: &[Event]) -> Vec<Vec<String>> {
+    let mut engine = loaded(vpl).unwrap();
+    engine.put_all_in_turns();
+    let mut calls = Vec::new();
+    for event in events {
+        engine.process_batch_sync(vec![event.clone()]).unwrap();
+        calls.push(given(&mut engine));
+    }
+    engine.flush_end_of_input_sync().unwrap();
+    calls.push(given(&mut engine));
+    calls
 }

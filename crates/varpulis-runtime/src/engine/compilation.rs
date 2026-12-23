@@ -423,6 +423,7 @@ impl Engine {
         let mut stream = StreamDefinition {
             name: name.to_string(),
             declared: self.streams.len(),
+            in_turns: false,
             name_arc,
             carries: results.types(name).into_iter().map(Arc::from).collect(),
             keeps_types: results.made() || runtime_ops.iter().any(emits),

@@ -311,7 +311,10 @@ waited since 9:01:04: the alert comes at 9:01:30, dated 9:01:04.
 - A sequence, an absence, a join and a window wait, since the order can change
   what they give. A stream that only filters or emits reads each event as it
   comes, and the streams below it wait in their turn. Where nothing can come out
-  of order, as in a count over a count, nothing waits.
+  of order, as in a count over a count, nothing waits. Nor does an event wait
+  for what no stream above can give: a rule gives the same results at the same
+  calls whatever other rules stand beside it, those that read the same input
+  events included.
 - This puts in order what has come in, and does not wait for what has not. The
   input events keep the order they come in: one that comes behind the others is
   read as it comes. So are the events of a session window without an

@@ -534,6 +534,10 @@ pub struct StreamDefinition {
     /// declared: what decides between two streams at one instant when
     /// neither reads what the other gives (`Engine::upstream_first`).
     pub declared: usize,
+    /// It takes turns while events come (`dispatch::Turns`): it has something
+    /// to wait for, or is joined to a stream that has. A pass and an input
+    /// event leave it out. Set at the end of the load.
+    pub in_turns: bool,
     /// Cached `Arc<str>` of the stream name — avoids repeated `String→Arc<str>` conversions
     /// in the hot path (output event renaming, emit/sequence event construction).
     pub name_arc: Arc<str>,

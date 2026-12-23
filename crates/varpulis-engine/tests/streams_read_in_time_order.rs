@@ -877,3 +877,158 @@ stream Page = Unanswered
         ["LateAck@30 id=1"]
     );
 }
+
+/// Rules in which nothing waits, over the types `TAKEOVER` reads and another.
+const OTHERS: &str = "
+stream Seen = Access
+    .where(n > 1)
+    .emit(ip: ip, n: n)
+
+stream Rate = Access
+    .partition_by(ip)
+    .window(1m)
+    .aggregate(ip: last(ip), n: count())
+    .emit(ip: ip, n: n)
+
+stream Rates = Rate
+    .window(3m)
+    .aggregate(n: sum(n))
+    .emit(n: n)
+
+stream Visit = Access
+    .partition_by(ip)
+    .window(session: 30s)
+    .aggregate(ip: last(ip), n: count())
+    .emit(ip: ip, n: n)
+
+pattern Unanswered = Failed as f -> NOT Login where ip == f.ip within 40s
+
+stream Locked = Unanswered.emit(ip: f.ip)
+
+stream Entry = Failed as f
+    -> Login where ip == f.ip as l
+    .within(1m)
+    .emit(ip: f.ip)
+";
+
+/// `events` in calls of `batch`, from a snapshot taken before the call `cut`,
+/// and, with `ticks`, a tick after each call a minute and some seconds later
+/// than the calls so far, each type held quiet past a minute: what the
+/// streams of `OTHERS` give at each call.
+fn others_give(text: &str, batch: usize, cut: usize, ticks: bool) -> Vec<Vec<String>> {
+    let events = read(
+        "
+        1 Failed ip=x
+        1 Access ip=x n=1
+        20 Failed ip=x
+        20 Access ip=y n=2
+        45 Access ip=x n=3
+        50 Failed ip=x
+        64 Login ip=x
+        70 Access ip=y n=1
+        58 Access ip=x n=2
+        90 Failed ip=y
+        90 Login ip=y
+        131 Access ip=x n=4
+        135 Failed ip=x
+        200 Failed ip=y
+        240 Access ip=y n=2
+        241 Login ip=z
+        600 Access ip=z n=5
+        601 Failed ip=z",
+    );
+    let compile = || {
+        let mut program = Program::compile(text).unwrap();
+        program.set_idle_grace(ticks.then_some(std::time::Duration::from_mins(1)));
+        program
+    };
+    let fed_at = Instant::now();
+    let mut program = compile();
+    let mut calls = Vec::new();
+    for (nth, events) in events.chunks(batch).enumerate() {
+        if nth == cut {
+            let snapshot = program.snapshot().unwrap();
+            program = compile();
+            program.restore(&snapshot).unwrap();
+        }
+        calls.push(program.feed_batch(events.to_vec()).unwrap());
+        if ticks {
+            let quiet = std::time::Duration::from_millis(65_500 + 500 * nth as u64);
+            calls.push(program.tick_at(fed_at + quiet).unwrap());
+        }
+    }
+    calls.push(program.end_of_input().unwrap());
+    let others = |emit: &&Emit| !["Burst", "Takeover"].contains(&&*emit.stream);
+    let calls = calls.iter().map(|call| call.iter().filter(others));
+    calls.map(|call| call.map(shown).collect()).collect()
+}
+
+/// A rule in which events wait changes nothing of those beside it, though
+/// they read the same types: they give the same results at the same calls, in
+/// the same order, whatever the batches and wherever a snapshot cuts them,
+/// with the ticks of an idle grace too.
+#[test]
+fn a_rule_that_waits_changes_nothing_of_the_others() {
+    let beside = format!("{TAKEOVER}{OTHERS}");
+    for ticks in [false, true] {
+        for batch in 1..=18 {
+            let alone = others_give(OTHERS, batch, usize::MAX, ticks);
+            let given = others_give(&beside, batch, usize::MAX, ticks);
+            assert_eq!(given, alone, "{batch} at a time, ticks: {ticks}");
+            assert!(alone.concat().len() > 8, "{alone:?}");
+        }
+        for cut in 0..18 {
+            let alone = others_give(OTHERS, 1, cut, ticks);
+            let given = others_give(&beside, 1, cut, ticks);
+            assert_eq!(given, alone, "restored before event {cut}, ticks: {ticks}");
+        }
+    }
+}
+
+/// One call gives in the order of the clock what the streams that wait and
+/// the others give: one close after another, those of one instant as the
+/// program declares the streams, and what an event gives level by level.
+#[test]
+fn a_call_gives_in_one_order_what_all_the_streams_give() {
+    let text = "
+stream Early = Failed
+    .window(1m)
+    .aggregate(n: count())
+    .emit(n: n)
+"
+    .to_string()
+        + TAKEOVER
+        + "
+stream Late = Failed
+    .window(1m)
+    .aggregate(n: count())
+    .emit(n: n)
+
+stream Half = Failed
+    .window(30s)
+    .aggregate(n: count())
+    .emit(n: n)
+
+stream Raw = Login.emit(ip: ip)
+
+stream Again = Raw.emit(ip: ip)
+";
+    let mut program = Program::compile(&text).unwrap();
+    assert!(fed(&mut program, BURST)
+        .iter()
+        .all(|line| line.starts_with("Half@")));
+    assert_eq!(
+        fed(&mut program, "61 Login ip=x"),
+        ["Raw@61 ip=x", "Again@61 ip=x"]
+    );
+    assert_eq!(
+        fed(&mut program, "200 Failed ip=y"),
+        [
+            "Early@61- n=3",
+            "Burst@61- ip=x n=3",
+            "Late@61- n=3",
+            "Takeover@61 ip=x n=3",
+            "Half@80- n=1"
+        ]
+    );
+}

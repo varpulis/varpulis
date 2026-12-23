@@ -14,9 +14,11 @@ beside them, reads them all in time order as they come, and not only at the end
 of the input. An event waits while something dated before it can still be given
 ([What a stream reads first](docs/reference/windows-aggregations.md#what-a-stream-reads-first)):
 over a count of failed logins a minute, `Burst as b -> Success as s` finds the
-success that follows a burst, whichever of the two comes out first. A program
+success that follows a burst, whichever of the two comes out first. A rule
 where nothing can come out of order, such as a filter, a sequence of input
-events or a count over a count, gives the same results at the same calls.
+events or a count over a count, gives the same results at the same calls, and
+so it does beside a rule where events wait: only streams joined by what one
+gives and the other reads wait for one another.
 
 - An alert that depends on what waits comes once the clock has passed what is
   due before it. A live host sets an idle grace (`Program::set_idle_grace`)

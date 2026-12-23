@@ -171,9 +171,10 @@ yet to read, because something due before it can still come
 ([What a stream reads first](../reference/windows-aggregations.md#what-a-stream-reads-first)),
 waits with what its input event has left, and is read under that in a later
 call, or after a restore: a snapshot keeps which events came of one input event,
-and what it has left. So one input event takes one budget at most, however many
-streams read it and whenever they do, and where the input is cut into calls
-changes nothing.
+and what it has left. An event that comes is read first by the streams that wait
+for nothing, then by those that take turns to read in time order, under the same
+budget. So one input event takes one budget at most, however many streams read
+it and whenever they do, and where the input is cut into calls changes nothing.
 
 **The events a window gives bring their own steps.** They came one at a time,
 and what reads them once the window gives them was counted when none of them
