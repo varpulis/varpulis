@@ -176,6 +176,11 @@ It is so in:
 - a `let`, a `const` or a `var` with its type, `var total: float = 0`, and each
   `:=` that gives it another value.
 
+The match of a sequence or of a join, and the result of an `.aggregate()`, have
+the name of their stream for the operators after it too: with
+`event Spread: width: float`, a `.having(width / 2 > 1)` in the stream `Spread`
+reads a float.
+
 A stream that only filters gives the events it reads as they come, and so does a
 chain of such streams. A `float` that the `event` of its name declares is
 refused there (E024), unless those events hold it already: their own `event`
@@ -332,9 +337,12 @@ stream HighValue = Order as o
 At runtime, nested structures are represented as maps. JSON payloads with nested
 objects are automatically converted to the correct structure.
 
-On a stream with no `->`, the alias names the event the stream reads:
-`o.total` is the event's `total`. It used to read nothing, so the `.where()`
-above never passed, and an `.emit()` left out every field read through `o`.
+On a stream with no `->`, the alias names the event the stream reads, in its
+operators and in the functions they call: `o.total` is the event's `total`.
+
+An event may carry an object that has the name of its type, as an event
+`process` with `"process": {"name": "curl"}`. `process.name` is the event's
+field `name` or, when it has none, the entry `name` of that object.
 
 ### Method Calls
 

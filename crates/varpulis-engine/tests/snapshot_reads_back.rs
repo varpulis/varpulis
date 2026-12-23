@@ -342,9 +342,9 @@ stream W = D
     });
 }
 
-/// The deepest document a snapshot makes: a value of 64 maps held in the
-/// event that opened a partitioned run, 203 levels of JSON. It comes back,
-/// and the run goes on.
+/// The deepest document a snapshot makes: a value of 64 maps held in an
+/// event of the match that opened a partitioned run, 205 levels of JSON. It
+/// comes back, and the run goes on.
 #[test]
 fn the_deepest_snapshot_comes_back() {
     on_small_stack(|| {
@@ -360,7 +360,15 @@ pattern Twice =
     partition by k
 
 stream Pairs = Twice
-    .emit(k: a.k, first: a.seq, second: b.seq)
+
+pattern Again =
+    Pairs as one
+    -> Pairs where b_seq > one.b_seq as two
+    within 1h
+    partition by k
+
+stream Threes = Again
+    .emit(k: k, first: one.a_seq, last: two.b_seq)
 ";
         let d = |second: u32, seq: i64| {
             Event::new_at(
@@ -371,10 +379,11 @@ stream Pairs = Twice
             .with_field("deep", nested_map(64))
             .with_field("seq", seq)
         };
-        let events = [d(1, 1), d(2, 2)];
-        let (expected, got, snapshot) = across_a_snapshot(SOURCE, &events, 1);
+        let events = [d(1, 1), d(2, 2), d(3, 3)];
+        let (expected, got, snapshot) = across_a_snapshot(SOURCE, &events, 2);
+        assert_eq!(expected.iter().map(Vec::len).sum::<usize>(), 1);
         assert_eq!(got, expected);
-        assert_eq!(json_depth(json_of(&snapshot).as_bytes()), 203);
+        assert_eq!(json_depth(json_of(&snapshot).as_bytes()), 205);
     });
 }
 
@@ -494,7 +503,7 @@ fn a_document_nested_ten_thousand_levels_deep_is_refused() {
         let err = program.restore(document.as_bytes()).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "snapshot: Serialization error: a document nested deeper than 203 levels"
+            "snapshot: Serialization error: a document nested deeper than 205 levels"
         );
         let events = [d(1, 1), d(2, 2), d(3, 3)];
         assert_eq!(outputs(&mut program, &events), outputs(&mut fresh, &events));
@@ -626,9 +635,8 @@ fn matches_come_back(source: &str, events: &[Event]) {
 }
 
 /// A pattern's matches of events that hold a value 64 levels deep, passed
-/// on whole to a window. The map each match builds of an event leaves out a
-/// field nested past 63 levels, so the window holds nothing nested past 64:
-/// the snapshot is written, and the program comes back from it.
+/// on whole to a window, which reads the value of an event they took: the
+/// snapshot is written, and the program comes back from it.
 #[test]
 fn matches_of_events_64_levels_deep_come_back_from_a_window() {
     on_small_stack(|| {
@@ -644,8 +652,8 @@ pattern Twice =
 
 stream W = Twice
     .window(3)
-    .aggregate(n: count())
-    .emit(n: n)
+    .aggregate(n: count(), deep: last(first(b).deep))
+    .emit(n: n, deep: deep)
 ";
         let events: Vec<Event> = (1..=6)
             .map(|i| d(i, i64::from(i)).with_field("deep", nested_list(64)))
@@ -689,8 +697,8 @@ stream W = Twice
 }
 
 /// Patterns over the matches of patterns over a value the program built 64
-/// levels deep: each match holds the maps of the matches it took, and none
-/// nests past 64 levels.
+/// levels deep: each match holds the matches it took, whose events nest the
+/// document no deeper however long the chain is.
 #[test]
 fn a_chain_of_patterns_over_a_value_the_program_built_comes_back() {
     on_small_stack(|| {

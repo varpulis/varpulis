@@ -1,7 +1,9 @@
 //! Run advancement logic (hot path)
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use varpulis_core::event::every_event_has;
 use varpulis_core::Value;
 
 use super::and_op::{AndConfig, AndOption, AndState, NegationInfo};
@@ -35,13 +37,13 @@ fn prev_event_has_referenced_fields(
                 && prev_event_has_referenced_fields(r, prev, alias)
         }
         Predicate::Not(inner) => prev_event_has_referenced_fields(inner, prev, alias),
-        // Every field the expression reads from the alias; `timestamp` is
-        // always there (the event's time when it has no such field).
+        // Every field the expression reads from the alias; every event has
+        // a time and a type.
         Predicate::Expr(expr) => {
             let mut present = true;
             expr.alias_reads(alias, &mut |field| {
                 if let Some(field) = field {
-                    present &= field == "timestamp" || prev.get(field).is_some();
+                    present &= every_event_has(field) || prev.get(field).is_some();
                 }
             });
             present
@@ -73,37 +75,14 @@ pub(crate) fn takes_on_first_entry(
 }
 
 /// The value `event` holds at `path`, as the evaluator reads the path
-/// written on the event's side of a condition: a field (`sensor_id`), or
-/// a path (`meta.site`), whose first two names are read as one field of a
-/// match first ([`varpulis_core::Event::field_of`]), then as a field of an
-/// event of the type the first names, then inside the first field; the rest
-/// inside each value read. `None` for no value, and for `null`.
+/// written on the event's side of a condition ([`varpulis_core::Event::path`]).
+/// `None` for no value, and for `null`.
 pub(crate) fn read_in_event<'a>(
     event: &'a varpulis_core::Event,
     path: &[String],
-) -> Option<&'a Value> {
-    let value = match path {
-        [] => None,
-        [field] => event.get(field),
-        [root, member, inside @ ..] => {
-            let first = if member == "LEN" {
-                event.get(&format!("_count_{root}"))
-            } else {
-                None
-            };
-            first
-                .or_else(|| event.field_of(root, member))
-                .or_else(|| {
-                    if **root == *event.event_type {
-                        event.get(member)
-                    } else {
-                        inside_of(event.get(root), std::slice::from_ref(member))
-                    }
-                })
-                .and_then(|value| inside_of(Some(value), inside))
-        }
-    };
-    value.filter(|v| !matches!(v, Value::Null))
+) -> Option<Cow<'a, Value>> {
+    let value = event.path(path.iter().map(String::as_str))?;
+    (*value != Value::Null).then_some(value)
 }
 
 /// The value `held`, an event a run holds under an alias, holds at `path`,
@@ -155,7 +134,7 @@ pub(crate) fn of_the_group(trend: &State, run: &Run, event: &varpulis_core::Even
     };
     group.keys.iter().all(|key| {
         let held = holder(trend, run, key).and_then(|h| read_in_held(h, &key.path));
-        same_value(read_in_event(event, &key.path), held)
+        same_value(read_in_event(event, &key.path).as_deref(), held)
     })
 }
 

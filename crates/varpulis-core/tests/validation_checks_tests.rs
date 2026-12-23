@@ -3024,6 +3024,7 @@ fn a_stream_that_gives_matches_as_they_are_carries_their_names() {
                    stream Seq = Card as c -> Raw as m\n    .within(1m)\n\
                    stream Named = P\n\
                    stream All = merge(Kept, Seq, Visit)\n    .window(5m)\n\
+                   stream Sent = Raw.where(amount > 9).emit()\n\
                    stream Given = Raw.emit(id: id)\n\
                    stream Counted = Raw.window(1m).aggregate(n: count())\n\
                    stream Twice = join(All, Named)\n    .on(All.id == Named.l_id)\n    \
@@ -3033,6 +3034,7 @@ fn a_stream_that_gives_matches_as_they_are_carries_their_names() {
     for (stream, names) in [
         ("Raw", &["Big", "Order", "Payment"][..]),
         ("Kept", &["Big", "Order", "Payment"]),
+        ("Sent", &["Big", "Order", "Payment"]),
         ("Seq", &["c", "m"]),
         ("Named", &["b", "l"]),
         ("All", &["Big", "Order", "Payment", "c", "m"]),

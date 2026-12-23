@@ -61,6 +61,26 @@ events:
 expect:
 ManyTransfers { user: "ann", transfers: 3 }
 
+example: stream Bursts = login as l
+says: Kleene Aggregate Functions: "A match keeps its events wherever it goes
+  as it is, so these functions read the same in the body of a function the
+  stream calls, in the argument of an aggregate and in a stream that reads
+  the matches of this one". A session of 3 transfers, 60 in all, then one of
+  2, 90 in all.
+events:
+@0s login { user_id: "ann" }
+@1s transfer { amount: 10 }
+@2s transfer { amount: 20 }
+@3s transfer { amount: 30 }
+@4s logout { }
+@20m login { user_id: "bob" }
+@1201s transfer { amount: 40 }
+@1202s transfer { amount: 50 }
+@1203s logout { }
+expect:
+Hourly { largest: 90.0, transfers: 5.0 }
+losses: none
+
 example: stream EncodedPowershell = SysmonProcessCreate
 says: Regular expressions: "`regex_match(s, pattern)` searches `s` for
   `pattern` and is true on the first match"; "`(?i)` ignores case"; the

@@ -985,50 +985,55 @@ fn a_function_reads_of_a_match_what_its_caller_reads() {
 }
 
 /// The key of a trend is read as a path is anywhere: `meta.site` is the
-/// `site` of the object `meta`, and no field `meta_site`.
+/// `site` of the object `meta`, and no field `meta_site`; `meta.timestamp` is
+/// another field of it, and no time.
 #[test]
 fn the_key_of_a_trend_reads_no_field_named_after_its_path() {
-    let vpl = "
+    for key in ["site", "timestamp"] {
+        let vpl = format!(
+            "
 stream Rising = Reading as first
-    -> all Reading where meta.site == first.meta.site and v > rising.v as rising
+    -> all Reading where meta.{key} == first.meta.{key} and v > rising.v as rising
     .within(10m)
     .longest()
-    .emit(site: first.meta.site, start: first.v, peak: last(rising).v, n: count(rising))
-";
-    let lines: Vec<String> = [
-        (1, "x", 10),
-        (2, "y", 50),
-        (3, "x", 11),
-        (4, "y", 40),
-        (5, "x", 12),
-        (6, "y", 60),
-        (7, "x", 5),
-        (8, "y", 55),
-    ]
-    .iter()
-    .map(|(s, site, v)| {
-        format!(
-            "{{\"event_type\": \"Reading\", \"timestamp\": {}, \"meta\": {{\"site\": \"{site}\"}}, \
-             \"v\": {v}LOOK}}",
-            s * 1000
-        )
-    })
-    .collect();
-    let looks = [
-        String::new(),
-        ", \"meta_site\": \"one for all\"".to_string(),
-        ", \"meta_site\": null".to_string(),
-    ];
-    let given = whatever_it_carries(vpl, &lines.join("\n"), &looks).0;
-    assert_eq!(given.len(), 2, "{given:?}");
-    for of in [
-        "n=2 peak=12 site=\"x\" start=10",
-        "n=1 peak=60 site=\"y\" start=40",
-    ] {
-        assert!(
-            given.iter().any(|line| line.ends_with(of)),
-            "{of}: {given:?}"
+    .emit(site: first.meta.{key}, start: first.v, peak: last(rising).v, n: count(rising))
+"
         );
+        let lines: Vec<String> = [
+            (1, "x", 10),
+            (2, "y", 50),
+            (3, "x", 11),
+            (4, "y", 40),
+            (5, "x", 12),
+            (6, "y", 60),
+            (7, "x", 5),
+            (8, "y", 55),
+        ]
+        .iter()
+        .map(|(s, site, v)| {
+            format!(
+                "{{\"event_type\": \"Reading\", \"timestamp\": {}, \"meta\": \
+                 {{\"{key}\": \"{site}\"}}, \"v\": {v}LOOK}}",
+                s * 1000
+            )
+        })
+        .collect();
+        let looks = [
+            String::new(),
+            format!(", \"meta_{key}\": \"one for all\""),
+            format!(", \"meta_{key}\": null"),
+        ];
+        let given = whatever_it_carries(&vpl, &lines.join("\n"), &looks).0;
+        assert_eq!(given.len(), 2, "{given:?}");
+        for of in [
+            "n=2 peak=12 site=\"x\" start=10",
+            "n=1 peak=60 site=\"y\" start=40",
+        ] {
+            assert!(
+                given.iter().any(|line| line.ends_with(of)),
+                "{key}, {of}: {given:?}"
+            );
+        }
     }
 }
 

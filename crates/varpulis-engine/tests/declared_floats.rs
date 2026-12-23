@@ -403,6 +403,96 @@ T {"n": 5}
   Sent {"n": 5.0}
   S {"half": 1.5}
 
+# the fields of a sequence's match, in a stream that has an event's name
+event T:
+    n: int
+event U:
+    n: int
+event S:
+    a_n: float
+    match_count: float
+
+stream S = T as a
+    -> U as b
+    .where(a_n / 4 > 1)
+    .emit(field: a_n / 4, step: a.n / 4, events: match_count / 4)
+--
+T {"n": 7}
+U {"n": 1}
+  S {"field": 1.75, "step": 1, "events": 0.5}
+
+# the match of a join, in such a stream
+event Quote:
+    k: int
+event Trade:
+    paid: int
+    k: int
+event Paid:
+    paid: float
+
+stream Paid = join(Quote, Trade)
+    .on(Quote.k == Trade.k)
+    .window(1m)
+    .where(paid / 100 > 1)
+    .emit(part: paid / 100, of_the_source: Trade.paid / 100)
+--
+Quote {"k": 7}
+Trade {"paid": 150, "k": 7}
+  Paid {"part": 1.5, "of_the_source": 1}
+
+# the result of an aggregate, in such a stream, and the `.select()` after it
+event T:
+    n: int
+event S:
+    n: float
+    one: float
+
+stream S = T
+    .window(2)
+    .aggregate(n: count())
+    .having(n / 4 == 0.5)
+    .select(n: n, one: 1)
+    .emit(quarter: n / 4, half: one / 2)
+--
+T {"n": 1}
+T {"n": 2}
+  S {"quarter": 0.5, "half": 0.5}
+
+# the same by a key
+event T:
+    k: int
+    n: int
+event S:
+    k: float
+    n: float
+
+stream S = T
+    .partition_by(k)
+    .window(2)
+    .aggregate(n: count())
+    .emit(half: k / 2, quarter: n / 4, key: _partition / 2)
+--
+T {"k": 5, "n": 1}
+T {"k": 5, "n": 2}
+  S {"half": 2.5, "quarter": 0.5, "key": 2}
+
+# an event that an `.emit()` with no field passes on
+event T:
+    n: int
+event Low:
+    n: float
+
+stream Low = T
+    .where(n < 10)
+    .emit()
+
+stream S = Low
+    .emit(half: n / 2)
+--
+T {"n": 5}
+  Low {"n": 5.0}
+  S {"half": 2.5}
+
 # the sources of a join, its key, and its match as it is
 event Quote:
     price: float

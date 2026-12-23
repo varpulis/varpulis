@@ -125,9 +125,10 @@ field that the program declares `float` is a float
 
 `Emit::to_json` writes an emit as one flat JSON object: the output's type
 under `event_type`, its time under `timestamp` (RFC 3339, UTC), then the
-fields in the order the `.emit()` names them. The events a `.process()` gives
-are written the same way, their fields in the order their `emit` statement
-names them.
+fields in the order the `.emit()` names them, or those of the event when it
+[names none](syntax.md#an-emit-that-names-no-field). The events a
+`.process()` gives are written the same way, their fields in the order their
+`emit` statement names them.
 
 ```json
 {
@@ -142,7 +143,7 @@ names them.
 The type is the stream's name, the `T` of `.emit as T()`, the type a
 function's `emit` gives an event in a `.process()` (see
 [What a `.process()` gives](syntax.md#what-a-process-gives)), or the value
-of an `event_type` field the `.emit()` names. Each key is written once (see
+of a field `event_type` that the output holds. Each key is written once (see
 [The names of output fields](syntax.md#the-names-of-output-fields)).
 
 In the browser build, `processEvent` and `processBatch` read a message as

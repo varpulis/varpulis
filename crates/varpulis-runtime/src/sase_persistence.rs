@@ -137,7 +137,7 @@ fn event_key(event: &persistence::SerializableEvent) -> String {
 
 /// `value` with the entries of its maps, at every level, in the order of
 /// their keys. A restore reads no value nested deeper than
-/// `EngineCheckpoint::check_value_depths` allows.
+/// `EngineCheckpoint::check_contents` allows.
 fn in_key_order(value: &persistence::SerializableValue) -> persistence::SerializableValue {
     use persistence::SerializableValue as V;
     match value {
@@ -512,8 +512,8 @@ pub(crate) fn restore_placing(
             // `EngineCheckpoint::check_partition_texts` refuses a text
             // naming a key nested too deep before a restore.
             let key = match (&field, opened_by) {
-                (Some(field), Some(event)) => match event.get(field) {
-                    Some(value) => PartitionKey::of(value),
+                (Some(field), Some(event)) => match PartitionKey::read(&event, field) {
+                    Some(key) => key,
                     None => {
                         dropped += 1;
                         continue;

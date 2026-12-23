@@ -3202,6 +3202,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "smallvec",
  "tracing",
  "varpulis-parser",
 ]

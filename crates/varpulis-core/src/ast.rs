@@ -191,6 +191,64 @@ pub enum Stmt {
     },
 }
 
+impl Stmt {
+    /// Calls `f` with each expression the statement evaluates in a function's
+    /// body: its own, and those of the statements in its blocks.
+    #[doc(hidden)]
+    pub fn each_expr<'s>(&'s self, f: &mut dyn FnMut(&'s Expr)) {
+        fn block<'s>(body: &'s [Spanned<Stmt>], f: &mut dyn FnMut(&'s Expr)) {
+            for stmt in body {
+                stmt.node.each_expr(f);
+            }
+        }
+        match self {
+            Self::VarDecl { value, .. }
+            | Self::ConstDecl { value, .. }
+            | Self::Assignment { value, .. }
+            | Self::Expr(value)
+            | Self::Return(Some(value)) => f(value),
+            Self::If {
+                cond,
+                then_branch,
+                elif_branches,
+                else_branch,
+            } => {
+                f(cond);
+                block(then_branch, f);
+                for (cond, branch) in elif_branches {
+                    f(cond);
+                    block(branch, f);
+                }
+                block(else_branch.as_deref().unwrap_or_default(), f);
+            }
+            Self::For { iter, body, .. } => {
+                f(iter);
+                block(body, f);
+            }
+            Self::While { cond, body } => {
+                f(cond);
+                block(body, f);
+            }
+            Self::Emit { fields, .. } => fields.iter().for_each(|field| f(&field.value)),
+            // These evaluate nothing, and a declaration in a body does not
+            // run.
+            Self::Return(None)
+            | Self::Break
+            | Self::Continue
+            | Self::StreamDecl { .. }
+            | Self::EventDecl { .. }
+            | Self::TypeDecl { .. }
+            | Self::FnDecl { .. }
+            | Self::ConnectorDecl { .. }
+            | Self::Config { .. }
+            | Self::Import { .. }
+            | Self::ImportWasmFn { .. }
+            | Self::PatternDecl { .. }
+            | Self::ContextDecl { .. } => {}
+        }
+    }
+}
+
 /// Connector parameter: `host: "localhost"` or `port: 1883`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConnectorParam {
@@ -1069,7 +1127,8 @@ impl Expr {
     /// Calls `f` with each expression this one holds directly: a call's
     /// function, then its arguments, a lambda's body, the values of a
     /// block, then its result.
-    pub(crate) fn each_child<'e>(&'e self, f: &mut dyn FnMut(&'e Self)) {
+    #[doc(hidden)]
+    pub fn each_child<'e>(&'e self, f: &mut dyn FnMut(&'e Self)) {
         match self {
             Self::Null
             | Self::Bool(_)
