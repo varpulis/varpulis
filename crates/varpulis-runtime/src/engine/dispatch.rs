@@ -1094,7 +1094,7 @@ impl Engine {
         for (i, mut event) in events.into_iter().enumerate() {
             // What its type declares `float` is a float, for every stream
             // that reads the event and all that holds it.
-            self.floats.hold_event(&mut event, &mut |_| Some(()));
+            self.floats.hold_event(&mut event);
             // Placed first: an event with no usable time moves no type's
             // clock (see `place`).
             let readable = self.note_time(&mut event);
@@ -2128,12 +2128,10 @@ impl Engine {
                     RuntimeOp::Sequence(seq_cfg) => Some((idx, seq_cfg)),
                     _ => None,
                 })?;
-        let cuts = evaluator::calls_cut();
         let matches: Vec<SharedEvent> = completed
             .iter()
-            .filter_map(|m| pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false))
+            .map(|m| pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false))
             .collect();
-        stream.calls_cut += evaluator::calls_cut() - cuts;
         debug_assert!(matches.is_sorted_by_key(|e| e.timestamp));
         Some((sequence_idx, matches))
     }
@@ -2332,12 +2330,9 @@ impl Engine {
             };
             // Its type inside the stream too, as any result's.
             joined.event_type = Arc::clone(&stream.name_arc);
-            let cuts = evaluator::calls_cut();
-            let joined = pipeline::made(joined).into_iter().collect();
-            stream.calls_cut += evaluator::calls_cut() - cuts;
             return pipeline::execute_pipeline_sync(
                 stream,
-                joined,
+                vec![pipeline::made(joined)],
                 0,
                 pipeline::SkipFlags::for_join(),
                 functions,

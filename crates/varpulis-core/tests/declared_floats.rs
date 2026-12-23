@@ -29,7 +29,7 @@ fn event(json: &Json) -> Event {
 fn held_as(floats: &Floats, name: &str, json: &Json) -> Json {
     let mut event = event(json);
     event.event_type = name.into();
-    floats.hold_event(&mut event, &mut |_| Some(())).unwrap();
+    floats.hold_event(&mut event);
     let mut fields = serde_json::Map::new();
     for (name, value) in &event.data {
         fields.insert(name.to_string(), serde_json::to_value(value).unwrap());

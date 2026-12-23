@@ -273,6 +273,40 @@ fn a_top_level_variable_whose_value_is_cut_refuses_the_program() {
     });
 }
 
+/// A variable or an aggregate holds a list for the bytes it was built with,
+/// and goes whole into a snapshot or an output: written out in full, it is no
+/// larger than the bytes of an evaluation.
+#[test]
+fn a_value_an_evaluation_gives_is_no_larger_than_its_bytes_written_out_in_full() {
+    on_stack(2, || {
+        let text = "x".repeat(1000);
+        // Each variable is a list of the one before, twice.
+        let variables = |turns: usize| {
+            let twice = |k| format!("var v{k} = [v{}, v{}]\n", k - 1, k - 1);
+            let twice: String = (1..=turns).map(twice).collect();
+            format!("{HEAD}var v0 = \"{text}\"\n{twice}\nstream S = T\n    .emit(v: n)\n")
+        };
+        let options = CompileOptions::new().eval_budget(bytes(1 << 20));
+        // 512 strings of 1 000 bytes, then 1 024 of them.
+        assert!(Program::compile_with(&variables(9), &options).is_ok());
+        let refused = Program::compile_with(&variables(10), &options).err();
+        let message = refused.expect("refused").to_string();
+        assert!(message.contains("'v10'"), "{message}");
+        assert!(message.contains("bytes"), "{message}");
+
+        // A list of `n` times the event's string, for a window of one event.
+        let source = "event T:\n    n: int\n    s: str\n\nstream S = T\n    .window(1)\n    .aggregate(v: last(range(0, n).map(i => s)))\n    .emit(v: len(v))\n";
+        let mut program = compile_with(source, bytes(1 << 20));
+        let t = |n: usize| format!(r#"{{"n": {n}, "s": "{text}"}}"#);
+        assert_eq!(emitted_for(&mut program, &t(1000)), Some(Value::Int(1000)));
+        assert_eq!(program.losses().calls_cut, 0);
+        program.feed_json("T", t(1100).as_bytes()).unwrap();
+        assert_eq!(program.losses().calls_cut, 1);
+        assert_eq!(emitted_for(&mut program, &t(1000)), Some(Value::Int(1000)));
+        assert_eq!(program.losses().calls_cut, 1);
+    });
+}
+
 #[test]
 fn a_string_doubled_past_the_byte_budget_is_cut() {
     on_stack(2, || {

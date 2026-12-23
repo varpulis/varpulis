@@ -83,19 +83,18 @@ impl SkipFlags {
 
 /// `event`, which its stream has just made, held to its type from here on: a
 /// field that the `event` of its name declares `float` is a float for the
-/// operators after this one too. `None`, counted in `calls_cut`, when that
-/// copies a list or a map past the bytes its input event has left
-/// ([`evaluator::as_its_type`]).
-pub(super) fn made(mut event: Event) -> Option<SharedEvent> {
-    evaluator::as_its_type(&mut event, evaluator::keep)?;
-    Some(Arc::new(event))
+/// operators after this one too.
+pub(super) fn made(mut event: Event) -> SharedEvent {
+    evaluator::as_its_type(&mut event);
+    Arc::new(event)
 }
 
 /// `event` passed on under the name of the stream, `name`: itself when the
 /// stream made it ([`made`]), as it has that name; taken out of its `Arc`
-/// when nothing else holds it, and copied otherwise ([`copied`]). `None` past
-/// the bytes that its input event has left: the event goes no further, and
-/// counts in `calls_cut`.
+/// when nothing else holds it, and copied otherwise, the copy held until its
+/// input event is done (see [`evaluator::hold_event`]). `None` past the bytes
+/// that input event has left: the event goes no further, and counts in
+/// `calls_cut`.
 fn renamed(event: SharedEvent, name: &Arc<str>) -> Option<SharedEvent> {
     if Arc::ptr_eq(&event.event_type, name) {
         return Some(event);
@@ -105,22 +104,22 @@ fn renamed(event: SharedEvent, name: &Arc<str>) -> Option<SharedEvent> {
         Err(shared) => copied(&shared)?,
     };
     owned.event_type = Arc::clone(name);
-    made(owned)
+    Some(made(owned))
 }
 
-/// A copy of `event`, which shares its names and its values, held until its
-/// input event is done ([`evaluator::keep_event`]): `None`, counted in
-/// `calls_cut`, past the bytes that input event has left.
+/// A copy of `event`, which shares its values, held until its input event is
+/// done (see [`evaluator::hold_event`]): `None`, counted in `calls_cut`, past
+/// the bytes that input event has left.
 pub(super) fn copied(event: &Event) -> Option<Event> {
-    evaluator::keep_event(event.data.len()).then(|| event.clone())
+    evaluator::hold_event(event).then(|| event.clone())
 }
 
 /// A copy of `event` with the fields of `added`, as a `.score()` passes it
-/// on, held as [`copied`] holds one, with the names of those fields.
+/// on, held as [`copied`] holds one.
 #[cfg(feature = "onnx")]
 fn copied_with(event: &Event, added: Vec<(Arc<str>, Value)>) -> Option<Event> {
-    let names = added.iter().map(|(name, _)| evaluator::text_bytes(name));
-    if !evaluator::keep(names.sum()) || !evaluator::keep_event(event.data.len() + added.len()) {
+    let fields = added.iter().map(|(name, value)| (name, value));
+    if !evaluator::hold_fields(&event.event_type, event.data.iter().chain(fields)) {
         return None;
     }
     let mut copy = event.clone();
@@ -174,14 +173,14 @@ const fn should_skip_op(op: &RuntimeOp, flags: SkipFlags) -> bool {
 /// event it took, `a_timestamp` and `a_event_type`, then the pattern's key.
 /// Beside them it is made of the events themselves
 /// ([`varpulis_core::parts`]), which the expressions read. It shares their
-/// values with them. `None` as [`made`] gives it.
+/// values with them.
 pub(super) fn sequence_match_event(
     stream_name: &Arc<str>,
     seq_cfg: &SequenceMatchConfig,
     match_result: &crate::sase::MatchResult,
     timestamp: chrono::DateTime<chrono::Utc>,
     time_unreadable: bool,
-) -> Option<SharedEvent> {
+) -> SharedEvent {
     let stack = &match_result.stack;
     let (timestamp, time_unreadable) = match match_result.completed_at {
         Some(deadline) => (deadline, false),
@@ -484,7 +483,7 @@ fn execute_op_sync(
             for (key, value) in result {
                 agg_event.data.insert(key.into(), value);
             }
-            *current_events = made(agg_event).into_iter().collect();
+            *current_events = vec![made(agg_event)];
         }
 
         RuntimeOp::PartitionedAggregate(state) => {
@@ -505,7 +504,7 @@ fn execute_op_sync(
             let key_field = state.key_field.clone();
             *current_events = results
                 .into_iter()
-                .filter_map(|(key, result)| {
+                .map(|(key, result)| {
                     // `+ 2` for the key fields injected below.
                     let cap = result.len() + 2;
                     let mut agg_event = match ts {
@@ -546,11 +545,11 @@ fn execute_op_sync(
                     &mut new_event,
                 )?;
                 // It keeps the type of `event`, the stream's own or not.
-                if Arc::ptr_eq(&new_event.event_type, stream_name) {
+                Some(if Arc::ptr_eq(&new_event.event_type, stream_name) {
                     made(new_event)
                 } else {
-                    Some(Arc::new(new_event))
-                }
+                    Arc::new(new_event)
+                })
             });
         }
 
@@ -570,19 +569,17 @@ fn execute_op_sync(
                 .as_ref()
                 .map_or_else(|| Arc::clone(stream_name), Arc::clone);
             // Each event is held until the input event that caused it is
-            // done; past the bytes that input event has left, it is not
-            // emitted, and counts in `calls_cut`. Its values are those of the
-            // event it reads and of the program, which it shares.
+            // done, its values included, which it shares with the event it
+            // reads and with the program; past the bytes that input event has
+            // left, it is not emitted, and counts in `calls_cut`.
             *current_events = made_of(current_events, |event| {
-                if !evaluator::keep_event(config.fields.len()) {
-                    return None;
-                }
                 let mut new_event = Event::with_capacity_at(
                     Arc::clone(&event_type),
                     config.fields.len(),
                     event.timestamp,
                 );
                 varpulis_core::event_time::inherit(&mut new_event, event);
+                let inherited = new_event.data.len();
                 let mut left_out = 0;
                 for (out_name, source) in &config.fields {
                     let value = match source {
@@ -604,8 +601,12 @@ fn execute_op_sync(
                         None => left_out += 1,
                     }
                 }
+                let emitted = new_event.data.iter().skip(inherited);
+                if !evaluator::hold_fields(&event_type, emitted) {
+                    return None;
+                }
                 evaluator::count_left_out(left_out);
-                made(new_event)
+                Some(made(new_event))
             });
         }
 
@@ -632,7 +633,7 @@ fn execute_op_sync(
                     empty_vars(),
                     &mut new_event,
                 )?;
-                made(new_event)
+                Some(made(new_event))
             });
         }
 
@@ -695,7 +696,7 @@ fn execute_op_sync(
                     evaluator::count_cuts_as(cuts, 1);
                     for match_result in matches {
                         // Stamped with the event that completed the match.
-                        sequence_results.extend(sequence_match_event(
+                        sequence_results.push(sequence_match_event(
                             stream_name,
                             seq_cfg,
                             &match_result,
@@ -845,7 +846,7 @@ fn execute_op_sync(
                         trend_event
                             .data
                             .insert("is_final".into(), Value::Bool(agg_result.is_final));
-                        trend_results.extend(made(trend_event));
+                        trend_results.push(made(trend_event));
                     }
                 }
             }

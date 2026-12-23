@@ -76,114 +76,101 @@ fn chained_process_stages_past_the_input_events_budget_are_cut() {
     });
 }
 
-/// Stage `S` emits `n` events of type `E` for each `T`, each with the `T`'s
-/// `s`, which they share, and stage `R`, which reads `E`, one for each of
-/// those, with a value of the same size in `r`, as `op` gives it.
+/// Stage `S` emits `n` events of type `E` for each `T`, each with a copy
+/// of the `T`'s `s`, and stage `R`, which reads `E`, one for each of those,
+/// with a value of the same size in `r`, as `op` gives it.
 fn held_values(op: &str) -> String {
     format!(
         "event T:\n    n: int\n    s: str\n\nevent E:\n    i: int\n    s: str\n\nevent F:\n    r: str\n\nfn many(n: int, s: str):\n    for i in 0..n:\n        emit E(i: i, s: s)\n\nfn one(s: str):\n    emit F(r: s)\n\nstream S = T\n    .process(many(n, s))\n\nstream R = E\n    {op}\n"
     )
 }
 
-/// Each of `R`'s events holds a value of 1 000 bytes in `r`, as its `op` gives
-/// it: `fit` of the thirty fit in the input event's 33 KiB.
-fn of_thirty(op: &'static str, fit: usize) {
+/// `R`'s `op` holds a value of 1 000 bytes in each event it emits: what
+/// one input event's 65 KiB holds of them.
+fn values_count_against_the_input_events_bytes(op: &'static str) {
     on_stack(2, move || {
         let t = |n: usize| format!(r#"{{"n": {n}, "s": "{}"}}"#, "x".repeat(1000));
-        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 33 << 10);
+        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 65 << 10);
         let mut program = compile_with(&held_values(op), &per_event(budget));
-        // An event with its table of fields takes less than 700 bytes: the
-        // twenty events of ten fit, with what is built of their values.
+        // Each event emitted holds a value of 1 000 bytes, beside the event,
+        // its table and its names, which take less: the twenty events of
+        // ten fit in the input event's 65 KiB.
         assert_eq!(fed(&mut program, "T", &t(10), "r").len(), 10, "{op}");
         assert_eq!(program.losses().calls_cut, 0, "{op}");
-        // Thirty from `S` fit, about 20 KB, and `fit` of `R`'s: those after
-        // them go past the input event's bytes, are cut, and emit nothing.
-        let cut = 30 - fit as u64;
+        // Thirty from `S` fit, with their values, about 51 KB. Nine of
+        // `R`'s fit the rest; the 21 after them go past the input event's
+        // bytes: they are cut, and emit nothing.
         let emitted = fed(&mut program, "T", &t(30), "r").len();
-        assert_eq!((emitted, program.losses().calls_cut), (fit, cut), "{op}");
+        assert_eq!((emitted, program.losses().calls_cut), (9, 21), "{op}");
         // The next input event has its whole budget.
         assert_eq!(fed(&mut program, "T", &t(10), "r").len(), 10, "{op}");
-        assert_eq!(program.losses().calls_cut, cut, "{op}");
+        assert_eq!(program.losses().calls_cut, 21, "{op}");
     });
 }
 
-/// The value is built for the event, which holds its 1 000 bytes.
-#[test]
-fn the_values_an_event_is_built_with_count_against_the_input_events_bytes() {
-    of_thirty(".emit(r: upper(s))", 8);
-    of_thirty(".emit(r: s + \"y\")", 8);
-    // The event of the `.emit()` shares the string of the `.select()`'s.
-    of_thirty(".select(r: upper(s))\n    .emit(r: r)", 6);
-    of_thirty(".process(one(upper(s)))", 8);
+/// The events `R` emits, with `op`, for one `T` whose `s` takes 1 000 bytes
+/// and whose `n` is 30, under 64 KiB for the input event.
+fn r_emits(op: &str) -> usize {
+    let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 64 << 10);
+    let mut program = compile_with(&held_values(op), &per_event(budget));
+    let json = format!(r#"{{"n": 30, "s": "{}"}}"#, "x".repeat(1000));
+    let out = program.feed_json("T", json.as_bytes()).unwrap();
+    out.iter()
+        .filter(|e| matches!(&*e.event.event_type, "R" | "F"))
+        .count()
 }
 
-/// The value is that of the event `R` reads: it takes nothing more, and as
-/// many events fit as of those that hold a number.
 #[test]
-fn the_values_an_event_shares_take_nothing_from_the_input_events_bytes() {
-    of_thirty(".emit(r: i)", 24);
-    of_thirty(".emit(r: s)", 24);
-    of_thirty(".emit(r: s, m: i + 1)", 21);
-    of_thirty(".emit(r: i, m: i + 1)", 21);
-    of_thirty(".process(one(s))", 23);
-}
-
-/// A list can hold one string any number of times for a slot each, and is
-/// written with as many: an event that holds it is emitted when its values,
-/// written out in full, fit in the bytes the input event has left.
-#[test]
-fn a_list_built_of_one_string_is_emitted_when_it_fits_written_out_in_full() {
+fn fewer_events_holding_a_string_fit_the_input_events_bytes_than_holding_a_number() {
     on_stack(2, || {
-        let source =
-            |op: &str| format!("event T:\n    n: int\n    s: str\n\nstream R = T\n    {op}\n");
-        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 64 << 10);
-        let list = "range(0, n).map(i => s)";
-        for (op, fit) in [
-            (format!(".emit(r: {list})"), 62),
-            (format!(".select(r: {list})\n    .emit(r: r)"), 62),
-            // Twice the list, in a map or side by side.
-            (format!(".emit(r: {{\"a\": {list}, \"b\": {list}}})"), 31),
-            (format!(".emit(q: {list}, r: {list})"), 31),
-        ] {
-            let mut program = compile_with(&source(&op), &per_event(budget));
-            let mut emitted = |n: usize| {
-                let json = format!(r#"{{"n": {n}, "s": "{}"}}"#, "x".repeat(1000));
-                fed(&mut program, "T", &json, "r").len()
-            };
-            assert_eq!((emitted(fit), emitted(fit + 1)), (1, 0), "{op}");
-            assert_eq!(program.losses().calls_cut, 1, "{op}");
+        // Each of `R`'s events holds its value against the input event's
+        // bytes, whether an `.emit()` computes it or copies it, or an `emit`
+        // statement builds it: fewer than half as many fit when it is a
+        // string of 1 000 bytes as when it is a number.
+        let number = r_emits(".emit(r: i)");
+        for op in [".emit(r: upper(s))", ".emit(r: s)", ".process(one(s))"] {
+            let string = r_emits(op);
+            assert!(
+                2 * string < number,
+                "{op}: {string} events, against {number} for a number"
+            );
         }
-        // The list is counted where it is built, at its slots, and takes
-        // nothing in the events that share it.
-        let shared = format!(
-            "{}\nstream Again = R\n    .emit(r: r)\n\nstream Last = Again\n    .emit(r: r)\n",
-            source(&format!(".emit(r: {list})"))
-        );
-        let mut program = compile_with(&shared, &per_event(budget));
-        let json = format!(r#"{{"n": 60, "s": "{}"}}"#, "x".repeat(1000));
-        assert_eq!(fed(&mut program, "T", &json, "r").len(), 3);
-        assert_eq!(program.losses().calls_cut, 0);
     });
 }
 
-/// Stage `S` emits `n` events for each `T`, each with the `T`'s `s`, which
-/// they share.
+#[test]
+fn the_values_an_emit_computes_count_against_the_input_events_bytes() {
+    values_count_against_the_input_events_bytes(".emit(r: upper(s))");
+}
+
+#[test]
+fn the_values_an_emit_copies_count_against_the_input_events_bytes() {
+    values_count_against_the_input_events_bytes(".emit(r: s)");
+}
+
+#[test]
+fn the_values_an_emit_statement_emits_count_against_the_input_events_bytes() {
+    values_count_against_the_input_events_bytes(".process(one(s))");
+}
+
+/// Stage `S` emits `n` events for each `T`, each with a copy of the `T`'s
+/// `s`.
 const EMITS: &str = "connector Out = console()\n\nevent T:\n    n: int\n    s: str\n\nevent E:\n    i: int\n    s: str\n\nfn many(n: int, s: str):\n    for i in 0..n:\n        emit E(i: i, s: s)\n\nstream S = T\n    .process(many(n, s))\n";
 
-/// What `program` returns for one `T`: the events, whose field `s` is one
-/// string, that of the `T`.
-fn given_for(program: &mut Program, n: usize) -> usize {
+/// What `program` returns for one `T` whose `s` takes 1 000 bytes: the
+/// events, and the bytes of the strings in their field `s`, each a buffer
+/// of its own.
+fn held_strings(program: &mut Program, n: usize) -> (usize, usize) {
     let json = format!(r#"{{"n": {n}, "s": "{}"}}"#, "x".repeat(1000));
     let out = program.feed_json("T", json.as_bytes()).unwrap();
-    let strings: std::collections::HashSet<_> = out
+    let bytes = out
         .iter()
-        .map(|e| match e.event.data.get("s") {
-            Some(Value::Str(s)) => s.as_ptr(),
-            other => panic!("{other:?}"),
+        .filter_map(|e| match e.event.data.get("s") {
+            Some(Value::Str(s)) => Some(s.len()),
+            _ => None,
         })
-        .collect();
-    assert_eq!(strings.len(), 1);
-    out.len()
+        .sum();
+    (out.len(), bytes)
 }
 
 #[test]
@@ -200,15 +187,21 @@ fn the_copies_that_feed_returns_come_off_the_input_events_bytes() {
         }
         let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 64 << 10);
         let mut program = compile_with(&source, &per_event(budget));
-        // Five events of `S` and their fifteen copies, each less than 700
-        // bytes, fit in 64 KiB.
-        assert_eq!(given_for(&mut program, 5), 20);
+        // Five events of `S` and their fifteen copies, each about 1.7 KB,
+        // fit in 64 KiB.
+        assert_eq!(held_strings(&mut program, 5), (20, 20_000));
         assert_eq!(program.losses().calls_cut, 0);
-        // Thirty events of `S` fit, about 20 KB, and 72 of their ninety
-        // copies: those past the input event's bytes are not made, and each
-        // counts in `calls_cut`.
-        assert_eq!(given_for(&mut program, 30), 30 + 72);
-        assert_eq!(program.losses().calls_cut, 18);
+        // Thirty events of `S` fit, with their values, and some of their
+        // ninety copies: those past the input event's bytes are not made,
+        // and each counts in `calls_cut`.
+        let (events, bytes) = held_strings(&mut program, 30);
+        let cut = program.losses().calls_cut;
+        assert!(cut > 0, "{events} events, {bytes} bytes");
+        assert!(
+            bytes as u64 <= budget.bytes(),
+            "{events} events, {bytes} bytes"
+        );
+        assert_eq!(events + cut as usize, 120);
     });
 }
 
@@ -233,15 +226,19 @@ fn lattice(depth: usize) -> String {
 #[test]
 fn the_copies_passed_down_each_path_of_a_program_come_off_the_input_events_bytes() {
     on_stack(2, || {
-        // One event of `S`, less than 700 bytes of the input event's 64 KiB,
-        // and a copy of it for each stream that passes it on under its own
-        // name: one per path down the lattice, 2^(depth + 1) - 2 of them.
+        // One event of `S`, whose string takes 1 000 bytes, about 1.7 KB of
+        // the input event's 64 KiB with the rest of it, and a copy of it for
+        // each stream that passes it on under its own name: one per path
+        // down the lattice, 2^(depth + 1) - 2 of them.
         let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 64 << 10);
         for (depth, fits) in [(4, true), (6, false), (8, false)] {
             let mut program = compile_with(&lattice(depth), &per_event(budget));
-            let events = given_for(&mut program, 1);
+            let (events, bytes) = held_strings(&mut program, 1);
             let cut = program.losses().calls_cut;
-            assert!(events <= (64 << 10) / 600, "depth {depth}: {events} events");
+            assert!(
+                bytes as u64 <= budget.bytes(),
+                "depth {depth}: {events} events, {bytes} bytes"
+            );
             if fits {
                 assert_eq!((events, cut), ((1 << (depth + 1)) - 1, 0), "depth {depth}");
             } else {
@@ -454,15 +451,15 @@ fn the_bytes_of_the_events_a_cut_evaluation_drops_go_back_to_the_other_streams()
     on_stack(2, || {
         // `A` emits twenty events, then is cut on its own 50 000 steps: it
         // emits nothing, and the bytes its events took go back to the input
-        // event. `B` emits its twenty, about 13 KB, which the input
-        // event's 20 KiB hold beside nothing of `A`'s.
+        // event. `B` emits its twenty, about 1.7 KB each, which the input
+        // event's 64 KiB hold beside nothing of `A`'s.
         let source = format!(
             "{}\nevent F:\n    i: int\n    s: str\n\nfn first(n: int, s: str):\n    for i in 0..n:\n        emit F(i: i, s: s)\n    var c = 0\n    for j in 0..100000:\n        c := c + 1\n\nstream A = T\n    .process(first(n, s))\n\nstream B = T\n    .process(many(n, s))\n",
             emits_without_s()
         );
         let options = CompileOptions::new()
             .eval_budget(EvalBudget::new(50_000, 1 << 20))
-            .event_budget(EvalBudget::new(1_000_000, 20 << 10));
+            .event_budget(EvalBudget::new(1_000_000, 64 << 10));
         let mut program = compile_with(&source, &options);
         let json = format!(r#"{{"n": 20, "s": "{}"}}"#, "x".repeat(1000));
         let out = program.feed_json("T", json.as_bytes()).unwrap();
@@ -483,7 +480,7 @@ fn a_stream_alone_emits_its_twenty_events_within_the_input_events_bytes() {
         );
         let options = CompileOptions::new()
             .eval_budget(EvalBudget::new(50_000, 1 << 20))
-            .event_budget(EvalBudget::new(1_000_000, 20 << 10));
+            .event_budget(EvalBudget::new(1_000_000, 64 << 10));
         let mut program = compile_with(&source, &options);
         let json = format!(r#"{{"n": 20, "s": "{}"}}"#, "x".repeat(1000));
         let out = program.feed_json("T", json.as_bytes()).unwrap();
@@ -498,10 +495,10 @@ fn a_stream_alone_emits_its_twenty_events_within_the_input_events_bytes() {
 #[test]
 fn an_emit_or_a_select_cut_after_paying_for_its_event_gives_its_bytes_back() {
     on_stack(2, || {
-        // `A`'s event has 61 fields, about 5 KB as an emitted event, paid
+        // `A`'s event has 61 fields, about 7 KB as an emitted event, paid
         // before its last field, `spin(n)`, is cut on its own 1 000 steps:
-        // the bytes go back to the input event. `B` builds a string of 3 000
-        // bytes for its event, about 3.6 KB, which the input event's 8 KiB
+        // the bytes go back to the input event. `B` copies a string of 3 000
+        // bytes into its event, about 3.6 KB, which the input event's 8 KiB
         // hold beside nothing of `A`'s.
         let fields = (0..60)
             .map(|i| format!("f{i}: 0"))
@@ -512,7 +509,7 @@ fn an_emit_or_a_select_cut_after_paying_for_its_event_gives_its_bytes_back() {
             format!(".select({fields}, z: spin(n))\n    .emit(z: z)"),
         ] {
             let source = format!(
-                "event T:\n    n: int\n    s: str\n\n{SPIN}\nstream A = T\n    {op}\n\nstream B = T\n    .emit(s: upper(s))\n"
+                "event T:\n    n: int\n    s: str\n\n{SPIN}\nstream A = T\n    {op}\n\nstream B = T\n    .emit(s: s)\n"
             );
             let options = CompileOptions::new()
                 .eval_budget(EvalBudget::new(1_000, 1 << 20))
@@ -530,18 +527,18 @@ fn an_emit_or_a_select_cut_after_paying_for_its_event_gives_its_bytes_back() {
 #[test]
 fn each_window_time_closes_holds_the_copies_of_its_events_within_its_own_bytes() {
     on_stack(2, || {
-        // `W` emits an event for each window it closes, about 0.6 KB; three
-        // streams pass it on to a sink, and the output takes a copy for three
-        // of the four that send it. Each window closed is an input event,
-        // whose 1.5 KiB hold its event and one copy: the two copies past them
-        // are not made, each counted.
+        // `W` emits an event for each window it closes, with a string of
+        // 1 000 bytes, about 1.7 KB; three streams pass it on to a sink, and
+        // the output takes a copy for three of the four that send it. Each
+        // window closed is an input event, whose 4 KiB hold its event and one
+        // copy: the two copies past them are not made, each counted.
         let mut source = String::from(
             "connector Out = console()\n\nevent T:\n    k: str\n    s: str\n\nstream W = T\n    .partition_by(k)\n    .window(1m)\n    .aggregate(k: last(k), s: last(s))\n    .emit(k: k, s: s)\n",
         );
         for p in 1..=3 {
             source.push_str(&format!("\nstream P{p} = W\n    .to(Out)\n"));
         }
-        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 3 << 9);
+        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 4 << 10);
         let mut program = compile_with(&source, &per_event(budget));
         let t = |time: &str, k: &str| {
             format!(
@@ -837,4 +834,114 @@ fn what_is_cut_before_a_window_gives_its_events_leaves_its_aggregate_whole() {
         let losses = program.losses();
         assert_eq!((losses.calls_cut, losses.values_left_out), (20, 0));
     });
+}
+
+/// The size of `value` written out in full, as an event that holds it takes
+/// it off the input event's bytes, or `None` past `most`.
+fn full_size(value: &Value, most: u64) -> Option<u64> {
+    let mut size = match value {
+        Value::Str(s) => 16 + s.len() as u64,
+        Value::Array(items) => 56 + 24 * items.len() as u64,
+        Value::Map(map) => 120 + 72 * map.len() as u64,
+        _ => 0,
+    };
+    let mut add = |item: &Value| {
+        size += full_size(item, most.checked_sub(size)?)?;
+        Some(())
+    };
+    match value {
+        Value::Array(items) => items.iter().try_for_each(&mut add)?,
+        Value::Map(map) => map.values().try_for_each(&mut add)?,
+        _ => {}
+    }
+    (size <= most).then_some(size)
+}
+
+/// Forty streams, one after another, each of which applies `op` to the `x` of
+/// the one before.
+fn forty_streams(op: &str) -> String {
+    let streams = (1..=40).map(|k| {
+        let from = match k {
+            1 => "T".to_string(),
+            _ => format!("S{}", k - 1),
+        };
+        let op = op.replace("{k}", &k.to_string());
+        format!("\nstream S{k} = {from}\n    {op}\n")
+    });
+    streams.collect()
+}
+
+/// `x`, forty times over a list of two of what it was, emitted: in each way a
+/// program has to hold a value twice, which shares it.
+#[test]
+fn a_value_doubled_forty_times_over_ends_at_the_budgets() {
+    let looped = |twice: &str, from: &str, x: &str| {
+        format!("fn twice(x: any) -> any:\n    var v = x\n    for i in 0..40:\n        v := {twice}\n    return v\n\nstream S = {from}\n    .emit(x: twice({x}))\n")
+    };
+    let steps = "T as a\n    -> all T as b\n    -> End as c\n    .within(1h)";
+    let ways = [
+        ("emit", forty_streams(".emit(x: [x, x])")),
+        (
+            "select",
+            forty_streams(".select(x: [x, x])\n    .emit(x: x)"),
+        ),
+        (
+            "aggregate",
+            forty_streams(".window(1)\n    .aggregate(x: last([x, x]))\n    .emit(x: x)"),
+        ),
+        ("map", forty_streams(".emit(x: [0, 1].map(i => x))")),
+        ("loop", looped("[v, v]", "T", "x")),
+        ("loop of maps", looped("{a: v, b: v}", "T", "x")),
+        ("loop of map", looped("[0, 1].map(i => v)", "T", "x")),
+        ("loop of collect", looped("[v, v]", steps, "collect(b.x)")),
+    ];
+    for (way, source) in ways {
+        // A number, then a string of 64 KiB.
+        for x in ["1".to_string(), format!("\"{}\"", "x".repeat(64 << 10))] {
+            let source = format!("event T:\n    x: any\n\nevent End:\n    n: int\n\n{source}");
+            on_stack(2, move || {
+                let mut program = compile_with(&source, &CompileOptions::new());
+                let most = program.event_budget().bytes();
+                let t = format!(r#"{{"x": {x}}}"#);
+                for (ty, json) in [("T", &*t), ("T", &*t), ("End", r#"{"n": 1}"#)] {
+                    let begun = std::time::Instant::now();
+                    let given = program.feed_json(ty, json.as_bytes()).unwrap();
+                    // Forty lists of two would take days to go through.
+                    let took = begun.elapsed();
+                    assert!(took < std::time::Duration::from_secs(20), "{way}: {took:?}");
+                    let values = given.iter().filter_map(|e| e.event.data.get("x"));
+                    let size = values.map(|x| full_size(x, most)).sum::<Option<u64>>();
+                    assert!(size.is_some_and(|size| size <= most), "{way}: {size:?}");
+                }
+                assert!(program.losses().calls_cut > 0, "{way}");
+            });
+        }
+    }
+}
+
+/// A list of one string takes a slot for each place it has there, and an
+/// event that holds it takes its size written out in full off the input
+/// event's bytes.
+#[test]
+fn an_event_takes_the_size_of_its_values_written_out_in_full() {
+    let build = "range(0, n).map(i => s)";
+    let ways = [
+        format!(".emit(v: {build})"),
+        format!(".select(v: {build})\n    .emit(n: 1)"),
+        ".process(one(n, s))".to_string(),
+    ];
+    for op in ways {
+        on_stack(2, move || {
+            let source = format!("event T:\n    n: int\n    s: str\n\nevent E:\n    v: any\n\nfn one(n: int, s: str):\n    emit E(v: {build})\n\nstream S = T\n    {op}\n");
+            let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 1 << 20);
+            let mut program = compile_with(&source, &per_event(budget));
+            let mut given = |n: usize| {
+                let json = format!(r#"{{"n": {n}, "s": "{}"}}"#, "x".repeat(1000));
+                program.feed_json("T", json.as_bytes()).unwrap().len()
+            };
+            // 1 000 places of a string of 1 000 bytes, then 1 100.
+            assert_eq!((given(1000), given(1100)), (1, 0), "{op}");
+            assert_eq!(program.losses().calls_cut, 1, "{op}");
+        });
+    }
 }

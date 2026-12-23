@@ -102,8 +102,8 @@ fn in_a_run_each_event_keeps_its_input_event_past_the_events_an_op_drops() {
     }
 }
 
-/// `S` emits `n` events of type `E` for each `T`, each with the `T`'s `s`;
-/// `W` reads `E` and holds each of them in a window of an hour.
+/// `S` emits `n` events of type `E` for each `T`, each with a copy of the
+/// `T`'s `s`; `W` reads `E` and holds each of them in a window of an hour.
 const EMITS: &str = "event T:\n    n: int\n    s: str\n\nevent E:\n    i: int\n    s: str\n\nfn many(n: int, s: str):\n    for i in 0..n:\n        emit E(i: i, s: s)\n\nstream S = T\n    .process(many(n, s))\n\nstream W = E\n    .window(1h)\n";
 
 /// A `T` with `n` and a string `s` of 1 000 bytes.
@@ -115,12 +115,12 @@ fn with_string(n: i64) -> Event {
 
 #[test]
 fn the_copies_the_engine_outputs_come_off_the_input_events_bytes() {
-    // `S` emits `n` events, less than 700 bytes each. They go out once `W`
-    // has taken them, and `W`'s
+    // `S` emits `n` events, each with a string of 1 000 bytes, about 1.7 KB
+    // with the rest of it. They go out once `W` has taken them, and `W`'s
     // window holds each one: the output takes a copy of each event it is
     // sent. `W` gives nothing within the hour: the output's copies are the
     // only ones.
-    let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 32 << 10);
+    let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 64 << 10);
     let (mut engine, out) = engine(EMITS, budget);
     let held = |engine_out: &mpsc::Receiver<Event>| {
         let (mut events, mut bytes) = (0, 0);
@@ -132,11 +132,11 @@ fn the_copies_the_engine_outputs_come_off_the_input_events_bytes() {
         }
         (events, bytes)
     };
-    // Four events of `S` and their four copies fit in 32 KiB.
+    // Four events of `S` and their four copies fit in 64 KiB.
     engine.process(with_string(4)).unwrap();
     assert_eq!(held(&out), (4, 4_000));
     assert_eq!(engine.loss_counters().calls_cut, 0);
-    // Thirty events of `S` fit, about 20 KB, and some
+    // Thirty events of `S` fit, with their values, about 51 KB, and some
     // of their copies: those past the input event's bytes are not made,
     // and each event left without its copy is not sent, counted in
     // `calls_cut`.
@@ -150,8 +150,8 @@ fn the_copies_the_engine_outputs_come_off_the_input_events_bytes() {
 #[test]
 fn the_copy_a_side_output_takes_of_a_late_event_comes_off_its_bytes() {
     // A `T` at 0.5 s comes after the clock reached 2 s, past the stream's
-    // second of lateness: the side output takes a copy of it, about 2 KB for
-    // its twenty fields. The window the event at 2 s closes
+    // second of lateness: the side output takes a copy of it, about 4.7 KB
+    // with its string of 4 000 bytes. The window the event at 2 s closes
     // emits an event of about 0.6 KB, which its own input event holds with
     // the output's copy.
     let source = "event T:\n    s: str\n\nstream W = T\n    .watermark(out_of_order: 0s)\n    .allowed_lateness(1s)\n    .window(1s)\n    .aggregate(n: count())\n    .emit(n: n)\n";
@@ -159,21 +159,18 @@ fn the_copy_a_side_output_takes_of_a_late_event_comes_off_its_bytes() {
         let time = chrono::DateTime::from_timestamp_millis(1_700_000_000_000 + ms).unwrap();
         Event::new("T").with_timestamp(time)
     };
-    for (bytes, sent) in [(64 << 10, 1), (3 << 9, 0)] {
+    for (bytes, sent) in [(64 << 10, 1), (2 << 10, 0)] {
         let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), bytes);
         let (mut engine, out) = engine(source, budget);
         engine.set_late_data_side_output("W", "Late");
         engine.process(at(0)).unwrap();
         engine.process(at(2_000)).unwrap();
         assert_eq!(output(&out, "W", "n"), vec![Value::Int(1)], "{bytes}");
-        let mut late = at(500).with_field("s", "x");
-        for i in 1..20 {
-            late = late.with_field(format!("f{i}"), i);
-        }
+        let late = at(500).with_field("s", "x".repeat(4000));
         engine.process(late).unwrap();
-        // Past the input event's 1.5 KiB, the copy is not made, and counts.
+        // Past the input event's 2 KiB, the copy is not made, and counts.
         let side = output(&out, "Late", "s");
-        assert_eq!(side, vec![Value::str("x"); sent], "{bytes}");
+        assert_eq!(side, vec![Value::str("x".repeat(4000)); sent], "{bytes}");
         assert_eq!(engine.loss_counters().calls_cut, 1 - sent as u64, "{bytes}");
     }
 }

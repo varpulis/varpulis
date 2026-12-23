@@ -258,7 +258,7 @@ impl Outgoing {
     /// The event in its output form, taken out of its `Arc` when the engine
     /// holds it alone, and a copy otherwise. The copy is held until the
     /// event's input event is done, and comes off its bytes (see
-    /// `pipeline::copied`): `None` past them, the copy not made.
+    /// `evaluator::hold_event`): `None` past them, the copy not made.
     pub fn into_output(self) -> Option<Output> {
         let mut event = match Arc::try_unwrap(self.event) {
             Ok(event) => event,
@@ -267,7 +267,7 @@ impl Outgoing {
         event.drop_parts();
         if self.route.named {
             event.event_type = Arc::clone(&self.route.stream);
-            evaluator::as_its_type(&mut event, evaluator::keep)?;
+            evaluator::as_its_type(&mut event);
         }
         varpulis_core::event_time::as_output(&mut event);
         Some(Output {

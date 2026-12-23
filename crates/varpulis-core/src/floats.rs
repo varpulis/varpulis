@@ -311,13 +311,12 @@ impl Floats {
 
     /// [`Self::hold`], for the fields of an event of its type.
     #[inline]
-    pub fn hold_event(&self, event: &mut Event, ask: Ask<'_>) -> Option<()> {
-        let Some(fields) = self.events.get(&*event.event_type) else {
-            return Some(());
-        };
-        let mut looks = 0;
-        let next = declared(&event.data, fields, &mut looks);
-        self.walk_each(&mut event.data, next, ask)
+    pub fn hold_event(&self, event: &mut Event) {
+        if let Some(fields) = self.events.get(&*event.event_type) {
+            let mut looks = 0;
+            let next = declared(&event.data, fields, &mut looks);
+            self.walk_each(&mut event.data, next, &mut |_| Some(()));
+        }
     }
 
     /// Make a float of what `value` holds where `ty`, the type it is declared
