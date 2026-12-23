@@ -41,6 +41,8 @@ enum Step {
         max_runs: Option<usize>,
         /// In milliseconds: how long a silent type holds the others back.
         idle_grace: Option<u64>,
+        /// How many events at most wait for a stream to read them.
+        max_waiting: Option<usize>,
     },
     /// Give it a payload. Answers what that emits, as each step below down
     /// to `end`.
@@ -74,6 +76,9 @@ enum Step {
     Restore { snapshot: String },
     /// Answers what it let go of, by kind.
     Losses,
+    /// Answers how many events wait for a stream to read them, for each
+    /// stream, since what time and for which type.
+    Waiting,
 }
 
 /// `timers` of a `load`.
@@ -125,6 +130,7 @@ impl Host {
             event_budget,
             max_runs,
             idle_grace,
+            max_waiting,
         } = step
         {
             let mut options = CompileOptions::new();
@@ -145,6 +151,9 @@ impl Host {
                 program.set_max_runs(max);
             }
             program.set_idle_grace(idle_grace.map(Duration::from_millis));
+            if let Some(max) = max_waiting {
+                program.set_max_waiting(max);
+            }
             let answer = declared(&program);
             self.0 = Some((program, Instant::now()));
             return Ok(answer);
@@ -194,6 +203,14 @@ impl Host {
                     .map(|(kind, count)| (kind.to_string(), count.into()))
                     .collect();
                 return Ok(json!({ "losses": counts }).to_string());
+            }
+            Step::Waiting => {
+                let waiting: Vec<Value> = program
+                    .waiting()
+                    .iter()
+                    .map(|of| json!({ "stream": of.stream, "events": of.events, "since": of.since, "awaits": of.awaits }))
+                    .collect();
+                return Ok(json!({ "waiting": waiting }).to_string());
             }
         };
         Ok(given(&emits))
@@ -377,6 +394,30 @@ stream Paid = Order as o
         ]);
         assert_eq!(counts[2]["emits"][0]["payload"]["hits"], 1);
         assert_eq!(counts[3], json!({ "emits": [] }));
+    }
+
+    /// What waits, and for which type; past the number that may wait, it is
+    /// read and counted.
+    #[test]
+    fn a_host_tells_what_waits() {
+        let vpl = "stream Failures = Failure\n    .window(1m)\n    .aggregate(n: count())\n    .emit(n: n)\n\n\
+                   stream Breach = Failures as f\n    -> Success as s\n    .within(5m)\n    .emit(n: f.n)\n";
+        let at = |ty: &str, ms: i64| json!({ "do": "feed", "payload": { "event_type": ty, "timestamp": ms } });
+        let answers = answers(&[
+            json!({ "do": "load", "vpl": vpl, "max_waiting": 1 }),
+            at("Failure", 1_000),
+            at("Success", 65_000),
+            json!({ "do": "waiting" }),
+            at("Success", 66_000),
+            json!({ "do": "waiting" }),
+            json!({ "do": "losses" }),
+        ]);
+        assert_eq!(
+            answers[3],
+            json!({ "waiting": [{ "stream": "Breach", "events": 1, "since": "1970-01-01T00:01:05Z", "awaits": "Failure" }] })
+        );
+        assert_eq!(answers[5], json!({ "waiting": [] }));
+        assert_eq!(answers[6], json!({ "losses": { "events_read_early": 2 } }));
     }
 
     /// A step that fails says why, and the next one finds the program as it
