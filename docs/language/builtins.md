@@ -372,10 +372,17 @@ passed to a function is `null` in its own position.
 These variables are available in `.where()` and `.emit()` after a sequence pattern match (`->` or `all` Kleene).
 They are the match's own fields: an event's field is read through its step's
 alias (`s.user_id`). A bare name the match does not carry, `.where(x > 1)`,
-has no value, and is refused when the program loads (E055).
+has no value, and is refused when the program loads (E055). It carries the
+key of the pattern's `.partition_by()` too, under the key's name: after
+`.partition_by(user_id)`, `user_id` is the key that all its events share. A
+key named as one of the variables below takes its place: after
+`.partition_by(stream)`, `stream` is the key. So does `event_type`: after
+`.partition_by(event_type)`, it is the type the events share, and not the
+name of the stream.
 
 | Variable | Type | Description |
 |----------|------|-------------|
+| `stream` | `str` | Name of the stream whose pattern matched |
 | `match_count` | `int` | Total events in the matched sequence |
 | `match_duration_ms` | `int` | Duration from first to last matched event (milliseconds) |
 | `match_rate` | `float` | Events per second within the match (`match_count / duration_seconds`) |
@@ -401,7 +408,7 @@ stream HighRate = request -> all request as r .within(30s)
 
 ## Kleene Aggregate Functions (Implemented)
 
-These functions operate on Kleene (`all`) captures in sequence patterns. They can be used in `.where()` and `.emit()` without needing `.trend_aggregate()`.
+These functions read the events a step took, a closure (`all`) or not, in every operator after the last step of the sequence. They need no `.trend_aggregate()`.
 
 | Function | Description | Example |
 |----------|-------------|---------|
@@ -413,15 +420,31 @@ These functions operate on Kleene (`all`) captures in sequence patterns. They ca
 | `distinct_count(alias.field)` | Number of unique values | `distinct_count(s.source_ip)` |
 | `first(alias).field` | Field from first matched event | `first(f).city` |
 | `last(alias).field` | Field from last matched event | `last(f).city` |
+| `alias[i].field` | Field of the event at `i`, from 0 | `f[0].city` |
+| `collect(alias)`, `collect(alias.field)` | List of the events, or of the values of a field | `collect(t).map(e => e.amount)` |
 | `count_distinct`, `stddev`, `median`, `p50`, `p95`, `p99`, `percentile(alias.field, q)`, `ema(alias.field, n)` | The window aggregate of that name, over the events the alias took | `stddev(t.amount)` |
+
+`first(t)`, `last(t)`, `t[0]` and each item of `collect(t)` are maps of the
+fields of an event, with its time under `timestamp` and its type under
+`event_type` ([The type of an event](syntax.md#the-type-of-an-event)).
 
 The numeric ones read the numbers of the field, as a window's aggregates
 do: an event without the field, or with it `null`, is passed over, and one
 where it holds something else (a string, NaN) is skipped and counted in
-`values_left_out`. `count_distinct`, `stddev`, `median` and the others of
-the last row had no value, and the `.emit()` left their field out.
-`collect(alias.field)` counts each event it leaves out of its list for want
-of the field.
+`values_left_out`. `collect(alias.field)` counts each event it leaves out of
+its list for want of the field. They part from a window's in two cases:
+
+- `max(t.timestamp)`, and `min`, `sum`, `avg` and `distinct_count` of the
+  times, have no value when one of the events has no usable time;
+- where no event has a number in the field, `sum`, `avg`, `min` and `max`
+  read the value that the last event holds there: `sum(t.sizes)` is the sum
+  of its list, when the event declares one.
+
+In an `.aggregate()` over the matches, the outer call is the window's: it
+goes over the matches, and its argument reads a step of each. `sum(count(t))`
+is the number of events that `t` took in all of them, `sum(sum(t.amount))` the
+total of their amounts, and `sum(t.amount)` that of the last event of each.
+`count(t)`, `first(t)` and `last(t)` alone are refused there (E055).
 
 They take the alias or one field of it. The others below have no value,
 and are refused when the program loads (E053):
@@ -458,14 +481,23 @@ stream ManyTransfers = login as l
     .emit(user: l.user_id, transfers: count(t))
 ```
 
-A stream that reads the matches of another by its name reads `count(t)`,
-`t.LEN` and `first(t).amount` as well. The numbers of a field and the list
-of the events are the pattern's stream's to read, in a `.where()`, a
-`.select()`, an `.emit()`, a `.print()` or a `.process()`. Name them there,
-`.select(total: sum(t.amount))`, for its `.log()`, its `.alert()`, the
-argument of an aggregate and other streams, which read the name. In another
-stream, `sum(t.sizes)` and `first(t.sizes)` are of the list the last event
-holds, when the event declares it.
+A match keeps its events wherever it goes as it is, so these functions read
+the same in the body of a function the stream calls, in the argument of an
+aggregate and in a stream that reads the matches of this one:
+
+```vpl
+stream Bursts = login as l -> all transfer as t -> logout as o
+    .within(10m)
+    .longest()
+
+stream Hourly = Bursts
+    .window(1h)
+    .aggregate(largest: max(sum(t.amount)), transfers: sum(count(t)))
+    .emit(largest: largest, transfers: transfers)
+```
+
+After a `.select()`, an `.aggregate()` or an `.emit()` that names fields, an
+event [holds those fields](syntax.md#the-names-an-event-holds) and no step.
 
 A float is finite here too: `sum(t.amount)` of two amounts of 1.0e308, or
 `stddev(t.amount)` of 1.0e200 and -1.0e200, has no value. The `.emit()`

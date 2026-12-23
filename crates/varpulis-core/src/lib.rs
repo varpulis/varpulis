@@ -66,6 +66,8 @@ pub mod limits;
 #[doc(hidden)]
 pub mod math;
 pub mod partition_key;
+#[doc(hidden)]
+pub mod parts;
 pub mod plan;
 pub mod span;
 pub mod time_range;

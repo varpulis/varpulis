@@ -4,12 +4,14 @@
 //! event from the first, a join's result, and what a window closes from
 //! the operation after the window.
 
+use std::borrow::Cow;
 use std::io::Write as _;
 use std::sync::Arc;
 
-use indexmap::IndexMap;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxHashMap;
 use tracing::warn;
+use varpulis_core::event::TYPE_KEY;
+use varpulis_core::parts::Part;
 use varpulis_core::Value;
 
 use super::output::OutgoingEvents;
@@ -29,176 +31,11 @@ static EMPTY_VARS: std::sync::LazyLock<FxHashMap<String, Value>> =
 static PARTITION_FIELD_KEY: std::sync::LazyLock<Arc<str>> =
     std::sync::LazyLock::new(|| Arc::from("_partition"));
 
-/// Reusable `Arc<str>` for the `AggregationResult` event-type name.
-/// Every fused-op fire creates a fresh `Event` typed
-/// `"AggregationResult"`; interning avoids the per-event `Arc::from`.
-pub(super) static AGGREGATION_RESULT_TYPE: std::sync::LazyLock<Arc<str>> =
-    std::sync::LazyLock::new(|| Arc::from("AggregationResult"));
-
 /// Returns a reference to a shared empty variables map for read-only operations.
 /// PERF: Avoids allocating a new HashMap for each expression evaluation.
 #[inline]
 fn empty_vars() -> &'static FxHashMap<String, Value> {
     &EMPTY_VARS
-}
-
-/// The levels of lists and maps a field may nest in the map a match builds
-/// of an event for `first(alias)` and `last(alias)`: the map takes one, so
-/// that no value the engine builds nests past
-/// [`MAX_VALUE_DEPTH`](crate::MAX_VALUE_DEPTH).
-const FIRST_LAST_ROOM: usize = crate::MAX_VALUE_DEPTH - 1;
-
-/// The same for a map in `_events_{alias}`: the list and the map take two.
-const EVENTS_ROOM: usize = crate::MAX_VALUE_DEPTH - 2;
-
-/// Build the capped `_events_{alias}` array for a Kleene alias: one
-/// `Value::Map` per captured event, truncated to at most `cap` elements, and
-/// the fields its maps left out ([`event_map`], with [`EVENTS_ROOM`]).
-///
-/// Extracted from the `Sequence` arm so the cap is unit-testable: a Kleene
-/// closure is bounded by SASE's `MAX_KLEENE_EVENTS` (20), which is far below
-/// `crate::limits::MAX_ARRAY_ELEMENTS`, so the truncation cannot be exercised
-/// end-to-end through the normal VPL path. The cap is a defensive backstop for
-/// any code path that groups more entries under one alias.
-fn build_events_array(events: &[&Event], cap: usize, wants_type: bool) -> (Vec<Value>, u64) {
-    let mut left_out = 0;
-    let maps = events
-        .iter()
-        .take(cap)
-        .map(|ev| {
-            let (map, left) = event_map(ev, true, wants_type, EVENTS_ROOM);
-            left_out += left.fields;
-            Value::Map(Box::new(map))
-        })
-        .collect();
-    (maps, left_out)
-}
-
-/// The fields a map [`event_map`] built left out.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct LeftOut {
-    /// How many.
-    fields: u64,
-    /// One of them is `timestamp`. A map built with `time` holds the
-    /// event's time under that name, and leaves no such field out.
-    timestamp: bool,
-}
-
-impl LeftOut {
-    /// The fields to count for a map of `first(alias)` or `last(alias)`.
-    /// `listed`: the event has a map in `_events_{alias}` too, which
-    /// counted the fields it left out. That map leaves less room, so it
-    /// leaves out every field this one does but `timestamp`, which it
-    /// holds as the event's time.
-    fn not_listed(self, listed: bool) -> u64 {
-        if listed {
-            u64::from(self.timestamp)
-        } else {
-            self.fields
-        }
-    }
-}
-
-// [`LeftOut::not_listed`] counts on it.
-const _: () = assert!(EVENTS_ROOM < FIRST_LAST_ROOM);
-
-/// A captured event's fields as a map, for `first(alias)`, `last(alias)` and
-/// `alias[i]`; with `time`, its `timestamp` is the event's time (one clock),
-/// whatever field of that name it carries, and with `ty` its `event_type`
-/// the event's type.
-///
-/// A field nests at most `room` levels of lists and maps in the map, so that
-/// the map, and a list that holds it, nest no deeper than a value the engine
-/// holds. A field that would nest deeper is left out, as reading a field the
-/// event lacks has no value, and counted in the [`LeftOut`] returned. Each
-/// field is checked as it is copied: a scalar costs its clone.
-fn event_map(
-    ev: &Event,
-    time: bool,
-    ty: bool,
-    room: usize,
-) -> (IndexMap<Arc<str>, Value, FxBuildHasher>, LeftOut) {
-    let mut map = IndexMap::with_capacity_and_hasher(ev.data.len() + 2, FxBuildHasher);
-    let mut left = LeftOut::default();
-    // The reserved field stays out (a map can reach an output): with
-    // `time`, an absent `timestamp` says the time is unreadable.
-    for (k, v) in &ev.data {
-        if varpulis_core::event_time::is_reserved(k) {
-            continue;
-        }
-        match cloned_within(v, room) {
-            Some(value) => {
-                map.insert(k.clone(), value);
-            }
-            // The event's time or type takes its place below.
-            None if (time && &**k == "timestamp") || (ty && &**k == "event_type") => {
-                map.insert(k.clone(), Value::Null);
-            }
-            None => {
-                left.fields += 1;
-                left.timestamp |= &**k == "timestamp";
-            }
-        }
-    }
-    if time {
-        match ev.time_millis() {
-            Some(ms) => {
-                map.insert("timestamp".into(), Value::Int(ms));
-            }
-            None => {
-                map.shift_remove("timestamp");
-            }
-        }
-    }
-    if ty {
-        map.insert("event_type".into(), Value::str(&ev.event_type));
-    }
-    (map, left)
-}
-
-/// `value` cloned, in the same walk that checks it nests at most `room`
-/// levels of lists and maps (a list of numbers is one). `None` when it nests
-/// deeper: no level past `room + 1` is visited.
-fn cloned_within(value: &Value, room: usize) -> Option<Value> {
-    match value {
-        Value::Array(items) => {
-            let room = room.checked_sub(1)?;
-            let mut copied = Vec::with_capacity(items.len());
-            for item in items.iter() {
-                copied.push(cloned_within(item, room)?);
-            }
-            Some(Value::array(copied))
-        }
-        Value::Map(entries) => {
-            let room = room.checked_sub(1)?;
-            let mut copied = IndexMap::with_capacity_and_hasher(entries.len(), FxBuildHasher);
-            for (name, item) in entries.iter() {
-                copied.insert(Arc::clone(name), cloned_within(item, room)?);
-            }
-            Some(Value::map(copied))
-        }
-        scalar => Some(scalar.clone()),
-    }
-}
-
-/// `sum`, `avg`, `min` and `max` of a field over the events an alias took,
-/// as the match event carries them for `sum(alias.field)` and the others.
-/// One past the floats is not stored: the match carries finite floats
-/// only. A read of one it does not carry, when it carries another of the
-/// four, has no value.
-fn insert_number_aggregates(seq_event: &mut Event, alias: &str, field: &str, vals: &[f64]) {
-    let sum: f64 = vals.iter().sum();
-    let avg = sum / vals.len() as f64;
-    let (Some(min), Some(max)) = (crate::simd::min_f64(vals), crate::simd::max_f64(vals)) else {
-        return;
-    };
-    for (name, value) in [("sum", sum), ("avg", avg), ("min", min), ("max", max)] {
-        if let Some(value) = varpulis_core::arith::finite(value) {
-            seq_event
-                .data
-                .insert(format!("_agg_{name}_{alias}_{field}").into(), value);
-        }
-    }
 }
 
 /// Flags indicating which operation types to skip during pipeline execution.
@@ -242,19 +79,30 @@ impl SkipFlags {
     }
 }
 
-/// `event` passed on under the name of the stream, `name`: taken out of its
-/// `Arc` when nothing else holds it, and copied otherwise, the copy held
-/// until its input event is done (see [`evaluator::hold_copy`]). `None`
-/// past the bytes that input event has left: the event goes no further,
-/// and counts in `calls_cut`.
+/// `event`, which its stream has just made, held to its type from here on: a
+/// field that the `event` of its name declares `float` is a float for the
+/// operators after this one too.
+pub(super) fn made(mut event: Event) -> SharedEvent {
+    evaluator::as_its_type(&mut event);
+    Arc::new(event)
+}
+
+/// `event` passed on under the name of the stream, `name`: itself when the
+/// stream made it ([`made`]), as it has that name; taken out of its `Arc`
+/// when nothing else holds it, and copied otherwise, the copy held until its
+/// input event is done (see [`evaluator::hold_copy`]). `None` past the bytes
+/// that input event has left: the event goes no further, and counts in
+/// `calls_cut`.
 fn renamed(event: SharedEvent, name: &Arc<str>) -> Option<SharedEvent> {
+    if Arc::ptr_eq(&event.event_type, name) {
+        return Some(event);
+    }
     let mut owned = match Arc::try_unwrap(event) {
         Ok(owned) => owned,
         Err(shared) => copied(&shared)?,
     };
     owned.event_type = Arc::clone(name);
-    evaluator::as_its_type(&mut owned);
-    Some(Arc::new(owned))
+    Some(made(owned))
 }
 
 /// A copy of `event`, held until its input event is done (see
@@ -262,19 +110,6 @@ fn renamed(event: SharedEvent, name: &Arc<str>) -> Option<SharedEvent> {
 /// bytes that input event has left.
 pub(super) fn copied(event: &Event) -> Option<Event> {
     evaluator::hold_copy(event).then(|| event.clone())
-}
-
-/// A copy of `event` with the fields `kept` takes alone, held as [`copied`]
-/// holds one: the others cost nothing.
-pub(super) fn copied_fields(event: &Event, kept: impl Fn(&str) -> bool) -> Option<Event> {
-    let fields = event.data.iter().filter(|(name, _)| kept(name));
-    evaluator::hold_copy_of(&event.event_type, fields.clone()).then(|| Event {
-        event_type: Arc::clone(&event.event_type),
-        timestamp: event.timestamp,
-        data: fields
-            .map(|(name, value)| (Arc::clone(name), value.clone()))
-            .collect(),
-    })
 }
 
 /// A copy of `event` with the fields of `added`, as a `.score()` passes it
@@ -331,46 +166,40 @@ const fn should_skip_op(op: &RuntimeOp, flags: SkipFlags) -> bool {
 /// match event has none either then, nor when one of its events has none:
 /// the `within` judged that event on the time it was given, a guess.
 ///
-/// `left_out` counts the fields the maps of the match's events left out
-/// ([`event_map`]): a field once for each event the match took, when a map
-/// the match builds of that event leaves it out.
+/// Its fields are the same whatever the program reads: those of the match,
+/// then, for each step that has a name, `a_x` for each field of the last
+/// event it took, `a_timestamp` and `a_event_type`, then the pattern's key.
+/// Beside them it is made of the events themselves
+/// ([`varpulis_core::parts`]), which the expressions read.
 pub(super) fn sequence_match_event(
     stream_name: &Arc<str>,
     seq_cfg: &SequenceMatchConfig,
     match_result: &crate::sase::MatchResult,
     timestamp: chrono::DateTime<chrono::Utc>,
     time_unreadable: bool,
-    left_out: &mut u64,
 ) -> SharedEvent {
-    let mut seq_event = Event::new("SequenceMatch");
+    let stack = &match_result.stack;
     let (timestamp, time_unreadable) = match match_result.completed_at {
         Some(deadline) => (deadline, false),
         None => (timestamp, time_unreadable),
     };
-    seq_event.timestamp = match_result
-        .stack
+    let timestamp = stack
         .iter()
         .map(|entry| entry.event.timestamp)
         .fold(timestamp, std::cmp::max);
-    let time_unreadable = time_unreadable
-        || match_result
-            .stack
-            .iter()
-            .any(|entry| entry.event.time_unreadable());
-    if time_unreadable {
+    let mut seq_event = Event::new_at(Arc::clone(stream_name), timestamp);
+    if time_unreadable || stack.iter().any(|entry| entry.event.time_unreadable()) {
         varpulis_core::event_time::stamp(
             &mut seq_event,
             varpulis_core::event_time::EventTime::Unreadable,
         );
     }
-    seq_event
-        .data
-        .insert("stream".into(), Value::str(stream_name.as_ref()));
-    let match_count = match_result.stack.len() as i64;
+    let fields = &mut seq_event.data;
+    fields.insert("stream".into(), Value::str(stream_name.as_ref()));
 
-    // Compute duration from event timestamps (not wall-clock): none when
+    // The duration is that of the events, not of the wall clock: none when
     // either end has no usable time.
-    let event_duration_ms = match (match_result.stack.first(), match_result.stack.last()) {
+    let duration_ms = match (stack.first(), stack.last()) {
         (Some(first), Some(last)) => {
             (!first.event.time_unreadable() && !last.event.time_unreadable()).then(|| {
                 (last.event.timestamp - first.event.timestamp)
@@ -380,263 +209,73 @@ pub(super) fn sequence_match_event(
         }
         _ => Some(0),
     };
-
-    if let Some(ms) = event_duration_ms {
-        seq_event
-            .data
-            .insert("match_duration_ms".into(), Value::Int(ms));
+    if let Some(ms) = duration_ms {
+        fields.insert("match_duration_ms".into(), Value::Int(ms));
     }
-    seq_event
-        .data
-        .insert("match_count".into(), Value::Int(match_count));
+    fields.insert("match_count".into(), Value::Int(stack.len() as i64));
 
-    // A Kleene closure that hit its event cap dropped
-    // matching events on the floor. Say so on the match
-    // itself: `count(alias)` and `_count_{alias}` below are
-    // then visibly a floor, not the truth. Absent — as it is
-    // for every match that was not truncated — nothing
-    // changes.
+    // A Kleene closure that hit its event cap dropped matching events: the
+    // match says so, and `count(alias)` is then visibly a floor.
     if match_result.kleene_truncated > 0 {
-        seq_event.data.insert(
+        fields.insert(
             "_kleene_truncated".into(),
             Value::Int(i64::from(match_result.kleene_truncated)),
         );
     }
-
-    // A different truncation, and one that used to happen
-    // in silence: the enumeration stopped at its result cap
-    // with combinations still unexplored, so these matches
-    // are the first N of an unknown number rather than all
-    // of them. Absent when the enumeration completed.
+    // The enumeration stopped at its result cap with combinations still
+    // unexplored: these matches are the first of an unknown number.
     if match_result.enumeration_truncated {
-        seq_event
-            .data
-            .insert("_enumeration_truncated".into(), Value::Bool(true));
+        fields.insert("_enumeration_truncated".into(), Value::Bool(true));
+    }
+    // Events per second, none without a duration.
+    if let Some(ms) = duration_ms.filter(|ms| *ms > 0) {
+        let rate = stack.len() as f64 / (ms as f64 / 1000.0);
+        fields.insert("match_rate".into(), Value::Float(rate));
     }
 
-    // match_rate: events per second (based on event timestamps), none
-    // without a duration
-    let duration_secs = event_duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0);
-    if duration_secs > 0.0 {
-        seq_event.data.insert(
-            "match_rate".into(),
-            Value::Float(match_count as f64 / duration_secs),
-        );
-    }
-
-    // Group stack entries by alias for Kleene aggregates. A closure written
-    // without an alias has one only inside the engine, which no program reads.
-    let mut alias_events: FxHashMap<&str, Vec<&Event>> = FxHashMap::default();
-    for entry in &match_result.stack {
-        if let Some(alias) = entry
-            .alias
-            .as_deref()
-            .filter(|a| !crate::sase::is_unnamed_closure(a))
-        {
-            alias_events
-                .entry(alias)
-                .or_default()
-                .push(entry.event.as_ref());
+    // What each step took, in their order. A step without a name, a closure
+    // among them, is no part of the match that a program reads.
+    let mut parts: Vec<Part> = seq_cfg
+        .steps
+        .iter()
+        .map(|step| Part::step(Arc::clone(&step.alias)))
+        .collect();
+    for entry in stack {
+        let named = |step: &NamedStep| entry.alias.as_deref() == Some(&*step.alias);
+        if let Some(at) = seq_cfg.steps.iter().position(named) {
+            parts[at].take(Arc::clone(&entry.event), seq_cfg.steps[at].whole);
         }
     }
-
-    // For each alias group, inject first/last maps and aggregates
-    for (alias, events) in &alias_events {
-        let count = events.len();
-        // `alias.timestamp` and its kin read the event's time (one clock).
-        let wants_time = seq_cfg.all_timestamps || seq_cfg.timestamp_aliases.contains(*alias);
-        // `alias.event_type` and its kin read the event's type.
-        let wants_type = seq_cfg.all_timestamps || seq_cfg.event_type_aliases.contains(*alias);
-        seq_event
-            .data
-            .insert(format!("_count_{alias}").into(), Value::Int(count as i64));
-
-        // How many of the events have a map in `_events_{alias}`.
-        let mut listed = 0;
-        // _events_alias: Value::Array of Value::Map (one map
-        // per captured event). The evaluator reads it only for
-        // positional access (`alias[i]`) and `collect(alias…)`,
-        // so build it only when the compile-time analysis found
-        // this alias referenced that way. Building it for every
-        // match is O(events) memory per match and O(events²)
-        // over a Kleene run — the OOM this gate prevents.
-        if seq_cfg.aliases_needing_events.contains(*alias) {
-            // Cap the materialized array so a runaway Kleene
-            // closure cannot allocate without bound. The true
-            // count is still reported via `_count_{alias}`;
-            // only positional access / collect is truncated.
-            let cap = crate::limits::MAX_ARRAY_ELEMENTS;
-            if count > cap {
-                tracing::warn!(
-                    alias = %alias,
-                    count,
-                    cap,
-                    "Kleene alias captured more events than the per-match \
-                     array cap; positional access / collect(...) is truncated \
-                     to the cap (the _count_ field still reports the true count)"
-                );
-            }
-            let (maps, left) = build_events_array(events, cap, wants_type);
-            listed = maps.len();
-            *left_out += left;
-            seq_event
-                .data
-                .insert(format!("_events_{alias}").into(), Value::array(maps));
-        }
-
-        // first(alias) and last(alias) as Value::Map (cheap:
-        // one map each) — always built.
-        // A field they leave out counts once for its event: not again
-        // when the event's map in `_events_{alias}` counted it.
-        if let Some(first_ev) = events.first() {
-            let (map, left) = event_map(first_ev, wants_time, wants_type, FIRST_LAST_ROOM);
-            *left_out += left.not_listed(listed > 0);
-            seq_event
-                .data
-                .insert(format!("_first_{alias}").into(), Value::Map(Box::new(map)));
-        }
-        if let Some(last_ev) = events.last() {
-            let (map, left) = event_map(last_ev, wants_time, wants_type, FIRST_LAST_ROOM);
-            // One event is the first and the last: its fields count once.
-            if count > 1 {
-                *left_out += left.not_listed(listed == count);
-            }
-            seq_event
-                .data
-                .insert(format!("_last_{alias}").into(), Value::Map(Box::new(map)));
-        }
-
-        // Numeric aggregates (sum/avg/min/max) and the distinct
-        // count are read only by
-        // `sum|avg|min|max|distinct_count(alias.field)`, so
-        // build them only when the compile-time analysis found
-        // this alias referenced that way. The all_fields +
-        // per-field loop is itself O(events) per match, so
-        // skipping it removes a big part of the O(events²).
-        if seq_cfg.aliases_needing_aggs.contains(*alias) {
-            // Collect all unique field names across events
-            let mut all_fields: Vec<Arc<str>> = Vec::new();
-            for ev in events {
-                for (k, _) in &ev.data {
-                    if varpulis_core::event_time::is_reserved(k) {
-                        continue;
-                    }
-                    if !all_fields.iter().any(|f| f == k) {
-                        all_fields.push(k.clone());
-                    }
-                }
-            }
-
-            // Pre-compute aggregates for each field. `timestamp` is the
-            // event's time (one clock), computed below.
-            for field in &all_fields {
-                if &**field == "timestamp" {
-                    continue;
-                }
-                // Numeric aggregates (sum, avg, min, max), over the
-                // numbers of the field, as a window reads them: an event
-                // without it, or with null, is passed over, and one where
-                // it holds something else (a string, NaN) is skipped, and
-                // counted when an aggregate is read (M22). A NaN made the
-                // sum NaN.
-                let mut skipped = 0i64;
-                let numeric_vals: Vec<f64> = events
-                    .iter()
-                    .filter_map(|ev| match ev.get(field.as_ref())? {
-                        Value::Null => None,
-                        value => {
-                            let number = value.as_float().filter(|f| !f.is_nan());
-                            skipped += i64::from(number.is_none());
-                            number
-                        }
-                    })
-                    .collect();
-
-                insert_number_aggregates(&mut seq_event, alias, field, &numeric_vals);
-                if skipped > 0 {
-                    seq_event.data.insert(
-                        format!("_agg_skipped_{alias}_{field}").into(),
-                        Value::Int(skipped),
-                    );
-                }
-
-                // Distinct count (works for all value types).
-                // `Value` implements a consistent `Hash + Eq`
-                // (NaN==NaN, -0.0==0.0), so borrow each value
-                // into a `HashSet<&Value>` rather than
-                // allocating a `format!("{v:?}")` String per
-                // value.
-                let mut distinct: std::collections::HashSet<&Value> =
-                    std::collections::HashSet::new();
-                for ev in events {
-                    if let Some(v) = ev.get(field.as_ref()) {
-                        distinct.insert(v);
-                    }
-                }
-                seq_event.data.insert(
-                    format!("_agg_distinct_{alias}_{field}").into(),
-                    Value::Int(distinct.len() as i64),
-                );
-            }
-            // One event without a usable time leaves them without a value.
-            let times = wants_time
-                .then(|| {
-                    events
-                        .iter()
-                        .map(|ev| ev.time_millis())
-                        .collect::<Option<Vec<i64>>>()
-                })
-                .flatten();
-            if let Some(times) = times {
-                let as_floats: Vec<f64> = times.iter().map(|t| *t as f64).collect();
-                insert_number_aggregates(&mut seq_event, alias, "timestamp", &as_floats);
-                let distinct: rustc_hash::FxHashSet<i64> = times.into_iter().collect();
-                seq_event.data.insert(
-                    format!("_agg_distinct_{alias}_timestamp").into(),
-                    Value::Int(distinct.len() as i64),
-                );
-            }
-        }
-    }
-
-    // Flatten captured events (backward-compatible alias_field access)
-    for (alias, captured) in &match_result.captured {
-        if crate::sase::is_unnamed_closure(alias) {
+    for (part, step) in parts.iter().zip(&*seq_cfg.steps) {
+        let Some(last) = part.last() else {
             continue;
-        }
-        for (k, v) in &captured.data {
-            if varpulis_core::event_time::is_reserved(k) {
-                continue;
-            }
-            seq_event
-                .data
-                .insert(format!("{alias}_{k}").into(), v.clone());
-        }
-        // `alias.timestamp` is the event's time (one clock), whatever field
-        // of that name the event carries. Built for the aliases the stream
-        // reads that way, and for every alias when the match event goes on
-        // as it is: a string key per alias per match is not free.
-        if seq_cfg.all_timestamps || seq_cfg.timestamp_aliases.contains(alias.as_str()) {
-            let key: Arc<str> = format!("{alias}_timestamp").into();
-            match captured.time_millis() {
-                Some(ms) => {
-                    seq_event.data.insert(key, Value::Int(ms));
-                }
-                None => {
-                    seq_event.data.shift_remove(&key);
-                }
+        };
+        for (name, value) in &last.data {
+            if !varpulis_core::event_time::is_reserved(name) {
+                fields.insert([&*step.alias, "_", name].concat().into(), value.clone());
             }
         }
-        // `alias.event_type` is the event's type, whatever field of that
-        // name it carries.
-        if seq_cfg.all_timestamps || seq_cfg.event_type_aliases.contains(alias.as_str()) {
-            seq_event.data.insert(
-                format!("{alias}_event_type").into(),
-                Value::str(&captured.event_type),
-            );
+        // As `a.timestamp` and `a.event_type` read: the event's time, not a
+        // field of that name, and its type unless a field has the name.
+        match last.time_millis() {
+            Some(ms) => fields.insert(Arc::clone(&step.time), Value::Int(ms)),
+            None => fields.shift_remove(&step.time),
+        };
+        if last.get(TYPE_KEY).is_none() {
+            fields.insert(Arc::clone(&step.ty), Value::str(&last.event_type));
         }
     }
-    Arc::new(seq_event)
+
+    // The key of the pattern, which every event of the match has, as the
+    // first one holds it, under its field's name: as each result of an
+    // `.aggregate()` by key carries it.
+    let first = stack.first();
+    if let Some((key, first)) = seq_cfg.key.as_ref().zip(first) {
+        if let Some(value) = first.event.read(key) {
+            fields.insert(Arc::clone(key), value.into_owned());
+        }
+    }
+    made(seq_event.made_of(parts))
 }
 
 /// What `make` makes of each event. An event it makes nothing of goes no
@@ -655,13 +294,13 @@ fn made_of(
 fn execute_op_sync(
     op: &mut RuntimeOp,
     stream_name: &Arc<str>,
+    context: &SequenceContext,
     sase_engine: &mut Option<crate::sase::SaseEngine>,
     hamlet_aggregator: &mut Option<crate::hamlet::HamletAggregator>,
     shared_hamlet_ref: &Option<Arc<std::sync::Mutex<crate::hamlet::HamletAggregator>>>,
     current_events: &mut Vec<SharedEvent>,
     functions: &FxHashMap<String, UserFunction>,
     filters_without_value: &mut u64,
-    values_left_out: &mut u64,
     filled_at: &mut Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<(), super::error::EngineError> {
     match op {
@@ -674,13 +313,8 @@ fn execute_op_sync(
         RuntimeOp::WhereExpr(expr) | RuntimeOp::Having(expr) => {
             let mut without_value = 0u64;
             current_events.retain(|e| {
-                let (keep, no_value) = evaluator::filter_verdict(
-                    expr,
-                    e.as_ref(),
-                    SequenceContext::empty(),
-                    functions,
-                    empty_vars(),
-                );
+                let (keep, no_value) =
+                    evaluator::filter_verdict(expr, e.as_ref(), context, functions, empty_vars());
                 if no_value {
                     without_value += 1;
                 }
@@ -775,15 +409,13 @@ fn execute_op_sync(
             // doesn't rehash/grow, and use with_capacity_at to skip the
             // wasted Utc::now() syscall that `Event::new()` performs.
             let mut agg_event = match ts {
-                Some(ts) => {
-                    Event::with_capacity_at(AGGREGATION_RESULT_TYPE.clone(), result.len(), ts)
-                }
-                None => Event::with_capacity(AGGREGATION_RESULT_TYPE.clone(), result.len()),
+                Some(ts) => Event::with_capacity_at(Arc::clone(stream_name), result.len(), ts),
+                None => Event::with_capacity(Arc::clone(stream_name), result.len()),
             };
             for (key, value) in result {
                 agg_event.data.insert(key.into(), value);
             }
-            *current_events = vec![Arc::new(agg_event)];
+            *current_events = vec![made(agg_event)];
         }
 
         RuntimeOp::PartitionedAggregate(state) => {
@@ -797,26 +429,26 @@ fn execute_op_sync(
             // Each result carries its key under the key field's own name, as
             // `.emit(<field>: <field>)` reads it, and under `_partition`. An
             // aggregate of the same name wins.
-            let key_field = Arc::clone(&state.key_field);
+            let key_field = state.key_field.clone();
             *current_events = results
                 .into_iter()
                 .map(|(key, result)| {
                     // `+ 2` for the key fields injected below.
                     let cap = result.len() + 2;
                     let mut agg_event = match ts {
-                        Some(ts) => {
-                            Event::with_capacity_at(AGGREGATION_RESULT_TYPE.clone(), cap, ts)
-                        }
-                        None => Event::with_capacity(AGGREGATION_RESULT_TYPE.clone(), cap),
+                        Some(ts) => Event::with_capacity_at(Arc::clone(stream_name), cap, ts),
+                        None => Event::with_capacity(Arc::clone(stream_name), cap),
                     };
                     agg_event
                         .data
                         .insert(PARTITION_FIELD_KEY.clone(), key.clone());
-                    agg_event.data.insert(Arc::clone(&key_field), key);
+                    if let Some(key_field) = &key_field {
+                        agg_event.data.insert(Arc::clone(key_field), key);
+                    }
                     for (key, value) in result {
                         agg_event.data.insert(key.into(), value);
                     }
-                    Arc::new(agg_event)
+                    made(agg_event)
                 })
                 .collect();
         }
@@ -835,12 +467,28 @@ fn execute_op_sync(
                 evaluator::eval_fields(
                     &config.fields,
                     event.as_ref(),
+                    context,
                     functions,
                     empty_vars(),
                     &mut new_event,
                 )?;
-                Some(Arc::new(new_event))
+                // It keeps the type of `event`, the stream's own or not.
+                Some(if Arc::ptr_eq(&new_event.event_type, stream_name) {
+                    made(new_event)
+                } else {
+                    Arc::new(new_event)
+                })
             });
+        }
+
+        // An `.emit()` with no field outputs each event as it is, under the
+        // output's type: its fields, its time and what it says of its time.
+        RuntimeOp::Emit(config) if config.fields.is_empty() => {
+            let event_type = config.event_type.as_ref().unwrap_or(stream_name);
+            *current_events = std::mem::take(current_events)
+                .into_iter()
+                .filter_map(|event| renamed(event, event_type))
+                .collect();
         }
 
         RuntimeOp::Emit(config) => {
@@ -882,16 +530,11 @@ fn execute_op_sync(
                         // field, so `.emit(severity: "critical")` cannot be
                         // replaced by the value of a field named `critical`.
                         crate::engine::types::EmitSource::Literal(v) => Some(v.clone()),
-                        crate::engine::types::EmitSource::Field(name) => {
-                            match evaluator::event_time_field(event, name) {
-                                Some(time) => time,
-                                // Held before it is copied.
-                                None => match event.get(name) {
-                                    Some(value) if !held.add(value) => return None,
-                                    found => found.cloned(),
-                                },
-                            }
-                        }
+                        // Held before it is copied.
+                        crate::engine::types::EmitSource::Field(name) => match event.read(name) {
+                            Some(value) if !held.add(&value) => return None,
+                            found => found.map(Cow::into_owned),
+                        },
                     };
                     // A field reference that finds nothing emits nothing, as
                     // a field `EmitExpr` cannot evaluate does: on an event
@@ -904,8 +547,7 @@ fn execute_op_sync(
                     }
                 }
                 evaluator::count_left_out(left_out);
-                evaluator::as_its_type(&mut new_event);
-                Some(Arc::new(new_event))
+                Some(made(new_event))
             });
         }
 
@@ -927,18 +569,19 @@ fn execute_op_sync(
                 evaluator::eval_fields(
                     &config.fields,
                     event.as_ref(),
+                    context,
                     functions,
                     empty_vars(),
                     &mut new_event,
                 )?;
-                evaluator::as_its_type(&mut new_event);
-                Some(Arc::new(new_event))
+                Some(made(new_event))
             });
         }
 
         RuntimeOp::Print(config) => {
             for event in current_events.iter() {
-                let line = evaluator::print_line(&config.exprs, stream_name, event);
+                let line =
+                    evaluator::print_line(&config.exprs, stream_name, event, context, functions);
                 // On stderr: stdout is the host's, for its results. A line
                 // that cannot be written is lost, and the run goes on.
                 let _ = writeln!(std::io::stderr(), "[PRINT] {line}");
@@ -956,7 +599,7 @@ fn execute_op_sync(
                 };
                 // Written under an evaluation's budget: a text cut short
                 // reads `null`, as a value cut short does.
-                let data = evaluator::log_text(event, config.data_field.as_deref())
+                let data = evaluator::log_text(event, config.data.as_ref(), context, functions)
                     .unwrap_or_else(|| evaluator::CUT_TEXT.to_string());
                 let msg = evaluator::OneLine(msg);
 
@@ -998,7 +641,6 @@ fn execute_op_sync(
                             &match_result,
                             event.timestamp,
                             event.time_unreadable(),
-                            values_left_out,
                         ));
                     }
                 }
@@ -1066,8 +708,8 @@ fn execute_op_sync(
                         if agg_result.query_id != config.query_id {
                             continue;
                         }
-                        let mut trend_event = Event::new("TrendAggregateResult");
-                        trend_event.timestamp = event.timestamp;
+                        let mut trend_event =
+                            Event::new_at(Arc::clone(stream_name), event.timestamp);
                         varpulis_core::event_time::inherit(&mut trend_event, event);
                         trend_event
                             .data
@@ -1143,7 +785,7 @@ fn execute_op_sync(
                         trend_event
                             .data
                             .insert("is_final".into(), Value::Bool(agg_result.is_final));
-                        trend_results.push(Arc::new(trend_event));
+                        trend_results.push(made(trend_event));
                     }
                 }
             }
@@ -1233,7 +875,7 @@ fn execute_op_sync(
                     evaluator::eval_expr_with_functions(
                         expr,
                         event.as_ref(),
-                        SequenceContext::empty(),
+                        context,
                         functions,
                         empty_vars(),
                     );
@@ -1247,9 +889,8 @@ fn execute_op_sync(
             // Side-effect operator: log the alert message, don't consume events.
             for event in current_events.iter() {
                 // A message cut is not logged, and counts in `calls_cut`.
-                if let Some(message) =
-                    evaluator::alert_message(config.message_template.as_deref(), event)
-                {
+                let template = config.message_template.as_deref();
+                if let Some(message) = evaluator::alert_message(template, event, context) {
                     let message = evaluator::OneLine(message);
                     tracing::info!(target: PROGRAM_LOG_TARGET, stream = %stream_name, "Alert: {message}");
                 }
@@ -1330,13 +971,13 @@ pub fn execute_pipeline_sync(
         execute_op_sync(
             op,
             &stream.name_arc,
+            &stream.context,
             &mut stream.sase_engine,
             &mut stream.hamlet_aggregator,
             &stream.shared_hamlet_ref,
             &mut current_events,
             functions,
             &mut stream.filters_without_value,
-            &mut stream.values_left_out,
             &mut filled_at,
         )?;
         stream.calls_cut += evaluator::calls_cut() - cuts;
@@ -1383,12 +1024,21 @@ mod tests {
     use varpulis_core::ast::Expr;
     use varpulis_core::Value;
 
-    use super::evaluator::{self, print_line};
-    use super::{
-        build_events_array, cloned_within, event_map, LeftOut, EVENTS_ROOM, FIRST_LAST_ROOM,
-    };
+    use super::evaluator;
     use crate::event::Event;
+    use crate::sequence::SequenceContext;
     use crate::EvalBudget;
+
+    fn print_line(exprs: &[Expr], stream: &str, event: &Event) -> String {
+        let none = rustc_hash::FxHashMap::default();
+        evaluator::print_line(exprs, stream, event, SequenceContext::empty(), &none)
+    }
+
+    fn log_text(event: &Event, field: &str) -> Option<String> {
+        let data = Expr::Ident(field.to_string());
+        let none = rustc_hash::FxHashMap::default();
+        evaluator::log_text(event, Some(&data), SequenceContext::empty(), &none)
+    }
 
     #[test]
     fn a_print_whose_text_passes_the_byte_budget_writes_null_and_is_counted() {
@@ -1488,120 +1138,14 @@ mod tests {
         for (field, line) in [("s", written.to_string()), ("l", format!("[{written}]"))] {
             let exprs = [Expr::Ident(field.to_string())];
             assert_eq!(print_line(&exprs, "S", &event), line);
-            assert_eq!(evaluator::log_text(&event, Some(field)), Some(line));
+            assert_eq!(log_text(&event, field), Some(line));
         }
         // A thousand line breaks take 2 002 bytes, the quotes among them.
         let event = Event::new("T").with_field("s", "\n".repeat(1000));
         for (bytes, len) in [(1500, None), (2500, Some(2002))] {
             let _budget = super::super::budget::enter(EvalBudget::new(1_000_000, bytes));
-            let logged = evaluator::log_text(&event, Some("s"));
+            let logged = log_text(&event, "s");
             assert_eq!(logged.map(|text| text.len()), len);
         }
-    }
-
-    fn tick(price: f64) -> Event {
-        Event::new("Tick").with_field("price", price)
-    }
-
-    /// The `_events_{alias}` array is truncated to the cap. This is the
-    /// resource-safety backstop: a Kleene closure is bounded by SASE's
-    /// `MAX_KLEENE_EVENTS` (20), far below `MAX_ARRAY_ELEMENTS`, so the cap
-    /// cannot be reached end-to-end and is verified here instead.
-    ///
-    /// Fail-before: removing `.take(cap)` in `build_events_array` returns all
-    /// `cap + 5` elements and this assertion fails. Pass-after: it is capped.
-    #[test]
-    fn build_events_array_truncates_at_cap() {
-        let cap = crate::limits::MAX_ARRAY_ELEMENTS;
-        let evs: Vec<Event> = (0..(cap + 5)).map(|i| tick(i as f64)).collect();
-        let refs: Vec<&Event> = evs.iter().collect();
-        let (arr, _) = build_events_array(&refs, cap, false);
-        assert_eq!(arr.len(), cap, "array must be capped at MAX_ARRAY_ELEMENTS");
-        // Truncation keeps the FIRST `cap` events so positional access (alias[i]
-        // for small i) stays valid.
-        match &arr[0] {
-            Value::Map(m) => assert_eq!(m.get("price"), Some(&Value::Float(0.0))),
-            other => panic!("expected Map element, got {other:?}"),
-        }
-    }
-
-    /// Below the cap, every captured event is materialized (no truncation).
-    #[test]
-    fn build_events_array_keeps_all_under_cap() {
-        let evs: Vec<Event> = (0..5).map(|i| tick(i as f64)).collect();
-        let refs: Vec<&Event> = evs.iter().collect();
-        let (arr, _) = build_events_array(&refs, crate::limits::MAX_ARRAY_ELEMENTS, false);
-        assert_eq!(arr.len(), 5);
-    }
-
-    fn nested(levels: usize) -> Value {
-        (0..levels).fold(Value::Int(7), |inner, _| Value::array(vec![inner]))
-    }
-
-    /// A field nests in a match's map of an event at most the room the map
-    /// leaves it, 63 levels for `first(alias)` and `last(alias)`, 62 for
-    /// `_events_{alias}`: one level more is left out, and counted.
-    #[test]
-    fn a_match_map_keeps_a_field_as_deep_as_its_room_and_leaves_out_one_deeper() {
-        assert_eq!((FIRST_LAST_ROOM, EVENTS_ROOM), (63, 62));
-        for room in [FIRST_LAST_ROOM, EVENTS_ROOM] {
-            let ev = Event::new("D")
-                .with_field("k", "x")
-                .with_field("fits", nested(room))
-                .with_field("past", nested(room + 1));
-            let (map, left) = event_map(&ev, false, false, room);
-            assert_eq!(map.get("k"), Some(&Value::str("x")));
-            assert_eq!(map.get("fits"), Some(&nested(room)));
-            assert!(map.get("past").is_none(), "{room}");
-            assert_eq!(
-                left,
-                LeftOut {
-                    fields: 1,
-                    timestamp: false
-                }
-            );
-        }
-        let (maps, left_out) = build_events_array(
-            &[
-                &Event::new("D").with_field("past", nested(EVENTS_ROOM + 1)),
-                &Event::new("D").with_field("fits", nested(EVENTS_ROOM)),
-            ],
-            8,
-            false,
-        );
-        assert_eq!((maps.len(), left_out), (2, 1));
-        assert_eq!(cloned_within(&nested(3), 3), Some(nested(3)));
-        assert_eq!(cloned_within(&nested(4), 3), None);
-    }
-
-    /// A `timestamp` field too deep for a map built without the event's time
-    /// is left out, and said to be. A map built with it, as each map in
-    /// `_events_{alias}` is, holds the event's time instead: it leaves no
-    /// such field out, and the map of `first(alias)` or `last(alias)` counts
-    /// it for the event when the event has a map in `_events_{alias}`.
-    #[test]
-    fn a_timestamp_field_too_deep_gives_way_to_the_events_time() {
-        let ev = Event::new("D").with_field("timestamp", nested(FIRST_LAST_ROOM + 1));
-        let (map, left) = event_map(&ev, false, false, FIRST_LAST_ROOM);
-        assert!(map.get("timestamp").is_none());
-        let first = LeftOut {
-            fields: 1,
-            timestamp: true,
-        };
-        assert_eq!(left, first);
-        let (map, left) = event_map(&ev, true, false, EVENTS_ROOM);
-        assert_eq!(
-            map.get("timestamp").cloned(),
-            ev.time_millis().map(Value::Int)
-        );
-        assert_eq!(left, LeftOut::default());
-        assert_eq!(first.not_listed(true), 1);
-        assert_eq!(first.not_listed(false), 1);
-        let other = LeftOut {
-            fields: 2,
-            timestamp: false,
-        };
-        assert_eq!(other.not_listed(true), 0);
-        assert_eq!(other.not_listed(false), 2);
     }
 }

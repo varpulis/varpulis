@@ -508,7 +508,13 @@ In a pattern, the key may be written with the step alias that binds it —
 `.partition_by(login.user_id)` — which means the same thing as
 `.partition_by(user_id)`: partition keys are resolved per incoming event, before
 any alias is bound, so the alias is documentation for the reader. The alias must
-name a step of that pattern.
+name a step of that pattern. The matches carry the key, and a `.window()` or an
+`.aggregate()` over them in the same stream is by that key, that of a named
+pattern's `partition by` included.
+
+`event_type` and `timestamp` are keys as a field is, and every event has them:
+`.partition_by(event_type)` has a window for each type a `merge()` gives, and
+`.partition_by(timestamp)` puts together the events of one millisecond.
 
 Two events share a partition, of a pattern or of a window, when their keys
 are equal as `==` compares them: `7` and `"7"` are two keys, as are `true` and
@@ -543,10 +549,12 @@ window and an unpartitioned pattern engine. Derive the value into a field with
   and by key when two windows end together. A join of them judges each at
   the time it carries ([Window Results](joins.md#window-results))
 - Each result of `.aggregate()` carries its key under the key field's
-  name, so `.emit(device: device_id)` reads it, and under `_partition`.
-  `7` and `7.0` are one key, which comes out as the first event of the
-  window holds it. An aggregate of the key field's name takes the key's
-  place, as `k: last(k)`, which gives it as the last one does
+  name, so `.emit(device: device_id)` reads it, and under `_partition`:
+  under `_partition` alone when the key is `timestamp`, which reads the
+  time of the result. `7` and `7.0` are one key, which comes out as the
+  first event of the window holds it, and in a match as its first event
+  does. An aggregate of the key field's name takes the key's place, as
+  `k: last(k)`, which gives it as the last one does
 - A key whose windows hold nothing is dropped once the clock has gone a
   window's length past the last one it gave, so memory scales with the
   keys of the open windows

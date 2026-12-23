@@ -64,8 +64,12 @@ run closes with the event that completes it, so a filter on the match would
 lose the user's transfer that follows another user's; the condition is
 judged on each transfer instead. `t.timestamp` there is the time the engine
 placed the transfer at, which the match carries too. A `.where()` that
-reads anything else (a bare name, `count(b)` or `match_count`), or that
-follows a closure or an operator that acts on the match, filters the match.
+reads anything else (a bare name, `count(b)`, `b.LEN` or `match_count`), that
+calls a function of the program or a method, that is written with `if`, `?.`
+or `??`, or that follows a closure or an operator that acts on the match,
+filters the match. Where such a condition should decide which event completes
+the run, write it in the step:
+`-> Transfer where same(user_id, l.user_id) as t`.
 
 The same holds after a named pattern, in the stream that reads it:
 `pattern P = Login as l -> Transfer as t within 5m` read by
@@ -300,11 +304,12 @@ stream X = Start -> all Reading as b -> End
 **Note**: `b.field` (without `.LEN` or indexing) returns the **last** captured event's field. This is a Varpulis-specific ergonomic shortcut. To get a specific element, use `b[i].field`. To get a list, use `collect(b.field)`. `first()` and `last()` take the closure, not one of its fields: `first(b.field)` is refused (E046), write `first(b).field`.
 
 `b.LEN`, `b[0]`, `count(b)`, `first(b)`, `collect(b)` and `sum(b.field)`
-read the whole match, in an operator after the last step. The `where` of a
-step is judged on one event while the pattern still takes others, and so
-are a `.where()` written before a `->` and the `where` of a `.not()`: there
-`b.field` reads the last event `b` took, and the others are refused (E054).
-Write the condition in a `.where()` after the last step.
+read the whole match, in an operator after the last step and in a stream that
+reads the matches. The `where` of a step is judged on one event while the
+pattern still takes others, and so are a `.where()` written before a `->` and
+the `where` of a `.not()`: there `b.field` reads the last event `b` took, and
+the others are refused (E054). Write the condition in a `.where()` after the
+last step.
 
 > **Paper reference**: SASE+ (SIGMOD 2008) Query 3 uses `a.LEN` for sequence length and `a[a.LEN]` for the last element. Varpulis uses zero-indexing (`b[0]`, `b[b.LEN - 1]`) following common programming conventions.
 
@@ -731,14 +736,16 @@ pattern SameUser =
 A match holds the fields of each step's event under `alias_field`, so two
 aliases one of which is the other followed by `_` are refused (E047): with
 `a` and `a_b`, `a.b_x` and `a_b.x` are both `a_b_x`, and the one written last
-was read for both. An alias names one step: after `A as a -> B as a`, `a.x` is
-that of `B` and nothing reads the event of `A`, which `varpulis check` warns
-about (W036). A step that compares its event with the one before under the same
-alias is no such case: `T as t -> T where x > t.x as t`. In a stream, a closure
-is a step of a sequence: `all A
-as b` on a stream with no `->` is refused (E020), where it ran as a plain
-stream and `count(b)` and `b.x` had no value. A closure on its own is a
-named pattern, which a stream reads:
+was read for both. The key of the pattern has its own name on the match:
+with `.partition_by(user_id)`, `user_id` is the key, and `user.id` the field
+`id` of a step `user`. An alias names one step: after `A as a -> B as a`,
+`a.x` is that of `B` and nothing reads the event of `A`, which `varpulis
+check` warns about (W036). A step that compares its event with the one before
+under the same alias is no such case: `T as t -> T where x > t.x as t`. In a
+stream, a closure is a step of a sequence: `all A as b` on a stream with no
+`->` is refused (E020), where it ran as a plain stream and `count(b)` and
+`b.x` had no value. A closure on its own is a named pattern, which a stream
+reads:
 
 ```vpl
 pattern Burst = all A as b within 1m
@@ -856,7 +863,7 @@ stream Warming = TempReading as first
 
 Readings 10, 9, 8, 9, 12, then 11, of one sensor, give one alert, at the 11: `start: 8.0, peak: 12.0, steps: 2`. The 10 opens a run. The 9 cannot be the trend's first point, since it is not above the 10, so it opens a run that takes the place of the 10's; the 8 does the same. The 9 and the 12 are the trend's points: they open no run. The 11 ends the trend and opens the next run.
 
-1. **A group is written.** A trend's group is its partition (`.partition_by()`), its run of the steps before the anchor step, and its keys: each field or field path that a part of the trend's condition, among the parts joined by `and` at its top, compares with `==` to the same field or path of the closure's own alias, of the anchor, or of a step before the anchor (`sensor_id == first.sensor_id`, `meta.site == first.meta.site`, either side). The key's value is the base's (below), or that step's; events without a value there, or with `null`, are one more group. Nothing else makes a group: a key inside a function, under `or` or `not`, between two different fields or paths, or reached through an index is a condition like any other. The group's run is its run past the anchor step: waiting for the trend's first point, or in the trend.
+1. **A group is written.** A trend's group is its partition (`.partition_by()`), its run of the steps before the anchor step, and its keys: each field or field path that a part of the trend's condition, among the parts joined by `and` at its top, compares with `==` to the same field or path of the closure's own alias, of the anchor, or of a step before the anchor (`sensor_id == first.sensor_id`, `meta.site == first.meta.site`, either side). The key's value is the base's (below), or that step's; events without a value there, or with `null`, are one more group. Nothing else makes a group: a key inside a function, under `or` or `not`, between two different fields or paths, or reached through an index is a condition like any other, and so is one of `timestamp` or `event_type`, which are no fields. The group's run is its run past the anchor step: waiting for the trend's first point, or in the trend.
 2. **Until the trend's first point, the base moves where the anchor step completes.** A run holds the trend's base, the event its rise is measured from: the last event of the anchor step (`first`), or, in a pattern that starts with the trend and has a step after it, the trend's first event. The anchor step completes at the step itself, at either alternative of an `or`, at the second half of an `and`, or at the last step of a sequence inside them. An event that completes it for a run of the group, and that the trend does not take as its first point, becomes the base, whatever part of the trend's condition refuses it. An event that only starts a part of the anchor step (the first step of a sequence in an `or`, one half of an `and`), or that the anchor's own condition refuses, moves no base: the runs it opens inside the anchor step follow the selection, as in a pattern without a trend. At the pattern's first step, the run that completes the anchor step takes the place of the group's waiting run, and when several do at one event, the one the selection opened last stays; under `.stnm()`, an event another run takes opens no run, and moves no base there. Past it, when the anchor step is one step or an `or` of single steps, the waiting run takes in place an event of its group that the step, or either alternative, takes: it keeps its earlier steps and its `within`, and the other alternative's alias no longer holds an event. An absence between the anchor and the trend changes nothing, and is watched from the new anchor. Under `where temperature > rising.temperature and temperature < first.temperature + 10`, after readings 10 and 5, a 12 rises from the 5, not from the 10, and a 16, too far above the 5, becomes the base. In a pattern that is only a trend, the trend's first event is a point: each reading is in one trend, which may hold that reading alone.
 3. **While the trend lasts,** an event of its type and group that does not continue it ends a trend that ends the pattern: the match comes out, and the event, which is not in the trend, opens the next run, under `.stnm()` as under the default. A reading of another sensor is such an event unless a key or `.partition_by()` sets the sensors apart. In a trend followed by another step, an event of its group that the next step does not take is a dip: the trend skips it, and it opens no run in the group. A run of the group that completes the anchor step while the trend lasts leaves, with the events it holds. In `(T as s and U as u) -> all T.increasing(v) as t`, a `U` completes the runs of the `T`s before it, and opens a run that waits for a `T`. When the next `T` starts or continues the trend, that run completes the `and` while the trend lasts, and leaves: a second rise after the first, with no `U` between them, gives no match, since the `U` went with the run that left.
 4. **An event that says nothing about the trend** opens no run in a group that has one, and neither moves the base, continues, ends nor dips the trend: an event of the trend's type that its condition does not take and that lacks a value the trend compares through the closure's own alias (no such field, or `null` there: the field of `.increasing()` and `.decreasing()` among them), and, on the events' time, an event stamped before the latest event of the group's run, which is hidden from that run (see [Sequence](#sequence)). An event the condition takes is in the trend, whatever it lacks: `where temperature > rising.temperature or alarm == true` takes a reading without `temperature` whose `alarm` is `true`. In a group that has no run, such an event is read as any other.
@@ -949,6 +956,19 @@ pattern PerUser =
     -> Logout
     within 1h
     partition by user_id
+```
+
+The match carries the key under its name, so what comes after the pattern
+reads it, and a window over the matches is by that key too:
+
+```vpl
+# How many times an hour each host fails, then succeeds within a minute.
+stream PairsPerHost = Fail as f -> Ok as o
+    .within(1m)
+    .partition_by(host)
+    .window(1h)
+    .aggregate(pairs: count())
+    .emit(host: host, pairs: pairs)
 ```
 
 **Benefits:**
