@@ -630,7 +630,9 @@ fn why(reason: Cut) -> String {
         Cut::Steps => format!(
             "it took more than its {} steps (a node of an expression, a statement, a condition of \
              an if or an elif, a loop pass, a call, an element a built-in function or the nesting \
-             check works through, or 256 bytes read, hashed, compared or copied, each take one)",
+             check works through, or 256 bytes read, hashed, compared or copied, each take one; \
+             regex_match takes those of its search, and those of compiling a pattern that the \
+             program does not write)",
             limit().steps
         ),
         Cut::Bytes => format!(

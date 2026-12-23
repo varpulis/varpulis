@@ -1262,7 +1262,8 @@ budget:
   `replace` replaces, a comparison `unique` makes) and each 256 bytes
   read, hashed, compared or copied, the pattern of a search included each
   time it is searched for. `regex_match` pays
-  [for its search](builtins.md#regular-expressions). A list or a map given to
+  [for its search](builtins.md#regular-expressions), and for compiling a
+  pattern that the program does not write. A list or a map given to
   a parameter, a result or a variable whose type holds a `float`
   (`xs: [float]`) is [gone through](types.md#an-integer-in-a-float), a step
   for every four values in it. 1 000 000 by default.

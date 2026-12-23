@@ -110,6 +110,23 @@ fn a_search_past_the_budget_is_cut_and_counted() {
     }
 }
 
+/// The load evaluates a variable's search. Cut there, it refuses the
+/// program, and the error says what a search takes.
+#[test]
+fn a_search_past_the_budget_at_the_load_refuses_the_program() {
+    let long = a_and_b(2_000);
+    let source =
+        format!("var v = regex_match('{long}', '{DEAR}')\n\nstream S = T\n    .emit(v: 1)\n");
+    let options = CompileOptions::new().eval_budget(steps(20_000));
+    let why = Program::compile_with(&source, &options).expect_err("cut");
+    let why = why.to_string();
+    assert!(
+        why.contains("regex_match takes those of its search"),
+        "{why}"
+    );
+    compile(&source);
+}
+
 /// 200 patterns, in shapes that detection rules use.
 fn patterns() -> Vec<String> {
     const NAMES: [&str; 20] = [
@@ -226,6 +243,11 @@ fn a_pattern_is_the_programs_wherever_the_program_writes_it() {
         "stream R = T\n    .select(s: s, p: 'LARGE')\n\nstream S = R\n    \
          .emit(v: regex_match(s, p))\n"
             .to_string(),
+        // The load evaluates it, as any other evaluation.
+        format!(
+            "var v = regex_match('abcdefgh', 'LARGE')\n{}",
+            emit("s.len() == 8")
+        ),
     ];
     let event = json!({"s": "abcdefgh"});
     for source in programs {
