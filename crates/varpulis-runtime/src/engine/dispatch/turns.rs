@@ -78,7 +78,8 @@ use super::{
 };
 use crate::event::{Event, SharedEvent};
 use crate::persistence::{
-    SerializableEvent, StreamWaitingCheckpoint, WaitingCheckpoint, WaitingItem,
+    SerializableEvent, StreamWaitingCheckpoint, WaitingCheckpoint, WaitingItem, WaitingStart,
+    WaitingTurn,
 };
 use crate::window::WindowEnd;
 
@@ -88,9 +89,8 @@ use crate::window::WindowEnd;
 ///
 /// The close due first comes first, as the clock gives them, and at one
 /// instant those of a stream come after those of the streams above it, then
-/// as the program declares the streams. What a stream gives comes no earlier
-/// than what it read for it: what a window passes on, and what the streams
-/// below make of it, comes once the window closes.
+/// as the program declares the streams. What a window passes on comes once
+/// the window closes, and so do the waits of a stream that has read it.
 #[derive(Clone)]
 struct Turn {
     /// When the close it comes from is due (the last instant of the window,
@@ -109,6 +109,10 @@ struct Turn {
     passed: usize,
     /// Its passage through each of them, the last first.
     way: Option<Arc<Step>>,
+    /// What it comes out with where that is not `due` and `from`: a stream it
+    /// passed through had read something that comes out later, and what a
+    /// stream gives comes out in the order it gives it.
+    after: Option<(DateTime<Utc>, (usize, u64))>,
 }
 
 /// The passage of an item through a stream, on its way from a close.
@@ -132,6 +136,16 @@ impl Drop for Step {
 }
 
 impl Turn {
+    /// When it comes out of a live run, and with which close or input event.
+    fn out(&self) -> (DateTime<Utc>, (usize, u64)) {
+        self.after.unwrap_or((self.due, self.from))
+    }
+
+    /// Which of two results comes out of a live run first.
+    fn out_order(&self, other: &Self) -> Ordering {
+        (self.out().cmp(&other.out())).then_with(|| self.order(other))
+    }
+
     /// Which of two turns comes first.
     fn order(&self, other: &Self) -> Ordering {
         let start = |turn: &Self| (turn.due, turn.from, turn.passed, turn.index);
@@ -150,6 +164,54 @@ impl Turn {
             (way, other) = (&one.before, &two.before);
         }
         order
+    }
+
+    /// That of the close numbered `number` of the stream at `place`.
+    const fn of_close(due: DateTime<Utc>, place: usize, number: u64) -> Self {
+        Self {
+            due,
+            from: (place + 1, number),
+            index: 0,
+            passed: 0,
+            way: None,
+            after: None,
+        }
+    }
+
+    /// For a snapshot, the streams in the places of `seats`.
+    fn saved(&self, seats: &[Seat]) -> WaitingTurn {
+        let start = |(due, (from, number)): (DateTime<Utc>, (usize, u64))| WaitingStart {
+            due_ns: time_range::nanos(due),
+            closed_by: from.checked_sub(1).map(|at| seats[at].name.clone()),
+            number,
+        };
+        let way = std::iter::successors(self.way.as_ref(), |step| step.before.as_ref());
+        WaitingTurn {
+            start: start((self.due, self.from)),
+            index: self.index,
+            way: way.map(|step| step.at).collect(),
+            after: self.after.map(start),
+        }
+    }
+
+    /// From a snapshot, each stream in its place of `places`.
+    fn restored(saved: &WaitingTurn, places: &FxHashMap<String, usize>) -> Self {
+        let start = |start: &WaitingStart| {
+            let place = start.closed_by.as_ref().and_then(|by| places.get(by));
+            let from = place.map_or(0, |place| place + 1);
+            let due = DateTime::from_timestamp_nanos(start.due_ns);
+            (due, (from, start.number))
+        };
+        let step = |before, at: &(usize, usize)| Some(Arc::new(Step { at: *at, before }));
+        let (due, from) = start(&saved.start);
+        Self {
+            due,
+            from,
+            index: saved.index,
+            passed: saved.way.len(),
+            way: saved.way.iter().rev().fold(None, step),
+            after: saved.after.as_ref().map(start),
+        }
     }
 }
 
@@ -280,8 +342,7 @@ pub(super) struct Source {
 /// What a [`Source`] is.
 enum What {
     /// A close, by its number: of the window whose last instant this is or,
-    /// without one, of waits, each due at the time of its match. An item read
-    /// after one due later is as a close due then.
+    /// without one, of waits, each due at the time of its match.
     Close(u64, Option<DateTime<Utc>>),
     /// An item read: its turn, and the place of the stream among those that
     /// read it.
@@ -357,10 +418,10 @@ struct Seat {
     stopped: Option<Stopped>,
     /// The latest place in time of an item it read.
     read_through: DateTime<Utc>,
-    /// The latest due ([`Turn::due`]) of what it has read that comes after
-    /// its own time, below a window whose events go on: nothing it gives
-    /// comes before that. `None` once nothing can.
-    read_due: Option<DateTime<Utc>>,
+    /// The turn of what it has read or closed last, while that comes out
+    /// after its own time, below a window whose events go on. `None` once
+    /// nothing it gives can come out before.
+    read_last: Option<Turn>,
 }
 
 /// The streams in the order they take their turns in, and what they give one
@@ -396,6 +457,9 @@ impl Turns {
     /// `ended` or of waits, as an input event of its own, `input`.
     pub(super) fn close(&mut self, ended: Option<WindowEnd>, input: InputId) -> Source {
         self.count += 1;
+        if let Some(last) = &mut self.seats[self.now].read_last {
+            *last = Turn::of_close(last.out().0, self.now, self.count);
+        }
         let what = What::Close(self.count, ended.map(WindowEnd::last_instant));
         Source { what, input }
     }
@@ -405,13 +469,11 @@ impl Turns {
         match &source.what {
             What::Close(number, ended) => {
                 let due = ended.unwrap_or(event.timestamp);
-                let read_due = self.seats[self.now].read_due;
+                let last = self.seats[self.now].read_last.as_ref();
+                let due = last.map_or(due, |last| last.out().0.max(due));
                 Turn {
-                    due: read_due.map_or(due, |read| read.max(due)),
-                    from: (self.now + 1, *number),
                     index,
-                    passed: 0,
-                    way: None,
+                    ..Turn::of_close(due, self.now, *number)
                 }
             }
             What::Read(turn, reader) => Turn {
@@ -453,6 +515,7 @@ impl Turns {
                     index: 0,
                     passed: 0,
                     way: None,
+                    after: None,
                 },
                 reader,
                 input,
@@ -464,12 +527,16 @@ impl Turns {
     /// the source of what the stream gives as it does.
     fn read(&mut self, given: Given) -> (SharedEvent, Source) {
         let seat = &mut self.seats[self.now];
-        if seat.waits && given.turn.due > given.at {
-            seat.read_due = seat.read_due.max(Some(given.turn.due));
-        } else if seat.read_due.is_some_and(|due| due <= given.at) {
-            seat.read_due = None;
+        let mut turn = given.turn;
+        let last = seat.read_last.take();
+        let later = last.filter(|last| last.out().0 > given.at && turn.out_order(last).is_lt());
+        if let Some(last) = later {
+            self.count += 1;
+            turn.after = Some((last.out().0, (self.now + 1, self.count)));
         }
-        let after = seat.read_due.filter(|due| *due > given.turn.due);
+        if seat.waits && turn.out().0 > given.at {
+            seat.read_last = Some(turn.clone());
+        }
         let any_order = !seat.waits || seat.undated || self.in_order.is_none();
         debug_assert!(
             any_order || given.at >= seat.read_through,
@@ -479,12 +546,7 @@ impl Turns {
             seat.read_through
         );
         seat.read_through = seat.read_through.max(given.at);
-        let what = if after.is_some() {
-            self.count += 1;
-            What::Close(self.count, after)
-        } else {
-            What::Read(given.turn, given.reader)
-        };
+        let what = What::Read(turn, given.reader);
         let input = given.input;
         (given.event, Source { what, input })
     }
@@ -520,11 +582,14 @@ impl Turns {
     /// What goes out, in the order of the clock, as a pass gives it; that of
     /// the end of the input in time order.
     fn output(&mut self) -> Vec<Emitted> {
-        let end = self.end;
-        let at = |given: &Outgoing| end.then_some(given.event().timestamp);
-        self.out.sort_by(|(a, a_turn, _), (b, b_turn, _)| {
-            at(a).cmp(&at(b)).then_with(|| a_turn.order(b_turn))
-        });
+        if self.end {
+            let at = |given: &Outgoing| given.event().timestamp;
+            self.out.sort_by(|(a, a_turn, _), (b, b_turn, _)| {
+                at(a).cmp(&at(b)).then_with(|| a_turn.order(b_turn))
+            });
+        } else {
+            self.out.sort_by(|(_, a, _), (_, b, _)| a.out_order(b));
+        }
         let out = self.out.drain(..);
         out.map(|(given, _, input)| (given, input)).collect()
     }
@@ -564,7 +629,10 @@ impl Turns {
         &self,
         streams: &FxHashMap<String, StreamDefinition>,
     ) -> Option<WaitingCheckpoint> {
-        let mut saved = WaitingCheckpoint::default();
+        let mut saved = WaitingCheckpoint {
+            numbers: self.count,
+            ..WaitingCheckpoint::default()
+        };
         // The place of each event and of each input event in the snapshot.
         let mut events: FxHashMap<*const Event, usize> = FxHashMap::default();
         let mut inputs: FxHashMap<InputId, usize> = FxHashMap::default();
@@ -573,7 +641,7 @@ impl Turns {
             if inbox.len() == 0
                 && seat.seen.is_none()
                 && seat.stopped.is_none()
-                && seat.read_due.is_none()
+                && seat.read_last.is_none()
             {
                 continue;
             }
@@ -590,18 +658,11 @@ impl Turns {
                     saved.budgets.push(self.inputs.left(given.input).left());
                     saved.budgets.len() - 1
                 });
-                let (from, number) = given.turn.from;
-                let way =
-                    std::iter::successors(given.turn.way.as_ref(), |step| step.before.as_ref());
                 WaitingItem {
                     event,
                     budget,
                     at_ns: time_range::nanos(given.at),
-                    due_ns: time_range::nanos(given.turn.due),
-                    closed_by: from.checked_sub(1).map(|at| self.seats[at].name.clone()),
-                    number,
-                    index: given.turn.index,
-                    way: way.map(|step| step.at).collect(),
+                    turn: given.turn.saved(&self.seats),
                 }
             });
             let sase = streams.get(&seat.name).and_then(|s| s.sase_engine.as_ref());
@@ -617,7 +678,7 @@ impl Turns {
                 read_through_ns: (seat.seen.as_ref()).map(|seen| time_range::nanos(seen.through)),
                 step_clocks_ns: steps.map(|(ty, at)| (ty, time_range::nanos(at))).collect(),
                 stopped: stopped.map(|(ty, at)| (ty.clone(), at.map(time_range::nanos))),
-                read_due_ns: seat.read_due.map(time_range::nanos),
+                read_last: seat.read_last.as_ref().map(|turn| turn.saved(&self.seats)),
             };
             saved.streams.insert(seat.name.clone(), stream);
         }
@@ -632,7 +693,7 @@ impl Turns {
         streams: &FxHashMap<String, StreamDefinition>,
         budget: EvalBudget,
     ) {
-        self.count = 0;
+        self.count = saved.map_or(0, |saved| saved.numbers);
         self.in_order = None;
         self.inputs.clear();
         for seat in &mut self.seats {
@@ -641,7 +702,7 @@ impl Turns {
             seat.behind = false;
             seat.seen = None;
             seat.stopped = None;
-            seat.read_due = None;
+            seat.read_last = None;
         }
         let Some(saved) = saved else {
             return;
@@ -672,7 +733,7 @@ impl Turns {
             });
             let stopped = saved.stopped.as_ref();
             seat.stopped = stopped.map(|(ty, at)| (ty.clone(), at.map(time)));
-            seat.read_due = saved.read_due_ns.map(time);
+            seat.read_last = (saved.read_last.as_ref()).map(|turn| Turn::restored(turn, &places));
             for item in &saved.items {
                 let event = &events[item.event];
                 let readers = self.readers.get(&*event.event_type);
@@ -680,24 +741,14 @@ impl Turns {
                 let Some(reader) = reader else {
                     continue;
                 };
-                let from = item.closed_by.as_ref();
-                let from = from.map_or(Some(0), |by| Some(places.get(by)? + 1));
-                let step = |before, at: &(usize, usize)| Some(Arc::new(Step { at: *at, before }));
-                self.count = self.count.max(item.number);
                 let given = Given {
                     event: Arc::clone(event),
                     at: time(item.at_ns),
-                    turn: Turn {
-                        due: time(item.due_ns),
-                        from: (from.unwrap_or(0), item.number),
-                        index: item.index,
-                        passed: item.way.len(),
-                        way: item.way.iter().rev().fold(None, step),
-                    },
+                    turn: Turn::restored(&item.turn, &places),
                     reader,
                     input: item.budget,
                 };
-                if item.closed_by.is_none() && item.way.is_empty() {
+                if item.turn.start.closed_by.is_none() && item.turn.way.is_empty() {
                     seat.inbox.take_event(given);
                 } else {
                     seat.inbox.given.push(given);
@@ -892,7 +943,7 @@ impl Engine {
                 seen: None,
                 stopped: None,
                 read_through: DateTime::<Utc>::MIN_UTC,
-                read_due: None,
+                read_last: None,
             });
         }
         let readers = self.router.all_routes().iter().map(|(key, streams)| {
@@ -1353,8 +1404,9 @@ impl Engine {
             }
         });
         let seat = &mut turns.seats[place];
-        let read_due = |due: &DateTime<Utc>| gives_from.is_some_and(|gives| gives.at <= *due);
-        seat.read_due = seat.read_due.filter(read_due);
+        let last = seat.read_last.take();
+        seat.read_last =
+            last.filter(|last| gives_from.is_some_and(|gives| gives.at <= last.out().0));
         seat.gives_from = gives_from;
         seat.behind = behind;
         seat.seen = seen.or_else(|| seat.seen.take().filter(|_| behind));

@@ -1049,6 +1049,8 @@ pub struct WaitingCheckpoint {
     /// The streams that have something to read, or that are below one, by
     /// name.
     pub(crate) streams: HashMap<String, StreamWaitingCheckpoint>,
+    /// How many input events and closes have a number so far.
+    pub(crate) numbers: u64,
 }
 
 /// What one stream has yet to read ([`WaitingCheckpoint`]).
@@ -1066,9 +1068,9 @@ pub(crate) struct StreamWaitingCheckpoint {
     /// The type it waited for when it stopped waiting, with the clock of the
     /// type then.
     pub(crate) stopped: Option<(String, Option<i64>)>,
-    /// When the last window whose events it read closed, in nanoseconds
-    /// since the epoch, while something it gives can still come before that.
-    pub(crate) read_due_ns: Option<i64>,
+    /// The turn of what it read or closed last, while something it gives can
+    /// still come before what a window above, whose events go on, gave last.
+    pub(crate) read_last: Option<WaitingTurn>,
 }
 
 /// An event or a result that a stream has yet to read, and its place among
@@ -1082,19 +1084,33 @@ pub(crate) struct WaitingItem {
     /// When it is read, in nanoseconds since the epoch: its time, or that of
     /// the event before it.
     pub(crate) at_ns: i64,
-    /// When what it comes from was due, in nanoseconds since the epoch.
-    pub(crate) due_ns: i64,
-    /// The stream whose close it comes from; `None` for an input event, and
-    /// for what one gives.
-    pub(crate) closed_by: Option<String>,
-    /// The number of that close or input event.
-    pub(crate) number: u64,
+    pub(crate) turn: WaitingTurn,
+}
+
+/// The place of an item among those of its instant.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WaitingTurn {
+    /// The input event that it is or comes from, or the close.
+    pub(crate) start: WaitingStart,
     /// Its place in what the close or the input event gave.
     pub(crate) index: usize,
     /// Its passage through each stream from there, the last first: the
     /// place of the stream among the readers of what it read, and that of
     /// the result in what it gave.
     pub(crate) way: Vec<(usize, usize)>,
+    /// What it comes out with, where that is not `start`.
+    pub(crate) after: Option<WaitingStart>,
+}
+
+/// An input event or a close.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WaitingStart {
+    /// When it was due, in nanoseconds since the epoch.
+    pub(crate) due_ns: i64,
+    /// The stream whose close it is; `None` for an input event.
+    pub(crate) closed_by: Option<String>,
+    /// Its number in all that was read and closed ([`WaitingCheckpoint`]).
+    pub(crate) number: u64,
 }
 
 /// Where a program's `timer()` sources stand: the clock they were last
@@ -1236,6 +1252,7 @@ impl WaitingCheckpoint {
             events,
             budgets,
             streams,
+            numbers: _,
         } = self;
         events.iter().try_for_each(event_within)?;
         let mut items = streams.iter().flat_map(|(name, stream)| {

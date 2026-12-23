@@ -119,6 +119,113 @@ fn a_success_after_a_burst_of_failures_follows_the_burst() {
     );
 }
 
+/// Two waits end at one instant, and the clock lets the second go before the
+/// first: a stream below takes them as the program declares them all the same.
+#[test]
+fn results_of_one_instant_are_read_as_the_program_declares_them() {
+    let program = "\
+pattern Silence = Start as s -> NOT Beat within 10s
+
+stream Silent = Silence.emit(n: s.n)
+
+pattern Open = Start as s -> NOT Close within 10s
+
+stream Left = Open.emit(n: s.n)
+
+stream Both = Silent as s
+    -> Left where n == s.n as l
+    .within(1m)
+    .emit(n: l.n)
+";
+    let events = "
+        1 Start n=1
+        12 Close
+        13 Beat
+        21 Start n=2
+        32 Beat
+        33 Close";
+    assert_eq!(
+        given(program, events, &["Both"]),
+        ["Both@11 n=1", "Both@31 n=2"]
+    );
+}
+
+/// A window per key gives the events of one key, then those of the next: the
+/// stream below reads them all in time order, and what it makes of them comes
+/// out in that order, each before what is made of it.
+#[test]
+fn the_events_of_windows_per_key_are_read_in_time_order() {
+    let program = "\
+stream Passed = Reading
+    .partition_by(k)
+    .window(10s)
+    .emit(k: k, v: v)
+
+stream Next = Passed as a
+    -> Passed as b
+    .within(1m)
+    .emit(from: a.v, to: b.v)
+
+stream Told = Next.where(from > 1).emit(from: from)
+";
+    let events = "
+        1 Reading k=x v=1
+        3 Reading k=y v=3
+        9 Reading k=x v=9
+        12 Reading k=y v=12
+        14 Reading k=z v=14
+        40 Reading k=z v=40";
+    let wanted = [
+        "Next@3 from=1 to=3",
+        "Next@9 from=3 to=9",
+        "Told@9 from=3",
+        "Next@12 from=9 to=12",
+        "Told@12 from=9",
+        "Next@14 from=12 to=14",
+        "Told@14 from=12",
+        "Next@40 from=14 to=40",
+        "Told@40 from=14",
+    ];
+    assert_eq!(given(program, events, &["Next", "Told"]), wanted);
+}
+
+/// A wait that starts on an event a window passes on ends after what the
+/// clock gives before that window closes, at one instant too, in whichever
+/// call each comes.
+#[test]
+fn what_a_window_passes_on_comes_after_what_the_clock_gives_before_it() {
+    let program = "\
+stream Passed = Reading.window(20s).emit(v: v)
+
+pattern Unread = Passed as p -> NOT Beat within 3s
+
+stream Late = Unread.emit(v: p.v)
+
+pattern Alone = Start as s -> NOT Beat within 3s
+
+stream Soon = Alone.emit(v: 0)
+
+stream LateThenSoon = Late as l
+    -> Soon as s
+    .within(1m)
+    .emit(v: l.v)
+
+stream SoonThenLate = Soon as s
+    -> Late as l
+    .within(1m)
+    .emit(v: l.v)
+";
+    let events = "
+        1 Reading v=1
+        2 Beat
+        5 Reading v=5
+        5 Start
+        22 Reading v=22
+        30 Beat";
+    let given = given(program, events, &["LateThenSoon", "SoonThenLate"]);
+    assert_eq!(given, ["SoonThenLate@8 v=5"]);
+}
+
 /// What `program` gives for `events`, in one call.
 fn fed(program: &mut Program, events: &str) -> Vec<String> {
     let emits = program.feed_batch(read(events)).unwrap();
@@ -158,108 +265,45 @@ fn a_host_reads_what_waits_and_for_which_type() {
 /// is on the way adds its own span.
 #[test]
 fn an_event_waits_from_the_time_that_what_is_above_can_give() {
-    const WAIT: &str = "\
+    // A stream, the events that reach it, and the times, one after the
+    // other, of an event that the stream below it reads as it comes and of
+    // one that waits. `Quiet` gives its first result at 11 s.
+    let forms = "
+        A.window(20s).aggregate(n: count())                     | 1 A k=1            | 20.9 | 21
+        A.partition_by(k).window(20s).aggregate(n: count())     | 1 A k=1, 3 A k=2   | 20.9 | 21
+        A.window(20s, sliding: 5s).aggregate(n: count())        | 1 A k=1            | 20.9 | 21
+        A.window(session: 20s).aggregate(n: count())            | 1 A k=1, 3 A k=1   | 23   | 23.1
+        A.partition_by(k).window(session: 20s).aggregate(n: count()) | 1 A k=1, 3 A k=2 | 21 | 21.1
+        A.window(20s)                                           | 1 A k=1, 3 A k=1   | 1    | 3
+        A.partition_by(k).window(20s)                           | 1 A k=1, 3 A k=2   | 1    | 3
+        A.window(20s, sliding: 5s)                              | 1 A k=1, 3 A k=1   | 1    | 3
+        A as a -> all B as b .within(10s) .longest()            | 1 A k=1, 3 B k=1   | 11   | 11.1
+        A as a -> all B as b .within(10s) .subsets()            | 1 A k=1, 3 B k=1   | 11   | 11.1
+        Quiet.where(k > 0)                                      | 1 A k=1            | 11   | 11.1
+        Quiet.window(20s).aggregate(n: count())                 | 1 A k=1            | 30.9 | 31
+        Quiet.window(session: 20s).aggregate(n: count())        | 1 A k=1            | 31   | 31.1
+        Quiet.window(20s)                                       | 1 A k=1            | 11   | 11.1
+        Quiet.window(3).aggregate(n: count())                   | 1 A k=1            | 11   | 11.1
+        Quiet as a -> C as c .within(10s)                       | 1 A k=1            | 11   | 11.1
+        join(Quiet, C).on(Quiet.k == C.k).window(20s)           | 1 A k=1            | 11   | 11.1
+        A as a -> C as c .within(10s)                           | 1 A k=1            | 300  |
+        A as a -> all C as c -> B as b .within(10s) .longest()  | 1 A k=1, 3 C k=1   | 300  |
+        A.window(3).aggregate(n: count())                       | 1 A k=1, 3 A k=1   | 300  |
+        A.window(session: 20s)                                  | 1 A k=1, 3 A k=1   | 300  |
+        join(A, C).on(A.k == C.k).window(20s)                   | 1 A k=1            | 300  |";
+    for form in forms.lines().skip(1) {
+        let columns: Vec<_> = form.split('|').map(str::trim).collect();
+        let [above, reach, read, waits] = columns[..] else {
+            panic!("{form}")
+        };
+        // `Other` gives nothing, and holds nothing.
+        let source = format!(
+            "\
 pattern Alone = A as a -> NOT B within 10s
 
 stream Quiet = Alone.emit(k: a.k)
 
-";
-    let of_a = |rest: &str| format!("stream Above = A{rest}");
-    let of_wait = |rest: &str| format!("{WAIT}stream Above = Quiet{rest}");
-    let folded = ".aggregate(k: last(k)).emit(k: k)";
-    // What `Above` is, what it holds, and the times, one after the other, of
-    // an event that is read as it comes and of one that waits.
-    let forms: Vec<(String, &str, f64, Option<f64>)> = vec![
-        (
-            of_a(&format!(".window(20s){folded}")),
-            "1 A k=1",
-            20.9,
-            Some(21.0),
-        ),
-        (
-            of_a(&format!(".window(20s, sliding: 5s){folded}")),
-            "1 A k=1",
-            20.9,
-            Some(21.0),
-        ),
-        (
-            of_a(&format!(".window(session: 20s){folded}")),
-            "1 A k=1\n 3 A k=1",
-            23.0,
-            Some(23.1),
-        ),
-        (
-            of_a(".window(20s).emit(k: k)"),
-            "1 A k=1\n 3 A k=1",
-            1.0,
-            Some(3.0),
-        ),
-        (
-            of_a(".window(20s, sliding: 5s).emit(k: k)"),
-            "1 A k=1\n 3 A k=1",
-            1.0,
-            Some(3.0),
-        ),
-        (of_wait(".where(k > 0)"), "1 A k=1", 11.0, Some(11.1)),
-        (
-            of_wait(&format!(".window(20s){folded}")),
-            "1 A k=1",
-            30.9,
-            Some(31.0),
-        ),
-        (
-            of_wait(&format!(".window(session: 20s){folded}")),
-            "1 A k=1",
-            31.0,
-            Some(31.1),
-        ),
-        (
-            of_wait(".window(20s).emit(k: k)"),
-            "1 A k=1",
-            11.0,
-            Some(11.1),
-        ),
-        (
-            of_a(" as a -> all B as b .within(10s) .longest() .emit(k: a.k)"),
-            "1 A k=1\n 3 B",
-            11.0,
-            Some(11.1),
-        ),
-        (
-            of_a(" as a -> all B as b .within(10s) .subsets() .emit(k: a.k)"),
-            "1 A k=1\n 3 B",
-            11.0,
-            Some(11.1),
-        ),
-        (
-            of_a(" as a -> B as b .within(10s) .emit(k: a.k)"),
-            "1 A k=1",
-            300.0,
-            None,
-        ),
-        (
-            of_a(&format!(".window(3){folded}")),
-            "1 A k=1\n 3 A k=1",
-            300.0,
-            None,
-        ),
-        (
-            of_a(".window(session: 20s).emit(k: k)"),
-            "1 A k=1",
-            300.0,
-            None,
-        ),
-        (
-            "stream Above = join(A, B).on(A.k == B.k).window(20s).emit(k: A.k)".to_string(),
-            "1 A k=1",
-            300.0,
-            None,
-        ),
-    ];
-    for (above, holds, read, waits) in forms {
-        // `Other` holds nothing, and `Below` could wait for it.
-        let source = format!(
-            "{above}
+stream Above = {above}.emit(n: 1)
 
 stream Other = Never.window(20s).aggregate(n: count()).emit(n: n)
 
@@ -267,23 +311,21 @@ stream Below = Above as a
     -> Other as o
     -> X as x
     .within(1h)
-    .emit(k: a.k)
+    .emit(n: a.n)
 "
         );
         let mut program = Program::compile(&source).unwrap_or_else(|e| panic!("{e}\n{source}"));
-        fed(&mut program, holds);
+        fed(&mut program, &reach.replace(',', "\n"));
         fed(&mut program, &format!("{read} X"));
-        assert!(
-            program.waiting().is_empty(),
-            "{read}, {:?}\n{source}",
-            program.waiting()
-        );
-        let Some(waits) = waits else { continue };
+        assert!(program.waiting().is_empty(), "{read} s: {form}");
+        if waits.is_empty() {
+            continue;
+        }
         fed(&mut program, &format!("{waits} X"));
         let waiting = program.waiting();
-        assert_eq!(waiting.len(), 1, "{waits}\n{source}");
+        assert_eq!(waiting.len(), 1, "{waits} s: {form}");
         assert_eq!((&*waiting[0].stream, waiting[0].events), ("Below", 1));
-        assert_eq!(waiting[0].since, at(waits));
+        assert_eq!(waiting[0].since, at(waits.parse().unwrap()));
     }
 }
 
@@ -637,6 +679,103 @@ stream Stale = Unanswered
         ),
         ["Overdue@25 g=n", "Alert@28 g=n", "Overdue@52 g=z"]
     );
+}
+
+/// Events out of order are taken at their time though they wait: a window
+/// stays open for one that is before its end, a stream below waits for what
+/// comes of it, a run waits for the event that completes it, unless the clock
+/// of its type had ended it before. Streams that nothing makes wait read as
+/// they do alone.
+#[test]
+fn what_waits_out_of_order_is_read_at_its_time() {
+    let program = "\
+pattern NoReply = Call as c -> NOT Reply where k == c.k
+    within 5s
+stream Missed = NoReply
+    .emit(k: c.k, v: 0)
+
+stream Twos = merge(stream A1 = Alarm, stream M1 = Missed)
+    .window(2s)
+    .aggregate(n: count())
+    .emit(n: n)
+
+stream Passed = merge(stream A2 = Alarm, stream M2 = Missed)
+    .emit(v: v)
+
+pattern Next = Passed as p -> Visit as v
+    within 5s
+stream Seen = Next
+    .emit(p: p.v, v: v.v)
+
+pattern Pair = Open as o -> Shut where k == o.k as s
+    within 10s
+stream Pairs = Pair
+    .not(Missed where k == o.k)
+    .emit(k: o.k, v: s.v)
+
+stream Sessions = Visit
+    .partition_by(k)
+    .window(session: 2s)
+    .aggregate(k: last(k), n: count())
+    .emit(k: k, n: n)
+";
+    let alarms = "
+        10 Call k=9
+        11 Alarm v=11
+        20 Alarm v=20
+        12 Alarm v=12
+        13 Visit k=1 v=13
+        14 Call k=8
+        14 Reply k=8
+        30 Call k=7
+        30 Reply k=7
+        31 Alarm v=31";
+    let shut = "
+        0 Open k=1
+        3 Call k=9
+        9 Shut k=1 v=9
+        30 Shut k=2 v=30
+        31 Call k=7
+        31 Reply k=7";
+    let shut_before = "
+        30 Shut k=2 v=30
+        0 Open k=1
+        3 Call k=9
+        9 Shut k=1 v=9
+        31 Call k=7
+        31 Reply k=7";
+    let visits = "
+        0 Visit k=1
+        20 Visit k=1
+        5 Visit k=2
+        22 Visit k=2";
+    let cases: [(&str, &str, &[&str]); 5] = [
+        (
+            "Twos",
+            alarms,
+            &[
+                "Twos@13- n=2",
+                "Twos@17- n=1",
+                "Twos@22- n=1",
+                "Twos@33- n=1",
+            ],
+        ),
+        ("Seen", alarms, &["Seen@13 p=11 v=13", "Seen@13 p=12 v=13"]),
+        ("Pairs", shut, &["Pairs@9 k=1 v=9"]),
+        ("Pairs", shut_before, &[]),
+        (
+            "Sessions",
+            visits,
+            &[
+                "Sessions@2 k=1 n=1",
+                "Sessions@22 k=1 n=1",
+                "Sessions@24 k=2 n=1",
+            ],
+        ),
+    ];
+    for (stream, events, expected) in cases {
+        assert_eq!(given(program, events, &[stream]), expected, "{stream}");
+    }
 }
 
 /// Two waits that one event ends, and what the first makes one stream
