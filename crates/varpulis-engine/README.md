@@ -108,10 +108,11 @@ also tries a rule from a script, in any language.
   it are counted. What closes a window is the next event of the types that feed
   it. A live host sets an idle grace, and calls `Program::tick` when it has
   nothing to feed: without one, what waits for a type that has gone quiet waits
-  until that type sends again. `waiting()` gives, for each stream, how many
-  events wait, since what time and for which type: publish it. At most 10,000
-  wait for a stream, or as many as `set_max_waiting` says; past them the stream
-  reads on without waiting, and counts in `losses().events_read_early`.
+  until the clock of that type moves. `waiting()` gives, for each stream, how
+  many events wait, since what time and for which type: publish it. At most
+  10,000 wait for a stream, or as many as `set_max_waiting` says; past them the
+  stream reads on without waiting, and counts in `losses().events_read_early`.
+  The event that ends a wait has all that waited read in its call.
 - **`CompileOptions::eval_budget` / `Program::set_eval_budget`** — what
   each evaluation of the program may spend: 1 000 000 steps (a node of an
   expression, a statement, a condition of an `if` or an `elif`, a loop

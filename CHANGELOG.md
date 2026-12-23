@@ -24,10 +24,11 @@ gives and the other reads wait for one another.
 - An alert that depends on what waits comes once the clock has passed what is
   due before it. A live host sets an idle grace (`Program::set_idle_grace`)
   wherever a type can stay quiet: what waits for such a type is then read about a
-  grace late, and without one, once the type sends again.
+  grace late, and without one, once the clock of that type moves.
 - At most 10,000 events wait for one stream, a number the host can change
   (`Program::set_max_waiting`, 0 for none). Past it the stream reads on without
-  waiting, and counts what it reads so in `losses().events_read_early`.
+  waiting, and counts what it reads so in `losses().events_read_early`. The event
+  that ends a wait has all that waited read in its call.
   `Program::waiting` gives, for each stream, how many events wait, since what
   time and for which type.
 - A snapshot taken while an event waits is of version 3, which an earlier
@@ -37,7 +38,21 @@ gives and the other reads wait for one another.
   directly or through others, is in a circle, and the program is refused (E042).
 - Where events also come from outside under the name of a stream, declare that
   name with an `event`: they are then put in time order among what the stream
-  gives. Without it, they are read as they come.
+  gives. Without it, a stream that has nothing else to wait for reads them as
+  they come.
+- The events that a window by key, or a sliding one, gives on without an
+  `.aggregate()` reach the streams below it in time order, and not one key or one
+  window after the other. With `stream Raw =
+  F.partition_by(k).window(30s).emit(k: k, v: v)`, `Raw as a -> Raw as b` pairs
+  each event with the next one in time, of whatever key. An event that several
+  sliding windows hold comes once for each, side by side.
+- A join of two windowed streams reads their results of one instant in the order
+  the program declares the streams, whichever window closes first. Where the
+  stream that a left join keeps is declared second, its result comes once, with
+  the other's.
+- Under `.strict()`, a closure that ends its pattern under `.longest()` or
+  `.subsets()` waits at its deadline for the clocks of all the types the pattern
+  reads, since an event of any of them can end it sooner.
 
 ### Changed (breaking): a step takes the events of a filter at their source
 

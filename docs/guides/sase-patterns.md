@@ -307,7 +307,7 @@ stream Transfers = Login as l
     .emit(user: l.user_id, transfers: count(t))
 ```
 
-Its match comes out when the `within` passes, holding every transfer the run took, dated at the deadline. The `within` passes in event time, on the clock of the closure's type, since a transfer that comes late but stamped inside the `within` still extends the run: in a replay, with the first transfer stamped past the deadline. The end of the input releases the quiet types to the latest time read of the types feeding the pattern, or of the events and results it reads, those the end of the input gives included, as for an absence: a run whose deadline that time has passed completes, whatever `.watermark()` sits above or below the pattern, and one whose deadline is later does not. There, the streams below read the match before any result dated after it ([When windows close](../reference/windows-aggregations.md#when-windows-close)). Under `.strict()` the match also comes out at the first event the closure refuses, and with `.increasing()` or `.decreasing()` at the first event of its type that breaks the trend. With none of the three nothing would ever end the closure, so a program that writes one is refused at load (E045). So is a `.strict()` closure that can refuse nothing: one with no condition, in a pattern that reads no other type than the closure's (`B as first -> all B as b`).
+Its match comes out when the `within` passes, holding every transfer the run took, dated at the deadline. The `within` passes in event time, on the clock of the closure's type, since a transfer that comes late but stamped inside the `within` still extends the run: in a replay, with the first transfer stamped past the deadline. The end of the input releases the quiet types to the latest time read of the types feeding the pattern, or of the events and results it reads, those the end of the input gives included, as for an absence: a run whose deadline that time has passed completes, whatever `.watermark()` sits above or below the pattern, and one whose deadline is later does not. There, the streams below read the match before any result dated after it ([When windows close](../reference/windows-aggregations.md#when-windows-close)). Under `.strict()` the match also comes out at the first event the closure refuses, which can be of any type the pattern reads: there, the `within` passes on the slowest clock of all these types. The match also comes out with `.increasing()` or `.decreasing()` at the first event of its type that breaks the trend. With none of the three nothing would ever end the closure, so a program that writes one is refused at load (E045). So is a `.strict()` closure that can refuse nothing: one with no condition, in a pattern that reads no other type than the closure's (`B as first -> all B as b`).
 
 > **Auto-resolved for monotonic patterns**: `.increasing()` and `.decreasing()` automatically use `.longest()` because users want one "rising sequence ended" alert, not one per data point. Override with `.increasing(temp).each()`.
 
@@ -483,11 +483,12 @@ not arrived to tell. An event whose time could not be read was placed at a
 time already read and moves no clock: a run takes it, and a `.not()`
 judges it, in the order it arrives.
 
-Input events are not reordered. A step that arrives before the run that needs
-it is opened is not matched, and an absence the run has already passed is
+An input event is read as it comes. A step that arrives before the run that
+needs it is opened is not matched, and an absence the run has already passed is
 not cancelled by an event that arrives after. The results of a window or of
-an absence above the pattern take their place among them by their time: an
-event waits for the results due before it
+an absence above the pattern take their place among the events by their time:
+an event waits for the results due before it, and what waits is read in time
+order, whatever order it came in
 ([What a stream reads first](../reference/windows-aggregations.md#what-a-stream-reads-first)).
 An event that a run hides,
 and could have taken in a step, counts once in the
