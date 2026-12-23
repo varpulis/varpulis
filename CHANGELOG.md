@@ -92,9 +92,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the event holds, a field by the alias of the source. Strings and such names
   are joined by `+`, `topic: "events-" + Order.region`
   ([The topic of a `.to()`](docs/language/syntax.md#the-topic-of-a-to)).
-- `varpulis check` says of a name there what it says of it in an `.emit()`. An
-  alias, or the name of a type, stands for an event, and is no topic alone
-  (E055): write `o.region`.
+- `varpulis check` says of a name there what it says of it in an `.emit()`. A
+  name that stands for an event is no topic alone (E055): an alias, a type, a
+  source of a join, or the stream that is read. To send by the field of that
+  name, write `topic: region.region` where `region` is the alias, or declare
+  the field in its `event`. A program that declares a type declares each one it
+  reads.
 - A name joined to a string is refused at load (E061) where an operator before
   gives a number under it, `.aggregate(n: count())`, as where its type is
   declared one: name its text, `.emit(n_text: to_string(n))`.
