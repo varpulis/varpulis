@@ -1109,6 +1109,57 @@ stream S = P
     assert!(given(program, events, &["S"]).is_empty());
 }
 
+/// Under `.strict()` a closure that ends its pattern ends at the first event it
+/// refuses, of any type the pattern reads: it is complete at its deadline once
+/// none of them can come before.
+#[test]
+fn a_strict_closure_waits_for_every_type_that_can_end_it() {
+    let program = |first: &str, mode: &str| {
+        format!(
+            "
+stream W = B
+    .window(10s)
+    .aggregate(n: count())
+    .emit(n: n)
+
+pattern P = {first} as a -> all C as c
+    within 20s
+
+stream S = P
+    {mode}
+    .strict()
+    .emit(n: a.n, c: c.v)
+"
+        )
+    };
+    // The count at 10- opens a run until 30-. The next, at 22-, ends it, and
+    // comes out after the C of 35, which has passed the deadline.
+    let events = "
+        0 B
+        12 B
+        13 C v=3
+        35 C v=4
+        40 B";
+    for mode in [".longest()", ".subsets()"] {
+        let given = given(&program("W", mode), events, &["S"]);
+        assert_eq!(given[0], "S@22- n=1 c=3", "{mode}: {given:?}");
+    }
+    // As it comes, each C has given its match.
+    let each = given(&program("W", ".each()"), events, &["S"]);
+    assert_eq!(each[0], "S@13 n=1 c=3", "{each:?}");
+
+    // An event of the type that opens it, which lags behind the closure's.
+    let events = "
+        0 A n=1
+        1 C v=3
+        21 C v=4
+        5 A n=2
+        40 A n=3
+        61 C v=5";
+    let given = given(&program("A", ".longest()"), events, &["S"]);
+    assert_eq!(given[0], "S@5 n=1 c=3", "{given:?}");
+}
+
 /// Two waits that one event ends, and what the first makes one stream
 /// further down: the wait it starts there reads the second.
 #[test]

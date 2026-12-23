@@ -1553,8 +1553,10 @@ impl SaseEngine {
     /// the type an absence waits not to see, the type of a closure that ends
     /// the pattern under `.longest()` or `.subsets()`, or that an absence
     /// follows (the run takes its events while it waits), and the types of
-    /// the `.not()` clauses. An event of one of them that comes late, but inside
-    /// a run's `within`, cancels or extends the run; so a run that time
+    /// the `.not()` clauses. Under `.strict()`, a closure that ends the pattern
+    /// ends at the first event it refuses, so every type the pattern reads is
+    /// among them. An event of one of them that comes late, but inside a run's
+    /// `within`, cancels, extends or ends the run; so a run that time
     /// completes is complete once each of their clocks has passed its
     /// deadline, and a faster type, the one that opened the run say, does
     /// not decide it. A host that knows those clocks gives the pattern the
@@ -1581,8 +1583,16 @@ impl SaseEngine {
             return Box::new([]);
         }
         let negations = self.global_negations.iter().map(|n| n.event_type.as_str());
+        let any_ends = closure_extends
+            && self.strategy == SelectionStrategy::StrictContiguous
+            && self.nfa.has_final_kleene();
+        let read = any_ends.then(|| self.nfa.types_read());
         let mut types: Vec<Arc<str>> = Vec::new();
-        for ty in ending.into_iter().chain(negations) {
+        for ty in ending
+            .into_iter()
+            .chain(negations)
+            .chain(read.into_iter().flatten())
+        {
             if !types.iter().any(|known| &**known == ty) {
                 types.push(Arc::from(ty));
             }

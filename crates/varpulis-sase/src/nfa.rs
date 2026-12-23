@@ -386,6 +386,15 @@ impl State {
         }
     }
 
+    /// The types of the events it takes: its own, or those of the operands of
+    /// its `and`.
+    fn takes(&self) -> impl Iterator<Item = &str> {
+        let operands = self.and_config.iter().flat_map(|and| &and.branches);
+        let options = operands.flat_map(|operand| &operand.options);
+        let own = self.event_type.as_deref().into_iter();
+        own.chain(options.map(|option| option.event_type.as_str()))
+    }
+
     /// Set the event type this state matches.
     pub fn with_event(mut self, event_type: String) -> Self {
         self.event_type = Some(event_type);
@@ -549,10 +558,19 @@ impl Nfa {
     /// Whether an event of type `ty` can open a run.
     pub fn opens_on(&self, ty: &str) -> bool {
         let first = self.states[self.start_state].transitions.iter();
-        first.map(|at| &self.states[*at]).any(|state| {
-            let operands = state.and_config.iter().flat_map(|and| &and.branches);
-            let mut options = operands.flat_map(|operand| &operand.options);
-            state.event_type.as_deref() == Some(ty) || options.any(|option| option.event_type == ty)
+        first
+            .map(|at| &self.states[*at])
+            .any(|state| state.takes().any(|taken| taken == ty))
+    }
+
+    /// The types of the events the pattern reads at its steps, those of its
+    /// absences included.
+    pub(crate) fn types_read(&self) -> impl Iterator<Item = &str> {
+        self.states.iter().flat_map(|state| {
+            let absence = state.negation_info.iter();
+            state
+                .takes()
+                .chain(absence.map(|info| info.forbidden_type.as_str()))
         })
     }
 
