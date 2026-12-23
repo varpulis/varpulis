@@ -2693,8 +2693,10 @@ stream {e} = R.emit(v: v)
             ))
             .unwrap();
             let mut engine = Engine::new_sync();
-            engine.load(&program).unwrap();
-            assert_eq!(engine.upstream_first(), [b, d, e, c, a]);
+            for load in ["first", "second"] {
+                engine.load(&program).unwrap();
+                assert_eq!(engine.upstream_first(), [b, d, e, c, a], "{load} load");
+            }
         }
     }
 

@@ -175,24 +175,29 @@ fn shown(e: &Event) -> String {
 /// What each call gives for `events`, one event a call, then `size` a call,
 /// each with the end of the input; `None` when the load refuses the program.
 fn calls(src: &str, events: &[Event], size: usize) -> Option<[Vec<Vec<String>>; 2]> {
+    Some([run(src, 1, events, 1)?, run(src, 1, events, size)?])
+}
+
+/// What each call of `size` events gives, then the end of the input, on an
+/// engine that has loaded the program `loads` times.
+fn run(src: &str, loads: usize, events: &[Event], size: usize) -> Option<Vec<Vec<String>>> {
     let program = varpulis_parser::parse(src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
-    let run = |size| {
-        let mut engine = Engine::new_sync();
+    let mut engine = Engine::new_sync();
+    for _ in 0..loads {
         if let Err(e) = engine.load(&program) {
             assert!(e.to_string().contains("E017"), "{e}\n{src}");
             return None;
         }
-        let mut calls = Vec::new();
-        for batch in events.chunks(size) {
-            let out = engine.process_batch_sync_collect(batch.to_vec()).unwrap();
-            calls.push(out.iter().map(shown).collect());
-        }
-        engine.flush_end_of_input_sync().unwrap();
-        let out = engine.take_collected_outputs();
+    }
+    let mut calls = Vec::new();
+    for batch in events.chunks(size) {
+        let out = engine.process_batch_sync_collect(batch.to_vec()).unwrap();
         calls.push(out.iter().map(shown).collect());
-        Some(calls)
-    };
-    Some([run(1)?, run(size)?])
+    }
+    engine.flush_end_of_input_sync().unwrap();
+    let out = engine.take_collected_outputs();
+    calls.push(out.iter().map(shown).collect());
+    Some(calls)
 }
 
 /// The calls that differ, for a failure.
@@ -359,5 +364,42 @@ fn at_one_instant_the_streams_come_as_they_are_declared() {
         let mut third = closed.to_vec();
         third.extend([of(first), of(second)]);
         assert_eq!(got, [vec![], vec![], third, closed.to_vec()], "{src}");
+    }
+}
+
+/// A program loaded again on one engine gives what it gives loaded once, in
+/// the same order: each stream takes the place of the one it replaces, at one
+/// instant and among the timers.
+#[test]
+fn a_program_loaded_again_keeps_its_order() {
+    const RAW: [&str; 2] = ["A", "B"];
+    let mut results = 0;
+    for seed in 1..=100 {
+        let mut rng = Rng::new(seed ^ 0xA6A1);
+        let streams = streams(&mut rng, &RAW, true);
+        let events = input(&mut rng, &RAW, true);
+        let src = program(&RAW, &streams);
+        let Some(once) = run(&src, 1, &events, 1) else {
+            continue;
+        };
+        let again = run(&src, 2, &events, 1).unwrap();
+        assert!(
+            again == once,
+            "seed {seed}\n{src}\n{}",
+            unlike(&again, &once)
+        );
+        results += once.concat().len();
+    }
+    assert!(results > 3000, "{results} results");
+
+    let names: Vec<String> = (0..20).rev().map(|i| format!("Beat{i:02}")).collect();
+    let timer = |name: &String| format!("stream {name} = timer(1s).emit(n: 1)\n\n");
+    let timers = varpulis_parser::parse(&names.iter().map(timer).collect::<String>()).unwrap();
+    let mut engine = Engine::new_sync();
+    for load in ["first", "second"] {
+        engine.load(&timers).unwrap();
+        let order: Vec<String> = engine.get_timers().into_iter().map(|t| t.2).collect();
+        let declared: Vec<String> = names.iter().map(|name| format!("Timer_{name}")).collect();
+        assert_eq!(order, declared, "{load} load");
     }
 }

@@ -463,7 +463,12 @@ impl Engine {
         let emits = |op: &RuntimeOp| matches!(op, RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_));
         let mut stream = StreamDefinition {
             name: name.to_string(),
-            declared: self.streams.len(),
+            // The place of the one it replaces when it is loaded again, as
+            // among the streams that read an event (`EventRouter::add_route`).
+            declared: match self.streams.get(name) {
+                Some(replaced) => replaced.declared,
+                None => self.streams.len(),
+            },
             name_arc,
             carries: results.types(name).into_iter().map(Arc::from).collect(),
             keeps_types: results.made() || runtime_ops.iter().any(emits),

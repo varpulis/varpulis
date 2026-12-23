@@ -1938,7 +1938,8 @@ the snapshot. This holds for the snapshots this version writes.
 - At one instant, a stream comes after those it reads, then in the order the
   program declares them: when several streams read one event, when a pass
   closes several, when several `timer()`s are due, and at the end of the
-  input. Their names decide nothing.
+  input. Their names decide nothing. An `Engine` of `varpulis-runtime` that
+  loads a second program keeps the place of each stream it replaces.
 
 ### Changed (breaking): an absence waits for what feeds the type it forbids
 
