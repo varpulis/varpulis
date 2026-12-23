@@ -481,9 +481,10 @@ variant that is gone. A user of the other crates changes this:
 - An idle grace closes the windows of an input that goes quiet
   (`set_idle_grace`, then `tick_sync_at` from the host's own loop), in place
   of `flush_expired_sessions` and `advance_external_watermark`.
-- A changed program goes into a new engine, in place of `reload`. The state of
-  an unchanged one goes on through `create_checkpoint` and
-  `restore_checkpoint`.
+- An engine runs one program: once it has begun to register one,
+  `Engine::load` and `Engine::load_with_source` refuse any other. A changed
+  program goes into a new engine, in place of `reload`. The state of an
+  unchanged one goes on through `create_checkpoint` and `restore_checkpoint`.
 - The host stores a checkpoint's bytes, which `codec::serialize` writes and
   `codec::deserialize` reads: `StateStore`, its implementations, `Checkpoint`,
   `CheckpointManager` and encryption at rest are gone. `StoreError` has two
@@ -680,6 +681,19 @@ A `let` whose value is an expression of the constants before it loads next to a
   `stream Shipped = left_join(Paid, Shipment)...`. Each part then comes out
   when it arrives, the shipment of an order nobody has paid included. An
   inner join takes any number of sources.
+
+### Changed (breaking): a join reads a source with no operator by its type
+
+- A stream with no operator, `stream Paid = Payment`, gives a join the events
+  it reads as they come, whether it is declared above the join or below it:
+  moving it in the program changes neither the join's results nor when they
+  come. `Paid.event_type` is `Payment` in both places.
+- Two sources that read one event type with no operator, `join(Payment,
+  Paid)`, are refused at load (E016) wherever they are declared. To correlate
+  two events of one type, write a sequence:
+  `Payment as a -> Payment as b .where(a.id == b.id).within(10m)`.
+- A key in an `.on()` that the declared type of its source does not have gets
+  its warning (W035) wherever that source is declared.
 
 ### Changed (breaking): `alias.field` reads the field of `alias` alone
 
@@ -3442,6 +3456,17 @@ and of `Emit::to_payload` and `Emit::to_json`.
 - `SaseEngine::resume_after_restore` rebuilds, after a restore, what a
   checkpoint does not keep: the negated steps' constraints and the order of
   the deadlines.
+
+### Changed: the deadlines of a pattern with no `partition_by`, and the end of the input
+
+- A pattern with no `partition_by` keeps the deadlines of its open runs in
+  order, as one with `partition_by` does: with thousands of absences open,
+  the next one due is at hand, and time reads the runs only once it has
+  passed one.
+- At the end of a bounded input, what a stream makes of a result keeps a
+  link to the way that result came by. The memory grows with the number of
+  results, however long the chain of streams they go down: 250,000 results
+  through 200 streams below a window take 200 MiB.
 
 ### Fixed — a cancellation that did not cancel
 

@@ -107,6 +107,87 @@ stream Status = left_join(Paid, Shipment)
     );
 }
 
+/// A source with no operator gives a join the events its stream reads, as
+/// they come: at any place in the program, `stream Sb = B` changes nothing of
+/// what the join gives, nor of when it comes to a join that reads it beside
+/// another reader of `B`.
+#[test]
+fn a_source_with_no_operator_is_read_the_same_wherever_it_is_declared() {
+    let around = [
+        "stream J = join(A, Sb).on(A.k == Sb.k).window(10s).emit(k: A.k, b: Sb.v)\n",
+        "stream Fb = B.where(v > 0)\n",
+        "stream K = left_join(Fb, J).on(Fb.k == J.k).window(10s).emit(k: Fb.k, j: J.b)\n",
+    ];
+    let lines = "@0s A { k: 1 }\n@1s B { k: 1, v: 5 }\n@2s B { k: 2, v: 6 }\n@3s A { k: 2 }";
+    for place in 0..=around.len() {
+        let mut program = around.to_vec();
+        program.insert(place, "stream Sb = B\n");
+        let vpl = program.concat();
+        let (out, losses) = run(&vpl, lines);
+        assert_eq!(
+            out,
+            [
+                "J @1 b=5 k=1",
+                "K @1 j=5 k=1",
+                "K @2 k=2",
+                "J @3 b=6 k=2",
+                "K @3 j=6 k=2",
+            ],
+            "{vpl}"
+        );
+        assert_eq!(losses, "values_left_out 1", "{vpl}");
+    }
+}
+
+/// An event that two sources of a join give comes by each in turn: first by
+/// the source it reaches through fewer streams, and through as many, by the
+/// way of the stream declared first where the two part. So does each event a
+/// window lets go on, as the clock closes it and at the end of the input.
+#[test]
+fn an_event_that_two_sources_give_comes_by_each_in_turn() {
+    const LARGE: &str = "stream Large = Order.where(n > 100)\n";
+    const ONE: &str = "stream One = Order.where(n > 1)\n";
+    const TWO: &str = "stream Two = Order.where(n > 2)\n";
+    const FAR: &str = "stream Far = One.where(n > 1)\n";
+    const OFF: &str = "stream Off = Two.where(n > 2)\n";
+    let join = |left: &str, right: &str| {
+        format!(
+            "stream J = left_join({left}, {right})\n    .on({left}.id == {right}.id)\n    \
+             .window(1m)\n    .emit(left: {left}.id, right: {right}.id)\n"
+        )
+    };
+    let twice = ["J @1 left=1 right=null", "J @1 left=1 right=1"];
+    let once = ["J @1 left=1 right=1"];
+    for (streams, left, right, expected) in [
+        (vec![LARGE], "Order", "Large", &twice[..]),
+        (vec![LARGE], "Large", "Order", &once[..]),
+        (vec![ONE, TWO], "One", "Two", &twice[..]),
+        (vec![TWO, ONE], "One", "Two", &once[..]),
+        (vec![ONE, FAR, TWO], "Far", "Two", &once[..]),
+        (vec![ONE, FAR, TWO], "Two", "Far", &twice[..]),
+        (vec![ONE, TWO, OFF, FAR], "Far", "Off", &twice[..]),
+        (vec![TWO, ONE, FAR, OFF], "Far", "Off", &once[..]),
+    ] {
+        let join = join(left, right);
+        for vpl in [streams.concat() + &join, join.clone() + &streams.concat()] {
+            assert_eq!(
+                run(&vpl, "@1s Order { id: 1, n: 200 }").0,
+                expected,
+                "{vpl}"
+            );
+            let windowed = format!("stream Order = Raw.window(10s)\n{vpl}");
+            for lines in [
+                "@1s Raw { id: 1, n: 200 }",
+                "@1s Raw { id: 1, n: 200 }\n@20s Raw { id: 2, n: 0 }",
+            ] {
+                let (out, _) = run(&windowed, lines);
+                let out: Vec<&String> = out.iter().filter(|line| line.contains("@1 ")).collect();
+                assert_eq!(out, expected, "{windowed}\n{lines}");
+            }
+        }
+    }
+}
+
 /// `Source.timestamp` is the time of the event the source gave, in the
 /// join's `.where()`, `.select()` and `.emit()`: under the source's name and
 /// under the type its stream reads. A side with no event has none, and `is

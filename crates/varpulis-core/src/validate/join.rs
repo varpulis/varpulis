@@ -68,10 +68,9 @@ pub struct Read {
     /// The event type or stream it reads, which an `.on()` may name it by:
     /// `LeftEvent.key` for `stream L = LeftEvent`.
     pub reads: String,
-    /// Whether it has no operator. When it is declared above the join, the
-    /// engine then gives the join the events it reads directly, by their
-    /// type. A stream with operators, or declared below, gives the join its
-    /// own results, by its name: [`keys`] takes `false` for it.
+    /// Whether it has no operator: the join then takes the events it reads
+    /// as they come, by their type. A stream with operators gives the join
+    /// its own results, by its name.
     pub plain: bool,
 }
 

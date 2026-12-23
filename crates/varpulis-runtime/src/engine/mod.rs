@@ -73,6 +73,8 @@ pub const VALIDATOR_LOG_TARGET: &str = "varpulis_runtime::validator";
 
 /// The main Varpulis engine
 pub struct Engine {
+    /// Whether it has begun to register a program: it runs one.
+    loaded: bool,
     /// Registered stream definitions
     pub(super) streams: FxHashMap<String, StreamDefinition>,
     /// Event routing: maps event types to stream names
@@ -243,6 +245,7 @@ impl Engine {
     /// give, and [`Self::take_collected_outputs`] what any other call gave.
     pub fn new_sync() -> Self {
         Self {
+            loaded: false,
             streams: FxHashMap::default(),
             router: router::EventRouter::new(),
             functions: FxHashMap::default(),
@@ -423,6 +426,11 @@ impl Engine {
     /// does not run: an `import` (E100), a `context` (E101), a `timer()` it
     /// cannot fire as written (E102), an `.enrich()` (E103) and an
     /// `.alert(webhook: ...)` (E104).
+    ///
+    /// An engine runs one program: once it has begun to register one, it
+    /// refuses any other, which takes an engine of its own. A program that
+    /// these checks refuse registers nothing, and another may be loaded after
+    /// it.
     pub fn load_with_source(
         &mut self,
         source: &str,
@@ -434,7 +442,7 @@ impl Engine {
     }
 
     /// [`Engine::load_with_source`] with no source text: an error names no
-    /// position.
+    /// position. It refuses a second program too.
     pub fn load(&mut self, program: &Program) -> Result<(), error::EngineError> {
         self.check(None, program)?;
         Self::check_support(None, program)?;
@@ -469,8 +477,13 @@ impl Engine {
     }
 
     /// [`Self::validate`], with the aggregate functions registered on this
-    /// engine from Rust taken as known.
+    /// engine from Rust taken as known. A second program is refused.
     fn check(&self, source: Option<&str>, program: &Program) -> Result<(), error::EngineError> {
+        if self.loaded {
+            return Err(error::EngineError::Compilation(
+                "an engine runs one program: make another engine for this one".to_string(),
+            ));
+        }
         Self::validate_hosted(source, program, &self.udf_registry.host_functions())
     }
 
@@ -625,6 +638,7 @@ impl Engine {
             )));
         }
 
+        self.loaded = true;
         // Patterns and functions first: a stream reads a pattern declared
         // above or below it, as it reads a stream (syntax.md). Read in order,
         // a pattern declared below was taken as an event type that never
@@ -1661,7 +1675,7 @@ impl Engine {
         if self.idle_grace.is_some() {
             self.advance_quiet_sources(std::time::Instant::now());
         }
-        self.close_windows_sync(dispatch::CloseAt::Clock)
+        self.close_windows_sync()
     }
 
     /// The same as [`Self::flush_end_of_input_sync`], kept for hosts that call
@@ -1712,7 +1726,7 @@ impl Engine {
     pub fn flush_end_of_input_sync(&mut self) -> Result<(), error::EngineError> {
         let _running = self.enter();
         let _outside = budget::begin_input(None);
-        self.close_windows_sync(dispatch::CloseAt::EndOfInput)
+        self.drain_end_of_input()
     }
 
     /// Set the side-output stream for a stream's late-data config.

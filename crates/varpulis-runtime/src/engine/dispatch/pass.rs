@@ -95,9 +95,9 @@ use std::cmp::Ordering;
 use chrono::{DateTime, Duration, Utc};
 use varpulis_core::time_range;
 
-use super::super::types::{RuntimeOp, StreamDefinition, WindowType};
-use super::gate::{first_time_window, held, move_window_clock, next_close};
-use super::{before, Ahead, CloseAt, CloseTimes, Engine, WindowCloser};
+use super::super::types::{StreamDefinition, WindowType};
+use super::gate::{first_time_window, move_window_clock, next_close, window_due};
+use super::{before, Ahead, CloseTimes, Engine, WindowCloser};
 use crate::event::SharedEvent;
 
 /// Where each stream of a pass stands, by its place in close order.
@@ -110,7 +110,7 @@ pub(super) struct PassOrder {
     /// ([`Engine::step_reach`]).
     capped: Vec<Option<CloseTimes>>,
     /// The clock at which its earliest close by `capped` comes due
-    /// ([`Engine::due_by`]); empty when the closes need no order.
+    /// ([`due_in`]); empty when the closes need no order.
     due: Vec<Option<DateTime<Utc>>>,
 }
 
@@ -125,7 +125,7 @@ pub(super) enum Settle {
     /// ([`Engine::collect_absences`]); the rest of the close runs it, then
     /// closes the stream's windows ([`Engine::close_collected`]).
     Close(Option<(usize, Vec<SharedEvent>)>),
-    /// A close, the earliest due then ([`Engine::due_by`]).
+    /// A close, the earliest due then ([`due_in`]).
     Due(DateTime<Utc>),
 }
 
@@ -264,7 +264,6 @@ impl Engine {
         idx: usize,
         due: DateTime<Utc>,
         limit: DateTime<Utc>,
-        at: CloseAt,
         ahead_of: &mut Option<usize>,
     ) -> DateTime<Utc> {
         // What a close of its own can make due below it comes due no sooner:
@@ -287,7 +286,7 @@ impl Engine {
             let times = if ahead_of.is_some_and(|ahead| other > ahead) && closer.steady() {
                 self.pass_times[other].times
             } else {
-                self.close_times::<true>(closer, at)
+                self.close_times::<true>(closer)
             };
             self.pass_times[other] = Ahead {
                 times,
@@ -353,15 +352,7 @@ impl Engine {
         let Some(stream) = self.streams.get_mut(&closer.stream) else {
             return Settle::Quiet;
         };
-        let mut due = closer
-            .windows
-            .then(|| window_due(stream))
-            .flatten()
-            .filter(|due| *due <= wm);
-        if closer.absences {
-            due = pattern_due(stream, due, absences_at);
-        }
-        if let Some(due) = due {
+        if let Some(due) = due_in(stream, closer, (wm, absences_at)) {
             return Settle::Due(due);
         }
         if absences_at.is_some() {
@@ -371,13 +362,13 @@ impl Engine {
         Settle::Quiet
     }
 
-    /// The close times of every stream a pass `at` closes, and when each
-    /// one's earliest close is due; no due at all when what they close needs
-    /// no order after all.
-    pub(super) fn pass_order(&mut self, order: &[WindowCloser], at: CloseAt) -> PassOrder {
+    /// The close times of every stream a pass closes, and when each one's
+    /// earliest close is due; no due at all when what they close needs no
+    /// order after all.
+    pub(super) fn pass_order(&mut self, order: &[WindowCloser]) -> PassOrder {
         let times: Vec<Option<CloseTimes>> = order
             .iter()
-            .map(|closer| self.close_times::<true>(closer, at))
+            .map(|closer| self.close_times::<true>(closer))
             .collect();
         let mut pass = PassOrder {
             times,
@@ -404,7 +395,6 @@ impl Engine {
         order: &[WindowCloser],
         pass: &mut PassOrder,
         step: PassStep,
-        at: CloseAt,
     ) -> bool {
         let idx = step.idx;
         let was = pass.due[idx];
@@ -420,7 +410,7 @@ impl Engine {
             // close times in a pass: the clocks of the types feeding it do
             // not move.
             if closer.absences || !closer.held_by.is_empty() {
-                pass.times[below] = self.close_times::<true>(closer, at);
+                pass.times[below] = self.close_times::<true>(closer);
             }
             self.work_out_due(order, pass, below);
         }
@@ -514,26 +504,10 @@ impl Engine {
         closes.then(|| before(next, span))
     }
 
-    /// The clock at which a stream's earliest close due by `times` comes
-    /// due: its first time window's next window, or its next key's; or a
-    /// nanosecond past the earliest deadline of its pattern, when time
-    /// completes it. `None` when nothing is due.
+    /// [`due_in`] the stream of `closer`.
     #[inline]
-    fn due_by(
-        &self,
-        closer: &WindowCloser,
-        (wm, absences_at): CloseTimes,
-    ) -> Option<DateTime<Utc>> {
-        let stream = self.streams.get(&closer.stream)?;
-        let mut due = closer
-            .windows
-            .then(|| window_due(stream))
-            .flatten()
-            .filter(|due| *due <= wm);
-        if closer.absences {
-            due = pattern_due(stream, due, absences_at);
-        }
-        due
+    fn due_by(&self, closer: &WindowCloser, times: CloseTimes) -> Option<DateTime<Utc>> {
+        due_in(self.streams.get(&closer.stream)?, closer, times)
     }
 
     /// Whether no stream holds anything the clocks have passed, as a pass
@@ -542,7 +516,7 @@ impl Engine {
     pub(super) fn nothing_due(&self) -> bool {
         let order = self.window_close_order.iter();
         order.flat_map(|order| order.iter()).all(|closer| {
-            self.close_times::<false>(closer, CloseAt::Clock)
+            self.close_times::<false>(closer)
                 .is_none_or(|times| self.due_by(closer, times).is_none())
         })
     }
@@ -565,23 +539,38 @@ pub(super) fn opens_after(stream: &StreamDefinition, absences: bool) -> Duration
             .unwrap_or(Duration::MAX)
     };
     match first_time_window(stream) {
-        Some(RuntimeOp::Window(window)) => match window {
-            WindowType::Tumbling(w) => w.duration(),
-            WindowType::PartitionedTumbling(w) => w.duration(),
-            WindowType::Session(w) => session(w.gap()),
-            WindowType::PartitionedSession(w) => session(w.gap()),
-            WindowType::Sliding(_)
-            | WindowType::PartitionedSliding(_)
-            | WindowType::Count(_)
-            | WindowType::SlidingCount(_) => Duration::zero(),
-        },
+        Some((_, WindowType::Tumbling(w))) => w.duration(),
+        Some((_, WindowType::PartitionedTumbling(w))) => w.duration(),
+        Some((_, WindowType::Session(w))) => session(w.gap()),
+        Some((_, WindowType::PartitionedSession(w))) => session(w.gap()),
         _ => Duration::zero(),
     }
 }
 
-/// The earliest close `stream` has due ([`Engine::due_by`]): `windows`, the
-/// one of its windows, or what time completes in its pattern by
-/// `absences_at`.
+/// The clock at which the earliest close `stream`, that of `closer`, has due
+/// by its close times comes due: its first time window's next window, or its
+/// next key's; or a nanosecond past the earliest deadline of its pattern,
+/// when time completes it. `None` when nothing is due.
+#[inline]
+fn due_in(
+    stream: &StreamDefinition,
+    closer: &WindowCloser,
+    (wm, absences_at): CloseTimes,
+) -> Option<DateTime<Utc>> {
+    let due = closer
+        .windows
+        .then(|| window_due(stream))
+        .flatten()
+        .filter(|due| *due <= wm);
+    if closer.absences {
+        pattern_due(stream, due, absences_at)
+    } else {
+        due
+    }
+}
+
+/// The earliest close `stream` has due ([`due_in`]): `windows`, the one of
+/// its windows, or what time completes in its pattern by `absences_at`.
 #[inline(never)]
 fn pattern_due(
     stream: &StreamDefinition,
@@ -590,28 +579,6 @@ fn pattern_due(
 ) -> Option<DateTime<Utc>> {
     let absences = absences_at.and_then(|at| absence_due(stream, at));
     windows.into_iter().chain(absences).min()
-}
-
-/// The clock at which a close takes something from the first time window of
-/// `stream`: its next window's end while it holds an event, or, per key,
-/// the next key's ([`crate::window::Partitioned::next_close`]).
-#[inline]
-fn window_due(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
-    for op in &stream.operations {
-        let RuntimeOp::Window(window) = op else {
-            continue;
-        };
-        return match window {
-            WindowType::Tumbling(w) => held(w),
-            WindowType::Sliding(w) => held(w),
-            WindowType::Session(w) => held(w),
-            WindowType::PartitionedTumbling(w) => w.next_close(),
-            WindowType::PartitionedSliding(w) => w.next_close(),
-            WindowType::PartitionedSession(w) => w.next_close(),
-            WindowType::Count(_) | WindowType::SlidingCount(_) => continue,
-        };
-    }
-    None
 }
 
 /// The clock at which a close completes something in the pattern of
