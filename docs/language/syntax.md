@@ -892,14 +892,49 @@ them. A name of no source, and a field that a source does not give, are refused
 as above; [what a match does not hold](../reference/joins.md#names-a-match-does-not-hold)
 says which of them load where a source comes from outside.
 
-An alias alone, or the name of an event's type, of a stream or of a source of
-a join, stands for the event, which is no value: `is_valid(o)`, `a == b`,
-`p is null` and `.emit(order: o)` are refused (E055). Give a function the
-fields it reads, compare a field of each, and after a sequence read an event
-whole as `first(p)`: `first(p) is null` holds when the step `p` took none. For
-a source of a join, test its key: `Payment.order_id is null`. An event
-from outside may carry a field with the name of its alias: declare it to read
-it so.
+A name alone is a field of the event at hand, when it has one; else the alias
+of a step is the event that the step took:
+
+```vpl
+event Order:
+    id: int
+    amount: float
+
+event Payment:
+    order_id: int
+    paid: float
+
+fn is_large(order: any) -> bool:
+    return order.amount > 1000.0
+
+stream Settled = Order as o -> Payment where order_id == o.id as p
+    .within(1h)
+    .where(is_large(o))
+    .emit(order: o, paid: p.paid)
+```
+
+The event is a map of its fields, with its `timestamp`, in milliseconds, and
+its `event_type`: what `last(o)` gives. `o["amount"]`, `get(o, "amount")` and
+`keys(o)` read it, and `o == p` compares the two maps. An alias that took no
+event, one side of an `or`, is null: `p is null` holds. So are named the event
+of a source on the match of a join, `Payment is null` in a `left_join`, the
+event a stream reads, by its type or its alias, and in the condition of a step
+the event it judges. `J.Payment` is the event of the source `Payment` on a match
+of the stream `J`.
+
+The alias of a closure, `all Order as o`, is several events, and is refused
+alone (E055): `last(o)` is the last of them, `collect(o)` their list and
+`count(o)` how many.
+
+A field of the event at hand comes first: one that its type declares, one that
+an operator gave, and the key of the pattern. An event that nothing declares may
+have a field of any name: compared, computed with, tested for null, read by a
+key or given under its own name, the name is that field, and given to a
+function, or as a value under another name, it is the event. In
+`Login as user -> Action where user is null as a`, with no declaration of
+`Action`, `user` is the field of the action, and `varpulis check` says that it
+could be the step (W055). Give the step another alias, or write `last(user)`, to
+read the event. Before a dot, `user.id`, the alias comes first.
 
 The body of a function reads the fields of the event it is called for, beside
 its parameters. A name that no match of a join it is called for holds is
@@ -1116,9 +1151,10 @@ stream ValidOrders = OrderEvent as o
     .emit(id: o.id, total: calculate_total(o.price, o.quantity))
 ```
 
-A function takes the fields it reads, each a parameter: an alias alone,
-`is_valid_order(o)`, [is no value](#the-names-an-event-holds). It is called by
-its name, with as many arguments as it has parameters:
+A function takes the fields it reads, each a parameter, or a whole event:
+`is_valid_order(o)` gives it [the event `o`](#the-names-an-event-holds), of which
+it reads `o.price`. It is called by its name, with as many arguments as it has
+parameters:
 `calculate_total(price, 3)`. An argument may carry the name of the parameter
 at its place, `calculate_total(price: cost, quantity: 3)`: arguments are read
 in order. A built-in function is a method too, `name.upper()` for

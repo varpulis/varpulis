@@ -150,7 +150,6 @@ matches as they are, and in the functions they call.
 
 | Written | Why it has no value | Write instead |
 |---|---|---|
-| `Payment is null`, `is_null(Payment)`, `.emit(p: Payment)` | alone, the name of a source stands for an event, which is read by its fields | its key, `Payment.order_id is null`, or the field you mean |
 | `Paymnt.amount` | no source has that name | `Payment.amount` |
 | `Payment.amount` where two sources read `Payment`, in a stream below the join | each source's fields are under its own name | `Refunds.amount` or `Charges.amount` |
 | `Order.timestamp` after `.select(id: Order.id)` | the `.select()` gives `id` and nothing else | `.select(id: Order.id, at: Order.timestamp)`, then `at` |
@@ -171,9 +170,9 @@ two sources read `Payment`, and a source's name read as a number or a text,
 gets none.
 
 A stream may read other events beside the matches, `merge(Matches, Alert)`. An
-`Alert` may carry an object `Payment`, so `Payment is null` and
-`m.Payment.amount` load there. They are refused where none of the events read
-can hold one.
+`Alert` may carry an object `Payment`, so `Payment is null` is about that field
+there, with a warning (W055). Where none of the events read can hold one,
+`Payment` alone is the event of the source.
 
 A key of `.partition_by()` is one name, and `region` below a join is that of
 the first source that carries it. To partition by another's, name it first:
@@ -305,8 +304,9 @@ stream Paid = left_join(Order, Payment)
   in `values_left_out`.
 - **It comes out again when its match arrives**: in a left join, an order paid
   after it was placed is emitted twice, first unmatched, then matched.
-- **Test the missing side with `is null`**: `Payment.order_id is null` and
-  `Payment.paid is null` both hold for an unmatched order. `==` and `!=` with
+- **Test the missing side with `is null`**: `Payment is null` holds for an
+  unmatched order, and so do `Payment.order_id is null` and
+  `Payment.paid is null`. `==` and `!=` with
   `null` are refused (E064): for a field the event does not carry they have no
   value, and a `.where()` drops the event.
 
