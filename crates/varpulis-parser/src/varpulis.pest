@@ -87,7 +87,9 @@ connector_decl = {
 connector_type = { (&kw_mqtt ~ "mqtt") | (&kw_kafka ~ "kafka") | (&kw_nats ~ "nats") | (&kw_http ~ "http") | (&kw_amqp ~ "amqp") | (&kw_file ~ "file") | (&kw_websocket ~ "websocket") | (&kw_grpc ~ "grpc") | identifier }
 
 connector_params = { connector_param ~ ("," ~ connector_param)* }
-connector_param = { identifier ~ ":" ~ config_value }
+// The topic of a `.to()` is an expression where it reads a path,
+// `topic: "events-" + Order.region`. The checker refuses any other (E061).
+connector_param = { identifier ~ ":" ~ (config_value ~ &("," | ")") | expr) }
 
 // ============================================================================
 // Stream Declaration
@@ -466,7 +468,7 @@ config_item = { identifier ~ ":" ~ config_value ~ ","? }
 // Duration before integer for PEG ordering
 config_value = { config_concat | config_array | float | duration | integer | string | boolean | identifier }
 config_concat = { config_atom ~ ("+" ~ config_atom)+ }
-config_atom  = { string | identifier }
+config_atom  = { string | boolean | identifier }
 config_array = { "[" ~ (config_value ~ ("," ~ config_value)*)? ~ "]" }
 
 // ============================================================================

@@ -17,9 +17,9 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use varpulis_core::ast::ConnectorParam;
+use varpulis_core::ast::{ConfigValue, ConnectorParam};
 use varpulis_core::event::TYPE_KEY;
-use varpulis_core::validate::args::{topic_parts, TopicPart, TOPIC};
+use varpulis_core::validate::args::{declared_topic, topic_parts, TopicPart, TOPIC};
 
 use super::types::{RuntimeOp, SinkBinding};
 use super::{evaluator, pipeline};
@@ -29,27 +29,23 @@ use crate::event::{Event, SharedEvent};
 /// `.to()` that names none.
 pub type DeclaredTopics<'p> = FxHashMap<&'p str, String>;
 
-/// The parts of the topic `params` name, when they name one. `Err`, with what
-/// is wrong, for a value that is the topic of no event ([`topic_parts`]).
-fn own_topic(params: &[ConnectorParam]) -> Result<Option<Vec<TopicPart>>, String> {
-    let own = params.iter().find(|param| param.name == TOPIC);
-    own.map(|param| topic_parts(&param.value)).transpose()
+/// The topic `params` name, when they name one.
+fn own_topic(params: &[ConnectorParam]) -> Option<&ConfigValue> {
+    let own = params.iter().find(|param| param.name == TOPIC)?;
+    Some(&own.value)
 }
 
 /// The topic the parameters of a `connector` or a `.from()` name, where a
-/// name is its own text, and `declared` when they name none. `Err` as
-/// [`own_topic`] gives it.
+/// name is its own text, and `declared` when they name none. `Err`, with what
+/// is wrong, for a value that is no topic there ([`declared_topic`]).
 pub fn topic_of(
     params: &[ConnectorParam],
     declared: Option<&String>,
 ) -> Result<Option<String>, String> {
-    let text = |part: &TopicPart| match part {
-        TopicPart::Text(text) | TopicPart::Name(text) => text.clone(),
-    };
-    Ok(match own_topic(params)? {
-        Some(parts) => Some(parts.iter().map(text).collect()),
-        None => declared.cloned(),
-    })
+    match own_topic(params) {
+        Some(own) => declared_topic(own).map(Some),
+        None => Ok(declared.cloned()),
+    }
 }
 
 /// The other parameters of a `.from()` or a `.to()`, each as text.
@@ -87,10 +83,14 @@ impl Route {
         })
     }
 
-    /// Whether the topic it computes reads the type of the event.
+    /// Whether the topic it computes may read the type of the event: under
+    /// its name, or as the first name of a path, `Order.region`.
     fn reads_the_type(&self) -> bool {
-        let ty = TopicPart::Name(TYPE_KEY.into());
-        self.topic.contains(&ty)
+        self.topic.iter().any(|part| match part {
+            TopicPart::Text(_) => false,
+            TopicPart::Name(name) => **name == *TYPE_KEY,
+            TopicPart::Path(_) => true,
+        })
     }
 
     /// The stream whose events go this way.
@@ -145,19 +145,20 @@ pub struct To {
 }
 
 impl To {
-    /// `.to(connector, params)` of `stream`, whose place [`place`] sets. `Err`
-    /// as [`own_topic`] gives it.
+    /// `.to(connector, params)` of `stream`, whose place [`place`] sets. `Err`,
+    /// with what is wrong, for a value that is the topic of no event
+    /// ([`topic_parts`]).
     pub fn new(
         stream: &str,
         connector: &str,
         params: &[ConnectorParam],
         declared: &DeclaredTopics<'_>,
     ) -> Result<Self, String> {
-        let own = own_topic(params)?;
+        let own = own_topic(params).map(topic_parts).transpose()?;
         // The same for every event when it is made of texts alone.
         let text = |part: &TopicPart| match part {
             TopicPart::Text(text) => Some(text.clone()),
-            TopicPart::Name(_) => None,
+            TopicPart::Name(_) | TopicPart::Path(_) => None,
         };
         let (topic, computed) = match own {
             None => (declared.get(connector).cloned(), Vec::new()),

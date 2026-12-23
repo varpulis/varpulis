@@ -79,8 +79,8 @@ const OPERATORS: [&str; 5] = [
 const NAMES: [&str; 7] = ["k", "v", "w", "n", "zz", "timestamp", "event_type"];
 
 /// How a name is read. `@` is the name, bare or as `alias.name`; the output
-/// that holds `out` tells that it had a value. The topic of a `.to()` is a bare
-/// name, and an output of the `.to()` tells that it had one.
+/// that holds `out` tells that it had a value, and an output of a `.to()` that
+/// its topic had one.
 const READS: [&str; 6] = [
     ".to(Bus, topic: @)",
     ".emit(out: @)",
@@ -93,8 +93,9 @@ const READS: [&str; 6] = [
 /// A read of a step's event: in the condition of the step after it, and
 /// after the match, which holds the field `x` of the step `s` as `s_x`. `@` is
 /// the name.
-const STEP_READS: [&str; 4] = [
+const STEP_READS: [&str; 5] = [
     "-> B as b\n    .to(Bus, topic: s_@)",
+    "-> B as b\n    .to(Bus, topic: s.@)",
     "-> B as b\n    .emit(out: s.@)",
     "-> B where s.@ != \"no\" as b\n    .emit(out: 1)",
     "-> B where coalesce(s.@, \"none\") != \"none\" as b\n    .emit(out: 1)",
@@ -157,10 +158,7 @@ fn programs() -> Vec<(String, String)> {
         for (source, events) in SOURCES {
             for chain in &chains {
                 for read in READS {
-                    let of_the_event = events
-                        .iter()
-                        .filter(|_| !read.starts_with(".to("))
-                        .map(|event| format!("{event}.{name}"));
+                    let of_the_event = events.iter().map(|event| format!("{event}.{name}"));
                     for name in std::iter::once(name.to_string()).chain(of_the_event) {
                         out.push((
                             format!(
@@ -195,9 +193,7 @@ fn programs() -> Vec<(String, String)> {
                 chain => format!("\n    {chain}"),
             };
             for name in OF_A_MATCH {
-                // A topic holds no `alias.name`.
-                let reads = READS.iter().chain([&AGGREGATED]);
-                for read in reads.filter(|read| !(read.starts_with(".to(") && name.contains('.'))) {
+                for read in READS.iter().chain([&AGGREGATED]) {
                     out.push((
                         format!("{BUS}{source}{chain}\n    {}\n", read.replace('@', name)),
                         name.to_string(),

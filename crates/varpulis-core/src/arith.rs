@@ -13,6 +13,8 @@
 //!   `a ** b` is an integer for `b` from 0 up, and a float for `b` below 0
 //!   (`2 ** -1` is 0.5).
 //! - An integer and a float: a float. `/` and `%` by zero have no value.
+//! - A power that is a float is [`math::pow`], whether its exponent is an
+//!   integer or a float: the same bits in every build.
 //! - Floats: a result past the floats or not a number has no value
 //!   ([`finite`]): `1.0e200 * 1.0e200`, `2.0 ** 4294967297`,
 //!   `(-8.0) ** 0.5`. A float is an integer ([`whole`]) when it is finite
@@ -29,7 +31,7 @@
 
 use crate::ast::BinOp;
 use crate::validate::args::MAX_DURATION_NS;
-use crate::Value;
+use crate::{math, Value};
 
 /// `left op right`, for the arithmetic and bit operators. `None` when the
 /// result has no value, and for any other operator.
@@ -89,12 +91,6 @@ fn binary_rest(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
         (Value::Int(a), Value::Int(b)) => ints(op, *a, *b),
         (Value::Float(a), Value::Float(b)) => floats(op, *a, *b),
         (Value::Int(a), Value::Float(b)) => floats(op, *a as f64, *b),
-        // A whole exponent multiplies; one past `i32` is not cut to its low
-        // bits.
-        (Value::Float(a), Value::Int(b)) if op == BinOp::Pow => finite(match i32::try_from(*b) {
-            Ok(e) => a.powi(e),
-            Err(_) => a.powf(*b as f64),
-        }),
         (Value::Float(a), Value::Int(b)) => floats(op, *a, *b as f64),
         (Value::Duration(_), _) | (_, Value::Duration(_)) => durations(op, left, right),
         (Value::Str(a), Value::Str(b)) if op == BinOp::Add => {
@@ -137,8 +133,7 @@ pub fn abs(value: &Value) -> Option<Value> {
 #[inline]
 pub fn int_pow(base: i64, exponent: i64) -> Option<Value> {
     if exponent < 0 {
-        let power = (base as f64).powf(exponent as f64);
-        return finite(power);
+        return finite(math::pow(base as f64, exponent as f64));
     }
     match u32::try_from(exponent) {
         Ok(e) => base.checked_pow(e).map(Value::Int),
@@ -208,7 +203,7 @@ fn floats(op: BinOp, a: f64, b: f64) -> Option<Value> {
         BinOp::Mul => a * b,
         BinOp::Div if b != 0.0 => a / b,
         BinOp::Mod if b != 0.0 => a % b,
-        BinOp::Pow => a.powf(b),
+        BinOp::Pow => math::pow(a, b),
         _ => return None,
     };
     finite(f)

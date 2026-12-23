@@ -313,7 +313,7 @@ fn get_stream_operation_completions() -> Vec<CompletionItem> {
         completion_item(
             "to",
             CompletionItemKind::METHOD,
-            "Output to sink. Supports dynamic topic: topic: field or topic: \"prefix-\" + field",
+            "Output to sink. Supports dynamic topic: topic: name or topic: \"prefix-\" + name, the name read as in .emit()",
             "to(${1:Connector}, topic: \"${2:topic}\")",
             Some(".to(Connector, topic: \"topic\")"),
         ),

@@ -4,13 +4,10 @@
 //! events, read its outputs, in a browser or any JavaScript runtime. It is
 //! the engine that the `varpulis` command runs and that a host embeds
 //! ([`varpulis_engine::Program`]): the same program and the same events give
-//! the same results, but for the last digits of a float, the sign of a zero,
-//! and calls that nest deep. The last digits may differ where `exp`, `log`,
-//! `log10`, `pow`, `**`, `sin`, `cos` or `tan` computes the float: the command
-//! has them from the machine's math library. Calls of functions nest 64 deep
-//! here and 256 in the command (`docs/language/syntax.md`, Functions): an
-//! expression that goes deeper has no value, and a program that computes one
-//! as it loads is refused.
+//! the same results, to the last digit of a float, but for calls that nest
+//! deep. Calls of functions nest 64 deep here and 256 in the command
+//! (`docs/language/syntax.md`, Functions): an expression that goes deeper has
+//! no value, and a program that computes one as it loads is refused.
 //!
 //! ## Usage (JavaScript/TypeScript)
 //!

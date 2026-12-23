@@ -272,8 +272,8 @@ fn of_numbers(name: &str, events: &[SharedEvent], field: &str) -> Option<Option<
     Some(finite(match name {
         "sum" => numbers.iter().sum(),
         "avg" => numbers.iter().sum::<f64>() / count,
-        "min" => numbers.into_iter().fold(f64::INFINITY, f64::min),
-        _ => numbers.into_iter().fold(f64::NEG_INFINITY, f64::max),
+        "min" => numbers.into_iter().fold(f64::INFINITY, simd::least),
+        _ => numbers.into_iter().fold(f64::NEG_INFINITY, simd::greatest),
     }))
 }
 
