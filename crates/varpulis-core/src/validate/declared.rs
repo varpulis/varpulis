@@ -104,6 +104,12 @@ impl Declared {
             .collect()
     }
 
+    /// The names of the fields of the types in `types`, in the order declared.
+    pub(super) fn names_of<'a>(&'a self, types: &'a Types) -> impl Iterator<Item = &'a str> {
+        let events = types.places().filter_map(|place| self.events.get(place));
+        events.flat_map(|event| self.names(&event.name))
+    }
+
     /// The names of the fields of `event` that its declaration does not let
     /// be missing: `x: int`, and not `x: int?`.
     pub(super) fn required(&self, event: &str) -> Vec<&str> {

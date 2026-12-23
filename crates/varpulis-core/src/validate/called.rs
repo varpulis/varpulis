@@ -4,14 +4,15 @@
 //! constants of the program, and else the fields of the event it is called
 //! for: `return Payment.id is null` in the `.where()` of a join. So the names
 //! of a body are read of each match it is called for, and one that none of
-//! them gives is refused ([`super::given`]). A function called where nothing
-//! says what the event holds, or for no match of a join, is not looked at.
+//! them gives is refused ([`super::given`]). Of a function called where nothing
+//! says what the event holds, or for no match of a join, the aliases of the
+//! steps that its events have are known, and nothing else.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 
 use super::results::{calls, function_bodies};
-use super::shapes::{Reads, Shape, Shapes};
+use super::shapes::{Reads, Shape, Shapes, StepReads};
 use super::Validator;
 use crate::ast::{Expr, Program, Stmt, StreamOp};
 use crate::span::{Span, Spanned};
@@ -35,41 +36,74 @@ enum Call<'p> {
     /// On this event, at this place.
     On(Rc<Shape<'p>>, Span),
     /// In the condition of a step, which reads the steps before it too.
-    InAStep,
+    InAStep(StepReads<'p>),
 }
 
+/// The aliases that the matches which a function is called for are read by.
 #[derive(Default)]
-struct Called<'p> {
+pub(super) struct Aliases<'p> {
+    /// Those of their steps.
+    pub(super) steps: BTreeSet<&'p str>,
+    /// Those of the sources that give them, `m` in `M as m`.
+    pub(super) sources: BTreeSet<&'p str>,
+    /// The names of the events themselves: such an alias, a type, a stream.
+    pub(super) events: BTreeSet<&'p str>,
+}
+
+/// The calls of a function.
+#[derive(Default)]
+pub(super) struct Called<'p> {
     events: Events<'p>,
-    /// The same, to have each once.
-    seen: BTreeSet<*const Shape<'p>>,
-    in_a_step: bool,
+    pub(super) aliases: Aliases<'p>,
+    /// The conditions of steps that call it.
+    conditions: Vec<StepReads<'p>>,
+    /// The address of each of the events and of the steps kept above, with the
+    /// place of the step judged, to have each once.
+    seen: BTreeSet<(*const (), usize)>,
 }
 
 impl<'p> Called<'p> {
+    /// The events it is called for, where one is the match of a join, and it
+    /// is called in the condition of no step.
+    pub(super) fn events_of_joins(&self) -> Option<&Events<'p>> {
+        let mut events = self.events.iter();
+        let of_a_join = events.any(|(event, _)| event.is_of_a_join());
+        (of_a_join && self.conditions.is_empty()).then_some(&self.events)
+    }
+
     /// Whether `call` is a new one.
     fn add(&mut self, call: &Call<'p>) -> bool {
         match call {
             Call::On(event, span) => {
-                let new = self.seen.insert(Rc::as_ptr(event));
+                let new = self.seen.insert((Rc::as_ptr(event).cast(), 0));
                 if new {
+                    self.aliases.steps.extend(event.aliases());
+                    self.aliases.sources.extend(event.alias);
+                    self.aliases.events.extend(event.names_of_itself());
                     self.events.push((Rc::clone(event), *span));
                 }
                 new
             }
-            Call::InAStep => !std::mem::replace(&mut self.in_a_step, true),
+            Call::InAStep(step) => {
+                let new = self.seen.insert((Rc::as_ptr(&step.steps).cast(), step.at));
+                if new {
+                    self.aliases.steps.extend(step.aliases());
+                    self.aliases.events.extend(step.event.names_of_itself());
+                    self.conditions.push(step.clone());
+                }
+                new
+            }
         }
     }
 }
 
-/// The events that each function of `program` is called for, by its name: by
-/// the operators of the streams, and by the functions these call. Those of a
-/// function called for the match of a join, and in the condition of no step.
-pub(super) fn for_events<'p>(
+/// The calls of each function of `program`, by its name: by the operators of
+/// the streams, and by the functions these call.
+pub(super) fn of_functions<'p>(
     v: &Validator,
     program: &'p Program,
     shapes: &Shapes<'p>,
-) -> BTreeMap<&'p str, Events<'p>> {
+) -> BTreeMap<&'p str, Called<'p>> {
     let bodies = function_bodies(program);
     if bodies.is_empty() {
         return BTreeMap::new();
@@ -107,7 +141,7 @@ pub(super) fn for_events<'p>(
                         Reads::Event(event) | Reads::Item(event) => {
                             Call::On(Rc::clone(event), span)
                         }
-                        Reads::Step(_) => Call::InAStep,
+                        Reads::Step(step) => Call::InAStep(step.clone()),
                         // Refused where it is.
                         Reads::AtLoad => continue,
                     };
@@ -116,12 +150,13 @@ pub(super) fn for_events<'p>(
                 }
             }
             Stmt::PatternDecl { expr, .. } => {
-                let filters = expr
-                    .items()
-                    .into_iter()
-                    .filter_map(|item| item.filter.as_ref());
-                let functions = filters.flat_map(called_in);
-                todo.extend(functions.map(|function| (function, Call::InAStep)));
+                for (condition, reads) in shapes.pattern(expr) {
+                    if let Reads::Step(step) = reads {
+                        let call = Call::InAStep(step);
+                        let functions = called_in(condition).into_iter();
+                        todo.extend(functions.map(|function| (function, call.clone())));
+                    }
+                }
             }
             _ => {}
         }
@@ -136,12 +171,7 @@ pub(super) fn for_events<'p>(
             todo.extend(callees.map(|callee| (*callee, call.clone())));
         }
     }
-    let of_a_join = |events: &Events<'p>| events.iter().any(|(event, _)| event.is_of_a_join());
     called
-        .into_iter()
-        .filter(|(_, called)| !called.in_a_step && of_a_join(&called.events))
-        .map(|(function, called)| (function, called.events))
-        .collect()
 }
 
 /// The names that the `body` of a loop gives a value.

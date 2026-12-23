@@ -2255,6 +2255,46 @@ fn a_function_reads_no_var() {
             "3:5: `limit` is read here",
         ],
     );
+    // A step of the match that it is called for, by itself or by another
+    // function, or of one that comes before the step whose condition calls it.
+    let of_a_step = |alias: &str, read: &str| {
+        format!(
+            "var {alias} = 0\nfn f() -> any:\n    return {read}\nfn g() -> any:\n    return f()\n\
+             stream S = A as a -> B as b\n    .within(1m)\n    .emit(x: g())\n"
+        )
+    };
+    for (read, value) in [
+        ("b.v", json!(7.0)),
+        ("b?.v", json!(7.0)),
+        ("b.LEN", json!(1)),
+        ("count(b)", json!(1)),
+        ("first(b).v", json!(7.0)),
+        ("b[0].v", json!(7.0)),
+        ("collect(b.v)", json!([7.0])),
+        ("sum(b.v) + a.v", json!(12.0)),
+    ] {
+        check_fair(&of_a_step("b", read), &value);
+    }
+    let in_a_step = "var a = 0\nfn above(v: float) -> bool:\n    return v > a.v\n\
+                     stream S = A as a -> B where above(v) as b\n    .within(1m)\n    .emit(x: b.v)\n";
+    check_fair(in_a_step, &json!(7.0));
+    let below = of_a_step("b", "b.v").replace("stream S", "stream M");
+    let below = below.replace(
+        "    .emit(x: g())\n",
+        "stream S = M as m\n    .emit(x: g())\n",
+    );
+    check_fair(&below, &json!(7.0));
+    // The alias alone is no value, and another name none of its steps.
+    for (alias, read) in [("b", "b + 1"), ("c", "c.v")] {
+        check_warned(
+            &of_a_step(alias, read),
+            "3:5",
+            "W055",
+            &[&format!(
+                "has no value here unless the event carries a field `{alias}`"
+            )],
+        );
+    }
     // Its own variable of that name, a parameter, and that of a `for`.
     check_fair(
         "var seen = 0\nfn f() -> int:\n    var seen = 1\n    seen := seen + 1\n    return seen\n\
@@ -2667,20 +2707,28 @@ fn a_partition_has_something_to_keep_by_key() {
     }
 }
 
-/// The second step to take an alias is the one it reads.
+/// The second step to take an alias is the one it reads, before a field.
 #[test]
 fn an_alias_names_one_step() {
-    let twice = "stream S = A as a -> C as a\n    .within(1m)\n    .emit(x: a.v)\n";
-    check_warned(
-        twice,
-        "1:19",
-        "W036",
-        &[
-            "`a` names two steps, 'A' and 'C': `a.x` reads the second, and nothing reads the first",
-            "hint: give each step an alias of its own",
-        ],
-    );
-    check_gives(twice, &json!(1.0));
+    let twice = "stream S = A as a -> C as a\n    .within(1m)\n    .emit(x: @)\n";
+    for (read, value) in [
+        ("a.v", json!(1.0)),
+        ("first(a).v", json!(5.0)),
+        ("count(a)", json!(2)),
+        ("collect(a.v)", json!([5.0, 1.0])),
+    ] {
+        let twice = twice.replace('@', read);
+        check_warned(
+            &twice,
+            "1:19",
+            "W036",
+            &[
+                "`a` names two steps, 'A' and 'C': `a.x` reads the event of the second",
+                "hint: give each step an alias of its own",
+            ],
+        );
+        check_gives(&twice, &value);
+    }
     let named = "pattern P = A as a -> C as a within 1m\nstream S = P\n    .emit(x: a.v)\n";
     check_warned(named, "1:1", "W036", &["`a` names two steps, 'A' and 'C'"]);
     for fair in [
