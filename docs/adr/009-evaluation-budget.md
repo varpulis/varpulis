@@ -330,10 +330,13 @@ Its searches pay less too, for two things that the compile finds once:
   its byte. Taking them costs no more steps than the compile did: the limit on
   the compiles of a program bounds it as well.
 - *Where a match may start*, when each starts with one of a few literals: one,
-  two or three of a byte, or up to 16 of three bytes or more. The search jumps
-  there, for 4 steps and 1 for each 16 bytes it jumps over, 2 past eight
-  literals. Of a pattern that the program does not write, it reads each byte: a
-  search may take some twenty times as many steps.
+  or two or three of a byte each, or up to 16 of three bytes or more. The
+  search jumps there, for 4 steps and 1 for each 16 bytes it jumps over, 2 past
+  eight literals.
+
+A pattern that the program does not write has neither. On a command line, a
+search of it takes some 1 000 steps, and most of those of the program's
+patterns fewer than 100.
 
 **A pattern that comes from an event, or that the program builds, costs its
 compile to each evaluation that takes it**, once, whether the thread has the
