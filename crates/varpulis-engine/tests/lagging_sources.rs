@@ -1361,16 +1361,16 @@ stream Out = P
 /// One whose step can no longer come takes the place of none that waits.
 #[test]
 fn the_runs_that_make_room_wait_for_a_step_past_their_end() {
-    let starts = |ats: &[i64]| -> String {
-        let lines = ats.iter().enumerate();
-        lines
-            .map(|(id, at)| format!("@{at}s A {{ id: {id} }}\n"))
-            .collect()
-    };
+    // The name, the pattern and what follows it, the cap, the input, the ids
+    // of the matches, and the starts refused.
+    type Case<'a> = (&'a str, String, usize, String, &'a [i64], u64);
+    let a = |at: i64, id: i64| format!("@{at}s A {{ id: {id} }}\n");
     let b = |at: i64, id: i64| format!("@{at}s B {{ id: {id} }}\n");
+    let starts =
+        |ats: &[i64]| -> String { ats.iter().zip(0..).map(|(&at, id)| a(at, id)).collect() };
     let by_id = "B where id == a.id as b";
     let first_eight = [1, 2, 3, 4, 5, 6, 7, 8];
-    let cases: [(&str, String, usize, String, &[i64], u64); 6] = [
+    let cases: [Case<'_>; 6] = [
         // A step can still come to the first two: the third start has no room.
         (
             "its .watermark()",
@@ -1424,9 +1424,7 @@ fn the_runs_that_make_room_wait_for_a_step_past_their_end() {
             8,
             starts(&[0, 1, 2, 3, 4, 5, 6, 7, 8])
                 + "@10500ms B { id: 99 }\n"
-                + &(0..6)
-                    .map(|n| format!("@{}s A {{ id: 50 }}\n", 100 + n))
-                    .collect::<String>()
+                + &(100..106).map(|at| a(at, 50)).collect::<String>()
                 + &(1..9).map(|id| b(9 + id, id)).collect::<String>(),
             &[1, 2, 3, 4, 5, 6, 7, 8],
             0,
