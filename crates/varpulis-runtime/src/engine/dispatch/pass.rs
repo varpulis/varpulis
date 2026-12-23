@@ -356,7 +356,7 @@ impl Engine {
             return Settle::Due(due);
         }
         if absences_at.is_some() {
-            return Settle::Close(Self::collect_absences(stream, absences_at));
+            return Settle::Close(Self::collect_absences(stream, (wm, absences_at)));
         }
         move_window_clock(stream, wm);
         Settle::Quiet
@@ -563,21 +563,22 @@ fn due_in(
         .flatten()
         .filter(|due| *due <= wm);
     if closer.absences {
-        pattern_due(stream, due, absences_at)
+        pattern_due(stream, due, (wm, absences_at))
     } else {
         due
     }
 }
 
 /// The earliest close `stream` has due ([`due_in`]): `windows`, the one of
-/// its windows, or what time completes in its pattern by `absences_at`.
+/// its windows, or what time completes in its pattern by `absences_at`, or
+/// what an outer join gives alone by these times.
 #[inline(never)]
 fn pattern_due(
     stream: &StreamDefinition,
     windows: Option<DateTime<Utc>>,
-    absences_at: Option<DateTime<Utc>>,
+    (wm, absences_at): CloseTimes,
 ) -> Option<DateTime<Utc>> {
-    let absences = absences_at.and_then(|at| absence_due(stream, at));
+    let absences = absences_at.and_then(|at| absence_due(stream, at, wm));
     windows.into_iter().chain(absences).min()
 }
 
@@ -586,9 +587,24 @@ fn pattern_due(
 /// deadline, which a clock must pass. A wait that an event started with a
 /// deadline the clock had passed already completes there too
 /// ([`crate::sase::SaseEngine::complete_through`]). `None` when no deadline
-/// is before `at`.
-fn absence_due(stream: &StreamDefinition, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let sase = stream.sase_engine.as_ref()?;
+/// is before `at`. The events that an outer join gives alone come due so too,
+/// those of the side it keeps by `at`, the others by `other`
+/// ([`super::JoinClocks::times`]).
+fn absence_due(
+    stream: &StreamDefinition,
+    at: DateTime<Utc>,
+    other: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let Some(sase) = stream.sase_engine.as_ref() else {
+        let join = stream.join_buffer.as_ref()?;
+        let kept = usize::from(!join.keeps(0));
+        let due = |s, by: DateTime<Utc>| join.next_unmatched(s).filter(|at| *at < by);
+        let first = due(kept, at)
+            .into_iter()
+            .chain(due(1 - kept, other))
+            .min()?;
+        return Some(time_range::add(first, Duration::nanoseconds(1)));
+    };
     if !sase.may_end_runs_by(at) {
         return None;
     }

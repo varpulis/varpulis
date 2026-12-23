@@ -401,7 +401,9 @@ impl Engine {
     fn work_out_gate_shape(&mut self) -> GateShape {
         let (order, in_turns) = (self.window_close_order(), self.turns_close_order());
         let waits_unread = |closer: &WindowCloser| {
-            let types = closer.pattern_clock.iter().flat_map(|clock| &*clock.types);
+            let joined = closer.unmatched.iter().flat_map(|clocks| &clocks.sources);
+            let clocks = closer.pattern_clock.iter().chain(joined);
+            let types = clocks.flat_map(|clock| &*clock.types);
             let mut types = types.map(|(ty, _)| ty);
             types.any(|ty| !self.source_clocks.contains_key(ty))
         };
@@ -511,16 +513,17 @@ pub(super) fn window_due(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
 /// window's next close, and its pattern's earliest deadline when time
 /// completes it (`absences`).
 pub(super) fn next_close(stream: &StreamDefinition, absences: bool) -> Option<DateTime<Utc>> {
-    let deadline = absences
-        .then(|| stream.sase_engine.as_ref()?.earliest_deadline())
-        .flatten();
+    let deadline = absences.then(|| super::earliest_deadline(stream)).flatten();
     window_due(stream).into_iter().chain(deadline).min()
 }
 
 /// The shortest `within` of a stream's pattern: no run's deadline is
-/// nearer its start.
+/// nearer its start. The window of an outer join, which is as far from an event
+/// to the last instant it could match at.
 pub(super) fn shortest_within(stream: &StreamDefinition) -> Option<Duration> {
-    let sase = stream.sase_engine.as_ref()?;
+    let Some(sase) = stream.sase_engine.as_ref() else {
+        return super::outer_join(stream).map(|join| join.spans().0);
+    };
     let within = sase
         .nfa()
         .states

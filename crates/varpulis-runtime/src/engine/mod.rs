@@ -1453,12 +1453,16 @@ impl Engine {
         let waiting = self.turns.as_ref();
         let waiting = waiting.and_then(|turns| turns.checkpoint(&self.streams));
 
+        let mut joins = join_states.values();
+        let owes = waiting.is_some() || joins.any(|join| !join.unmatched.is_empty());
+
         EngineCheckpoint {
             // An engine that knows nothing of what waits refuses to go on
             // without it, and reads the rest.
-            version: match waiting {
-                Some(_) => crate::persistence::CHECKPOINT_VERSION,
-                None => 2,
+            version: if owes {
+                crate::persistence::CHECKPOINT_VERSION
+            } else {
+                2
             },
             window_states,
             sase_states,

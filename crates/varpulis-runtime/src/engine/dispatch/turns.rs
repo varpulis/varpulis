@@ -909,12 +909,19 @@ fn window_bounds(stream: &StreamDefinition) -> bool {
 /// Whether `stream` can give a result that no event brings: what [`owed`] can
 /// find something for.
 fn holds(stream: &StreamDefinition) -> bool {
-    super::completed_by_time(stream).is_some() || window_bounds(stream)
+    super::completed_by_time(stream).is_some()
+        || super::outer_join(stream).is_some()
+        || window_bounds(stream)
 }
 
-/// Whether a close of `stream` gives events dated before those of the one
-/// before it: its events go on from a sliding window, or from one per key.
+/// Whether `stream` gives events dated before others it has given: a close of
+/// it does, when its events go on from a sliding window, or from one per key;
+/// and an outer join gives a match while an event it is to give alone at an
+/// earlier time still waits.
 fn goes_back(stream: &StreamDefinition) -> bool {
+    if super::outer_join(stream).is_some() {
+        return true;
+    }
     Engine::window_span(stream).is_some()
         && gate::first_time_window(stream).is_some_and(|(_, window)| {
             !matches!(window, WindowType::Tumbling(_) | WindowType::Session(_))
@@ -925,7 +932,8 @@ fn goes_back(stream: &StreamDefinition) -> bool {
 /// without reading anything more, and when that is due: the last instant of
 /// the next window it has open, or the start of that window when its events
 /// go on, for it gives them at their times; and the first deadline of its
-/// waits, which date their matches.
+/// waits, which date their matches, or of the events that an outer join gives
+/// alone.
 fn owed(
     stream: &StreamDefinition,
     closer: &WindowCloser,
@@ -937,11 +945,12 @@ fn owed(
             let last = time_range::just_before(end);
             (closer.goes_on.map_or(last, |span| before(end, span)), last)
         });
-    let pattern = stream.sase_engine.as_ref();
-    let wait = pattern
-        .filter(|_| closer.pattern_clock.is_some())
-        .and_then(crate::sase::SaseEngine::earliest_wait)
-        .map(|deadline| (deadline, deadline));
+    let wait = match &stream.sase_engine {
+        Some(sase) if closer.pattern_clock.is_some() => sase.earliest_wait(),
+        Some(_) => None,
+        None => super::earliest_deadline(stream),
+    };
+    let wait = wait.map(|deadline| (deadline, deadline));
     window.into_iter().chain(wait).min()
 }
 
@@ -980,8 +989,17 @@ fn lift(stream: &StreamDefinition, ty: &str) -> Option<Duration> {
 }
 
 /// Whether what `above` gives can cancel or extend a wait of `stream`, or
-/// `stream` has no wait that completes on what can alone.
+/// `stream` has no wait that completes on what can alone. A match takes an
+/// event that an outer join would give alone: what gives the other source of a
+/// side it keeps.
 fn holds_waits_of(above: &StreamDefinition, stream: &StreamDefinition) -> bool {
+    if let Some(join) = super::outer_join(stream) {
+        let mut others = join.sources().iter().rev().enumerate();
+        return others.any(|(kept, other)| {
+            let mut given = above.carries.iter();
+            join.keeps(kept) && given.any(|ty| stream.join_source(ty) == other)
+        });
+    }
     super::completed_by_time(stream).is_none_or(|sase| {
         let holding = sase.holding_types();
         above.carries.iter().any(|ty| holding.contains(ty))
@@ -1450,17 +1468,19 @@ impl Engine {
     /// one furthest behind of those that can cancel or extend its waits, while
     /// it has one, and of those feeding its windows otherwise.
     fn lags_behind(&self, closer: &WindowCloser) -> Option<String> {
-        let pattern = self.streams.get(&closer.stream)?.sase_engine.as_ref();
+        let stream = self.streams.get(&closer.stream)?;
+        let pattern = stream.sase_engine.as_ref();
         let wait = pattern.and_then(crate::sase::SaseEngine::earliest_wait);
-        let types = match &closer.pattern_clock {
-            Some(clock) if wait.is_some() => &clock.types,
-            _ => &closer.sources,
+        let (types, waits) = match (&closer.pattern_clock, &closer.unmatched) {
+            (Some(clock), _) if wait.is_some() => (&*clock.types, true),
+            (None, Some(clocks)) => (clocks.awaited(stream.join_buffer.as_ref()?), true),
+            _ => (&*closer.sources, wait.is_some()),
         };
         let types = types.iter().map(|(ty, behind)| {
             let clock = self.source_clocks.get(ty).map(|at| before(*at, *behind));
             // One not read yet holds a wait back, and no window: it comes
             // before the others there, and here after.
-            (clock.is_none() != wait.is_some(), clock, ty)
+            (clock.is_none() != waits, clock, ty)
         });
         types.min().map(|(.., ty)| ty.clone())
     }
@@ -1502,8 +1522,12 @@ impl Engine {
     /// earlier than the latest time read of the events the runs a restore
     /// brought back hold: a snapshot written before the engine kept its
     /// clocks holds no other. Nothing comes after the end of the input, so
-    /// no `.watermark()` holds that release back.
+    /// no `.watermark()` holds that release back. All that an outer join has to
+    /// give alone comes out: nothing can match it any more.
     fn end_of_waits(&self, closer: &WindowCloser) -> Option<DateTime<Utc>> {
+        if closer.unmatched.is_some() {
+            return Some(DateTime::<Utc>::MAX_UTC);
+        }
         let latest = closer
             .sources
             .iter()

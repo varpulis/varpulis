@@ -607,6 +607,11 @@ pub struct StreamDefinition {
 }
 
 impl StreamDefinition {
+    /// The source of its join that the events of type `ty` come from.
+    pub(super) fn join_source<'a>(&'a self, ty: &'a str) -> &'a str {
+        self.event_type_to_source.get(ty).map_or(ty, String::as_str)
+    }
+
     /// Place its `.aggregate()`s from its operations. Every path that
     /// changes `operations` calls it: the load and `Engine::add_filter`.
     pub fn place_aggregates(&mut self) {

@@ -80,7 +80,7 @@ An event that two sources give, `Order` and
 the source it reaches through fewer streams. When it goes through as many to
 reach each, its two ways part at two streams, and it comes first by the way of
 the one declared first. So `left_join(Order, Large)` gives a large order
-alone, then matched.
+matched with itself, and any other alone.
 
 A `.where()` after the join tests the match the join made, with the event of
 each other source it took last; it does not look for another pair in the
@@ -89,8 +89,10 @@ window.
 ### The Times of a Match
 
 The result is dated at the latest of its events, and `timestamp` reads that
-time. `Order.timestamp` reads the time of the order, and
-`Payments.timestamp` or `Payment.timestamp` that of the payment:
+time. An event that an outer join gives alone is dated at the last instant a
+match could have, its own time plus the window
+([Outer Joins](#outer-joins)). `Order.timestamp` reads the time of the order,
+and `Payments.timestamp` or `Payment.timestamp` that of the payment:
 
 ```vpl
 stream Slow = join(Order, Payment)
@@ -267,6 +269,10 @@ stream Result = join(LeftEvent, RightEvent)
 
 ## Outer Joins
 
+An outer join gives the pairs that the inner join gives, each with the event
+that completes it. It also gives each event of a side it keeps that is in no
+pair: once, alone, when nothing can match it any more.
+
 With two orders and three payments, in this order:
 
 | At | Event |
@@ -289,22 +295,31 @@ stream Paid = left_join(Order, Payment)
     )
 ```
 
+Each type of join gives these results, each at the time it carries:
+
 | At | `join` | `left_join` | `right_join` | `full_join` |
 |----|--------|-------------|--------------|-------------|
-| 0 ms | | o1, payment `null`, no `paid`, unpaid | | o1, payment `null`, no `paid`, unpaid |
-| 10 ms | | o2, payment `null`, no `paid`, unpaid | | o2, payment `null`, no `paid`, unpaid |
 | 20 ms | o1, o1, paid 10.0 | o1, o1, paid 10.0 | o1, o1, paid 10.0 | o1, o1, paid 10.0 |
-| 30 ms | | | order `null`, o3, paid 5.0 | order `null`, o3, paid 5.0 |
 | 40 ms | o1, o1, paid 11.0 | o1, o1, paid 11.0 | o1, o1, paid 11.0 | o1, o1, paid 11.0 |
+| 1 min 10 ms | | o2, payment `null`, no `paid`, unpaid | | o2, payment `null`, no `paid`, unpaid |
+| 1 min 30 ms | | | order `null`, o3, paid 5.0 | order `null`, o3, paid 5.0 |
 
-- **An unmatched event comes out at once**, with the other side's key field
-  `null` and none of the other side's fields: `Payment.order_id` is `null`,
-  `Payment.paid` is not there. The key is `null` under that side's name only:
-  the bare `order_id` is the order's. The event is not held until the window
-  closes. An `.emit()` that reads `Payment.paid` leaves it out, and counts it
-  in `values_left_out`.
-- **It comes out again when its match arrives**: in a left join, an order paid
-  after it was placed is emitted twice, first unmatched, then matched.
+- **An event alone** has the other side's key field `null` and none of the
+  other side's fields: `Payment.order_id` is `null`, `Payment.paid` is not
+  there. The key is `null` under that side's name only: the bare `order_id`
+  is the order's. An `.emit()` that reads `Payment.paid` leaves it out, and
+  counts it in `values_left_out`.
+- **It is dated at the last instant a match could have**, its own time plus
+  the window, as an absence is dated at its deadline. `Order.timestamp` is
+  the time of the order.
+- **It comes out once the other source's clock has passed that instant**
+  ([When an Event Comes Out Alone](#when-an-event-comes-out-alone)): o2 at the
+  first payment stamped after 1 min 10 ms, whatever its order, or at the end
+  of the input.
+- **"In no pair" is what the join did with it.** Of two orders of one key,
+  then one payment, the payment takes the last order, and the first comes out
+  alone. A match that a `.where()` after the join drops is a pair all the
+  same: its events do not come out alone.
 - **Test the missing side with `is null`**: `Payment.order_id is null` and
   `Payment.paid is null` both hold for an unmatched order. `==` and `!=` with
   `null` are refused (E064): for a field the event does not carry they have no
@@ -312,11 +327,53 @@ stream Paid = left_join(Order, Payment)
 
 `right_join(A, B)` is `left_join(B, A)` with the roles of the sources swapped.
 
+### When an Event Comes Out Alone
+
+With `.window(5m)`, an order of 9:00 can match a payment stamped 9:05 at the
+latest. If none has, the order comes out alone, dated 9:05, once no such
+payment can come any more:
+
+- **The clock of the payments is past 9:05.** It is the clock a window goes by
+  ([When windows close](windows-aggregations.md#when-windows-close)): the
+  slowest clock of the event types feeding the other source. Each event of
+  those types moves it, whatever its key, and those that a filter of the
+  source stops too.
+- **Or the payments are too far behind**: the newest clock of all the types
+  feeding the join, less the join's lag, is past 9:05. The lag is one window
+  unless `lag:` sets it ([Clocks and Bounds](#clocks-and-bounds)), so when no
+  payment comes at all, the order comes out at the first order stamped after
+  9:10.
+- **The join's delay comes on top**: with `.watermark(out_of_order: 30s)` or
+  `.allowed_lateness(30s)`, a clock has to be 30 seconds further, for the
+  payments that come late.
+- On a live host with an idle grace, the clock of a type gone quiet moves on
+  with the wall clock, and the order comes out about a grace late.
+- At the end of the input, each order left comes out, dated as above.
+
+It comes out in time order among the closes of windows and the ends of
+absences. A stream below the join reads it in its place, as it reads the
+result of a window ([What a stream reads
+first](windows-aggregations.md#what-a-stream-reads-first)): a window below
+takes it in the window that holds 9:05.
+
+An event that has come out alone is let go of. An event of the other source
+that comes later still, further behind than the delay allows, does not match
+it.
+
 ### Orders without a payment
 
-To find the events of one type that no event of another type follows, use an
-absence. It emits once per order left unpaid, when its 5 minutes have passed,
-where a left join emits every order at once, paid or not:
+A left join gives each order that no payment matched, once its 5 minutes have
+passed:
+
+```vpl
+stream UnpaidOrders = left_join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(5m)
+    .where(Payment.order_id is null)
+    .emit(order: Order.order_id, amount: Order.amount)
+```
+
+An absence says it of the payments that come after the order:
 
 ```vpl
 pattern Unpaid =
@@ -327,6 +384,16 @@ pattern Unpaid =
 stream UnpaidOrders = Unpaid
     .emit(order: o.order_id, amount: o.amount)
 ```
+
+When each order has a key of its own and no payment comes before its order,
+the two give the same orders at the same times. They differ in three ways:
+
+- a payment stamped up to 5 minutes before its order pays it in the join, and
+  does not in the absence;
+- one payment pays one order of its key in the join, the last one taken; it
+  ends the wait of each of them in the absence;
+- at the end of the input, the join gives every order left. An absence whose
+  5 minutes no event has passed gives nothing.
 
 ---
 
@@ -389,14 +456,26 @@ stream Status = left_join(Paid, Shipment)
     .emit(order: Paid.order_id, paid: Paid.paid, carrier: Shipment.carrier)
 ```
 
-Each part comes out when it arrives, the shipment of an order nobody has
-paid included:
+Each order comes out once, with what it has:
 
-| At | Event | `Status` |
-|----|-------|----------|
-| 0 min | `Order { order_id: "o1" }` | o1, no `paid`, no `carrier` |
-| 10 min | `Shipment { order_id: "o1", carrier: "DHL" }` | o1, no `paid`, carrier DHL |
-| 20 min | `Payment { order_id: "o1", paid: 10.0 }` | o1, paid 10.0, carrier DHL |
+| At | Event |
+|----|-------|
+| 0 min | `Order { order_id: "o1" }` |
+| 5 min | `Order { order_id: "o2" }` |
+| 10 min | `Shipment { order_id: "o1", carrier: "DHL" }` |
+| 15 min | `Shipment { order_id: "o2", carrier: "UPS" }` |
+| 20 min | `Payment { order_id: "o1", paid: 10.0 }` |
+
+| At | `Status` |
+|----|----------|
+| 20 min | o1, paid 10.0, carrier DHL |
+| 65 min | o2, no `paid`, carrier UPS |
+
+`Paid` gives o2 alone, dated an hour after the order, and `Status` matches it
+at that time: the shipment of 15 min is within the hour before it. An order
+with neither comes out of `Status` two hours after it was placed. So give the
+second join a window at least as long as the first, to match a shipment sent
+right after the order.
 
 A `full_join` keeps the events of both its sides, so the key of its result
 is on one side or on the other. Give it from whichever has it, or the events
@@ -442,6 +521,11 @@ they say how far behind an event can come and still be matched.
 The last two add up: with both above, the join allows a minute of disorder
 and the windows below wait for half of it.
 
+An event that an outer join gives alone waits for all of it
+([When an Event Comes Out Alone](#when-an-event-comes-out-alone)). So the
+windows below an outer join wait for both: with both above, they close a
+minute later.
+
 ### Clocks and Bounds
 
 Each source of a join has a clock: the latest time of an event the join has
@@ -485,7 +569,9 @@ A longer lag or delay costs memory. Of each source, the join holds at most:
   each time a clock moves;
 - 1,000 events per key, also after a restore;
 - one entry per key in the source's index, which finds the events the
-  bound has passed so that the join lets go of them.
+  bound has passed so that the join lets go of them;
+- in an outer join, each event of a side it keeps that is in no pair, until
+  it comes out alone, however many its key has.
 
 After a burst of keys, a source's key map gives room back once its keys
 fill less than a quarter of it, down to room for twice its keys. A map with
@@ -504,7 +590,9 @@ Each key keeps its events in the order the join took them. When a key holds
 1,000 events of one source, the join lets go of the first it took before it
 holds the next. A later event could still have matched it, so it counts in
 `join_events_evicted`. An event the join lets go of as older than its source's
-bound does not: nothing could match it any more.
+bound does not: nothing could match it any more. In an outer join, an event
+of a side it keeps that the join lets go of so, in no pair, comes out alone at
+its instant, as any other.
 
 ### Window Results
 
@@ -526,9 +614,8 @@ the streams read it. When one pass closes the windows of several streams
 after the clock jumps, it takes them in time order, the earliest last instant
 first, those of one instant in the order the program declares their streams,
 and each result reaches the join before the next window closes. So when two
-windows end together, a left join gives the result of the side it keeps
-alone, then with the other's, if the kept side's stream is declared first,
-and once, with the other's, if the other side's is.
+windows of one key end together, a left join gives their results as one pair,
+whichever stream is declared first.
 
 A join below a windowed stream reads the results and the events it is given
 in time order, while they come and at the end of the input: an event waits
@@ -548,6 +635,10 @@ join that never stopped gives: the same results, in the same order, and the
 same counts, whether the engine was just loaded or went on past the
 snapshot. A snapshot written by an earlier version keeps no clocks: the
 restore gives each source the latest time of its events the snapshot holds.
+A snapshot keeps the events that are still to come out alone too. In one
+written by an earlier version there are none, since that version gave each
+event of a side the join keeps as it came: after a restore from it, those
+events are matched as any other, and do not come out alone.
 One older still keeps each event's time to the millisecond, and the restore
 reads it so. A key that such a snapshot filed under two texts holds its
 events in time order. A snapshot does not write the lag or the delay: a

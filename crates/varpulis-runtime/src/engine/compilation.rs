@@ -117,7 +117,7 @@ impl Engine {
         // How far behind a join reads its sources' clocks: its
         // `.watermark(out_of_order:)` and its `.allowed_lateness()`, one on
         // top of the other as on any stream.
-        let mut delay = Duration::zero();
+        let (mut delay, mut late_by) = (Duration::zero(), Duration::zero());
         for op in ops {
             match op {
                 StreamOp::Watermark(args) => {
@@ -157,6 +157,7 @@ impl Engine {
                     // A join judges by itself which events come too late.
                     if matches!(source, StreamSource::Join(_)) {
                         delay += lateness;
+                        late_by += lateness;
                         continue;
                     }
                     self.late_data_configs.insert(
@@ -394,7 +395,8 @@ impl Engine {
                 .with_join_type(join_type)
                 .with_second_names(second_names)
                 .with_carried_names(&carried)
-                .with_delay(delay);
+                .with_delay(delay)
+                .with_lateness(late_by);
             Some(match lag {
                 Some(lag) => join.with_lag(lag),
                 None => join,

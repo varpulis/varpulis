@@ -956,8 +956,8 @@ pub enum StoreError {
 }
 
 /// Current checkpoint schema version: that of a checkpoint with an
-/// [`EngineCheckpoint::waiting`]. One without is written in version 2, which
-/// has no such field.
+/// [`EngineCheckpoint::waiting`], or a [`JoinCheckpoint::unmatched`]. One with
+/// neither is written in version 2, which has no such fields.
 pub const CHECKPOINT_VERSION: u32 = 3;
 
 /// Default version for deserialized checkpoints that lack a version field (pre-versioning).
@@ -1164,6 +1164,8 @@ impl EngineCheckpoint {
             .values()
             .flat_map(|join| join.buffers.values())
             .flat_map(HashMap::keys);
+        let unmatched = self.join_states.values().flat_map(|join| &join.unmatched);
+        let joins = joins.chain(unmatched.map(|event| &event.key));
         for text in windows.chain(patterns).chain(joins) {
             partition_key_from_text(text)?;
         }
@@ -1231,9 +1233,23 @@ impl EngineCheckpoint {
                 join_keys: _,
                 window_duration_ms: _,
                 source_latest_ns: _,
+                unmatched,
             } = join;
             let mut events = buffers.values().flat_map(HashMap::values).flatten();
             events.try_for_each(|(_, event)| event_within(event))?;
+            for UnmatchedCheckpoint { source, key, event } in unmatched {
+                match event {
+                    UnmatchedEvent::LetGo(event) => event_within(event)?,
+                    UnmatchedEvent::Held(at) => {
+                        let held = buffers.get(source).and_then(|keyed| keyed.get(key));
+                        if held.is_none_or(|events| *at >= events.len()) {
+                            return Err(StoreError::SerializationError(format!(
+                                "an event of '{source}' waits in a join that does not hold it"
+                            )));
+                        }
+                    }
+                }
+            }
         }
         if let Some(waiting) = waiting {
             waiting.within()?;
@@ -1654,6 +1670,31 @@ pub struct JoinCheckpoint {
     /// time of its events the snapshot holds.
     #[serde(default)]
     pub source_latest_ns: HashMap<String, i64>,
+    /// The events of an outer join that are in no pair and still to come out
+    /// alone, in the order they came. None in a snapshot written before they
+    /// waited: the version that wrote it gave each as it came.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmatched: Vec<UnmatchedCheckpoint>,
+}
+
+/// An event of an outer join still to come out alone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnmatchedCheckpoint {
+    /// The source that gave it.
+    pub source: String,
+    /// The text of its key, as in [`JoinCheckpoint::buffers`].
+    pub key: String,
+    pub event: UnmatchedEvent,
+}
+
+/// Where the event of an [`UnmatchedCheckpoint`] is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum UnmatchedEvent {
+    /// Among those the join holds for a match: at this place in the list of
+    /// its key.
+    Held(usize),
+    /// Here: the join has let go of it.
+    LetGo(Box<SerializableEvent>),
 }
 
 /// Checkpoint for per-source watermark tracking.
