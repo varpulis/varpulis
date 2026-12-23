@@ -68,7 +68,8 @@
 //!   event a side output takes. Every event emitted counts once until the
 //!   input event is done, even if a later operator drops it; the events of
 //!   an evaluation that is cut are not emitted and do not count. What an
-//!   evaluation builds and frees along the way is bounded by its own bytes.
+//!   evaluation builds and frees along the way is bounded by its own bytes,
+//!   and so are the events that it emits, all together, at that same size.
 //!
 //! An evaluation starts with the lesser of its own budget and what the
 //! input event has left. One that goes past what the input event has left is
@@ -262,6 +263,8 @@ impl Meter {
 #[derive(Clone, Copy)]
 struct Start {
     steps: u64,
+    /// The bytes that the input event had left.
+    input_bytes: u64,
     steps_by_input: bool,
     bytes_by_input: bool,
     /// Which evaluation of the thread it is.
@@ -282,6 +285,7 @@ thread_local! {
     static START: Cell<Start> = const {
         Cell::new(Start {
             steps: EvalBudget::DEFAULT.steps,
+            input_bytes: u64::MAX,
             steps_by_input: false,
             bytes_by_input: false,
             number: 0,
@@ -444,6 +448,7 @@ pub(super) fn refill() {
     let input = INPUT.with(Cell::get);
     let start = Start {
         steps: budget.steps.min(input.steps),
+        input_bytes: input.bytes,
         steps_by_input: input.steps < budget.steps,
         bytes_by_input: input.bytes < budget.bytes,
         number: evaluation() + 1,
@@ -565,6 +570,16 @@ pub(super) fn take_held(n: u64) -> bool {
 #[inline]
 pub(crate) fn input_bytes() -> u64 {
     INPUT.with(|i| i.get().bytes)
+}
+
+/// The bytes that the events of the evaluation under way may still take,
+/// written out in full: what the input event has left, or what those it
+/// emitted already leave of an evaluation's bytes, when that is less.
+#[inline]
+pub(super) fn bytes_to_emit() -> u64 {
+    let left = input_bytes();
+    let emitted = START.with(Cell::get).input_bytes.saturating_sub(left);
+    left.min(limit().bytes.saturating_sub(emitted))
 }
 
 /// Give back to the input event `n` bytes taken for events which are not

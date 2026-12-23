@@ -902,6 +902,7 @@ fn a_value_doubled_forty_times_over_ends_at_the_budgets() {
             on_stack(2, move || {
                 let mut program = compile_with(&source, &CompileOptions::new());
                 let most = program.event_budget().bytes();
+                let of_an_evaluation = program.eval_budget().bytes();
                 let t = format!(r#"{{"x": {x}}}"#);
                 for (ty, json) in [("T", &*t), ("T", &*t), ("End", r#"{"n": 1}"#)] {
                     let begun = std::time::Instant::now();
@@ -910,7 +911,9 @@ fn a_value_doubled_forty_times_over_ends_at_the_budgets() {
                     let took = begun.elapsed();
                     assert!(took < std::time::Duration::from_secs(20), "{way}: {took:?}");
                     let values = given.iter().filter_map(|e| e.event.data.get("x"));
-                    let size = values.map(|x| full_size(x, most)).sum::<Option<u64>>();
+                    let size = values
+                        .map(|x| full_size(x, of_an_evaluation))
+                        .sum::<Option<u64>>();
                     assert!(size.is_some_and(|size| size <= most), "{way}: {size:?}");
                 }
                 assert!(program.losses().calls_cut > 0, "{way}");

@@ -563,18 +563,23 @@ const fn emitted_size(fields: usize) -> u64 {
 /// [`full_size`]), and the `names` it shares, come off the input event's
 /// bytes, a step for each element and entry of the lists and maps among them.
 /// The evaluation paid for what it built of them as it built it; what the
-/// event shares goes whole all the same wherever the event does. `None`, and
-/// the evaluation cut, when its steps run out, or for the input event's
-/// budget as soon as they take more than it has left.
+/// event shares goes whole all the same wherever the event does. So the events
+/// of an evaluation take at most its bytes too, written out in full. `None`,
+/// and the evaluation cut, when its steps run out, or as soon as they take
+/// more than it may still emit ([`budget::bytes_to_emit`]).
 fn hold_values<'v>(names: u64, values: impl Iterator<Item = &'v Value>) -> Option<()> {
-    let left = budget::input_bytes();
+    let left = budget::bytes_to_emit();
     let pay = &mut |items: usize, _| pay_steps(items as u64).is_some();
     match full_size(values, names, MAX_VALUE_DEPTH, left, pay) {
         Ok(bytes) if budget::take_held(bytes) => Some(()),
         // `pay_steps` cut the evaluation already.
         Err(Cut::Steps) => None,
         Ok(_) | Err(Cut::Input) => {
-            cut(Cut::Input);
+            cut(if left < budget::input_bytes() {
+                Cut::Bytes
+            } else {
+                Cut::Input
+            });
             None
         }
         Err(reason) => {

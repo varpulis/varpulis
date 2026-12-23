@@ -1454,9 +1454,9 @@ budget:
   (`let ys = xs`), passes or returns costs no byte. A function that changes a
   list or a map (`push(xs, v)`, `set`, `sort`) gives a new one when a name or
   a field holds it: it pays its slots or its entries, and shares what is in
-  them. A list or a map given to a top-level variable, or to an aggregate as
-  its argument, takes at most the evaluation's bytes, written out in full. 64
-  MiB by default.
+  them. What it gives takes at most its bytes too, written out in full as if
+  nothing in it was shared: the events it emits, all together, and each list
+  or map for a top-level variable or for an aggregate. 64 MiB by default.
 
 The lists and maps it builds nest at most 64 levels (a list of numbers is
 one level, a list of such lists two); a decoded message nests 32 at most.

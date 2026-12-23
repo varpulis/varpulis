@@ -307,6 +307,25 @@ fn a_value_an_evaluation_gives_is_no_larger_than_its_bytes_written_out_in_full()
     });
 }
 
+/// The events of one evaluation share a string that each of them holds, and
+/// take at most the bytes of an evaluation all together, each written out in
+/// full: about 1 700 bytes for one of these.
+#[test]
+fn an_evaluation_emits_at_most_its_bytes_written_out_in_full() {
+    on_stack(2, || {
+        let source = "event T:\n    n: int\n    s: str\n\nevent E:\n    i: int\n    s: str\n\nfn each(n: int, s: str):\n    for i in 0..n:\n        emit E(i: i, s: s)\n\nstream S = T\n    .process(each(n, s))\n";
+        let mut program = compile_with(source, bytes(1 << 20));
+        let mut given = |n: usize| {
+            let json = format!(r#"{{"n": {n}, "s": "{}"}}"#, "x".repeat(1000));
+            let events = program.feed_json("T", json.as_bytes()).unwrap().len();
+            (events, program.losses().calls_cut)
+        };
+        assert_eq!(given(600), (600, 0));
+        assert_eq!(given(700), (0, 1));
+        assert_eq!(given(600), (600, 1));
+    });
+}
+
 #[test]
 fn a_string_doubled_past_the_byte_budget_is_cut() {
     on_stack(2, || {

@@ -34,9 +34,10 @@ each evaluation does not bound their sum.
 ## Decision
 
 An evaluation pays for what it allocates, before it allocates it, and nothing
-for a value that it shares. An input event pays for each event that the engine
-emits or copies while it handles it, at the size of that event written out in
-full, as if it shared nothing.
+for a value that it shares; the events that it emits take at most its bytes all
+together, written out in full, as if they shared nothing. An input event pays
+for each event that the engine emits or copies while it handles it, at that
+same size.
 
 ### A budget per evaluation
 
@@ -148,28 +149,30 @@ both:
   done: in the lists between the stages, in the output, in what
   `Program::feed` returns. It comes off the input event's bytes at its size
   written out in full: the event, its table of fields and their names, as an
-  emitted event is paid for, and the values in its fields as if it shared none
-  of them. That is what it takes in every output and in every snapshot that
-  has it, where each value is written wherever it stands. A list may hold
-  another twice for a slot each: forty lists, each of which holds the next one
-  twice, are 2^40 elements there. The evaluation that emits the event pays for
-  the values that it builds as it builds them, and holds them all against the
-  input event's bytes once they are built, a step for each element and entry of
-  a list or a map among them. It stops as soon as they take more than the
-  input event has left. An `emit` statement emits only in a `.process()` call,
-  which collects its event: a program that reaches one from elsewhere is
-  refused when it loads (E019). Each copy of an event that the engine makes
-  while it handles the input event, and holds until the input event is done,
-  comes off its bytes too, at the same size, before it is made: an event a
-  stream passes on under its own name, the output's copy of an event that
-  something else still holds when it goes out (the stream's input, a window, a
-  pattern's run, another `.to()`), the copy a `.score()` adds its fields to,
-  the copy of a late event a side output takes. So does the text of the topic a
-  `.to()` computes, which goes out with its event. Every event emitted
-  counts once until the input event is done, even if a later operator drops
-  it; the events of an evaluation that is cut are not emitted and do not
-  count. What an evaluation builds and frees along the way is bounded by its
-  own bytes.
+  emitted event is paid for, and the values in its fields as if it shared
+  none of them. That is what it takes in every output and in every snapshot
+  that has it, where each value is written wherever it stands. A list may
+  hold another twice for a slot each: forty lists, each of which holds the
+  next one twice, are 2^40 elements there. The evaluation that emits the
+  event pays for the values that it builds as it builds them, and holds them
+  all against the input event's bytes once they are built, a step for each
+  element and entry of a list or a map among them. It stops as soon as they
+  take more than the input event has left, or more than the evaluation's own
+  bytes with those it emitted before: a loop that emits one string of 64 KiB
+  with each number of a list is cut past 64 MiB of results, by default. An
+  `emit` statement emits only in a `.process()` call, which collects its
+  event: a program that reaches one from elsewhere is refused when it loads
+  (E019). Each copy of an event that the engine makes while it handles the
+  input event, and holds until the input event is done, comes off its bytes
+  too, at the same size, before it is made: an event a stream passes on under
+  its own name, the output's copy of an event that something else still holds
+  when it goes out (the stream's input, a window, a pattern's run, another
+  `.to()`), the copy a `.score()` adds its fields to, the copy of a late
+  event a side output takes. So does the text of the topic a `.to()`
+  computes, which goes out with its event. Every event emitted counts once
+  until the input event is done, even if a later operator drops it; the
+  events of an evaluation that is cut are not emitted and do not count. What
+  an evaluation builds and frees along the way is bounded by its own bytes.
 
 An evaluation starts with the lesser of its own budget and what the input
 event has left. One that goes past what the input event has left is cut,

@@ -1554,8 +1554,9 @@ evaluations it causes.
   list, a map or a text grows into, the line `.print()` writes and the text
   `.log()` writes, and the scratch space of `unique`, `sort` and the functions
   that read a list's numbers. A value it reads and keeps is shared, and costs
-  no byte. A list or a map that it gives to a top-level variable, or to an
-  aggregate as its argument, takes at most its bytes written out in full.
+  no byte. What it gives takes at most its bytes too, written out in full: the
+  events it emits, all together, and each list or map for a top-level variable
+  or for an aggregate.
   The defaults are 1 000 000 steps and 64 MiB per evaluation
   (`EvalBudget::DEFAULT`). Over the repository's tests, examples and
   documented programs, run on the inputs the tests use, the most one
