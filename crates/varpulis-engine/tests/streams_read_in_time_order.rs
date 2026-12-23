@@ -1337,6 +1337,40 @@ stream Next = merge(Alert, Door)
     }
 }
 
+/// The results of a stream come out of a call in the order it gives them: here
+/// a match for a trend that ends, dated at the end of its run, then one for
+/// the mean that ends it, which comes through fewer streams.
+#[test]
+fn a_stream_s_results_come_out_as_it_gives_them() {
+    let vpl = "
+stream Mean = Raw
+    .window(5s)
+    .aggregate(k: last(k), v: last(v))
+    .emit(k: k, v: v)
+
+pattern Falling = Mean as a -> all C.decreasing(v) as b
+    within 20s
+
+stream Fall = Falling
+    .emit(k: a.k, v: count(b))
+
+stream Both = join(Mean, Fall)
+    .on(Mean.k == Fall.k)
+    .window(60s)
+    .emit(v: Mean.v)
+";
+    let mut program = Program::compile(vpl).unwrap();
+    let events = "
+        50 Raw k=y v=946
+        56 Raw k=y v=950
+        58 C k=y v=910
+        78 Raw k=y v=960";
+    fed(&mut program, events);
+    let given = fed(&mut program, "85 Raw k=y v=970");
+    let both: Vec<_> = given.iter().filter(|of| of.starts_with("Both")).collect();
+    assert_eq!(both, ["Both@75- v=950", "Both@83- v=960"], "{given:?}");
+}
+
 /// Events that come from outside under the name of a stream are read in time
 /// order among what the stream gives, where an `event` declares that name, and
 /// as they come where none does.

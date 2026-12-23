@@ -605,7 +605,7 @@ impl Turns {
         let at = given.at();
         let mut turn = given.turn;
         let last = seat.read_last.take();
-        let later = last.filter(|last| last.out().0 > at && turn.out_order(last).is_lt());
+        let later = last.filter(|last| last.out().0 >= at && turn.out_order(last).is_lt());
         // Nor before what it gave in this turn: an event that lags behind
         // comes out sooner than what it makes is dated.
         let reached = self.reached.filter(|last| seat.waits && turn.out() < *last);
