@@ -10,8 +10,8 @@
 # Supported types:
 #   mqtt       MQTT broker (host, port, client_id)
 #   kafka      Apache Kafka (brokers, group_id)
-#   nats       NATS messaging (host, port)
-#   http       HTTP/REST API (base_url)
+#   nats       NATS messaging (url, queue_group)
+#   http       HTTP/REST API (url)
 #   websocket  WebSocket feed (url)
 #   file       File input (path, format)
 #
@@ -63,14 +63,14 @@ stream UserActions = UserAction
 # =============================================================================
 
 connector AlertWebhook = http(
-    base_url: "https://alerts.example.com/api"
+    url: "https://alerts.example.com/api/alerts"
 )
 
 # Process and output to webhook
 stream HighTempAlerts = SensorData
     .where(value > 50)
     .emit(sensor: sensor_id, temperature: value, alert: "high_temp")
-    .to(AlertWebhook, path: "/alerts")
+    .to(AlertWebhook)
 
 # =============================================================================
 # Kafka output — write results back to Kafka
