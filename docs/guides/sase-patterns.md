@@ -144,6 +144,8 @@ stream Strict = AdjacentAB.strict().emit(...)
 
 If events arrive `A, X, B` and `X` is of a type the pattern names but does not match the step, it breaks contiguity and the run fails. Useful for parsing log lines, network protocol parsing, DNA sequence matching.
 
+In a closure, the event that breaks contiguity is the first that neither the closure nor the step after it takes. Where an absence ends the pattern after the closure (`A -> all B where v > 0 -> NOT C`), that event ends the closure alone: the run holds the Bs it took and waits for the deadline, as `A -> B -> NOT C` does.
+
 #### `.stnm()` — Skip-Till-Next-Match
 
 An event that a run takes, to extend it or to complete it, does **not also open a new run**. That is the only difference from the default. Runs that were already open can still take the same later event: with `A -> B` and events A1, A2, B1, both runs complete with B1 and give two matches.
@@ -201,11 +203,11 @@ stream FailedAttempts = LoginFailed as first
     .emit(alert: "Login failed", user: fail.user_id)
 ```
 
-For `Start -> all B as b -> End` with 5 Bs, `.each()` emits **5 matches** when `End` arrives, one per B: each binds `b` to its own B and holds the closure as it stood at that B. If `End` never arrives, there is no match. A closure that ends the pattern (`Start -> all B as b`, no step after it) is the case that emits as it grows: one match each time it takes a B. Like any step, it skips the Bs its condition refuses and the events of other types, a new `Start` included, so the run goes on until its `within` passes; under `.strict()` the first event it refuses ends it. Without a `.within()` such a run would never close, and past the run cap each new `Start` would be dropped: a program that writes one is refused at load (E045), in every emission mode, unless something else ends the closure (below, under `.longest()`). A closure written without an alias (`A -> all B -> C`) gives the same matches as one with an alias.
+For `Start -> all B as b -> End` with 5 Bs, `.each()` emits **5 matches** when `End` arrives, one per B: each binds `b` to its own B and holds the closure as it stood at that B. If `End` never arrives, there is no match. An absence completes a closure as a step does: `Start -> all B as b -> NOT End` gives the 5 matches when the `within` passes without an `End`, each dated at the deadline. In a pattern with two closures the matches are one per event of the second, each with the first closure whole. A closure that ends the pattern (`Start -> all B as b`, no step after it) is the case that emits as it grows: one match each time it takes a B. Like any step, it skips the Bs its condition refuses and the events of other types, a new `Start` included, so the run goes on until its `within` passes; under `.strict()` the first event it refuses ends it. Without a `.within()` such a run would never close, and past the run cap each new `Start` would be dropped: a program that writes one is refused at load (E045), in every emission mode, unless something else ends the closure (below, under `.longest()`). A closure written without an alias (`A -> all B -> C`) gives the same matches as one with an alias.
 
 #### `.longest()` — Emit Once at Completion
 
-Emit **one consolidated match** when the pattern completes: when the step after the closure arrives, or, for a closure that ends the pattern, when the closure ends (below). The match contains the longest captured sequence; the alias is bound to the **last** captured event of that sequence.
+Emit **one consolidated match** when the pattern completes: when the step after the closure arrives, when the deadline of an absence after it passes, or, for a closure that ends the pattern, when the closure ends (below). The match contains the longest captured sequence; the alias is bound to the **last** captured event of that sequence.
 
 ```vpl
 # Brute force: alerts when the login finally succeeds, with the failure history
@@ -254,7 +256,8 @@ For `A -> all B -> C` with 3 Bs, `.subsets()` produces **2³ − 1 = 7 matches**
 
 Each match holds its own subset: `count(b)` is 1 in the match of `{B2}`
 and 3 in the match of `{B1, B2, B3}`, and `sum(b.x)` adds the subset's
-values.
+values. In `A -> all B -> NOT C` the same 7 come out at the deadline. A
+pattern with two closures gives a match for each pair of subsets, one of each.
 
 **Cost**: exponential in the number of Kleene events. Capped at `MAX_ENUMERATION_RESULTS = 10_000` to prevent memory blowup. Use only when you specifically need formal SASE+ verbose semantics or to feed downstream consumers expecting subset enumeration.
 
@@ -295,13 +298,15 @@ stream X = Start -> all Reading as b -> End
 | `b.LEN` or `count(b)` | Number of captured Bs |
 | `b[i].field` | Field of the i-th captured B (zero-indexed) |
 | `b[0].field` / `first(b).field` | First captured B's field |
-| `b[b.LEN - 1].field` / `last(b).field` | Last captured B's field |
+| `b[b.LEN - 1].field` / `last(b).field` | Last captured B's field (past twenty Bs they differ, below) |
 | `collect(b.field)` | List of `field` values across all captured Bs (returns `Value::Array`) |
 | `sum(b.field)`, `avg(b.field)`, `min(b.field)`, `max(b.field)` | Numeric aggregates over the captured Bs |
 | `distinct_count(b.field)` | Number of distinct values for `field` |
 | `stddev(b.field)`, `median(b.field)`, `count_distinct(b.field)`, the percentiles, `ema(b.field, n)` | The window aggregate of that name over the captured Bs |
 
 **Note**: `b.field` (without `.LEN` or indexing) returns the **last** captured event's field. This is a Varpulis-specific ergonomic shortcut. To get a specific element, use `b[i].field`. To get a list, use `collect(b.field)`. `first()` and `last()` take the closure, not one of its fields: `first(b.field)` is refused (E046), write `first(b).field`.
+
+**Past twenty events.** The array holds the first twenty events a closure took ([the Kleene event cap](../language/operators.md#the-kleene-event-cap)), and the closure goes on. `b.LEN`, `count(b)`, `b[i]`, `collect()` and the aggregates read the array. `b.field` and `last(b).field` read the last event the closure took: after 25 Bs, `b.field` is the 25th's, `count(b)` is 20 and `b[b.LEN - 1].field` is the 20th's. The match then carries `_kleene_truncated: 5`. `match_count` is the number of events of the match, which has the 25 Bs under `.longest()`, and `match_rate` is that number per second of `match_duration_ms`.
 
 `b.LEN`, `b[0]`, `count(b)`, `first(b)`, `collect(b)` and `sum(b.field)`
 read the whole match, in an operator after the last step and in a stream that
@@ -336,6 +341,14 @@ For pattern `A -> all B as b .within(1m)`, which the closure ends, with events `
 | Mode | # matches | When |
 |---|---|---|
 | `.each()` | **3** | one as each B arrives |
+| `.longest()` | **1** | when the minute has passed |
+| `.subsets()` | **7** | when the minute has passed |
+
+For pattern `A -> all B as b -> NOT C within 1m`, with the same events and no C:
+
+| Mode | # matches | When |
+|---|---|---|
+| `.each()` | **3** | when the minute has passed, one per B |
 | `.longest()` | **1** | when the minute has passed |
 | `.subsets()` | **7** | when the minute has passed |
 
@@ -432,9 +445,11 @@ of the steps takes the event. In
 `A as a -> all B where k == 1 -> B where status == "x" and price > a.limit`,
 a run that holds a B waits at both steps, and a B without `status` that
 the closure takes counts once in `filters_without_value` at the step after
-it. A step after the first, an absence or a `.not()` that has no run to
-read for reads nothing and counts nothing. The first step reads its
-condition for each event that could open a run.
+it. That step reads its other parts before the closure takes the event, so
+a B whose `status` is `"x"` and that has no `price` counts there too. A
+step after the first, an absence or a `.not()` that has no run to read for
+reads nothing and counts nothing. The first step reads its condition for
+each event that could open a run.
 
 ### Kleene Plus (`all`)
 
@@ -463,6 +478,42 @@ no alert. Under the default `.each()` the success brings one match per failure
 in the closure; `.longest()` brings one per run, carrying the whole closure. See
 [Emission Modes](#emission-modes) for both.
 
+**Where a closure ends.** Once a closure has taken an event, the events after it
+are offered to the next step first. The first one that step takes ends the
+closure, also when the closure's own condition fits it. A closure without a
+condition therefore holds every attempt up to the one that succeeds:
+
+```vpl
+# How many attempts it took a session to sign in
+stream Told = Session as s
+    -> all Auth where user == s.user as tries
+    -> Auth where user == s.user and status == "ok" as ok
+    .within(10m)
+    .longest()
+    .emit(user: s.user, failures: count(tries))
+```
+
+A session, then attempts that end in `failed`, `failed`, `ok` and `ok`, give one
+result at the first `ok`, with `failures: 2`.
+
+- The closure takes its first event whatever the next step says of it: in a
+  session whose first attempt is `ok`, that one is in `tries`, and the next `ok`
+  ends the closure.
+- It is so under every selection and emission mode, and whatever comes next: a
+  step, an `and`, an `or`, or a step past an absence (`A -> all B -> NOT C -> D`).
+  An event that an `and` would only keep waiting for a sibling is not taken by it,
+  and is the closure's when its condition fits it.
+- For a next step that takes only what the closure refuses, write it in that
+  step's condition: `all Reading where value > 10 as high`, then
+  `Reading where alarm == true and value <= 10`.
+- A next step that can take what the closure takes reads its condition for each of
+  those events, in each run that waits there. A run reads an equality with an
+  earlier step first, `user == s.user` above, and no more when it does not hold.
+- A trend takes what continues it, before the next step: `.increasing()`,
+  `.decreasing()`, or a condition that reads the closure's own alias
+  (see [One run per trend](#one-run-per-trend)). The next step has what the trend
+  refuses.
+
 **NFA Structure:**
 ```
 [Start] -> [Match Event] -> [Accept]
@@ -473,7 +524,7 @@ in the closure; `.longest()` brings one per run, carrying the whole closure. See
 **Implementation Notes:**
 - Uses a stack to track Kleene state
 - Each match pushes to the stack
-- At most 20 events per closure (see [the Kleene event cap](../language/operators.md#the-kleene-event-cap))
+- Each closure lists at most 20 events, and goes on past them (see [the Kleene event cap](../language/operators.md#the-kleene-event-cap))
 
 ### Zero or More
 
@@ -546,6 +597,10 @@ order does not bring it out: a confirmation of o1 stamped before 11:00 can
 still come. On a live stream that goes silent, a host with an idle grace raises
 the alert without waiting for an event; see
 [Absence](../language/operators.md#absence-not-b).
+
+After a closure (`Login as l -> all Transfer as t -> NOT Logout within 1h`) the
+deadline gives the matches a step after the closure would: one per transfer
+under the default `.each()`, one per login under `.longest()`.
 
 **Between two steps.** `A -> NOT B -> C` reads "A, then C, with no B in
 between": a B matching the step's `where` that arrives after A and before
@@ -661,6 +716,8 @@ stream Delivered = Paid
 - **An alternative can be a sequence or an `and`**, in parentheses:
   `A -> ((B -> C) or D) -> E` takes B then C, or D alone, before E. Without
   the inner parentheses, `A -> (B -> C or D) -> E` is `A -> B -> (C or D) -> E`.
+  `NOT` and `all` are steps of their own, before the `or` or after it, and do
+  not go in an alternative (E035).
 - **Aliases**: only the alternative that matched binds its aliases. Give the
   alternatives the same alias, as `p` above, to read whichever came. A later
   step that reads an alias only some alternatives bind is flagged (W037): after
@@ -673,11 +730,14 @@ stream Delivered = Paid
   the others, so a run gives at most one match through an `or`; with
   `X -> ((B -> C) or (B -> D))`, X, B, D matches through the second. When
   one event completes several alternatives at once, the leftmost in the
-  source wins. A closure (`all B`) at the start of an alternative commits
-  the run to it.
+  source wins. After a closure (`X -> all B -> ((B where v > 5 -> C) or D)`),
+  a B with `v: 7` starts the first alternative on the copy, and is in the
+  closure of the run that waits for D.
 - **Under `.strict()`** the event that forks the run is the run's next
   event: a later one cannot start another alternative.
   `X -> ((B -> C) or (D -> E))` matches X, B, C and X, D, E, not X, B, D, E.
+  After a closure that takes that event too, the run goes on in the closure, for
+  the alternatives it has not started.
 - **At the run cap** a fork evicts another run if the backpressure setting
   evicts, never one of its own family. When it cannot, the run commits to the
   alternative the event started, as if there were no other, and the run cap
@@ -879,7 +939,9 @@ Two runs are matches when their `within` passes:
 - a run in a closure that ends the pattern. Under `.each()` it has already
   emitted one match per event it took; under `.longest()` and `.subsets()`
   its match comes out now (see [`.longest()`](#longest--emit-once-at-completion));
-- a run waiting out an absence (`-> NOT B`), which the deadline completes.
+- a run waiting out an absence (`-> NOT B`), which the deadline completes. A run
+  that holds a closure gives the matches of its emission mode, as at a step after
+  the closure.
 
 Their deadline is judged on the clock of what can still cancel or extend them
 (see [Absence](../language/operators.md#absence-not-b)). When it passes
@@ -911,6 +973,8 @@ stream DropPressure = Sensor -> all Sensor.decreasing(pressure) as falling
     .emit(sensor: falling.sensor_id, min: falling.pressure)
 ```
 
+The alias is there to be read: `all TempReading.increasing(temperature)`, without one, finds the same trends.
+
 **Default emission**: `.increasing()` / `.decreasing()` automatically use `.longest()` mode — one alert when the trend ends. Override with `.each()` for per-event emissions:
 
 ```vpl
@@ -932,6 +996,8 @@ stream Warming = TempReading as first
 ```
 
 Readings 10, 9, 8, 9, 12, then 11, of one sensor, give one alert, at the 11: `start: 8.0, peak: 12.0, steps: 2`. The 10 opens a run. The 9 cannot be the trend's first point, since it is not above the 10, so it opens a run that takes the place of the 10's; the 8 does the same. The 9 and the 12 are the trend's points: they open no run. The 11 ends the trend and opens the next run.
+
+A trend lasts to its own first fall, however many points it has. Past the twenty events a closure lists, `peak` is still its last point, and `steps` stays at 20, with the rest counted in `_kleene_truncated` ([the Kleene event cap](../language/operators.md#the-kleene-event-cap)).
 
 1. **A group is written.** A trend's group is its partition (`.partition_by()`), its run of the steps before the anchor step, and its keys: each field or field path that a part of the trend's condition, among the parts joined by `and` at its top, compares with `==` to the same field or path of the closure's own alias, of the anchor, or of a step before the anchor (`sensor_id == first.sensor_id`, `meta.site == first.meta.site`, either side). The key's value is the base's (below), or that step's; events without a value there, or with `null`, are one more group. Nothing else makes a group: a key inside a function, under `or` or `not`, between two different fields or paths, or reached through an index is a condition like any other, and so is one of `timestamp` or `event_type`, which are no fields. The group's run is its run past the anchor step: waiting for the trend's first point, or in the trend.
 2. **Until the trend's first point, the base moves where the anchor step completes.** A run holds the trend's base, the event its rise is measured from: the last event of the anchor step (`first`), or, in a pattern that starts with the trend and has a step after it, the trend's first event. The anchor step completes at the step itself, at either alternative of an `or`, at the second half of an `and`, or at the last step of a sequence inside them. An event that completes it for a run of the group, and that the trend does not take as its first point, becomes the base, whatever part of the trend's condition refuses it. An event that only starts a part of the anchor step (the first step of a sequence in an `or`, one half of an `and`), or that the anchor's own condition refuses, moves no base: the runs it opens inside the anchor step follow the selection, as in a pattern without a trend. At the pattern's first step, the run that completes the anchor step takes the place of the group's waiting run, and when several do at one event, the one the selection opened last stays; under `.stnm()`, an event another run takes opens no run, and moves no base there. Past it, when the anchor step is one step or an `or` of single steps, the waiting run takes in place an event of its group that the step, or either alternative, takes: it keeps its earlier steps and its `within`, and the other alternative's alias no longer holds an event. An absence between the anchor and the trend changes nothing, and is watched from the new anchor. Under `where temperature > rising.temperature and temperature < first.temperature + 10`, after readings 10 and 5, a 12 rises from the 5, not from the 10, and a 16, too far above the 5, becomes the base. In a pattern that is only a trend, the trend's first event is a point: each reading is in one trend, which may hold that reading alone.

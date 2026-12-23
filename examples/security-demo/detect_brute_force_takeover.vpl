@@ -8,16 +8,12 @@
 #
 # Sigma must hardcode a fixed count. This rule adapts to the attack.
 #
-# BOUND: the Kleene closure accumulates at most 20 failures per match
-# (see docs/language/operators.md, "The Kleene event cap"), so
-# `failed_count` saturates at 21 and a longer burst produces no further
-# alerts from that run. `varpulis check` warns (W003) about the cap and the
-# engine logs the first dropped failure; under `.longest()` or `.subsets()`
-# the match itself also carries `_kleene_truncated`. The detection is
-# unaffected either way — 20 failures followed by a success is already the
-# thing you want to know about — but the *count* is a floor, not a total.
-# Earlier revisions of this header claimed "3, 15, or 1000 failures
-# identically". The 1000 was never true.
+# BOUND: the Kleene closure lists at most 20 failures per match (see
+# docs/language/operators.md, "The Kleene event cap"). A longer burst gives
+# the same alert at the success, with `failed_count` at 21: the count is a
+# floor, not a total, and the match carries `_kleene_truncated` with how many
+# failures came after the 20 listed. `varpulis check` warns about it (W003),
+# and the engine logs the first failure past the list.
 #
 # ONE ALERT PER ATTACK: `.stnm()` keeps a failure that extends a run from
 # opening another one, and `.longest()` emits that run once, when the success

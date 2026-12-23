@@ -5,7 +5,7 @@ use std::time::Duration;
 use varpulis_core::event::every_event_has;
 
 use super::and_op::{AndBranch, AndConfig, AndOption, NegationInfo};
-use super::run_index::{in_reading_order, Earlier};
+use super::run_index::{exclude_each_other, in_reading_order, Earlier};
 use super::types::{Predicate, SasePattern};
 
 // ============================================================================
@@ -18,6 +18,10 @@ use super::types::{Predicate, SasePattern};
 /// number: `.each()` tells the closure's events apart by their alias, to give
 /// one match per event. It is not an identifier, so no program reads it, and
 /// a match event leaves it out ([`is_unnamed_closure`]).
+///
+/// The condition of a closure written without an alias reads the closure's
+/// own event under this name alone, as `.increasing()` and `.decreasing()`
+/// do: the engine puts the closure's alias there.
 pub const UNNAMED_CLOSURE: &str = "#closure";
 
 /// Whether `alias` is the one the engine gave a closure written without
@@ -82,6 +86,10 @@ pub struct State {
     /// For a trend (`is_greedy`), what its condition makes of its groups
     /// and which fields it compares, read once at load ([`TrendGroup`]).
     pub(crate) trend_group: Option<TrendGroup>,
+    /// For a closure, whether no event it takes fits a step after it
+    /// ([`Nfa::excludes_next`]). It is asked first then, which gives the same
+    /// matches and reads one condition for each event it takes.
+    pub(crate) excludes_next: bool,
 }
 
 /// A key of a trend's group: a part of the top-level `and` of the trend's
@@ -373,6 +381,7 @@ impl State {
             has_epsilon_to_accept: false,
             is_greedy: false,
             trend_group: None,
+            excludes_next: false,
         }
     }
 
@@ -521,6 +530,21 @@ impl Nfa {
             .any(|s| s.state_type == StateType::Negation)
     }
 
+    /// Whether the state `at` is a negated step that only negated steps follow
+    /// to the end of the pattern ([`NegationInfo::ends_pattern`]).
+    fn ends_on_absences_from(&self, at: usize) -> bool {
+        self.states[at].negation_info.as_ref().is_some_and(|info| {
+            let next = &self.states[info.continue_state];
+            next.state_type == StateType::Accept
+                || next.epsilon_transitions.is_empty()
+                    && !next.transitions.is_empty()
+                    && next
+                        .transitions
+                        .iter()
+                        .all(|&t| self.ends_on_absences_from(t))
+        })
+    }
+
     /// The alias of the last Kleene closure that another step follows
     /// (`B` in `A -> all B as b -> C`), if the pattern has one.
     pub fn followed_closure_alias(&self) -> Option<&str> {
@@ -574,6 +598,36 @@ impl Nfa {
             }
         }
         steps
+    }
+
+    /// Whether the state `at` is a closure, and no event it takes fits a step
+    /// after it: the two are for different types, or their conditions exclude
+    /// each other by what they compare with an earlier event (`before`). The
+    /// conditions of an `and` are not looked at: an operand may read another
+    /// one under the name of an earlier step.
+    fn excludes_next(&self, at: usize, before: Earlier<'_>) -> bool {
+        let closure = &self.states[at];
+        let other_type = |ty: Option<&String>| {
+            let types = closure.event_type.as_ref().zip(ty);
+            types.is_some_and(|(own, of)| own != of)
+        };
+        let excluded = |of: Option<&Predicate>| {
+            let conditions = closure.predicate.as_ref().zip(of);
+            conditions.is_some_and(|(own, of)| exclude_each_other(own, of, before))
+        };
+        closure.state_type == StateType::Kleene
+            && self.steps_after(at).into_iter().all(|step| {
+                let step = &self.states[step];
+                match &step.and_config {
+                    Some(and) => {
+                        let mut operands = and.branches.iter().flat_map(|b| &b.options);
+                        operands.all(|operand| other_type(Some(&operand.event_type)))
+                    }
+                    None => {
+                        other_type(step.event_type.as_ref()) || excluded(step.predicate.as_ref())
+                    }
+                }
+            })
     }
 
     /// Mark a state as an accepting (final) state.
@@ -632,6 +686,14 @@ impl NfaCompiler {
         for (id, flag) in accept_flags {
             self.nfa.states[id].has_epsilon_to_accept = flag;
         }
+        // Which absences end the pattern, once: a run that waits at one is
+        // offered every event until its deadline.
+        for at in 0..self.nfa.states.len() {
+            let ends_pattern = self.nfa.ends_on_absences_from(at);
+            if let Some(info) = &mut self.nfa.states[at].negation_info {
+                info.ends_pattern = ends_pattern;
+            }
+        }
         // Mark Kleene states whose predicate self-references their own alias
         // (the .increasing()/.decreasing() monotonic operator pattern). These
         // states use greedy emission semantics — accumulate then emit on break.
@@ -671,6 +733,9 @@ impl NfaCompiler {
             }
         }
         self.nfa.put_conditions_in_reading_order();
+        for (at, before) in aliases_before(&self.nfa).iter().enumerate() {
+            self.nfa.states[at].excludes_next = self.nfa.excludes_next(at, Earlier { before });
+        }
         self.nfa
     }
 
@@ -796,6 +861,7 @@ impl NfaCompiler {
                     forbidden_type: forbidden_type.unwrap_or_default(),
                     predicate,
                     continue_state,
+                    ends_pattern: false,
                 });
 
                 let neg_state_id = self.nfa.add_state(neg_state);
@@ -888,9 +954,43 @@ impl NfaCompiler {
             state.state_type = StateType::Kleene;
             state.self_loop = true;
             if state.alias.is_none() {
-                state.alias = Some(format!("{UNNAMED_CLOSURE}{state_id}"));
+                let alias = format!("{UNNAMED_CLOSURE}{state_id}");
+                if let Some(condition) = &mut state.predicate {
+                    read_own_event_as(condition, &alias);
+                }
+                state.alias = Some(alias);
             }
         }
+    }
+}
+
+/// Have `condition`, of a closure written without an alias, read the
+/// closure's own event under `alias`, where it reads it under
+/// [`UNNAMED_CLOSURE`]: a comparison with a field of it, or, for the time
+/// that every event has, an expression (`.increasing(timestamp)`).
+fn read_own_event_as(condition: &mut Predicate, alias: &str) {
+    use varpulis_core::ast::Expr;
+    match condition {
+        Predicate::CompareRef { ref_alias, .. } if ref_alias == UNNAMED_CLOSURE => {
+            *ref_alias = alias.to_string();
+        }
+        Predicate::And(left, right) | Predicate::Or(left, right) => {
+            read_own_event_as(left, alias);
+            read_own_event_as(right, alias);
+        }
+        Predicate::Not(inner) => read_own_event_as(inner, alias),
+        Predicate::Expr(expr) => {
+            let Expr::Binary { right, .. } = expr.as_mut() else {
+                return;
+            };
+            let Expr::Member { expr: own, .. } = right.as_mut() else {
+                return;
+            };
+            if matches!(own.as_ref(), Expr::Ident(name) if name == UNNAMED_CLOSURE) {
+                **own = Expr::Ident(alias.to_string());
+            }
+        }
+        Predicate::Compare { .. } | Predicate::CompareRef { .. } => {}
     }
 }
 
@@ -1341,6 +1441,59 @@ mod tests {
         );
     }
 
+    /// Which closures are asked for an event before the steps after them:
+    /// those whose events fit none of these steps, by the types or by the
+    /// comparisons with an earlier event.
+    #[test]
+    fn a_closure_is_asked_first_when_its_events_fit_no_step_after_it() {
+        use CompareOp::{Gt, Le};
+        let event = |ty: &str, condition: Option<(CompareOp, &str)>, alias: &str| {
+            let compared = condition.map(|(op, earlier)| Predicate::CompareRef {
+                field: "v".to_string(),
+                op,
+                ref_alias: earlier.to_string(),
+                ref_field: "v".to_string(),
+            });
+            SasePattern::Event {
+                event_type: ty.to_string(),
+                predicate: compared,
+                alias: Some(alias.to_string()),
+            }
+        };
+        // `A as a -> all B where v <= a.v as b`, then the steps given.
+        let asked_first = |after: Vec<SasePattern>| {
+            let closure = SasePattern::KleenePlus(Box::new(event("B", Some((Le, "a")), "b")));
+            let mut steps = vec![event("A", None, "a"), closure];
+            steps.extend(after);
+            let nfa = NfaCompiler::new().compile(&SasePattern::Seq(steps));
+            let mut closures = nfa
+                .states
+                .iter()
+                .filter(|s| s.state_type == StateType::Kleene);
+            closures.next().expect("the closure").excludes_next
+        };
+        let above = || event("B", Some((Gt, "a")), "c");
+        let any = || event("B", None, "c");
+        let other = || event("C", None, "d");
+        let not = |of| SasePattern::Not(Box::new(of));
+        let and = |l, r| SasePattern::And(Box::new(l), Box::new(r));
+        let or = |l, r| SasePattern::Or(Box::new(l), Box::new(r));
+
+        assert!(asked_first(vec![above()]));
+        assert!(asked_first(vec![other()]));
+        assert!(asked_first(vec![not(other()), above()]));
+        assert!(asked_first(vec![or(above(), other())]));
+        assert!(asked_first(vec![and(other(), event("A", None, "e"))]));
+
+        assert!(!asked_first(vec![any()]));
+        assert!(!asked_first(vec![event("B", Some((Le, "a")), "c")]));
+        assert!(!asked_first(vec![event("B", Some((Gt, "b")), "c")]));
+        assert!(!asked_first(vec![not(other()), any()]));
+        assert!(!asked_first(vec![or(above(), any())]));
+        // The `a` of the operand is the `and`'s own.
+        assert!(!asked_first(vec![and(event("A", None, "a"), above())]));
+    }
+
     #[test]
     fn test_extract_event_info_from_simple_event() {
         let pattern = SasePattern::Event {
@@ -1374,6 +1527,35 @@ mod tests {
         ]);
         let (etype, _) = extract_event_info(&pattern);
         assert_eq!(etype.as_deref(), Some("First"));
+    }
+
+    /// A negated step ends the pattern when only negated steps follow it.
+    #[test]
+    fn a_negated_step_ends_the_pattern_when_only_such_steps_follow() {
+        let step = |event_type: &str| SasePattern::Event {
+            event_type: event_type.to_string(),
+            predicate: None,
+            alias: None,
+        };
+        let not = |event_type| SasePattern::Not(Box::new(step(event_type)));
+        for (steps, ends) in [
+            (vec![step("A"), not("B")], vec![true]),
+            (vec![step("A"), not("B"), not("C")], vec![true, true]),
+            (vec![step("A"), not("B"), step("C")], vec![false]),
+            (
+                vec![step("A"), not("B"), not("C"), step("D")],
+                vec![false, false],
+            ),
+            (
+                vec![step("A"), not("B"), step("C"), not("D")],
+                vec![false, true],
+            ),
+        ] {
+            let nfa = NfaCompiler::new().compile(&SasePattern::Seq(steps));
+            let negated = nfa.states.iter().filter_map(|s| s.negation_info.as_ref());
+            let found: Vec<bool> = negated.map(|info| info.ends_pattern).collect();
+            assert_eq!(found, ends);
+        }
     }
 
     #[test]

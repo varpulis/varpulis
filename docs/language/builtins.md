@@ -429,7 +429,7 @@ name of the stream.
 | Variable | Type | Description |
 |----------|------|-------------|
 | `stream` | `str` | Name of the stream whose pattern matched |
-| `match_count` | `int` | Total events in the matched sequence |
+| `match_count` | `int` | Total events in the matched sequence, those a closure took past [the twenty it lists](operators.md#the-kleene-event-cap) included |
 | `match_duration_ms` | `int` | Duration from the earliest matched event to the latest (milliseconds) |
 | `match_rate` | `float` | Events per second within the match (`match_count / duration_seconds`) |
 

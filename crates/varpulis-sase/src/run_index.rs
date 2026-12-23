@@ -96,6 +96,7 @@ use crate::engine::INDEX_OFF_RUNS;
 use crate::interval_tree::{IntervalTree, Slot};
 use crate::kept::Left;
 use crate::nfa::{Nfa, StateType};
+use crate::predicate::compare_values;
 use crate::run::Run;
 use crate::types::{CompareOp, Predicate};
 
@@ -109,7 +110,7 @@ enum ArithOp {
 }
 
 /// `alias.f <op> literal`, or `literal <op> alias.f`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Arith {
     op: ArithOp,
     literal: Value,
@@ -118,7 +119,7 @@ struct Arith {
 
 /// A field of a captured event, possibly combined with a number: what a
 /// waiting run compares against.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct CapturedRef {
     alias: String,
     field: String,
@@ -1424,6 +1425,32 @@ fn take_conjuncts(predicate: Predicate, out: &mut Vec<(Reading, Predicate)>, ste
     out.push((reading(&predicate, step), predicate));
 }
 
+/// Whether no event fits both `one` and `other`, the conditions of two steps
+/// a run is at, by a comparison of each with an earlier event (`step`): of
+/// the same field with the same value, by operators that never both hold
+/// (`v <= a.v * 2` and `v > a.v * 2`).
+pub(crate) fn exclude_each_other(one: &Predicate, other: &Predicate, step: Earlier<'_>) -> bool {
+    let comparisons = |condition| {
+        let mut parts = Vec::new();
+        collect_conjuncts(condition, &mut parts);
+        let compared = parts.into_iter().filter_map(|part| comparison(part, step));
+        compared.collect::<Vec<_>>()
+    };
+    // The field is below the value, equal to it, or above.
+    let both_hold = |a: CompareOp, b: CompareOp| {
+        [-1, 0, 1].map(Value::Int).iter().any(|field| {
+            let holds = |op| compare_values(field, &Value::Int(0), op);
+            holds(a) && holds(b)
+        })
+    };
+    let others = comparisons(other);
+    comparisons(one).iter().any(|a| {
+        others
+            .iter()
+            .any(|b| a.field == b.field && a.captured == b.captured && !both_hold(a.op, b.op))
+    })
+}
+
 /// `cmp` read the other way round: `a op b` is `b flip(op) a`.
 fn flip(op: CompareOp) -> CompareOp {
     match op {
@@ -2571,6 +2598,74 @@ mod tests {
             candidates(&mut index, &ev("B", &[("name", Value::Str("e".into()))])).len(),
             2
         );
+    }
+
+    /// Two comparisons of the same field with the same earlier value exclude
+    /// each other when no two values fit both, and only then; so do two
+    /// conditions that hold one of them each.
+    #[test]
+    fn two_conditions_exclude_each_other_when_no_value_fits_both() {
+        use varpulis_core::ast::{BinOp, Expr};
+        use CompareOp::{Eq, Ge, Gt, Le, Lt, NotEq};
+        /// After a step bound to `a`.
+        fn exclude(one: &Predicate, other: &Predicate) -> bool {
+            let before = ["a".to_string()];
+            exclude_each_other(one, other, Earlier { before: &before })
+        }
+        let big = 1_i64 << 53;
+        let values = [
+            Value::Int(0),
+            Value::Int(big),
+            Value::Int(big + 1),
+            Value::Float(big as f64),
+            Value::Float(-0.0),
+            Value::Float(0.5),
+            Value::Float(f64::NAN),
+            Value::Str("x".into()),
+            Value::Str("y".into()),
+            Value::Bool(true),
+            Value::Null,
+        ];
+        let ops = [Eq, NotEq, Lt, Le, Gt, Ge];
+        for (one, other) in ops.iter().flat_map(|one| ops.map(|other| (*one, other))) {
+            let fits_both = values.iter().any(|v| {
+                let both = |w| compare_values(v, w, one) && compare_values(v, w, other);
+                values.iter().any(both)
+            });
+            let (one, other) = (cref("v", one, "a", "v"), cref("v", other, "a", "v"));
+            assert_eq!(exclude(&one, &other), !fits_both, "{one:?}, {other:?}");
+        }
+
+        let times = |n| Expr::Binary {
+            op: BinOp::Mul,
+            left: Box::new(member("a", "v")),
+            right: Box::new(Expr::Int(n)),
+        };
+        let below = expr_cmp(BinOp::Le, "v", times(2));
+        let key = cref("k", Eq, "a", "k");
+        // `a.v * 2 < v`, and in an `and`.
+        let above = Predicate::Expr(Box::new(Expr::Binary {
+            op: BinOp::Lt,
+            left: Box::new(times(2)),
+            right: Box::new(Expr::Ident("v".into())),
+        }));
+        assert!(exclude(&below, &above));
+        assert!(exclude(
+            &and(key.clone(), below.clone()),
+            &and(above.clone(), key.clone())
+        ));
+
+        // Another field, another value, a part of an `or`, and a name no
+        // step before binds, which reads the event.
+        for of in [
+            expr_cmp(BinOp::Gt, "w", times(2)),
+            expr_cmp(BinOp::Gt, "v", times(3)),
+            cref("v", Gt, "a", "v"),
+            Predicate::Or(Box::new(above), Box::new(key)),
+        ] {
+            assert!(!exclude(&below, &of), "{of:?}");
+        }
+        assert!(!exclude(&cref("v", Le, "c", "v"), &cref("v", Gt, "c", "v")));
     }
 
     #[test]

@@ -10,6 +10,7 @@
 //!   `within` passes; the end of the input completes none.
 //! - A closure without an alias gives as many matches under `.each()` as
 //!   one with an alias.
+//! - An absence after a closure completes it at the deadline, in every mode.
 
 use std::time::Duration;
 
@@ -284,4 +285,55 @@ fn under_processing_time_a_partition_completes_its_closure_past_the_within() {
     varpulis_sase::clock::set_now(None);
     assert!(out[..3].iter().all(Vec::is_empty), "{out:?}");
     assert_eq!(out[3], [format!("a={} b=[Int(11),Int(12)]", x(1))]);
+}
+
+#[test]
+fn under_processing_time_an_absence_completes_a_closure_in_every_mode() {
+    // A as a -> all B as b -> NOT C, within 1 s of processing time: once the
+    // wait is over the run gives what it gives when a step completes it.
+    let start = time(0);
+    let at = |ms: i64| {
+        varpulis_sase::clock::set_now(Some(start + chrono::TimeDelta::milliseconds(ms)));
+    };
+    for (mode, matches) in [
+        (EmissionMode::Each, vec!["[Int(11)]", "[Int(11),Int(12)]"]),
+        (EmissionMode::Longest, vec!["[Int(11),Int(12)]"]),
+        (
+            EmissionMode::Subsets,
+            vec!["[Int(11)]", "[Int(12)]", "[Int(11),Int(12)]"],
+        ),
+    ] {
+        let absence = SasePattern::Seq(vec![
+            step("A", Some("a"), None),
+            SasePattern::KleenePlus(Box::new(step("B", Some("b"), None))),
+            SasePattern::Not(Box::new(step("C", None, None))),
+        ]);
+        at(0);
+        let mut e = SaseEngine::new(SasePattern::Within(
+            Box::new(absence),
+            Duration::from_secs(1),
+        ))
+        .with_processing_time()
+        .with_emission_mode(mode);
+        let mut out = Vec::new();
+        for (ms, event) in [
+            (0, ev("A", 1, 0)),
+            (100, ev("B", 11, 0)),
+            (200, ev("B", 12, 0)),
+            (5_000, ev("A", 2, 0)),
+        ] {
+            at(ms);
+            out.push(e.process(&event).iter().map(describe).collect::<Vec<_>>());
+        }
+        varpulis_sase::clock::set_now(None);
+        assert!(out[..3].iter().all(Vec::is_empty), "{mode:?} {out:?}");
+        let mut given = out.remove(3);
+        given.sort();
+        let mut matches: Vec<String> = matches
+            .iter()
+            .map(|b| format!("a={} b={b}", x(1)))
+            .collect();
+        matches.sort();
+        assert_eq!(given, matches, "{mode:?}");
+    }
 }

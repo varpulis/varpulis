@@ -304,25 +304,34 @@ See [SASE+ Patterns Guide](../guides/sase-patterns.md#selection-and-emission-mod
 
 ### The Kleene event cap
 
-A Kleene closure (`all X`) accumulates **at most 20 events per
-match**. With n accumulated events the engine's ZDD enumerates up to 2^n − 1
-combinations, so the bound is what keeps an unbounded closure from exhausting
-memory.
+A Kleene closure (`all X`) lists **at most 20 events per match**, each closure of
+a pattern its own twenty. With n listed events the engine's ZDD enumerates up to
+2^n − 1 combinations, so the bound is what keeps an unbounded closure from
+exhausting memory.
 
-Events past the cap are dropped from that run, which means any count derived
-from the closure, `count(alias)`, stops rising. The engine does not do this
-quietly:
+The closure goes on past its list. It ends at the event that would end a shorter
+one, a trend at its own first fall, and it still knows the last event it took:
+
+| Read of `all B as b` | After more than 20 Bs |
+|---|---|
+| `b.x`, `last(b).x`, `b_x`, and `b.x` in the `where` of a step | the last B it took |
+| `match_count`, `match_duration_ms`, `match_rate` | every event of the match, all its Bs among them |
+| `count(b)`, `b.LEN`, `b[i]`, `collect(b.x)`, `sum(b.x)` and the other aggregates | its first 20 Bs |
+
+The matches are those of the list as well: one for each of its events under
+`.each()`, which holds the closure up to that event, and one for each of its
+subsets under `.subsets()`. `match_count` is then the number of events the match
+holds.
+
+A count that stops rising is not left unsaid:
 
 - `varpulis check` reports **W003** on every unbounded closure, naming the cap.
-- The first drop in a run is logged at `WARN`.
-- Under `.longest()` and `.subsets()`, the match itself carries
-  **`_kleene_truncated`**: the number of events dropped. It is absent when
-  nothing was dropped, so you can emit it directly. Under `.each()` (the
-  default) it depends on where the closure is. One followed by another step
-  emits its matches when that step arrives, and each of them carries the mark.
-  One that ends the pattern emits as it grows, so once the cap is reached the
-  run simply stops producing matches, and the warning and the log are the
-  signal there.
+- The first event a closure takes past its list is logged at `WARN`.
+- The match carries **`_kleene_truncated`**: how many events its closures took
+  past their lists, added up. It is absent when there are none, so you can emit
+  it directly. A closure that ends the pattern under `.each()` (the default)
+  emits as it grows, one match for each event it lists: past the twentieth the
+  run gives no more of them, and the warning and the log are the signal there.
 
 ```vpl
 stream BruteForce = AuthEvent where status == "failed" as first
@@ -334,15 +343,17 @@ stream BruteForce = AuthEvent where status == "failed" as first
     .emit(failed_count: count(fails) + 1, dropped: _kleene_truncated)
 ```
 
-If you need an exact count of an unbounded run, count it in a windowed
-aggregation rather than a Kleene closure.
+For the exact count of a long closure, read `match_count` under `.longest()`: it
+is every event of the match, those of the other steps included. An exact sum or
+average takes a windowed aggregation rather than a closure.
 
-### The other cap: how many matches one closure emits
+### The other cap: how many matches one run emits
 
 Separate from the 20-event cap, an enumeration emits **at most 10 000 matches**
-from a single closure. The two are different losses. The first drops events
-from a closure; this one drops whole matches from the result set, so what you
-receive is the first 10 000 of an unknown number rather than all of them.
+for one run, its closures together. The two are different losses. The first
+leaves events out of a closure's list; this one drops whole matches from the
+result set, so what you receive is the first 10 000 of an unknown number rather
+than all of them.
 
 A match from a truncated enumeration carries **`_enumeration_truncated`**, set
 to `true`. It is absent when the enumeration saw every combination, including
@@ -413,6 +424,11 @@ before the step it follows. In `A -> NOT B -> NOT C`, the clocks of B and C
 both hold it, and in `A -> all B -> NOT C` too: the run takes the Bs that
 come before its deadline. The alert is dated at the deadline, whichever
 event moved the clock past it.
+
+After a closure, the deadline gives the matches the [emission
+mode](#emission-mode-how-matches-are-produced) says, as a step after the closure
+would. `A -> all B as b -> NOT C` gives one alert per B under the default
+`.each()`, and one under `.longest()`, with every B in `b`.
 
 A run that has not reached the absence yet does not go by that clock. In
 `A -> C -> NOT Ack`, a run that waits for its C stays open until no C can come
