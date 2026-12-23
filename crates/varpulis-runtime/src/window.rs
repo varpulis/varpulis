@@ -1218,10 +1218,10 @@ impl<W: EventTimeWindow> Partitioned<W> {
         self.drop_empty(wm);
     }
 
-    /// [`Self::move_clock`], at the next [`Self::catch_up`]: the clock stays
-    /// where it is until then.
+    /// [`Self::move_clock`], at the next [`Self::catch_up`], to the last time
+    /// put off: the clock stays where it is until then.
     pub(crate) fn put_off(&mut self, wm: DateTime<Utc>) {
-        self.next_clock = latest(self.next_clock, wm);
+        self.next_clock = Some(wm);
     }
 
     /// Move the clock to where it was [`Self::put_off`].
