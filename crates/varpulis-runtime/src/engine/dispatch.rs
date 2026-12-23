@@ -61,7 +61,6 @@ struct Passed {
 
 /// What the events that run at once come from: an input event, or a close of
 /// a pass.
-#[derive(Clone, Copy)]
 struct Cause {
     /// The input event it is, or counts as, whose meter is in force.
     input: InputId,
@@ -1257,11 +1256,11 @@ impl Engine {
                         &event,
                         Passed::default(),
                         late_for.as_deref(),
-                        cause,
+                        &cause,
                         &mut pending,
                         &mut emitted,
                     )?;
-                    self.run_sync_chain(&mut pending, cause, &mut emitted)?;
+                    self.run_sync_chain(&mut pending, &cause, &mut emitted)?;
                     if let Some(gate) = &mut gate {
                         gate.opened(at);
                     }
@@ -1284,7 +1283,9 @@ impl Engine {
                 self.after_event(at, read, inputs, &mut emitted, gate.as_mut())?;
             }
             debug_assert!(self.nothing_due(), "a pass left something due");
-            self.send_emitted(&mut emitted, inputs);
+            if !emitted.is_empty() || self.turns.is_some() {
+                self.send_emitted(&mut emitted, inputs);
+            }
         }
 
         Ok(())
@@ -1304,7 +1305,7 @@ impl Engine {
     fn run_sync_chain(
         &mut self,
         pending: &mut VecDeque<Queued>,
-        cause: Cause,
+        cause: &Cause,
         emitted: &mut Vec<Emitted>,
     ) -> Result<(), super::error::EngineError> {
         let max_chain_depth = self.max_chain_depth();
@@ -2272,7 +2273,7 @@ impl Engine {
         if routed {
             let made = result.output_events.into_iter();
             let mut pending = made.map(|e| (e, passed)).collect();
-            self.run_sync_chain(&mut pending, cause, emitted_batch)?;
+            self.run_sync_chain(&mut pending, &cause, emitted_batch)?;
         }
         Ok(())
     }
@@ -2359,7 +2360,7 @@ impl Engine {
         event: &SharedEvent,
         passed: Passed,
         late_for: Option<&[String]>,
-        cause: Cause,
+        cause: &Cause,
         pending_events: &mut VecDeque<Queued>,
         emitted_batch: &mut Vec<Emitted>,
     ) -> Result<(), super::error::EngineError> {

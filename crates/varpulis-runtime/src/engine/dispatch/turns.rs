@@ -1323,10 +1323,11 @@ impl Engine {
     pub(in super::super) fn end_in_turns(&mut self) -> Result<(), EngineError> {
         self.with_inputs(0, |engine, inputs| {
             let (at_once, in_turns) = (engine.window_close_order(), engine.turns_close_order());
-            let mut others = engine.turns_of(false);
+            // Where the others hold nothing, there is nothing to close.
+            let mut others = (!at_once.is_empty()).then(|| engine.turns_of(false));
             let mut turns = engine.turns.take();
             let ends = [
-                (&at_once, Some(&mut others)),
+                (&at_once, others.as_mut()),
                 (&in_turns, turns.as_deref_mut()),
             ];
             let ends = ends
