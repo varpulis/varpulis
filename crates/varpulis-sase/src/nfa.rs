@@ -546,6 +546,25 @@ impl Nfa {
         })
     }
 
+    /// Whether an absence ends the pattern, whichever way a run takes through
+    /// it: time completes every match, at its deadline.
+    pub fn ends_on_absences(&self) -> bool {
+        let accepts = |at: &usize| self.states[*at].state_type == StateType::Accept;
+        let mut ends = false;
+        for state in &self.states {
+            match &state.negation_info {
+                Some(info) => ends |= accepts(&info.continue_state),
+                None => {
+                    let mut next = state.transitions.iter().chain(&state.epsilon_transitions);
+                    if state.has_epsilon_to_accept || next.any(accepts) {
+                        return false;
+                    }
+                }
+            }
+        }
+        ends
+    }
+
     /// The alias of the last Kleene closure that another step follows
     /// (`B` in `A -> all B as b -> C`), if the pattern has one.
     pub fn followed_closure_alias(&self) -> Option<&str> {

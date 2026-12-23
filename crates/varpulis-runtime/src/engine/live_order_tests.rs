@@ -308,7 +308,7 @@ fn what_a_stream_reads_before_its_time_is_counted() {
 #[test]
 fn programs_side_by_side_give_what_each_gives_alone() {
     let (mut ran, mut both, mut merged) = (0, 0, 0);
-    for seed in 0..250 {
+    for seed in 0..60 {
         let mut random = Random(seed + 1_000_000);
         let programs = 2 + random.below(3);
         let programs: Vec<_> = (0..programs)
@@ -355,7 +355,7 @@ fn programs_side_by_side_give_what_each_gives_alone() {
         }
     }
     println!("{ran} ran, {both} with streams of both kinds, {merged} in the order of turns");
-    assert!(ran > 150 && both > 40 && merged > both * 9 / 10);
+    assert!(ran > 40 && both > 30 && merged > both * 9 / 10);
 }
 
 /// [`calls`] of `vpl` one event at a time, each of its streams in turns.

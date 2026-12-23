@@ -519,7 +519,7 @@ pub(super) fn next_close(stream: &StreamDefinition, absences: bool) -> Option<Da
 
 /// The shortest `within` of a stream's pattern: no run's deadline is
 /// nearer its start.
-fn shortest_within(stream: &StreamDefinition) -> Option<Duration> {
+pub(super) fn shortest_within(stream: &StreamDefinition) -> Option<Duration> {
     let sase = stream.sase_engine.as_ref()?;
     let within = sase
         .nfa()

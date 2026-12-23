@@ -31,11 +31,13 @@
 //! give a result without reading anything more, and *owes* it from the
 //! earliest time that result can have ([`owed`]). The *horizon* of a stream is
 //! the least of what the streams above it owe, directly or through others,
-//! each later by what the streams on the way add ([`Seat::lift`]). A stream
+//! each later by what the streams on the way add ([`Above::lift`]). A stream
 //! reads an item once its horizon is not before it, for nothing that comes
 //! before the item can still be given; until then the item waits. It closes
 //! no further than its horizon, nor than what it has not read: an event is
-//! not late for having waited.
+//! not late for having waited. Its waits have a horizon of their own, that of
+//! the streams above whose results can cancel or extend one
+//! ([`Above::holds`]): the others can only start another, which ends later.
 //!
 //! What only an event can turn into a result holds nothing: a run that waits
 //! for a step, a count window, a join. Nor does what nothing bounds, a
@@ -412,6 +414,17 @@ impl Seen {
 /// The type a stream waited for as it stopped waiting, with its clock then.
 type Stopped = (String, Option<DateTime<Utc>>);
 
+/// A stream above another, which reads its results.
+struct Above {
+    seat: usize,
+    /// What it gives can cancel or extend a wait of the stream below
+    /// ([`super::PatternClock`]), or the stream has no such wait.
+    holds: bool,
+    /// How much later than what it gives the stream below dates what it
+    /// makes of it, at the least ([`lift_from`]).
+    lift: Duration,
+}
+
 /// A stream among those that take turns.
 struct Seat {
     name: String,
@@ -422,8 +435,8 @@ struct Seat {
     /// ([`Engine::turns_close_order`]), for a stream that holds a time window
     /// or an absence.
     closer: Option<usize>,
-    /// The seats of the streams whose results it reads.
-    above: Vec<usize>,
+    /// The streams whose results it reads.
+    above: Vec<Above>,
     /// How much later than what it reads it dates what it gives, at the
     /// least: the size of a tumbling window, the gap of a session window,
     /// whose events feed an `.aggregate()`; nothing otherwise
@@ -662,9 +675,20 @@ impl Turns {
     /// The horizon of the stream in `seat`, once those above it have taken
     /// their turns: none at the end of the input.
     fn horizon(&self, seat: usize) -> Option<Owed> {
-        let above = self.seats[seat].above.iter().filter(|_| !self.end);
+        self.horizon_of(seat, |_| true)
+    }
+
+    /// The horizon of the waits of the stream in `seat`: what else is above
+    /// it can only start another, which ends no sooner.
+    fn horizon_of_waits(&self, seat: usize) -> Option<Owed> {
+        self.horizon_of(seat, |above| above.holds)
+    }
+
+    fn horizon_of(&self, seat: usize, among: impl Fn(&Above) -> bool) -> Option<Owed> {
+        let above = self.seats[seat].above.iter();
         above
-            .filter_map(|&above| self.seats[above].gives_from)
+            .filter(|above| !self.end && among(above))
+            .filter_map(|above| self.seats[above.seat].gives_from)
             .min()
     }
 
@@ -951,6 +975,30 @@ fn lift(stream: &StreamDefinition) -> Duration {
     (opens - Duration::nanoseconds(1)).max(Duration::zero())
 }
 
+/// Whether what `above` gives can cancel or extend a wait of `stream`, or
+/// `stream` has no wait that completes on what can alone.
+fn holds_waits_of(above: &StreamDefinition, stream: &StreamDefinition) -> bool {
+    super::completed_by_time(stream).is_none_or(|sase| {
+        let holding = sase.holding_types();
+        above.carries.iter().any(|ty| holding.contains(ty))
+    })
+}
+
+/// How much later than what `above` gives `stream` dates what it makes of it,
+/// at the least: the `within` of a pattern that ends on an absence, which
+/// dates its matches at their deadline, when `above` feeds its first step
+/// alone; [`Seat::lift`] otherwise.
+fn lift_from(above: &StreamDefinition, stream: &StreamDefinition) -> Duration {
+    let sase = super::completed_by_time(stream).filter(|sase| sase.nfa().ends_on_absences());
+    let starts = sase.is_some_and(|sase| {
+        let holding = sase.holding_types();
+        let mut later = sase.step_types().iter().chain(&*holding);
+        !later.any(|ty| above.carries.contains(ty))
+    });
+    let within = starts.then(|| gate::shortest_within(stream)).flatten();
+    within.unwrap_or_else(|| lift(stream))
+}
+
 /// The seats below those of `first`, and these, upstream first: `readers`
 /// has those that read what each gives.
 fn below(first: impl Iterator<Item = usize>, readers: &[Vec<usize>]) -> Box<[usize]> {
@@ -1076,8 +1124,18 @@ impl Engine {
             named.insert(name, seat);
             gives_to.push(Vec::new());
             // What is above it takes turns as it does, and has its seat.
-            let above: Vec<usize> = above.into_iter().map(|above| at[above]).collect();
-            above.iter().for_each(|&above| gives_to[above].push(seat));
+            let above = above.into_iter().map(|above| {
+                let stream_above = &self.streams[order[above]];
+                Above {
+                    seat: at[above],
+                    holds: holds_waits_of(stream_above, stream),
+                    lift: lift_from(stream_above, stream),
+                }
+            });
+            let above: Vec<Above> = above.collect();
+            for above in &above {
+                gives_to[above.seat].push(seat);
+            }
             seats.push(Seat {
                 name: (*name).to_string(),
                 place,
@@ -1318,16 +1376,20 @@ impl Engine {
                     && !(turns.end && given.event.time_unreadable())
                 {
                     closed_to = Some(from);
-                    self.close_in_turn(closer, Some(from), turns, inputs)?;
+                    self.close_in_turn(closer, (closed_to, closed_to), turns, inputs)?;
                 }
             }
             self.read_in_turn(given, from, turns, inputs)?;
         }
-        let bound = horizon.filter(|_| waits).map(|owed| owed.at);
         let unread = turns.seats[now].inbox.oldest();
-        let limit = bound.into_iter().chain(unread).min();
+        let before = |horizon: Option<Owed>| {
+            let bound = horizon.filter(|_| waits).map(|owed| owed.at);
+            bound.into_iter().chain(unread).min()
+        };
+        let limit = before(horizon);
         if let Some(closer) = closer {
-            self.close_in_turn(closer, limit, turns, inputs)?;
+            let limits = (limit, before(turns.horizon_of_waits(now)));
+            self.close_in_turn(closer, limits, turns, inputs)?;
         }
         self.end_turn(closer, turns, horizon, limit);
         Ok(())
@@ -1409,12 +1471,13 @@ impl Engine {
     }
 
     /// Close in the stream of `closer`, whose turn it is, what is due by its
-    /// clocks and before `limit`; at the end of the input, all that is due
-    /// before `limit`, or everything the end closes.
+    /// clocks and before the limit of its windows, then that of its waits; at
+    /// the end of the input, all that is due before them, or everything the
+    /// end closes.
     fn close_in_turn(
         &mut self,
         closer: &WindowCloser,
-        limit: Option<DateTime<Utc>>,
+        (limit, waits_limit): (Option<DateTime<Utc>>, Option<DateTime<Utc>>),
         turns: &mut Turns,
         inputs: &mut Inputs,
     ) -> Result<(), EngineError> {
@@ -1428,8 +1491,10 @@ impl Engine {
                 let Some((wm, absences_at)) = self.close_times::<false>(closer) else {
                     return Ok(());
                 };
-                let within = |at: DateTime<Utc>| limit.map_or(at, |limit| at.min(limit));
-                (within(wm), absences_at.map(within))
+                let within = |limit: Option<DateTime<Utc>>| {
+                    move |at: DateTime<Utc>| limit.map_or(at, |limit| at.min(limit))
+                };
+                (within(limit)(wm), absences_at.map(within(waits_limit)))
             }
         };
         self.close_stream(closer, times, inputs, &mut Below::InTurn(turns))
@@ -1534,7 +1599,8 @@ impl Engine {
     ) {
         let now = turns.now;
         let seat = &turns.seats[now];
-        let behind = seat.inbox.len() > 0 || seat.above.iter().any(|&at| turns.seats[at].behind);
+        let mut above = seat.above.iter().map(|above| &turns.seats[above.seat]);
+        let behind = seat.inbox.len() > 0 || above.any(|above| above.behind);
         let stream = self.streams.get_mut(&seat.name);
         let Some(stream) = stream.filter(|stream| stream.in_turns) else {
             return;
@@ -1560,15 +1626,19 @@ impl Engine {
                 ..horizon
             }
         });
-        let given = horizon.into_iter().chain(unread).min().map(|owed| {
-            let at = time_range::add(owed.at, seat.lift);
+        let lifted = |owed: Owed, lift: Duration| {
+            let at = time_range::add(owed.at, lift);
             Owed {
                 at,
                 due: owed.due.max(at),
                 ..owed
             }
-        });
-        let gives_from = own.into_iter().chain(given).min();
+        };
+        let above = seat.above.iter().filter(|_| !turns.end);
+        let above =
+            above.filter_map(|above| Some(lifted(turns.seats[above.seat].gives_from?, above.lift)));
+        let unread = unread.map(|owed| lifted(owed, seat.lift));
+        let gives_from = own.into_iter().chain(above).chain(unread).min();
         let seen = (behind && seat.waits && seat.seen.is_none()).then(|| {
             let times = StepTimes {
                 upto: limit.unwrap_or(DateTime::<Utc>::MAX_UTC),

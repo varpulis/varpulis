@@ -1032,3 +1032,62 @@ stream Again = Raw.emit(ip: ip)
         ]
     );
 }
+
+/// A burst of failures that nobody acknowledges, and the first login after it.
+const PAGE: &str = "
+stream Burst = Failed
+    .window(1m)
+    .aggregate(n: count())
+
+pattern Unhandled = Burst as b -> NOT Ack within 10m
+
+stream Page = Unhandled.emit(n: b.n)
+
+stream Escalated = Page as p
+    -> Login as l
+    .within(1h)
+    .emit(n: p.n)
+";
+
+/// An absence below a window is complete once what can cancel it has come past
+/// its deadline: what the window still holds can only start another. What can
+/// cancel it and waits to be read holds it back.
+#[test]
+fn an_absence_waits_for_what_can_cancel_it_alone() {
+    let failures = "
+        0 Failed
+        12 Failed
+        72 Failed";
+    let mut program = Program::compile(PAGE).unwrap();
+    assert!(fed(&mut program, failures).is_empty());
+    assert_eq!(fed(&mut program, "690 Ack"), ["Page@660- n=2"]);
+
+    let mut program = Program::compile(PAGE).unwrap();
+    fed(&mut program, failures);
+    let acks = "
+        300 Ack
+        690 Ack";
+    assert!(fed(&mut program, acks).is_empty());
+    assert_eq!(program.waiting().len(), 1);
+    assert!(fed(&mut program, "900 Failed").is_empty());
+
+    let events = format!("{failures}\n690 Ack\n900 Failed\n1000 Ack\n1700 Ack\n1800 Login");
+    assert_eq!(
+        given(PAGE, &events, &["Page", "Escalated"]),
+        ["Page@660- n=2", "Escalated@1800 n=2"]
+    );
+}
+
+/// What a window gives can start an absence, which gives something its
+/// `within` later at the soonest: a stream below reads what comes before that
+/// as it comes.
+#[test]
+fn what_starts_an_absence_holds_the_streams_below_no_sooner_than_its_end() {
+    let mut program = Program::compile(PAGE).unwrap();
+    let events = "
+        0 Failed
+        680 Failed
+        690 Ack";
+    assert_eq!(fed(&mut program, events), ["Page@660- n=1"]);
+    assert_eq!(fed(&mut program, "800 Login"), ["Escalated@800 n=1"]);
+}
