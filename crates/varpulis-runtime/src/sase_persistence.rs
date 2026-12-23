@@ -234,7 +234,7 @@ impl RunCheckpointExt for Run {
                 .collect(),
             kleene_truncated: self
                 .kleene_capture
-                .as_ref()
+                .as_deref()
                 .map_or(0, KleeneCapture::truncated),
             // Held to what nanoseconds in an `i64` hold, so that none is
             // dropped: every time read is inside that range.
@@ -294,7 +294,7 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
             let event = Arc::new(restored_event(se, placement));
             kc.extend(event, None);
         }
-        kc.with_truncated(rc.kleene_truncated)
+        Box::new(kc.with_truncated(rc.kleene_truncated))
     });
 
     // A checkpoint written before the fields: the latest and the
@@ -391,7 +391,10 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
 
 /// The `and` a checkpointed run was inside, if any: its matched operands and
 /// its waiting events.
-fn restore_and_state(rc: &persistence::RunCheckpoint, placement: &Placement) -> Option<AndState> {
+fn restore_and_state(
+    rc: &persistence::RunCheckpoint,
+    placement: &Placement,
+) -> Option<Box<AndState>> {
     if rc.and_completed.is_none() && rc.and_waiting.is_empty() {
         return None;
     }
@@ -405,7 +408,7 @@ fn restore_and_state(rc: &persistence::RunCheckpoint, placement: &Placement) -> 
         and_state.anchor = and_state.waiting.first().cloned();
     }
     and_state.after = rc.and_after_ns.map(DateTime::from_timestamp_nanos);
-    Some(and_state)
+    Some(Box::new(and_state))
 }
 
 /// Extension trait for checkpointing/restoring a SASE Engine.

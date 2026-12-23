@@ -2547,7 +2547,7 @@ impl SaseEngine {
                     kc.extend_simple(Arc::clone(&entry.event), entry.alias.clone());
                 }
             }
-            run.kleene_capture = Some(kc);
+            run.kleene_capture = Some(Box::new(kc));
         }
     }
 
@@ -2985,7 +2985,7 @@ impl SaseEngine {
             if mode == EmissionMode::Subsets {
                 kc.needs_zdd = true;
             }
-            run.kleene_capture = Some(kc);
+            run.kleene_capture = Some(Box::new(kc));
         }
         if let Some(ref mut kc) = run.kleene_capture {
             if kc.needs_zdd {

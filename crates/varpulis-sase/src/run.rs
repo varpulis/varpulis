@@ -51,10 +51,11 @@ pub struct Run {
     pub invalidated: bool,
     /// NEG-01: Pending negation constraints that must be confirmed
     pub pending_negations: Vec<NegationConstraint>,
-    /// AND-01: State tracking for AND operator (if in an AND state)
-    pub and_state: Option<AndState>,
+    /// AND-01: State tracking for AND operator (if in an AND state). Boxed,
+    /// as the capture below: most runs have neither, and a run is moved whole.
+    pub and_state: Option<Box<AndState>>,
     /// ZDD-KLEENE: Compact Kleene capture using ZDD (replaces branching)
-    pub kleene_capture: Option<KleeneCapture>,
+    pub kleene_capture: Option<Box<KleeneCapture>>,
     /// Creation order, unique in the process. The matches one event
     /// completes are emitted in this order, whichever structure held the
     /// runs (the visited list or the predicate index), so the order does
@@ -528,8 +529,8 @@ mod tests {
                 next_state: 8,
                 until_next: true,
             }],
-            and_state: Some(AndState::new()),
-            kleene_capture: Some(KleeneCapture::new()),
+            and_state: Some(Box::new(AndState::new())),
+            kleene_capture: Some(Box::new(KleeneCapture::new())),
             seq: 0,
             or_families: vec![OrFamily {
                 group: 9,
