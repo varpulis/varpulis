@@ -644,6 +644,19 @@ function, another declaration and the parameters of a connector. See
 - `.select(user, LIMIT)` gives the constant under its name, unless an event of
   the program declares a field `LIMIT`, and `{LIMIT}` or `{LIMITS.high}` in the
   text of an `.alert()` is its value.
+- An entry of a constant is its value too, `LIMITS.high` or `PORTS[0]`. One that
+  the constant does not hold, `LIMITS.hihg`, is refused where a stream or a
+  pattern reads it (E062), with the entries it has; not where a `??`,
+  `coalesce()`, `is null`, an `or` or a branch of an `if` answers for a missing
+  value.
+- A parameter of a `connector`, of a `.from()` and of a `.to()` is worked out as
+  a constant is: `port: BASE + 1`, `max_len: 2 * SIZE`, `url: HOSTS["eu"]`. A `+`
+  adds two numbers or two durations, and joins a text to what is beside it; in a
+  topic, it joins strings alone.
+- Two integers divide as integers wherever a value is worked out when the
+  program loads: `.window(3 / 2 * 2)` is a window of 2 events, `3 / 2 * 1h` is
+  `1h`, and no duration goes below zero on the way. `percentile(x, 95 / 100)`,
+  whose quantile would be 0, is refused (E081): write `95 / 100.0`.
 - A constant that is computed, `let limit = to_int("5")`, or that reads a `var`,
   itself or a name that nothing declares, has no value to give. Where a stream,
   a pattern, a function, a connector or an operator reads it, it is refused at
@@ -653,17 +666,21 @@ function, another declaration and the parameters of a connector. See
 - A top-level `let`, `var` or `:=` that is computed and reads a name whose value
   comes further down is refused (E061): write what it reads above it.
 - A constant that is of another type than the one it is declared with,
-  `const PORT: int = "1024"`, is refused (E018). `5` may be a `float` and `5.0`
-  an `int`, and a text may be a time or a duration.
+  `const PORT: int = "1024"` or `const N: int = 2.5`, is refused (E018). `5` may
+  be a `float` and `5.0` an `int`, and a text may be a time or a duration.
+- A name that is a constant and the step of the pattern or of the matches that a
+  stream reads, or a field that the `emit` of a function gives, is refused where
+  the stream reads it (E018), as one that an `.emit()` gives is: rename one of
+  them.
 - An `event` that extends a `type`, or a name that no `event` declares, has no
   field of it, and is refused (E021).
 - A pattern made of constants, `regex_match(s, PREFIX + "[0-9]+")`, is judged
   when the program loads, as one that is written whole (E052).
-- `varpulis check` warns about a constant that has the name of a field that an
-  `event` declares (W018): a stream reads the constant. And about a name that
-  nothing declares, written without quotes in a parameter of a `connector` or of
-  a `.from()` (W082): it is its own text, `host: localhost`, for which the
-  program can write `host: "localhost"`.
+- `varpulis check` warns about a stream that reads a constant over an `event`
+  that declares a field of its name (W018): it reads the constant. And about a
+  name that nothing declares, written without quotes in a parameter of a
+  `connector` or of a `.from()` (W082): it is its own text, `host: localhost`,
+  for which the program can write `host: "localhost"`.
 - It warns about a `:=` in the body of a function on a name declared with `let`
   or `const`, or that nothing there declares (W040): declare it `var`. And about
   the type of a `stream T: Stream<Trade> = ...` that none of its events has
@@ -675,14 +692,21 @@ function, another declaration and the parameters of a connector. See
   `port in 1..1024`, `n in LOW..LOW + 10`. What is looked up in a range is
   compared with its two ends, however far apart they are: a whole number between
   them is in it, `2500.0` as `2500`.
+- `varpulis check` warns about a float looked up in a range, and about a bound
+  written with a fraction (W062): 2500.5 is no integer of `1000..5000`. Write
+  `amount >= 1000 and amount < 5000`. And about a range among the values of a
+  list, `port in [22, 8000..8080]`: write `port == 22 or port in 8000..8080`.
+- A range compared with a value that is no list, `port == 8000..8080`, is refused
+  (E062): write `port in 8000..8080`.
 - `a ?? b` is `a`, or `b` when `a` is null or has no value, and `a ?? b ?? c` the
   first of the three that has one, as `coalesce(a, b, c)` is. It binds tighter
   than a range, a comparison, `not`, `and` and `or`:
   `amount > LIMITS[country] ?? 1000`. Beside an operator that computes it takes
   parentheses, `(used + free) ?? 0` or `used + (free ?? 0)`.
-- The `where` of a step and of a source takes every expression that a
-  `.where()` takes, without parentheses: `-> B where port in [22, 23] as b`,
-  `s[0:4] == "root"`, `~flags & 1 == 1`.
+- The `where` of a step and of a source takes the expressions that a `.where()`
+  takes, without parentheses: `-> B where port in [22, 23] as b`,
+  `s[0:4] == "root"`, `~flags & 1 == 1`. A call that has the name of an operator,
+  `xs.map(...)` or `log(...)`, keeps its parentheses there.
 - After the last step of a sequence, a `.where()` with a range, a `??`, a map or
   an entry of a constant decides which event completes the run, as one with two
   comparisons does: `.where(t.user == l.user and t.amount in 1000..5000)`,

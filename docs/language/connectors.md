@@ -77,7 +77,8 @@ write `host: "localhost"`. In the topic of a `.to()`, it is read on the event.
 A value is worked out when the program loads, as that of a constant is:
 `port: BASE + 1`, `max_len: 2 * SIZE`, `url: HOSTS["eu"]`. A `+` adds two numbers
 or two durations, and joins a text to what is beside it: with `BASE` 4000,
-`port: BASE + 1` is 4001 and `url: "nats://h:" + BASE` is `nats://h:4000`.
+`port: BASE + 1` is 4001 and `url: "nats://h:" + BASE` is `nats://h:4000`. In a
+topic it joins strings alone.
 
 A value that no parameter can hold is refused (E061), whatever the connector's
 type: null, a timestamp or a range, written there or held by a constant, an
