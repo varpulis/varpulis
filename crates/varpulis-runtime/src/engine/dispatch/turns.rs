@@ -73,7 +73,8 @@
 //! event it comes from: that event is not done while something of it waits.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -262,6 +263,8 @@ struct Given {
     /// The input event it comes from: itself, the close that gave it, or what
     /// gave the item a stream read to give it.
     input: InputId,
+    /// Whether it starts a wait there ([`Reader::starts`]).
+    starts: bool,
 }
 
 impl Given {
@@ -289,6 +292,9 @@ struct Inbox {
     given: Vec<Given>,
     /// The times of `events`, but for those that a later one is before.
     oldest: VecDeque<DateTime<Utc>>,
+    /// The times of the items that start a wait ([`Reader::starts`]), but for
+    /// those of `given`, and how many are of each.
+    starts: BTreeMap<DateTime<Utc>, usize>,
 }
 
 impl Inbox {
@@ -308,7 +314,14 @@ impl Inbox {
             self.oldest.pop_back();
         }
         self.oldest.push_back(own);
+        self.note_start(&given);
         self.events.push_back(given);
+    }
+
+    fn note_start(&mut self, given: &Given) {
+        if given.starts {
+            *self.starts.entry(given.event.timestamp).or_default() += 1;
+        }
     }
 
     /// Put what was given since the last turn in its place among the results.
@@ -317,6 +330,9 @@ impl Inbox {
             return;
         }
         let given = std::mem::take(&mut self.given);
+        for given in &given {
+            self.note_start(given);
+        }
         if self.results.is_empty() {
             self.results = given.into();
             self.results.make_contiguous().sort_by(Given::order);
@@ -351,12 +367,23 @@ impl Inbox {
     }
 
     fn take_next(&mut self) -> Option<Given> {
-        if !self.event_is_next() {
-            return self.results.pop_front();
-        }
-        let given = self.events.pop_front()?;
-        if self.oldest.front() == Some(&given.event.timestamp) {
-            self.oldest.pop_front();
+        let given = if self.event_is_next() {
+            let given = self.events.pop_front()?;
+            if self.oldest.front() == Some(&given.event.timestamp) {
+                self.oldest.pop_front();
+            }
+            given
+        } else {
+            self.results.pop_front()?
+        };
+        if given.starts {
+            let of_its_time = self.starts.entry(given.event.timestamp);
+            if let Entry::Occupied(mut of_its_time) = of_its_time {
+                *of_its_time.get_mut() -= 1;
+                if *of_its_time.get() == 0 {
+                    of_its_time.remove();
+                }
+            }
         }
         Some(given)
     }
@@ -428,8 +455,9 @@ struct Above {
     /// ([`super::PatternClock`]), or the stream has no such wait.
     holds: bool,
     /// How much later than what it gives the stream below dates what it
-    /// makes of it, at the least ([`lift_from`]).
-    lift: Duration,
+    /// makes of it, at the least; `None` when it makes nothing of it
+    /// ([`lift_from`]).
+    lift: Option<Duration>,
 }
 
 /// A stream among those that take turns.
@@ -449,6 +477,9 @@ struct Seat {
     /// whose events feed an `.aggregate()`; nothing otherwise
     /// ([`pass::opens_after`]).
     lift: Duration,
+    /// The `within` of its pattern when that ends on an absence
+    /// ([`ends_on_absence`]).
+    within: Option<Duration>,
     /// Whether an item can wait for it: the order can change what it gives,
     /// and a stream above it holds something.
     waits: bool,
@@ -471,16 +502,21 @@ struct Seat {
     /// after its own time, below a window whose events go on. `None` once
     /// nothing it gives can come out before.
     read_last: Option<Turn>,
-    /// Where what it gives of the item it read last comes out ([`Turn::out`]),
-    /// and in which list ([`Turns::sent`]).
-    came_out: (u64, (DateTime<Utc>, (usize, u64))),
+}
+
+/// A stream that reads a type, among those that take turns.
+#[derive(Clone, Copy)]
+struct Reader {
+    seat: usize,
+    /// Its place among all the streams that read the type, in route order.
+    place: usize,
+    /// Its pattern ends on an absence, and an item of the type opens a run.
+    starts: bool,
 }
 
 /// Who reads a type, among the streams that take turns.
 pub(super) struct Readers {
-    /// The seat of each, with its place among all the streams that read the
-    /// type, in route order.
-    seats: Box<[(usize, usize)]>,
+    seats: Box<[Reader]>,
     /// The seats that an event of the type gives a turn to: these, and those
     /// that read what they give, through any chain of streams; upstream
     /// first.
@@ -498,12 +534,13 @@ pub(crate) struct Turns {
     readers: FxHashMap<String, Arc<Readers>>,
     /// What goes out, with its turn and its input event.
     out: Vec<(Outgoing, Turn, InputId)>,
-    /// How many times such a list has gone out.
-    sent: u64,
     /// How many input events the turns took in and closes they did.
     count: u64,
     /// The seat of the stream whose turn it is.
     now: usize,
+    /// Where what it gives of the item it read last in this turn comes out
+    /// ([`Turn::out`]).
+    reached: Option<(DateTime<Utc>, (usize, u64))>,
     /// No more input comes: these are the turns of its end.
     pub(super) end: bool,
     /// At the next event every stream has a turn, whatever its type: one of
@@ -581,8 +618,8 @@ impl Turns {
         self.count += 1;
         let at = event.timestamp;
         self.in_order = self.in_order.filter(|last| *last <= at).map(|_| at);
-        for &(seat, reader) in &readers.seats {
-            let seat = &mut self.seats[seat];
+        for reader in &readers.seats {
+            let seat = &mut self.seats[reader.seat];
             if came_late_for(late_for, &seat.name) {
                 continue;
             }
@@ -597,8 +634,9 @@ impl Turns {
                     way: None,
                     after: None,
                 },
-                reader,
+                reader: reader.place,
                 input,
+                starts: reader.starts,
             });
         }
     }
@@ -610,16 +648,14 @@ impl Turns {
         let mut turn = given.turn;
         let last = seat.read_last.take();
         let later = last.filter(|last| last.out().0 > given.at && turn.out_order(last).is_lt());
-        // Nor before what it gave in the list that goes out next: an event
-        // that lags behind comes out sooner than what it makes is dated.
-        let (list, reached) = seat.came_out;
-        let behind = seat.waits && list == self.sent && turn.out() < reached;
-        let after = later.map(|last| last.out().0);
-        if let Some(due) = after.or(behind.then_some(reached.0)) {
+        // Nor before what it gave in this turn: an event that lags behind
+        // comes out sooner than what it makes is dated.
+        let reached = self.reached.filter(|last| seat.waits && turn.out() < *last);
+        if let Some((due, _)) = later.map(|last| last.out()).or(reached) {
             self.count += 1;
             turn.after = Some((due, (seat.place + 1, self.count)));
         }
-        seat.came_out = (self.sent, turn.out());
+        self.reached = Some(turn.out());
         if seat.waits && turn.out().0 > given.at {
             seat.read_last = Some(turn.clone());
         }
@@ -646,14 +682,16 @@ impl Turns {
             return;
         };
         let turn = self.turn_of(event, index, source);
-        for &(seat, reader) in &readers.seats {
+        for reader in &readers.seats {
+            let seat = reader.seat;
             debug_assert!(seat > self.now, "a stream reads what comes after it");
             self.seats[seat].inbox.given.push(Given {
                 event: Arc::clone(event),
                 at: event.timestamp,
                 turn: turn.clone(),
-                reader,
+                reader: reader.place,
                 input: source.input,
+                starts: reader.starts,
             });
         }
     }
@@ -674,7 +712,6 @@ impl Turns {
             return;
         }
         self.out.sort_by(|(_, a, _), (_, b, _)| a.out_order(b));
-        self.sent += 1;
         let mut out = self.out.drain(..).peekable();
         let mut reached: Option<Rank> = None;
         for given in std::mem::take(emitted) {
@@ -851,15 +888,16 @@ impl Turns {
                 let event = &events[item.event];
                 let readers = self.readers.get(&*event.event_type);
                 let mut readers = readers.iter().flat_map(|readers| &readers.seats);
-                let Some(&(_, reader)) = readers.find(|(seat, _)| *seat == at) else {
+                let Some(reader) = readers.find(|reader| reader.seat == at) else {
                     continue;
                 };
                 let given = Given {
                     event: Arc::clone(event),
                     at: time(item.at_ns),
                     turn: Turn::restored(&item.turn, &places),
-                    reader,
+                    reader: reader.place,
                     input: item.budget,
+                    starts: reader.starts,
                 };
                 if item.turn.start.closed_by.is_none() && item.turn.way.is_empty() {
                     seat.inbox.take_event(given);
@@ -1003,19 +1041,26 @@ fn holds_waits_of(above: &StreamDefinition, stream: &StreamDefinition) -> bool {
     })
 }
 
+/// The pattern of `stream` when it ends on an absence, and its `within`. It
+/// dates its matches at their deadline, that much after what opens their run.
+/// So all it can still give comes of the runs it has open, whose deadlines it
+/// knows ([`owed`]), or of what opens another: what it reads besides cancels a
+/// run or lets it go on.
+fn ends_on_absence(stream: &StreamDefinition) -> Option<(&crate::sase::Nfa, Duration)> {
+    let nfa = super::completed_by_time(stream)?.nfa();
+    let within = gate::shortest_within(stream).unwrap_or_else(Duration::zero);
+    nfa.ends_on_absences().then_some((nfa, within))
+}
+
 /// How much later than what `above` gives `stream` dates what it makes of it,
-/// at the least: the `within` of a pattern that ends on an absence, which
-/// dates its matches at their deadline, when `above` feeds its first step
-/// alone; [`Seat::lift`] otherwise.
-fn lift_from(above: &StreamDefinition, stream: &StreamDefinition) -> Duration {
-    let sase = super::completed_by_time(stream).filter(|sase| sase.nfa().ends_on_absences());
-    let starts = sase.is_some_and(|sase| {
-        let holding = sase.holding_types();
-        let mut later = sase.step_types().iter().chain(&*holding);
-        !later.any(|ty| above.carries.contains(ty))
-    });
-    let within = starts.then(|| gate::shortest_within(stream)).flatten();
-    within.unwrap_or_else(|| lift(stream))
+/// at the least, and `None` when it makes nothing of it: [`Seat::lift`], but
+/// for a pattern that ends on an absence ([`ends_on_absence`]).
+fn lift_from(above: &StreamDefinition, stream: &StreamDefinition) -> Option<Duration> {
+    let Some((nfa, within)) = ends_on_absence(stream) else {
+        return Some(lift(stream));
+    };
+    let opens = above.carries.iter().any(|ty| nfa.opens_on(ty));
+    opens.then_some(within)
 }
 
 /// The seats below those of `first`, and these, upstream first: `readers`
@@ -1161,6 +1206,7 @@ impl Engine {
                 closer: closes_on_time(stream).then(|| closers.next()).flatten(),
                 above,
                 lift: lift(stream),
+                within: ends_on_absence(stream).map(|(_, within)| within),
                 waits: reads.held && order_matters(stream),
                 undated: reads.undated,
                 inbox: Inbox::default(),
@@ -1170,16 +1216,24 @@ impl Engine {
                 stopped: None,
                 read_through: DateTime::<Utc>::MIN_UTC,
                 read_last: None,
-                came_out: (0, (DateTime::<Utc>::MIN_UTC, (0, 0))),
             });
         }
         let readers = self.router.all_routes().iter().filter_map(|(ty, streams)| {
             let read = streams.iter().enumerate();
-            let read = read.filter_map(|(at, name)| Some((*named.get(name.as_str())?, at)));
-            let read: Box<[(usize, usize)]> = read.collect();
+            let read = read.filter_map(|(place, name)| {
+                let seat = *named.get(name.as_str())?;
+                let absence = self.streams.get(name).and_then(ends_on_absence);
+                let starts = absence.is_some_and(|(nfa, _)| nfa.opens_on(ty));
+                Some(Reader {
+                    seat,
+                    place,
+                    starts,
+                })
+            });
+            let read: Box<[Reader]> = read.collect();
             (!read.is_empty()).then(|| {
                 let readers = Readers {
-                    below: below(read.iter().map(|(seat, _)| *seat), &gives_to),
+                    below: below(read.iter().map(|reader| reader.seat), &gives_to),
                     alone: read.len() == streams.len(),
                     seats: read,
                 };
@@ -1191,8 +1245,8 @@ impl Engine {
             seats,
             out: Vec::new(),
             count: 0,
-            sent: 0,
             now: 0,
+            reached: None,
             end: false,
             anew: false,
             inputs: Inputs::default(),
@@ -1374,6 +1428,7 @@ impl Engine {
         inputs: &mut Inputs,
     ) -> Result<(), EngineError> {
         turns.now = now;
+        turns.reached = None;
         let horizon = turns.horizon(now);
         let seat = &mut turns.seats[now];
         seat.inbox.sort();
@@ -1637,10 +1692,15 @@ impl Engine {
             let (from, by) = (seat.place + 1, now);
             Some(Owed { at, due, from, by })
         });
-        // What it makes of an event out of order comes at that event's time.
-        let unread = seat.inbox.oldest.front().zip(horizon);
-        let unread = unread.map(|(at, horizon)| {
-            let at = time_range::just_before(*at);
+        // What it makes of an event out of order comes at that event's time,
+        // and what a pattern that ends on an absence makes of what opens a
+        // run, a `within` later.
+        let unread = match seat.within {
+            None => seat.inbox.oldest.front().map(|at| (at, seat.lift)),
+            Some(within) => seat.inbox.starts.keys().next().map(|at| (at, within)),
+        };
+        let unread = unread.zip(horizon).map(|((at, lift), horizon)| {
+            let at = time_range::add(time_range::just_before(*at), lift);
             Owed {
                 at,
                 due: at,
@@ -1656,9 +1716,8 @@ impl Engine {
             }
         };
         let above = seat.above.iter().filter(|_| !turns.end);
-        let above =
-            above.filter_map(|above| Some(lifted(turns.seats[above.seat].gives_from?, above.lift)));
-        let unread = unread.map(|owed| lifted(owed, seat.lift));
+        let above = above
+            .filter_map(|above| Some(lifted(turns.seats[above.seat].gives_from?, above.lift?)));
         let gives_from = own.into_iter().chain(above).chain(unread).min();
         let seen = (behind && seat.waits && seat.seen.is_none()).then(|| {
             let times = StepTimes {

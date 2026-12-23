@@ -546,6 +546,16 @@ impl Nfa {
         })
     }
 
+    /// Whether an event of type `ty` can open a run.
+    pub fn opens_on(&self, ty: &str) -> bool {
+        let first = self.states[self.start_state].transitions.iter();
+        first.map(|at| &self.states[*at]).any(|state| {
+            let operands = state.and_config.iter().flat_map(|and| &and.branches);
+            let mut options = operands.flat_map(|operand| &operand.options);
+            state.event_type.as_deref() == Some(ty) || options.any(|option| option.event_type == ty)
+        })
+    }
+
     /// Whether an absence ends the pattern, whichever way a run takes through
     /// it: time completes every match, at its deadline.
     pub fn ends_on_absences(&self) -> bool {

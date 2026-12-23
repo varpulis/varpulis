@@ -1090,6 +1090,79 @@ fn what_starts_an_absence_holds_the_streams_below_no_sooner_than_its_end() {
         690 Ack";
     assert_eq!(fed(&mut program, events), ["Page@660- n=1"]);
     assert_eq!(fed(&mut program, "800 Login"), ["Escalated@800 n=1"]);
+
+    // Nor does what can only cancel an absence, though it has yet to be read:
+    // the window open since 1800 can give something before it.
+    let mut program = Program::compile(PAGE).unwrap();
+    let events = "
+        0 Failed
+        1800 Failed
+        1860 Ack";
+    assert_eq!(fed(&mut program, events), ["Page@660- n=1"]);
+    assert_eq!(program.waiting().len(), 1);
+    assert_eq!(fed(&mut program, "2400 Login"), ["Escalated@2400 n=1"]);
+}
+
+/// An absence ends a `within` after what opens its run, whatever steps come
+/// between: once open, a run holds the streams below by its deadline.
+#[test]
+fn a_run_that_an_absence_ends_holds_the_streams_below_from_its_first_step_on() {
+    let vpl = "
+stream Burst = Failed
+    .window(1m)
+    .aggregate(n: count())
+
+stream Seen = Ping
+    .window(1m)
+    .aggregate(n: count())
+
+pattern Unhandled = Burst as b -> Seen as s -> NOT Ack within 10m
+
+stream Page = Unhandled.emit(n: b.n)
+
+stream Escalated = Page as p
+    -> Login as l
+    .within(1h)
+    .emit(n: p.n)
+";
+    let events = "
+        0 Failed
+        120 Failed
+        150 Ping
+        690 Ping
+        720 Login
+        1200 Failed
+        1260 Ack";
+    assert_eq!(
+        given(vpl, events, &["Page", "Escalated"]),
+        ["Page@660- n=1", "Escalated@720 n=1", "Page@780- n=1"]
+    );
+}
+
+/// What a window gives finds the clocks no further than its own time, however
+/// far the event that closes it has moved them: the run that waits for it is
+/// not over.
+#[test]
+fn what_a_window_gives_finds_the_run_that_waits_for_it() {
+    let vpl = "
+stream Burst = Failed
+    .window(1m)
+    .aggregate(n: count())
+
+stream Followed = Login as l
+    -> Burst as b
+    .within(1m)
+    .emit(n: b.n)
+";
+    let events = "
+        0 Failed
+        30 Login
+        600 Failed
+        601 Login";
+    assert_eq!(
+        given(vpl, events, &["Followed"]),
+        ["Followed@60- n=1", "Followed@660- n=1"]
+    );
 }
 
 /// A count of failures a minute, which holds what reads `Both` back, and what
@@ -1229,5 +1302,47 @@ stream Known = left_join(Both, Name)
             "Known@598 k=x v=3",
             "Known@600 k=y v=7"
         ]
+    );
+}
+
+/// Of what two closes give at one instant, a stream reads first what the one
+/// due first gives, whichever closed first and however the program declares
+/// them.
+#[test]
+fn at_one_instant_what_the_close_due_first_gives_comes_first() {
+    let others = "
+pattern Silence = Start as s -> NOT Stop within 5m
+
+stream Quiet = Silence.emit(k: \"x\", v: 1)
+
+stream Alert = Refused
+    .partition_by(k)
+    .window(1m)
+    .aggregate(k: last(k), n: count())
+
+stream Hit = join(Alert, Order)
+    .on(Alert.k == Order.k)
+    .window(5m)
+    .emit(k: Order.k, v: 2)
+
+stream Other = merge(Quiet, Hit)
+    .emit(k: k, v: v)
+
+stream First = Burst as b
+    -> Other as o
+    .within(1h)
+    .emit(k: o.k, v: o.v)
+";
+    let events = "
+        0 Failed k=a v=1
+        300 Start
+        600 Order k=x v=1
+        530 Refused k=x v=1
+        610 Stop
+        660 Refused k=y v=1
+        661 Failed k=a v=1";
+    assert_eq!(
+        given(&beside_a_burst(others), events, &["First"]),
+        ["First@600 k=x v=2"]
     );
 }
