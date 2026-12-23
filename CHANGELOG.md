@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The next step reads its condition first, so an event without a value that
   this condition compares with an earlier event (`price > a.limit`) counts in
   `filters_without_value`, also when the closure then takes it.
+- A next step that can take what its closure takes reads its condition for each
+  of those events, in each run that waits there. An equality with an earlier step
+  (`k == a.k`) is read first, wherever it stands, and a run that it refuses reads
+  no more: give one to a condition that computes on an earlier event.
 - A rule whose next step can take what its closure takes gives other matches:
   its closures are shorter, and the next step has the events it takes. For a
   next step that takes only what the closure refuses, say so in that step:
@@ -53,7 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without, in a stream and in a named pattern.
 - A run restored from a snapshot goes on with what each of its closures took.
   One of v0.11.0 restores: the events of a closure are those it has under the
-  closure's name.
+  closure's name. Of the events past its list, `_kleene_truncated` and
+  `match_count` have those taken after the restore.
 - `RunCheckpoint` has a field `closures`. In `varpulis-sase`, `KleeneCapture`
   holds a list for each closure: `by_closure()` gives them, `events()` is an
   iterator over all of them, and `with_truncated()` takes the closure's alias.

@@ -1082,22 +1082,27 @@ fn e092_not_raised_for_a_plain_or_alias_qualified_field() {
 
 #[test]
 fn w003_unbounded_kleene_reports_its_cap() {
-    // What reads the list of a closure is a floor past MAX_KLEENE_EVENTS.
-    let diags = validate_vpl(
-        "event A:\n    x: int\n\nevent B:\n    x: int\n\nevent C:\n    x: int\n\n\
-         stream S = A as a\n    -> all B as bs\n    -> C as c\n    .within(5m)\n    \
-         .emit(n: count(bs))",
-    );
-    assert!(
-        has_warning(&diags, "W003"),
-        "Expected W003 naming the Kleene cap: {diags:?}"
-    );
-    assert!(
-        diags
-            .iter()
-            .any(|(_, c, m)| *c == Some("W003") && m.contains("20")),
-        "W003 must name the actual cap: {diags:?}"
-    );
+    // What reads the list of a closure is a floor past MAX_KLEENE_EVENTS, in a
+    // stream's own sequence and in a named pattern.
+    for sequence in [
+        "stream S = A as a\n    -> all B as bs\n    -> C as c\n    .within(5m)",
+        "pattern P = A as a -> all B as bs -> C as c\n    within 5m\n\nstream S = P",
+    ] {
+        let diags = validate_vpl(&format!(
+            "event A:\n    x: int\n\nevent B:\n    x: int\n\nevent C:\n    x: int\n\n\
+             {sequence}\n    .emit(n: count(bs))"
+        ));
+        assert!(
+            has_warning(&diags, "W003"),
+            "Expected W003 naming the Kleene cap: {diags:?}\n{sequence}"
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|(_, c, m)| *c == Some("W003") && m.contains("20")),
+            "W003 must name the actual cap: {diags:?}\n{sequence}"
+        );
+    }
 }
 
 #[test]

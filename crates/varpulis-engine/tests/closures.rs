@@ -4,14 +4,16 @@
 //!   that step, whether or not the closure's own condition fits it. A trend
 //!   takes what continues it.
 //! - It lists twenty events of its own, whatever the other closures of the
-//!   pattern took. Past them it still knows the last event it took.
+//!   pattern took. Past them it still knows the last event it took, and the
+//!   match counts them all.
 //! - A trend gives the same with a name or without.
 //! - An absence that ends the pattern completes it as a step does: one match
 //!   per event of the closure under `.each()`, one per subset under
 //!   `.subsets()`, one under `.longest()`, `.strict()` included.
 //!
 //! Each program here is fed one event at a time, restarted from its snapshot
-//! after every event, and in batches: the results are the same.
+//! after every event, and in batches: the results are the same. The longest are
+//! fed in one batch ([`at_once`]).
 
 use varpulis_engine::{Emit, Program};
 use varpulis_runtime::persistence::{EngineCheckpoint, RunCheckpoint};
@@ -391,7 +393,7 @@ fn a_match_counts_each_of_its_events() {
 }
 
 /// A match of `.subsets()` has a subset of each list, and counts its own
-/// events.
+/// events. It says how many came past the lists, as every match does.
 #[test]
 fn a_subset_counts_its_own_events() {
     let vpl = |first: &str, of_b: &str| {
@@ -399,7 +401,8 @@ fn a_subset_counts_its_own_events() {
             "pattern P = A as a -> {first}all C as c -> NOT D within 10m
             stream S = P
                 .subsets()
-                .emit(own: match_count == 1 + count(c){of_b} and match_duration_ms == c.v * 1000)\n"
+                .emit(own: match_count == 1 + count(c){of_b} and match_duration_ms == c.v * 1000,
+                    more: _kleene_truncated)\n"
         )
     };
     let lines = |b, c| {
@@ -409,11 +412,15 @@ fn a_subset_counts_its_own_events() {
     let (one, two) = (vpl("", ""), vpl("all B as b -> ", " + count(b)"));
     assert_eq!(given(&one, &lines(0, 3)), ["own=true @600"; 7]);
     assert_eq!(given(&two, &lines(2, 3)), ["own=true @600"; 21]);
-    for n in [19, 20, 21, 146] {
-        for (vpl, lines) in [(&one, lines(0, n)), (&two, lines(n, n))] {
+    for (n, more) in [(19, 0), (20, 0), (21, 1), (146, 126)] {
+        for (vpl, lines, more) in [(&one, lines(0, n), more), (&two, lines(n, n), 2 * more)] {
+            let own = match more {
+                0 => "own=true @600".to_string(),
+                more => format!("more={more} own=true @600"),
+            };
             let matches = at_once(vpl, &lines);
             assert_eq!(matches.len(), 10_000, "{n} {vpl}");
-            assert!(matches.iter().all(|m| m == "own=true @600"), "{n} {vpl}");
+            assert!(matches.iter().all(|m| *m == own), "{n} {vpl}");
         }
     }
 }
@@ -575,6 +582,98 @@ fn under_strict_an_event_the_closure_refuses_ends_the_closure_alone() {
             let forbidden = format!("{lines}@10s C {{ v: 1 }}\n{later}");
             assert_eq!(given(&vpl, &forbidden), [""; 0], "{vpl}");
         }
+    }
+}
+
+/// What the guide says of a closure where its list ends, where the step after
+/// it starts, and where it has no name.
+#[test]
+fn a_closure_at_its_edges_gives_what_the_guide_says() {
+    let a = "@0s A { v: 0 }\n";
+    let falling = (1..=25).map(|s| format!("@{s}s B {{ v: {} }}\n", 126 - s));
+    let falling: String = falling.collect();
+    let no_time = r#"{"event_type": "B", "v": 99, "timestamp": "no time"}"#;
+    for (edge, vpl, lines, matches) in [
+        (
+            "under .stnm(), an event past the list opens no run",
+            "stream S = B as a -> all B as b -> C as c .within(5m) .stnm() .longest()
+                .emit(from: a.v, n: count(b), to: b.v)",
+            risen("B", 0, 26) + "@30s C { v: 0 }\n",
+            vec!["from=0 n=20 to=25 @30"],
+        ),
+        (
+            "a trend rises from the last event of the closure before it",
+            "pattern P = A as a -> all B where v > 100 as b -> all B where v > c.v as c within 5m
+            stream S = P .longest() .emit(b: b.v, n: count(b), rise: count(c), to: c.v)",
+            format!("{a}{falling}@30s B {{ v: 103 }}\n@31s B {{ v: 104 }}\n@32s B {{ v: 1 }}\n"),
+            vec!["b=101 n=20 rise=2 to=104 @32"],
+        ),
+        (
+            "an event past the list has no usable time",
+            "stream S = A as a -> all B as b -> C as c .within(5m) .longest()
+                .emit(ms: match_duration_ms, n: count(b), to: b.v)",
+            format!("{a}{}{no_time}\n@40s C {{ v: 0 }}\n", risen("B", 1, 22)),
+            vec!["@time_unreadable=true ms=40000 n=20 to=99 @40"],
+        ),
+        (
+            "and the match ends there",
+            "stream S = A as a -> all B as b .within(5m) .longest()
+                .emit(ms: match_duration_ms, n: count(b), to: b.v)",
+            format!("{a}{}{no_time}\n@400s B {{ v: 0 }}\n", risen("B", 1, 22)),
+            vec!["@time_unreadable=true n=20 to=99 @300"],
+        ),
+        (
+            "under .stnm(), an event that starts an alternative opens no run",
+            "pattern P = B as a -> all B where v <= 5 as b
+                -> ((B where v > 5 as c -> D as d) or C as e) within 5m
+            stream S = P .stnm() .longest() .emit(from: a.v, n: count(b), to: b.v)",
+            risen("B", 0, 2) + "@2s B { v: 7 }\n@3s B { v: 3 }\n@4s C { v: 0 }\n",
+            vec!["from=0 n=2 to=3 @4"],
+        ),
+        (
+            "under .strict(), an alternative that an event ended does not start again",
+            "pattern P = A as a -> all B as b -> ((B where v > 5 as c -> D as d) or C as e) within 5m
+            stream S = P .strict() .longest() .emit(c: c.v, n: count(b))",
+            format!("{a}@1s B {{ v: 1 }}\n@2s B {{ v: 6 }}\n@3s B {{ v: 3 }}\n@4s B {{ v: 7 }}\n")
+                + "@5s D { v: 0 }\n@6s C { v: 0 }\n",
+            vec![],
+        ),
+        (
+            "an `and` keeps the event of an operand that reads the other",
+            "pattern P = A as a -> all B as b -> (C as c and D where v == c.v as d) within 5m
+            stream S = P .longest() .emit(c: c.v, d: d.v, n: count(b))",
+            format!(
+                "{a}{}@3s D {{ v: 7 }}\n@4s C {{ v: 7 }}\n",
+                risen("B", 1, 2)
+            ),
+            vec!["c=7 d=7 n=2 @4"],
+        ),
+        (
+            "a trend without a name reads the time of its own events",
+            "pattern P = A as a -> all B.increasing(timestamp) -> C as c within 5m
+            stream S = P .longest() .emit(events: match_count, ms: match_duration_ms)",
+            format!("{a}@2s B {{ v: 0 }}\n@3s B {{ v: 0 }}\n@3s B {{ v: 0 }}\n")
+                + "@2500ms B { v: 0 }\n@6s C { v: 0 }\n",
+            vec!["events=4 ms=6000 @6"],
+        ),
+        (
+            "a trend without a name needs no `within`",
+            "stream S = A as a -> all B.increasing(v) .longest() .emit(events: match_count)",
+            format!("{a}{}@4s B {{ v: 0 }}\n", risen("B", 1, 3)),
+            vec!["events=4 @4"],
+        ),
+        (
+            "an absence is watched from the closure's first event, once the closure is over too",
+            "pattern P = A as a -> all B where v > 0 as b -> NOT C within 5m
+            stream S = P .strict() .longest() .emit(n: count(b))",
+            format!(
+                "{a}{}@4s B {{ v: 0 }}\n@1500ms C {{ v: 0 }}\n",
+                risen("B", 1, 3)
+            ) + "@400s B { v: 0 }\n@400s C { v: 0 }\n",
+            vec![],
+        ),
+    ] {
+        assert_eq!(given(vpl, &lines), matches, "{edge}\n{vpl}");
     }
 }
 

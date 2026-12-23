@@ -506,6 +506,9 @@ result at the first `ok`, with `failures: 2`.
 - For a next step that takes only what the closure refuses, write it in that
   step's condition: `all Reading where value > 10 as high`, then
   `Reading where alarm == true and value <= 10`.
+- A next step that can take what the closure takes reads its condition for each of
+  those events, in each run that waits there. An equality with an earlier step,
+  `user == s.user` above, is read first, and a run that it refuses reads no more.
 - A trend takes what continues it, before the next step: `.increasing()`,
   `.decreasing()`, or a condition that reads the closure's own alias
   (see [One run per trend](#one-run-per-trend)). The next step has what the trend
