@@ -21,7 +21,8 @@ use super::event_index::EventTypeIndex;
 use super::event_parts::{rest_holds, EventParts};
 use super::event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
 use super::fingerprint::Fingerprints;
-use super::kept::{KeptRuns, Late, Left};
+use super::interval_tree::Slot;
+use super::kept::{KeptRuns, Late, Left, Room};
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
@@ -1667,7 +1668,8 @@ impl SaseEngine {
     pub fn end_runs_over(&mut self, clocks: &StepClocks<'_>) {
         self.keep_the_passed(None, Some(clocks));
         if let Some(steps) = &self.steps {
-            self.kept.sort_out(|run| steps.is_over(run, clocks));
+            let over = |run: &Run| steps.is_over(run, clocks);
+            self.kept.sort_out(steps.over_before(clocks), over);
         }
     }
 
@@ -2077,14 +2079,11 @@ impl SaseEngine {
         };
         let over = |run: &Run| steps.is_over(run, clocks);
         if self.kept.is_due() {
-            if steps.any_over(clocks) {
-                self.kept.sort_out(over);
-            } else {
-                self.kept.sorted_out();
-            }
+            self.kept.sort_out(steps.over_before(clocks), over);
         }
         if self.partition_by.is_some() && self.kept.len() > self.max_runs {
-            self.kept.make_room(over, self.max_runs);
+            self.kept
+                .make_room(steps.over_before(clocks), over, self.max_runs);
         }
         if !self.kept.reaches(event.timestamp) {
             return;
@@ -3548,7 +3547,8 @@ impl SaseEngine {
             }
             let made = if kept > 0 {
                 let over = |run: &Run| steps.is_over(run, clocks);
-                self.kept.make_room(over, self.max_runs)
+                self.kept
+                    .make_room(steps.over_before(clocks), over, self.max_runs)
             } else {
                 self.make_room_among_the_passed(key, clocks)
             };
@@ -3558,11 +3558,10 @@ impl SaseEngine {
         }
     }
 
-    /// Of the runs of the partition `key` (of all runs without one) that wait
-    /// for a step, in a pattern that time completes, and that end before the
-    /// latest time read, less the pattern's `.watermark()`: those that are
-    /// over leave, or, when they are few, the eighth of the others that ends
-    /// first. Whether any did.
+    /// Make room among the runs of the partition `key` (among all runs without
+    /// one) that wait for a step, in a pattern that time completes, and that
+    /// end before the latest time read, less the pattern's `.watermark()`: as
+    /// among the kept runs ([`Room`]). Whether any left.
     fn make_room_among_the_passed(
         &mut self,
         key: Option<&PartitionKey>,
@@ -3574,60 +3573,45 @@ impl SaseEngine {
             return false;
         };
         let latest = varpulis_core::time_range::sub_std(latest, self.max_out_of_orderness);
-        let is_passed = |run: &mut Run| {
-            run.is_timed_out_event_time(latest) && steps.waits_for_a_step(run.current_state)
-        };
-        // Chosen among as the kept runs are.
-        let mut passed = KeptRuns::default();
-        let (runs, index) = match key {
+        let (runs, mut index) = match key {
             Some(key) => match self.partitioned_runs.get_mut(key) {
                 Some(partition) => (&mut partition.runs, partition.index.as_deref_mut()),
                 None => return false,
             },
             None => (&mut self.runs, self.run_index.as_deref_mut()),
         };
-        for run in runs.extract_if(.., is_passed) {
-            if key.is_none() {
-                self.listed_deadlines.release(&run);
-            }
-            passed.insert(run, None);
-        }
-        if let Some(index) = index {
-            // Each waits for a step.
-            index.expire_event_time(latest, |run| passed.insert(run, None));
-        }
-        if let Some(key) = key {
-            for (_, run) in passed.runs() {
-                self.partition_deadlines.release(run, key);
+        // The listed runs by their positions, the filed ones by their slots
+        // after them.
+        let listed = runs.len();
+        let mut room = Room::default();
+        for (at, run) in runs.iter().enumerate() {
+            if run.is_timed_out_event_time(latest) && steps.waits_for_a_step(run.current_state) {
+                room.offer(run, steps.is_over(run, clocks), at);
             }
         }
-        let over = |run: &Run| steps.is_over(run, clocks);
-        let made = passed.make_room(over, self.max_runs);
-        let stay = passed.dissolve().into_iter().map(|(_, run)| run);
-        self.hold_runs(key, stay);
-        made
-    }
-
-    /// Put `back` with the runs of the partition `key`, or of the pattern
-    /// without one: in the index those that can be filed.
-    fn hold_runs(&mut self, key: Option<&PartitionKey>, back: impl IntoIterator<Item = Run>) {
-        let runs = match key {
-            Some(key) => {
-                let partition = self.partitioned_runs.entry(key.clone()).or_default();
-                for run in back {
-                    self.partition_deadlines.hold(&run, key);
-                    partition.file_run(run);
+        // Each waits for a step.
+        let filed = index.iter().flat_map(|index| index.passed_by(latest));
+        for (slot, run) in filed {
+            room.offer(run, steps.is_over(run, clocks), listed + slot as usize);
+        }
+        let mut leave = room.leave(self.max_runs);
+        leave.sort_unstable();
+        let mut leaving = Leaving::default();
+        for &at in &leave {
+            if at < listed {
+                leaving.end(at);
+            } else if let Some(index) = &mut index {
+                let run = index.remove((at - listed) as Slot);
+                if let Some(key) = key {
+                    self.partition_deadlines.release(&run, key);
                 }
-                &mut partition.runs
             }
-            None => {
-                for run in back {
-                    self.file_run(run);
-                }
-                &mut self.runs
-            }
-        };
-        back_in_creation_order(runs);
+        }
+        leaving.take_out(runs, None, |run| match key {
+            Some(key) => self.partition_deadlines.release(&run, key),
+            None => self.listed_deadlines.release(&run),
+        });
+        !leave.is_empty()
     }
 
     /// BP-01: Handle backpressure for non-partitioned runs
@@ -3782,7 +3766,10 @@ impl SaseEngine {
             return (true, None);
         }
         if self.make_room(Some(partition_key), clocks) {
-            self.hold_runs(Some(partition_key), [run]);
+            let partitions = &mut self.partitioned_runs;
+            let partition = partitions.entry(partition_key.clone()).or_default();
+            self.partition_deadlines.hold(&run, partition_key);
+            partition.file_run(run);
             return (true, None);
         }
 

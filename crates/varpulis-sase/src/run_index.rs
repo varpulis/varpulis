@@ -1023,6 +1023,15 @@ impl RunIndex {
         count
     }
 
+    /// The parked runs the watermark has passed, each after its slot.
+    pub(crate) fn passed_by(&self, watermark: DateTime<Utc>) -> impl Iterator<Item = (Slot, &Run)> {
+        let passed = self.filed.iter().flat_map(move |filed| {
+            let first = filed.ends.iter();
+            first.take_while(move |(end, _)| *end < watermark)
+        });
+        passed.map(|&(_, slot)| (slot, self.run(slot)))
+    }
+
     /// The first event-time deadline the parked runs hold.
     pub(crate) fn first_deadline(&self) -> Option<DateTime<Utc>> {
         let first = self.filed.iter().filter_map(|filed| filed.ends.first());

@@ -46,7 +46,7 @@ const FEW: usize = 8;
 /// to be sorted out.
 const VISITS: usize = 4;
 
-/// At a cap, room is made by this part of the runs at least.
+/// At a cap, this part of the runs makes room.
 const PART: usize = 8;
 
 /// A store with more room than this gives it back when few runs are left.
@@ -71,23 +71,75 @@ struct Kept {
 struct Place(u128);
 
 impl Place {
-    /// An instant no count of nanoseconds holds is placed at the nearest one
-    /// that has one.
     fn new(bucket: u64, at: DateTime<Utc>) -> Self {
-        let nanos = at.timestamp_nanos_opt().unwrap_or_else(|| {
-            if at < DateTime::UNIX_EPOCH {
-                i64::MIN
-            } else {
-                i64::MAX
-            }
-        });
-        // In the order of the instants, before 1970 too.
-        let nanos = nanos.cast_unsigned() ^ (1 << 63);
-        Self(u128::from(bucket) << 64 | u128::from(nanos))
+        Self(u128::from(bucket) << 64 | u128::from(instant(at)))
     }
 
     const fn bucket(self) -> u64 {
         (self.0 >> 64) as u64
+    }
+
+    /// The end, as [`instant`] numbers it.
+    const fn end(self) -> u64 {
+        self.0 as u64
+    }
+}
+
+/// `at` as one number, in the order of the instants, before 1970 too. One no
+/// count of nanoseconds holds is numbered as the nearest that has one.
+fn instant(at: DateTime<Utc>) -> u64 {
+    let nanos = at.timestamp_nanos_opt().unwrap_or_else(|| {
+        if at < DateTime::UNIX_EPOCH {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    });
+    nanos.cast_unsigned() ^ (1 << 63)
+}
+
+/// Of the runs past their end, those that make room at a cap: the runs that
+/// are over, and where they are few, the eighth of the others that ends
+/// first. A pass over the runs would else come with each new one.
+#[derive(Default)]
+pub(crate) struct Room {
+    /// Where those that are over are, as their holder numbers them.
+    over: Vec<usize>,
+    /// Where the others are, each after its turn: its end, then its place
+    /// among the runs created.
+    others: Vec<(u128, usize)>,
+}
+
+impl Room {
+    /// Count in `run`, which is at `at`.
+    pub(crate) fn offer(&mut self, run: &Run, is_over: bool, at: usize) {
+        if let Some(end) = run.event_time_deadline {
+            self.count(instant(end), run.seq, is_over, at);
+        }
+    }
+
+    #[inline]
+    fn count(&mut self, end: u64, seq: u64, is_over: bool, at: usize) {
+        if is_over {
+            self.over.push(at);
+        } else {
+            let turn = u128::from(end) << 64 | u128::from(seq);
+            self.others.push((turn, at));
+        }
+    }
+
+    /// Where the runs that leave are, under a cap of `most`: no more stay.
+    pub(crate) fn leave(self, most: usize) -> Vec<usize> {
+        let (mut leave, mut others) = (self.over, self.others);
+        let mut first = others.len().saturating_sub(most);
+        if leave.len() <= most / PART {
+            first = first.max(others.len().div_ceil(PART));
+        }
+        if first > 0 {
+            others.select_nth_unstable_by_key(first - 1, |&(turn, _)| turn);
+            leave.extend(others[..first].iter().map(|&(_, at)| at));
+        }
+        leave
     }
 }
 
@@ -404,56 +456,49 @@ impl KeptRuns {
         self.due = 1;
     }
 
-    /// Drop the runs that are `over`.
-    pub(crate) fn sort_out(&mut self, over: impl Fn(&Run) -> bool) {
-        self.drop_those_over(over, |_| {});
-        self.sorted_out();
-    }
-
-    /// Make room under a cap of `most` runs: drop those that are `over`, and
-    /// where they are few, the eighth of the others that ends first. A pass
-    /// over the runs would else come with each new run. No more than `most`
-    /// stay. Whether any left.
-    pub(crate) fn make_room(&mut self, over: impl Fn(&Run) -> bool, most: usize) -> bool {
-        let before = self.len;
-        let mut others = Vec::with_capacity(before);
-        self.drop_those_over(over, |other| others.push(other));
-        let mut leave = others.len().saturating_sub(most);
-        if before - others.len() <= most / PART {
-            leave = leave.max(others.len().div_ceil(PART));
-        }
-        if leave > 0 {
-            others.select_nth_unstable(leave - 1);
-            for (.., slot) in others.drain(..leave) {
-                self.remove(slot);
+    /// Drop the runs that are `over`: all of them end before `before`, and
+    /// without one there is none.
+    pub(crate) fn sort_out(&mut self, before: Option<DateTime<Utc>>, over: impl Fn(&Run) -> bool) {
+        if let Some(before) = before.map(instant) {
+            let mut to = None;
+            for slot in 0..self.slots.len() {
+                let Some(kept) = self.slots.get(slot).and_then(Option::as_ref) else {
+                    continue;
+                };
+                if kept.place.end() < before && over(&kept.run) {
+                    self.remove(slot as Slot);
+                } else {
+                    to = to.max(Some(kept.end));
+                }
             }
-            self.to = others.iter().map(|(end, ..)| *end).max();
+            self.to = to;
         }
         self.sorted_out();
-        self.len < before
     }
 
-    /// Drop the runs that are `over`, and hand `left` the place of each other
-    /// among those that end: of two that end at one instant, the one created
-    /// first is first.
-    fn drop_those_over(
+    /// Make room under a cap of `most` runs ([`Room`]), `before` and `over` as
+    /// for [`Self::sort_out`]. Whether any left.
+    pub(crate) fn make_room(
         &mut self,
+        before: Option<DateTime<Utc>>,
         over: impl Fn(&Run) -> bool,
-        mut left: impl FnMut((DateTime<Utc>, u64, Slot)),
-    ) {
-        let mut to = None;
-        for slot in 0..self.slots.len() {
-            let Some(kept) = self.slots.get(slot).and_then(Option::as_ref) else {
-                continue;
-            };
-            if over(&kept.run) {
-                self.remove(slot as Slot);
-            } else {
-                to = to.max(Some(kept.end));
-                left((kept.end, kept.run.seq, slot as Slot));
+        most: usize,
+    ) -> bool {
+        let before = before.map(instant);
+        let mut room = Room::default();
+        for (slot, kept) in self.slots.iter().enumerate() {
+            if let Some(Kept { run, place, .. }) = kept {
+                let end = place.end();
+                let is_over = before.is_some_and(|before| end < before) && over(run);
+                room.count(end, run.seq, is_over, slot);
             }
         }
-        self.to = to;
+        let leave = room.leave(most);
+        for &slot in &leave {
+            self.remove(slot as Slot);
+        }
+        self.sorted_out();
+        !leave.is_empty()
     }
 
     /// The runs left are sorted out again once a quarter as many events have
@@ -717,15 +762,15 @@ mod tests {
             kept.insert(waiting(&nfa, 1, end), None);
         }
         assert_eq!(to_the_next(&mut kept), FEW);
-        kept.sort_out(none);
+        kept.sort_out(None, none);
         assert_eq!(to_the_next(&mut kept), 25);
-        assert!(kept.make_room(none, 100));
+        assert!(kept.make_room(None, none, 100));
         assert_eq!(kept.len(), 87);
         assert_eq!(to_the_next(&mut kept), 21);
-        kept.sort_out(|run| end_of(run) < 99);
+        kept.sort_out(Some(at(99)), |run| end_of(run) < 99);
         assert_eq!(kept.len(), 1);
         assert_eq!(to_the_next(&mut kept), FEW);
-        kept.sort_out(|_| true);
+        kept.sort_out(Some(at(100)), |_| true);
         assert!(kept.is_empty() && !kept.reaches(at(0)));
         kept.insert(waiting(&nfa, 1, 5), None);
         assert_eq!(to_the_next(&mut kept), FEW, "as for a new store");
@@ -746,23 +791,26 @@ mod tests {
         };
         let odd = |run: &Run| end_of(run) % 2 == 1;
         let mut kept = filled(&[8, 1, 4, 3, 6, 5, 2, 7]);
-        assert!(kept.make_room(odd, 24));
+        assert!(kept.make_room(Some(at(9)), odd, 24));
         assert_eq!(ends(&kept), [2, 4, 6, 8], "four were over");
-        assert!(kept.make_room(odd, 24));
+        assert!(kept.make_room(Some(at(9)), odd, 24));
         assert_eq!(ends(&kept), [4, 6, 8], "none was");
-        assert!(kept.make_room(none, 1));
+        assert!(kept.make_room(None, none, 1));
         assert_eq!(ends(&kept), [8], "the cap holds one");
         assert!(kept.reaches(at(8)) && !kept.reaches(at(9)));
 
         let mut kept = filled(&[5; 9]);
         let mut seqs: Vec<u64> = kept.runs().map(|(_, run)| run.seq).collect();
         seqs.sort_unstable();
-        assert!(kept.make_room(none, 9));
+        assert!(kept.make_room(None, none, 9));
         let mut left: Vec<u64> = kept.runs().map(|(_, run)| run.seq).collect();
         left.sort_unstable();
         assert_eq!(left, seqs[2..]);
-        assert!(kept.make_room(none, 0) && kept.is_empty());
-        assert!(!kept.make_room(none, 0), "nothing leaves an empty store");
+        assert!(kept.make_room(None, none, 0) && kept.is_empty());
+        assert!(
+            !kept.make_room(None, none, 0),
+            "nothing leaves an empty store"
+        );
     }
 
     /// The room of a burst is given back, and what stays is found as before.
@@ -773,7 +821,7 @@ mod tests {
         for id in 0..1000 {
             kept.insert(waiting(&nfa, id, 100 + id), Some(key("x")));
         }
-        kept.sort_out(|run| end_of(run) < 1095);
+        kept.sort_out(Some(at(1095)), |run| end_of(run) < 1095);
         assert_eq!((kept.len(), kept.slots.len()), (5, 5));
         let late = kept.wake(&event("B", 50, Some(997)), Some(&key("x")), none);
         assert_eq!(found(&late, &kept), [1097]);
