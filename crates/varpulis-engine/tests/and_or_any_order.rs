@@ -403,3 +403,39 @@ fn an_event_that_completes_two_alternatives_of_an_inner_or_gives_one_match() {
     let right = [json!({"c": 3, "q": 9})];
     assert_eq!(gives(&vpl, &[login, order, copy, print]), right);
 }
+
+/// Where an `or` starts an alternative of another, the first alternative of the
+/// inner one to be complete ends its others, those that an event started and
+/// those that none has yet. The outer `or` stays open.
+#[test]
+fn the_first_complete_alternative_of_an_inner_or_ends_the_others() {
+    let either = "((((Badge where n > 1 as b -> Copy as c) or Badge where n < 3 as x) \
+                  -> Print as p) or Order as o)";
+    let badge = |n| ("Badge", "ann", n);
+    let (login, copy, print) = (("Vpn", "ann", 0), ("Copy", "ann", 7), ("Print", "ann", 8));
+    let emit = "b: b.n, c: c.n, x: x.n, p: p.n, o: o.n";
+    let first = program(either, "", emit);
+    let after = program(&format!("Vpn as v -> {either}"), "", emit);
+    // Badge 2 starts the left alternative and completes the right one.
+    let right = |x| [json!({"x": x, "p": 8})];
+    assert_eq!(gives(&first, &[badge(2), copy, print]), right(2));
+    assert_eq!(gives(&after, &[login, badge(2), copy, print]), right(2));
+    // Badge 5 comes too late to start the left one.
+    let of = [login, badge(1), badge(5), copy, print];
+    assert_eq!(gives(&after, &of), right(1));
+    let left = [json!({"b": 5, "c": 7, "p": 8})];
+    assert_eq!(gives(&after, &[login, badge(5), copy, print]), left);
+    let of = [login, badge(1), badge(5), copy, ("Order", "ann", 9), print];
+    assert_eq!(gives(&after, &of), [json!({"o": 9})]);
+
+    // Under `.stnm()`: an alternative that has ended takes no event, so the
+    // third badge opens a run.
+    let vpl = program(
+        "Badge as s -> (((Badge as x or (Badge as b -> Badge as c)) -> Print as p) or Order as o)",
+        "\n    .stnm()",
+        "s: s.n, x: x.n, p: p.n",
+    );
+    let of = [badge(1), badge(2), badge(3), print, badge(5), print];
+    let expected = [(1, 2), (3, 5)].map(|(s, x)| json!({"s": s, "x": x, "p": 8}));
+    assert_eq!(gives(&vpl, &of), expected);
+}

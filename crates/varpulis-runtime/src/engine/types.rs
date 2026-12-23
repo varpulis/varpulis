@@ -1545,14 +1545,14 @@ mod loss_counters_tests {
             assert_eq!(twice, 2 * once, "{name}");
         }
         let base = LossCounters {
-            late_events: 12,
+            late_events: 13,
             calls_cut: 2,
             ..LossCounters::default()
         };
         let since = counters.zip_with(base, u64::saturating_sub);
         assert_eq!(
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 4, 7, 8, 9, 10, 11, 0, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 5, 8, 9, 10, 11, 12, 0, 14, 15, 16]
         );
     }
 }

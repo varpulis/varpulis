@@ -617,6 +617,8 @@ pub(crate) struct OrEffects {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OrLeft {
     pub family: u64,
+    /// The `or` it left ([`OrFamily::group`]).
+    pub group: usize,
     /// The member's [`Run::seq`].
     pub seq: u64,
     /// The member's [`OrFamily::rank`]: on a tie, the lowest wins.
@@ -881,7 +883,7 @@ pub(crate) fn advance_run_shared(
 
 /// Drop the run's memberships of the `or`s it has just left, recording
 /// them in `left`.
-fn leave_or_families(nfa: &Nfa, run: &mut Run, left: &mut Vec<OrLeft>) {
+pub(crate) fn leave_or_families(nfa: &Nfa, run: &mut Run, left: &mut Vec<OrLeft>) {
     if run.or_families.is_empty() {
         return;
     }
@@ -889,11 +891,7 @@ fn leave_or_families(nfa: &Nfa, run: &mut Run, left: &mut Vec<OrLeft>) {
     run.or_families.retain(|m| {
         let gone = nfa.or_groups[m.group].is_left_at(state);
         if gone {
-            left.push(OrLeft {
-                family: m.family,
-                seq,
-                rank: m.rank,
-            });
+            left.push(m.left_by(seq));
         }
         !gone
     });
@@ -1348,7 +1346,6 @@ fn follow(
                     set_rank(nfa, run, split, next_id);
                     return Followed::Moved(result);
                 }
-                let rank = entry_rank(nfa, g, next_id);
                 let family = match run.or_families.iter_mut().find(|m| m.group == g) {
                     Some(m) => {
                         m.forked.push(next_id);
@@ -1366,13 +1363,7 @@ fn follow(
                     }
                 };
                 copy.seq = Run::next_seq();
-                copy.or_families.retain(|m| m.group != g);
-                copy.or_families.push(OrFamily {
-                    group: g,
-                    family,
-                    forked: Vec::new(),
-                    rank,
-                });
+                join_ors(nfa, &mut copy, family, split, next_id);
                 leave_or_families(nfa, &mut copy, &mut effects.left);
                 effects.forks.push((copy, run.seq));
                 forked = true;
@@ -1786,28 +1777,31 @@ fn other_type(state: &State, event: &SharedEvent) -> bool {
             .is_some_and(|et| *event.event_type != *et)
 }
 
-/// The position of `entry` among the first states of the alternatives of
-/// `or` `g`, in source order.
-fn entry_rank(nfa: &Nfa, g: usize, entry: usize) -> usize {
-    nfa.or_groups[g]
-        .entries
-        .iter()
-        .position(|&e| e == entry)
-        .unwrap_or(usize::MAX)
+/// `run` follows the alternative that starts at `next`, as a member of
+/// `family` in each `or` it enters there from `split`.
+pub(crate) fn join_ors(nfa: &Nfa, run: &mut Run, family: u64, split: usize, next: usize) {
+    for group in nfa.or_splits(split, next) {
+        let mut entries = nfa.or_groups[group].entries.iter();
+        run.or_families.retain(|m| m.group != group);
+        run.or_families.push(OrFamily {
+            group,
+            family,
+            forked: Vec::new(),
+            rank: entries.position(|&e| e == next).unwrap_or(usize::MAX),
+        });
+    }
 }
 
-/// The run, a member of the family of the `or` it entered from `split`
-/// at `next`, now follows that alternative.
+/// The run, if it is a member of the family of the `or` it entered from
+/// `split` at `next`, now follows that alternative.
 fn set_rank(nfa: &Nfa, run: &mut Run, split: usize, next: usize) {
     if run.or_families.is_empty() {
         return;
     }
-    let Some(g) = nfa.or_split(split, next) else {
-        return;
-    };
-    let rank = entry_rank(nfa, g, next);
-    if let Some(m) = run.or_families.iter_mut().find(|m| m.group == g) {
-        m.rank = rank;
+    let entered = nfa.or_split(split, next);
+    let member = run.or_families.iter().find(|m| Some(m.group) == entered);
+    if let Some(family) = member.map(|m| m.family) {
+        join_ors(nfa, run, family, split, next);
     }
 }
 

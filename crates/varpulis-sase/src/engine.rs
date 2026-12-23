@@ -8,9 +8,10 @@ use rustc_hash::FxHashMap;
 use varpulis_core::PartitionKey;
 
 use super::advance::{
-    advance_run_shared, complete_at_deadline, complete_run, could_take, of_the_group, offer_to_and,
-    only_holds, passes_over, same_group, says_nothing, step_matches, takes_on_first_entry,
-    AndOffer, OrEffects, OrLeft, RunAdvanceResult, Step,
+    advance_run_shared, complete_at_deadline, complete_run, could_take, join_ors,
+    leave_or_families, of_the_group, offer_to_and, only_holds, passes_over, same_group,
+    says_nothing, step_matches, takes_on_first_entry, AndOffer, OrEffects, OrLeft,
+    RunAdvanceResult, Step,
 };
 use super::and_op::{take_evicted, AndConfig};
 use super::backpressure::{
@@ -402,11 +403,12 @@ impl OrPass {
     /// alternative are told apart by the `or` inside it, which they leave too;
     /// the one created first wins among equals. So the outcome depends neither
     /// on the order the pass visited them in nor on how the run forked, and one
-    /// member wins every `or` it left. Every other member ends:
+    /// member wins every `or` it left. Every other member ends
+    /// ([`Run::others_left`]):
     /// marked invalidated in `runs` (the caller sweeps them out), dropped
     /// from the forks. Returns the `seq` of the members whose matches this
     /// pass must take back, the losers of a tie.
-    fn settle(&mut self, runs: &mut [Run]) -> Vec<u64> {
+    fn settle(&mut self, nfa: &Nfa, runs: &mut [Run]) -> Vec<u64> {
         if self.left.is_empty() {
             return Vec::new();
         }
@@ -419,7 +421,8 @@ impl OrPass {
         };
         let mut winners: Vec<usize> = Vec::new();
         for (at, left) in all.iter().enumerate() {
-            match (winners.iter_mut()).find(|w| all[**w].family == left.family) {
+            let same_or = |w: &OrLeft| (w.family, w.group) == (left.family, left.group);
+            match (winners.iter_mut()).find(|w| same_or(&all[**w])) {
                 Some(w) => {
                     let by_seq = left.seq.cmp(&all[*w].seq);
                     if ranks(at).cmp(ranks(*w)).then(by_seq).is_lt() {
@@ -436,16 +439,13 @@ impl OrPass {
             .filter(|l| !winners.contains(l))
             .map(|l| l.seq)
             .collect();
-        let ends = |r: &Run| {
-            losers.contains(&r.seq)
-                || r.or_families
-                    .iter()
-                    .any(|m| winners.iter().any(|w| w.family == m.family))
-        };
-        for run in runs.iter_mut().filter(|r| ends(r)) {
-            run.invalidated = true;
+        for run in runs.iter_mut() {
+            run.others_left(nfa, &self.left);
+            run.invalidated |= losers.contains(&run.seq);
         }
-        self.forks.retain(|(r, _)| !ends(r));
+        let ends = |r: &Run| r.or_families.iter().any(|m| m.is_left(&self.left));
+        self.forks
+            .retain(|(r, _)| !losers.contains(&r.seq) && !ends(r));
         self.left.clear();
         losers
     }
@@ -465,11 +465,6 @@ impl OrPass {
         let mut seqs: Vec<u64> = self.left.iter().map(|l| l.seq).collect();
         seqs.sort_unstable();
         seqs
-    }
-
-    /// The families a member left during this pass.
-    fn left_families(&self) -> Vec<u64> {
-        self.left.iter().map(|l| l.family).collect()
     }
 
     /// Note that `run`, a member of `or` families, ended other than by its
@@ -4282,8 +4277,8 @@ impl SaseEngine {
             pass.reopen(strategy, &mut partition.runs);
             if !pass.left.is_empty() {
                 let left = pass.left_seqs();
-                kept.end_families(pass.left_families());
-                let losers = pass.settle(&mut partition.runs);
+                kept.end_families(&self.nfa, &pass.left);
+                let losers = pass.settle(&self.nfa, &mut partition.runs);
                 partition.runs.retain(|r| {
                     if r.invalidated {
                         deadlines.release(r, partition_key);
@@ -4755,8 +4750,8 @@ impl SaseEngine {
             pass.reopen(self.strategy, &mut self.runs);
             if !pass.left.is_empty() {
                 let left = pass.left_seqs();
-                self.kept.end_families(pass.left_families());
-                let losers = pass.settle(&mut self.runs);
+                self.kept.end_families(&self.nfa, &pass.left);
+                let losers = pass.settle(&self.nfa, &mut self.runs);
                 for run in self.runs.extract_if(.., |r| r.invalidated) {
                     self.listed_deadlines.release(&run);
                 }
@@ -5001,19 +4996,9 @@ impl SaseEngine {
                 !self.nfa.or_groups[g].ends.contains(&next_id)
                     && self.nfa.states[next_id].state_type != StateType::Kleene
             });
-            if let Some(g) = open_alternative {
-                // Its rank, should it join a family below.
-                let rank = self.nfa.or_groups[g]
-                    .entries
-                    .iter()
-                    .position(|&e| e == next_id)
-                    .unwrap_or(usize::MAX);
-                run.or_families.push(OrFamily {
-                    group: g,
-                    family: 0,
-                    forked: Vec::new(),
-                    rank,
-                });
+            if open_alternative.is_some() {
+                // Its places, should it join a family below.
+                join_ors(&self.nfa, &mut run, 0, start, next_id);
             }
             match (open_alternative, &family) {
                 (Some(g), None) => family = Some((g, run)),
@@ -5026,16 +5011,23 @@ impl SaseEngine {
             }
         }
         if let Some((_, mut first)) = family {
+            if !rest.is_empty() {
+                let id = OrFamily::next_id();
+                let mut pass = OrPass::default();
+                rest.insert(0, first);
+                for run in rest.iter_mut() {
+                    for m in &mut run.or_families {
+                        m.family = id;
+                    }
+                    leave_or_families(&self.nfa, run, &mut pass.left);
+                }
+                pass.settle(&self.nfa, rest);
+                rest.retain(|run| !run.invalidated);
+                first = rest.remove(0);
+            }
             if rest.is_empty() {
                 // Alone, it has no family.
                 first.or_families.clear();
-            } else {
-                let id = OrFamily::next_id();
-                for run in std::iter::once(&mut first).chain(rest.iter_mut()) {
-                    if let Some(m) = run.or_families.last_mut() {
-                        m.family = id;
-                    }
-                }
             }
             return Some(first);
         }
@@ -5193,12 +5185,12 @@ impl SaseEngine {
         };
         // The `or` families a run completed here has left: no other member
         // of them gives a match.
-        let mut settled: Vec<u64> = Vec::new();
+        let mut settled: Vec<OrLeft> = Vec::new();
         let mut end = |mut run: Run, keyed: &mut Vec<(u64, MatchResult)>| {
             let given = keyed.len();
             ending.end(&mut run, keyed);
             if keyed.len() > given {
-                settled.extend(run.or_families.iter().map(|member| member.family));
+                settled.extend(run.or_families.iter().map(|m| m.left_by(run.seq)));
             }
         };
         let ends = |r: &Run| {
@@ -5291,7 +5283,7 @@ impl SaseEngine {
             }
         }
         if !settled.is_empty() {
-            self.kept.end_families(settled);
+            self.kept.end_families(&self.nfa, &settled);
         }
         if visited {
             self.check_deadlines();

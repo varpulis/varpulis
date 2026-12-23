@@ -8,11 +8,13 @@ use chrono::{DateTime, TimeDelta, Utc};
 use rustc_hash::FxHashMap;
 use varpulis_core::{time_range, Value};
 
+use super::advance::OrLeft;
 use super::and_op::AndState;
 use super::event_parts::EventParts;
 use super::fingerprint::Fingerprint;
 use super::kleene::KleeneCapture;
 use super::negation::NegationConstraint;
+use super::nfa::Nfa;
 use super::types::{SharedEvent, StackEntry, TimeSemantics};
 use crate::clock::Timestamp;
 use crate::ExprEvaluator;
@@ -98,12 +100,15 @@ pub struct Run {
 ///
 /// The family is the run before the `or` and the copies it forked into
 /// alternatives (see [`crate::nfa::OrGroup`]). The first of them to leave
-/// the `or` ends the others.
+/// the `or` ends the others. A copy in an alternative that starts with an
+/// `or` of its own has a place in each of the two, under one number: the
+/// run before them has one in the outer `or` alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrFamily {
     /// Index of the `or` in [`crate::nfa::Nfa::or_groups`].
     pub group: usize,
-    /// Shared by the members of the family, unique in the process.
+    /// Shared by the members of the family; with the `or`, unique in the
+    /// process.
     pub family: u64,
     /// The alternatives (their first state) this run has forked into and
     /// leaves to the copy that took them. Only the run before the `or` has
@@ -132,6 +137,43 @@ impl OrFamily {
     /// restored run carries.
     pub fn reserve_past(id: u64) {
         NEXT_OR_FAMILY.fetch_max(id.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// The run numbered `seq` leaves the `or` from this place in it.
+    pub(crate) const fn left_by(&self, seq: u64) -> OrLeft {
+        OrLeft {
+            family: self.family,
+            group: self.group,
+            seq,
+            rank: self.rank,
+        }
+    }
+
+    /// Whether a member has left this `or`, by `left`.
+    pub(crate) fn is_left(&self, left: &[OrLeft]) -> bool {
+        (left.iter()).any(|l| (l.family, l.group) == (self.family, self.group))
+    }
+}
+
+impl Run {
+    /// Other members of the run's families left the `or`s of `left`. The run
+    /// ends if it is in one of them. Before an `or` whose alternative starts
+    /// with one, it starts no more alternatives of that one, and ends once
+    /// none is open to it.
+    pub(crate) fn others_left(&mut self, nfa: &Nfa, left: &[OrLeft]) {
+        if self.or_families.iter().any(|m| m.is_left(left)) {
+            self.invalidated = true;
+            return;
+        }
+        for m in (self.or_families.iter_mut()).filter(|m| !m.forked.is_empty()) {
+            for inner in left.iter().filter(|l| l.family == m.family) {
+                let closed = &nfa.or_groups[inner.group].entries;
+                m.forked.retain(|e| !closed.contains(e));
+                m.forked.extend(closed);
+                let all = &nfa.or_groups[m.group].entries;
+                self.invalidated |= m.forked.len() == all.len();
+            }
+        }
     }
 }
 

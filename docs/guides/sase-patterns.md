@@ -829,7 +829,9 @@ stream Delivered = Paid
   the others, so a run gives at most one match through an `or`; with
   `X -> ((B -> C) or (B -> D))`, X, B, D matches through the second. When
   one event completes several alternatives at once, the leftmost in the
-  source wins, and in an `or` inside an `or` too. After a closure (`X -> all B -> ((B where v > 5 -> C) or D)`),
+  source wins. An `or` inside an `or` goes by the same two rules, and the
+  outer one stays open: in `X -> (((B or (B -> C)) -> E) or D)`, a B ends the
+  inner `or`, and an E or a D is next. After a closure (`X -> all B -> ((B where v > 5 -> C) or D)`),
   a B with `v: 7` starts the first alternative on the copy, and is in the
   closure of the run that waits for D.
 - **Under `.strict()`** the event that forks the run is the run's next

@@ -30,7 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Under `.strict()`, an event stamped more than the `within` before those that a
   starting `and` holds is hidden from the run, as an event out of order is.
 - An `or` inside an `or` gives its match when one event completes two of its
-  alternatives: that of the leftmost.
+  alternatives: that of the leftmost. The first of its alternatives to be
+  complete ends its others, where it starts an alternative of the outer `or` too:
+  in `((A or (A -> B)) -> C) or D`, an A ends the inner `or`, and a C is next.
 - Under `.stnm()`, an event that starts an alternative of an `or` opens no run,
   though an absence before the `or` forbids it to the other alternatives.
 - Under processing time, an absence gives its match at the first event after its

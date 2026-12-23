@@ -554,9 +554,15 @@ impl Nfa {
     /// is one of the states its alternatives follow and `next` the first
     /// state of one of them.
     pub fn or_split(&self, split: usize, next: usize) -> Option<usize> {
-        self.or_groups
-            .iter()
-            .position(|g| g.entries.contains(&next) && g.prevs.contains(&split))
+        self.or_splits(split, next).next()
+    }
+
+    /// Every `or` that `next` enters from `split`, outermost first: several
+    /// where an `or` starts an alternative of another
+    /// (`((A or (B -> C)) -> D) or E`).
+    pub(crate) fn or_splits(&self, split: usize, next: usize) -> impl Iterator<Item = usize> + '_ {
+        let enters = move |g: &OrGroup| g.entries.contains(&next) && g.prevs.contains(&split);
+        (0..self.or_groups.len()).filter(move |&g| enters(&self.or_groups[g]))
     }
 
     /// The negated steps in the middle of the pattern that lead to `step`, right
