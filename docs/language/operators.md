@@ -245,10 +245,13 @@ one, a trend at its own first fall, and it still knows the last event it took:
 | Read of `all B as b` | After more than 20 Bs |
 |---|---|
 | `b.x`, `last(b).x`, `b_x`, and `b.x` in the `where` of a step | the last B it took |
+| `match_count`, `match_duration_ms`, `match_rate` | every event of the match, all its Bs among them |
 | `count(b)`, `b.LEN`, `b[i]`, `collect(b.x)`, `sum(b.x)` and the other aggregates | its first 20 Bs |
 
 The matches are those of the list as well: one for each of its events under
-`.each()`, and one for each of its subsets under `.subsets()`.
+`.each()`, which holds the closure up to that event, and one for each of its
+subsets under `.subsets()`. `match_count` is then the number of events the match
+holds.
 
 A count that stops rising is not left unsaid:
 
@@ -270,8 +273,9 @@ stream BruteForce = AuthEvent where status == "failed" as first
     .emit(failed_count: count(fails) + 1, dropped: _kleene_truncated)
 ```
 
-If you need an exact count of an unbounded run, count it in a windowed
-aggregation rather than a Kleene closure.
+For the exact count of a long closure, read `match_count` under `.longest()`: it
+is every event of the match, those of the other steps included. An exact sum or
+average takes a windowed aggregation rather than a closure.
 
 ### The other cap: how many matches one run emits
 

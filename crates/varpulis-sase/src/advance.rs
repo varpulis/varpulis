@@ -495,24 +495,6 @@ pub(crate) fn negation_in_middle(nfa: &Nfa, info: &NegationInfo) -> bool {
     nfa.states[info.continue_state].state_type != StateType::Accept
 }
 
-/// Whether only negated steps follow the negated step `info` to the end of
-/// the pattern: `A -> NOT B`, and `A -> NOT B -> NOT C`, where B cancels the
-/// run until the deadline that completes it, as C does.
-pub(crate) fn negation_ends_pattern(nfa: &Nfa, info: &NegationInfo) -> bool {
-    let next = &nfa.states[info.continue_state];
-    if next.state_type == StateType::Accept {
-        return true;
-    }
-    next.epsilon_transitions.is_empty()
-        && !next.transitions.is_empty()
-        && next.transitions.iter().all(|&t| {
-            nfa.states[t]
-                .negation_info
-                .as_ref()
-                .is_some_and(|info| negation_ends_pattern(nfa, info))
-        })
-}
-
 /// The negated step that follows the closure of `state` when it ends the
 /// pattern (`A -> all B -> NOT C`), alone or with those after it.
 pub(crate) fn absence_after_closure(nfa: &Nfa, state: &State) -> Option<usize> {
@@ -525,10 +507,8 @@ pub(crate) fn absence_after_closure(nfa: &Nfa, state: &State) -> Option<usize> {
         .flat_map(|&exit| &nfa.states[exit].transitions)
         .copied()
         .find(|&next| {
-            nfa.states[next]
-                .negation_info
-                .as_ref()
-                .is_some_and(|info| negation_ends_pattern(nfa, info))
+            let negated = nfa.states[next].negation_info.as_ref();
+            negated.is_some_and(|info| info.ends_pattern)
         })
 }
 
@@ -725,6 +705,7 @@ pub(crate) fn complete_run(
         EmissionMode::Each => RunAdvanceResult::Complete(MatchResult {
             completed_at: None,
             kleene_truncated: run.past_the_lists(),
+            unlisted: run.past_the_lists(),
             enumeration_truncated: false,
             captured: std::mem::take(&mut run.captured),
             stack: std::mem::take(&mut run.stack),
@@ -738,6 +719,7 @@ pub(crate) fn complete_run(
         EmissionMode::Subsets => RunAdvanceResult::Complete(MatchResult {
             completed_at: None,
             kleene_truncated: run.past_the_lists(),
+            unlisted: run.past_the_lists(),
             enumeration_truncated: false,
             captured: std::mem::take(&mut run.captured),
             stack: std::mem::take(&mut run.stack),
@@ -747,6 +729,7 @@ pub(crate) fn complete_run(
         EmissionMode::Longest => RunAdvanceResult::Complete(MatchResult {
             completed_at: None,
             kleene_truncated: run.past_the_lists(),
+            unlisted: run.past_the_lists(),
             enumeration_truncated: false,
             captured: std::mem::take(&mut run.captured),
             stack: std::mem::take(&mut run.stack),
@@ -803,12 +786,17 @@ fn each_closure_event(run: &mut Run, closure_alias: Option<&str>) -> Vec<MatchRe
         return vec![MatchResult {
             completed_at: None,
             kleene_truncated,
+            unlisted: kleene_truncated,
             enumeration_truncated: false,
             captured,
             stack,
             duration,
         }];
     };
+    // Each match has the other closures whole.
+    let closures = run.kleene_capture.iter().flat_map(|kc| kc.by_closure());
+    let others = closures.filter(|(of, ..)| *of != Some(alias.as_str()));
+    let unlisted = others.fold(0u32, |sum, (.., past)| sum.saturating_add(past));
     closure
         .iter()
         .map(|&upto| {
@@ -823,6 +811,7 @@ fn each_closure_event(run: &mut Run, closure_alias: Option<&str>) -> Vec<MatchRe
             MatchResult {
                 completed_at: None,
                 kleene_truncated,
+                unlisted,
                 enumeration_truncated: false,
                 captured: captured_upto,
                 stack: stack_upto,
@@ -911,7 +900,7 @@ fn advance_inner(
     effects: &mut OrEffects,
 ) -> RunAdvanceResult {
     let current_state = &nfa.states[run.current_state];
-    let ctx = Step {
+    let step = || Step {
         nfa,
         event: &event,
         limits,
@@ -941,7 +930,7 @@ fn advance_inner(
     if inside_gap {
         // Copies an `or` forked took the event into an alternative; the run
         // they came from did not take it, and the event falls in its gap.
-        return match leave_absence(&ctx, run, effects) {
+        return match leave_absence(&step(), run, effects) {
             Followed::Moved(result) => result,
             Followed::Forked | Followed::Nothing => RunAdvanceResult::Invalidate,
         };
@@ -976,14 +965,11 @@ fn advance_inner(
     // at one in the middle of the pattern it is open to the steps after it,
     // and the first one it takes ends the absence.
     if current_state.state_type == StateType::Negation {
-        let waits = current_state
-            .negation_info
-            .as_ref()
-            .is_none_or(|info| negation_ends_pattern(nfa, info));
-        if waits {
+        let info = current_state.negation_info.as_ref();
+        if info.is_none_or(|info| info.ends_pattern) {
             return RunAdvanceResult::NoMatch;
         }
-        return match follow_past_negation(&ctx, run, run.current_state, effects) {
+        return match follow_past_negation(&step(), run, run.current_state, effects) {
             Followed::Moved(result) => result,
             Followed::Forked => forked_result(strategy),
             Followed::Nothing => match strategy {
@@ -998,6 +984,7 @@ fn advance_inner(
         return complete_run(run, limits, evaluator, mode, nfa);
     }
 
+    let ctx = step();
     if current_state.state_type == StateType::Kleene && current_state.self_loop {
         return advance_in_closure(&ctx, strategy, run, effects);
     }
@@ -1179,6 +1166,7 @@ fn grown(ctx: &Step<'_>, run: &Run, closure: &State) -> RunAdvanceResult {
     RunAdvanceResult::CompleteAndContinue(MatchResult {
         completed_at: None,
         kleene_truncated: run.past_the_lists(),
+        unlisted: run.past_the_lists(),
         enumeration_truncated: false,
         captured: run.captured.clone(),
         stack: run.stack.clone(),
@@ -1380,11 +1368,8 @@ fn past_negation_reached_by_epsilon(
     neg_id: usize,
     effects: &mut OrEffects,
 ) -> Followed {
-    let waits = ctx.nfa.states[neg_id]
-        .negation_info
-        .as_ref()
-        .is_none_or(|info| negation_ends_pattern(ctx.nfa, info));
-    if waits {
+    let info = ctx.nfa.states[neg_id].negation_info.as_ref();
+    if info.is_none_or(|info| info.ends_pattern) {
         return Followed::Nothing;
     }
     follow_past_negation(ctx, run, neg_id, effects)

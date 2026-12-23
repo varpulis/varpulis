@@ -530,6 +530,21 @@ impl Nfa {
             .any(|s| s.state_type == StateType::Negation)
     }
 
+    /// Whether the state `at` is a negated step that only negated steps follow
+    /// to the end of the pattern ([`NegationInfo::ends_pattern`]).
+    fn ends_on_absences_from(&self, at: usize) -> bool {
+        self.states[at].negation_info.as_ref().is_some_and(|info| {
+            let next = &self.states[info.continue_state];
+            next.state_type == StateType::Accept
+                || next.epsilon_transitions.is_empty()
+                    && !next.transitions.is_empty()
+                    && next
+                        .transitions
+                        .iter()
+                        .all(|&t| self.ends_on_absences_from(t))
+        })
+    }
+
     /// The alias of the last Kleene closure that another step follows
     /// (`B` in `A -> all B as b -> C`), if the pattern has one.
     pub fn followed_closure_alias(&self) -> Option<&str> {
@@ -670,6 +685,14 @@ impl NfaCompiler {
             .collect();
         for (id, flag) in accept_flags {
             self.nfa.states[id].has_epsilon_to_accept = flag;
+        }
+        // Which absences end the pattern, once: a run that waits at one is
+        // offered every event until its deadline.
+        for at in 0..self.nfa.states.len() {
+            let ends_pattern = self.nfa.ends_on_absences_from(at);
+            if let Some(info) = &mut self.nfa.states[at].negation_info {
+                info.ends_pattern = ends_pattern;
+            }
         }
         // Mark Kleene states whose predicate self-references their own alias
         // (the .increasing()/.decreasing() monotonic operator pattern). These
@@ -838,6 +861,7 @@ impl NfaCompiler {
                     forbidden_type: forbidden_type.unwrap_or_default(),
                     predicate,
                     continue_state,
+                    ends_pattern: false,
                 });
 
                 let neg_state_id = self.nfa.add_state(neg_state);

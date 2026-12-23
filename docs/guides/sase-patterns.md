@@ -306,7 +306,7 @@ stream X = Start -> all Reading as b -> End
 
 **Note**: `b.field` (without `.LEN` or indexing) returns the **last** captured event's field. This is a Varpulis-specific ergonomic shortcut. To get a specific element, use `b[i].field`. To get a list, use `collect(b.field)`. `first()` and `last()` take the closure, not one of its fields: `first(b.field)` is refused (E046), write `first(b).field`.
 
-**Past twenty events.** The array holds the first twenty events a closure took ([the Kleene event cap](../language/operators.md#the-kleene-event-cap)), and the closure goes on. `b.LEN`, `count(b)`, `b[i]`, `collect()` and the aggregates read the array. `b.field` and `last(b).field` read the last event the closure took: after 25 Bs, `b.field` is the 25th's, `count(b)` is 20 and `b[b.LEN - 1].field` is the 20th's. The match then carries `_kleene_truncated: 5`.
+**Past twenty events.** The array holds the first twenty events a closure took ([the Kleene event cap](../language/operators.md#the-kleene-event-cap)), and the closure goes on. `b.LEN`, `count(b)`, `b[i]`, `collect()` and the aggregates read the array. `b.field` and `last(b).field` read the last event the closure took: after 25 Bs, `b.field` is the 25th's, `count(b)` is 20 and `b[b.LEN - 1].field` is the 20th's. The match then carries `_kleene_truncated: 5`. `match_count` is the number of events of the match, which has the 25 Bs under `.longest()`, and `match_rate` is that number per second of `match_duration_ms`.
 
 `b.LEN`, `b[0]`, `count(b)`, `first(b)`, `collect(b)` and `sum(b.field)`
 read the whole match, in an operator after the last step and in a stream that

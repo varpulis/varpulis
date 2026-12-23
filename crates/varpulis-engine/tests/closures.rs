@@ -75,6 +75,14 @@ fn given(vpl: &str, lines: &str) -> Vec<String> {
     given
 }
 
+/// As [`given`], in one batch and without a restart.
+fn at_once(vpl: &str, lines: &str) -> Vec<String> {
+    let mut program = compile(vpl);
+    let mut results = program.feed_batch(events(lines)).unwrap();
+    results.extend(program.end_of_input().unwrap());
+    shown(&results)
+}
+
 /// `n` events of the type `ty`, a second apart from `from` on, each with its
 /// second in `v`.
 fn risen(ty: &str, from: usize, n: usize) -> String {
@@ -335,6 +343,79 @@ fn past_its_list_a_closure_knows_its_last_event() {
         risen("Page", 1, 25)
     );
     assert_eq!(given(step, &lines), ["at=25 more=5 n=20 page=25 @31"]);
+}
+
+/// A match counts every event it is made of, those a closure took past its
+/// list among them, and its rate is that number over its duration. A match of
+/// `.each()` has its last closure up to one event of the list, and ends there.
+#[test]
+fn a_match_counts_each_of_its_events() {
+    for n in [19, 20, 21, 146] {
+        for (first, bs, before) in [("", 0, 1), ("all B as b -> ", n, 1 + n)] {
+            // The second at which each match comes, but for those of a closure
+            // that ends the pattern: as it grows, or at the deadline.
+            for (end, of_d, at) in [
+                ("", 0, None),
+                (" -> NOT D", 0, Some(600)),
+                (" -> D as d", 1, Some(400)),
+            ] {
+                let (b, c) = (risen("B", 1, bs), risen("C", 201, n));
+                let d = ["", "@400s D { v: 0 }\n"][of_d];
+                let lines = format!("@0s A {{ v: 0 }}\n{b}{c}{d}@700s A {{ v: 0 }}\n");
+                let matched = |cs: usize, at: usize| {
+                    let events = before + cs + of_d;
+                    let seconds = if of_d == 1 { 400 } else { 200 + cs };
+                    let rate = events as f64 / seconds as f64;
+                    let listed = cs.min(20);
+                    format!("events={events} listed={listed} ms={seconds}000 rate={rate:?} @{at}")
+                };
+                let each = (1..=n.min(20)).map(|cs| matched(cs, at.unwrap_or(200 + cs)));
+                let longest = matched(n, at.unwrap_or(600));
+                for (mode, matches) in [(".each()", each.collect()), (".longest()", vec![longest])]
+                {
+                    for selection in SELECTIONS {
+                        let steps = format!("A as a -> {first}all C as c{end}");
+                        let ops = format!(
+                            "{selection} {mode} .emit(events: match_count, listed: count(c),
+                                ms: match_duration_ms, rate: match_rate)"
+                        );
+                        for vpl in written(&steps, "10m", &ops) {
+                            let given = if n == 21 { given } else { at_once };
+                            assert_eq!(given(&vpl, &lines), matches, "{n} {vpl}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A match of `.subsets()` has a subset of each list, and counts its own
+/// events.
+#[test]
+fn a_subset_counts_its_own_events() {
+    let vpl = |first: &str, of_b: &str| {
+        format!(
+            "pattern P = A as a -> {first}all C as c -> NOT D within 10m
+            stream S = P
+                .subsets()
+                .emit(own: match_count == 1 + count(c){of_b} and match_duration_ms == c.v * 1000)\n"
+        )
+    };
+    let lines = |b, c| {
+        let (bs, cs) = (risen("B", 1, b), risen("C", 201, c));
+        format!("@0s A {{ v: 0 }}\n{bs}{cs}@700s A {{ v: 0 }}\n")
+    };
+    let (one, two) = (vpl("", ""), vpl("all B as b -> ", " + count(b)"));
+    assert_eq!(given(&one, &lines(0, 3)), ["own=true @600"; 7]);
+    assert_eq!(given(&two, &lines(2, 3)), ["own=true @600"; 21]);
+    for n in [19, 20, 21, 146] {
+        for (vpl, lines) in [(&one, lines(0, n)), (&two, lines(n, n))] {
+            let matches = at_once(vpl, &lines);
+            assert_eq!(matches.len(), 10_000, "{n} {vpl}");
+            assert!(matches.iter().all(|m| m == "own=true @600"), "{n} {vpl}");
+        }
+    }
 }
 
 /// A match that waits in a window, a restart in between too, has the last

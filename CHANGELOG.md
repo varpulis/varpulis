@@ -43,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `collect(b.x)`, the aggregates and the matches of `.each()` are those of the
   list. `_kleene_truncated` is how many events the closures of the match took
   past their lists, added up.
+- `match_count` is the number of events of the match, those a closure took past
+  its list among them, and `match_rate` is that number over
+  `match_duration_ms`. A match of `.each()` or of `.subsets()` counts the
+  events it holds, and lasts up to the latest of them.
 - A trend ends at its own first fall, however many points it has, and the
   next one opens there.
 - `.increasing()` and `.decreasing()` find the same trends with an `as` and
@@ -53,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RunCheckpoint` has a field `closures`. In `varpulis-sase`, `KleeneCapture`
   holds a list for each closure: `by_closure()` gives them, `events()` is an
   iterator over all of them, and `with_truncated()` takes the closure's alias.
+  `MatchResult` has a field `unlisted`, how many events of the match are not in
+  its `stack`, and `NegationInfo` a field `ends_pattern`.
 
 ### Changed (breaking): an evaluation pays for its regular expressions
 

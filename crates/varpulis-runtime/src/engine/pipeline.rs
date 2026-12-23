@@ -224,7 +224,10 @@ pub(super) fn sequence_match_event(
     if let Some(ms) = duration_ms {
         fields.insert("match_duration_ms".into(), Value::Int(ms));
     }
-    fields.insert("match_count".into(), Value::Int(stack.len() as i64));
+    // Every event of the match, those that its closures took past their lists
+    // among them.
+    let count = stack.len() as i64 + i64::from(match_result.unlisted);
+    fields.insert("match_count".into(), Value::Int(count));
 
     // A closure took more events than it lists: the match says how many
     // more, and `count(alias)` is then visibly a floor.
@@ -241,7 +244,7 @@ pub(super) fn sequence_match_event(
     }
     // Events per second, none without a duration.
     if let Some(ms) = duration_ms.filter(|ms| *ms > 0) {
-        let rate = stack.len() as f64 / (ms as f64 / 1000.0);
+        let rate = count as f64 / (ms as f64 / 1000.0);
         fields.insert("match_rate".into(), Value::Float(rate));
     }
 

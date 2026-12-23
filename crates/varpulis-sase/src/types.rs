@@ -235,6 +235,11 @@ pub struct MatchResult {
     /// stamps `_kleene_truncated` onto the emitted event, so a count derived
     /// from the closure is visibly a floor rather than the truth.
     pub kleene_truncated: u32,
+    /// How many events of this match are not in `stack`: those that the
+    /// closures it holds whole took past the ones they list. A match of
+    /// `.each()` holds its last closure up to one event of the list, and one of
+    /// `.subsets()` holds a subset of each list.
+    pub unlisted: u32,
     /// Whether the enumeration that produced this match stopped at
     /// [`MAX_ENUMERATION_RESULTS`] with combinations still unexplored.
     ///

@@ -40,7 +40,7 @@ When a run reaches an accept state after a Kleene closure, `enumerate_with_filte
 
 Reaching `MAX_KLEENE_EVENTS` is reported rather than absorbed: the validator warns (W003) on any unbounded closure, the first drop in a run is logged, and the resulting match carries `_kleene_truncated` with the number of events dropped. A bound that silently changes the answer is indistinguishable from a wrong answer.
 
-*Amended (2026-12-23):* the cap bounds the list of events that each closure of a pattern has, which is what the ZDD enumerates, and not the closure. A closure goes on past its list and ends where a shorter one would: at the event that the next step takes, at the deadline of an absence after it, or, for a trend, at its own fall. The run keeps the last event the closure took, which is what `alias.field` reads, and `_kleene_truncated` is how many events the closures of the match took past their lists.
+*Amended (2026-12-23):* the cap bounds the list of events that each closure of a pattern has, which is what the ZDD enumerates, and not the closure. A closure goes on past its list and ends where a shorter one would: at the event that the next step takes, at the deadline of an absence after it, or, for a trend, at its own fall. The run keeps the last event the closure took, which is what `alias.field` reads, and `_kleene_truncated` is how many events the closures of the match took past their lists, which `match_count` counts with the others.
 
 The ZDD representation is the key insight: 100 Kleene events produce ~100 ZDD nodes rather than 2^100 explicit subsets. The subsets are materialized lazily only at enumeration time, and only those passing the filter are emitted.
 

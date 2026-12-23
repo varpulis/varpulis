@@ -90,6 +90,7 @@ pub(crate) fn enumerate_with_filter(
                 .collect(),
             duration: run.started_at.elapsed(),
             kleene_truncated,
+            unlisted: 0,
             enumeration_truncated: false,
         });
         if results.len() >= max_results {

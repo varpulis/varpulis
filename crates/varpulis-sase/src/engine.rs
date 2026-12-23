@@ -1265,6 +1265,7 @@ fn match_of_one_event(run: Run) -> MatchResult {
         stack: run.stack,
         duration: run.started_at.elapsed(),
         kleene_truncated: 0,
+        unlisted: 0,
         enumeration_truncated: false,
     }
 }
@@ -3062,6 +3063,7 @@ impl SaseEngine {
                 stack: run.stack.clone(),
                 duration: run.started_at.elapsed(),
                 kleene_truncated: run.past_the_lists(),
+                unlisted: run.past_the_lists(),
                 enumeration_truncated: false,
             });
         }

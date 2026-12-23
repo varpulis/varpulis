@@ -726,7 +726,7 @@ struct Match<'m> {
     captured: BTreeMap<&'m str, i64>,
     stack: Taken<'m>,
     duration: Duration,
-    truncated: (u32, bool),
+    truncated: (u32, u32, bool),
     completed_at: Option<DateTime<Utc>>,
 }
 
@@ -738,6 +738,7 @@ fn matches(of: &[MatchResult]) -> Vec<Match<'_>> {
                 stack,
                 duration,
                 kleene_truncated,
+                unlisted,
                 enumeration_truncated,
                 completed_at,
             } = m;
@@ -745,7 +746,7 @@ fn matches(of: &[MatchResult]) -> Vec<Match<'_>> {
                 captured: held(captured),
                 stack: taken(stack),
                 duration: *duration,
-                truncated: (*kleene_truncated, *enumeration_truncated),
+                truncated: (*kleene_truncated, *unlisted, *enumeration_truncated),
                 completed_at: *completed_at,
             }
         })
