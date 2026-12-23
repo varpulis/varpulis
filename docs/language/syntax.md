@@ -1454,7 +1454,9 @@ budget:
   (`let ys = xs`), passes or returns costs no byte. A function that changes a
   list or a map (`push(xs, v)`, `set`, `sort`) gives a new one when a name or
   a field holds it: it pays its slots or its entries, and shares what is in
-  them. 64 MiB by default.
+  them. A list or a map given to a top-level variable, or to an aggregate as
+  its argument, takes at most the evaluation's bytes, written out in full. 64
+  MiB by default.
 
 The lists and maps it builds nest at most 64 levels (a list of numbers is
 one level, a list of such lists two); a decoded message nests 32 at most.
@@ -1464,17 +1466,15 @@ for each element and entry.
 Each input event runs under a budget of its own across all the
 evaluations it causes, in every stream, stage and run of a pattern it
 reaches: their steps come off its steps, and the events they emit, held
-until it is done, come off its bytes, each with what was built of the values in
-its fields. So do the copies of events the engine makes and
+until it is done, come off its bytes at their size written out in full, the
+values in their fields included, whatever they share with another event or
+with the program. So do the copies of events the engine makes and
 holds until it is done: an event a stream passes on under its own name,
 the output's copy of an event that something else still holds when it goes
 out (the stream's input, a window, a pattern's run, another `.to()`), the
 copy a `.score()` adds its fields to, the copy of a late event a side output
 takes. So does the text of the topic a `.to()` computes, which goes out with
-its event. What an event shares with another event or with the program takes
-nothing, but the values of an event whose evaluation built a list or a map must
-fit in the bytes its input event has left, written out in full.
-Every event emitted counts once until the input event is done,
+its event. Every event emitted counts once until the input event is done,
 even if a later operator drops it; the events of an evaluation that is cut
 are not emitted and do not count. An input event is an event given to the
 engine, a window or a session that time closes, or the matches a pattern's

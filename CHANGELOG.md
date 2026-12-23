@@ -12,8 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - To keep a value that is already there, a string, a list or a map, counts one
   more holder of it, whatever its size: a field that a match, a join, a window
   or an `.emit()` passes on, an element, a literal, an argument, what a
-  function returns. An event that carries a large value costs them no more,
-  in time and in memory, than one that carries a small one.
+  function returns. A match, a join and a window of events that carry a large
+  value take no more time or memory than those of events that carry a small
+  one.
 - The decoder keeps the short strings it read last, of up to 64 bytes, and
   shares one that comes again: the events that a window or a pattern holds
   have one copy of the same address or of the same status.
@@ -1553,7 +1554,9 @@ evaluations it causes.
   list, a map or a text grows into, the line `.print()` writes and the text
   `.log()` writes, and the scratch space of `unique`, `sort` and the functions
   that read a list's numbers. A value it reads and keeps is shared, and costs
-  no byte. The defaults are 1 000 000 steps and 64 MiB per evaluation
+  no byte. A list or a map that it gives to a top-level variable, or to an
+  aggregate as its argument, takes at most its bytes written out in full.
+  The defaults are 1 000 000 steps and 64 MiB per evaluation
   (`EvalBudget::DEFAULT`). Over the repository's tests, examples and
   documented programs, run on the inputs the tests use, the most one
   evaluation took is 247 911 steps, for a pattern that an event brings, and
@@ -1561,9 +1564,8 @@ evaluations it causes.
 - Each input event runs under a budget of its own across the evaluations it
   causes, in every stream, stage and run of a pattern it reaches: their
   steps come off its steps, and the events they emit, held until it is done,
-  off its bytes, each with what was built of the values in its fields. When a
-  list or a map was, the event is emitted only if its values, written out in
-  full, fit in the bytes the input event has left.
+  off its bytes, each at its size written out in full, the values in its
+  fields included, whatever they share with another event or with the program.
   So do the copies of events the engine makes and holds until it is done: an
   event a stream passes on under its own name, the output's copy of an event
   that something else still holds, the copy an `.enrich()` or a `.score()`
@@ -1581,8 +1583,8 @@ evaluations it causes.
   (`EvalBudget::EVENT_DEFAULT`), and 5 000 steps more for each event that a
   window gives while it is handled. Over the repository's tests, examples and
   documented programs, the most one input event took is 1 004 500 steps and
-  6 240 000 bytes of emitted events, of the copies it held and of what was
-  built of their values.
+  6 800 000 bytes of emitted events and of the copies it held, their values
+  included.
 - An evaluation that goes past its budget, or past what its input event has
   left, is cut, as one whose calls nest too deep is: it has no value, the
   `.where()` and the `.select()` drop their event, a text `.log()` writes is
@@ -1622,8 +1624,8 @@ evaluations it causes.
   taken as `isize::MAX`.
 - An emitted event goes to the output channel, or into what
   `Program::feed` returns, as the evaluation built it: it is copied only
-  when something else holds it, and the copy, which shares its values, comes
-  off its input event's bytes.
+  when something else holds it, and the copy comes off its input event's
+  bytes.
 
 ### Changed (breaking): a restore reads back what the snapshot holds
 

@@ -3,7 +3,7 @@
 **Status:** Accepted
 **Date:** 2026-12-11
 **Amended:** 2026-12-12, a budget per input event; 2026-12-23, what a
-regular expression pays
+regular expression pays, and values that are shared
 **Authors:** Varpulis Team
 
 ## Context
@@ -32,6 +32,11 @@ above emitted, one in each run of a pattern it is offered to. A bound on
 each evaluation does not bound their sum.
 
 ## Decision
+
+An evaluation pays for what it allocates, before it allocates it, and nothing
+for a value that it shares. An input event pays for each event that the engine
+emits or copies while it handles it, at the size of that event written out in
+full, as if it shared nothing.
 
 ### A budget per evaluation
 
@@ -141,27 +146,25 @@ both:
 - **Bytes.** An event emitted while the input event is handled, by an `emit`
   statement, an `.emit()` or a `.select()`, is held until the input event is
   done: in the lists between the stages, in the output, in what
-  `Program::feed` returns. What is allocated for it comes off the input
-  event's bytes: the event and its table of fields, as an emitted event is
-  paid for, and what the evaluation that emits it built of the values in its
-  fields. That is no more than what the evaluation built since the event it
-  emitted before, nor than the values take written out in full: they are
-  walked up to there, a step for each element and entry. A value read of
-  another event, a literal of the program, the name of the event's type and
-  those of its fields are shared, and take nothing; an `emit` statement
-  builds its names. An `emit`
-  statement emits only in a `.process()` call, which collects its event: a
-  program that reaches one from elsewhere is refused when it loads (E019).
-  Each copy of an event that the engine makes while it handles the
-  input event, and holds until the input event is done, comes off its bytes
-  too before it is made: the event and its table, for a copy shares its names
-  and its values. Such are an event a stream passes on
-  under its own name, the output's copy of an event that something else
-  still holds when it goes out (the stream's input, a window, a pattern's
-  run, another `.to()`), the copy a `.score()` adds its fields to, the copy
-  of a late event a side output takes. A list that something else holds, in
-  which an integer becomes the float that the event's type declares, is
-  copied and comes off those bytes too. So does the text of the topic a
+  `Program::feed` returns. It comes off the input event's bytes at its size
+  written out in full: the event, its table of fields and their names, as an
+  emitted event is paid for, and the values in its fields as if it shared none
+  of them. That is what it takes in every output and in every snapshot that
+  has it, where each value is written wherever it stands. A list may hold
+  another twice for a slot each: forty lists, each of which holds the next one
+  twice, are 2^40 elements there. The evaluation that emits the event pays for
+  the values that it builds as it builds them, and holds them all against the
+  input event's bytes once they are built, a step for each element and entry of
+  a list or a map among them. It stops as soon as they take more than the
+  input event has left. An `emit` statement emits only in a `.process()` call,
+  which collects its event: a program that reaches one from elsewhere is
+  refused when it loads (E019). Each copy of an event that the engine makes
+  while it handles the input event, and holds until the input event is done,
+  comes off its bytes too, at the same size, before it is made: an event a
+  stream passes on under its own name, the output's copy of an event that
+  something else still holds when it goes out (the stream's input, a window, a
+  pattern's run, another `.to()`), the copy a `.score()` adds its fields to,
+  the copy of a late event a side output takes. So does the text of the topic a
   `.to()` computes, which goes out with its event. Every event emitted
   counts once until the input event is done, even if a later operator drops
   it; the events of an evaluation that is cut are not emitted and do not
@@ -172,16 +175,9 @@ An evaluation starts with the lesser of its own budget and what the input
 event has left. One that goes past what the input event has left is cut,
 for the input event's budget, and emits nothing. An `.emit()` whose fields
 are literals and field names computes nothing; its event is held all the
-same, and one past the bytes the input event has left is not emitted and
-counts as cut. A copy past the bytes the input event has left is not made:
-the event goes no further, and counts as cut.
-
-A list holds one long string any number of times for a slot each, and the
-string is written as many times where the event goes. So an evaluation that
-built a list or a map emits its event only when the values of the event,
-written out in full, take no more bytes than the input event has left. They
-are walked whole then, a step for each element and entry, and the evaluation
-is cut when they take more. What they share still takes nothing.
+same, with its values, and one past the bytes the input event has left is not
+emitted and counts as cut. A copy past the bytes the input event has left is
+not made: the event goes no further, and counts as cut.
 
 An input event is an event given to the engine (each event of a batch, each
 event a `Program` is fed, each event a timer fires), or a result that time
@@ -216,17 +212,17 @@ window, and counts in `values_left_out`.
 
 The defaults are 128 000 000 steps and 256 MiB per input event
 (`EvalBudget::EVENT_DEFAULT`), more than a hundred times the steps, and
-forty times the bytes, that an input event of the repository's rules
-takes. Measured as for an evaluation,
-over the workspace's tests (leaving out the tests of the limits
-themselves), the examples and the documented programs, on the inputs
-their tests and event files give them:
+nearly forty times the bytes, that an input event of the repository's rules
+takes.
+Measured as for an evaluation, over the workspace's tests (leaving out the
+tests of the limits themselves), the examples and the documented programs, on
+the inputs their tests and event files give them:
 
-| programs | most steps | most bytes of emitted events, of what was built of their values, and of the copies held |
+| programs | most steps | most bytes of emitted events and of the copies held, their values included |
 |---|---:|---:|
-| the workspace's tests | 1 004 500 | 6 240 000 |
-| the examples | 116 | 17 304 |
-| the documented programs | 4 742 | 6 864 |
+| the workspace's tests | 1 004 500 | 6 800 000 |
+| the examples | 116 | 20 955 |
+| the documented programs | 4 742 | 7 582 |
 
 The most steps came from one event read by 100 streams, each of which
 reads a constant list of 10 000 strings with `in`, 10 045 steps each; the
@@ -262,10 +258,10 @@ until the step budget is spent.
 The lists and maps an evaluation builds nest at most 64 levels
 (`MAX_VALUE_DEPTH`; a list of numbers is one level). The check is made where
 a list or a map is built, on what it takes in, never by walking the list it
-extends: a value put in it is walked down to the depth left. The walk pays a step for
-each element and each entry it visits, before it visits them; a number, a
-string or another scalar is not walked. Past 64 levels, the evaluation is
-cut. A decoded message nests 32 levels at most, so a message's values can be
+extends: a value put in it is walked down to the depth left. The walk pays a
+step for each element and each entry it visits, before it visits them; a
+number, a string or another scalar is not walked. Past 64 levels, the
+evaluation is cut. A decoded message nests 32 levels at most, so a message's values can be
 wrapped in the lists and maps of a rule and still be carried.
 
 ### Values that outlive an evaluation
@@ -274,7 +270,12 @@ A top-level variable's initial value is an evaluation under the same
 budget. When it is cut, the program is refused at load with an error that
 names the variable and the reason; `Program::check` gives the same
 verdict. A value a program keeps from one event to the next was built by an
-evaluation, so it is bounded by the budget of the one that built it.
+evaluation, so it is bounded by the budget of the one that built it. What it
+shares is bounded too: a list or a map that an evaluation gives to a top-level
+variable, or to an aggregate as its argument, takes at most the bytes of an
+evaluation, written out in full, and the evaluation takes at least a step for
+each element in it and for each 256 bytes of a string, those it took to
+compute it among them. It is cut otherwise.
 
 An emitted event goes to the engine's output as the evaluation built it:
 it is moved to the output channel, or into what `Program::feed` returns,
@@ -284,8 +285,8 @@ the values are shared.
 
 A string, a list or a map is freed with the last value that holds it. A
 snapshot writes each value whole wherever it is held, and a restore reads
-each as its own: a state in which many events share a large value takes more
-memory after a restore than before.
+each as its own: what a program shares before a snapshot, it holds once for
+each holder after the restore.
 
 ### Ranges are counted through
 
@@ -492,16 +493,17 @@ fields, paid for the same way.
 - The evaluations one input event causes take at most 128 million steps
   in all, by default, and 5 000 for each event of the windows it closes or
   fills, however many streams, stages and runs it reaches, and the events
-  they emit, with what they built of their values and the copies of events
-  the engine holds until the input event is done, take at most 256 MiB.
+  they emit, with the copies of events the engine holds until the input
+  event is done, take at most 256 MiB, their values included, whatever those
+  share.
 - One counter and one log line tell a host that an evaluation was cut and
   why.
 - Reading a name copies nothing, whether its value is kept or not: `len(xs)`
   and `xs[i]` in a loop over `xs`, `let ys = xs` and a call that takes `xs`
   cost a step or two each, whatever the size of `xs`. `filter`, `map` and
   `unique` take time in proportion to their list.
-- An event that carries a large value costs a match, a join or an `.emit()`
-  that passes it on no more than one that carries a small one.
+- A match or a join of an event that carries a large value takes no more than
+  one of an event that carries a small one: it shares the value.
 - The work of one step is bounded by a constant, so the step budget bounds
   the time of an evaluation, regular expressions included.
 
@@ -515,8 +517,8 @@ fields, paid for the same way.
   streams in the order they read the event, the runs of a pattern in the
   order they were opened.
 - The input event's bytes count the events that an `emit` statement, an
-  `.emit()` or a `.select()` emits, with what was built of their values, and
-  the copies of events the engine holds until the input event is done. The events an
+  `.emit()` or a `.select()` emits, with their values, and the copies of
+  events the engine holds until the input event is done. The events an
   aggregate, a join or a sequence match makes are not counted against them.
 - A list or map nested past 64 levels cannot be built in VPL, although the
   parser accepts expressions nested up to 256 levels.
