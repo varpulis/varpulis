@@ -92,6 +92,11 @@ categories = ["science", "development-tools", "data-structures"]
 #       builds it (`Engine::create_checkpoint`); code that builds one by hand
 #       names the new fields.
 #
+#   type_mismatched_generic_lifetimes
+#       `sequence::SequenceContext` takes the lifetime of the events a run
+#       lends to a condition of its step. `varpulis-engine` does not show it to
+#       its hosts.
+#
 # `semver_exceptions_expire_with_their_baseline` in src/engine/error.rs turns
 # red the moment the version moves past 0.11.x, which is when this whole
 # block must be deleted.
@@ -109,6 +114,7 @@ enum_variant_missing = "allow"
 pub_module_level_const_missing = "allow"
 function_missing = "allow"
 inherent_method_missing = "allow"
+type_mismatched_generic_lifetimes = "allow"
 
 [dependencies]
 varpulis-core = { version = "0.11.0", path = "../varpulis-core" }
