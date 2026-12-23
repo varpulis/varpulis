@@ -326,8 +326,7 @@ impl Inputs {
     }
 
     /// Handle the events of input `id` under its meter while the guard
-    /// returned lives; nothing changes for an `id` past the input events,
-    /// such as `CURRENT`.
+    /// returned lives.
     #[inline]
     pub(crate) fn lend(&mut self, id: InputId) -> Option<Lent<'_>> {
         self.meters.get_mut(id).map(Lent::new)

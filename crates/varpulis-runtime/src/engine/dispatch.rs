@@ -48,11 +48,9 @@ enum Placed {
 /// outputs.
 type LateFor = Option<Box<[String]>>;
 
-/// An event waiting for the streams that read its type: how many streams
-/// it has passed through, the streams it came too late for, and the input
-/// event that caused it, an index in its batch's [`Inputs`]
-/// (`Inputs::CURRENT` when the input event's meter is in force already).
-type Queued = (SharedEvent, usize, LateFor, InputId);
+/// What a stream made, waiting for the streams that read its type, and how
+/// many streams it has passed through.
+type Queued = (SharedEvent, usize);
 
 /// An event on its way to the output, with its input event: a copy the
 /// output takes of it comes off that input event's bytes.
@@ -1088,7 +1086,6 @@ impl Engine {
         // What an input event and the closes around it emitted, each with
         // its input event.
         let mut emitted: Vec<Emitted> = Vec::new();
-        let max_chain_depth = self.max_chain_depth();
         let mut gate = self.batch_gate(batch_size);
         // Whether anything can follow an event, worked out once: a type
         // first read in the batch only lets go the waits it held.
@@ -1132,22 +1129,24 @@ impl Engine {
                 self.close_passed(&mut inputs, &mut emitted, gate.as_mut())?;
             }
             // Then the event runs, and what it made due itself closes.
-            let read = if let Lateness::Read(late_for) = lateness {
-                let first = (event, 0, late_for, input);
-                self.run_sync_chain(
-                    first,
+            let read = matches!(lateness, Lateness::Read(_));
+            if let Lateness::Read(late_for) = lateness {
+                let _input = inputs.lend(input);
+                let upto = DateTime::<Utc>::MAX_UTC;
+                self.dispatch_sync_event(
+                    event,
+                    0,
+                    late_for.as_deref(),
+                    upto,
+                    input,
                     &mut pending,
-                    &mut inputs,
                     &mut emitted,
-                    max_chain_depth,
                 )?;
+                self.run_sync_chain(&mut pending, upto, input, &mut emitted)?;
                 if let Some(gate) = &mut gate {
                     gate.opened(at);
                 }
-                true
-            } else {
-                false
-            };
+            }
             if follows {
                 self.after_event(at, read, &mut inputs, &mut emitted, gate.as_mut())?;
             }
@@ -1160,40 +1159,28 @@ impl Engine {
         Ok(())
     }
 
-    /// Run an input event, `first`, then what the streams make of it,
-    /// through the streams that read them, in FIFO order (critical for
-    /// sequence patterns!), each under its input event's meter. `pending`
-    /// holds what the streams make, and is empty when the chain is done.
+    /// Run `pending`, what the streams made of an input event or of a close,
+    /// through the streams that read them, and what these make in turn, in
+    /// FIFO order (critical for sequence patterns!), until none is left. All
+    /// of it comes from one input event, `input`, whose meter is in force.
     fn run_sync_chain(
         &mut self,
-        first: Queued,
         pending: &mut VecDeque<Queued>,
-        inputs: &mut Inputs,
+        upto: DateTime<Utc>,
+        input: InputId,
         emitted: &mut Vec<Emitted>,
-        max_chain_depth: usize,
     ) -> Result<(), super::error::EngineError> {
-        let mut first = Some(first);
-        while let Some((current_event, depth, late_for, input)) =
-            first.take().or_else(|| pending.pop_front())
-        {
+        let max_chain_depth = self.max_chain_depth();
+        while let Some((event, depth)) = pending.pop_front() {
             if depth >= max_chain_depth {
                 warn!(
                     "an event of type {} went round a circle of streams the load could not see; \
                      stopped after {max_chain_depth} streams",
-                    current_event.event_type
+                    event.event_type
                 );
                 continue;
             }
-            let _input = inputs.lend(input);
-            self.dispatch_sync_event(
-                current_event,
-                depth,
-                late_for.as_deref(),
-                DateTime::<Utc>::MAX_UTC,
-                input,
-                pending,
-                emitted,
-            )?;
+            self.dispatch_sync_event(event, depth, None, upto, input, pending, emitted)?;
         }
         Ok(())
     }
@@ -2082,28 +2069,10 @@ impl Engine {
         self.output_events_emitted += result.given.len() as u64;
         emitted_batch.extend(result.given.into_iter().map(|e| (e, input)));
         if routed {
-            let max_chain_depth = self.max_chain_depth();
             let closed = ended.map(WindowEnd::last_instant).or(first);
             let upto = closed.unwrap_or(DateTime::<Utc>::MAX_UTC);
-            let mut downstream: VecDeque<Queued> = result
-                .output_events
-                .into_iter()
-                .map(|e| (e, 1, None, input))
-                .collect();
-            while let Some((event, depth, _, input)) = downstream.pop_front() {
-                if depth >= max_chain_depth {
-                    continue;
-                }
-                self.dispatch_sync_event(
-                    event,
-                    depth,
-                    None,
-                    upto,
-                    input,
-                    &mut downstream,
-                    emitted_batch,
-                )?;
-            }
+            let mut pending = result.output_events.into_iter().map(|e| (e, 1)).collect();
+            self.run_sync_chain(&mut pending, upto, input, emitted_batch)?;
         }
         Ok(())
     }
@@ -2180,9 +2149,10 @@ impl Engine {
 
     /// Route one event to the streams that read its type, except those it
     /// came too late for, run each of them, and queue what they output for
-    /// the streams below, as caused by the same input event, `input`. It
-    /// completes no wait by its time: a pass does ([`pass`]). What a pass
-    /// gives at `upto` finds the clocks it follows there ([`StepTimes`]).
+    /// the streams below. It comes from the input event `input`, whose meter
+    /// is in force. It completes no wait by its time: a pass does ([`pass`]).
+    /// What a pass gives at `upto` finds the clocks it follows there
+    /// ([`StepTimes`]).
     #[allow(clippy::too_many_arguments)]
     fn dispatch_sync_event(
         &mut self,
@@ -2218,48 +2188,55 @@ impl Engine {
                 continue;
             }
             if let Some(stream) = self.streams.get_mut(stream_name) {
-                // Record trace: event routed to stream
-                if self.trace_collector.is_enabled() {
-                    self.trace_collector.record(TraceEntry::StreamMatched {
-                        stream_name: stream_name.clone(),
-                        event_type: current_event.event_type.to_string(),
-                    });
-                }
-
-                // The results take the stream's name wherever a stream or
-                // the output can see them (see `execute_pipeline_sync`).
-                // Those no one sees keep the type they came in with, and are
-                // not queued for the streams below, where they would loop
-                // back to the same streams.
-                let routed = output_routed(&self.router, stream);
-                let result = Self::process_stream_sync(
+                let (result, routed) = Self::read_event(
                     stream,
                     Arc::clone(&current_event),
                     &self.functions,
-                    !routed,
+                    &self.router,
+                    &mut self.trace_collector,
                     times,
                 )?;
-
-                // Record trace: pipeline result
-                if self.trace_collector.is_enabled() {
-                    let trace = &mut self.trace_collector;
-                    Self::record_trace_for_result(trace, stream, &result, None, times);
-                }
-
                 // Collect what goes out for batch sending
                 self.output_events_emitted += result.given.len() as u64;
                 emitted_batch.extend(result.given.into_iter().map(|e| (e, input)));
-
                 // Queue output events for downstream routing, when a
                 // stream reads them.
                 if routed {
                     for output_event in result.output_events {
-                        pending_events.push_back((output_event, depth + 1, None, input));
+                        pending_events.push_back((output_event, depth + 1));
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// One stream reads one event ([`Self::process_stream_sync`]), with what
+    /// the trace says of it. What it gives, and whether streams read its
+    /// results: a result that a stream or the output can see takes the
+    /// stream's name (see `execute_pipeline_sync`). One that no stream reads
+    /// may keep the type it came in with, and goes to no stream below: it
+    /// would loop back to the same streams.
+    fn read_event(
+        stream: &mut StreamDefinition,
+        event: SharedEvent,
+        functions: &FxHashMap<String, UserFunction>,
+        router: &super::router::EventRouter,
+        trace: &mut super::trace::TraceCollector,
+        times: Option<&StepTimes<'_>>,
+    ) -> Result<(StreamProcessResult, bool), super::error::EngineError> {
+        if trace.is_enabled() {
+            trace.record(TraceEntry::StreamMatched {
+                stream_name: stream.name.clone(),
+                event_type: event.event_type.to_string(),
+            });
+        }
+        let routed = output_routed(router, stream);
+        let result = Self::process_stream_sync(stream, event, functions, !routed, times)?;
+        if trace.is_enabled() {
+            Self::record_trace_for_result(trace, stream, &result, None, times);
+        }
+        Ok((result, routed))
     }
 
     /// Take in the time of `event`, of a type whose clock is its own

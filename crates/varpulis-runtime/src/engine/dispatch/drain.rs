@@ -36,11 +36,8 @@ use smallvec::SmallVec;
 
 use super::super::budget::{InputId, Inputs};
 use super::super::output::Outgoing;
-use super::super::trace::TraceEntry;
 use super::super::types::StreamProcessResult;
-use super::{
-    output_routed, step_times, Below, CloseTimes, Emitted, Engine, StepTimes, WindowCloser,
-};
+use super::{step_times, Below, CloseTimes, Emitted, Engine, StepTimes, WindowCloser};
 use crate::event::{Event, SharedEvent};
 use crate::window::WindowEnd;
 
@@ -439,28 +436,22 @@ impl Engine {
     ) -> Result<(), super::super::error::EngineError> {
         let _input = inputs.lend(given.input);
         let (event, source) = drain.read(given);
-        let name = drain.names[drain.now].as_str();
-        let Some(stream) = self.streams.get_mut(name) else {
+        let Some(stream) = self.streams.get_mut(&drain.names[drain.now]) else {
             return Ok(());
         };
-        if self.trace_collector.is_enabled() {
-            self.trace_collector.record(TraceEntry::StreamMatched {
-                stream_name: name.to_string(),
-                event_type: event.event_type.to_string(),
-            });
-        }
-        let routed = output_routed(&self.router, stream);
         // What it reads next is dated no earlier.
         let times = StepTimes {
             from: Some(event.timestamp),
             ..step_times!(self)
         };
-        let functions = &self.functions;
-        let result = Self::process_stream_sync(stream, event, functions, !routed, Some(&times))?;
-        if self.trace_collector.is_enabled() {
-            let trace = &mut self.trace_collector;
-            Self::record_trace_for_result(trace, stream, &result, None, Some(&times));
-        }
+        let (result, routed) = Self::read_event(
+            stream,
+            event,
+            &self.functions,
+            &self.router,
+            &mut self.trace_collector,
+            Some(&times),
+        )?;
         self.give_result(result, routed, &source, drain);
         Ok(())
     }
