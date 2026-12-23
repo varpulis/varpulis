@@ -640,6 +640,11 @@ impl JoinBuffer {
         sources.filter_map(|s| self.next_unmatched(s)).min()
     }
 
+    /// How many events wait to come out alone.
+    pub(crate) fn unmatched_len(&self) -> u64 {
+        self.unmatched.iter().map(|side| side.len() as u64).sum()
+    }
+
     /// The last instant a match of an event of the time `at` can have.
     fn last_instant(&self, at: DateTime<Utc>) -> DateTime<Utc> {
         time_range::add(at, self.window_duration)
@@ -2174,7 +2179,7 @@ mod tests {
     /// against that rule and [`by_the_rule`] over made-up events, out of
     /// order: an inner join of three sources and of four, which gives a
     /// result once each has an event that fits, and a full join of two, which
-    /// gives one for each event.
+    /// gives the same and has the others left at the end, each once.
     #[test]
     fn with_a_lag_of_0_the_join_has_one_clock() {
         for (kind, count, delay) in [
@@ -2192,6 +2197,8 @@ mod tests {
                 .with_join_type(kind);
             let mut latest: Option<i64> = None;
             let mut taken: FxHashMap<(usize, i64), Vec<(i64, i64)>> = FxHashMap::default();
+            // The time and the number of each event in no pair, as they came.
+            let mut alone: Vec<(i64, i64)> = Vec::new();
             let (mut late, mut results, mut looked_back) = (0, 0, 0);
             for (s, event) in made_up(&sources, 1_200, 0x9e37_79b9_7f4a_7c15) {
                 let t = event.timestamp.timestamp_millis();
@@ -2222,21 +2229,32 @@ mod tests {
                     .collect();
                 taken.entry((s, k)).or_default().push((t, x));
                 let want = by_the_rule(&held, t, 1_000);
-                if kind == JoinType::Inner && want.is_none() {
+                let Some((xs, back)) = want else {
                     assert!(got.is_none(), "{what}: no event of each source fits");
+                    if kind != JoinType::Inner {
+                        alone.push((t, x));
+                    }
                     continue;
-                }
+                };
                 results += 1;
+                looked_back += u64::from(back);
+                alone.retain(|(_, x)| !xs.contains(x));
                 let got = got.unwrap_or_else(|| panic!("{what}: a result"));
                 let x_of = |r: usize| got.get(&format!("{}.x", sources[r])).cloned();
                 assert_eq!(x_of(s), Some(Value::Int(x)), "{what}");
-                let given: Option<Vec<Value>> = others.iter().map(|r| x_of(*r)).collect();
-                let want = want.map(|(xs, back)| {
-                    looked_back += u64::from(back);
-                    xs.into_iter().map(Value::Int).collect::<Vec<_>>()
-                });
+                let given: Vec<_> = others.iter().map(|r| x_of(*r)).collect();
+                let want: Vec<_> = xs.into_iter().map(|x| Some(Value::Int(x))).collect();
                 assert_eq!(given, want, "{what}");
             }
+            alone.sort_by_key(|(t, _)| *t);
+            let left = join.take_unmatched(&vec![DateTime::<Utc>::MAX_UTC; count]);
+            let left = left.iter().map(|event| {
+                let mut x = sources.iter().filter_map(|s| event.get(&format!("{s}.x")));
+                let x = x.next().and_then(Value::as_int).unwrap();
+                (event.timestamp.timestamp_millis() - 1_000, x)
+            });
+            assert_eq!(left.collect::<Vec<_>>(), alone, "{kind:?}, {delay} ms");
+            assert_eq!(alone.len() > 100, kind == JoinType::Full, "{}", alone.len());
             // With no delay, the events held are within one window: any of
             // them fit together.
             let looks_back = count > 2 && delay > 0;
@@ -2451,15 +2469,32 @@ mod tests {
             let event = at(source, ms, Value::Int(1), 1);
             Arc::new(event.with_field("LEN", ms))
         });
-        let mut join = new();
-        let alone = join.add_shared("A", Arc::clone(&a)).unwrap();
-        let mut restored = new();
-        restored.restore(&join.checkpoint());
-        let paired = join.add_shared("B", Arc::clone(&b)).unwrap();
-        let after = restored.add_shared("B", Arc::clone(&b)).unwrap();
+        let held = || {
+            let mut join = new();
+            assert!(join.add_shared("A", Arc::clone(&a)).is_none());
+            join
+        };
+        let restored = || {
+            let mut restored = new();
+            restored.restore(&held().checkpoint());
+            restored
+        };
+        let paired = held().add_shared("B", Arc::clone(&b)).unwrap();
+        let after = restored().add_shared("B", Arc::clone(&b)).unwrap();
+        let alone = |mut join: JoinBuffer| {
+            let mut alone = join.take_unmatched(&[DateTime::<Utc>::MAX_UTC; 2]);
+            assert_eq!(alone.len(), 1);
+            alone.remove(0)
+        };
+        let (left, left_after) = (alone(held()), alone(restored()));
 
         let ptr = |event: Option<&SharedEvent>| event.map(Arc::as_ptr);
-        for (result, held) in [(&alone, None), (&paired, Some(&b)), (&after, Some(&b))] {
+        for (result, held) in [
+            (&left, None),
+            (&left_after, None),
+            (&paired, Some(&b)),
+            (&after, Some(&b)),
+        ] {
             assert_eq!(result.parts().len(), 2);
             for name in ["B", "Payment"] {
                 let part = result.part(name).unwrap();
@@ -2474,11 +2509,13 @@ mod tests {
                 assert_eq!(read("k"), Some(key));
             }
         }
-        for result in [&alone, &paired] {
+        for result in [&left, &paired] {
             assert_eq!(ptr(result.part("A").and_then(Part::last)), ptr(Some(&a)));
         }
-        let held = after.part("A").and_then(Part::last).unwrap();
-        assert_eq!((held.timestamp, &held.data), (a.timestamp, &a.data));
+        for result in [&left_after, &after] {
+            let held = result.part("A").and_then(Part::last).unwrap();
+            assert_eq!((held.timestamp, &held.data), (a.timestamp, &a.data));
+        }
     }
 
     /// A field that would read as another source's keeps its own source's
@@ -2510,7 +2547,11 @@ mod tests {
                 .with_field("@timestamp", 7i64);
             let with_object = event.clone().with_field(name, object());
             let with_value = event.with_field(name, 6i64);
-            [with_object, with_value].map(|event| join.add_event("A", event).unwrap())
+            [with_object, with_value].map(|event| {
+                assert!(join.add_event("A", event).is_none());
+                join.take_unmatched(&[DateTime::<Utc>::MAX_UTC; 2])
+                    .remove(0)
+            })
         };
         for (name, bare) in [
             ("A", false),

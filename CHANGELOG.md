@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): an outer join gives an event that nothing matched once, alone, when nothing can match it any more
+
+A `left_join`, a `right_join` and a `full_join` give the pairs that the `join`
+gives, and each event of a side they keep that is in no pair, once, alone
+([Outer Joins](docs/reference/joins.md#outer-joins)). So
+`.where(Payment.order_id is null)` after `left_join(Order, Payment)` gives the
+orders that no payment matched, and nothing for a paid one.
+
+- An event alone is dated at the last instant another could match it, its time
+  plus the `.window()` of the join. It comes out once the clock of the other
+  source has passed that instant, or the newest clock has by more than the join's
+  lag, and at the end of the input
+  ([When an Event Comes Out Alone](docs/reference/joins.md#when-an-event-comes-out-alone)).
+  An alert on it comes the window of the join later than its event.
+- It waits for the join's `.watermark()` and `.allowed_lateness()` too. An event
+  that comes later still, once the other one has been given alone, does not match
+  it.
+- The streams below read it in its place in time: a window below an outer join
+  stays open while such an event can still come dated in it.
+- An outer join closes on the clock, so it reads no session window and no count
+  window whose events go on, through any chain of streams (E017). Give that
+  window an `.aggregate()`.
+- A snapshot keeps the events still to come out alone, and one that holds some is
+  of version 3, which an earlier version of Varpulis refuses. The events that a
+  snapshot of an earlier version holds are matched as any other, and do not come
+  out alone.
+
 ### Changed (breaking): each stream reads what it is given in time order
 
 A stream that reads the results of a window or of an absence, and other events

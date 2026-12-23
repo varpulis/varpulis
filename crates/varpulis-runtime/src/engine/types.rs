@@ -335,8 +335,11 @@ pub struct LossCounters {
     /// another number. Past it the stream reads them all, then each as it
     /// comes, until that type sends again; a result that comes later is read
     /// after events it precedes, and a match, a join or a window can lack it.
+    /// An outer join does not wait either then to give alone an event that such
+    /// a result could match.
     ///
-    /// Counted once per event at each stream that reads it so.
+    /// Counted once per event at each stream that reads it so, and once per
+    /// event that an outer join gives alone so.
     pub events_read_early: u64,
     /// Input events that a limit of an input cut ([`varpulis_core::limits`]):
     /// the fields of an object past the first 1,024, the end of a text past

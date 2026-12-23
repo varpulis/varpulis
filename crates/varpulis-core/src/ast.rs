@@ -719,14 +719,16 @@ pub struct InlineStreamDecl {
 /// Join type for stream correlation
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JoinType {
-    /// Inner join (default) — emit only when all sources match
+    /// Inner join (default): the matches, one event of each source.
     #[default]
     Inner,
-    /// Left join — emit when left source has an event, fill nulls for missing right
+    /// Left join: the matches, and each event of the first source that is in
+    /// none, once, alone.
     Left,
-    /// Right join — emit when right source has an event, fill nulls for missing left
+    /// Right join: the matches, and each event of the second source that is in
+    /// none.
     Right,
-    /// Full outer join — emit for either side, fill nulls for missing sources
+    /// Full join: the matches, and each event of either source that is in none.
     Full,
 }
 

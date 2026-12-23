@@ -1506,7 +1506,8 @@ stream Paid = Pair
         assert_eq!(given(&vpl, events, &["Settled"]), ["Settled@600 k=x v=7"]);
     }
 
-    // The order alone, then with its payment, both dated as the order.
+    // An outer join gives the order in its pair, dated as the order, and not
+    // alone.
     let orders = "
 stream Orders = left_join(Order, Payment)
     .on(Order.k == Payment.k)
@@ -1519,7 +1520,7 @@ stream Seen = Burst as b
     .emit(k: o.k, v: o.v)
 ";
     let vpl = beside_a_burst(orders);
-    assert_eq!(given(&vpl, events, &["Seen"]), ["Seen@600 k=x v=0"]);
+    assert_eq!(given(&vpl, events, &["Seen"]), ["Seen@600 k=x v=7"]);
 }
 
 /// What a window gives late is no other: joined to an order that came before
@@ -1577,6 +1578,9 @@ stream Known = left_join(Both, Name)
 ";
     let events = "
         0 Failed k=a v=1
+        0 Name k=all v=1
+        596 Name k=x v=1
+        597 Name k=y v=1
         597 Order k=x v=1
         598 Payment k=x v=3
         600 Order k=y v=1

@@ -418,6 +418,41 @@ fn each_window_the_end_of_the_input_closes_is_an_input_event_of_its_own() {
     });
 }
 
+/// As the window of each key, so each event that an outer join gives alone,
+/// those of one instant too: the `.where()` of the join takes about 5 400 steps
+/// for each of the four.
+#[test]
+fn each_event_an_outer_join_gives_alone_is_an_input_event_of_its_own() {
+    on_stack(2, || {
+        let source = format!(
+            "event T:\n    k: str\n    n: int\n\n{SPIN}\nstream J = left_join(T, U)\n    .on(T.k == U.k)\n    .window(1m)\n    .where(spin(T.n) > 0)\n    .emit(k: T.k)\n"
+        );
+        for ends in [false, true] {
+            let mut program = compile_with(&source, &per_event(EvalBudget::new(500, 1 << 20)));
+            let at = |time: &str, k: &str| {
+                format!(r#"{{"@timestamp": "2026-12-12T{time}Z", "k": "{k}", "n": 1800}}"#)
+            };
+            for k in ["a", "b", "c", "d"] {
+                assert!(fed(&mut program, "T", &at("10:00:00", k), "k").is_empty());
+            }
+            // The four come out at once, by one `U` or as the input ends.
+            let alone = if ends {
+                let given = program.end_of_input().unwrap();
+                let keys = given.iter().filter_map(|e| e.event.data.get("k"));
+                keys.cloned().collect()
+            } else {
+                fed(&mut program, "U", &at("10:02:00", "e"), "k")
+            };
+            assert_eq!(
+                alone,
+                ["a", "b", "c", "d"].map(Value::str),
+                "at the end: {ends}"
+            );
+            assert_eq!(program.losses().calls_cut, 0);
+        }
+    });
+}
+
 #[test]
 fn each_program_handles_its_input_events_under_its_own_budget() {
     on_stack(2, || {

@@ -1,7 +1,8 @@
 //! The order in which one pass closes what the clocks have passed.
 //!
-//! A pass closes, in every stream that holds a time window or an absence,
-//! what the clocks of the types feeding it have passed: once an input event
+//! A pass closes, in every stream that holds a time window, an absence or an
+//! event that an outer join is to give alone, what the clocks of the types
+//! feeding it have passed: once an input event
 //! has moved the clock of its type and before any stream reads the event,
 //! once more after it when it made something due itself ([`super::gate`]),
 //! when the host says so, and at an idle tick. One pass can close the
@@ -9,7 +10,8 @@
 //! jumps. It takes their closes in one order:
 //!
 //! - the earliest last instant first, an absence at its deadline, the time
-//!   its match carries;
+//!   its match carries, and an event that an outer join gives alone at the
+//!   last instant it could match at, the time it carries then;
 //! - at one instant, upstream first, then as the program declares the
 //!   streams, in close order ([`Engine::window_close_order`]); within a
 //!   stream, its absences before its windows, and its windows by key;
@@ -19,8 +21,9 @@
 //! - a close that what a stream above gave makes due takes its place in the
 //!   order then, never before the close that made it due.
 //!
-//! So the pass gives the results of `.aggregate()`s and the matches of
-//! absences in time order, but for two things that come after their time.
+//! So the pass gives the results of `.aggregate()`s, the matches of absences
+//! and what outer joins give alone in time order, but for two things that come
+//! after their time.
 //! A window that a `.watermark()` keeps behind an absence above it closes
 //! right after the match or the cancellation that lets it. A window
 //! whose events go on gives them at their own times when it closes, and
@@ -47,7 +50,7 @@
 //! their size before the instant that closes them. A count window of more
 //! than one event whose events go on gives them at their own times,
 //! however far back: the load refuses a stream that holds a time window or
-//! an absence below one (E017). A time window whose events go on holds the
+//! an absence below one, and an outer join (E017). A time window whose events go on holds the
 //! streams below it back to the earliest time it can still give in the
 //! pass, its open window's start ([`Engine::held_from`]). The clock that
 //! completes a wait does not move in a pass, so a wait is due from the start

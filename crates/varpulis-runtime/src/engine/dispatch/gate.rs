@@ -18,6 +18,8 @@
 //!   finds a run at the step before the wait. A pattern with an absence in
 //!   the middle has a pass too, which puts aside again the runs at a step
 //!   that the event was offered;
+//! - an event of a side that an outer join keeps, when nothing they have not
+//!   passed can match it any more: it comes out alone at once;
 //! - a window that a wait held back, once the event cancels the wait: the
 //!   clock of a wait stands still until each type that can cancel it has
 //!   been read, and the window's goes on without them. Once they are read,
@@ -39,6 +41,8 @@
 //! - a pattern's match that time completes: its deadline, which the gate
 //!   waits for, so a pass goes before the event whose clock passes it;
 //! - a join's match: the time of the latest of its events;
+//! - what an outer join gives alone: its event's time plus the window, which
+//!   the gate waits for as for a deadline;
 //! - `.select()`, `.emit()`, `.emit as`: the time of the event they take;
 //! - `.score()`: a copy of the event it takes, with the fields it adds;
 //! - a `.trend_aggregate()` result: the time of the event it runs on;
@@ -52,8 +56,8 @@
 //! goes to the output alone. A count window whose events go on without an
 //! `.aggregate()` gives each at its own time, before the event that filled
 //! it: a pass goes before every event then ([`GateShape::every_event`]),
-//! and no stream that closes on the clock reads one, since the load refuses
-//! it (E017). A timer's event is an input event, which its host fires at its
+//! and no stream that closes on the clock, an outer join among them, reads
+//! one, since the load refuses it (E017). A timer's event is an input event, which its host fires at its
 //! deadline; the timers due together come in one batch, in time order.
 //!
 //! # What a pass left out leaves behind

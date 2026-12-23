@@ -270,8 +270,9 @@ stream Result = join(LeftEvent, RightEvent)
 ## Outer Joins
 
 An outer join gives the pairs that the inner join gives, each with the event
-that completes it. It also gives each event of a side it keeps that is in no
-pair: once, alone, when nothing can match it any more.
+that completes it, but for an event that comes when the other one has been
+given alone. It gives each event of a side it keeps that is in no pair once,
+alone, when nothing can match it any more.
 
 With two orders and three payments, in this order:
 
@@ -333,16 +334,20 @@ With `.window(5m)`, an order of 9:00 can match a payment stamped 9:05 at the
 latest. If none has, the order comes out alone, dated 9:05, once no such
 payment can come any more:
 
-- **The clock of the payments is past 9:05.** It is the clock a window goes by
-  ([When windows close](windows-aggregations.md#when-windows-close)): the
-  slowest clock of the event types feeding the other source. Each event of
-  those types moves it, whatever its key, and those that a filter of the
-  source stops too.
+- **The clock of the payments is past 9:05.** It is the slowest clock of the
+  event types feeding the other source, each held back by the `.watermark()`
+  of the streams on the way, as the clock of a window is
+  ([When windows close](windows-aggregations.md#when-windows-close)). Each
+  event of those types moves it, whatever its key, and those that a filter of
+  the source stops too. A type that has not been read yet holds the order, as
+  it holds an absence: with `stream Paid = merge(Card, Transfer)` as the other
+  source and no transfer yet, a card payment of 9:06 does not let the order
+  out.
 - **Or the payments are too far behind**: the newest clock of all the types
-  feeding the join, less the join's lag, is past 9:05. The lag is one window
-  unless `lag:` sets it ([Clocks and Bounds](#clocks-and-bounds)), so when no
-  payment comes at all, the order comes out at the first order stamped after
-  9:10.
+  feeding the join, each held back in the same way, less the join's lag, is
+  past 9:05. The lag is one window unless `lag:` sets it
+  ([Clocks and Bounds](#clocks-and-bounds)), so when no payment comes at all,
+  the order comes out at the first order stamped after 9:10.
 - **The join's delay comes on top**: with `.watermark(out_of_order: 30s)` or
   `.allowed_lateness(30s)`, a clock has to be 30 seconds further, for the
   payments that come late.
@@ -350,15 +355,25 @@ payment can come any more:
   with the wall clock, and the order comes out about a grace late.
 - At the end of the input, each order left comes out, dated as above.
 
+What has come counts, whichever clock lets the order out. The order waits for
+a payment that has come and that the join has yet to read. It also waits while
+a stream above the payments can still give one stamped 9:05 or before from
+what has come: a window that is still open, an absence whose deadline has not
+passed, another outer join. With payments counted by the minute, the count that
+a payment of 9:03:50 opens is dated 9:04:50 and comes with the first payment of
+9:04:50 or later: until then the order waits for it, however far the orders have
+gone. The lag gives up the payments that have not come, and no others.
+
 It comes out in time order among the closes of windows and the ends of
 absences. A stream below the join reads it in its place, as it reads the
 result of a window ([What a stream reads
 first](windows-aggregations.md#what-a-stream-reads-first)): a window below
 takes it in the window that holds 9:05.
 
-An event that has come out alone is let go of. An event of the other source
-that comes later still, further behind than the delay allows, does not match
-it.
+An event that has come out alone is let go of, and an event of the other
+source that comes later still does not match it. The delay is there for those:
+with `.watermark(out_of_order: 30s)`, the order waits for a payment up to 30
+seconds behind the clock of the payments.
 
 ### Orders without a payment
 
@@ -386,12 +401,16 @@ stream UnpaidOrders = Unpaid
 ```
 
 When each order has a key of its own and no payment comes before its order,
-the two give the same orders at the same times. They differ in three ways:
+the two give the same orders at the same times. They differ in four ways:
 
 - a payment stamped up to 5 minutes before its order pays it in the join, and
   does not in the absence;
 - one payment pays one order of its key in the join, the last one taken; it
   ends the wait of each of them in the absence;
+- the join gives up the payments that are further behind the orders than its
+  lag, one window unless `lag:` sets it. The absence waits for the clock of the
+  payments, however far the orders have gone, and says nothing before the first
+  payment;
 - at the end of the input, the join gives every order left. An absence whose
   5 minutes no event has passed gives nothing.
 
@@ -502,7 +521,8 @@ they are stamped at most that far apart, either way. Two keys are one when
 `==` calls them equal, as for a partition: `7` and `7.0` join, `7` and `"7"`
 do not. `null` is a key like another: two events whose key is `null` match.
 An event without its key field joins nothing, gives nothing in an
-outer join either and moves no clock; it counts in `filters_without_value`.
+outer join either and moves no clock of the pairs; it counts in
+`filters_without_value`.
 A join without a window, or with a count, a slide or a session gap, is
 refused when the program loads (E013).
 
@@ -516,17 +536,23 @@ they say how far behind an event can come and still be matched.
 | events further apart in one match | a longer `.window()`: `.window(10m)` | |
 | a source that runs behind another, its own events in order | `lag:`, `.window(5m, lag: 10m)` | the join holds more events |
 | events out of order, with the streams below waiting for their matches | `.watermark(out_of_order: 30s)` | the join holds more events, and the windows below close 30 seconds later |
-| events out of order, with nothing below waiting | `.allowed_lateness(30s)` | the join holds more events, and a match dated in a window that has closed below counts there in `late_events` |
+| events out of order, with nothing below an inner join waiting | `.allowed_lateness(30s)` | the join holds more events, and a match dated in a window that has closed below counts there in `late_events` |
 
-The last two add up: with both above, the join allows a minute of disorder
-and the windows below wait for half of it.
+The last two add up: with both above, the join allows a minute of disorder,
+and the windows below an inner join wait for half of it.
 
 An event that an outer join gives alone waits for all of it
-([When an Event Comes Out Alone](#when-an-event-comes-out-alone)). So the
-windows below an outer join wait for both: with both above, they close a
+([When an Event Comes Out Alone](#when-an-event-comes-out-alone)), and so does
+all that is below an outer join: with both above, a window there closes a
 minute later.
 
 ### Clocks and Bounds
+
+A join goes by two clocks. The pairs go by what the join has taken from its
+sources, as said here. The events that an outer join gives alone go by what
+the program has read of the types feeding them, those that a filter stops and
+those without a key included
+([When an Event Comes Out Alone](#when-an-event-comes-out-alone)).
 
 Each source of a join has a clock: the latest time of an event the join has
 taken from it, none before its first. The newest clock is the latest of

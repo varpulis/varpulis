@@ -3865,12 +3865,12 @@ fn e045_names_the_bound_that_applies() {
     }
 }
 
-/// A stream that closes on the clock, a time window or a pattern that time
-/// completes, reads no session window whose events go on, through any chain
-/// of streams (E017). The message names both streams and asks for an
-/// `.aggregate()` after the session window. A session window with one is
-/// read as any window; a join, a count window and a stream that only emits
-/// read one whose events go on.
+/// A stream that closes on the clock, a time window, a pattern that time
+/// completes or an outer join, reads no session window whose events go on,
+/// through any chain of streams (E017). The message names both streams and
+/// asks for an `.aggregate()` after the session window. A session window with
+/// one is read as any window; an inner join, a count window and a stream that
+/// only emits read one whose events go on.
 #[test]
 fn a_stream_that_closes_on_the_clock_reads_no_session_window_whose_events_go_on() {
     const VISITS: &str = "stream Visits = Click\n    .window(session: 5m)\n";
@@ -3894,6 +3894,14 @@ fn a_stream_that_closes_on_the_clock_reads_no_session_window_whose_events_go_on(
                  stream W = C\n    .window(session: 1m)\n    .aggregate(m: count())\n"
             ),
             "W",
+        ),
+        // An outer join, which gives an event alone once nothing can match it.
+        (
+            format!(
+                "{VISITS}stream J = left_join(Buy, Visits)\n    .on(Buy.u == Visits.u)\n    \
+                 .window(1m)\n    .emit(u: Buy.u)\n"
+            ),
+            "J",
         ),
         // Through a join.
         (
@@ -4316,7 +4324,7 @@ fn a_count_window_of_one_event_is_read_by_every_stream() {
             }
         }
     }
-    assert_eq!(read, 4 * 2 * 11);
+    assert_eq!(read, 4 * 2 * CLOCK_READERS.len());
 }
 
 /// A stream that reads its own events is refused as a circle (E042), and
@@ -4471,8 +4479,9 @@ fn a_count_window_whose_events_go_on_is_read_through_a_process_by_no_stream_on_t
 /// E017 as the second item: windows of time, by key or not, a session by
 /// key, a window held back by a watermark, through a stream that only
 /// emits and a count window, through a join, through a type a stream emits,
-/// both absences, a trend under `.longest()` and a trend operator.
-const CLOCK_READERS: [(&str, &str); 11] = [
+/// both absences, a trend under `.longest()` and a trend operator, and the
+/// three outer joins, the one that keeps the other side too.
+const CLOCK_READERS: [(&str, &str); 14] = [
     ("stream W = Visits\n    .window(1m)\n    .aggregate(n: count())\n", "W"),
     (
         "stream W = Visits\n    .partition_by(u)\n    .window(1m, sliding: 30s)\n    .aggregate(n: count())\n",
@@ -4528,15 +4537,32 @@ const CLOCK_READERS: [(&str, &str); 11] = [
          .within(10m)\n    .emit(u: first.u)\n",
         "R",
     ),
+    // Outer joins, which give an event alone once nothing can match it.
+    (
+        "stream J = left_join(Visits, Buy)\n    .on(Visits.u == Buy.u)\n    .window(1m)\n    \
+         .emit(u: Visits.u)\n",
+        "J",
+    ),
+    (
+        "stream J = right_join(Visits, Buy)\n    .on(Visits.u == Buy.u)\n    .window(1m)\n    \
+         .emit(u: Buy.u)\n",
+        "J",
+    ),
+    (
+        "stream F = Visits\n    .where(u != \"bot\")\n    .emit(u: u)\n\
+         stream J = full_join(Buy, F)\n    .on(Buy.u == F.u)\n    .window(1m)\n    \
+         .emit(u: Buy.u)\n",
+        "J",
+    ),
 ];
 
 /// A count window whose events go on, with no `.aggregate()` after it,
 /// sliding or not, by key or not, is read by no stream that closes on the
-/// clock, a time window or a pattern that time completes, through any chain
-/// of streams (E017), as a session window whose events go on is not. The
-/// message names both streams and the window, and asks for an
-/// `.aggregate()` after it. With one, the window is read as any window; a
-/// join, a pattern that time does not complete, a count window and a
+/// clock, a time window, a pattern that time completes or an outer join,
+/// through any chain of streams (E017), as a session window whose events go
+/// on is not. The message names both streams and the window, and asks for an
+/// `.aggregate()` after it. With one, the window is read as any window; an
+/// inner join, a pattern that time does not complete, a count window and a
 /// stream that only emits read one whose events go on.
 #[test]
 fn a_stream_that_closes_on_the_clock_reads_no_count_window_whose_events_go_on() {
@@ -4588,7 +4614,7 @@ fn a_stream_that_closes_on_the_clock_reads_no_count_window_whose_events_go_on() 
             }
         }
     }
-    assert_eq!(refused, 88);
+    assert_eq!(refused, 4 * 2 * CLOCK_READERS.len());
     let (count, keyed) = (COUNTS[0].0, COUNTS[2].0);
     let accepted = [
         "stream Visits = Click\n    .window(10)\n    .aggregate(n: count())\n    .emit(n: n)\n\
