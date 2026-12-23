@@ -1183,10 +1183,10 @@ fn what_starts_an_absence_holds_the_streams_below_no_sooner_than_its_end() {
     assert_eq!(fed(&mut program, "2400 Login"), ["Escalated@2400 n=1"]);
 }
 
-/// An absence ends a `within` after what opens its run, whatever steps come
-/// between: once open, a run holds the streams below by its deadline.
+/// A run that has come to the absence that ends it holds the streams below by
+/// its deadline, a `within` after what opens it, whatever steps come between.
 #[test]
-fn a_run_that_an_absence_ends_holds_the_streams_below_from_its_first_step_on() {
+fn a_run_that_an_absence_ends_holds_the_streams_below_by_its_deadline() {
     let vpl = "
 stream Burst = Failed
     .window(1m)
@@ -1217,6 +1217,92 @@ stream Escalated = Page as p
         given(vpl, events, &["Page", "Escalated"]),
         ["Page@660- n=1", "Escalated@720 n=1", "Page@780- n=1"]
     );
+}
+
+/// What a later step of a pattern takes can make a match from its own time on:
+/// a stream below waits for it, though the clock of what would cancel the
+/// match has passed the end of the run.
+#[test]
+fn what_a_later_step_takes_holds_the_streams_below_from_its_time_on() {
+    let vpl = "
+stream Seen = Login
+    .window(8s)
+    .emit(k: k, v: v)
+
+pattern Left = Login as a -> Seen as b -> NOT Logout
+    within 5s
+
+stream Alert = Left
+    .emit(k: a.k, v: b.v)
+
+stream Near = join(Alert, Door)
+    .on(Alert.k == Door.k)
+    .window(14s, lag: 0s)
+    .emit(k: Alert.k, v: Door.v)
+";
+    // The login is given on once its window has closed, at the end.
+    let events = "
+        38 Door k=x v=1
+        39 Login k=x v=7
+        45 Logout k=x v=0
+        54 Door k=x v=2";
+    assert_eq!(
+        given(vpl, events, &["Alert", "Near"]),
+        ["Alert@44 k=x v=7", "Near@44 k=x v=1", "Near@54 k=x v=2"]
+    );
+}
+
+/// A run that waits for a step gives nothing by itself, and nothing waits for
+/// it. Once it has come to the absence that ends it, or has an event of its
+/// last closure, it holds the streams below by its deadline.
+#[test]
+fn a_run_that_waits_for_a_step_holds_nothing() {
+    let absence = "Login as a -> Read as b -> NOT Logout within 10m";
+    let closure = "Login as a -> all Read as b -> NOT Logout within 10m";
+    let last = "Login as a -> all Read as b within 10m";
+    for (steps, key, ops) in [
+        (absence, "", ""),
+        (absence, " partition by k", ""),
+        (closure, "", ".longest()"),
+        (closure, " partition by k", ".longest()"),
+        (last, "", ".longest()"),
+        (last, " partition by k", ".subsets()"),
+    ] {
+        let vpl = format!(
+            "
+pattern P = {steps}{key}
+
+stream Alert = P
+    {ops}
+    .emit(v: a.v)
+
+stream Next = merge(Alert, Door)
+    .window(1)
+    .aggregate(v: last(v))
+    .emit(v: v)
+"
+        );
+        let mut program = Program::compile(&vpl).unwrap();
+        let events = "
+            0 Read k=x v=0
+            1 Logout k=x v=0
+            60 Login k=x v=1
+            720 Door k=x v=2";
+        assert_eq!(fed(&mut program, events), ["Next@720 v=2"], "{vpl}");
+        let events = "
+            800 Login k=x v=3
+            810 Read k=x v=0
+            1500 Door k=x v=4";
+        assert!(fed(&mut program, events).is_empty(), "{vpl}");
+        let events = "
+            1510 Logout k=x v=0
+            1520 Read k=x v=0";
+        assert_eq!(
+            fed(&mut program, events),
+            ["Alert@1400 v=3", "Next@1400 v=3", "Next@1500 v=4"],
+            "{vpl}"
+        );
+    }
 }
 
 /// What a window gives finds the clocks no further than its own time, however

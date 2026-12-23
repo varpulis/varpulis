@@ -39,6 +39,12 @@
 //! the streams above whose results can cancel or extend one
 //! ([`Above::holds`]): the others can only start another, which ends later.
 //!
+//! A pattern holds back what is below it by what it can still give, and by
+//! nothing else: by the deadline of each run that time completes, at the
+//! absence that ends the pattern or in a last closure that has taken an
+//! event; and by what it has not read, or what can still come from above, as
+//! much later as it dates what it makes of it ([`lift`]).
+//!
 //! What only an event can turn into a result holds nothing: a run that waits
 //! for a step, a count window, a join. Nor does what nothing bounds, a
 //! session window whose events go on: the streams below take those events as
@@ -270,8 +276,9 @@ struct Given {
     /// The input event it comes from: itself, the close that gave it, or what
     /// gave the item a stream read to give it.
     input: InputId,
-    /// Whether it starts a wait there ([`Reader::starts`]).
-    starts: bool,
+    /// The time that what the stream makes of it has at the soonest, where
+    /// that depends on its type ([`Reader::lift`]).
+    makes: Option<DateTime<Utc>>,
 }
 
 impl Given {
@@ -300,9 +307,8 @@ struct Inbox {
     items: VecDeque<Given>,
     /// The results given since the stream's last turn.
     given: Vec<Given>,
-    /// The times of the items that start a wait ([`Reader::starts`]), but for
-    /// those of `given`, and how many are of each.
-    starts: BTreeMap<DateTime<Utc>, usize>,
+    /// The times of [`Given::makes`] in `items`, and how many are of each.
+    makes: BTreeMap<DateTime<Utc>, usize>,
 }
 
 impl Inbox {
@@ -313,7 +319,7 @@ impl Inbox {
     /// Put `given` in its place among the items: the last, for an input event
     /// that does not lag.
     fn put(&mut self, given: Given) {
-        self.note_start(&given);
+        self.note(&given);
         let last = self.items.back();
         if last.is_none_or(|last| last.order(&given).is_lt()) {
             self.items.push_back(given);
@@ -324,9 +330,9 @@ impl Inbox {
         }
     }
 
-    fn note_start(&mut self, given: &Given) {
-        if given.starts {
-            *self.starts.entry(given.at()).or_default() += 1;
+    fn note(&mut self, given: &Given) {
+        if let Some(makes) = given.makes {
+            *self.makes.entry(makes).or_default() += 1;
         }
     }
 
@@ -335,7 +341,7 @@ impl Inbox {
         let mut given = std::mem::take(&mut self.given);
         if given.len() > 1 + self.items.len() / 8 {
             for given in &given {
-                self.note_start(given);
+                self.note(given);
             }
             self.items.extend(given.drain(..));
             self.items.make_contiguous().sort_by(Given::order);
@@ -350,13 +356,11 @@ impl Inbox {
 
     fn take_next(&mut self) -> Option<Given> {
         let given = self.items.pop_front()?;
-        if given.starts {
-            let of_its_time = self.starts.entry(given.at());
-            if let Entry::Occupied(mut of_its_time) = of_its_time {
-                *of_its_time.get_mut() -= 1;
-                if *of_its_time.get() == 0 {
-                    of_its_time.remove();
-                }
+        let makes = given.makes.map(|makes| self.makes.entry(makes));
+        if let Some(Entry::Occupied(mut of_its_time)) = makes {
+            *of_its_time.get_mut() -= 1;
+            if *of_its_time.get() == 0 {
+                of_its_time.remove();
             }
         }
         Some(given)
@@ -428,8 +432,8 @@ struct Above {
     /// ([`super::PatternClock`]), or the stream has no such wait.
     holds: bool,
     /// How much later than what it gives the stream below dates what it
-    /// makes of it, at the least; `None` when it makes nothing of it
-    /// ([`lift_from`]).
+    /// makes of it, at the least, by the types that gives ([`lift`]); `None`
+    /// when it makes nothing of it.
     lift: Option<Duration>,
 }
 
@@ -445,9 +449,6 @@ struct Seat {
     closer: Option<usize>,
     /// The streams whose results it reads.
     above: Vec<Above>,
-    /// The `within` of its pattern when that ends on an absence
-    /// ([`ends_on_absence`]).
-    within: Option<Duration>,
     /// Whether an item can wait for it: the order can change what it gives,
     /// and a stream above it holds something.
     waits: bool,
@@ -478,8 +479,25 @@ struct Reader {
     seat: usize,
     /// Its place among all the streams that read the type, in route order.
     place: usize,
-    /// Its pattern ends on an absence, and an item of the type opens a run.
-    starts: bool,
+    /// In a pattern that ends on an absence, how much later than an item of
+    /// the type it dates what it makes of it, at the least ([`lift`]), `None`
+    /// when that is nothing. `None` in every other stream: what it has yet to
+    /// read makes nothing sooner than what it waits for.
+    lift: Option<Duration>,
+}
+
+impl Reader {
+    /// `event`, for the stream to read at its `turn`.
+    fn given(&self, event: &SharedEvent, turn: Turn, input: InputId) -> Given {
+        let makes = |lift| time_range::add(event.timestamp, lift);
+        Given {
+            event: Arc::clone(event),
+            turn,
+            reader: self.place,
+            input,
+            makes: self.lift.map(makes),
+        }
+    }
 }
 
 /// Who reads a type, among the streams that take turns.
@@ -591,13 +609,8 @@ impl Turns {
             if came_late_for(late_for, &seat.name) {
                 continue;
             }
-            seat.inbox.put(Given {
-                event: Arc::clone(event),
-                turn: Turn::of_event(at, self.count),
-                reader: reader.place,
-                input,
-                starts: reader.starts,
-            });
+            let turn = Turn::of_event(at, self.count);
+            seat.inbox.put(reader.given(event, turn, input));
         }
     }
 
@@ -645,13 +658,8 @@ impl Turns {
         for reader in &readers.seats {
             let seat = reader.seat;
             debug_assert!(seat > self.now, "a stream reads what comes after it");
-            self.seats[seat].inbox.given.push(Given {
-                event: Arc::clone(event),
-                turn: turn.clone(),
-                reader: reader.place,
-                input: source.input,
-                starts: reader.starts,
-            });
+            let given = reader.given(event, turn.clone(), source.input);
+            self.seats[seat].inbox.given.push(given);
         }
     }
 
@@ -847,13 +855,8 @@ impl Turns {
                 let Some(reader) = readers.find(|reader| reader.seat == at) else {
                     continue;
                 };
-                seat.inbox.put(Given {
-                    event: Arc::clone(event),
-                    turn: Turn::restored(&item.turn, &places),
-                    reader: reader.place,
-                    input: item.budget,
-                    starts: reader.starts,
-                });
+                let turn = Turn::restored(&item.turn, &places);
+                seat.inbox.put(reader.given(event, turn, item.budget));
             }
         }
     }
@@ -963,20 +966,44 @@ fn owed(
     let pattern = stream.sase_engine.as_ref();
     let wait = pattern
         .filter(|_| closer.pattern_clock.is_some())
-        .and_then(crate::sase::SaseEngine::earliest_deadline)
+        .and_then(crate::sase::SaseEngine::earliest_wait)
         .map(|deadline| (deadline, deadline));
     window.into_iter().chain(wait).min()
 }
 
-/// How much later than what it reads `stream` dates what it gives, at the
-/// least: the size of a tumbling window, the gap of a session window, whose
-/// events feed an `.aggregate()`; nothing otherwise ([`pass::opens_after`]).
-fn lift(stream: &StreamDefinition) -> Duration {
+/// Whether an absence ends the pattern of `stream`, whichever way a run takes
+/// through it.
+fn ends_on_absence(stream: &StreamDefinition) -> bool {
+    super::completed_by_time(stream).is_some_and(|sase| sase.nfa().ends_on_absences())
+}
+
+/// How much later than an item of type `ty` that it reads `stream` dates what
+/// it makes of it, at the least; `None` when it makes nothing of it.
+///
+/// A tumbling window that feeds an `.aggregate()` dates it its size later, a
+/// session window its gap ([`pass::opens_after`]). A pattern that ends on an
+/// absence dates its matches at the deadline of their run, a `within` after
+/// what opens it; what a later step takes comes before that deadline, and
+/// what can only cancel a run makes nothing. Any other stream can date it at
+/// its own time.
+fn lift(stream: &StreamDefinition, ty: &str) -> Option<Duration> {
+    if let Some(sase) = stream
+        .sase_engine
+        .as_ref()
+        .filter(|_| ends_on_absence(stream))
+    {
+        let step = sase.step_types().iter().any(|step| **step == *ty);
+        let within = || gate::shortest_within(stream).unwrap_or_else(Duration::zero);
+        return match step {
+            true => Some(Duration::zero()),
+            false => sase.nfa().opens_on(ty).then(within),
+        };
+    }
     if Engine::window_span(stream).is_some() || !window_bounds(stream) {
-        return Duration::zero();
+        return Some(Duration::zero());
     }
     let opens = pass::opens_after(stream, Engine::completes_on_time(stream));
-    (opens - Duration::nanoseconds(1)).max(Duration::zero())
+    Some((opens - Duration::nanoseconds(1)).max(Duration::zero()))
 }
 
 /// Whether what `above` gives can cancel or extend a wait of `stream`, or
@@ -986,28 +1013,6 @@ fn holds_waits_of(above: &StreamDefinition, stream: &StreamDefinition) -> bool {
         let holding = sase.holding_types();
         above.carries.iter().any(|ty| holding.contains(ty))
     })
-}
-
-/// The pattern of `stream` when it ends on an absence, and its `within`. It
-/// dates its matches at their deadline, that much after what opens their run.
-/// So all it can still give comes of the runs it has open, whose deadlines it
-/// knows ([`owed`]), or of what opens another: what it reads besides cancels a
-/// run or lets it go on.
-fn ends_on_absence(stream: &StreamDefinition) -> Option<(&crate::sase::Nfa, Duration)> {
-    let nfa = super::completed_by_time(stream)?.nfa();
-    let within = gate::shortest_within(stream).unwrap_or_else(Duration::zero);
-    nfa.ends_on_absences().then_some((nfa, within))
-}
-
-/// How much later than what `above` gives `stream` dates what it makes of it,
-/// at the least, and `None` when it makes nothing of it: [`lift`], but for a
-/// pattern that ends on an absence ([`ends_on_absence`]).
-fn lift_from(above: &StreamDefinition, stream: &StreamDefinition) -> Option<Duration> {
-    let Some((nfa, within)) = ends_on_absence(stream) else {
-        return Some(lift(stream));
-    };
-    let opens = above.carries.iter().any(|ty| nfa.opens_on(ty));
-    opens.then_some(within)
 }
 
 /// The seats below those of `first`, and these, upstream first: `readers`
@@ -1108,6 +1113,9 @@ impl Engine {
         for name in &named {
             if let Some(stream) = self.streams.get_mut(name) {
                 stream.in_turns = true;
+                if let Some(sase) = &mut stream.sase_engine {
+                    sase.follow_waits();
+                }
             }
         }
         self.forget_what_clocks_wait_for();
@@ -1136,11 +1144,12 @@ impl Engine {
             gives_to.push(Vec::new());
             // What is above it takes turns as it does, and has its seat.
             let above = above.into_iter().map(|above| {
-                let stream_above = &self.streams[order[above]];
+                let gives = &self.streams[order[above]];
+                let lifts = gives.carries.iter().filter_map(|ty| lift(stream, ty));
                 Above {
                     seat: at[above],
-                    holds: holds_waits_of(stream_above, stream),
-                    lift: lift_from(stream_above, stream),
+                    holds: holds_waits_of(gives, stream),
+                    lift: lifts.min(),
                 }
             });
             let above: Vec<Above> = above.collect();
@@ -1152,7 +1161,6 @@ impl Engine {
                 place,
                 closer: closes_on_time(stream).then(|| closers.next()).flatten(),
                 above,
-                within: ends_on_absence(stream).map(|(_, within)| within),
                 waits: reads.held && order_matters(stream),
                 undated: reads.undated,
                 inbox: Inbox::default(),
@@ -1168,12 +1176,11 @@ impl Engine {
             let read = streams.iter().enumerate();
             let read = read.filter_map(|(place, name)| {
                 let seat = *named.get(name.as_str())?;
-                let absence = self.streams.get(name).and_then(ends_on_absence);
-                let starts = absence.is_some_and(|(nfa, _)| nfa.opens_on(ty));
+                let absence = self.streams.get(name).filter(|s| ends_on_absence(s));
                 Some(Reader {
                     seat,
                     place,
-                    starts,
+                    lift: absence.and_then(|stream| lift(stream, ty)),
                 })
             });
             let read: Box<[Reader]> = read.collect();
@@ -1290,6 +1297,9 @@ impl Engine {
     pub(in super::super) fn put_all_in_turns(&mut self) {
         for stream in self.streams.values_mut() {
             stream.in_turns = true;
+            if let Some(sase) = &mut stream.sase_engine {
+                sase.follow_waits();
+            }
         }
         self.forget_what_clocks_wait_for();
         self.turns = Some(Box::new(self.turns_of(true)));
@@ -1634,18 +1644,14 @@ impl Engine {
             let (from, by) = (seat.place + 1, now);
             Some(Owed { at, due, from, by })
         });
-        // What it has yet to read is dated no sooner than its horizon, that of
-        // what the streams above give it; but that can make nothing sooner in
-        // a pattern that ends on an absence.
-        let starts = seat.inbox.starts.keys().next();
-        let unread = starts.zip(seat.within).zip(horizon);
-        let unread = unread.map(|((at, within), horizon)| {
-            let at = time_range::add(time_range::just_before(*at), within);
-            Owed {
-                at,
-                due: at,
-                ..horizon
-            }
+        // A pattern that ends on an absence gives what it makes of what it has
+        // yet to read at the deadline of the run, as it gives the others.
+        let unread = seat.inbox.makes.keys().next().zip(horizon);
+        let unread = unread.map(|(&at, horizon)| Owed {
+            at,
+            due: at,
+            from: seat.place + 1,
+            by: horizon.by,
         });
         let lifted = |owed: Owed, lift: Duration| {
             let at = time_range::add(owed.at, lift);

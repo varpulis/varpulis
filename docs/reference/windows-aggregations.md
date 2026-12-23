@@ -304,10 +304,15 @@ waited since 9:01:04: the alert comes at 9:01:30, dated 9:01:04.
 - An event waits while a window or an absence above its stream, directly or
   through any chain of streams, can still give something dated before it. A
   window that holds an event can from its last instant on, or from its start
-  when its events go on. An absence can from its deadline on, a `within` after
-  what starts it, and so can a closure that ends its pattern under `.longest()`
-  or `.subsets()`, from its own. A join, a count window and a run that waits for
-  a step give something only when an event comes: nothing waits for them.
+  when its events go on. An absence that ends its pattern can from its deadline
+  on, once a run has come to it, and so can a closure that ends its pattern
+  under `.longest()` or `.subsets()`, once it has taken an event. A join, a count
+  window and a run that waits for a step give something only when an event comes:
+  nothing waits for them.
+- A pattern that ends on an absence gives each match at its deadline. What may
+  still start one of its runs holds the streams below it from a `within` later
+  on, what may still come to a later step holds them from its own time on, and
+  what can only cancel a run does not hold them.
 - A sequence, an absence, a join and a window wait, since the order can change
   what they give. A stream that only filters or emits reads each event as it
   comes, and the streams below it wait in their turn. Where nothing can come out

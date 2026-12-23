@@ -76,7 +76,7 @@ pub struct SaseEngine {
     /// holding a run it has made due, instead of every partition on every
     /// event. Exact between two events: a pair is here exactly while a run
     /// of its partition holds its deadline, as a restore builds it
-    /// (`held_partition_deadlines`).
+    /// (`rebuild_deadlines`).
     partition_deadlines: PartitionDeadlines,
     /// The same, of the runs in `runs`, for a pattern without partitions.
     listed_deadlines: ListedDeadlines,
@@ -1874,6 +1874,33 @@ impl SaseEngine {
         [parked, listed, partitioned].into_iter().flatten().min()
     }
 
+    /// The earliest deadline of the runs held that time completes
+    /// ([`Self::completes_on_time`]): a run that waits for a step gives
+    /// nothing by itself. For a host that has asked for it
+    /// ([`Self::follow_waits`]).
+    pub fn earliest_wait(&self) -> Option<DateTime<Utc>> {
+        if self.steps.is_none() {
+            // No run waits for a step.
+            return self.earliest_deadline();
+        }
+        let listed = self.listed_deadlines.first_wait();
+        let partitioned = self.partition_deadlines.first_wait();
+        listed.into_iter().chain(partitioned).min()
+    }
+
+    /// Know the first of the deadlines that complete a run
+    /// ([`Self::earliest_wait`]). The host asks for it once the pattern has
+    /// its modes and follows the clocks of its steps
+    /// ([`Self::follow_step_clocks`]), before any event.
+    pub fn follow_waits(&mut self) {
+        if let Some(steps) = &self.steps {
+            let states = 0..self.nfa.states.len();
+            let states: Arc<[bool]> = states.map(|at| !steps.waits_for_a_step(at)).collect();
+            self.partition_deadlines.follow_waits(Arc::clone(&states));
+            self.listed_deadlines.follow_waits(states);
+        }
+    }
+
     /// Manually advance the watermark (useful for testing or external control)
     /// NEG-01: This also confirms any pending negations whose deadline has passed
     /// Advance the watermark, returning any matches that time completed.
@@ -2575,21 +2602,17 @@ impl SaseEngine {
         }
     }
 
-    /// The deadlines the partitioned runs there are now hold, each counted
-    /// once per run.
-    fn held_partition_deadlines(&self) -> PartitionDeadlines {
-        let mut held = PartitionDeadlines::default();
-        for (key, partition) in &self.partitioned_runs {
-            for run in partition.all_runs() {
-                held.hold(run, key);
-            }
-        }
-        held
+    /// Each partitioned run there is, with its partition.
+    fn runs_by_key(&self) -> impl Iterator<Item = (&PartitionKey, &Run)> {
+        let partitions = self.partitioned_runs.iter();
+        partitions.flat_map(|(key, partition)| partition.all_runs().map(move |run| (key, run)))
     }
 
     /// Count the deadlines of the runs there are now, and no others.
     pub(super) fn rebuild_deadlines(&mut self) {
-        self.partition_deadlines = self.held_partition_deadlines();
+        let mut deadlines = std::mem::take(&mut self.partition_deadlines);
+        deadlines.list(self.runs_by_key());
+        self.partition_deadlines = deadlines;
         self.listed_deadlines.list(&self.runs);
     }
 
@@ -2598,10 +2621,7 @@ impl SaseEngine {
     fn check_deadlines(&self) {
         if cfg!(debug_assertions) {
             self.listed_deadlines.check(&self.runs);
-            let partitions = self.partitioned_runs.iter();
-            let runs = partitions
-                .flat_map(|(key, partition)| partition.all_runs().map(move |run| (key, run)));
-            self.partition_deadlines.check(runs);
+            self.partition_deadlines.check(self.runs_by_key());
         }
     }
 
@@ -3252,7 +3272,7 @@ impl SaseEngine {
         };
         let step = &nfa.states[anchor];
         let run = &mut runs[at];
-        let deadline = run.event_time_deadline;
+        let was = run.held();
         run.restart(
             anchor,
             Arc::clone(event),
@@ -3262,8 +3282,8 @@ impl SaseEngine {
         );
         super::advance::enter_negation_if_next(nfa, run);
         match key {
-            Some(key) => self.partition_deadlines.moved(deadline, run, key),
-            None => self.listed_deadlines.moved(deadline, run),
+            Some(key) => self.partition_deadlines.moved(was, run, key),
+            None => self.listed_deadlines.moved(was, run),
         }
         if at + 1 < runs.len() {
             let run = runs.remove(at);
@@ -3992,8 +4012,7 @@ impl SaseEngine {
              -> Visit {
                 // An `and` that takes an event stamped before the run's start
                 // moves the run's window, deadline included, earlier.
-                let deadline_before = run.event_time_deadline;
-                let before = run.current_state;
+                let was = run.held();
                 let advanced = advance_run_shared(
                     nfa,
                     strategy,
@@ -4009,7 +4028,7 @@ impl SaseEngine {
                 if !effects.is_empty() {
                     pass.take(&mut effects);
                 }
-                deadlines.moved(deadline_before, run, partition_key);
+                deadlines.moved(was, run, partition_key);
                 if matches!(advanced, RunAdvanceResult::Invalidate) && !run.or_families.is_empty() {
                     pass.release(nfa, run);
                 }
@@ -4019,7 +4038,7 @@ impl SaseEngine {
                 }
                 if trend {
                     offered.note_trend(
-                        trends, nfa, run, before, &advanced, &event, evaluator, parts,
+                        trends, nfa, run, was.state, &advanced, &event, evaluator, parts,
                     );
                 }
                 let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);
@@ -4306,7 +4325,7 @@ impl SaseEngine {
             None => &mut self.runs,
         };
         if let Some(slot) = runs.iter().position(|r| r.seq == parent && !r.invalidated) {
-            let was = runs[slot].event_time_deadline;
+            let was = runs[slot].held();
             match partition_key {
                 Some(key) => self.partition_deadlines.moved(was, &fork, key),
                 None => self.listed_deadlines.moved(was, &fork),
@@ -4506,8 +4525,7 @@ impl SaseEngine {
             }
 
             let seq = run.seq;
-            let before = run.current_state;
-            let deadline_before = run.event_time_deadline;
+            let was = run.held();
             let advanced = advance_run_shared(
                 &self.nfa,
                 self.strategy,
@@ -4535,7 +4553,7 @@ impl SaseEngine {
                     &self.trends,
                     &self.nfa,
                     run,
-                    before,
+                    was.state,
                     &advanced,
                     &event,
                     self.evaluator.as_deref(),
@@ -4545,7 +4563,7 @@ impl SaseEngine {
             // An `and` that takes an event stamped before the run's start
             // moves the run's window, deadline included, earlier.
             if !matches!(advanced, RunAdvanceResult::NoMatch) {
-                self.listed_deadlines.moved(deadline_before, run);
+                self.listed_deadlines.moved(was, run);
             }
             let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
             completed_seq.resize(completed.len(), seq);
@@ -5648,6 +5666,48 @@ mod tests {
             // It cancels the two that are left.
             assert!(engine.process(&keyed("B", "k", 65)).is_empty());
             assert_eq!(engine.earliest_deadline(), None);
+        }
+    }
+
+    /// The first wait is the first deadline of the runs that time completes:
+    /// those that have come to the absence, and none that waits for a step.
+    #[test]
+    fn the_first_wait_is_that_of_a_run_that_time_completes() {
+        let step = |t: &str| SasePattern::Event {
+            event_type: t.into(),
+            predicate: None,
+            alias: Some(t.to_lowercase()),
+        };
+        let at = |secs: i64| Some(keyed("A", "k", secs).timestamp);
+        for by_key in [false, true] {
+            // `A as a -> B as b -> not C within 1m`.
+            let mut engine = SaseEngine::new(SasePattern::Within(
+                Box::new(SasePattern::Seq(vec![
+                    step("A"),
+                    step("B"),
+                    SasePattern::Not(Box::new(step("C"))),
+                ])),
+                Duration::from_mins(1),
+            ));
+            if by_key {
+                engine = engine.with_partition_by("k".to_string());
+            }
+            engine.follow_step_clocks();
+            engine.follow_waits();
+            assert!(engine.process(&keyed("A", "k", 0)).is_empty());
+            assert_eq!(
+                (engine.earliest_deadline(), engine.earliest_wait()),
+                (at(60), None)
+            );
+            assert!(engine.process(&keyed("B", "k", 10)).is_empty());
+            assert!(engine.process(&keyed("A", "k", 20)).is_empty());
+            assert_eq!(engine.earliest_wait(), at(60));
+            assert_eq!(engine.advance_watermark(at(61).unwrap()).len(), 1);
+            assert_eq!(engine.earliest_wait(), None);
+            assert!(engine.process(&keyed("B", "k", 62)).is_empty());
+            assert_eq!(engine.earliest_wait(), at(80));
+            assert!(engine.process(&keyed("C", "k", 63)).is_empty());
+            assert_eq!(engine.earliest_wait(), None);
         }
     }
 
