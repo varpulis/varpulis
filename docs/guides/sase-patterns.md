@@ -445,12 +445,11 @@ of the steps takes the event. In
 `A as a -> all B where k == 1 -> B where status == "x" and price > a.limit`,
 a run that holds a B waits at both steps, and a B without `status` that
 the closure takes counts once in `filters_without_value` at the step after
-it. The other parts are read for one step at a time, until a step takes
-the event: here for the step after the closure first, so a B whose
-`status` is `"x"` and that has no `price` counts there too, before the
-closure takes it. A step after the first, an absence or a `.not()` that
-has no run to read for reads nothing and counts nothing. The first step
-reads its condition for each event that could open a run.
+it. That step reads its other parts before the closure takes the event, so
+a B whose `status` is `"x"` and that has no `price` counts there too. A
+step after the first, an absence or a `.not()` that has no run to read for
+reads nothing and counts nothing. The first step reads its condition for
+each event that could open a run.
 
 ### Kleene Plus (`all`)
 
