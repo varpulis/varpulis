@@ -500,9 +500,10 @@ fn reads_in(program: &Program) -> impl Fn(&str) -> Option<Read> + '_ {
 ///
 /// They are the names of a join's sources, [`second_names`] included, and the
 /// aliases of a sequence; and those of the matches a join reads. A filter, a
-/// window or a merge passes on the matches it reads. A stream that makes
-/// events of its own, with an `.emit()`, a `.select()`, an `.aggregate()` or
-/// a `.process()`, gives none.
+/// window, a merge or an `.emit()` with no field passes on the matches it
+/// reads. A stream that makes events of its own, with the fields of an
+/// `.emit()` or a `.select()`, an `.aggregate()` or a `.process()`, gives
+/// none.
 #[doc(hidden)]
 pub fn carried_names(program: &Program) -> impl Fn(&str) -> BTreeSet<String> + '_ {
     let passing_on = std::cell::OnceCell::new();
@@ -535,10 +536,7 @@ struct PassedOn<'a> {
 /// The streams of `program` that make no event of their own, by name.
 fn passing_on_their_events(program: &Program) -> BTreeMap<&str, PassedOn<'_>> {
     let source_of = reads_in(program);
-    // An `.emit()` with no field gives an event with none.
-    let makes_events = |op: &StreamOp| {
-        matches!(op, StreamOp::Emit { .. }) || matches!(naming(op), Naming::Gives | Naming::Unknown)
-    };
+    let makes_events = |op: &StreamOp| matches!(naming(op), Naming::Gives | Naming::Unknown);
     let mut streams = BTreeMap::new();
     for stmt in &program.statements {
         let Stmt::StreamDecl {

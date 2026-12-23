@@ -3,9 +3,10 @@
 //! The validator answers on the syntax tree, from what each operator gives
 //! the event after it. Over a family of programs, each a name read after no
 //! operator, one or two, on a source that is an event of the outside, a
-//! stream or a `merge()` of streams, it gives the engine's answer: a program
-//! it accepts gives the name a value in some output, and a program that E055
-//! alone refuses, loaded without the validator, gives it one in none.
+//! stream, a `merge()` of streams or the match of a pattern by key, it gives
+//! the engine's answer: a program it accepts gives the name a value in some
+//! output, and a program that E055 alone refuses, loaded without the
+//! validator, gives it one in none.
 //!
 //! The events of the outside carry every name of the family, so that a name
 //! without a value is one that an operator left out.
@@ -20,9 +21,11 @@ use super::Engine;
 use crate::event::Event;
 use crate::event_file::EventFileParser;
 
-/// The streams the sources read, and the connector of the `.to()`s.
+/// The connector of the `.to()`s.
+const BUS: &str = "connector Bus = nats(url: \"nats://h\")\n";
+
+/// The streams the sources read.
 const STREAMS: &str = "\
-connector Bus = nats(url: \"nats://h\")
 stream Chosen = A
     .select(v: 7, n: 8)
 stream Told = A
@@ -33,12 +36,20 @@ stream Counted = A
     .aggregate(n: count())
 stream Passed = Told
     .where(v > 0)
+stream Whole = A
+    .where(v > 0)
+    .emit()
+stream Picked = A
+    .select(v: 7, n: 8)
+    .emit()
+stream Both = merge(Chosen, Told)
+    .emit()
 ";
 
 /// What a stream reads, and the names its events are read under: that of
 /// their type or of the stream they come from, of each branch of a merge,
 /// and the alias.
-const SOURCES: [(&str, &[&str]); 9] = [
+const SOURCES: [(&str, &[&str]); 12] = [
     ("A", &["A"]),
     ("A as a", &["a", "A"]),
     ("Chosen", &["Chosen"]),
@@ -46,6 +57,9 @@ const SOURCES: [(&str, &[&str]); 9] = [
     ("Told as t", &["t", "Told"]),
     ("Counted", &["Counted"]),
     ("Passed", &["Passed"]),
+    ("Whole", &["Whole"]),
+    ("Picked", &["Picked"]),
+    ("Both", &["Both"]),
     ("merge(Chosen, Told)", &["Chosen", "Told"]),
     ("merge(Chosen, A)", &["Chosen", "A"]),
 ];
@@ -60,8 +74,9 @@ const OPERATORS: [&str; 5] = [
     ".partition_by(k)\n    .window(2)\n    .aggregate(n: count())",
 ];
 
-/// The names, all on each event of the outside, and the time of an event.
-const NAMES: [&str; 6] = ["k", "v", "w", "n", "zz", "timestamp"];
+/// The names, all on each event of the outside, and the time and the type of
+/// an event.
+const NAMES: [&str; 7] = ["k", "v", "w", "n", "zz", "timestamp", "event_type"];
 
 /// How a name is read. `@` is the name, bare or as `alias.name`; the output
 /// that holds `out` tells that it had a value. The topic of a `.to()` is a bare
@@ -83,6 +98,41 @@ const STEP_READS: [&str; 4] = [
     "-> B as b\n    .emit(out: s.@)",
     "-> B where s.@ != \"no\" as b\n    .emit(out: 1)",
     "-> B where coalesce(s.@, \"none\") != \"none\" as b\n    .emit(out: 1)",
+];
+
+/// The match of a pattern by the key `k`: read in its own stream, inline or
+/// named, and by a stream below, past an `.emit()` with no field or not.
+const MATCHES: [&str; 4] = [
+    "stream R = A as a -> A as b\n    .partition_by(k)",
+    "pattern P = A as a -> A as b partition by k\nstream R = P",
+    "stream M = A as a -> A as b\n    .partition_by(k)\nstream R = M",
+    "stream M = A as a -> A as b\n    .partition_by(k)\n    .emit()\nstream R = M",
+];
+
+/// A read of a match once more, by an aggregate over it.
+const AGGREGATED: &str = ".window(1)\n    .aggregate(out: last(@))\n    .emit(out: out)";
+
+/// The names read of a match: its key, fields of its steps under their
+/// aliases or not, how many events one took, its own, and its time and type.
+/// No field of it holds the events of a step.
+const OF_A_MATCH: [&str; 17] = [
+    "k",
+    "v",
+    "zz",
+    "n",
+    "a.k",
+    "b.v",
+    "a_v",
+    "a.event_type",
+    "b.timestamp",
+    "a.LEN",
+    "b.zz",
+    "_count_a",
+    "_first_a.v",
+    "match_count",
+    "stream",
+    "timestamp",
+    "event_type",
 ];
 
 const EVENTS: &str = "\
@@ -114,7 +164,7 @@ fn programs() -> Vec<(String, String)> {
                     for name in std::iter::once(name.to_string()).chain(of_the_event) {
                         out.push((
                             format!(
-                                "{STREAMS}stream R = {source}{chain}\n    {}\n",
+                                "{BUS}{STREAMS}stream R = {source}{chain}\n    {}\n",
                                 read.replace('@', &name)
                             ),
                             name,
@@ -123,16 +173,36 @@ fn programs() -> Vec<(String, String)> {
                 }
             }
         }
-        for step in ["A", "Chosen", "Told", "Counted", "Passed"] {
+        for step in [
+            "A", "Chosen", "Told", "Counted", "Passed", "Whole", "Picked", "Both",
+        ] {
             for read in STEP_READS {
                 let of_the_step = if read.contains("s_@") { "s_" } else { "s." };
                 out.push((
                     format!(
-                        "{STREAMS}stream R = {step} as s\n    {}\n",
+                        "{BUS}{STREAMS}stream R = {step} as s\n    {}\n",
                         read.replace('@', name)
                     ),
                     format!("{of_the_step}{name}"),
                 ));
+            }
+        }
+    }
+    for source in MATCHES {
+        for chain in std::iter::once("").chain(OPERATORS) {
+            let chain = match chain {
+                "" => String::new(),
+                chain => format!("\n    {chain}"),
+            };
+            for name in OF_A_MATCH {
+                // A topic holds no `alias.name`.
+                let reads = READS.iter().chain([&AGGREGATED]);
+                for read in reads.filter(|read| !(read.starts_with(".to(") && name.contains('.'))) {
+                    out.push((
+                        format!("{BUS}{source}{chain}\n    {}\n", read.replace('@', name)),
+                        name.to_string(),
+                    ));
+                }
             }
         }
     }

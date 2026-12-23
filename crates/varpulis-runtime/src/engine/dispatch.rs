@@ -2030,12 +2030,9 @@ impl Engine {
                     RuntimeOp::Sequence(seq_cfg) => Some((idx, seq_cfg)),
                     _ => None,
                 })?;
-        let left_out = &mut stream.values_left_out;
         let matches: Vec<SharedEvent> = completed
             .iter()
-            .map(|m| {
-                pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false, left_out)
-            })
+            .map(|m| pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false))
             .collect();
         debug_assert!(matches.is_sorted_by_key(|e| e.timestamp));
         Some((sequence_idx, matches))
@@ -2204,13 +2201,15 @@ impl Engine {
             let joined = stream
                 .join_buffer
                 .as_mut()
-                .and_then(|buffer| buffer.add_event(source, (*event).clone()));
-            let Some(joined) = joined else {
+                .and_then(|buffer| buffer.add_shared(source, Arc::clone(&event)));
+            let Some(mut joined) = joined else {
                 return Ok(StreamProcessResult::default());
             };
+            // Its type inside the stream too, as any result's.
+            joined.event_type = Arc::clone(&stream.name_arc);
             return pipeline::execute_pipeline_sync(
                 stream,
-                vec![Arc::new(joined)],
+                vec![pipeline::made(joined)],
                 0,
                 pipeline::SkipFlags::for_join(),
                 functions,

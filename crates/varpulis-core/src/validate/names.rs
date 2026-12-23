@@ -26,6 +26,7 @@ use crate::ast::{
     Arg, Expr, KleeneOp, Program, SasePatternExpr, SasePatternItem, SelectItem, Stmt, StreamOp,
     StreamSource,
 };
+use crate::event::every_event_has;
 use crate::span::Span;
 
 /// A step's `where`, a `.not()` clause or an operator after the steps reads
@@ -975,6 +976,9 @@ fn check_partition_key(
             },
             _ => continue,
         };
+        if every_event_has(field) {
+            continue;
+        }
         let mut warned: Vec<&str> = Vec::new();
         for step in steps {
             let event_type = step.event_type.trim_start_matches('!');

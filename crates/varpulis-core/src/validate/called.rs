@@ -126,7 +126,9 @@ pub(super) fn for_events<'p>(
             _ => {}
         }
     }
-    // A function is called for the events of each function that calls it.
+    // A function is called for the events of each function that calls it: of
+    // the first call first, for the place that a message shows.
+    todo.reverse();
     let mut called: BTreeMap<&'p str, Called<'p>> = BTreeMap::new();
     while let Some((function, call)) = todo.pop() {
         if called.entry(function).or_default().add(&call) {
@@ -138,10 +140,7 @@ pub(super) fn for_events<'p>(
     called
         .into_iter()
         .filter(|(_, called)| !called.in_a_step && of_a_join(&called.events))
-        .map(|(function, mut called)| {
-            called.events.sort_by_key(|(_, span)| span.start);
-            (function, called.events)
-        })
+        .map(|(function, called)| (function, called.events))
         .collect()
 }
 

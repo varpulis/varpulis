@@ -28,6 +28,7 @@
 //!
 //! [`TrendGroup`]: crate::nfa::TrendGroup
 
+use std::borrow::Borrow;
 use std::hash::Hasher;
 
 use rustc_hash::FxHasher;
@@ -59,9 +60,10 @@ impl Fingerprint {
 
     /// That of a group whose keys hold `values`: the same for values that
     /// `==` calls equal one by one ([`hash_eq_value`]).
-    pub(crate) fn of<'v>(mut values: impl Iterator<Item = Option<&'v Value>>) -> Self {
+    pub(crate) fn of<V: Borrow<Value>>(mut values: impl Iterator<Item = Option<V>>) -> Self {
         let mut hasher = FxHasher::default();
-        let hashed = values.all(|value| value.is_some_and(|v| hash_eq_value(v, &mut hasher)));
+        let hashed =
+            values.all(|value| value.is_some_and(|v| hash_eq_value(v.borrow(), &mut hasher)));
         if hashed {
             Self(hasher.finish() | Self::HASH)
         } else {
