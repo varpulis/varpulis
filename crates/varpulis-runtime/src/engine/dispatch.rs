@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
+use drain::Drain;
 use gate::CloseGate;
 pub(crate) use gate::GateShape;
 use pass::Settle;
@@ -83,6 +84,15 @@ type Queued = (SharedEvent, usize, LateFor, InputId);
 /// An event on its way to the output, with its input event: a copy the
 /// output takes of it comes off that input event's bytes.
 type Emitted = (Outgoing, InputId);
+
+/// How the streams below take what a close gives ([`Engine::run_closed`]).
+enum Below<'a> {
+    /// At once, before the next close: a pass (`pass`). What the stream and
+    /// they emit goes on this list.
+    AtOnce(&'a mut Vec<Emitted>),
+    /// Each at its turn: the end of the input ([`drain`]).
+    InTurn(&'a mut Drain),
+}
 
 /// The streams below a stream that hold a time window or an absence, by
 /// their place in close order, each with how far before the last instant of
@@ -1837,14 +1847,15 @@ impl Engine {
             return Ok(());
         }
         let order = self.window_close_order();
+        let below = &mut Below::AtOnce(emitted_batch);
         if let [closer] = &order[..] {
-            if let Some((wm, absences_at)) = self.close_times::<false>(closer, at) {
-                self.close_stream(closer, wm, absences_at, inputs, emitted_batch)?;
+            if let Some(times) = self.close_times::<false>(closer, at) {
+                self.close_stream(closer, times, inputs, below)?;
             }
             return Ok(());
         }
         self.read_pass_clocks();
-        self.close_several_into(&order, at, inputs, emitted_batch)
+        self.close_several_into(&order, at, inputs, below)
     }
 
     /// Read the clock of each type feeding the streams of a pass of several
@@ -1862,7 +1873,7 @@ impl Engine {
         order: &[WindowCloser],
         at: CloseAt,
         inputs: &mut Inputs,
-        emitted_batch: &mut Vec<Emitted>,
+        below: &mut Below<'_>,
     ) -> Result<(), super::error::EngineError> {
         // Upstream first, as long as the closes come in time order that way;
         // then in order (see `pass`).
@@ -1885,42 +1896,37 @@ impl Engine {
             let due = match self.settle(closer, (wm, absences_at)) {
                 Settle::Quiet => continue,
                 Settle::Close(collected) => {
-                    self.close_collected(closer, wm, collected, inputs, emitted_batch)?;
+                    self.close_collected(closer, wm, collected, inputs, below)?;
                     continue;
                 }
                 Settle::Due(due) => due,
             };
             if waiting.is_some() {
-                return self.close_in_order(order, at, inputs, emitted_batch);
+                return self.close_in_order(order, at, inputs, below);
             }
             if closer.below.is_empty() {
-                waiting = Some((idx, wm, absences_at));
+                waiting = Some((idx, (wm, absences_at)));
                 continue;
             }
             let limit = absences_at.map_or(wm, |at| at.max(wm));
             let through = self.alone_through(order, idx, due, limit, at, &mut ahead_of);
             if through < due {
-                return self.close_in_order(order, at, inputs, emitted_batch);
+                return self.close_in_order(order, at, inputs, below);
             }
-            self.close_stream(
-                closer,
-                wm.min(through),
-                absences_at.map(|at| at.min(through)),
-                inputs,
-                emitted_batch,
-            )?;
+            let times = (wm.min(through), absences_at.map(|at| at.min(through)));
+            self.close_stream(closer, times, inputs, below)?;
             if through < limit {
                 match self.settle(closer, (wm, absences_at)) {
                     Settle::Quiet => {}
                     Settle::Close(collected) => {
-                        self.close_collected(closer, wm, collected, inputs, emitted_batch)?;
+                        self.close_collected(closer, wm, collected, inputs, below)?;
                     }
-                    Settle::Due(_) => return self.close_in_order(order, at, inputs, emitted_batch),
+                    Settle::Due(_) => return self.close_in_order(order, at, inputs, below),
                 }
             }
         }
-        if let Some((idx, wm, absences_at)) = waiting {
-            self.close_stream(&order[idx], wm, absences_at, inputs, emitted_batch)?;
+        if let Some((idx, times)) = waiting {
+            self.close_stream(&order[idx], times, inputs, below)?;
         }
         Ok(())
     }
@@ -1935,41 +1941,35 @@ impl Engine {
         order: &[WindowCloser],
         at: CloseAt,
         inputs: &mut Inputs,
-        emitted_batch: &mut Vec<Emitted>,
+        below: &mut Below<'_>,
     ) -> Result<(), super::error::EngineError> {
         let mut pass = self.pass_order(order, at);
         while let Some(step) = pass.next_step(order) {
             let closer = &order[step.idx];
-            self.close_stream(
-                closer,
-                step.windows_at,
-                step.absences_at,
-                inputs,
-                emitted_batch,
-            )?;
+            let times = (step.windows_at, step.absences_at);
+            self.close_stream(closer, times, inputs, below)?;
             if !self.after_pass_step(order, &mut pass, step, at) {
                 break;
             }
         }
         for closer in order {
-            if let Some((wm, absences_at)) = self.close_times::<true>(closer, at) {
-                self.close_stream(closer, wm, absences_at, inputs, emitted_batch)?;
+            if let Some(times) = self.close_times::<true>(closer, at) {
+                self.close_stream(closer, times, inputs, below)?;
             }
         }
         Ok(())
     }
 
-    /// Close in the stream of `closer` what is due by `wm` and
-    /// `absences_at` ([`Self::close_times`]): its absences, then its
-    /// windows. Each run through the rest of the stream and the streams
-    /// below, and what each emits is collected into `emitted_batch`.
+    /// Close in the stream of `closer` what is due by `times`
+    /// ([`Self::close_times`]): its absences, then its windows. What each
+    /// gives runs through the rest of the stream, and goes to the streams
+    /// `below`.
     fn close_stream(
         &mut self,
         closer: &WindowCloser,
-        wm: DateTime<Utc>,
-        absences_at: Option<DateTime<Utc>>,
+        (wm, absences_at): CloseTimes,
         inputs: &mut Inputs,
-        emitted_batch: &mut Vec<Emitted>,
+        below: &mut Below<'_>,
     ) -> Result<(), super::error::EngineError> {
         let collected = if closer.absences {
             let Some(stream) = self.streams.get_mut(&closer.stream) else {
@@ -1979,46 +1979,42 @@ impl Engine {
         } else {
             None
         };
-        self.close_collected(closer, wm, collected, inputs, emitted_batch)
+        self.close_collected(closer, wm, collected, inputs, below)
     }
 
     /// The rest of a close of the stream of `closer` ([`Self::close_stream`])
     /// once its pattern has completed what is due, `collected`
-    /// ([`Self::collect_absences`]): the matches, then its windows by `wm`.
+    /// ([`Self::collect_absences`]): the matches, then its windows by `wm`,
+    /// each an input event of `inputs`.
     fn close_collected(
         &mut self,
         closer: &WindowCloser,
         wm: DateTime<Utc>,
         collected: Option<(usize, Vec<SharedEvent>)>,
         inputs: &mut Inputs,
-        emitted_batch: &mut Vec<Emitted>,
+        below: &mut Below<'_>,
     ) -> Result<(), super::error::EngineError> {
-        let stream_name = &closer.stream;
+        let name = &closer.stream;
         if let Some((sequence_idx, matches)) = collected {
             self.pass_closes += 1;
             for matches in by_deadline(matches) {
                 let input = inputs.add();
                 let _input = inputs.lend(input);
-                self.run_closed(
-                    stream_name,
-                    matches,
-                    sequence_idx + 1,
-                    pipeline::SkipFlags::none(),
-                    None,
-                    input,
-                    emitted_batch,
-                )?;
+                self.run_closed(name, matches, sequence_idx + 1, None, input, below)?;
             }
         }
         if !closer.windows {
             return Ok(());
         }
-        // The windows close a few at a time, each an input event, and what
-        // each gives is dated at its last instant.
+        // The windows close a few at a time, and what each gives is dated at
+        // its last instant.
+        let at = match below {
+            Below::AtOnce(_) => CloseAt::Clock,
+            Below::InTurn(_) => CloseAt::EndOfInput,
+        };
         let mut closed = false;
-        while let Some(stream) = self.streams.get_mut(stream_name) {
-            let Some(window_idx) =
-                Self::collect_clock_closes(stream, wm, CloseAt::Clock, &mut self.closes)
+        while let Some(stream) = self.streams.get_mut(name) {
+            let Some(window_idx) = Self::collect_clock_closes(stream, wm, at, &mut self.closes)
             else {
                 break;
             };
@@ -2030,15 +2026,7 @@ impl Engine {
             for (ended, expired) in closes.drain(..) {
                 let input = inputs.add();
                 let _input = inputs.lend(input);
-                self.run_closed(
-                    stream_name,
-                    expired,
-                    window_idx + 1,
-                    pipeline::SkipFlags::for_post_window(),
-                    Some(ended),
-                    input,
-                    emitted_batch,
-                )?;
+                self.run_closed(name, expired, window_idx + 1, Some(ended), input, below)?;
             }
             self.closes = closes;
             if !more {
@@ -2161,30 +2149,32 @@ impl Engine {
         latest.max(sase.held_at_restore()).max(sase.max_timestamp)
     }
 
-    /// Run what a close took from a stream through the rest of its pipeline,
-    /// from `start_idx`: send what it emits, and pass what it outputs to the
-    /// streams below, all under the meter in force of its input event,
+    /// Run `events`, what a close took from the stream `name`, through the
+    /// rest of its pipeline, from `start_idx`, and give what they give to
+    /// the streams `below`, under the meter in force of their input event,
     /// `input`. `ended`: where the time window that closed ends, which gives
-    /// the last instant an `.aggregate()` dates its result at.
-    #[allow(clippy::too_many_arguments)]
+    /// the last instant an `.aggregate()` dates its result at; `None` for
+    /// matches.
     fn run_closed(
         &mut self,
-        stream_name: &str,
+        name: &str,
         events: Vec<SharedEvent>,
         start_idx: usize,
-        skip_flags: pipeline::SkipFlags,
         ended: Option<WindowEnd>,
         input: InputId,
-        emitted_batch: &mut Vec<Emitted>,
+        below: &mut Below<'_>,
     ) -> Result<(), super::error::EngineError> {
-        let max_chain_depth = self.max_chain_depth();
-        let Some(stream) = self.streams.get_mut(stream_name) else {
+        let Some(stream) = self.streams.get_mut(name) else {
             return Ok(());
         };
         let routed = output_routed(&self.router, stream);
         let dated = date_aggregates(stream, start_idx, ended);
-        // Waits complete at their deadline, the time of their matches.
-        let deadline = events.first().map(|event| event.timestamp);
+        // The deadline of the waits, when a pattern gave them.
+        let first = events.first().map(|event| event.timestamp);
+        let skip_flags = match ended {
+            Some(_) => pipeline::SkipFlags::for_post_window(),
+            None => pipeline::SkipFlags::none(),
+        };
         let result = pipeline::execute_pipeline_sync(
             stream,
             events,
@@ -2200,17 +2190,29 @@ impl Engine {
         let result = result?;
         if self.trace_collector.is_enabled() {
             let closed = Some(start_idx - 1);
-            let times = step_times!(self);
+            let times = StepTimes {
+                from: first.filter(|_| matches!(below, Below::InTurn(_))),
+                ..step_times!(self)
+            };
             let trace = &mut self.trace_collector;
             Self::record_trace_for_result(trace, stream, &result, closed, Some(&times));
         }
+        let emitted_batch = match below {
+            Below::AtOnce(emitted_batch) => emitted_batch,
+            Below::InTurn(drain) => {
+                let source = drain.close(ended, input);
+                self.give_result(result, routed, &source, drain);
+                return Ok(());
+            }
+        };
         // What goes out does as when an event runs. A stream with no
         // `.emit()`, no `.process()` and no `.to()` gives the host nothing,
         // whatever closes its window.
         self.output_events_emitted += result.given.len() as u64;
         emitted_batch.extend(result.given.into_iter().map(|e| (e, input)));
         if routed {
-            let closed = ended.map(WindowEnd::last_instant).or(deadline);
+            let max_chain_depth = self.max_chain_depth();
+            let closed = ended.map(WindowEnd::last_instant).or(first);
             let upto = closed.unwrap_or(DateTime::<Utc>::MAX_UTC);
             let mut downstream: VecDeque<Queued> = result
                 .output_events

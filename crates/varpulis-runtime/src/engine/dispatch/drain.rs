@@ -37,12 +37,10 @@ use smallvec::SmallVec;
 
 use super::super::budget::{InputId, Inputs};
 use super::super::output::Outgoing;
-use super::super::pipeline;
 use super::super::trace::TraceEntry;
 use super::super::types::StreamProcessResult;
 use super::{
-    by_deadline, date_aggregates, output_routed, step_times, undate_aggregates, CloseAt,
-    CloseTimes, Emitted, Engine, StepTimes, WindowCloser, CLOSES_AT_ONCE,
+    output_routed, step_times, Below, CloseAt, CloseTimes, Emitted, Engine, StepTimes, WindowCloser,
 };
 use crate::event::{Event, SharedEvent};
 use crate::window::WindowEnd;
@@ -109,7 +107,7 @@ fn in_order(a: (&Event, &Turn), b: (&Event, &Turn)) -> Ordering {
 }
 
 /// What a stream gives results from: a close, or a result it reads.
-struct Source {
+pub(super) struct Source {
     what: What,
     /// Its number in what the end does.
     number: u64,
@@ -170,7 +168,7 @@ impl Drain {
 
     /// The next close of the stream whose turn it is, of the window that
     /// `ended` or of waits, as an input event of its own, `input`.
-    fn close(&mut self, ended: Option<WindowEnd>, input: InputId) -> Source {
+    pub(super) fn close(&mut self, ended: Option<WindowEnd>, input: InputId) -> Source {
         let what = ended.map_or(What::Waits, |ended| What::Window(ended.last_instant()));
         self.source(what, 0, input)
     }
@@ -390,17 +388,8 @@ impl Engine {
         Ok(())
     }
 
-    /// The close times of the stream of `closer` that `due` calls for.
-    fn due_times(&self, closer: &WindowCloser, due: Due) -> Option<CloseTimes> {
-        match due {
-            Due::Before(at) => Some((at, closer.absences.then_some(at))),
-            Due::End => self.close_times::<false>(closer, CloseAt::EndOfInput),
-        }
-    }
-
     /// Close in the stream of `closer`, whose turn it is, what `due` calls
-    /// for: its pattern's matches, then its windows, each an input event of
-    /// `inputs`.
+    /// for.
     fn drain_close(
         &mut self,
         closer: &WindowCloser,
@@ -408,98 +397,18 @@ impl Engine {
         drain: &mut Drain,
         inputs: &mut Inputs,
     ) -> Result<(), super::super::error::EngineError> {
-        let Some((wm, absences_at)) = self.due_times(closer, due) else {
-            return Ok(());
-        };
-        let name = closer.stream.as_str();
-        if closer.absences {
-            let collected = self
-                .streams
-                .get_mut(name)
-                .and_then(|stream| Self::collect_absences(stream, absences_at));
-            if let Some((sequence_idx, matches)) = collected {
-                self.pass_closes += 1;
-                for matches in by_deadline(matches) {
-                    let input = inputs.add();
-                    let _input = inputs.lend(input);
-                    let skip = pipeline::SkipFlags::none();
-                    let run = (matches, sequence_idx + 1, skip, None);
-                    self.drain_closed(name, run, input, drain)?;
-                }
-            }
+        match self.due_times(closer, due) {
+            Some(times) => self.close_stream(closer, times, inputs, &mut Below::InTurn(drain)),
+            None => Ok(()),
         }
-        if !closer.windows {
-            return Ok(());
-        }
-        let mut closed = false;
-        while let Some(stream) = self.streams.get_mut(name) {
-            let at = CloseAt::EndOfInput;
-            let Some(window_idx) = Self::collect_clock_closes(stream, wm, at, &mut self.closes)
-            else {
-                break;
-            };
-            closed = true;
-            let mut closes = std::mem::take(&mut self.closes);
-            let more = closes.len() == CLOSES_AT_ONCE;
-            // `drain` keeps the list's room for the next close.
-            #[allow(clippy::iter_with_drain)]
-            for (ended, expired) in closes.drain(..) {
-                let input = inputs.add();
-                let _input = inputs.lend(input);
-                let skip = pipeline::SkipFlags::for_post_window();
-                let run = (expired, window_idx + 1, skip, Some(ended));
-                self.drain_closed(name, run, input, drain)?;
-            }
-            self.closes = closes;
-            if !more {
-                break;
-            }
-        }
-        self.pass_closes += u64::from(closed);
-        Ok(())
     }
 
-    /// Run what a close took from the stream `name`, whose turn it is,
-    /// through the rest of its pipeline, under the meter of its input event,
-    /// `input`.
-    fn drain_closed(
-        &mut self,
-        name: &str,
-        (events, start_idx, skip_flags, ended): Closed,
-        input: InputId,
-        drain: &mut Drain,
-    ) -> Result<(), super::super::error::EngineError> {
-        let Some(stream) = self.streams.get_mut(name) else {
-            return Ok(());
-        };
-        let routed = output_routed(&self.router, stream);
-        let dated = date_aggregates(stream, start_idx, ended);
-        let at = events.first().map(|event| event.timestamp);
-        let result = pipeline::execute_pipeline_sync(
-            stream,
-            events,
-            start_idx,
-            skip_flags,
-            &self.functions,
-            false,
-            None,
-        );
-        if let Some(from) = dated {
-            undate_aggregates(stream, from);
+    /// The close times of the stream of `closer` that `due` calls for.
+    fn due_times(&self, closer: &WindowCloser, due: Due) -> Option<CloseTimes> {
+        match due {
+            Due::Before(at) => Some((at, closer.absences.then_some(at))),
+            Due::End => self.close_times::<false>(closer, CloseAt::EndOfInput),
         }
-        let result = result?;
-        if self.trace_collector.is_enabled() {
-            let closed = Some(start_idx - 1);
-            let times = StepTimes {
-                from: at,
-                ..step_times!(self)
-            };
-            let trace = &mut self.trace_collector;
-            Self::record_trace_for_result(trace, stream, &result, closed, Some(&times));
-        }
-        let source = drain.close(ended, input);
-        self.give_result(result, routed, &source, drain);
-        Ok(())
     }
 
     /// The stream whose turn it is reads `given`, under the meter of its
@@ -541,7 +450,7 @@ impl Engine {
     /// What a stream gave from `source`: what goes out to the output, and
     /// when a stream reads them (`routed`), its results to the streams that
     /// read them.
-    fn give_result(
+    pub(super) fn give_result(
         &mut self,
         result: StreamProcessResult,
         routed: bool,
@@ -559,13 +468,3 @@ impl Engine {
         }
     }
 }
-
-/// What a close took from a stream, to run through the rest of its
-/// pipeline: the events, the op they start at, what to skip, and where the
-/// time window that closed ends.
-type Closed = (
-    Vec<SharedEvent>,
-    usize,
-    pipeline::SkipFlags,
-    Option<WindowEnd>,
-);
