@@ -19,7 +19,7 @@ use varpulis_core::Value;
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
 use varpulis_runtime::engine::compiler::compile_sase_pattern_expr;
 use varpulis_runtime::engine::evaluator::RuntimeExprEvaluator;
-use varpulis_runtime::persistence::EngineCheckpoint;
+use varpulis_runtime::persistence::{EngineCheckpoint, SaseCheckpoint};
 use varpulis_runtime::sase::{EmissionMode, MatchResult, SaseEngine, SasePattern};
 use varpulis_runtime::{Engine, EvalBudget, Event, LossCounters};
 
@@ -935,13 +935,25 @@ fn numbered_of(out: &[Event]) -> Vec<String> {
         .collect()
 }
 
-/// The runs the program's patterns hold, read from a snapshot.
+/// The runs the program's patterns hold inside their `within`, read from a
+/// snapshot: one whose deadline the latest time read has passed waits only
+/// for events stamped before that time.
 fn runs_held(engine: &Engine) -> usize {
+    let held = |s: &SaseCheckpoint| {
+        s.active_runs
+            .iter()
+            .chain(s.partitioned_runs.values().flatten())
+            .filter(|run| {
+                let deadline = run.event_time_deadline_ms.zip(s.max_timestamp_ms);
+                deadline.is_none_or(|(deadline, latest)| deadline >= latest)
+            })
+            .count()
+    };
     engine
         .create_checkpoint()
         .sase_states
         .values()
-        .map(|s| s.active_runs.len() + s.partitioned_runs.values().map(Vec::len).sum::<usize>())
+        .map(held)
         .sum()
 }
 
@@ -1022,7 +1034,8 @@ fn through_every_entry(src: &str, input: &[Event], in_order: bool) -> (Vec<Strin
 }
 
 /// `src` gives `wanted` over `input` on every way in, and holds at most
-/// `most_runs` runs after any event: through the runtime, one event at a
+/// `most_runs` runs inside their `within` after any event: through the
+/// runtime, one event at a
 /// time and in one batch; restored from a snapshot after any number of
 /// events (every few events of a long input); and, for a program that
 /// declares no function, through each entry of the engine itself, with the
@@ -1655,8 +1668,9 @@ stream R = P
 }
 
 /// A run past its `within` ends at the next event of its group: each S1,
-/// five seconds after the last, ends the run waiting from the last one and
-/// opens the next, so one run is held throughout.
+/// five seconds after the last, finds the run waiting from the last one past
+/// its `within` and opens the next, so one run is held inside its `within`
+/// throughout.
 #[test]
 fn a_run_past_its_within_ends_at_its_group_s_next_event() {
     let src = "pattern P = S1 as s -> all T1.increasing(v) as t within 3s

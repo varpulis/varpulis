@@ -1,0 +1,688 @@
+//! The runs a pattern keeps past their end, in a store of their own.
+//!
+//! The pattern's own clock, the latest time read of any type, passes the end
+//! of a run before the clock of a type that lags does. A run that waits for
+//! such a type is still of use ([`super::steps`]): the pattern *keeps* it. It
+//! leaves the list, the index and the partition it was in for this store, so
+//! an event in time order visits the runs that are not past their end and no
+//! other, however many are kept.
+//!
+//! What opens the store is an event stamped no later than the end of a run in
+//! it, the run cap, a checkpoint, and a count of the events the pattern reads:
+//! once a quarter as many have come as runs were left, those that are over are
+//! sorted out.
+//!
+//! # What a late event finds
+//!
+//! The runs that wait for one plain step ([`super::run_index::plain_step`])
+//! are found where they are: by the partition, the state, and the values the
+//! step's equalities compare with, then by their end. Any other (a closure, a
+//! trend, an `and`, a member of an `or` family, an absence in the middle) can
+//! take part in more than that, so it goes back to the list its pattern
+//! visits, until the clock next ends runs ([`KeptRuns::take_unfiled`]).
+
+use std::collections::BTreeSet;
+use std::hash::{Hash, Hasher};
+
+use chrono::{DateTime, Utc};
+use rustc_hash::FxHasher;
+use varpulis_core::{Event, PartitionKey};
+
+use super::interval_tree::Slot;
+use super::nfa::Nfa;
+use super::run::Run;
+use super::run_index::{Equal, Lookup};
+
+/// The kept runs are not sorted out more often than every this many events.
+const FEW: usize = 8;
+
+/// How many kept runs an event pays the visit of, at most, for what is over
+/// to be sorted out.
+const VISITS: usize = 4;
+
+/// A store with more room than this gives it back when few runs are left.
+const ROOM: usize = 64;
+
+/// The state of the runs found by their partition and their end alone.
+const UNFILED: usize = usize::MAX;
+
+#[derive(Debug)]
+struct Kept {
+    run: Run,
+    key: Option<PartitionKey>,
+    /// Where it is in [`KeptRuns::order`].
+    place: Place,
+    end: DateTime<Utc>,
+    filed: bool,
+}
+
+/// The hash of what finds a run, then its end: one number, which a walk down
+/// a tree of them compares at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Place(u128);
+
+impl Place {
+    /// An instant no count of nanoseconds holds is placed at the nearest one
+    /// that has one.
+    fn new(bucket: u64, at: DateTime<Utc>) -> Self {
+        let nanos = at.timestamp_nanos_opt().unwrap_or_else(|| {
+            if at < DateTime::UNIX_EPOCH {
+                i64::MIN
+            } else {
+                i64::MAX
+            }
+        });
+        // In the order of the instants, before 1970 too.
+        let nanos = nanos.cast_unsigned() ^ (1 << 63);
+        Self(u128::from(bucket) << 64 | u128::from(nanos))
+    }
+
+    const fn bucket(self) -> u64 {
+        (self.0 >> 64) as u64
+    }
+}
+
+/// A kept run a late event may be for ([`KeptRuns::wake`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Late {
+    pub(crate) state: usize,
+    pub(crate) seq: u64,
+    pub(crate) slot: Slot,
+}
+
+/// The kept runs of a pattern, those of all its partitions together.
+#[derive(Debug, Default)]
+pub(crate) struct KeptRuns {
+    /// By state, how a late event finds the runs that wait there for one
+    /// plain step. `None` before the pattern keeps its first run.
+    lookups: Option<Box<[Option<Lookup>]>>,
+    slots: Vec<Option<Kept>>,
+    free: Vec<Slot>,
+    len: usize,
+    /// How many of them are not filed by the values they compare with.
+    unfiled: usize,
+    /// Each run under the hash of what finds it, then by its end.
+    order: BTreeSet<(Place, Slot)>,
+    /// The members of each `or` family.
+    families: BTreeSet<(u64, Slot)>,
+    /// No kept run ends after it.
+    to: Option<DateTime<Utc>>,
+    /// How many more events the pattern reads before those that are over are
+    /// sorted out.
+    due: usize,
+}
+
+impl KeptRuns {
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Whether an event stamped `at` can be for a kept run.
+    #[inline]
+    pub(crate) fn reaches(&self, at: DateTime<Utc>) -> bool {
+        self.to.is_some_and(|to| at <= to)
+    }
+
+    /// Whether the store knows how a late event finds the runs of its
+    /// pattern ([`Self::plan`]).
+    pub(crate) const fn is_planned(&self) -> bool {
+        self.lookups.is_some()
+    }
+
+    /// Read how a late event finds the runs of `nfa`: by their next step when
+    /// `filed`, which a pattern where any event can end a run (`.strict()`,
+    /// `.not()`) does not allow. `expressions` as for the index
+    /// ([`super::run_index::IndexPlan::new`]).
+    pub(crate) fn plan(&mut self, nfa: &Nfa, expressions: bool, filed: bool) {
+        debug_assert!(self.is_empty());
+        let before = super::nfa::aliases_before(nfa);
+        let lookup = |state| filed.then(|| Lookup::of(nfa, state, expressions, &before));
+        let states = 0..nfa.states.len();
+        self.lookups = Some(states.map(|state| lookup(state).flatten()).collect());
+    }
+
+    /// Keep `run`, of the partition `key`, past its end.
+    pub(crate) fn insert(&mut self, run: Run, key: Option<PartitionKey>) {
+        let Some(end) = run.event_time_deadline else {
+            debug_assert!(false, "a run without an end is not past it");
+            return;
+        };
+        if self.is_empty() {
+            self.due = FEW;
+        }
+        let filed = self.filed_bucket(&run, key.as_ref());
+        let bucket = filed.unwrap_or_else(|| start_of_bucket(key.as_ref(), UNFILED).finish());
+        let slot = self.free.pop().unwrap_or_else(|| {
+            self.slots.push(None);
+            Slot::try_from(self.slots.len() - 1).expect("more than u32::MAX kept runs")
+        });
+        let place = Place::new(bucket, end);
+        self.order.insert((place, slot));
+        for member in &run.or_families {
+            self.families.insert((member.family, slot));
+        }
+        self.to = self.to.max(Some(end));
+        self.len += 1;
+        self.unfiled += usize::from(filed.is_none());
+        self.slots[slot as usize] = Some(Kept {
+            run,
+            key,
+            place,
+            end,
+            filed: filed.is_some(),
+        });
+    }
+
+    /// Where a late event of the type `run` waits for finds it, when the step
+    /// alone decides whether the event moves it.
+    fn filed_bucket(&self, run: &Run, key: Option<&PartitionKey>) -> Option<u64> {
+        let lookup = self.lookups.as_ref()?[run.current_state].as_ref()?;
+        let mut hasher = start_of_bucket(key, run.current_state);
+        lookup.hash_run(run, &mut hasher).then(|| hasher.finish())
+    }
+
+    /// The runs under the hash `bucket` that do not end before `at`, the
+    /// first to end first.
+    fn in_bucket(&self, bucket: u64, at: DateTime<Utc>) -> impl Iterator<Item = Slot> + '_ {
+        self.order
+            .range((Place::new(bucket, at), 0)..)
+            .take_while(move |(place, _)| place.bucket() == bucket)
+            .map(|&(_, slot)| slot)
+    }
+
+    fn kept(&self, slot: Slot) -> &Kept {
+        self.slots[slot as usize]
+            .as_ref()
+            .expect("a kept run's slot is empty")
+    }
+
+    /// The run at `slot`, judged where it is: one the event moves or ends
+    /// leaves ([`Self::remove`]).
+    pub(crate) fn run_mut(&mut self, slot: Slot) -> &mut Run {
+        &mut self.slots[slot as usize]
+            .as_mut()
+            .expect("a kept run's slot is empty")
+            .run
+    }
+
+    pub(crate) fn remove(&mut self, slot: Slot) -> Run {
+        let kept = self.slots[slot as usize]
+            .take()
+            .expect("a kept run's slot is empty");
+        let found = self.order.remove(&(kept.place, slot));
+        debug_assert!(found, "a kept run is where it was filed");
+        for member in &kept.run.or_families {
+            self.families.remove(&(member.family, slot));
+        }
+        self.len -= 1;
+        self.unfiled -= usize::from(!kept.filed);
+        if self.len == 0 {
+            self.clear();
+        } else {
+            self.free.push(slot);
+        }
+        kept.run
+    }
+
+    /// No run is kept any more. The room of a few stays.
+    pub(crate) fn clear(&mut self) {
+        self.slots.clear();
+        self.slots.shrink_to(ROOM);
+        self.free.clear();
+        self.free.shrink_to(ROOM);
+        self.order.clear();
+        self.families.clear();
+        self.len = 0;
+        self.unfiled = 0;
+        self.to = None;
+    }
+
+    /// The runs of the partition `key` that wait for one plain step `event`
+    /// can be: those that do not end before it, and that are not `over`. One
+    /// that is over leaves.
+    pub(crate) fn wake(
+        &mut self,
+        event: &Event,
+        key: Option<&PartitionKey>,
+        over: impl Fn(&Run) -> bool,
+    ) -> Vec<Late> {
+        let (mut late, mut gone) = (Vec::new(), Vec::new());
+        let Some(lookups) = self.lookups.as_ref().filter(|_| self.unfiled < self.len) else {
+            return late;
+        };
+        let at = event.timestamp;
+        let mut finds = |state: usize, slot: Slot| {
+            let kept = self.kept(slot);
+            // Two hashes can be the same.
+            if !kept.filed || kept.run.current_state != state || kept.key.as_ref() != key {
+                return;
+            }
+            if over(&kept.run) {
+                gone.push(slot);
+            } else {
+                let seq = kept.run.seq;
+                late.push(Late { state, seq, slot });
+            }
+        };
+        for (state, lookup) in lookups.iter().enumerate() {
+            let Some(lookup) = lookup.as_ref().filter(|at| at.takes(&event.event_type)) else {
+                continue;
+            };
+            let mut hasher = start_of_bucket(key, state);
+            match lookup.hash_event(event, &mut hasher) {
+                Equal::Hashed => {
+                    self.in_bucket(hasher.finish(), at)
+                        .for_each(|slot| finds(state, slot));
+                }
+                Equal::ToNone => {}
+                // Each of them reads a comparison that has no value.
+                Equal::NoValue => self
+                    .order
+                    .iter()
+                    .map(|&(_, slot)| slot)
+                    .filter(|&slot| self.kept(slot).end >= at)
+                    .for_each(|slot| finds(state, slot)),
+            }
+        }
+        for slot in gone {
+            self.remove(slot);
+        }
+        late
+    }
+
+    /// Take out the runs of the partition `key` that an event stamped `at`
+    /// has to find in its pattern's list: those that do not end before it and
+    /// do not wait for one plain step. One that is `over` leaves for good.
+    pub(crate) fn take_unfiled(
+        &mut self,
+        at: DateTime<Utc>,
+        key: Option<&PartitionKey>,
+        over: impl Fn(&Run) -> bool,
+    ) -> Vec<Run> {
+        if self.unfiled == 0 {
+            return Vec::new();
+        }
+        let bucket = start_of_bucket(key, UNFILED).finish();
+        let slots: Vec<Slot> = self
+            .in_bucket(bucket, at)
+            .filter(|&slot| !self.kept(slot).filed && self.kept(slot).key.as_ref() == key)
+            .collect();
+        let runs = slots.into_iter().map(|slot| self.remove(slot));
+        runs.filter(|run| !over(run)).collect()
+    }
+
+    /// Whether the runs are to be sorted out now, at one more event
+    /// ([`Self::sort_out`]).
+    #[inline]
+    pub(crate) fn is_due(&mut self) -> bool {
+        self.due = self.due.saturating_sub(1);
+        self.due == 0
+    }
+
+    /// Drop the runs that are `over`.
+    pub(crate) fn sort_out(&mut self, over: impl Fn(&Run) -> bool) {
+        self.drop_those(|kept| over(&kept.run));
+        self.sorted_out();
+    }
+
+    /// Make room: drop the runs that are `over`, and where that is no more
+    /// than `too_little`, the half of the others that ends first. A pass over
+    /// the runs would else come with each new run. Whether any left.
+    pub(crate) fn make_room(&mut self, over: impl Fn(&Run) -> bool, too_little: usize) -> bool {
+        let before = self.len;
+        self.drop_those(|kept| over(&kept.run));
+        if !self.is_empty() && before - self.len <= too_little {
+            // Of two that end at one instant, the one created first is first.
+            let place = |kept: &Kept| (kept.end, kept.run.seq);
+            let mut places: Vec<_> = self.slots.iter().flatten().map(place).collect();
+            let middle = (places.len() - 1) / 2;
+            let half = *places.select_nth_unstable(middle).1;
+            self.drop_those(|kept| place(kept) <= half);
+        }
+        self.sorted_out();
+        self.len < before
+    }
+
+    fn drop_those(&mut self, gone: impl Fn(&Kept) -> bool) {
+        let mut to = None;
+        for slot in 0..self.slots.len() {
+            match &self.slots[slot] {
+                Some(kept) if gone(kept) => {
+                    self.remove(slot as Slot);
+                    if self.is_empty() {
+                        return;
+                    }
+                }
+                Some(kept) => to = to.max(Some(kept.end)),
+                None => {}
+            }
+        }
+        self.to = to;
+    }
+
+    /// The runs left are sorted out again once a quarter as many events have
+    /// come. So what the silence of a source leaves behind is soon gone when
+    /// it comes back.
+    fn sorted_out(&mut self) {
+        // After a burst: few runs are left in the room of many.
+        if self.slots.len() > ROOM && self.len * 8 < self.slots.len() {
+            for (key, run) in self.take_all() {
+                self.insert(run, key);
+            }
+        }
+        self.due = (self.len / VISITS).max(FEW);
+    }
+
+    /// Drop the members of `families`, of each of which another member has
+    /// left its `or`.
+    pub(crate) fn end_families(&mut self, families: impl IntoIterator<Item = u64>) {
+        if self.families.is_empty() {
+            return;
+        }
+        for family in families {
+            let members = self.families.range((family, 0)..=(family, Slot::MAX));
+            let members: Vec<Slot> = members.map(|&(_, slot)| slot).collect();
+            for slot in members {
+                self.remove(slot);
+            }
+        }
+    }
+
+    /// The kept runs, each with its partition, in no particular order.
+    pub(crate) fn runs(&self) -> impl Iterator<Item = (Option<&PartitionKey>, &Run)> {
+        let kept = self.slots.iter().flatten();
+        kept.map(|kept| (kept.key.as_ref(), &kept.run))
+    }
+
+    /// Every run, each with its partition; none is kept any more.
+    fn take_all(&mut self) -> Vec<(Option<PartitionKey>, Run)> {
+        let kept = std::mem::take(&mut self.slots);
+        self.clear();
+        let kept = kept.into_iter().flatten();
+        kept.map(|kept| (kept.key, kept.run)).collect()
+    }
+
+    /// Every run, each with its partition; how a late event finds the runs is
+    /// read again before the next one is kept ([`Self::plan`]).
+    pub(crate) fn dissolve(&mut self) -> Vec<(Option<PartitionKey>, Run)> {
+        self.lookups = None;
+        self.take_all()
+    }
+}
+
+/// The hash of what finds a run, before the values its step compares with.
+fn start_of_bucket(key: Option<&PartitionKey>, state: usize) -> FxHasher {
+    let mut hasher = FxHasher::default();
+    state.hash(&mut hasher);
+    key.hash(&mut hasher);
+    hasher
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use varpulis_core::Value;
+
+    use super::*;
+    use crate::nfa::NfaCompiler;
+    use crate::run::OrFamily;
+    use crate::types::{CompareOp, Predicate, SasePattern};
+
+    fn at(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, 0).unwrap()
+    }
+
+    fn step(ty: &str, predicate: Option<Predicate>) -> SasePattern {
+        SasePattern::Event {
+            event_type: ty.into(),
+            predicate,
+            alias: Some(ty.to_lowercase()),
+        }
+    }
+
+    /// `A -> B where id == a.id -> C`.
+    fn nfa() -> Nfa {
+        let same_id = Predicate::CompareRef {
+            field: "id".into(),
+            op: CompareOp::Eq,
+            ref_alias: "a".into(),
+            ref_field: "id".into(),
+        };
+        NfaCompiler::new().compile(&SasePattern::Within(
+            Box::new(SasePattern::Seq(vec![
+                step("A", None),
+                step("B", Some(same_id)),
+                step("C", None),
+            ])),
+            Duration::from_secs(10),
+        ))
+    }
+
+    fn store(nfa: &Nfa) -> KeptRuns {
+        let mut kept = KeptRuns::default();
+        kept.plan(nfa, true, true);
+        kept
+    }
+
+    fn event(ty: &str, secs: i64, id: Option<i64>) -> Event {
+        let mut event = Event::new(ty);
+        event.timestamp = at(secs);
+        if let Some(id) = id {
+            event.data.insert("id".into(), Value::Int(id));
+        }
+        event
+    }
+
+    /// A run that waits for B after an A with `id`, and ends at `end`.
+    fn waiting(nfa: &Nfa, id: i64, end: i64) -> Run {
+        let state = nfa.states[nfa.start_state].transitions[0];
+        let mut run = Run::new(state);
+        let opened_by = Arc::new(event("A", end - 10, Some(id)));
+        run.push(opened_by, Some("a".into()));
+        run.event_time_deadline = Some(at(end));
+        run
+    }
+
+    /// [`waiting`], in the `or` family `family`.
+    fn member(nfa: &Nfa, family: u64, end: i64) -> Run {
+        let mut run = waiting(nfa, 1, end);
+        run.or_families.push(OrFamily {
+            group: 0,
+            family,
+            forked: Vec::new(),
+            rank: 0,
+        });
+        run
+    }
+
+    fn key(name: &str) -> PartitionKey {
+        PartitionKey::of(&Value::str(name))
+    }
+
+    const fn none(_: &Run) -> bool {
+        false
+    }
+
+    fn end_of(run: &Run) -> i64 {
+        run.event_time_deadline.unwrap().timestamp()
+    }
+
+    /// The ends of the runs found, in order.
+    fn found(late: &[Late], kept: &KeptRuns) -> Vec<i64> {
+        let mut ends: Vec<i64> = late
+            .iter()
+            .map(|late| end_of(&kept.kept(late.slot).run))
+            .collect();
+        ends.sort_unstable();
+        ends
+    }
+
+    /// The ends of all the runs, in order.
+    fn ends(kept: &KeptRuns) -> Vec<i64> {
+        let mut ends: Vec<i64> = kept.runs().map(|(_, run)| end_of(run)).collect();
+        ends.sort_unstable();
+        ends
+    }
+
+    #[test]
+    fn a_late_event_finds_the_runs_of_its_value_and_key_that_do_not_end_before_it() {
+        let nfa = nfa();
+        let mut kept = store(&nfa);
+        for (id, end) in [(1, 10), (1, 20), (1, 30), (2, 20)] {
+            kept.insert(waiting(&nfa, id, end), None);
+            kept.insert(waiting(&nfa, id, end), Some(key("x")));
+        }
+        let late = kept.wake(&event("B", 20, Some(1)), None, none);
+        assert_eq!(found(&late, &kept), [20, 30]);
+        assert!(late.iter().all(|late| kept.kept(late.slot).key.is_none()));
+        let x = key("x");
+        let late = kept.wake(&event("B", 11, Some(2)), Some(&x), none);
+        assert_eq!(found(&late, &kept), [20]);
+        assert_eq!(kept.kept(late[0].slot).key.as_ref(), Some(&x));
+        // Of another type, value or key.
+        assert!(kept.wake(&event("C", 5, Some(1)), None, none).is_empty());
+        assert!(kept.wake(&event("B", 5, Some(3)), None, none).is_empty());
+        let y = key("y");
+        assert!(kept
+            .wake(&event("B", 5, Some(1)), Some(&y), none)
+            .is_empty());
+        assert!(kept.reaches(at(30)) && !kept.reaches(at(31)));
+        assert_eq!(kept.len(), 8, "a run found stays where it is");
+    }
+
+    /// Without the value the step compares, the event is one no run there can
+    /// judge: each of them reads it. A value no run can hold is read by none.
+    #[test]
+    fn an_event_without_the_value_finds_every_run_of_the_step() {
+        let nfa = nfa();
+        let mut kept = store(&nfa);
+        for (id, end) in [(1, 10), (2, 20), (3, 30)] {
+            kept.insert(waiting(&nfa, id, end), None);
+        }
+        let late = kept.wake(&event("B", 15, None), None, none);
+        assert_eq!(found(&late, &kept), [20, 30]);
+        let mut null = event("B", 15, None);
+        null.data.insert("id".into(), Value::Null);
+        assert!(kept.wake(&null, None, none).is_empty());
+    }
+
+    #[test]
+    fn a_late_event_drops_the_runs_that_are_over() {
+        let nfa = nfa();
+        let mut kept = store(&nfa);
+        for end in [10, 20, 30] {
+            kept.insert(waiting(&nfa, 1, end), None);
+        }
+        let late = kept.wake(&event("B", 15, Some(1)), None, |run| end_of(run) < 25);
+        assert_eq!(found(&late, &kept), [30]);
+        assert_eq!(ends(&kept), [10, 30], "it does not look before its time");
+    }
+
+    /// A member of an `or` family takes part in more than its step: it goes
+    /// back to the list, and the others stay.
+    #[test]
+    fn a_run_that_waits_for_more_than_a_step_goes_back_to_the_list() {
+        let nfa = nfa();
+        let mut kept = store(&nfa);
+        kept.insert(waiting(&nfa, 1, 20), None);
+        kept.insert(member(&nfa, 7, 10), None);
+        kept.insert(member(&nfa, 7, 20), None);
+        kept.insert(member(&nfa, 7, 20), Some(key("x")));
+        assert_eq!(kept.wake(&event("B", 5, Some(1)), None, none).len(), 1);
+        let taken = kept.take_unfiled(at(15), None, none);
+        assert_eq!(taken.iter().map(end_of).collect::<Vec<_>>(), [20]);
+        assert_eq!(kept.len(), 3);
+        // Over, it does not come back.
+        assert!(kept.take_unfiled(at(5), None, |_| true).is_empty());
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn a_family_leaves_whole() {
+        let nfa = nfa();
+        let mut kept = store(&nfa);
+        for (family, end) in [(3, 30), (4, 40), (4, 41), (5, 50)] {
+            kept.insert(member(&nfa, family, end), None);
+        }
+        kept.end_families([4, 9]);
+        assert_eq!(ends(&kept), [30, 50]);
+    }
+
+    /// The count to the next walk starts from the runs left, whichever way
+    /// they were sorted out.
+    #[test]
+    fn the_runs_are_sorted_out_once_a_quarter_as_many_events_have_come() {
+        let nfa = nfa();
+        let mut kept = store(&nfa);
+        let to_the_next = |kept: &mut KeptRuns| (1..=1_000).find(|_| kept.is_due()).unwrap();
+        for end in 0..100 {
+            kept.insert(waiting(&nfa, 1, end), None);
+        }
+        assert_eq!(to_the_next(&mut kept), FEW);
+        kept.sort_out(none);
+        assert_eq!(to_the_next(&mut kept), 25);
+        assert!(kept.make_room(none, 0));
+        assert_eq!(kept.len(), 50);
+        assert_eq!(to_the_next(&mut kept), 12);
+        kept.sort_out(|run| end_of(run) < 99);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(to_the_next(&mut kept), FEW);
+        kept.sort_out(|_| true);
+        assert!(kept.is_empty() && !kept.reaches(at(0)));
+        kept.insert(waiting(&nfa, 1, 5), None);
+        assert_eq!(to_the_next(&mut kept), FEW, "as for a new store");
+    }
+
+    /// Room comes from the runs that are over; when those are few, from the
+    /// half that ends first; of one end, from those created first.
+    #[test]
+    fn room_is_made_by_the_runs_that_are_over_then_by_the_earlier_half() {
+        let nfa = nfa();
+        let filled = |ends: &[i64]| {
+            let mut kept = store(&nfa);
+            for &end in ends {
+                kept.insert(waiting(&nfa, end, end), None);
+            }
+            kept
+        };
+        let odd = |run: &Run| end_of(run) % 2 == 1;
+        let mut kept = filled(&[8, 1, 4, 3, 6, 5, 2, 7]);
+        assert!(kept.make_room(odd, 3));
+        assert_eq!(ends(&kept), [2, 4, 6, 8], "four were over");
+        assert!(kept.make_room(odd, 3));
+        assert_eq!(ends(&kept), [6, 8], "none was");
+        assert!(kept.reaches(at(8)) && !kept.reaches(at(9)));
+
+        let mut kept = filled(&[5, 5, 5]);
+        let first = kept.runs().map(|(_, run)| run.seq).min().unwrap();
+        assert!(kept.make_room(none, 0));
+        let left: Vec<u64> = kept.runs().map(|(_, run)| run.seq).collect();
+        assert_eq!(left, [first + 2]);
+        assert!(kept.make_room(none, 0) && kept.is_empty());
+        assert!(!kept.make_room(none, 0), "nothing leaves an empty store");
+    }
+
+    /// The room of a burst is given back, and what stays is found as before.
+    #[test]
+    fn a_burst_gives_its_room_back() {
+        let nfa = nfa();
+        let mut kept = store(&nfa);
+        for id in 0..1000 {
+            kept.insert(waiting(&nfa, id, 100 + id), Some(key("x")));
+        }
+        kept.sort_out(|run| end_of(run) < 1095);
+        assert_eq!((kept.len(), kept.slots.len()), (5, 5));
+        let late = kept.wake(&event("B", 50, Some(997)), Some(&key("x")), none);
+        assert_eq!(found(&late, &kept), [1097]);
+        for late in late {
+            assert_eq!(end_of(&kept.remove(late.slot)), 1097);
+        }
+        assert_eq!(kept.len(), 4);
+    }
+}

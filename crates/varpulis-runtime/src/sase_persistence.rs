@@ -417,23 +417,30 @@ pub trait SaseCheckpointExt {
 impl SaseCheckpointExt for SaseEngine {
     /// Create a checkpoint of the entire SASE engine state.
     fn checkpoint(&self) -> persistence::SaseCheckpoint {
-        // Runs parked in the predicate index are active runs too. They are
-        // written in creation order, which a restore keeps (`Run::seq`).
+        // Runs parked in the predicate index are active runs too, and so
+        // are those kept past their end. They are written in creation order,
+        // which a restore keeps (`Run::seq`): it numbers the runs in the
+        // order written, and the clock sorts out those past their end again.
+        let in_creation_order = |mut runs: Vec<&Run>| {
+            runs.sort_by_key(|r| r.seq);
+            runs.into_iter().map(|r| r.checkpoint()).collect()
+        };
         let mut runs: Vec<&Run> = self.runs.iter().chain(self.parked_runs()).collect();
-        runs.sort_by_key(|r| r.seq);
-        let active_runs = runs.into_iter().map(|r| r.checkpoint()).collect();
-
-        let partitioned_runs = self
+        let mut partitions: rustc_hash::FxHashMap<String, Vec<&Run>> = self
             .partitioned_runs
             .iter()
-            .map(|(k, partition)| {
-                // In creation order too, the partition's parked runs among
-                // them: a restore numbers the runs in the order written.
-                let mut runs: Vec<&Run> = partition.all_runs().collect();
-                runs.sort_by_key(|r| r.seq);
-                let run_cps = runs.into_iter().map(|r| r.checkpoint()).collect();
-                (k.snapshot_text(), run_cps)
-            })
+            .map(|(k, partition)| (k.snapshot_text(), partition.all_runs().collect()))
+            .collect();
+        for (key, run) in self.kept_runs() {
+            match key {
+                Some(key) => partitions.entry(key.snapshot_text()).or_default().push(run),
+                None => runs.push(run),
+            }
+        }
+        let active_runs = in_creation_order(runs);
+        let partitioned_runs = partitions
+            .into_iter()
+            .map(|(k, runs)| (k, in_creation_order(runs)))
             .collect();
 
         persistence::SaseCheckpoint {

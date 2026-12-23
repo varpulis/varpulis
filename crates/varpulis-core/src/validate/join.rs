@@ -141,7 +141,7 @@ pub(super) fn sides(
 
 /// `name`, or `name` with the first number that makes it a name the program
 /// does not have.
-fn free_name(name: &str, taken: &dyn Fn(&str) -> bool) -> String {
+pub(super) fn free_name(name: &str, taken: &dyn Fn(&str) -> bool) -> String {
     let mut free = name.to_string();
     let mut n = 1_usize;
     while taken(&free) {
@@ -431,6 +431,15 @@ pub fn declared_read(
         } if declared == name => Some((source, ops)),
         _ => None,
     })?;
+    read_of(source, ops, is_pattern)
+}
+
+/// [`declared_read`], for the stream of this source and these operators.
+pub(super) fn read_of(
+    source: &StreamSource,
+    ops: &[StreamOp],
+    is_pattern: &dyn Fn(&str) -> bool,
+) -> Option<Read> {
     let reads = one_read(source, ops).filter(|read| !is_pattern(read))?;
     // The engine compiles these to no operator of the stream: a context,
     // event-time settings, `.on()`, which only a join reads, and
@@ -483,26 +492,6 @@ fn reads_in(program: &Program) -> impl Fn(&str) -> Option<Read> + '_ {
             .any(|stmt| matches!(&stmt.node, Stmt::PatternDecl { name: n, .. } if n == name))
     };
     move |name| declared_read(&program.statements, name, &is_pattern)
-}
-
-/// The key of each source of a join of `program`, by each name the source
-/// has in the join's operators: `(Payments, order_id)` and `(Payment,
-/// order_id)` for `stream Payments = Payment.where(...)`. Empty for a join
-/// whose `.on()` is refused.
-pub(super) fn keys_by_name(
-    program: &Program,
-    clauses: &[JoinClause],
-    ops: &[StreamOp],
-) -> Vec<(String, String)> {
-    let source_of = reads_in(program);
-    let keys = keys(clauses, ops, &source_of).unwrap_or_default();
-    let second = second_names(clauses, &source_of);
-    let named_second = keys
-        .iter()
-        .zip(second)
-        .filter_map(|((_, field), second)| Some((second?, field.clone())))
-        .collect::<Vec<_>>();
-    keys.into_iter().chain(named_second).collect()
 }
 
 /// For each source of a join of `program`, the names its events give fields

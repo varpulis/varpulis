@@ -253,6 +253,40 @@ fn a_streams_lateness_is_judged_on_the_types_feeding_it() {
     assert_eq!(engine.loss_counters().late_events, 1);
 }
 
+/// The first event of a type is judged on the clocks as they are, then
+/// starts its type's clock, which holds the stream's back from there: `B` at
+/// 10 s is late on `A`'s clock at 100 s, `B` at 11 s is not on `B`'s own, and
+/// once `B` has been read at 99 s, `B` at 50 s is.
+#[test]
+fn a_types_first_event_is_judged_before_it_starts_its_clock() {
+    let (mut engine, rx) = engine_with(
+        r"
+        stream M = merge(A, B)
+            .allowed_lateness(5s)
+            .emit(s: s)
+        ",
+    );
+    for (event_type, s) in [
+        ("A", 0),
+        ("A", 100),
+        ("B", 10),
+        ("B", 11),
+        ("B", 99),
+        ("B", 50),
+    ] {
+        let event = Event::new(event_type)
+            .with_field("s", s)
+            .with_timestamp(ts(s * 1_000));
+        engine.process_batch(vec![event]).expect("process");
+    }
+    let mut read = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        read.push(num(&e, "s"));
+    }
+    assert_eq!(read, vec![0, 100, 11, 99]);
+    assert_eq!(engine.loss_counters().late_events, 2);
+}
+
 /// Each stream that drops a late event counts it. An event that every
 /// stream of its type drops reaches none of them.
 #[test]

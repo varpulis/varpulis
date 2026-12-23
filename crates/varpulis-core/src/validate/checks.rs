@@ -8,7 +8,7 @@ use super::builtins::{
     ALERT_PARAMS, LOG_PARAMS, WATERMARK_PARAMS,
 };
 use super::scope::*;
-use super::shapes::OF_A_MATCH;
+use super::shapes::{naming, Naming, OF_A_MATCH};
 use super::suggest::did_you_mean;
 use super::{args, Constant, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::arith::integral;
@@ -581,8 +581,13 @@ fn check_stream_ops(
         }
     }
 
-    // Collect valid bare field names from all source event types
-    let events: BTreeSet<&String> = alias_to_event.values().collect();
+    // Collect valid bare field names from all source event types. A source of
+    // a join that declares none may carry any.
+    let is_a_join = matches!(source, StreamSource::Join(_));
+    let mut events: BTreeSet<&String> = alias_to_event.values().collect();
+    if is_a_join && events.iter().any(|e| v.declared.names(e).is_empty()) {
+        events.clear();
+    }
     let mut bare_fields: Vec<String> = Vec::new();
     for event_name in events {
         for field in v.declared.names(event_name) {
@@ -599,6 +604,14 @@ fn check_stream_ops(
     // event; those after it, the names it gives ([`super::given`]).
     let names_given = |op: &StreamOp| matches!(op, StreamOp::Select(_) | StreamOp::Aggregate(_));
     let of_the_source = ops.iter().position(names_given).unwrap_or(ops.len());
+    // On the match of a join, [`super::given`] looks at the fields of its
+    // sources, up to an operator that adds others.
+    let adds = |op: &StreamOp| matches!(naming(op), Naming::Adds | Naming::Unknown);
+    let looked_at = if is_a_join {
+        ops.iter().position(adds).unwrap_or(ops.len())
+    } else {
+        0
+    };
     // Those after the last step read the match.
     let last_step = ops
         .iter()
@@ -1087,7 +1100,9 @@ fn check_stream_ops(
             // --- Expression type checks ---
             StreamOp::Where(expr) => {
                 if op_idx <= of_the_source {
-                    check_expr_field_refs(v, expr, &alias_to_event, op_span);
+                    if op_idx >= looked_at {
+                        check_expr_field_refs(v, expr, &alias_to_event, op_span);
+                    }
                     let of_a_match;
                     let names = if of_the_match(op_idx) {
                         of_a_match = names_of_a_match(v, &bare_fields, &alias_to_event);
@@ -1116,7 +1131,7 @@ fn check_stream_ops(
                 fields,
                 ..
             } => {
-                if op_idx <= of_the_source {
+                if op_idx <= of_the_source && op_idx >= looked_at {
                     for field in fields {
                         check_expr_field_refs(v, &field.value, &alias_to_event, op_span);
                     }
@@ -1290,24 +1305,33 @@ fn collect_member_chain(expr: &Expr) -> Option<(String, Vec<String>)> {
 }
 
 /// W034 on a field that `event`, which declares some, is not declared with.
-/// Every event has a time and a type, declared or not.
 fn check_declared_field(v: &mut Validator, event: &str, field: &str, span: Span) {
+    if let Some((message, hint)) = undeclared_field(v, event, field) {
+        v.emit_with_hint(Severity::Warning, span, "W034", message, hint);
+    }
+}
+
+/// What to say of `field`, and what to write, when `event` declares some
+/// fields and not this one. Every event has a time and a type, declared or
+/// not.
+pub(super) fn undeclared_field(
+    v: &Validator,
+    event: &str,
+    field: &str,
+) -> Option<(String, String)> {
     if every_event_has(field) || v.declared.field(event, field).is_some() {
-        return;
+        return None;
     }
     let fields = v.declared.names(event);
     if fields.is_empty() {
-        return;
+        return None;
     }
     let suggestion = did_you_mean(field, &fields);
     let declared = fields.join(", ");
-    v.emit_with_hint(
-        Severity::Warning,
-        span,
-        "W034",
+    Some((
         format!("reference to undeclared field '{field}' on event '{event}'"),
         format!("declared fields: {declared}{suggestion}"),
-    );
+    ))
 }
 
 /// Walk an expression tree and warn about references to undeclared fields on known events.
@@ -1536,11 +1560,8 @@ fn check_bare_ident_refs(
             if has_enrich && builtins::ENRICH_BUILTIN_VARS.contains(&name.as_str()) {
                 return;
             }
-            // Unknown identifier — likely a typo
+            // Unknown identifier — likely a typo. An alias alone is no field.
             let mut candidates: Vec<&str> = bare_fields.iter().map(|s| s.as_str()).collect();
-            for alias in alias_to_event.keys() {
-                candidates.push(alias);
-            }
             if has_enrich {
                 candidates.extend(builtins::ENRICH_BUILTIN_VARS);
             }

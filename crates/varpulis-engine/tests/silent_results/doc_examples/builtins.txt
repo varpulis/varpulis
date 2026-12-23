@@ -164,8 +164,8 @@ stream Timing = A as a -> B as b
     .within(1m)
     .emit(n: match_count, d: match_duration_ms, r: match_rate)
 says: Sequence Pattern Built-in Variables: `match_count` "Total events in the
-  matched sequence"; `match_duration_ms` "Duration from first to last matched
-  event (milliseconds)"; `match_rate` "Events per second within the match
+  matched sequence"; `match_duration_ms` "Duration from the earliest matched
+  event to the latest (milliseconds)"; `match_rate` "Events per second within the match
   (`match_count / duration_seconds`)".
 events:
 @10s A { }

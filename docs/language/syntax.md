@@ -385,7 +385,9 @@ rest, and counts once in `inputs_cut`. See
 A pattern holds at most 10,000 open runs, for each key with
 `.partition_by()`, unless its host sets another number. Past it, each run
 it does not open counts in `runs_dropped`: the match that run would have
-led to is not found. A `timer()` whose clock jumps over several of its
+led to is not found. A run past its `within` that still waits for a step
+gives its place first, and counts nowhere ([Timeout
+Handling](../guides/sase-patterns.md#timeout-handling)). A `timer()` whose clock jumps over several of its
 deadlines fires once, for the latest, and each of the others counts in
 `timer_periods_skipped`. Two counters stay at 0 under `varpulis simulate`
 and in a host of `Program`: `runs_evicted`, the open runs closed early to
@@ -801,6 +803,7 @@ other:
 | `.emit(user: name)`, for a `.to()` after it and the streams that read this one | `user` |
 | [`.emit()`](#an-emit-that-names-no-field), for the same | what it held before |
 | the last step of a sequence | the fields of each step under its alias (`a.x`), the key of `.partition_by()` under its own name, and the [match's own](builtins.md#sequence-pattern-built-in-variables-implemented) |
+| `join(Order, Payment)` | the fields of each source under its name (`Order.id`), and those of the first source that carries them (`id`) |
 
 Its `timestamp` and its `event_type` are read everywhere. A read of another
 name has no value on any event, and is refused when the program loads
@@ -827,17 +830,28 @@ the branch `Failed`: it has no value on the others. A field that `Failed` does
 not give is refused. The events of a branch declared in the merge keep the
 name of what it reads: `Trade.price` for `stream Big = Trade .where(...)`.
 
-An alias alone, or the name of an event's type or of a stream, stands for the
-event, which is no value: `is_valid(o)`, `a == b`, `p is null` and
-`.emit(order: o)` are refused (E055). Give a function the fields it reads,
-compare a field of each, and after a sequence read an event whole as
-`first(p)`: `first(p) is null` holds when the step `p` took none. An event
+The match of a join holds the fields of each source under the source's name,
+`Payment.amount`, and under their own those of the first source that carries
+them. A name of no source, and a field that a source does not give, are refused
+as above; [what a match does not hold](../reference/joins.md#names-a-match-does-not-hold)
+says which of them load where a source comes from outside.
+
+An alias alone, or the name of an event's type, of a stream or of a source of
+a join, stands for the event, which is no value: `is_valid(o)`, `a == b`,
+`p is null` and `.emit(order: o)` are refused (E055). Give a function the
+fields it reads, compare a field of each, and after a sequence read an event
+whole as `first(p)`: `first(p) is null` holds when the step `p` took none. For
+a source of a join, test its key: `Payment.order_id is null`. An event
 from outside may carry a field with the name of its alias: declare it to read
 it so.
 
+The body of a function reads the fields of the event it is called for, beside
+its parameters. A name that no match of a join it is called for holds is
+refused where the body reads it.
+
 Where the names cannot be told, any is accepted: after a `.score()` or a
-`.process()`, in a join, and in the events of a type that an `event`
-declares. So are those of a stream whose name an `event` declares too:
+`.process()`, and in the events of a type that an `event` declares.
+So are those of a stream whose name an `event` declares too:
 declare it when events of that name also come from outside. Those of a type
 that a function emits (`emit Note(...)`) and no `event` declares may come
 from outside as well, so a name that no function gives it loads, and
