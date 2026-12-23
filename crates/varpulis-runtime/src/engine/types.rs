@@ -462,7 +462,8 @@ pub struct Waiting {
     pub since: DateTime<Utc>,
     /// The type whose next events let it read on: of the types that what is
     /// due first goes by, the one whose clock is furthest behind, or one
-    /// that has not been read yet.
+    /// that has not been read yet. After a restore, `None` until the next
+    /// event or tick.
     pub awaits: Option<String>,
 }
 

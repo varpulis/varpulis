@@ -1701,8 +1701,6 @@ impl Engine {
 
         if let Some(turns) = &mut self.turns {
             turns.restore(cp.waiting.as_ref(), &self.streams, self.event_budget);
-            // For the figures, before the next event works it out.
-            self.turns_close_order();
         }
 
         info!(

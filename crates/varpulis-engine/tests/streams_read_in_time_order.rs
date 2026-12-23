@@ -250,6 +250,14 @@ fn a_host_reads_what_waits_and_for_which_type() {
     assert_eq!((&*waiting[0].stream, waiting[0].events), ("Takeover", 2));
     assert_eq!(waiting[0].since, at(64.0));
     assert_eq!(waiting[0].awaits.as_deref(), Some("Failed"));
+    // After a restore, the type is known again at the next event.
+    let snapshot = program.snapshot().unwrap();
+    program.restore(&snapshot).unwrap();
+    let restored = program.waiting();
+    assert_eq!((restored[0].events, restored[0].since), (2, at(64.0)));
+    assert_eq!(restored[0].awaits, None);
+    assert!(fed(&mut program, "66 Login ip=z").is_empty());
+    assert_eq!(program.waiting()[0].awaits.as_deref(), Some("Failed"));
     assert_eq!(
         fed(&mut program, "90 Failed ip=y"),
         ["Burst@61- ip=x n=3", "Takeover@64 ip=x n=3"]
