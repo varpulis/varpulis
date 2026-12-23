@@ -1,0 +1,907 @@
+//! A run waits for the type it needs.
+//!
+//! A host that knows what feeds each type a pattern reads gives the pattern
+//! the clock of each type its runs wait for at a step
+//! (`follow_step_clocks`). A run ends then once the clock of a type it needs
+//! has passed its deadline, so an event of a source that lags finds the runs
+//! an event of a source on time finds. An input in time order gives what the
+//! pattern's own clock gives; one out of order gives nothing less.
+//!
+//! The run cap bounds the runs held past the pattern's clock: they make room
+//! for a new run, half of them at a time, the earliest deadlines first.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use varpulis_core::{Event, Value};
+use varpulis_sase::{
+    BackpressureStrategy, CompareOp, EmissionMode, MatchResult, Predicate, SaseEngine, SasePattern,
+    StepClocks,
+};
+
+/// xorshift64*: deterministic, no dependency.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+fn at(ms: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(1_700_000_000_000 + ms).unwrap()
+}
+
+/// An event of `event_type` with the key `k`, `ms` after the start; `id`
+/// tells it in the matches, and `v` is a number a trend compares.
+fn ev(event_type: &str, id: i64, k: i64, ms: i64) -> Event {
+    let mut event = Event::new(event_type)
+        .with_field("id", Value::Int(id))
+        .with_field("k", Value::Int(k))
+        .with_field("v", Value::Int(id * id % 7));
+    event.timestamp = at(ms);
+    event
+}
+
+fn secs(s: i64) -> i64 {
+    s * 1000
+}
+
+/// A host that knows the clock of each type, the latest time read of it.
+struct Host {
+    engine: SaseEngine,
+    /// It gives the pattern the clocks of its steps.
+    clocks: HashMap<String, DateTime<Utc>>,
+}
+
+impl Host {
+    /// `steps`: the pattern goes by the clocks of its steps.
+    fn new(mut engine: SaseEngine, steps: bool) -> Self {
+        engine.follow_host_clock();
+        if steps {
+            engine.follow_step_clocks();
+        }
+        Self {
+            engine,
+            clocks: HashMap::new(),
+        }
+    }
+
+    /// What time completes, by the slowest of the types that hold a wait.
+    /// One not read yet holds every wait.
+    fn complete(&mut self) -> Vec<MatchResult> {
+        if !self.engine.follows_host_clock() {
+            return Vec::new();
+        }
+        let holding = self.engine.holding_types();
+        let clocks = holding.iter().map(|ty| self.clocks.get(&**ty).copied());
+        match clocks.min().flatten() {
+            Some(slowest) => self.engine.complete_through(slowest),
+            None => Vec::new(),
+        }
+    }
+
+    /// The clock of the event's type moves, what it has passed completes,
+    /// the pattern reads the event, and what the event made due completes.
+    fn feed(&mut self, event: &Event) -> Vec<MatchResult> {
+        let clock = self.clocks.entry(event.event_type.to_string());
+        let clock = clock.or_insert(event.timestamp);
+        *clock = (*clock).max(event.timestamp);
+        let mut given = self.complete();
+        let steps: Vec<Arc<str>> = self.engine.step_types().to_vec();
+        let of = |step: usize| self.clocks.get(&*steps[step]).copied();
+        let read = Arc::new(event.clone());
+        given.extend(self.engine.process_shared_by(read, &StepClocks::new(&of)));
+        given.extend(self.complete());
+        given
+    }
+
+    /// The end of the input: nothing comes any more.
+    fn end(&mut self) -> Vec<MatchResult> {
+        let latest = self.clocks.values().max().copied();
+        match latest.filter(|_| self.engine.follows_host_clock()) {
+            Some(latest) => self.engine.complete_through(latest),
+            None => Vec::new(),
+        }
+    }
+
+    fn held(&self) -> usize {
+        self.engine.stats().active_runs
+    }
+}
+
+fn step(event_type: &str) -> SasePattern {
+    SasePattern::Event {
+        event_type: event_type.into(),
+        predicate: None,
+        alias: Some(event_type.to_lowercase()),
+    }
+}
+
+/// A step on `event_type` as `alias`, of the key of the step `of`.
+fn keyed(event_type: &str, alias: &str, of: &str) -> SasePattern {
+    SasePattern::Event {
+        event_type: event_type.into(),
+        predicate: Some(Predicate::CompareRef {
+            field: "k".into(),
+            op: CompareOp::Eq,
+            ref_alias: of.into(),
+            ref_field: "k".into(),
+        }),
+        alias: Some(alias.into()),
+    }
+}
+
+fn all(step: SasePattern) -> SasePattern {
+    SasePattern::KleenePlus(Box::new(step))
+}
+
+fn not(step: SasePattern) -> SasePattern {
+    SasePattern::Not(Box::new(step))
+}
+
+fn or(left: SasePattern, right: SasePattern) -> SasePattern {
+    SasePattern::Or(Box::new(left), Box::new(right))
+}
+
+fn and(left: SasePattern, right: SasePattern) -> SasePattern {
+    SasePattern::And(Box::new(left), Box::new(right))
+}
+
+fn engine(steps: Vec<SasePattern>, within: Duration) -> SaseEngine {
+    SaseEngine::new(SasePattern::Within(
+        Box::new(SasePattern::Seq(steps)),
+        within,
+    ))
+    .with_event_time()
+}
+
+/// The ids of the events of a match, in the order taken, and the time that
+/// completed it.
+fn shown(m: &MatchResult) -> String {
+    let ids: Vec<String> = m
+        .stack
+        .iter()
+        .map(|entry| entry.event.get("id").unwrap().to_string())
+        .collect();
+    match m.completed_at {
+        Some(by) => format!("{} by {}", ids.join(","), (by - at(0)).num_milliseconds()),
+        None => ids.join(","),
+    }
+}
+
+/// The ids of the events of a match by the alias that took them, in the order
+/// of the ids, and the time that completed it: the same whichever operand of
+/// an `and` came first.
+fn by_alias(m: &MatchResult) -> String {
+    let mut taken: Vec<(&str, i64)> = m
+        .stack
+        .iter()
+        .map(|entry| {
+            let Some(Value::Int(id)) = entry.event.get("id") else {
+                panic!("no id: {m:?}");
+            };
+            (entry.alias.as_deref().unwrap_or_default(), *id)
+        })
+        .collect();
+    taken.sort_unstable();
+    format!("{taken:?} {:?}", m.completed_at)
+}
+
+fn all_shown(matches: &[MatchResult]) -> Vec<String> {
+    matches.iter().map(shown).collect()
+}
+
+// ---------------------------------------------------------------------------
+// What ends a run
+// ---------------------------------------------------------------------------
+
+/// The latest time read of another type ends no run: the event that comes
+/// behind it finds the run it is in time for.
+#[test]
+fn a_run_waits_for_the_clock_of_the_type_it_needs() {
+    let pattern = || engine(vec![step("A"), step("B")], Duration::from_secs(10));
+    let mut host = Host::new(pattern(), true);
+    assert!(host.feed(&ev("A", 1, 0, secs(0))).is_empty());
+    assert!(host.feed(&ev("A", 2, 0, secs(1000))).is_empty());
+    assert_eq!(all_shown(&host.feed(&ev("B", 3, 0, secs(10)))), ["1,3"]);
+    // Past the deadline an event is too late for the run, whatever the clocks.
+    let mut host = Host::new(pattern(), true);
+    assert!(host.feed(&ev("A", 1, 0, secs(0))).is_empty());
+    assert!(host.feed(&ev("A", 2, 0, secs(1000))).is_empty());
+    assert!(host.feed(&ev("B", 3, 0, secs(11))).is_empty());
+    // On the pattern's own clock, the run is gone.
+    let mut host = Host::new(pattern(), false);
+    assert!(host.feed(&ev("A", 1, 0, secs(0))).is_empty());
+    assert!(host.feed(&ev("A", 2, 0, secs(1000))).is_empty());
+    assert!(host.feed(&ev("B", 3, 0, secs(10))).is_empty());
+}
+
+/// Once the clock of the type it needs has passed its deadline, the run is
+/// over: an event of that type that comes behind its own type finds it gone.
+#[test]
+fn a_run_ends_once_the_type_it_needs_has_passed_its_deadline() {
+    for (clock, found) in [(10, &["1,4"][..]), (11, &[][..])] {
+        let pattern = engine(vec![step("A"), step("B")], Duration::from_secs(10));
+        let mut host = Host::new(pattern, true);
+        let _ = host.feed(&ev("A", 1, 0, secs(0)));
+        let _ = host.feed(&ev("A", 2, 0, secs(1000)));
+        // By a `B` the pattern does not read.
+        host.clocks.insert("B".into(), at(secs(clock)));
+        let given = all_shown(&host.feed(&ev("B", 4, 0, secs(5))));
+        assert_eq!(given, found, "B's clock at {clock} s");
+    }
+}
+
+/// A run needs every step that is left: the one that has passed ends it,
+/// though the next one lags.
+#[test]
+fn a_run_needs_every_step_that_is_left() {
+    let given = |b: i64, c: i64| {
+        let steps = vec![step("A"), step("B"), step("C")];
+        let mut host = Host::new(engine(steps, Duration::from_secs(10)), true);
+        let _ = host.feed(&ev("A", 1, 0, secs(0)));
+        let _ = host.feed(&ev("A", 2, 0, secs(1000)));
+        let _ = host.feed(&ev("B", 3, 1, secs(b)));
+        let _ = host.feed(&ev("C", 4, 1, secs(c)));
+        let _ = host.feed(&ev("B", 5, 0, secs(4)));
+        all_shown(&host.feed(&ev("C", 6, 0, secs(5))))
+    };
+    assert_eq!(given(-1, -1), ["1,5,6"]);
+    assert_eq!(given(11, -1), [""; 0]);
+    assert_eq!(given(-1, 11), [""; 0]);
+}
+
+/// The clock of a final absence only decides when a run that waits for it
+/// completes: a run before it waits for its step.
+#[test]
+fn a_run_before_a_final_absence_waits_for_its_step() {
+    let steps = || vec![step("A"), step("B"), not(step("C"))];
+    let mut host = Host::new(engine(steps(), Duration::from_secs(10)), true);
+    let _ = host.feed(&ev("A", 1, 0, secs(0)));
+    assert!(host.feed(&ev("C", 2, 0, secs(1000))).is_empty());
+    // B lags: the run starts its wait past its deadline, and completes at once.
+    let given = host.feed(&ev("B", 3, 0, secs(4)));
+    assert_eq!(all_shown(&given), ["1,3 by 10000"]);
+    // C lags too: the wait holds until C's clock has passed the deadline.
+    let mut host = Host::new(engine(steps(), Duration::from_secs(10)), true);
+    let _ = host.feed(&ev("A", 1, 0, secs(0)));
+    let _ = host.feed(&ev("A", 2, 0, secs(1000)));
+    let _ = host.feed(&ev("C", 3, 0, secs(-5)));
+    assert!(host.feed(&ev("B", 4, 0, secs(4))).is_empty());
+    assert!(host.feed(&ev("C", 5, 0, secs(9))).is_empty());
+    assert_eq!(all_shown(&host.end()), [""; 0]);
+}
+
+/// An alternative that can still come keeps the run; in the middle of an
+/// `and`, the operand that is left does.
+#[test]
+fn a_run_waits_for_an_alternative_and_for_an_operand() {
+    let either = vec![step("A"), or(step("B"), step("C"))];
+    let mut host = Host::new(engine(either, Duration::from_secs(10)), true);
+    let _ = host.feed(&ev("A", 1, 0, secs(0)));
+    let _ = host.feed(&ev("B", 2, 0, secs(1000)));
+    assert_eq!(all_shown(&host.feed(&ev("C", 3, 0, secs(9)))), ["1,3"]);
+
+    let both = || vec![step("A"), and(step("B"), step("C"))];
+    let mut host = Host::new(engine(both(), Duration::from_secs(10)), true);
+    let _ = host.feed(&ev("A", 1, 0, secs(0)));
+    let _ = host.feed(&ev("B", 2, 0, secs(3)));
+    let _ = host.feed(&ev("B", 3, 0, secs(1000)));
+    let given = all_shown(&host.feed(&ev("C", 4, 0, secs(9))));
+    assert!(given.contains(&"1,2,4".to_string()), "{given:?}");
+    // Before it, the run needs both.
+    let mut host = Host::new(engine(both(), Duration::from_secs(10)), true);
+    let _ = host.feed(&ev("A", 1, 0, secs(0)));
+    let _ = host.feed(&ev("B", 2, 0, secs(1000)));
+    let _ = host.feed(&ev("B", 3, 0, secs(4)));
+    assert!(host.feed(&ev("C", 4, 0, secs(9))).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The run cap
+// ---------------------------------------------------------------------------
+
+/// How many runs past the clock are left where they are at most, for one run
+/// an event: those of the last few events.
+const LEFT: usize = 5;
+
+/// `A` once a second, `B` every half hour, its source a minute behind,
+/// within ten minutes: three hours of it, over ten times what the cap holds.
+/// Each `B` finds every `A` it is in time for, and no start is refused.
+/// Under `partition by`, the runs past the clock have a cap apart from the
+/// key's.
+#[test]
+fn a_rare_second_type_finds_all_its_runs_under_the_cap() {
+    let within = Duration::from_mins(10);
+    for partitioned in [false, true] {
+        let mut pattern = engine(vec![step("A"), step("B")], within).with_max_runs(1_000);
+        if partitioned {
+            pattern = pattern.with_partition_by("k".into());
+        }
+        let mut host = Host::new(pattern, true);
+        let (mut most, mut read) = (0, 0);
+        for now in 0..10_800 {
+            let _ = host.feed(&ev("A", now, 0, secs(now)));
+            most = most.max(host.held());
+            // The `B` of each half hour, read a minute after its time.
+            let of = now - 60;
+            if of > 0 && of % 1_800 == 0 {
+                read += 1;
+                let found = host.feed(&ev("B", -1, 0, secs(of)));
+                // The `A`s of the ten minutes before it, both ends included.
+                assert_eq!(found.len(), 601, "partitioned: {partitioned}, at {of} s");
+            }
+        }
+        assert_eq!(read, 5);
+        assert_eq!(host.engine.total_runs_dropped, 0);
+        let bound = if partitioned {
+            1_000 + 601 + LEFT
+        } else {
+            1_000
+        };
+        assert!(most <= bound, "{most} runs held");
+    }
+}
+
+/// Room is made of the earlier half of the runs past the pattern's clock:
+/// the later half still finds its event.
+#[test]
+fn the_earlier_half_of_the_runs_past_the_clock_makes_room() {
+    let pattern = engine(vec![step("A"), step("B")], Duration::from_secs(10)).with_max_runs(100);
+    let mut host = Host::new(pattern, true);
+    // A hundred runs, a second apart: the clock has passed 89 of them.
+    for id in 0..100 {
+        let _ = host.feed(&ev("A", id, 0, secs(id)));
+    }
+    assert_eq!(host.held(), 100);
+    // One more, and 45 leave: those that end first.
+    let _ = host.feed(&ev("A", 100, 0, secs(100)));
+    assert_eq!(host.held(), 56);
+    assert_eq!(host.engine.total_runs_dropped, 0);
+    assert_eq!(host.engine.total_runs_evicted, 0);
+    assert!(host.feed(&ev("B", -1, 0, secs(40))).len() < 11);
+    assert_eq!(host.feed(&ev("B", -1, 0, secs(60))).len(), 11);
+}
+
+/// The runs that end at one instant go by halves too, in the order they
+/// were created.
+#[test]
+fn runs_of_one_instant_make_room_by_halves() {
+    let pattern = engine(vec![step("A"), step("B")], Duration::from_secs(10)).with_max_runs(100);
+    let mut host = Host::new(pattern, true);
+    for id in 0..100 {
+        let _ = host.feed(&ev("A", id, 0, 0));
+    }
+    let _ = host.feed(&ev("A", 100, 0, secs(1000)));
+    assert_eq!(host.held(), 51);
+    let given = all_shown(&host.feed(&ev("B", -1, 0, secs(5))));
+    let left: Vec<String> = (50..100).map(|id| format!("{id},-1")).collect();
+    assert_eq!(given, left);
+}
+
+/// One pass over the runs makes room for many starts. As many runs wait here
+/// as the cap holds, and each start finds one more that is over: the half
+/// that ends first goes with it.
+#[test]
+fn a_pass_at_the_cap_makes_room_for_many_starts() {
+    let within = Duration::from_secs(10);
+    let by_key = || engine(vec![step("A"), keyed("B", "b", "a")], within);
+    let forms = [
+        ("listed", by_key().with_predicate_index(false), 629),
+        ("filed", by_key().with_predicate_index(true), 629),
+        ("partitioned", by_key().with_partition_by("k".into()), 640),
+    ];
+    for (form, pattern, lag) in forms {
+        let mut host = Host::new(pattern.with_max_runs(640), true);
+        let mut passes = 0;
+        for now in 0..4_000 {
+            // Events of `B` the pattern does not read move its clock.
+            host.clocks.insert("B".into(), at(secs(now - lag)));
+            let held = host.held();
+            let _ = host.feed(&ev("A", now, now, secs(now)));
+            passes += usize::from(host.held() <= held);
+        }
+        assert_eq!(host.engine.total_runs_dropped, 0, "{form}");
+        assert!((5..30).contains(&passes), "{form}: {passes} passes");
+        // The latest are there.
+        let found = host.feed(&ev("B", -1, 3_900, secs(3_905)));
+        assert_eq!(found.len(), 1, "{form}");
+    }
+}
+
+/// The cap refuses what it refuses on the pattern's own clock: a start with
+/// as many runs in time as it holds.
+#[test]
+fn the_cap_refuses_no_start_it_would_not_refuse_otherwise() {
+    for steps in [false, true] {
+        let pattern = engine(vec![step("A"), step("B")], Duration::from_secs(10));
+        let mut host = Host::new(pattern.with_max_runs(5), steps);
+        // Two starts a second, twenty in time: the cap holds five.
+        for id in 0..200 {
+            let _ = host.feed(&ev("A", id, 0, id * 500));
+        }
+        assert_eq!(host.engine.total_runs_dropped, 150, "steps: {steps}");
+        assert_eq!(host.held(), 5, "steps: {steps}");
+    }
+}
+
+/// Under `partition by`, whose keys each have a cap of their own, the runs
+/// past the clock are no more than one cap in all.
+#[test]
+fn the_runs_past_the_clock_of_all_keys_are_no_more_than_one_cap() {
+    let pattern = engine(vec![step("A"), step("B")], Duration::from_secs(10));
+    let pattern = pattern.with_partition_by("k".into()).with_max_runs(50);
+    let mut host = Host::new(pattern, true);
+    let (mut most, mut least) = (0, usize::MAX);
+    for id in 0..5_000 {
+        let _ = host.feed(&ev("A", id, id, secs(id)));
+        most = most.max(host.held());
+        if id > 100 {
+            least = least.min(host.held());
+        }
+        // A key leaves with its last run in time.
+        assert!(host.engine.stats().partitions <= 11 + LEFT);
+    }
+    // Eleven in time, and one cap past the clock, the half of it at least.
+    assert!(most <= 50 + 11 + LEFT, "{most} runs held");
+    assert!(least >= 25 + 11, "{least} runs held");
+    // The latest are there.
+    assert_eq!(host.feed(&ev("B", -1, 4_980, secs(4_990))).len(), 1);
+}
+
+/// Once the type they wait for has passed their deadline, the runs leave:
+/// what a source in time leaves behind is a handful.
+#[test]
+fn runs_that_are_over_do_not_pile_up() {
+    for partitioned in [false, true] {
+        let mut pattern = engine(vec![step("A"), step("B")], Duration::from_secs(10));
+        if partitioned {
+            pattern = pattern.with_partition_by("k".into());
+        }
+        let mut host = Host::new(pattern, true);
+        for id in 0..5_000 {
+            let _ = host.feed(&ev("A", id, id, secs(id)));
+            let _ = host.feed(&ev("B", id, -1, secs(id)));
+            assert!(host.held() <= 11 + 8, "{} runs at {id} s", host.held());
+        }
+    }
+}
+
+/// A source that falls silent has the runs that wait for it kept, up to the
+/// cap. They leave once it is back and in step with the other: what is held
+/// then is what it was before.
+#[test]
+fn what_a_silence_kept_leaves_once_the_source_is_back() {
+    for partitioned in [false, true] {
+        let steps = vec![step("A"), keyed("B", "b", "a")];
+        let mut pattern = engine(steps, Duration::from_secs(10)).with_max_runs(1_000);
+        if partitioned {
+            pattern = pattern.with_partition_by("k".into());
+        }
+        let mut host = Host::new(pattern, true);
+        let _ = host.feed(&ev("B", -1, -1, 0));
+        for id in 0..3_000 {
+            let _ = host.feed(&ev("A", id, id % 7, secs(id)));
+        }
+        assert!(host.held() > 500, "{} runs kept", host.held());
+        for id in 3_000..5_000 {
+            let _ = host.feed(&ev("A", id, id % 7, secs(id)));
+            let _ = host.feed(&ev("B", id, -1, secs(id)));
+        }
+        assert!(host.held() <= 11 + 8, "{} runs held", host.held());
+        assert_eq!(host.engine.total_runs_dropped, 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Against the pattern's own clock, and against an input in time order
+// ---------------------------------------------------------------------------
+
+/// A pattern of the comparison: its engine, and the types its steps take.
+struct Case {
+    name: &'static str,
+    build: fn() -> SaseEngine,
+    /// Each type, with its place among the sources: one lags no more than
+    /// those after it, so each match's events are read in the order of its
+    /// steps. Where the first read of two types decides what a run takes or
+    /// what cancels it, a closure or an absence that a step ends, an `or`, a
+    /// `.not()`, an `and` that starts the pattern, or the step a trend starts
+    /// from, the two are of one source.
+    types: &'static [(&'static str, usize)],
+    /// For a match that nothing late changes, no closure and nothing that
+    /// cancels it: the pairs of aliases whose events come one after the
+    /// other.
+    order: Option<&'static [(&'static str, &'static str)]>,
+}
+
+const WITHIN: Duration = Duration::from_secs(10);
+
+fn cases() -> Vec<Case> {
+    fn case(
+        name: &'static str,
+        types: &'static [(&'static str, usize)],
+        order: Option<&'static [(&'static str, &'static str)]>,
+        build: fn() -> SaseEngine,
+    ) -> Case {
+        Case {
+            name,
+            build,
+            types,
+            order,
+        }
+    }
+    const AB: &[(&str, usize)] = &[("A", 0), ("B", 1)];
+    const ABC: &[(&str, usize)] = &[("A", 0), ("B", 1), ("C", 2)];
+    const A_THEN_BC: &[(&str, usize)] = &[("A", 0), ("B", 1), ("C", 1)];
+    const ONE_SOURCE: &[(&str, usize)] = &[("A", 0), ("B", 0), ("C", 0)];
+    vec![
+        case("two steps", AB, Some(&[("a", "b")]), || {
+            engine(vec![step("A"), keyed("B", "b", "a")], WITHIN)
+        }),
+        case("three steps", ABC, Some(&[("a", "b"), ("b", "c")]), || {
+            let steps = vec![step("A"), keyed("B", "b", "a"), keyed("C", "c", "b")];
+            engine(steps, WITHIN)
+        }),
+        case(
+            "one type twice",
+            AB,
+            Some(&[("a", "b"), ("b", "b2")]),
+            || {
+                let steps = vec![step("A"), keyed("B", "b", "a"), keyed("B", "b2", "a")];
+                engine(steps, WITHIN)
+            },
+        ),
+        case("a closure in the middle", A_THEN_BC, None, || {
+            let steps = vec![step("A"), all(keyed("B", "b", "a")), keyed("C", "c", "a")];
+            engine(steps, WITHIN)
+        }),
+        case("a trend, then a step", ONE_SOURCE, None, || {
+            let rises = Predicate::CompareRef {
+                field: "v".into(),
+                op: CompareOp::Gt,
+                ref_alias: "b".into(),
+                ref_field: "v".into(),
+            };
+            let rising = SasePattern::Event {
+                event_type: "B".into(),
+                predicate: Some(rises),
+                alias: Some("b".into()),
+            };
+            let steps = vec![step("A"), all(rising), keyed("C", "c", "a")];
+            engine(steps, WITHIN)
+        }),
+        case("a closure at the end", AB, None, || {
+            engine(vec![step("A"), all(keyed("B", "b", "a"))], WITHIN)
+        }),
+        case("the longest closure", AB, None, || {
+            engine(vec![step("A"), all(keyed("B", "b", "a"))], WITHIN)
+                .with_emission_mode(EmissionMode::Longest)
+        }),
+        case("an absence at the end", ABC, None, || {
+            let steps = vec![step("A"), keyed("B", "b", "a"), not(keyed("C", "c", "a"))];
+            engine(steps, WITHIN)
+        }),
+        case("an absence in the middle", A_THEN_BC, None, || {
+            let steps = vec![step("A"), not(keyed("B", "b", "a")), keyed("C", "c", "a")];
+            engine(steps, WITHIN)
+        }),
+        case("a closure, then an absence", ABC, None, || {
+            let closure = all(keyed("B", "b", "a"));
+            engine(vec![step("A"), closure, not(keyed("C", "c", "a"))], WITHIN)
+        }),
+        case("an or", A_THEN_BC, Some(&[("a", "b"), ("a", "c")]), || {
+            let either = or(keyed("B", "b", "a"), keyed("C", "c", "a"));
+            engine(vec![step("A"), either], WITHIN)
+        }),
+        case(
+            "an or of sequences",
+            &[("A", 0), ("B", 1), ("C", 1), ("D", 1)],
+            Some(&[("a", "b"), ("a", "c"), ("c", "d")]),
+            || {
+                let longer = SasePattern::Seq(vec![keyed("C", "c", "a"), keyed("D", "d", "a")]);
+                engine(vec![step("A"), or(keyed("B", "b", "a"), longer)], WITHIN)
+            },
+        ),
+        case(
+            "an and at the end",
+            ABC,
+            Some(&[("a", "b"), ("a", "c")]),
+            || {
+                let both = and(keyed("B", "b", "a"), keyed("C", "c", "a"));
+                engine(vec![step("A"), both], WITHIN)
+            },
+        ),
+        case(
+            "an and, then a step",
+            &[("A", 0), ("B", 0), ("C", 1)],
+            Some(&[("a", "c"), ("b", "c")]),
+            || {
+                let both = and(step("A"), keyed("B", "b", "a"));
+                engine(vec![both, keyed("C", "c", "a")], WITHIN)
+            },
+        ),
+        case("a .not()", A_THEN_BC, None, || {
+            let mut engine = engine(vec![step("A"), keyed("B", "b", "a")], WITHIN);
+            engine.add_negation(
+                "C".into(),
+                Some(Predicate::CompareRef {
+                    field: "k".into(),
+                    op: CompareOp::Eq,
+                    ref_alias: "a".into(),
+                    ref_field: "k".into(),
+                }),
+            );
+            engine
+        }),
+    ]
+}
+
+impl Case {
+    /// Whether the events of `m` are a match by their own times and keys.
+    fn right(&self, m: &MatchResult) -> bool {
+        let Some(order) = self.order else {
+            return true;
+        };
+        let time = |alias: &str| m.captured.get(alias).map(|event| event.timestamp);
+        let key = |event: &Arc<Event>| event.get("k").cloned();
+        let times = m.captured.values().map(|event| event.timestamp);
+        let first = times.clone().min().unwrap();
+        let mut keys = m.captured.values().map(key);
+        let of_all = keys.next().unwrap();
+        times.max().unwrap() - first <= chrono::Duration::from_std(WITHIN).unwrap()
+            && keys.all(|key| key == of_all)
+            && order.iter().all(|(earlier, later)| {
+                let (earlier, later) = (time(earlier), time(later));
+                earlier.is_none() || later.is_none() || earlier <= later
+            })
+    }
+}
+
+/// `n` events of `types`, each at an instant of its own, at most `gap` ms
+/// after the one before it, with two keys.
+fn in_time_order(rng: &mut Rng, types: &[(&str, usize)], n: i64, gap: u64) -> Vec<Event> {
+    let mut ms = 0;
+    (0..n)
+        .map(|id| {
+            ms += 1 + rng.below(gap) as i64;
+            let (event_type, _) = types[rng.below(types.len() as u64) as usize];
+            ev(event_type, id, rng.below(2) as i64, ms)
+        })
+        .collect()
+}
+
+/// How an engine of a case is set, by the number of the round.
+fn set(engine: SaseEngine, round: u64) -> SaseEngine {
+    let engine = match round % 3 {
+        0 => engine,
+        1 => engine.with_predicate_index(true),
+        _ => engine.with_predicate_index(false),
+    };
+    let engine = if round.is_multiple_of(2) {
+        engine
+    } else {
+        engine.with_partition_by("k".into())
+    };
+    let engine = match round % 5 {
+        3 => engine.with_max_out_of_orderness(Duration::from_secs(3)),
+        _ => engine,
+    };
+    // Every other time a cap that bites.
+    match round % 8 {
+        1 => engine.with_max_runs(4),
+        3 => engine
+            .with_max_runs(5)
+            .with_backpressure(BackpressureStrategy::EvictOldest),
+        5 => engine
+            .with_max_runs(5)
+            .with_backpressure(BackpressureStrategy::EvictLeastProgress),
+        _ => engine,
+    }
+}
+
+/// What an engine has let go of or made, ever.
+fn counts(engine: &SaseEngine) -> [u64; 5] {
+    let stats = engine.extended_stats();
+    [
+        stats.total_runs_created,
+        stats.total_runs_completed,
+        stats.total_runs_dropped,
+        stats.total_runs_evicted,
+        engine.total_events_without_value,
+    ]
+}
+
+/// On an input in time order, the pattern gives what it gives on its own
+/// clock, at the same events and in the same order, and drops, evicts and
+/// counts the same: up to where a pattern that time completes comes to its
+/// cap, and makes room where it would refuse a start.
+#[test]
+fn an_input_in_time_order_gives_the_same() {
+    for case in cases() {
+        let mut found = 0;
+        for round in 0..48 {
+            let mut rng = Rng(round * 0x9E37_79B9 + 7);
+            let gap = [400, 3_000][round as usize % 2];
+            let input = in_time_order(&mut rng, case.types, 400, gap);
+            let mut own = Host::new(set((case.build)(), round), false);
+            let mut by_step = Host::new(set((case.build)(), round), true);
+            let mut parted = false;
+            for event in &input {
+                let expected = all_shown(&own.feed(event));
+                let given = all_shown(&by_step.feed(event));
+                parted = part_at_the_cap(&own.engine, &by_step.engine);
+                if parted {
+                    break;
+                }
+                assert_eq!(given, expected, "{}, round {round}: {event:?}", case.name);
+                found += given.len();
+            }
+            if parted {
+                continue;
+            }
+            assert_eq!(all_shown(&by_step.end()), all_shown(&own.end()));
+            assert_eq!(
+                counts(&by_step.engine),
+                counts(&own.engine),
+                "{}, round {round}",
+                case.name
+            );
+        }
+        assert!(found > 0, "{}: nothing matched", case.name);
+    }
+}
+
+/// Whether a pattern that time completes has let a run go at its cap on its
+/// own clock, `own`. The one that goes by the clocks of its steps makes room
+/// there: they hold other runs from then on.
+fn part_at_the_cap(own: &SaseEngine, by_step: &SaseEngine) -> bool {
+    let lost = |engine: &SaseEngine| engine.total_runs_dropped + engine.total_runs_evicted;
+    assert!(lost(by_step) <= lost(own));
+    lost(own) > 0 && !own.holding_types().is_empty()
+}
+
+/// `given` has each of `expected`, as many times.
+fn assert_has(given: &[String], expected: &[String], case: &Case, round: u64, event: &Event) {
+    let has = counted(given.to_vec());
+    for (m, times) in counted(expected.to_vec()) {
+        assert!(
+            has.get(&m).copied().unwrap_or(0) >= times,
+            "{}, round {round}, at {event:?}: {m} {times} times, given {given:?}",
+            case.name
+        );
+    }
+}
+
+/// How often each of `matches` comes.
+fn counted(matches: Vec<String>) -> BTreeMap<String, usize> {
+    let mut counted = BTreeMap::new();
+    for m in matches {
+        *counted.entry(m).or_insert(0) += 1;
+    }
+    counted
+}
+
+/// Whatever the order events come in, inside a type too, the pattern gives
+/// at each event all it gives on its own clock, and what it gives beyond
+/// that is right by the events' times. The cap refuses no start that it does
+/// not refuse otherwise. A trend aside: its groups hold one run each, and an
+/// event that comes late can go on with the one kept for it, where it would
+/// open another.
+#[test]
+fn an_input_out_of_order_gives_nothing_less() {
+    for case in cases() {
+        if case.name == "a trend, then a step" {
+            continue;
+        }
+        let mut more = 0;
+        for round in 0..64 {
+            let mut rng = Rng(round * 0x51_7CC1 + 3);
+            let input = in_time_order(&mut rng, case.types, 300, 1_500);
+            let mut arriving: Vec<(i64, &Event)> = input
+                .iter()
+                .map(|event| {
+                    let late = match rng.below(4) {
+                        0 => rng.below(40_000) as i64,
+                        1 => rng.below(4_000) as i64,
+                        _ => 0,
+                    };
+                    (event.timestamp.timestamp_millis() + late, event)
+                })
+                .collect();
+            arriving.sort_by_key(|(arrival, event)| (*arrival, event.timestamp));
+            let mut own = Host::new(set((case.build)(), round), false);
+            let mut by_step = Host::new(set((case.build)(), round), true);
+            let (mut all_given, mut all_expected) = (Vec::new(), Vec::new());
+            for (_, event) in &arriving {
+                let expected = all_shown(&own.feed(event));
+                let given = by_step.feed(event);
+                for m in &given {
+                    assert!(case.right(m), "{}, round {round}: {}", case.name, shown(m));
+                }
+                if part_at_the_cap(&own.engine, &by_step.engine) {
+                    break;
+                }
+                let given = all_shown(&given);
+                assert_has(&given, &expected, &case, round, event);
+                all_given.extend(given);
+                all_expected.extend(expected);
+            }
+            all_given.extend(all_shown(&by_step.end()));
+            all_expected.extend(all_shown(&own.end()));
+            more += all_given.len() - all_expected.len();
+            let (dropped, own_dropped) = (
+                by_step.engine.total_runs_dropped,
+                own.engine.total_runs_dropped,
+            );
+            assert!(dropped <= own_dropped, "{}, round {round}", case.name);
+        }
+        // A pattern whose waits hold its clock back to the types of all its
+        // steps has nothing more to wait for.
+        let mut engine = (case.build)();
+        engine.follow_step_clocks();
+        let holding = engine.holding_types();
+        let held_back = engine.step_types().iter().all(|ty| holding.contains(ty));
+        assert_eq!(more == 0, held_back, "{}: {more} more", case.name);
+    }
+}
+
+/// A source that lags behind the others, its own events in order, is found
+/// as they are: the same matches, whatever each type lags, from nothing to a
+/// hundred times the `within`, as long as the events of a match come in the
+/// order of its steps.
+#[test]
+fn sources_that_lag_give_what_they_give_in_time_order() {
+    for case in cases() {
+        let mut found = 0;
+        for round in 0..48 {
+            let mut rng = Rng(round * 0x2545_F491 + 11);
+            let input = in_time_order(&mut rng, case.types, 300, 1_500);
+            // Each source lags at least as much as the one before it.
+            let most = [1_000, 10_000, 100_000, 1_000_000][round as usize % 4];
+            let mut lags: Vec<u64> = case.types.iter().map(|_| rng.below(most)).collect();
+            lags.sort_unstable();
+            let lag = |event: &Event| {
+                let (_, source) = case
+                    .types
+                    .iter()
+                    .find(|(ty, _)| *ty == &*event.event_type)
+                    .unwrap();
+                lags[*source] as i64
+            };
+            let mut arriving: Vec<&Event> = input.iter().collect();
+            arriving.sort_by_key(|event| {
+                (
+                    event.timestamp.timestamp_millis() + lag(event),
+                    event.timestamp,
+                )
+            });
+            // No cap here: what it lets go depends on the order of arrival.
+            let uncapped = [0, 8, 16, 7, 15, 23][round as usize % 6];
+            let run = |input: &[&Event], steps: bool| {
+                let mut host = Host::new(set((case.build)(), uncapped), steps);
+                let mut given: Vec<String> = Vec::new();
+                for event in input {
+                    given.extend(host.feed(event).iter().map(by_alias));
+                }
+                given.extend(host.end().iter().map(by_alias));
+                assert_eq!(host.engine.total_runs_dropped, 0);
+                counted(given)
+            };
+            let expected = run(&input.iter().collect::<Vec<_>>(), false);
+            let given = run(&arriving, true);
+            assert_eq!(given, expected, "{}, lags {lags:?} ms", case.name);
+            found += given.len();
+        }
+        assert!(found > 0, "{}: nothing matched", case.name);
+    }
+}

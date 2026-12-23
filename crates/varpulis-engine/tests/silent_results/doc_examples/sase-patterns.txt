@@ -758,6 +758,31 @@ events:
 => Quick { matched: true }
 end
 
+example: stream Exfiltration = Login as l
+says: Timeout Handling: "Where the uploads are read fifteen minutes behind the
+  logins, a login stamped 10:00 waits for them", "though a login stamped
+  10:25 has been read by then". 10:00 is @0s, and 10:10 is inside the
+  `within` (Per-Transition Constraints: "The bound is inclusive").
+events:
+@0s Login { user: "ana" }
+@25m Login { user: "bo" }
+@4m Upload { user: "cy", bytes: 10 }
+@10m Upload { user: "ana", bytes: 20 }
+=> Exfiltration { user: "ana", bytes: 20 }
+end
+
+example: stream Exfiltration = Login as l
+says: Timeout Handling: "It ends once an upload stamped after 10:10 is read";
+  Per-Transition Constraints: "An event stamped later never joins the run".
+  The upload of 10:10:01 does not join it, and the one of 10:09, read after,
+  finds it over.
+events:
+@0s Login { user: "ana" }
+@25m Login { user: "bo" }
+@601s Upload { user: "ana", bytes: 10 }
+@9m Upload { user: "ana", bytes: 20 }
+expect: nothing
+
 example: stream RisingTemp = TempReading
 says: Rising & Monotonic Patterns: "`.increasing()` / `.decreasing()`
   automatically use `.longest()` mode — one alert when the trend ends";

@@ -31,6 +31,7 @@ use varpulis_core::Event;
 
 use crate::advance::{waits_at, Waiting};
 use crate::clock::Timestamp;
+use crate::kept::Late;
 use crate::nfa::{aliases_before, all_aliases, operand_names, Nfa, StateType};
 use crate::predicate::takes;
 use crate::run::Run;
@@ -254,17 +255,20 @@ impl EventParts {
 
     /// Read, once for `event`, the parts that read the event alone of each
     /// condition a run waits on: a run of `runs` the event visits (hidden
-    /// or not), or one `index` files. They spend from the input event's
-    /// budget before any run reads anything, in the order of the sites,
-    /// and count what they leave out once. The engine calls it for each
-    /// event when a run can wait on a site ([`EventParts::waits`]).
+    /// or not), one `index` files, or one of `late`, kept past its end. They
+    /// spend from the input event's budget before any run reads anything, in
+    /// the order of the sites, and count what they leave out once. The engine
+    /// calls it for each event when a run can wait on a site
+    /// ([`EventParts::waits`]).
     #[allow(clippy::inline_always)] // an event with nothing to read costs no call
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     pub(crate) fn read_before_runs(
         &mut self,
         nfa: &Nfa,
         runs: &[Run],
         index: Option<&RunIndex>,
+        late: &[Late],
         event: &Event,
         now: Timestamp,
         evaluator: Option<&dyn ExprEvaluator>,
@@ -280,7 +284,7 @@ impl EventParts {
             .position(|(known, _)| *known == *event.event_type);
         let waited = self.every_type + typed.map_or(0, |at| self.types[at].1);
         if waited > 0 {
-            self.read_sites(nfa, runs, index, event, now, evaluator, waited, typed);
+            self.read_sites(nfa, runs, index, late, event, now, evaluator, waited, typed);
         }
     }
 
@@ -294,6 +298,7 @@ impl EventParts {
         nfa: &Nfa,
         runs: &[Run],
         index: Option<&RunIndex>,
+        late: &[Late],
         event: &Event,
         now: Timestamp,
         evaluator: Option<&dyn ExprEvaluator>,
@@ -373,15 +378,14 @@ impl EventParts {
                 }
             });
         }
-        if let Some(index) = index {
-            for state in index.filed_states(ty) {
-                if found.get() == waited {
-                    break;
-                }
-                if let [next] = nfa.states[state].transitions[..] {
-                    if let Some(site) = site_of(Waiting::Step(next)) {
-                        mark(site);
-                    }
+        let filed = index.into_iter().flat_map(|index| index.filed_states(ty));
+        for state in filed.chain(late.iter().map(|late| late.state)) {
+            if found.get() == waited {
+                break;
+            }
+            if let [next] = nfa.states[state].transitions[..] {
+                if let Some(site) = site_of(Waiting::Step(next)) {
+                    mark(site);
                 }
             }
         }
