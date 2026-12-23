@@ -522,12 +522,11 @@ at the step, however many wait, even if each hides it. A B in `"eu"`
 without `price` counts once when a run reads `price > a.limit`. The stream's
 `.where()` counts nothing at the step (see below). With many runs waiting,
 the engine looks up the runs whose comparisons an event passes, and
-visits every run for which one of them has no value: while the input
-event's budget lasts, what a step's condition counts is the same with 7
-runs waiting as with 8. The parts read once per event spend from the
-input event's budget before any run. A run the engine does not visit
-spends none of that budget, so what the budget cuts can differ with the
-number of runs waiting.
+visits every run for which one of them has no value: while no budget runs
+out, what a step's condition counts is the same with 7 runs waiting as
+with 8. The parts read once per event spend from the input event's budget
+before any run. A run the engine does not visit spends nothing, so what a
+budget cuts can differ with the number of runs waiting.
 
 In event time, a program restored from a snapshot gives what the program
 that never stopped gives: the same results, in the same order, and the same

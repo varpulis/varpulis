@@ -63,8 +63,9 @@
 //! the rest ([`in_reading_order`]). A run the index leaves behind stops, in
 //! that order, at a comparison that has a value and does not hold: had the
 //! event visited it, it would have read nothing more and counted nothing.
-//! So, while the input event's budget lasts, what a condition counts does
-//! not depend on the index (a run left behind spends none of that budget):
+//! So, while no budget runs out, what a condition counts does not depend on
+//! the index (a run left behind spends nothing, not even the steps that a
+//! comparison of two long texts takes):
 //!
 //! - a run is filed only when each comparison with an earlier event has a
 //!   value on the run's side: present, computed, and a number or a string
@@ -1258,12 +1259,12 @@ fn reading(conjunct: &Predicate, step: Earlier<'_>) -> Reading {
 /// reads them once per event, before any run, in this order, and each run
 /// reads what is left (`crate::event_parts`).
 ///
-/// So, while the input event's budget lasts, what a run's condition counts
-/// does not depend on which runs an event visits. The stream's `.where()`
-/// counts nothing at the step, and the other parts read once per event
-/// count once. The rest is read only by a run whose comparisons all hold,
-/// which the predicate index always hands back, and the comparisons
-/// themselves leave no value out.
+/// So, while no budget runs out, what a run's condition counts does not
+/// depend on which runs an event visits. The stream's `.where()` counts
+/// nothing at the step, and the other parts read once per event count once.
+/// The rest is read only by a run whose comparisons all hold, which the
+/// predicate index always hands back, and the comparisons themselves leave
+/// no value out.
 ///
 /// A comparison with an earlier event names the alias of a step before this
 /// one (`step`), as the evaluator reads that name: it finds there the event
