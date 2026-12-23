@@ -70,9 +70,16 @@ const TURNS: u8 = 16;
 /// The entries that an object inside an event, or a list, is given room for
 /// before they are read, when it is the first or stands inside another. Any
 /// other is given the room that the last one took, up to the most: a payload
-/// has to fill that room to have it given again.
+/// has to fill that room to have it given again. One that fills less than
+/// half of its room gives the rest back once it is read ([`is_too_wide`]): an
+/// event may be held for long.
 const ROOM_GIVEN: usize = 4;
 const MOST_ROOM_GIVEN: usize = 64;
+
+/// Whether `filled` entries leave more than half of a `room` empty.
+const fn is_too_wide(room: usize, filled: usize) -> bool {
+    2 * filled < room
+}
 
 /// The type of an event whose payload names none, up to where
 /// [`EventDecoder::decode_typed_by`] gives it one.
@@ -882,6 +889,9 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
             }
         }
         self.decoder.list_hint = values.len().min(MOST_ROOM_GIVEN);
+        if is_too_wide(values.capacity(), values.len()) {
+            values.shrink_to_fit();
+        }
         Ok(Some(Value::array(values)))
     }
 
@@ -908,6 +918,9 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
             }
         }
         self.decoder.nested_hint = nested.len().min(MOST_ROOM_GIVEN);
+        if is_too_wide(nested.capacity(), nested.len()) {
+            nested.shrink_to_fit();
+        }
         Ok(Some(Value::map(nested)))
     }
 }
@@ -921,6 +934,39 @@ mod tests {
         EventDecoder::new()
             .decode("KafkaEvent", payload.as_bytes())
             .unwrap()
+    }
+
+    /// A list or an object is given the room of the one before it, and keeps
+    /// at most twice what it fills of it.
+    #[test]
+    fn a_short_list_after_a_long_one_gives_its_room_back() {
+        fn widest(value: &Value) -> (usize, usize) {
+            let (room, filled, inside) = match value {
+                Value::Array(items) => {
+                    let inside = items.iter().map(widest).max();
+                    (items.capacity(), items.len(), inside)
+                }
+                Value::Map(entries) => {
+                    let inside = entries.values().map(widest).max();
+                    (entries.capacity(), entries.len(), inside)
+                }
+                _ => return (0, 0),
+            };
+            assert!(room <= 2 * filled, "{filled} in {room}: {value:?}");
+            inside.unwrap_or_default().max((room, filled))
+        }
+        let list = format!("[{}1]", "1, ".repeat(63));
+        let fields: Vec<_> = (0..64).map(|i| format!("\"f{i}\": {i}")).collect();
+        let object = format!("{{{}}}", fields.join(", "));
+        let payload = format!(
+            r#"{{"a": {list}, "b": [1], "c": {list}, "d": [], "e": {object}, "f": {{"x": 1}}, "g": {object}, "h": {{}}, "i": [[1], {{"y": [2, 3]}}], "j": {{"z": {{"y": 1}}}}}}"#
+        );
+        let mut decoder = EventDecoder::new();
+        for _ in 0..3 {
+            let event = decoder.decode("E", payload.as_bytes()).unwrap();
+            let widest = event.data.values().map(widest).max();
+            assert_eq!(widest.unwrap().1, 64);
+        }
     }
 
     /// A short text that comes again is shared, in one event and from one to
@@ -957,7 +1003,12 @@ mod tests {
             panic!("{second:?}");
         };
         assert_eq!(items.capacity(), 5);
-        let payload = format!(r#"{{"l": [{}1], "deep": [[[]]]}}"#, "1, ".repeat(63));
+        // The first list inside another is given the room of any first one,
+        // which it fills by more than half, and keeps it.
+        let payload = format!(
+            r#"{{"l": [{}1], "deep": [[[1, 2, 3], 2, 3], 2, 3]}}"#,
+            "1, ".repeat(63)
+        );
         let event = decoder.decode("E", payload.as_bytes()).unwrap();
         let mut rooms = Vec::new();
         let mut at = event.get("deep");
@@ -965,7 +1016,7 @@ mod tests {
             rooms.push(items.capacity());
             at = items.first();
         }
-        assert_eq!(rooms, [MOST_ROOM_GIVEN, ROOM_GIVEN, ROOM_GIVEN]);
+        assert_eq!(rooms, [3, ROOM_GIVEN, ROOM_GIVEN]);
     }
 
     /// An id that comes once does not take the place of a status that comes in
