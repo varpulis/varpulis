@@ -225,7 +225,7 @@ programs, on the inputs their tests and event files give them:
 | programs | most steps | most bytes of emitted events and of the copies held, their values included |
 |---|---:|---:|
 | the workspace's tests | 1 004 500 | 6 800 000 |
-| the examples | 116 | 20 955 |
+| the examples | 117 | 20 955 |
 | the documented programs | 4 742 | 7 582 |
 
 The most steps came from one event read by 100 streams, each of which
