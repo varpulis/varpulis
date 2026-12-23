@@ -1187,7 +1187,7 @@ fn a_to_of_a_join_takes_its_matches() {
 }
 
 /// What the streams of [`ABOVE`] declare.
-const TYPES: &str = r#"event Order:
+const TYPES: &str = r"event Order:
     id: int
     region: str
     meta: {str: str}
@@ -1196,7 +1196,7 @@ event Failed:
     reason: str
     tries: int
 
-"#;
+";
 
 /// What it declares beside its types.
 const VALUES: &str = r#"const ZONE = "eu"
