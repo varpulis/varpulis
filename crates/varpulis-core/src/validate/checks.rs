@@ -1,6 +1,8 @@
 //! Semantic check implementations for Pass 1 and Pass 2.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use super::args::TopicPart;
 use super::bodies::ONE_NAME;
@@ -8,8 +10,9 @@ use super::builtins::{
     self, ParamContext, AGGREGATE_FUNCTIONS, AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS,
     ALERT_PARAMS, LOG_PARAMS, WATERMARK_PARAMS,
 };
+use super::constants::MOST_ALIASES;
 use super::scope::*;
-use super::shapes::{naming, Naming, OF_A_MATCH};
+use super::shapes::{naming, Naming, Shape, Shapes, OF_A_MATCH};
 use super::suggest::did_you_mean;
 use super::{args, constants, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::arith::integral;
@@ -17,6 +20,7 @@ use crate::ast::*;
 use crate::constant::{self, NoLiteral, MOST_VALUES};
 use crate::event::{every_event_has, TIME_KEY, TYPE_KEY};
 use crate::span::Span;
+use crate::types::Type;
 
 // ---------------------------------------------------------------------------
 // Pass 1: Declaration Collection
@@ -266,7 +270,7 @@ pub(super) fn one_name(v: &mut Validator, message: String, hint: String, span: S
 // Pass 2: Semantic Checks
 // ---------------------------------------------------------------------------
 
-pub fn pass2_semantic(v: &mut Validator, program: &Program) {
+pub(super) fn pass2_semantic<'p>(v: &mut Validator, program: &'p Program, shapes: &Shapes<'p>) {
     super::declared::check_extends(v, program);
     for stmt in &program.statements {
         let span = stmt.span;
@@ -279,8 +283,8 @@ pub fn pass2_semantic(v: &mut Validator, program: &Program) {
                 ..
             } => {
                 check_stream_source(v, source, span);
-                check_stream_ops(v, ops, op_spans, source, span);
-                super::at_load::check_stream(v, program, name, source, ops, op_spans, span);
+                check_stream_ops(v, shapes, name, ops, op_spans, source, span);
+                super::at_load::check_stream(v, program, shapes, name, source, ops, op_spans, span);
                 super::at_load::check_closure_end(v, program, source, ops, op_spans, span);
                 super::names::check_stream(v, program, source, ops, op_spans, span);
             }
@@ -493,11 +497,13 @@ fn check_source_name(v: &mut Validator, name: &str, span: Span) {
 // Stream operations checks
 // ---------------------------------------------------------------------------
 
-fn check_stream_ops(
+fn check_stream_ops<'p>(
     v: &mut Validator,
-    ops: &[StreamOp],
+    shapes: &Shapes<'p>,
+    name: &'p str,
+    ops: &'p [StreamOp],
     op_spans: &[Span],
-    source: &StreamSource,
+    source: &'p StreamSource,
     span: Span,
 ) {
     let mut seen_aggregate = false;
@@ -599,6 +605,13 @@ fn check_stream_ops(
         .iter()
         .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
     let of_the_match = |at| is_sequence_source(source) || last_step.is_some_and(|step| step < at);
+    // The event that each operator gets, followed where one of its names is
+    // looked for.
+    let reads = OnceCell::new();
+    let gets = |v: &Validator, at: usize| -> Rc<Shape<'p>> {
+        let reads = reads.get_or_init(|| shapes.stream(v, name, source, ops));
+        Rc::clone(&reads.gets[at])
+    };
 
     // What keeps its events by the key of `.partition_by()`. A join refuses
     // one (E016).
@@ -621,6 +634,16 @@ fn check_stream_ops(
     for (op_idx, op) in ops.iter().enumerate() {
         // Use per-operation op_span if available, fall back to stream declaration op_span
         let op_span = op_spans.get(op_idx).copied().unwrap_or(span);
+        let event = |v: &Validator| gets(v, op_idx);
+        let events = |bare| Events {
+            of: &alias_to_event,
+            matched: of_the_match(op_idx).then_some(Matched {
+                stream: name,
+                event: &event,
+                bare,
+            }),
+            shapes,
+        };
         match op {
             // --- Unimplemented operations (E090) ---
             StreamOp::Map(_) => {
@@ -924,7 +947,12 @@ fn check_stream_ops(
                 // an unpartitioned pattern engine; the engine now refuses it, so
                 // `varpulis check` must say so too rather than passing a program
                 // that will not load.
-                if !matches!(
+                let is_a_step = |name: &str| alias_to_event.contains_key(name);
+                if let Some((why, hint)) =
+                    super::given::not_one_name(expr, in_sequence, is_a_step)
+                {
+                    v.emit_with_hint(Severity::Error, op_span, "E092", why, hint);
+                } else if !matches!(
                     expr,
                     crate::ast::Expr::Ident(_)
                         | crate::ast::Expr::Member { .. }
@@ -942,15 +970,13 @@ fn check_stream_ops(
                     );
                 }
                 if op_idx <= of_the_source {
-                    check_bare_ident_refs(
-                        v,
-                        expr,
-                        &bare_fields,
-                        &alias_to_event,
+                    let known = Known {
+                        fields: &bare_fields,
+                        aliases: &alias_to_event,
                         has_enrich,
-                        ".partition_by()",
-                        op_span,
-                    );
+                        event: &event,
+                    };
+                    check_bare_names(v, expr, &known, ".partition_by()", op_span);
                 }
             }
             StreamOp::Within(expr) => {
@@ -1044,8 +1070,10 @@ fn check_stream_ops(
                 }
                 check_param_values(v, params, ParamContext::Sink, op_span);
                 if op_idx <= of_the_source && op_idx >= looked_at {
-                    for e in op.expressions() {
-                        check_expr_field_refs(v, e, &alias_to_event, op_span);
+                    let topics = params.iter().filter(|param| param.name == args::TOPIC);
+                    let parts = topics.flat_map(|topic| args::topic_parts(&topic.value));
+                    for read in parts.flatten().filter_map(|part| part.read()) {
+                        check_expr_field_refs(v, &read, &events(true), op_span);
                     }
                 }
             }
@@ -1065,25 +1093,24 @@ fn check_stream_ops(
             // --- Expression type checks ---
             StreamOp::Where(expr) => {
                 if op_idx <= of_the_source {
-                    if op_idx >= looked_at {
-                        check_expr_field_refs(v, expr, &alias_to_event, op_span);
-                    }
                     let of_a_match;
-                    let names = if of_the_match(op_idx) {
+                    let fields = if of_the_match(op_idx) {
                         of_a_match = names_of_a_match(v, &bare_fields, &alias_to_event);
                         &of_a_match
                     } else {
                         &bare_fields
                     };
-                    check_bare_ident_refs(
-                        v,
-                        expr,
-                        names,
-                        &alias_to_event,
+                    let known = Known {
+                        fields,
+                        aliases: &alias_to_event,
                         has_enrich,
-                        ".where()",
-                        op_span,
-                    );
+                        event: &event,
+                    };
+                    if op_idx >= looked_at {
+                        let events = events(!known.looks_at_bare_names());
+                        check_expr_field_refs(v, expr, &events, op_span);
+                    }
+                    check_bare_names(v, expr, &known, ".where()", op_span);
                 }
             }
             StreamOp::AllowedLateness(expr) => {
@@ -1098,7 +1125,7 @@ fn check_stream_ops(
             } => {
                 if op_idx <= of_the_source && op_idx >= looked_at {
                     for field in fields {
-                        check_expr_field_refs(v, &field.value, &alias_to_event, op_span);
+                        check_expr_field_refs(v, &field.value, &events(true), op_span);
                     }
                 }
                 if let Some(type_name) = output_type {
@@ -1248,25 +1275,64 @@ const fn is_sequence_source(source: &StreamSource) -> bool {
 // Field reference validation
 // ---------------------------------------------------------------------------
 
-/// Collect a member chain from nested `Expr::Member` expressions.
-/// Returns `Some(("alias", ["field1", "field2", ...]))` for `alias.field1.field2`.
-fn collect_member_chain(expr: &Expr) -> Option<(String, Vec<String>)> {
-    match expr {
-        Expr::Member {
-            expr: inner,
-            member,
-        } => {
-            if let Expr::Ident(root) = inner.as_ref() {
-                Some((root.clone(), vec![member.clone()]))
-            } else if let Some((root, mut chain)) = collect_member_chain(inner) {
-                chain.push(member.clone());
-                Some((root, chain))
-            } else {
-                None
-            }
+/// The name that `e` reads and what it reads of it, `("a", ["x", "y"])` of
+/// `a.x.y` or `a?.x.y`, and nothing of a name alone.
+fn name_read(e: &Expr) -> Option<(&str, Vec<&str>)> {
+    match e {
+        Expr::Ident(name) => Some((name, Vec::new())),
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
+            let (name, mut read) = name_read(expr)?;
+            read.push(member);
+            Some((name, read))
         }
         _ => None,
     }
+}
+
+/// Calls `f` with each name that `e` reads, at any depth and in the order
+/// written, and with what it reads of it ([`name_read`]): not a name that a
+/// lambda or its block binds there, `bound` for a start, nor that of a function
+/// or of a method.
+fn each_name_read<'e>(
+    e: &'e Expr,
+    bound: &mut Vec<&'e str>,
+    f: &mut dyn FnMut(&'e str, &[&'e str]),
+) {
+    if let Some((name, read)) = name_read(e) {
+        if !bound.contains(&name) {
+            f(name, &read);
+        }
+        return;
+    }
+    let before = bound.len();
+    match e {
+        Expr::Call { func, args } => {
+            match &**func {
+                Expr::Ident(_) => {}
+                Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. } => {
+                    each_name_read(expr, bound, f);
+                }
+                func => each_name_read(func, bound, f),
+            }
+            for Arg::Positional(arg) | Arg::Named(_, arg) in args {
+                each_name_read(arg, bound, f);
+            }
+        }
+        Expr::Lambda { params, body } => {
+            bound.extend(params.iter().map(String::as_str));
+            each_name_read(body, bound, f);
+        }
+        // Each name is bound from its `let` on.
+        Expr::Block { stmts, result } => {
+            for (name, _, value, _) in stmts {
+                each_name_read(value, bound, f);
+                bound.push(name);
+            }
+            each_name_read(result, bound, f);
+        }
+        e => e.each_child(&mut |child| each_name_read(child, bound, f)),
+    }
+    bound.truncate(before);
 }
 
 /// W034 on a field that `event`, which declares some, is not declared with.
@@ -1299,156 +1365,157 @@ pub(super) fn undeclared_field(
     ))
 }
 
-/// Walk an expression tree and warn about references to undeclared fields on known events.
-fn check_expr_field_refs(
-    v: &mut Validator,
-    expr: &Expr,
-    alias_to_event: &HashMap<String, String>,
-    span: Span,
-) {
-    match expr {
-        Expr::Member {
-            expr: inner,
-            member,
-        } => {
-            // Try to resolve the full member chain (e.g., alias.customer.address.city)
-            if let Some((root, chain)) = collect_member_chain(expr) {
-                if let Some(event_name) = alias_to_event.get(&root) {
-                    // Validate the first field against the event.
-                    // Skip `LEN` which is a special accessor for Kleene-bound
-                    // aliases (returns the count of captured events), and
-                    // `timestamp`, the time of the event, which has one
-                    // whatever its declaration lists.
-                    if chain[0] != "LEN" && chain[0] != "timestamp" {
-                        check_declared_field(v, event_name, &chain[0], span);
-                    }
+/// The event that an operator gets, followed when it is looked at.
+type Gets<'a, 'p> = &'a dyn Fn(&Validator) -> Rc<Shape<'p>>;
 
-                    // Validate deeper fields through struct type chain
-                    // Find the type of the first field from the event declaration
-                    let mut current_type_name: Option<String> = None;
-                    if let Some(event_info) = v.symbols.events.get(event_name) {
-                        // We only have field names in EventInfo, not types.
-                        // Check if the event also has a matching struct type.
-                        let _ = event_info;
-                    }
-                    // Also check if the event name itself is used as a type with fields
-                    if let Some(type_info) = v.symbols.types.get(event_name) {
-                        for (fname, fty) in &type_info.fields {
-                            if fname == &chain[0] {
-                                if let crate::types::Type::Named(ref n) = fty {
-                                    current_type_name = Some(n.clone());
-                                }
-                                break;
-                            }
-                        }
-                    }
+/// What the names of an expression read, for W034.
+struct Events<'a, 'p> {
+    /// The type of the event that each alias stands for, or each source under
+    /// its own name.
+    of: &'a HashMap<String, String>,
+    /// Where the operator reads the match of a sequence.
+    matched: Option<Matched<'a, 'p>>,
+    /// A stream may have the name of one of these types: its results are read
+    /// under that name too.
+    shapes: &'a Shapes<'p>,
+}
 
-                    // Walk remaining chain through struct types
-                    for field in chain.iter().skip(1) {
-                        let type_name = match current_type_name.take() {
-                            Some(n) => n,
-                            None => break,
-                        };
-                        // Clone the fields we need so we can call v.emit_with_hint later
-                        let resolved = v.symbols.types.get(&type_name).map(|ti| {
-                            let names: Vec<String> =
-                                ti.fields.iter().map(|(n, _)| n.clone()).collect();
-                            let next = ti.fields.iter().find_map(|(n, t)| {
-                                if n == field {
-                                    if let crate::types::Type::Named(ref tn) = t {
-                                        Some(tn.clone())
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            });
-                            (names, next)
-                        });
-                        match resolved {
-                            Some((type_fields, next_type)) => {
-                                if !type_fields.is_empty()
-                                    && !type_fields.iter().any(|f| f == field)
-                                {
-                                    let suggestion = did_you_mean(
-                                        field,
-                                        &type_fields.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                                    );
-                                    v.emit_with_hint(
-                                        Severity::Warning,
-                                        span,
-                                        "W034",
-                                        format!(
-                                            "reference to undeclared field '{field}' on type '{type_name}'"
-                                        ),
-                                        format!(
-                                            "declared fields: {}{}",
-                                            type_fields.join(", "),
-                                            suggestion
-                                        ),
-                                    );
-                                }
-                                current_type_name = next_type;
-                            }
-                            None => break, // Type not found — skip
-                        }
-                    }
-                }
-            } else if let Expr::Ident(name) = inner.as_ref() {
-                // Simple one-level access (fallback for non-chain expressions)
-                if let Some(event_name) = alias_to_event.get(name) {
-                    check_declared_field(v, event_name, member, span);
-                }
-            }
-            // Also recurse into inner expression for nested checks
-            check_expr_field_refs(v, inner, alias_to_event, span);
+/// The match of a sequence, which has the field `x` of its step `b` as `b_x`
+/// too, and as `S.b_x` in the stream `S` that makes it.
+struct Matched<'a, 'p> {
+    stream: &'a str,
+    event: Gets<'a, 'p>,
+    /// Nothing else is said of a name alone (W035).
+    bare: bool,
+}
+
+impl Events<'_, '_> {
+    /// What to say of `name`, which the match has of a step whose event is
+    /// declared without that field, and is not given otherwise.
+    fn undeclared(&self, v: &Validator, name: &str) -> Option<(String, String)> {
+        let matched = self.matched.as_ref()?;
+        let of_a_step = self.of.iter().filter_map(|(alias, event)| {
+            let field = name.strip_prefix(&**alias)?.strip_prefix('_')?;
+            Some((alias, event, field))
+        });
+        let (alias, event, field) = of_a_step.max_by_key(|(alias, ..)| alias.len())?;
+        let said = undeclared_field(v, event, field)?;
+        // A constant that is computed is refused as such.
+        if v.computed.contains_key(name) || self.shapes.may_give(event, field) {
+            return None;
         }
-        Expr::Binary { left, right, .. } => {
-            check_expr_field_refs(v, left, alias_to_event, span);
-            check_expr_field_refs(v, right, alias_to_event, span);
-        }
-        Expr::Unary { expr: inner, .. } => {
-            check_expr_field_refs(v, inner, alias_to_event, span);
-        }
-        Expr::Call { func, args } => {
-            check_expr_field_refs(v, func, alias_to_event, span);
-            for arg in args {
-                match arg {
-                    Arg::Positional(e) | Arg::Named(_, e) => {
-                        check_expr_field_refs(v, e, alias_to_event, span);
-                    }
-                }
-            }
-        }
-        Expr::OptionalMember { expr: inner, .. } => {
-            check_expr_field_refs(v, inner, alias_to_event, span);
-        }
-        Expr::Index { expr: e, index } => {
-            check_expr_field_refs(v, e, alias_to_event, span);
-            check_expr_field_refs(v, index, alias_to_event, span);
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            check_expr_field_refs(v, cond, alias_to_event, span);
-            check_expr_field_refs(v, then_branch, alias_to_event, span);
-            check_expr_field_refs(v, else_branch, alias_to_event, span);
-        }
-        Expr::Coalesce { expr: e, default } => {
-            check_expr_field_refs(v, e, alias_to_event, span);
-            check_expr_field_refs(v, default, alias_to_event, span);
-        }
-        Expr::Array(elems) => {
-            for e in elems {
-                check_expr_field_refs(v, e, alias_to_event, span);
-            }
-        }
-        // Leaves — no recursion needed
-        _ => {}
+        let read = (matched.event)(v);
+        (read.step(alias).is_some() && !read.is_given(name)).then_some(said)
     }
+}
+
+/// W034 on `root.chain`, `root` an alias, or the name, of an event of type
+/// `event`, where that event is declared without the first name of `chain`, or
+/// a struct it holds without the next.
+fn check_chain(v: &mut Validator, root: &str, event: &str, chain: &[&str], span: Span) {
+    let declared = Rc::clone(&v.declared);
+    let Some(&first) = chain.first() else {
+        return;
+    };
+    // The number of the events that a closure took, `b.LEN`; and what every
+    // event has, declared or not.
+    if first == "LEN" || every_event_has(first) {
+        return;
+    }
+    // `process.name`, of an event `process` that carries an object of that
+    // name, and no field `name`: the entry of the object.
+    let object = || declared.field(event, root).filter(|_| root == event);
+    let (ty, entries) = match declared.field(event, first) {
+        Some(ty) => (ty, &chain[1..]),
+        None => match object().filter(|ty| may_hold_entries(followed(v, ty))) {
+            Some(ty) => (ty, chain),
+            None => return check_declared_field(v, event, first, span),
+        },
+    };
+    if let Some((message, hint)) = undeclared_entry(v, ty, entries) {
+        v.emit_with_hint(Severity::Warning, span, "W034", message, hint);
+    }
+}
+
+/// What to say of the first of `entries`, each read of what the one before it
+/// holds, that the struct it is read of is declared without. A value of type
+/// `ty` holds the first.
+fn undeclared_entry(v: &Validator, ty: &Type, entries: &[&str]) -> Option<(String, String)> {
+    let mut ty = ty;
+    for &entry in entries {
+        let Type::Named(name) = followed(v, ty) else {
+            return None;
+        };
+        let fields = &v.symbols.types.get(name)?.fields;
+        let Some((_, next)) = fields.iter().find(|(field, _)| field == entry) else {
+            let fields: Vec<&str> = fields.iter().map(|(field, _)| &**field).collect();
+            if fields.is_empty() {
+                return None;
+            }
+            let suggestion = did_you_mean(entry, &fields);
+            let declared = fields.join(", ");
+            return Some((
+                format!("reference to undeclared field '{entry}' on type '{name}'"),
+                format!("declared fields: {declared}{suggestion}"),
+            ));
+        };
+        ty = next;
+    }
+    None
+}
+
+/// The type that `ty` stands for: what `type A = B` names, and the type of a
+/// value that may be missing.
+fn followed<'t>(v: &'t Validator, ty: &'t Type) -> &'t Type {
+    let mut ty = ty;
+    // `type T = T` leads to itself.
+    for _ in 0..MOST_ALIASES {
+        ty = match ty {
+            Type::Optional(inner) => inner,
+            Type::Named(name) => match v.aliases.get(name) {
+                Some(named) => named,
+                None => return ty,
+            },
+            _ => return ty,
+        };
+    }
+    ty
+}
+
+/// Whether a value of type `ty` may have entries, which a name reads after a
+/// dot.
+const fn may_hold_entries(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Map(..) | Type::Record(_) | Type::Named(_) | Type::Any | Type::Unknown
+    )
+}
+
+/// W034 on each field of an event, or of a match, that its type is declared
+/// without, where the expression names the event.
+fn check_expr_field_refs(v: &mut Validator, expr: &Expr, events: &Events<'_, '_>, span: Span) {
+    let bare = events.matched.as_ref().is_some_and(|matched| matched.bare);
+    let stream = events.matched.as_ref().map(|matched| matched.stream);
+    each_name_read(expr, &mut Vec::new(), &mut |root, chain| {
+        if let Some(event) = events.of.get(root) {
+            let given = |field: &&str| events.shapes.may_give(event, field);
+            if !chain.first().is_some_and(given) {
+                check_chain(v, root, event, chain, span);
+            }
+            return;
+        }
+        let name = match chain.first() {
+            // `S.b_x`, in the stream `S`.
+            Some(&field) if stream == Some(root) => field,
+            // `b_x`, or an entry of it.
+            Some(_) => root,
+            None if bare => root,
+            None => return,
+        };
+        if let Some((message, hint)) = events.undeclared(v, name) {
+            v.emit_with_hint(Severity::Warning, span, "W034", message, hint);
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1478,166 +1545,82 @@ fn names_of_a_match(
     names
 }
 
-/// Walk an expression and warn about bare identifiers that don't match any
-/// known event field, alias, variable, or built-in variable.
-///
-/// This catches typos like `.where(temprature > 30)` when the field is `temperature`.
-fn check_bare_ident_refs(
+/// What is known of the bare names that an operator reads.
+struct Known<'a, 'p> {
+    /// Those of the fields that the events of the stream are declared with, or
+    /// that an operator before gave.
+    fields: &'a [String],
+    /// An alias alone is no field.
+    aliases: &'a HashMap<String, String>,
+    has_enrich: bool,
+    event: Gets<'a, 'p>,
+}
+
+impl Known<'_, '_> {
+    /// Whether anything is said of a bare name: not so without the fields of
+    /// the events, where any name may be one.
+    const fn looks_at_bare_names(&self) -> bool {
+        !self.fields.is_empty() || self.has_enrich
+    }
+
+    /// Whether `name` is known: a field, an alias, a variable, a function, or
+    /// a word that is something else, or refused as such (E055).
+    fn has(&self, v: &Validator, name: &str) -> bool {
+        self.aliases.contains_key(name)
+            || every_event_has(name)
+            || self.fields.iter().any(|field| field == name)
+            || v.symbols.variables.contains_key(name)
+            || builtins::is_known_function(name)
+            || matches!(name, "true" | "false" | "null")
+            || super::given::meant_for(name).is_some()
+            || (self.has_enrich && builtins::ENRICH_BUILTIN_VARS.contains(&name))
+    }
+}
+
+/// W035 on each bare name of `expr` that is known to be no field of the event
+/// the operator gets, nor anything else: `.where(temprature > 30)` where the
+/// field is `temperature`. The event may be a match, or have the names that
+/// another stream gave it.
+fn check_bare_names(
     v: &mut Validator,
     expr: &Expr,
-    bare_fields: &[String],
-    alias_to_event: &HashMap<String, String>,
-    has_enrich: bool,
+    known: &Known<'_, '_>,
     context: &str,
     span: Span,
 ) {
-    // Skip validation when we have no field information (can't tell valid from invalid)
-    if bare_fields.is_empty() && !has_enrich {
+    if !known.looks_at_bare_names() {
         return;
     }
-
-    match expr {
-        Expr::Ident(name) => {
-            // Skip if it's a known alias (e.g., `a` in `a.field`)
-            if alias_to_event.contains_key(name) {
-                return;
-            }
-            // Skip if it's a known bare event field, or what every event has
-            if every_event_has(name) || bare_fields.iter().any(|f| f == name) {
-                return;
-            }
-            // Skip if it's a declared variable/constant
-            if v.symbols.variables.contains_key(name) {
-                return;
-            }
-            // Skip if it's a built-in function name
-            if builtins::is_known_function(name) {
-                return;
-            }
-            // Skip boolean literals and common constants, and the words
-            // refused for them (E055)
-            if matches!(name.as_str(), "true" | "false" | "null")
-                || super::given::meant_for(name).is_some()
-            {
-                return;
-            }
-            // Skip enrich built-in variables
-            if has_enrich && builtins::ENRICH_BUILTIN_VARS.contains(&name.as_str()) {
-                return;
-            }
-            // Unknown identifier — likely a typo. An alias alone is no field.
-            let mut candidates: Vec<&str> = bare_fields.iter().map(|s| s.as_str()).collect();
-            if has_enrich {
-                candidates.extend(builtins::ENRICH_BUILTIN_VARS);
-            }
-            let suggestion = did_you_mean(name, &candidates);
-            v.emit_with_hint(
-                Severity::Warning,
-                span,
-                "W035",
-                format!("unknown field '{name}' in {context}"),
-                format!("available fields: {}{}", candidates.join(", "), suggestion),
-            );
+    let mut unknown = Vec::new();
+    // `a` in `a.x` is looked at by others.
+    each_name_read(expr, &mut Vec::new(), &mut |name, read| {
+        if read.is_empty() && !known.has(v, name) {
+            unknown.push(name);
         }
-        // Skip member expressions — handled by check_expr_field_refs
-        Expr::Member { .. } => {}
-        // Recurse into sub-expressions
-        Expr::Binary { left, right, .. } => {
-            check_bare_ident_refs(
-                v,
-                left,
-                bare_fields,
-                alias_to_event,
-                has_enrich,
-                context,
-                span,
-            );
-            check_bare_ident_refs(
-                v,
-                right,
-                bare_fields,
-                alias_to_event,
-                has_enrich,
-                context,
-                span,
-            );
-        }
-        Expr::Unary { expr: inner, .. } => {
-            check_bare_ident_refs(
-                v,
-                inner,
-                bare_fields,
-                alias_to_event,
-                has_enrich,
-                context,
-                span,
-            );
-        }
-        Expr::Call { args, .. } => {
-            // Don't recurse into func (it's a function name ident), only args
-            for arg in args {
-                match arg {
-                    Arg::Positional(e) | Arg::Named(_, e) => {
-                        check_bare_ident_refs(
-                            v,
-                            e,
-                            bare_fields,
-                            alias_to_event,
-                            has_enrich,
-                            context,
-                            span,
-                        );
-                    }
-                }
-            }
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            check_bare_ident_refs(
-                v,
-                cond,
-                bare_fields,
-                alias_to_event,
-                has_enrich,
-                context,
-                span,
-            );
-            check_bare_ident_refs(
-                v,
-                then_branch,
-                bare_fields,
-                alias_to_event,
-                has_enrich,
-                context,
-                span,
-            );
-            check_bare_ident_refs(
-                v,
-                else_branch,
-                bare_fields,
-                alias_to_event,
-                has_enrich,
-                context,
-                span,
-            );
-        }
-        Expr::Index { expr: e, index } => {
-            check_bare_ident_refs(v, e, bare_fields, alias_to_event, has_enrich, context, span);
-            check_bare_ident_refs(
-                v,
-                index,
-                bare_fields,
-                alias_to_event,
-                has_enrich,
-                context,
-                span,
-            );
-        }
-        // Leaves and other nodes — no bare ident checking needed
-        _ => {}
+    });
+    if unknown.is_empty() {
+        return;
+    }
+    let event = (known.event)(v);
+    let mut candidates: Vec<&str> = known.fields.iter().map(String::as_str).collect();
+    let others = event.names_known();
+    let others = others.iter().map(String::as_str);
+    let others: Vec<&str> = others.filter(|name| !candidates.contains(name)).collect();
+    candidates.extend(others);
+    if known.has_enrich {
+        candidates.extend(builtins::ENRICH_BUILTIN_VARS);
+    }
+    // `b` in `count(b)` or `b[0].x`: a step of a match, or a source of a join.
+    let is_unknown = |name: &&str| event.lacks(name) && event.under(name).is_none();
+    for name in unknown.into_iter().filter(is_unknown) {
+        let suggestion = did_you_mean(name, &candidates);
+        v.emit_with_hint(
+            Severity::Warning,
+            span,
+            "W035",
+            format!("unknown field '{name}' in {context}"),
+            format!("available fields: {}{}", candidates.join(", "), suggestion),
+        );
     }
 }
 
@@ -2102,6 +2085,118 @@ pub(super) fn bare_in_an_aggregate(v: &mut Validator, name: &str, span: Span) {
     );
 }
 
+/// Whether `name` is an aggregate function, the engine's or the host's.
+fn is_an_aggregate(v: &Validator, name: &str) -> bool {
+    builtins::is_aggregate_function(name) || v.host.knows_aggregate(name)
+}
+
+/// How to compute `item`, one of `items`, that calls another function on what
+/// aggregates give, `u: round(avg(x), 1)`: in the operator after. `None` where
+/// it reads no aggregate.
+fn after_the_aggregate(v: &Validator, item: &AggItem, items: &[AggItem]) -> Option<String> {
+    let mut calls = Vec::new();
+    let mut reads_a_field = false;
+    aggregates_of(v, &item.expr, &mut calls, &mut reads_a_field);
+    if calls.is_empty() {
+        return None;
+    }
+    let say = |code: &str| {
+        Some(format!(
+            "an `.aggregate()` computes aggregate functions and their arithmetic: the operator \
+             after it computes the rest, {code}"
+        ))
+    };
+    let in_general = || say("as in `.aggregate(mean: avg(x)).emit(y: round(mean, 1))`");
+    // No event is left there to read a field of.
+    if reads_a_field {
+        return in_general();
+    }
+    let calls: Vec<(&Expr, String)> = calls.into_iter().map(|e| (e, args::render(e))).collect();
+    let mut computed = args::render(&item.expr);
+    let mut named: Vec<(String, String)> = Vec::new();
+    for (call, written) in &calls {
+        // Twice the same one is one item.
+        if named.iter().any(|(_, before)| before == written) {
+            continue;
+        }
+        // The name of an item has no backquotes.
+        let is_plain = |name: &str| name.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let name = match call {
+            Expr::Call { func, args } => match (func.as_ref(), args.as_slice()) {
+                (Expr::Ident(name), [Arg::Positional(Expr::Ident(field)), ..])
+                    if is_plain(field) =>
+                {
+                    format!("{name}_{field}")
+                }
+                _ => "n".to_string(),
+            },
+            _ => continue,
+        };
+        let taken = |name: &str| {
+            let mut before = named.iter().map(|(name, _)| name);
+            items.iter().any(|item| item.alias == name) || before.any(|before| before == name)
+        };
+        let name = super::join::free_name(&name, &taken);
+        // A text may hold the same words, `concat("avg(x): ", avg(x))`.
+        let times = calls.iter().filter(|(_, other)| other == written).count();
+        let Some(with_the_name) = in_the_place_of(written, times, &computed, &name) else {
+            return in_general();
+        };
+        computed = with_the_name;
+        named.push((name, written.clone()));
+    }
+    let first: Vec<String> = named
+        .iter()
+        .map(|(name, of)| format!("{name}: {of}"))
+        .collect();
+    let (first, alias) = (first.join(", "), &item.alias);
+    let written = format!(".aggregate({first}).emit({alias}: {computed})");
+    say(&super::given::quoted(&written))
+}
+
+/// `text`, an expression as a program writes it, with `name` in the place of
+/// each `call` there: not of the end of a longer name, `my_sum(x)` for `sum(x)`.
+/// `None` where it is not there as many `times`.
+fn in_the_place_of(call: &str, times: usize, text: &str, name: &str) -> Option<String> {
+    let mut replaced = String::with_capacity(text.len());
+    let (mut from, mut found) = (0, 0);
+    for (at, _) in text.match_indices(call) {
+        let before = text[..at].chars().next_back();
+        let of_a_longer_name = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+        if before.is_some_and(of_a_longer_name) {
+            continue;
+        }
+        replaced.push_str(&text[from..at]);
+        replaced.push_str(name);
+        from = at + call.len();
+        found += 1;
+    }
+    replaced.push_str(&text[from..]);
+    (found == times).then_some(replaced)
+}
+
+/// The calls of aggregate functions in `e`, in the order written: not those
+/// that one of them holds. `reads_a_field` where `e` reads a name in none.
+fn aggregates_of<'e>(
+    v: &Validator,
+    e: &'e Expr,
+    calls: &mut Vec<&'e Expr>,
+    reads_a_field: &mut bool,
+) {
+    let Expr::Call { func, args } = e else {
+        *reads_a_field |= matches!(e, Expr::Ident(name) if !v.symbols.variables.contains_key(name));
+        return e.each_child(&mut |child| aggregates_of(v, child, calls, reads_a_field));
+    };
+    match &**func {
+        Expr::Ident(name) if is_an_aggregate(v, name) => return calls.push(e),
+        Expr::Ident(_) => {}
+        func => aggregates_of(v, func, calls, reads_a_field),
+    }
+    for Arg::Positional(arg) | Arg::Named(_, arg) in args {
+        aggregates_of(v, arg, calls, reads_a_field);
+    }
+}
+
 /// The items of an `.aggregate()`, in a stream where the names of `events` stand
 /// for its events.
 fn check_aggregate_items(
@@ -2124,8 +2219,12 @@ fn check_aggregate_items(
         let mut calls = Vec::new();
         super::at_load::aggregate_calls(&item.expr, &mut calls);
         for (func_name, args) in calls {
-            if !builtins::is_aggregate_function(func_name) && !v.host.knows_aggregate(func_name) {
-                let suggestion = did_you_mean(func_name, AGGREGATE_FUNCTIONS);
+            if !is_an_aggregate(v, func_name) {
+                let hint = after_the_aggregate(v, item, items).unwrap_or_else(|| {
+                    let suggestion = did_you_mean(func_name, AGGREGATE_FUNCTIONS);
+                    let known = AGGREGATE_FUNCTIONS.join(", ");
+                    format!("known aggregate functions: {known}{suggestion}")
+                });
                 v.emit_with_hint(
                     Severity::Error,
                     span,
@@ -2134,11 +2233,7 @@ fn check_aggregate_items(
                         "unknown aggregate function '{}' in alias '{}'",
                         func_name, item.alias
                     ),
-                    format!(
-                        "known aggregate functions: {}{}",
-                        AGGREGATE_FUNCTIONS.join(", "),
-                        suggestion
-                    ),
+                    hint,
                 );
                 continue;
             }
