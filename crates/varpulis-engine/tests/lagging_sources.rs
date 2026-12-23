@@ -686,6 +686,47 @@ stream Out = P
     }
 }
 
+/// A step's condition counts an event it cannot judge when a run waits for
+/// it. Past its end, a run does as long as an event finds it: one that is not
+/// past that end too, and that has the values it waits for, or none to
+/// compare.
+#[test]
+fn an_event_counts_for_the_runs_past_their_end_that_it_finds() {
+    let vpl = |by_key: &str| {
+        format!(
+            "stream Out = A where open == 1 as a -> B where ok == 1 and k == a.k as b
+    .within(10s){by_key}
+    .emit(k: a.k)
+"
+        )
+    };
+    let a = |at: i64, k: i64, open: i64| format!("@{at}s A {{ k: {k}, open: {open} }}\n");
+    for by_key in ["", "\n    .partition_by(k)"] {
+        for others in [0, 20] {
+            // Of the key 1 a run, and of as many keys more, end at 10 s.
+            let opened: String = (1..=others + 1).map(|k| a(0, k, 1)).collect();
+            for (b, count, pairs) in [
+                ("@5s B { k: 1 }", 1, 0),
+                ("@10s B { k: 1 }", 1, 0),
+                ("@11s B { k: 1 }", 0, 0),
+                ("@5s B { k: 99 }", 0, 0),
+                ("@5s B { k: null }", 0, 0),
+                ("@5s B { ok: 1 }", 1, 0),
+                ("@5s B { k: 1, ok: 1 }", 0, 1),
+            ] {
+                // Read after an `A` stamped 12 s, which opens no run.
+                let lines = format!("@0s B {{ k: 99, ok: 1 }}\n{opened}{}{b}\n", a(12, 1, 0));
+                let (given, losses) = given_at_most(None, &vpl(by_key), &lines, "Out");
+                assert_eq!(given.len(), pairs, "{b}, {others} others{by_key}");
+                assert_eq!(
+                    losses.filters_without_value, count,
+                    "{b}, {others} others{by_key}"
+                );
+            }
+        }
+    }
+}
+
 /// What a pass closes finds the clocks no earlier than they stood before it:
 /// a run they had passed takes nothing the pass gives, however many others
 /// wait beside it.

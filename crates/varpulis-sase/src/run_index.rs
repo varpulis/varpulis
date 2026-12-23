@@ -92,6 +92,7 @@ use varpulis_core::{Event, Value};
 
 use crate::clock::Timestamp;
 use crate::interval_tree::{IntervalTree, Slot};
+use crate::kept::Left;
 use crate::nfa::{Nfa, StateType};
 use crate::run::Run;
 use crate::types::{CompareOp, Predicate};
@@ -261,6 +262,22 @@ impl Lookup {
     /// Feed `hasher` what the runs `event` can be for are filed by.
     pub(crate) fn hash_event(&self, event: &Event, hasher: &mut FxHasher) -> Equal {
         hash_read(&self.eq, event, hasher)
+    }
+
+    /// Whether `event` finds `run` by what it is filed by. `None` when it
+    /// cannot be filed.
+    pub(crate) fn finds(&self, run: &Run, event: &Event) -> Option<bool> {
+        let (mut filed, mut read) = (FxHasher::default(), FxHasher::default());
+        if !self.hash_run(run, &mut filed) {
+            return None;
+        }
+        let found = self.takes(&event.event_type)
+            && match self.hash_event(event, &mut read) {
+                Equal::Hashed => filed.finish() == read.finish(),
+                Equal::ToNone => false,
+                Equal::NoValue => true,
+            };
+        Some(found)
     }
 }
 
@@ -456,10 +473,12 @@ struct Parked {
     text_bounds: u64,
 }
 
-/// The runs filed in one NFA state, and the kind of their bounds.
+/// The runs filed in one NFA state, the kind of their bounds, and their ends.
 #[derive(Debug, Default)]
 struct Filed {
     runs: usize,
+    /// The event-time deadline of each that has one, for watermark expiry.
+    ends: BTreeSet<(DateTime<Utc>, Slot)>,
     /// For each ordering of the state's plan (`StatePlan::others`), the
     /// runs filed under a string bound for it; the other runs are filed
     /// under a number.
@@ -497,14 +516,17 @@ fn for_each_bit(mut bits: u64, mut f: impl FnMut(usize)) {
     }
 }
 
-/// Where a run an event may be for is, among those the event does not find
-/// in the list.
+/// Where a run an event may be for is, among those the event visits after
+/// the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Woken {
     /// In the index of its list.
     Filed(Slot),
     /// Kept past its end ([`super::kept`]).
     Kept(Slot),
+    /// Left past its end at this place of the list
+    /// ([`super::kept::Finds::Kept`]).
+    Listed(Slot),
 }
 
 /// A state's map of buckets is not shrunk below this many entries' room.
@@ -518,15 +540,14 @@ pub(crate) struct RunIndex {
     plan: Arc<IndexPlan>,
     /// Per NFA state: equality key -> bucket.
     buckets: Vec<FxHashMap<u64, Bucket>>,
-    /// Per NFA state: the runs filed there, and the kinds of their bounds.
+    /// Per NFA state: the runs filed there, the kinds of their bounds, and
+    /// their ends.
     filed: Vec<Filed>,
     slab: Vec<Option<Parked>>,
     free: Vec<Slot>,
     len: usize,
     /// Wall-clock deadlines, for processing-time expiry.
     deadlines: BTreeSet<(Timestamp, Slot)>,
-    /// Event-time deadlines, for watermark expiry.
-    event_time_deadlines: BTreeSet<(DateTime<Utc>, Slot)>,
     /// Reused between lookups.
     scratch: Vec<Slot>,
 }
@@ -589,6 +610,7 @@ impl RunIndex {
                 .iter()
                 .map(|state| Filed {
                     runs: 0,
+                    ends: BTreeSet::new(),
                     text: vec![0; state.as_ref().map_or(0, |plan| plan.others.len())].into(),
                 })
                 .collect(),
@@ -597,7 +619,6 @@ impl RunIndex {
             free: Vec::new(),
             len: 0,
             deadlines: BTreeSet::new(),
-            event_time_deadlines: BTreeSet::new(),
             scratch: Vec::new(),
         }
     }
@@ -770,7 +791,7 @@ impl RunIndex {
             self.deadlines.insert((deadline, slot));
         }
         if let Some(deadline) = event_time_deadline {
-            self.event_time_deadlines.insert((deadline, slot));
+            self.filed[state].ends.insert((deadline, slot));
         }
         self.len += 1;
     }
@@ -794,10 +815,14 @@ impl RunIndex {
     /// bucket its equalities find, and every run of the state when one of
     /// the equalities is the comparison without a value. They judge it as
     /// they would without the index.
+    ///
+    /// Of the runs `left` here past their end, it wakes those the event
+    /// finds ([`Left`]): by the equalities, whatever the other comparisons.
     pub(crate) fn candidates(
         &mut self,
         event: &Event,
         refuses: impl Fn(usize) -> bool,
+        left: Option<&Left<'_>>,
         out: &mut Vec<(u64, Woken)>,
     ) {
         if self.len == 0 {
@@ -884,26 +909,72 @@ impl RunIndex {
                 // reached; waking the bucket would still be exact.
                 None => body.slots(&mut slots),
             }
+            if let Some(left) = left {
+                let ends = filed.ends.range((event.timestamp, 0)..);
+                let passed = ends.take_while(|(end, _)| left.is_passed(*end));
+                let eq_hash = hasher.finish();
+                slots.extend(passed.map(|&(_, slot)| slot).filter(|&slot| {
+                    let parked = self.slab[slot as usize].as_ref();
+                    parked.is_some_and(|parked| parked.eq_hash == eq_hash)
+                }));
+                slots.sort_unstable();
+                slots.dedup();
+            }
         }
 
         out.reserve(slots.len());
-        out.extend(
-            slots
-                .iter()
-                .map(|&slot| (self.run(slot).seq, Woken::Filed(slot))),
-        );
+        for &slot in &slots {
+            let run = self.run(slot);
+            if left.is_none_or(|left| !left.misses(run)) {
+                out.push((run.seq, Woken::Filed(slot)));
+            }
+        }
         self.scratch = slots;
     }
 
-    /// The states whose filed runs wait for an event of type `event_type`.
-    pub(crate) fn filed_states<'a>(&'a self, event_type: &str) -> impl Iterator<Item = usize> + 'a {
-        self.plan
-            .by_type
-            .get(event_type)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&state| self.filed[state].runs > 0)
+    /// The states where a filed run waits for `event`: one that is not past
+    /// its end, or one of those `left` there that the event finds ([`Left`]).
+    pub(crate) fn filed_states<'a>(
+        &'a self,
+        event: &'a Event,
+        left: Option<&'a Left<'a>>,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let states = self.plan.by_type.get(&*event.event_type);
+        let states = states.into_iter().flatten().copied();
+        states.filter(move |&state| self.one_waits(state, event, left))
+    }
+
+    /// Whether a run filed at `state`, whose step takes events of the type of
+    /// `event`, waits for it ([`Self::filed_states`]).
+    fn one_waits(&self, state: usize, event: &Event, left: Option<&Left<'_>>) -> bool {
+        let filed = &self.filed[state];
+        let (Some(left), Some(&(end, last))) = (left, filed.ends.last()) else {
+            return filed.runs > 0;
+        };
+        if filed.runs > filed.ends.len() || !left.is_passed(end) {
+            return true;
+        }
+        // They are all past their end.
+        if event.timestamp > end {
+            return false;
+        }
+        let found = |slot: Slot| !left.misses(self.run(slot));
+        let eq = self.plan.plans[state]
+            .as_ref()
+            .map_or(&[][..], |plan| &plan.eq);
+        let mut hasher = FxHasher::default();
+        match hash_read(eq, event, &mut hasher) {
+            Equal::ToNone => false,
+            Equal::Hashed if !eq.is_empty() => {
+                let mut slots = Vec::new();
+                if let Some(bucket) = self.buckets[state].get(&hasher.finish()) {
+                    bucket.slots(&mut slots);
+                }
+                slots.into_iter().any(found)
+            }
+            // Its values tell none apart: the last to end is found, or none.
+            Equal::Hashed | Equal::NoValue => found(last),
+        }
     }
 
     /// The run filed at `slot`, as [`RunIndex::candidates`] hands it.
@@ -943,19 +1014,21 @@ impl RunIndex {
     }
 
     /// Drop the runs the watermark has passed (`Run::is_timed_out_event_time`),
-    /// each handed to `expired` first.
+    /// each handed to `expired` first: state by state, the first to end first.
     pub(crate) fn expire_event_time(
         &mut self,
         watermark: DateTime<Utc>,
         mut expired: impl FnMut(Run),
     ) -> usize {
         let mut count = 0;
-        while let Some(&(deadline, slot)) = self.event_time_deadlines.first() {
-            if watermark <= deadline {
-                break;
+        for state in 0..self.filed.len() {
+            while let Some(&(deadline, slot)) = self.filed[state].ends.first() {
+                if watermark <= deadline {
+                    break;
+                }
+                expired(self.take(slot));
+                count += 1;
             }
-            expired(self.take(slot));
-            count += 1;
         }
         count
     }
@@ -973,11 +1046,11 @@ impl RunIndex {
         }
         for filed in &mut self.filed {
             filed.runs = 0;
+            filed.ends.clear();
             filed.text.fill(0);
         }
         self.free.clear();
         self.deadlines.clear();
-        self.event_time_deadlines.clear();
         self.len = 0;
         runs
     }
@@ -1063,7 +1136,8 @@ impl RunIndex {
             debug_assert!(found, "a filed run's deadline moved while it was filed");
         }
         if let Some(deadline) = parked.run.event_time_deadline {
-            let found = self.event_time_deadlines.remove(&(deadline, slot));
+            let ends = &mut self.filed[parked.state].ends;
+            let found = ends.remove(&(deadline, slot));
             debug_assert!(
                 found,
                 "a filed run's event-time deadline moved while it was filed"
@@ -1731,11 +1805,11 @@ mod tests {
     /// The runs `event` wakes, taken out of the index.
     fn candidates(index: &mut RunIndex, event: &Event) -> Vec<Run> {
         let mut woken = Vec::new();
-        index.candidates(event, |_| false, &mut woken);
+        index.candidates(event, |_| false, None, &mut woken);
         woken
             .into_iter()
             .map(|(_, at)| match at {
-                Woken::Filed(slot) | Woken::Kept(slot) => index.remove(slot),
+                Woken::Filed(slot) | Woken::Kept(slot) | Woken::Listed(slot) => index.remove(slot),
             })
             .collect()
     }
