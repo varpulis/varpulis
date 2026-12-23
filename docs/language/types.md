@@ -340,6 +340,10 @@ objects are automatically converted to the correct structure.
 On a stream with no `->`, the alias names the event the stream reads, in its
 operators and in the functions they call: `o.total` is the event's `total`.
 
+An event may carry an object that has the name of its type, as an event
+`process` with `"process": {"name": "curl"}`. `process.name` is the event's
+field `name` or, when it has none, the entry `name` of that object.
+
 ### Method Calls
 
 Values support method-call syntax for built-in operations. Any built-in function

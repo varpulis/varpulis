@@ -145,23 +145,21 @@ impl Event {
     /// sequence, with their names.
     #[doc(hidden)]
     pub fn part(&self, name: &str) -> Option<&Part> {
-        self.match_with(name).map(|(_, part)| part)
+        let own = self.own_part(name);
+        own.or_else(|| self.of_the_sources().find_map(|event| event.part(name)))
     }
 
-    /// [`Self::part`], and the match it is a part of.
+    /// The step, or the source, that `name` names in this very match.
     #[inline]
-    fn match_with(&self, name: &str) -> Option<(&Self, &Part)> {
-        let parts = self.parts.as_deref()?;
-        let own = parts.iter().find(|part| part.is_named(name));
-        own.map(|part| (self, part))
-            .or_else(|| Self::in_a_source(parts, name))
+    fn own_part(&self, name: &str) -> Option<&Part> {
+        self.parts().iter().find(|part| part.is_named(name))
     }
 
-    fn in_a_source<'a>(parts: &'a [Part], name: &str) -> Option<(&'a Self, &'a Part)> {
-        let sources = parts.iter().filter(|part| part.count().is_none());
-        sources
-            .filter_map(Part::last)
-            .find_map(|event| event.match_with(name))
+    /// The events of the sources of the join whose match this event is, in
+    /// the join's order.
+    fn of_the_sources(&self) -> impl Iterator<Item = &SharedEvent> {
+        let sources = self.parts().iter().filter(|part| part.count().is_none());
+        sources.filter_map(Part::last)
     }
 
     /// The match whose steps, or sources, are `parts`.
@@ -184,13 +182,16 @@ impl Event {
     /// - of a source of a join, what its event answers; without an event, the
     ///   source has its key, `null`, which is a field of the match, and
     ///   nothing else;
+    /// - of a step or a source of the matches that a join takes, what the
+    ///   first of its sources that gives it a value does, as a bare field is
+    ///   that of the first source that carries it;
     /// - else the field `name.member`;
     /// - else, on an event of the type `name`, what the event answers for
     ///   `member`;
     /// - else the entry `member` of the map in the field `name`.
     ///
-    /// The name found first decides: a step whose last event has no such
-    /// field has no value, whatever other field looks like it.
+    /// A step whose last event has no such field has no value, whatever other
+    /// field looks like it, and so has a source.
     #[doc(hidden)]
     pub fn member(&self, name: &str, member: &str) -> Option<Cow<'_, Value>> {
         self.member_with(name, member, |ty| Some(Value::str(ty)))
@@ -203,27 +204,46 @@ impl Event {
         &self,
         name: &str,
         member: &str,
-        text: impl FnOnce(&str) -> Option<Value>,
+        text: impl Fn(&str) -> Option<Value>,
     ) -> Option<Cow<'_, Value>> {
-        if let Some((matched, part)) = self.match_with(name) {
-            return match (&part.kind, part.last()) {
-                (Kind::Step(count), _) if member == "LEN" => {
-                    Some(Cow::Owned(Value::Int(*count as i64)))
-                }
-                (_, Some(event)) => event.read_with(member, text),
-                (Kind::Step(_), None) => None,
-                (Kind::Source(_), None) => matched.field_of(name, member),
-            };
+        let value = self.member_of_a_part(name, member, &text);
+        if value.is_some() || self.part(name).is_some() {
+            return value;
         }
         if let Some(value) = self.field_of(name, member) {
             return Some(value);
         }
         if *name == *self.event_type {
-            return self.read_with(member, text);
+            if let Some(value) = self.read_with(member, text) {
+                return Some(value);
+            }
         }
         match self.get(name)? {
             Value::Map(entries) => entries.get(member).map(Cow::Borrowed),
             _ => None,
+        }
+    }
+
+    /// What the step or the source `name` of this match gives for `member`, or
+    /// what the first of its sources does, in whose match a step or a source
+    /// has the name.
+    fn member_of_a_part(
+        &self,
+        name: &str,
+        member: &str,
+        text: &impl Fn(&str) -> Option<Value>,
+    ) -> Option<Cow<'_, Value>> {
+        let Some(part) = self.own_part(name) else {
+            let mut matches = self.of_the_sources();
+            return matches.find_map(|event| event.member_of_a_part(name, member, text));
+        };
+        match (&part.kind, part.last()) {
+            (Kind::Step(count), _) if member == "LEN" => {
+                Some(Cow::Owned(Value::Int(*count as i64)))
+            }
+            (_, Some(event)) => event.read_with(member, text),
+            (Kind::Step(_), None) => None,
+            (Kind::Source(_), None) => self.field_of(name, member),
         }
     }
 
@@ -289,7 +309,7 @@ mod tests {
         }
     }
 
-    /// The first that has the name decides.
+    /// A step that has the name decides; the type of the event does not.
     #[test]
     fn a_member_is_read_where_its_name_leads() {
         let mut inside = FxIndexMap::default();
@@ -323,7 +343,8 @@ mod tests {
             ("o", "w", Some(Value::Int(6))),
             ("o", "LEN", None),
             ("M", "v", Some(Value::Int(1))),
-            ("M", "w", None),
+            ("M", "w", Some(Value::Int(6))),
+            ("M", "x", None),
             ("M", "timestamp", Some(Value::Int(9_000))),
             ("v", "v", None),
             ("x", "v", None),
@@ -370,8 +391,9 @@ mod tests {
     }
 
     /// The match that a source gives a join is read by its own names, after
-    /// those of the join: the first source that has the name, and no other.
-    /// The match that a step took has its names to itself.
+    /// those of the join: the first source that gives the name a value, a
+    /// source without an event passed over. The match that a step took has its
+    /// names to itself.
     #[test]
     fn the_match_of_a_source_is_read_by_its_own_names() {
         let given = |name: &str, event| Part::source(name.into(), None, Some(event));
@@ -384,12 +406,14 @@ mod tests {
         let inner = matched("Inner", vec![given("Paid", Arc::new(paid))]);
         let taken = matched("M", vec![at("D", 5)]);
         let steps = [event("C", 3, 3), event("C", 4, 4)];
+        let second_a = Event::clone(&event("A", 2, 2)).with_field("w", 7i64);
         let raised = matched(
             "Raised",
             vec![
-                at("A", 2),
+                given("A", Arc::new(second_a)),
                 step("c", &steps, false),
                 step("m", &[taken], false),
+                step("B", &[event("B", 8, 8)], false),
             ],
         );
         let matched = Event::new("J").with_field("B.k", 9i64).made_of(vec![
@@ -400,8 +424,12 @@ mod tests {
         for (name, member, value) in [
             ("A", "v", Some(Value::Int(1))),
             ("A", "timestamp", Some(Value::Int(1))),
+            ("A", "w", Some(Value::Int(7))),
+            ("A", "x", None),
             ("B", "k", Some(Value::Null)),
-            ("B", "v", None),
+            ("B", "v", Some(Value::Int(8))),
+            ("B", "timestamp", Some(Value::Int(8))),
+            ("B", "LEN", Some(Value::Int(1))),
             ("c", "v", Some(Value::Int(4))),
             ("c", "LEN", Some(Value::Int(2))),
             ("D", "v", None),

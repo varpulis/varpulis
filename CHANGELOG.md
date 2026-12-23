@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value when that event has no `x`. A step that took no event has a
   `count(b)` and a `b.LEN` of 0. After the last step, a `.where()` with
   `b.LEN` filters the match, as one with `count(b)` does.
+- `process.name`, on an event of type `process` that has no field `name`,
+  reads the entry `name` of the object `process` it carries.
 - A parameter of a function or of a lambda comes before a step of its name:
   in `collect(b).map(b => b.x)`, `b.x` is of each event of the list.
 - `event_type` is read wherever `timestamp` is: in a condition, a step's

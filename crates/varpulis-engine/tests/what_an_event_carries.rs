@@ -937,6 +937,114 @@ fn a_join_reads_the_type_its_source_gives() {
     }
 }
 
+/// The matches that a join takes may have a source of one name, or a step:
+/// `Seen.name` is then that of the first in the join that gives it a value, as
+/// a bare name is, wherever the match goes.
+#[test]
+fn a_name_that_two_sources_have_is_read_where_it_has_a_value() {
+    let sources = "stream Seen = process\n\n\
+        stream Counts = Seen\n    .partition_by(host)\n    .window(1)\n    \
+        .aggregate(seen: count())\n\n\
+        stream Explained = join(network, Seen)\n    \
+        .on(network.host == Seen.host)\n    .window(1m)\n\n\
+        stream Counted = left_join(network, Counts)\n    \
+        .on(network.host == Counts.host)\n    .window(1m)\n\n\
+        stream First = A as a -> B as b\n    .within(1m)\n\n\
+        stream Second = A as a -> C as b\n    .within(1m)\n\n\
+        fn name():\n    return Seen.name\n\n";
+    let events: Events<'_> = &[
+        (0, "process", r#""host": "h", "name": "curl""#),
+        (1, "network", r#""host": "h", "port": 443"#),
+        (2, "A", r#""k": 1"#),
+        (3, "B", r#""v": 2"#),
+        (4, "C", r#""w": 3"#),
+    ];
+    let of_sources = json!({ "name": "curl", "seen": 1, "host": "h" });
+    let of_steps = json!({ "v": 2, "w": 3, "n": 1 });
+    let mut programs = Vec::new();
+    for [one, other] in [["Explained", "Counted"], ["Counted", "Explained"]] {
+        let join =
+            format!("join({one}, {other})\n    .on({one}.host == {other}.host)\n    .window(1m)\n");
+        for (reader, name, of) in [
+            ("stream S = @", "Seen.name", "Seen"),
+            ("stream S = @", "`Seen.name`", "Seen"),
+            ("stream S = @", "name()", "Seen"),
+            ("stream All = @\nstream S = All\n", "Seen.name", "Seen"),
+            ("stream All = @\nstream S = All\n", "name()", "Seen"),
+            (
+                "stream All = @\nstream S = All as m\n",
+                "m.Seen.name",
+                "m.Seen",
+            ),
+        ] {
+            let read = format!("    .where({name} == \"curl\")\n    ")
+                + &format!(".emit(name: {name}, seen: {of}.seen, host: {of}.host)\n");
+            let vpl = [sources, &reader.replace('@', &join), &read].concat();
+            programs.push((vpl, &of_sources));
+        }
+    }
+    for [one, other] in [["First", "Second"], ["Second", "First"]] {
+        let vpl = format!(
+            "{sources}stream S = join({one}, {other})\n    .on({one}.a_k == {other}.a_k)\n    \
+             .window(1m)\n    .emit(v: b.v, w: b.w, n: count(b))\n"
+        );
+        programs.push((vpl, &of_steps));
+    }
+    on_threads(&programs, |(vpl, gives)| {
+        check(vpl, events, std::slice::from_ref(*gives));
+    });
+}
+
+/// An event may carry an object under the name of its type: `process.name` is
+/// the event's field `name`, then what that object holds.
+#[test]
+fn an_object_with_the_name_of_its_event_is_read() {
+    let events: Events<'_> = &[
+        (
+            0,
+            "process",
+            r#""k": 1, "process": {"name": "curl", "pid": 7}"#,
+        ),
+        (
+            1,
+            "process",
+            r#""k": 2, "pid": 8, "process": {"name": "nc", "pid": 9}"#,
+        ),
+        (2, "Host", r#""k": 1, "host": "h""#),
+    ];
+    let both = &[
+        json!({ "name": "curl", "pid": 7, "k": 1 }),
+        json!({ "name": "nc", "pid": 8, "k": 2 }),
+    ];
+    let emit = "    .where(process.name != \"\")\n    \
+                .emit(name: process.name, pid: process.pid, k: process.k)\n";
+    let by_alias = "stream S = process as p\n    .where(p.process.name != \"\")\n    \
+                    .emit(name: p.process.name, pid: p.process.pid, k: p.k)\n";
+    let by_body = "fn name():\n    return process.name\n\nfn pid():\n    return process.pid\n\n\
+                   stream S = process\n    .emit(name: name(), pid: pid(), k: k)\n";
+    for vpl in [&format!("stream S = process\n{emit}"), by_alias, by_body] {
+        check(vpl, events, both);
+    }
+    // The matches of a join that has the name of the object, in its own
+    // operators and below.
+    let join = "stream process = join(Seen, Host)\n    .on(Seen.k == Host.k)\n    .window(1m)\n";
+    let seen = "stream Seen = Process\n\n";
+    let events: Events<'_> = &[
+        (
+            0,
+            "Process",
+            r#""k": 1, "process": {"name": "curl", "pid": 7}"#,
+        ),
+        (2, "Host", r#""k": 1, "host": "h""#),
+    ];
+    for vpl in [
+        format!("{seen}{join}{emit}\nstream S = process\n    .emit(name: name, pid: pid, k: k)\n"),
+        format!("{seen}{join}\nstream S = process\n{emit}"),
+    ] {
+        check(&vpl, events, &both[..1]);
+    }
+}
+
 /// Two events that share an alias are told apart by their type, on the
 /// match and in the condition of a later step.
 #[test]

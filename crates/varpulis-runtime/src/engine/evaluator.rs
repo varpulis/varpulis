@@ -4003,8 +4003,9 @@ fn read_by_the_alias<'e>(
 /// stream's source, which names the event at hand; in the condition of a
 /// step, an alias of the pattern, which reads the event a run holds under it,
 /// and has no value before it holds one ([`SequenceContext::aliases`]); and
-/// what the event at hand has under it ([`Event::member`]). The first that
-/// has the name decides, whether it has a `member` or not.
+/// what the event at hand has under it, in the order of [`Event::member`]. A
+/// binding, the source's alias or an alias of the pattern decides, whether it
+/// has a `member` or not.
 ///
 /// `s.b.x`, by the alias `s` of the source, is `b.x` of the event at hand.
 /// `first(b).x`, `last(b).x` and `b[0].x` read that event of the step `b`.
