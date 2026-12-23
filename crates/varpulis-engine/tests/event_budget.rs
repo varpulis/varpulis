@@ -425,7 +425,7 @@ fn each_window_the_end_of_the_input_closes_is_an_input_event_of_its_own() {
 fn each_event_an_outer_join_gives_alone_is_an_input_event_of_its_own() {
     on_stack(2, || {
         let source = format!(
-            "event T:\n    k: str\n    n: int\n\n{SPIN}\nstream J = left_join(T, U)\n    .on(T.k == U.k)\n    .window(1m)\n    .where(spin(T.n) > 0)\n    .emit(k: T.k)\n"
+            "event T:\n    k: str\n    n: int\n\nevent U:\n    k: str\n\n{SPIN}\nstream J = left_join(T, U)\n    .on(T.k == U.k)\n    .window(1m)\n    .where(spin(T.n) > 0)\n    .emit(k: T.k)\n"
         );
         for ends in [false, true] {
             let mut program = compile_with(&source, &per_event(EvalBudget::new(500, 1 << 20)));

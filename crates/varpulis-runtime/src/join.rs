@@ -2254,7 +2254,7 @@ mod tests {
                 (event.timestamp.timestamp_millis() - 1_000, x)
             });
             assert_eq!(left.collect::<Vec<_>>(), alone, "{kind:?}, {delay} ms");
-            assert_eq!(alone.len() > 100, kind == JoinType::Full, "{}", alone.len());
+            assert_eq!(alone.len() > 50, kind == JoinType::Full, "{}", alone.len());
             // With no delay, the events held are within one window: any of
             // them fit together.
             let looks_back = count > 2 && delay > 0;

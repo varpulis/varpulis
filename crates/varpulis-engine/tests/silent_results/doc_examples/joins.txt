@@ -413,8 +413,8 @@ events:
 @30ms Payment { order_id: "o3", paid: 5.0 }
 @40ms Payment { order_id: "o1", paid: 11.0 }
 => Paid { order: "o1", payment: "o1", paid: 11.0, unpaid: false }
-@70010ms Payment { order_id: "o4", paid: 6.0 }
-@70011ms Payment { order_id: "o5", paid: 7.0 }
+@60010ms Payment { order_id: "o4", paid: 6.0 }
+@60011ms Payment { order_id: "o5", paid: 7.0 }
 => Paid { order: "o2", payment: null, unpaid: true }
 end
 losses: values_left_out 1

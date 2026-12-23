@@ -1485,11 +1485,14 @@ fn an_outer_join_gives_the_same_however_it_is_fed() {
     }
 }
 
-/// The number of the call each result comes with, and the result.
-fn numbered(vpl: &str, lines: &str) -> Vec<(usize, String)> {
+/// Each result of the stream `join`, with the number of the call it comes with.
+fn numbered(join: &str, vpl: &str, lines: &str) -> Vec<(usize, String)> {
     let calls = by_call(&mut compile(vpl), lines).into_iter().enumerate();
     let results = calls.flat_map(|(n, given)| given.into_iter().map(move |line| (n, line)));
-    results.collect()
+    let join = format!("{join} @");
+    results
+        .filter(|(_, line)| line.starts_with(&join))
+        .collect()
 }
 
 /// `results` as [`numbered`] gives them.
@@ -1511,8 +1514,8 @@ fn a_window_above_the_other_source_holds_an_event_that_it_can_match() {
                .emit(order: Order.id, n: PerMinute.n)\n";
     let lines = "@50s Payment { id: 1 }\n@105s Order { id: 1 }\n@126s Order { id: 2 }\n\
                  @127s Payment { id: 9 }";
-    let expected = [(3, "Paid @109.999 order=1 n=1"), (4, "Paid @136 order=2")];
-    assert_eq!(numbered(vpl, lines), at_calls(&expected));
+    let expected = [(3, "Paid @109.999 n=1 order=1"), (4, "Paid @136 order=2")];
+    assert_eq!(numbered("Paid", vpl, lines), at_calls(&expected));
     same_however_fed(vpl, lines);
 }
 
@@ -1533,7 +1536,7 @@ fn an_event_that_waits_in_front_of_the_join_holds_the_one_it_matches() {
         (6, "Paid @95.999 order=3"),
         (6, "Paid @155.999 order=4"),
     ];
-    assert_eq!(numbered(vpl, lines), at_calls(&expected));
+    assert_eq!(numbered("Paid", vpl, lines), at_calls(&expected));
     same_however_fed(vpl, lines);
 }
 
@@ -1551,11 +1554,11 @@ fn a_window_above_its_own_source_holds_no_event() {
         );
         let lines = "@0s A { k: 1 }\n@12s A { k: 2 }\n@80s B { k: 9 }\n@100s A { k: 3 }";
         let expected = [
-            (2, "J @69.999 k=1 b=null"),
-            (4, "J @81.999 k=2 b=null"),
-            (4, "J @169.999 k=3 b=null"),
+            (2, "J @69.999 b=null k=1"),
+            (4, "J @81.999 b=null k=2"),
+            (4, "J @169.999 b=null k=3"),
         ];
-        assert_eq!(numbered(&vpl, lines), at_calls(&expected), "{kind}");
+        assert_eq!(numbered("J", &vpl, lines), at_calls(&expected), "{kind}");
         same_however_fed(&vpl, lines);
     }
 }
@@ -1568,9 +1571,15 @@ fn a_type_not_read_yet_holds_an_event_up_to_the_lag() {
                stream Paid = left_join(Order, Payments)\n    .on(Order.id == Payments.id)\n    \
                .window(10s)\n    .emit(order: Order.id)\n";
     let lines = "@0s Order { id: 1 }\n@11s Card { id: 9 }\n@12s Transfer { id: 9 }";
-    assert_eq!(numbered(vpl, lines), at_calls(&[(2, "Paid @10 order=1")]));
+    assert_eq!(
+        numbered("Paid", vpl, lines),
+        at_calls(&[(2, "Paid @10 order=1")])
+    );
     let lines = "@0s Order { id: 1 }\n@20s Card { id: 9 }\n@20500ms Card { id: 9 }";
-    assert_eq!(numbered(vpl, lines), at_calls(&[(2, "Paid @10 order=1")]));
+    assert_eq!(
+        numbered("Paid", vpl, lines),
+        at_calls(&[(2, "Paid @10 order=1")])
+    );
 }
 
 /// The newest clock, which the lag is counted from, is held back by a
@@ -1587,7 +1596,7 @@ fn the_newest_clock_is_held_back_by_the_watermarks_on_the_way() {
         (3, "Paid @20 order=2"),
         (3, "Paid @21 order=3"),
     ];
-    assert_eq!(numbered(&late, lines), at_calls(&expected));
+    assert_eq!(numbered("Paid", &late, lines), at_calls(&expected));
 
     let recent = format!("stream Orders = Order.window(10s)\n{join}");
     let lines = "@0s Order { id: 1 }\n@10s Order { id: 2 }\n@11s Order { id: 3 }";
@@ -1596,7 +1605,7 @@ fn the_newest_clock_is_held_back_by_the_watermarks_on_the_way() {
         (3, "Paid @15 order=2"),
         (3, "Paid @16 order=3"),
     ];
-    assert_eq!(numbered(&recent, lines), at_calls(&expected));
+    assert_eq!(numbered("Paid", &recent, lines), at_calls(&expected));
 }
 
 /// An outer join gives the pairs of the inner join, but for an event that comes

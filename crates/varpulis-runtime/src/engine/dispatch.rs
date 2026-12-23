@@ -511,9 +511,8 @@ fn makers(streams: &FxHashMap<String, StreamDefinition>) -> FxHashMap<&str, Vec<
 /// events in no pair time completes as it does the waits of an absence; and
 /// what its clock waits for: the types that feed it, through any chain of
 /// streams, and the patterns above it that time completes. A stream is above
-/// the streams
-/// that read the types its results carry: its name, the type of its
-/// `.emit as`, or those the functions its `.process()` calls emit
+/// the streams that read the types its results carry: its name, the type of
+/// its `.emit as`, or those the functions its `.process()` calls emit
 /// ([`StreamDefinition::carries`]).
 pub(crate) struct WindowCloser {
     stream: String,
@@ -2394,9 +2393,9 @@ impl Engine {
     /// Run `events`, what a close took from the stream of `closer`, through
     /// the rest of its pipeline, from the op at `start_idx` on but for those of
     /// `skip_flags`, and give what they give to the streams `below`, under the
-    /// meter in force of their input event, `input`. `ended`: where the time window that closed ends, which gives
-    /// the last instant an `.aggregate()` dates its result at; `None` for
-    /// matches.
+    /// meter in force of their input event, `input`. `ended`: where the time
+    /// window that closed ends, which gives the last instant an `.aggregate()`
+    /// dates its result at; `None` for matches.
     fn run_closed(
         &mut self,
         closer: &WindowCloser,
