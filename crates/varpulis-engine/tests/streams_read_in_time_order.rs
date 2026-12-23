@@ -259,8 +259,7 @@ fn a_host_reads_what_waits_and_for_which_type() {
 }
 
 /// What waits for an absence waits for the type that can cancel it, however far
-/// behind the others are: its next event lets it read on, and wait again once
-/// it has read more than may wait.
+/// behind the others are.
 #[test]
 fn a_host_reads_which_type_an_absence_waits_for() {
     let vpl = "

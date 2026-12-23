@@ -319,7 +319,9 @@ impl Inbox {
     /// Put `given` in its place among the items: the last, for an input event
     /// that does not lag.
     fn put(&mut self, given: Given) {
-        self.note(&given);
+        if let Some(makes) = given.makes {
+            *self.makes.entry(makes).or_default() += 1;
+        }
         let last = self.items.back();
         if last.is_none_or(|last| last.order(&given).is_lt()) {
             self.items.push_back(given);
@@ -330,28 +332,19 @@ impl Inbox {
         }
     }
 
-    fn note(&mut self, given: &Given) {
-        if let Some(makes) = given.makes {
-            *self.makes.entry(makes).or_default() += 1;
-        }
-    }
-
     /// Put what was given since the last turn in its place.
     fn sort(&mut self) {
-        let mut given = std::mem::take(&mut self.given);
-        if given.len() > 1 + self.items.len() / 8 {
-            for given in &given {
-                self.note(given);
+        if self.given.len() > 1 + self.items.len() / 8 {
+            for makes in self.given.iter().filter_map(|given| given.makes) {
+                *self.makes.entry(makes).or_default() += 1;
             }
-            self.items.extend(given.drain(..));
+            self.items.extend(self.given.drain(..));
             self.items.make_contiguous().sort_by(Given::order);
         } else {
-            for given in given.drain(..) {
+            while let Some(given) = self.given.pop() {
                 self.put(given);
             }
         }
-        // Its room serves again.
-        self.given = given;
     }
 
     fn take_next(&mut self) -> Option<Given> {
@@ -452,9 +445,6 @@ struct Seat {
     /// Whether an item can wait for it: the order can change what it gives,
     /// and a stream above it holds something.
     waits: bool,
-    /// Below a stream that gives events any distance behind its clock
-    /// ([`super::gives_undated`]).
-    undated: bool,
     inbox: Inbox,
     /// The earliest it can still give something from what it holds and what
     /// can still reach it, as its last turn left it.
@@ -465,8 +455,6 @@ struct Seat {
     seen: Option<Seen>,
     /// Once as many items as may waited: it waits no more.
     stopped: Option<Stopped>,
-    /// The latest place in time of an item it read.
-    read_through: DateTime<Utc>,
     /// The turn of what it has read or closed last, while that comes out
     /// after its own time, below a window whose events go on. `None` once
     /// nothing it gives can come out before.
@@ -540,9 +528,6 @@ pub(crate) struct Turns {
     /// The items read before what was due before them
     /// ([`super::super::LossCounters::events_read_early`]).
     pub(in super::super) read_early: u64,
-    /// The latest time of an input event, while each came at the time of the
-    /// one before it or later.
-    in_order: Option<DateTime<Utc>>,
 }
 
 impl Turns {
@@ -603,7 +588,6 @@ impl Turns {
     ) {
         self.count += 1;
         let at = event.timestamp;
-        self.in_order = self.in_order.filter(|last| *last <= at).map(|_| at);
         for reader in &readers.seats {
             let seat = &mut self.seats[reader.seat];
             if came_late_for(late_for, &seat.name) {
@@ -633,14 +617,6 @@ impl Turns {
         if seat.waits && turn.out().0 > at {
             seat.read_last = Some(turn.clone());
         }
-        let any_order = !seat.waits || seat.undated || self.in_order.is_none();
-        debug_assert!(
-            any_order || at >= seat.read_through,
-            "'{}' reads an item of {at} once it has read one of {}",
-            seat.name,
-            seat.read_through
-        );
-        seat.read_through = seat.read_through.max(at);
         let what = What::Read(turn, given.reader);
         let input = given.input;
         (given.event, Source { what, input })
@@ -807,7 +783,6 @@ impl Turns {
     ) {
         self.count = saved.map_or(0, |saved| saved.numbers);
         self.anew = true;
-        self.in_order = None;
         self.inputs.clear();
         self.inputs_waiting = 0;
         for seat in &mut self.seats {
@@ -898,8 +873,6 @@ impl Turns {
 struct Comes {
     /// Some of it once time passes, and not as an event is read.
     held: bool,
-    /// Some of it any distance behind the clocks ([`super::gives_undated`]).
-    undated: bool,
     /// Out of time order, unless it waits: some of it is held, and other
     /// events come another way, or the closes that give it go back in time
     /// ([`goes_back`]).
@@ -992,12 +965,11 @@ fn lift(stream: &StreamDefinition, ty: &str) -> Option<Duration> {
         .as_ref()
         .filter(|_| ends_on_absence(stream))
     {
-        let step = sase.step_types().iter().any(|step| **step == *ty);
+        if sase.step_types().iter().any(|step| **step == *ty) {
+            return Some(Duration::zero());
+        }
         let within = || gate::shortest_within(stream).unwrap_or_else(Duration::zero);
-        return match step {
-            true => Some(Duration::zero()),
-            false => sase.nfa().opens_on(ty).then(within),
-        };
+        return sase.nfa().opens_on(ty).then(within);
     }
     if Engine::window_span(stream).is_some() || !window_bounds(stream) {
         return Some(Duration::zero());
@@ -1063,13 +1035,11 @@ impl Engine {
             let mut reads = Comes::default();
             for given in above.iter().map(|&above| gives[above]) {
                 reads.held |= given.held;
-                reads.undated |= given.undated;
                 reads.mixed |= given.mixed || (given.held && ways > 1);
             }
             let holds = holds(stream);
             gives.push(Comes {
                 held: reads.held || holds,
-                undated: reads.undated || super::gives_undated(stream),
                 mixed: reads.mixed || (holds && goes_back(stream)),
             });
             (above, reads)
@@ -1163,13 +1133,11 @@ impl Engine {
                 closer: closes_on_time(stream).then(|| closers.next()).flatten(),
                 above,
                 waits: reads.held && order_matters(stream),
-                undated: reads.undated,
                 inbox: Inbox::default(),
                 gives_from: None,
                 behind: false,
                 seen: None,
                 stopped: None,
-                read_through: DateTime::<Utc>::MIN_UTC,
                 read_last: None,
             });
         }
@@ -1206,7 +1174,6 @@ impl Engine {
             inputs: Inputs::default(),
             inputs_waiting: 0,
             read_early: 0,
-            in_order: Some(DateTime::<Utc>::MIN_UTC),
         }
     }
 
@@ -1259,10 +1226,6 @@ impl Engine {
         let Some(mut turns) = self.turns.take() else {
             return Ok(());
         };
-        if below.is_none() {
-            // The clocks pass what an event in order has yet to bring.
-            turns.in_order = None;
-        }
         let done = self.round(&order, &mut turns, below, inputs);
         self.turns = Some(turns);
         done
@@ -1461,7 +1424,6 @@ impl Engine {
             seat.stopped = ty.as_ref().map(|ty| (ty.clone(), clock.copied()));
         }
         turns.read_early += 1;
-        turns.in_order = None;
         true
     }
 
