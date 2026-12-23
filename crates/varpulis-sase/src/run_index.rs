@@ -410,11 +410,15 @@ struct BucketBody {
 
 impl BucketBody {
     fn is_empty(&self) -> bool {
-        self.plain.is_empty()
-            && self.num.is_empty()
-            && self.num_intervals.is_empty()
-            && self.text.is_empty()
-            && self.text_intervals.is_empty()
+        self.len() == 0
+    }
+
+    fn len(&self) -> usize {
+        self.plain.len()
+            + self.num.len()
+            + self.num_intervals.len()
+            + self.text.len()
+            + self.text_intervals.len()
     }
 
     /// Append the slot of every run filed here.
@@ -552,6 +556,9 @@ pub(crate) struct RunIndex {
     slab: Vec<Option<Parked>>,
     free: Vec<Slot>,
     len: usize,
+    /// Whether it takes runs. One that does not holds those past their end
+    /// that it had ([`Self::close`]).
+    open: bool,
     /// Wall-clock deadlines, for processing-time expiry.
     deadlines: BTreeSet<(Timestamp, Slot)>,
     /// [`INDEX_OFF_RUNS`] of its runs or more end no sooner, when it is known
@@ -603,6 +610,7 @@ impl IndexPlan {
 impl RunIndex {
     /// An index for the engine whose NFA `nfa` is; `None` when no state's
     /// runs can be filed. See [`IndexPlan::new`].
+    #[cfg(test)]
     pub(crate) fn new(nfa: &Nfa, expressions: bool) -> Option<Self> {
         IndexPlan::new(nfa, expressions).map(Self::with_plan)
     }
@@ -627,6 +635,7 @@ impl RunIndex {
             slab: Vec::new(),
             free: Vec::new(),
             len: 0,
+            open: true,
             deadlines: BTreeSet::new(),
             enough_until: None,
             scratch: Vec::new(),
@@ -671,6 +680,9 @@ impl RunIndex {
     /// a filed run into an `and` is stamped at or after the run's latest
     /// event, as the run hides any other, so it moves neither.
     pub(crate) fn key_for(&self, run: &Run) -> Option<ParkKey> {
+        if !self.open {
+            return None;
+        }
         let plan = self.plan.plans.get(run.current_state)?.as_ref()?;
         let mut hasher = FxHasher::default();
         if !waits_for_its_step_alone(run) || !hash_captured(&plan.eq, run, &mut hasher) {
@@ -921,13 +933,26 @@ impl RunIndex {
                 None => body.slots(&mut slots),
             }
             if let Some(left) = left {
+                // Those left whose equalities hold: sought among all that are
+                // left at the state, or in the bucket if it holds fewer runs.
                 let ends = filed.ends.range((event.timestamp, 0)..);
                 let passed = ends.take_while(|(end, _)| left.is_passed(*end));
+                let (from, in_bucket) = (slots.len(), body.len());
+                slots.extend(passed.take(in_bucket).map(|&(_, slot)| slot));
+                if slots.len() - from == in_bucket {
+                    slots.truncate(from);
+                    body.slots(&mut slots);
+                }
                 let eq_hash = hasher.finish();
-                slots.extend(passed.map(|&(_, slot)| slot).filter(|&slot| {
+                let is_left = |slot: Slot| {
                     let parked = self.slab[slot as usize].as_ref();
-                    parked.is_some_and(|parked| parked.eq_hash == eq_hash)
-                }));
+                    parked.is_some_and(|parked| {
+                        let end = parked.run.event_time_deadline;
+                        parked.eq_hash == eq_hash && end.is_some_and(|end| left.is_passed(end))
+                    })
+                };
+                let others = slots.extract_if(from.., |slot| !is_left(*slot));
+                others.for_each(drop);
                 slots.sort_unstable();
                 slots.dedup();
             }
@@ -1082,6 +1107,44 @@ impl RunIndex {
             }
         }
         count
+    }
+
+    /// Whether nothing is left to do for the index of a list to take runs
+    /// exactly when `wanted`. One that takes none goes once it is empty.
+    pub(crate) fn is_settled(index: Option<&Self>, wanted: bool) -> bool {
+        index.map_or(!wanted, |index| {
+            if index.open {
+                wanted
+            } else {
+                !wanted && index.len > 0
+            }
+        })
+    }
+
+    /// Whether it takes runs.
+    pub(crate) const fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Take runs, from here on.
+    pub(crate) const fn open(&mut self) {
+        self.open = true;
+    }
+
+    /// Take no more runs, and give back those that are not past their end at
+    /// `own`: every one without it. The others stay until they leave.
+    pub(crate) fn close(&mut self, own: Option<DateTime<Utc>>) -> Vec<Run> {
+        self.open = false;
+        let Some(own) = own else {
+            return self.drain();
+        };
+        let in_time = |parked: &Parked| !parked.run.is_timed_out_event_time(own);
+        let slots = (0..).zip(&self.slab).filter_map(|(slot, parked)| {
+            let parked = parked.as_ref()?;
+            in_time(parked).then_some(slot)
+        });
+        let slots: Vec<Slot> = slots.collect();
+        slots.into_iter().map(|slot| self.take(slot)).collect()
     }
 
     /// Take every run out, leaving the index empty.
@@ -2130,6 +2193,34 @@ mod tests {
             assert_eq!(candidates(&mut index, &of_key("B", key)).len(), 1);
             assert_eq!(index.in_time(at(3)), left, "without that of {key}");
         }
+    }
+
+    /// An index that takes no more runs gives back those in time, and stays
+    /// for the others until the last has left, or until it takes runs again.
+    #[test]
+    fn an_index_that_closes_holds_the_runs_past_their_end() {
+        let nfa = seq(cref("key", CompareOp::Eq, "a", "key"));
+        let mut index = RunIndex::new(&nfa, true).expect("plannable");
+        let at = |secs| DateTime::from_timestamp(1_000 + secs, 0).expect("valid");
+        let of_key = |ty, key| ev(ty, &[("key", Value::Int(key))]);
+        for end in 0..4 {
+            let mut run = run_after(&nfa, of_key("A", end));
+            run.event_time_deadline = Some(at(end));
+            park(&mut index, run);
+        }
+        let given = index.close(Some(at(2)));
+        let mut ends: Vec<_> = given.iter().map(|run| run.event_time_deadline).collect();
+        ends.sort_unstable();
+        assert_eq!(ends, [Some(at(2)), Some(at(3))]);
+        assert!(index.key_for(&given[0]).is_none());
+        for key in [0, 1] {
+            assert!(RunIndex::is_settled(Some(&index), false));
+            assert!(!RunIndex::is_settled(Some(&index), true));
+            assert_eq!(candidates(&mut index, &of_key("B", key)).len(), 1);
+        }
+        assert!(!RunIndex::is_settled(Some(&index), false), "it is empty");
+        index.open();
+        assert!(index.key_for(&given[0]).is_some());
     }
 
     #[test]

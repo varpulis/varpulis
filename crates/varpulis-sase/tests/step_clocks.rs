@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use rustc_hash::FxHashMap;
 use varpulis_core::ast::{BinOp, Expr};
 use varpulis_core::{Event, Value};
@@ -1089,6 +1089,13 @@ fn with_gaps(rng: &mut Rng, event: &Event) -> Event {
     gaps
 }
 
+/// Whether an index of `engine` takes no more runs and still holds some.
+fn releases(engine: &SaseEngine) -> bool {
+    let mut partitions = engine.partitioned_runs.values();
+    (!engine.is_indexed() && engine.parked_runs().next().is_some())
+        || partitions.any(|each| !each.is_indexed() && each.parked_run_count() > 0)
+}
+
 /// Whether its pattern has kept a run past its end or left it where it was,
 /// an event does the same to it: the same matches in the same order, the
 /// same counts, and the same readings in the same order. One engine leaves
@@ -1130,15 +1137,23 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
     // The host ends the runs of the others in a pass of its own.
     cases.retain(|case| !Host::new((case.build)(), true).engine.follows_host_clock());
     let mut leave_none = Vec::new();
+    // How often an index takes no more runs and holds some, without
+    // partitions and in one.
+    let mut released = [0, 0];
     for case in &cases {
         let (mut found, mut read, mut left) = (0, 0, 0);
         for round in 0..24 {
             let mut rng = Rng(round * 0x6A09_E667 + 13);
             // The `within` in dozens of events or in a few, and a lag of
-            // less or of a few times as long.
-            let (gap, most) = [(300, 3_000), (300, 40_000), (2_000, 40_000)][rng.below(3) as usize];
+            // less or of a few times as long. An index that comes and goes by
+            // the number of runs has dozens, and silences: after one, its runs
+            // are past their end all at once.
+            let (inputs, silence) = if round % 3 == 0 { (2, 15_000) } else { (3, 0) };
+            let input = rng.below(inputs) as usize;
+            let (gap, most) = [(300, 3_000), (300, 40_000), (2_000, 40_000)][input];
             let mut arriving: Vec<(i64, Event)> = Vec::new();
-            for event in in_time_order(&mut rng, case.types, 200, gap) {
+            for (n, mut event) in (0..).zip(in_time_order(&mut rng, case.types, 200, gap)) {
+                event.timestamp += TimeDelta::milliseconds(n / 50 * silence);
                 let late = if rng.below(3) == 0 {
                     rng.below(most)
                 } else {
@@ -1171,6 +1186,7 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
                 read += readings.0.len();
                 let in_place = |host: &Host| host.held() - host.engine.kept_runs().count();
                 left += usize::from(in_place(&leaves) > in_place(&keeps));
+                released[round as usize % 2] += usize::from(releases(&leaves.engine));
             }
         }
         assert!(found > 0, "{}: nothing matched", case.name);
@@ -1187,4 +1203,5 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
         "a .not()",
     ];
     assert_eq!(leave_none, none);
+    assert!(!released.contains(&0), "{released:?}");
 }
