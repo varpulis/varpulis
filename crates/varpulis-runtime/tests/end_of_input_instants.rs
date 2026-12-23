@@ -201,6 +201,29 @@ fn each_group_a_window_closes_runs_through_the_streams_below_before_the_next() {
     check(&src, &input, &wanted);
 }
 
+/// A window passes on two events of one instant, and two streams copy
+/// each: the first event runs through both of them before the second.
+#[test]
+fn each_event_a_window_passes_on_runs_through_the_streams_below_before_the_next() {
+    let src = [
+        TYPES,
+        "stream W = A\n    .window(10s)\n    .emit(g: g, n: v)\n\n",
+        &copy("X", "W"),
+        &copy("Y", "W"),
+    ]
+    .concat();
+    let input = [sale("a", 0), sale("b", 0)];
+    let wanted = [
+        r#"W@0ms g="a" n=1"#,
+        r#"W@0ms g="b" n=1"#,
+        r#"X@0ms g="a" n=1"#,
+        r#"Y@0ms g="a" n=1"#,
+        r#"X@0ms g="b" n=1"#,
+        r#"Y@0ms g="b" n=1"#,
+    ];
+    check(&src, &input, &wanted);
+}
+
 /// `x` reads a batch and the end of a chain the batch has nothing to do
 /// with, `y` a copy of a copy of the batch. A sequence takes the batch
 /// through `x` first: it took one stream, and through `y` two. The names
