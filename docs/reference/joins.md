@@ -75,6 +75,10 @@ When an event comes, it is matched with the event of each other source that
 has the same key value and that the join took last, among those the join
 holds within its window ([Window Interaction](#window-interaction)). An inner
 join emits one result per event that finds a match on every other source.
+An event that two sources give, `Order` and
+`stream Large = Order.where(amount > 100)`, comes by each in turn: first by
+the source that fewer streams stand before, then by the one declared first. So
+`left_join(Order, Large)` gives a large order alone, then matched.
 
 A `.where()` after the join tests the match the join made, with the event of
 each other source it took last; it does not look for another pair in the
