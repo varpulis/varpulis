@@ -1396,7 +1396,9 @@ Each input event runs under a budget of its own across all the
 evaluations it causes, in every stream, stage and run of a pattern it
 reaches: their steps come off its steps, and the events they emit, held
 until it is done, come off its bytes at their whole size, the values in
-their fields included. So do the copies of events the engine makes and
+their fields included. So do the matches of patterns and joins, each at the
+size its fields give it (`a_x`, `Order.x`): the events it is made of are held
+beside them, not copied. So do the copies of events the engine makes and
 holds until it is done: an event a stream passes on under its own name,
 the output's copy of an event that something else still holds when it goes
 out (the stream's input, a window, a pattern's run, another `.to()`), the
@@ -1417,14 +1419,14 @@ drop their event, the `.emit()` emits nothing, a `.to()` gives the host
 nothing for that event, an alert's message is not
 logged, a text `.log()` writes is written as `null`, as are the value a
 `.print()` was writing and each after it in its line, and it counts in
-`calls_cut`. A copy past the bytes its input event has left is not made:
-the event goes no further, and it counts in `calls_cut` too. The engine
-logs why, at most every ten seconds per thread. A top-level variable whose
-initial value is cut refuses the program at load. An embedding host sets both budgets per
-program (`CompileOptions::eval_budget`, `CompileOptions::event_budget`,
-`Program::set_eval_budget`, `Program::set_event_budget` in
-`varpulis-engine`; `Engine::set_eval_budget`, `Engine::set_event_budget`
-in `varpulis-runtime`).
+`calls_cut`. A match or a copy past the bytes its input event has left is
+not given: the event goes no further, and it counts in `calls_cut` too. The
+engine logs why, at most every ten seconds per thread. A top-level variable
+whose initial value is cut refuses the program at load. An embedding host
+sets both budgets per program (`CompileOptions::eval_budget`,
+`CompileOptions::event_budget`, `Program::set_eval_budget`,
+`Program::set_event_budget` in `varpulis-engine`; `Engine::set_eval_budget`,
+`Engine::set_event_budget` in `varpulis-runtime`).
 
 ## Connectors
 

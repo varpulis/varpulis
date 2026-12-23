@@ -533,7 +533,7 @@ pub(crate) const fn emitted_size(fields: usize, names: usize) -> u64 {
     let table = if fields == 0 {
         0
     } else {
-        TABLE.saturating_add((fields as u64).saturating_mul(ENTRY + KEY))
+        TABLE.saturating_add((fields as u64).saturating_mul(FIELD))
     };
     (4 * EVENT + 3 * ALLOC + KEY)
         .saturating_add(names as u64)
@@ -575,56 +575,95 @@ fn takes_bytes(value: &Value) -> bool {
     matches!(value, Value::Str(_) | Value::Array(_) | Value::Map(_))
 }
 
-/// An event emitted outside any evaluation, held until the input event that
-/// caused it is done: its size as an emitted event (see [`emitted_size`])
-/// and the bytes of the values it copies, as a copy of them is paid (see
-/// [`held_bytes_of`]), come off the input event's, the event's before it is
-/// built and each value's before it is copied. Sizing a value pays no
-/// step: it visits no more elements and entries than the bytes it charges
-/// allow, and stops past the bytes the input event has left. Past them,
-/// the event is not emitted, what it took is given back, and it counts in
-/// [`calls_cut`] as an evaluation cut for the input event's budget does.
+/// An event made outside any evaluation, a match or that of an `.emit()` which
+/// computes nothing, held until the input event that caused it is done: its
+/// size as an emitted event (see [`emitted_size`]) and the bytes of the values
+/// it copies, as a copy of them is paid (see [`held_bytes_of`]), come off the
+/// input event's. They are counted before it is built, or field by field, each
+/// before it is made. Sizing a value pays no step: it visits no more elements
+/// and entries than the bytes it charges allow, and stops past the bytes the
+/// input event has left. Past them, the event is not given, it takes nothing,
+/// and it counts in [`calls_cut`] as an evaluation cut for the input event's
+/// budget does.
+///
+/// It takes its bytes once it is whole ([`Self::take`]): nothing else takes
+/// any of the input event's meanwhile.
+#[must_use]
 pub(crate) struct Held {
-    /// The bytes taken so far.
+    /// The bytes counted so far.
     bytes: u64,
+    /// Those the input event has left.
+    left: u64,
 }
 
 impl Held {
-    /// Hold an event of `shell` bytes, its size as an emitted event and its
-    /// literals': `None`, and counted as cut, when the input event has
-    /// fewer left.
+    /// An event of `shell` bytes, its size as an emitted event and its
+    /// literals'. Here and below, `None`, and counted as cut, when the input
+    /// event has fewer left.
     #[inline]
     pub(crate) fn start(shell: u64) -> Option<Self> {
-        if budget::keep(shell) {
-            Some(Self { bytes: shell })
-        } else {
-            refuse_emitted();
-            None
-        }
+        let mut held = Self {
+            bytes: 0,
+            left: budget::input_bytes(),
+        };
+        held.count(shell)?;
+        Some(held)
     }
 
-    /// Hold `value`, which the event copies, before it is copied: `false`,
-    /// with what the event took given back and counted as cut, past the
-    /// bytes the input event has left.
+    /// An event of the type `event_type`, whose fields [`Self::field`] counts,
+    /// one at least.
     #[inline]
-    pub(crate) fn add(&mut self, value: &Value) -> bool {
-        !takes_bytes(value) || self.add_bytes(value)
+    pub(crate) fn start_of(event_type: &str) -> Option<Self> {
+        Self::start(emitted_size(0, event_type.len()).saturating_add(TABLE))
     }
 
-    fn add_bytes(&mut self, value: &Value) -> bool {
-        let left = budget::input_bytes();
-        // As deep as the copy that follows goes.
-        match held_bytes_of(std::iter::once(value), 0, usize::MAX, left, &mut |_| true) {
-            Ok(bytes) if budget::keep(bytes) => {
-                self.bytes = self.bytes.saturating_add(bytes);
-                true
-            }
-            _ => {
-                budget::give_back(self.bytes);
-                refuse_emitted();
-                false
-            }
+    /// The fields to make its table for when it has `fields` at most: no more
+    /// than the input event has bytes for.
+    #[inline]
+    pub(crate) fn room_for(&self, fields: usize) -> usize {
+        let paid = self.left.saturating_sub(self.bytes) / FIELD;
+        usize::try_from(paid).map_or(fields, |paid| paid.min(fields))
+    }
+
+    /// One more field, whose name takes `name` bytes and which copies `value`.
+    #[inline]
+    pub(crate) fn field(&mut self, name: usize, value: &Value) -> Option<()> {
+        self.count(FIELD.saturating_add(name as u64))?;
+        self.add(value)
+    }
+
+    /// `value`, which the event copies.
+    #[inline]
+    pub(crate) fn add(&mut self, value: &Value) -> Option<()> {
+        if takes_bytes(value) {
+            // As deep as the copy that follows goes.
+            let value = std::iter::once(value);
+            let with_it = held_bytes_of(value, self.bytes, usize::MAX, self.left, &mut |_| true);
+            self.bytes = with_it.ok().or_else(Self::refused)?;
         }
+        Some(())
+    }
+
+    #[inline]
+    fn count(&mut self, bytes: u64) -> Option<()> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > self.left {
+            return Self::refused();
+        }
+        Some(())
+    }
+
+    #[cold]
+    fn refused<T>() -> Option<T> {
+        refuse_emitted();
+        None
+    }
+
+    /// Take its bytes from the input event's: the event is whole.
+    #[inline]
+    pub(crate) fn take(self) {
+        let taken = budget::keep(self.bytes);
+        debug_assert!(taken, "an event past the bytes left was refused");
     }
 }
 
@@ -666,8 +705,8 @@ pub(crate) fn hold_copy_of<'e>(
     }
 }
 
-/// Count an event emitted outside any evaluation, or a copy of an event,
-/// that the bytes its input event has left could not hold.
+/// Count an event emitted outside any evaluation, a match, or a copy of an
+/// event, that the bytes its input event has left could not hold.
 #[cold]
 fn refuse_emitted() {
     CUTS.with(|c| c.set(c.get() + 1));
@@ -1108,6 +1147,10 @@ const MAP: u64 = 7 * WORD + ALLOC + TABLE;
 /// The bytes of a new key of a map or name of an event beside its text:
 /// the counts its `Arc` holds, and its allocation.
 const KEY: u64 = 2 * WORD + ALLOC;
+
+/// The bytes of a field of an event beside its name's text and what its value
+/// holds: its entry and its name.
+const FIELD: u64 = ENTRY + KEY;
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(

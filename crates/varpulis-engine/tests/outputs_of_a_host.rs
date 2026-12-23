@@ -2288,10 +2288,11 @@ fn what_the_tos_give_comes_off_the_input_events_bytes() {
     }
 }
 
-/// The copy of a match that a `.to()` takes is paid for the fields it holds:
-/// not for the events of the closure, which the `.emit()` after it reads.
+/// A match, and the copy of it that a `.to()` takes, are paid for the fields
+/// they hold: not for the events of the closure, which the `.emit()` after it
+/// reads.
 #[test]
-fn a_copy_is_paid_for_the_fields_it_holds() {
+fn a_match_and_its_copy_are_paid_for_the_fields_they_hold() {
     let long = |ty: &str, n: i64| {
         let text = Value::from("x".repeat(10_000));
         let mut event = Event::new(ty).with_field("s", text).with_field("n", n);
@@ -2301,13 +2302,11 @@ fn a_copy_is_paid_for_the_fields_it_holds() {
     // Ten events in the closure, so one match of ten events.
     let fed: Vec<Event> = (1..=10).map(|n| long("B", n)).collect();
     let fed = [vec![long("A", 0)], fed, vec![long("C", 11)]].concat();
-    let vpl = closure(
-        "\n    .where(count(b) > 9)\n    .to(Log)\n    .to(Bus)\n    .emit(second: b[1].n)",
-    );
+    let vpl = closure("\n    .longest()\n    .to(Log)\n    .to(Bus)\n    .emit(second: b[1].n)");
     let steps = EvalBudget::EVENT_DEFAULT.steps();
-    // One copy holds three of the texts, one for each alias. With the
-    // closure's ten events it would hold twelve.
-    for (bytes, given, cut) in [(60_000, 3, 0), (20_000, 2, 1)] {
+    // The match holds three of the texts, one for each alias, and its copy as
+    // many. With the closure's ten events each would hold twelve.
+    for (bytes, given, cut) in [(70_000, 3, 0), (40_000, 2, 1)] {
         let options = CompileOptions::new().event_budget(EvalBudget::new(steps, bytes));
         let mut program = Program::compile_with(&vpl, &options).unwrap();
         let mut all = Vec::new();

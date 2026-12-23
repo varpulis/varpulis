@@ -1,16 +1,19 @@
 //! One input event may spend so much across all the evaluations it causes,
 //! in every stream and every run of a pattern it reaches: the steps of
 //! those evaluations, and the bytes of the events they emit, the values in
-//! their fields included, and of the copies of events the engine holds
-//! until it is done (ADR-009). An evaluation starts with the lesser of its
-//! own budget and what the input event has left; one that goes past what
-//! the input event has left is cut and counted in `calls_cut`, as is a copy
-//! past its bytes. Each event fed is an input event, as is each window time
-//! closes. The tests set small budgets, so that what they feed stays small.
-//! Everything runs on a 2 MB thread, a tokio worker's stack, debug builds
-//! included.
+//! their fields included, of the matches of patterns and joins, and of the
+//! copies of events the engine holds until it is done (ADR-009). An
+//! evaluation starts with the lesser of its own budget and what the input
+//! event has left; one that goes past what the input event has left is cut
+//! and counted in `calls_cut`, as is a match or a copy past its bytes. Each
+//! event fed is an input event, as is each window time closes, and the
+//! matches it completes at one deadline. The tests set small budgets, so that
+//! what they feed stays small. Everything runs on a 2 MB thread, a tokio
+//! worker's stack, debug builds included.
 
-use varpulis_engine::{CompileOptions, EvalBudget, Program, Value};
+use std::time::{Duration, Instant};
+
+use varpulis_engine::{CompileOptions, Emit, EvalBudget, Event, Program, Value};
 
 fn on_stack(megabytes: usize, run: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
@@ -570,5 +573,293 @@ fn each_event_of_a_fed_batch_has_its_own_budget() {
         let out = program.feed_batch(vec![t(), t()]).unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(program.losses().calls_cut, 0);
+    });
+}
+
+/// `n` streams, the first of which pairs the events of type `A`, each with the
+/// next, and each other one the matches of the stream above it. A match has
+/// the fields of the two that it takes, so it is larger than they are. `Out`
+/// says when the last stream gives one: at each event from the `n + 1`th on.
+fn pairs(n: usize) -> String {
+    chain("S", n, |name, above| {
+        format!("stream {name} = {above} as x\n    -> {above} as y\n    .within(1h)\n")
+    })
+}
+
+/// `n` joins, the first of `A` with `B`, and each other one of the join above
+/// it with `B`. A match has the fields of the one that it takes, under their
+/// names and under that of its join, so it is larger than that one. `Out` says
+/// when the last join gives one: at a `B` after an `A`.
+fn joins(n: usize) -> String {
+    chain("J", n, |name, above| {
+        format!("stream {name} = join({above}, B)\n    .on({above}.k == B.k)\n    .window(1m)\n")
+    })
+}
+
+fn chain(name: &str, n: usize, stream: impl Fn(&str, &str) -> String) -> String {
+    let mut above = "A".to_string();
+    let mut source = String::new();
+    for level in 1..=n {
+        let name = format!("{name}{level}");
+        source += &format!("{}\n", stream(&name, &above));
+        above = name;
+    }
+    source + &format!("stream Out = {above}\n    .emit(level: {n})\n")
+}
+
+/// An event of type `ty`, `second` seconds into a minute, with `fields`.
+fn at(second: usize, ty: &str, fields: &str) -> Event {
+    let json = format!(r#"{{"@timestamp": "2026-12-23T10:00:{second:02}Z", {fields}}}"#);
+    varpulis_engine::event_from_json(ty, json.as_bytes()).unwrap()
+}
+
+/// How a host gives its events: one by one, one by one with a restore from a
+/// snapshot before each, or all of them in one batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fed {
+    Alone,
+    Restored,
+    AtOnce,
+}
+
+/// What `source` gives, and what it cuts, for each of `events` fed one by one,
+/// or for all of them at once, each under `budget`.
+fn given_and_cut(
+    source: &str,
+    events: &[Event],
+    budget: EvalBudget,
+    fed: Fed,
+) -> Vec<(usize, u64)> {
+    let options = per_event(budget);
+    let mut program = compile_with(source, &options);
+    let calls = events.chunks(if fed == Fed::AtOnce { events.len() } else { 1 });
+    let count = |events: &[Event]| {
+        if fed == Fed::Restored {
+            let mut next = compile_with(source, &options);
+            next.restore(&program.snapshot().unwrap()).unwrap();
+            program = next;
+        }
+        let cut = program.losses().calls_cut;
+        let given = program.feed_batch(events.to_vec()).unwrap().len();
+        (given, program.losses().calls_cut - cut)
+    };
+    calls.map(count).collect()
+}
+
+/// Under 64 KiB, the matches of the first streams of a chain fit, one of each,
+/// and the first that does not is cut, once each time it would be given: none
+/// comes to the streams below it. It is so however the events are fed.
+#[test]
+fn a_chain_of_matches_is_cut_where_their_fields_pass_the_input_events_bytes() {
+    on_stack(2, || {
+        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 64 << 10);
+        let of_a: Vec<Event> = (0..12)
+            .map(|i| at(i, "A", &format!(r#""v": {i}"#)))
+            .collect();
+        let both = vec![
+            at(0, "A", r#""k": 1, "v": 1"#),
+            at(1, "B", r#""k": 1, "v": 2"#),
+        ];
+        // The programs of a shape, their events, how many streams' matches
+        // fit, and whether an event gives a match of the stream `level`.
+        type Shape<'e> = (
+            fn(usize) -> String,
+            &'e [Event],
+            usize,
+            fn(usize, usize) -> bool,
+        );
+        let shapes: [Shape<'_>; 2] = [
+            (pairs, &of_a, 4, |level, event| event >= level),
+            (joins, &both, 5, |_, event| event == 1),
+        ];
+        for (source, events, fit, gives) in shapes {
+            for level in 1..=9 {
+                let given_or_cut = |event| {
+                    if level <= fit {
+                        (usize::from(gives(level, event)), 0)
+                    } else {
+                        (0, u64::from(gives(fit + 1, event)))
+                    }
+                };
+                let wanted: Vec<_> = (0..events.len()).map(given_or_cut).collect();
+                let source = source(level);
+                for fed in [Fed::Alone, Fed::Restored] {
+                    let given = given_and_cut(&source, events, budget, fed);
+                    assert_eq!(given, wanted, "{fed:?}\n{source}");
+                }
+                let all = wanted
+                    .iter()
+                    .fold((0, 0), |all, one| (all.0 + one.0, all.1 + one.1));
+                let given = given_and_cut(&source, events, budget, Fed::AtOnce);
+                assert_eq!(given, [all], "{source}");
+            }
+        }
+    });
+}
+
+/// Each run that an event completes gives a match, which holds a string of
+/// 1 000 bytes: those of the event's 64 KiB, and no more, each other one
+/// counted. The next event has its whole budget.
+#[test]
+fn the_matches_that_one_event_completes_are_held_within_its_bytes() {
+    on_stack(2, || {
+        let source = "stream S = A as a\n    -> B as b\n    .within(1h)\n    .to(Out)\n";
+        let source = format!("connector Out = console()\n\n{source}");
+        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 64 << 10);
+        let mut program = compile_with(&source, &per_event(budget));
+        let text = format!(r#""s": "{}""#, "x".repeat(1000));
+        for (runs, fit) in [(20, 20), (100, 21), (20, 20)] {
+            for _ in 0..runs {
+                assert!(program.feed(at(0, "A", &text)).unwrap().is_empty());
+            }
+            let before = program.losses().calls_cut;
+            let given = program.feed(at(1, "B", r#""v": 1"#)).unwrap();
+            let cut = program.losses().calls_cut - before;
+            assert_eq!((given.len(), cut), (fit, (runs - fit) as u64));
+            let text = |given: &Emit| given.event.get("a_s").and_then(Value::as_str).map(str::len);
+            assert!(given.iter().all(|given| text(given) == Some(1000)));
+        }
+    });
+}
+
+/// A match past the bytes left is lost, and nothing else: the events after the
+/// one that completed it give what they give where it was given.
+#[test]
+fn a_match_cut_changes_nothing_of_what_the_next_events_give() {
+    let sources = [
+        "stream S = A as a\n    -> B as b\n    .within(1h)",
+        "stream S = A as a\n    -> all B as b\n    .within(1h)",
+        "stream S = A as a\n    -> all B as b\n    -> C as c\n    .within(1h)",
+        "stream S = A as a\n    -> all B as b\n    -> C as c\n    .within(1h)\n    .subsets()",
+        "pattern Alone = A as a -> NOT B within 2s\n\nstream S = Alone",
+        "stream S = join(A, B)\n    .on(A.k == B.k)\n    .window(1m)",
+        "stream S = left_join(A, B)\n    .on(A.k == B.k)\n    .window(1m)",
+        "stream S = join(A, B, C)\n    .on(A.k == B.k and B.k == C.k)\n    .window(1m)",
+    ];
+    let types = [
+        "A", "B", "A", "B", "B", "C", "A", "A", "C", "B", "A", "C", "C", "B",
+    ];
+    let events = types.iter().enumerate();
+    let events: Vec<Event> = events
+        .map(|(i, ty)| at(i, ty, &format!(r#""k": 1, "v": {i}"#)))
+        .collect();
+    let none = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 0);
+    // What each event gives, that at `short`, when there is one, having no
+    // bytes; and how many matches are cut.
+    let given = |source: &str, short: Option<usize>| {
+        let mut program = compile_with(source, &CompileOptions::new());
+        let mut given = Vec::new();
+        for (i, event) in events.iter().enumerate() {
+            let budget = if short == Some(i) {
+                none
+            } else {
+                EvalBudget::EVENT_DEFAULT
+            };
+            program.set_event_budget(budget);
+            let outputs = program.feed(event.clone()).unwrap();
+            given.push(
+                outputs
+                    .iter()
+                    .map(|emit| emit.to_json())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        (given, program.losses().calls_cut)
+    };
+    for source in sources {
+        let source = format!("connector Out = console()\n\n{source}\n    .to(Out)\n");
+        let (whole, cut) = given(&source, None);
+        assert_eq!(cut, 0, "{source}");
+        assert!(
+            whole.iter().filter(|given| !given.is_empty()).count() > 1,
+            "{source}{whole:?}"
+        );
+        for short in 0..events.len() {
+            let mut wanted = whole.clone();
+            let lost = std::mem::take(&mut wanted[short]).len() as u64;
+            assert_eq!(
+                given(&source, Some(short)),
+                (wanted, lost),
+                "{short}: {source}"
+            );
+        }
+    }
+}
+
+/// The matches that time completes at one deadline are one input event, and
+/// those of the next deadline another, whatever passes them: an event of the
+/// type that could cancel them, alone or with those before it in a batch, the
+/// host's clock or the end of the input, after a restore too.
+#[test]
+fn the_matches_of_each_deadline_are_held_within_their_own_bytes() {
+    on_stack(2, || {
+        let source = "pattern Alone = A as a -> NOT B within 10s\n\n\
+                      stream S = Alone\n    .emit(id: a.id)\n";
+        // A match holds a string of 10 000 bytes: 25 KiB hold two.
+        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 25 << 10);
+        let options = per_event(budget);
+        let a = |second: usize, id: usize| {
+            let text = "x".repeat(10_000);
+            at(second, "A", &format!(r#""id": {id}, "s": "{text}""#))
+        };
+        let b = || at(55, "B", r#""v": 1"#);
+        // Three deadlines: 10, 15 and 60 seconds.
+        let mut opened: Vec<Event> = [(0, 1), (0, 2), (0, 3), (5, 4), (5, 5), (50, 6)]
+            .map(|(second, id)| a(second, id))
+            .into();
+        let start = || {
+            let mut program = compile_with(source, &options);
+            program.set_idle_grace(Some(Duration::from_mins(1)));
+            program
+        };
+        let ids = |given: Vec<Emit>| -> Vec<i64> {
+            let id = |given: &Emit| given.event.get("id").and_then(Value::as_int).unwrap();
+            given.iter().map(id).collect()
+        };
+        type Close = fn(&mut Program, Event) -> Vec<Emit>;
+        let closes: [(&str, Close, &[i64]); 3] = [
+            (
+                "an event",
+                |program, b| program.feed(b).unwrap(),
+                &[1, 2, 4, 5],
+            ),
+            (
+                "the end of the input",
+                |program, _| program.end_of_input().unwrap(),
+                &[1, 2, 4, 5],
+            ),
+            (
+                "the host's clock",
+                |program, _| {
+                    let two_minutes_and_a_half = Duration::from_secs(150);
+                    program
+                        .tick_at(Instant::now() + two_minutes_and_a_half)
+                        .unwrap()
+                },
+                &[1, 2, 4, 5, 6],
+            ),
+        ];
+        for (what, close, wanted) in closes {
+            for restored in [false, true] {
+                let mut program = start();
+                assert!(program.feed_batch(opened.clone()).unwrap().is_empty());
+                if restored {
+                    let mut next = start();
+                    next.restore(&program.snapshot().unwrap()).unwrap();
+                    program = next;
+                }
+                let given = ids(close(&mut program, b()));
+                assert_eq!(given, wanted, "{what}, restored: {restored}");
+                assert_eq!(
+                    program.losses().calls_cut,
+                    1,
+                    "{what}, restored: {restored}"
+                );
+            }
+        }
+        opened.push(b());
+        let mut program = start();
+        assert_eq!(ids(program.feed_batch(opened).unwrap()), [1, 2, 4, 5]);
+        assert_eq!(program.losses().calls_cut, 1);
     });
 }

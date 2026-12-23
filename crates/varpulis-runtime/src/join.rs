@@ -7,6 +7,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
+use indexmap::map::Entry;
 use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 use varpulis_core::ast::JoinType;
@@ -14,6 +15,7 @@ use varpulis_core::event_time::{self, EventTime};
 use varpulis_core::parts::Part;
 use varpulis_core::{time_range, PartitionKey, Value};
 
+use crate::engine::evaluator::Held;
 use crate::event::{Event, SharedEvent};
 
 /// Each key's events of a source. Two events share a key when `==` calls
@@ -355,6 +357,19 @@ impl JoinBuffer {
     /// The join and the result share the event with whatever else holds it.
     #[doc(hidden)]
     pub fn add_shared(&mut self, source_name: &str, event: SharedEvent) -> Option<Event> {
+        self.join(source_name, event, &"JoinedEvent".into())
+    }
+
+    /// [`Self::add_shared`], the result being of the type `name`. As it is
+    /// held until the input event that gives it is done, its bytes come off
+    /// that event's (see [`Held`]): past them it is not given, and counts in
+    /// `calls_cut`. The join holds the event all the same.
+    pub(crate) fn join(
+        &mut self,
+        source_name: &str,
+        event: SharedEvent,
+        name: &Arc<str>,
+    ) -> Option<Event> {
         // The field `.on()` keys this source by: the engine resolves one for
         // every source when it loads the join, or refuses it (E016).
         let (Some(s), Some(join_key_field)) = (
@@ -398,7 +413,7 @@ impl JoinBuffer {
             self.collect();
         }
 
-        let result = self.correlate(s, &key_value, &event);
+        let result = self.correlate(s, &key_value, &event, name);
         if at >= self.bounds[s] {
             self.hold(s, key_value, event);
         }
@@ -441,7 +456,8 @@ impl JoinBuffer {
         time_range::sub(lowest, self.reach)
     }
 
-    /// What an event of source `s` gives, if anything.
+    /// What an event of source `s` gives, if anything: a result of the type
+    /// `name`.
     ///
     /// The event stands for its own source. Each other source gives the
     /// event of the key it took last among those it holds that are at most a
@@ -452,7 +468,13 @@ impl JoinBuffer {
     /// Two sources need no more. With more, two of these events can be
     /// further apart than the window: each other source then gives the event
     /// it took last in the span [`Self::latest_span`] finds, if there is one.
-    fn correlate(&self, s: usize, key_value: &PartitionKey, event: &SharedEvent) -> Option<Event> {
+    fn correlate(
+        &self,
+        s: usize,
+        key_value: &PartitionKey,
+        event: &SharedEvent,
+        name: &Arc<str>,
+    ) -> Option<Event> {
         let at = event.timestamp;
         let earliest = time_range::sub(at, self.window_duration);
         let latest = time_range::add(at, self.window_duration);
@@ -501,7 +523,7 @@ impl JoinBuffer {
             "JoinBuffer: {:?} join emitting for key '{}' from source '{}'",
             self.join_type, key_value, self.sources[s]
         );
-        Some(self.result_of(&events))
+        self.result_of(&events, name)
     }
 
     /// The events of the key that source `r` holds.
@@ -595,8 +617,10 @@ impl JoinBuffer {
         }
     }
 
-    /// The result made of `events`: the event of each source, in the order
-    /// of the sources, or none on the side an outer join has none for.
+    /// The result of the type `name` made of `events`: the event of each
+    /// source, in the order of the sources, or none on the side an outer join
+    /// has none for. `None`, counted in `calls_cut`, past the bytes the input
+    /// event has left (see [`Held`]).
     ///
     /// It is dated at the latest of its events, and has no usable time when
     /// one of them has none. Each event's fields are fields of the result
@@ -605,7 +629,7 @@ impl JoinBuffer {
     /// without an event has its key `Value::Null` and nothing else. What no
     /// field says of an event, `Order.timestamp`, is read from the event
     /// itself, which the result holds ([`varpulis_core::parts`]).
-    fn result_of(&self, events: &[Option<&SharedEvent>]) -> Event {
+    fn result_of(&self, events: &[Option<&SharedEvent>], name: &Arc<str>) -> Option<Event> {
         let given = || events.iter().copied().flatten();
         let at = given().map(|event| event.timestamp).max();
         // Room for each field under the source's name, its second name and
@@ -618,8 +642,11 @@ impl JoinBuffer {
             names * event.map_or(1, |event| event.data.len())
         });
         let named: usize = named.sum();
-        let fields = bare + named + 1;
-        let mut result = Event::with_capacity_at("JoinedEvent", fields, at.unwrap_or_default());
+        // Each field is counted before it is made.
+        let mut held = Held::start_of(name)?;
+        let fields = held.room_for(bare + named + 1);
+        let at = at.unwrap_or_default();
+        let mut result = Event::with_capacity_at(Arc::clone(name), fields, at);
         let mut parts = Vec::with_capacity(events.len());
 
         for (s, (names, event)) in self.names.iter().zip(events).enumerate() {
@@ -631,17 +658,21 @@ impl JoinBuffer {
                             continue;
                         }
                         for name in under(names, field) {
+                            held.field(name.len(), value)?;
                             result.data.insert(name, value.clone());
                         }
                         if self.gives_bare(s, field, value) {
-                            let bare = result.data.entry(Arc::clone(field));
-                            bare.or_insert_with(|| value.clone());
+                            if let Entry::Vacant(bare) = result.data.entry(Arc::clone(field)) {
+                                held.field(field.len(), value)?;
+                                bare.insert(value.clone());
+                            }
                         }
                     }
                 }
                 None => {
                     if let Some(key_field) = self.join_keys.get(&self.sources[s]) {
                         for name in under(names, key_field) {
+                            held.field(name.len(), &Value::Null)?;
                             result.data.insert(name, Value::Null);
                         }
                     }
@@ -652,9 +683,11 @@ impl JoinBuffer {
         }
 
         if given().any(|event| event.time_unreadable()) {
+            held.field(event_time::TIME_UNREADABLE_FIELD.len(), &Value::Bool(true))?;
             event_time::stamp(&mut result, EventTime::Unreadable);
         }
-        result.made_of(parts)
+        held.take();
+        Some(result.made_of(parts))
     }
 
     /// Whether the result has the field `field` of an event of source `s`

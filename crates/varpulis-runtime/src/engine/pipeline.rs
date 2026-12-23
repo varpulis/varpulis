@@ -4,15 +4,15 @@
 //! event from the first, a join's result, and what a window closes from
 //! the operation after the window.
 
-use std::borrow::Cow;
 use std::io::Write as _;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
 use tracing::warn;
 use varpulis_core::event::TYPE_KEY;
 use varpulis_core::parts::Part;
-use varpulis_core::Value;
+use varpulis_core::{event_time, Value};
 
 use super::output::OutgoingEvents;
 use super::types::*;
@@ -156,12 +156,29 @@ const fn should_skip_op(op: &RuntimeOp, flags: SkipFlags) -> bool {
     }
 }
 
-/// The event a completed match becomes. `timestamp` is the time of the
-/// event that completed it. A match that time completed (an absence whose
+/// The time of the event a completed match becomes. `timestamp` is that of
+/// the event that completed it. A match that time completed (an absence whose
 /// deadline passed, a closure whose `within` ended it) is dated at that
 /// deadline instead, whichever clock passed it and however late. The match
 /// is at the latest of that time and its events' times, so it is never
 /// dated before an event it holds, which an event that arrives late can be.
+pub(super) fn match_time(
+    completed: &crate::sase::MatchResult,
+    timestamp: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let times = completed.stack.iter().map(|entry| entry.event.timestamp);
+    times.fold(completed.completed_at.unwrap_or(timestamp), std::cmp::max)
+}
+
+/// The fields a match has of its own, at most, beside those of its steps:
+/// the first five below, what says that it or its closure was cut short, and
+/// the key.
+const OWN_FIELDS: usize = 8;
+
+/// The event a completed match becomes, at its time ([`match_time`]), held
+/// until the input event that completes it is done (see [`evaluator::Held`]):
+/// `None`, counted in `calls_cut`, past the bytes that input event has left.
+///
 /// `time_unreadable`: the event that completed it had no usable time. The
 /// match event has none either then, nor when one of its events has none:
 /// the `within` judged that event on the time it was given, a guess.
@@ -175,27 +192,46 @@ pub(super) fn sequence_match_event(
     stream_name: &Arc<str>,
     seq_cfg: &SequenceMatchConfig,
     match_result: &crate::sase::MatchResult,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: DateTime<Utc>,
     time_unreadable: bool,
-) -> SharedEvent {
+) -> Option<SharedEvent> {
     let stack = &match_result.stack;
-    let (timestamp, time_unreadable) = match match_result.completed_at {
-        Some(deadline) => (deadline, false),
-        None => (timestamp, time_unreadable),
-    };
-    let timestamp = stack
+    // What each step took, in their order. A step without a name, a closure
+    // among them, is no part of the match that a program reads.
+    let mut parts: Vec<Part> = seq_cfg
+        .steps
         .iter()
-        .map(|entry| entry.event.timestamp)
-        .fold(timestamp, std::cmp::max);
-    let mut seq_event = Event::new_at(Arc::clone(stream_name), timestamp);
+        .map(|step| Part::step(Arc::clone(&step.alias)))
+        .collect();
+    for entry in stack {
+        let named = |step: &NamedStep| entry.alias.as_deref() == Some(&*step.alias);
+        if let Some(at) = seq_cfg.steps.iter().position(named) {
+            parts[at].take(Arc::clone(&entry.event), seq_cfg.steps[at].whole);
+        }
+    }
+
+    // Each field is counted before it is made.
+    let mut held = evaluator::Held::start_of(stream_name)?;
+    let of_a_step = |part: &Part| part.last().map_or(0, |last| last.data.len() + 2);
+    let fields = OWN_FIELDS + parts.iter().map(of_a_step).sum::<usize>();
+    let mut seq_event = Event::with_capacity_at(
+        Arc::clone(stream_name),
+        held.room_for(fields),
+        match_time(match_result, timestamp),
+    );
+
+    let time_unreadable = match_result.completed_at.is_none() && time_unreadable;
     if time_unreadable || stack.iter().any(|entry| entry.event.time_unreadable()) {
-        varpulis_core::event_time::stamp(
-            &mut seq_event,
-            varpulis_core::event_time::EventTime::Unreadable,
-        );
+        held.field(event_time::TIME_UNREADABLE_FIELD.len(), &Value::Bool(true))?;
+        event_time::stamp(&mut seq_event, event_time::EventTime::Unreadable);
     }
     let fields = &mut seq_event.data;
-    fields.insert("stream".into(), Value::str(stream_name.as_ref()));
+    let mut own = |name: &str, value: Value| {
+        held.field(name.len(), &value)?;
+        fields.insert(name.into(), value);
+        Some(())
+    };
+    own("stream", Value::str(stream_name.as_ref()))?;
 
     // The duration is that of the events, not of the wall clock: none when
     // either end has no usable time.
@@ -210,59 +246,61 @@ pub(super) fn sequence_match_event(
         _ => Some(0),
     };
     if let Some(ms) = duration_ms {
-        fields.insert("match_duration_ms".into(), Value::Int(ms));
+        own("match_duration_ms", Value::Int(ms))?;
     }
-    fields.insert("match_count".into(), Value::Int(stack.len() as i64));
+    own("match_count", Value::Int(stack.len() as i64))?;
 
     // A Kleene closure that hit its event cap dropped matching events: the
     // match says so, and `count(alias)` is then visibly a floor.
     if match_result.kleene_truncated > 0 {
-        fields.insert(
-            "_kleene_truncated".into(),
-            Value::Int(i64::from(match_result.kleene_truncated)),
-        );
+        let dropped = Value::Int(i64::from(match_result.kleene_truncated));
+        own("_kleene_truncated", dropped)?;
     }
     // The enumeration stopped at its result cap with combinations still
     // unexplored: these matches are the first of an unknown number.
     if match_result.enumeration_truncated {
-        fields.insert("_enumeration_truncated".into(), Value::Bool(true));
+        own("_enumeration_truncated", Value::Bool(true))?;
     }
     // Events per second, none without a duration.
     if let Some(ms) = duration_ms.filter(|ms| *ms > 0) {
         let rate = stack.len() as f64 / (ms as f64 / 1000.0);
-        fields.insert("match_rate".into(), Value::Float(rate));
+        own("match_rate", Value::Float(rate))?;
     }
 
-    // What each step took, in their order. A step without a name, a closure
-    // among them, is no part of the match that a program reads.
-    let mut parts: Vec<Part> = seq_cfg
-        .steps
-        .iter()
-        .map(|step| Part::step(Arc::clone(&step.alias)))
-        .collect();
-    for entry in stack {
-        let named = |step: &NamedStep| entry.alias.as_deref() == Some(&*step.alias);
-        if let Some(at) = seq_cfg.steps.iter().position(named) {
-            parts[at].take(Arc::clone(&entry.event), seq_cfg.steps[at].whole);
-        }
-    }
     for (part, step) in parts.iter().zip(&*seq_cfg.steps) {
         let Some(last) = part.last() else {
             continue;
         };
+        // As `a.timestamp` and `a.event_type` read: the event's time, not a
+        // field of that name, whose place it takes, and its type unless a
+        // field has the name.
+        let time = last.time_millis().map(Value::Int);
         for (name, value) in &last.data {
-            if !varpulis_core::event_time::is_reserved(name) {
-                fields.insert([&*step.alias, "_", name].concat().into(), value.clone());
+            let value = match &**name {
+                "timestamp" => match &time {
+                    Some(time) => time,
+                    None => continue,
+                },
+                name if event_time::is_reserved(name) => continue,
+                _ => value,
+            };
+            held.field(step.alias.len() + 1 + name.len(), value)?;
+            fields.insert([&*step.alias, "_", name].concat().into(), value.clone());
+        }
+        match time {
+            Some(time) if last.get("timestamp").is_none() => {
+                held.field(step.time.len(), &time)?;
+                fields.insert(Arc::clone(&step.time), time);
+            }
+            Some(_) => {}
+            None => {
+                fields.shift_remove(&step.time);
             }
         }
-        // As `a.timestamp` and `a.event_type` read: the event's time, not a
-        // field of that name, and its type unless a field has the name.
-        match last.time_millis() {
-            Some(ms) => fields.insert(Arc::clone(&step.time), Value::Int(ms)),
-            None => fields.shift_remove(&step.time),
-        };
         if last.get(TYPE_KEY).is_none() {
-            fields.insert(Arc::clone(&step.ty), Value::str(&last.event_type));
+            let ty = Value::str(&last.event_type);
+            held.field(step.ty.len(), &ty)?;
+            fields.insert(Arc::clone(&step.ty), ty);
         }
     }
 
@@ -272,10 +310,12 @@ pub(super) fn sequence_match_event(
     let first = stack.first();
     if let Some((key, first)) = seq_cfg.key.as_ref().zip(first) {
         if let Some(value) = first.event.read(key) {
+            held.field(key.len(), &value)?;
             fields.insert(Arc::clone(key), value.into_owned());
         }
     }
-    made(seq_event.made_of(parts))
+    held.take();
+    Some(made(seq_event.made_of(parts)))
 }
 
 /// What `make` makes of each event. An event it makes nothing of goes no
@@ -532,8 +572,11 @@ fn execute_op_sync(
                         crate::engine::types::EmitSource::Literal(v) => Some(v.clone()),
                         // Held before it is copied.
                         crate::engine::types::EmitSource::Field(name) => match event.read(name) {
-                            Some(value) if !held.add(&value) => return None,
-                            found => found.map(Cow::into_owned),
+                            Some(value) => {
+                                held.add(&value)?;
+                                Some(value.into_owned())
+                            }
+                            None => None,
                         },
                     };
                     // A field reference that finds nothing emits nothing, as
@@ -546,6 +589,7 @@ fn execute_op_sync(
                         None => left_out += 1,
                     }
                 }
+                held.take();
                 evaluator::count_left_out(left_out);
                 Some(made(new_event))
             });
@@ -633,16 +677,17 @@ fn execute_op_sync(
                     let cuts = evaluator::calls_cut();
                     let matches = sase.process_shared(Arc::clone(event));
                     evaluator::count_cuts_as(cuts, 1);
-                    for match_result in matches {
-                        // Stamped with the event that completed the match.
-                        sequence_results.push(sequence_match_event(
+                    // Stamped with the event that completed them. One past
+                    // the bytes left is not given, and counts in `calls_cut`.
+                    sequence_results.extend(matches.iter().filter_map(|completed| {
+                        sequence_match_event(
                             stream_name,
                             seq_cfg,
-                            &match_result,
+                            completed,
                             event.timestamp,
                             event.time_unreadable(),
-                        ));
-                    }
+                        )
+                    }));
                 }
             }
 

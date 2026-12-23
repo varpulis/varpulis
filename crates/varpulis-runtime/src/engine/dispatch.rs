@@ -28,6 +28,7 @@ use super::types::{
 };
 use super::{evaluator, pipeline, Engine};
 use crate::event::{Event, SharedEvent};
+use crate::sase::MatchResult;
 use crate::sequence::SequenceContext;
 use crate::window::WindowEnd;
 
@@ -336,16 +337,39 @@ impl WindowCloser {
     }
 }
 
-/// The matches of one deadline at a time, of `matches` in time order: each
-/// a close, and an input event. What it gives runs through the streams below
-/// before the next.
-fn by_deadline(mut matches: Vec<SharedEvent>) -> impl Iterator<Item = Vec<SharedEvent>> {
-    std::iter::from_fn(move || {
-        let deadline = matches.first()?.timestamp;
-        let later = matches.partition_point(|m| m.timestamp <= deadline);
-        let later = matches.split_off(later);
-        Some(std::mem::replace(&mut matches, later))
-    })
+/// What event time `at` completed in a stream's pattern
+/// ([`Engine::collect_absences`]).
+#[derive(Debug)]
+struct Completed {
+    /// The index of the pattern's op.
+    op: usize,
+    /// The matches, in the order of the times they carry.
+    matches: Vec<MatchResult>,
+    at: DateTime<Utc>,
+}
+
+impl Completed {
+    /// The matches of one deadline at a time: each a close, and an input
+    /// event. What it gives runs through the streams below before the next.
+    fn by_deadline(&self) -> impl Iterator<Item = &[MatchResult]> + '_ {
+        let time = |of: &MatchResult| pipeline::match_time(of, self.at);
+        self.matches.chunk_by(move |a, b| time(a) == time(b))
+    }
+
+    /// The events the pattern of `stream` emits for `matches`, those of one
+    /// deadline, under the meter in force of their input event. One past the
+    /// bytes it has left is not given, and counts in `calls_cut`.
+    fn events(&self, stream: &mut StreamDefinition, matches: &[MatchResult]) -> Vec<SharedEvent> {
+        let Some(RuntimeOp::Sequence(seq_cfg)) = stream.operations.get(self.op) else {
+            return Vec::new();
+        };
+        let cuts = evaluator::calls_cut();
+        let event =
+            |of| pipeline::sequence_match_event(&stream.name_arc, seq_cfg, of, self.at, false);
+        let events = matches.iter().filter_map(event).collect();
+        stream.calls_cut += evaluator::calls_cut() - cuts;
+        events
+    }
 }
 
 /// The event time a stream's windows close at, and the time its absences
@@ -1745,20 +1769,27 @@ impl Engine {
         &mut self,
         closer: &WindowCloser,
         wm: DateTime<Utc>,
-        collected: Option<(usize, Vec<SharedEvent>)>,
+        collected: Option<Completed>,
         inputs: &mut Inputs,
         emitted_batch: &mut Vec<Emitted>,
     ) -> Result<(), super::error::EngineError> {
         let stream_name = &closer.stream;
-        if let Some((sequence_idx, matches)) = collected {
+        if let Some(completed) = collected {
             self.pass_closes += 1;
-            for matches in by_deadline(matches) {
+            for matches in completed.by_deadline() {
                 let input = inputs.add();
                 let _input = inputs.lend(input);
+                let Some(stream) = self.streams.get_mut(stream_name) else {
+                    break;
+                };
+                let matches = completed.events(stream, matches);
+                if matches.is_empty() {
+                    continue;
+                }
                 self.run_closed(
                     stream_name,
                     matches,
-                    sequence_idx + 1,
+                    completed.op + 1,
                     pipeline::SkipFlags::none(),
                     None,
                     input,
@@ -1986,13 +2017,12 @@ impl Engine {
     /// What event time `wm` has completed in a stream's pattern: each run
     /// whose negated step saw no forbidden event before its deadline, and
     /// each closure that ends the pattern whose `within` has passed (under
-    /// `.longest()` or `.subsets()`), as the event the pattern emits for it,
-    /// in the order of the times they carry, and the index of the pattern's
-    /// op.
+    /// `.longest()` or `.subsets()`), in the order of the times they carry.
+    /// `None` when there is none.
     fn collect_absences(
         stream: &mut StreamDefinition,
         absences_at: Option<DateTime<Utc>>,
-    ) -> Option<(usize, Vec<SharedEvent>)> {
+    ) -> Option<Completed> {
         let at = absences_at?;
         let sase = stream.sase_engine.as_mut()?;
         // Where the clock has already taken it there is nothing new to
@@ -2004,38 +2034,16 @@ impl Engine {
         // What the deadline evaluates counts in the stream, as on an event.
         let before = evaluator::values_left_out();
         let statements = evaluator::statements_without_value();
-        let completed = sase.complete_through(at);
+        let matches = sase.complete_through(at);
         stream.values_left_out += evaluator::values_left_out() - before;
         stream.statements_without_value += evaluator::statements_without_value() - statements;
-        Self::match_events(stream, &completed, at)
-    }
-
-    /// The events the pattern of `stream` emits for the matches time
-    /// `completed` by `wm`, in the order of the times they carry, and the
-    /// index of the pattern's op. `None` when there are none.
-    fn match_events(
-        stream: &mut StreamDefinition,
-        completed: &[crate::sase::MatchResult],
-        wm: DateTime<Utc>,
-    ) -> Option<(usize, Vec<SharedEvent>)> {
-        if completed.is_empty() {
+        if matches.is_empty() {
             return None;
         }
-        let (sequence_idx, seq_cfg) =
-            stream
-                .operations
-                .iter()
-                .enumerate()
-                .find_map(|(idx, op)| match op {
-                    RuntimeOp::Sequence(seq_cfg) => Some((idx, seq_cfg)),
-                    _ => None,
-                })?;
-        let matches: Vec<SharedEvent> = completed
-            .iter()
-            .map(|m| pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false))
-            .collect();
-        debug_assert!(matches.is_sorted_by_key(|e| e.timestamp));
-        Some((sequence_idx, matches))
+        debug_assert!(matches.is_sorted_by_key(|of| pipeline::match_time(of, at)));
+        let mut ops = stream.operations.iter();
+        let op = ops.position(|op| matches!(op, RuntimeOp::Sequence(_)))?;
+        Some(Completed { op, matches, at })
     }
 
     /// Take from a stream's first time window the earliest of what event
@@ -2198,15 +2206,18 @@ impl Engine {
                 .event_type_to_source
                 .get(&*event.event_type)
                 .map_or(&*event.event_type, String::as_str);
+            // Under the stream's name from here on, as any result. One past
+            // the bytes its input event has left is not given, and counts in
+            // `calls_cut`.
+            let cuts = evaluator::calls_cut();
             let joined = stream
                 .join_buffer
                 .as_mut()
-                .and_then(|buffer| buffer.add_shared(source, Arc::clone(&event)));
-            let Some(mut joined) = joined else {
+                .and_then(|buffer| buffer.join(source, Arc::clone(&event), &stream.name_arc));
+            stream.calls_cut += evaluator::calls_cut() - cuts;
+            let Some(joined) = joined else {
                 return Ok(StreamProcessResult::default());
             };
-            // Its type inside the stream too, as any result's.
-            joined.event_type = Arc::clone(&stream.name_arc);
             return pipeline::execute_pipeline_sync(
                 stream,
                 vec![pipeline::made(joined)],
