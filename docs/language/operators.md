@@ -122,7 +122,8 @@ has no value ([Where an Integer Is Read](#where-an-integer-is-read)).
 |----------|-------------|---------|
 | `.` | Member access / chaining | `stream.where(...).select(...)` |
 | `?.` | Optional access | `user?.name` |
-| `??` | Null coalesce | `value ?? default` |
+
+`coalesce(value, default)` gives `default` where `value` is null.
 
 ## Collection Operators
 
@@ -257,7 +258,7 @@ A count that stops rising is not left unsaid:
   emits as it grows, one match for each event it lists: past the twentieth the
   run gives no more of them, and the warning and the log are the signal there.
 
-```varpulis
+```vpl
 stream BruteForce = AuthEvent where status == "failed" as first
     -> all AuthEvent where status == "failed" as fails
     -> AuthEvent where status == "success" as success
@@ -286,7 +287,7 @@ incomplete.
 There is deliberately no count. Knowing how many matches were dropped would
 mean enumerating them, which is the work the cap exists to avoid.
 
-```varpulis
+```vpl
 stream Combinations = Login as start
     -> all Action as steps
     .within(1h)
@@ -294,7 +295,7 @@ stream Combinations = Login as start
     .emit(steps: count(steps), partial: _enumeration_truncated)
 ```
 
-### Absence: `-> NOT B`
+### Absence: `NOT B`
 
 A negated step matches when its event does **not** arrive before the pattern's
 `within` deadline. "A happened, and B did not follow."
@@ -302,7 +303,7 @@ A negated step matches when its event does **not** arrive before the pattern's
 It lives in a `pattern` declaration, and takes `where` and `within` without a
 leading dot:
 
-```varpulis
+```vpl
 event Order:
     id: str
 event Ack:
@@ -423,7 +424,7 @@ between". A B that matches its `where` and arrives after A and before the
 run takes C invalidates the run; C completes it at once, without waiting
 for the `within`, which still bounds the whole run.
 
-```varpulis
+```vpl
 pattern ShippedUnpaid =
     Order as o
     -> NOT Payment where id == o.id
@@ -446,9 +447,9 @@ pattern ShippedUnpaid =
   closure) or past the run's deadline, in which case the run does not see
   it (see [Sequence](../guides/sase-patterns.md#sequence)).
 - The match comes out when C arrives, so the event-time tolerance
-  (`max_out_of_orderness`) does not apply to it: a late B that arrives after
-  C retracts nothing. A trailing `-> NOT B` is different: it waits for the
-  watermark, which lags by that tolerance.
+  (`.watermark(out_of_order: ...)`) does not apply to it: a late B that
+  arrives after C retracts nothing. A trailing `-> NOT B` is different: it
+  waits for the watermark, which lags by that tolerance.
 - A pattern cannot start with `NOT B`, which has no step to be judged from,
   and `all NOT B` repeats nothing (E038).
 
@@ -459,7 +460,7 @@ both events in any order within the pattern's `within`; `A or B` matches
 either. They bind tighter than `->`, and `and` tighter than `or`:
 `X -> A or B and C -> Y` is `X -> (A or (B and C)) -> Y`. Parentheses group.
 
-```varpulis
+```vpl
 pattern BothDocs =
     DocumentA as a
     and DocumentB where case_id == a.case_id as b
@@ -496,13 +497,13 @@ that reads an event type's name as a value (W038). The full account is in
 
 | Operator | Description | Example |
 |----------|-------------|---------|
-| `.increasing(field)` | Sugar for `where field > self.field` Kleene+; auto-implies `.longest()` | `all TempReading.increasing(temperature) as rising` |
-| `.decreasing(field)` | Sugar for `where field < self.field` Kleene+; auto-implies `.longest()` | `all Sensor.decreasing(pressure) as falling` |
+| `.increasing(field)` | A closure of events whose `field` is each above that of the event before; implies `.longest()` | `all TempReading.increasing(temperature) as rising` |
+| `.decreasing(field)` | A closure of events whose `field` is each below that of the event before; implies `.longest()` | `all Sensor.decreasing(pressure) as falling` |
 
 
 ## Duration Operators
 
-```varpulis
+```vpl
 # Duration suffixes
 5s      # 5 seconds
 10m     # 10 minutes
@@ -522,7 +523,7 @@ In expressions (`where`, `.where()`, `.emit()`, ...). Between the steps of a
 1. `()`, `[]`, `.`, `?.`
 2. `**`, which groups to the right (`2 ** 3 ** 2` is `2 ** 9`); its right
    side may be negative (`2 ** -1`), and `-x ** 2` is `-(x ** 2)`
-3. `-` (unary), `not`, `~`
+3. `-` (unary), `~`
 4. `*`, `/`, `%`
 5. `+`, `-`
 6. `<<`, `>>`
@@ -530,7 +531,8 @@ In expressions (`where`, `.where()`, `.emit()`, ...). Between the steps of a
 8. `^`
 9. `|`
 10. `<`, `<=`, `>`, `>=`, `==`, `!=`, `in`, `not in`, `is`, `is not`
-11. `and`
-12. `or`
-13. `??`
-14. `:=`
+11. `not`: `not a == b` is `not (a == b)`
+12. `and`
+13. `or`
+14. `..`, `..=`: after `in`, a range is in parentheses, `x in (0..10)`
+15. `:=`

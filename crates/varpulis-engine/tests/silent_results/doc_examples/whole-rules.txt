@@ -35,7 +35,7 @@ says: Tumbling Windows: "`[start, start + duration)`", "It closes once its
   `.emit()`, `.to()` or `.process()` sends nothing to the output", so this
   one, which has `.to()`, sends its results, the aggregates and the key,
   "under the key field's name ... and under `_partition`"; "At the end of a
-  bounded input (`varpulis simulate`), every window closes."
+  bounded input (`varpulis simulate`), every time window closes."
 events:
 @0s Reading { device_id: "d1", temperature: 10.0 }
 @10s Reading { device_id: "d2", temperature: 30.0 }

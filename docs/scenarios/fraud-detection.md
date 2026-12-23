@@ -86,7 +86,7 @@ cargo test -p varpulis-runtime --test cxo_scenario_tests cxo_fraud
 <summary>Technical Appendix</summary>
 
 ### VPL Pattern: Account Takeover
-```
+```vpl
 stream AccountTakeover = Login as login
     -> PasswordChange where user_id == login.user_id
     -> Purchase where user_id == login.user_id
@@ -96,7 +96,7 @@ stream AccountTakeover = Login as login
 ```
 
 ### VPL Pattern: Card Testing (Kleene Closure)
-```
+```vpl
 stream CardTesting = SmallPurchase as first
     -> all SmallPurchase where card_id == first.card_id as tests
     -> LargePurchase where card_id == first.card_id

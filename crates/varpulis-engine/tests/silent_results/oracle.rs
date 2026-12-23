@@ -880,14 +880,12 @@ fn aggregate(aggs: &[(String, Agg)], events: &[Ev]) -> R<Ev> {
 /// own. The next event of the stream opens the next window." "A program
 /// keeps a clock per input event type, the latest timestamp read of that
 /// type", so an event the `.where()` drops still moves it. "At the end of a
-/// bounded input, every window closes." Partitioned: "independent windows
+/// bounded input, every time window closes." Partitioned: "independent windows
 /// per unique partition key. Each partition emits separately."
 ///
 /// Count: "Collects exactly N events. Emits when count is reached. Resets
-/// to empty after emission." A count window that holds fewer than N events
-/// when the input ends has not reached its count; whether "every window
-/// closes" at the end of the input includes it is not said, so such a case
-/// is ambiguous.
+/// to empty after emission." At the end of the input, "a count window that
+/// has not filled gives nothing."
 #[allow(clippy::too_many_arguments)]
 fn window(
     src: &str,
@@ -957,11 +955,9 @@ fn window(
         trace.push(out);
     }
     let mut end = Vec::new();
-    for w in &open {
-        if matches!(win, Win::Time(_)) {
+    if matches!(win, Win::Time(_)) {
+        for w in &open {
             close(w, &mut end)?;
-        } else {
-            return Err(Ambiguous("a count window not full at the end of the input"));
         }
     }
     trace.push(end);
@@ -974,7 +970,7 @@ struct AbsenceRun {
     key: Option<Val>,
 }
 
-/// operators.md, "Absence: `-> NOT B`". Trailing: "A negated step matches
+/// operators.md, "Absence: `NOT B`". Trailing: "A negated step matches
 /// when its event does **not** arrive before the pattern's `within`
 /// deadline." "It waits for the clock of the type that can cancel it ...
 /// the alert comes with the first event that takes that type's event time

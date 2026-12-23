@@ -144,6 +144,79 @@ expect:
 Calc { a: 2.68, b: 1.0, c: 2, d: true, e: 2, f: 1.25, h: -3, i: 10, j: 1.5 }
 losses: values_left_out 1
 
+example: stream Stats = Trades
+says: Aggregation Example: `.partition_by(symbol)` over windows of 5 minutes;
+  windows-aggregations.md: "Each result of `.aggregate()` carries its key under
+  the key field's name". A has trades in two windows, B in one.
+events:
+@0s Trades { symbol: "A", price: 10.0, volume: 100 }
+@1s Trades { symbol: "B", price: 20.0, volume: 100 }
+@2s Trades { symbol: "A", price: 12.0, volume: 300 }
+@6m Trades { symbol: "A", price: 11.0, volume: 100 }
+expect:
+Stats { symbol: "A", stats: "computed" }
+Stats { symbol: "B", stats: "computed" }
+Stats { symbol: "A", stats: "computed" }
+
+example: stream BruteForce = failed_login -> all failed_login as f
+says: Sequence Pattern Example: "3+ failed logins then success"; `match_count`
+  "Total events in the matched sequence"; "> 2 events/sec", `match_rate`
+  "Events per second within the match (`match_count / duration_seconds`)". Ann
+  fails 3 times, then Bob twice. Three requests of `/a` come in 0.4 seconds,
+  three of `/b` in 10.
+events:
+@0s failed_login { user_id: "ann" }
+@1s failed_login { user_id: "ann" }
+@2s failed_login { user_id: "ann" }
+@3s successful_login { user_id: "ann" }
+@10m failed_login { user_id: "bob" }
+@601s failed_login { user_id: "bob" }
+@602s successful_login { user_id: "bob" }
+@1200000ms request { endpoint: "/a" }
+@1200200ms request { endpoint: "/a" }
+@1200400ms request { endpoint: "/a" }
+@1800s request { endpoint: "/b" }
+@1805s request { endpoint: "/b" }
+@1810s request { endpoint: "/b" }
+expect:
+BruteForce { user: "ann", failed_attempts: 3 }
+HighRate { endpoint: "/a", rate: 7.5 }
+
+example: stream LargeTransfers = login as l
+says: Kleene Aggregate Example: "large cumulative transfers", above 5000 in all;
+  "compare the first and last login cities of a user"; "many distinct IPs",
+  `distinct_count` "Number of distinct values" among the events of `s`, the
+  scans after the first. A closure that ends the pattern emits as it grows. Ann
+  goes from Paris to Tokyo, Bob stays in Lyon.
+events:
+@0s login { user_id: "ann", city: "Paris" }
+@1s transfer { amount: 3000 }
+@2s transfer { amount: 2500 }
+@30m login { user_id: "ann", city: "Tokyo" }
+@31m login { user_id: "bob", city: "Lyon" }
+@32m login { user_id: "bob", city: "Lyon" }
+@180m scan { source_ip: "ip1", target_ip: "web" }
+@10801s scan { source_ip: "ip2", target_ip: "web" }
+@10802s scan { source_ip: "ip3", target_ip: "web" }
+@10803s scan { source_ip: "ip4", target_ip: "web" }
+expect:
+LargeTransfers { user: "ann", total: 5500, avg: 2750.0 }
+LocationChange { user: "ann", from: "Paris", to: "Tokyo" }
+DDoS { target: "web", unique_ips: 3 }
+
+example: stream OrderShipped = order as o
+says: Absence / Negation: "Order followed by shipment, but NOT if cancellation
+  arrives"; `.not(EventType)` "invalidates active pattern runs if the forbidden
+  event arrives". Order o1 is shipped, o2 is cancelled before its shipment.
+events:
+@0s order { order_id: "o1" }
+@10m shipment { order_id: "o1", status: "sent" }
+=> OrderShipped { order_id: "o1", status: "sent" }
+@20m order { order_id: "o2" }
+@30m cancellation { order_id: "o2" }
+@40m shipment { order_id: "o2", status: "sent" }
+end
+
 statement: the match's own fields after a sequence
 program:
 stream Timing = A as a -> B as b
