@@ -70,7 +70,8 @@ aggregates and numbers with `+`, `-`, `*` and `/`:
 `octets: (max(ifInOctets) - min(ifInOctets)) * 8`, `total: sum(x) + 1`.
 Anything else in an `.aggregate()` field (another function, `%`, a
 comparison, a bare field) is refused when the program loads, with the name
-of the field.
+of the field. The operator after it computes the rest:
+`.aggregate(mean: avg(x)).emit(x: round(mean, 1))`.
 
 The argument of an aggregate is an expression, computed on each event of
 the window: `sum(price * volume)`, `avg(round(x, 1))`. An aggregate in it

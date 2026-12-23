@@ -805,6 +805,10 @@ stream LoginThenProbe = Login as l
     .emit(user: l.user, query: p.`cs-uri-query`)
 ```
 
+A dot between backticks is part of the name: `` `source.ip` `` is a field of
+that name, where `source.ip` is the field `ip` of `source`. The matches of a
+[join](../reference/joins.md#a-match-as-it-is) have such fields.
+
 An emitted field takes such a name between backticks too,
 `` .emit(`c-ip`: ip, `if`: flag) ``, and so does a field of an `event` or of a
 `type`, `` `cs-uri-stem`: str ``. The other names you give (streams, aggregates)
@@ -981,8 +985,9 @@ Inside the program a match keeps the events it is made of wherever it goes
 as it is, past an `.emit()` that names no field, a window, a `merge()` or a
 [`join()`](../reference/joins.md#a-match-as-it-is). A
 stream below reads `b.x`, `count(b)`, `first(b).x` or `sum(b.x)` off it as
-the pattern's own stream does. Where it names its source, `Matches as m`,
-`m.b.x` is `b.x`, and a step alone keeps its own name, `count(b)`.
+the pattern's own stream does. Where it names its source, `Matches as m`, a
+step may be named through it: `m.b.x` is `b.x`, and `count(m.b)` is
+`count(b)`.
 
 A `.to()` with no `.emit()` before it gives the host the same, and a
 `.print()` or a `.log()` that names no value writes the same.

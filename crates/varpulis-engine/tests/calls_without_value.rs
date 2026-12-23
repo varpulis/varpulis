@@ -10,7 +10,8 @@
 mod common;
 
 use common::{
-    check_gives, check_refused, followed, refused, results, Events, DECLARED, EVENTS, TWICE,
+    check_gives, check_refused, followed, refused, results, said_of, Events, DECLARED, EVENTS,
+    TWICE,
 };
 use serde_json::{json, Value};
 use varpulis_engine::Program;
@@ -694,6 +695,7 @@ fn an_aggregate_of_a_step_takes_its_alias_or_a_field_of_it() {
     }
     for (call, value) in [
         ("sum(b.v)", json!(16.0)),
+        ("sum(b?.v)", json!(16.0)),
         ("sum(collect(b).map(e => e.v * 2))", json!(32.0)),
         ("count(b)", json!(2)),
         ("b.LEN", json!(2)),
@@ -710,6 +712,7 @@ fn an_aggregate_of_a_step_takes_its_alias_or_a_field_of_it() {
         ("median(b.timestamp) - min(b.timestamp)", json!(500.0)),
         // A list the last event carries.
         ("sum(b.xs)", json!(6.0)),
+        ("sum(b?.xs)", json!(6.0)),
         ("len(b.xs)", json!(1)),
         ("b.xs.count()", json!(1)),
         // Of a step that takes one event.
@@ -764,11 +767,6 @@ fn an_aggregate_over_one_event_of_a_closure_is_written_over_each() {
             "sum(if b.v > 8 then b.v else 0)",
             "`if b.v > 8 then b.v else 0` is no list",
             json!(9.0),
-        ),
-        (
-            "sum(b?.v)",
-            "`b?.v` is a field of one of the events `b` took",
-            json!(16.0),
         ),
         (
             "avg(b[0].v)",
@@ -828,7 +826,7 @@ fn an_aggregate_over_one_event_of_a_closure_is_written_over_each() {
     // first one's.
     for (call, value) in [
         ("sum(coalesce(b.xs, 0))", json!(6.0)),
-        ("sum(b?.xs)", json!(6.0)),
+        ("first(b?.xs)", json!(6)),
         ("sum(b[0].xs)", json!(9.0)),
         ("avg(first(b).xs)", json!(4.5)),
         ("variance(first(b).xs)", json!(0.25)),
@@ -840,8 +838,8 @@ fn an_aggregate_over_one_event_of_a_closure_is_written_over_each() {
     }
     for (call, method) in [
         (
-            "sum(b?.xs)",
-            "`b?.xs.sum()` is that of a list the event holds",
+            "sum(b[0].xs)",
+            "`b[0].xs.sum()` is that of a list the event holds",
         ),
         ("avg(first(b).xs)", "`first(b).xs.avg()` is that of a list"),
         ("last(first(b).xs)", "`first(b).xs.last()` the last element"),
@@ -1082,30 +1080,224 @@ fn a_stream_of_matches_reads_their_steps() {
         check_gives(&read("", call), &value);
         check_gives(&log(call), &json!(1));
     }
-    // The first and the last element of that list, by its method, or once it
-    // is declared.
-    for (function, value) in [("first", json!(6)), ("last", json!(6))] {
-        let program = read("", &format!("{function}(b.xs)"));
-        let method = format!("b.xs.{function}()");
-        check_refused(&program, "6:5", "E053", &[&format!("`{method}`")]);
-        check_gives(&read("", &method), &value);
-        check_gives(&format!("{DECLARED}{program}"), &value);
-    }
-    check_refused(
-        &read("", "first(b.v)"),
-        "6:5",
-        "E053",
-        &[
-            "`first(b.v)` takes no event: `b.v` is a field of the last event `b` took",
-            "`first(b).v` reads the field of the first event `b` took",
-        ],
-    );
+    let program = format!("{DECLARED}{}", read("", "first(b.v)"));
+    let says = [
+        "`first` takes a list, and `b.v` is declared `float`",
+        "`first(b).v` reads the field of the first event `b` took",
+    ];
+    check_refused(&program, "17:5", "E053", &says);
     let each = "sum(collect(b).map(e => coalesce(e.v, 0)))";
     let hint = format!("for each of them, write `{each}`");
     let program = read("", "sum(coalesce(b.v, 0))");
     check_refused(&program, "6:5", "E053", &[&hint]);
     check_gives(&read("", each), &json!(16.0));
     check_gives(&read("    .select(x: sum(b.v))", "x"), &json!(16.0));
+}
+
+/// What `check` says of a value that `program` reads: all but W003, that of a
+/// long closure.
+fn said_of_a_value(program: &str) -> String {
+    let said = said_of(program);
+    let of_a_value = |line: &&str| line.contains("error[") || line.contains("[W055]");
+    said.lines().filter(of_a_value).collect()
+}
+
+/// `first()` and `last()` of a step's field are of the list it holds: they are
+/// warned about where nothing says that it is one, with the field of an event
+/// and the element of the list to write, and refused where it is declared as
+/// none.
+#[test]
+fn the_first_of_a_field_is_that_of_the_list_it_holds() {
+    let pattern = "A as a -> all B as b -> C as c\n    .within(1m)\n    .longest()\n";
+    let own = |call: &str| format!("stream S = {pattern}    .emit(x: {call})\n");
+    let below = |call: &str| format!("stream M = {pattern}stream S = M\n    .emit(x: {call})\n");
+    let taken = |call: &str| {
+        format!(
+            "stream P = A\n    .select(k: k, xs: xs, y: v)\n\
+             stream S = P as p -> C as c\n    .within(1m)\n    .emit(x: {call})\n"
+        )
+    };
+    // The field of a step of the match that `p` takes.
+    let further = |call: &str| {
+        format!(
+            "stream M = {pattern}stream S = M as p -> D as d\n    .within(1m)\n    \
+             .emit(x: {call})\n"
+        )
+    };
+    let warned = |program: &str, call: &str, field: &str, says: [&str; 2]| {
+        let why = format!("`{call}` has no value here unless `{field}` is a list");
+        let hint = format!(
+            "hint: read the field of that event: `{}`; of a list, write `{}`",
+            says[0], says[1]
+        );
+        let said = said_of(program);
+        assert!(said.contains(&format!("warning[W055] {why}")), "{said}");
+        assert!(said.contains(&hint), "{said}");
+    };
+    for (program, declared, call, event, element, value) in [
+        (
+            own("first(b.xs)"),
+            true,
+            "first(b.xs)",
+            "first(b).xs",
+            "b.xs[0]",
+            6,
+        ),
+        (
+            own("last(b.xs)"),
+            true,
+            "last(b.xs)",
+            "last(b).xs",
+            "b.xs[-1]",
+            6,
+        ),
+        (
+            own("last(a.xs)"),
+            true,
+            "last(a.xs)",
+            "last(a).xs",
+            "a.xs[-1]",
+            3,
+        ),
+        (
+            below("first(b.xs)"),
+            true,
+            "first(b.xs)",
+            "first(b).xs",
+            "b.xs[0]",
+            6,
+        ),
+        (
+            further("last(p.b_xs)"),
+            true,
+            "last(p.b_xs)",
+            "last(p).b_xs",
+            "p.b_xs[-1]",
+            6,
+        ),
+        (
+            taken("last(p.xs)"),
+            false,
+            "last(p.xs)",
+            "last(p).xs",
+            "p.xs[-1]",
+            3,
+        ),
+    ] {
+        let field = if call.contains("b_xs") { "b_xs" } else { "xs" };
+        warned(&program, call, field, [event, element]);
+        check_gives(&program, &json!(value));
+        // Nothing is said of the element, or once the list is declared.
+        let element = program.replace(call, element);
+        assert_eq!(said_of_a_value(&element), "", "{element}");
+        check_gives(&element, &json!(value));
+        if declared {
+            let program = format!("{DECLARED}{program}");
+            assert_eq!(said_of_a_value(&program), "", "{program}");
+            check_gives(&program, &json!(value));
+        }
+    }
+    // An event that holds no `zz` is told so, and nothing else.
+    let none = "stream F = B\n    .select(k: k)\nstream S = A as a -> all F as b -> C as c\n    \
+                .within(1m)\n    .emit(x: first(b.zz))\n";
+    let said = said_of_a_value(none);
+    let (codes, held) = (
+        said.matches("[E055]").count(),
+        "the results of `F` hold `k`",
+    );
+    assert!(
+        codes == 1 && said.contains(held) && !said.contains("[W055]"),
+        "{said}"
+    );
+    // One event's field, which `first()` has no value of.
+    for (program, declared) in [(own("first(b.v)"), true), (taken("first(p.y)"), false)] {
+        let (step, field) = if declared { ("b", "v") } else { ("p", "y") };
+        let call = format!("first({step}.{field})");
+        let event = format!("first({step}).{field}");
+        warned(
+            &program,
+            &call,
+            field,
+            [&event, &format!("{step}.{field}[0]")],
+        );
+        assert_eq!(results(&program, EVENTS).last().unwrap().get("x"), None);
+        let value = if declared { 7.0 } else { 5.0 };
+        check_gives(&program.replace(&call, &event), &json!(value));
+        if declared {
+            let says = ["reads `first(b.v)`, which has no value", "`first(b).v`"];
+            check_refused(&format!("{DECLARED}{program}"), "15:5", "E046", &says);
+        }
+    }
+    // A step's event of the match of one alone, below: nothing takes it for
+    // another.
+    let merged = "merge(M, E)\n    .emit(x: first(a.xs))\n";
+    let merged = below("").replace("M\n    .emit(x: )\n", merged);
+    for program in [below("first(a.xs)"), merged] {
+        assert_eq!(said_of_a_value(&program), "", "{program}");
+        check_gives(&program, &json!(1));
+    }
+}
+
+/// By the alias of the source, `m.b` is the step `b`: what is said of a call on
+/// `b` is said of one on `m.b`.
+#[test]
+fn a_call_on_a_step_is_read_through_the_alias_of_the_source() {
+    let pattern = "A as a -> all B as b -> C as c\n    .within(1m)\n    .longest()\n";
+    let on = |call: &str| format!("stream M = {pattern}stream S = M as m\n    .emit(x: {call})\n");
+    let over_a_merge = |call: &str| {
+        format!(
+            "stream M = {pattern}stream F = E\n    .select(q: 1)\nstream N = merge(M, F)\n\
+             stream S = N as m\n    .emit(x: {call})\n"
+        )
+    };
+    let of_one = "`sum` takes a list, and `m.b[0].v` is a field of one of the events `b` took";
+    let of_first = "`first(m.b).v` is a field of one of the events `b` took";
+    for (call, says) in [
+        ("sum(m.b[0].v)", [of_one, "hint: write `sum(b.v)`"]),
+        ("sum(first(m.b).v)", [of_first, "hint: write `sum(b.v)`"]),
+        (
+            "stddev(m.a.v)",
+            [
+                "has no value: the step `a` takes one event, and a deviation is that of two",
+                "`m.a.v` reads the field of its event",
+            ],
+        ),
+    ] {
+        check_refused(&on(call), "5:5", "E053", &says);
+        // The other event of a merge may hold a map `b`, a deviation has none.
+        if call.starts_with("stddev") {
+            check_refused(&over_a_merge(call), "8:5", "E053", &says);
+        }
+    }
+    for (call, value) in [
+        ("sum(b.v)", json!(16.0)),
+        ("sum(m.b.v)", json!(16.0)),
+        ("sum(m.b?.v)", json!(16.0)),
+        ("sum(b?.v)", json!(16.0)),
+        ("avg(m.b.v)", json!(8.0)),
+        ("min(m.b.v)", json!(7.0)),
+        ("max(m.a.v)", json!(5.0)),
+        ("m.b[0].v", json!(7.0)),
+        ("first(m.b).v", json!(7.0)),
+        ("m.a.v", json!(5.0)),
+        ("stddev(m.b.v)", json!(std::f64::consts::SQRT_2)),
+        ("sum(m.b.xs)", json!(6.0)),
+        ("count(m.b.xs)", json!(1)),
+        ("first(m.b.xs)", json!(6)),
+        ("count(m.b)", json!(2)),
+    ] {
+        for program in [on(call), over_a_merge(call)] {
+            let declared = format!("{DECLARED}event E:\n    v: float\n{program}");
+            for program in [program, declared] {
+                assert_eq!(said_of_a_value(&program), "", "{program}");
+                check_gives(&program, &value);
+            }
+        }
+    }
+    // Between brackets, `"v"` is a key, which a step has none of.
+    let key = ["`m.b` has no value here", "hint: write `m.b.v`"];
+    check_refused(&on("m.b[\"v\"]"), "5:5", "E055", &key);
+    check_gives(&on("m.b.v"), &json!(9.0));
 }
 
 // ---------------------------------------------------------------------------
@@ -1240,4 +1432,198 @@ fn a_step_reads_the_last_event_of_a_closure() {
     let own = "stream S = A as a -> C where sum(ys) == 2 and count(ys) == 2 as c\n    \
                .within(1m)\n    .emit(x: a.v)\n";
     check_gives(own, &json!(5.0));
+}
+
+/// A stream that reads the matches under an alias may name a step through it:
+/// `m.b` is the step `b`, in each call that takes one, wherever it is written.
+#[test]
+fn a_step_is_named_through_the_alias_of_the_matches() {
+    let above = "stream M = A as a -> all B as b -> C as c\n    .within(1m)\n    .longest()\n";
+    for alias in ["m", "b"] {
+        let of = |ops: &str| format!("{above}stream S = M as {alias}\n{ops}");
+        let places = [
+            of("    .emit(x: @)\n"),
+            of("    .select(y: @)\n    .emit(x: y)\n"),
+            of("    .window(1)\n    .aggregate(y: last(@))\n    .emit(x: y)\n"),
+            format!(
+                "fn f() -> any:\n    return @\n{}",
+                of("    .emit(x: f())\n")
+            ),
+        ];
+        for (call, value) in [
+            ("count(#.b)", json!(2)),
+            ("first(#.b).v", json!(7.0)),
+            ("last(#.b).v", json!(9.0)),
+            ("#.b[0].v", json!(7.0)),
+            ("collect(#.b.v)", json!([7.0, 9.0])),
+            ("collect(#.b).map(e => e.v)", json!([7.0, 9.0])),
+            ("collect(#.b).filter(e => e.v > 8).len()", json!(1)),
+            ("len(collect(#.b))", json!(2)),
+            ("sum(#.b.v)", json!(16.0)),
+            ("max(#.b.v) - min(#.b.v)", json!(2.0)),
+            ("stddev(#.b.v)", json!(std::f64::consts::SQRT_2)),
+            ("median(#.b.v)", json!(8.0)),
+            ("percentile(#.b.v, 0.5)", json!(8.0)),
+            ("count_distinct(#.b.v)", json!(2)),
+            ("distinct_count(#.b.v)", json!(2)),
+            ("sum(#?.b.v)", json!(16.0)),
+            ("stddev(#.b?.v)", json!(std::f64::consts::SQRT_2)),
+            // Of the list that the last event holds, and of one event.
+            ("sum(#.b.xs)", json!(6.0)),
+            ("median(#.a.v)", json!(5.0)),
+            ("count(#.a)", json!(1)),
+        ] {
+            let call = call.replace('#', alias);
+            for program in &places {
+                check_gives(&program.replace('@', &call), &value);
+            }
+        }
+        for (condition, holds) in [("count(#.b) == 2", true), ("stddev(#.b.v) > 2", false)] {
+            let condition = condition.replace('#', alias);
+            let program = of(&format!("    .where({condition})\n    .emit(x: 1)\n"));
+            assert_eq!(!results(&program, EVENTS).is_empty(), holds, "{program}");
+        }
+        let call = |call: &str| of(&format!("    .emit(x: {})\n", call.replace('#', alias)));
+        for (wrong, says) in [
+            // A step that takes one event has no deviation.
+            ("stddev(#.a.v)", "the step `a` takes one event"),
+            ("sum(#.b.v * 2)", "has no value here"),
+            ("len(#.b)", "`b` is a step of the match"),
+        ] {
+            let error = refused(&call(wrong));
+            assert!(error.contains(says), "{wrong}\n{error}");
+        }
+        // The matches of a window are counted as such.
+        let counted = of(&format!(
+            "    .window(1)\n    .aggregate(x: count({alias}.b))\n    .emit(x: x)\n"
+        ));
+        let error = refused(&counted);
+        assert!(error.contains("`sum(count(b))`"), "{error}");
+        check_gives(
+            &counted.replace(&format!("count({alias}.b)"), "sum(count(b))"),
+            &json!(2.0),
+        );
+    }
+    // A step may have the name of the time of the match, or of its number.
+    for step in ["timestamp", "match_count"] {
+        let named = above.replace("B as b", &format!("B as {step}"));
+        for (call, value) in [("count(m.#)", json!(2)), ("first(m.#).v", json!(7.0))] {
+            let call = call.replace('#', step);
+            let program = format!("{named}stream S = M as m\n    .emit(x: {call})\n");
+            check_gives(&program, &value);
+        }
+    }
+    // The matches come through a merge, or joined.
+    for from in [
+        "merge(M, D)\n",
+        "join(M, D)\n    .on(M.a_k == D.k)\n    .window(1m)\n",
+    ] {
+        for (call, value) in [
+            ("stddev(m.b.v)", json!(std::f64::consts::SQRT_2)),
+            ("median(m.b.v)", json!(8.0)),
+            ("collect(m.b.v)", json!([7.0, 9.0])),
+            ("count(m.b)", json!(2)),
+        ] {
+            let read = format!("    .where(a_k == \"a\")\n    .emit(x: {call})\n");
+            let program = format!("{above}stream N = {from}stream S = N as m\n{read}");
+            check_gives(&program, &value);
+        }
+    }
+    // A function reads the aliases of the matches it is called for, and no
+    // other.
+    for call in ["stddev(q.b.v)", "stddev(m.q.v)"] {
+        let program = format!(
+            "fn f() -> any:\n    return {call}\n{above}stream S = M as m\n    .emit(x: f())\n"
+        );
+        check_refused(&program, "2:5", "E053", &["has no value here"]);
+    }
+    // The events of the list are those of the step, and the parameter of a
+    // lambda is no alias.
+    let of_a_stream = |call: &str| {
+        format!(
+            "stream Y = B\n    .select(w: v, b: b)\nstream M = A as a -> Y as b\n    \
+             .within(1m)\nstream S = M as m\n    .emit(x: {call})\n"
+        )
+    };
+    let error = refused(&of_a_stream("collect(m.b).map(e => e.v)"));
+    let says = "`e.v` has no value here: the results of `Y` hold `w` and `b`, and nothing else";
+    assert!(error.contains(says), "{error}");
+    let events: Events<'_> = &[("A", "\"v\": 1.0"), ("B", r#""v": 7.0, "b": [{"zz": 3}]"#)];
+    for (call, value) in [
+        ("collect(m.b).map(e => e.w)", json!([7.0])),
+        ("collect(m.b).map(m => first(m.b).zz)", json!([3])),
+    ] {
+        let out = results(&of_a_stream(call), events);
+        assert_eq!(out, [json!({ "x": value })], "{call}");
+    }
+}
+
+/// A function over what an aggregate gives is computed by the operator after
+/// the `.aggregate()`: the hint writes the two, with a name for each aggregate
+/// that no other has, and they give its value.
+#[test]
+fn a_function_over_an_aggregate_is_computed_after_it() {
+    let program = |item: &str| {
+        format!(
+            "fn half_sum(x: float) -> float:\n    return x / 2\nfn a_count() -> int:\n    return 2\n\
+             stream All = merge(A, B, C, D)\n    .emit(v: v, `v.1`: v)\n\
+             stream S = All\n    .window(5)\n    .aggregate(n: count(), x: {item})\n    .emit(x: x)\n"
+        )
+    };
+    for (item, first, value) in [
+        ("round(avg(v), 1)", "avg_v: avg(v)", json!(4.6)),
+        ("coalesce(sum(v), 0)", "sum_v: sum(v)", json!(23.0)),
+        (
+            "half_sum(sum(v)) - sum(v) / 2 + 1",
+            "sum_v: sum(v)",
+            json!(1.0),
+        ),
+        (
+            "round(sum(v) / count() + sum(v), 1)",
+            "sum_v: sum(v), n2: count()",
+            json!(27.6),
+        ),
+        (
+            "round(percentile(v, 0.95) - percentile(v, 0.5), 1)",
+            "percentile_v: percentile(v, 0.95), percentile_v2: percentile(v, 0.5)",
+            json!(3.6),
+        ),
+        ("abs(sum(v * 2))", "n2: sum(v * 2)", json!(46.0)),
+        ("a_count() + count()", "n2: count()", json!(7)),
+    ] {
+        let program = program(item);
+        let error = refused(&program);
+        let says = "9:5: error[E070] unknown aggregate function";
+        assert!(error.contains(says), "{program}\n{error}");
+        let hint = error.lines().find(|line| line.contains("hint: "));
+        let code = hint.and_then(|hint| hint.rsplit('`').nth(1)).unwrap();
+        let written = format!(".aggregate({first}).emit(x: ");
+        assert!(code.starts_with(&written), "{written}\n{error}");
+        let ops = format!(".aggregate(n: count(), x: {item})\n    .emit(x: x)");
+        check_gives(&program.replace(&ops, code), &value);
+    }
+    // The name of an item is made of a field's where that is a plain one.
+    let quoted = "round(sum(`v.1`), 1)";
+    let written = ".aggregate(n2: sum(`v.1`)).emit(x: round(n2, 1))";
+    let error = refused(&program(quoted));
+    assert!(error.contains(&format!("the rest, {written}")), "{error}");
+    let ops = format!(".aggregate(n: count(), x: {quoted})\n    .emit(x: x)");
+    check_gives(&program(quoted).replace(&ops, written), &json!(23.0));
+    // A field is read before the window, and a text may have the words of a call.
+    for item in [
+        "half_sum(v) + sum(v)",
+        r#"concat("sum(v) = ", sum(v))"#,
+        "concat('sum(v) = ', sum(v))",
+    ] {
+        let error = refused(&program(item));
+        let says = "computes the rest, as in `.aggregate(mean: avg(x)).emit(y: round(mean, 1))`";
+        assert!(error.contains(says), "{item}\n{error}");
+    }
+    let known = refused(&program("avgg(v)"));
+    for says in [
+        "known aggregate functions: count, sum, avg",
+        "did you mean 'avg'?",
+    ] {
+        assert!(known.contains(says), "{known}");
+    }
 }

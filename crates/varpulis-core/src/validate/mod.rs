@@ -35,6 +35,7 @@ use constants::{Computed, Constant};
 use declared::Declared;
 pub(crate) use declared::MOST_EXTENDED;
 use scope::SymbolTable;
+use shapes::Shapes;
 
 use crate::ast::Program;
 use crate::span::Span;
@@ -326,8 +327,9 @@ fn validate_inner(
     values::check_declarations(&mut v, program, &emitting);
 
     // Pass 2: semantic checks
-    checks::pass2_semantic(&mut v, program);
-    values::check_program(&mut v, program, &emitting);
+    let shapes = Shapes::of(program, &v);
+    checks::pass2_semantic(&mut v, program, &shapes);
+    values::check_program(&mut v, program, &shapes, &emitting);
     outputs::check_program(&mut v, program);
     patterns::check_program(&mut v, program);
 

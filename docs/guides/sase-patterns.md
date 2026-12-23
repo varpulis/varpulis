@@ -370,7 +370,7 @@ stream X = Start -> all Reading as b -> End
 | `distinct_count(b.field)` | Number of distinct values for `field` |
 | `stddev(b.field)`, `median(b.field)`, `count_distinct(b.field)`, the percentiles, `ema(b.field, n)` | The window aggregate of that name over the captured Bs |
 
-**Note**: `b.field` (without `.LEN` or indexing) returns the **last** captured event's field. This is a Varpulis-specific ergonomic shortcut. To get a specific element, use `b[i].field`. To get a list, use `collect(b.field)`. `first()` and `last()` take the closure, not one of its fields: `first(b.field)` is refused (E046), write `first(b).field`.
+**Note**: `b.field` (without `.LEN` or indexing) returns the **last** captured event's field. This is a Varpulis-specific ergonomic shortcut. To get a specific element, use `b[i].field`. To get a list, use `collect(b.field)`. `first()` and `last()` take the closure: write `first(b).field`. Of a field, `first(b.xs)` is the first element of the list that the last B holds in `xs`: it is refused where `xs` is declared as no list (E046), and warned about where nothing declares it (W055).
 
 **Past twenty events.** The array holds the first twenty events a closure took ([the Kleene event cap](../language/operators.md#the-kleene-event-cap)), and the closure goes on. `b.LEN`, `count(b)`, `b[i]`, `collect()` and the aggregates read the array. `b.field` and `last(b).field` read the last event the closure took: after 25 Bs, `b.field` is the 25th's, `count(b)` is 20 and `b[b.LEN - 1].field` is the 20th's. The match then carries `_kleene_truncated: 5`. `match_count` is the number of events of the match, which has the 25 Bs under `.longest()`, and `match_rate` is that number per second of `match_duration_ms`.
 
@@ -866,10 +866,16 @@ aliases one of which is the other followed by `_` are refused (E047): with
 `a` and `a_b`, `a.b_x` and `a_b.x` are both `a_b_x`, and the one written last
 was read for both. The key of the pattern has its own name on the match:
 with `.partition_by(user_id)`, `user_id` is the key, and `user.id` the field
-`id` of a step `user`. An alias names one step: after `A as a -> B as a`,
-`a.x` is that of `B` and nothing reads the event of `A`, which `varpulis
-check` warns about (W036). A step that compares its event with the one before
-under the same alias is no such case: `T as t -> T where x > t.x as t`. In a
+`id` of a step `user`. An object is read there as on its event: the `source.ip`
+of a step `login` is `login_source.ip` on the match, and `p.login_source.ip` for
+a step `p` that takes the match. Give each step an alias of its own: after
+`A as a -> B as a`, `a.x` is the field of the last event taken under `a`, that
+of `B`, which `varpulis check` warns about (W036). `first(a).x` is that of `A`,
+and `count(a)` and `collect(a.x)` take both. A step that compares its event
+with the one before under the same alias is no such case:
+`T as t -> T where x > t.x as t`. The alternatives of an `or` may share an
+alias, which then stands for the event of the one that came: in
+`(Card as p or Transfer as p)`, `p.x` is read where either has an `x`. In a
 stream, a closure is a step of a sequence: `all A as b` on a stream with no
 `->` is refused (E020), where it ran as a plain stream and `count(b)` and
 `b.x` had no value. A closure on its own is a named pattern, which a stream

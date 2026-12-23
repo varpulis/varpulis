@@ -178,7 +178,9 @@ gives what each part of a search and of a compile costs, and the limits.
 - `b.x` reads the field `x` of the last event the step `b` took, and has no
   value when that event has no `x`. A step that took no event has a
   `count(b)` and a `b.LEN` of 0. After the last step, a `.where()` with
-  `b.LEN` filters the match, as one with `count(b)` does.
+  `b.LEN` filters the match, as one with `count(b)` does. Below a join of two
+  matches, one with a step `b` and one with a source `b`, `b.x` is that of the
+  first in the join that gives `x`, and `` `b.x` ``, in one name, the source's.
 - `process.name`, on an event of type `process` that has no field `name`,
   reads the entry `name` of the object `process` it carries.
 - A parameter of a function or of a lambda comes before a step of its name:
@@ -427,6 +429,76 @@ and in the browser, to the last digit and to the sign of a zero
   their lines, and the code before a comment as code. Its outline, its
   references, its completions and its hovers read no word of a comment or of a
   string.
+
+### Changed (breaking): the checker reads a name as a run does
+
+`varpulis check`, and the checks made when a program loads, look for a name in
+the events that a run reads it on.
+
+- The alternatives of an `or` may share an alias, `(Card as p or Transfer as
+  p)`: `p.x` is read where either has an `x`, whatever the kind of each, in
+  every operator, in a function and in the streams below. It is refused (E055)
+  where neither can have one.
+- An object that the event of a step holds is read through the match as it is on
+  the event: `p.login_source.ip` for a step `p` that takes the matches of a step
+  `login`, in every operator, in a topic and in the condition of a step, past a
+  `merge()`, a `join()` or another match. `` p.`login_source.ip` ``, in one name,
+  is the field `source.ip` of the step: it is refused (E055), with the name to
+  write, where the event can have none, and W034 is given where its type is
+  declared without it.
+- A stream that reads the matches of another by an alias, `Matches as m`, names
+  a step through it in every call: `count(m.b)`, `first(m.b).x`,
+  `stddev(m.b.x)`, `collect(m.b).map(e => e.x)`. One that has no value is
+  refused as on `b` (E053): `stddev(m.a.x)` of a step that takes one event,
+  `sum(m.b[0].x)`, a field of one event. `sum(b?.x)` and `sum(m.b?.x)` are
+  `sum(b.x)`, over each event of the step.
+- `first(b.xs)` and `last(b.xs)`, for a step `b`, are the first and the last
+  element of the list `xs`. `check` refuses them where `xs` is declared as no
+  list (E046, E053), and warns (W055) where nothing says what it is, with
+  `first(b).xs`, the field of an event, and `b.xs[0]`, the element, to write.
+- A function reads the events it is called for, by the alias of the source, the
+  type or the stream, and the steps and the fields of a match: a `var` that has
+  such a name has no part in `b.x`.
+- On an event of type `process`, or of any type that declares a field of its
+  own name, `process.name` is looked for in that field: nothing is said where it
+  is a map, and W034 is given where its type is declared without `name`.
+- A name that neither the matches nor the results of a `merge()` can hold is
+  refused (E055), and so is `` `Low.low` ``, in one name, where a stream reads
+  `Low`: its field is `low`. As a key, `` .partition_by(`b.x`) `` of a step `b`
+  is refused too, and `b_x` is the name to write.
+- `.partition_by(p.source.ip)`, a path of three names or more, is refused (E092):
+  a key is the name of one field, and the hint says where to give it one.
+- After `.select(process: ...)`, `process.name` is the entry `name` of that
+  field, whatever type has its name.
+- In the stream of a pattern, `b_x` and `S.b_x` are looked for in the type of the
+  step `b` as `b.x` is, in an `.emit()`, a `.where()` and the topic of a `.to()`
+  (W034, W035). W034 is given too where two events may have the name and neither
+  is declared with it: `Order.x` on a join of two matches that each have a source
+  `Order`, `b.x` past a `merge()` of two matches that each have a step `b`.
+- W034 and W035 look in every expression: `temprature ?? 0.0`, `low..hihg`, a
+  list, a map, a slice, the body of a lambda. W035 says nothing of the names that
+  a match has: `match_count` past a `merge()` or a `join()`, `` `Order.id` `` in
+  the `.where()` of a join.
+- `a_x`, for a step `a` that takes the events a function emits, is warned about
+  (W055) as `a.x` is where the function gives no `x`: an event of that type may
+  come from outside with it.
+- A stream may have the name of a declared event, and what reads that name gets
+  its results and the events of the type: W034 and W035, the key of an `.on()`
+  included, name what neither gives, and say nothing of what either does.
+- `_count_b` and the names like it, which read nothing, are warned about (W055)
+  where an event read there comes from outside, with the call to write,
+  `count(b)`.
+- The key of a pattern may be named `match_count`, `match_rate` or
+  `match_duration_ms`: the match then has the key under that name, of any kind.
+- A function over what an aggregate gives, `.aggregate(x: round(avg(v), 1))`, is
+  refused (E070) with the operator that computes it:
+  `.aggregate(avg_v: avg(v)).emit(x: round(avg_v, 1))`.
+- The hint for a field of a match names the step that is known to hold it,
+  `m.b_x` for the step `b` of the match that the step `m` takes, or the stream
+  that is to give it, where a step takes the results of one. What a hint writes
+  in the operator of a stream is what that one can read: `x: b.x` where it gets
+  a match, and first `x: x` in the stream before it where that one drops the
+  field. A field that has no plain name is given one: `` c_ip: `c-ip` ``.
 
 ### Changed (breaking): `.forecast()` is refused until it is rewritten
 
@@ -719,9 +791,9 @@ on any event, with its line and what to write instead.
 - a sequence or a pattern with no `within` (W045), but for one under
   `.strict()` and for a trend: it keeps each start that nothing completes, up
   to as many as the engine holds;
-- an alias that a later step takes again, whose first event nothing reads
-  (W036), and the alias `match`, which starts the names of the match's own
-  numbers (W047);
+- an alias that a later step takes again (W036), after which `a.x` reads the
+  event of the later one, and the alias `match`, which starts the names of the
+  match's own numbers (W047);
 - `not` of a number or a string (W060), which is true on the events without
   it. A field alone as a condition (W061) is no longer warned about where its
   event declares it `bool`;

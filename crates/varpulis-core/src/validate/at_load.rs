@@ -14,6 +14,7 @@ use super::args::{self, NotADuration};
 use super::builtins::{AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS};
 use super::filters::Filters;
 use super::session_reads::{Closure, Compiled};
+use super::shapes::Shapes;
 use super::{constants, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
     AggItem, Arg, EmissionMode, Expr, SasePatternExpr, SasePatternItem, SelectionMode, Stmt,
@@ -109,12 +110,12 @@ fn refuse_unless_duration(
 
 /// The checks of one stream declaration, the stream `name`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn check_stream(
+pub(super) fn check_stream<'p>(
     v: &mut Validator,
-    program: &crate::ast::Program,
-    filters: &Filters<'_>,
+    program: &'p crate::ast::Program,
+    shapes: &Shapes<'p>,
     name: &str,
-    source: &StreamSource,
+    source: &'p StreamSource,
     ops: &[StreamOp],
     op_spans: &[Span],
     span: Span,
@@ -137,7 +138,7 @@ pub(super) fn check_stream(
 
     if let StreamSource::Join(clauses) = source {
         join_window(v, ops, op_spans, span);
-        join_keys(v, program, filters, name, clauses, ops, op_spans, span);
+        join_keys(v, program, shapes, name, clauses, ops, op_spans, span);
         join_ops(v, ops, op_spans, span);
     } else if let Some(i) = ops.iter().position(|op| matches!(op, StreamOp::On(_))) {
         v.emit_with_hint(
@@ -153,7 +154,7 @@ pub(super) fn check_stream(
         .iter()
         .position(|op| matches!(op, StreamOp::AllowedLateness(_)))
     {
-        lateness_on_events(v, program, filters, source, ops, span_of(i));
+        lateness_on_events(v, program, &shapes.filters, source, ops, span_of(i));
     }
 
     // `all A as a` with no `->` is not a pattern: the stream read each `A`
@@ -841,12 +842,12 @@ fn join_window(v: &mut Validator, ops: &[StreamOp], op_spans: &[Span], span: Spa
 /// A join's sources and `.on()`, as the engine reads them, or refused
 /// (E016): see [`super::join`].
 #[allow(clippy::too_many_arguments)]
-fn join_keys(
+fn join_keys<'p>(
     v: &mut Validator,
-    program: &crate::ast::Program,
-    filters: &Filters<'_>,
+    program: &'p crate::ast::Program,
+    shapes: &Shapes<'p>,
     name: &str,
-    clauses: &[crate::ast::JoinClause],
+    clauses: &'p [crate::ast::JoinClause],
     ops: &[StreamOp],
     op_spans: &[Span],
     span: Span,
@@ -936,20 +937,22 @@ fn join_keys(
             );
         }
     }
-    // A key the events of its source do not declare, as in `.partition_by()`.
-    // `timestamp` is the time of the event, which every event has.
-    for (source, field) in keys
-        .iter()
-        .flatten()
-        .filter(|(_, field)| field != "timestamp")
-    {
-        // One that only filters gives events of its type, wherever it is
-        // declared.
-        let event = filters.source(source);
-        let declared = v.declared.names(event);
-        if declared.is_empty() || declared.contains(&field.as_str()) {
+    // A key that no event of its source is known to have: a type of the outside
+    // is declared without it. One that no event can have is refused (E055).
+    for (clause, (source, field)) in clauses.iter().zip(keys.iter().flatten()) {
+        let read = shapes.event(&clause.source);
+        if !read.gives(field) || !read.lacks(field) {
             continue;
         }
+        // One that only filters gives events of its type, wherever it is
+        // declared, and those of its own name where that is declared too.
+        let event = if v.declared.contains(source) {
+            source.as_str()
+        } else {
+            shapes.filters.source(source)
+        };
+        let names = read.names_known();
+        let declared: Vec<&str> = names.iter().map(String::as_str).collect();
         found.push((
             at,
             Severity::Warning,
