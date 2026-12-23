@@ -31,6 +31,25 @@ events:
 expect:
 ManyFailures { ip: "10.0.0.1", failures: 5 }
 
+example: stream Sums = Sale
+says: Variable Declaration: "Were the constant named `total`, the `total` of
+  the `.where()` would say either of the two": it is the one the `.aggregate()`
+  gives, and `highest` is 100. windows-aggregations.md: `.window(5)` gives a
+  result for five events. The first five sales make 150, the next five 50.
+events:
+@0s Sale { amount: 10 }
+@1s Sale { amount: 20 }
+@2s Sale { amount: 30 }
+@3s Sale { amount: 40 }
+@4s Sale { amount: 50 }
+@5s Sale { amount: 10 }
+@6s Sale { amount: 10 }
+@7s Sale { amount: 10 }
+@8s Sale { amount: 10 }
+@9s Sale { amount: 10 }
+expect:
+Sums { total: 150 }
+
 example: stream Slow = Request as req
 says: The time of an event: "`timestamp` reads it, in epoch milliseconds, and
   `alias.timestamp` reads a captured event's, in a `.where()`, a step's
@@ -355,6 +374,17 @@ events:
 expect:
 Totals { named: 7.5, bare: 7.5 }
 
+example: stream Peaks = Reading
+says: What a function's statement does: "`push(out, x)` gives a new list, and
+  leaves `out` as it is. Give it a name to keep it". 120.5 and 300.0 are above
+  100.0, and none of the second reading's values is.
+events:
+@0s Reading { values: [50.0, 120.5, 300.0] }
+@1s Reading { values: [1.0] }
+expect:
+Peaks { peaks: [120.5, 300.0] }
+Peaks { peaks: [] }
+
 example: stream Report = Job
 says: Loops: "A job of `steps: [20.0, 30.5, 40.0, 5.0]` and `tries: 3` gives
   `used: 50.5`, `waited: 60` and `halvings: 6`". 20.0 and 30.5 fit in 60.0,
@@ -414,4 +444,141 @@ events:
 => Readings { sensor: "a2", value: 120.0, battery: 80 }
 => Readings { sensor: "a2", value: 120.0 }
 end
+losses: none
+
+example: stream PerType = merge(Login, Logout)
+says: The type of an event: "`event_type` reads the type of an event, in
+  every place where `timestamp` reads its time: in a condition, as the key of
+  a `.partition_by()`"; windows-aggregations.md, Partitioned Windows:
+  "`.partition_by(event_type)` has a window for each type a `merge()` gives";
+  When windows close: "At the end of a bounded input (`varpulis simulate`),
+  every window closes."
+events:
+@0s Login { user: "ann" }
+@1m Logout { user: "ann" }
+@2m Login { user: "bob" }
+expect:
+PerType { kind: "Login", n: 2 }
+PerType { kind: "Logout", n: 1 }
+losses: none
+
+statement: the type of a step on a stream that only filters
+program:
+stream Hot = Reading
+    .where(celsius > 80.0)
+
+stream Loud = Reading
+    .where(celsius > 80.0)
+    .print("hot")
+
+stream Inline = Hot as h -> Reset where h.event_type == "Reading" as r
+    .emit(of: h.event_type)
+
+stream Printed = Loud as h -> Reset as r
+    .emit(of: h.event_type)
+
+pattern Cooled = Hot as h -> Reset where h.event_type == "Hot" as r
+
+stream Named = Cooled
+    .emit(of: h.event_type)
+says: The type of an event: "A step on a stream that only filters takes the
+  events of that stream's source: with `stream Hot =
+  Reading.where(celsius > 80.0)`, `h.event_type` is `Reading` in
+  `Hot as h -> Reset`"; "With any other operator in `Hot`, a `.print()`
+  included, the step takes the results of `Hot`, and `h.event_type` is
+  `Hot`. A named pattern takes the results of `Hot` in each case."
+events:
+@0s Reading { celsius: 91.5 }
+@1s Reset { by: "ann" }
+expect:
+Inline { of: "Reading" }
+Printed { of: "Loud" }
+Named { of: "Hot" }
+losses: none
+
+statement: an event given as a value, and the names of a function's body
+program:
+fn taken():
+    return count(b)
+
+fn amounts():
+    return collect(b).map(b => b.v)
+
+stream S = A as a -> all B as b -> C as c
+    .within(1m)
+    .longest()
+    .emit(first: first(b), kinds: collect(b).map(e => e.event_type), n: taken(), of_each: amounts())
+says: The type of an event: "An event given as a value, by `first(b)`,
+  `last(b)`, `b[0]` or `collect(b)`, is a map of its fields, with its time
+  under `timestamp` and its type under `event_type`"; Functions: "A name of
+  its body that is no parameter and no variable of it reads what the
+  expression that calls the function reads by that name: a field of the
+  event, the alias of the source, a step of the match, a top-level constant.
+  A parameter comes before all of these, and so does that of a lambda: in
+  `collect(b).map(b => b.x)`, `b.x` is of each event of the list."
+events:
+@0s A { n: 1 }
+@1s B { v: 5.0 }
+@2s B { v: 7.0 }
+@3s C { n: 4 }
+expect:
+{"event_type": "S", "first": {"v": 5.0, "timestamp": 1000, "event_type": "B"}, "kinds": ["B", "B"], "n": 2, "of_each": [5.0, 7.0]}
+losses: none
+
+example: stream TooHot = Reading
+says: An `.emit()` that names no field: "`.emit()` outputs each event as it
+  is, under the stream's name: with its fields and its time. A stream that
+  reads this one finds the same names." s1 reads past both limits, s2 past
+  the first, s3 past none.
+events:
+@0s Reading { sensor: "s1", celsius: 131.5, site: "north" }
+@1s Reading { sensor: "s2", celsius: 91.0 }
+@2s Reading { sensor: "s3", celsius: 20.0 }
+expect:
+TooHot { sensor: "s1", celsius: 131.5, site: "north" }
+TooHot { sensor: "s2", celsius: 91.0 }
+Alarm { sensor: "s1" }
+losses: none
+
+statement: a match that an `.emit()` with no field outputs
+program:
+stream Pairs = Fail as f -> all Ok as o
+    .within(1m)
+    .partition_by(host)
+    .emit()
+
+stream Below = Pairs
+    .emit(host: host, oks: count(o), first: first(o).n, total: sum(o.n))
+says: An `.emit()` that names no field: "After a sequence, the output is the
+  match: the field `x` of the step `a` as `a_x`, the time and the type of its
+  event as `a_timestamp` and `a_event_type`, the key of the pattern's
+  `.partition_by()` under its own name, and the match's own"; "Of a closure,
+  these are the fields of the last event it took"; "A stream below reads
+  `b.x`, `count(b)`, `first(b).x` or `sum(b.x)` off it as the pattern's own
+  stream does."
+events:
+@0s Fail { host: "h1", n: 1 }
+@10s Ok { host: "h1", n: 2 }
+@20s Ok { host: "h1", n: 3 }
+expect:
+Pairs { stream: "Pairs", match_count: 2, match_duration_ms: 10000, match_rate: 0.2, f_host: "h1", f_n: 1, f_timestamp: 0, f_event_type: "Fail", o_host: "h1", o_n: 2, o_timestamp: 10000, o_event_type: "Ok", host: "h1" }
+Pairs { stream: "Pairs", match_count: 3, match_duration_ms: 20000, match_rate: 0.15, f_host: "h1", f_n: 1, f_timestamp: 0, f_event_type: "Fail", o_host: "h1", o_n: 3, o_timestamp: 20000, o_event_type: "Ok", host: "h1" }
+Below { host: "h1", oks: 1, first: 2, total: 2.0 }
+Below { host: "h1", oks: 2, first: 2, total: 5.0 }
+losses: none
+
+example: stream Large = Payment
+says: Multi-stream Aggregation: "Two streams of their own each give a result,
+  and the merge takes both. Branches declared in the merge are tried in
+  order, and the first that takes the event keeps it". The first payment is
+  large and from abroad, the second large, the third from abroad, and the
+  last neither.
+events:
+@0s Payment { amount: 20000, country: "US" }
+@1s Payment { amount: 15000, country: "FR" }
+@2s Payment { amount: 50, country: "US" }
+@3s Payment { amount: 10, country: "FR" }
+expect:
+Results { n: 4, total: 55050 }
+Payments { n: 3, total: 35050 }
 losses: none

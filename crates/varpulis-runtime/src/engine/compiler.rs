@@ -7,31 +7,34 @@ use std::time::Duration;
 
 use tracing::warn;
 use varpulis_core::ast::{FollowedByClause, SequenceStepDecl, StreamSource};
+use varpulis_core::event::every_event_has;
 
 use crate::aggregation::{
     AggBinOp, Avg, Count, CountDistinct, Ema, ExprAggregate, First, Last, Max, Median, Min,
     Percentile, StdDev, Sum, P50, P95, P99,
 };
 use crate::sase::{CompareOp, Predicate, SasePattern};
+use crate::sequence::SequenceContext;
 
 /// The functions a program declares, which an aggregate's expression may
 /// call (H38).
 pub type Functions = std::sync::Arc<rustc_hash::FxHashMap<String, super::UserFunction>>;
 
 /// Compile an aggregate expression into an AggregateFunc, with no user
-/// function: [`compile_agg_expr_with_functions`] gives it the program's.
+/// function: `compile_aggregate` gives it the program's.
 pub fn compile_agg_expr(
     expr: &varpulis_core::ast::Expr,
 ) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
-    compile_agg_expr_in(expr, &Functions::default())
+    compile_agg_expr_in(expr, &Functions::default(), SequenceContext::empty())
 }
 
 /// [`compile_agg_expr`], where an expression evaluated per event,
-/// `max(sq(x))`, calls the program's `functions`. It was evaluated with
-/// none, so a user function had no value there (H38).
+/// `max(sq(x))`, calls the program's `functions`, in the `context` of its
+/// stream.
 fn compile_agg_expr_in(
     expr: &varpulis_core::ast::Expr,
     functions: &Functions,
+    context: &SequenceContext,
 ) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
     use varpulis_core::ast::{Arg, BinOp, Expr, UnaryOp};
 
@@ -93,10 +96,9 @@ fn compile_agg_expr_in(
                                 return None;
                             }
                             return match inner_args.as_slice() {
-                                // `timestamp` is the event's time (one
-                                // clock), which the evaluator reads, not a
-                                // field.
-                                [Arg::Positional(Expr::Ident(s))] if s != "timestamp" => {
+                                // The event's time and its type are no
+                                // fields: the evaluator reads them.
+                                [Arg::Positional(Expr::Ident(s))] if !every_event_has(s) => {
                                     Some((Box::new(CountDistinct), Some(s.clone())))
                                 }
                                 [Arg::Positional(e)] => Some((
@@ -105,7 +107,8 @@ fn compile_agg_expr_in(
                                             Box::new(CountDistinct),
                                             e.clone(),
                                         )
-                                        .with_functions(std::sync::Arc::clone(functions)),
+                                        .with_functions(std::sync::Arc::clone(functions))
+                                        .within(context),
                                     ),
                                     None,
                                 )),
@@ -132,9 +135,9 @@ fn compile_agg_expr_in(
             // wrapped in a `ProjectedAggregate`, `count(x > 3)` included: it
             // counts the events in which the expression has a value.
             let projection: Option<varpulis_core::ast::Expr> = match args.first() {
-                // `timestamp` is the event's time, which the evaluator reads
-                // (one clock), not a field.
-                Some(Arg::Positional(e @ Expr::Ident(name))) if name == "timestamp" => {
+                // The event's time and its type are no fields: the evaluator
+                // reads them.
+                Some(Arg::Positional(e @ Expr::Ident(name))) if every_event_has(name) => {
                     Some(e.clone())
                 }
                 Some(Arg::Positional(Expr::Ident(_))) | None => None,
@@ -191,7 +194,7 @@ fn compile_agg_expr_in(
                 "percentile" => Box::new(Percentile::new(quantile?)),
                 other => {
                     // Fallback: check UdfRegistry for custom aggregate UDFs
-                    // (checked by compile_agg_expr_with_functions; standard path logs warning)
+                    // (checked by compile_aggregate; standard path logs warning)
                     warn!("Unknown aggregation function: {}", other);
                     return None;
                 }
@@ -201,7 +204,8 @@ fn compile_agg_expr_in(
                 Some(expr) => Some((
                     Box::new(
                         crate::aggregation::ProjectedAggregate::new(agg_func, expr)
-                            .with_functions(std::sync::Arc::clone(functions)),
+                            .with_functions(std::sync::Arc::clone(functions))
+                            .within(context),
                     ),
                     None,
                 )),
@@ -234,8 +238,8 @@ fn compile_agg_expr_in(
                 return None;
             }
 
-            let (left_func, left_field) = compile_agg_expr_in(left, functions)?;
-            let (right_func, right_field) = compile_agg_expr_in(right, functions)?;
+            let (left_func, left_field) = compile_agg_expr_in(left, functions, context)?;
+            let (right_func, right_field) = compile_agg_expr_in(right, functions, context)?;
 
             let expr_agg =
                 ExprAggregate::new(left_func, left_field, agg_op, right_func, right_field);
@@ -252,14 +256,15 @@ fn compile_agg_expr_in(
 
 /// The aggregate `expr` writes and the field it reads: a built-in one, else
 /// one of `udf_registry`'s. An expression evaluated per event calls the
-/// program's `functions`.
-pub fn compile_agg_expr_with_functions(
+/// program's `functions`, in the `context` of its stream.
+pub(super) fn compile_aggregate(
     expr: &varpulis_core::ast::Expr,
     udf_registry: &crate::udf::UdfRegistry,
     functions: &Functions,
+    context: &SequenceContext,
 ) -> Option<(Box<dyn crate::aggregation::AggregateFunc>, Option<String>)> {
     // Try built-in first
-    if let Some(result) = compile_agg_expr_in(expr, functions) {
+    if let Some(result) = compile_agg_expr_in(expr, functions, context) {
         return Some(result);
     }
 
@@ -298,8 +303,8 @@ impl crate::aggregation::AggregateFunc for UdfAggregateAdapter {
         let mut acc = self.udf.init();
         let field_name = field.unwrap_or("value");
         for event in events {
-            if let Some(val) = event.get(field_name) {
-                acc.update(val);
+            if let Some(val) = event.read(field_name) {
+                acc.update(&val);
             }
         }
         acc.finish()
@@ -330,17 +335,33 @@ pub fn compile_to_sase_pattern_with_resolver(
     within_duration: Option<Duration>,
     stream_resolver: StreamResolver,
 ) -> Option<SasePattern> {
-    let mut steps: Vec<SasePattern> = Vec::new();
-
     let aliases = sequence_aliases(source, followed_by_clauses);
-    let is_alias = |name: &str| aliases.contains(&name);
+    compile_sequence(
+        source,
+        followed_by_clauses,
+        within_duration,
+        stream_resolver,
+        &|name| aliases.contains(&name),
+    )
+}
+
+/// [`compile_to_sase_pattern_with_resolver`], the names that its conditions
+/// read an event of a step by given by `is_alias`.
+pub(crate) fn compile_sequence(
+    source: &StreamSource,
+    followed_by_clauses: &[FollowedByClause],
+    within_duration: Option<Duration>,
+    stream_resolver: StreamResolver,
+    is_alias: &dyn Fn(&str) -> bool,
+) -> Option<SasePattern> {
+    let mut steps: Vec<SasePattern> = Vec::new();
 
     // Handle source
     match source {
         StreamSource::Sequence(decl) => {
             // sequence() construct with explicit steps
             for step in &decl.steps {
-                let pattern = compile_sequence_step_to_sase(step, &is_alias);
+                let pattern = compile_sequence_step_to_sase(step, is_alias);
                 steps.push(pattern);
             }
         }
@@ -392,7 +413,7 @@ pub fn compile_to_sase_pattern_with_resolver(
             };
             // The step's own filter applies on top of the stream's: both hold,
             // as they do for a later step.
-            let inline_pred = step_condition(filter, &is_alias);
+            let inline_pred = step_condition(filter, is_alias);
             let predicate = Some(match stream_pred {
                 Some(stream_pred) => Predicate::And(Box::new(stream_pred), Box::new(inline_pred)),
                 None => inline_pred,
@@ -435,7 +456,7 @@ pub fn compile_to_sase_pattern_with_resolver(
             };
 
         // Combine stream filter with clause filter
-        let clause_predicate = clause.filter.as_ref().map(|f| step_condition(f, &is_alias));
+        let clause_predicate = clause.filter.as_ref().map(|f| step_condition(f, is_alias));
         let stream_pred = stream_predicate.as_ref().map(inherited_condition);
 
         let mut predicate = match (stream_pred, clause_predicate) {
@@ -572,14 +593,6 @@ pub(crate) fn negation_condition(
     (event_type, predicate)
 }
 
-/// The names a named pattern's items capture their events by.
-pub(crate) fn pattern_aliases(expr: &varpulis_core::ast::SasePatternExpr) -> Vec<String> {
-    expr.items()
-        .into_iter()
-        .filter_map(|item| item.alias.clone())
-        .collect()
-}
-
 /// Compile a sequence step declaration to a SASE pattern
 fn compile_sequence_step_to_sase(
     step: &SequenceStepDecl,
@@ -686,10 +699,10 @@ fn structural_condition(
             let Expr::Ident(field) = left.as_ref() else {
                 return whole();
             };
-            // `timestamp` is the event's time when it has no field of that
-            // name, which only the evaluator supplies.
-            if field == "timestamp"
-                || matches!(right.as_ref(), Expr::Member { member, .. } if member == "timestamp")
+            // The event's time and its type are no fields: only the
+            // evaluator reads them.
+            if every_event_has(field)
+                || matches!(right.as_ref(), Expr::Member { member, .. } if every_event_has(member))
             {
                 return whole();
             }
@@ -737,9 +750,20 @@ pub fn compile_sase_pattern_expr(
     expr: &varpulis_core::ast::SasePatternExpr,
     within: Option<Duration>,
 ) -> Option<SasePattern> {
-    let aliases = pattern_aliases(expr);
-    let is_alias = |name: &str| aliases.iter().any(|alias| alias == name);
-    let pattern = compile_sase_expr(expr, &is_alias)?;
+    let items = expr.items();
+    compile_named_pattern(expr, within, &|name| {
+        items.iter().any(|item| item.alias.as_deref() == Some(name))
+    })
+}
+
+/// [`compile_sase_pattern_expr`], the names that its conditions read an
+/// event of a step by given by `is_alias`.
+pub(crate) fn compile_named_pattern(
+    expr: &varpulis_core::ast::SasePatternExpr,
+    within: Option<Duration>,
+    is_alias: &dyn Fn(&str) -> bool,
+) -> Option<SasePattern> {
+    let pattern = compile_sase_expr(expr, is_alias)?;
 
     // Wrap with Within if specified
     if let Some(duration) = within {
@@ -852,22 +876,22 @@ fn single_event(
 
 /// Compile a single `SasePatternItem` to a `SasePattern`, handling Kleene operators.
 /// The self-reference `.increasing(field)` or `.decreasing(field)` adds to
-/// a closure taken as `alias`: `field > alias.field`, or `<`. `timestamp`
-/// is the event's time (one clock), which only the evaluator reads, so it
-/// compiles to an expression.
+/// a closure taken as `alias`: `field > alias.field`, or `<`. The event's
+/// time and its type are no fields: only the evaluator reads them, so they
+/// compile to an expression.
 fn monotonic_predicate(mono: &varpulis_core::ast::MonotonicOp, alias: String) -> Predicate {
     use varpulis_core::ast::{BinOp, Expr, MonotonicOp};
     let (field, op, bin_op) = match mono {
         MonotonicOp::Increasing(f) => (f.clone(), CompareOp::Gt, BinOp::Gt),
         MonotonicOp::Decreasing(f) => (f.clone(), CompareOp::Lt, BinOp::Lt),
     };
-    if field == "timestamp" {
+    if every_event_has(&field) {
         Predicate::Expr(Box::new(Expr::Binary {
             op: bin_op,
-            left: Box::new(Expr::Ident(field)),
+            left: Box::new(Expr::Ident(field.clone())),
             right: Box::new(Expr::Member {
                 expr: Box::new(Expr::Ident(alias)),
-                member: "timestamp".to_string(),
+                member: field,
             }),
         }))
     } else {

@@ -99,9 +99,9 @@ A parameter that a warning is about is given like the others. So is a
 credential, where the program writes one: a host keeps these parameters out of
 its logs.
 
-In the browser build, each output of `processEvent` and `processBatch` names
-the connector and the topic it goes to under `connector` and `topic`, and
-neither when it goes by no `.to()`.
+In the browser build, each output of `processEvent`, `processBatch` and
+`finish` names the connector and the topic it goes to under `connector` and
+`topic`, and neither when it goes by no `.to()`.
 
 ## Messages in and out
 
@@ -109,7 +109,9 @@ neither when it goes by no `.to()`.
 `event_type`, a string, is the event's type; without one, the type is the one
 the host gives, which is the `.from()`'s. Every other key is a field of the
 event, one named `type` or `data` included, and `timestamp` gives its time
-(see [The time of an event](syntax.md#the-time-of-an-event)):
+(see [The time of an event](syntax.md#the-time-of-an-event)). An integer in a
+field that the program declares `float` is a float
+([An Integer in a `float`](types.md#an-integer-in-a-float)):
 
 ```json
 {
@@ -123,9 +125,10 @@ event, one named `type` or `data` included, and `timestamp` gives its time
 
 `Emit::to_json` writes an emit as one flat JSON object: the output's type
 under `event_type`, its time under `timestamp` (RFC 3339, UTC), then the
-fields in the order the `.emit()` names them. The events a `.process()` gives
-are written the same way, their fields in the order their `emit` statement
-names them.
+fields in the order the `.emit()` names them, or those of the event when it
+[names none](syntax.md#an-emit-that-names-no-field). The events a
+`.process()` gives are written the same way, their fields in the order their
+`emit` statement names them.
 
 ```json
 {
@@ -140,8 +143,14 @@ names them.
 The type is the stream's name, the `T` of `.emit as T()`, the type a
 function's `emit` gives an event in a `.process()` (see
 [What a `.process()` gives](syntax.md#what-a-process-gives)), or the value
-of an `event_type` field the `.emit()` names. Each key is written once (see
+of a field `event_type` that the output holds. Each key is written once (see
 [The names of output fields](syntax.md#the-names-of-output-fields)).
+
+In the browser build, `processEvent` and `processBatch` read a message as
+`Program::feed_json` does. A page gives no type with it: without an
+`event_type`, the type is the one a line of an event file has
+([JSON lines](../reference/cli-reference.md#json-lines)), and a message that
+says none is an error.
 
 ## Several connectors
 
@@ -170,8 +179,9 @@ MQTT or `*` and `>` in NATS, are the broker's.
 
 ## The `config` block
 
-`config mqtt { ... }` is deprecated. It parses, and a load logs a warning: it
-declares no connector, and nothing is read from it. Write a `connector`.
+`config mqtt { ... }` is deprecated. It parses, and a load logs a warning, the
+W106 of `varpulis check`: it declares no connector, and nothing is read from
+it. Write a `connector`.
 
 ## See Also
 

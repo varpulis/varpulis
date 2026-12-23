@@ -1092,6 +1092,7 @@ impl Engine {
         events: Vec<Event>,
     ) -> Result<(), super::error::EngineError> {
         let _budget = super::budget::enter(self.eval_budget);
+        let _floats = evaluator::enter_types(&self.floats);
         let _outside = super::budget::begin_input(None);
         if events.is_empty() {
             return Ok(());
@@ -1117,6 +1118,9 @@ impl Engine {
         let last = batch_size - 1;
 
         for (i, mut event) in events.into_iter().enumerate() {
+            // What its type declares `float` is a float, for every stream
+            // that reads the event and all that holds it.
+            self.floats.hold_event(&mut event);
             // Placed first: an event with no usable time moves no type's
             // clock (see `place`).
             let readable = self.note_time(&mut event);
@@ -1447,6 +1451,7 @@ impl Engine {
         now: std::time::Instant,
     ) -> Result<(), super::error::EngineError> {
         let _budget = super::budget::enter(self.eval_budget);
+        let _floats = evaluator::enter_types(&self.floats);
         let _outside = super::budget::begin_input(None);
         self.advance_quiet_sources(now);
         self.close_windows_sync(CloseAt::Clock)
@@ -2277,12 +2282,9 @@ impl Engine {
                     RuntimeOp::Sequence(seq_cfg) => Some((idx, seq_cfg)),
                     _ => None,
                 })?;
-        let left_out = &mut stream.values_left_out;
         let matches: Vec<SharedEvent> = completed
             .iter()
-            .map(|m| {
-                pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false, left_out)
-            })
+            .map(|m| pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false))
             .collect();
         debug_assert!(matches.is_sorted_by_key(|e| e.timestamp));
         Some((sequence_idx, matches))
@@ -2487,13 +2489,15 @@ impl Engine {
             let joined = stream
                 .join_buffer
                 .as_mut()
-                .and_then(|buffer| buffer.add_event(source, (*event).clone()));
-            let Some(joined) = joined else {
+                .and_then(|buffer| buffer.add_shared(source, Arc::clone(&event)));
+            let Some(mut joined) = joined else {
                 return Ok(StreamProcessResult::default());
             };
+            // Its type inside the stream too, as any result's.
+            joined.event_type = Arc::clone(&stream.name_arc);
             return pipeline::execute_pipeline_sync(
                 stream,
-                vec![Arc::new(joined)],
+                vec![pipeline::made(joined)],
                 0,
                 pipeline::SkipFlags::for_join(),
                 functions,

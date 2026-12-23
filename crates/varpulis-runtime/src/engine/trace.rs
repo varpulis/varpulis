@@ -10,30 +10,42 @@
 
 /// Trace entry recorded during pipeline execution.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum TraceEntry {
-    /// Event was routed to a stream for processing.
+    /// A stream reads an event.
     StreamMatched {
+        /// The stream.
         stream_name: String,
+        /// The type of the event.
         event_type: String,
     },
-    /// An operator processed the event.
+    /// What came of the event at a filter, a window or an aggregate of the
+    /// stream.
     OperatorResult {
+        /// The stream.
         stream_name: String,
+        /// The operator, such as `Filter` for a `.where()`.
         op_name: String,
-        /// `true` = event(s) passed through, `false` = filtered out / empty.
+        /// Whether the stream gave a result; a window that the clocks close
+        /// has passed.
         passed: bool,
-        /// Optional detail (e.g., "temperature=105 > 100").
+        /// Why a window has not passed, `None` elsewhere.
         detail: Option<String>,
     },
-    /// SASE pattern state changed.
+    /// What the stream's pattern holds after the event.
     PatternState {
+        /// The stream.
         stream_name: String,
+        /// How many runs are open.
         active_runs: usize,
+        /// How many results the stream gave.
         completed: usize,
     },
-    /// Output event emitted from the pipeline.
+    /// An event that the stream's `.emit()` made.
     EventEmitted {
+        /// The stream.
         stream_name: String,
+        /// The event's fields: the name of each, and its value as text.
         fields: Vec<(String, String)>,
     },
 }

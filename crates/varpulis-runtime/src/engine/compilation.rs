@@ -7,15 +7,16 @@
 use std::sync::Arc;
 
 use chrono::Duration;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, info, warn};
 use varpulis_core::ast::{Expr, StreamOp, StreamSource};
 
 use super::types::{
     AlertConfig, EmitConfig, EmitExprConfig, EmitSource, FieldAggregateInfo, LogConfig,
-    MergeSource, PartitionedAggregatorState, PartitionedSlidingCountWindowState,
+    MergeSource, NamedPattern, PartitionedAggregatorState, PartitionedSlidingCountWindowState,
     PartitionedWindowState, PatternConfig, PrintConfig, RuntimeOp, RuntimeSource, SelectConfig,
-    SourceBinding, StreamDefinition, TimerConfig, TrendAggregateConfig, WindowType,
+    SequenceMatchConfig, SourceBinding, StreamDefinition, TimerConfig, TrendAggregateConfig,
+    WindowType,
 };
 use super::{compiler, output, pattern_analyzer, Engine};
 use crate::aggregation::Aggregator;
@@ -79,6 +80,9 @@ pub(super) struct Around<'p> {
     /// reads it ([`varpulis_core::validate::join::carried_names`]).
     pub carried_names: &'p dyn Fn(&str) -> std::collections::BTreeSet<String>,
     pub topics: output::DeclaredTopics<'p>,
+    /// The names of which the program reads every event a step took
+    /// ([`super::sequence_analysis::read_whole`]).
+    pub read_whole: FxHashSet<&'p str>,
 }
 
 impl Engine {
@@ -92,7 +96,7 @@ impl Engine {
     ) -> Result<(), super::error::EngineError> {
         // The names a step's condition reads as the pattern's, as the
         // validator reads them in the program.
-        let step_aliases =
+        let step_aliases: std::sync::Arc<[String]> =
             varpulis_core::validate::names::step_aliases(around.program, source, ops)
                 .into_iter()
                 .map(str::to_string)
@@ -168,8 +172,15 @@ impl Engine {
         }
 
         // Check if we have sequence operations and build SASE+ engine
-        let (mut runtime_ops, mut sase_engine, sequence_event_types, hamlet_aggregator) =
-            self.compile_ops_with_sequences(name, source, completed.as_ref(), ops, &around.topics)?;
+        let (mut runtime_ops, mut sase_engine, sequence_event_types, hamlet_aggregator) = self
+            .compile_ops_with_sequences(
+                name,
+                source,
+                completed.as_ref(),
+                ops,
+                &step_aliases,
+                around,
+            )?;
         // The engine knows what feeds each type the pattern reads: it gives
         // it its clock (`dispatch::PatternClock`), and those of its steps
         // (`dispatch::StepTimes`).
@@ -418,30 +429,11 @@ impl Engine {
                 name, join_type, join_sources, join_keys, window_duration, lag
             );
 
-            // The times of the sources' events, for `Source.timestamp`: built
-            // when an operator of the join reads one, itself or in a function
-            // it calls, or when its matches go on as they are to streams that
-            // may.
-            let read = super::sequence_analysis::analyze_downstream_alias_needs(
-                &runtime_ops,
-                &self.functions,
-            );
-            let makes_events = runtime_ops.iter().any(|op| {
-                matches!(
-                    op,
-                    RuntimeOp::Select(_)
-                        | RuntimeOp::Emit(_)
-                        | RuntimeOp::EmitExpr(_)
-                        | RuntimeOp::Process(_)
-                )
-            });
-            let source_times = !makes_events || !read.timestamp_aliases.is_empty();
             let join = JoinBuffer::new(join_sources, join_keys, window_duration)
                 .with_join_type(join_type)
                 .with_second_names(second_names)
                 .with_carried_names(&carried)
-                .with_delay(delay)
-                .with_source_times(source_times);
+                .with_delay(delay);
             Some(match lag {
                 Some(lag) => join.with_lag(lag),
                 None => join,
@@ -460,7 +452,7 @@ impl Engine {
 
         self.forget_what_clocks_wait_for();
         let name_arc: Arc<str> = Arc::from(name);
-        let gives = output::place(&name_arc, &mut runtime_ops, &self.functions);
+        let gives = output::place(&name_arc, &mut runtime_ops);
         // In the place of those it had when it is loaded again.
         self.sinks.retain(|route| route.stream() != name);
         self.sinks
@@ -480,6 +472,7 @@ impl Engine {
             operations: runtime_ops,
             aggregates: Box::default(),
             step_aliases,
+            context: super::at_load::context(source, ops),
             sase_engine,
             filters_read: self.filters_read(source, ops),
             join_buffer,
@@ -506,7 +499,8 @@ impl Engine {
         source: &StreamSource,
         completed: Option<&varpulis_core::ast::SasePatternExpr>,
         ops: &[StreamOp],
-        declared: &output::DeclaredTopics<'_>,
+        step_aliases: &[String],
+        around: &Around<'_>,
     ) -> Result<
         (
             Vec<RuntimeOp>,
@@ -518,7 +512,18 @@ impl Engine {
     > {
         let mut runtime_ops = Vec::new();
         let mut sequence_event_types: Vec<String> = Vec::new();
-        let mut partition_key: Option<String> = None;
+        // The key the operators below read: a named pattern's own from the
+        // start, which its matches carry (`SequenceMatchConfig::key`).
+        let mut partition_key: Option<String> = match source {
+            StreamSource::Ident(name) => match self.patterns.get(name) {
+                Some(NamedPattern {
+                    partition_by: Some(Expr::Ident(field)),
+                    ..
+                }) => Some(field.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
 
         // How this stream's SASE `.within()` bounds are measured. Event time is
         // the default (see `SaseTimeSemantics`); `.watermark(out_of_order: ...)`
@@ -624,8 +629,8 @@ impl Engine {
 
         // Every alias this stream's pattern binds: the source alias, each
         // `-> Event as alias` step, and — for a named-pattern reference — the
-        // aliases the pattern declaration binds. Used by `.partition_by()` to
-        // decide whether `alias.field` names a real step.
+        // aliases the pattern declaration binds. `.partition_by()` finds there
+        // whether `alias.field` names a real step, and a match its steps.
         let mut pattern_aliases: Vec<String> = Vec::new();
         {
             let mut candidates: Vec<&String> = Vec::new();
@@ -945,15 +950,17 @@ impl Engine {
                     // (the load registers them first), which an
                     // expression evaluated per event may call (H38).
                     let functions: compiler::Functions = Arc::new(self.functions.clone());
+                    let context = super::at_load::context(source, ops);
                     for item in items {
                         // A field the aggregator cannot compute is an error
                         // of the program. It used to be left out of every
                         // result with only a log line, so `.where()` and
                         // `.emit()` after it read a field that never came.
-                        let Some((func, field)) = compiler::compile_agg_expr_with_functions(
+                        let Some((func, field)) = compiler::compile_aggregate(
                             &item.expr,
                             &self.udf_registry,
                             &functions,
+                            &context,
                         ) else {
                             let hint = match item.expr {
                                 varpulis_core::ast::Expr::Ident(_)
@@ -1074,7 +1081,7 @@ impl Engine {
                 StreamOp::Log(args) => {
                     let mut level = "info".to_string();
                     let mut message = None;
-                    let mut data_field = None;
+                    let mut data = None;
 
                     for arg in args {
                         match arg.name.as_str() {
@@ -1088,11 +1095,7 @@ impl Engine {
                                     message = Some(s.clone());
                                 }
                             }
-                            "data" => {
-                                if let varpulis_core::ast::Expr::Ident(s) = &arg.value {
-                                    data_field = Some(s.clone());
-                                }
-                            }
+                            "data" => data = Some(arg.value.clone()),
                             _ => {}
                         }
                     }
@@ -1100,7 +1103,7 @@ impl Engine {
                     runtime_ops.push(RuntimeOp::Log(LogConfig {
                         level,
                         message,
-                        data_field,
+                        data,
                     }));
                 }
                 StreamOp::Alert(args) => {
@@ -1147,7 +1150,7 @@ impl Engine {
                     connector_name,
                     params,
                 } => {
-                    let to = output::To::new(name, connector_name, params, declared);
+                    let to = output::To::new(name, connector_name, params, &around.topics);
                     runtime_ops.push(RuntimeOp::To(to.map_err(|why| {
                         super::error::EngineError::Compilation(format!("stream '{name}': {why}"))
                     })?));
@@ -1279,6 +1282,8 @@ impl Engine {
             &followed_by_clauses,
             &negation_clauses,
             global_within,
+            (&pattern_aliases, step_aliases),
+            around,
             &mut partition_key,
             &mut runtime_ops,
             selection_mode_override,
@@ -1581,6 +1586,8 @@ impl Engine {
         followed_by_clauses: &[varpulis_core::ast::FollowedByClause],
         negation_clauses: &[varpulis_core::ast::FollowedByClause],
         global_within: Option<std::time::Duration>,
+        (aliases, step_aliases): (&[String], &[String]),
+        around: &Around<'_>,
         partition_key: &mut Option<String>,
         runtime_ops: &mut Vec<RuntimeOp>,
         selection_mode: Option<varpulis_core::ast::SelectionMode>,
@@ -1610,28 +1617,23 @@ impl Engine {
 
             Some(compiler::DerivedStreamInfo { event_type, filter })
         };
+        // A name a condition reads as a field of the event at hand is no
+        // alias there, one a later step has or not (`check` reads it so).
+        let is_alias = |name: &str| step_aliases.iter().any(|alias| alias == name);
 
         if !followed_by_clauses.is_empty() || matches!(source, StreamSource::Sequence(_)) {
-            // Add Sequence operation marker at the beginning.
-            // `runtime_ops` currently holds exactly the DOWNSTREAM ops (the
-            // Sequence op is prepended below), so analyze them first to learn
-            // which Kleene aliases are actually referenced and gate the
-            // expensive per-alias build in pipeline.rs on the result.
-            let seq_cfg = super::sequence_analysis::analyze_downstream_alias_needs(
-                runtime_ops,
-                &self.functions,
-            );
-            runtime_ops.insert(0, RuntimeOp::Sequence(seq_cfg));
+            // The matches come before the other operators.
+            let key = partition_key.as_deref();
+            let matches = SequenceMatchConfig::new(aliases, &around.read_whole, key);
+            runtime_ops.insert(0, RuntimeOp::Sequence(matches));
 
             // Compile to SASE+ pattern with stream resolution
-            let aliases = compiler::sequence_aliases(source, followed_by_clauses);
-            let is_alias = |name: &str| aliases.contains(&name);
-            if let Some(pattern) = compiler::compile_to_sase_pattern_with_resolver(
+            if let Some(pattern) = compiler::compile_sequence(
                 source,
                 followed_by_clauses,
-                negation_clauses,
                 global_within,
                 &stream_resolver,
+                &is_alias,
             ) {
                 let pattern = match first_step_condition {
                     Some(condition) => compiler::with_first_step_condition(
@@ -1706,20 +1708,17 @@ impl Engine {
                 *partition_key = Some(field.clone());
             }
 
-            // Add Sequence operation marker.
-            // `runtime_ops` currently holds exactly the DOWNSTREAM ops, so
-            // analyze them first to gate the expensive per-alias build.
-            let seq_cfg = super::sequence_analysis::analyze_downstream_alias_needs(
-                runtime_ops,
-                &self.functions,
-            );
-            runtime_ops.insert(0, RuntimeOp::Sequence(seq_cfg));
+            // The matches come before the other operators.
+            let key = partition_key.as_deref();
+            let matches = SequenceMatchConfig::new(aliases, &around.read_whole, key);
+            runtime_ops.insert(0, RuntimeOp::Sequence(matches));
 
             // Compile the named pattern expression to a SASE pattern: the
             // stream's copy when a `.where()` after it completes its last
             // step (`at_load::completing_pattern`).
             let expr = completed.unwrap_or(&named_pattern.expr);
-            if let Some(pattern) = compiler::compile_sase_pattern_expr(expr, within_duration) {
+            if let Some(pattern) = compiler::compile_named_pattern(expr, within_duration, &is_alias)
+            {
                 let mut engine = time_semantics.apply(SaseEngine::new(pattern));
 
                 // Wire up expression evaluator for Predicate::Expr support
@@ -1734,8 +1733,6 @@ impl Engine {
 
                 // `.not(C)` on the stream cancels the pattern's runs, as it
                 // does an inline sequence's.
-                let aliases = compiler::pattern_aliases(&named_pattern.expr);
-                let is_alias = |name: &str| aliases.iter().any(|alias| alias == name);
                 for clause in negation_clauses {
                     let (event_type, predicate) =
                         compiler::negation_condition(clause, &is_alias, &stream_resolver);

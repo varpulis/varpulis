@@ -7,6 +7,177 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): what an event carries
+
+- The match of a sequence, or of a join, holds the events it is made of
+  wherever it goes as it is: in a window, a `merge()`, the body of a
+  function, a stream below. An expression reads them there as in the
+  pattern's own stream: `count(b)`, `b[0].x`, `collect(b)`, `sum(b.x)`, and
+  `Order.timestamp` of a join. The argument of an aggregate, a `.log()` and
+  an `.alert()` read them too.
+- A match that goes out whole, by a `.to()`, a `.print()`, a `.log()` or an
+  `.emit()` with no field, has its own fields (`stream`, `match_count` and
+  its kin), then those of its steps in the order of the pattern (`a_x`,
+  `a_timestamp`, `a_event_type`), then its key. It does not have `_count_b`,
+  `_first_b`, `_last_b`, `_events_b` nor `_agg_sum_b_x` and its kin: name
+  what the host reads,
+  `.emit(n: count(b), first: first(b).x, total: sum(b.x))`.
+- `.emit()` with no field outputs each event as it is, under the stream's
+  name: with its fields and its time. A stream that reads this one finds the
+  same, the events of a match included. To output fewer fields, name them.
+- An event given as a value, by `first(b)`, `last(b)`, `b[0]` or
+  `collect(b)`, is a map of its fields that always has the event's time
+  under `timestamp`, in milliseconds, and its type under `event_type`. An
+  event with no usable time has no `timestamp` there, and a field named
+  `event_type` comes before the type.
+- A match carries the key of its pattern's `.partition_by()`, or of a named
+  pattern's `partition by`, under the key's name: `.partition_by(user)`
+  gives `user` to what comes after the pattern, the topic of a `.to()`
+  included, and to the streams below. A `.window()` or an `.aggregate()`
+  over the matches, in the pattern's own stream, is by that key, after a
+  `.process()` too, whose events have to carry it. To count the matches of
+  every key together, read them in another stream: `stream Pairs = P`, then
+  `stream All = Pairs.window(1h).aggregate(n: count())`.
+- With a key `user_id`, `user_id` reads the key on the match, and `user.id`
+  the field `id` of a step `user`. A key named `stream`, `match_count` or
+  `event_type` takes the place of what the match has under that name.
+- `b.x` reads the field `x` of the last event the step `b` took, and has no
+  value when that event has no `x`. A step that took no event has a
+  `count(b)` and a `b.LEN` of 0. After the last step, a `.where()` with
+  `b.LEN` filters the match, as one with `count(b)` does.
+- `process.name`, on an event of type `process` that has no field `name`,
+  reads the entry `name` of the object `process` it carries.
+- A parameter of a function or of a lambda comes before a step of its name:
+  in `collect(b).map(b => b.x)`, `b.x` is of each event of the list.
+- `event_type` is read wherever `timestamp` is: in a condition, a step's
+  included, as the key of a `.partition_by()`, in what an aggregate reads,
+  in the topic of a `.to()`, of an event that a step took, and of the source
+  of a join, `Order.event_type`. Both are keys. The type of a match, of an
+  aggregate's result and of a join's is the name of their stream, in that
+  stream too: `.print()` and `.log()` write it. A field named `event_type`
+  comes before the type.
+- The braces of an `.alert()` read what an expression reads of the event by
+  that name: `{timestamp}`, `{event_type}`, `{a.x}`. The `data:` of a
+  `.log()` is any expression, and `.print()` and `data:` call the program's
+  functions.
+- The alias of a source, `s` in `Reading as s`, names its event in the body
+  of a function that the stream calls, too: `s.x`, and of a match `s.b.x`.
+- `varpulis check` says nothing of `event_type` nor of `timestamp` on an
+  event declared without them (W034, W035), nor of the names that a match
+  has, `match_count` or `a_x`, in a `.where()` after the pattern (W035). A
+  name such as `_count_b` is refused (E055), with `count(b)` to write.
+- Refused at load too (E055): `count(b)`, `first(b)` and `last(b)` as an
+  aggregate of a window, which goes over the matches: `sum(count(b))` is the
+  number of events. And in the matcher of a `.pattern()`, `timestamp` or
+  `event_type` alone: write `events[0].timestamp`.
+- `meta.timestamp == first.meta.timestamp`, in the condition of a trend, is
+  a key of its group, as any path into a field is.
+- A run restored from an earlier snapshot gives its match all of this. The
+  matches that such a snapshot holds, in a window or in a run, stay as the
+  version that wrote it made them: they have its fields, `b_x` among them,
+  and neither the events of their steps, or of a join's sources, nor their
+  key. `b.x` and `count(b)` have no value on them, counted as any other, and
+  one that a window takes by the pattern's key counts in
+  `filters_without_value`. In a window of their own stream, their
+  `event_type` is `SequenceMatch`.
+- A user of the crates builds an `Event` with `Event::new` or the
+  constructors beside it, `Event::from_fields_with_timestamp` for the three
+  fields of a literal: the events a match is made of are beside them.
+
+### Changed (breaking): a field declared `float` holds a float
+
+An integer that comes where a program declares a `float` is a float from there
+on ([An Integer in a `float`](docs/language/types.md#an-integer-in-a-float)).
+With `price: float`, the event `{"price": 5}` holds 5.0, and a rule on a rise
+of 5 %, `price / a.price > 1.05`, reads whole prices as it reads decimal ones.
+
+- It is so in a field of an event, one from outside or one the program makes,
+  in a parameter and the result of a function, and in a `let`, a `const` or a
+  `var`, each `:=` included. The type may hold the `float` further in:
+  `float?`, `[float]`, `{str: float}`, a tuple, an alias, a struct, a field of
+  the event that another extends.
+- Where whole numbers come in such a field, an output writes `5.0`, and `/`
+  gives a decimal quotient: write `to_int(price) / 2` for a whole one, or
+  declare the field `int`.
+- An integer past 2^53 in such a field is the nearest float: declare an id
+  `int` or `str`. One past the 64-bit integers, which comes as the string of
+  its digits, is the nearest float too. Any other value stays as it comes.
+- Where the engine reads an integer, a float that equals one is that integer:
+  `xs[2.0]` is `xs[2]`, and a field or a constant declared `float` can be an
+  index
+  ([Where an Integer Is Read](docs/language/operators.md#where-an-integer-is-read)).
+  Any other float has no value there.
+- A stream that only filters gives the events it reads as they come, and so does
+  a chain of such streams. A `float` that the `event` of its name declares is
+  refused there (E024), unless those events hold it already: their own `event`
+  declares it, with the same type.
+- A list, a map or a struct given to a parameter, a result or a variable whose
+  type holds a `float`, `[float]`, is gone through each time: a step of the
+  evaluation's budget for every four values.
+- The key of a window's result is as the first event of the window holds it,
+  7.0 when a 7.0 comes first. `7` and `7.0` stay one key.
+- A snapshot of an earlier version restores. The events that its windows,
+  sequences and joins hold stay as they were saved.
+
+In `varpulis-runtime`, `PartitionedAggregatorState::apply` gives each key as a
+`Value`, and `Engine::get_function` the types of a function as its calls read
+them: `Any`, or none, for one that holds no `float`.
+
+### Changed (breaking): the browser build's class reads events as a host does
+
+`WasmEngine` runs a program as `varpulis simulate` and a host of
+`varpulis-engine` do: the same events give the same results, but for the last
+digits of a float, the sign of a zero, and calls that nest deep. The last
+digits may differ where `exp`, `log`, `log10`, `pow`, `**`, `sin`, `cos` or
+`tan` computes the float. Calls of functions nest
+[64 deep in the browser](docs/language/syntax.md#functions) and 256 in the
+command: an expression that goes deeper has no value, and a program that
+computes one as it loads is refused. A page that uses the class changes this:
+
+- Make an engine for each program: a second `load()` takes the place of the
+  first program, which used to run beside it.
+- Load a program before the first event: with none, `processEvent` and
+  `processBatch` answer
+  `{"ok":false,"outputs":[],"error":"no program is loaded"}`.
+- Read an output's `timestamp` as RFC 3339 that ends in `Z`
+  (`2026-01-01T00:00:00Z`), and the fields of its `event` by name: they come
+  in the order the program writes them, a list or an object as it is.
+- Give each event its time in one of its fields
+  ([The time of an event](docs/language/syntax.md#the-time-of-an-event)):
+  windows, joins, `.within()` and `timer()` go by it. An event without one
+  has the time at which the page gives it.
+- Call `finish()` after the last event: the time windows still open give
+  their results.
+- Match an error of `load()` or `validate()` on the text that `varpulis
+  check` prints. A program that is refused leaves the one loaded before it as
+  it was.
+- Expect `validate()` to refuse what `load()` refuses, and to give `warnings`.
+- Give `processBatch` an array of events only: with an element that is not
+  one, the program takes none of them, and `error` names the element, then
+  says what is wrong with it (`events[2]: event: ...`).
+- Match an error of `processEvent` on the same text, as in
+  `event: Missing event_type field (or a text under 'type', or an 'EventID')`.
+- Expect an event without `event_type` to be read by its `type`, or by its
+  `EventID` and its `Channel`.
+- Read an integer past the signed 64-bit ones as the text of its digits, such
+  as `"9223372036854775808"`.
+- Read the parameters of a `.from()` and a `.to()` by name in `getTopology()`:
+  the topic alone comes with its value.
+
+`losses()` gives the counters of `simulate`, and `lastPanic()` the message of
+a panic in any method. For a host, `Program` has `read_json`, `streams`,
+`graph`, `set_trace` and `take_trace`.
+
+A user of `varpulis-runtime` changes this: a `match` on `TraceEntry` takes a
+`_` arm, and a node that `program_to_graph` gives has the names of a
+connector's parameters, and the value of the topic alone.
+
+### Changed: a float `sum` or `avg` is the same on every machine
+
+A machine without AVX2 (an ARM server, the browser) adds the numbers of a
+`sum` or an `avg` in the order that one with AVX2 does. There, the last digits
+of a float `sum` or `avg` change; on a machine with AVX2, nothing does.
+
 ### Changed (breaking): a line of code is in a block above it, or is refused
 
 - The lines of a block (`fn`, `if`, `elif`, `else`, `for`, `while`, `event`,
@@ -281,6 +452,11 @@ A stream gives its host each event a `.to()` takes, as it is where that
 - A topic that reads a name the event does not hold where the `.to()` stands
   is refused at load (E055): `topic: region` after `.emit(n: n)`. Give the
   field in that `.emit()`.
+- A concatenation joins no field declared `int`, `float` or `bool`, or as a
+  list, a tuple or a map, and no `timestamp`, which is an integer:
+  `topic: "shard-" + shard` with `shard: int` is refused at load (E061). Name
+  the text before the `.to()`, `.emit(shard_text: to_string(shard))`, and join
+  that name.
 - The `topic:` of a `connector` is that of its `.from()`s and of its `.to()`s
   that name none, in `SourceBinding::topic_override` and in
   `SinkBinding::topic`, and strings joined by `+` (`topic: "in." + "eu"`)
@@ -307,6 +483,74 @@ A stream gives its host each event a `.to()` takes, as it is where that
 - `varpulis simulate` prints a line for each output. An output of the browser
   build names the `connector` and the `topic` it goes to, and the playground
   shows them in a column.
+
+### Changed (breaking): what a program writes has an effect, or it is refused
+
+`varpulis check`, `varpulis simulate` and every load refuse what does nothing
+on any event, with its line and what to write instead.
+
+- A condition, or an operand of `and` or `or`, that is neither true nor false
+  (E060): write `status in ["failed", "denied"]` for
+  `status == "failed" or "denied"`, `coalesce(user, "unknown")` for
+  `user or "unknown"`, `.where(len(tags) > 0)` for `.where(len(tags))`,
+  `x > 5 or x is null` for `x > 5 or null`. A field loads, and so does what a
+  function of the program gives. See
+  [What a condition is](docs/language/syntax.md#what-a-condition-is).
+- An operation on two values it does not take (E062): write
+  `b.timestamp - a.timestamp <= 5000` for `<= 5s`, a difference of two times
+  being a number of milliseconds; `x > 1 and y > 2` for `(x > 1) & (y > 2)`;
+  `port in (1..1024)` for `port in 1..1024`; `sum(if x > 7 then 1 else 0)` for
+  `sum(x > 7)`. So is a comparison of two values that are never of one kind,
+  which says the same of every event: for `n: count()`, `n == "none"` is true
+  on none and `n != "none"` on each, and `n in ["1", "2"]` looks for a number
+  among strings. So is a `for` over a string or a duration, which runs no
+  pass. In a stream or a function where a constant decides a test
+  (`LIMIT == "none" or n > LIMIT`), of these two only the conditions of a
+  `.where()`, a `.having()` and a `where` are judged, each as a whole.
+- A statement of a function that does nothing (E019): a call or an operation
+  before the last statement whose value nothing reads, for which a list or a
+  map is kept by `out := push(out, a)` and not by `out.push(a)`; one that stands
+  after a `return`, a `break` or a `continue` in its block; a `stream`, an
+  `event` or another declaration in a body; a `break` or a `continue` in no
+  loop. So is the call of a function that emits, anywhere but in a
+  `.process()`, which alone gives what a function emits.
+- One name for two things (E018): two `let`, `const` or `var` of one name at
+  the top level, unless they are the same line twice; a field that an `event`
+  declares twice, with two types; two parameters of a function or of a lambda,
+  unless they start with `_`; the name of a constant,
+  read where an `.aggregate()`, an `.emit()` or a `.select(total: ...)` above,
+  or of the stream that is read, gives a result of that name, unless it gives
+  the constant itself (`limit: limit`, `limit: last(limit)`); and a key,
+  `.partition_by(user)` or `partition by user`, that has the name of a
+  constant. Rename one of the two. After a `join()`, a result is read under
+  the name of its source, `Sums.total`, and `total` alone is the constant.
+- A key given twice in a map (E049), and an argument given twice in a
+  `connector`, a `.from()`, a `.to()`, a `.log()` or an `.alert()` (E080).
+- `True`, `False`, `None` or `NULL` read as a field that no event declares
+  (E055): write `true`, `false` and `null`.
+- A pattern that ends with `NOT B` and has no `within` (E045): an absence is
+  known once a time has passed.
+- A count window that slides by more than its size, and a time window whose
+  slide puts each event in more than 100,000 windows (E013).
+
+`varpulis check` warns about what is right in some programs:
+
+- a sequence or a pattern with no `within` (W045), but for one under
+  `.strict()` and for a trend: it keeps each start that nothing completes, up
+  to as many as the engine holds;
+- an alias that a later step takes again, whose first event nothing reads
+  (W036), and the alias `match`, which starts the names of the match's own
+  numbers (W047);
+- `not` of a number or a string (W060), which is true on the events without
+  it. A field alone as a condition (W061) is no longer warned about where its
+  event declares it `bool`;
+- a `var` of the program read in a function, and a field that `event T`
+  declares and an `.emit as T(...)` of the program leaves out (W055);
+- a `.partition_by()` in a stream with no window, no aggregate and no sequence
+  (W002), and a `config` block (W106).
+
+A `let` whose value is an expression of the constants before it loads next to a
+`const` as next to a `let`: `const A = 5`, `let B = A * 2`.
 
 ### Added: joins run in `Program`
 
@@ -338,8 +582,6 @@ A stream gives its host each event a `.to()` takes, as it is where that
   gives it, and `simulate` reports it.
 - A key in an `.on()` that the declared type of its source does not have gets
   a warning (W035), as one in a `.partition_by()` does.
-- In the browser build, `simulate` reads the times the events carry, and
-  `WasmEngine` dates an event when it is given.
 - `Order.timestamp` in a join, and `a.timestamp` in a sequence, are no longer
   told undeclared (W034) when the type declares its fields.
 - `examples/hvac_demo.vpl` and `examples/financial_markets.vpl` come with
@@ -776,6 +1018,14 @@ at load, with the line, the construct as written and what is accepted.
   the event holds no field of that name (E055): neither gives a stream a
   value. Declare it `let limit = 5`. On an event from outside that is not
   declared with the field, it is warned about (W055).
+- A number that equals no integer, written where an integer is read (E062): an
+  index, `xs[2.5]`, the bounds of `range()`, the decimals of `round(x, n)`, the
+  positions of `substring()`, `get()` and `set()`, what a `for` counts to, and
+  the operands of `&`, `|`, `^`, `~`, `<<` and `>>`. It has no value there, nor
+  has a constant that holds one.
+- An event that extends itself, by way of others or not, or more than 32 events
+  one above the other, and events that have more than 1,000,000 fields, all
+  counted, from those they extend (E021).
 
 ### Fixed: an event is declared with the fields of the one it extends
 
@@ -1129,30 +1379,24 @@ depth error (below), and the engine is left as it was.
   `JoinBuffer::restore` drops an event filed under such a key when its own
   field gives no key either, and counts it in `events_without_key`, which
   an engine adds to `filters_without_value`.
-- The maps a pattern's match builds of the events it took, which
-  `first(a)`, `last(a)`, `a[i]` and `collect(a.f)` read, nest at most 64
-  levels: a field nests at most 63 levels in the map of `first(a)` or
-  `last(a)`, and 62 in a map of `a[i]`, which `collect(a.f)` reads too. A
-  deeper field is left out of the map: reading it there has no value, and
-  `collect(a.f)` leaves it out of its list; `a.f` reads it on the match. A
-  field left out counts in `values_left_out`, once for each event the
-  match took when a map the match builds of that event leaves it out,
-  whether an event or time completed the match. For a field 63 levels
-  deep, `a[i].f` has no value and `collect(a.f)` leaves the field out of
-  its list.
-- A snapshot's checkpoint nests at most 203 levels in JSON: 10 levels of
-  structs, from the checkpoint down to the fields of an event an open run
-  holds, 3 for each of 64 nested maps, and 1 for the value at the bottom.
-  It is 205 in a store's `Checkpoint`. A checkpoint nested deeper is
-  refused with `a document nested deeper than 203 levels`. The reader
-  first reads a document under serde_json's own limit of 128 levels. A
-  document this read refuses is checked in one pass that skips strings,
-  and, within the bound, read again with no limit of serde_json's own,
-  which gives the value or the error. With `binary-codec`, the MessagePack
-  reader has the same bound, 138 levels (140 in a `Checkpoint`), a map
-  taking 2 levels there and the value at the bottom none; a checkpoint
-  nested deeper holds a value nested past 64 levels, and is refused with
-  `a list or a map nested deeper than 64 levels`.
+- An event that a step took, given as a value, nests at most 64 levels: a
+  field nests at most 63 in the map of `first(a)`, `last(a)` or `a[i]` and
+  in the list of `collect(a.f)`, and 62 in a map of `collect(a)`. A deeper
+  field is left out there, and counts in `values_left_out` each time a map
+  or a list leaves it out; `a.f`, `first(a).f` and `a[i].f` read it on the
+  event itself.
+- A snapshot's checkpoint nests at most 205 levels in JSON: 12 levels of
+  structs, from the checkpoint down to the fields of an event that a match
+  an open run holds is made of, 3 for each of 64 nested maps, and 1 for the
+  value at the bottom. A checkpoint nested deeper is refused with `a
+  document nested deeper than 205 levels`. The reader first reads a document
+  under serde_json's own limit of 128 levels. A document this read refuses
+  is checked in one pass that skips strings, and, within the bound, read
+  again with no limit of serde_json's own, which gives the value or the
+  error. With `binary-codec`, the MessagePack reader has the same bound, 140
+  levels, a map taking 2 levels there and the value at the bottom none; a
+  checkpoint nested deeper holds a value nested past 64 levels, and is
+  refused with `a list or a map nested deeper than 64 levels`.
 - A restore refused for any of these leaves the engine as it was.
 - An event's fields, and the events an open run holds under its aliases,
   are written and read back in their order. The JSON is an object, so a
@@ -2915,12 +3159,12 @@ and of `Emit::to_payload` and `Emit::to_json`.
   timers' clock to its time when later, and a timer due at or before an
   event's time fires before that event, so a replay, or one batch against
   the same events fed one by one, fires the same timers in the same places.
-  `varpulis check` and `varpulis simulate` use `EventTime`.
+  `varpulis check`, `varpulis simulate` and the browser build use
+  `EventTime`.
 - `Program::compile` without a clock still refuses a `timer()` with E102,
   whose hint says how to name one: a timer nothing calls `fire_due` for
   would compile and never fire. The editor shows the verdict of a host that
-  drives its timers (`check_sync_engine_support`); the WASM build, which has
-  no clock, refuses every `timer()` (`EngineSupport::WITHOUT_TIMERS`).
+  drives its timers (`check_sync_engine_support`).
 - A clock that jumps over several deadlines of a timer fires it once,
   stamped with the latest deadline reached, and counts the others in the new
   `LossCounters::timer_periods_skipped`. The next deadline stays on the

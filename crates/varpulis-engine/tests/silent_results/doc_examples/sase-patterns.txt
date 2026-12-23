@@ -901,6 +901,22 @@ example: pattern PerUser =
 states nothing: the program declares only a named pattern, which no stream
   reads, so nothing emits (When to Use Which).
 
+example: stream PairsPerHost = Fail as f -> Ok as o
+says: Partition-By Attribute: "The match carries the key under its name, so
+  what comes after the pattern reads it, and a window over the matches is by
+  that key too". h1 fails, then succeeds, twice in the hour, and h2 once.
+events:
+@1s Fail { host: "h1", n: 1 }
+@2s Ok { host: "h1", n: 2 }
+@3s Fail { host: "h2", n: 3 }
+@4s Ok { host: "h2", n: 4 }
+@5s Fail { host: "h1", n: 5 }
+@6s Ok { host: "h1", n: 6 }
+expect:
+PairsPerHost { host: "h1", pairs: 2 }
+PairsPerHost { host: "h2", pairs: 1 }
+losses: none
+
 example: pattern GlobalPattern =
 states nothing: the program declares only a named pattern, which no stream
   reads, so nothing emits (When to Use Which).

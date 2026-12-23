@@ -13,6 +13,8 @@ pub mod evaluator;
 #[cfg(test)]
 mod given_names_tests;
 pub mod graph;
+#[cfg(test)]
+mod idle_writings_tests;
 mod output;
 mod pattern_analyzer;
 mod pipeline;
@@ -48,6 +50,7 @@ pub use types::{
 // Re-export internal types for use within the engine module
 use types::{RuntimeOp, RuntimeSource, StreamDefinition, WindowType};
 use varpulis_core::ast::{ConfigItem, Program, Stmt};
+use varpulis_core::floats::Floats;
 use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 use varpulis_core::validate::ValidationResult;
 use varpulis_core::{time_range, Value};
@@ -84,6 +87,9 @@ pub struct Engine {
     pub(super) variables: FxHashMap<String, Value>,
     /// Tracks which variables are declared as mutable (var vs let)
     pub(super) mutable_vars: FxHashSet<String>,
+    /// The types the program names that hold a `float`: what comes in, and
+    /// what the program makes, is held to them.
+    pub(super) floats: Arc<Floats>,
     /// What each evaluation of the program's expressions may spend.
     pub(super) eval_budget: EvalBudget,
     /// What each input event may spend across the evaluations it causes.
@@ -242,6 +248,7 @@ impl Engine {
             configs: FxHashMap::default(),
             variables: FxHashMap::default(),
             mutable_vars: FxHashSet::default(),
+            floats: Arc::default(),
             eval_budget: EvalBudget::DEFAULT,
             event_budget: EvalBudget::EVENT_DEFAULT,
             source_bindings: Vec::new(),
@@ -602,6 +609,8 @@ impl Engine {
         // its stream compiles, so one declared below would have no value
         // there (H38).
         let mut declared = output::DeclaredTopics::default();
+        let mut floats = Floats::clone(&self.floats);
+        floats.add(program);
         for stmt in &program.statements {
             match &stmt.node {
                 Stmt::PatternDecl {
@@ -618,7 +627,7 @@ impl Engine {
                     ret,
                     body,
                 } => {
-                    let user_fn = UserFunction {
+                    let mut user_fn = UserFunction {
                         name: name.clone(),
                         params: params
                             .iter()
@@ -627,6 +636,8 @@ impl Engine {
                         return_type: ret.clone(),
                         body: body.clone(),
                     };
+                    let f = &mut user_fn;
+                    floats.name_function(&mut f.params, &mut f.return_type, &mut f.body);
                     info!(
                         "Registered function: {}({} params)",
                         name,
@@ -649,6 +660,7 @@ impl Engine {
                 _ => {}
             }
         }
+        self.floats = Arc::new(floats);
         // The types each stream's results carry, as the validator reads
         // them.
         let results = varpulis_core::validate::results::stream_results(program);
@@ -658,6 +670,7 @@ impl Engine {
             program,
             carried_names: &carried_names,
             topics: declared,
+            read_whole: sequence_analysis::read_whole(program),
         };
         for stmt in &program.statements {
             match &stmt.node {
@@ -675,12 +688,6 @@ impl Engine {
                     );
                 }
                 Stmt::Config { name, items } => {
-                    warn!(
-                        "DEPRECATED: 'config {}' block syntax is deprecated. \
-                         Use 'connector' declarations instead: \
-                         connector MyConn = {} (...)",
-                        name, name
-                    );
                     let mut values = std::collections::HashMap::new();
                     for item in items {
                         if let ConfigItem::Value(key, val) = item {
@@ -1414,10 +1421,10 @@ impl Engine {
     /// elsewhere.
     ///
     /// A checkpoint that holds a list or a map nested past
-    /// [`MAX_VALUE_DEPTH`] levels, or files a partition under a key nested
-    /// that deep, is refused before anything changes. A value is refused
-    /// with the error [`codec::serialize`](crate::codec::serialize) gives
-    /// for it.
+    /// [`MAX_VALUE_DEPTH`] levels, files a partition under a key nested that
+    /// deep, or holds a match without an event that a step of it took, is
+    /// refused before anything changes. A value is refused with the error
+    /// [`codec::serialize`](crate::codec::serialize) gives for it.
     pub fn restore_checkpoint(
         &mut self,
         cp: &crate::persistence::EngineCheckpoint,
@@ -1425,7 +1432,7 @@ impl Engine {
         let mut migrated = cp.clone();
         migrated.validate_and_migrate()?;
         cp.check_partition_texts()?;
-        cp.check_value_depths()?;
+        cp.check_contents()?;
 
         self.events_processed = cp.events_processed;
         self.output_events_emitted = cp.output_events_emitted;
@@ -1477,11 +1484,13 @@ impl Engine {
                         WindowType::PartitionedSliding(w) => w.restore(wcp),
                     },
                     // A partition is filed under its key as `Partitioned`
-                    // restores it (`PartitionedWindowCheckpoint::key`). A
+                    // restores it (`PartitionedWindowCheckpoint::key`), and
+                    // the events of a window that had no key counted. A
                     // count window reads no time: its events alone, and
                     // the count since its last result for a sliding one.
                     RuntimeOp::PartitionedWindow(pw) => {
                         pw.windows.clear();
+                        pw.without_key += wcp.events.len() as u64;
                         for (text, pcp) in &wcp.partitions {
                             let Some(key) = pcp.key(&pw.partition_key, text) else {
                                 pw.without_key += pcp.events.len() as u64;
@@ -1497,6 +1506,7 @@ impl Engine {
                     }
                     RuntimeOp::PartitionedSlidingCountWindow(pw) => {
                         pw.windows.clear();
+                        pw.without_key += wcp.events.len() as u64;
                         for (text, pcp) in &wcp.partitions {
                             let Some(key) = pcp.key(&pw.partition_key, text) else {
                                 pw.without_key += pcp.events.len() as u64;
@@ -1624,6 +1634,7 @@ impl Engine {
     /// emitted is collected like the output of a batch.
     pub fn flush_watermark_sync(&mut self) -> Result<(), error::EngineError> {
         let _budget = budget::enter(self.eval_budget);
+        let _floats = evaluator::enter_types(&self.floats);
         let _outside = budget::begin_input(None);
         if self.idle_grace.is_some() {
             self.advance_quiet_sources(std::time::Instant::now());
@@ -1678,6 +1689,7 @@ impl Engine {
     /// after it that would have come late.
     pub fn flush_end_of_input_sync(&mut self) -> Result<(), error::EngineError> {
         let _budget = budget::enter(self.eval_budget);
+        let _floats = evaluator::enter_types(&self.floats);
         let _outside = budget::begin_input(None);
         self.close_windows_sync(dispatch::CloseAt::EndOfInput)
     }

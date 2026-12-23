@@ -18,7 +18,7 @@ set aside and not implemented at all.
 | `const` | Declares a global constant |
 | `fn` | Declares a function |
 | `context` | Declares an execution context. Refused by the shipped engine (E101): one program runs on one thread |
-| `config` | Configuration block |
+| `config` | Configuration block. Deprecated: no stream and no connector reads it (W106) |
 
 ## Control Flow
 
@@ -124,10 +124,10 @@ A library host compiles with
 `Program::compile` without a clock refuses the timer (E102), since nothing
 would fire it. With `TimerClock::Host`, `Program::next_deadline` says when a
 timer is next due and `Program::fire_due(now)` fires it. With
-`TimerClock::EventTime`, as `varpulis check` and `varpulis simulate` use,
-every event fed also moves the timers' clock to its time when later, and a
-timer due at or before that time fires first; an event with no usable time
-does not move it. A clock that jumps over
+`TimerClock::EventTime`, as `varpulis check`, `varpulis simulate` and the
+browser build use, every event fed also moves the timers' clock to its time
+when later, and a timer due at or before that time fires first; an event with
+no usable time does not move it. A clock that jumps over
 several periods fires a timer once, for the latest of them, and counts the
 others as skipped. A timer's event is the engine's own: a `.watermark()`
 never judges it late. The period and the `initial_delay` are durations: a
@@ -159,8 +159,7 @@ stream Beat = timer(0s)
     .emit(kind: "beat")
 ```
 
-The WASM build has no clock to fire a timer on and refuses every `timer()`
-with E102. The editor shows the verdict of a host that drives its timers.
+The editor shows the verdict of a host that drives its timers.
 
 ## Words set aside
 

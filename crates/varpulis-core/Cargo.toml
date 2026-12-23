@@ -22,6 +22,11 @@ description = "Core types and AST for VPL"
 # `#[non_exhaustive]`, since the parser builds `WindowArgs` from its own
 # crate.
 #
+# `Event` has the events a match is made of beside its fields, which its
+# methods alone read (`constructible_struct_adds_private_field`): an event is
+# built by `Event::new` and the constructors beside it, and no longer by a
+# literal.
+#
 # Items that nothing calls are gone: the modules `security` and `pagination`
 # with what they held (`module_missing`, `struct_missing`, `function_missing`,
 # `inherent_method_missing`), `validate::RichDiagnostic`, the statics
@@ -40,11 +45,17 @@ description = "Core types and AST for VPL"
 # (`struct_missing`) and `FORECAST_BUILTIN_VARS` (`pub_static_missing`) are
 # gone.
 #
+# `validate::support::TimerSupport::Never` (`enum_variant_missing`) and
+# `EngineSupport::WITHOUT_TIMERS` (`inherent_associated_pub_const_missing`) are
+# gone: every engine that ships has a clock for its timers. Both came after
+# 0.11.0, and are missing against `main` alone.
+#
 # `semver_exceptions_expire_with_their_baseline` in src/lib.rs turns red the
 # moment the version moves past 0.11.x, which is when this block must go.
 [package.metadata.cargo-semver-checks.lints]
 enum_variant_added = "allow"
 constructible_struct_adds_field = "allow"
+constructible_struct_adds_private_field = "allow"
 module_missing = "allow"
 struct_missing = "allow"
 function_missing = "allow"
@@ -52,6 +63,8 @@ inherent_method_missing = "allow"
 pub_static_missing = "allow"
 pub_module_level_const_missing = "allow"
 enum_tuple_variant_changed_kind = "allow"
+enum_variant_missing = "allow"
+inherent_associated_pub_const_missing = "allow"
 
 [dependencies]
 serde = { workspace = true }
@@ -60,6 +73,7 @@ serde_json = { workspace = true }
 regex = { workspace = true }
 indexmap = { workspace = true }
 rustc-hash = { workspace = true }
+smallvec = "1.13"
 tracing = { workspace = true }
 miette = { workspace = true }
 

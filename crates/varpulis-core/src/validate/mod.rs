@@ -6,12 +6,14 @@
 
 pub mod args;
 mod at_load;
+mod bodies;
 pub mod builtins;
 mod calls;
 mod checks;
 mod declared;
 mod given;
 pub mod join;
+mod kinds;
 pub mod names;
 mod outputs;
 pub mod results;
@@ -26,6 +28,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use declared::Declared;
+pub(crate) use declared::MOST_EXTENDED;
 use scope::SymbolTable;
 
 use crate::ast::Program;
@@ -190,10 +193,24 @@ struct Validator {
     /// The names of the parameters of each function of the program, in
     /// order.
     parameters: HashMap<String, Vec<String>>,
+    /// The `let`s and the `const`s of the program that hold a literal. The
+    /// parser puts the value in the place of the name, but where a result has
+    /// that name.
+    constants: HashMap<String, Constant>,
     /// While the values of a join's operators are checked, the key of each
     /// of its sources, by each name the source has
     /// ([`join::keys_by_name`]).
     join_keys: Vec<(String, String)>,
+}
+
+/// A `let` or a `const` that holds a literal.
+#[derive(Debug, Clone, Copy)]
+struct Constant {
+    /// Its declaration.
+    span: Span,
+    /// Whether a parameter of a connector can hold its value: not null nor a
+    /// timestamp, nor a list or a map of them.
+    fits_a_parameter: bool,
 }
 
 impl Validator {
@@ -206,6 +223,7 @@ impl Validator {
             made_types: std::collections::BTreeSet::new(),
             declared: Rc::default(),
             parameters: HashMap::new(),
+            constants: HashMap::new(),
             join_keys: Vec::new(),
         }
     }

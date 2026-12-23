@@ -329,6 +329,27 @@ fn e030_valid_connector_reference_no_error() {
     assert!(!has_error(&diags, "E030"), "Should have no E030: {diags:?}");
 }
 
+/// The hint names each type of connector that the program declares once, in
+/// the order of the alphabet.
+#[test]
+fn e030_names_each_type_once() {
+    let code = r#"
+connector B = nats(servers: "nats://localhost:4222")
+connector A = mqtt(host: "localhost")
+connector C = nats(servers: "nats://localhost:4222")
+connector D = kafka(brokers: "localhost:9092")
+stream S = Events
+    .to(Missing, topic: "out")
+"#;
+    let said = validate(code, &parse(code).unwrap()).diagnostics;
+    let mut hints = said.iter().filter(|d| d.code == Some("E030"));
+    let hint = hints.next().and_then(|d| d.hint.as_deref()).unwrap();
+    assert!(
+        hint.ends_with("(declared connector types: kafka, mqtt, nats)"),
+        "{hint}"
+    );
+}
+
 // =============================================================================
 // E031: Undefined context reference
 // =============================================================================
@@ -386,6 +407,22 @@ fn e040_mutable_var_assignment_ok() {
 fn e050_unknown_function_in_let() {
     let diags = validate_vpl("let x = totally_fake_fn(42)");
     assert!(has_error(&diags, "E050"), "Expected E050: {diags:?}");
+}
+
+/// A name that is no function is said once: the operations on what it would
+/// give are not judged.
+#[test]
+fn e050_is_said_alone() {
+    for condition in [
+        "timestamp > now() - 1h",
+        "-now() > 5",
+        "now() == \"a\" or x > 1",
+        "len(xs) + now() < 1h",
+    ] {
+        let code = format!("stream S = Events\n    .where({condition})\n    .emit(a: 1)\n");
+        let codes: Vec<_> = validate_vpl(&code).into_iter().map(|(_, c, _)| c).collect();
+        assert_eq!(codes, [Some("E050")], "{condition}");
+    }
 }
 
 #[test]
@@ -1230,25 +1267,22 @@ fn e034_emit_as_declared_event_no_error() {
 }
 
 // =============================================================================
-// W060: Arithmetic expression in boolean context
+// W060: `not` of a value that is neither true nor false
 // =============================================================================
 
 #[test]
-fn w060_arithmetic_in_where() {
-    let diags = validate_vpl("stream S = A\n    .where(x + 1)");
+fn w060_not_of_a_length() {
+    let diags = validate_vpl("stream S = A\n    .where(not len(xs))");
     assert!(has_warning(&diags, "W060"), "Expected W060: {diags:?}");
+    assert!(!has_code(&diags, "E060"), "Should have no E060: {diags:?}");
 }
 
 #[test]
-fn w060_multiplication_in_where() {
-    let diags = validate_vpl("stream S = A\n    .where(x * 2)");
-    assert!(has_warning(&diags, "W060"), "Expected W060: {diags:?}");
-}
-
-#[test]
-fn w060_subtraction_in_where() {
-    let diags = validate_vpl("stream S = A\n    .where(x - 1)");
-    assert!(has_warning(&diags, "W060"), "Expected W060: {diags:?}");
+fn e060_arithmetic_in_where() {
+    for condition in ["x + 1", "x * 2", "x - 1", "-x"] {
+        let diags = validate_vpl(&format!("stream S = A\n    .where({condition})"));
+        assert!(has_error(&diags, "E060"), "Expected E060: {diags:?}");
+    }
 }
 
 // =============================================================================
@@ -1675,7 +1709,7 @@ qos | null | `qos: null`: a parameter cannot hold null
 qos | NOPE | `qos: NOPE`: the constant `NOPE` is not a literal a parameter can hold
 tags | ["a", null] | `tags: ["a", null]`: a parameter cannot hold null
 tags | ["a", AT] | `tags: ["a", AT]`: the constant `AT` is not a literal a parameter can hold
-url | "https://h/" + SITE | `url: "https://h/" + SITE`: the constant `SITE` is not a literal a parameter can hold
+base | "https://h/" + SITE | `base: "https://h/" + SITE`: the constant `SITE` is not a literal a parameter can hold
 "#;
 
 /// A topic that is the topic of no event, a null, and a constant that is no
@@ -2990,6 +3024,7 @@ fn a_stream_that_gives_matches_as_they_are_carries_their_names() {
                    stream Seq = Card as c -> Raw as m\n    .within(1m)\n\
                    stream Named = P\n\
                    stream All = merge(Kept, Seq, Visit)\n    .window(5m)\n\
+                   stream Sent = Raw.where(amount > 9).emit()\n\
                    stream Given = Raw.emit(id: id)\n\
                    stream Counted = Raw.window(1m).aggregate(n: count())\n\
                    stream Twice = join(All, Named)\n    .on(All.id == Named.l_id)\n    \
@@ -2999,6 +3034,7 @@ fn a_stream_that_gives_matches_as_they_are_carries_their_names() {
     for (stream, names) in [
         ("Raw", &["Big", "Order", "Payment"][..]),
         ("Kept", &["Big", "Order", "Payment"]),
+        ("Sent", &["Big", "Order", "Payment"]),
         ("Seq", &["c", "m"]),
         ("Named", &["b", "l"]),
         ("All", &["Big", "Order", "Payment", "c", "m"]),
@@ -3781,7 +3817,6 @@ fn a_count_window_of_one_event_is_read_by_every_stream() {
     for window in [
         "    .window(1)\n",
         "    .window(1, sliding: 1)\n",
-        "    .window(1, sliding: 2)\n",
         "    .partition_by(u)\n    .window(1)\n",
         "    .partition_by(u)\n    .window(1, sliding: 1)\n",
     ] {
@@ -3804,7 +3839,7 @@ fn a_count_window_of_one_event_is_read_by_every_stream() {
             }
         }
     }
-    assert_eq!(read, 5 * 2 * 11);
+    assert_eq!(read, 4 * 2 * 11);
 }
 
 /// A stream that reads its own events is refused as a circle (E042), and

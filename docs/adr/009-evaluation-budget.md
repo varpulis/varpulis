@@ -121,9 +121,9 @@ both:
   paid. The evaluation that emits it pays for the values as it builds them,
   and holds them against the input event's bytes once they are built, a step
   for each element and entry of a list or a map among them. An `emit`
-  statement emits only in a `.process()` call, which collects its event:
-  elsewhere it builds its event under the evaluation's budget alone, and
-  drops it. Each copy of an event that the engine makes while it handles the
+  statement emits only in a `.process()` call, which collects its event: a
+  program that reaches one from elsewhere is refused when it loads (E019).
+  Each copy of an event that the engine makes while it handles the
   input event, and holds until the input event is done, comes off its bytes
   too, at its whole size, before it is made: an event a stream passes on
   under its own name, the output's copy of an event that something else
@@ -243,6 +243,17 @@ made, and a step for each element of a list or a map they write.
 and then to build it. Each search pays for the string and for the
 pattern, which a search walks however short the string is; a pattern
 longer than the string is not searched for.
+
+### A type that holds a `float` is paid for by the value
+
+An integer bound to a parameter, a result or a variable declared `float`
+becomes one. When the type holds the `float` further in, `[float]` or a
+struct, the value is gone through: a step for every four elements, entries or
+fields, and for each 256 bytes of a field's name, whatever the size of the
+type. The types that a function declares are read once, when the program
+loads, and one that holds no `float` costs nothing. That of a `let` or a `var`
+in a lambda's block is read each time the block runs, a step for each type
+written in it: one for `[float]`, two for `{str: int}`.
 
 ### Alert messages
 

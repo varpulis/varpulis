@@ -4,17 +4,17 @@
 //! those that share a join key and are within a time window of one another.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use rustc_hash::FxHashMap;
 use tracing::{debug, trace};
 use varpulis_core::ast::JoinType;
-use varpulis_core::event::FxIndexMap;
-use varpulis_core::event_time::{self, EventTime, SOURCE_TIMES_FIELD};
+use varpulis_core::event_time::{self, EventTime};
+use varpulis_core::parts::Part;
 use varpulis_core::{time_range, PartitionKey, Value};
 
-use crate::engine::evaluator::event_time_field;
-use crate::event::Event;
+use crate::event::{Event, SharedEvent};
 
 /// Each key's events of a source. Two events share a key when `==` calls
 /// their key values equal ([`PartitionKey`]).
@@ -24,10 +24,22 @@ type KeyedEventBuffer = FxHashMap<PartitionKey, KeyEvents>;
 /// lowest time the key holds: the time [`KeyEvents::filed`] keeps.
 type ExpiryIndex = BTreeSet<(DateTime<Utc>, PartitionKey)>;
 
+/// A source's name, and its second one when it has one: the event type its
+/// stream reads, which `.on()` also takes for it
+/// ([`varpulis_core::validate::join::second_names`]).
+type Names = (Arc<str>, Option<Arc<str>>);
+
+/// The names of a source's field `field` in a result, `Order.id`: one for
+/// each name of the source.
+fn under<'a>((name, second): &'a Names, field: &'a str) -> impl Iterator<Item = Arc<str>> + 'a {
+    let names = std::iter::once(name).chain(second);
+    names.map(move |name| [&**name, ".", field].concat().into())
+}
+
 /// One key's events of a source, in the order the join took them.
 #[derive(Debug, Default)]
 struct KeyEvents {
-    events: VecDeque<(DateTime<Utc>, Event)>,
+    events: VecDeque<(DateTime<Utc>, SharedEvent)>,
     /// `None` while the events are in time order: the first is then the
     /// lowest. Else the times of the events that no event taken after them
     /// is older than, in the order taken: the first is the lowest time
@@ -52,7 +64,7 @@ impl KeyEvents {
     }
 
     /// Take an event, after the others.
-    fn push(&mut self, at: DateTime<Utc>, event: Event) {
+    fn push(&mut self, at: DateTime<Utc>, event: SharedEvent) {
         if self.lows.is_none() && self.events.back().is_some_and(|(last, _)| at < *last) {
             self.lows = Some(self.events.iter().map(|(ts, _)| *ts).collect());
         }
@@ -149,20 +161,6 @@ fn push_low(lows: &mut VecDeque<DateTime<Utc>>, at: DateTime<Utc>) {
     lows.push_back(at);
 }
 
-/// The key `field` gives `event`: its value, and for `timestamp` the event's
-/// time in milliseconds, as wherever a program reads it. `None` for an event
-/// without the field, and for `timestamp` on one with no usable time.
-fn key_of(event: &Event, field: &str) -> Option<PartitionKey> {
-    match event_time_field(event, field) {
-        Some(time) => time.as_ref().map(PartitionKey::of),
-        None => event.get(field).map(PartitionKey::of),
-    }
-}
-
-/// What the match of a sequence holds of its step `a` in fields of its own:
-/// `_count_a`, `_first_a`, `_last_a`, `_events_a`.
-const STEP_FIELDS: [&str; 4] = ["_count_", "_first_", "_last_", "_events_"];
-
 /// Buffer for join operations - stores events from each source and correlates them
 ///
 /// Each source has a clock: the latest time of an event the join has taken
@@ -209,16 +207,12 @@ pub struct JoinBuffer {
     /// restore dropped as their field gave no key, nor the text a snapshot
     /// filed them under.
     without_key: u64,
-    /// The second name of a source, the event type its stream reads, which
-    /// `.on()` also takes for it: the result gives the source's fields under
-    /// both ([`varpulis_core::validate::join::second_names`]).
-    second_names: FxHashMap<String, String>,
+    /// Per source, in the order of `sources`: the names a result gives its
+    /// fields under.
+    names: Vec<Names>,
     /// Per source, in the order of `sources`, the names the other sources'
     /// events give fields under ([`Self::with_carried_names`]).
     carried_by_others: Vec<Vec<String>>,
-    /// Whether the result carries the times of its events, for
-    /// `Source.timestamp` ([`SOURCE_TIMES_FIELD`]).
-    source_times: bool,
     /// Per source, in the order of `sources`: the latest time of an event
     /// the join has taken from it.
     clocks: Vec<Option<DateTime<Utc>>>,
@@ -248,6 +242,8 @@ impl JoinBuffer {
         let expiry = sources.iter().map(|_| BTreeSet::new()).collect();
         let bounds = vec![time_range::FIRST; sources.len()];
         let clocks = vec![None; sources.len()];
+        let names = sources.iter().map(|name| (name.as_str().into(), None));
+        let names = names.collect();
 
         Self {
             buffers,
@@ -261,9 +257,8 @@ impl JoinBuffer {
             bounds,
             join_type: JoinType::Inner,
             without_key: 0,
-            second_names: FxHashMap::default(),
+            names,
             carried_by_others: Vec::new(),
-            source_times: false,
             clocks,
             late_events: 0,
             evicted: 0,
@@ -280,7 +275,9 @@ impl JoinBuffer {
     /// `source -> name`, `Payments -> Payment` for
     /// `stream Payments = Payment.where(...)`.
     pub fn with_second_names(mut self, second_names: FxHashMap<String, String>) -> Self {
-        self.second_names = second_names;
+        for (name, second) in &mut self.names {
+            *second = second_names.get(&**name).map(|name| name.as_str().into());
+        }
         self
     }
 
@@ -324,12 +321,10 @@ impl JoinBuffer {
         self
     }
 
-    /// Set whether a result carries the times of the events it holds, which
-    /// `Source.timestamp` reads. Not unless set.
-    #[doc(hidden)]
-    pub const fn with_source_times(mut self, carried: bool) -> Self {
-        self.source_times = carried;
-        self
+    /// Add an event from a source stream and attempt to correlate:
+    /// [`Self::add_shared`], for an event nothing else holds.
+    pub fn add_event(&mut self, source_name: &str, event: Event) -> Option<Event> {
+        self.add_shared(source_name, Arc::new(event))
     }
 
     /// Add an event from a source stream and attempt to correlate
@@ -356,7 +351,10 @@ impl JoinBuffer {
     /// events each took last in the latest span, one window long, that
     /// holds the event and one of each other source. It is held when it is
     /// not older than its source's bound.
-    pub fn add_event(&mut self, source_name: &str, event: Event) -> Option<Event> {
+    ///
+    /// The join and the result share the event with whatever else holds it.
+    #[doc(hidden)]
+    pub fn add_shared(&mut self, source_name: &str, event: SharedEvent) -> Option<Event> {
         // The field `.on()` keys this source by: the engine resolves one for
         // every source when it loads the join, or refuses it (E016).
         let (Some(s), Some(join_key_field)) = (
@@ -370,7 +368,7 @@ impl JoinBuffer {
 
         // Without its key, the event joins nothing: `.on()` has no value
         // for it.
-        let Some(key_value) = key_of(&event, join_key_field) else {
+        let Some(key_value) = PartitionKey::read(&event, join_key_field) else {
             debug!(
                 "Event missing join key field '{}', skipping",
                 join_key_field
@@ -454,15 +452,15 @@ impl JoinBuffer {
     /// Two sources need no more. With more, two of these events can be
     /// further apart than the window: each other source then gives the event
     /// it took last in the span [`Self::latest_span`] finds, if there is one.
-    fn correlate(&self, s: usize, key_value: &PartitionKey, event: &Event) -> Option<Event> {
+    fn correlate(&self, s: usize, key_value: &PartitionKey, event: &SharedEvent) -> Option<Event> {
         let at = event.timestamp;
         let earliest = time_range::sub(at, self.window_duration);
         let latest = time_range::add(at, self.window_duration);
-        let mut parts: Vec<(&str, Option<&Event>)> = Vec::with_capacity(self.sources.len());
+        let mut events: Vec<Option<&SharedEvent>> = Vec::with_capacity(self.sources.len());
 
         for (r, source) in self.sources.iter().enumerate() {
             if r == s {
-                parts.push((source.as_str(), Some(event)));
+                events.push(Some(event));
                 continue;
             }
             let partner = self.last_taken(r, key_value, earliest, latest);
@@ -482,16 +480,16 @@ impl JoinBuffer {
                     return None;
                 }
             }
-            parts.push((source.as_str(), partner));
+            events.push(partner);
         }
 
         if self.sources.len() > 2 {
-            let times = parts.iter().filter_map(|(_, e)| e.map(|e| e.timestamp));
+            let times = events.iter().flatten().map(|event| event.timestamp);
             let (first, last) = (times.clone().min()?, times.max()?);
             if first < time_range::sub(last, self.window_duration) {
                 let start = self.latest_span(s, key_value, at)?;
                 let end = time_range::add(start, self.window_duration);
-                for (r, (_, partner)) in parts.iter_mut().enumerate() {
+                for (r, partner) in events.iter_mut().enumerate() {
                     if r != s {
                         *partner = self.last_taken(r, key_value, start, end);
                     }
@@ -503,7 +501,7 @@ impl JoinBuffer {
             "JoinBuffer: {:?} join emitting for key '{}' from source '{}'",
             self.join_type, key_value, self.sources[s]
         );
-        Some(self.result_of(&parts))
+        Some(self.result_of(&events))
     }
 
     /// The events of the key that source `r` holds.
@@ -519,7 +517,7 @@ impl JoinBuffer {
         key_value: &PartitionKey,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
-    ) -> Option<&Event> {
+    ) -> Option<&SharedEvent> {
         let events = &self.held(r, key_value)?.events;
         let taken = events
             .iter()
@@ -572,7 +570,7 @@ impl JoinBuffer {
     /// The key's entry in the index stays no later than the lowest time the
     /// key holds: an event older than the entry moves it to the event's
     /// time, and what the cap lets go of leaves it where it is.
-    fn hold(&mut self, s: usize, key_value: PartitionKey, event: Event) {
+    fn hold(&mut self, s: usize, key_value: PartitionKey, event: SharedEvent) {
         let at = event.timestamp;
         let Some(source_buffer) = self.buffers.get_mut(&self.sources[s]) else {
             return;
@@ -597,94 +595,85 @@ impl JoinBuffer {
         }
     }
 
-    /// The result that holds the events of `parts`: each source of the join
-    /// with its event, or with none on the side an outer join has none for.
+    /// The result made of `events`: the event of each source, in the order
+    /// of the sources, or none on the side an outer join has none for.
     ///
     /// It is dated at the latest of its events, and has no usable time when
-    /// one of them has none. Each event's fields are read under the names
-    /// of its source, `Order.id`, and under their own, from the first
-    /// source that gives them so ([`Self::gives_bare`]); a side without an
-    /// event has its key `Value::Null` and nothing else. The time of an
-    /// event is no field: `Order.timestamp` reads it where the result
-    /// carries it ([`Self::with_source_times`]).
-    fn result_of(&self, parts: &[(&str, Option<&Event>)]) -> Event {
-        let events = || parts.iter().filter_map(|(_, event)| *event);
-        let at = events().map(|event| event.timestamp).max();
+    /// one of them has none. Each event's fields are fields of the result
+    /// under the names of its source, `Order.id`, and under their own, from
+    /// the first source that gives them so ([`Self::gives_bare`]); a side
+    /// without an event has its key `Value::Null` and nothing else. What no
+    /// field says of an event, `Order.timestamp`, is read from the event
+    /// itself, which the result holds ([`varpulis_core::parts`]).
+    fn result_of(&self, events: &[Option<&SharedEvent>]) -> Event {
+        let given = || events.iter().copied().flatten();
+        let at = given().map(|event| event.timestamp).max();
         // Room for each field under the source's name, its second name and
-        // its own, for the key of a side without an event and for the marks
-        // of the times.
-        let names = if self.second_names.is_empty() { 2 } else { 3 };
-        let fields: usize = events().map(|event| names * event.data.len()).sum();
-        let mut result = Event::with_capacity_at("JoinedEvent", fields + 4, at.unwrap_or_default());
+        // its own, for the key of a side without an event and for the mark
+        // of the time.
+        let bare: usize = given().map(|event| event.data.len()).sum();
+        let sources = self.names.iter().zip(events);
+        let named = sources.map(|((_, second), event)| {
+            let names = if second.is_some() { 2 } else { 1 };
+            names * event.map_or(1, |event| event.data.len())
+        });
+        let named: usize = named.sum();
+        let fields = bare + named + 1;
+        let mut result = Event::with_capacity_at("JoinedEvent", fields, at.unwrap_or_default());
+        let mut parts = Vec::with_capacity(events.len());
 
-        for (s, (source, maybe_event)) in parts.iter().enumerate() {
-            // The one other name of the source. The type its events come
-            // with is none where another source reads it too.
-            let second = self.second_names.get(*source);
-            match maybe_event {
+        for (s, (names, event)) in self.names.iter().zip(events).enumerate() {
+            match event {
                 Some(event) => {
                     for (field, value) in &event.data {
                         // A field `timestamp` is shadowed by the event's time.
                         if event_time::is_reserved(field) || &**field == "timestamp" {
                             continue;
                         }
-                        let prefixed_key = format!("{source}.{field}");
-                        result.data.insert(prefixed_key.into(), value.clone());
-                        if let Some(second) = second {
-                            result
-                                .data
-                                .insert(format!("{second}.{field}").into(), value.clone());
+                        for name in under(names, field) {
+                            result.data.insert(name, value.clone());
                         }
-                        if self.gives_bare(s, field, value) && !result.data.contains_key(field) {
-                            result.data.insert(field.clone(), value.clone());
+                        if self.gives_bare(s, field, value) {
+                            let bare = result.data.entry(Arc::clone(field));
+                            bare.or_insert_with(|| value.clone());
                         }
                     }
                 }
                 None => {
-                    if let Some(key_field) = self.join_keys.get(*source) {
-                        let prefixed_key = format!("{source}.{key_field}");
-                        result.data.insert(prefixed_key.into(), Value::Null);
-                        if let Some(second) = second {
-                            result
-                                .data
-                                .insert(format!("{second}.{key_field}").into(), Value::Null);
+                    if let Some(key_field) = self.join_keys.get(&self.sources[s]) {
+                        for name in under(names, key_field) {
+                            result.data.insert(name, Value::Null);
                         }
                     }
                 }
             }
+            let (name, second) = names.clone();
+            parts.push(Part::source(name, second, event.cloned()));
         }
 
-        if events().any(Event::time_unreadable) {
+        if given().any(|event| event.time_unreadable()) {
             event_time::stamp(&mut result, EventTime::Unreadable);
         }
-        if self.source_times {
-            event_time::stamp_sources(&mut result, self.times_of(parts));
-        }
-        result
+        result.made_of(parts)
     }
 
-    /// Whether the result reads the field `field` of an event of source `s`
+    /// Whether the result has the field `field` of an event of source `s`
     /// under that name too, `amount` beside `Order.amount`.
     ///
     /// `Payment.amount` is the payment's. So a field an event has under the
     /// name of a source, or under one another source's events give fields
-    /// under, is read under its own source's name alone, as `Order.Payment`:
-    /// a field `Payment.amount`, an object `Payment`, whose `amount`
-    /// `Payment.amount` would read, and what a sequence's match holds of its
-    /// step `Payment`. So is `@timestamp`, which would date the result where
-    /// it is read back.
+    /// under, is there under its own source's name alone, as
+    /// `Order.Payment`: a field `Payment.amount`, and an object `Payment`,
+    /// whose `amount` `Payment.amount` would read. So is `@timestamp`, which
+    /// would date the result where it is read back.
     fn gives_bare(&self, s: usize, field: &str, value: &Value) -> bool {
         if field == "@timestamp" {
             return false;
         }
-        let step = |prefix: &&str| field.strip_prefix(*prefix);
         let name = match field.split_once('.') {
             Some((name, _)) => name,
-            None => match STEP_FIELDS.iter().find_map(step) {
-                Some(step) => step,
-                None if matches!(value, Value::Map(_)) => field,
-                None => return true,
-            },
+            None if matches!(value, Value::Map(_)) => field,
+            None => return true,
         };
         let others = self.carried_by_others.get(s);
         !self.is_source(name) && !others.is_some_and(|others| others.iter().any(|n| n == name))
@@ -693,36 +682,9 @@ impl JoinBuffer {
     /// Whether `name` names a source of the join: its own name, or its
     /// second.
     fn is_source(&self, name: &str) -> bool {
-        self.sources.iter().any(|source| source == name)
-            || self.second_names.values().any(|second| second == name)
-    }
-
-    /// The time of each event of `parts` that has one, under each name of
-    /// its source; and the times a match of another join carries, under the
-    /// names no source of this one has.
-    fn times_of(&self, parts: &[(&str, Option<&Event>)]) -> FxIndexMap<std::sync::Arc<str>, Value> {
-        let mut times = FxIndexMap::default();
-        for (source, maybe_event) in parts {
-            let Some(event) = maybe_event else { continue };
-            if let Some(Value::Map(held)) = event.get(SOURCE_TIMES_FIELD) {
-                for (name, time) in held.iter() {
-                    if !self.is_source(name) && !times.contains_key(name) {
-                        times.insert(name.clone(), time.clone());
-                    }
-                }
-            }
-            if event.time_unreadable() {
-                continue;
-            }
-            let Some(ns) = event.timestamp.timestamp_nanos_opt() else {
-                continue;
-            };
-            times.insert((*source).into(), Value::Timestamp(ns));
-            if let Some(second) = self.second_names.get(*source) {
-                times.insert(second.as_str().into(), Value::Timestamp(ns));
-            }
-        }
-        times
+        self.names
+            .iter()
+            .any(|(own, second)| **own == *name || second.as_deref() == Some(name))
     }
 
     /// Set each source's bound under the clocks as they stand, and let go
@@ -796,12 +758,6 @@ impl JoinBuffer {
         &self.join_keys
     }
 
-    /// Whether a result carries the times of the events it holds.
-    #[cfg(test)]
-    pub(crate) const fn carries_source_times(&self) -> bool {
-        self.source_times
-    }
-
     /// The window and the lag.
     #[cfg(test)]
     pub(crate) const fn window_and_lag(&self) -> (Duration, Duration) {
@@ -846,7 +802,7 @@ impl JoinBuffer {
                 let serialized: Vec<(i64, SerializableEvent)> = events
                     .events
                     .iter()
-                    .map(|(ts, e)| (ts.timestamp_millis(), SerializableEvent::from(e)))
+                    .map(|(ts, e)| (ts.timestamp_millis(), SerializableEvent::from(&**e)))
                     .collect();
                 keyed.insert(key.snapshot_text(), serialized);
             }
@@ -887,8 +843,6 @@ impl JoinBuffer {
     /// past the cap, of the first it took, which count in
     /// [`Self::events_evicted`].
     pub fn restore(&mut self, cp: &crate::persistence::JoinCheckpoint) {
-        use crate::event::Event;
-
         self.buffers.clear();
         for index in &mut self.expiry {
             index.clear();
@@ -920,7 +874,7 @@ impl JoinBuffer {
                     // text naming a key nested too deep before a restore.
                     let Some(key) = field
                         .as_deref()
-                        .and_then(|field| key_of(&event, field))
+                        .and_then(|field| PartitionKey::read(&event, field))
                         .or_else(|| crate::persistence::partition_key_from_text(text).ok())
                     else {
                         // Counted as a live event without the key is.
@@ -937,7 +891,8 @@ impl JoinBuffer {
                         }
                         Some(_) => {}
                     }
-                    keyed_buffer.entry(key).or_default().push(ts, event);
+                    let events = keyed_buffer.entry(key).or_default();
+                    events.push(ts, Arc::new(event));
                 }
             }
             // A stable sort: one time keeps the order of the texts.
@@ -992,6 +947,7 @@ pub struct JoinBufferStats {
 
 #[cfg(test)]
 mod tests {
+    use varpulis_core::event::FxIndexMap;
     use varpulis_core::Value;
 
     use super::*;
@@ -2179,12 +2135,56 @@ mod tests {
         }
     }
 
+    /// A result holds the event of each source, which it shares with whatever
+    /// gave it, under the source's names. A side without an event is there,
+    /// with none, and so after a restore.
+    #[test]
+    fn a_result_holds_the_event_of_each_source() {
+        let new = || {
+            let mut second = FxHashMap::default();
+            second.insert("B".to_string(), "Payment".to_string());
+            let join = keyed_join(1000).with_join_type(JoinType::Left);
+            join.with_second_names(second)
+        };
+        let [a, b] = [("A", 0), ("B", 5)].map(|(source, ms)| {
+            let event = at(source, ms, Value::Int(1), 1);
+            Arc::new(event.with_field("LEN", ms))
+        });
+        let mut join = new();
+        let alone = join.add_shared("A", Arc::clone(&a)).unwrap();
+        let mut restored = new();
+        restored.restore(&join.checkpoint());
+        let paired = join.add_shared("B", Arc::clone(&b)).unwrap();
+        let after = restored.add_shared("B", Arc::clone(&b)).unwrap();
+
+        let ptr = |event: Option<&SharedEvent>| event.map(Arc::as_ptr);
+        for (result, held) in [(&alone, None), (&paired, Some(&b)), (&after, Some(&b))] {
+            assert_eq!(result.parts().len(), 2);
+            for name in ["B", "Payment"] {
+                let part = result.part(name).unwrap();
+                assert_eq!(ptr(part.last()), ptr(held), "{name}");
+                let read = |member| result.member(name, member).map(|value| value.into_owned());
+                let time = held.and_then(|b| b.time_millis());
+                assert_eq!(read("timestamp"), time.map(Value::Int));
+                assert_eq!(read("event_type"), held.map(|_| Value::str("B")));
+                assert_eq!(read("LEN"), held.map(|_| Value::Int(5)));
+                // Its key, which the match has where the side has no event.
+                let key = held.map_or(Value::Null, |_| Value::Int(1));
+                assert_eq!(read("k"), Some(key));
+            }
+        }
+        for result in [&alone, &paired] {
+            assert_eq!(ptr(result.part("A").and_then(Part::last)), ptr(Some(&a)));
+        }
+        let held = after.part("A").and_then(Part::last).unwrap();
+        assert_eq!((held.timestamp, &held.data), (a.timestamp, &a.data));
+    }
+
     /// A field that would read as another source's keeps its own source's
-    /// name in the result, and only that: one named `B.x`, an object `B`,
-    /// what a sequence's match holds of its step `B`; `B` being the name of
-    /// a source, its second name, or one its events give fields under. Any
-    /// other field is there under its own name too, a value `B` and a field
-    /// `B_x` among them; and `@timestamp` never is.
+    /// name in the result, and only that: one named `B.x`, and an object `B`;
+    /// `B` being the name of a source, its second name, or one its events
+    /// give fields under. Any other field is there under its own name too, a
+    /// value `B` and a field `B_x` among them; and `@timestamp` never is.
     #[test]
     fn a_field_that_would_read_as_another_sources_has_its_own_sources_name() {
         let object = || {
@@ -2205,8 +2205,6 @@ mod tests {
                 .with_carried_names(&carried);
             let event = at("A", 0, Value::Int(1), 1)
                 .with_field(format!("{name}.x"), 9i64)
-                .with_field(format!("_count_{name}"), 2i64)
-                .with_field(format!("_last_{name}"), object())
                 .with_field(format!("{name}_x"), 8i64)
                 .with_field("@timestamp", 7i64);
             let with_object = event.clone().with_field(name, object());
@@ -2224,17 +2222,12 @@ mod tests {
         ] {
             let [with_object, with_value] = result(name);
             for given in [&with_object, &with_value] {
-                for field in [
-                    format!("{name}.x"),
-                    format!("_count_{name}"),
-                    format!("_last_{name}"),
-                ] {
-                    let own = given.get(&format!("A.{field}"));
-                    assert!(own.is_some(), "A.{field}");
-                    // `A.x` is the field `x` of A's event.
-                    let there = given.get(&field).is_some_and(|v| Some(v) == own);
-                    assert_eq!(there, bare, "{field}: {given:?}");
-                }
+                let field = format!("{name}.x");
+                let own = given.get(&format!("A.{field}"));
+                assert!(own.is_some(), "A.{field}");
+                // `A.x` is the field `x` of A's event.
+                let there = given.get(&field).is_some_and(|v| Some(v) == own);
+                assert_eq!(there, bare, "{field}: {given:?}");
                 assert_eq!(given.get(&format!("{name}_x")), Some(&Value::Int(8)));
                 assert_eq!(given.get("A.@timestamp"), Some(&Value::Int(7)));
                 assert_eq!(given.get("@timestamp"), None);
@@ -2265,8 +2258,8 @@ mod tests {
     /// Made-up events, out of order, some late, under a cap of 4 events a
     /// key: a restore at every cut, into a new join or into the join itself
     /// after 5 more events, goes on as the join that never stopped. An inner
-    /// join of three sources, and a left join, of two, that carries their
-    /// times and reads their clocks behind.
+    /// join of three sources, and a left join, of two, that reads their
+    /// clocks behind.
     #[test]
     fn a_restore_at_every_cut_goes_on_as_the_join_that_never_stopped() {
         let inner = || {
@@ -2278,7 +2271,6 @@ mod tests {
             join.with_max_events(4)
                 .with_join_type(JoinType::Left)
                 .with_delay(Duration::milliseconds(200))
-                .with_source_times(true)
         };
         let kinds: [(usize, &dyn Fn() -> JoinBuffer); 2] = [(3, &inner), (2, &left)];
         for (count, new) in kinds {
@@ -2328,7 +2320,8 @@ mod tests {
                 0..=5 => {
                     now += next(3);
                     let back = if next(4) == 0 { next(50) } else { 0 };
-                    held.push(time(now - back), Event::new("A").with_field("x", i));
+                    let event = Event::new("A").with_field("x", i);
+                    held.push(time(now - back), Arc::new(event));
                 }
                 6 | 7 => held.remove_first(),
                 8 => {

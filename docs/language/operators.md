@@ -41,6 +41,9 @@ naming it. The check reads the operators, not the calls: `pow(2, 70)` and
 `abs(-9223372036854775807 - 1)` load, and have no value on any event. On a
 field an operation has no value on the events where it has none, as any
 expression (see [Conditions without a value](syntax.md#conditions-without-a-value)).
+Nor does it have one between two kinds of value it does not take, a number and
+a duration for `<`: that is refused as well where the program says what the two
+are (see [What a condition is](syntax.md#what-a-condition-is)).
 
 ## Comparison Operators
 
@@ -63,7 +66,10 @@ as in `.where()`. Two strings compare in code point order (`"2026-01-15" <
 "2026-02-01"`, and `"Z" < "a"`), two timestamps or two durations in time.
 
 `==` and `!=` have a value for any two values: values of different types are
-unequal, so `"5" == 5` is false and `"5" != 5` is true. Only `<`, `<=`, `>`
+unequal, so `"5" == 5` is false and `"5" != 5` is true. Where the program says
+that the two are never of one type, the comparison says nothing, and is refused
+when the program loads (E062): for `n: count()`, `n == "none"` is true on no
+event, and `n != "none"` on every one. Only `<`, `<=`, `>`
 and `>=` have no value for a pair of
 different types (a string and an int, say): the predicate is neither true nor
 false, does not match, and counts in `filters_without_value`. A field the event
@@ -84,6 +90,9 @@ dropped the event. Write `y is null` and `y is not null`.
 | `or` | Logical OR | `a or b` |
 | `not` | Logical NOT | `not a` |
 
+Each operand is a condition: `status == "failed" or "denied"` is refused
+(E060), and `status in ["failed", "denied"]` is what it means.
+
 ## Bitwise Operators
 
 | Operator | Description | Example |
@@ -99,7 +108,7 @@ They take integers and give one. `>>` keeps the sign (`-8 >> 1` is -4).
 `a << b` is `a * 2 ** b`, exact as `*` is: it has no value when a bit
 would pass the top (`3 << 62`, `1 << 63`). A
 shift by a count outside 0 to 63, or an operand that is not an integer,
-has no value.
+has no value ([Where an Integer Is Read](#where-an-integer-is-read)).
 
 ## Assignment Operators
 
@@ -154,6 +163,44 @@ zero (`0..2.9` is `[0, 1]`). A range with a bound that has no value, or
 that is not a number, has no value, and a `for` over it runs no pass (see
 [Conditions without a value](syntax.md#conditions-without-a-value)).
 
+## Where an Integer Is Read
+
+Where the engine reads an integer, a float that equals one is that integer:
+`xs[2.0]` is `xs[2]`. It reads one:
+
+- as an index, `xs[i]` or `s[i]`, and as the position in `get(xs, i)` and
+  `set(xs, i, v)`;
+- in the bounds of `range(start, end)`, the decimals of `round(x, n)` and the
+  positions of `substring(s, start, end)`;
+- on either side of `&`, `|`, `^`, `<<` and `>>`, and after `~`;
+- as what a `for` counts to, `for i in n:`;
+- as the number of events that a window counts, `.window(N)`, and slides by,
+  `.window(N, sliding: M)`.
+
+So a field or a constant
+[declared `float`](types.md#an-integer-in-a-float) can be an index:
+
+```vpl
+const LAST: float = 2
+
+event Reading:
+    samples: [float]
+    rank: float
+
+stream Picked = Reading
+    .emit(last: samples[LAST], ranked: samples[rank])
+```
+
+A `rank` of 1 and one of 1.0 pick the second sample. Any other float, with a
+fraction or past the 64-bit integers, has no value there: with a `rank` of 0.5,
+the result has no `ranked`, which counts in `values_left_out`. A number that
+equals no integer is refused when the program writes it there itself (E062, and
+E061 or E013 for a window): `samples[2.5]`, `range(0, 1.5)`, and
+`samples[LAST]` with `const LAST: float = 2.5`.
+
+The bounds of a slice and of `a..b` take any float within the integers,
+truncated.
+
 ## Lambda Operators
 
 | Operator | Description | Example |
@@ -190,8 +237,8 @@ combinations, so the bound is what keeps an unbounded closure from exhausting
 memory.
 
 Events past the cap are dropped from that run, which means any count derived
-from the closure — `count(alias)`, `_count_{alias}` — stops rising. The engine
-does not do this quietly:
+from the closure, `count(alias)`, stops rising. The engine does not do this
+quietly:
 
 - `varpulis check` reports **W003** on every unbounded closure, naming the cap.
 - The first drop in a run is logged at `WARN`.

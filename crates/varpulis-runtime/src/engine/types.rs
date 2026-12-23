@@ -30,7 +30,9 @@ pub struct EngineConfig {
     pub values: HashMap<String, ConfigValue>,
 }
 
-/// User-defined function
+/// User-defined function, its types as its calls read them: one that holds a
+/// `float` has a name of the engine's own, and any other is `Any`, or `None`
+/// for the result and in the body.
 #[derive(Debug, Clone)]
 pub struct UserFunction {
     pub name: String,
@@ -125,9 +127,10 @@ pub struct LossCounters {
     /// judgments per operator, so one event can count at several operators.
     ///
     /// A partitioned window or aggregate, and a join, count here each event
-    /// they drop for want of its key field. A join counts too each event a
-    /// restore drops as its field gives no key, nor the text the snapshot
-    /// filed it under.
+    /// they drop for want of its key field, one that the window of a snapshot
+    /// holds without it included. A join counts too each event a restore
+    /// drops as its field gives no key, nor the text the snapshot filed it
+    /// under.
     pub filters_without_value: u64,
     /// Periods of a `timer()` that passed without firing because its clock
     /// jumped past more than one deadline at once: the timer fired once, for
@@ -510,8 +513,9 @@ pub struct StreamDefinition {
     /// without giving them its name.
     pub keeps_types: bool,
     /// The way its results go out: `None` when they do not, the stream
-    /// having no `.emit()`, no `.process()` and no `.to()`. Set at load from
-    /// its operators ([`super::output::place`]).
+    /// having no `.emit()`, no `.process()` and no `.to()`, or when its last
+    /// `.to()` gives them as they pass. Set at load from its operators
+    /// ([`super::output::place`]).
     pub gives: Option<Arc<super::output::Route>>,
     pub source: RuntimeSource,
     /// What the stream runs. A path that changes them places its
@@ -526,6 +530,9 @@ pub struct StreamDefinition {
     /// pattern's, whatever the event at hand carries
     /// ([`varpulis_core::validate::names::step_aliases`]). Set at load.
     pub step_aliases: Arc<[String]>,
+    /// What its operators evaluate their expressions in
+    /// (`at_load::context`). Set at load.
+    pub context: crate::sequence::SequenceContext,
     /// SASE+ pattern matching engine (NFA-based, primary engine for sequences)
     pub sase_engine: Option<SaseEngine>,
     /// The streams that only filter among those its source, its steps and
@@ -630,45 +637,52 @@ pub struct MergeSource {
     pub filter: Option<varpulis_core::ast::Expr>,
 }
 
-/// Compile-time analysis carried on [`RuntimeOp::Sequence`]: which Kleene
-/// aliases the downstream pipeline actually references.
-///
-/// When a Kleene/sequence match completes, the builder in `pipeline.rs` used to
-/// construct — for every match and every alias — a `_events_{alias}` array (a
-/// deep clone of every captured event) plus per-field numeric aggregates and a
-/// distinct count. For a closure like `News -> all Tick as tick` fed N events
-/// that is O(N) memory per match and O(N²) overall, which OOMs on long runs.
-///
-/// Most of that is dead: the evaluator only reads the `_events_{alias}` array
-/// for positional access (`alias[i]`) or `collect(alias.field)`, and only reads
-/// the aggregates for `sum/avg/min/max/distinct_count(alias.field)`. This struct
-/// records which aliases are referenced by each so the builder skips the rest.
-///
-/// The cheap per-alias fields (`_count_{alias}`, `_first_{alias}`,
-/// `_last_{alias}`) are always built and are not gated by this analysis.
-///
-/// Correctness bias: over-inclusion is safe (builds something unused);
-/// under-inclusion drops a field a pipeline reads. The analysis is deliberately
-/// conservative — when in doubt, include.
-#[derive(Debug, Clone, Default)]
+/// What the match event of a pattern is built from, known at load.
+#[derive(Debug)]
 pub struct SequenceMatchConfig {
-    /// Aliases read via positional index (`alias[i]`) or `collect(alias.field)`.
-    /// These require the full `_events_{alias}` array to be materialized.
-    pub aliases_needing_events: FxHashSet<String>,
-    /// Aliases read via `sum/avg/min/max/distinct_count(alias.field)`.
-    /// These require the per-field numeric/distinct aggregates.
-    pub aliases_needing_aggs: FxHashSet<String>,
-    /// Aliases read as `alias.timestamp`, `first(alias).timestamp`,
-    /// `last(alias).timestamp` or `alias[i].timestamp`. The match event then
-    /// carries each captured event's time, in epoch milliseconds.
-    pub timestamp_aliases: FxHashSet<String>,
-    /// Aliases read as `alias.event_type` and its kin. The match event then
-    /// carries each captured event's type.
-    pub event_type_aliases: FxHashSet<String>,
-    /// The match events go on as they are: to the streams that read this
-    /// one, which may read any alias's time or type, when it has no
-    /// `.emit()`, and to the host when a `.to()` stands before its `.emit()`.
-    pub all_timestamps: bool,
+    /// Each step that has a name, in the pattern's order.
+    pub steps: Box<[NamedStep]>,
+    /// The key of the pattern's `.partition_by()`, which the match event
+    /// carries under that name ([`key_field`]).
+    pub key: Option<Arc<str>>,
+}
+
+impl SequenceMatchConfig {
+    /// For the pattern whose steps are named `aliases`, partitioned by `key`.
+    /// `read_whole` are the names of which the program reads every event a
+    /// step took ([`super::sequence_analysis::read_whole`]).
+    pub fn new(aliases: &[String], read_whole: &FxHashSet<&str>, key: Option<&str>) -> Self {
+        let step = |alias: &String| NamedStep {
+            alias: alias.as_str().into(),
+            time: format!("{alias}_timestamp").into(),
+            ty: format!("{alias}_event_type").into(),
+            whole: read_whole.contains(alias.as_str()),
+        };
+        Self {
+            steps: aliases.iter().map(step).collect(),
+            key: key.and_then(key_field),
+        }
+    }
+}
+
+/// A step that has a name, and what a match has of it beside the fields of
+/// its last event.
+#[derive(Debug)]
+pub struct NamedStep {
+    pub alias: Arc<str>,
+    /// `a_timestamp`, the field that holds the time of its last event.
+    pub time: Arc<str>,
+    /// `a_event_type`, the field that holds the type of its last event.
+    pub ty: Arc<str>,
+    /// Whether the match holds every event the step took, for the program
+    /// reads more than the first, the last and how many.
+    pub whole: bool,
+}
+
+/// The field a result by `key` carries its key under: the key's own name. A
+/// key `timestamp` has none, as that name reads the time of the result.
+pub(super) fn key_field(key: &str) -> Option<Arc<str>> {
+    (key != "timestamp").then(|| Arc::from(key))
 }
 
 /// Runtime operations that can be applied to a stream
@@ -698,12 +712,7 @@ pub enum RuntimeOp {
     Print(PrintConfig),
     /// Log with level
     Log(LogConfig),
-    /// Sequence operation - index into sequence_tracker steps.
-    ///
-    /// Carries a compile-time analysis of which Kleene aliases the downstream
-    /// pipeline actually references, so the per-match builder can skip the
-    /// expensive per-alias structures (`_events_{alias}` arrays, per-field
-    /// aggregates) that nothing reads. See [`SequenceMatchConfig`].
+    /// The matches of the stream's pattern, and what they are built from
     Sequence(SequenceMatchConfig),
     /// Pattern matching with lambda expression
     Pattern(PatternConfig),
@@ -866,7 +875,7 @@ impl PartitionedWindowState {
     }
 
     pub fn add(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        let Some(key) = event.get(&self.partition_key).map(PartitionKey::of) else {
+        let Some(key) = PartitionKey::read(&event, &self.partition_key) else {
             self.without_key += 1;
             return None;
         };
@@ -903,7 +912,7 @@ impl PartitionedSlidingCountWindowState {
     }
 
     pub fn add(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
-        let Some(key) = event.get(&self.partition_key).map(PartitionKey::of) else {
+        let Some(key) = PartitionKey::read(&event, &self.partition_key) else {
             self.without_key += 1;
             return None;
         };
@@ -950,8 +959,8 @@ impl AggregatorState {
 #[derive(Debug)]
 pub struct PartitionedAggregatorState {
     pub partition_key: String,
-    /// `partition_key`, as each result's field name.
-    pub(crate) key_field: Arc<str>,
+    /// The name each result carries its key under ([`key_field`]).
+    pub(crate) key_field: Option<Arc<str>>,
     pub aggregator_template: Aggregator,
     /// Events dropped for want of the key field.
     pub without_key: u64,
@@ -965,7 +974,7 @@ pub struct PartitionedAggregatorState {
 impl PartitionedAggregatorState {
     pub fn new(partition_key: String, aggregator: Aggregator) -> Self {
         Self {
-            key_field: Arc::from(partition_key.as_str()),
+            key_field: key_field(&partition_key),
             partition_key,
             aggregator_template: aggregator,
             without_key: 0,
@@ -973,46 +982,42 @@ impl PartitionedAggregatorState {
         }
     }
 
-    /// The aggregates of each key's events among one window's. The results
-    /// come by key, in the order of [`PartitionKey`].
-    pub fn apply(
-        &mut self,
-        events: &[SharedEvent],
-    ) -> Vec<(PartitionKey, IndexMap<String, Value>)> {
+    /// The aggregates of each key's events among one window's, with the key
+    /// as the first of these events holds it: `7` and `7.0` are one key. The
+    /// results come by key, in the order of [`PartitionKey`].
+    pub fn apply(&mut self, events: &[SharedEvent]) -> Vec<(Value, IndexMap<String, Value>)> {
         // The close of a partitioned window gives the events of one key:
         // nothing to group.
-        if let Some(first) = events.first().and_then(|e| e.get(&self.partition_key)) {
-            let key = PartitionKey::of(first);
-            if events[1..].iter().all(|e| {
-                e.get(&self.partition_key)
-                    .is_some_and(|value| key.is_key_of(value))
-            }) {
-                return vec![(key, self.aggregator_template.apply_shared(events))];
+        let field = &self.partition_key;
+        if let Some(first) = events.first().and_then(|e| e.read(field)) {
+            let key = PartitionKey::of(&first);
+            if events[1..].iter().all(|e| key.is_read_on(e, field)) {
+                let result = self.aggregator_template.apply_shared(events);
+                return vec![(first.into_owned(), result)];
             }
         }
 
         // Group events by partition key - use Arc::clone to avoid deep clones
-        let mut partitions: FxHashMap<PartitionKey, Vec<SharedEvent>> = FxHashMap::default();
+        let mut partitions: FxHashMap<PartitionKey, (Value, Vec<SharedEvent>)> =
+            FxHashMap::default();
 
         for event in events {
-            match event.get(&self.partition_key) {
+            match event.read(field) {
                 Some(value) => partitions
-                    .entry(PartitionKey::of(value))
-                    .or_default()
+                    .entry(PartitionKey::of(&value))
+                    .or_insert_with(|| (value.into_owned(), Vec::new()))
+                    .1
                     .push(Arc::clone(event)),
                 None => self.without_key += 1,
             }
         }
 
-        let mut results: Vec<_> = partitions
+        let mut partitions: Vec<_> = partitions.into_iter().collect();
+        partitions.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        partitions
             .into_iter()
-            .map(|(key, partition_events)| {
-                let result = self.aggregator_template.apply_shared(&partition_events);
-                (key, result)
-            })
-            .collect();
-        results.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        results
+            .map(|(_, (key, events))| (key, self.aggregator_template.apply_shared(&events)))
+            .collect()
     }
 }
 
@@ -1033,7 +1038,8 @@ pub struct PrintConfig {
 pub struct LogConfig {
     pub level: String,
     pub message: Option<String>,
-    pub data_field: Option<String>,
+    /// What it writes of the event; all its fields without one.
+    pub data: Option<varpulis_core::ast::Expr>,
 }
 
 /// Types of windows supported
@@ -1071,7 +1077,8 @@ pub enum EmitSource {
 pub struct EmitConfig {
     /// (output_name, source). Output names are pre-interned `Arc<str>` so the
     /// per-event emit loop clones a pointer instead of re-allocating the key
-    /// for every emitted event.
+    /// for every emitted event. With none, `.emit()`, each event is output as
+    /// it is.
     pub fields: Vec<(std::sync::Arc<str>, EmitSource)>,
     /// `.emit as Alert(...)`: the type of the emitted events; the stream's
     /// name when `None`.
@@ -1109,11 +1116,11 @@ mod aggregator_state_tests {
 
     /// An `apply` result sorted by key.
     fn normalise(
-        results: Vec<(PartitionKey, IndexMap<String, Value>)>,
+        results: Vec<(Value, IndexMap<String, Value>)>,
     ) -> BTreeMap<PartitionKey, BTreeMap<String, Value>> {
         results
             .into_iter()
-            .map(|(k, inner)| (k, inner.into_iter().collect()))
+            .map(|(k, inner)| (PartitionKey::from_value(k), inner.into_iter().collect()))
             .collect()
     }
 

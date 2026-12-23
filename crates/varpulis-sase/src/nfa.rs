@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use varpulis_core::event::every_event_has;
+
 use super::and_op::{AndBranch, AndConfig, AndOption, NegationInfo};
 use super::run_index::{in_reading_order, Earlier};
 use super::types::{Predicate, SasePattern};
@@ -103,7 +105,8 @@ pub struct GroupKey {
 /// (`.partition_by()`), its run of the steps before its anchor, and its
 /// keys ([`GroupKey`]). A key written inside a function call, under `or`
 /// or `not`, between two different fields or paths, or reached through an
-/// index is a condition like any other, and makes no group.
+/// index is a condition like any other, and makes no group. So is one of
+/// the time or the type of an event, which are no fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrendGroup {
     /// The keys, in the order the condition writes them.
@@ -112,7 +115,8 @@ pub struct TrendGroup {
     /// closure's own alias (the field of `.increasing()` and
     /// `.decreasing()` among them): an event of the trend's type that the
     /// condition does not take and that lacks one, or holds `null` there,
-    /// says nothing about the trend.
+    /// says nothing about the trend. No event lacks a time or a type, so
+    /// neither is one of them.
     pub compared: Vec<Vec<String>>,
 }
 
@@ -132,14 +136,19 @@ impl TrendGroup {
         }
         let mut compared: Vec<Vec<String>> = Vec::new();
         reads_through(condition, own, &mut |path| {
-            if !path.contains(&"timestamp")
-                && !compared.iter().any(|known| known.iter().eq(path.iter()))
-            {
+            if is_a_field(path) && !compared.iter().any(|known| known.iter().eq(path.iter())) {
                 compared.push(path.iter().map(|field| (*field).to_string()).collect());
             }
         });
         Self { keys, compared }
     }
+}
+
+/// Whether `path` is a field of an event or a path inside one, and not the
+/// time or the type that every event has.
+fn is_a_field(path: &[impl AsRef<str>]) -> bool {
+    path.first()
+        .is_some_and(|name| !every_event_has(name.as_ref()))
 }
 
 /// The parts of `condition`'s top-level `and`. A condition taken from a
@@ -218,8 +227,7 @@ fn key_of(part: &Predicate, bound: &[String]) -> Option<GroupKey> {
         }
         _ => return None,
     };
-    (bound.contains(&key.alias) && !key.path.iter().any(|field| field == "timestamp"))
-        .then_some(key)
+    (bound.contains(&key.alias) && is_a_field(&key.path)).then_some(key)
 }
 
 /// Hand `f` the path of each field `condition` reads through `alias`

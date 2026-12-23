@@ -9,10 +9,11 @@
 //! programs, each a stream that reads a session window whose events go on
 //! through a pattern, E017 refuses a program that no other check refuses
 //! exactly when the engine says that time completes the stream's matches;
-//! the engine loads every program the validator accepts; and it refuses
-//! every program E045 alone refuses. A second family holds what decides
-//! E045 under `.strict()`: the types the pattern reads, through the streams
-//! its steps name, and its `.not()`s.
+//! the engine loads every program the validator accepts; it refuses every
+//! program E045 alone refuses for a closure; and it gives no match of one
+//! E045 alone refuses for an absence with no `within`. A second family holds
+//! what decides E045 under `.strict()`: the types the pattern reads, through
+//! the streams its steps name, and its `.not()`s.
 //!
 //! The first family also comes through a stream between the session window
 //! and the reader, read by its name or as the type of its `.emit as`, and
@@ -21,11 +22,12 @@
 //! it waits for `Click`, under the session window.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use varpulis_core::validate::{validate, Severity};
 
+use super::idle_writings_tests::{at, on_threads, outputs};
 use super::Engine;
+use crate::event::Event;
 
 /// The session window whose events go on, which every program reads.
 const SESSION: &str = "stream Visits = Click\n    .window(session: 5m)\n";
@@ -142,8 +144,8 @@ fn joins(lo: usize, hi: usize, outer: Option<&str>) -> Vec<String> {
 /// a step of [`CLOSURES`] or [`OTHER_STEPS`] at each position, one of
 /// [`FOUR_STEPS`] in a join of four; a sequence written in the stream, with
 /// each step at each position; a stream that adds a `->` to a named
-/// pattern; a `sequence()` source. Each with and without `within`, under
-/// each mode.
+/// pattern; a `sequence()` source. Each with and without `within`, and a
+/// pattern that ends with an absence with another, under each mode.
 fn programs() -> Vec<String> {
     let mut out = Vec::new();
     let steps: Vec<&str> = CLOSURES.iter().chain(OTHER_STEPS.iter()).copied().collect();
@@ -166,7 +168,10 @@ fn programs() -> Vec<String> {
                         };
                         pattern = pattern.replace(&format!("@{i}"), &written);
                     }
-                    for within in ["", " within 10m"] {
+                    // Nothing completes an absence with no `within` (E045).
+                    let absence = pattern.trim_end_matches(')').ends_with(OTHER_STEPS[0]);
+                    let more = absence.then_some(" within 1h");
+                    for within in ["", " within 10m"].into_iter().chain(more) {
                         for mode in MODES {
                             out.push(format!(
                                 "{SESSION}pattern P = {pattern}{within}\nstream R = P{mode}\n"
@@ -238,6 +243,17 @@ fn programs() -> Vec<String> {
     out
 }
 
+/// Twelve sessions of one click within an hour or so, whose `x` cancels no
+/// absence, and a click long after them.
+fn clicks() -> Vec<Event> {
+    let seconds = (0..12).map(|i| i * 360).chain([36_000]);
+    let click = |(i, second): (i64, i64)| {
+        let click = Event::new_at("Click", at(second));
+        click.with_field("x", i % 3).with_field("y", i % 3)
+    };
+    (0..).zip(seconds).map(click).collect()
+}
+
 /// What the engine says when it refuses a closure that nothing ends.
 const NOTHING_ENDS: &str = "a closure that ends the pattern, with no `.within()`: nothing ends it";
 
@@ -286,10 +302,14 @@ enum Outcome {
     /// The validator refuses it with these codes, E017 aside, and E045 is
     /// not the only one.
     Validator(String),
-    /// E045 refuses it, with no code but E017 beside it, and the engine
-    /// refuses it when it loads as a closure that nothing ends, or not.
-    /// Under E017 the engine loads the same program over [`COUNTED`].
+    /// E045 refuses it for its closure, with no code but E017 beside it, and
+    /// the engine refuses it when it loads as a closure that nothing ends, or
+    /// not. Under E017 the engine loads the same program over [`COUNTED`].
     NeverEnds { engine_refuses: bool },
+    /// E045 refuses it for the absence that ends its pattern, with no code
+    /// but E017 beside it: whether the engine gives a match of it over
+    /// [`clicks`], and of the same pattern `within 1h`.
+    NeverKnown { emits: bool, within_an_hour: bool },
     /// The validator refuses nothing but E017, and the engine refuses the
     /// program (or, under E017, the same program over [`COUNTED`]).
     Engine(String),
@@ -315,8 +335,8 @@ fn judge(vpl: &str, e017: bool) -> Outcome {
     let Ok(program) = varpulis_parser::parse(vpl) else {
         return Outcome::Parser;
     };
-    let codes: BTreeSet<&str> = validate(vpl, &program)
-        .diagnostics
+    let said = validate(vpl, &program).diagnostics;
+    let codes: BTreeSet<&str> = said
         .iter()
         .filter(|d| d.severity == Severity::Error)
         .map(|d| d.code.unwrap_or("no code"))
@@ -330,11 +350,25 @@ fn judge(vpl: &str, e017: bool) -> Outcome {
     if !others.is_empty() && !never_ends {
         return Outcome::Validator(others.join(" "));
     }
-    let loaded = if refused {
-        varpulis_parser::parse(&vpl.replacen(SESSION, COUNTED, 1)).unwrap()
+    let vpl = if refused {
+        &vpl.replacen(SESSION, COUNTED, 1)
     } else {
-        program
+        vpl
     };
+    if never_ends && said.iter().any(|d| d.message.contains("ends with `NOT")) {
+        // `R` is the last stream of the program.
+        let emits = |vpl: &str| {
+            let vpl = format!("{vpl}    .emit(a: 1)\n");
+            let program = varpulis_parser::parse(&vpl).unwrap();
+            let given = outputs(&vpl, &program, &clicks());
+            given.iter().any(|event| &*event.event_type == "R")
+        };
+        return Outcome::NeverKnown {
+            emits: emits(vpl),
+            within_an_hour: emits(&vpl.replacen("\nstream R =", " within 1h\nstream R =", 1)),
+        };
+    }
+    let loaded = varpulis_parser::parse(vpl).unwrap();
     let mut engine = Engine::new_sync();
     let load = engine.load_unchecked(&loaded).map_err(|e| e.to_string());
     if never_ends {
@@ -371,32 +405,17 @@ fn judge(vpl: &str, e017: bool) -> Outcome {
 /// Then the answers the validator and the engine share: E017 refuses a
 /// program exactly when the engine says time completes its stream's
 /// matches (with `e017`, see [`judge`]); the engine loads every program the
-/// validator accepts; and it refuses every program E045 alone refuses, as
-/// a closure nothing ends.
+/// validator accepts; and of those E045 alone refuses, it refuses each with a
+/// closure nothing ends, and gives no match of the others.
 fn judge_all(programs: Vec<String>, e017: bool) -> BTreeMap<Outcome, usize> {
     let programs: Vec<String> = programs
         .into_iter()
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let next = AtomicUsize::new(0);
-    let judged: Vec<Vec<(Outcome, &str)>> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..16)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut judged = Vec::new();
-                    while let Some(vpl) = programs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        judged.push((judge(vpl, e017), vpl.as_str()));
-                    }
-                    judged
-                })
-            })
-            .collect();
-        workers.into_iter().map(|w| w.join().unwrap()).collect()
-    });
     let mut classes: BTreeMap<Outcome, usize> = BTreeMap::new();
     let mut against = Vec::new();
-    for (outcome, vpl) in judged.into_iter().flatten() {
+    for (outcome, vpl) in on_threads(&programs, |vpl| (judge(vpl, e017), vpl)) {
         if matches!(
             outcome,
             Outcome::Differs { .. }
@@ -405,6 +424,7 @@ fn judge_all(programs: Vec<String>, e017: bool) -> BTreeMap<Outcome, usize> {
                 | Outcome::NeverEnds {
                     engine_refuses: false
                 }
+                | Outcome::NeverKnown { emits: true, .. }
         ) {
             against.push(format!("{outcome:?}\n{vpl}"));
         }
@@ -431,9 +451,9 @@ fn judge_all(programs: Vec<String>, e017: bool) -> BTreeMap<Outcome, usize> {
 /// For every program of the family that no other check refuses, E017
 /// refuses it exactly when the engine says time completes the matches of
 /// the stream that reads the session window. The engine loads every
-/// program the validator accepts, and refuses every program E045 alone
-/// refuses. Each answer occurs many times over, and the counts of each
-/// class are printed.
+/// program the validator accepts, and answers as E045 does on those it alone
+/// refuses. Each answer occurs many times over, and the counts of each class
+/// are printed.
 #[test]
 fn e017_refuses_a_pattern_exactly_when_the_engine_completes_it_on_time() {
     let classes = judge_all(programs(), true);
@@ -456,6 +476,12 @@ fn e017_refuses_a_pattern_exactly_when_the_engine_completes_it_on_time() {
         .copied()
         .unwrap_or(0);
     assert!(n >= 400, "{n} programs E045 alone refuses");
+    let bounded = Outcome::NeverKnown {
+        emits: false,
+        within_an_hour: true,
+    };
+    let n = classes.get(&bounded).copied().unwrap_or(0);
+    assert!(n >= 60, "{n} absences a `within` completes");
 }
 
 /// Through a stream between the session window and the reader, read by

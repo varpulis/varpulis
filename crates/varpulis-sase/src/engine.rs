@@ -2019,8 +2019,8 @@ impl SaseEngine {
             return;
         }
         let key = match &self.partition_by {
-            Some(field) => match event.get(field.as_str()) {
-                Some(value) => Some(PartitionKey::of(value)),
+            Some(field) => match PartitionKey::read(event, field) {
+                Some(key) => Some(key),
                 // It is of no partition.
                 None => return,
             },
@@ -5174,7 +5174,7 @@ impl SaseEngine {
             let key = self
                 .partition_by
                 .as_ref()
-                .map(|field| event.get(field.as_str()).map(PartitionKey::of));
+                .map(|field| PartitionKey::read(event, field));
             let judged = !self.runs.is_empty()
                 || match &key {
                     None => self.partitioned_runs.values().any(|p| !p.runs.is_empty()),
@@ -5274,7 +5274,7 @@ impl SaseEngine {
 /// no run takes it, and it counts among the events a condition could not
 /// judge ([`SaseEngine::total_events_without_value`]).
 fn partition_of(event: &varpulis_core::Event, field: &str) -> Option<PartitionKey> {
-    let key = event.get(field).map(PartitionKey::of);
+    let key = PartitionKey::read(event, field);
     if key.is_none() {
         crate::predicate::note_without_value();
     }

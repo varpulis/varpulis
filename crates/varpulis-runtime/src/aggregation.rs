@@ -508,6 +508,8 @@ pub struct ProjectedAggregate {
     /// was evaluated with none, so a user function had no value there
     /// (H38).
     functions: std::sync::Arc<rustc_hash::FxHashMap<String, crate::engine::UserFunction>>,
+    /// What the stream evaluates its expressions in.
+    context: crate::sequence::SequenceContext,
 }
 
 impl std::fmt::Debug for ProjectedAggregate {
@@ -526,6 +528,7 @@ impl ProjectedAggregate {
             inner,
             expr,
             functions: std::sync::Arc::default(),
+            context: crate::sequence::SequenceContext::default(),
         }
     }
 
@@ -536,6 +539,13 @@ impl ProjectedAggregate {
         functions: std::sync::Arc<rustc_hash::FxHashMap<String, crate::engine::UserFunction>>,
     ) -> Self {
         self.functions = functions;
+        self
+    }
+
+    /// Evaluated in the `context` of its stream.
+    #[must_use]
+    pub(crate) fn within(mut self, context: &crate::sequence::SequenceContext) -> Self {
+        self.context = context.clone();
         self
     }
 
@@ -552,7 +562,7 @@ impl ProjectedAggregate {
                 let value = evaluator::eval_expr_with_functions(
                     &self.expr,
                     e,
-                    crate::sequence::SequenceContext::empty(),
+                    &self.context,
                     &self.functions,
                     &EMPTY_BINDINGS,
                 );

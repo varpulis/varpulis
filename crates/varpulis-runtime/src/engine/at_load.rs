@@ -7,13 +7,16 @@
 //! validator's rule ([`duration_ns`]) or the load is refused. None falls back
 //! to a default, as five minutes, one minute or zero used to.
 
+use std::sync::Arc;
+
 use varpulis_core::ast::{
     Arg, BinOp, Expr, NamedArg, SasePatternExpr, SasePatternItem, StreamOp, StreamSource,
     WindowArgs,
 };
-use varpulis_core::validate::args::{duration_ns, literal, render, source_text};
+use varpulis_core::validate::args::{count, duration_ns, render, source_text};
 
 use super::error::EngineError;
+use crate::sequence::SequenceContext;
 
 /// `source` and `ops` with every duration argument evaluated, and each
 /// `.where()` written before a `->` made the condition of the step it
@@ -71,7 +74,7 @@ pub(super) fn resolve(
     }
     step_conditions(stream, &mut source, &mut out)?;
     completing_conditions(&source, &mut out);
-    plain_alias(&mut source, &mut out);
+    read_plain_alias(&mut source, &mut out);
     // A sequence starts with an event type or a stream: the sequence
     // compiler takes no other first step, and dropped the `->`.
     if varpulis_core::validate::names::takes_no_step(&source)
@@ -86,21 +89,40 @@ pub(super) fn resolve(
     Ok((source, out))
 }
 
-/// On a stream with no `->`, the alias of its source names the event the
-/// stream reads: `A as a .where(a.x > 5)` reads the event's `x`. It read
-/// nothing before: the evaluator looks an alias up in a match, and a plain
-/// stream has none, so the `.where()` never passed and the `.emit()` left
-/// the field out.
-fn plain_alias(source: &mut StreamSource, ops: &mut [StreamOp]) {
+/// The alias of the source of a stream with no `->`, which names the event
+/// the stream reads: `A as a .where(a.x > 5)` reads the event's `x`.
+fn plain_alias<'a>(source: &'a StreamSource, ops: &[StreamOp]) -> Option<&'a str> {
     if ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_))) {
-        return;
+        return None;
     }
-    let alias = match source {
+    match source {
         StreamSource::IdentWithAlias { alias, .. }
         | StreamSource::IdentWithFilterAndAlias {
             alias: Some(alias), ..
-        } => alias.clone(),
-        _ => return,
+        } => Some(alias),
+        _ => None,
+    }
+}
+
+/// What the expressions of a stream are evaluated in, once it is resolved.
+/// A function they call, and the text of an `.alert()`, read the alias of its
+/// source.
+pub(super) fn context(source: &StreamSource, ops: &[StreamOp]) -> SequenceContext {
+    let written = |alias: &str| SequenceContext {
+        source: Some(alias.into()),
+        ..SequenceContext::default()
+    };
+    SequenceContext {
+        as_written: plain_alias(source, ops).map(|alias| Arc::new(written(alias))),
+        ..SequenceContext::default()
+    }
+}
+
+/// What the expressions of the stream read through that alias, read of the
+/// event ([`read_alias_as_event`]).
+fn read_plain_alias(source: &mut StreamSource, ops: &mut [StreamOp]) {
+    let Some(alias) = plain_alias(source, ops).map(str::to_string) else {
+        return;
     };
     if let StreamSource::IdentWithFilterAndAlias { filter, .. } = source {
         read_alias_as_event(filter, &alias);
@@ -450,13 +472,13 @@ fn window(
             lag,
         });
     }
-    if let Some(size @ Expr::Int(_)) = literal(&w.duration) {
+    if let Some(size) = count(&w.duration) {
         // A count window (`100`, `5 * 2`), which slides by a count of
         // events.
         let sliding = match &w.sliding {
             None => None,
-            Some(slide) => match literal(slide) {
-                Some(n @ Expr::Int(1..)) => Some(n),
+            Some(slide) => match count(slide) {
+                Some(n @ 1..) => Some(Expr::Int(n)),
                 _ => {
                     return Err(refuse(format!(
                         ".window(N, sliding: {}): a count window slides by a whole number of \
@@ -467,7 +489,7 @@ fn window(
             },
         };
         return Ok(WindowArgs {
-            duration: size,
+            duration: Expr::Int(size),
             sliding,
             policy: None,
             session_gap: None,
@@ -623,8 +645,8 @@ fn step_conditions(
 /// Only a condition the step's event can answer moves: one that reads the
 /// last step's alias, the aliases of the steps, literals and functions of
 /// them, after a step that takes one event, with no operator that acts on
-/// the match before it. Any other (a bare name, `count(b)`, `match_count`,
-/// a condition after a closure) still filters the match.
+/// the match before it. Any other (a bare name, `count(b)`, `b.LEN`,
+/// `match_count`, a condition after a closure) still filters the match.
 ///
 /// A stream that reads a named pattern has its own rule,
 /// [`completing_pattern`].
@@ -644,28 +666,17 @@ fn completing_conditions(source: &StreamSource, ops: &mut Vec<StreamOp>) {
     if last.match_all || last.monotonic.is_some() || last.event_type.starts_with('!') {
         return;
     }
-    // Each step's alias, with the type of the events it takes.
-    let mut aliases: Vec<(String, String)> = match source {
-        StreamSource::IdentWithAlias { name, alias } => vec![(alias.clone(), name.clone())],
-        StreamSource::IdentWithFilterAndAlias { name, alias, .. }
-        | StreamSource::AllWithAlias { name, alias } => {
-            alias.iter().map(|a| (a.clone(), name.clone())).collect()
-        }
-        StreamSource::Sequence(decl) => decl
-            .steps
-            .iter()
-            .map(|s| (s.alias.clone(), s.event_type.clone()))
-            .collect(),
+    // Each step's alias.
+    let mut aliases: Vec<String> = match source {
+        StreamSource::IdentWithAlias { alias, .. } => vec![alias.clone()],
+        StreamSource::IdentWithFilterAndAlias { alias, .. }
+        | StreamSource::AllWithAlias { alias, .. } => alias.iter().cloned().collect(),
+        StreamSource::Sequence(decl) => decl.steps.iter().map(|s| s.alias.clone()).collect(),
         _ => Vec::new(),
     };
     for op in ops.iter() {
         if let StreamOp::FollowedBy(clause) = op {
-            aliases.extend(
-                clause
-                    .alias
-                    .iter()
-                    .map(|a| (a.clone(), clause.event_type.clone())),
-            );
+            aliases.extend(clause.alias.clone());
         }
     }
     let moved = take_completing(ops, last_arrow + 1, &own, &aliases);
@@ -691,10 +702,10 @@ pub(super) fn completing_pattern(
     if ops.iter().any(|op| matches!(op, StreamOp::FollowedBy(_))) {
         return None;
     }
-    let aliases: Vec<(String, String)> = pattern
+    let aliases: Vec<String> = pattern
         .items()
         .into_iter()
-        .filter_map(|item| Some((item.alias.clone()?, item.event_type.clone())))
+        .filter_map(|item| item.alias.clone())
         .collect();
     let mut pattern = pattern.clone();
     let last = last_step(&mut pattern)?;
@@ -720,12 +731,12 @@ fn last_step(pattern: &mut SasePatternExpr) -> Option<&mut SasePatternItem> {
 /// The conditions on `own`'s event that the `.where()`s from `ops[from]` on
 /// write, taken out of `ops`: up to the first operator that acts on the
 /// match, or a condition on `own` the step's event cannot answer. `aliases`
-/// are the steps' aliases, each with the type of the events it takes.
+/// are the steps' aliases.
 fn take_completing(
     ops: &mut Vec<StreamOp>,
     from: usize,
     own: &str,
-    aliases: &[(String, String)],
+    aliases: &[String],
 ) -> Option<Expr> {
     let mut moved: Option<Expr> = None;
     let mut i = from;
@@ -760,18 +771,19 @@ fn take_completing(
 /// `condition`, read on the event of the step whose alias is `own`: its
 /// `own.k` the event's field `k`. None when it reads anything else than
 /// the steps' `aliases`, literals and functions of them.
-fn on_the_step(condition: &Expr, own: &str, aliases: &[(String, String)]) -> Option<Expr> {
-    // `alias.member`, which `condition` is.
+fn on_the_step(condition: &Expr, own: &str, aliases: &[String]) -> Option<Expr> {
+    // `alias.member`, which `condition` is. `timestamp` and `event_type`
+    // read bare on the event are its own, as the match carries them under
+    // `own.timestamp` and `own.event_type`. `LEN` is no event's: a match
+    // knows how many events a step took.
     let field = |alias: &str, member: &str| -> Option<Expr> {
-        let (_, ty) = aliases.iter().find(|(a, _)| a == alias)?;
-        Some(match member {
-            // A step's events are of its type, whatever field of that name
-            // they carry: what the match carries as `alias.event_type`.
-            "event_type" => Expr::Str(ty.clone()),
-            // `timestamp` read bare on the event is the time the engine
-            // placed it at, what the match carries as `own.timestamp`.
-            _ if alias == own => Expr::Ident(member.into()),
-            _ => condition.clone(),
+        if member == "LEN" || !aliases.iter().any(|a| a == alias) {
+            return None;
+        }
+        Some(if alias == own {
+            Expr::Ident(member.into())
+        } else {
+            condition.clone()
         })
     };
     let on = |e: &Expr| on_the_step(e, own, aliases).map(Box::new);
@@ -1121,7 +1133,6 @@ mod tests {
         for one in [
             "    .window(1)\n",
             "    .window(1, sliding: 1)\n",
-            "    .window(1, sliding: 2)\n",
             "    .partition_by(u)\n    .window(1)\n",
         ] {
             for (emit, w) in [("", "Visits"), ("    .emit as Hit(u: u, x: x)\n", "Hit")] {
@@ -1149,7 +1160,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(loaded, 4 * 2 * 6 * 8 + 4 * 3);
+        assert_eq!(loaded, 3 * 2 * 6 * 8 + 3 * 3);
     }
 
     /// The engine's own guards, behind the validator, which refuses each
@@ -1316,56 +1327,6 @@ mod tests {
                 (chrono::Duration::minutes(1), lag),
                 "{window}"
             );
-        }
-    }
-
-    /// A join's result carries the times of its sources' events where
-    /// something may read `A.timestamp`: an operator of the join, a function
-    /// it calls, itself or through another, or, where the join makes no event
-    /// of its own, a stream below. A function that reads none asks for none.
-    #[test]
-    fn a_join_carries_the_times_of_its_sources_where_something_may_read_them() {
-        const JOIN: &str = "stream J = join(A, B)\n    .on(A.k == B.k)\n    .window(1m)\n";
-        const WAIT: &str = "fn wait():\n    return B.timestamp - A.timestamp\n\n\
-                            fn seconds():\n    return wait() / 1000\n\n\
-                            fn key():\n    return A.k\n\n\
-                            fn slow():\n    emit Slow(ms: seconds())\n\n\
-                            fn matched():\n    emit Matched(k: key())\n\n";
-        for (before, ops, carried) in [
-            ("", "", true),
-            ("", "    .where(A.v > 1)\n", true),
-            ("", "    .emit(k: A.k)\n", false),
-            ("", "    .select(k: A.k)\n", false),
-            ("", "    .select(k: A.k)\n    .emit(k: k)\n", false),
-            ("", "    .select(k: A.k, at: B.timestamp)\n", true),
-            ("", "    .emit(k: A.k, at: B.timestamp)\n", true),
-            (
-                "",
-                "    .where(B.timestamp > A.timestamp)\n    .emit(k: A.k)\n",
-                true,
-            ),
-            (WAIT, "    .select(k: A.k, ms: wait())\n", true),
-            (WAIT, "    .emit(k: A.k, ms: wait())\n", true),
-            (WAIT, "    .emit(k: A.k, s: seconds())\n", true),
-            (WAIT, "    .where(seconds() > 1)\n    .emit(k: A.k)\n", true),
-            (WAIT, "    .process(slow())\n", true),
-            (WAIT, "    .emit(k: key())\n", false),
-            (WAIT, "    .select(k: key())\n    .emit(k: k)\n", false),
-            (WAIT, "    .process(matched())\n", false),
-        ] {
-            let vpl = format!("{before}{JOIN}{ops}");
-            let program = varpulis_parser::parse(&vpl).unwrap();
-            assert!(
-                crate::engine::Engine::validate(None, &program).is_ok(),
-                "{vpl}"
-            );
-            let mut engine = crate::engine::Engine::new_sync();
-            engine.load_unchecked(&program).unwrap();
-            let join = engine.streams["J"]
-                .join_buffer
-                .as_ref()
-                .expect("a join buffer");
-            assert_eq!(join.carries_source_times(), carried, "{vpl}");
         }
     }
 

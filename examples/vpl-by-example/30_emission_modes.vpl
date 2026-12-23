@@ -17,6 +17,7 @@ event End:
 # Emits ONE match per Reading event captured. For 3 Readings between
 # Start and End, this emits 3 matches.
 stream EachMode = Start -> all Reading as r -> End
+    .within(1m)
     .emit(mode: "each", reading: r.id, val: r.value)
 
 # ─── Longest mode ─────────────────────────────────────────────────
@@ -24,6 +25,7 @@ stream EachMode = Start -> all Reading as r -> End
 # the LAST captured Reading (R3 in this example).
 stream LongestMode = Start -> all Reading as r -> End
     .longest()
+    .within(1m)
     .emit(mode: "longest", reading: r.id, val: r.value)
 
 # ─── Subsets mode (paper-correct STAM verbose, expert mode) ───────
@@ -32,4 +34,5 @@ stream LongestMode = Start -> all Reading as r -> End
 # Each subset binds `r` to the last element of that subset.
 stream SubsetsMode = Start -> all Reading as r -> End
     .subsets()
+    .within(1m)
     .emit(mode: "subsets", reading: r.id, val: r.value)

@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use varpulis_core::ast::{ConnectorParam, Expr, Program, Stmt, StreamOp, StreamSource, WindowArgs};
+use varpulis_core::validate::args::TOPIC;
 
 // =============================================================================
 // Graph Types
@@ -24,13 +25,16 @@ pub struct GraphNode {
     pub id: String,
     /// Human-readable label displayed in the UI.
     pub label: String,
-    /// Node category: "source", "filter", "window", "aggregate", "emit",
-    /// "sink", "pattern", "alert", "select", "partition", "having",
-    /// "limit", "distinct", "map", "order", "print", "log", "tap",
-    /// "score", "forecast", "enrich", "trend_aggregate", "sequence_step",
-    /// "within", "not", "fork", "watermark", "process", "on_error".
+    /// Node category. A program that loads has: "source", "filter" (a
+    /// `.where()`), "select", "partition", "window", "aggregate", "having",
+    /// "on", "sequence_step", "within", "not", "selection_mode",
+    /// "emission_mode", "pattern", "process", "watermark",
+    /// "allowed_lateness", "print", "log", "alert", "emit", "sink" (a
+    /// `.to()`), and "score" in a build with the `onnx` feature.
     pub node_type: String,
-    /// Operator-specific configuration (JSON object).
+    /// Operator-specific configuration (JSON object). The parameters of a
+    /// `.from()` and a `.to()` are there by name, and the topic alone with its
+    /// value: the others can hold a credential.
     #[serde(default)]
     pub config: serde_json::Value,
     /// Optional position hint for layout (x, y).
@@ -612,15 +616,18 @@ fn op_to_node_info(op: &StreamOp) -> (String, String, serde_json::Value) {
     }
 }
 
-/// Convert connector params to a JSON array.
+/// The parameters of a `.from()` or a `.to()` as a JSON array: the name of
+/// each, and the value of the topic alone, since the others can hold a
+/// credential.
 fn params_to_json(params: &[ConnectorParam]) -> serde_json::Value {
-    serde_json::json!(params
-        .iter()
-        .map(|p| serde_json::json!({
-            "name": p.name,
-            "value": config_value_to_string(&p.value),
-        }))
-        .collect::<Vec<_>>())
+    let param = |p: &ConnectorParam| {
+        if p.name == TOPIC {
+            serde_json::json!({ "name": p.name, "value": config_value_to_string(&p.value) })
+        } else {
+            serde_json::json!({ "name": p.name })
+        }
+    };
+    params.iter().map(param).collect()
 }
 
 /// Render a [`ConfigValue`] as a string.
@@ -940,6 +947,37 @@ mod tests {
             sink.config.get("connector").and_then(|v| v.as_str()),
             Some("MyKafka")
         );
+    }
+
+    /// The parameters of a `.from()` and a `.to()` are there by name. The
+    /// topic has its value; a password, a token and an address do not.
+    #[test]
+    fn of_a_connectors_parameters_the_topic_alone_has_its_value() {
+        let program = parse_vpl(
+            "connector Bus = nats(url: \"nats://ana:hidden@h\")\n\n\
+             stream S = A.from(Bus, topic: \"in\", password: \"hidden\")\n    \
+             .emit(v: v)\n    \
+             .to(Bus, token: \"hidden\", topic: \"out-\" + v, url: \"nats://ana:hidden@h\")\n",
+        );
+        let graph = program_to_graph(&program);
+        let params = |node_type: &str| {
+            let node = graph.nodes.iter().find(|n| n.node_type == node_type);
+            node.expect("the node").config["params"].clone()
+        };
+        assert_eq!(
+            params("source"),
+            serde_json::json!([{"name": "topic", "value": "\"in\""}, {"name": "password"}])
+        );
+        assert_eq!(
+            params("sink"),
+            serde_json::json!([
+                {"name": "token"},
+                {"name": "topic", "value": "\"out-\" + v"},
+                {"name": "url"}
+            ])
+        );
+        let drawn = serde_json::to_string(&graph).unwrap();
+        assert!(!drawn.contains("hidden"), "{drawn}");
     }
 
     #[test]

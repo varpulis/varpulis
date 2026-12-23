@@ -328,7 +328,8 @@ stream Name = EventType
 - `<size>`: Window size (e.g., `5m`)
 - `<slide>`: Slide interval (e.g., `1m`), at most `<size>`: a longer slide
   would leave the events between two windows out of every one, and is
-  refused when the program loads (E013)
+  refused when the program loads (E013). So is one so short that an event
+  is in more than 100,000 windows (`.window(1h, sliding: 1ms)`)
 
 **Behavior:**
 - The first window opens at the time of the earliest event and lasts
@@ -436,7 +437,7 @@ stream Name = EventType
 
 **Parameters:**
 - `<size>`: Window size in events
-- `<slide>`: Slide size in events
+- `<slide>`: Slide size in events, at most `<size>` (E013)
 
 **Behavior:**
 - Takes its events one at a time, as a count window does: each result is of
@@ -507,7 +508,13 @@ In a pattern, the key may be written with the step alias that binds it —
 `.partition_by(login.user_id)` — which means the same thing as
 `.partition_by(user_id)`: partition keys are resolved per incoming event, before
 any alias is bound, so the alias is documentation for the reader. The alias must
-name a step of that pattern.
+name a step of that pattern. The matches carry the key, and a `.window()` or an
+`.aggregate()` over them in the same stream is by that key, that of a named
+pattern's `partition by` included.
+
+`event_type` and `timestamp` are keys as a field is, and every event has them:
+`.partition_by(event_type)` has a window for each type a `merge()` gives, and
+`.partition_by(timestamp)` puts together the events of one millisecond.
 
 Two events share a partition, of a pattern or of a window, when their keys
 are equal as `==` compares them: `7` and `"7"` are two keys, as are `true` and
@@ -542,11 +549,12 @@ window and an unpartitioned pattern engine. Derive the value into a field with
   and by key when two windows end together. A join of them judges each at
   the time it carries ([Window Results](joins.md#window-results))
 - Each result of `.aggregate()` carries its key under the key field's
-  name, so `.emit(device: device_id)` reads it, and under `_partition`.
-  The key comes out as the key's value: since `7` and `7.0` are one key,
-  an integral float comes out as the int, `7`. An aggregate of the key
-  field's name takes the key's place, so `k: last(k)` in `.aggregate()`
-  gives the event's own value, `7.0`
+  name, so `.emit(device: device_id)` reads it, and under `_partition`:
+  under `_partition` alone when the key is `timestamp`, which reads the
+  time of the result. `7` and `7.0` are one key, which comes out as the
+  first event of the window holds it, and in a match as its first event
+  does. An aggregate of the key field's name takes the key's place, as
+  `k: last(k)`, which gives it as the last one does
 - A key whose windows hold nothing is dropped once the clock has gone a
   window's length past the last one it gave, so memory scales with the
   keys of the open windows
@@ -888,7 +896,9 @@ array of floats, then add or compare them there. On an x86_64 processor with
 AVX2, detected when the program runs, that last pass (`sum_f64`, `min_f64`,
 `max_f64` in the `varpulis-simd` crate) takes four numbers per instruction.
 Elsewhere, the browser build included, it is a plain loop, unrolled by four
-for the sum. Reading the events is not vectorised, and no other aggregate is.
+for the sum. It makes the additions of the sum in the same order, so a `sum`
+or an `avg` is the same on every machine, to the last digit. Reading the
+events is not vectorised, and no other aggregate is.
 
 ### Fallback
 

@@ -40,6 +40,7 @@ use crate::ast::{
     BinOp, EmissionMode, Expr, FollowedByClause, Program, SasePatternExpr, SasePatternItem, Stmt,
     StreamOp, StreamSource, UnaryOp, WindowArgs,
 };
+use crate::event::every_event_has;
 use crate::span::Span;
 
 /// A stream that closes on the clock reads a session window or a count
@@ -383,7 +384,7 @@ fn closes_on_the_clock(
 /// A window of event time, a size or a session gap, where a count window
 /// counts a whole number of events.
 fn is_time_window(w: &WindowArgs) -> bool {
-    w.session_gap.is_some() || !matches!(super::args::literal(&w.duration), Some(Expr::Int(_)))
+    w.session_gap.is_some() || super::args::count(&w.duration).is_none()
 }
 
 /// The window of a stream whose events go on, with no `.aggregate()`
@@ -403,9 +404,7 @@ fn goes_on(source: &StreamSource, ops: &[StreamOp]) -> Option<Unbounded> {
         };
         let kind = if w.session_gap.is_some() {
             Unbounded::Session
-        } else if is_time_window(w)
-            || matches!(super::args::literal(&w.duration), Some(Expr::Int(1)))
-        {
+        } else if is_time_window(w) || super::args::count(&w.duration) == Some(1) {
             return None;
         } else if w.sliding.is_some() {
             Unbounded::SlidingCount
@@ -549,11 +548,15 @@ impl<'a> Compiled<'a> {
         });
         match written {
             Some(mode) => !matches!(mode, EmissionMode::Each),
-            None => self
-                .closures()
-                .into_iter()
-                .any(|closure| self.is_trend(closure)),
+            None => self.has_a_trend(),
         }
+    }
+
+    /// Whether one of its closures is a trend ([`Self::is_trend`]).
+    pub(super) fn has_a_trend(&self) -> bool {
+        self.closures()
+            .into_iter()
+            .any(|closure| self.is_trend(closure))
     }
 
     /// The closures that may be trends. A sequence written in a stream has
@@ -700,10 +703,10 @@ fn structural_reads(expr: &Expr, alias: &str, is_alias: &dyn Fn(&str) -> bool) -
             let Expr::Ident(field) = left.as_ref() else {
                 return expr.reads_alias(alias);
             };
-            // `timestamp` stays an expression: the evaluator alone supplies
-            // the event's time.
-            if field == "timestamp"
-                || matches!(right.as_ref(), Expr::Member { member, .. } if member == "timestamp")
+            // The event's time and its type stay an expression: the
+            // evaluator alone reads them.
+            if every_event_has(field)
+                || matches!(right.as_ref(), Expr::Member { member, .. } if every_event_has(member))
             {
                 return expr.reads_alias(alias);
             }

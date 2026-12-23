@@ -6,11 +6,13 @@
 # Syntax:
 #   stream Name = EventA as alias_a
 #       -> EventB where <correlation_condition> as alias_b
+#       .within(<duration>)
 #       .emit(...)
 #
 # Key concepts:
 #   - "as alias" captures the event for later reference
 #   - "where" filters the next event, often correlating with earlier events
+#   - "within" is the longest time from the first event to the last
 #   - The engine tracks all active partial matches (runs) concurrently
 #
 # Run: varpulis simulate -p 11_simple_sequence.vpl -e 11_simple_sequence.evt -v -w 1
@@ -28,6 +30,7 @@ event Payment:
 # Detect: Order followed by Payment for the same order
 stream OrderPaid = Order as order
     -> Payment where order_id == order.id as payment
+    .within(1h)
     .emit(
         order_id: order.id,
         customer: order.customer,
