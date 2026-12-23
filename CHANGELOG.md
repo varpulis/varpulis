@@ -211,7 +211,12 @@ and in the browser, to the last digit and to the sign of a zero
   digits of a float `sum` or `avg` change; on a machine with AVX2, nothing
   does.
 - What an evaluation may take in memory is counted in the sizes of a 64-bit
-  machine everywhere: the browser cuts it where the command does.
+  machine everywhere: the browser cuts it where the command does. `ema(x, n)`
+  takes there every period that it takes in the command.
+- `varpulis-core` depends on the crate `libm` at version 0.2.16 exactly, so
+  that a host with a lock file of its own gets the same digits. Cargo builds
+  one 0.2 of a crate: a dependency that asks for a later one of `libm` does
+  not resolve beside it.
 
 ### Changed (breaking): a line of code is in a block above it, or is refused
 

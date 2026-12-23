@@ -1,7 +1,9 @@
 # A program prints the same number on every machine. The machine's own
 # library, behind these methods, rounds the last digit its own way: a value
 # is computed with `varpulis_core::math`, which takes a function more where
-# one is missing.
+# one is missing. Of 0.0 and -0.0, `max` and `min` give either: the greatest
+# and the least of two values are `varpulis_simd::greatest` and `least`, and
+# those of a list `max_by` and `min_by` with `f64::total_cmp`.
 disallowed-methods = [
     "f64::acos",
     "f64::acosh",
@@ -22,6 +24,8 @@ disallowed-methods = [
     "f64::log",
     "f64::log10",
     "f64::log2",
+    "f64::max",
+    "f64::min",
     "f64::powf",
     "f64::powi",
     "f64::sin",
