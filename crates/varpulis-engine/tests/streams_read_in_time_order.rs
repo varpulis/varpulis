@@ -1179,6 +1179,40 @@ stream S = P
     assert_eq!(given[0], "S@5 n=1 c=3", "{given:?}");
 }
 
+/// An event that comes too late for a stream which only filters is one that no
+/// step takes through that stream, whenever the pattern reads it. A step that
+/// reads its type directly takes it.
+#[test]
+fn an_event_too_late_for_a_filter_stays_so_while_it_waits() {
+    let rule = |step: &str| {
+        format!(
+            "
+stream Recent = Payment
+    .allowed_lateness(5s)
+    .where(v > 0)
+
+stream Hit = Burst as b
+    -> {step} as p
+    -> Payment as q
+    .within(10m)
+    .emit(p: p.v, q: q.v)
+"
+        )
+    };
+    // The count of failures comes out at the failure of 130. Until then the
+    // payments wait: that of 70 came ten seconds behind that of 80.
+    let events = "
+        5 Failed k=a
+        80 Payment v=2
+        70 Payment v=1
+        90 Payment v=3
+        130 Failed k=a";
+    for (step, expected) in [("Recent", "Hit@90 p=2 q=3"), ("Payment", "Hit@80 p=1 q=2")] {
+        let given = given(&beside_a_burst(&rule(step)), events, &["Hit"]);
+        assert_eq!(given[0], expected, "{step}: {given:?}");
+    }
+}
+
 /// Two waits that one event ends, and what the first makes one stream
 /// further down: the wait it starts there reads the second.
 #[test]

@@ -85,13 +85,54 @@ fn without_value_in_a() -> Predicate {
     }))
 }
 
-/// `kind == "big"`, the `.where()` of a stream the step names.
+/// The step names a stream that lets the events through whose `kind` is
+/// `"big"`.
 fn stream_where() -> Predicate {
-    Predicate::inherited(Predicate::Compare {
-        field: "kind".into(),
-        op: CompareOp::Eq,
-        value: Value::Str("big".into()),
-    })
+    Predicate::LetThrough(0)
+}
+
+/// The runtime's evaluator, with that stream.
+struct WithStream;
+
+impl ExprEvaluator for WithStream {
+    fn eval(
+        &self,
+        expr: &Expr,
+        event: &Event,
+        captured: &FxHashMap<String, SharedEvent>,
+    ) -> Option<Value> {
+        RuntimeExprEvaluator.eval(expr, event, captured)
+    }
+
+    fn verdict(
+        &self,
+        expr: &Expr,
+        event: &Event,
+        captured: &FxHashMap<String, SharedEvent>,
+    ) -> (bool, bool) {
+        RuntimeExprEvaluator.verdict(expr, event, captured)
+    }
+
+    fn eval_uncounted(
+        &self,
+        expr: &Expr,
+        event: &Event,
+        captured: &FxHashMap<String, SharedEvent>,
+    ) -> Option<Value> {
+        RuntimeExprEvaluator.eval_uncounted(expr, event, captured)
+    }
+
+    fn lets_through(&self, _: usize, event: &Event) -> bool {
+        event.get("kind") == Some(&Value::Str("big".into()))
+    }
+
+    fn indexable_comparisons(&self) -> bool {
+        RuntimeExprEvaluator.indexable_comparisons()
+    }
+
+    fn reads_only_events(&self, expr: &Expr) -> bool {
+        RuntimeExprEvaluator.reads_only_events(expr)
+    }
 }
 
 /// `A as a -> B where condition as b`
@@ -117,7 +158,7 @@ fn engine(pattern: &SasePattern, index: bool, partitioned: bool) -> SaseEngine {
     if partitioned {
         engine = engine.with_partition_by("part".into());
     }
-    engine.set_evaluator(Arc::new(RuntimeExprEvaluator));
+    engine.set_evaluator(Arc::new(WithStream));
     engine
 }
 

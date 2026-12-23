@@ -91,11 +91,12 @@ use varpulis_core::time_range;
 
 use super::super::budget::{EvalBudget, InputId, Inputs, Meter};
 use super::super::error::EngineError;
+use super::super::evaluator::through::Through;
 use super::super::output::Outgoing;
 use super::super::types::{RuntimeOp, StreamDefinition, StreamProcessResult, Waiting, WindowType};
 use super::{
-    before, came_late_for, closes_on_time, gate, output_routed, pass, step_times, Below, Emitted,
-    Engine, Lateness, Passed, Rank, StepTimes, WindowCloser,
+    before, closes_on_time, gate, output_routed, pass, step_times, Below, Emitted, Engine,
+    Lateness, Passed, Rank, StepTimes, WindowCloser,
 };
 use crate::event::{Event, SharedEvent};
 use crate::persistence::{
@@ -267,6 +268,11 @@ impl Turn {
     }
 }
 
+/// The streams that only filter which an input event came too late for, by
+/// their places in the program ([`StreamDefinition::declared`]): no step that
+/// names one of them takes it ([`Through::refuse`]). `None` for none.
+type Refused = Option<Arc<[usize]>>;
+
 /// What a stream has to read: an input event, or a result.
 struct Given {
     event: SharedEvent,
@@ -276,6 +282,7 @@ struct Given {
     /// The input event it comes from: itself, the close that gave it, or what
     /// gave the item a stream read to give it.
     input: InputId,
+    refused: Refused,
     /// The time that what the stream makes of it has at the soonest, where
     /// that depends on its type ([`Reader::lift`]).
     makes: Option<DateTime<Utc>>,
@@ -485,6 +492,7 @@ impl Reader {
             turn,
             reader: self.place,
             input,
+            refused: None,
             makes: self.lift.map(makes),
         }
     }
@@ -582,23 +590,27 @@ impl Turns {
     }
 
     /// An input event, `input`, to the inboxes of its `readers`, but those it
-    /// came too late for.
+    /// came too late for, by their places among the readers of its type.
     fn take_event(
         &mut self,
         event: &SharedEvent,
         readers: &Readers,
-        late_for: Option<&[String]>,
+        late_for: Option<&[usize]>,
+        refused: &Refused,
         input: InputId,
     ) {
         self.count = self.next_number();
         let at = event.timestamp;
         for reader in &readers.seats {
-            let seat = &mut self.seats[reader.seat];
-            if came_late_for(late_for, &seat.name) {
+            if late_for.is_some_and(|late| late.binary_search(&reader.place).is_ok()) {
                 continue;
             }
             let turn = Turn::of_event(at, self.count);
-            seat.inbox.put(reader.given(event, turn, input));
+            let given = Given {
+                refused: refused.clone(),
+                ..reader.given(event, turn, input)
+            };
+            self.seats[reader.seat].inbox.put(given);
         }
     }
 
@@ -724,6 +736,7 @@ impl Turns {
     pub(in super::super) fn checkpoint(
         &self,
         streams: &FxHashMap<String, StreamDefinition>,
+        through: &Through,
     ) -> Option<WaitingCheckpoint> {
         let mut saved = WaitingCheckpoint {
             numbers: self.count,
@@ -752,10 +765,12 @@ impl Turns {
                     saved.budgets.push(self.inputs.left(given.input).left());
                     saved.budgets.len() - 1
                 });
+                let refused = given.refused.iter().flat_map(|places| &**places);
                 WaitingItem {
                     event,
                     budget,
                     turn: given.turn.saved(&self.seats),
+                    refused_by: refused.filter_map(|&place| through.name(place)).collect(),
                 }
             });
             let sase = streams.get(&seat.name).and_then(|s| s.sase_engine.as_ref());
@@ -836,7 +851,12 @@ impl Turns {
                     continue;
                 };
                 let turn = Turn::restored(&item.turn, &places);
-                seat.inbox.put(reader.given(event, turn, item.budget));
+                let by = item.refused_by.iter().filter_map(|name| streams.get(name));
+                let by: Arc<[usize]> = by.map(|stream| stream.declared).collect();
+                seat.inbox.put(Given {
+                    refused: (!by.is_empty()).then_some(by),
+                    ..reader.given(event, turn, item.budget)
+                });
             }
         }
     }
@@ -1215,9 +1235,22 @@ impl Engine {
             self.work_out_step_inputs();
         }
         self.note_made(event);
+        let late_for = late_for.as_deref();
+        let refused = late_for.and_then(|late| self.refused(event, late));
         if let Some(turns) = &mut self.turns {
-            turns.take_event(event, readers, late_for.as_deref(), input);
+            turns.take_event(event, readers, late_for, &refused, input);
         }
+    }
+
+    /// The streams that only filter among those of the type of `event` that it
+    /// came too `late` for.
+    fn refused(&self, event: &Event, late: &[usize]) -> Refused {
+        let routes = self.router.get_routes(&event.event_type)?;
+        let streams = late.iter().filter_map(|&at| self.streams.get(&routes[at]));
+        let places = streams.map(|stream| stream.declared);
+        let filters = places.filter(|&place| self.through.first(Some(place)).is_some());
+        let refused: Arc<[usize]> = filters.collect();
+        (!refused.is_empty()).then_some(refused)
     }
 
     /// A turn for the streams in the seats `below`, or, when the clocks move
@@ -1531,6 +1564,10 @@ impl Engine {
         // or where they stood before the call.
         let result = given.turn.from.0 > 0 || given.turn.passed > 0;
         let at = given.at();
+        self.through.at_hand(&given.event);
+        for &place in given.refused.iter().flat_map(|places| &**places) {
+            self.through.refuse(place);
+        }
         let (event, source) = turns.read(given);
         let seat = &mut turns.seats[turns.now];
         let Some(stream) = self.streams.get_mut(&seat.name) else {

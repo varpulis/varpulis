@@ -1086,12 +1086,12 @@ fn resolver_followed_by_match_all_creates_kleene_plus() {
 
 #[test]
 fn resolver_with_derived_stream_resolution() {
-    // Create a resolver that maps "HighTemp" to Temperature with filter
+    // Create a resolver that maps "HighTemp", the stream 4, to Temperature
     let resolver = |name: &str| -> Option<DerivedStreamInfo> {
         if name == "HighTemp" {
             Some(DerivedStreamInfo {
                 event_type: "Temperature".to_string(),
-                filter: Some(binary(BinOp::Gt, ident("value"), Expr::Float(100.0))),
+                let_through: Some(4),
             })
         } else {
             None
@@ -1108,17 +1108,8 @@ fn resolver_with_derived_stream_resolution() {
             ..
         } => {
             assert_eq!(event_type, "Temperature");
-            // The stream's `.where()`, taken by the step and counted by the
-            // stream.
-            let expected = Predicate::inherited(Predicate::Compare {
-                field: "value".to_string(),
-                op: CompareOp::Gt,
-                value: Value::Float(100.0),
-            });
-            assert_eq!(
-                format!("{:?}", predicate.expect("the stream's filter")),
-                format!("{expected:?}")
-            );
+            // The step asks the stream.
+            assert!(matches!(predicate, Some(Predicate::LetThrough(4))));
         }
         _ => panic!("Expected SasePattern::Event with resolved predicate"),
     }
@@ -1130,7 +1121,7 @@ fn resolver_ident_with_alias_derived_stream() {
         if name == "BigOrders" {
             Some(DerivedStreamInfo {
                 event_type: "Order".to_string(),
-                filter: Some(binary(BinOp::Gt, ident("amount"), Expr::Float(1000.0))),
+                let_through: Some(0),
             })
         } else {
             None
@@ -1151,7 +1142,7 @@ fn resolver_ident_with_alias_derived_stream() {
         } => {
             assert_eq!(event_type, "Order");
             assert_eq!(alias.as_deref(), Some("bo"));
-            assert!(predicate.is_some());
+            assert!(matches!(predicate, Some(Predicate::LetThrough(0))));
         }
         _ => panic!("Expected SasePattern::Event with alias and resolved predicate"),
     }
@@ -1163,7 +1154,7 @@ fn resolver_all_with_alias_derived_stream() {
         if name == "FastTicks" {
             Some(DerivedStreamInfo {
                 event_type: "Tick".to_string(),
-                filter: Some(binary(BinOp::Lt, ident("latency"), Expr::Int(10))),
+                let_through: None,
             })
         } else {
             None
@@ -1185,7 +1176,8 @@ fn resolver_all_with_alias_derived_stream() {
             } => {
                 assert_eq!(event_type, "Tick");
                 assert_eq!(alias.as_deref(), Some("ft"));
-                assert!(predicate.is_some());
+                // Each tick goes through: there is nothing to ask.
+                assert!(predicate.is_none());
             }
             _ => panic!("Expected Event inside KleenePlus"),
         },
@@ -1195,12 +1187,12 @@ fn resolver_all_with_alias_derived_stream() {
 
 #[test]
 fn resolver_followed_by_with_derived_stream_combines_predicates() {
-    // Resolver that resolves "HighPrice" to Trade with price > 100
+    // Resolver that resolves "HighPrice", the stream 1, to Trade
     let resolver = |name: &str| -> Option<DerivedStreamInfo> {
         if name == "HighPrice" {
             Some(DerivedStreamInfo {
                 event_type: "Trade".to_string(),
-                filter: Some(binary(BinOp::Gt, ident("price"), Expr::Float(100.0))),
+                let_through: Some(1),
             })
         } else {
             None
@@ -1226,7 +1218,7 @@ fn resolver_followed_by_with_derived_stream_combines_predicates() {
     match pattern {
         SasePattern::Seq(steps) => {
             assert_eq!(steps.len(), 2);
-            // Second step should have combined predicates (And of stream filter + clause filter)
+            // The second step asks the stream, then reads its own filter
             match &steps[1] {
                 SasePattern::Event {
                     event_type,
@@ -1235,11 +1227,12 @@ fn resolver_followed_by_with_derived_stream_combines_predicates() {
                 } => {
                     assert_eq!(event_type, "Trade");
                     assert_eq!(alias.as_deref(), Some("hp"));
-                    // Should be And(stream_pred, clause_pred)
                     match predicate.as_ref().unwrap() {
-                        Predicate::And(_, _) => {} // Correct: combined predicate
+                        Predicate::And(stream, _) => {
+                            assert!(matches!(**stream, Predicate::LetThrough(1)));
+                        }
                         other => panic!(
-                            "Expected And predicate combining stream and clause filters, got {other:?}"
+                            "Expected the stream's answer and the clause's filter, got {other:?}"
                         ),
                     }
                 }

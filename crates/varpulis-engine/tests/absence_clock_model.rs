@@ -6,7 +6,9 @@
 //! The model takes what each absence read from the results of the streams
 //! above it, in the order of the docs: what the clocks have ended comes
 //! before the event that moved them. A forbidden event of the key, read
-//! after the start and stamped inside the `within`, cancels the wait. A wait
+//! after the start and stamped inside the `within`, cancels the wait. What
+//! only filters is read at its source, so an event that both starts a wait and
+//! is forbidden starts it, and cancels those before it. A wait
 //! left completes in the first call after which nothing that would cancel it
 //! can still come before its deadline: [`Model::floor`] is the docs' clock, a
 //! few lines with no engine in it.
@@ -96,12 +98,11 @@ fn streams(rng: &mut Rng) -> Vec<Stream> {
             }
         };
         let (from, other) = (read(rng), read(rng));
-        let only_filters = |i: usize| i >= RAW.len() && only_filters(&streams[i - RAW.len()]);
         let clause = (rng.below(3) == 0).then(|| read(rng));
         let op = match if last { 9 } else { rng.below(11) } {
-            0 | 1 if !only_filters(from) => Op::Filter,
+            0 | 1 => Op::Filter,
             3 | 4 if other != from => Op::Merge(other),
-            0..=4 => Op::Emit,
+            2..=4 => Op::Emit,
             5 | 6 => Op::Window(rng.pick(&[3, 7, 20])),
             7 => Op::Aggregate(rng.pick(&[4, 9, 30])),
             8 => Op::Between(other, read(rng), rng.pick(&[5, 11, 26])),
@@ -290,12 +291,35 @@ impl<'a> Model<'a> {
     }
 
     /// What a step that names `i` reads, and whether it filters it: a stream
-    /// that only filters is read at its source.
+    /// that only filters is read at its source, up the chain of those above it.
     fn read_as(&self, i: usize) -> (usize, bool) {
         match self.stream(i) {
-            Some(stream) if only_filters(stream) => (stream.from, true),
+            Some(stream) if only_filters(stream) => (self.read_as(stream.from).0, true),
             _ => (i, false),
         }
+    }
+
+    /// How far behind that source the filters on the way to it hold it.
+    fn behind(&self, i: usize) -> i64 {
+        match self.stream(i) {
+            Some(stream) if only_filters(stream) => {
+                stream.tolerance * SECOND + self.behind(stream.from)
+            }
+            _ => 0,
+        }
+    }
+
+    /// The time the deadlines of a pattern have passed, of its `steps` the
+    /// first one and those that can cancel a wait: the slowest of the sources
+    /// of the latter, each held back by the step furthest behind it.
+    fn deadlines(&self, steps: &[usize]) -> Option<i64> {
+        let source = |i: usize| self.read_as(i).0;
+        let floors = steps[1..].iter().map(|&i| {
+            let of = steps.iter().filter(|&&step| source(step) == source(i));
+            let behind = of.map(|&step| self.behind(step)).max()?;
+            Some(self.floor(source(i))? - behind)
+        });
+        floors.collect::<Option<Vec<i64>>>()?.into_iter().min()
     }
 
     fn stream(&self, i: usize) -> Option<&Stream> {
@@ -340,11 +364,15 @@ impl<'a> Model<'a> {
         let Op::Absence(other, secs, clause) = stream.op else {
             return;
         };
-        let (excluded, filtered) = clause.map_or((other, false), |clause| self.read_as(clause));
-        if item.of == other || item.of == excluded && !(filtered && item.n % 3 == 0) {
+        let takes = |i: usize| {
+            let (of, filters) = self.read_as(i);
+            item.of == of && !(filters && item.n % 3 == 0)
+        };
+        // An event that starts a wait does not cancel it.
+        if takes(other) || clause.is_some_and(takes) {
             open.retain(|wait| wait.k != item.k || item.at < wait.since || item.at > wait.deadline);
         }
-        if item.of == stream.from {
+        if takes(stream.from) {
             open.push(Wait {
                 k: item.k.clone(),
                 n: item.n,
@@ -356,11 +384,8 @@ impl<'a> Model<'a> {
 
     /// Whether the absence `stream` reads `item`, as [`Self::read`] takes it.
     fn is_read(&self, stream: &Stream, item: &Item) -> bool {
-        let Op::Absence(other, _, clause) = stream.op else {
-            return false;
-        };
-        let excluded = clause.map_or(other, |clause| self.read_as(clause).0);
-        [stream.from, other, excluded].contains(&item.of)
+        let mut reads = self.reads(stream).into_iter();
+        matches!(stream.op, Op::Absence(..)) && reads.any(|i| self.read_as(i).0 == item.of)
     }
 
     /// The clock that ends the waits of the absence `i`; at the end of the
@@ -372,7 +397,7 @@ impl<'a> Model<'a> {
             let latest = sources.iter().filter_map(|&raw| self.clocks[raw]).max();
             return latest.max(self.read[i]);
         }
-        self.slowest(&self.reads(stream)[1..])
+        self.deadlines(&self.reads(stream))
             .map(|floor| floor - stream.tolerance * SECOND)
     }
 

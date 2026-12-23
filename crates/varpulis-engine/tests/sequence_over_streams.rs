@@ -1,13 +1,8 @@
-//! A sequence step that names a derived stream reads what that stream
-//! outputs.
-//!
-//! Such a step was compiled onto the stream's source type, with the stream's
-//! first `.where()` as its predicate. For a stream that only filters, that is
-//! the same thing, and cheaper. For any other stream it was not: over an
-//! aggregate the step matched the raw events instead of the results
-//! (`Burst as b -> ...` never fired when the aggregate had a `.where()`, and
-//! `b.n` was null when it had none), and a stream with two `.where()` lost
-//! the second.
+//! A sequence step that names a stream reads what that stream gives: the
+//! events of its source that it lets through, when it only filters, and its
+//! results when it does anything else (a window, an aggregate, an `.emit()`).
+//! A stream that filters and aggregates gives the aggregate's results, and no
+//! event of its source.
 
 use varpulis_engine::Program;
 

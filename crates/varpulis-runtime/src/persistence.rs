@@ -1082,6 +1082,10 @@ pub(crate) struct WaitingItem {
     /// The place of its input event in [`WaitingCheckpoint::budgets`].
     pub(crate) budget: usize,
     pub(crate) turn: WaitingTurn,
+    /// The streams that only filter which it came too late for, by name: no
+    /// step takes it through one of them.
+    #[serde(default)]
+    pub(crate) refused_by: Vec<String>,
 }
 
 /// The place of an item among those of its instant.
@@ -1375,6 +1379,7 @@ fn run_within(run: &RunCheckpoint) -> Result<(), StoreError> {
         event_time_started_at_ns: _,
         event_time_deadline_ns: _,
         closures: _,
+        and_waits_for: _,
     } = run;
     let stacked = stack
         .iter()
@@ -1591,6 +1596,12 @@ pub struct RunCheckpoint {
     /// events are from their aliases in `stack`.
     #[serde(default)]
     pub closures: Vec<ClosureCheckpoint>,
+    /// The operands that each event of `and_waiting` waits for, in its order:
+    /// each by its branch and its place there, an `or` having one for each of
+    /// its alternatives. Absent from older checkpoints, whose restore reads
+    /// again what the operands say of the event alone.
+    #[serde(default)]
+    pub and_waits_for: Vec<Vec<(usize, usize)>>,
 }
 
 /// What a closure of a run took, in a [`RunCheckpoint`].

@@ -163,8 +163,8 @@ fn part(rng: &mut Rng, bound: &[&str], deep: bool) -> Predicate {
     }
 }
 
-/// `parts` joined by `and`, in a random order, nested either way; under the
-/// `.where()` of a stream the step names, one time in eight.
+/// `parts` joined by `and`, in a random order, nested either way; after the
+/// answer of a stream the step names, one time in eight.
 fn joined(rng: &mut Rng, mut parts: Vec<Predicate>) -> Predicate {
     let mut whole = parts.swap_remove(rng.below(parts.len()));
     while !parts.is_empty() {
@@ -176,8 +176,7 @@ fn joined(rng: &mut Rng, mut parts: Vec<Predicate>) -> Predicate {
         };
     }
     if rng.chance(12) {
-        let stream = alone(rng, "ok");
-        whole = both(Predicate::inherited(stream), whole);
+        whole = both(Predicate::LetThrough(rng.below(2)), whole);
     }
     whole
 }
@@ -593,6 +592,12 @@ impl ExprEvaluator for Recorder {
         Self::read(expr, event, captured)
     }
 
+    /// Stream 0 lets the events through whose `ok` is 1, stream 1 all.
+    fn lets_through(&self, stream: usize, event: &Event) -> bool {
+        self.note("stream", &ident("ok"), event, &FxHashMap::default());
+        stream == 1 || Self::read(&ident("ok"), event, &FxHashMap::default()) == Some(Value::Int(1))
+    }
+
     fn indexable_comparisons(&self) -> bool {
         self.indexable
     }
@@ -839,7 +844,7 @@ fn a_run<'r>(run: &'r Run, families: &mut BTreeMap<u64, usize>) -> Held<'r> {
         and: and_state.as_ref().map(|and| {
             let taken = and.branch_events.iter();
             let branches = taken.map(|e| e.as_deref().map(id)).collect();
-            let waiting = and.waiting.iter().map(|e| id(e)).collect();
+            let waiting = and.waiting.iter().map(|w| id(&w.event)).collect();
             (&and.completed[..], branches, waiting, and.waiting_dropped)
         }),
         and_from: and_state

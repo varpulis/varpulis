@@ -95,6 +95,8 @@ pub struct Engine {
     pub(super) variables: FxHashMap<String, Value>,
     /// Tracks which variables are declared as mutable (var vs let)
     pub(super) mutable_vars: FxHashSet<String>,
+    /// The streams that only filter, which a step reads its source through.
+    through: Arc<evaluator::through::Through>,
     /// The types the program names that hold a `float`: what comes in, and
     /// what the program makes, is held to them.
     pub(super) floats: Arc<Floats>,
@@ -271,6 +273,7 @@ impl Engine {
             configs: FxHashMap::default(),
             variables: FxHashMap::default(),
             mutable_vars: FxHashSet::default(),
+            through: Arc::default(),
             floats: Arc::default(),
             written: Arc::default(),
             eval_budget: EvalBudget::DEFAULT,
@@ -426,10 +429,27 @@ impl Engine {
 
     /// Add a programmatic filter to a stream using a closure, in front of
     /// its operations: the stream runs as with a `.where()` written first.
+    ///
+    /// Refused on a stream that a step of a pattern reads its events through
+    /// (one that only filters): the pattern has its conditions from the load.
+    /// Write the filter in the program there.
     pub fn add_filter<F>(&mut self, stream_name: &str, filter: F) -> Result<(), error::EngineError>
     where
         F: Fn(&Event) -> bool + Send + Sync + 'static,
     {
+        let goes_through = |way: &types::Way| {
+            let mut streams = self.through.way(way.through);
+            streams.any(|stream| *stream.name == *stream_name)
+        };
+        let mut streams = self.streams.values();
+        if let Some(reader) = streams.find(|stream| stream.ways.iter().any(goes_through)) {
+            return Err(error::EngineError::Compilation(format!(
+                "a step of stream '{}' reads its events through '{stream_name}', with the \
+                 conditions the program gives it: write this one there, as a `.where()` of \
+                 '{stream_name}'",
+                reader.name
+            )));
+        }
         if let Some(stream) = self.streams.get_mut(stream_name) {
             let wrapped = move |e: &SharedEvent| filter(e.as_ref());
             stream
@@ -727,6 +747,7 @@ impl Engine {
         let carried_names = varpulis_core::validate::join::carried_names(program);
         let around = compilation::Around {
             program,
+            filters: varpulis_core::validate::filters::Filters::of(program, &self.floats),
             carried_names: &carried_names,
             topics: declared,
             read_whole: sequence_analysis::read_whole(program),
@@ -903,8 +924,9 @@ impl Engine {
             }
         }
 
-        // A pattern compiled before a function was declared calls it too.
-        self.install_step_evaluators();
+        // A pattern compiled before a function was declared calls it too, and
+        // asks a stream declared below it.
+        self.install_step_evaluators(&around.filters);
 
         // Phase 2: Detect multi-query Hamlet sharing opportunities
         self.setup_hamlet_sharing();
@@ -1135,14 +1157,19 @@ impl Engine {
     }
 
     /// Give every pattern the evaluator of the program's step conditions,
-    /// with the functions the program declares now.
-    fn install_step_evaluators(&mut self) {
+    /// with the functions the program declares now, and its streams that only
+    /// filter.
+    fn install_step_evaluators(&mut self, filters: &varpulis_core::validate::filters::Filters<'_>) {
         let functions = std::sync::Arc::new(self.functions.clone());
+        let through =
+            evaluator::through::Through::new(filters, &self.streams, Arc::clone(&functions));
+        self.through = Arc::new(through);
         for stream in self.streams.values_mut() {
             if let Some(sase) = &mut stream.sase_engine {
                 sase.set_evaluator(std::sync::Arc::new(evaluator::ProgramExprEvaluator::new(
                     std::sync::Arc::clone(&functions),
                     std::sync::Arc::clone(&stream.step_aliases),
+                    Arc::clone(&self.through),
                 )));
             }
         }
@@ -1451,7 +1478,7 @@ impl Engine {
 
         let watermark_state = self.watermark_tracker.as_ref().map(|t| t.checkpoint());
         let waiting = self.turns.as_ref();
-        let waiting = waiting.and_then(|turns| turns.checkpoint(&self.streams));
+        let waiting = waiting.and_then(|turns| turns.checkpoint(&self.streams, &self.through));
 
         EngineCheckpoint {
             // An engine that knows nothing of what waits refuses to go on
@@ -1496,6 +1523,20 @@ impl Engine {
         }
     }
 
+    /// Give each event that a pattern's run of `cp` holds as one of a stream
+    /// that only filters the type it has at the source of that stream, where a
+    /// step that names the stream takes it.
+    fn read_at_the_source(&self, cp: &mut crate::persistence::EngineCheckpoint) {
+        self.through.none_at_hand();
+        let patterns = cp.sase_states.values_mut();
+        for event in patterns.flat_map(crate::sase_persistence::held_events_mut) {
+            let stream = self.streams.get(&event.event_type);
+            if let Some(source) = stream.and_then(|s| self.through.source(s.declared)) {
+                event.event_type = source.to_string();
+            }
+        }
+    }
+
     /// Restore engine state from a checkpoint.
     ///
     /// What the checkpoint stands for replaces what the engine holds,
@@ -1532,6 +1573,8 @@ impl Engine {
         migrated.validate_and_migrate()?;
         cp.check_partition_texts()?;
         cp.check_contents()?;
+        self.read_at_the_source(&mut migrated);
+        let cp = &migrated;
 
         self.events_processed = cp.events_processed;
         self.output_events_emitted = cp.output_events_emitted;
