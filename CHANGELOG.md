@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed (breaking): a step takes the events of a filter at their source
 
 A step that names a stream which only filters takes the events of that stream's
-source, through the stream's conditions, as if they were written in the step
-([Steps That Name
+source which the stream lets through, as if its conditions were written in the
+step ([Steps That Name
 Streams](docs/guides/sase-patterns.md#steps-that-name-streams)). It is so inline,
 in a named pattern and in a `sequence()`, for a `NOT` and for a `.not()`, and
 whether the stream is declared above or below. The stream may have any number of
@@ -28,10 +28,18 @@ With `stream Big = Payment.where(amount > 1000)`:
   between the order and a payment of 5000. For the first payment above 1000
   after the order, take `.strict()` out. A trend over `Big` (`.increasing()`,
   `.decreasing()`) ends at such a payment too.
+- Under `.strict()` and with no `.within()`, `Big as a -> all Payment as b` is
+  refused (E045), as with the condition in the step: the closure takes each
+  payment, so nothing ends it. Write a `.within(...)`, or `within ...` in the
+  `pattern`.
 - `p.event_type` is `Payment`, the type of the event that the step took, and so
   is `p_event_type` of the match. A rule that compares it with the name of the
   stream writes the type, `p.event_type == "Payment"`, or what the stream says of
-  the event, `p.amount > 1000`.
+  the event, `p.amount > 1000`. `varpulis check` warns about a comparison with a
+  type that the event never has (W065), and about a field and a key that the type
+  of the source does not declare (W034, W035).
+- An event fed under the name `Big` is read by the streams that read `Big`, and
+  by no step.
 
 To give a step events that have the stream's name for type, give the stream
 results of its own: `stream Big = Payment.where(amount > 1000).select(id,
@@ -43,8 +51,30 @@ steps that name it, and a stream with such steps may have an
 `.log()`, `.alert()` or `.to()`, and an `event Big` that declares a `float` which
 `event Payment` does not, `Big` gives results of its own, which hold it, and the
 step takes those. `Engine::add_filter` is refused on a stream that a step reads
-its events through. A step that reads a condition of the stream past what the
-input event has left counts it in `calls_cut`.
+its events through. The steps that name a stream read its conditions once for an
+event, beside the stream: past what the input event has left, that counts in
+`calls_cut` too.
+
+An evaluator of `varpulis-sase` answers for the stream:
+`ExprEvaluator::lets_through`, with `Predicate::LetThrough`, takes the place of
+`ExprEvaluator::eval_inherited` and `Predicate::inherited`. `AndState::waiting`
+holds a `WaitingEvent` for each event, with the operands that may take it. In
+`varpulis-runtime`, `DerivedStreamInfo` has `let_through` in the place of
+`filter`, and `RunCheckpoint` a field `and_waits_for`.
+
+### Changed (breaking): an operand of an `and` reads the event alone as it comes
+
+An operand whose `where` reads a sibling's alias waits for that sibling. What the
+`where` says of the event alone is read as the event comes, and an event that it
+refuses does not wait. With `(A as a and B where size > 1 and id == a.id as b) ->
+C as c`, a `B` of size 1:
+
+- opens no run, and takes none of the 20 places of the events that a run keeps
+  waiting;
+- under `.strict()`, breaks contiguity when it comes inside a match, whether the
+  `A` has come or not.
+
+A `B` without a `size` counts once in `filters_without_value`, as it comes.
 
 ### Changed (breaking): a closure ends at the step after it, and counts its own events
 

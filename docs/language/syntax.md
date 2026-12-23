@@ -507,9 +507,9 @@ earlier event. It gives every run waiting at the step the same verdict,
 so the step reads it once. A part that calls a function the program
 defines (`fn`) is read by each run, as one whose lambda names an earlier
 event (`tags.filter(t => t == a.tag)`). An operand of an `and` that waits
-for a sibling holds the event unread: once the sibling has matched, each
-run reads the whole condition of the event it holds, the parts that read
-the event alone with the rest.
+for a sibling reads these parts as the event comes, and an event that they
+refuse does not wait: once the sibling has matched, each run reads the
+rest of the condition on the event it holds.
 
 Each group keeps the order written. In
 `-> B where region == "eu" and price > a.limit`, the step reads
@@ -583,13 +583,14 @@ fields and its `event_type`. Its body decides as a
 A condition decides the same way in a `.where()` and on a step, user
 functions included. A step that names a stream which only filters
 (`stream Failed = Auth.where(status in ["failed", "locked"])`, then
-`Failed as f -> ...`) applies that stream's conditions to the events of its
-source ([Steps That Name
-Streams](../guides/sase-patterns.md#steps-that-name-streams)), and leaves their
-count to the stream, which judges the same events. Each of the two evaluates
-the condition, and an evaluation that goes past what its input event has left
+`Failed as f -> ...`) takes the events of its source that the stream lets
+through ([Steps That Name
+Streams](../guides/sase-patterns.md#steps-that-name-streams)), and leaves to it
+the count of those it cannot judge. The steps that name the stream, however
+many they are, read its conditions once for an event, beside the stream: one
+that goes past what the input event has left
 ([What an evaluation may spend](#what-an-evaluation-may-spend)) counts in
-`calls_cut` at the step too. The `.watermark()` of such a stream holds that
+`calls_cut` for them too. The `.watermark()` of such a stream holds that
 type back in the clock of the stream that has the step, the deadlines of its
 pattern included. Those of a filter and of the filter it reads add up; where
 several steps read one type so, the longest of them holds it.
@@ -782,7 +783,8 @@ only filters takes the events of that stream's source: with
 `stream Hot = Reading.where(celsius > 80.0)`, `h.event_type` is `Reading` in
 `Hot as h -> Reset`, and in a pattern that has this step. To tell such events
 from others, name what the condition says, `h.celsius > 80.0`, and not the
-stream. A `.select()`, an `.emit()` or a window in `Hot` gives events of its
+stream: `h.event_type == "Hot"` never holds, and gives a warning (W065). A
+`.select()`, an `.emit()` or a window in `Hot` gives events of its
 own: the step takes those, and `h.event_type` is `Hot` ([Steps That Name
 Streams](../guides/sase-patterns.md#steps-that-name-streams)).
 

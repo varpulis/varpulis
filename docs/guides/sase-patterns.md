@@ -138,17 +138,24 @@ stream Guessed = Login where ok == false as f1
 - It is so for each step, the first included, inline, in a named pattern or in a
   `sequence()`, for a `NOT` and for a `.not()`, and whether the stream is
   declared above or below.
-- A stream only filters when it has `.where()`s, any number of them or none, and
-  operators that pass each event on as it came: `.print()`, `.log()`,
-  `.alert()` and `.to()`, which do their work once for each event. A filter of
-  such a stream only filters too, and the step goes up to the first source that
-  does more, or to the event type. Its settings hold for the step as well: a
-  `.watermark()` holds the type back, and an event too late for its
+- A stream only filters when it reads an event type or another stream, and has
+  `.where()`s, any number of them or none, and operators that pass each event
+  on as it came: `.print()`, `.log()`, `.alert()` and `.to()`, which do their
+  work once for each event. A `.partition_by()` changes nothing there. A filter
+  of such a stream only filters too, and the step goes up to the first source
+  that does more, or to the event type. Its settings hold for the step as well:
+  a `.watermark()` holds the type back, and an event too late for its
   `.allowed_lateness()` is none of the step's.
+- The stream says once of each event, as it comes, whether it lets it through,
+  and every step that names it, in any rule, goes by that. Its conditions read
+  the event by the names that they read in the stream: over `Failed`, the
+  condition of `Failed.where(Failed.hour > 20)` reads the hour of the login, and
+  `Login.hour` has no value there.
 - One event is then one event of the pattern: it takes one step of a match, and
   does not start a run and cancel it.
 - The event a step took is the one of the source: `f1.event_type` is `Login`,
-  not `Failed`.
+  not `Failed`. An event that a host feeds under the name of the stream, of
+  type `Failed`, is read by the streams that read `Failed`, and by no step.
 - Under `.strict()`, an event of the type that the stream refuses breaks
   contiguity, as one that the step's own `where` refuses does.
 
@@ -502,8 +509,9 @@ waiting hides the event: what they leave out counts once in
 `values_left_out`, and an event they cannot judge counts once in
 `filters_without_value`, though no run reads the rest of the condition.
 An absence reads them whenever a run watches it, and a `.not()` whenever
-the sequence holds a run. In a partitioned sequence, these are the runs
-of the event's partition. A run in a closure waits at the closure and at
+the sequence holds a run. An operand of an `and` reads them as the event
+comes, also when the rest of its condition waits for a sibling. In a
+partitioned sequence, these are the runs of the event's partition. A run in a closure waits at the closure and at
 the step after it, and a run before an `or` waits at each alternative it
 is still open to (see [Either](#either-or)): each of these steps reads
 its parts that read the event alone, and they count, even when another
@@ -722,9 +730,11 @@ six orders.
   `(A and B) -> C`, not `(A -> C) and B`.
 - **A `where` may read a sibling's alias**, as `b`'s does above. Such an
   operand is judged once the sibling has matched: a `DocumentB` that comes
-  first waits, and is judged when a `DocumentA` arrives. The engine keeps at
-  most 20 such waiting events per run, the Kleene cap. Two operands that read
-  each other cannot be judged in any order (E037).
+  first waits, and is judged when a `DocumentA` arrives. What its `where` says
+  of the event alone is read as the event comes, as the filter of a stream is:
+  with `where pages > 1 and case_id == a.case_id`, a `DocumentB` of one page
+  does not wait. The engine keeps at most 20 waiting events per run, the Kleene
+  cap. Two operands that read each other cannot be judged in any order (E037).
 - **Each operand takes a different event.** `A as x and A as y` needs two As.
   An event takes the first operand, in source order, that it satisfies.
 - **The window** counts from the earliest of the events, whichever came first.

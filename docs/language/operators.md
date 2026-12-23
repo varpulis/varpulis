@@ -553,7 +553,8 @@ pattern Paid =
 
 - The operands of an `and` are single events, each with its `where` and
   alias, or `or`s of single events (`(A or B) and C`). A `where` that reads a
-  sibling's alias (`b`'s above) is judged once that sibling has matched.
+  sibling's alias (`b`'s above) is judged once that sibling has matched, and
+  what it says of the event alone as the event comes.
   `NOT`, `all` and sequences do not go inside an `and`, and `NOT` and `all`
   not inside an `or` either (E035).
 - The alternatives of an `or` can be sequences or `and`s, and a run follows
