@@ -69,7 +69,7 @@ declaration     ::= context_decl
                   | pattern_decl
                   | config_block
                   | import_stmt
-                  | assignment
+                  | assign_stmt
 ```
 
 A [declaration loop](syntax.md#declaration-loops) stands for the declarations
@@ -105,8 +105,6 @@ field_decl      ::= IDENTIFIER ':' type NEWLINE
 
 param_list      ::= param (',' param)*
 param           ::= IDENTIFIER ':' type
-
-assignment      ::= IDENTIFIER ':=' expr
 
 import_stmt     ::= 'import' STRING ('as' IDENTIFIER)?     (* refused at load (E100) *)
                   | 'import' 'fn' IDENTIFIER '(' param_list? ')' ('->' type)? 'from' STRING
@@ -342,15 +340,19 @@ block, which its indentation tells: see [Blocks](syntax.md#blocks).
 block           ::= NEWLINE INDENT statement+ DEDENT
 
 statement       ::= var_decl
-                  | assignment
+                  | assign_stmt
+                  | emit_stmt
                   | if_stmt
                   | for_stmt
                   | while_stmt
                   | return_stmt
                   | break_stmt
                   | continue_stmt
-                  | emit_stmt
                   | expr_stmt
+
+assign_stmt     ::= IDENTIFIER ':=' expr
+
+emit_stmt       ::= 'emit' IDENTIFIER '(' (named_arg (',' named_arg)*)? ')'
 
 if_stmt         ::= 'if' expr ':' block ('elif' expr ':' block)* ('else' ':' block)?
 
@@ -364,8 +366,6 @@ break_stmt      ::= 'break'
 
 continue_stmt   ::= 'continue'
 
-emit_stmt       ::= 'emit' IDENTIFIER '(' named_args? ')'
-
 expr_stmt       ::= expr
 ```
 
@@ -377,12 +377,13 @@ config_block    ::= 'config' ':' NEWLINE INDENT config_item+ DEDENT
 
 config_item     ::= IDENTIFIER ':' config_value ','?
 
-config_value    ::= INTEGER | FLOAT | STRING | DURATION | 'true' | 'false'
-                  | IDENTIFIER
+config_value    ::= INTEGER | FLOAT | DURATION | STRING | 'true' | 'false' | IDENTIFIER
                   | config_text ('+' config_text)+
-                  | '[' (config_value (',' config_value)*)? ']'
+                  | '[' config_list? ']'
 
 config_text     ::= STRING | IDENTIFIER
+
+config_list     ::= config_value (',' config_value)*
 ```
 
 ### Enrichment Parameters

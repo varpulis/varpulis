@@ -180,7 +180,7 @@ An embedding host sets it per engine: `Engine::set_event_budget` in
 
 An evaluation that goes past its steps or its bytes is cut, as one whose
 calls nest too deep is: it has no value, nothing in it turns it into one
-(`coalesce`, `is_null`), the `.where()` and the `.select()` drop
+(`coalesce`, `is_null`, `??`), the `.where()` and the `.select()` drop
 their event, the `.emit()` emits nothing, a `.process()` call emits none
 of what it had emitted, an alert whose message is cut is not sent, a text
 `.log()` writes is written as `null`, as are the value a `.print()` was

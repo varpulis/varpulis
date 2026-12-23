@@ -89,16 +89,17 @@ let nested: {str: {str: int}} = {
 
 ### Tuples
 
-A tuple is a list whose elements each have a type of their own. It is written
-and read as a list:
-
 ```vpl
-let point: (float, float) = [3.14, 2.71]
-let record: (str, int, bool) = ["alice", 30, true]
+event Sighting:
+    position: (float, float)
 
-stream Ages = Login
-    .emit(name: record[0], age: record[1])   # "alice" and 30
+stream North = Sighting
+    .where(position[0] > 45.0)
+    .emit(latitude: position[0], longitude: position[1])
 ```
+
+A tuple is a list, with one type for each place: an event gives `[48.9, 2.4]`
+for a `(float, float)`, and an expression writes it so.
 
 ## Optional Types
 
@@ -140,17 +141,13 @@ event SensorReading:
 ### Event Inheritance
 
 ```vpl
-type LineItem:
-    product_id: str
-    quantity: int
-
 event BaseEvent:
     id: str
     timestamp: timestamp
 
 event OrderEvent extends BaseEvent:
     customer_id: str
-    items: [LineItem]
+    items: [{str: any}]
     total: float
 ```
 

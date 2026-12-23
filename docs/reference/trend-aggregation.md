@@ -290,7 +290,7 @@ stream PriceTrendStats = StockTick as first
 
 ## Implementation Notes
 
-- **Module:** `crates/varpulis-runtime/src/hamlet/` contains the Hamlet aggregator, graph, graphlet, snapshot, template, and optimizer modules.
+- **Module:** `crates/varpulis-hamlet/src/` contains the Hamlet aggregator, graph, graphlet, snapshot, template, and optimizer modules.
 - **Baseline:** `crates/varpulis-runtime/src/greta.rs` provides the GRETA foundation that Hamlet extends.
 - **Propagation formula:** For a Kleene graphlet with `n` events and snapshot value `s`: `count = s * (2^n - 1)`.
 - **Graphlet management:** Events of the same type are grouped into graphlets. Kleene edges within a graphlet are implicit (all-to-all adjacency), avoiding explicit edge construction.

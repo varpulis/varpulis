@@ -970,7 +970,7 @@ struct AbsenceRun {
     key: Option<Val>,
 }
 
-/// operators.md, "Absence: `-> NOT B`". Trailing: "A negated step matches
+/// operators.md, "Absence: `NOT B`". Trailing: "A negated step matches
 /// when its event does **not** arrive before the pattern's `within`
 /// deadline." "It waits for the clock of the type that can cancel it ...
 /// the alert comes with the first event that takes that type's event time
