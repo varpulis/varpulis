@@ -40,6 +40,7 @@ use crate::ast::{
     BinOp, EmissionMode, Expr, FollowedByClause, Program, SasePatternExpr, SasePatternItem, Stmt,
     StreamOp, StreamSource, UnaryOp, WindowArgs,
 };
+use crate::event::every_event_has;
 use crate::span::Span;
 
 /// A stream that closes on the clock reads a session window or a count
@@ -702,10 +703,10 @@ fn structural_reads(expr: &Expr, alias: &str, is_alias: &dyn Fn(&str) -> bool) -
             let Expr::Ident(field) = left.as_ref() else {
                 return expr.reads_alias(alias);
             };
-            // `timestamp` stays an expression: the evaluator alone supplies
-            // the event's time.
-            if field == "timestamp"
-                || matches!(right.as_ref(), Expr::Member { member, .. } if member == "timestamp")
+            // The event's time and its type stay an expression: the
+            // evaluator alone reads them.
+            if every_event_has(field)
+                || matches!(right.as_ref(), Expr::Member { member, .. } if every_event_has(member))
             {
                 return expr.reads_alias(alias);
             }

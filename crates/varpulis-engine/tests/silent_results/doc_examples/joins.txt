@@ -203,8 +203,8 @@ stream Waits = Matches
     .window(10m)
     .aggregate(n: count(), longest: max(Payment.timestamp - Order.timestamp))
     .emit(n: n, longest: longest)
-says: The Times of a Match: "so do the streams below a join that has neither
-  `.select()` nor `.emit()`, an `.aggregate()` of theirs included:
+says: The Times of a Match: "so do the streams below a join that gives its
+  matches as they are, an `.aggregate()` of theirs included:
   `max(Payment.timestamp - Order.timestamp)`".
 events:
 @0s Order { order_id: "o1" }
@@ -213,6 +213,28 @@ events:
 @6m Payment { order_id: "o2" }
 end
 => Waits { n: 2, longest: 300000.0 }
+losses: none
+
+statement: a match past an `.emit()` that names no field
+program:
+stream Matches = join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(1h)
+    .emit()
+stream Waits = Matches
+    .emit(id: Order.order_id, paid: Payment.amount, ms: Payment.timestamp - Order.timestamp, of: Payment.event_type)
+says: A Match as It Is: "A join with no `.select()`, and no `.emit()` that
+  names fields, gives its matches as they are"; "Such a match carries each
+  field of an event under its source's name [...] and under its bare name,
+  `amount`, from the first source that carries it"; Writing a Join:
+  "`Order.timestamp` is the time of the order's event, in epoch
+  milliseconds [...], and `Order.event_type` its type."
+events:
+@1s Order { order_id: "o1", site: "north" }
+@3s Payment { order_id: "o1", amount: 10.0 }
+=> Matches { "Order.order_id": "o1", "Order.site": "north", "Payment.order_id": "o1", "Payment.amount": 10.0, order_id: "o1", site: "north", amount: 10.0 }
+=> Waits { id: "o1", paid: 10.0, ms: 2000, of: "Payment" }
+end
 losses: none
 
 statement: after a `.select()`, a stream below reads what it gives

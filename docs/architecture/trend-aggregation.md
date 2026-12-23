@@ -82,7 +82,7 @@ execute_pipeline() / execute_pipeline_sync()
   |     3. Adds event to HamletGraph (current graphlet)
   |     4. Updates query states via template transitions
   |     5. Returns Vec<AggregationResult> (incremental or empty)
-  |-- Wraps each AggregationResult into a TrendAggregateResult event
+  |-- Wraps each AggregationResult into an event of the stream
   |-- Pipeline continues with downstream ops (select, emit, to, ...)
 ```
 
