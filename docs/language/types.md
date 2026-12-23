@@ -203,9 +203,9 @@ A stream that only filters gives the events it reads as they come, and so does a
 chain of such streams. A `float` that the `event` of its name declares is
 refused there (E024), unless those events hold it already: their own `event`
 declares it, with the same type. One that has a second `.where()` or a
-`.print()` holds the `float` in what it gives other streams, and is refused only
-where a step names it: the step takes the events of [its
-source](../guides/sase-patterns.md#steps-that-name-streams).
+`.print()` makes results that hold the `float`: the streams that read it have
+those, and so has [a step that names
+it](../guides/sase-patterns.md#steps-that-name-streams).
 
 The type may hold the `float` further in: `float?`, `[float]`, `{str: float}`,
 `(str, float)`, an [alias](#type-aliases), a [struct](#struct-types), or a field

@@ -267,7 +267,8 @@ pub(super) fn one_name(v: &mut Validator, message: String, hint: String, span: S
 // ---------------------------------------------------------------------------
 
 pub fn pass2_semantic(v: &mut Validator, program: &Program) {
-    let filters = super::filters::Filters::of(program);
+    let declared = std::rc::Rc::clone(&v.declared);
+    let filters = super::filters::Filters::of(program, &declared.floats);
     super::declared::check_extends(v, program);
     for stmt in &program.statements {
         let span = stmt.span;

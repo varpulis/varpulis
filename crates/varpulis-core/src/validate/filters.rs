@@ -8,12 +8,17 @@
 //! the pattern, whichever of its steps name the type and whichever a stream
 //! that filters it, and no two steps of a match take the same one.
 //!
+//! A stream that makes the results it gives, with a `float` of its own
+//! `event` that its source does not hold, does more: a step that names it
+//! reads those results.
+//!
 //! The engine compiles its steps from it and the validator reads them here,
 //! so the two follow one rule. A program is read once ([`Filters::of`]).
 
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{Expr, Program, Stmt, StreamOp, StreamSource};
+use crate::floats::Floats;
 
 /// A stream that only filters.
 #[derive(Debug, Clone)]
@@ -93,6 +98,13 @@ impl<'p> Filter<'p> {
         let mut settings = self.settings.iter();
         settings.any(|op| matches!(op, StreamOp::AllowedLateness(_)))
     }
+
+    /// Whether it makes the results it gives other streams, with the `float`s
+    /// that its `event` declares. One with a condition at most passes on the
+    /// events of its source.
+    fn makes_results(&self) -> bool {
+        self.conditions.len() > 1 || !self.passes_on.is_empty()
+    }
 }
 
 /// The streams of a program that only filter.
@@ -105,8 +117,8 @@ pub struct Filters<'p> {
 }
 
 impl<'p> Filters<'p> {
-    /// Those of `program`.
-    pub fn of(program: &'p Program) -> Self {
+    /// Those of `program`, whose events hold `floats`.
+    pub fn of(program: &'p Program, floats: &Floats) -> Self {
         let statements = || program.statements.iter().map(|stmt| &stmt.node);
         let patterns: HashSet<&str> = statements()
             .filter_map(|stmt| match stmt {
@@ -126,12 +138,14 @@ impl<'p> Filters<'p> {
                 }
             }
         }
-        // Each stream on the way up reads the end of the way too.
+        // Each stream on the way up reads the end of the way too, or that of
+        // the first above it that does more.
         let mut ends: HashMap<&str, &str> = HashMap::with_capacity(filters.len());
+        let mut do_more: HashSet<&str> = HashSet::new();
         for &start in filters.keys() {
             let (mut at, mut met) = (start, HashSet::new());
             let mut way: Vec<&str> = Vec::new();
-            let end = loop {
+            let mut end = loop {
                 match (ends.get(at), filters.get(at)) {
                     (Some(&end), _) => break end,
                     (None, None) => break at,
@@ -149,8 +163,15 @@ impl<'p> Filters<'p> {
                     }
                 }
             };
-            ends.extend(way.into_iter().map(|stream| (stream, end)));
+            for stream in way.into_iter().rev() {
+                if filters[stream].makes_results() && !floats.are_held(stream, end) {
+                    do_more.insert(stream);
+                    end = stream;
+                }
+                ends.insert(stream, end);
+            }
         }
+        filters.retain(|stream, _| !do_more.contains(stream));
         Self { filters, ends }
     }
 
@@ -188,8 +209,9 @@ impl<'p> Filters<'p> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{BinOp, NamedArg};
+    use crate::ast::{BinOp, Field, NamedArg};
     use crate::span::Spanned;
+    use crate::types::Type;
 
     fn ident(name: &str) -> StreamSource {
         StreamSource::Ident(name.to_string())
@@ -246,7 +268,7 @@ mod tests {
             ("Mid", ident("Low"), vec![hold]),
             ("Low", ident("B"), vec![above(1), above(2)]),
         ]);
-        let filters = Filters::of(&program);
+        let filters = Filters::of(&program, &Floats::default());
         let conditions = ["v > 1", "v > 2", "v > 7", "v > 8"].map(String::from);
         assert_eq!(shown(&filters, "Top"), ("B".into(), conditions.to_vec()));
         assert_eq!(filters.source("Mid"), "B");
@@ -267,12 +289,52 @@ mod tests {
             ),
             ("High", ident("Totals"), vec![above(3)]),
         ]);
-        let filters = Filters::of(&program);
+        let filters = Filters::of(&program, &Floats::default());
         assert!(filters.get("Totals").is_none());
         assert_eq!(
             shown(&filters, "High"),
             ("Totals".into(), vec!["v > 3".into()])
         );
+    }
+
+    /// A stream that makes its results with a `float` that its source does not
+    /// hold does more than filter, whichever stream of the chain it is. One
+    /// that passes the events of its source on filters, whatever its `event`
+    /// declares: a check refuses it (E024).
+    #[test]
+    fn a_stream_that_gives_a_float_of_its_own_ends_the_chain() {
+        let twice = || vec![above(1), above(2)];
+        let mut program = program(vec![
+            ("Top", ident("Mid"), vec![above(9)]),
+            ("Mid", ident("Low"), twice()),
+            ("Low", ident("B"), twice()),
+            ("Plain", ident("B"), vec![above(1)]),
+        ]);
+        let source = |program: &Program| {
+            let mut floats = Floats::default();
+            floats.add(program);
+            let filters = Filters::of(program, &floats);
+            ["Top", "Mid", "Low", "Plain"].map(|name| filters.source(name).to_string())
+        };
+        let declare = |program: &mut Program, name: &str, ty: Type| {
+            program.statements.push(Spanned::dummy(Stmt::EventDecl {
+                name: name.to_string(),
+                extends: None,
+                fields: vec![Field {
+                    name: "v".to_string(),
+                    ty,
+                    optional: false,
+                }],
+            }));
+        };
+        assert_eq!(source(&program), ["B"; 4]);
+        declare(&mut program, "Mid", Type::Int);
+        declare(&mut program, "Plain", Type::Float);
+        assert_eq!(source(&program), ["B"; 4]);
+        declare(&mut program, "Low", Type::Float);
+        assert_eq!(source(&program), ["Low", "Low", "Low", "B"]);
+        declare(&mut program, "B", Type::Float);
+        assert_eq!(source(&program), ["B"; 4]);
     }
 
     /// Streams in a circle, which the load refuses, are read once each.
@@ -283,7 +345,7 @@ mod tests {
             ("Q", ident("P"), vec![]),
             ("R", ident("P"), vec![above(1)]),
         ]);
-        let filters = Filters::of(&program);
+        let filters = Filters::of(&program, &Floats::default());
         assert!(filters.way("R").len() <= 3);
         assert!(["P", "Q"].contains(&filters.source("R")));
     }

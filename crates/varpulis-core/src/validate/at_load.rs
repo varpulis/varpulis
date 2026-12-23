@@ -8,12 +8,11 @@
 //! with what the engine accepts; `Program::compile` runs this validator, so
 //! the engine refuses the same program with the same message.
 
-use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use super::args::{self, NotADuration};
 use super::builtins::{AGGREGATE_REQUIRES_FIELD, AGGREGATE_REQUIRES_TWO_ARGS};
-use super::filters::{Filter, Filters};
+use super::filters::Filters;
 use super::session_reads::{Closure, Compiled};
 use super::{constants, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
@@ -1129,8 +1128,8 @@ fn lateness_on_events(
 /// more, or of the type at its end.
 ///
 /// One with a second condition, or an operator that passes the events on,
-/// makes the results it gives other streams itself, with the `float`s its
-/// `event` declares: it is refused where a step reads through it.
+/// makes its results with that `float`: it does more than filter
+/// ([`Filters`]).
 pub(super) fn check_floats_of_filters(
     v: &mut Validator,
     program: &crate::ast::Program,
@@ -1140,21 +1139,11 @@ pub(super) fn check_floats_of_filters(
     if declared.floats.is_empty() {
         return;
     }
-    let read_through: BTreeSet<&str> = super::names::steps_read(program)
-        .into_iter()
-        .flat_map(|step| filters.way(step))
-        .map(|filter| filter.stream)
-        .collect();
     for stmt in &program.statements {
         let Stmt::StreamDecl { name, .. } = &stmt.node else {
             continue;
         };
-        let plain =
-            |filter: &Filter<'_>| filter.passes_on.is_empty() && filter.conditions.len() <= 1;
-        if !filters
-            .get(name)
-            .is_some_and(|filter| plain(filter) || read_through.contains(name.as_str()))
-        {
+        if filters.get(name).is_none() {
             continue;
         }
         let from = filters.source(name);

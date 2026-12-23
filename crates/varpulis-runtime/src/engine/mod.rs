@@ -719,7 +719,7 @@ impl Engine {
         let carried_names = varpulis_core::validate::join::carried_names(program);
         let around = compilation::Around {
             program,
-            filters: varpulis_core::validate::filters::Filters::of(program),
+            filters: varpulis_core::validate::filters::Filters::of(program, &self.floats),
             carried_names: &carried_names,
             topics: declared,
             read_whole: sequence_analysis::read_whole(program),

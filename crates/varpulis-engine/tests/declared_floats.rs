@@ -833,17 +833,6 @@ fn a_stream_that_only_filters_adds_no_float() {
 
     let reads = "event U:\n    n: int\nstream S = U\n    -> Low as a\n    .emit(half: a.n / 2)\n";
     let events = [event("U {\"n\": 0}", 0), event("T {\"n\": 5}", 1)];
-    // One with a second `.where()`, or a `.print()`, holds the `float` in what
-    // it gives another stream. A step takes the events of `T`, without it.
-    for more in [".where(n > 1)", ".print(n)"] {
-        let low = adds("float") + "stream Low = T\n    .where(n < 10)\n    " + more + "\n";
-        let below = low.clone() + "stream S = Low\n    .emit(half: n / 2)\n";
-        let given = run(&below, &events[1..], 0, false);
-        assert_eq!(given, [("S".to_string(), json!({"half": 2.5}))], "{below}");
-        let says = "gives the events of `T` as they come";
-        let hint = "declare it with the same type in `event T`: `n: float`";
-        check_refused(&(low + reads), "5:1", "E024", &[says, hint]);
-    }
     for (declared, stream, half) in [
         (
             "event Low:\n    n: float\nevent T:\n    n: float\n",
@@ -875,11 +864,46 @@ fn a_stream_that_only_filters_adds_no_float() {
             "stream Low = T\n    .where(n < 10)\n    .select(n: n)\n",
             json!(2.5),
         ),
+        (
+            "event Low:\n    n: float\nevent T:\n    n: int\n",
+            "stream Low = T\n    .where(n < 10)\n    .where(n > 1)\n",
+            json!(2.5),
+        ),
     ] {
         let program = [declared, stream, reads].concat();
         let given = run(&program, &events, 0, false);
         let expected = [("S".to_string(), json!({ "half": half }))];
         assert_eq!(given, expected, "{program}");
+    }
+}
+
+/// A stream with a second condition, or an operator that passes the events on,
+/// makes its results with the `float`s of its `event`. Where its source holds
+/// none of them, a step that names it reads those results, in each form and
+/// wherever it is declared; where its source holds them, the events of that
+/// source. The value is the same.
+#[test]
+fn a_step_has_the_floats_of_the_stream_it_names() {
+    let events = [event("U {\"n\": 0}", 0), event("T {\"n\": 5}", 1)];
+    let emit = "    .emit(half: a.n / 2, of: a.event_type)\n";
+    for (held, of) in [("int", "Low"), ("float", "T")] {
+        let declared =
+            format!("event Low:\n    n: float\nevent T:\n    n: {held}\nevent U:\n    n: int\n");
+        for more in [".where(n > 1)", ".print(n)", ".log(message: \"low\")"] {
+            let low = format!("stream Low = T\n    .where(n < 10)\n    {more}\n");
+            for rule in [
+                "stream S = U\n    -> Low as a\n",
+                "stream S = sequence(u: U, a: Low)\n",
+                "pattern P = U -> Low as a\nstream S = P\n",
+            ] {
+                for streams in [[&low, rule, emit], [rule, emit, &low]] {
+                    let program = declared.clone() + &streams.concat();
+                    let given = run(&program, &events, 0, false);
+                    let expected = [("S".to_string(), json!({"half": 2.5, "of": of}))];
+                    assert_eq!(given, expected, "{program}");
+                }
+            }
+        }
     }
 }
 

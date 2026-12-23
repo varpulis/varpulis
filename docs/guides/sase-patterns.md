@@ -138,7 +138,7 @@ stream Guessed = Login where ok == false as f1
 - It is so for each step, the first included, inline, in a named pattern or in a
   `sequence()`, for a `NOT` and for a `.not()`, and whether the stream is
   declared above or below.
-- A stream only filters when it has `.where()`s, as many as it takes, and
+- A stream only filters when it has `.where()`s, any number of them or none, and
   operators that pass each event on as it came: `.print()`, `.log()`,
   `.alert()` and `.to()`, which do their work once for each event. A filter of
   such a stream only filters too, and the step goes up to the first source that
@@ -154,8 +154,10 @@ stream Guessed = Login where ok == false as f1
 
 A stream that does anything else (a window, an aggregate, a `.select()`, an
 `.emit()`) gives results, events of its own that have its name for type, and the
-step takes those. Two streams over one type then give two events for one of its
-events, and that event can take two steps:
+step takes those. So does one with a second `.where()` or a `.print()` whose
+`event` declares a [`float`](../language/types.md#an-integer-in-a-float) that
+its source does not. Two streams over one type then give two events for one of
+its events, and that event can take two steps:
 
 ```vpl
 stream Large = Payment.where(amount > 1000).select(id, account)
