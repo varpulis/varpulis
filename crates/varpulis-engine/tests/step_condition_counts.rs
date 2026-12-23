@@ -320,6 +320,8 @@ fn a_restore_with_runs_past_their_end_gives_what_a_program_that_never_stopped_gi
         for opened in [
             vec![0, 1, 20, 21],
             vec![0, 1, 20, 21, 22, 23, 24, 25, 26, 27],
+            // With those past their end they are eight, without them three.
+            vec![0, 0, 1, 1, 1, 20, 21],
         ] {
             for steps in 1..=30 {
                 let mut program = compile(&vpl);

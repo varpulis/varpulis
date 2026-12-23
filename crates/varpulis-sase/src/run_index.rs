@@ -953,6 +953,17 @@ impl RunIndex {
         (text, runs)
     }
 
+    /// How many of its runs are not past their end at `own`: in each state,
+    /// those with no end, and up to `most` of the others.
+    pub(crate) fn in_time(&self, own: DateTime<Utc>, most: usize) -> usize {
+        let of_state = |filed: &Filed| {
+            let latest_first = filed.ends.iter().rev();
+            let ends = latest_first.take_while(|(end, _)| own <= *end);
+            filed.runs - filed.ends.len() + ends.take(most).count()
+        };
+        self.filed.iter().map(of_state).sum()
+    }
+
     /// The states where a filed run waits for `event`: one that is not past
     /// its end, or one of those `left` there that the event finds ([`Left`]).
     pub(crate) fn filed_states<'a>(
@@ -2074,6 +2085,15 @@ mod tests {
             candidates(&mut index, &ev("B", &[("key", Value::Int(7))])).len(),
             1
         );
+        // One that ends at the clock's time is in time, and one with no end.
+        let clock = base + chrono::Duration::seconds(6);
+        assert_eq!(index.in_time(clock, 8), 3, "those of 6, 8 and 9");
+        park(
+            &mut index,
+            run_after(&nfa, ev("A", &[("key", Value::Int(20))])),
+        );
+        assert_eq!(index.in_time(clock, 8), 4);
+        assert_eq!(index.in_time(clock, 2), 3, "two that end, one that never");
     }
 
     #[test]

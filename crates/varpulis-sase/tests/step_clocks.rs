@@ -1166,11 +1166,7 @@ fn an_event_does_the_same_to_a_run_past_its_end_wherever_it_waits() {
                 };
                 assert_eq!(seen(&leaves), seen(&keeps), "{}", at());
                 let readings = (reads.take(), also_reads.take());
-                // Those left where they are count for whether the engine
-                // looks its runs up, where it goes by their number.
-                if round % 3 != 0 {
-                    assert_eq!(readings.0, readings.1, "{}", at());
-                }
+                assert_eq!(readings.0, readings.1, "{}", at());
                 found += given.len();
                 read += readings.0.len();
                 let in_place = |host: &Host| host.held() - host.engine.kept_runs().count();

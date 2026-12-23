@@ -255,6 +255,19 @@ fn turn(pattern: &SasePattern) -> u8 {
     format!("{pattern:?}").bytes().fold(0, u8::wrapping_add) % SWEEP
 }
 
+/// How many runs of a list and of its `index` call for one: those in time, up
+/// to [`INDEX_ON_RUNS`] of them. Those past their end at `own`, where the
+/// pattern leaves them, count for nothing: a restore puts them elsewhere.
+fn in_time(runs: &[Run], index: Option<&RunIndex>, own: Option<DateTime<Utc>>) -> usize {
+    let Some(own) = own else {
+        return runs.len() + index.map_or(0, RunIndex::len);
+    };
+    let latest_first = runs.iter().rev();
+    let listed = latest_first.filter(|run| !run.is_timed_out_event_time(own));
+    let filed = index.map_or(0, |index| index.in_time(own, INDEX_ON_RUNS));
+    filed + listed.take(INDEX_ON_RUNS).count()
+}
+
 /// The room, of a cap on runs, that is too little for the pass over the kept
 /// runs that makes it.
 const fn too_little(cap: usize) -> usize {
@@ -1481,14 +1494,14 @@ impl SaseEngine {
     }
 
     /// IDX-02: build the index if it was asked for and the engine allows it;
-    /// release it if the engine no longer does.
-    fn sync_run_index(&mut self) {
+    /// release it if the engine no longer does. `own` as for [`in_time`].
+    fn sync_run_index(&mut self, own: Option<DateTime<Utc>>) {
         let usable = self.index_usable() && self.partition_by.is_none();
+        let index = self.run_index.as_ref();
         let wanted = usable
-            && self.index_mode.wants(
-                self.runs.len() + self.listed_parked_count(),
-                self.run_index.is_some(),
-            );
+            && self
+                .index_mode
+                .wants(in_time(&self.runs, index, own), index.is_some());
         self.set_run_index(wanted);
     }
 
@@ -3892,7 +3905,8 @@ impl SaseEngine {
             // IDX-03: the partition's own index, under the same thresholds as
             // the non-partitioned one, counted on this partition's runs.
             let indexed = partition.index.is_some();
-            let wanted = usable && self.index_mode.wants(partition.len(), indexed);
+            let runs = in_time(&partition.runs, partition.index.as_deref(), own);
+            let wanted = usable && self.index_mode.wants(runs, indexed);
             if wanted != indexed {
                 sync_partition_index(
                     partition,
@@ -4296,7 +4310,8 @@ impl SaseEngine {
         event: SharedEvent,
         clocks: &StepClocks<'_>,
     ) -> (Vec<MatchResult>, Offered) {
-        self.sync_run_index();
+        let own = self.leaves_the_passed(clocks);
+        self.sync_run_index(own);
         // IDX-02: under processing time a listed run whose deadline has
         // passed leaves when this pass reaches it. A parked run must leave at
         // the same point, not when `cleanup_timeouts` next runs (it is
@@ -4328,7 +4343,6 @@ impl SaseEngine {
         } else {
             self.wake_kept(&event, None, clocks)
         };
-        let own = self.leaves_the_passed(clocks);
         let left = Left::to(&event, own, &self.kept, self.steps.as_ref(), clocks);
         let left = left.as_ref();
 
