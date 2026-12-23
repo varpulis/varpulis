@@ -7,10 +7,9 @@
 //! with eight, where the predicate index files the runs.
 //!
 //! In event time, a program restored from a snapshot gives what the
-//! program that never stopped gives, under any budget: the same results,
-//! in the same order, and the same counts. An event visits the runs the
-//! engine lists, then the runs the index wakes, each in the order the
-//! engine created them.
+//! program that never stopped gives, while the budget of an event lasts: the
+//! same results, in the same order, and the same counts. Where it runs out,
+//! it can do so at another run in each of the two, and each counts the cut.
 
 use varpulis_engine::{EvalBudget, LossCounters, Program};
 
@@ -85,6 +84,9 @@ fn every_count(l: &LossCounters) -> [u64; 11] {
         l.sequence_steps_out_of_order,
     ]
 }
+
+/// Where [`every_count`] has `calls_cut`.
+const CUT: usize = 4;
 
 /// What one event gives: its matches, in order, and what it adds to every
 /// count.
@@ -309,12 +311,30 @@ fn a_restore_without_an_index_gives_what_a_program_that_never_stopped_gives() {
 
 /// The A read at 09:01:02 is past the runs opened in the first two seconds,
 /// and the Bs before it come after it: they find those runs, whose end they
-/// are not past, and the runs in time opened before them. Restored, under
-/// budgets that cut, a program visits them in the same order: it gives the
-/// same matches and counts, whether the index files the runs or not.
+/// are not past, and the runs in time opened before them. Restored, a program
+/// gives the same matches and counts, whether the index files the runs or not,
+/// while the budget lasts. Where it does not, each program counts the cut, and
+/// what it gives is right: each match is that of a run the Bs complete under a
+/// budget that lasts, given once.
 #[test]
 fn a_restore_with_runs_past_their_end_gives_what_a_program_that_never_stopped_gives() {
+    // What three Bs give, the last under the default budget.
+    let given = |program: &mut Program, budget: EvalBudget| {
+        [(50, budget), (51, budget), (52, EvalBudget::DEFAULT)].map(|(secs, budget)| {
+            program.set_event_budget(budget);
+            outcome(program, "B", &at(secs, r#""price": 1000.0, "#))
+        })
+    };
+    let completed = |given: &[(Vec<String>, [u64; 11])]| {
+        let matches = given.iter().flat_map(|(matches, _)| matches);
+        let runs = matches.map(|m| m.split(r#","timestamp""#).next().map(str::to_string));
+        let mut runs: Vec<_> = runs.collect();
+        runs.sort();
+        runs
+    };
     let mut differences = Vec::new();
+    // Under how many budgets nothing is cut, and something.
+    let mut budgets = [0, 0];
     for partition in PARTITIONS {
         let vpl = above_one_and_a_half(partition);
         for opened in [
@@ -323,7 +343,7 @@ fn a_restore_with_runs_past_their_end_gives_what_a_program_that_never_stopped_gi
             // With those past their end they are eight, without them three.
             vec![0, 0, 1, 1, 1, 20, 21],
         ] {
-            for steps in 1..=30 {
+            let started = || {
                 let mut program = compile(&vpl);
                 feed(&mut program, "B", &at(0, r#""price": 1.0, "#));
                 for &secs in &opened {
@@ -333,23 +353,37 @@ fn a_restore_with_runs_past_their_end_gives_what_a_program_that_never_stopped_gi
                     feed(&mut program, "A", &at(secs, &fields));
                 }
                 feed(&mut program, "A", &at(62, r#""limit": 100.0, "id": 62, "#));
-                let b = |secs| ("B", at(secs, r#""price": 1000.0, "#));
-                if let Some(difference) = first_difference(
-                    program,
-                    &vpl,
-                    EvalBudget::new(steps, 1 << 20),
-                    &[b(50), b(51)],
-                    b(52),
-                ) {
-                    differences.push(format!(
-                        "{partition:?}, {} runs, {steps} steps: {difference}",
-                        opened.len()
-                    ));
+                program
+            };
+            let whole = given(&mut started(), EvalBudget::DEFAULT);
+            for steps in 1..=60 {
+                let budget = EvalBudget::new(steps, 1 << 20);
+                let never_stopped = started();
+                let restored = restored_from(&never_stopped, &vpl);
+                for (which, mut program) in
+                    [("never stopped", never_stopped), ("restored", restored)]
+                {
+                    let given = given(&mut program, budget);
+                    let cut = given.iter().any(|(_, counts)| counts[CUT] > 0);
+                    budgets[usize::from(cut)] += 1;
+                    let mut runs = completed(&whole).into_iter();
+                    let right = if cut {
+                        completed(&given).iter().all(|run| runs.any(|r| r == *run))
+                    } else {
+                        given == whole
+                    };
+                    if !right {
+                        differences.push(format!(
+                            "{partition:?}, {} runs, {steps} steps, {which}: {given:?}, not {whole:?}",
+                            opened.len()
+                        ));
+                    }
                 }
             }
         }
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
+    assert!(!budgets.contains(&0), "{budgets:?}");
 }
 
 /// `A -> (B -> C or X -> Y) -> D where price > a.limit * 1.5`, within a
