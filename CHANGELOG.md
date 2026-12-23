@@ -15,9 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   function returns. A match, a join and a window of events that carry a large
   value take no more time or memory than those of events that carry a small
   one.
-- The decoder keeps the short strings it read last, of up to 64 bytes, and
-  shares one that comes again: the events that a window or a pattern holds
-  have one copy of the same address or of the same status.
+- The decoder keeps a few short strings, of up to 64 bytes, that come again
+  and again, and shares them: the events that a window or a pattern holds
+  have one copy of the same status or of the same host.
 - `Value::Str` holds an `Arc<str>`, `Value::Array` an `Arc<Vec<Value>>` and
   `Value::Map` an `Arc` of its map. A host builds them with `Value::str`,
   `Value::array` and `Value::map`, and `Value::from` takes an `Arc<str>` as it
