@@ -166,7 +166,8 @@ anywhere else (E055).
 
 `in` and `not in` compare as `==` does: `x in [3.0]` holds for `x = 3`, as
 `x == 3.0` does. `port in 1..1024` holds for the integers of the range: see
-[Range Operators](#range-operators).
+[Range Operators](#range-operators). For a float, write its two ends:
+`amount >= 1000 and amount < 5000`.
 
 An index of a list or a string is an integer. It counts from 0 at the
 start, and from -1 at the end: `xs[-1]` is the last element, and `s[-1]`
@@ -212,6 +213,26 @@ that is not a number, has no value, and a `for` over it runs no pass (see
 [Conditions without a value](syntax.md#conditions-without-a-value)). A bound
 that the program itself writes and that is no number is refused when it loads
 (E062): `"a".."f"`.
+
+2500.5 is no integer, so it is not in `1000..5000`. Where a field declared
+`float`, an average or another float is looked up in a range, and where a bound
+is written with a fraction, `temperature in 20.5..30.5`, a warning says it
+(W062), with the comparison that keeps what is between the two ends:
+
+```vpl
+event Transfer:
+    user: str
+    amount: float
+
+stream Unusual = Transfer
+    .where(amount >= 1000 and amount < 5000)
+    .emit(user: user, amount: amount)
+```
+
+A range is one value, a list. `port == 8000..8080` compares a port with that
+whole list and is refused (E062): write `port in 8000..8080`. In a list, a range
+is one of its values, so `port in [22, 8000..8080]` gives a warning (W062): write
+`port == 22 or port in 8000..8080`.
 
 ## Where an Integer Is Read
 

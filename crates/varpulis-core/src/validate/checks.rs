@@ -14,6 +14,7 @@ use super::suggest::did_you_mean;
 use super::{args, constants, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::arith::integral;
 use crate::ast::*;
+use crate::constant::{self, NoLiteral, MOST_VALUES};
 use crate::event::{every_event_has, TIME_KEY, TYPE_KEY};
 use crate::span::Span;
 
@@ -1726,17 +1727,16 @@ fn check_connector_params(
                 }
 
                 // Check type match
-                let text = |value: &crate::ast::ConfigValue| value.as_string().is_some();
                 let type_ok = match def.param_type {
                     // `check_param_values` says what a topic is, and refuses
                     // an expression elsewhere.
                     _ if param.name == args::TOPIC => true,
                     _ if matches!(param.value, crate::ast::ConfigValue::Expr(_)) => true,
-                    // A concatenation joins strings.
-                    builtins::ParamType::Str => match &param.value {
-                        crate::ast::ConfigValue::Concat(parts) => parts.iter().all(text),
-                        value => text(value),
-                    },
+                    // What a `+` still joins is a text: the parser adds numbers.
+                    builtins::ParamType::Str => {
+                        matches!(param.value, crate::ast::ConfigValue::Concat(_))
+                            || param.value.as_string().is_some()
+                    }
                     builtins::ParamType::Int => match param.value {
                         crate::ast::ConfigValue::Int(_) => true,
                         crate::ast::ConfigValue::Float(f) => integral(f).is_some(),
@@ -1821,8 +1821,8 @@ fn check_param_values(v: &mut Validator, params: &[ConnectorParam], ctx: ParamCo
         let holds = match ctx {
             _ if !is_a_topic => {
                 "a parameter holds a string, a number, a boolean, a duration, or a list or a map \
-                 of them, written there or as the value of a constant (`URL`) or of its entry \
-                 (`URLS.eu`)"
+                 of them, written there, or worked out from them, from a constant (`URL`) or from \
+                 its entry (`URLS.eu`)"
             }
             ParamContext::Sink => TOPIC_OF_A_TO,
             _ => "a topic is a string, a number or a boolean, or strings joined by `+`",
@@ -1919,7 +1919,7 @@ fn held_in(v: &Validator, value: &ConfigValue, all: &mut Vec<Held>) {
             held_in_an_expression(v, e, all);
             let refused = |held: &Held| !matches!(held, Held::ItsOwnText(_));
             if !all[first..].iter().any(refused) {
-                all.push(Held::Nothing(COMPUTES.to_string()));
+                all.push(computes(e));
             }
         }
         ConfigValue::Str(_)
@@ -1936,23 +1936,51 @@ fn held_in_an_expression(v: &Validator, e: &Expr, all: &mut Vec<Held>) {
     match e {
         Expr::Null => all.push(cannot_hold("null")),
         Expr::Timestamp(_) => all.push(cannot_hold("a timestamp")),
+        Expr::Range { .. } => all.push(cannot_hold("a range")),
         Expr::Array(_) | Expr::Map(_) | Expr::Binary { op: BinOp::Add, .. } => {
             e.each_child(&mut |e| held_in_an_expression(v, e, all));
         }
         e if args::is_literal(e) => {}
-        e => match args::path(e) {
-            Some(names) => {
-                let said = left(v, &names);
-                all.push(said.unwrap_or_else(|| Held::Nothing(COMPUTES.to_string())));
-            }
-            None => all.push(Held::Nothing(COMPUTES.to_string())),
-        },
+        e => {
+            let said = entry(e).and_then(|names| left(v, &names));
+            all.push(said.unwrap_or_else(|| computes(e)));
+        }
     }
 }
 
-/// Why no parameter holds an expression.
-const COMPUTES: &str =
-    "a parameter holds a literal, or strings joined by `+`, and computes nothing else";
+/// The names of `e`, the path to an entry of a constant: `SITES.eu`,
+/// `SITES["eu"]`, `PORTS[1]`.
+fn entry(e: &Expr) -> Option<Vec<Box<str>>> {
+    let Expr::Index { expr, index } = e else {
+        return args::path(e);
+    };
+    let mut room = MOST_VALUES;
+    let key = match constant::value(index, &mut room) {
+        Ok(Expr::Str(key)) => key,
+        Ok(Expr::Int(place)) => place.to_string(),
+        _ => return None,
+    };
+    let mut names = entry(expr)?;
+    names.push(key.into());
+    Some(names)
+}
+
+/// Why no parameter holds the expression `e`, without its value: it may be a
+/// credential.
+fn computes(e: &Expr) -> Held {
+    let mut room = MOST_VALUES;
+    let why = match constant::value(e, &mut room) {
+        Err(NoLiteral::WithoutValue(_)) => {
+            "it has no value: an operation does not take what it is given, or a map or a list has \
+             no such entry"
+        }
+        Ok(_) | Err(NoLiteral::Computed(_) | NoLiteral::TooLarge) => {
+            "a parameter is worked out when the program loads: it calls no function and reads no \
+             event"
+        }
+    };
+    Held::Nothing(why.to_string())
+}
 
 fn cannot_hold(what: &str) -> Held {
     Held::Nothing(format!("a parameter cannot hold {what}"))
@@ -2001,7 +2029,7 @@ fn no_value_of(v: &Validator, name: &str, under: &[Box<str>]) -> Option<String> 
         ));
     }
     let is_none = || format!("the constant `{name}` is not a literal a parameter can hold");
-    (!constant.fits_a_parameter).then(is_none)
+    (!constants::fits_a_parameter(&constant.value)).then(is_none)
 }
 
 // ---------------------------------------------------------------------------

@@ -322,7 +322,6 @@ fn validate_inner(
     // Pass 1: collect declarations and detect duplicates
     checks::pass1_declarations(&mut v, program);
     constants::check_order(&mut v, program);
-    constants::named_as_a_field(&mut v, program);
     let emitting = results::functions_that_emit(program);
     values::check_declarations(&mut v, program, &emitting);
 
@@ -332,6 +331,10 @@ fn validate_inner(
     outputs::check_program(&mut v, program);
     patterns::check_program(&mut v, program);
 
+    for d in &mut v.diagnostics {
+        kinds::cut_what_is_quoted(&mut d.message);
+        d.hint.iter_mut().for_each(kinds::cut_what_is_quoted);
+    }
     (v.diagnostics, v.symbols)
 }
 

@@ -13,7 +13,10 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::{check_gives, check_refused, emitted, refused, results, Events, DECLARED, EVENTS};
+use common::{
+    check_gives, check_refused, check_warned, emitted, given, refused, results, Events, DECLARED,
+    EVENTS,
+};
 use serde_json::{json, Value};
 use varpulis_engine::Program;
 
@@ -241,9 +244,15 @@ fn a_constant_holds_what_its_expression_gives() {
                 }
             }
         }
+        // An entry is its value where a stream reads it, and a declaration is
+        // quoted as it is written.
+        let said = |error: Option<String>| match error {
+            Some(error) if operation.starts_with("{a: x}.a") => Some(error[..4].to_string()),
+            error => error,
+        };
         let (written, errors): (Vec<_>, Vec<_>) = valued.into_iter().unzip();
         for ((written, error), there) in written.iter().zip(errors).zip(errors_there(&written)) {
-            assert_eq!(error, there, "{written}");
+            assert_eq!(said(error), said(there), "{written}");
         }
     }
     assert!(without > 5_000, "{without}");
@@ -487,6 +496,13 @@ fn a_constant_without_a_value_is_refused_at_its_declaration() {
             Some(("[5]", "[1]", json!(2))),
         ),
         (
+            "const low = {a: 1, b: [1, 2][5]}.a\n",
+            "1:1",
+            "E062",
+            &["`[1, 2][5]` has no value"],
+            Some(("[5]", "[0]", json!(1))),
+        ),
+        (
             "const low = {a: 1}.b\n",
             "1:1",
             "E062",
@@ -518,6 +534,68 @@ fn a_constant_without_a_value_is_refused_at_its_declaration() {
             let program = format!("{unread}stream S = A\n    .emit(x: v)\n");
             check_gives(&program, &json!(5.0));
         }
+    }
+}
+
+/// A constant that holds a lambda is said once, where it is read and where it is
+/// called, and what the hint says to write has a value.
+#[test]
+fn a_constant_that_holds_a_lambda_is_said_once() {
+    let program =
+        |declared: &str, read: &str| format!("{declared}stream S = A\n    .emit(x: {read})\n");
+    let declared = "const twice = x => x * 2\n";
+    let function = "`fn twice(x: int) -> int:`";
+    for (read, place, code, says) in [
+        (
+            "xs.map(twice)",
+            "1:1",
+            "E055",
+            "write the lambda in the `.map()` or the `.filter()`",
+        ),
+        (
+            "len(xs.filter(twice))",
+            "1:1",
+            "E055",
+            "write the lambda in the `.map()`",
+        ),
+        ("twice", "1:1", "E055", function),
+        ("twice(v)", "3:5", "E050", function),
+    ] {
+        let program = program(declared, read);
+        check_refused(&program, place, code, &[says]);
+        assert_eq!(refused(&program).matches("error[").count(), 1, "{program}");
+    }
+    check_gives(&program("", "xs.map(x => x * 2)"), &json!([2, 4]));
+    let function = "fn twice(x: float) -> float:\n    return x * 2\n";
+    check_gives(&program(function, "twice(v)"), &json!(10.0));
+}
+
+/// A stream reads no `var`: neither its first value nor the last it is given. A
+/// name that the event may carry is a field, warned about.
+#[test]
+fn a_stream_reads_no_value_of_a_var() {
+    for declared in ["var limit = 3\n", "var limit = 100\nlimit := 3\n"] {
+        for (read, results) in [
+            (".where(v > limit)\n    .emit(x: v)\n", 0),
+            (".where(v < limit)\n    .emit(x: v)\n", 0),
+            (".where(limit is null)\n    .emit(x: v)\n", 2),
+            (".where(v > limit ?? 6)\n    .emit(x: v)\n", 1),
+        ] {
+            let program = format!("{declared}stream S = merge(A, B)\n    {read}");
+            let line = declared.lines().count() + 2;
+            let says = "`limit` has no value here unless the event carries a field `limit`";
+            check_warned(&program, &format!("{line}:5"), "W055", &[says]);
+            let given = given(&program, &EVENTS[..2]).0;
+            assert_eq!(given.len(), results, "{program}\n{given:?}");
+        }
+        let program = format!("{declared}stream S = A\n    .emit(x: limit)\n");
+        assert_eq!(results(&program, &EVENTS[..1]), [json!({})], "{program}");
+        // Over an event that is declared without it, it is refused.
+        let declared_event = "event A:\n    v: float\n";
+        let program = format!("{declared}{declared_event}stream S = A\n    .where(v > limit)\n");
+        let line = program.lines().count();
+        let hint = "hint: ";
+        check_refused(&program, &format!("{line}:5"), "E055", &["`limit`", hint]);
     }
 }
 
@@ -704,6 +782,12 @@ const PLACES: &[(&str, &str, &str)] = &[
         "fn f(v: float):\n    emit Note(x: @)\nstream S = A\n    .process(f(v))\n",
     ),
     (
+        "5",
+        "max(1, 5)",
+        "fn f(v: float):\n    emit Note(x: v)\nstream S = A\n    .process(f(v))\n    \
+         .where(x < @ + 1)\n    .emit(x: x)\n",
+    ),
+    (
         "[1, 2]",
         "sort([2, 1])",
         "fn f() -> int:\n    var n = 0\n    for i in @:\n        n := n + i\n    return n\n\
@@ -765,13 +849,22 @@ fn every_place_reads_a_constant_as_its_value() {
             let meant = meant.replace('@', value).replace("{5}", "5");
             let meant = whole(&format!("{declared}{meant}"));
             let read = program.replace('@', "K");
-            for form in [
-                "const K = @\n",
-                "let K = @\n",
-                "const K = [null, @][1]\n",
-                "let K = if N is null then @ else 0\nconst N = null\n",
+            for (form, name) in [
+                ("const K = @\n", "K"),
+                ("let K = @\n", "K"),
+                ("const K = [null, @][1]\n", "K"),
+                ("let K = if N is null then @ else 0\nconst N = null\n", "K"),
+                ("const K = {here: @, there: 0}\n", "K.here"),
+                ("const K = [{here: @}]\n", "K[-1][\"here\"]"),
             ] {
+                // A list of names, and a text that holds one, take no index.
+                if name.len() > 1 && program.contains(".select(v, @)")
+                    || name.contains('[') && program.contains("{@}")
+                {
+                    continue;
+                }
                 let form = form.replace('@', value);
+                let read = program.replace('@', name);
                 assert_eq!(
                     whole(&format!("{declared}{form}{read}")),
                     meant,
@@ -795,6 +888,174 @@ fn every_place_reads_a_constant_as_its_value() {
                 assert_eq!(refused(&source).matches("error[").count(), 1, "{source}");
             }
         }
+    }
+}
+
+/// An entry of a constant is its value. One that the constant does not hold has
+/// no value on any event: what reads it is refused, by the names written there.
+#[test]
+fn an_entry_that_a_constant_does_not_hold_is_refused() {
+    let constants = "const LIMITS = {high: 7, low: 1, by: {eu: 3}}\nconst PORTS = [22, 443]\n";
+    let near = "hint: its entries are `high, low, by`; did you mean 'high'?";
+    let entries = "hint: its entries are `high, low, by`";
+    for (path, says, hint) in [
+        ("LIMITS.hig", "`LIMITS` has no entry `hig`", near),
+        ("LIMITS[\"hig\"]", "`LIMITS` has no entry `hig`", near),
+        ("LIMITS?.most", "`LIMITS` has no entry `most`", entries),
+        (
+            "LIMITS.by.fr",
+            "`LIMITS.by` has no entry `fr`",
+            "hint: its entries are `eu`",
+        ),
+        (
+            "PORTS[9]",
+            "`PORTS` holds 2 values",
+            "hint: an index is a place in the list",
+        ),
+        (
+            "PORTS.first",
+            "`PORTS` is `[22, 443]`",
+            "hint: a map has a value for its keys",
+        ),
+        (
+            "LIMITS.high.x",
+            "`LIMITS.high` is `7`",
+            "hint: a map has a value for its keys",
+        ),
+        (
+            "{high: 1}.hig",
+            "`{\"high\": 1}` has no entry `hig`",
+            "did you mean 'high'?",
+        ),
+    ] {
+        for (place, read) in [
+            ("4:5", "stream S = A\n    .where(v > @)\n    .emit(x: v)\n"),
+            ("4:5", "stream S = A\n    .emit(x: @, y: v)\n"),
+            ("4:5", "stream S = A\n    .emit(x: [v, abs(@ + 1)])\n"),
+            ("3:1", "stream S = A where v > @ as a\n    .emit(x: a.v)\n"),
+            (
+                "3:1",
+                "pattern P = A as a -> B where v > @ as b within 1m\n",
+            ),
+            (
+                "5:5",
+                "stream S = A as a -> B as b\n    .within(1m)\n    \
+                 .where(b.v > a.v and b.v < @)\n    .emit(x: 1)\n",
+            ),
+            (
+                "5:5",
+                "stream S = A\n    .window(1)\n    .aggregate(x: sum(v * @))\n    .emit(x: x)\n",
+            ),
+        ] {
+            let program = format!("{constants}{}", read.replace('@', path));
+            let says = format!("`{path}` has no value: {says}");
+            // The text of a map is written as one is printed.
+            let says = says.replace("{high: 1}.", "{\"high\": 1}.");
+            check_refused(&program, place, "E062", &[&says, hint]);
+            assert_eq!(refused(&program).matches("error[").count(), 1, "{program}");
+        }
+    }
+    // What is around it answers for one that is missing.
+    let first = &EVENTS[..1];
+    for (condition, holds) in [
+        ("coalesce(LIMITS.zz, 1) == 1", true),
+        ("(LIMITS.zz ?? 1) == 1", true),
+        ("LIMITS.zz is null", true),
+        ("LIMITS[\"zz\"] is not null", false),
+        ("is_null(PORTS[9])", true),
+        (
+            "(if \"zz\" in LIMITS then LIMITS[\"zz\"] else 1) == 1",
+            true,
+        ),
+        ("(if v > 100 then LIMITS.zz else 1) == 1", true),
+        ("v < 100 or LIMITS.zz > 1", true),
+        ("\"zz\" in LIMITS and LIMITS.zz > 5", false),
+        ("not (LIMITS.zz > 5)", true),
+        ("first_of(LIMITS.zz, v) == 5", true),
+        ("FOUND == 0", true),
+    ] {
+        let program = format!(
+            "const FOUND = if \"zz\" in LIMITS then LIMITS.zz else 0\n{}\
+             fn first_of(x: any, y: any) -> any:\n    if x is null:\n        return y\n    \
+             return x\nstream S = A\n    .where({condition})\n    .emit(x: v)\n",
+            constants.replace("by:", "none: null, by:")
+        );
+        let given = results(&program, first).len();
+        assert_eq!(given, usize::from(holds), "{program}");
+    }
+    // One that a constant holds stands where a literal alone does.
+    let read_at_load = "const M = {wait: 1m, size: [1, 2], items: 3}\n\
+                        stream S = A as a -> B as b\n    .within(M.wait)\n    .emit(x: M.len())\n\
+                        stream W = B\n    .window(M.size[1], sliding: M[\"size\"][0])\n    \
+                        .aggregate(x: sum(v))\n    .emit(x: x)\n";
+    check_gives(read_at_load, &json!(3));
+}
+
+/// A quantile is worked out as the value of a constant is, and two integers
+/// divide as integers: one that such a division leaves without its fraction is
+/// refused, and what the hint says to write gives the one meant.
+#[test]
+fn a_quantile_keeps_its_fraction() {
+    let program = |declared: &str, quantile: &str| {
+        format!(
+            "{declared}stream S = merge(A, B)\n    .window(3)\n    \
+             .aggregate(x: percentile(v, {quantile}))\n    .emit(x: x)\n"
+        )
+    };
+    // `v` is 5, 7 and 9.
+    for (declared, quantile, says, meant) in [
+        ("", "50 / 100", "`50 / 100` is 0", "50 / 100.0"),
+        (
+            "const PCT = 50\n",
+            "PCT / 100",
+            "`PCT / 100` is 0",
+            "PCT / 100.0",
+        ),
+        (
+            "const PCT = 50\nconst ALL = 100\n",
+            "PCT / ALL",
+            "`PCT / ALL` is 0",
+            "PCT / 100.0",
+        ),
+        ("", "1 - 50 / 100", "`50 / 100` is 0", "50 / 100.0"),
+        ("const Q = 50 / 100\n", "Q", "`50 / 100` is 0", "50 / 100.0"),
+        (
+            "const PCT = 50\nconst Q = PCT / 100\n",
+            "Q",
+            "`PCT / 100` is 0",
+            "PCT / 100.0",
+        ),
+    ] {
+        let program = program(declared, quantile);
+        let line = declared.lines().count() + 3;
+        let why = format!("{says}, since two integers divide as integers");
+        let hint = format!("hint: write `{meant}`");
+        check_refused(&program, &format!("{line}:5"), "E081", &[&why, &hint]);
+        let written = meant
+            .replace("100.0", "100")
+            .replace("PCT / 100", "PCT / ALL");
+        let written = if program.contains(&written) {
+            written
+        } else {
+            meant.replace("100.0", "100")
+        };
+        check_gives(&program.replace(&written, meant), &json!(7.0));
+    }
+    for (declared, quantile, value) in [
+        ("", "0", 5.0),
+        ("", "1", 9.0),
+        ("", "1 - 0.5", 7.0),
+        ("", "100 / 100", 9.0),
+        ("const LEAST = 0\n", "LEAST", 5.0),
+        ("const Q = {half: 0.5}\n", "Q.half", 7.0),
+        // The division is that of another constant of the stream.
+        ("const Q = 0\nconst N = 1 / 2\n", "Q) + sum(N", 5.0),
+    ] {
+        check_gives(&program(declared, quantile), &json!(value));
+    }
+    for outside in ["95", "0 - 0.5", "1 + 0.5", "3 / 2.0", "\"0.5\"", "null"] {
+        let says = "the quantile is a number from 0 to 1";
+        check_refused(&program("", outside), "3:5", "E081", &[says]);
     }
 }
 
@@ -904,6 +1165,14 @@ fn a_constant_is_of_its_declared_type() {
         ),
         ("[int]", "[1, \"a\"]", "is no `[int]`"),
         ("[int]", "5", "is no `[int]`"),
+        // `5.0` is an integer, and a number with a fraction is none.
+        ("int", "2.5", "`C` is declared `int`, and `2.5` is no `int`"),
+        ("[int]", "[1, 2.5]", "is no `[int]`"),
+        (
+            "Level",
+            "5 / 2.0",
+            "`C` is declared `Level`, and `2.5` is no `Level`",
+        ),
         ("{str: int}", "{a: \"b\"}", "is no `{str: int}`"),
         (
             "Level",

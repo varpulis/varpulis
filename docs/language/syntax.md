@@ -149,7 +149,9 @@ is refused (E018).
 A top-level `let` or `const` is a constant: wherever the program reads its
 name, it reads its value, above or below its declaration. The value is made of
 literals, of other constants and of operators, `ALLOWED + 1`, `PORTS[0]` or
-`if STRICT then 5 else 50`, and is worked out when the program is read:
+`if STRICT then 5 else 50`, and is worked out when the program is read. Two
+integers divide as integers there too: `95 / 100` is 0, and `95 / 100.0` is
+0.95.
 
 ```vpl
 const FAILURES = ALLOWED + 1
@@ -170,6 +172,12 @@ of a `.from()` and of a `.to()` (`url: API_URL`), and the text of an
 name, unless an event of the program declares a field `LIMIT`, which it gives
 then.
 
+An entry of a constant is its value as well: `LIMITS.high`, `LIMITS["high"]`,
+`PORTS[0]`. One that the constant does not hold, `LIMITS.hihg`, is refused where
+a stream or a pattern reads it (E062), unless what is around it answers for a
+missing value: a `??`, `coalesce()`, `is null`, an `or`, or a branch of an
+`if`.
+
 One whose value is computed, `let limit = to_int("5")`, has none to give: where
 a stream, a pattern, a function or an operator reads it, it is refused at its
 declaration (E055), and so is one that reads itself, or a `var`. Write its
@@ -187,8 +195,8 @@ on an event from outside that is not declared with one (W055), and in a
 function (W055), which keeps nothing from a call to the next.
 
 A constant comes before a field of the same name: `.where(limit > 3)` reads
-`const limit`, whatever the event carries. An `event` that declares a field of
-that name gives a warning (W018). What binds the name closer wins: a sequence
+`const limit`, whatever the event carries. A stream that reads it so on an event
+whose type declares a field of that name gives a warning (W018). What binds the name closer wins: a sequence
 alias (`as a`), a lambda parameter, a function's parameters and the names its
 body gives a value, a block's own `let`; and `lower(x)` stays a call to `lower`
 even next to a `let lower`.
@@ -198,7 +206,9 @@ level are refused (E018), unless they are the same line twice, and so is a
 field that an `event` declares twice, with two types. So is the name of a
 constant, read where an `.aggregate()`, an `.emit()` or a
 `.select(total: ...)` above, or of the stream that is read, gives a result of
-that name:
+that name, where the pattern or the matches that are read have a step of that
+name, and where the `emit` of a function gives a field of it, after a
+`.process()` or by the type it emits:
 
 ```vpl
 const highest = 100
@@ -227,7 +237,9 @@ Some arguments are read once, when the program loads: a `.within()`, a
 window's size, slide and session gap, `.watermark(out_of_order: ...)`,
 `.allowed_lateness()`, a pattern's `within`, and the period and
 `initial_delay` of a `timer()`. Each is a duration literal, a constant that
-holds one, or arithmetic on them (`2 * W`, `1h / 4`). A number with no unit
+holds one, or arithmetic on them (`2 * W`, `1h / 4`), which goes as anywhere
+else: two integers divide as integers, `.window(3 / 2 * 2)` is a window of 2
+events, and no duration goes below zero on the way. A number with no unit
 (`.within(5)`), a `var` and a field are refused (E061, E102 for a timer). A
 window's size may also be a whole number of events (`.window(100)`), and a
 count window slides by a count (`.window(100, sliding: 10)`). A join's window
@@ -787,8 +799,9 @@ stream LoginThenProbe = Login as l
 ```
 
 An emitted field takes such a name between backticks too,
-`` .emit(`c-ip`: ip, `if`: flag) ``. The other names you give (streams,
-aggregates, the fields of an `event`) stay identifiers.
+`` .emit(`c-ip`: ip, `if`: flag) ``, and so does a field of an `event` or of a
+`type`, `` `cs-uri-stem`: str ``. The other names you give (streams, aggregates)
+stay identifiers.
 
 ### The names of output fields
 
@@ -1377,9 +1390,11 @@ This declares the streams `Hot1`, `Hot2` and `Hot3`.
   `END` as well. It is not indented, and nothing follows its colon but a
   comment that ends on the same line. Any other `for` at the top level is
   refused.
-- **The range** has integers for bounds, and counts up. `3..3` holds no value,
-  so the loop writes nothing. A range that ends before it starts, such as
-  `3..2` or `3..=2`, is refused, and so is a `..=` up to the largest integer.
+- **The range** has integers for bounds, written there, and counts up. The loop
+  is copied before the constants have their values, so a bound is none of them.
+  `3..3` holds no value, so the loop writes nothing. A range that ends before it
+  starts, such as `3..2` or `3..=2`, is refused, and so is a `..=` up to the
+  largest integer.
 - **The variable** is a name. `{i}` stands for its value anywhere in the
   body: in a name, in an expression, in a string.
 - **The body** is a [block](#blocks): the lines of code after the `for` line

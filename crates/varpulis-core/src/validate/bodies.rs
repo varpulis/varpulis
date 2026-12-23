@@ -26,6 +26,7 @@ use super::suggest::did_you_mean;
 use super::values::expr;
 use super::{kinds, results, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, Param, Stmt};
+use crate::constant;
 use crate::span::{Span, Spanned};
 
 /// A statement of a function that does nothing, or the `emit` of one that
@@ -162,7 +163,7 @@ impl<'p> Body<'p> {
             }
             Stmt::Assignment { name, value } => {
                 self.value(v, value, Use::Given(None), span);
-                self.assigned(v, name, span);
+                self.assigned(v, name, value, span);
             }
             Stmt::Return(Some(value)) => self.value(v, value, Use::Given(None), span),
             Stmt::Expr(e) => {
@@ -235,8 +236,8 @@ impl<'p> Body<'p> {
         };
     }
 
-    /// W040 on the `:=` that gives a value to `name`, once for each name.
-    fn assigned(&mut self, v: &mut Validator, name: &'p str, span: Span) {
+    /// W040 on the `:=` that gives `value` to `name`, once for each name.
+    fn assigned(&mut self, v: &mut Validator, name: &'p str, value: &Expr, span: Span) {
         let written = render(&Expr::Ident(name.to_string()));
         let (message, hint) = if let Some(word) = self.fixed.remove(name) {
             (
@@ -253,9 +254,21 @@ impl<'p> Body<'p> {
             } else {
                 did_you_mean(name, &names)
             };
+            // `n := n + x`, which adds to what it has none of.
+            let first = match value {
+                _ if !constant::names(value).contains(&name) => "...",
+                Expr::Call { .. } => "[]",
+                Expr::Binary { op: BinOp::Mul, .. } => "1",
+                _ => "0",
+            };
+            let above = match first {
+                "..." => "",
+                _ if self.in_a_loop => ", its first value, above the loop",
+                _ => ", its first value, above it",
+            };
             (
                 format!("nothing in the function declares `{written}`"),
-                format!("write `var {written} = ...`{or}"),
+                format!("write `var {written} = {first}`{above}{or}"),
             )
         };
         self.names.insert(name);

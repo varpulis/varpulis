@@ -423,21 +423,56 @@ fn is_in(value: &Value, whole: &Value) -> Option<bool> {
 /// `of[index]`: an element of a list, a character of a text, the value of a
 /// key.
 fn element(of: Value, index: &Value) -> Option<Value> {
-    // From the start for 0 and up, from the end below 0.
-    let position = |len: usize| {
-        let (at, len) = (index.as_exact_int()?, i64::try_from(len).ok()?);
-        let at = if at < 0 { at.checked_add(len)? } else { at };
-        usize::try_from(at).ok()
-    };
     match of {
         Value::Array(mut items) => {
-            let at = position(items.len())?;
-            (at < items.len()).then(|| items.swap_remove(at))
+            let at = position(index, items.len())?;
+            Some(items.swap_remove(at))
         }
         Value::Map(mut entries) => entries.swap_remove(index.as_str()?),
         Value::Str(text) => {
-            let character = text.chars().nth(position(text.chars().count())?)?;
+            let character = text.chars().nth(position(index, text.chars().count())?)?;
             Some(Value::Str(character.to_string().into()))
+        }
+        _ => None,
+    }
+}
+
+/// The place of `index` among `len`: from the start for 0 and up, from the end
+/// below 0.
+fn position(index: &Value, len: usize) -> Option<usize> {
+    let at = index.as_exact_int()?;
+    let from_start = if at < 0 {
+        at.checked_add(i64::try_from(len).ok()?)?
+    } else {
+        at
+    };
+    usize::try_from(from_start).ok().filter(|at| *at < len)
+}
+
+/// What `e`, the path to an entry of a literal, reads there as it is written,
+/// without a copy of the rest: `{high: 5000}.high`, `[80, 443][0]`, `"abc"[0]`.
+/// `None` where the literal holds nothing there, and for any other expression.
+pub fn entry(e: &Expr) -> Option<Cow<'_, Expr>> {
+    let (of, key) = match e {
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
+            (expr, Value::Str(member.as_str().into()))
+        }
+        // No range is made a list for a key.
+        Expr::Index { expr, index } => (expr, read(index, &mut 0).ok()?),
+        _ => return None,
+    };
+    size(of)?;
+    match &**of {
+        Expr::Array(items) => items.get(position(&key, items.len())?).map(Cow::Borrowed),
+        // Of a key given twice, the last.
+        Expr::Map(entries) => {
+            let mut entries = entries.iter().rev();
+            let of_the_key = entries.find(|(name, _)| Some(&**name) == key.as_str());
+            of_the_key.map(|(_, value)| Cow::Borrowed(value))
+        }
+        Expr::Str(text) if matches!(e, Expr::Index { .. }) => {
+            let character = element(Value::Str(text.as_str().into()), &key)?;
+            Some(Cow::Owned(written(character)))
         }
         _ => None,
     }

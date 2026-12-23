@@ -1579,11 +1579,27 @@ pub(super) fn second_argument(
     if matches!(second, Expr::Ident(name) if constants::is_read(v, name, span)) {
         return;
     }
-    let number = match second {
-        Expr::Int(n) => Some(*n as f64),
-        Expr::Float(f) => Some(*f),
-        _ => None,
-    };
+    // `95 / 100` is 0, and the quantile of 0 is the least of the values.
+    let cut = constants::cut_argument(v, name, second, span).filter(|_| name == "percentile");
+    if let Some((cut, named)) = cut {
+        let mut meant = named.clone();
+        if let (Expr::Binary { right: meant, .. }, Expr::Binary { right, .. }) = (&mut meant, &cut)
+        {
+            if let Some(by) = args::number(right) {
+                **meant = Expr::Float(by);
+            }
+        }
+        let value = args::literal(&cut).unwrap_or(cut);
+        let message = format!(
+            "`{written}`: {} is {}, since two integers divide as integers",
+            super::kinds::quoted(&named),
+            args::render(&value)
+        );
+        let hint = format!("write {}", super::kinds::quoted(&meant));
+        v.emit_with_hint(Severity::Error, span, OUT_OF_RANGE, message, hint);
+        return;
+    }
+    let number = args::number(second);
     let (what, usage) = match name {
         "percentile" if !number.is_some_and(|q| (0.0..=1.0).contains(&q)) => (
             "the quantile is a number from 0 to 1",

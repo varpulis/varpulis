@@ -708,11 +708,11 @@ fn for_pass(
     }
 }
 
-/// What a `for` loop counts through and an `in` looks an integer up in,
-/// without building it as a list: `a..b`, `a..=b`, and a call of the built-in
-/// `range` (when no function of the program is named `range`). The bounds and
-/// whether the end is in it; `Some(None)` when they are not integers, which
-/// runs no pass. `None` for any other expression.
+/// What a `for` loop counts through without building it as a list:
+/// `a..b`, `a..=b`, and a call of the built-in `range` (when no function of
+/// the program is named `range`). An `in` reads the ends of the first two from
+/// it. The bounds and whether the end is in it; `Some(None)` when they are not
+/// integers, which runs no pass. `None` for any other expression.
 #[allow(clippy::option_option)] // a range or not, and its bounds if any
 fn lazy_range(
     iter: &Expr,

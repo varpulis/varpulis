@@ -99,6 +99,7 @@
 
 ; Identifiers
 (identifier) @variable
+(quoted_identifier) @variable
 
 ; Function definitions
 (function_declaration
@@ -114,11 +115,11 @@
 
 ; Fields
 (field_declaration
-  name: (identifier) @property)
+  name: [(identifier) (quoted_identifier)] @property)
 
 ; Named arguments
 (named_argument
-  name: (identifier) @property)
+  name: [(identifier) (quoted_identifier)] @property)
 
 ; Connector declarations
 (connector_declaration
@@ -149,7 +150,7 @@
 
 ; Member access
 (member_expression
-  member: (identifier) @property)
+  member: [(identifier) (quoted_identifier)] @property)
 
 ; Operators
 [
@@ -177,6 +178,8 @@
   "."
   "?."
   "??"
+  ".."
+  "..="
 ] @operator
 
 ; Punctuation

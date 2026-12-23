@@ -1544,7 +1544,7 @@ fn parse_connector_params(pair: pest::iterators::Pair<Rule>) -> ParseResult<Vec<
             let name = inner.expect_next("param name")?.as_str().to_string();
             let value_pair = inner.expect_next("param value")?;
             let value = match value_pair.as_rule() {
-                Rule::expr => crate::constants::parameter(parse_expr(value_pair)?),
+                Rule::expr => ConfigValue::Expr(Box::new(parse_expr(value_pair)?)),
                 _ => parse_config_value(value_pair)?,
             };
             params.push(ConnectorParam { name, value });
@@ -2610,7 +2610,6 @@ fn parse_followed_by_op(pair: pest::iterators::Pair<Rule>) -> ParseResult<Stream
 
     for p in inner {
         match p.as_rule() {
-            Rule::or_expr => filter = Some(parse_or_expr(p)?),
             Rule::filter_expr => filter = Some(parse_expr(p)?),
             Rule::identifier => alias = Some(p.as_str().to_string()),
             Rule::monotonic_op => monotonic = Some(parse_monotonic_op(p)?),

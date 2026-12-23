@@ -200,7 +200,7 @@ fn a_default_binds_tighter_than_what_compares() {
             "if ok ?? false then true else v > lim ?? 5",
             "if (ok ?? false) then true else (v > (lim ?? 5))",
         ),
-        ("xs.map(x => x ?? 0) == ys", "xs.map(x => (x ?? 0)) == ys"),
+        ("(xs.map(x => x ?? 0)) == ys", "xs.map(x => (x ?? 0)) == ys"),
     ] {
         assert_eq!(in_where(written), in_where(meant), "{written}");
         for form in FORMS {

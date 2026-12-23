@@ -30,7 +30,7 @@ use super::called::{self, Events};
 use super::calls::{self, At, Mode, Use};
 use super::kinds::WITHOUT_A_VALUE;
 use super::shapes::{Reads, Shapes};
-use super::{args, bodies, constants, given, kinds, names, Severity, Validator};
+use super::{args, bodies, constants, given, kinds, names, outputs, Severity, Validator};
 use crate::ast::{
     Arg, BinOp, Expr, FollowedByClause, Program, SelectItem, Stmt, StreamOp, StreamSource, UnaryOp,
 };
@@ -68,7 +68,7 @@ pub(super) fn check_program(v: &mut Validator, program: &Program, emitting: &Emi
     let shapes = Shapes::of(program, v);
     let called = called::for_events(v, program, &shapes);
     for stmt in &program.statements {
-        statement(v, program, &shapes, emitting, &called, stmt);
+        statement(v, &shapes, emitting, &called, stmt);
     }
 }
 
@@ -89,7 +89,6 @@ fn declaration(v: &mut Validator, emitting: &Emitting<'_>, stmt: &Spanned<Stmt>,
 /// else does. `called` has the events of those called for the match of a join.
 fn statement(
     v: &mut Validator,
-    program: &Program,
     shapes: &Shapes<'_>,
     emitting: &Emitting<'_>,
     called: &BTreeMap<&str, Events<'_>>,
@@ -133,6 +132,12 @@ fn statement(
                     }
                 };
                 filter(v, e, at, &place, span);
+                if let Some(event) = at.event() {
+                    // What the statement writes before its operators.
+                    let end = op_spans.first().map_or(span.end, |first| first.start);
+                    let source = Span::new(span.start, end);
+                    constants::instead_of_a_field(v, event, &[], source);
+                }
             }
             for key in &reads.keys {
                 let written = key.at.and_then(|at| op_spans.get(at));
@@ -188,6 +193,29 @@ fn statement(
                         }
                     }
                 }
+                if let Some(event) = at.event() {
+                    let (mut kept, mut read_at) = (Vec::new(), op_span);
+                    match op {
+                        StreamOp::Select(items) => {
+                            kept.extend(items.iter().filter_map(|item| match item {
+                                SelectItem::Field(name) => Some(name.as_str()),
+                                SelectItem::Alias(..) => None,
+                            }));
+                        }
+                        // Its other parameters are read when the program loads.
+                        StreamOp::To { params, .. } => {
+                            let names: Vec<&str> = params.iter().map(|p| &*p.name).collect();
+                            let written = outputs::written_at(v, &names, op_span);
+                            let topic = names.iter().position(|name| *name == args::TOPIC);
+                            let start = topic.map_or(op_span.end, |topic| written[topic].start);
+                            let next = written.iter().map(|name| name.start);
+                            let end = next.filter(|next| *next > start).min();
+                            read_at = Span::new(start, end.unwrap_or(op_span.end));
+                        }
+                        _ => {}
+                    }
+                    constants::instead_of_a_field(v, event, &kept, read_at);
+                }
                 match op {
                     StreamOp::Aggregate(items) => {
                         for item in items {
@@ -201,7 +229,7 @@ fn statement(
                     StreamOp::Alert(args) => {
                         for arg in args {
                             if let (args::MESSAGE, Expr::Str(text)) = (&*arg.name, &arg.value) {
-                                given::check_text(v, program, text, at, op_span);
+                                given::check_text(v, text, at, op_span);
                             }
                         }
                     }
@@ -596,9 +624,15 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             }
         }
         Expr::Member { expr: inner, .. } | Expr::OptionalMember { expr: inner, .. } => {
+            if at.needs_a_value() {
+                constants::no_entry(v, e, span);
+            }
             expr(v, inner, within, span);
         }
         Expr::Index { expr: inner, index } => {
+            if at.needs_a_value() {
+                constants::no_entry(v, e, span);
+            }
             expr(v, inner, within, span);
             expr(v, index, within, span);
         }
@@ -640,8 +674,9 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
             then_branch,
             else_branch,
         } => {
-            kinds::test(v, cond, within.using(Use::Read), "the `if`", span);
-            expr(v, cond, within.using(Use::Read), span);
+            let tested = within.using(Use::Read).answered_as(at);
+            kinds::test(v, cond, tested, "the `if`", span);
+            expr(v, cond, tested, span);
             expr(v, then_branch, within, span);
             expr(v, else_branch, within, span);
         }

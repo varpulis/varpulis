@@ -11,7 +11,10 @@
 
 mod common;
 
-use common::{check_gives, check_refused, followed, refused, results, Events, DECLARED, EVENTS};
+use common::{
+    check_gives, check_refused, check_warned, followed, refused, results, warnings, Events,
+    DECLARED, EVENTS,
+};
 use serde_json::{json, Value};
 use varpulis_engine::Program;
 
@@ -46,23 +49,6 @@ fn check(code: &str, rows: &[Row<'_>]) {
         check_refused(&program, place, code, says);
         once(&program);
         check_gives(&followed(&program, written), gives);
-    }
-}
-
-/// The warnings of a program that loads.
-fn warnings(program: &str) -> Vec<String> {
-    Program::check_with_warnings(program).unwrap_or_else(|e| panic!("{program}\n{e}"))
-}
-
-/// `program` loads with one warning, `code` at `place`, which says each of
-/// `says`.
-fn check_warned(program: &str, place: &str, code: &str, says: &[&str]) {
-    let warned = warnings(program).join("\n");
-    let at = format!("{place}: warning[{code}] ");
-    assert_eq!(warned.matches("warning[").count(), 1, "{program}\n{warned}");
-    assert!(warned.contains(&at), "{at}\n{program}\n{warned}");
-    for text in says {
-        assert!(warned.contains(text), "{text}\n{program}\n{warned}");
     }
 }
 
@@ -1051,9 +1037,8 @@ fn a_value_is_looked_for_in_a_range() {
         ("v > 1 and v in 1..=5 and w > 1", true),
         ("(v in 1..8) == true", true),
         ("v in to_int(w)..len(xs) + 3", true),
-        ("v + 0.5 in 1..8", false),
-        ("1..4 == xs", true),
-        ("xs != 1..=3", false),
+        ("[1, 2, 3] == 1..4", true),
+        ("sort(xs) != 1..=3", false),
         ("len(1..8) == 7", true),
         ("(1..8)[4] == v", true),
     ] {
@@ -1075,6 +1060,231 @@ fn a_value_is_looked_for_in_a_range() {
             results(&program, &EVENTS[..1])[0]["x"].clone()
         };
         assert_eq!(count(range), count(&format!("({range})")));
+    }
+}
+
+/// What a range beside `==` or `!=` was written for is `in`.
+#[test]
+fn a_range_is_equal_to_a_list_alone() {
+    let says = "with a whole list, that of the integers of";
+    check(
+        NO_VALUE,
+        &[
+            (
+                WHERE,
+                "v == 1..8",
+                "2:5",
+                &[
+                    "`v == 1..8` compares `v` with a whole list, that of the integers of `1..8`",
+                    "hint: write `v in 1..8`",
+                ],
+                json!(5.0),
+            ),
+            (
+                WHERE,
+                "v != 6..=8",
+                "2:5",
+                &[says, "write `v not in 6..=8`"],
+                json!(5.0),
+            ),
+            (
+                WHERE,
+                "(1..8) == v",
+                "2:5",
+                &[says, "write `v in 1..8`"],
+                json!(5.0),
+            ),
+            (
+                WHERE,
+                "len(xs) == 1..5",
+                "2:5",
+                &[says, "write `len(xs) in 1..5`"],
+                json!(5.0),
+            ),
+        ],
+    );
+    // A constant that holds the range, beside a number for what the event declares.
+    let read = "stream S = A\n    .where(v == PORTS)\n    .emit(x: v)\n";
+    let held = |declared: &str| format!("const PORTS = 1..8\n{declared}{read}");
+    let number = held("event A:\n    v: float\n");
+    check_refused(&number, "5:5", NO_VALUE, &[says, "hint: write `v in 1..8`"]);
+    once(&number);
+    // Nothing says that `v` is no list.
+    let says = "`v == 1..8` compares `v` with a whole list";
+    check_warned(&held(""), "3:5", "W062", &[says, "hint: write `v in 1..8`"]);
+    // It is one here.
+    for condition in [
+        "xs == 1..4",
+        "xs == PORTS",
+        "PORTS != xs",
+        "[1, 2, 3] == PORTS",
+    ] {
+        let read = WHERE.replace('@', condition);
+        let list = format!("const PORTS = 1..4\nevent A:\n    v: float\n    xs: [int]\n{read}");
+        assert_eq!(warnings(&list), Vec::<String>::new(), "{list}");
+        let gives = results(&list, &EVENTS[..1]).len();
+        assert_eq!(gives, usize::from(!condition.contains("!=")), "{condition}");
+    }
+}
+
+/// A range is the list of its integers. Where a float is looked up in one, or
+/// where one of its ends is no integer, an interval may be meant: a warning says
+/// it, and its hint, followed, keeps what is between the two ends.
+#[test]
+fn a_float_in_a_range_is_said() {
+    let events: Events<'_> = &[
+        ("A", r#""v": 2.5, "n": 3, "s": "a""#),
+        ("A", r#""v": 20.0, "n": 20, "s": "b""#),
+        ("A", r#""v": 30.5, "n": 30, "s": "c""#),
+        ("A", r#""v": 41.5, "n": 41, "s": "d""#),
+    ];
+    let declared = "const LOW = 20\nconst HIGH = 30.5\nevent A:\n    v: float\n    n: int\n    \
+                    s: str\n";
+    let kept = |program: &str| -> Vec<Value> {
+        let given = results(program, events);
+        given.iter().map(|given| given["x"].clone()).collect()
+    };
+    let a_float = "a range is the list of its integers, and `v` is a float";
+    // The condition, what is said, what to write, and what each of the two keeps.
+    for (condition, says, meant, keeps, then) in [
+        ("v in 20..31", a_float, "v >= 20 and v < 31", "b", "bc"),
+        ("v in 20..=41", a_float, "v >= 20 and v <= 41", "b", "bc"),
+        ("v not in 20..31", a_float, "v < 20 or v >= 31", "acd", "ad"),
+        (
+            "v not in LOW..=41",
+            a_float,
+            "v < 20 or v > 41",
+            "acd",
+            "ad",
+        ),
+        (
+            "v + 1 in 20..32",
+            "and `v + 1` is a float",
+            "v + 1 >= 20 and v + 1 < 32",
+            "b",
+            "bc",
+        ),
+        (
+            "v in 20..HIGH",
+            "and `30.5` is no integer",
+            "v >= 20 and v < 30.5",
+            "b",
+            "b",
+        ),
+        (
+            "n in 19.5..=HIGH",
+            "and `19.5` is no integer",
+            "n >= 19.5 and n <= 30.5",
+            "bc",
+            "bc",
+        ),
+        (
+            "n not in 19.5..30.5",
+            "and `19.5` is no integer",
+            "n < 19.5 or n >= 30.5",
+            "acd",
+            "ad",
+        ),
+        (
+            "n * 0.5 in 1..11",
+            "and `n * 0.5` is a float",
+            "n * 0.5 >= 1 and n * 0.5 < 11",
+            "b",
+            "ab",
+        ),
+    ] {
+        let program = |condition: &str| {
+            format!("{declared}stream S = A\n    .where({condition})\n    .emit(x: s)\n")
+        };
+        let letters = |written: &str| -> Vec<Value> {
+            written.chars().map(|c| json!(c.to_string())).collect()
+        };
+        let written = program(condition);
+        check_warned(
+            &written,
+            "8:5",
+            "W062",
+            &[says, &format!("hint: write `{meant}`")],
+        );
+        assert_eq!(kept(&written), letters(keeps), "{written}");
+        let followed = program(meant);
+        assert_eq!(warnings(&followed), Vec::<String>::new(), "{followed}");
+        assert_eq!(kept(&followed), letters(then), "{followed}");
+    }
+    // An average is a float, and so is the result that gives one.
+    for (aggregate, says) in [
+        ("m: avg(n)", "`m` is a float"),
+        ("m: sum(n) * 1.5", "`m` is a float"),
+    ] {
+        let program = format!(
+            "{declared}stream S = A\n    .window(4)\n    .aggregate({aggregate})\n    \
+             .where(m in 1..200)\n    .emit(x: m)\n"
+        );
+        check_warned(
+            &program,
+            "10:5",
+            "W062",
+            &[says, "hint: write `m >= 1 and m < 200`"],
+        );
+    }
+    // An integer, a sum of integers, a count, and what nothing says the kind of.
+    for condition in [
+        "n in 1..50",
+        "n * 2 in LOW..=60",
+        "to_int(v) in 1..50",
+        "timestamp in 1..50",
+        "s in 1..50",
+        "other in 1..50",
+    ] {
+        let program =
+            format!("{declared}event B:\n    k: str\nstream S = A\n    .where({condition})\n");
+        let warned = warnings(&program.replace("event B", "event C"));
+        assert!(
+            !warned.iter().any(|w| w.contains("W062")),
+            "{program}{warned:?}"
+        );
+    }
+    let totals = format!(
+        "{declared}stream S = A\n    .window(4)\n    .aggregate(t: sum(n), c: count(), l: last(n))\n    \
+         .where(t in 1..200 and c in 1..=4 and l in 1..50)\n    .emit(x: t)\n"
+    );
+    assert_eq!(warnings(&totals), Vec::<String>::new(), "{totals}");
+}
+
+/// A range among the values of a list is one of them, a list itself: `in` looks
+/// for the value beside it.
+#[test]
+fn a_range_among_the_values_of_a_list_is_said() {
+    for (condition, meant, holds) in [
+        ("v in [22, 1..8]", "v == 22 or v in 1..8", true),
+        ("v in [1..8]", "v in 1..8", true),
+        ("v in [1, 2, 4..=9]", "v in [1, 2] or v in 4..=9", true),
+        ("v in [1..3, 4..=9]", "v in 1..3 or v in 4..=9", true),
+        ("v not in [22, 1..8]", "v != 22 and v not in 1..8", false),
+        (
+            "v not in [1, 2, 6..8]",
+            "v not in [1, 2] and v not in 6..8",
+            true,
+        ),
+        ("v in PORTS", "v == 22 or v in 1..8", true),
+    ] {
+        let program = |condition: &str| {
+            format!(
+                "const PORTS = [22, 1..8]\n{}",
+                WHERE.replace('@', condition)
+            )
+        };
+        let says = "among the values of the list, and `";
+        let hint = format!("hint: write `{meant}`");
+        let written = program(condition);
+        check_warned(&written, "3:5", "W062", &[says, "a list itself", &hint]);
+        // None of the values is a number of the range.
+        let kept = results(&written, &EVENTS[..1]).len();
+        assert_eq!(kept, usize::from(condition.contains("not")), "{written}");
+        let meant = program(meant);
+        assert_eq!(warnings(&meant), Vec::<String>::new(), "{meant}");
+        let kept = results(&meant, &EVENTS[..1]).len();
+        assert_eq!(kept, usize::from(holds), "{meant}");
     }
 }
 
@@ -1691,6 +1901,61 @@ const RESULTS: &[(&str, &str, &str)] = &[
         "5:5",
         "a result of `T`",
     ),
+    // The step of a named pattern, or of the matches that a stream gives.
+    (
+        "pattern P = A as total -> C as c within 1m\nstream S = P\n    .emit(x: total.v)\n",
+        "4:5",
+        "the event of a step",
+    ),
+    (
+        "pattern P = A as total -> C as c within 1m\nstream S = P\n    \
+         .alert(message: \"by {total.k}\")\n    .emit(x: 1)\n",
+        "4:5",
+        "the event of a step",
+    ),
+    (
+        "pattern P = A as total -> C as c within 1m\nstream S = P\n    \
+         .not(D where v > total.v)\n    .emit(x: 1)\n",
+        "4:5",
+        "the event of a step",
+    ),
+    (
+        "stream M = A as total -> C as c\n    .within(1m)\nstream S = M\n    \
+         .where(total.v > 1)\n    .emit(x: 1)\n",
+        "5:5",
+        "the event of a step",
+    ),
+    (
+        "stream M = A as total -> C as c\n    .within(1m)\nstream S = M\n    .window(1)\n    \
+         .aggregate(x: sum(total.v))\n    .emit(x: x)\n",
+        "6:5",
+        "the event of a step",
+    ),
+    (
+        "stream M = A as total -> C as c\n    .within(1m)\nstream S = merge(M, D)\n    \
+         .emit(x: total.v)\n",
+        "5:5",
+        "a result that the stream reads",
+    ),
+    // A field that an `emit` gives, of the function called or of one it calls.
+    (
+        "fn f(q: float):\n    emit Note(total: q)\nstream S = A\n    .process(f(v))\n    \
+         .where(total > 1)\n    .emit(x: 1)\n",
+        "6:5",
+        "a result that the stream reads",
+    ),
+    (
+        "fn f(q: float):\n    g(q)\nfn g(q: float):\n    if q > 1:\n        \
+         emit Note(total: q)\nstream S = A\n    .process(f(v))\n    .emit(x: total)\n",
+        "9:5",
+        "a result that the stream reads",
+    ),
+    (
+        "fn f(q: float):\n    emit Note(total: q)\nstream T = A\n    .process(f(v))\n\
+         stream S = Note\n    .emit(x: total)\n",
+        "7:5",
+        "a field that a function emits",
+    ),
     // A value made of the constant is another.
     (
         "stream S = A\n    .window(1)\n    .aggregate(total: sum(total))\n    \
@@ -1770,7 +2035,22 @@ fn a_key_does_not_take_the_name_of_a_constant() {
         check_refused(&program, place, ONE_NAME, &says);
         once(&program);
         check_gives(&program.replace("const k", "const zone"), &json!(1));
+        // One that is computed has no value there either.
+        let computed = program.replace("= \"z\"", "= upper(\"z\")");
+        let says = "`k` has no value where it is read: it is computed by `upper(\"z\")`";
+        check_refused(&computed, "1:1", "E055", &[says]);
+        once(&computed);
+        check_gives(&computed.replace("const k", "const zone"), &json!(1));
     }
+    // The event has the field for certain: it is the key, which a warning says.
+    let declared = "const k = upper(\"z\")\nevent A:\n    k: str\nstream S = A\n    \
+                    .partition_by(k)\n    .window(1)\n    .aggregate(x: count())\n    \
+                    .emit(x: x)\n";
+    let says =
+        "`k` says two things here: a constant, which is computed, and a field of the event, \
+                which is the one read";
+    check_warned(declared, "5:5", "W018", &[says, "hint: rename one of them"]);
+    check_gives(declared, &json!(1));
 }
 
 /// The name of a constant is the constant's wherever no result has it.
@@ -1848,6 +2128,30 @@ fn a_constant_is_read_where_no_result_has_its_name() {
             "const total = 100\nstream T = A\n    .emit(total: v)\nstream S = T as t -> C as c\n    \
              .within(1m)\n    .emit(x: total)\n",
             json!(100),
+        ),
+        // No stream reads the step, nor the field that a function emits.
+        (
+            "const total = 4\npattern P = A as a -> C as total within 1m\nstream T = P\n    \
+             .emit(y: a.v)\nstream S = A\n    .where(v > total)\n    .emit(x: total)\n",
+            json!(4),
+        ),
+        (
+            "const total = 100\nfn f(q: float):\n    emit Other(total: q)\nfn g(q: float):\n    \
+             emit Note(n: q)\nstream T = A\n    .process(f(v))\nstream S = A\n    \
+             .process(g(v))\n    .where(n < total)\n    .emit(x: total)\n",
+            json!(100),
+        ),
+        // The function emits the constant itself.
+        (
+            "const total = 100\nfn f(q: float):\n    emit Note(total: total, n: q)\nstream S = A\n    \
+             .process(f(v))\n    .where(n < total)\n    .emit(x: total)\n",
+            json!(100),
+        ),
+        // One that is computed takes the place of no field that is emitted.
+        (
+            "let total = max([100, 2])\nfn f(q: float):\n    emit Note(total: q)\nstream S = A\n    \
+             .process(f(v))\n    .emit(x: total)\n",
+            json!(5.0),
         ),
         // In the argument of the aggregate itself, the event before it.
         (

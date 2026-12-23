@@ -1729,17 +1729,24 @@ topic | "x-" + SITES.n | `topic: "x-" + 4`: `+` joins strings, and `4` is not on
 topic | "x-" + SITES.xx + region | `topic: "x-" + SITES.xx + region`: the constant `SITES` has no value under `xx`
 topic | [SITES.eu, SITES.xx] | `topic: ["par", SITES.xx]`: a list is not a topic
 topic | upper(REGION) | `topic: upper(REGION)`: a topic reads names, and does not compute `upper(REGION)`
-topic | SITES["eu"] | `topic: SITES["eu"]`: a topic reads names, and does not compute `SITES["eu"]`
-topic | {"a": "b"}.a | `topic: {"a": "b"}.a`: a topic reads names, and does not compute `{"a": "b"}.a`
+topic | SITES["xx"] | `topic: SITES["xx"]`: a topic reads names, and does not compute `SITES["xx"]`
+topic | N + 2 + "-x" | `topic: 5 + "-x"`: `+` joins strings, and `5` is not one
 topic | PORTS | `topic: PORTS`: the constant `PORTS` is not a literal a parameter can hold
-qos | 1 + 2 | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
-qos | T.region | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
-qos | upper(SITE) | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | T.region | `qos`: a parameter is worked out when the program loads: it calls no function and reads no event
+qos | upper(SITE) | `qos`: a parameter is worked out when the program loads: it calls no function and reads no event
+qos | 1 / 0 | `qos`: it has no value: an operation does not take what it is given, or a map or a list has no such entry
+qos | 3 - N / (N - 3) | `qos`: it has no value: an operation does not take what it is given, or a map or a list has no such entry
+qos | 5s + N | `qos`: it has no value: an operation does not take what it is given, or a map or a list has no such entry
+qos | [SITES.eu * 2] | `qos`: it has no value: an operation does not take what it is given, or a map or a list has no such entry
+qos | 1..4 | `qos`: a parameter cannot hold a range
+qos | [N..4] | `qos`: a parameter cannot hold a range
 qos | @2026-12-01T09:00:00Z | `qos`: a parameter cannot hold a timestamp
 qos | {"a": [1, null]} | `qos`: a parameter cannot hold null
 qos | {"a": AT} | `qos`: the constant `AT` is not a literal a parameter can hold
-qos | ["a", 1 + 2] | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
-qos | SITES["eu"] | `qos`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+qos | ["a", T.n + 2] | `qos`: a parameter is worked out when the program loads: it calls no function and reads no event
+qos | SITES["xx"] | `qos`: the constant `SITES` has no value under `xx`
+qos | SITES.in["xx"] | `qos`: the constant `SITES` has no value under `in.xx`
+qos | PAIR[9] | `qos`: the constant `PAIR` has no value under `9`
 qos | SITES.xx | `qos`: the constant `SITES` has no value under `xx`
 qos | {"a": SITES.in.xx} | `qos`: the constant `SITES` has no value under `in.xx`
 qos | null | `qos`: a parameter cannot hold null
@@ -1748,9 +1755,8 @@ tags | ["a", null] | `tags`: a parameter cannot hold null
 tags | ["a", AT] | `tags`: the constant `AT` is not a literal a parameter can hold
 tags | [REGION, null] | `tags`: a parameter cannot hold null
 tags | [SITES.eu, SITES.no] | `tags`: the constant `SITES` has no value under `no`
-tags | [SITES.eu, upper(REGION)] | `tags`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
+tags | [SITES.eu, upper(REGION)] | `tags`: a parameter is worked out when the program loads: it calls no function and reads no event
 base | "https://h/" + SITES.xx | `base`: the constant `SITES` has no value under `xx`
-base | "https://h/" + SITES.n | `base`: a parameter holds a literal, or strings joined by `+`, and computes nothing else
 host | last | `host`: `last` is a `var`, whose value can change
 host | last.eu | `host`: `last` is a `var`, whose value can change
 host | [fast, last] | `host`: `last` is a `var`, whose value can change
@@ -1846,7 +1852,11 @@ fn a_topic_that_has_a_text_raises_nothing() {
         "SITES.eu",
         "SITES.in.us",
         "SITES?.eu",
+        "SITES[\"eu\"]",
+        "{\"a\": \"b\"}.a",
         "SITES.n",
+        "N * 2",
+        "N + SITES.n",
         "\"in.\" + SITES.eu + region + SITES.in.us",
     ] {
         for (i, vpl) in with_parameter("topic", value).into_iter().enumerate() {
@@ -1936,6 +1946,15 @@ fn a_parameter_that_holds_a_value_is_not_refused() {
         "{\"a\": SITES.in.us, \"b\": fast}",
         "{\"a\": REGION, \"b\": [fast, \"x\" + REGION]}",
         "-N",
+        "1 + 2",
+        "N + SITES.n",
+        "2 * WAIT + 1m",
+        "[\"a\", 1 + 2]",
+        "SITES[\"eu\"]",
+        "PAIR[1]",
+        "\"https://h/\" + SITES.n",
+        "if N > 2 then REGION else \"us\"",
+        "SITES.no ?? 3",
     ] {
         for vpl in with_parameter("qos", value) {
             let found = validate_vpl(&vpl);
@@ -4549,16 +4568,15 @@ fn told(vpl: &str) -> Vec<String> {
     told.collect()
 }
 
-/// A stream that reads a name reads the constant, whatever field has it: a
-/// field that an event declares under the name of a constant is said, once, at
-/// the constant.
+/// A stream that reads a name reads the constant, whatever field has it. Where
+/// the event it reads declares such a field, that is said, once, at the constant.
 #[test]
-fn w018_a_constant_with_the_name_of_a_declared_field_is_said() {
-    let stream = "stream S = E\n    .where(limit > 3)\n    .emit(x: 1)\n";
-    let events = "event E:\n    limit: int\nevent F:\n    limit: int\n";
+fn w018_a_constant_read_in_the_place_of_a_declared_field_is_said() {
+    let stream = "stream S = E\n    .where(limit > 3)\n    .emit(x: limit)\n";
+    let events = "event E:\n    limit: int\n    name: str\nevent F:\n    limit: int\n";
     let said = "W018 `limit` is a constant and a field of `event E`: a stream that reads `limit` \
                 reads the constant; rename one of them; `.select(limit)` gives the field, and so \
-                does `e.limit` after `E as e`";
+                does `e.limit` where `e` is the alias of the event";
     for (declared, at) in [
         ("const limit = 5\n", "1:1"),
         ("let limit = 2 + 3\n", "1:1"),
@@ -4566,7 +4584,7 @@ fn w018_a_constant_with_the_name_of_a_declared_field_is_said() {
     ] {
         let vpl = format!("{declared}{events}{stream}");
         assert_eq!(told(&vpl), [format!("{at} {said}")], "{vpl}");
-        let vpl = format!("{events}{stream}{declared}");
+        let vpl = format!("{events}{stream}{declared}{}", stream.replace("S =", "T ="));
         assert_eq!(told(&vpl).len(), 1, "{vpl}");
     }
     // One that no event declares, a `var` and a name of a body.
@@ -4577,6 +4595,40 @@ fn w018_a_constant_with_the_name_of_a_declared_field_is_said() {
     ] {
         let vpl = format!("{declared}{events}{stream}");
         assert_eq!(told(&vpl), Vec::<String>::new(), "{vpl}");
+    }
+    // Wherever a stream reads the event.
+    let bus = "connector Bus = nats(url: \"nats://h\", limit: limit)\n";
+    let reads = |stream: &str| told(&format!("const limit = 5\n{events}{bus}{stream}"));
+    for stream in [
+        "stream S = E where limit > 3\n    .emit(x: 1)\n",
+        "stream S = E as e -> F where limit > 3 as f\n    .within(1m)\n    .emit(x: 1)\n",
+        "stream S = E as e\n    .where(e.limit > limit)\n    .emit(x: 1)\n",
+        "stream S = E\n    .select(limit, more: limit + 1)\n    .emit(x: 1)\n",
+        "stream S = E\n    .emit(x: [name, limit])\n",
+        "stream S = E\n    .where(name != \"a # b\" and limit > 3)\n    .emit(x: 1)\n",
+    ] {
+        let told = reads(stream);
+        assert!(
+            told.iter().any(|d| d.contains(" W018 ")),
+            "{stream}{told:?}"
+        );
+    }
+    // Nothing reads the constant where the event has the field.
+    for stream in [
+        "",
+        "stream S = E as e\n    .where(e.limit > 3)\n    .emit(limit: e.limit)\n",
+        "stream S = E\n    .select(limit)\n    .emit(x: 1)\n",
+        "stream S = E\n    .select(limit: name)\n    .emit(x: 1)\n",
+        "stream S = E\n    .where(name == \"limit\")\n    .emit(limit: 1)\n",
+        "stream S = E  # no limit\n    .where(name == \"a\")  # the limit\n    .emit(x: 1)\n",
+        "stream S = G\n    .where(limit > 3)\n    .emit(x: 1)\n",
+        "stream S = E\n    .emit(x: 1)\n    .to(Bus, topic: \"t\", limit: limit)\n",
+    ] {
+        let told = reads(stream);
+        assert!(
+            !told.iter().any(|d| d.contains(" W018 ")),
+            "{stream}{told:?}"
+        );
     }
 }
 
@@ -4675,6 +4727,22 @@ fn w040_an_assignment_in_a_body_is_to_a_var() {
         (
             "    n := 1\n    n := 2\n",
             "3:5 W040 nothing in the function declares `n`; write `var n = ...`",
+        ),
+        // Its first value is that of what is made on it.
+        (
+            "    for i in 0..x:\n        n := n + i\n",
+            "4:9 W040 nothing in the function declares `n`; write `var n = 0`, its first value, \
+             above the loop",
+        ),
+        (
+            "    if x > 1:\n        n := n * 2\n",
+            "4:9 W040 nothing in the function declares `n`; write `var n = 1`, its first value, \
+             above it",
+        ),
+        (
+            "    while x > 1:\n        out := push(out, x)\n        x := x - 1\n",
+            "4:9 W040 nothing in the function declares `out`; write `var out = []`, its first \
+             value, above the loop",
         ),
         (
             "    cuont := 1\n",

@@ -15,15 +15,16 @@
 //! has no value (E062).
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
-use super::args::render;
+use super::args::{self, render};
 use super::kinds::quoted;
+use super::shapes::Shape;
 use super::suggest::did_you_mean;
 use super::{given, Diagnostic, RelatedSpan, Severity, Validator};
-use crate::ast::{Expr, Program, Stmt};
+use crate::ast::{BinOp, Expr, Program, Stmt};
 use crate::constant::{self, NoLiteral, MOST_VALUES};
-use crate::span::{Span, Spanned};
+use crate::span::Span;
 use crate::types::Type;
 
 /// A constant with no value where it is read.
@@ -35,16 +36,17 @@ const NO_VALUE: &str = "E062";
 /// A constant that is no value of the type it is declared with.
 const ONE_NAME: &str = "E018";
 /// A constant with the name of a field.
-const A_FIELD_TOO: &str = "W018";
+pub(super) const A_FIELD_TOO: &str = "W018";
 
 /// A `let` or a `const` that holds a literal.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(super) struct Constant {
     /// Its declaration.
     pub(super) span: Span,
-    /// Whether a parameter of a connector can hold its value: not null, a
-    /// timestamp nor a range, nor a list or a map of them.
-    pub(super) fits_a_parameter: bool,
+    /// The literal, which the parser has put in the place of its name.
+    pub(super) value: Expr,
+    /// The division in its declaration that leaves a fraction out: `95 / 100`.
+    pub(super) cut: Option<Expr>,
 }
 
 /// A `let` or a `const` whose text does not say what its value is.
@@ -79,10 +81,10 @@ fn literal(e: &Expr) -> Result<Cow<'_, Expr>, NoLiteral<'_>> {
 pub(super) fn declare(v: &mut Validator, name: &str, value: &Expr, span: Span) {
     let why = match literal(value) {
         Ok(literal) => {
-            let fits_a_parameter = fits_a_parameter(&literal);
             let constant = Constant {
                 span,
-                fits_a_parameter,
+                value: literal.into_owned(),
+                cut: cut_division(value).cloned(),
             };
             v.constants.insert(name.to_string(), constant);
             return;
@@ -102,27 +104,191 @@ pub(super) fn declare(v: &mut Validator, name: &str, value: &Expr, span: Span) {
     v.computed.insert(name.to_string(), computed);
 }
 
-/// What the declaration of the constant `name` in `program` gives it.
-pub(super) fn declared<'p>(program: &'p Program, name: &str) -> Option<&'p Expr> {
-    let of_the_name = |stmt: &'p Spanned<Stmt>| match &stmt.node {
-        Stmt::VarDecl {
-            mutable: false,
-            name: declared,
-            value,
-            ..
+/// The first division of two integers in `e` that leaves a fraction out, for two
+/// integers divide as integers: `95 / 100` is 0.
+pub(super) fn cut_division(e: &Expr) -> Option<&Expr> {
+    if let Expr::Binary {
+        op: BinOp::Div,
+        left,
+        right,
+    } = e
+    {
+        if let (Some(Expr::Int(a)), Some(Expr::Int(b))) =
+            (args::literal(left), args::literal(right))
+        {
+            if a.checked_rem(b).is_some_and(|left_out| left_out != 0) {
+                return Some(e);
+            }
         }
-        | Stmt::ConstDecl {
-            name: declared,
-            value,
-            ..
-        } => (declared == name).then_some(value),
-        _ => None,
-    };
-    program.statements.iter().find_map(of_the_name)
+    }
+    let mut found = None;
+    e.each_child(&mut |child| found = found.or_else(|| cut_division(child)));
+    found
 }
 
-/// Whether a parameter of a connector can hold the literal `e`.
-fn fits_a_parameter(e: &Expr) -> bool {
+/// The constants that the text at `span` names, in the order it names them.
+pub(super) fn named_at(v: &Validator, span: Span) -> impl Iterator<Item = (&String, &Constant)> {
+    named_in(v, v.snippet(span).unwrap_or_default())
+}
+
+fn named_in<'v>(
+    v: &'v Validator,
+    text: &'v str,
+) -> impl Iterator<Item = (&'v String, &'v Constant)> {
+    let names = text.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+    names.filter_map(|name| v.constants.get_key_value(name))
+}
+
+/// The division that leaves a fraction out of `second`, an argument of `name` in
+/// the statement at `span`: it is written there, or in the declaration of the
+/// constant that is written there. With the names it is written with.
+pub(super) fn cut_argument(
+    v: &Validator,
+    name: &str,
+    second: &Expr,
+    span: Span,
+) -> Option<(Expr, Expr)> {
+    let (cut, at) = if let Some(cut) = cut_division(second) {
+        (cut, span)
+    } else {
+        let text = v.snippet(span)?;
+        let mut calls = text.match_indices(name).filter_map(|(at, _)| {
+            let args = text[at + name.len()..].trim_start().strip_prefix('(')?;
+            let mut open = 1;
+            let end = args.find(|c| {
+                open += i32::from(c == '(') - i32::from(c == ')');
+                open == 0
+            })?;
+            let mut constants = named_in(v, &args[..end]);
+            constants.find_map(|(_, of)| Some((of.cut.as_ref()?, of)))
+        });
+        let (cut, of) = calls.find(|(_, of)| of.value == *second)?;
+        (cut, of.span)
+    };
+    Some((cut.clone(), as_named(v, cut, at)))
+}
+
+/// `e`, an operation on two literals, with the names that the text at `span` has
+/// in their place.
+fn as_named(v: &Validator, e: &Expr, span: Span) -> Expr {
+    let Expr::Binary { op, left, right } = e else {
+        return e.clone();
+    };
+    let text = v.snippet(span).unwrap_or_default();
+    let forms = |of: &Expr| -> Vec<Expr> {
+        let named = named_in(v, text).filter(|(_, constant)| constant.value == *of);
+        let named = named.map(|(name, _)| Expr::Ident(name.clone()));
+        named.chain([of.clone()]).collect()
+    };
+    let rights = forms(right);
+    let each = forms(left).into_iter().flat_map(|left| {
+        let with = move |right: &Expr| Expr::Binary {
+            op: *op,
+            left: Box::new(left.clone()),
+            right: Box::new(right.clone()),
+        };
+        rights.iter().map(with).collect::<Vec<_>>()
+    });
+    let mut each = each.filter(|e| text.contains(&render(e)));
+    each.next().unwrap_or_else(|| e.clone())
+}
+
+/// E062 on `e`, the path to an entry that a literal does not hold, most often
+/// that of a constant: `LIMITS.hihg`, `PORTS[9]`. It has no value on any event.
+pub(super) fn no_entry(v: &mut Validator, e: &Expr, span: Span) {
+    // That of an entry in turn is said where the walk comes to it.
+    if !matches!(literal(e), Err(NoLiteral::WithoutValue(part)) if std::ptr::eq(part, e)) {
+        return;
+    }
+    let (of, key) = match e {
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
+            (expr, Expr::Str(member.clone()))
+        }
+        Expr::Index { expr, index } => (expr, (**index).clone()),
+        _ => return,
+    };
+    let written = as_written(v, of, e, span);
+    let path = written.as_ref().unwrap_or(e);
+    let whole = match path {
+        Expr::Member { expr, .. }
+        | Expr::OptionalMember { expr, .. }
+        | Expr::Index { expr, .. } => quoted(expr),
+        _ => return,
+    };
+    let mut room = MOST_VALUES;
+    let (why, hint) = match (constant::value(of, &mut room), &key) {
+        (Ok(Expr::Map(entries)), Expr::Str(key)) => {
+            let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+            let near = did_you_mean(key, &names);
+            (
+                format!("{whole} has no entry `{key}`"),
+                format!("its entries are `{}`{near}", names.join(", ")),
+            )
+        }
+        (Ok(Expr::Array(items)), Expr::Int(_)) => (
+            format!("{whole} holds {} values", items.len()),
+            "an index is a place in the list, from 0, or from the end below 0".to_string(),
+        ),
+        (Ok(value), _) => (
+            format!("{whole} is {}", quoted(&value)),
+            "a map has a value for its keys, a list and a text for a place in them".to_string(),
+        ),
+        (Err(_), _) => return,
+    };
+    let message = format!("{} has no value: {why}", quoted(path));
+    v.emit_with_hint(Severity::Error, span, NO_VALUE, message, hint);
+}
+
+/// `e`, a path from the literal `of`, as the statement at `span` writes it when a
+/// constant holds `of`: `LIMITS.hihg`, `SITES.eu.prot`.
+fn as_written(v: &Validator, of: &Expr, e: &Expr, span: Span) -> Option<Expr> {
+    /// The path from `at`, which holds `value`, to `of`.
+    fn path_to(of: &Expr, value: &Expr, at: Expr) -> Option<Expr> {
+        if value == of {
+            return Some(at);
+        }
+        let next = |value: &Expr, key: Expr| {
+            let expr = Box::new(at.clone());
+            let at = match key {
+                Expr::Str(member) => Expr::Member { expr, member },
+                index => Expr::Index {
+                    expr,
+                    index: Box::new(index),
+                },
+            };
+            path_to(of, value, at)
+        };
+        match value {
+            Expr::Map(entries) => {
+                let mut entries = entries.iter();
+                entries.find_map(|(key, value)| next(value, Expr::Str(key.clone())))
+            }
+            Expr::Array(items) => {
+                let mut items = items.iter().zip(0..);
+                items.find_map(|(value, place)| next(value, Expr::Int(place)))
+            }
+            _ => None,
+        }
+    }
+    let paths = named_at(v, span).filter_map(|(name, constant)| {
+        let whole = path_to(of, &constant.value, Expr::Ident(name.clone()))?;
+        let mut path = e.clone();
+        if let Expr::Member { expr, .. }
+        | Expr::OptionalMember { expr, .. }
+        | Expr::Index { expr, .. } = &mut path
+        {
+            **expr = whole;
+        }
+        Some(path)
+    });
+    // Of two that hold the same, the one whose path the text has.
+    let text = v.snippet(span).unwrap_or_default();
+    paths.min_by_key(|path| !text.contains(&render(path)))
+}
+
+/// Whether a parameter of a connector can hold the literal `e`: neither null, a
+/// timestamp nor a range, nor a list or a map of them.
+pub(super) fn fits_a_parameter(e: &Expr) -> bool {
     let mut fits = !matches!(e, Expr::Null | Expr::Timestamp(_) | Expr::Range { .. });
     e.each_child(&mut |child| fits &= fits_a_parameter(child));
     fits
@@ -212,8 +378,8 @@ pub(super) fn is_read(v: &mut Validator, name: &str, span: Span) -> bool {
         }
         Why::Lambda => {
             let hint = format!(
-                "write the lambda where `{to_change}` is read, or a function, \
-                 `fn {to_change}(x: int) -> int:`"
+                "write the lambda in the `.map()` or the `.filter()` that reads it; elsewhere, \
+                 a function, `fn {to_change}(x: int) -> int:`, is called: `{to_change}(v)`"
             );
             (NOT_GIVEN, no_value("is a lambda"), hint)
         }
@@ -236,6 +402,12 @@ pub(super) fn is_read(v: &mut Validator, name: &str, span: Span) -> bool {
         }],
     });
     true
+}
+
+/// Whether `name` is a constant that holds a lambda.
+pub(super) fn is_a_lambda(v: &Validator, name: &str) -> bool {
+    let computed = v.computed.get(name);
+    computed.is_some_and(|of| matches!(of.why, Why::Lambda))
 }
 
 /// What the first of `names` reads, each of which reads the next, and the last
@@ -374,6 +546,11 @@ pub(super) fn check_declaration(v: &mut Validator, stmt: &Stmt, refused: bool, s
     }
 }
 
+/// Whether the number `e` has a fraction.
+pub(super) fn is_a_fraction(e: &Expr) -> bool {
+    matches!(args::literal(e), Some(Expr::Float(f)) if f.fract() != 0.0)
+}
+
 /// The most names of types that lead from one to the next: `type T = T` does
 /// without end.
 const MOST_ALIASES: usize = 32;
@@ -389,7 +566,9 @@ fn may_be(v: &Validator, e: &Expr, ty: &Type, aliases: usize) -> bool {
     match (ty, e) {
         (_, Expr::Null) | (Type::Any | Type::Unknown | Type::Null | Type::Stream(_), _) => true,
         (Type::Optional(ty), e) => is(e, ty),
-        (Type::Int | Type::Float, _) => number,
+        // 5.0 is one, and 2.5 is not.
+        (Type::Int, _) => number && !is_a_fraction(e),
+        (Type::Float, _) => number,
         (Type::Bool, e) => matches!(e, Expr::Bool(_)),
         (Type::Str, _) => text,
         (Type::Timestamp, e) => number || text || matches!(e, Expr::Timestamp(_)),
@@ -412,31 +591,81 @@ fn may_be(v: &Validator, e: &Expr, ty: &Type, aliases: usize) -> bool {
     }
 }
 
-/// W018 on each constant with the name of a field that an event declares: a
-/// stream reads the constant under it.
-pub(super) fn named_as_a_field(v: &mut Validator, program: &Program) {
-    let mut said = HashSet::new();
-    for stmt in &program.statements {
-        let Stmt::EventDecl { name, fields, .. } = &stmt.node else {
-            continue;
-        };
-        for field in fields {
-            let constant = v.constants.get(&field.name).map(|constant| constant.span);
-            let Some(span) = constant.filter(|_| said.insert(&field.name)) else {
-                continue;
-            };
-            let read = render(&Expr::Ident(field.name.clone()));
-            let message = format!(
-                "`{read}` is a constant and a field of `event {name}`: a stream that reads \
-                 `{read}` reads the constant"
-            );
-            let hint = format!(
-                "rename one of them; `.select({read})` gives the field, and so does `e.{read}` \
-                 after `{name} as e`"
-            );
-            v.emit_with_hint(Severity::Warning, span, A_FIELD_TOO, message, hint);
+/// W018, once and at its declaration, on each constant that the text at `span`
+/// names bare, where `event` is read and its type declares a field of that name:
+/// the constant is read. Not on one of `kept`, the names of a `.select(k)`.
+pub(super) fn instead_of_a_field(v: &mut Validator, event: &Shape<'_>, kept: &[&str], span: Span) {
+    let text = v.snippet(span).unwrap_or_default();
+    let mut kept = kept.to_vec();
+    let read = bare_names(text).into_iter().filter(|name| {
+        // The field, once.
+        if let Some(field) = kept.iter().position(|kept| kept == name) {
+            kept.swap_remove(field);
+            return false;
         }
+        event.fields.declares(name) && v.constants.contains_key(*name)
+    });
+    let read: BTreeSet<String> = read.map(String::from).collect();
+    for name in read {
+        let declared = v.constants[&name].span;
+        let said = |d: &Diagnostic| d.code == Some(A_FIELD_TOO) && d.span == declared;
+        if v.diagnostics.iter().any(said) {
+            continue;
+        }
+        let read = render(&Expr::Ident(name));
+        let of = event.fields.only_type();
+        let of = of.map_or_else(|| "the event".to_string(), |ty| format!("`event {ty}`"));
+        let message = format!(
+            "`{read}` is a constant and a field of {of}: a stream that reads `{read}` reads the \
+             constant"
+        );
+        let hint = format!(
+            "rename one of them; `.select({read})` gives the field, and so does `e.{read}` where \
+             `e` is the alias of the event"
+        );
+        v.diagnostics.push(Diagnostic {
+            severity: Severity::Warning,
+            span: declared,
+            message,
+            code: Some(A_FIELD_TOO),
+            hint: Some(hint),
+            related: vec![RelatedSpan {
+                span,
+                message: format!("`{read}` is read here"),
+            }],
+        });
     }
+}
+
+/// The names that `text` reads alone: not `k` in `e.k`, in `k: e.k`, in a text or
+/// in a comment.
+fn bare_names(text: &str) -> Vec<&str> {
+    let is_name = |c: char| c.is_alphanumeric() || c == '_';
+    let mut names = Vec::new();
+    let mut before = ' ';
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let up_to = |end: Option<usize>| end.map_or(rest.len(), |end| end + first.len_utf8());
+        let inside = &rest[first.len_utf8()..];
+        let length = match first {
+            '"' | '\'' => up_to(inside.find(first)) + usize::from(inside.contains(first)),
+            '#' => up_to(inside.find('\n')),
+            _ if is_name(first) => {
+                let length = rest.find(|c| !is_name(c)).unwrap_or(rest.len());
+                let is_given = rest[length..].trim_start().starts_with(':');
+                if before != '.' && !is_given {
+                    names.push(&rest[..length]);
+                }
+                length
+            }
+            _ => first.len_utf8(),
+        };
+        if !first.is_whitespace() {
+            before = first;
+        }
+        rest = &rest[length..];
+    }
+    names
 }
 
 /// What a `name` alone, the value of a parameter of a connector, is when it is

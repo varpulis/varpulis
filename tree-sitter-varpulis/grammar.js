@@ -411,7 +411,7 @@ module.exports = grammar({
         ),
 
         named_argument: $ => seq(
-            field('name', $.identifier),
+            field('name', choice($.identifier, $.quoted_identifier)),
             ':',
             field('value', $._expression),
         ),
@@ -429,7 +429,7 @@ module.exports = grammar({
         )),
 
         field_declaration: $ => prec(1, seq(
-            field('name', $.identifier),
+            field('name', choice($.identifier, $.quoted_identifier)),
             ':',
             field('type', $._type),
             optional('?'),
@@ -683,13 +683,13 @@ module.exports = grammar({
         member_expression: $ => prec.left(seq(
             field('object', $._expression),
             '.',
-            field('member', $.identifier),
+            field('member', choice($.identifier, $.quoted_identifier)),
         )),
 
         optional_member_expression: $ => prec.left(seq(
             field('object', $._expression),
             '?.',
-            field('member', $.identifier),
+            field('member', choice($.identifier, $.quoted_identifier)),
         )),
 
         index_expression: $ => prec.left(seq(
@@ -713,6 +713,7 @@ module.exports = grammar({
 
         primary_expression: $ => choice(
             $.identifier,
+            $.quoted_identifier,
             $.integer,
             $.float,
             $.string,
@@ -742,6 +743,9 @@ module.exports = grammar({
         // ========================================================================
 
         identifier: $ => /[a-zA-Z_][a-zA-Z0-9_]*/,
+
+        // The name of a field that is no identifier: `cs-uri-query`.
+        quoted_identifier: $ => /`[^`\n]+`/,
 
         integer: $ => /[0-9]+/,
 

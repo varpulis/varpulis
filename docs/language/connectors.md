@@ -74,10 +74,15 @@ to others, `url: "nats://" + HOSTS.eu`. A name that nothing declares, written
 without quotes, is its own text (`host: localhost`) and gives the warning W082:
 write `host: "localhost"`. In the topic of a `.to()`, it is read on the event.
 
+A value is worked out when the program loads, as that of a constant is:
+`port: BASE + 1`, `max_len: 2 * SIZE`, `url: HOSTS["eu"]`. A `+` adds two numbers
+or two durations, and joins a text to what is beside it: with `BASE` 4000,
+`port: BASE + 1` is 4001 and `url: "nats://h:" + BASE` is `nats://h:4000`.
+
 A value that no parameter can hold is refused (E061), whatever the connector's
 type: null, a timestamp or a range, written there or held by a constant, an
 entry that the constant does not hold, a `var`, whose value can change, and an
-expression that computes something (`qos: 1 + 1`). A constant that is computed,
+expression that calls a function or reads an event. A constant that is computed,
 `const SITE = upper("eu")`, has no value to give and is refused where it is
 declared (E055). A topic that has no text is refused too (E061). A topic is a
 string, strings joined by `+` (`topic: "in." + REGION`), or a number or a

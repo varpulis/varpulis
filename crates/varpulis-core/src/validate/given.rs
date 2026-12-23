@@ -56,7 +56,7 @@ use super::kinds::{self, Kinds};
 use super::shapes::{is_no_string, By, Given, Key, Names, Reads, Shape, Taken, Under, OF_A_MATCH};
 use super::suggest::suggest;
 use super::{constants, RelatedSpan, Severity, Validator};
-use crate::ast::{Arg, BinOp, ConnectorParam, Expr, Program};
+use crate::ast::{Arg, BinOp, ConnectorParam, Expr};
 use crate::constant;
 use crate::event::{every_event_has, TIME_KEY};
 use crate::span::Span;
@@ -375,7 +375,7 @@ fn what_every_event_has(name: &str) -> (&'static str, &'static str) {
 /// E018 on the bare name `name`, where the parser left it and a constant of the
 /// program has it too.
 fn a_constant_too(v: &mut Validator, name: &str, at: At<'_, '_>, span: Span) -> bool {
-    let constant = v.constants.get(name).copied();
+    let constant = v.constants.get(name).map(|constant| constant.span);
     let Some(constant) = constant.filter(|_| at.leaves_a_constant(name)) else {
         return false;
     };
@@ -388,6 +388,8 @@ fn a_constant_too(v: &mut Validator, name: &str, at: At<'_, '_>, span: Span) -> 
         }
         (_, Some(By::Operator(op))) => format!("what the `{op}` before gives"),
         (_, Some(By::Stream(stream, _))) => format!("a result of `{stream}`"),
+        (_, Some(By::Functions(_))) => "a field that a function emits".to_string(),
+        _ if at.is_a_step(name) => "the event of a step".to_string(),
         // In a topic, the constant holds nothing that has a text.
         _ if at.event().is_some_and(|event| event.fields.declares(name)) => {
             "a field of the event".to_string()
@@ -395,7 +397,7 @@ fn a_constant_too(v: &mut Validator, name: &str, at: At<'_, '_>, span: Span) -> 
         _ => "a result that the stream reads".to_string(),
     };
     let message = format!("`{name}` says two things here: a constant, and {other}");
-    one_name(v, message, hint, span, constant.span);
+    one_name(v, message, hint, span, constant);
     true
 }
 
@@ -676,7 +678,7 @@ fn check_name(v: &mut Validator, name: &str, around: Around<'_>, at: At<'_, '_>,
         return alone(v, name, around, event, &stood, at, span);
     }
     let of_a_trend = matches!(around, Around::Trend);
-    if !of_a_trend && is_computed(v, name, event, at, span) {
+    if !of_a_trend && is_computed(v, name, event, at.is_in_a_body(), span) {
         return;
     }
     if matches!(at.mode, Mode::Item(_)) {
@@ -1406,7 +1408,7 @@ fn check_member(v: &mut Validator, object: &str, member: &str, at: At<'_, '_>, s
         let hint = format!("write `{source}.{member}`");
         return say(v, Severity::Error, NOT_GIVEN, message, hint, span);
     }
-    if !itself && branch.is_none() && is_computed(v, object, event, at, span) {
+    if !itself && branch.is_none() && is_computed(v, object, event, at.is_in_a_body(), span) {
         return;
     }
     if !itself && event.is_joined() {
@@ -1526,20 +1528,24 @@ fn undeclared_of_a_source(v: &mut Validator, member: &str, under: &Under<'_, '_>
 /// The names in braces in the text of an `.alert()`: each is read as an
 /// expression reads it, and left as written where it has no value. The field
 /// that has all of it for a name, `{J.Order.id}`, is read too.
-pub(super) fn check_text(
-    v: &mut Validator,
-    program: &Program,
-    text: &str,
-    at: At<'_, '_>,
-    span: Span,
-) {
+pub(super) fn check_text(v: &mut Validator, text: &str, at: At<'_, '_>, span: Span) {
     let Mode::Event(event) = at.mode else {
         return;
     };
     for (_, name) in args::named_in(text) {
         let first = name.split('.').next().unwrap_or(name);
-        if v.constants.contains_key(first) && at.leaves_a_constant(first) {
-            match left_in_a_text(program, first, name) {
+        if let Some(constant) = v
+            .constants
+            .get(first)
+            .filter(|_| at.leaves_a_constant(first))
+        {
+            // A step, or a result that is not the constant itself.
+            let is_it =
+                |e: &Expr| *e == constant.value || matches!(e, Expr::Ident(name) if name == first);
+            let is_another = at.is_a_step(first)
+                || event.may_be_given(first)
+                || (event.holds(first) && !event.is_computed_as(first, &is_it));
+            match left_in_a_text(v, first, name).filter(|_| !is_another) {
                 Some((message, hint)) => say(v, Severity::Error, NOT_GIVEN, message, hint, span),
                 None => {
                     a_constant_too(v, first, at, span);
@@ -1567,11 +1573,11 @@ fn path(names: &str) -> Expr {
 }
 
 /// Why the parser has not put its value in the place of `name` in a text, and
-/// what to write: it reads the constant `first` of `program`, which has none by
-/// that name, or whose text has a name in braces. `None` where it has one that
+/// what to write: it reads the constant `first`, which has none by that name, or
+/// whose text has a name in braces. `None` where it has one that
 /// can stand there: a result has the name too.
-fn left_in_a_text(program: &Program, first: &str, name: &str) -> Option<(String, String)> {
-    let value = constants::declared(program, first)?;
+fn left_in_a_text(v: &Validator, first: &str, name: &str) -> Option<(String, String)> {
+    let value = &v.constants.get(first)?.value;
     let read = args::read_by(name, |_| value.clone());
     let mut room = constant::MOST_VALUES;
     let (why, hint) = match constant::text(&read, &mut room) {
@@ -1615,10 +1621,17 @@ pub(super) fn check_topic(
         _ => Use::Read,
     };
     let written = args::render_config(&topic.value);
+    let written_at = |v: &Validator| super::outputs::written_at(v, &[args::TOPIC], span)[0];
     let refuse = |v: &mut Validator, why: &str, hint: String| {
-        let at = super::outputs::written_at(v, &[args::TOPIC], span)[0];
         let message = format!("`topic: {written}`: {why}");
-        say(v, Severity::Error, NOT_A_TOPIC, message, hint, at);
+        say(
+            v,
+            Severity::Error,
+            NOT_A_TOPIC,
+            message,
+            hint,
+            written_at(v),
+        );
     };
     for part in &parts {
         let Some(read) = part.read() else {
@@ -1632,8 +1645,12 @@ pub(super) fn check_topic(
         // `.emit()`. Another that a constant has too is meant for the constant.
         let of_the_event =
             at.names_an_event(name) || at.event().is_some_and(|event| event.is_given(name));
-        let computed = |v: &mut Validator, event: &Shape<'_>| is_computed(v, name, event, at, span);
-        if !of_the_event && at.event().is_some_and(|event| computed(v, event)) {
+        let read_at = written_at(v);
+        if !of_the_event
+            && at
+                .event()
+                .is_some_and(|event| is_computed(v, name, event, false, read_at))
+        {
             continue;
         }
         if let (Some(why), false) = (of_a_constant(v, part), of_the_event) {
@@ -1644,13 +1661,13 @@ pub(super) fn check_topic(
             if a_constant_too(v, name, at, span) {
                 continue;
             }
-            if let Some(constant) = v.constants.get(&**name).copied() {
+            if let Some(constant) = v.constants.get(&**name).map(|constant| constant.span) {
                 // A constant whose name the parser left: an alias, or the name
                 // of a type or a stream that is read here.
                 let message =
                     format!("`{name}` says two things here: a constant, and the name of an event");
                 let hint = "rename one of them".to_string();
-                one_name(v, message, hint, span, constant.span);
+                one_name(v, message, hint, span, constant);
                 continue;
             }
         }
@@ -1669,18 +1686,33 @@ pub(super) fn check_topic(
 }
 
 /// Whether `name` is that of a constant whose value is computed, refused at its
-/// declaration ([`constants::is_read`]), and no field of `event`. Nothing is
-/// said where nothing is known of the event: one that a `.process()` gives may
-/// hold the field, and what a declaration reads is judged in [`constants`].
+/// declaration ([`constants::is_read`]), and no field of `event`: neither one
+/// that its type declares, of which a warning says that it is read, nor one that
+/// a function may have given it. The body of a function reads no event.
 fn is_computed(
     v: &mut Validator,
     name: &str,
     event: &Shape<'_>,
-    at: At<'_, '_>,
+    in_a_body: bool,
     span: Span,
 ) -> bool {
-    let known = event.known || at.is_in_a_body();
-    known && !event.holds(name) && constants::is_read(v, name, span)
+    if event.fields.declares(name) && v.computed.contains_key(name) {
+        let message = format!(
+            "`{name}` says two things here: a constant, which is computed, and a field of the \
+             event, which is the one read"
+        );
+        let hint = "rename one of them".to_string();
+        say(
+            v,
+            Severity::Warning,
+            constants::A_FIELD_TOO,
+            message,
+            hint,
+            span,
+        );
+    }
+    let is_given = event.holds(name) || (!in_a_body && event.may_be_given(name));
+    !is_given && constants::is_read(v, name, span)
 }
 
 /// What the name `e`, whose last part is `last`, holds when it is never a
@@ -2125,6 +2157,9 @@ pub(super) fn check_key(v: &mut Validator, key: &Key<'_>, span: Span) {
     let at = At::of(&at_load);
     if let Some(of) = key.of {
         return key_of_two_names(v, (of, field), &key.event, span);
+    }
+    if is_computed(v, field, &key.event, false, span) || key.reader.is_empty() {
+        return;
     }
     // The key, once the field has the name `name`.
     let by = |name: &str| {
