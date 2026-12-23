@@ -235,6 +235,20 @@ impl Meter {
         }
     }
 
+    /// What is left of it: steps, then bytes.
+    pub(crate) const fn left(self) -> (u64, u64) {
+        (self.steps, self.bytes)
+    }
+
+    /// Of `budget`, `steps` and `bytes` are left.
+    pub(crate) const fn of(budget: EvalBudget, (steps, bytes): (u64, u64)) -> Self {
+        Self {
+            steps,
+            bytes,
+            budget,
+        }
+    }
+
     /// With the steps that `events` events of a window it closes add.
     const fn with_window(mut self, events: usize) -> Self {
         let more = window_steps(events);

@@ -65,7 +65,7 @@ use rustc_hash::FxHashMap;
 use tracing::warn;
 use varpulis_core::time_range;
 
-use super::super::budget::{InputId, Inputs};
+use super::super::budget::{EvalBudget, InputId, Inputs, Meter};
 use super::super::error::EngineError;
 use super::super::output::Outgoing;
 use super::super::types::{RuntimeOp, StreamDefinition, StreamProcessResult, WindowType};
@@ -74,6 +74,9 @@ use super::{
     StepTimes, WindowCloser,
 };
 use crate::event::{Event, SharedEvent};
+use crate::persistence::{
+    SerializableEvent, StreamWaitingCheckpoint, WaitingCheckpoint, WaitingItem,
+};
 use crate::window::WindowEnd;
 
 /// Where an item comes among those of its instant: what an input event is or
@@ -542,9 +545,141 @@ impl Turns {
         self.in_order = None;
     }
 
+    /// What waits, for a snapshot: `None` while nothing does.
+    pub(in super::super) fn checkpoint(
+        &self,
+        streams: &FxHashMap<String, StreamDefinition>,
+    ) -> Option<WaitingCheckpoint> {
+        let mut saved = WaitingCheckpoint::default();
+        // The place of each event and of each input event in the snapshot.
+        let mut events: FxHashMap<*const Event, usize> = FxHashMap::default();
+        let mut inputs: FxHashMap<InputId, usize> = FxHashMap::default();
+        for seat in &self.seats {
+            let inbox = &seat.inbox;
+            if inbox.len() == 0 && seat.seen.is_none() && seat.stopped.is_none() {
+                continue;
+            }
+            let items = (inbox.events.iter()).chain(&inbox.results).chain(&inbox.given);
+            let items = items.map(|given| {
+                let event = Arc::as_ptr(&given.event);
+                let event = *events.entry(event).or_insert_with(|| {
+                    saved.events.push(SerializableEvent::from(&*given.event));
+                    saved.events.len() - 1
+                });
+                let budget = *inputs.entry(given.input).or_insert_with(|| {
+                    saved.budgets.push(self.inputs.left(given.input).left());
+                    saved.budgets.len() - 1
+                });
+                let (from, number) = given.turn.from;
+                let way = std::iter::successors(given.turn.way.as_ref(), |step| {
+                    step.before.as_ref()
+                });
+                WaitingItem {
+                    event,
+                    budget,
+                    at_ns: time_range::nanos(given.at),
+                    due_ns: time_range::nanos(given.turn.due),
+                    closed_by: from.checked_sub(1).map(|at| self.seats[at].name.clone()),
+                    number,
+                    index: given.turn.index,
+                    way: way.map(|step| step.at).collect(),
+                }
+            });
+            let sase = streams.get(&seat.name).and_then(|s| s.sase_engine.as_ref());
+            let types = sase.map_or(&[][..], crate::sase::SaseEngine::step_types);
+            let steps = seat.seen.iter().flat_map(|seen| types.iter().zip(&*seen.steps));
+            let steps = steps.filter_map(|(ty, at)| Some((ty.to_string(), (*at)?)));
+            let stopped = seat.stopped.as_ref();
+            let stream = StreamWaitingCheckpoint {
+                items: items.collect(),
+                read_through_ns: (seat.seen.as_ref()).map(|seen| time_range::nanos(seen.through)),
+                step_clocks_ns: steps.map(|(ty, at)| (ty, time_range::nanos(at))).collect(),
+                stopped: stopped.map(|(ty, at)| (ty.clone(), at.map(time_range::nanos))),
+            };
+            saved.streams.insert(seat.name.clone(), stream);
+        }
+        (!saved.streams.is_empty()).then_some(saved)
+    }
+
+    /// Nothing waits but what `saved` holds: each of its input events has
+    /// what it had left of its `budget`.
+    pub(in super::super) fn restore(
+        &mut self,
+        saved: Option<&WaitingCheckpoint>,
+        streams: &FxHashMap<String, StreamDefinition>,
+        budget: EvalBudget,
+    ) {
+        self.count = 0;
+        self.in_order = None;
+        self.inputs.clear();
+        for seat in &mut self.seats {
+            seat.inbox = Inbox::default();
+            seat.gives_from = None;
+            seat.behind = false;
+            seat.seen = None;
+            seat.stopped = None;
+        }
+        let Some(saved) = saved else {
+            return;
+        };
+        for left in &saved.budgets {
+            self.inputs.add_meter(Meter::of(budget, *left));
+        }
+        let events = saved.events.iter().map(|event| Arc::new(event.clone().into()));
+        let events: Vec<SharedEvent> = events.collect();
+        let time = DateTime::from_timestamp_nanos;
+        let places = self.seats.iter().enumerate();
+        let places: FxHashMap<String, usize> =
+            places.map(|(place, seat)| (seat.name.clone(), place)).collect();
+        for (place, seat) in self.seats.iter_mut().enumerate() {
+            let Some(saved) = saved.streams.get(&seat.name) else {
+                continue;
+            };
+            let sase = streams.get(&seat.name).and_then(|s| s.sase_engine.as_ref());
+            let types = sase.map_or(&[][..], crate::sase::SaseEngine::step_types);
+            let clock_of = |ty: &Arc<str>| saved.step_clocks_ns.get(&**ty).copied().map(time);
+            seat.seen = saved.read_through_ns.map(|through| Seen {
+                steps: types.iter().map(clock_of).collect(),
+                through: time(through),
+            });
+            let stopped = saved.stopped.as_ref();
+            seat.stopped = stopped.map(|(ty, at)| (ty.clone(), at.map(time)));
+            for item in &saved.items {
+                let event = &events[item.event];
+                let readers = self.readers.get(&*event.event_type);
+                let reader = readers.and_then(|readers| readers.iter().position(|&r| r == place));
+                let Some(reader) = reader else {
+                    continue;
+                };
+                let from = item.closed_by.as_ref();
+                let from = from.map_or(Some(0), |by| Some(places.get(by)? + 1));
+                let step = |before, at: &(usize, usize)| Some(Arc::new(Step { at: *at, before }));
+                self.count = self.count.max(item.number);
+                let given = Given {
+                    event: Arc::clone(event),
+                    at: time(item.at_ns),
+                    turn: Turn {
+                        due: time(item.due_ns),
+                        from: (from.unwrap_or(0), item.number),
+                        index: item.index,
+                        passed: item.way.len(),
+                        way: item.way.iter().rev().fold(None, step),
+                    },
+                    reader,
+                    input: item.budget,
+                };
+                if item.closed_by.is_none() && item.way.is_empty() {
+                    seat.inbox.take_event(given);
+                } else {
+                    seat.inbox.given.push(given);
+                }
+            }
+        }
+    }
+
     /// What the input events of a call start with, those of what waits
     /// among them; [`Self::keep_inputs`] takes them back.
-    fn take_inputs(&mut self, budget: super::super::EvalBudget) -> Inputs {
+    fn take_inputs(&mut self, budget: EvalBudget) -> Inputs {
         let mut inputs = std::mem::take(&mut self.inputs);
         inputs.set_budget(budget);
         inputs

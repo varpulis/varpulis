@@ -1427,9 +1427,16 @@ impl Engine {
             .collect();
 
         let watermark_state = self.watermark_tracker.as_ref().map(|t| t.checkpoint());
+        let waiting = self.turns.as_ref();
+        let waiting = waiting.and_then(|turns| turns.checkpoint(&self.streams));
 
         EngineCheckpoint {
-            version: crate::persistence::CHECKPOINT_VERSION,
+            // An engine that knows nothing of what waits refuses to go on
+            // without it, and reads the rest.
+            version: match waiting {
+                Some(_) => crate::persistence::CHECKPOINT_VERSION,
+                None => 2,
+            },
             window_states,
             sase_states,
             join_states,
@@ -1462,6 +1469,7 @@ impl Engine {
                 .iter()
                 .map(|(event_type, at)| (event_type.clone(), time_range::nanos(*at)))
                 .collect(),
+            waiting,
         }
     }
 
@@ -1667,6 +1675,12 @@ impl Engine {
             .filter(|(event_type, _)| self.router.get_routes(event_type).is_some())
             .map(|(event_type, ns)| (event_type.clone(), DateTime::from_timestamp_nanos(*ns)))
             .collect();
+
+        if let Some(turns) = &mut self.turns {
+            turns.restore(cp.waiting.as_ref(), &self.streams, self.event_budget);
+            // For the figures, before the next event works it out.
+            self.window_close_order();
+        }
 
         info!(
             "Engine restored: {} events processed, {} streams with state (schema v{})",

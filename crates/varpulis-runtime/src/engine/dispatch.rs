@@ -1531,7 +1531,7 @@ impl Engine {
     /// waits for and the streams above and below it (see [`WindowCloser`]).
     /// Worked out once per set of streams, and again when a type that streams
     /// make first comes from outside ([`Self::start_clock`]).
-    fn window_close_order(&mut self) -> Arc<[WindowCloser]> {
+    pub(super) fn window_close_order(&mut self) -> Arc<[WindowCloser]> {
         if let Some(order) = &self.window_close_order {
             return Arc::clone(order);
         }

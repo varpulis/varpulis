@@ -949,8 +949,10 @@ pub enum StoreError {
     },
 }
 
-/// Current checkpoint schema version.
-pub const CHECKPOINT_VERSION: u32 = 2;
+/// Current checkpoint schema version: that of a checkpoint in which
+/// something waits to be read ([`EngineCheckpoint::waiting`]). One in which
+/// nothing does is written in version 2, which has no such field.
+pub const CHECKPOINT_VERSION: u32 = 3;
 
 /// Default version for deserialized checkpoints that lack a version field (pre-versioning).
 const fn default_checkpoint_version() -> u32 {
@@ -1023,6 +1025,67 @@ pub struct EngineCheckpoint {
     /// event, and ends no run until then.
     #[serde(default)]
     pub made_type_clocks: HashMap<String, i64>,
+    /// What the streams have yet to read: `None` while nothing waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<WaitingCheckpoint>,
+}
+
+/// What came in that a stream has yet to read, as what is due before it is
+/// still to come.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WaitingCheckpoint {
+    /// The events and results that wait, each once, whatever the number of
+    /// streams that have yet to read it.
+    pub(crate) events: Vec<SerializableEvent>,
+    /// What each input event that one of them is or comes from has left of
+    /// its budget: steps, then bytes.
+    pub(crate) budgets: Vec<(u64, u64)>,
+    /// The streams that have something to read, or that are below one, by
+    /// name.
+    pub(crate) streams: HashMap<String, StreamWaitingCheckpoint>,
+}
+
+/// What one stream has yet to read ([`WaitingCheckpoint`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct StreamWaitingCheckpoint {
+    /// The input events in the order they came, and the results in the order
+    /// it reads them.
+    pub(crate) items: Vec<WaitingItem>,
+    /// How far it has read, in nanoseconds since the epoch, once something
+    /// waits for it.
+    pub(crate) read_through_ns: Option<i64>,
+    /// The clock of each type its pattern waits for as something began to
+    /// wait, in nanoseconds since the epoch.
+    pub(crate) step_clocks_ns: HashMap<String, i64>,
+    /// The type it waited for when it stopped waiting, with the clock of the
+    /// type then.
+    pub(crate) stopped: Option<(String, Option<i64>)>,
+}
+
+/// An event or a result that a stream has yet to read, and its place among
+/// the others.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WaitingItem {
+    /// Its place in [`WaitingCheckpoint::events`].
+    pub(crate) event: usize,
+    /// The place of its input event in [`WaitingCheckpoint::budgets`].
+    pub(crate) budget: usize,
+    /// When it is read, in nanoseconds since the epoch: its time, or that of
+    /// the event before it.
+    pub(crate) at_ns: i64,
+    /// When what it comes from was due, in nanoseconds since the epoch.
+    pub(crate) due_ns: i64,
+    /// The stream whose close it comes from; `None` for an input event, and
+    /// for what one gives.
+    pub(crate) closed_by: Option<String>,
+    /// The number of that close or input event.
+    pub(crate) number: u64,
+    /// Its place in what the close or the input event gave.
+    pub(crate) index: usize,
+    /// Its passage through each stream from there, the last first: the
+    /// place of the stream among the readers of what it read, and that of
+    /// the result in what it gave.
+    pub(crate) way: Vec<(usize, usize)>,
 }
 
 /// Where a program's `timer()` sources stand: the clock they were last
@@ -1053,8 +1116,9 @@ impl EngineCheckpoint {
         // v1 → v2: source_offsets added. `#[serde(default)]` on the field
         // means older payloads deserialize with an empty map, so the only
         // migration step is bumping the stored version.
-        if self.version < 2 {
-            self.version = 2;
+        // v2 → v3: waiting added, which a v2 checkpoint has none of.
+        if self.version < CHECKPOINT_VERSION {
+            self.version = CHECKPOINT_VERSION;
         }
 
         Ok(())
@@ -1085,7 +1149,8 @@ impl EngineCheckpoint {
     }
 
     /// Refuses a checkpoint that holds a match without an event that a step
-    /// of it took; or a list or a map nested deeper than
+    /// of it took; an event waiting that it does not hold; or a list or a map
+    /// nested deeper than
     /// [`MAX_VALUE_DEPTH`](crate::MAX_VALUE_DEPTH) levels, with the error
     /// writing it gives: one read from bytes holds none, as reading refuses
     /// them, and one made in memory can. A restore calls it before it
@@ -1110,6 +1175,7 @@ impl EngineCheckpoint {
             latest_event_time: _,
             latest_event_time_by_type: _,
             made_type_clocks: _,
+            waiting,
         } = self;
         window_states.values().try_for_each(window_within)?;
         for pattern in sase_states.values() {
@@ -1147,7 +1213,34 @@ impl EngineCheckpoint {
             let mut events = buffers.values().flat_map(HashMap::values).flatten();
             events.try_for_each(|(_, event)| event_within(event))?;
         }
+        if let Some(waiting) = waiting {
+            waiting.within()?;
+        }
         variables.values().try_for_each(value_within)
+    }
+}
+
+impl WaitingCheckpoint {
+    /// [`EngineCheckpoint::check_contents`]'s test for what waits.
+    fn within(&self) -> Result<(), StoreError> {
+        let Self {
+            events,
+            budgets,
+            streams,
+        } = self;
+        events.iter().try_for_each(event_within)?;
+        let mut items = streams.iter().flat_map(|(name, stream)| {
+            let items = stream.items.iter();
+            items.map(move |item| (name, item))
+        });
+        let lost =
+            items.find(|(_, item)| item.event >= events.len() || item.budget >= budgets.len());
+        match lost {
+            Some((stream, _)) => Err(StoreError::SerializationError(format!(
+                "stream '{stream}' waits for an event that the checkpoint does not hold"
+            ))),
+            None => Ok(()),
+        }
     }
 }
 

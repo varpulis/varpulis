@@ -428,16 +428,18 @@ fn test_kill_restart_watermark_state_preserved() {
     }
 }
 
-/// Test that created checkpoints carry the current schema version.
+/// Test that a checkpoint in which nothing waits is written in version 2,
+/// which has no place for what waits.
 #[test]
-fn test_checkpoint_has_current_version() {
+fn test_checkpoint_without_anything_waiting_is_of_version_2() {
     let program = load_vpl("checkpoint_variables.vpl");
     let (tx, _rx) = mpsc::channel();
     let mut engine = Engine::new(tx);
     engine.load(&program).expect("Failed to load");
 
     let cp = engine.create_checkpoint();
-    assert_eq!(cp.version, CHECKPOINT_VERSION);
+    assert_eq!(cp.version, 2);
+    assert!(cp.waiting.is_none());
 }
 
 /// Test that restoring a checkpoint with a future version is rejected.
