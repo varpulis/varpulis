@@ -151,7 +151,7 @@ pub(super) struct CloseGate {
     /// stream. `None` when none has one.
     span: Option<Duration>,
     /// A pass was left out since the last one ran.
-    owed: bool,
+    pub(super) owed: bool,
     /// The types feeding a stream's clock that had no clock of their own
     /// as the batch started, each until an event of it comes while a pass
     /// is owed: the first event of one starts it.
@@ -326,16 +326,23 @@ impl Engine {
     /// window per key takes its close time as the clock it was last closed
     /// at. A key that an event opens takes its bound from the clock before
     /// the event ([`crate::window::SessionWindow`]), so the pass before the
-    /// event leaves that clock where it was.
-    pub(super) fn move_session_clocks(&mut self) {
+    /// event leaves that clock where it was, and the close time with the
+    /// window. It is worked out here when that pass was left out (`owed`).
+    pub(super) fn move_session_clocks(&mut self, owed: bool) {
         let order = self.window_close_order();
         for closer in order.iter().filter(|closer| closer.keyed_sessions) {
-            let Some((wm, _)) = self.close_times::<false>(closer) else {
-                continue;
-            };
+            let at = (owed || cfg!(debug_assertions))
+                .then(|| self.close_times::<false>(closer))
+                .flatten()
+                .map(|(wm, _)| wm);
             let stream = self.streams.get_mut(&closer.stream);
-            if let Some((_, window)) = stream.and_then(first_time_window_mut) {
-                window.move_clock(wm);
+            let window = stream.and_then(first_time_window_mut);
+            if let Some((_, WindowType::PartitionedSession(window))) = window {
+                if let Some(wm) = at.filter(|_| owed) {
+                    window.put_off(wm);
+                }
+                debug_assert!(window.catches_up_with(at), "the pass left another time");
+                window.catch_up();
             }
         }
     }
@@ -468,13 +475,11 @@ pub(super) fn first_time_window_mut(
     })
 }
 
-/// What a close of `stream` at `wm` that takes nothing does in a pass: the
-/// clock its first time window was last closed at moves to `wm`, but for a
-/// session window per key ([`Engine::move_session_clocks`]).
+/// What a close of `stream` at `wm` that takes nothing does in a pass
+/// ([`WindowType::move_clock`]).
 pub(super) fn move_window_clock(stream: &mut StreamDefinition, wm: DateTime<Utc>) {
-    match first_time_window_mut(stream) {
-        None | Some((_, WindowType::PartitionedSession(_))) => {}
-        Some((_, window)) => window.move_clock(wm),
+    if let Some((_, window)) = first_time_window_mut(stream) {
+        window.move_clock(wm);
     }
 }
 

@@ -1091,8 +1091,8 @@ impl WindowType {
     /// Take the earliest of what event time `wm` has closed, `most` windows at
     /// most, onto `closes`: one entry per window and partition, each with
     /// where the window ends, the earliest first and by key at one end. The
-    /// clock the window was last closed at moves to `wm`, but for a session
-    /// window per key in a `pass`, which takes it once the event is read
+    /// clock the window was last closed at moves to `wm`; in a `pass`, that of
+    /// a session window per key moves once the event is read
     /// (`Engine::move_session_clocks`).
     pub(super) fn close_onto(
         &mut self,
@@ -1113,7 +1113,7 @@ impl WindowType {
         }
     }
 
-    /// [`Self::close_onto`] of no window: the clock moves to `wm`.
+    /// [`Self::close_onto`] of no window, in a pass.
     pub(super) fn move_clock(&mut self, wm: DateTime<Utc>) {
         match self {
             Self::Tumbling(w) => w.move_clock(wm),
@@ -1121,7 +1121,7 @@ impl WindowType {
             Self::Session(w) => w.move_clock(wm),
             Self::PartitionedTumbling(w) => w.move_clock(wm),
             Self::PartitionedSliding(w) => w.move_clock(wm),
-            Self::PartitionedSession(w) => w.move_clock(wm),
+            Self::PartitionedSession(w) => w.put_off(wm),
             Self::Count(_) | Self::SlidingCount(_) => {}
         }
     }

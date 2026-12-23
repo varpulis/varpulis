@@ -1203,6 +1203,8 @@ impl Engine {
         if self.idle_grace.is_some() {
             due |= self.advance_quiet_sources(std::time::Instant::now());
         }
+        // The pass before the event was left out, and none follows.
+        let owed = !due && gate.as_ref().is_some_and(|gate| gate.owed);
         if due {
             self.close_passed(inputs, emitted, gate)?;
         } else {
@@ -1210,7 +1212,7 @@ impl Engine {
             self.moved.clear();
         }
         if self.gate_shape().sessions {
-            self.move_session_clocks();
+            self.move_session_clocks(owed);
         }
         Ok(())
     }
@@ -1725,7 +1727,7 @@ impl Engine {
         let mut emitted_batch = Vec::new();
         self.close_passed(&mut inputs, &mut emitted_batch, None)?;
         if self.gate_shape().sessions {
-            self.move_session_clocks();
+            self.move_session_clocks(false);
         }
         self.send_emitted(&mut emitted_batch, &mut inputs);
         Ok(())
