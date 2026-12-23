@@ -536,7 +536,7 @@ impl Turns {
     /// The next close of the stream whose turn it is, of the window that
     /// `ended` or of waits, as an input event of its own, `input`.
     pub(super) fn close(&mut self, ended: Option<WindowEnd>, input: InputId) -> Source {
-        self.count += 1;
+        self.count = self.next_number();
         let seat = &mut self.seats[self.now];
         if let Some(last) = &mut seat.read_last {
             *last = Turn::of_close(last.out().0, seat.place, self.count);
@@ -574,9 +574,11 @@ impl Turns {
         self.readers.get(ty).cloned()
     }
 
-    /// The number of the next input event they take in ([`Turn::from`]).
+    /// The number of the next input event they take in, or of the next close
+    /// ([`Turn::from`]). It stays at the last one there is, which only a
+    /// snapshot changed by hand can hold.
     pub(super) const fn next_number(&self) -> u64 {
-        self.count + 1
+        self.count.saturating_add(1)
     }
 
     /// An input event, `input`, to the inboxes of its `readers`, but those it
@@ -588,7 +590,7 @@ impl Turns {
         late_for: Option<&[String]>,
         input: InputId,
     ) {
-        self.count += 1;
+        self.count = self.next_number();
         let at = event.timestamp;
         for reader in &readers.seats {
             let seat = &mut self.seats[reader.seat];
@@ -603,6 +605,7 @@ impl Turns {
     /// The event of `given`, which the stream whose turn it is reads, and
     /// the source of what the stream gives as it does.
     fn read(&mut self, given: Given) -> (SharedEvent, Source) {
+        let number = self.next_number();
         let seat = &mut self.seats[self.now];
         let at = given.at();
         let mut turn = given.turn;
@@ -612,8 +615,8 @@ impl Turns {
         // comes out sooner than what it makes is dated.
         let reached = self.reached.filter(|last| seat.waits && turn.out() < *last);
         if let Some((due, _)) = later.map(|last| last.out()).or(reached) {
-            self.count += 1;
-            turn.after = Some((due, (seat.place + 1, self.count)));
+            self.count = number;
+            turn.after = Some((due, (seat.place + 1, number)));
         }
         self.reached = Some(turn.out());
         if seat.waits && turn.out().0 > at {

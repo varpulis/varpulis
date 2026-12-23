@@ -302,6 +302,40 @@ fn what_a_stream_reads_before_its_time_is_counted() {
     assert!(early > 30 && changed > 10);
 }
 
+/// A snapshot changed by hand can hold the last number there is
+/// ([`crate::persistence::WaitingCheckpoint`]): what comes after it is read and
+/// given in the same order.
+#[test]
+fn a_count_at_its_end_stays_there() {
+    let vpl = "\
+stream s0 = A
+    .window(10s)
+    .aggregate(k: last(k), v: count())
+    .emit(k: k, v: v)
+
+stream s1 = s0 as a
+    -> B as b
+    .within(1m)
+    .emit(k: b.k, v: a.v)
+";
+    let event = |of: &str, secs: i64| {
+        let at = chrono::DateTime::from_timestamp(1_600_000_000 + secs, 0).unwrap();
+        Event::new_at(of, at).with_field("k", secs)
+    };
+    let events = [("A", 1), ("B", 12), ("B", 13), ("A", 14), ("A", 25)];
+    let events: Vec<Event> = events.map(|(of, secs)| event(of, secs)).into();
+    let mut engine = loaded(vpl).unwrap();
+    engine.process_batch_sync(events[..2].to_vec()).unwrap();
+    let mut checkpoint = engine.create_checkpoint();
+    checkpoint.waiting.as_mut().unwrap().numbers = u64::MAX;
+    engine.restore_checkpoint(&checkpoint).unwrap();
+    engine.process_batch_sync(events[2..].to_vec()).unwrap();
+    engine.flush_end_of_input_sync().unwrap();
+    let given = given(&mut engine);
+    assert_eq!(given, live(vpl, &events, 1, None));
+    assert_eq!(given[1..3], ["s1@12 k=12 v=1", "s1@13 k=13 v=1"]);
+}
+
 /// Programs side by side in one: each gives at each call what it gives alone,
 /// in the same order, whether its streams take turns or not. And the call
 /// gives it all in the order of the clock, as when every stream takes turns.
