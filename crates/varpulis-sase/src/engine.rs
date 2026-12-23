@@ -2250,7 +2250,7 @@ impl SaseEngine {
         ) {
             for entry in run.stack.iter_mut().filter(|entry| entry.alias.is_none()) {
                 if let Some(&name) = names.get(&*entry.event.event_type) {
-                    entry.alias = Some(name.to_string());
+                    entry.alias = Some(name.into());
                     run.captured
                         .insert(name.to_string(), Arc::clone(&entry.event));
                 }

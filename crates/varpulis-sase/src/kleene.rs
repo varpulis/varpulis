@@ -197,7 +197,7 @@ impl KleeneCapture {
             self.taken(&places)
                 .map(|(closure, event)| StackEntry {
                     event: Arc::clone(event),
-                    alias: closure.map(str::to_string),
+                    alias: closure.map(Arc::from),
                     timestamp: Timestamp::now(),
                 })
                 .collect()

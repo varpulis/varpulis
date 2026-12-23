@@ -2193,6 +2193,9 @@ and each counts the cut. This holds for the snapshots this version writes.
 - A `Run` (`varpulis-sase`) keeps no room for what its pattern does not use:
   `and_state` is an `Option<Box<AndState>>` and `kleene_capture` an
   `Option<Box<KleeneCapture>>`.
+- The runs of a pattern share the aliases of its steps (`varpulis-sase`): the
+  `alias` of a `State`, of an `AndOption` and of a `StackEntry` is an
+  `Option<Arc<str>>`, which `Run::push`, `push_at` and `push_at_kleene` take.
 
 ### Fixed: a snapshot of v0.11.0 restores the runs of its patterns
 
