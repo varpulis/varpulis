@@ -60,11 +60,11 @@ impl<'a> Results<'a> {
 
 /// What a function's body builds and calls.
 #[derive(Default)]
-struct Body<'a> {
+pub(super) struct Body<'a> {
     /// The types its `emit` statements name, in order.
     emits: Vec<&'a str>,
     /// The functions of the program it calls by name, in order.
-    calls: Vec<&'a str>,
+    pub(super) calls: Vec<&'a str>,
     /// A type it may give through some chain of calls, with the function
     /// whose `emit` names it; `None` when no `emit` is reached.
     gives: Option<(&'a str, &'a str)>,
@@ -253,7 +253,7 @@ pub(super) fn functions_that_emit(program: &Program) -> BTreeMap<&str, &str> {
 }
 
 /// Each function's body, by name: a name declared twice reads both.
-fn function_bodies(program: &Program) -> BTreeMap<&str, Body<'_>> {
+pub(super) fn function_bodies(program: &Program) -> BTreeMap<&str, Body<'_>> {
     let mut bodies: BTreeMap<&str, Body<'_>> = BTreeMap::new();
     for stmt in &program.statements {
         if let Stmt::FnDecl { name, body, .. } = &stmt.node {

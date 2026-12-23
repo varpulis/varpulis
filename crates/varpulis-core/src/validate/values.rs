@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::called::{self, Events};
 use super::calls::{self, At, Mode, Use};
 use super::kinds::WITHOUT_A_VALUE;
 use super::shapes::{Reads, Shapes};
@@ -65,17 +66,9 @@ pub(super) fn check_declarations(v: &mut Validator, program: &Program, emitting:
 /// The checks of every other expression of `program`.
 pub(super) fn check_program(v: &mut Validator, program: &Program, emitting: &Emitting<'_>) {
     let shapes = Shapes::of(program, v);
+    let called = called::for_events(v, program, &shapes);
     for stmt in &program.statements {
-        if let Stmt::StreamDecl {
-            source: StreamSource::Join(clauses),
-            ops,
-            ..
-        } = &stmt.node
-        {
-            v.join_keys = super::join::keys_by_name(program, clauses, ops);
-        }
-        statement(v, program, &shapes, emitting, stmt);
-        v.join_keys.clear();
+        statement(v, program, &shapes, emitting, &called, stmt);
     }
 }
 
@@ -93,12 +86,13 @@ fn declaration(v: &mut Validator, emitting: &Emitting<'_>, stmt: &Spanned<Stmt>,
 
 /// The checks of `stmt`, a statement of the program, where the functions of
 /// `emitting` reach an `emit`: a `.process()` gives its event, and nothing
-/// else does.
+/// else does. `called` has the events of those called for the match of a join.
 fn statement(
     v: &mut Validator,
     program: &Program,
     shapes: &Shapes<'_>,
     emitting: &Emitting<'_>,
+    called: &BTreeMap<&str, Events<'_>>,
     stmt: &Spanned<Stmt>,
 ) {
     let span = stmt.span;
@@ -112,7 +106,8 @@ fn statement(
         } => {
             let named = params.iter().map(|p| p.name.as_str());
             bodies::parameters(v, &format!("function '{name}'"), named, span);
-            bodies::check(v, params, body, emitting, decided);
+            let events = called.get(name.as_str());
+            bodies::check(v, params, body, emitting, events, decided);
         }
         Stmt::StreamDecl {
             name,
@@ -253,7 +248,7 @@ fn statement(
         | Stmt::Break
         | Stmt::Continue
         | Stmt::Emit { .. } => {
-            bodies::check(v, &[], std::slice::from_ref(stmt), emitting, decided);
+            bodies::check(v, &[], std::slice::from_ref(stmt), emitting, None, decided);
         }
     }
 }
@@ -435,22 +430,15 @@ fn compared_with_another(
     }
 }
 
-/// What to write in place of a comparison of `tested` with `null`. A source
-/// of a join has no value on its own: its key says whether the match has an
-/// event of it.
-fn is_null(v: &Validator, tested: &Expr, is: &str) -> String {
-    let key = match tested {
-        Expr::Ident(source) => v.join_keys.iter().find(|(name, _)| name == source),
-        _ => None,
-    };
-    if let Some((source, key)) = key {
-        let field = args::render(&Expr::Member {
-            expr: Box::new(Expr::Ident(source.clone())),
-            member: key.clone(),
-        });
+/// What to write in place of a comparison of `tested` with `null`, where
+/// `at` says. A source of a join has no value on its own: its key says
+/// whether the match has an event of it.
+fn is_null(v: &Validator, tested: &Expr, is: &str, at: At<'_, '_>) -> String {
+    if let Some((source, key)) = given::key_of_a_source(v, tested, at) {
         return format!(
-            "write `{field} {is} null`: `{source}` is a source of the join, and its key is null \
-             where the match has no event of it"
+            "write {}: `{source}` is a source of the join, and its key is null where the match \
+             has no event of it",
+            given::quoted(&format!("{key} {is} null"))
         );
     }
     let written = args::render(tested);
@@ -540,7 +528,7 @@ pub(super) fn expr(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) {
                          `null` have no value, and a `.where()` drops the event",
                         args::render(e)
                     ),
-                    is_null(v, tested, is),
+                    is_null(v, tested, is, at),
                 );
             }
             if *op == BinOp::Is && !matches!(**right, Expr::Null) {

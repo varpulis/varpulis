@@ -8,6 +8,7 @@ pub mod args;
 mod at_load;
 mod bodies;
 pub mod builtins;
+mod called;
 mod calls;
 mod checks;
 mod constants;
@@ -205,10 +206,6 @@ struct Validator {
     computed: HashMap<String, Computed>,
     /// What each `type A = B` stands for.
     aliases: HashMap<String, Type>,
-    /// While the values of a join's operators are checked, the key of each
-    /// of its sources, by each name the source has
-    /// ([`join::keys_by_name`]).
-    join_keys: Vec<(String, String)>,
 }
 
 impl Validator {
@@ -224,7 +221,6 @@ impl Validator {
             constants: HashMap::new(),
             computed: HashMap::new(),
             aliases: HashMap::new(),
-            join_keys: Vec::new(),
         }
     }
 
