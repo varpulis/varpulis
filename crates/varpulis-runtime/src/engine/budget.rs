@@ -69,6 +69,15 @@
 //! included, or a result that time gives: what a time window or a session
 //! holds when time closes it, or the matches a pattern's absences complete
 //! at once. Each starts with a whole budget.
+//!
+//! One that closes a window has [`WINDOW_EVENT`] steps more for each event
+//! the window gives, whatever reads them: what follows the window in its
+//! stream, and the streams below. For a count window it is the event that
+//! fills it, each time it fills one. The matcher of a `.pattern()` reads
+//! all of a window's events in one evaluation, which has as many steps more
+//! than its own budget ([`enter_with`]). When the input event's budget runs
+//! out before every event has been read, what an `.aggregate()` computes of
+//! those that were has no value ([`ran_out`]).
 
 use std::cell::Cell;
 
@@ -161,6 +170,17 @@ impl Default for EvalBudget {
     }
 }
 
+/// The steps an input event has beside its budget for each event of a window
+/// it closes: a few searches of a regular expression in a line of a log, or
+/// a few hundred nodes of expressions. A window holds as many events as come
+/// before it closes, which no budget of its own size covers.
+const WINDOW_EVENT: u64 = 5_000;
+
+/// The steps beside a budget for `events` events of a window.
+const fn window_steps(events: usize) -> u64 {
+    WINDOW_EVENT.saturating_mul(events as u64)
+}
+
 /// How deep the lists and maps an evaluation builds or reads may nest: a
 /// list of numbers is one level, a list of such lists two. A message's
 /// values nest 32 levels at most when they are decoded.
@@ -213,6 +233,14 @@ impl Meter {
             budget,
         }
     }
+
+    /// With the steps that `events` events of a window it closes add.
+    const fn with_window(mut self, events: usize) -> Self {
+        let more = window_steps(events);
+        self.steps = self.steps.saturating_add(more);
+        self.budget.steps = self.budget.steps.saturating_add(more);
+        self
+    }
 }
 
 /// The steps an outermost evaluation started with, and whether its steps,
@@ -261,6 +289,16 @@ pub(crate) fn enter(budget: EvalBudget) -> Entered {
     Entered {
         before: LIMIT.with(|l| l.replace(budget.allocatable())),
     }
+}
+
+/// Give the one evaluation that reads `events` events of a window, made
+/// while the guard returned lives, the steps they add beside its own budget.
+pub(crate) fn enter_with(events: usize) -> Entered {
+    let budget = limit();
+    enter(EvalBudget {
+        steps: budget.steps.saturating_add(window_steps(events)),
+        ..budget
+    })
 }
 
 /// The budget of an engine's entry point, in force on its thread while it
@@ -324,7 +362,14 @@ impl Inputs {
 
     /// One more input event, with a whole budget.
     pub(crate) fn add(&mut self) -> InputId {
-        self.meters.push(Meter::full(self.budget));
+        self.add_window(0)
+    }
+
+    /// One more input event, a time window or a session that time closes:
+    /// a whole budget, and the steps that its `events` events add.
+    pub(crate) fn add_window(&mut self, events: usize) -> InputId {
+        self.meters
+            .push(Meter::full(self.budget).with_window(events));
         self.meters.len() - 1
     }
 
@@ -346,6 +391,12 @@ pub(crate) fn begin_input(budget: Option<EvalBudget>) -> Begun {
     Begun {
         before: INPUT.with(|i| i.replace(meter)),
     }
+}
+
+/// The input event handled on this thread filled a count window, which gives
+/// its `events` events: it has the steps they add.
+pub(crate) fn fill_window(events: usize) {
+    INPUT.with(|i| i.set(i.get().with_window(events)));
 }
 
 /// An input event begun by [`begin_input`], handled while it lives.
@@ -574,6 +625,18 @@ thread_local! {
             total: 0,
         })
     };
+    /// See [`ran_out`].
+    static RAN_OUT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The cuts of this thread that were for the input event's budget: of the
+/// evaluations, and of the events held outside them. Monotonic. Another
+/// number after than before means that an event was not read, or was dropped,
+/// for want of budget and not for what it holds: what is computed of the
+/// events left would be a number of some of them.
+#[inline]
+pub(crate) fn ran_out() -> u64 {
+    RAN_OUT.with(Cell::get)
 }
 
 /// How often a thread logs the evaluations it cut, at most.
@@ -587,8 +650,12 @@ pub(super) fn report() {
     report_cut(REASON.with(Cell::get).unwrap_or(Cut::Calls));
 }
 
-/// [`report`], for `reason`.
+/// [`report`], for `reason`. One for the input event's budget counts in
+/// [`ran_out`].
 pub(super) fn report_cut(reason: Cut) {
+    if reason == Cut::Input {
+        RAN_OUT.with(|r| r.set(r.get() + 1));
+    }
     UNREPORTED.with(|u| {
         let mut state = u.get();
         state.cuts += 1;
@@ -815,6 +882,58 @@ mod tests {
         // Without an input event, nothing bounds it.
         refill();
         assert!(take_held(u64::MAX / 2));
+    }
+
+    #[test]
+    fn a_window_adds_steps_for_each_event_it_gives() {
+        let mut inputs = Inputs::new(EvalBudget::new(10, 100), 2);
+        let (event, close) = (inputs.add(), inputs.add_window(3));
+        assert_eq!(inputs.meters[event], Meter::full(EvalBudget::new(10, 100)));
+        assert_eq!(inputs.meters[close].steps, 10 + 3 * WINDOW_EVENT);
+        assert_eq!(inputs.meters[close].bytes, 100);
+        {
+            // An event fills a count window of two events, then another.
+            let _input = inputs.lend(event);
+            fill_window(2);
+            fill_window(1);
+            refill();
+            assert!(take_steps(10 + 3 * WINDOW_EVENT));
+            exhaust(Cut::Steps);
+            // The line says what it had in all.
+            assert!(reason_text().unwrap().contains(" 15010 steps"));
+            settle();
+        }
+        assert_eq!(inputs.meters[event].steps, 0);
+        // Outside an input event, there is nothing to add to.
+        fill_window(usize::MAX);
+        assert_eq!(INPUT.with(Cell::get), Meter::NONE);
+    }
+
+    #[test]
+    fn an_evaluation_that_reads_a_window_has_the_steps_of_its_events() {
+        let _budget = enter(EvalBudget::new(10, 100));
+        {
+            let _with = enter_with(4);
+            assert_eq!(limit(), EvalBudget::new(10 + 4 * WINDOW_EVENT, 100));
+            refill();
+            assert!(take_steps(10 + 4 * WINDOW_EVENT));
+            exhaust(Cut::Steps);
+            assert!(reason_text().unwrap().contains(" 20010 steps"));
+        }
+        assert_eq!(limit(), EvalBudget::new(10, 100));
+        let _with = enter_with(usize::MAX);
+        assert_eq!(limit().steps, u64::MAX);
+    }
+
+    #[test]
+    fn the_cuts_for_an_input_events_budget_are_counted_apart() {
+        let before = ran_out();
+        for reason in [Cut::Calls, Cut::Steps, Cut::Bytes, Cut::Nesting] {
+            report_cut(reason);
+        }
+        assert_eq!(ran_out(), before);
+        report_cut(Cut::Input);
+        assert_eq!(ran_out(), before + 1);
     }
 
     #[test]

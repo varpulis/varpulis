@@ -34,6 +34,7 @@ use varpulis_core::validate::args::TopicPart;
 use varpulis_core::value::FxIndexMap;
 use varpulis_core::{Stmt, Type, Value};
 
+pub(crate) use super::budget::ran_out;
 use super::budget::{self, Cut, MAX_VALUE_DEPTH};
 use super::UserFunction;
 use crate::event::SharedEvent;

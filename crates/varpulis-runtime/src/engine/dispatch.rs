@@ -2026,7 +2026,7 @@ impl Engine {
             // `drain` keeps the list's room for the next close.
             #[allow(clippy::iter_with_drain)]
             for (ended, expired) in closes.drain(..) {
-                let input = inputs.add();
+                let input = inputs.add_window(expired.len());
                 let _input = inputs.lend(input);
                 self.run_closed(
                     stream_name,

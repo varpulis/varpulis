@@ -372,8 +372,9 @@ fn an_evaluation_cut_takes_from_the_input_event_only_the_steps_it_took() {
     });
 }
 
-/// A window for each key, whose `.where()` takes about 300 steps of the 500
-/// an input event may spend.
+/// A window for each key, whose `.where()` takes about 5 400 of the 5 500
+/// steps the close of a window of one event may spend: 500, and 5 000 for its
+/// event. The four of them take more than 500 and four times 5 000.
 fn a_window_by_key() -> Program {
     let source = format!(
         "event T:\n    k: str\n    n: int\n\n{SPIN}\nstream W = T\n    .partition_by(k)\n    .window(1m)\n    .aggregate(k: last(k), n: last(n))\n    .where(spin(n) > 0)\n    .emit(k: k)\n"
@@ -386,7 +387,7 @@ fn each_window_time_closes_is_an_input_event_of_its_own() {
     on_stack(2, || {
         let mut program = a_window_by_key();
         let t = |time: &str, k: &str| {
-            format!(r#"{{"@timestamp": "2026-12-12T{time}Z", "k": "{k}", "n": 100}}"#)
+            format!(r#"{{"@timestamp": "2026-12-12T{time}Z", "k": "{k}", "n": 1800}}"#)
         };
         for k in ["a", "b", "c", "d"] {
             assert!(fed(&mut program, "T", &t("10:00:00", k), "k").is_empty());
@@ -403,7 +404,8 @@ fn each_window_the_end_of_the_input_closes_is_an_input_event_of_its_own() {
     on_stack(2, || {
         let mut program = a_window_by_key();
         for k in ["a", "b", "c", "d"] {
-            let json = format!(r#"{{"@timestamp": "2026-12-12T10:00:00Z", "k": "{k}", "n": 100}}"#);
+            let json =
+                format!(r#"{{"@timestamp": "2026-12-12T10:00:00Z", "k": "{k}", "n": 1800}}"#);
             assert!(fed(&mut program, "T", &json, "k").is_empty());
         }
         // The input ends with the four windows open.
@@ -570,5 +572,241 @@ fn each_event_of_a_fed_batch_has_its_own_budget() {
         let out = program.feed_batch(vec![t(), t()]).unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(program.losses().calls_cut, 0);
+    });
+}
+
+/// The steps an input event has beside its budget for each event of a window
+/// it closes.
+const WINDOW_EVENT: i64 = 5_000;
+
+/// The steps of the budget of an input event in the tests of windows below.
+const OWN: i64 = 1_000;
+
+/// `rest` on the windows of `T`, a stream with `spin`.
+fn windowed(window: &str, rest: &str) -> String {
+    format!("event T:\n    k: str\n    n: int\n\n{SPIN}\nstream W = T\n    {window}\n    {rest}\n")
+}
+
+/// Ten events of key `a` and ten of key `b` within a minute, each with `n`,
+/// then one of key `c` four minutes later, whose `n` is 0: the time windows
+/// of the others close on it.
+fn twenty_then_one(n: i64) -> Vec<String> {
+    let mut events: Vec<String> = (0..20)
+        .map(|i| {
+            let k = if i % 2 == 0 { "a" } else { "b" };
+            format!(r#"{{"@timestamp": "2026-12-12T10:00:{i:02}Z", "k": "{k}", "n": {n}}}"#)
+        })
+        .collect();
+    events.push(r#"{"@timestamp": "2026-12-12T10:05:00Z", "k": "c", "n": 0}"#.to_string());
+    events
+}
+
+/// The payloads of what `program` gives for `events`, fed one at a time or
+/// as one batch.
+fn given(program: &mut Program, events: &[String], batch: bool) -> Vec<serde_json::Value> {
+    let emits = if batch {
+        let of = |json: &String| varpulis_engine::event_from_json("T", json.as_bytes()).unwrap();
+        program.feed_batch(events.iter().map(of).collect()).unwrap()
+    } else {
+        let feed = |json: &String| program.feed_json("T", json.as_bytes()).unwrap();
+        events.iter().flat_map(feed).collect()
+    };
+    emits.iter().map(|e| e.to_json()).collect()
+}
+
+/// The windows of each form, as [`twenty_then_one`] closes them: how many of
+/// the twenty each holds, and whether it holds the last event too.
+const WINDOWS: [(&str, &[(i64, bool)]); 11] = [
+    (".window(1m)", &[(20, false)]),
+    (".window(2m, sliding: 1m)", &[(20, false), (20, false)]),
+    (".window(session: 1m)", &[(20, false)]),
+    (".window(20)", &[(20, false)]),
+    (".window(20, sliding: 1)", &[(20, false), (19, true)]),
+    (
+        ".partition_by(k)\n    .window(1m)",
+        &[(10, false), (10, false)],
+    ),
+    (
+        ".partition_by(k)\n    .window(2m, sliding: 1m)",
+        &[(10, false), (10, false), (10, false), (10, false)],
+    ),
+    (
+        ".partition_by(k)\n    .window(session: 1m)",
+        &[(10, false), (10, false)],
+    ),
+    (
+        ".partition_by(k)\n    .window(10)",
+        &[(10, false), (10, false)],
+    ),
+    (
+        ".partition_by(k)\n    .window(10, sliding: 1)",
+        &[(10, false), (10, false)],
+    ),
+    (
+        ".partition_by(k)\n    .window(8, sliding: 2)",
+        &[(8, false), (8, false), (8, false), (8, false)],
+    ),
+];
+
+/// The close of a window has 5 000 steps for each event the window gives,
+/// beside its own budget, and no more: an aggregate whose argument takes as
+/// many on each of them has the value of all of them. A few more on each,
+/// past the budget on the last, and it has none: never that of the others.
+#[test]
+fn the_close_of_a_window_has_steps_for_each_event_the_window_gives() {
+    on_stack(2, || {
+        let options = per_event(EvalBudget::new(OWN as u64, 1 << 20));
+        for (window, windows) in WINDOWS {
+            let source = windowed(
+                window,
+                ".aggregate(c: count(), s: sum(spin(n)))\n    .emit(c: c, s: s)",
+            );
+            // The argument takes 3 * n + 7 steps on an event.
+            for (n, batch) in [(1650, false), (1650, true), (1700, false), (1700, true)] {
+                let mut program = compile_with(&source, &options);
+                let got = given(&mut program, &twenty_then_one(n), batch);
+                let mut cut = 0;
+                let wanted: Vec<_> = windows
+                    .iter()
+                    .map(|&(of_n, last)| {
+                        let held = of_n + i64::from(last);
+                        let steps = of_n * (3 * n + 7) + i64::from(last) * 7;
+                        let fits = steps <= OWN + held * WINDOW_EVENT;
+                        cut += u64::from(!fits);
+                        (Some(held), fits.then_some((of_n * n) as f64))
+                    })
+                    .collect();
+                let got: Vec<_> = got
+                    .iter()
+                    .map(|e| (e["c"].as_i64(), e["s"].as_f64()))
+                    .collect();
+                assert_eq!(got, wanted, "{window}, n {n}, batch {batch}");
+                let losses = program.losses();
+                // The aggregate, then the field of the `.emit()` that reads it.
+                assert_eq!(
+                    (losses.calls_cut, losses.values_left_out),
+                    (cut, 2 * cut),
+                    "{window}, n {n}, batch {batch}"
+                );
+            }
+        }
+    });
+}
+
+/// Whatever reads the events of a window spends the steps they add: the
+/// operators between the window and its aggregate, the aggregate, the
+/// matcher of a `.pattern()`, which reads all of them in one evaluation, the
+/// streams below. Where they run out before the last event, an aggregate of
+/// the others would be a number of some of them: it has no value.
+#[test]
+fn whatever_reads_the_events_of_a_window_has_steps_for_each_of_them() {
+    on_stack(2, || {
+        let counted = |ops: &str| format!("{ops}\n    .aggregate(c: count())\n    .emit(c: c)");
+        let of_two = ".aggregate(c: sum(if spin(n) > 0 then 20 else 0) / count())\n    .emit(c: c)";
+        let by_three = ".where(spin(n - 1100) > 0)\n    .select(n: n, v: spin(n - 1100))\n    \
+             .aggregate(c: sum(if spin(n - 1100) > 0 then 1 else 0))\n    .emit(c: c)";
+        let matcher = ".pattern(every: events => events.filter(e => spin(e.n) > 0).len() == 20)";
+        let below = "\nstream Below = W\n    .where(spin(n) > 0)\n    .emit(c: 1)";
+        // What each gives for the twenty events when all are read, then when
+        // the steps run out on the last, and how many events that cuts.
+        let readers = [
+            (
+                counted(".where(spin(n) > 0)"),
+                vec![Some(20.0)],
+                vec![None],
+                1,
+            ),
+            (
+                counted(".select(v: spin(n))"),
+                vec![Some(20.0)],
+                vec![None],
+                1,
+            ),
+            (
+                counted(".partition_by(k)\n    .where(spin(n) > 0)"),
+                vec![Some(10.0); 2],
+                vec![None; 2],
+                1,
+            ),
+            (of_two.to_string(), vec![Some(20.0)], vec![None], 1),
+            (by_three.to_string(), vec![Some(20.0)], vec![None], 1),
+            (counted(matcher), vec![Some(20.0)], vec![], 20),
+            (
+                below.to_string(),
+                vec![Some(1.0); 20],
+                vec![Some(1.0); 19],
+                1,
+            ),
+        ];
+        // The matcher's own budget has the steps too.
+        let own = EvalBudget::new(OWN as u64, 64 << 20);
+        for (reader, all, some) in readers
+            .iter()
+            .map(|(r, all, some, cut)| (r, (all, 0), (some, *cut)))
+        {
+            let options = if reader.contains(".pattern") {
+                CompileOptions::new().eval_budget(own)
+            } else {
+                per_event(own)
+            };
+            for window in [".window(1m)", ".window(20)"] {
+                let source = windowed(window, reader);
+                for (n, (wanted, cut)) in [(1650, all), (1710, some)] {
+                    let mut program = compile_with(&source, &options);
+                    let got = given(&mut program, &twenty_then_one(n), false);
+                    let got: Vec<_> = got.iter().map(|e| e["c"].as_f64()).collect();
+                    assert_eq!(
+                        (&got, program.losses().calls_cut),
+                        (wanted, cut),
+                        "n {n}\n{source}"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// A `.pattern()` with no window before it judges one event as it comes,
+/// under the budget of any evaluation.
+#[test]
+fn a_matcher_without_a_window_has_its_own_budget_alone() {
+    on_stack(2, || {
+        let source = windowed(
+            ".pattern(dear: events => spin(events[0].n) > 0)",
+            ".emit(n: n)",
+        );
+        let own = EvalBudget::new(OWN as u64, 1 << 20);
+        let mut program = compile_with(&source, &CompileOptions::new().eval_budget(own));
+        assert_eq!(
+            fed(&mut program, "T", r#"{"n": 300}"#, "n"),
+            vec![Value::Int(300)]
+        );
+        assert_eq!(program.losses().calls_cut, 0);
+        assert!(fed(&mut program, "T", r#"{"n": 400}"#, "n").is_empty());
+        assert_eq!(program.losses().calls_cut, 1);
+    });
+}
+
+/// An event past the budget of its own evaluation is no reason to give up
+/// the others: it is skipped, counted, and the aggregate is that of the rest.
+#[test]
+fn an_event_past_its_own_budget_is_left_out_of_its_window_alone() {
+    on_stack(2, || {
+        let source = windowed(
+            ".window(20)",
+            ".aggregate(c: count(), s: sum(spin(n)))\n    .emit(c: c, s: s)",
+        );
+        let options = CompileOptions::new().eval_budget(EvalBudget::new(OWN as u64, 1 << 20));
+        let mut program = compile_with(&source, &options);
+        let mut events = twenty_then_one(100);
+        events[7] = events[7].replace("100", "1000");
+        let got = given(&mut program, &events, false);
+        let got: Vec<_> = got
+            .iter()
+            .map(|e| (e["c"].as_i64(), e["s"].as_f64()))
+            .collect();
+        assert_eq!(got, [(Some(20), Some(1900.0))]);
+        let losses = program.losses();
+        assert_eq!((losses.calls_cut, losses.values_left_out), (1, 0));
     });
 }
