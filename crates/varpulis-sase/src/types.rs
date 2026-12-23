@@ -174,8 +174,8 @@ pub enum CompareOp {
 pub struct StackEntry {
     /// Captured event (Arc for efficient sharing across runs)
     pub event: SharedEvent,
-    /// Alias for this capture
-    pub alias: Option<String>,
+    /// Alias for this capture, shared with the step that took the event
+    pub alias: Option<Arc<str>>,
     /// Timestamp of capture
     pub timestamp: Timestamp,
 }

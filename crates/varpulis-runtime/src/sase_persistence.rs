@@ -180,7 +180,7 @@ impl RunCheckpointExt for Run {
             .iter()
             .map(|se| StackEntryCheckpoint {
                 event: SerializableEvent::from(se.event.as_ref()),
-                alias: se.alias.clone(),
+                alias: se.alias.as_deref().map(str::to_string),
             })
             .collect();
 
@@ -285,7 +285,7 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
         .iter()
         .map(|se| StackEntry {
             event: Arc::new(restored_event(&se.event, placement)),
-            alias: se.alias.clone(),
+            alias: se.alias.as_deref().map(Arc::from),
             timestamp: Timestamp::now(),
         })
         .collect();
@@ -296,13 +296,13 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
         .captured
         .iter()
         .map(|(alias, se)| {
-            let is = |named: &Option<String>| named.as_ref() == Some(alias);
+            let is = |named: Option<&str>| named == Some(alias);
             let past_its_list =
-                |c: &persistence::ClosureCheckpoint| is(&c.alias) && c.truncated > 0;
+                |c: &persistence::ClosureCheckpoint| is(c.alias.as_deref()) && c.truncated > 0;
             let held = if rc.closures.iter().any(past_its_list) {
                 None
             } else {
-                stack.iter().rfind(|entry| is(&entry.alias))
+                stack.iter().rfind(|entry| is(entry.alias.as_deref()))
             };
             let event = held.map_or_else(
                 || Arc::new(restored_event(se, placement)),

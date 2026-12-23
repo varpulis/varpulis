@@ -325,13 +325,13 @@ impl Run {
     }
 
     /// Push a matched event onto the run's stack and update captured aliases.
-    pub fn push(&mut self, event: SharedEvent, alias: Option<String>) {
+    pub fn push(&mut self, event: SharedEvent, alias: Option<Arc<str>>) {
         self.push_at(event, alias, Timestamp::now());
     }
 
     /// Put an event the run took on its stack. The stack has room for one at
     /// first: most runs end with the event that opened them.
-    fn put_on_stack(&mut self, event: SharedEvent, alias: Option<String>, timestamp: Timestamp) {
+    fn put_on_stack(&mut self, event: SharedEvent, alias: Option<Arc<str>>, timestamp: Timestamp) {
         if self.stack.is_empty() {
             self.stack.reserve_exact(1);
         }
@@ -356,15 +356,15 @@ impl Run {
         if let Some(entry) = self.stack.last_mut() {
             if entry.alias.as_deref() != alias {
                 if let Some(former) = entry.alias.take() {
-                    self.captured.remove(&former);
+                    self.captured.remove(&*former);
                 }
-                entry.alias = alias.map(str::to_string);
+                entry.alias = alias.map(Arc::from);
             }
-            if let Some(alias) = &entry.alias {
+            if let Some(alias) = entry.alias.as_deref() {
                 match self.captured.get_mut(alias) {
                     Some(held) => *held = Arc::clone(&event),
                     None => {
-                        self.captured.insert(alias.clone(), Arc::clone(&event));
+                        self.captured.insert(alias.to_string(), Arc::clone(&event));
                     }
                 }
             }
@@ -426,11 +426,11 @@ impl Run {
 
     /// PERF(Opt2): Push with a pre-captured timestamp to avoid per-event Timestamp::now()
     #[inline]
-    pub fn push_at(&mut self, event: SharedEvent, alias: Option<String>, ts: Timestamp) {
+    pub fn push_at(&mut self, event: SharedEvent, alias: Option<Arc<str>>, ts: Timestamp) {
         self.took(&event);
         self.fingerprint = Fingerprint::default();
         if let Some(ref a) = alias {
-            self.captured.insert(a.clone(), Arc::clone(&event));
+            self.captured.insert(a.to_string(), Arc::clone(&event));
         }
         self.put_on_stack(event, alias, ts);
     }
@@ -438,13 +438,13 @@ impl Run {
     /// PERF(Opt4): Push for Kleene self-loop where alias key already exists in captured.
     /// Updates existing captured value via get_mut (no key allocation) and borrows alias.
     #[inline]
-    pub fn push_at_kleene(&mut self, event: SharedEvent, alias: &Option<String>, ts: Timestamp) {
+    pub fn push_at_kleene(&mut self, event: SharedEvent, alias: &Option<Arc<str>>, ts: Timestamp) {
         self.took(&event);
         if let Some(ref a) = alias {
-            if let Some(entry) = self.captured.get_mut(a.as_str()) {
+            if let Some(entry) = self.captured.get_mut(&**a) {
                 *entry = Arc::clone(&event);
             } else {
-                self.captured.insert(a.clone(), Arc::clone(&event));
+                self.captured.insert(a.to_string(), Arc::clone(&event));
             }
         }
         self.put_on_stack(event, alias.clone(), ts);
@@ -611,7 +611,7 @@ mod tests {
                 for alias in [Some("s"), Some("r"), None] {
                     let mut new = Run::new(3);
                     new.starts(semantics, taken.timestamp, within);
-                    new.push(Arc::clone(&taken), alias.map(str::to_string));
+                    new.push(Arc::clone(&taken), alias.map(Arc::from));
 
                     let mut run = waiting();
                     run.restart(3, Arc::clone(&taken), alias, semantics, within);

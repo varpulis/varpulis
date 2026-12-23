@@ -1,5 +1,6 @@
 //! NFA state machine and compiler
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use varpulis_core::event::every_event_has;
@@ -58,8 +59,8 @@ pub struct State {
     pub event_type: Option<String>,
     /// Predicate to evaluate
     pub predicate: Option<Predicate>,
-    /// Alias for captured event
-    pub alias: Option<String>,
+    /// Alias for captured event, which each run shares
+    pub alias: Option<Arc<str>>,
     /// Epsilon transitions (no event consumed)
     pub epsilon_transitions: Vec<usize>,
     /// Event transitions: next state on match
@@ -398,8 +399,8 @@ impl State {
     }
 
     /// Set the alias under which the matched event is captured.
-    pub fn with_alias(mut self, alias: String) -> Self {
-        self.alias = Some(alias);
+    pub fn with_alias(mut self, alias: impl Into<Arc<str>>) -> Self {
+        self.alias = Some(alias.into());
         self
     }
 
@@ -758,7 +759,7 @@ impl NfaCompiler {
                     state = state.with_predicate(p.clone());
                 }
                 if let Some(a) = alias {
-                    state = state.with_alias(a.clone());
+                    state = state.with_alias(a.as_str());
                 }
                 let id = self.nfa.add_state(state);
                 for &prev in prevs {
@@ -791,7 +792,10 @@ impl NfaCompiler {
                 collect_and_branches(pattern, &mut branches);
                 let aliases: Vec<Vec<String>> = branches
                     .iter()
-                    .map(|b| b.options.iter().filter_map(|o| o.alias.clone()).collect())
+                    .map(|b| {
+                        let aliases = b.options.iter().filter_map(|o| o.alias.as_deref());
+                        aliases.map(str::to_string).collect()
+                    })
                     .collect();
                 for (idx, branch) in branches.iter_mut().enumerate() {
                     for option in &mut branch.options {
@@ -958,7 +962,7 @@ impl NfaCompiler {
                 if let Some(condition) = &mut state.predicate {
                     read_own_event_as(condition, &alias);
                 }
-                state.alias = Some(alias);
+                state.alias = Some(alias.into());
             }
         }
     }
@@ -1036,7 +1040,7 @@ fn and_option(pattern: &SasePattern) -> AndOption {
     AndOption {
         event_type: event_type.unwrap_or_default(),
         predicate,
-        alias: extract_alias(pattern),
+        alias: extract_alias(pattern).map(Arc::from),
         sibling_refs: Vec::new(),
     }
 }
@@ -1109,7 +1113,7 @@ fn extract_event_info(pattern: &SasePattern) -> (Option<String>, Option<Predicat
 
 /// The aliases `state` binds: its own, and those of the operands of its
 /// `and`.
-fn aliases_bound(state: &State) -> impl Iterator<Item = &String> {
+fn aliases_bound(state: &State) -> impl Iterator<Item = &str> {
     state
         .alias
         .iter()
@@ -1119,6 +1123,7 @@ fn aliases_bound(state: &State) -> impl Iterator<Item = &String> {
                 .iter()
                 .flat_map(|branch| branch.options.iter().filter_map(|o| o.alias.as_ref()))
         }))
+        .map(|alias| &**alias)
 }
 
 /// For each state, the aliases of the steps a run can have taken before it
@@ -1137,8 +1142,8 @@ pub(crate) fn aliases_before(nfa: &Nfa) -> Vec<Vec<String>> {
         for (id, state) in nfa.states.iter().enumerate() {
             let mut out = before[id].clone();
             for alias in aliases_bound(state) {
-                if !out.contains(alias) {
-                    out.push(alias.clone());
+                if !out.iter().any(|known| known == alias) {
+                    out.push(alias.to_string());
                 }
             }
             let next = state
@@ -1166,8 +1171,8 @@ pub(crate) fn aliases_before(nfa: &Nfa) -> Vec<Vec<String>> {
 pub(crate) fn all_aliases(nfa: &Nfa) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for alias in nfa.states.iter().flat_map(aliases_bound) {
-        if !all.contains(alias) {
-            all.push(alias.clone());
+        if !all.iter().any(|known| known == alias) {
+            all.push(alias.to_string());
         }
     }
     all
@@ -1209,14 +1214,14 @@ impl Nfa {
 /// options read earlier events: the aliases of the steps before the `and`
 /// (`before`), and those of its other operands, which an option waits for.
 pub(crate) fn operand_names(before: &[String], config: &AndConfig) -> Vec<Vec<String>> {
-    let operands: Vec<Vec<&String>> = config
+    let operands: Vec<Vec<&str>> = config
         .branches
         .iter()
         .map(|branch| {
             branch
                 .options
                 .iter()
-                .filter_map(|o| o.alias.as_ref())
+                .filter_map(|o| o.alias.as_deref())
                 .collect()
         })
         .collect();
@@ -1225,7 +1230,7 @@ pub(crate) fn operand_names(before: &[String], config: &AndConfig) -> Vec<Vec<St
             let mut names = before.to_vec();
             for (other, aliases) in operands.iter().enumerate() {
                 if other != at {
-                    names.extend(aliases.iter().map(|alias| (*alias).clone()));
+                    names.extend(aliases.iter().map(|alias| (*alias).to_string()));
                 }
             }
             names

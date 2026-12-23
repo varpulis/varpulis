@@ -1064,8 +1064,8 @@ fn advance_in_closure(
     debug_assert!(
         closure
             .alias
-            .as_ref()
-            .is_none_or(|a| run.captured.contains_key(a.as_str())),
+            .as_deref()
+            .is_none_or(|a| run.captured.contains_key(a)),
         "a run at a closure's self-loop has captured the closure's alias"
     );
     if step_matches(
@@ -2150,7 +2150,7 @@ fn refutes_anchor(
             let captured = captured.get_or_insert_with(|| {
                 let mut c = run.captured.clone();
                 if let Some(alias) = &option.alias {
-                    c.insert(alias.clone(), Arc::clone(event));
+                    c.insert(alias.to_string(), Arc::clone(event));
                 }
                 c
             });
