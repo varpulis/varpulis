@@ -465,7 +465,8 @@ fn eval_stmt_inner(
             // takes once emitted; its fields' values as they are built.
             // Only a `.process()` call collects it, and holds it until the
             // input event is done: there, its bytes come off the input
-            // event's too, and so do its values'. Elsewhere it is dropped.
+            // event's too, and so do its names' and its values'. Elsewhere it
+            // is dropped.
             let collected = collecting();
             if pay_emitted(event_type, fields, collected).is_none() {
                 return (StmtResult::Continue, None);
@@ -473,6 +474,7 @@ fn eval_stmt_inner(
             let mut new_event =
                 Event::with_capacity_at(event_type.as_str(), fields.len(), event.timestamp);
             varpulis_core::event_time::inherit(&mut new_event, event);
+            let inherited = new_event.data.len();
             for arg in fields {
                 if let Some(value) = eval_inner(&arg.value, event, ctx, functions, bindings) {
                     new_event.data.insert(Arc::from(arg.name.as_str()), value);
@@ -482,7 +484,7 @@ fn eval_stmt_inner(
                     count_left_out(1);
                 }
             }
-            if collected && !is_cut() && hold_values(0, new_event.data.values()).is_some() {
+            if collected && !is_cut() && hold_made(&new_event, inherited).is_some() {
                 as_its_type(&mut new_event);
                 collect_emitted_event(new_event);
             }
@@ -495,19 +497,19 @@ fn eval_stmt_inner(
 }
 
 /// Pay for an event an `emit` statement builds, the names of its type and of
-/// its fields included, which it makes (see [`pay_event`]). When no
-/// `.process()` call collects it, nothing holds it once the statement is
-/// done: it is paid for the same, under the evaluation's budget alone.
+/// its fields included, which it makes, each a string of its own (see
+/// [`pay_event`]). When no `.process()` call collects it, nothing holds it once
+/// the statement is done: it is paid for the same, under the evaluation's
+/// budget alone.
 fn pay_emitted(
     event_type: &str,
     fields: &[varpulis_core::ast::NamedArg],
     collected: bool,
 ) -> Option<()> {
-    let names = std::iter::once(event_type).chain(fields.iter().map(|field| &*field.name));
-    let (walked, names) = names_size(names);
-    pay_steps(fields.len() as u64)?;
-    pay_walk(walked)?;
-    let bytes = emitted_size(fields.len()).saturating_add(names);
+    let names = fields.iter().map(|field| &*field.name);
+    let walked = pay_names(event_type, names)?;
+    pay_bytes(names_counts(fields.len()).saturating_add(walked as u64))?;
+    let bytes = emitted_size(fields.len());
     if collected {
         pay_kept(bytes)
     } else {
@@ -517,31 +519,35 @@ fn pay_emitted(
 
 /// Pay for an event of type `event_type`, emitted with fields named `names`,
 /// which it shares with the program: its own size (see [`emitted_size`]),
-/// beside its fields' values. A step for each field, and for each 256 bytes
-/// of the names. The event is held until the input event that caused it is
-/// done, and comes off the input event's bytes too. Gives the bytes of its
-/// names, which it holds with its values (see [`hold_values`]).
-fn pay_event<'n>(
-    event_type: &'n str,
-    names: impl ExactSizeIterator<Item = &'n str>,
-) -> Option<u64> {
+/// beside its names and its fields' values. The event is held until the input
+/// event that caused it is done, and comes off the input event's bytes too, as
+/// what it holds does once it is there (see [`hold_made`]).
+fn pay_event<'n>(event_type: &'n str, names: impl ExactSizeIterator<Item = &'n str>) -> Option<()> {
     let fields = names.len();
-    let (walked, names) = names_size(std::iter::once(event_type).chain(names));
-    pay_steps(fields as u64)?;
-    pay_walk(walked)?;
-    pay_kept(emitted_size(fields))?;
-    Some(names)
+    pay_names(event_type, names)?;
+    pay_kept(emitted_size(fields))
 }
 
-/// The bytes of the texts `names`, and those they take as values, each with
-/// its counts.
-fn names_size<'n>(names: impl Iterator<Item = &'n str>) -> (usize, u64) {
-    names.fold((0, 0), |(walked, bytes), name| {
-        (
-            walked.saturating_add(name.len()),
-            bytes.saturating_add(text_bytes(name)),
-        )
-    })
+/// Pay for the names an event is emitted with, of its type and of its fields:
+/// a step for each field, and for each 256 bytes of them all. Gives their
+/// bytes.
+fn pay_names<'n>(
+    event_type: &'n str,
+    names: impl ExactSizeIterator<Item = &'n str>,
+) -> Option<usize> {
+    pay_steps(names.len() as u64)?;
+    let walked = names.fold(event_type.len(), |walked, name| {
+        walked.saturating_add(name.len())
+    });
+    pay_walk(walked)?;
+    Some(walked)
+}
+
+/// The bytes of the names of an event of `fields` fields beside their length,
+/// that of its type included: each is a string, which the event may be alone to
+/// hold.
+const fn names_counts(fields: usize) -> u64 {
+    (fields as u64).saturating_add(1).saturating_mul(COUNTS)
 }
 
 /// The bytes that an emitted event of `fields` fields takes as the engine
@@ -558,19 +564,22 @@ const fn emitted_size(fields: usize) -> u64 {
     (4 * EVENT + 3 * ALLOC).saturating_add(table)
 }
 
-/// Hold the values of an event the evaluation emits until the input event
-/// that caused it is done: their size written out in full (see
-/// [`full_size`]), and the `names` it shares, come off the input event's
-/// bytes, a step for each element and entry of the lists and maps among them.
+/// Hold what is in `event`, which the evaluation emits, until the input event
+/// that caused it is done: the size of its names and of its values, written out
+/// in full (see [`full_size`]), comes off the input event's bytes, a step for
+/// each element and entry of the lists and maps among them. Its first
+/// `inherited` fields are the engine's own, and are not counted.
 /// The evaluation paid for what it built of them as it built it; what the
 /// event shares goes whole all the same wherever the event does. So the events
 /// of an evaluation take at most its bytes too, written out in full. `None`,
 /// and the evaluation cut, when its steps run out, or as soon as they take
 /// more than it may still emit ([`budget::bytes_to_emit`]).
-fn hold_values<'v>(names: u64, values: impl Iterator<Item = &'v Value>) -> Option<()> {
+fn hold_made(event: &Event, inherited: usize) -> Option<()> {
     let left = budget::bytes_to_emit();
-    let pay = &mut |items: usize, _| pay_steps(items as u64).is_some();
-    match full_size(values, names, MAX_VALUE_DEPTH, left, pay) {
+    let own = names_counts(event.data.len() - inherited) + event.event_type.len() as u64;
+    let fields = event.data.iter().skip(inherited).map(named);
+    let pay = &mut |items: usize, _| items == 0 || pay_steps(items as u64).is_some();
+    match full_size(fields, own, MAX_VALUE_DEPTH, left, pay) {
         Ok(bytes) if budget::take_held(bytes) => Some(()),
         // `pay_steps` cut the evaluation already.
         Err(Cut::Steps) => None,
@@ -607,14 +616,12 @@ pub(crate) fn hold_fields<'e>(
     event_type: &str,
     fields: impl Iterator<Item = (&'e Arc<str>, &'e Value)> + Clone,
 ) -> bool {
-    let names = fields.clone().map(|(name, _)| &**name);
-    let (count, names) = names.fold((0, text_bytes(event_type)), |(count, bytes), name| {
-        (count + 1, bytes.saturating_add(text_bytes(name)))
-    });
-    let own = emitted_size(count).saturating_add(names);
+    let count = fields.clone().count();
+    let own = emitted_size(count)
+        .saturating_add(names_counts(count))
+        .saturating_add(event_type.len() as u64);
     let left = budget::input_bytes();
-    let values = fields.map(|(_, value)| value);
-    match full_size(values, own, usize::MAX, left, &mut |_, _| true) {
+    match full_size(fields.map(named), own, usize::MAX, left, &mut |_, _| true) {
         Ok(bytes) if budget::keep(bytes) => true,
         _ => {
             CUTS.with(|c| c.set(c.get() + 1));
@@ -1129,28 +1136,35 @@ fn pay_string(len: usize) -> Option<()> {
     pay_bytes((len as u64).saturating_add(COUNTS))
 }
 
-/// The size of `values` written out in full, beside `bytes`: what each would
-/// take if it shared nothing, a string its bytes, a list its slots, a map its
-/// entries, and what each of them holds; any other value takes nothing beside
-/// its slot. Each value nests at most `levels` lists and maps deep. `pay`
-/// hears of the elements and entries of a list or a map, before they are
-/// visited, and of the bytes of a string, and may refuse. `Err` as soon as
-/// the sum passes `limit` ([`Cut::Input`]), when `pay` refuses
-/// ([`Cut::Steps`]), or when a value nests deeper ([`Cut::Nesting`]).
+/// The size of `entries` written out in full, beside `bytes`: the bytes of each
+/// name, and what each value would take if it shared nothing, a string its bytes,
+/// a list its slots, a map its entries, and what each of them holds; any other
+/// value takes nothing beside its slot. A name counts at its length wherever it
+/// is written: that of a field, and that of an entry of a map at any depth. An
+/// element of a list has none ([`unnamed`]). Each value nests at most `levels`
+/// lists and maps deep. `pay` hears of the elements and entries of a list or a
+/// map, before they are visited, and of the bytes of a name and of a string, and
+/// may refuse. `Err` as soon as the sum passes `limit` ([`Cut::Input`]), when
+/// `pay` refuses ([`Cut::Steps`]), or when a value nests deeper
+/// ([`Cut::Nesting`]).
 ///
 /// What two slots share is counted, and visited, for each: `[x, x]`, forty
 /// times over, is forty lists of two slots and 2^40 elements. Each one visited
 /// adds to the sum, so the walk ends at `limit` whatever the value shares.
 fn full_size<'v>(
-    values: impl Iterator<Item = &'v Value>,
+    entries: impl Iterator<Item = (&'v str, &'v Value)>,
     mut bytes: u64,
     levels: usize,
     limit: u64,
     pay: &mut impl FnMut(usize, usize) -> bool,
 ) -> Result<u64, Cut> {
-    for value in values {
+    for (name, value) in entries {
+        bytes = bytes.saturating_add(name.len() as u64);
         if bytes > limit {
             return Err(Cut::Input);
+        }
+        if !name.is_empty() && !pay(0, name.len()) {
+            return Err(Cut::Steps);
         }
         let room = limit - bytes;
         bytes = bytes.saturating_add(match value {
@@ -1158,11 +1172,11 @@ fn full_size<'v>(
             Value::Str(s) => text_bytes(s),
             Value::Array(items) => {
                 let own = list_bytes(items.len());
-                full_size_in(items.iter(), own, levels, room, pay)?
+                full_size_in(items.iter().map(unnamed), own, levels, room, pay)?
             }
             Value::Map(entries) => {
                 let own = map_bytes(entries.len());
-                full_size_in(entries.values(), own, levels, room, pay)?
+                full_size_in(entries.iter().map(named), own, levels, room, pay)?
             }
             _ => 0,
         });
@@ -1174,10 +1188,10 @@ fn full_size<'v>(
     }
 }
 
-/// [`full_size`] for a list or a map of `own` bytes, and the `items` it
+/// [`full_size`] for a list or a map of `own` bytes, and the `entries` it
 /// holds, nested at most `levels - 1` deep.
 fn full_size_in<'v>(
-    items: impl ExactSizeIterator<Item = &'v Value>,
+    entries: impl ExactSizeIterator<Item = (&'v str, &'v Value)>,
     own: u64,
     levels: usize,
     limit: u64,
@@ -1189,10 +1203,20 @@ fn full_size_in<'v>(
     if own > limit {
         return Err(Cut::Input);
     }
-    if !pay(items.len(), 0) {
+    if !pay(entries.len(), 0) {
         return Err(Cut::Steps);
     }
-    full_size(items, own, levels - 1, limit, pay)
+    full_size(entries, own, levels - 1, limit, pay)
+}
+
+/// An entry of a map, or a field of an event, as [`full_size`] reads it.
+fn named<'v>((name, value): (&'v Arc<str>, &'v Value)) -> (&'v str, &'v Value) {
+    (name, value)
+}
+
+/// An element of a list, as [`full_size`] reads it.
+const fn unnamed(value: &Value) -> (&str, &Value) {
+    ("", value)
 }
 
 /// The value `run` computes, which the evaluation gives: to a variable, to an
@@ -1201,7 +1225,7 @@ fn full_size_in<'v>(
 /// output, a count of distinct values. So it is at most the bytes of an
 /// evaluation, written out in full (see [`full_size`]), and the evaluation
 /// takes at least a step for each element in it and for each 256 bytes of a
-/// string, those it took to compute it among them. Cut otherwise.
+/// string or of a name, those it took to compute it among them. Cut otherwise.
 fn given(run: impl FnOnce() -> Option<Value>) -> Option<Value> {
     let before = budget::steps_left();
     let value = run()?;
@@ -1216,7 +1240,13 @@ fn given(run: impl FnOnce() -> Option<Value>) -> Option<Value> {
         more == 0 || pay_steps(more).is_some()
     };
     let limit = budget::limit().bytes().min(budget::input_bytes());
-    match full_size(std::iter::once(&value), 0, MAX_VALUE_DEPTH, limit, pay) {
+    match full_size(
+        std::iter::once(unnamed(&value)),
+        0,
+        MAX_VALUE_DEPTH,
+        limit,
+        pay,
+    ) {
         Ok(_) => return Some(value),
         // `pay_steps` cut the evaluation already.
         Err(Cut::Steps) => {}
@@ -1960,8 +1990,9 @@ pub(crate) fn eval_fields(
     into: &mut Event,
 ) -> Option<()> {
     let held = budget::input_bytes();
+    let inherited = into.data.len();
     let evaluated = evaluation(None, || {
-        let names = pay_event(&into.event_type, fields.iter().map(|(name, _)| &**name))?;
+        pay_event(&into.event_type, fields.iter().map(|(name, _)| &**name))?;
         let mut left_out = 0;
         for (name, expr) in fields {
             match eval_inner(expr, event, ctx, functions, bindings) {
@@ -1972,7 +2003,7 @@ pub(crate) fn eval_fields(
                 None => left_out += 1,
             }
         }
-        hold_values(names, into.data.values())?;
+        hold_made(into, inherited)?;
         count_left_out(left_out);
         Some(())
     });
@@ -4371,6 +4402,8 @@ impl varpulis_sase::ExprEvaluator for ProgramExprEvaluator {
 
 #[cfg(test)]
 mod tests {
+    use std::iter::once;
+
     use super::*;
 
     /// Values of every kind, numbers that compare across kinds, and lists
@@ -4974,7 +5007,7 @@ mod tests {
     }
 
     #[test]
-    fn the_full_size_of_a_value_counts_each_text_where_it_is_held() {
+    fn the_full_size_of_a_value_counts_each_text_and_name_where_it_is_held() {
         let _budget = budget::enter(budget::EvalBudget::new(1 << 20, 1 << 30));
         let text = Value::from("x".repeat(1000));
         let list = Value::array(vec![
@@ -4983,29 +5016,53 @@ mod tests {
             Value::array(vec![text.clone(), Value::Null]),
         ]);
         let mut entries = IndexMap::with_capacity_and_hasher(2, FxBuildHasher);
-        entries.insert(Arc::from("a"), list.clone());
+        entries.insert(Arc::from("a".repeat(600)), list.clone());
         entries.insert(Arc::from("b"), Value::Float(1.0));
         let map = Value::map(entries);
+        let twice = Value::array(vec![map.clone(), map.clone()]);
         let of_text = 1000 + COUNTS;
         let of_list = 2 * LIST + 5 * SLOT + 2 * of_text;
-        // A step for each element and entry of a list or a map.
-        for (value, size, visited) in [
-            (Value::Int(1), 0, 0),
-            (text, of_text, 0),
-            (list, of_list, 3 + 2),
-            (map, MAP + 2 * ENTRY + of_list, 2 + 3 + 2),
+        // A name counts at its length.
+        let of_map = MAP + 2 * ENTRY + 600 + 1 + of_list;
+        // What it hears of: the elements and entries of a list or a map, and
+        // 256 bytes of a string or of a name.
+        let (in_list, in_map) = ((3 + 2, 2 * 3), (2 + 3 + 2, 2 + 2 * 3));
+        for (value, size, visited, walked) in [
+            (Value::Int(1), 0, 0, 0),
+            (text, of_text, 0, 3),
+            (list, of_list, in_list.0, in_list.1),
+            (map, of_map, in_map.0, in_map.1),
+            (
+                twice,
+                LIST + 2 * SLOT + 2 * of_map,
+                2 + 2 * in_map.0,
+                2 * in_map.1,
+            ),
         ] {
-            let of = || {
-                let pay = &mut |items: usize, _| pay_steps(items as u64).is_some();
-                full_size(std::iter::once(&value), 0, MAX_VALUE_DEPTH, u64::MAX, pay)
+            let mut heard = (0, 0);
+            let pay = &mut |items: usize, text: usize| {
+                heard = (heard.0 + items, heard.1 + text / WALK);
+                true
             };
-            assert_eq!(spent(of), (Ok(size), visited, 0), "{value:?}");
+            let sized = full_size(once(unnamed(&value)), 0, MAX_VALUE_DEPTH, u64::MAX, pay);
+            assert_eq!((sized, heard), (Ok(size), (visited, walked)), "{value:?}");
         }
+        // A field's name counts as that of an entry does.
+        let field: Arc<str> = "f".repeat(100).into();
+        let sized = full_size(
+            once(named((&field, &Value::Null))),
+            7,
+            MAX_VALUE_DEPTH,
+            u64::MAX,
+            &mut |_, _| true,
+        );
+        assert_eq!(sized, Ok(107));
         // Sizing stops past the limit, and past the depth it is given.
-        budget::refill();
         let nested = Value::array(vec![Value::array(vec![])]);
-        let size =
-            |levels, limit| full_size(std::iter::once(&nested), 0, levels, limit, &mut |_, _| true);
+        let size = |levels, limit| {
+            let nested = once(unnamed(&nested));
+            full_size(nested, 0, levels, limit, &mut |_, _| true)
+        };
         assert_eq!(size(2, u64::MAX), Ok(2 * LIST + SLOT));
         assert_eq!(size(2, 2 * LIST + SLOT - 1), Err(Cut::Input));
         assert_eq!(size(1, u64::MAX), Err(Cut::Nesting));

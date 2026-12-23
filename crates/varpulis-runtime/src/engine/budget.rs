@@ -38,7 +38,8 @@
 //! A list or a map that an evaluation gives to a top-level variable, or to an
 //! aggregate as its argument, is in no event that the input event pays for:
 //! it takes at most the evaluation's bytes, written out in full, and at least
-//! a step for each element in it.
+//! a step for each element in it and for each 256 bytes of its strings and of
+//! its names.
 //!
 //! The lists and maps an evaluation builds nest at most
 //! [`MAX_VALUE_DEPTH`] levels. An evaluation that runs out of either budget,
@@ -59,9 +60,11 @@
 //!   `emit` statement, an `.emit()` or a `.select()`) is held until the input
 //!   event is done, in the lists between the stages and in the output. It
 //!   comes off the input event's bytes at its size written out in full: the
-//!   event, its table of fields and their names, and its fields' values as if
+//!   event and its table of fields, and the names and the values in it as if
 //!   it shared none of them, for each goes whole into every output and every
-//!   snapshot that has it. So does each copy of an event that the engine makes
+//!   snapshot that has it. A name counts at its length wherever it is written:
+//!   that of a field, and that of an entry of a map at any depth. So does each
+//!   copy of an event that the engine makes
 //!   and holds until the input event is done: an event a stream passes on under
 //!   its own name, the output's copy of an event that something else still
 //!   holds, the copy a `.score()` adds its fields to, the copy of a late

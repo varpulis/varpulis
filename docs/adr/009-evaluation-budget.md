@@ -148,10 +148,12 @@ both:
   statement, an `.emit()` or a `.select()`, is held until the input event is
   done: in the lists between the stages, in the output, in what
   `Program::feed` returns. It comes off the input event's bytes at its size
-  written out in full: the event, its table of fields and their names, as an
-  emitted event is paid for, and the values in its fields as if it shared
-  none of them. That is what it takes in every output and in every snapshot
-  that has it, where each value is written wherever it stands. A list may
+  written out in full: the event and its table of fields, as an emitted event
+  is paid for, and the names and the values in it as if it shared none of
+  them. That is what it takes in every output and in every snapshot that has
+  it, where each name and each value is written wherever it stands. So a name
+  counts at its length in bytes wherever it is written: that of a field of the
+  event, and that of an entry of a map, at any depth of its values. A list may
   hold another twice for a slot each: forty lists, each of which holds the
   next one twice, are 2^40 elements there. The evaluation that emits the
   event pays for the values that it builds as it builds them, and holds them
@@ -275,9 +277,10 @@ verdict. A value a program keeps from one event to the next was built by an
 evaluation, so it is bounded by the budget of the one that built it. What it
 shares is bounded too: a list or a map that an evaluation gives to a top-level
 variable, or to an aggregate as its argument, takes at most the bytes of an
-evaluation, written out in full, and the evaluation takes at least a step for
-each element in it and for each 256 bytes of a string, those it took to
-compute it among them. It is cut otherwise.
+evaluation, written out in full, the names of its maps included, and the
+evaluation takes at least a step for each element in it and for each 256 bytes
+of a string or of a name, those it took to compute it among them. It is cut
+otherwise.
 
 An emitted event goes to the engine's output as the evaluation built it:
 it is moved to the output channel, or into what `Program::feed` returns,

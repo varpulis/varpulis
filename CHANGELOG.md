@@ -1626,9 +1626,9 @@ evaluations it causes.
   list, a map or a text grows into, the line `.print()` writes and the text
   `.log()` writes, and the scratch space of `unique`, `sort` and the functions
   that read a list's numbers. A value it reads and keeps is shared, and costs
-  no byte. What it gives takes at most its bytes too, written out in full: the
-  events it emits, all together, and each list or map for a top-level variable
-  or for an aggregate.
+  no byte. What it gives takes at most its bytes too, written out in full, each
+  name of a field or of a map at its length: the events it emits, all together,
+  and each list or map for a top-level variable or for an aggregate.
   The defaults are 1 000 000 steps and 64 MiB per evaluation
   (`EvalBudget::DEFAULT`). Over the repository's tests, examples and
   documented programs, run on the inputs the tests use, the most one
@@ -1637,8 +1637,9 @@ evaluations it causes.
 - Each input event runs under a budget of its own across the evaluations it
   causes, in every stream, stage and run of a pattern it reaches: their
   steps come off its steps, and the events they emit, held until it is done,
-  off its bytes, each at its size written out in full, the values in its
-  fields included, whatever they share with another event or with the program.
+  off its bytes, each at its size written out in full, the names and the
+  values in it included, whatever they share with another event or with the
+  program.
   So do the copies of events the engine makes and holds until it is done: an
   event a stream passes on under its own name, the output's copy of an event
   that something else still holds, the copy an `.enrich()` or a `.score()`

@@ -1460,8 +1460,9 @@ budget:
   list or a map (`push(xs, v)`, `set`, `sort`) gives a new one when a name or
   a field holds it: it pays its slots or its entries, and shares what is in
   them. What it gives takes at most its bytes too, written out in full as if
-  nothing in it was shared: the events it emits, all together, and each list
-  or map for a top-level variable or for an aggregate. 64 MiB by default.
+  nothing in it was shared, each name of a field or of a map at its length:
+  the events it emits, all together, and each list or map for a top-level
+  variable or for an aggregate. 64 MiB by default.
 
 The lists and maps it builds nest at most 64 levels (a list of numbers is
 one level, a list of such lists two); a decoded message nests 32 at most.
@@ -1472,8 +1473,8 @@ Each input event runs under a budget of its own across all the
 evaluations it causes, in every stream, stage and run of a pattern it
 reaches: their steps come off its steps, and the events they emit, held
 until it is done, come off its bytes at their size written out in full, the
-values in their fields included, whatever they share with another event or
-with the program. So do the copies of events the engine makes and
+names and the values in them included, whatever they share with another event
+or with the program. So do the copies of events the engine makes and
 holds until it is done: an event a stream passes on under its own name,
 the output's copy of an event that something else still holds when it goes
 out (the stream's input, a window, a pattern's run, another `.to()`), the
