@@ -1560,18 +1560,15 @@ impl Engine {
         }
         self.pass_clocks.clear();
         self.pass_clocks.resize(self.pass_sources.len(), None);
-        let reached: Vec<Reached> = {
-            let routes = self.router.all_routes();
-            let place: FxHashMap<&str, usize> = closers
-                .iter()
-                .enumerate()
-                .map(|(idx, closer)| (closer.stream.as_str(), idx))
-                .collect();
-            closers
-                .iter()
-                .map(|closer| self.closers_reached(&closer.stream, &place, routes))
-                .collect()
-        };
+        let place: FxHashMap<&str, usize> = closers
+            .iter()
+            .enumerate()
+            .map(|(idx, closer)| (closer.stream.as_str(), idx))
+            .collect();
+        let reached: Vec<Reached> = closers
+            .iter()
+            .map(|closer| self.closers_reached(&closer.stream, &place))
+            .collect();
         let mut above: Vec<Vec<(usize, Option<Duration>)>> = vec![Vec::new(); closers.len()];
         for (idx, reached) in reached.iter().enumerate() {
             for &(below, behind) in reached {
@@ -1612,17 +1609,12 @@ impl Engine {
     }
 
     /// The streams below `name` that hold a time window or an absence, by
-    /// their place in close order (`place`): those that read the type its
-    /// results carry, and so on through any chain of streams. Each comes
-    /// with how far before the last instant of a close of `name` what that
-    /// close gives can reach it ([`WindowCloser::above`]), the most of its
-    /// ways there.
-    fn closers_reached(
-        &self,
-        name: &str,
-        place: &FxHashMap<&str, usize>,
-        routes: &FxHashMap<String, Arc<[String]>>,
-    ) -> Reached {
+    /// their place in close order (`place`): its readers
+    /// ([`Self::readers_of`]), and so on through any chain of streams. Each
+    /// comes with how far before the last instant of a close of `name` what
+    /// that close gives can reach it ([`WindowCloser::above`]), the most of
+    /// its ways there.
+    fn closers_reached(&self, name: &str, place: &FxHashMap<&str, usize>) -> Reached {
         // How far back what reaches each stream can be. A way that reaches a
         // stream again only matters further back, and a stream reached
         // further back more times than there are streams ends in `None`: a
@@ -1637,35 +1629,24 @@ impl Engine {
             let span = Self::window_span(stream).unwrap_or_else(Duration::zero);
             Some(behind.checked_add(&span).unwrap_or(Duration::MAX))
         };
-        let mut stack: Vec<(&str, Option<Duration>)> = match self.streams.get(name) {
-            Some(stream) => vec![(name, gives(stream, Some(Duration::zero())))],
-            None => Vec::new(),
-        };
+        let mut stack: Vec<(&StreamDefinition, Option<Duration>)> = Vec::new();
+        let first = self.streams.get(name);
+        stack.extend(first.map(|stream| (stream, gives(stream, Some(Duration::zero())))));
         while let Some((above, behind)) = stack.pop() {
-            let Some(stream) = self.streams.get(above) else {
-                continue;
-            };
-            let children = stream
-                .carries
-                .iter()
-                .filter_map(|carried| routes.get(&**carried))
-                .flat_map(|children| children.iter().map(String::as_str));
-            for child in children {
-                let further = match reach.get(child) {
+            for reader in self.readers_of(above) {
+                let further = match reach.get(&*reader.name) {
                     None => true,
                     Some(None) => false,
                     Some(Some(was)) => behind.is_none_or(|behind| behind > *was),
                 };
-                if !further || child == name {
+                if !further || reader.name == name {
                     continue;
                 }
-                let visit = visits.entry(child).or_default();
+                let visit = visits.entry(&reader.name).or_default();
                 *visit += 1;
                 let behind = behind.filter(|_| *visit <= self.streams.len());
-                reach.insert(child, behind);
-                if let Some(stream) = self.streams.get(child) {
-                    stack.push((child, gives(stream, behind)));
-                }
+                reach.insert(&reader.name, behind);
+                stack.push((reader, gives(reader, behind)));
             }
         }
         let mut below: Reached = reach
