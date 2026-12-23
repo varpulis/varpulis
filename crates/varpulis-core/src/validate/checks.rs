@@ -452,7 +452,15 @@ fn check_stream_source(v: &mut Validator, source: &StreamSource, span: Span) {
                 check_source_name(v, &step.event_type, span);
             }
         }
-        StreamSource::Timer(_) => {}
+        StreamSource::Timer(_) => {
+            let written = ["timer({})", "timer(..., initial_delay: {})"];
+            for (read, written) in source.expressions().into_iter().zip(written) {
+                // What is no duration is refused with what the engine does not run.
+                if args::duration_ns(read).is_ok() {
+                    constants::warn_of_a_cut(v, read, written, span);
+                }
+            }
+        }
     }
 }
 

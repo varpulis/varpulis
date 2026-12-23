@@ -149,6 +149,30 @@ pub fn has_a_range(e: &Expr) -> bool {
     found
 }
 
+/// The first division of two integers in `e` that leaves a fraction out, for two
+/// integers divide as integers: `95 / 100` is 0.
+pub fn cut_division(e: &Expr) -> Option<&Expr> {
+    let integer = |e| match value(e, &mut { MOST_VALUES }) {
+        Ok(Expr::Int(n)) => Some(n),
+        _ => None,
+    };
+    if let Expr::Binary {
+        op: BinOp::Div,
+        left,
+        right,
+    } = e
+    {
+        if let (Some(a), Some(b)) = (integer(left), integer(right)) {
+            if a.checked_rem(b).is_some_and(|left_out| left_out != 0) {
+                return Some(e);
+            }
+        }
+    }
+    let mut found = None;
+    e.each_child(&mut |child| found = found.or_else(|| cut_division(child)));
+    found
+}
+
 /// The names that `e` reads, but for the parameters of its lambdas, the names
 /// that its blocks declare and the functions it calls.
 pub fn names(e: &Expr) -> Vec<&str> {

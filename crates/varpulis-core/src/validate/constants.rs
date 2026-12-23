@@ -22,8 +22,8 @@ use super::kinds::quoted;
 use super::shapes::Shape;
 use super::suggest::did_you_mean;
 use super::{given, Diagnostic, RelatedSpan, Severity, Validator};
-use crate::ast::{BinOp, Expr, Program, Stmt};
-use crate::constant::{self, NoLiteral, MOST_VALUES};
+use crate::ast::{Expr, Program, Stmt};
+use crate::constant::{self, cut_division, NoLiteral, MOST_VALUES};
 use crate::span::Span;
 use crate::types::Type;
 
@@ -37,6 +37,8 @@ const NO_VALUE: &str = "E062";
 const ONE_NAME: &str = "E018";
 /// A constant with the name of a field.
 pub(super) const A_FIELD_TOO: &str = "W018";
+/// A fraction left out of what is read when the program loads.
+const CUT_AT_LOAD: &str = "W063";
 
 /// A `let` or a `const` that holds a literal.
 #[derive(Debug)]
@@ -45,8 +47,9 @@ pub(super) struct Constant {
     pub(super) span: Span,
     /// The literal, which the parser has put in the place of its name.
     pub(super) value: Expr,
-    /// The division in its declaration that leaves a fraction out: `95 / 100`.
-    pub(super) cut: Option<Expr>,
+    /// What its declaration says, when a division there leaves a fraction out:
+    /// `95 / 100`.
+    cut: Option<Expr>,
 }
 
 /// A `let` or a `const` whose text does not say what its value is.
@@ -84,7 +87,7 @@ pub(super) fn declare(v: &mut Validator, name: &str, value: &Expr, span: Span) {
             let constant = Constant {
                 span,
                 value: literal.into_owned(),
-                cut: cut_division(value).cloned(),
+                cut: cut_division(value).map(|_| value.clone()),
             };
             v.constants.insert(name.to_string(), constant);
             return;
@@ -102,28 +105,6 @@ pub(super) fn declare(v: &mut Validator, name: &str, value: &Expr, span: Span) {
         said: false,
     };
     v.computed.insert(name.to_string(), computed);
-}
-
-/// The first division of two integers in `e` that leaves a fraction out, for two
-/// integers divide as integers: `95 / 100` is 0.
-pub(super) fn cut_division(e: &Expr) -> Option<&Expr> {
-    if let Expr::Binary {
-        op: BinOp::Div,
-        left,
-        right,
-    } = e
-    {
-        if let (Some(Expr::Int(a)), Some(Expr::Int(b))) =
-            (args::literal(left), args::literal(right))
-        {
-            if a.checked_rem(b).is_some_and(|left_out| left_out != 0) {
-                return Some(e);
-            }
-        }
-    }
-    let mut found = None;
-    e.each_child(&mut |child| found = found.or_else(|| cut_division(child)));
-    found
 }
 
 /// The constants that the text at `span` names, in the order it names them.
@@ -163,12 +144,70 @@ pub(super) fn cut_argument(
                 open == 0
             })?;
             let mut constants = named_in(v, &args[..end]);
-            constants.find_map(|(_, of)| Some((of.cut.as_ref()?, of)))
+            constants.find_map(|(_, of)| Some((cut_division(of.cut.as_ref()?)?, of)))
         });
         let (cut, of) = calls.find(|(_, of)| of.value == *second)?;
         (cut, of.span)
     };
     Some((cut.clone(), as_named(v, cut, at)))
+}
+
+/// W063 where a division of integers leaves a fraction out of `arg`, a duration or
+/// a count of events that `written` reads once, when the program loads. It is
+/// written there, or in the declaration of the constant that is written there.
+pub(super) fn warn_of_a_cut(v: &mut Validator, arg: &Expr, written: &str, span: Span) {
+    let there = cut_division(arg).map(|_| (arg, span));
+    let held = || {
+        let mut held = named_at(v, span).filter(|(_, of)| of.value == *arg);
+        held.find_map(|(_, of)| Some((of.cut.as_ref()?, of.span)))
+    };
+    let Some((whole, at)) = there.or_else(held) else {
+        return;
+    };
+    let Some(cut) = cut_division(whole) else {
+        return;
+    };
+    let named = |cut: &Expr| as_named(v, cut, at);
+    let meant = args::literal(&exact(whole, &Expr::clone));
+    let hint = match meant {
+        meant if meant == args::literal(whole) => return,
+        // A number of events.
+        Some(Expr::Float(n)) if n.fract() == 0.0 || n < 1.0 => format!("write `{}`", n.ceil()),
+        Some(Expr::Float(n)) => format!("write `{}` or `{}`", n.floor(), n.ceil()),
+        _ => format!("write {}", quoted(&exact(whole, &named))),
+    };
+    let value = args::literal(cut).unwrap_or_else(|| cut.clone());
+    let message = format!(
+        "`{}`: {} is {}, since two integers divide as integers",
+        written.replace("{}", &render(whole)),
+        quoted(&named(cut)),
+        render(&value)
+    );
+    v.emit_with_hint(Severity::Warning, span, CUT_AT_LOAD, message, hint);
+}
+
+/// `e` with the fraction that its divisions of integers leave out:
+/// `3 / 2.0 * 10s` for `3 / 2 * 10s`. `named` puts names in such a division.
+fn exact(e: &Expr, named: &dyn Fn(&Expr) -> Expr) -> Expr {
+    let Expr::Binary { op, left, right } = e else {
+        return e.clone();
+    };
+    let side = |side: &Expr, whole: Expr| match cut_division(side) {
+        Some(_) => exact(side, named),
+        None => whole,
+    };
+    let is_cut = cut_division(e).is_some_and(|cut| std::ptr::eq(cut, e));
+    let sides = match (named(e), args::number(right)) {
+        (Expr::Binary { left: name, .. }, Some(by)) if is_cut => {
+            (side(left, *name), side(right, Expr::Float(by)))
+        }
+        _ => (exact(left, named), exact(right, named)),
+    };
+    Expr::Binary {
+        op: *op,
+        left: Box::new(sides.0),
+        right: Box::new(sides.1),
+    }
 }
 
 /// `e`, an operation on two literals, with the names that the text at `span` has

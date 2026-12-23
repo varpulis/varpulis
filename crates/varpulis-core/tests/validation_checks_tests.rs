@@ -4854,6 +4854,21 @@ fn e052_a_pattern_made_of_constants_is_judged() {
     }
 }
 
+/// The fraction that a division leaves out is said of a duration. A period with no
+/// unit is refused with what the engine does not run, which says what to write.
+#[test]
+fn w063_is_said_of_a_timer_that_has_a_duration() {
+    for timer in ["timer({})", "timer(1m, initial_delay: {})"] {
+        let vpl = format!("stream S = {timer}\n    .emit(x: 1)\n");
+        let said = told(&vpl.replace("{}", "3 / 2 * 10s"));
+        assert!(
+            said.len() == 1 && said[0].starts_with("1:1 W063"),
+            "{said:?}"
+        );
+        assert_eq!(told(&vpl.replace("{}", "3 / 2")), Vec::<String>::new());
+    }
+}
+
 /// What the engine does not run is said with its value cut, as the rest is.
 #[test]
 fn e102_a_message_on_a_timer_cuts_a_long_value() {
