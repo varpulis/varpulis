@@ -932,7 +932,9 @@ impl RunIndex {
                 // reached; waking the bucket would still be exact.
                 None => body.slots(&mut slots),
             }
-            if let Some(left) = left {
+            // None of those left ends at the event's time or later unless the
+            // clock has passed that time too.
+            if let Some(left) = left.filter(|left| left.is_passed(event.timestamp)) {
                 // Those left whose equalities hold: sought among all that are
                 // left at the state, or in the bucket if it holds fewer runs.
                 let ends = filed.ends.range((event.timestamp, 0)..);
