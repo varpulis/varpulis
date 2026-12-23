@@ -282,28 +282,30 @@ fn check_through(v: &mut Validator, of: &Expr, member: &str, at: At<'_, '_>, spa
         }
         return refused;
     }
-    let field = if under.of_a_step {
-        format!("{object}_{member}")
-    } else {
-        member_of(object, member)
-    };
+    // The match of a sequence has the time of a step as a field, `b_timestamp`.
+    let no_field = every_event_has(member) && !under.of_a_step;
     let hint = if is_read_here(object, event, at) {
         format!("write `{}`", member_of(object, member))
-    } else if every_event_has(member) {
+    } else if no_field {
         let read = |name: &str| format!("read `{whole}.{name}`");
         name_it((object, member), event, &read)
     } else {
-        format!(
-            "write {}",
-            quoted(&read.way.write(object, member, under.of_a_step))
-        )
+        let field = read.way.write(object, member, under.of_a_step);
+        format!("write {}", quoted(&field))
+    };
+    let why = |of: &str| {
+        let field = match under.of_a_step {
+            _ if no_field => return no_field_of_an_event(member),
+            true => format!("{object}_{member}"),
+            false => member_of(object, member),
+        };
+        format!("the match gives {of} under one name, `{field}`")
     };
     if refused {
-        let why = format!("the match gives it under one name, `{field}`");
-        read.refuse(v, &why, hint);
+        read.refuse(v, &why("it"), hint);
     } else {
-        let why = format!(": the match gives that of `{object}` under one name, `{field}`");
-        read.reads_a_field(v, object, &why, &hint);
+        let why = why(&format!("that of `{object}`"));
+        read.reads_a_field(v, object, &format!(": {why}"), &hint);
     }
     true
 }
@@ -346,6 +348,13 @@ fn name_it(
         "name the {what} {place}, `.select({name}: {of_it}, ...)`, and {}",
         read(name)
     )
+}
+
+/// Why a source's `timestamp`, or its `event_type`, is none of the fields that
+/// the match has in one name.
+fn no_field_of_an_event(name: &str) -> String {
+    let (what, _) = what_every_event_has(name);
+    format!("the {what} of an event is no field of it")
 }
 
 /// What `timestamp` or `event_type` reads of an event, and a name for it.
@@ -1159,9 +1168,7 @@ impl OnAMatch<'_, '_> {
                 refuse(v, self.read, given, hint, self.span);
             }
         } else if !under.has_a_field(field) {
-            let (what, _) = what_every_event_has(field);
-            let why = format!("the {what} of an event is no field of it");
-            self.refuse(v, &why, write);
+            self.refuse(v, &no_field_of_an_event(field), write);
         } else if under.of_a_step {
             let why = format!("the match gives it under one name, `{object}_{field}`");
             let hint = format!("write {}", quoted(&self.way.write(object, field, true)));

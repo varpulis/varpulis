@@ -2317,7 +2317,7 @@ fn a_step_reads_a_field_of_a_source_in_one_name() {
             "m.A.timestamp",
             "6:5",
             [
-                "`m.A.timestamp` has no value here",
+                "`m.A.timestamp` has no value here: the time of an event is no field of it",
                 "name the time in `J`, `.select(at: A.timestamp, ...)`, and read `m.at`",
             ],
         ),
@@ -3671,6 +3671,13 @@ fn what_a_hint_writes_has_a_value() {
         (under.clone(), "b is null", "first(b) is null", json!(false)),
         (under, "is_null(b)", "first(b) is null", json!(false)),
         (taken.clone(), "m.b.v", "m.b_v", json!(9.0)),
+        // A match has the time of its step as a field.
+        (
+            taken.clone(),
+            "m.b.timestamp",
+            "m.b_timestamp",
+            json!(1_797_933_602_000_i64),
+        ),
         (taken.clone(), "m.b", "m.b_v", json!(9.0)),
         (taken.clone(), "b.v", "m.b_v", json!(9.0)),
         (taken.clone(), "m.Q.b_v", "m.`Q.b_v`", json!(9.0)),

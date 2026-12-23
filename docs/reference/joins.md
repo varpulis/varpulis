@@ -155,10 +155,11 @@ and `Payment.region` loads: `varpulis check` warns about it where the
 type is declared without it (W034). Such an event may also carry an object,
 whose fields a bare `user.name` reads: where a source is an event type, the name
 of no source loads, with a warning (W055) when it is near a source's and begins
-in the same case, as `Paymnt.amount` does, or when it is that of an event type or
-a stream which the join does not read. `Payment.amount` where two sources read
-`Payment`, and a source's name read as a number or a text, `Payment > 100`, load
-with the same warning. A field that its `event` declares gets none.
+in the same case, as `Paymnt.amount` does, or when it is that of a declared
+event type or of a stream which the join does not read. `Payment.amount` where
+two sources read `Payment`, and a source's name read as a number or a text,
+`Payment > 100`, load with the same warning. A field that its `event` declares
+gets none.
 
 A stream may read other events beside the matches, `merge(Matches, Alert)`. An
 `Alert` may carry an object `Payment`, so `Payment is null` and
