@@ -2010,6 +2010,10 @@ the snapshot. This holds for the snapshots this version writes.
   first, so no start is refused for them. With `partition by`, a pattern
   keeps at most as many of those in all. A restored snapshot keeps them, and
   the first event after a restart ends those that are over by then.
+- The runs that wait past the latest time read do not count towards the 8
+  that put the index on, nor the 4 under which it goes off. Near those two
+  numbers, a budget that cuts an event's work can cut it at another
+  condition than it did.
 - A step fed through a count or session window whose events go on goes by the
   latest time among the events that reach it: nothing bounds how far behind
   their sources those are dated. A snapshot keeps that time
