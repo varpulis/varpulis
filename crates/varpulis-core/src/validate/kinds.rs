@@ -897,7 +897,11 @@ pub(super) fn declared_time(v: &Validator, e: &Expr, within: At<'_, '_>) -> Opti
     let Some(calls) = within.calls else {
         return declared_there(v, e, within);
     };
-    if matches!(e, Expr::Ident(name) if within.owns(name)) {
+    let mut of = e;
+    while let Some((object, _)) = entry(of) {
+        of = object;
+    }
+    if matches!(of, Expr::Ident(name) if within.owns(name)) {
         return None;
     }
     let mut on_each = calls.each(within).map(|(at, _)| declared_there(v, e, at));
@@ -905,11 +909,57 @@ pub(super) fn declared_time(v: &Validator, e: &Expr, within: At<'_, '_>) -> Opti
     on_each.all(|other| other == Some(time)).then_some(time)
 }
 
-/// [`declared_time`] on the event that `within` is read on.
+/// [`declared_time`] on the event that `within` is read on: that of a field of the
+/// event, or of the struct that one is declared.
 fn declared_there(v: &Validator, e: &Expr, within: At<'_, '_>) -> Option<Time> {
-    [Time::Date, Time::Duration].into_iter().find(|time| {
-        let is_one = |ty: &Type| time_of(v, ty) == Some(*time);
-        within.declared_as(v, e, is_one).is_some()
+    let named = by_names(e);
+    let mut field = named.as_ref().unwrap_or(e);
+    // Those read in the field, the last first.
+    let mut names: Vec<&str> = Vec::new();
+    loop {
+        let time = [Time::Date, Time::Duration].into_iter().find(|time| {
+            let is_one = |ty: &Type| {
+                let mut names = names.iter().rev();
+                let ty = names.try_fold(ty, |ty, name| v.declared.field_in(ty, name));
+                ty.and_then(|ty| time_of(v, ty)) == Some(*time)
+            };
+            within.declared_as(v, field, is_one).is_some()
+        });
+        if time.is_some() {
+            return time;
+        }
+        let (object, name) = entry(field)?;
+        names.push(name);
+        field = object;
+    }
+}
+
+/// What `e` reads an entry of, and the name of the entry: `who` and `born`, for
+/// `who.born` and for `who["born"]`.
+fn entry(e: &Expr) -> Option<(&Expr, &str)> {
+    match e {
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
+            Some((expr, member))
+        }
+        Expr::Index { expr, index } => match index.literal() {
+            Expr::Str(member) => Some((expr, member)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `e`, when it reads an entry by its key, as it reads it by its name: `a.who.born`
+/// for `a["who"]["born"]`.
+fn by_names(e: &Expr) -> Option<Expr> {
+    let (object, name) = entry(e)?;
+    let named = by_names(object);
+    if named.is_none() && !matches!(e, Expr::Index { .. }) {
+        return None;
+    }
+    Some(Expr::Member {
+        expr: Box::new(named.unwrap_or_else(|| object.clone())),
+        member: name.into(),
     })
 }
 

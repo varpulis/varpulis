@@ -858,6 +858,70 @@ fn a_field_declared_a_date_wherever_it_is_compared() {
     assert_eq!(places, [0, 1, 2, 3, 4, 5, 6, 7]);
 }
 
+/// So is the field of a struct, by its name or by its key. An element of a list and
+/// an entry of a map are the values that came.
+#[test]
+fn a_field_of_a_struct_declared_a_date() {
+    let program = |test: &str| {
+        format!(
+            "type When = timestamp\ntype Stay:\n    l: When\n    r: timestamp?\n    took: [duration]\n\
+             type Guest:\n    stay: Stay\n    l: str\n    r: str\n\
+             event Room:\n    stay: Stay\nevent Suite extends Room:\n    size: int\n\
+             event A:\n    stay: Stay\n    guest: Guest?\n    of: Suite\n    l: timestamp\n    r: str\n    \
+             days: [timestamp]\n    seen: {{str: timestamp}}\n\
+             fn is_short() -> bool:\n    return stay.l < stay.r\n\
+             fn is_before(l: timestamp, r: timestamp) -> bool:\n    return l < r\n\
+             stream S = A as a\n    .where({test})\n    .emit(x: 0)\n\
+             stream T = A as a\n    -> A where {test} as b\n    .within(1h)\n    .emit(x: 1)"
+        )
+    };
+    let stay = json!({"l": "2026-01-01T09:00:00+02:00", "r": "2026-01-01T08:00:00Z"});
+    let fields = json!({
+        "event_type": "A", "l": stay["l"], "r": stay["r"], "stay": stay, "seen": stay,
+        "guest": {"stay": stay, "l": stay["l"], "r": stay["r"]},
+        "of": {"stay": stay}, "days": [stay["l"], stay["r"]],
+    });
+    let is_true = |test: &str| {
+        let program = program(test);
+        let mut loaded = Program::compile(&program).unwrap_or_else(|e| panic!("{program}\n{e}"));
+        let events = [0, 1].map(|_| {
+            loaded
+                .feed_json("A", fields.to_string().as_bytes())
+                .unwrap()
+        });
+        let mut places = passed(&events.concat());
+        places.dedup();
+        assert!(matches!(places[..], [] | [0, 1]), "{program}\n{places:?}");
+        !places.is_empty()
+    };
+    for test in [
+        "stay.l < stay.r",
+        "stay.l < stay?.r",
+        "a.stay.l < a.stay.r",
+        "guest.stay.l < a.guest.stay.r",
+        "guest?.stay?.l < of.stay.r",
+        "stay[\"l\"] < a[\"stay\"][\"r\"]",
+        "guest[\"stay\"].l < of.stay[\"r\"]",
+        "stay.l < r",
+        "a[\"l\"] < r",
+        "stay.l < guest.r",
+        "guest.l < stay.r",
+        "is_short()",
+        "stay.r in [@2026-01-01T08:00:00Z] and stay.l not in [stay.r]",
+    ] {
+        assert!(is_true(test), "{test}");
+    }
+    for test in [
+        "guest.l < guest.r",
+        "days[0] < days[1]",
+        "seen[\"l\"] < seen[\"r\"]",
+        "seen.l < seen.r",
+        "is_before(stay.l, stay.r)",
+    ] {
+        assert!(!is_true(test), "{test}");
+    }
+}
+
 /// The kind of a value in the grids.
 fn given_kind(value: Option<&Value>) -> char {
     match value {

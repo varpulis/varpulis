@@ -228,9 +228,9 @@ the snapshot as they were saved.
 
 JSON has no duration and no date: they come as a number of milliseconds or as a
 text. A field declared `duration` or `timestamp` keeps what came, and an operator
-beside it [reads it](operators.md#durations-and-dates) as what it is declared. In
-`x in [a, b]` and in `contains([a, b], x)` that is `x`: an element of a list is the
-value it is.
+beside it [reads it](operators.md#durations-and-dates) as what it is declared, and
+so is the field of a [struct](#struct-types), `customer.since`. In `x in [a, b]` and
+in `contains([a, b], x)` that is `x`: an element of a list is the value it is.
 
 ```vpl
 event Call:
@@ -254,8 +254,9 @@ are compared as dates: `"2026-01-01T09:00:00+02:00"` is before
 declares no `Call`, those are texts, and `<` compares their characters.
 
 A function that reads a field of the event it is called for reads it so when each
-event that it is called for declares it so. A parameter, a `let` and the name that a
-`.select()` gives hold the value that came.
+event that it is called for declares it so. A parameter, a `let`, the name that a
+`.select()` gives, and an element of a `[timestamp]` or an entry of a
+`{str: duration}` hold the value that came.
 
 What the field gives is what came: the `ring` that is emitted is 25000 or
 `"25s"`, and `ring - 20s` is the number 5000 or the duration `5s`, which both go
