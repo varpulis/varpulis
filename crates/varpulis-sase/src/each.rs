@@ -33,9 +33,7 @@ use super::kleene::{Answers, KleeneCapture};
 use super::nfa::{aliases_before, aliases_bound, all_aliases, Nfa, State, StateType};
 use super::predicate::{compare_at_once, takes};
 use super::run::Run;
-use super::run_index::{
-    compared_first, compares_only, fields_tied, reads_only, CapturedRef, Earlier,
-};
+use super::run_index::{compared_first, compares_only, reads_only, CapturedRef, Earlier};
 use super::types::{CompareOp, GlobalNegation, Predicate, SharedEvent};
 use crate::ExprEvaluator;
 
@@ -218,13 +216,13 @@ impl Nfa {
 
     /// Say what each step, each absence and each of `clauses`, the `.not()`s of the
     /// pattern, asks of the events of the last closure: under `.each()` (`each`),
-    /// when no closure ends the pattern. `key` is the field of `partition by`, and
-    /// `expressions` as for [`super::run_index::IndexPlan::new`]. Where runs came back
+    /// when no closure ends the pattern. The events of the closure have one value in the
+    /// fields `tied`, and `expressions` is as for [`super::run_index::IndexPlan::new`]. Where runs came back
     /// with events that wait no more (`restored`), the steps after the closure ask
     /// for one that waits in every mode.
     ///
     /// A condition that reads the alias of the closure asks each event, unless
-    /// what it reads there is the same in all of them ([`fields_tied`]). An absence
+    /// what it reads there is the same in all of them (`tied`). An absence
     /// or a `.not()` that says one thing of them all ends the run, whatever the form
     /// of its condition: the closure takes no event after it. In an
     /// `and` or an `or` it is read with the last event that waits, and so is the
@@ -233,7 +231,7 @@ impl Nfa {
         &mut self,
         each: bool,
         restored: Restored,
-        key: Option<&str>,
+        tied: &[&str],
         expressions: bool,
         clauses: &mut [GlobalNegation],
     ) {
@@ -257,18 +255,11 @@ impl Nfa {
         let last = &self.states[closure];
 
         let before = aliases_before(self);
-        let own = last.predicate.as_ref();
-        let own = own.filter(|_| !restored.some_do_not_fit);
-        let step = Earlier {
-            before: &before[closure],
-        };
-        let mut tied = own.map_or_else(Vec::new, |own| fields_tied(own, &alias, step));
-        tied.extend(key);
         let asks_each = |condition: Option<&Predicate>| {
-            each && condition.is_some_and(|condition| !compares_only(condition, &alias, &tied))
+            each && condition.is_some_and(|condition| !compares_only(condition, &alias, tied))
         };
         let forbids_each = |condition: Option<&Predicate>| {
-            each && condition.is_some_and(|condition| !reads_only(condition, &alias, &tied))
+            each && condition.is_some_and(|condition| !reads_only(condition, &alias, tied))
         };
         // The states come in the order of the pattern.
         let later = &self.states[closure + 1..];
@@ -616,40 +607,33 @@ mod tests {
     }
 
     /// A condition asks each event of the closure unless what it reads of it is
-    /// the same in all of them: a field that the closure's own condition makes
-    /// equal to a constant, to a field of an earlier event or to itself in the event
-    /// before, or the key of the partition.
+    /// the same in all of them: a field said to be tied, or the key of the partition.
     #[test]
     fn a_condition_with_one_answer_for_the_closure_is_asked_once() {
         use CompareOp::{Eq, Ge};
-        let own = || Some(with("k", Eq, "a", "k"));
         let same = || with("k", Eq, "b", "k");
-        for (closure, key, later, asks) in [
-            (None, None, same(), Asks::Each),
-            (own(), None, same(), Asks::Nothing),
-            (Some(compare("k", Eq, 3)), None, same(), Asks::Nothing),
-            (Some(with("k", Eq, "b", "k")), None, same(), Asks::Nothing),
-            (None, Some("k"), same(), Asks::Nothing),
-            (None, Some("v"), same(), Asks::Each),
-            (Some(with("k", Ge, "a", "k")), None, same(), Asks::Each),
-            (own(), None, with("v", Ge, "b", "k"), Asks::Nothing),
-            (
-                own(),
-                None,
-                both(same(), with("v", Ge, "b", "v")),
-                Asks::Each,
-            ),
-            (own(), None, Predicate::Not(Box::new(same())), Asks::Each),
-            (None, None, with("k", Eq, "a", "k"), Asks::Nothing),
-            (None, None, compare("k", Eq, 3), Asks::Nothing),
+        let k: &[&str] = &["k"];
+        for (tied, key, later, asks) in [
+            (&[][..], None, same(), Asks::Each),
+            (k, None, same(), Asks::Nothing),
+            (&["v"], None, same(), Asks::Each),
+            (&["v", "k"], None, same(), Asks::Nothing),
+            (&[], Some("k"), same(), Asks::Nothing),
+            (&[], Some("v"), same(), Asks::Each),
+            (k, None, with("v", Ge, "b", "k"), Asks::Nothing),
+            (k, None, both(same(), with("v", Ge, "b", "v")), Asks::Each),
+            (k, None, Predicate::Not(Box::new(same())), Asks::Each),
+            (&[], None, with("k", Eq, "a", "k"), Asks::Nothing),
+            (&[], None, compare("k", Eq, 3), Asks::Nothing),
         ] {
-            let said = format!("all B where {closure:?} by {key:?} -> C where {later:?}");
+            let said = format!("{tied:?} by {key:?} -> C where {later:?}");
             let pattern = P::seq(vec![
                 step("A", "a", None),
-                all("B", "b", closure),
+                all("B", "b", None),
                 step("C", "c", Some(later)),
             ]);
-            let mut engine = SaseEngine::new(pattern);
+            let tied = tied.iter().map(|field| (*field).to_string()).collect();
+            let mut engine = SaseEngine::new(pattern).with_fields_tied(tied);
             if let Some(key) = key {
                 engine = engine.with_partition_by(key.into());
             }

@@ -24,16 +24,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   write the condition after an `.emit()`, in a stream that reads this one.
 - An absence, or a `.not()`, that says the same of all the events of a closure ends
   the run, closure included, in whatever form its condition is written: it reads none
-  of them, or a field that the closure's own `where` or `partition by` gives one value.
+  of them, or a field that has one value in all of them. The key of `partition by` has
+  one, and so has a field that an `==` holds equal to a constant, to a value of an
+  earlier step or to itself in the event before, in the closure's own `where` or in the
+  filter of the stream that it names. A `.not()` that fits whatever the closure takes
+  ends the run too.
+- An event past the twenty that a closure lists waits for nothing. Where what comes
+  after the closure asks each of its events, `losses().closure_events_unasked` counts
+  those past the list.
+- The matches of one event, and those of one deadline, come in the order their runs
+  started.
 - Under `.subsets()`, a step, an absence or a `.not()` that reads the event of a
   closure is refused (E056). Write `.each()`, `.longest()`, or the condition in a
   `.where()` after the last step.
 - Two closures under one alias are refused (E057). Give each its own.
-- `varpulis check` warns (W039) about an operand of an `and` or an `or` right after a
-  closure that reads its event: the operand reads the last one.
+- `varpulis check` warns (W039) about an operand of an `and` or an `or` after a closure
+  that reads its event: the operand reads the last one.
 - A snapshot in which events of one closure wait apart is of version 3, which an
   earlier release refuses. One that an earlier release wrote is read, and the runs
-  in it go on by these rules.
+  in it go on by these rules, for the events that come after the restore. Put back in a
+  program that changed, whatever it asks and whatever its mode, an event that waits no
+  more gives no match, and the others go on.
 
 ### Changed (breaking): a constant is held once, and names no result
 

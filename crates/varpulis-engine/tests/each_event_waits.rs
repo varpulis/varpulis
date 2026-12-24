@@ -610,6 +610,48 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
         assert_eq!(given(&vpl, lines), Vec::<String>::new(), "{vpl}");
         assert_eq!(open_runs(&vpl, lines), [1, 1, 0, 0, 0], "{vpl}");
     }
+    // What gives a field one value is an `==`, joined to the rest by `and`, with a
+    // constant, with a value of an earlier step or with itself in the event before: in
+    // the closure's own `where`, or in the filter of a stream that it reads through.
+    let lines = "@1s Login { user: \"a\", n: 1 }; @2s Fail { user: \"a\", n: 2 }; \
+         @3s Ok { user: \"a\", n: 2 }; @4s Fail { user: \"a\", n: 2 }; @7200s Fail { user: \"z\" }";
+    let streams = "stream Admin = Fail.where(user == \"a\")
+        stream Named = Fail as x .where(\"a\" == x.user)
+        stream Again = Admin.where(n > 0)";
+    let watched = |closure: &str, absence: &str| {
+        let vpl = format!(
+            "{streams}
+            pattern P = Login as l -> all {closure} as f -> NOT Ok where {absence} within 1h
+            stream S = P.emit(n: count(f))"
+        );
+        given(&vpl, lines)
+    };
+    let user = "user == f.user";
+    for (closure, absence) in [
+        ("Fail where user == \"a\"", user),
+        ("Fail where \"a\" == user", user),
+        ("Fail where l.user == user and n > 0", user),
+        ("Fail where user == f.user", user),
+        ("Fail where n == l.n + 1", "n == f.n"),
+        ("Admin", user),
+        ("Named", user),
+        ("Again", user),
+        ("Admin where n > 0", "not (user != f.user)"),
+    ] {
+        assert!(watched(closure, absence).is_empty(), "{closure}, {absence}");
+    }
+    // Another form asks each: the second is after the `Ok` of the first.
+    for closure in [
+        "Fail",
+        "Again where n > 1 or user == \"a\"",
+        "Fail where user in [\"a\"]",
+        "Fail where not (user != l.user)",
+        "Fail where n > 0 or user == l.user",
+    ] {
+        let tied = closure.starts_with("Again");
+        let wanted: &[&str] = if tied { &[] } else { &["n=2 @3601"] };
+        assert_eq!(watched(closure, user), wanted, "{closure}");
+    }
     // Two events that wait for theirs are two runs from the first answer on.
     let own = "stream S = Login as l -> all Fail as f -> Ok where user == f.user as ok
         .within(1h) .emit(user: ok.user)";

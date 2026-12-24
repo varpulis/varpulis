@@ -200,6 +200,8 @@ pub struct SaseEngine {
     /// ([`Self::judge_restored_runs`]), each with the state of its step: a run at it,
     /// or past it, took its event.
     judged_again: Vec<(usize, Judged)>,
+    /// [`Self::with_fields_tied`].
+    tied: Vec<String>,
     /// Where the runs stand with respect to the pattern's trends: one run
     /// per group ([`Self::open_runs`]).
     trends: Trends,
@@ -1390,6 +1392,7 @@ impl SaseEngine {
             leaving: Leaving::default(),
             parts,
             judged_again: Vec::new(),
+            tied: Vec::new(),
             trends,
             fingerprints,
             #[cfg(test)]
@@ -1662,6 +1665,16 @@ impl SaseEngine {
         self
     }
 
+    /// The fields that have one value in all the events of the pattern's last closure,
+    /// by its own condition or by that of the stream it reads. A condition that reads
+    /// no other of the closure's event says one thing of them all. The key of the
+    /// partition is one of them, said here or not.
+    pub fn with_fields_tied(mut self, fields: Vec<String>) -> Self {
+        self.tied = fields;
+        self.let_each_wait();
+        self
+    }
+
     /// Settle what the parts of the pattern ask of each event of its last closure
     /// ([`Nfa::let_each_wait`]), from what the engine knows now.
     fn let_each_wait(&mut self) {
@@ -1671,12 +1684,17 @@ impl SaseEngine {
     /// [`Self::let_each_wait`] for what the runs that came back hold (`restored`).
     fn let_each_wait_as(&mut self, restored: Restored) {
         let each = self.resolved_emission_mode() == EmissionMode::Each;
-        let key = self.partition_by.as_deref();
+        let tied = self.tied.iter().filter(|_| !restored.some_do_not_fit);
+        let tied = tied.chain(&self.partition_by).map(String::as_str);
         let evaluator = self.evaluator.as_deref();
         let expressions = evaluator.is_some_and(|e| e.indexable_comparisons());
-        let clauses = &mut self.global_negations;
-        self.nfa
-            .let_each_wait(each, restored, key, expressions, clauses);
+        self.nfa.let_each_wait(
+            each,
+            restored,
+            &tied.collect::<Vec<_>>(),
+            expressions,
+            &mut self.global_negations,
+        );
     }
 
     /// Whether time alone completes some of this pattern's matches: an
@@ -2917,8 +2935,8 @@ impl SaseEngine {
                 let taken = run.kleene_capture.as_deref();
                 let gone = taken.map_or(&[][..], |taken| taken.gone(Some(alias)));
                 restored.some_are_gone |= !gone.is_empty();
-                restored.some_do_not_fit = restored.some_do_not_fit
-                    || own.is_some_and(|own| !listed_events_fit(own, alias, run, evaluator));
+                let fits = |own: &Predicate| listed_events_fit(own, alias, run, evaluator);
+                restored.some_do_not_fit |= !self.tied.is_empty() && !own.is_none_or(fits);
             }
         }
         self.let_each_wait_as(restored);

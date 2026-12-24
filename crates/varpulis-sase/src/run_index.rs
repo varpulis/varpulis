@@ -1348,32 +1348,6 @@ pub(crate) fn exclude_each_other(one: &Predicate, other: &Predicate, step: Earli
     })
 }
 
-/// The fields that `condition`, that of the closure `alias`, gives one value in all
-/// the events that a run takes there: each is equal to a constant, to a field of
-/// an earlier event (`step`), or to itself in the closure's event before.
-pub(crate) fn fields_tied<'p>(
-    condition: &'p Predicate,
-    alias: &str,
-    step: Earlier<'_>,
-) -> Vec<&'p str> {
-    let mut parts = Vec::new();
-    collect_conjuncts(condition, &mut parts);
-    let tied = parts.into_iter().filter_map(|part| match part {
-        Predicate::Compare { field, op, .. } => (*op == CompareOp::Eq).then_some(field.as_str()),
-        _ => {
-            let Comparison {
-                field,
-                op,
-                captured,
-            } = comparison(part, step)?;
-            let one_value =
-                captured.alias != alias || (captured.field == field && captured.arith.is_none());
-            (op == CompareOp::Eq && one_value).then_some(field)
-        }
-    });
-    tied.collect()
-}
-
 /// Whether `condition` reads of the event under `alias` nothing but `fields` of
 /// it, each compared as it is with a field of the event at hand. It holds then for
 /// an event whichever of those that have the same `fields` is under the alias.

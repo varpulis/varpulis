@@ -32,7 +32,7 @@ use super::shapes::OF_A_MATCH;
 use super::{Severity, Validator};
 use crate::ast::{
     Arg, BinOp, EmissionMode, Expr, MonotonicOp, Program, SasePatternExpr, SelectionMode, Stmt,
-    StreamOp, StreamSource,
+    StreamOp, StreamSource, UnaryOp,
 };
 use crate::constant::names;
 use crate::event::every_event_has;
@@ -312,12 +312,15 @@ struct Pattern<'p> {
     bodies: &'p Bodies<'p>,
     /// Those that the matches hold, where an `event` has the name of the stream.
     floats: &'p Floats,
+    /// The streams that only filter, which a step may name.
+    filters: &'p Filters<'p>,
 }
 
 impl<'p> Pattern<'p> {
     fn of(
         bodies: &'p Bodies<'p>,
         floats: &'p Floats,
+        filters: &'p Filters<'p>,
         stream: &'p str,
         source: &'p StreamSource,
         ops: &'p [StreamOp],
@@ -374,6 +377,7 @@ impl<'p> Pattern<'p> {
             start_is_taken: false,
             bodies,
             floats,
+            filters,
         })
     }
 
@@ -803,13 +807,28 @@ impl<'p> Pattern<'p> {
             let Takes::OneOf(word) = step.takes else {
                 return None;
             };
-            let mut fields = fields_read(step.filter?, alias).into_iter();
-            let field = fields.find(|field| !tied.contains(&field.as_str()))?;
+            let filter = step.filter?;
+            let mut fields = fields_read(filter, alias).into_iter();
+            let field = fields.find(|field| !tied.contains(field))?;
+            // Whether an `==` compares it with a field of the operand's event.
+            let mut by_equality = false;
+            each_operand(filter, &mut |operand| {
+                if let Expr::Binary {
+                    op: BinOp::Eq,
+                    left,
+                    right,
+                } = operand
+                {
+                    let is_it = |e: &Expr| member_of(e, Some(alias)) == Some(&field);
+                    by_equality |= is_it(left) && matches!(**right, Expr::Ident(_))
+                        || is_it(right) && matches!(**left, Expr::Ident(_));
+                }
+            });
             let read = match field.as_str() {
                 "" => alias.to_string(),
                 field => format!("{alias}.{field}"),
             };
-            let earlier = self.start().filter(|start| *start != alias);
+            let earlier = self.start().filter(|start| by_equality && *start != alias);
             let hint = match (earlier, field.as_str()) {
                 (Some(start), field) if !field.is_empty() => format!(
                     "compare with an event before the closure: `{start}.{field}` there, and \
@@ -833,13 +852,15 @@ impl<'p> Pattern<'p> {
         losses.collect()
     }
 
-    /// The fields that all the events of the closure at `at` have in common: the key, and
-    /// those that its own condition compares with one value.
-    fn tied(&self, at: usize) -> Vec<&'p str> {
-        let mut tied: Vec<&str> = self.key.into_iter().collect();
-        let own = self.steps[at].alias;
-        if let Some(filter) = self.steps[at].filter {
-            each_operand(filter, &mut |operand| {
+    /// The fields that have one value in all the events of the closure at `at`: the key,
+    /// and those that an `==` gives one, joined to the rest by `and`, in the closure's own
+    /// `where` or in a condition of the streams that it reads its events through. The
+    /// engine has them from here ([`Settled::tied`]).
+    fn tied(&self, at: usize) -> Vec<String> {
+        let (before, step) = (&self.steps[..at], &self.steps[at]);
+        let mut tied: Vec<String> = self.key.into_iter().map(str::to_string).collect();
+        let mut read = |condition: &Expr, source: Option<&str>, before: &[Step<'_>]| {
+            each_operand(condition, &mut |operand| {
                 let Expr::Binary {
                     op: BinOp::Eq,
                     left,
@@ -848,19 +869,29 @@ impl<'p> Pattern<'p> {
                 else {
                     return;
                 };
-                for (field, with) in [(left, right), (right, left)] {
-                    let one_value = match &**with {
-                        Expr::Member { expr, .. } => match &**expr {
-                            Expr::Ident(alias) => Some(alias.as_str()) != own,
-                            _ => false,
-                        },
-                        with => crate::constant::size(with).is_some(),
+                for (own, with) in [(left, right), (right, left)] {
+                    let own = match &**own {
+                        Expr::Ident(field) => Some(field),
+                        own => member_of(own, source),
                     };
-                    if let (Expr::Ident(field), true) = (&**field, one_value) {
-                        tied.push(field);
+                    let Some(own) = own else {
+                        continue;
+                    };
+                    // Itself, in the closure's event before.
+                    let itself = source.is_none() && member_of(with, step.alias) == Some(own);
+                    if itself || has_one_value(with, step.alias, before) {
+                        tied.push(own.clone());
                     }
                 }
             });
+        };
+        if let Some(own) = step.filter {
+            read(own, None, before);
+        }
+        for stream in self.filters.way(step.event_type) {
+            for condition in &stream.conditions {
+                read(condition, stream.alias, &[]);
+            }
         }
         tied
     }
@@ -1523,6 +1554,40 @@ pub fn read_alias_as_event(e: &mut Expr, alias: &str) {
     }
 }
 
+/// `f`, where `e` is `alias.f`.
+fn member_of<'e>(e: &'e Expr, alias: Option<&str>) -> Option<&'e String> {
+    let Expr::Member { expr, member } = e else {
+        return None;
+    };
+    let of_it = matches!(&**expr, Expr::Ident(name) if Some(name.as_str()) == alias);
+    of_it.then_some(member)
+}
+
+/// Whether `e` has one value for all the events of the closure `own`: a constant, what
+/// the event of one of the steps `before` it holds, or a number made of those.
+fn has_one_value(e: &Expr, own: Option<&str>, before: &[Step<'_>]) -> bool {
+    let one = |e| has_one_value(e, own, before);
+    match e {
+        Expr::Member { expr, .. } => match &**expr {
+            Expr::Ident(name) => {
+                let name = Some(name.as_str());
+                name != own && before.iter().any(|step| step.alias == name)
+            }
+            inside => one(inside),
+        },
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
+            left,
+            right,
+        } => one(left) && one(right),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => one(expr),
+        e => crate::constant::size(e).is_some(),
+    }
+}
+
 /// The fields `e` reads as `alias.f`.
 fn fields_read(e: &Expr, alias: &str) -> Vec<String> {
     fn read(e: &Expr, alias: &str, fields: &mut Vec<String>) {
@@ -1589,6 +1654,8 @@ pub struct Settled {
     /// reads it, where each of its events waits for its own.
     pub gives: Option<Expr>,
     pub judged: Vec<Judged>,
+    /// The fields that have one value in all the events of that closure.
+    pub tied: Vec<String>,
 }
 
 /// What a step, or a closure, judges of the `.where()`s after its pattern.
@@ -1604,19 +1671,28 @@ pub struct Judged {
 
 /// Makes each part of the `.where()`s after the pattern of a stream, in `ops`,
 /// the condition of the step that judges it, or [`Settled::gives`] where that is a
-/// closure. `None`: there is none.
+/// closure. Nothing of a stream without a pattern.
 pub fn settle<'p>(
     bodies: &Bodies<'_>,
     floats: &Floats,
+    filters: &Filters<'_>,
     stream: &str,
     declared: &dyn Fn(&str) -> Option<Declared<'p>>,
     source: &mut StreamSource,
     ops: &mut Vec<StreamOp>,
-) -> Option<Settled> {
+) -> Settled {
+    let of = |name: &str| declared(name);
+    let Some(pattern) = Pattern::of(bodies, floats, filters, stream, source, ops, &of) else {
+        return Settled::default();
+    };
+    let tied = pattern.waited().map(|at| pattern.tied(at));
+    let as_it_is = Settled {
+        tied: tied.unwrap_or_default(),
+        ..Settled::default()
+    };
     if wheres(ops).is_empty() {
-        return None;
+        return as_it_is;
     }
-    let pattern = Pattern::of(bodies, floats, stream, source, ops, &|name| declared(name))?;
     let mut conditions: Vec<Option<Expr>> = vec![None; pattern.steps.len()];
     let mut left = Vec::new();
     for condition in pattern.conditions(ops) {
@@ -1635,7 +1711,7 @@ pub fn settle<'p>(
         left.push((condition.op, of_the_match));
     }
     if left.is_empty() {
-        return None;
+        return as_it_is;
     }
     let mut named = pattern.named.cloned();
     let (mut judged, mut step) = (Vec::new(), 0);
@@ -1683,11 +1759,12 @@ pub fn settle<'p>(
             *own = Some(and(own.take(), condition));
         }
     }
-    Some(Settled {
+    Settled {
         named,
         gives,
         judged,
-    })
+        ..as_it_is
+    }
 }
 
 /// Adds the condition of each step of `pattern`, in the order of
@@ -1752,7 +1829,8 @@ pub(super) fn check_program(v: &mut Validator, program: &Program) {
     });
     let pattern = |name, (source, ops)| {
         let of = |name: &str| patterns.get(name).copied();
-        let mut pattern = Pattern::of(&bodies, &declared.floats, name, source, ops, &of)?;
+        let floats = &declared.floats;
+        let mut pattern = Pattern::of(&bodies, floats, &filters, name, source, ops, &of)?;
         if let (Some(_), StreamSource::Ident(name)) = (pattern.named, source) {
             pattern.shared = sources.get(name.as_str()).is_some_and(|times| *times > 1);
         }

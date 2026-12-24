@@ -99,12 +99,12 @@ impl Engine {
         let settled = settle(
             &around.bodies,
             &self.floats,
+            &around.filters,
             name,
             &declared,
             &mut source,
             &mut ops,
         );
-        let settled = settled.unwrap_or_default();
         let (source, ops) = (&source, ops.as_slice());
         // How far behind a join reads its sources' clocks: its
         // `.watermark(out_of_order:)` and its `.allowed_lateness()`, one on
@@ -1532,6 +1532,7 @@ impl Engine {
 
                 // Apply explicit selection / emission mode operators
                 engine = apply_sase_modes(engine, selection_mode, emission_mode);
+                engine = engine.with_fields_tied(settled.tied.clone());
                 if let Some(condition) = gives {
                     engine = engine.with_matches_where(condition);
                 }
@@ -1608,6 +1609,7 @@ impl Engine {
 
                 // Apply explicit selection / emission mode operators
                 engine = apply_sase_modes(engine, selection_mode, emission_mode);
+                engine = engine.with_fields_tied(settled.tied.clone());
                 if let Some(condition) = gives {
                     engine = engine.with_matches_where(condition);
                 }

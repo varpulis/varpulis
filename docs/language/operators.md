@@ -343,6 +343,9 @@ A count that stops rising is not left unsaid:
 
 - `varpulis check` reports **W003** on every unbounded closure, naming the cap.
 - The first event a closure takes past its list is logged at `WARN`.
+- Under `.each()`, an event past the list waits for nothing. Where a later step, an
+  absence, a `.not()` or the `.where()` asks each event of the closure, the program
+  counts it once in `closure_events_unasked`.
 - The match carries **`_kleene_truncated`**: how many events its closures took
   past their lists, added up. It is absent when there are none, so you can emit
   it directly. A closure that ends the pattern under `.each()` (the default)
