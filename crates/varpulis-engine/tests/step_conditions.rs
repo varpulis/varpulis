@@ -747,9 +747,11 @@ fn a_step_reads_the_event_it_judges_by_its_type() {
         let said =
             Program::check_with_warnings(program).unwrap_or_else(|e| panic!("{program}\n{e}"));
         let code = |text: &String| text.split(['[', ']']).nth(1).map(str::to_string);
-        // What a closure lists (W003), and a stream above that nothing else reads (W004).
+        // Left out: what a closure lists (W003), a stream above that nothing else reads
+        // (W004), and a field that the type is declared without (W034, and W035 for a
+        // bare name), which is said of an operator and not of the `where` of a step.
         let mut codes: Vec<_> = said.iter().filter_map(code).collect();
-        codes.retain(|code| code != "W003" && code != "W004");
+        codes.retain(|code| !["W003", "W004", "W034", "W035"].contains(&code.as_str()));
         codes.sort_unstable();
         codes.dedup();
         codes
