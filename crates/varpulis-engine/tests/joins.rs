@@ -1470,7 +1470,7 @@ fn nothing_closes_between_two_rows_that_one_event_brings() {
     // A pattern goes by the slowest clock of what it waits for, the orders'
     // among them here: another order has moved it.
     let other_order = "@500s Order { id: 8 }\n";
-    let paid = "J @30 id=1 by=transfer";
+    let paid = "J @30 by=\"transfer\" id=1";
     let streams = [
         (joined("left_join(Order, Paid)"), "", Some(paid)),
         (joined("right_join(Paid, Order)"), "", Some(paid)),
