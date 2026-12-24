@@ -1,7 +1,6 @@
 #![allow(missing_docs)]
-//! Benchmarks for Kleene patterns (ZDD-based implementation)
+//! Benchmarks for Kleene patterns
 //!
-//! These benchmarks specifically test the ZDD optimization for Kleene+ patterns.
 //! Run with: cargo bench -p varpulis-runtime --bench kleene_benchmark
 //!
 //! Benchmark groups:
@@ -10,8 +9,6 @@
 //! - kleene_exponential: Stress test with many Kleene events (2^n combinations)
 //! - kleene_with_predicates: Kleene with field constraints
 //! - kleene_all_pattern: The "all" semantic (emit on every match)
-//!
-//! These benchmarks validate that ZDD provides polynomial memory vs exponential
 
 use std::hint::black_box;
 use std::time::Duration;
@@ -431,7 +428,7 @@ fn bench_max_runs_impact(c: &mut Criterion) {
 }
 
 // =============================================================================
-// Benchmark 7: Memory efficiency (ZDD node count vs combination count)
+// Benchmark 7: Memory efficiency (events held vs combination count)
 // =============================================================================
 
 fn bench_memory_efficiency(c: &mut Criterion) {
@@ -439,7 +436,7 @@ fn bench_memory_efficiency(c: &mut Criterion) {
     group.sample_size(10);
     group.measurement_time(Duration::from_secs(15));
 
-    // Measure how ZDD maintains efficiency even with huge combination counts
+    // A closure holds its events, whatever the number of their combinations
     for middles in [15, 20, 25] {
         let events = generate_kleene_stress_events(5, middles);
         let potential_combinations: u128 = (1u128 << middles) - 1;
@@ -476,7 +473,6 @@ fn bench_memory_efficiency(c: &mut Criterion) {
                     }
                 }
 
-                // ZDD allows tracking 2^25 = 33M combinations efficiently
                 black_box((matches, potential_combinations))
             });
         });

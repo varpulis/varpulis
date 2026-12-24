@@ -37,6 +37,83 @@ host](crates/varpulis-engine/README.md#a-live-host)).
 - `LossCounters` has a field `times_ahead`. `Engine::process_batch_sync_at` and
   `EventDecoder::decode_at` are the same for a host that drives an engine itself.
 
+### Changed (breaking): a constant is held once, and names no result
+
+- Every place that reads a top-level `let` or `const`, in a stream, a pattern, a
+  function or another constant, reads the one value that the program holds, and
+  every place that reads an entry of it, `SITES.eu`, the one in it. A hundred
+  streams that look a host up in a list of 10,000 hold that list once, and no
+  evaluation builds it: `in`, `len()`, an index or a `for` over it takes no step
+  for its elements but those that it looks at. A range in a constant, `8..18`, is
+  made where it is read, as one written there is, and an entry beside it is read
+  without it. The path to an entry is followed once, when the program loads; a key
+  that the event gives, `HOURS[country]`, is looked for on each event.
+- The name of a constant is refused (E018) wherever the event that is read holds
+  a result of that name, and the message says what gives it. So it is after an
+  `.emit()`, an `.aggregate()` or a `.select()`, by place too (`.select(total)`),
+  in the stream, in one that it reads, in a source of its `join()` and in the
+  match of an `all Trade as t`; for a step of the pattern or of the matches that
+  are read; and for a field that a function emits or that an `.emit as T(...)`
+  gives, the event before it where it names no field, where no `event` declares it.
+  Rename one of them. An alias says which of the two is read: `Sums.total` is the
+  result.
+- `varpulis check` warns (W018) about a constant that has the name of a field which
+  the `event` of a source declares, where a stream reads it on the match of a
+  `join()`, as on the event itself: the constant is read, and `Sale.limit` is the
+  field. So it does on the match of a pattern, which holds the field `amount` of its
+  step `t` as `t_amount`, and its time as `t_timestamp`: the constant `t_amount` is
+  read, and `t.amount` is the field. An event that an `.emit as T()` gives on, as it
+  is, has its fields for the stream that reads `T` too.
+- A constant named `timestamp` or `event_type`, or as a field that every match has
+  (`match_count`, `match_duration_ms`), is refused at its declaration (E018), once a
+  stream reads that name where the event, or the match, has it.
+- Where constants alone decide a condition, what it leaves out is not judged:
+  the other side of an `and` or of an `or` (`LIMIT == "none" or n > LIMIT`), the
+  branch of an `if` that it does not take, the body of a `while` that it never
+  enters (`while DEBUG:`), and a stream whose `.where()` it makes false. All the
+  rest is judged as if the program wrote the value of the constant in the place of
+  its name, and a message quotes the name.
+- A constant nests lists and maps 64 deep at most, as any value does. One deeper
+  is refused at its declaration.
+- `Expr` of `varpulis-core` has a variant `Constant`, which holds what the program
+  writes there and what the constant holds; `Expr::literal` gives the literal that
+  an expression is, whether the program writes it out or names a constant.
+
+### Changed (breaking): a pattern gives its matches one at a time, and each pays while it is held
+
+- The matches that an event completes, or a deadline, or the end of the input,
+  are made one at a time: each goes through the operators after its pattern
+  before the next one is made. What one event holds follows what it gives, and
+  not how many matches it has. The results are the same, in the same order, as
+  long as no budget runs out; the lines that a `.print()` and the `.log()` after
+  it write come match by match.
+- A match, and the result of a join, takes from the budget of its input event
+  ([ADR-009](docs/adr/009-evaluation-budget.md)): a step for each field and for
+  each event that it is made of, and its bytes for as long as something holds
+  it. The result of an `.aggregate()` takes its bytes, and no step. Where one
+  stays past the event, in a pattern, a join or a window below, or goes out as
+  it is, by a `.to()`, it takes the size of its names and values too, written
+  out in full. One that finds too few bytes left is not given, and counts in
+  `calls_cut`; so does each one left once the steps have run out. The pattern
+  itself goes on as after any other match.
+- A closure and a step before or after it under one alias,
+  `all A as a -> B as a`: each match has the events of both, and there is one
+  for each event, or each subset, of the closure alone.
+- The names that a stream gives to the fields of its matches, `a_x`, are made
+  once for all the matches of an input event, which pays for each once. A stream
+  keeps up to 64 KiB of them for each step, for the events to come.
+- Each event that a window gives brings 2 KiB beside its 5 000 steps to the input
+  event that closes or fills the window: `.window(1h)` then `.partition_by(ip)`
+  gives a result of a few fields for each address, however many there are. Those
+  that an input event put in a count window itself bring neither: its budget
+  bounds the matches that it completes where such a window follows the pattern
+  too.
+- Gone from `varpulis-sase`, whose `Matches` makes the matches of a run one at a
+  time: `KleeneCapture::combination_count`, `node_count`, `iter_combinations`,
+  `event_count` and `deferred_predicate`, and `State::postponed_predicate`. A
+  condition is judged as an event reaches its step. The crate has no dependency
+  on `varpulis-zdd`.
+
 ### Added: the alias of a step is its event
 
 - The alias of a step, read alone, is the event that the step took, as a map of
@@ -70,6 +147,43 @@ host](crates/varpulis-engine/README.md#a-live-host)).
   and that of a later step.
 - `b["x"]` is `b.x`, for a step `b`, also in the key of a trend: `g == first["g"]`
   makes a group for each `g`.
+
+### Changed (breaking): what `==` holds equal is one value, one key, one element
+
+- An integer and a float are compared as the numbers they are at every level of
+  a list, a map or a struct, as they are alone: `[7] == [7.0]` holds, and so
+  does `{"a": 7} == {"a": 7.0}`. This is one rule for `==` and `!=`, `in`,
+  `contains`, `unique`, the condition of a step, the key of a `.partition_by()`,
+  of a `partition by` and of a join's `.on()`, `count_distinct`,
+  `count(distinct())` and `distinct_count`
+  ([What is equal is one value](docs/language/operators.md#what-is-equal-is-one-value)).
+- A rule keyed by a list or a map that carries one number now as `7`, now as
+  `7.0`, has one key for the two: one window, one set of runs or one side of a
+  join, whose results count the events of both. Such a rule gives fewer results,
+  each over more events, and a sequence or a join also matches across the two. A
+  rule keyed by a number or a text keeps its keys.
+- Past 2^53, where a float no longer holds every integer, `==`, `!=`, `<`, `<=`,
+  `>`, `>=` and `sort` compare the exact numbers: `9007199254740993` is greater
+  than `9007199254740992.0`, and equal to no float. `sort` leaves two equal
+  numbers in the order of the list, `0.0` and `-0.0` too.
+- For `count_distinct` and `distinct_count`, over a window as over a step, `7` and
+  `7.0` are one element, alone as in a list, and a null is none. The count of
+  nothing is 0 under each of their names, for a field that no event has too:
+  `distinct_count(b.nope)` is 0.
+- A count window by key, `.partition_by(k)` with `.window(3)`, forgets a key once
+  its window has given its result and holds nothing, and a count window takes
+  memory for the events it holds, whatever its size.
+- A snapshot of an earlier version restores. Where it holds two windows for what
+  is one key, their events go into one, in the order of their times: a count
+  window that then holds its size or more gives its first events with the next one
+  of the key, and a sliding count window keeps the last events that it can hold: a
+  line of the log says how many that leaves in no result, at the most. The runs of
+  a pattern go on in the order that they began in.
+
+In `varpulis-core`, `Value::vpl_eq` is this equality, `Value::vpl_cmp`, which is
+new, the order that `<` and `sort` follow, and the hash of a `Value` and of a
+`PartitionKey` agrees with both. Rust's `==` between two `Value`s still tells `7`
+from `7.0`.
 
 ### Changed (breaking): a name alone is the event whose type is declared without it
 
@@ -546,12 +660,13 @@ evaluation that takes it. A program changes this:
 - E052 leaves alone the calls of a function that the program itself declares
   under the name `regex_match`.
 
-A window or a session that gives its events brings 5 000 steps more for each:
-to the input event that closes or fills it, for the operators, the aggregate,
-the `.pattern()` and the streams that read them next, and to the matcher of
-the `.pattern()`, one evaluation that reads them all. Once an input event has
-nothing left, a field of an aggregate that would miss an event has no value,
-and counts in `values_left_out`: it is never the value of a part of its window.
+A window or a session that gives its events brings 5 000 steps more for each: to
+the input event that closes or fills it, for the operators, the aggregate, the
+`.pattern()` and the streams that read them next (but for the events that it put
+there itself), and to the matcher of the `.pattern()`, one evaluation that reads
+them all. Once an input event has nothing left, a field of an aggregate that
+would miss an event has no value, and counts in `values_left_out`: it is never
+the value of a part of its window.
 
 [ADR-009](docs/adr/009-evaluation-budget.md#a-regular-expression-pays-for-its-search)
 gives what each part of a search and of a compile costs, and the limits.
@@ -1171,10 +1286,7 @@ on any event, with its line and what to write instead.
   values that are never of one kind, which says the same of every event: for
   `n: count()`, `n == "none"` is true on none and `n != "none"` on each, and
   `n in ["1", "2"]` looks for a number among strings. So is a `for` over a
-  string or a duration, which runs no pass. In a stream or a function where a
-  constant decides a test (`LIMIT == "none" or n > LIMIT`), of these two only
-  the conditions of a `.where()`, a `.having()` and a `where` are judged, each
-  as a whole.
+  string or a duration, which runs no pass.
 - A statement of a function that does nothing (E019): a call or an operation
   before the last statement whose value nothing reads, for which a list or a
   map is kept by `out := push(out, a)` and not by `out.push(a)`; one that stands
@@ -1185,13 +1297,10 @@ on any event, with its line and what to write instead.
 - One name for two things (E018): two `let`, `const` or `var` of one name at
   the top level, unless they are the same line twice; a field that an `event`
   declares twice, with two types; two parameters of a function or of a lambda,
-  unless they start with `_`; the name of a constant,
-  read where an `.aggregate()`, an `.emit()` or a `.select(total: ...)` above,
-  or of the stream that is read, gives a result of that name, unless it gives
-  the constant itself (`limit: limit`, `limit: last(limit)`); and a key,
-  `.partition_by(user)` or `partition by user`, that has the name of a
-  constant. Rename one of the two. After a `join()`, a result is read under
-  the name of its source, `Sums.total`, and `total` alone is the constant.
+  unless they start with `_`; the name of a constant, read where the event has a
+  result of that name, unless that is the constant itself (`limit: limit`,
+  `limit: last(limit)`); and a key, `.partition_by(user)` or
+  `partition by user`, that has the name of a constant. Rename one of the two.
 - A key given twice in a map (E049), and an argument given twice in a
   `connector`, a `.from()`, a `.to()`, a `.log()` or an `.alert()` (E080).
 - `True`, `False`, `None` or `NULL` read as a field that no event declares
@@ -1227,8 +1336,8 @@ function, another declaration and the parameters of a connector. See
 [Constants](docs/language/syntax.md#constants).
 
 - `.select(user, LIMIT)` gives the constant under its name, unless an event of
-  the program declares a field `LIMIT`, and `{LIMIT}` or `{LIMITS.high}` in the
-  text of an `.alert()` is its value.
+  the program declares a field `LIMIT` or what the stream reads there gives one,
+  and `{LIMIT}` or `{LIMITS.high}` in the text of an `.alert()` is its value.
 - An entry of a constant is its value too, `LIMITS.high` or `PORTS[0]`. One that
   the constant does not hold, `LIMITS.hihg`, is refused where a stream or a
   pattern reads it (E062), with the entries it has; not where a `??`,
@@ -1250,17 +1359,13 @@ function, another declaration and the parameters of a connector. See
   itself or a name that nothing declares, has no value to give. Where a stream,
   a pattern, a function, a connector or an operator reads it, it is refused at
   its declaration (E055): write its value there, or the expression where it is
-  read. One whose expression has no value, `[1, 2][5]`, is refused too (E062). A
-  `const` that nothing reads may be computed.
+  read. One whose expression has no value, `[1, 2][5]`, or `0..1.0e19`, past the
+  integers, is refused too (E062). A `const` that nothing reads may be computed.
 - A top-level `let`, `var` or `:=` that is computed and reads a name whose value
   comes further down is refused (E061): write what it reads above it.
 - A constant that is of another type than the one it is declared with,
   `const PORT: int = "1024"` or `const N: int = 2.5`, is refused (E018). `5` may
   be a `float` and `5.0` an `int`, and a text may be a time or a duration.
-- A name that is a constant and the step of the pattern or of the matches that a
-  stream reads, or a field that the `emit` of a function gives, is refused where
-  the stream reads it (E018), as one that an `.emit()` gives is: rename one of
-  them.
 - An `event` that extends a `type`, or a name that no `event` declares, has no
   field of it, and is refused (E021).
 - A pattern made of constants, `regex_match(s, PREFIX + "[0-9]+")`, is judged
@@ -3275,7 +3380,7 @@ It is the same window in every build.
   them equal, as in patterns: `7` and `7.0` are one key, `7` and `"7"`
   two. An event without the key joins no window and no join, and counts in
   `filters_without_value`. Past 2^53, an int key and a float key are one
-  only as the same number (windows-aggregations.md). Results that close
+  only as the same number (operators.md). Results that close
   together come by key, numbers by value then strings, and so do a
   partitioned aggregate's results (they came in no set order).
   `varpulis_core::PartitionKey` keys patterns, windows, aggregates and

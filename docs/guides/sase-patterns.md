@@ -986,8 +986,10 @@ of a step `login` is `login_source.ip` on the match, and `p.login_source.ip` for
 a step `p` that takes the match. Give each step an alias of its own: after
 `A as a -> B as a`, `a.x` is the field of the last event taken under `a`, that
 of `B`, which `varpulis check` warns about (W036). `first(a).x` is that of `A`,
-and `count(a)` and `collect(a.x)` take both. A step that compares its event
-with the one before under the same alias is no such case:
+and `count(a)` and `collect(a.x)` take both. Where one of the two is a closure,
+each match has the events of both, and there is one for each event, or each
+subset, of the closure alone. A step that compares its event with the one before
+under the same alias is no such case:
 `T as t -> T where x > t.x as t`. The alternatives of an `or` may share an
 alias, which then stands for the event of the one that came: in
 `(Card as p or Transfer as p)`, `p.x` is read where either has an `x`. In a
@@ -1534,31 +1536,31 @@ Memory = O(partitions × active_runs × events_per_run)
 Typical throughput on modern hardware:
 - Simple patterns: 500K+ events/sec
 - Complex patterns with Kleene: 100K+ events/sec
-- Patterns with ZDD optimization: 200K+ events/sec
 
 ---
 
-## ZDD Optimization
+## What the Matches of a Closure Cost
 
-Varpulis uses Zero-suppressed Decision Diagrams (ZDD) to represent Kleene capture combinations during SASE+ pattern matching. When a Kleene pattern like `A -> all B -> C` matches many B events, ZDD compactly encodes all possible subsets — e.g., 100 matching B events produce ~100 ZDD nodes instead of 2^100 explicit combinations.
+A run holds the events that its closures took, the first twenty of each, and
+nothing for the matches it will give. When it completes, its matches are made one
+at a time: each goes through the operators after the pattern, `.where()`,
+`.emit()`, `.to()`, before the next one is made.
 
-### Benefits
+| Mode | Matches of a closure of n events listed |
+|---|---|
+| `.each()` | n, one for each event |
+| `.longest()` | 1 |
+| `.subsets()` | 2^n - 1, the first 10,000 of them |
 
-- Exponential compression of Kleene match combinations
-- Efficient subset/superset operations for match enumeration
-- Reduced memory for patterns with many Kleene captures
+A match takes a few dozen steps of the budget of the event that completes it, and
+its bytes for as long as something holds it: until a `.where()` drops it, until
+the `.emit()` has made its event, or until the streams that read it have done so.
+One that the budget has no room for is not given and counts in `calls_cut` (see
+[What an evaluation may spend](../language/syntax.md#what-an-evaluation-may-spend)).
 
-### When ZDD Helps
-
-- Kleene+ patterns with many matching events
-- Patterns with overlapping match candidates
-- High-throughput streams where match combination count would explode
-
-### Implementation
-
-See `varpulis-zdd` crate for ZDD data structures and `sase.rs` for integration with the pattern matcher.
-
-> **Note**: ZDD is used for **pattern matching** (Kleene captures). For **trend aggregation** over patterns, Varpulis uses the Hamlet engine, which the load refuses until it is rewritten (E090): see [trend aggregation](../architecture/trend-aggregation.md).
+To have fewer matches made, put what tells them apart in the pattern rather than
+after it: a condition on a step, a key in `.partition_by()`, a short `.within()`,
+`.longest()` where one match a run is enough.
 
 ---
 

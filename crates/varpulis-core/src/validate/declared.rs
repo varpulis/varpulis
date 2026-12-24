@@ -281,10 +281,11 @@ impl Types {
     }
 
     fn places(&self) -> impl Iterator<Item = usize> + '_ {
-        self.0.iter().enumerate().flat_map(|(i, word)| {
-            (0..64)
-                .filter(move |bit| (word >> bit) & 1 == 1)
-                .map(move |bit| i * 64 + bit)
+        let some = |word: u64| (word != 0).then_some(word);
+        self.0.iter().enumerate().flat_map(move |(i, &word)| {
+            // The word, then what is left of it without its lowest bit, and so on.
+            let left = std::iter::successors(some(word), move |left| some(left & (left - 1)));
+            left.map(move |left| i * 64 + left.trailing_zeros() as usize)
         })
     }
 }
@@ -355,10 +356,12 @@ mod tests {
         let some = one("E129")
             .with(&one("E3"))
             .with(&one("E64"))
-            .with(&one("E3"));
-        assert_eq!(some.places().collect::<Vec<_>>(), [3, 64, 129]);
-        assert_eq!(declared.fields(&some, "x").flatten().count(), 3);
-        assert_eq!(declared.fields(&some, "y").collect::<Vec<_>>(), [None; 3]);
+            .with(&one("E3"))
+            .with(&one("E63"))
+            .with(&one("E0"));
+        assert_eq!(some.places().collect::<Vec<_>>(), [0, 3, 63, 64, 129]);
+        assert_eq!(declared.fields(&some, "x").flatten().count(), 5);
+        assert_eq!(declared.fields(&some, "y").collect::<Vec<_>>(), [None; 5]);
         assert_eq!(some.with(&some).0.len(), 3);
         // The one of a set of one.
         assert_eq!(declared.only(&one("E129")), Some("E129"));

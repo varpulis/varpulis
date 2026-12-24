@@ -5,70 +5,36 @@
 //! the runtime engine.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use varpulis_core::ast::*;
-use varpulis_core::span::Spanned;
-use varpulis_core::{constant, Value};
+use varpulis_core::constant::{self, Constant};
+use varpulis_core::{arith, Value};
 
 /// Fold constants in an entire program. What a constant is declared with stays
 /// as it is written: it is read when the program loads, once.
-pub fn fold_program(program: Program) -> Program {
-    Program {
-        statements: program
-            .statements
-            .into_iter()
-            .map(|s| match s.node {
-                Stmt::ConstDecl { .. } | Stmt::VarDecl { mutable: false, .. } => s,
-                _ => fold_spanned_stmt(s),
-            })
-            .collect(),
+pub fn fold_program(mut program: Program) -> Program {
+    for s in &mut program.statements {
+        match &mut s.node {
+            Stmt::ConstDecl { .. } | Stmt::VarDecl { mutable: false, .. } => {}
+            stmt => fold_stmt(stmt),
+        }
     }
+    program
 }
 
-fn fold_spanned_stmt(s: Spanned<Stmt>) -> Spanned<Stmt> {
-    Spanned::new(fold_stmt(s.node), s.span)
-}
-
-fn fold_stmt(stmt: Stmt) -> Stmt {
+fn fold_stmt(stmt: &mut Stmt) {
     match stmt {
-        Stmt::VarDecl {
-            mutable,
-            name,
-            ty,
-            value,
-        } => Stmt::VarDecl {
-            mutable,
-            name,
-            ty,
-            value: fold_expr(value),
-        },
-        Stmt::ConstDecl { name, ty, value } => Stmt::ConstDecl {
-            name,
-            ty,
-            value: fold_expr(value),
-        },
-        Stmt::FnDecl {
-            name,
-            params,
-            ret,
-            body,
-        } => Stmt::FnDecl {
-            name,
-            params,
-            ret,
-            body: body.into_iter().map(fold_spanned_stmt).collect(),
-        },
-        Stmt::StreamDecl {
-            name,
-            type_annotation,
-            mut source,
-            mut ops,
-            op_spans,
-        } => {
+        Stmt::FnDecl { body, .. } => {
+            for s in body {
+                s.node.each_expr_mut(&mut fold);
+            }
+        }
+        Stmt::StreamDecl { source, ops, .. } => {
             let at_load = matches!(source, StreamSource::Timer(_));
             let of_the_source = source.expressions_mut().into_iter();
             of_the_source.for_each(folding(at_load));
-            for op in &mut ops {
+            for op in ops {
                 let at_load = matches!(
                     op,
                     StreamOp::Window(_)
@@ -78,76 +44,14 @@ fn fold_stmt(stmt: Stmt) -> Stmt {
                 );
                 op.expressions_mut().into_iter().for_each(folding(at_load));
             }
-            Stmt::StreamDecl {
-                name,
-                type_annotation,
-                source,
-                ops,
-                op_spans,
-            }
         }
-        Stmt::PatternDecl {
-            name,
-            mut expr,
-            mut within,
-            partition_by,
-        } => {
-            fold_pattern(&mut expr);
+        Stmt::PatternDecl { expr, within, .. } => {
+            let steps = expr.items_mut().into_iter();
+            steps.filter_map(|step| step.filter.as_mut()).for_each(fold);
             within.iter_mut().for_each(fold_at_load);
-            Stmt::PatternDecl {
-                name,
-                expr,
-                within,
-                partition_by,
-            }
         }
-        Stmt::If {
-            cond,
-            then_branch,
-            elif_branches,
-            else_branch,
-        } => Stmt::If {
-            cond: fold_expr(cond),
-            then_branch: then_branch.into_iter().map(fold_spanned_stmt).collect(),
-            elif_branches: elif_branches
-                .into_iter()
-                .map(|(c, b)| (fold_expr(c), b.into_iter().map(fold_spanned_stmt).collect()))
-                .collect(),
-            else_branch: else_branch.map(|b| b.into_iter().map(fold_spanned_stmt).collect()),
-        },
-        Stmt::For { var, iter, body } => Stmt::For {
-            var,
-            iter: fold_expr(iter),
-            body: body.into_iter().map(fold_spanned_stmt).collect(),
-        },
-        Stmt::While { cond, body } => Stmt::While {
-            cond: fold_expr(cond),
-            body: body.into_iter().map(fold_spanned_stmt).collect(),
-        },
-        Stmt::Return(Some(expr)) => Stmt::Return(Some(fold_expr(expr))),
-        Stmt::Expr(expr) => Stmt::Expr(fold_expr(expr)),
-        Stmt::Assignment { name, value } => Stmt::Assignment {
-            name,
-            value: fold_expr(value),
-        },
-        Stmt::Emit { event_type, fields } => Stmt::Emit {
-            event_type,
-            fields: fields.into_iter().map(fold_named_arg).collect(),
-        },
-        // Pass through unchanged
-        other => other,
+        stmt => stmt.each_expr_mut(&mut fold),
     }
-}
-
-fn fold_named_arg(arg: NamedArg) -> NamedArg {
-    NamedArg {
-        name: arg.name,
-        value: fold_expr(arg.value),
-    }
-}
-
-fn fold(expr: &mut Expr) {
-    *expr = fold_expr(std::mem::replace(expr, Expr::Null));
 }
 
 fn folding(at_load: bool) -> fn(&mut Expr) {
@@ -177,142 +81,99 @@ fn fold_at_load(expr: &mut Expr) {
     }
 }
 
-/// Fold the conditions of a pattern's steps.
-fn fold_pattern(pattern: &mut SasePatternExpr) {
-    match pattern {
-        SasePatternExpr::Seq(items) => {
-            let filters = items.iter_mut().filter_map(|item| item.filter.as_mut());
-            filters.for_each(fold);
-        }
-        SasePatternExpr::FollowedBy(parts)
-        | SasePatternExpr::And(parts)
-        | SasePatternExpr::Or(parts) => parts.iter_mut().for_each(fold_pattern),
-    }
-}
-
 /// Recursively fold constant expressions.
-pub(crate) fn fold_expr(expr: Expr) -> Expr {
-    match expr {
-        // Recurse into binary expressions
-        Expr::Binary { op, left, right } => {
-            let left = fold_expr(*left);
-            let right = fold_expr(*right);
-            fold_binary(op, left, right)
-        }
-        // Recurse into unary expressions
-        Expr::Unary { op, expr } => {
-            let inner = fold_expr(*expr);
-            fold_unary(op, inner)
-        }
-        // Recurse into function call arguments
-        Expr::Call { func, args } => Expr::Call {
-            args: match (&*func, args.len()) {
-                // The quantile, read when the program loads: the checker says
-                // of `95 / 100` that it is 0.
-                (Expr::Ident(name), 2) if name == "percentile" => {
-                    let mut args = args.into_iter();
-                    args.next().map(fold_arg).into_iter().chain(args).collect()
-                }
-                _ => args.into_iter().map(fold_arg).collect(),
-            },
-            func: Box::new(match *func {
+pub(crate) fn fold(expr: &mut Expr) {
+    match &mut *expr {
+        Expr::Call { func, args } => {
+            // The quantile, read when the program loads: the checker says of
+            // `95 / 100` that it is 0.
+            let folded = match (&**func, args.len()) {
+                (Expr::Ident(name), 2) if name == "percentile" => 1,
+                (_, all) => all,
+            };
+            for Arg::Positional(arg) | Arg::Named(_, arg) in &mut args[..folded] {
+                fold(arg);
+            }
+            match &mut **func {
                 // A method, and no entry of that name.
-                Expr::Member { expr, member } => Expr::Member {
-                    expr: Box::new(fold_expr(*expr)),
-                    member,
-                },
-                Expr::OptionalMember { expr, member } => Expr::OptionalMember {
-                    expr: Box::new(fold_expr(*expr)),
-                    member,
-                },
-                func => fold_expr(func),
-            }),
-        },
-        // Recurse into array elements
-        Expr::Array(elems) => Expr::Array(elems.into_iter().map(fold_expr).collect()),
-        // Recurse into map values
-        Expr::Map(entries) => Expr::Map(
-            entries
-                .into_iter()
-                .map(|(k, v)| (k, fold_expr(v)))
-                .collect(),
-        ),
-        // Recurse into lambda body
-        Expr::Lambda { params, body } => Expr::Lambda {
-            params,
-            body: Box::new(fold_expr(*body)),
-        },
-        // Recurse into if expression
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => Expr::If {
-            cond: Box::new(fold_expr(*cond)),
-            then_branch: Box::new(fold_expr(*then_branch)),
-            else_branch: Box::new(fold_expr(*else_branch)),
-        },
-        // Recurse into coalesce
-        Expr::Coalesce { expr, default } => Expr::Coalesce {
-            expr: Box::new(fold_expr(*expr)),
-            default: Box::new(fold_expr(*default)),
-        },
-        // Recurse into range
-        Expr::Range {
-            start,
-            end,
-            inclusive,
-        } => Expr::Range {
-            start: Box::new(fold_expr(*start)),
-            end: Box::new(fold_expr(*end)),
-            inclusive,
-        },
-        // Recurse into member access
-        Expr::Member { expr, member } => entry(Expr::Member {
-            expr: Box::new(fold_expr(*expr)),
-            member,
-        }),
-        // Recurse into optional member access
-        Expr::OptionalMember { expr, member } => entry(Expr::OptionalMember {
-            expr: Box::new(fold_expr(*expr)),
-            member,
-        }),
-        // Recurse into index access
-        Expr::Index { expr, index } => entry(Expr::Index {
-            expr: Box::new(fold_expr(*expr)),
-            index: Box::new(fold_expr(*index)),
-        }),
-        // Recurse into slice
-        Expr::Slice { expr, start, end } => Expr::Slice {
-            expr: Box::new(fold_expr(*expr)),
-            start: start.map(|s| Box::new(fold_expr(*s))),
-            end: end.map(|e| Box::new(fold_expr(*e))),
-        },
-        // Recurse into block expression
-        Expr::Block { stmts, result } => Expr::Block {
-            stmts: stmts
-                .into_iter()
-                .map(|(name, ty, val, mutable)| (name, ty, fold_expr(val), mutable))
-                .collect(),
-            result: Box::new(fold_expr(*result)),
-        },
-        // Literals and identifiers are already folded
-        other => other,
+                Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. } => fold(expr),
+                func => fold(func),
+            }
+        }
+        expr => expr.each_child_mut(&mut fold),
+    }
+    let literal = match &*expr {
+        Expr::Binary { op, left, right } => fold_binary(*op, left.literal(), right.literal()),
+        Expr::Unary { op, expr } => fold_unary(*op, expr.literal()),
+        _ => return fold_path(expr),
+    };
+    if let Some(literal) = literal {
+        *expr = named(std::mem::replace(expr, Expr::Null), literal);
     }
 }
 
-/// The entry that the path `e` reads in a literal, `LIMITS.high` in the map that
-/// `LIMITS` is. `e` itself where the literal has none there, or a null, which is
-/// no value: the checker refuses it (E062) where nothing answers for it.
-fn entry(e: Expr) -> Expr {
-    let entry = constant::entry(&e).filter(|entry| !matches!(**entry, Expr::Null));
-    entry.map(Cow::into_owned).unwrap_or(e)
+/// Puts the entry that the path `e` gives in the place of the path: what the
+/// constant holds there, for `LIMITS.high`, or what is written there, for
+/// `[80, 443][0]`. A path that gives none stays.
+pub(crate) fn fold_path(e: &mut Expr) {
+    let Some(entry) = constant::entry(e).map(Cow::into_owned) else {
+        return;
+    };
+    let path = std::mem::replace(e, Expr::Null);
+    *e = if is_of_a_constant(&path) || matches!(entry, Expr::Constant(_)) {
+        named(path, entry)
+    } else {
+        entry
+    };
 }
 
-fn fold_arg(arg: Arg) -> Arg {
-    match arg {
-        Arg::Positional(expr) => Arg::Positional(fold_expr(expr)),
-        Arg::Named(name, expr) => Arg::Named(name, fold_expr(expr)),
+/// Whether `e` is a path from a constant.
+pub(crate) fn is_of_a_constant(e: &Expr) -> bool {
+    match e {
+        Expr::Member { expr, .. }
+        | Expr::OptionalMember { expr, .. }
+        | Expr::Index { expr, .. } => matches!(**expr, Expr::Constant(_)),
+        _ => false,
+    }
+}
+
+/// How many values the constants that `e` reads hold, together: none where it
+/// reads none.
+pub(crate) fn values_read(e: &Expr) -> usize {
+    match e {
+        Expr::Constant(constant) => constant.size().values,
+        e => {
+            let mut all = 0_usize;
+            e.each_child(&mut |child| all = all.saturating_add(values_read(child)));
+            all
+        }
+    }
+}
+
+/// `literal`, which the expression `written` stands for: with what is written,
+/// where that names a constant.
+pub(crate) fn named(mut written: Expr, literal: Expr) -> Expr {
+    if values_read(&written) == 0 {
+        return literal;
+    }
+    match Constant::new(literal) {
+        Some(constant) => {
+            by_name(&mut written);
+            Expr::Constant(Arc::new(constant.written_as(written)))
+        }
+        None => written,
+    }
+}
+
+/// Puts what the program writes for each constant that `e` names in its place: what
+/// is kept for a message holds no value.
+fn by_name(e: &mut Expr) {
+    match std::mem::replace(e, Expr::Null) {
+        Expr::Constant(constant) => *e = Arc::unwrap_or_clone(constant).into_written(),
+        other => {
+            *e = other;
+            e.each_child_mut(&mut by_name);
+        }
     }
 }
 
@@ -320,86 +181,61 @@ fn fold_arg(arg: Arg) -> Arg {
 /// is joined on each event.
 const LONGEST_TEXT: usize = 64 * 1024;
 
-/// Try to fold a binary operation on two (possibly constant) operands.
-fn fold_binary(op: BinOp, left: Expr, right: Expr) -> Expr {
-    // Two texts that the program writes are one: `P + "[0-9]+"` is a pattern,
-    // checked as one when the program loads.
-    if let (BinOp::Add, Expr::Str(a), Expr::Str(b)) = (op, &left, &right) {
-        if a.len() + b.len() <= LONGEST_TEXT {
-            return Expr::Str([&**a, b].concat().into());
+/// What a binary operation on two literals gives, as at run time
+/// ([`varpulis_core::arith`]).
+///
+/// `None` when that has no value: an integer past 64 bits, a float that is not
+/// finite, a division by zero, a shift by 64 or more. The operation is left as
+/// written, and the validator refuses it at load (E062).
+///
+/// Nor is an identity folded when one side is not a literal: `x * 0` is not 0
+/// when `x` is missing or is not a number, it has no value, and `x * 1`,
+/// `x + 0`, `x - 0` and `x / 1` are not `x` then either (H4). Nor is `x * 0` the
+/// int 0 when `x` is a float.
+fn fold_binary(op: BinOp, left: &Expr, right: &Expr) -> Option<Expr> {
+    use BinOp::{Add, BitAnd, BitOr, BitXor, Div, Mod, Mul, Pow, Shl, Shr, Sub};
+    let (left, right) = match (op, left, right) {
+        // Two texts that the program writes are one: `P + "[0-9]+"` is a pattern,
+        // checked as one when the program loads.
+        (Add, Expr::Str(a), Expr::Str(b)) => {
+            let is_short = a.len() + b.len() <= LONGEST_TEXT;
+            return is_short.then(|| Expr::Str([&**a, b].concat().into()));
         }
-    }
-    // First: try full constant folding (both operands are literals)
-    match (&op, &left, &right) {
-        // Two literals, as at run time (`varpulis_core::arith`). Left as
-        // written when the result has no value: an integer past 64 bits, a
-        // float that is not finite, a division by zero, a shift by 64 or
-        // more. The validator refuses it at load (E062).
         (
-            BinOp::Add
-            | BinOp::Sub
-            | BinOp::Mul
-            | BinOp::Div
-            | BinOp::Mod
-            | BinOp::Pow
-            | BinOp::BitAnd
-            | BinOp::BitOr
-            | BinOp::BitXor
-            | BinOp::Shl
-            | BinOp::Shr,
+            Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor | Shl | Shr,
             Expr::Int(a),
             Expr::Int(b),
-        ) => match varpulis_core::arith::binary(op, &Value::Int(*a), &Value::Int(*b)) {
-            Some(Value::Int(n)) => return Expr::Int(n),
-            // `2 ** -1` is 0.5.
-            Some(Value::Float(f)) => return Expr::Float(f),
-            _ => {}
-        },
-
-        (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Expr::Float(a), Expr::Float(b)) => {
-            if let Some(Value::Float(f)) =
-                varpulis_core::arith::binary(op, &Value::Float(*a), &Value::Float(*b))
-            {
-                return Expr::Float(f);
-            }
+        ) => (Value::Int(*a), Value::Int(*b)),
+        (Add | Sub | Mul | Div, Expr::Float(a), Expr::Float(b)) => {
+            (Value::Float(*a), Value::Float(*b))
         }
-
-        _ => {}
-    }
-
-    // No identity is folded when one side is not a literal: `x * 0` is not 0
-    // when `x` is missing or is not a number, it has no value, and `x * 1`,
-    // `x + 0`, `x - 0` and `x / 1` are not `x` then either (H4). Nor is
-    // `x * 0` the int 0 when `x` is a float.
-
-    // Not foldable — reconstruct
-    Expr::Binary {
-        op,
-        left: Box::new(left),
-        right: Box::new(right),
-    }
+        _ => return None,
+    };
+    // `2 ** -1` is 0.5.
+    arith::binary(op, &left, &right).map(|value| constant::literal_of(&value))
 }
 
-/// Try to fold a unary operation on a constant operand.
+/// What a unary operation on a literal gives.
 ///
 /// The least integer has no negation: `-(-9223372036854775807 - 1)` is left
-/// as written, for the validator to refuse, where it used to panic the
-/// folder in a debug build.
-fn fold_unary(op: UnaryOp, inner: Expr) -> Expr {
-    match (&op, &inner) {
-        (UnaryOp::Neg, Expr::Int(a)) if a.checked_neg().is_some() => Expr::Int(-a),
-        (UnaryOp::Neg, Expr::Float(a)) => Expr::Float(-a),
-        (UnaryOp::BitNot, Expr::Int(a)) => Expr::Int(!a),
-        _ => Expr::Unary {
-            op,
-            expr: Box::new(inner),
-        },
+/// as written, for the validator to refuse.
+fn fold_unary(op: UnaryOp, inner: &Expr) -> Option<Expr> {
+    match (op, inner) {
+        (UnaryOp::Neg, Expr::Int(a)) => a.checked_neg().map(Expr::Int),
+        (UnaryOp::Neg, Expr::Float(a)) => Some(Expr::Float(-a)),
+        (UnaryOp::BitNot, Expr::Int(a)) => Some(Expr::Int(!a)),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fold_expr(mut expr: Expr) -> Expr {
+        fold(&mut expr);
+        expr
+    }
 
     // Helper to build a binary expression
     fn bin(op: BinOp, left: Expr, right: Expr) -> Expr {

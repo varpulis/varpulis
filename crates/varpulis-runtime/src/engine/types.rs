@@ -3,6 +3,7 @@
 //! This module contains all the structs, enums and type definitions used by the engine.
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -16,11 +17,11 @@ use super::budget::ran_out;
 use super::evaluator::walks::key_of;
 use crate::aggregation::Aggregator;
 use crate::event::SharedEvent;
-use crate::field_names::Prefix;
+use crate::field_names::StepNames;
 use crate::join::JoinBuffer;
 use crate::sase::SaseEngine;
 use crate::window::{
-    CountWindow, EventTimeWindow, PartitionedSessionWindow, PartitionedSlidingWindow,
+    CountWindow, EventTimeWindow, Filled, PartitionedSessionWindow, PartitionedSlidingWindow,
     PartitionedTumblingWindow, SessionWindow, SlidingCountWindow, SlidingWindow, TumblingWindow,
     WindowEnd,
 };
@@ -185,6 +186,13 @@ pub struct LossCounters {
     /// makes, the copy a side output takes. That event goes no further. So
     /// does an event stopped after more streams than the program has, on a
     /// circle that the load refuses.
+    ///
+    /// And it counts each match, of a pattern or of a join, that its input
+    /// event could not pay for: one that is not made, or that does not go out,
+    /// into a window, a pattern or a join below. What follows the pattern does
+    /// not see one that is not made, and the pattern goes on as after any
+    /// other. Once the input event has no steps left, each match that it still
+    /// completes counts.
     ///
     /// Counted once per event per operator, however many evaluations the
     /// operator made for it: one per run a sequence offered the event to,
@@ -745,6 +753,30 @@ pub struct SequenceMatchConfig {
     /// The key of the pattern's `.partition_by()`, which the match event
     /// carries under that name ([`key_field`]).
     pub key: Option<Arc<str>>,
+    pub(super) names: MatchNames,
+}
+
+impl SequenceMatchConfig {
+    /// The matches of one event offered to the pattern are over: a few of the
+    /// names of their fields stay, for those to come
+    /// ([`StepNames::keep_few`]).
+    pub(super) fn keep_few_names(&mut self) {
+        for step in &mut self.steps {
+            step.fields.keep_few();
+        }
+    }
+}
+
+/// The names of the fields that a match has of its own, beside those of its
+/// steps. Its engine has them to itself, and its matches share them.
+#[derive(Debug)]
+pub(super) struct MatchNames {
+    pub stream: Arc<str>,
+    pub duration: Arc<str>,
+    pub count: Arc<str>,
+    pub rate: Arc<str>,
+    pub kleene_truncated: Arc<str>,
+    pub enumeration_truncated: Arc<str>,
 }
 
 impl SequenceMatchConfig {
@@ -754,7 +786,7 @@ impl SequenceMatchConfig {
     pub fn new(aliases: &[String], read_whole: &FxHashSet<&str>, key: Option<&str>) -> Self {
         let step = |alias: &String| NamedStep {
             alias: alias.as_str().into(),
-            fields: Prefix::new(format!("{alias}_")),
+            fields: StepNames::new(alias),
             time: format!("{alias}_timestamp").into(),
             ty: format!("{alias}_event_type").into(),
             whole: read_whole.contains(alias.as_str()),
@@ -762,6 +794,14 @@ impl SequenceMatchConfig {
         Self {
             steps: aliases.iter().map(step).collect(),
             key: key.and_then(key_field),
+            names: MatchNames {
+                stream: "stream".into(),
+                duration: "match_duration_ms".into(),
+                count: "match_count".into(),
+                rate: "match_rate".into(),
+                kleene_truncated: "_kleene_truncated".into(),
+                enumeration_truncated: "_enumeration_truncated".into(),
+            },
         }
     }
 }
@@ -772,7 +812,7 @@ impl SequenceMatchConfig {
 pub struct NamedStep {
     pub alias: Arc<str>,
     /// `a_x` for the field `x` of its last event.
-    pub(crate) fields: Prefix,
+    pub(crate) fields: StepNames,
     /// `a_timestamp`, the field that holds the time of its last event.
     pub time: Arc<str>,
     /// `a_event_type`, the field that holds the type of its last event.
@@ -973,6 +1013,9 @@ pub struct StreamProcessResult {
     pub given: super::output::OutgoingEvents,
     /// The stream's results, for the streams that read it.
     pub output_events: Vec<SharedEvent>,
+    /// How many results it had that no stream reads and that do not go out:
+    /// they end with the stream.
+    pub(super) unread: usize,
 }
 
 impl StreamProcessResult {
@@ -980,12 +1023,19 @@ impl StreamProcessResult {
     pub(super) fn take(&mut self, next: Self) {
         self.given.extend(next.given);
         self.output_events.extend(next.output_events);
+        self.unread += next.unread;
+    }
+
+    /// How many results the stream had.
+    pub(super) fn results(&self) -> usize {
+        self.output_events.len() + self.unread
     }
 }
 
 /// A count window per value of a key field, `.partition_by(<field>)`.
 /// Two events share a key when `==` calls their values equal; an event
-/// without the field joins no window, and is counted in `without_key`.
+/// without the field joins no window, and is counted in `without_key`. A key
+/// is held while its window holds an event.
 pub struct PartitionedWindowState {
     pub partition_key: String,
     pub window_size: usize, // For count-based windows
@@ -1004,18 +1054,23 @@ impl PartitionedWindowState {
         }
     }
 
-    pub fn add(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
+    /// [`CountWindow::put`] in the window of the key of `event`.
+    pub(crate) fn put(&mut self, event: SharedEvent, by: u64) -> Option<Filled> {
         let Some(key) = key_of(&event, &self.partition_key) else {
             self.without_key += 1;
             return None;
         };
 
-        let window = self
-            .windows
-            .entry(key)
-            .or_insert_with(|| CountWindow::new(self.window_size));
-
-        window.add_shared(event)
+        let mut window = match self.windows.entry(key) {
+            Entry::Occupied(entry) => entry,
+            Entry::Vacant(entry) => entry.insert_entry(CountWindow::new(self.window_size)),
+        };
+        let given = window.get_mut().put(event, by);
+        // A key whose window holds nothing is forgotten.
+        if window.get().current_count() == 0 {
+            window.remove();
+        }
+        given
     }
 }
 
@@ -1041,7 +1096,8 @@ impl PartitionedSlidingCountWindowState {
         }
     }
 
-    pub fn add(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
+    /// [`SlidingCountWindow::put`] in the window of the key of `event`.
+    pub(crate) fn put(&mut self, event: SharedEvent, by: u64) -> Option<Filled> {
         let Some(key) = key_of(&event, &self.partition_key) else {
             self.without_key += 1;
             return None;
@@ -1052,7 +1108,7 @@ impl PartitionedSlidingCountWindowState {
             .entry(key)
             .or_insert_with(|| SlidingCountWindow::new(self.window_size, self.slide_size));
 
-        window.add_shared(event)
+        window.put(event, by)
     }
 }
 

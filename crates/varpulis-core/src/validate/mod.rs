@@ -12,6 +12,7 @@ pub mod builtins;
 mod called;
 mod calls;
 mod checks;
+mod clashes;
 mod constants;
 mod declared;
 pub mod filters;
@@ -34,9 +35,12 @@ mod values;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+#[doc(hidden)]
+pub use clashes::put_by_place;
 use constants::{Computed, Constant};
 use declared::Declared;
 pub(crate) use declared::MOST_EXTENDED;
+use kinds::Kinds;
 use scope::SymbolTable;
 use shapes::Shapes;
 
@@ -46,9 +50,9 @@ use crate::types::Type;
 
 /// Safety cap on the events a single Kleene closure lists.
 ///
-/// With n events the pattern engine's ZDD enumerates up to 2^n - 1
-/// combinations: 20 events is ~1 M (safe), 30 is ~1 B (OOM). The closure goes
-/// on past its list, and any count derived from the list plateaus.
+/// The closure goes on past its list, and any count derived from the list
+/// plateaus. A match of it holds the list, or a part of it: `.subsets()` gives
+/// one for each of the 2^n - 1 subsets of n events, up to a cap of its own.
 ///
 /// Declared here, next to the validator that warns about it, and consumed by
 /// `varpulis-sase`, so the number a rule author is told and the number the
@@ -226,10 +230,11 @@ struct Validator {
     /// The names of the parameters of each function of the program, in
     /// order.
     parameters: HashMap<String, Vec<String>>,
-    /// The `let`s and the `const`s of the program that hold a literal. The
-    /// parser puts the value in the place of the name, but where a result has
-    /// that name.
+    /// The `let`s and the `const`s of the program that hold a literal.
     constants: HashMap<String, Constant>,
+    /// What the items of a list are, for each list of a constant that an `in`
+    /// looks a value up in.
+    listed: HashMap<*const crate::ast::Expr, Kinds>,
     /// The others, whose value is computed.
     computed: HashMap<String, Computed>,
     /// What each `type A = B` stands for.
@@ -249,6 +254,7 @@ impl Validator {
             declared: Rc::default(),
             parameters: HashMap::new(),
             constants: HashMap::new(),
+            listed: HashMap::new(),
             computed: HashMap::new(),
             aliases: HashMap::new(),
             alone: alone::Alone::default(),

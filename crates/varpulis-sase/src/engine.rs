@@ -11,13 +11,14 @@ use varpulis_core::{PartitionKey, Value};
 use super::advance::{
     absence_follows_closure, advance_run_shared, complete_at_deadline, complete_run, could_take,
     join_ors, leave_or_families, of_the_group, offer_to_and, only_holds, passes_over, same_group,
-    says_nothing, step_matches, takes_on_first_entry, AndOffer, OrEffects, OrLeft,
-    RunAdvanceResult, Step,
+    says_nothing, step_matches, takes_on_first_entry, AndOffer, Effects, OrLeft, RunAdvanceResult,
+    Step,
 };
 use super::and_op::take_evicted;
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
 };
+use super::completed::{Completed, Matches};
 use super::deadlines::{ListedDeadlines, PartitionDeadlines};
 use super::event_index::EventTypeIndex;
 use super::event_parts::{rest_holds, EventParts};
@@ -163,9 +164,9 @@ pub struct SaseEngine {
     /// MET-01: Whether instrumented processing is enabled
     instrumentation_enabled: bool,
     /// Maximum events in a single Kleene closure before accumulation stops.
-    /// Bounds ZDD enumeration from 2^n growth. Default: `MAX_KLEENE_EVENTS` (20).
+    /// Bounds the 2^n growth of `.subsets()`. Default: `MAX_KLEENE_EVENTS` (20).
     max_kleene_events: u32,
-    /// Maximum results emitted by deferred-predicate enumeration.
+    /// How many matches one run gives under `.subsets()`, at most.
     /// Default: `MAX_ENUMERATION_RESULTS` (10 000).
     max_enumeration_results: usize,
     /// PERF(Opt5): Last time cleanup_timeouts() actually ran
@@ -397,9 +398,9 @@ struct OrPass {
 }
 
 impl OrPass {
-    /// Move what a run's advance produced into the pass, leaving `effects`
-    /// empty for the next run.
-    fn take(&mut self, effects: &mut OrEffects) {
+    /// Move what a run's advance did to its `or`s into the pass, leaving none
+    /// of it in `effects` for the next run.
+    fn take(&mut self, effects: &mut Effects) {
         self.forks.append(&mut effects.forks);
         self.left.append(&mut effects.left);
     }
@@ -549,19 +550,18 @@ fn in_parent_order(mut forks: Vec<(Run, u64)>) -> Vec<(Run, u64)> {
     forks
 }
 
-/// The matches of several runs, in the order the runs were created. An
-/// event visits the listed runs and then the woken ones, each in that
-/// order, so their matches need putting together.
-fn in_creation_order(mut keyed: Vec<(u64, MatchResult)>) -> Vec<MatchResult> {
-    keyed.sort_by_key(|(seq, _)| *seq);
-    keyed.into_iter().map(|(_, m)| m).collect()
+/// Put the runs that completed in the order they were created. An event
+/// visits the listed runs and then the woken ones, each in that order, so
+/// they need putting together.
+fn in_creation_order(completed: &mut [Completed]) {
+    completed.sort_by_key(Completed::seq);
 }
 
-/// The matches of several partitions, `by_key`, in the order of their keys,
-/// as windows that close at one instant come.
+/// The runs that completed in several partitions, `by_key`, in the order of
+/// their keys, as windows that close at one instant come.
 fn in_key_order(
-    mut by_key: Vec<(PartitionKey, Vec<MatchResult>)>,
-) -> impl Iterator<Item = MatchResult> {
+    mut by_key: Vec<(PartitionKey, Vec<Completed>)>,
+) -> impl Iterator<Item = Completed> {
     by_key.sort_by(|(a, _), (b, _)| a.cmp(b));
     by_key.into_iter().flat_map(|(_, matches)| matches)
 }
@@ -1105,9 +1105,7 @@ impl Offered {
         };
         match advanced {
             // Into the trend: its first point, or one more.
-            RunAdvanceResult::Continue | RunAdvanceResult::CompleteAndContinue(_)
-                if !site.waiting =>
-            {
+            RunAdvanceResult::Continue | RunAdvanceResult::CompleteAndContinue if !site.waiting => {
                 self.group_holds |= site.first;
             }
             // Out of an anchor step, the pattern's first, that it was in.
@@ -1251,29 +1249,22 @@ struct Ending<'a> {
     nfa: &'a Nfa,
     watermark: DateTime<Utc>,
     limits: KleeneLimits,
-    evaluator: Option<&'a dyn ExprEvaluator>,
     mode: EmissionMode,
 }
 
 impl Ending<'_> {
-    /// Add to `keyed` the matches the watermark completes on `run`, each
-    /// dated at the deadline that completed it.
-    fn end(&self, run: &mut Run, keyed: &mut Vec<(u64, MatchResult)>) {
-        let mut add = |seq: u64, deadline, done: Vec<MatchResult>| {
-            keyed.extend(done.into_iter().map(|mut m| {
-                m.completed_at = deadline;
-                (seq, m)
-            }));
-        };
+    /// Add to `completed` what the watermark completes on `run`, dated at the
+    /// deadline that completed it.
+    fn end(&self, run: &mut Run, completed: &mut Vec<Completed>) {
         let passed = |of: &NegationConstraint| of.is_confirmed_event_time(self.watermark);
         if let Some(absence) = confirm_absences(self.nfa, run, passed) {
-            let done = complete_run(run, self.limits, self.evaluator, self.mode, self.nfa);
-            add(run.seq, absence.event_time_deadline, done.into_matches());
+            let done = complete_run(run, self.limits, self.mode, self.nfa);
+            completed.extend(done.map(|done| done.at(absence.event_time_deadline)));
         }
         if run.is_timed_out_event_time(self.watermark) {
             let deadline = run.event_time_deadline;
-            let done = complete_at_deadline(self.nfa, run, self.limits, self.evaluator, self.mode);
-            add(run.seq, deadline, done);
+            let done = complete_at_deadline(self.nfa, run, self.limits, self.mode);
+            completed.extend(done.map(|done| done.at(deadline)));
         }
     }
 }
@@ -1313,39 +1304,23 @@ fn lost(left: &[Run], steps: &Steps, clocks: &StepClocks<'_>) -> u64 {
         .count() as u64
 }
 
-/// What the wall clock completes on `run`, whose deadline it may have passed:
-/// an absence, and a closure that ends the pattern.
+/// Add to `completed` what the wall clock completes on `run`, whose deadline it
+/// may have passed: an absence, and a closure that ends the pattern.
 fn end_on_the_wall_clock(
     nfa: &Nfa,
     run: &mut Run,
     limits: KleeneLimits,
-    evaluator: Option<&dyn ExprEvaluator>,
     mode: EmissionMode,
-) -> Vec<MatchResult> {
-    let mut done = Vec::new();
+    completed: &mut Vec<Completed>,
+) {
     if run.invalidated {
-        return done;
+        return;
     }
     if confirm_absences(nfa, run, NegationConstraint::is_confirmed_processing_time).is_some() {
-        done = complete_run(run, limits, evaluator, mode, nfa).into_matches();
+        completed.extend(complete_run(run, limits, mode, nfa));
     }
     if run.is_timed_out() {
-        done.extend(complete_at_deadline(nfa, run, limits, evaluator, mode));
-    }
-    done
-}
-
-/// The match of a run that the event which opened it completes: that of a
-/// single step (`A or B`), which is no closure.
-fn match_of_one_event(run: Run) -> MatchResult {
-    MatchResult {
-        completed_at: None,
-        captured: run.captured,
-        stack: run.stack,
-        duration: run.started_at.elapsed(),
-        kleene_truncated: 0,
-        unlisted: 0,
-        enumeration_truncated: false,
+        completed.extend(complete_at_deadline(nfa, run, limits, mode));
     }
 }
 
@@ -2169,7 +2144,7 @@ impl SaseEngine {
         self.watermark = Some(new_watermark);
         // Cleanup confirms negations itself and returns what they completed,
         // before dropping the runs whose deadline has passed.
-        self.cleanup_by_watermark(None)
+        Matches::from(self.cleanup_by_watermark(None)).collect()
     }
 
     /// Complete what time has passed by `at`, a time the host's clocks have
@@ -2182,22 +2157,22 @@ impl SaseEngine {
     /// passed that time ([`Self::end_lateness`]).
     #[must_use = "completing what time has passed can complete a negated pattern; \
                   dropping the result loses those matches"]
-    pub fn complete_through(&mut self, at: DateTime<Utc>) -> Vec<MatchResult> {
+    pub fn complete_through(&mut self, at: DateTime<Utc>) -> Matches {
         self.end_lateness_by(at, None);
         match self.watermark {
             Some(own) if own >= at => {
                 if self.behind_from.is_none_or(|from| from >= at) {
-                    return Vec::new();
+                    return Matches::default();
                 }
                 let completed = self.end_runs_passed_by(at, None);
                 // Those left behind the watermark end after `at`.
                 self.behind_from = (at < own).then_some(at);
-                completed
+                completed.into()
             }
             _ => {
                 self.watermark = Some(at);
                 self.behind_from = None;
-                self.end_runs_passed_by(at, None)
+                self.end_runs_passed_by(at, None).into()
             }
         }
     }
@@ -2220,7 +2195,7 @@ impl SaseEngine {
         &mut self,
         event: &varpulis_core::Event,
         clocks: &StepClocks<'_>,
-    ) -> Vec<MatchResult> {
+    ) -> Vec<Completed> {
         let completed = match self.clock {
             Clock::Own => match self.leaves_the_passed(clocks) {
                 Some(own) => self.sweep(own, clocks),
@@ -2298,7 +2273,7 @@ impl SaseEngine {
     /// Under `partition by`, the runs past their end are no more than one run
     /// cap over all the keys, those left where they are among them: past
     /// that, all are kept, and [`Self::open_kept`] makes room.
-    fn sweep(&mut self, own: DateTime<Utc>, clocks: &StepClocks<'_>) -> Vec<MatchResult> {
+    fn sweep(&mut self, own: DateTime<Utc>, clocks: &StepClocks<'_>) -> Vec<Completed> {
         self.plan_kept();
         self.unswept += 1;
         let room = self.max_runs.saturating_sub(self.kept.len());
@@ -2802,13 +2777,12 @@ impl SaseEngine {
         }
     }
 
-    /// Give each restored run what its closures took: the events its stack
-    /// holds under their aliases, the same `Arc` as the stack, and under
-    /// `.subsets()` every combination of them. Its checkpoint keeps how many
-    /// each closure took past those it lists, and the events themselves of a
-    /// closure whose stack names none.
+    /// Give each restored run what its closures took: the events that each
+    /// lists, the same `Arc`s as those of its stack, and how many it took past
+    /// them. An older checkpoint does not say whose its events are: a closure
+    /// then lists those that the stack holds under its alias. The events of one
+    /// that the stack does not name are those of the checkpoint.
     fn restore_closures(&mut self) {
-        let mode = self.resolved_emission_mode();
         let closures: Vec<&State> = self
             .nfa
             .states
@@ -2823,29 +2797,24 @@ impl SaseEngine {
                 .values_mut()
                 .flat_map(|partition| partition.runs.iter_mut()),
         ) {
-            let mut restored: Option<KleeneCapture> = None;
-            for entry in &run.stack {
-                let Some(closure) = closures.iter().find(|closure| closure.alias == entry.alias)
-                else {
-                    continue;
-                };
-                restored
-                    .get_or_insert_with(|| KleeneCapture::entering(closure, mode))
-                    .put_back(entry.alias.as_deref(), Some(Arc::clone(&entry.event)), 0);
-            }
-            let kept = run.kleene_capture.take();
-            let Some(mut restored) = restored else {
-                run.kleene_capture = kept.map(|mut kept| {
-                    kept.combine();
-                    kept
-                });
+            let Some(kept) = run.kleene_capture.as_deref() else {
                 continue;
             };
-            for (alias, _, past) in kept.iter().flat_map(|kept| kept.by_closure()) {
-                restored = restored.with_truncated(alias, past);
-            }
-            if restored.needs_zdd {
-                restored.combine();
+            let restored = kept.listed_in(&run.stack).unwrap_or_else(|| {
+                let mut restored = KleeneCapture::new();
+                for entry in &run.stack {
+                    if closures.iter().any(|closure| closure.alias == entry.alias) {
+                        let event = Arc::clone(&entry.event);
+                        restored.put_back(entry.alias.as_deref(), Some(event), 0);
+                    }
+                }
+                for (alias, _, past) in kept.by_closure() {
+                    restored = restored.with_truncated(alias, past);
+                }
+                restored
+            });
+            if restored.is_empty() {
+                continue;
             }
             run.kleene_capture = Some(Box::new(restored));
         }
@@ -2992,15 +2961,15 @@ impl SaseEngine {
     }
 
     /// Set the maximum number of events accumulated in a single Kleene closure.
-    /// With `n` events the ZDD enumerates up to 2^n − 1 combinations, so this
-    /// cap bounds the exponential blowup.  Default: 20 (~1 M combinations).
+    /// `n` events have 2^n − 1 subsets, so this cap bounds the exponential
+    /// blowup of `.subsets()`.  Default: 20 (~1 M subsets).
     pub fn with_max_kleene_events(mut self, max: u32) -> Self {
         self.max_kleene_events = max;
         self
     }
 
-    /// Set the maximum number of results emitted by deferred-predicate
-    /// enumeration.  Default: 10 000.
+    /// Set the maximum number of matches one run gives under `.subsets()`.
+    /// Default: 10 000.
     pub fn with_max_enumeration_results(mut self, max: usize) -> Self {
         self.max_enumeration_results = max;
         self
@@ -3115,7 +3084,7 @@ impl SaseEngine {
             let Some(partition_key) =
                 partition_of(&shared_event, partition_field, self.evaluator.as_deref())
             else {
-                self.total_runs_completed += completed.len() as u64;
+                let completed = self.hand_on(completed).collect();
                 self.metrics.record_event_latency(start.elapsed());
                 return completed;
             };
@@ -3153,6 +3122,8 @@ impl SaseEngine {
             }
         }
 
+        let completed: Vec<MatchResult> = self.hand_on(completed).collect();
+
         // Record metrics
         if !completed.is_empty() {
             self.metrics.record_event_matched();
@@ -3164,8 +3135,6 @@ impl SaseEngine {
         } else if !has_interest {
             self.metrics.record_event_ignored();
         }
-
-        self.total_runs_completed += completed.len() as u64;
 
         // Update peak runs
         self.metrics.update_peak_runs(self.total_run_count());
@@ -3229,11 +3198,11 @@ impl SaseEngine {
             let Some(partition_key) =
                 partition_of(&event, partition_field, self.evaluator.as_deref())
             else {
-                stats.runs_completed = completed.len();
-                self.total_runs_completed += completed.len() as u64;
+                let matches: Vec<MatchResult> = self.hand_on(completed).collect();
+                stats.runs_completed = matches.len();
                 stats.active_runs = self.total_run_count();
                 return ProcessResult {
-                    matches: completed,
+                    matches,
                     warnings,
                     stats,
                 };
@@ -3256,12 +3225,12 @@ impl SaseEngine {
             self.open_runs(&event, None, offered, &clocks, &mut completed, &mut opened);
         }
 
-        stats.runs_completed = completed.len();
-        self.total_runs_completed += completed.len() as u64;
+        let matches: Vec<MatchResult> = self.hand_on(completed).collect();
+        stats.runs_completed = matches.len();
         stats.active_runs = self.total_run_count();
 
         ProcessResult {
-            matches: completed,
+            matches,
             warnings,
             stats,
         }
@@ -3278,7 +3247,7 @@ impl SaseEngine {
         run: &mut Run,
         event: &SharedEvent,
         mode: EmissionMode,
-    ) -> Option<MatchResult> {
+    ) -> Option<Completed> {
         let state = &self.nfa.states[run.current_state];
         if !(state.state_type == StateType::Kleene && state.self_loop) {
             return None;
@@ -3286,39 +3255,27 @@ impl SaseEngine {
 
         // Initialize kleene_capture and add the first event so Subsets/Longest
         // modes can enumerate or capture later.
-        run.kleene_capture
-            .get_or_insert_with(|| Box::new(KleeneCapture::entering(state, mode)))
-            .take(event, state.alias.as_deref(), self.max_kleene_events);
+        run.kleene_capture.get_or_insert_with(Box::default).take(
+            event,
+            state.alias.as_deref(),
+            self.max_kleene_events,
+        );
 
         // For Each mode, emit immediately with current bindings, when the
         // closure ends the pattern
-        if mode == EmissionMode::Each && state.has_epsilon_to_accept {
-            return Some(MatchResult {
-                completed_at: None,
-                captured: run.captured.clone(),
-                stack: run.stack.clone(),
-                duration: run.started_at.elapsed(),
-                kleene_truncated: run.past_the_lists(),
-                unlisted: run.past_the_lists(),
-                enumeration_truncated: false,
-            });
-        }
-        None
+        (mode == EmissionMode::Each && state.has_epsilon_to_accept).then(|| Completed::so_far(run))
     }
 
     /// Process a shared event reference (avoids redundant cloning)
     pub fn process_shared(&mut self, event: SharedEvent) -> Vec<MatchResult> {
-        self.process_shared_by(event, &StepClocks::own())
+        self.process_shared_by(event, &StepClocks::own()).collect()
     }
 
     /// [`Self::process_shared`] for a host that knows the clock of each type
     /// the pattern's runs wait for ([`Self::follow_step_clocks`]): `clocks`,
-    /// as `event` finds them.
-    pub fn process_shared_by(
-        &mut self,
-        event: SharedEvent,
-        clocks: &StepClocks<'_>,
-    ) -> Vec<MatchResult> {
+    /// as `event` finds them. The pattern has taken the event when it returns,
+    /// and the matches are made as the host goes through them.
+    pub fn process_shared_by(&mut self, event: SharedEvent, clocks: &StepClocks<'_>) -> Matches {
         self.counting(|this| this.process_shared_inner(event, clocks))
     }
 
@@ -3335,13 +3292,14 @@ impl SaseEngine {
         result
     }
 
-    fn process_shared_inner(
-        &mut self,
-        event: SharedEvent,
-        clocks: &StepClocks<'_>,
-    ) -> Vec<MatchResult> {
-        let mut completed = Vec::with_capacity(8);
+    /// Count the matches of the runs an event completed, and hand them on.
+    fn hand_on(&mut self, completed: Vec<Completed>) -> Matches {
+        let matches = Matches::from(completed);
+        self.total_runs_completed += matches.len() as u64;
+        matches
+    }
 
+    fn process_shared_inner(&mut self, event: SharedEvent, clocks: &StepClocks<'_>) -> Matches {
         // Update watermark tracking for event-time processing
         if self.time_semantics == TimeSemantics::EventTime {
             self.update_watermark(&event);
@@ -3349,7 +3307,7 @@ impl SaseEngine {
 
         // Clean up timed-out runs (uses watermark in EventTime mode). A
         // deadline can complete a negated step, so keep what it returns.
-        completed.extend(self.cleanup_before(&event, clocks));
+        let mut completed = self.cleanup_before(&event, clocks);
 
         // Check global negations - invalidate runs that match
         self.check_global_negations(&event);
@@ -3359,8 +3317,7 @@ impl SaseEngine {
             let Some(partition_key) =
                 partition_of(&event, partition_field, self.evaluator.as_deref())
             else {
-                self.total_runs_completed += completed.len() as u64;
-                return completed;
+                return self.hand_on(completed);
             };
 
             // Process partitioned runs
@@ -3382,8 +3339,7 @@ impl SaseEngine {
             self.open_runs(&event, None, offered, clocks, &mut completed, |_, _, _| {});
         }
 
-        self.total_runs_completed += completed.len() as u64;
-        completed
+        self.hand_on(completed)
     }
 
     /// Open the runs `event` starts in the partition `key` (among all runs
@@ -3413,7 +3369,7 @@ impl SaseEngine {
         key: Option<&PartitionKey>,
         offered: Offered,
         clocks: &StepClocks<'_>,
-        completed: &mut Vec<MatchResult>,
+        completed: &mut Vec<Completed>,
         mut opened: impl FnMut(&mut Self, bool, Option<ProcessWarning>),
     ) -> usize {
         let trend = self.trends.any();
@@ -3483,9 +3439,7 @@ impl SaseEngine {
         let mode = self.resolved_emission_mode();
         let mut open = |this: &mut Self, mut run: Run| {
             run.late = clocks.late();
-            if let Some(m) = this.post_start_kleene_handling(&mut run, event, mode) {
-                completed.push(m);
-            }
+            completed.extend(this.post_start_kleene_handling(&mut run, event, mode));
             let (added, warning) = this.admit_new_run(run, key, clocks, completed);
             if added {
                 this.total_runs_created += 1;
@@ -3584,7 +3538,7 @@ impl SaseEngine {
         arrived: &[u64],
         opening: Option<&Run>,
         clocks: &StepClocks<'_>,
-        completed: &mut Vec<MatchResult>,
+        completed: &mut Vec<Completed>,
     ) -> (bool, usize) {
         let ordered = self.time_semantics == TimeSemantics::EventTime && !event.time_unreadable();
         let runs: &[Run] = match key {
@@ -3666,7 +3620,6 @@ impl SaseEngine {
                 nfa: &self.nfa,
                 watermark: event.timestamp,
                 limits: self.kleene_limits(),
-                evaluator: self.evaluator.as_deref(),
                 mode,
             };
             let runs = match key {
@@ -3676,13 +3629,14 @@ impl SaseEngine {
                     .map(|partition| &mut partition.runs),
                 None => Some(&mut self.runs),
             };
-            let mut keyed = Vec::new();
+            let mut ended = Vec::new();
             for run in runs.into_iter().flatten() {
                 if expired.contains(&run.seq) {
-                    ending.end(run, &mut keyed);
+                    ending.end(run, &mut ended);
                 }
             }
-            completed.extend(in_creation_order(keyed));
+            in_creation_order(&mut ended);
+            completed.extend(ended);
             leaving.extend(&expired);
         }
         if !leaving.is_empty() {
@@ -3795,13 +3749,13 @@ impl SaseEngine {
     /// match: there is nothing left for a run to wait for.
     fn admit_new_run(
         &mut self,
-        run: Run,
+        mut run: Run,
         partition_key: Option<&PartitionKey>,
         clocks: &StepClocks<'_>,
-        completed: &mut Vec<MatchResult>,
+        completed: &mut Vec<Completed>,
     ) -> (bool, Option<ProcessWarning>) {
         if self.nfa.states[run.current_state].state_type == StateType::Accept {
-            completed.push(match_of_one_event(run));
+            completed.push(Completed::whole(&mut run));
             return (true, None);
         }
         match partition_key {
@@ -3823,7 +3777,7 @@ impl SaseEngine {
         &mut self,
         key: Option<&PartitionKey>,
         clocks: &StepClocks<'_>,
-        completed: &mut Vec<MatchResult>,
+        completed: &mut Vec<Completed>,
     ) -> bool {
         if self.leaves_the_passed(clocks).is_some() || self.behind_from.is_some() {
             self.keep_the_passed(key, Some(clocks));
@@ -3866,7 +3820,7 @@ impl SaseEngine {
     fn end_late_waits(
         &mut self,
         key: Option<&PartitionKey>,
-        completed: &mut Vec<MatchResult>,
+        completed: &mut Vec<Completed>,
     ) -> bool {
         let Some(watermark) = self.watermark.filter(|_| self.has_late_waits()) else {
             return false;
@@ -3875,7 +3829,6 @@ impl SaseEngine {
             nfa: &self.nfa,
             watermark,
             limits: self.kleene_limits(),
-            evaluator: self.evaluator.as_deref(),
             mode: self.resolved_emission_mode(),
         };
         let runs = match key {
@@ -3899,16 +3852,16 @@ impl SaseEngine {
         for &at in &leave {
             leaving.end(at);
         }
-        let mut keyed = Vec::new();
+        let mut given = Vec::new();
         leaving.take_out(runs, None, |mut run| {
             match key {
                 Some(key) => self.partition_deadlines.release(&run, key),
                 None => self.listed_deadlines.release(&run),
             }
-            ending.end(&mut run, &mut keyed);
+            ending.end(&mut run, &mut given);
         });
-        let mut given = in_creation_order(keyed);
-        given.sort_by_key(|given| given.completed_at);
+        in_creation_order(&mut given);
+        given.sort_by_key(Completed::completed_at);
         completed.extend(given);
         !leave.is_empty()
     }
@@ -3981,7 +3934,7 @@ impl SaseEngine {
         &mut self,
         run: Run,
         clocks: &StepClocks<'_>,
-        completed: &mut Vec<MatchResult>,
+        completed: &mut Vec<Completed>,
     ) -> (bool, Option<ProcessWarning>) {
         let held = self.runs.len() + self.listed_parked_count() + self.kept.len();
         if held < self.max_runs || self.make_room(None, clocks, completed) {
@@ -4114,7 +4067,7 @@ impl SaseEngine {
         partition_key: &PartitionKey,
         run: Run,
         clocks: &StepClocks<'_>,
-        completed: &mut Vec<MatchResult>,
+        completed: &mut Vec<Completed>,
     ) -> (bool, Option<ProcessWarning>) {
         let partition = self
             .partitioned_runs
@@ -4240,7 +4193,7 @@ impl SaseEngine {
         partition_key: &PartitionKey,
         event: SharedEvent,
         clocks: &StepClocks<'_>,
-    ) -> (Vec<MatchResult>, Offered) {
+    ) -> (Vec<Completed>, Offered) {
         let late = if self.kept.is_empty() {
             Vec::new()
         } else {
@@ -4253,9 +4206,6 @@ impl SaseEngine {
         }
         let usable = self.index_usable();
         let past = self.past_end(clocks);
-        let mut completed = Vec::with_capacity(4);
-        // The creation number of the run behind each entry of `completed`.
-        let mut completed_seq: Vec<u64> = Vec::new();
         let mut offered = Offered {
             late: clocks.late(),
             ..Offered::default()
@@ -4278,8 +4228,9 @@ impl SaseEngine {
         let ordered = !processing_time && !event.time_unreadable();
 
         let mut pass = OrPass::default();
-        // Filled only by a run at an `or`; reused across the pass.
-        let mut effects = OrEffects::default();
+        // What the runs give as they complete, in its list, and what a run at
+        // an `or` did, taken out after each.
+        let mut effects = Effects::default();
         let nfa = &self.nfa;
         let trends = &self.trends;
         let strategy = self.strategy;
@@ -4317,7 +4268,8 @@ impl SaseEngine {
                 }
             }
             let left = Left::to(&event, past, kept, steps, clocks);
-            let left = left.as_ref();
+            // As in the pass over a list of runs: the loop below has its own.
+            let before = left;
             // The parts of each condition that read the event alone, once
             // in this partition, before any run.
             if parts.waits() {
@@ -4326,7 +4278,7 @@ impl SaseEngine {
                     &partition.runs,
                     partition.index.as_deref(),
                     &late,
-                    left,
+                    before.as_ref(),
                     &event,
                     now,
                     evaluator,
@@ -4338,7 +4290,7 @@ impl SaseEngine {
             let refuses = |state| parts.waits() && refuses_after(nfa, parts, state);
             let mut woken = Vec::new();
             if let Some(index) = partition.index.as_mut() {
-                index.candidates(&event, refuses, left, &mut woken);
+                index.candidates(&event, refuses, before.as_ref(), &mut woken);
             }
             wake_late(&late, refuses, &mut woken);
             // An absence, or a closure, that ends the pattern gives its match
@@ -4346,13 +4298,11 @@ impl SaseEngine {
             // index parks no run at one).
             if processing_time {
                 for run in partition.runs.iter_mut().filter(|r| r.is_timed_out()) {
-                    let done = end_on_the_wall_clock(nfa, run, limits, evaluator, mode);
-                    completed_seq.resize(completed_seq.len() + done.len(), run.seq);
-                    completed.extend(done);
+                    end_on_the_wall_clock(nfa, run, limits, mode, &mut effects.completed);
                 }
             }
 
-            // The matches of the runs a `within` ends at this event, by run.
+            // The runs a `within` ends at this event.
             let mut ended = Vec::new();
             // Advance one run: whether it lives on, and moved. `deadlines` are
             // those it is counted in: `None` for a kept run, counted once it
@@ -4375,7 +4325,7 @@ impl SaseEngine {
                     mode,
                     &mut effects,
                 );
-                if !effects.is_empty() {
+                if effects.at_an_or() {
                     offered.consumed |= effects.took();
                     pass.take(&mut effects);
                 }
@@ -4397,8 +4347,7 @@ impl SaseEngine {
                         trends, nfa, run, was.state, &advanced, &event, evaluator, parts,
                     );
                 }
-                let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
-                completed_seq.resize(completed.len(), run.seq);
+                let keep = Self::apply_advance(advanced, &mut offered.consumed);
                 Visit::of(keep, unmoved)
             };
 
@@ -4434,7 +4383,6 @@ impl SaseEngine {
                             nfa,
                             watermark: event.timestamp,
                             limits,
-                            evaluator,
                             mode,
                         };
                         ending.end(run, &mut ended);
@@ -4547,10 +4495,7 @@ impl SaseEngine {
             if partition.runs.len() > listed {
                 back_in_creation_order(&mut partition.runs);
             }
-            for (seq, done) in ended {
-                completed_seq.push(seq);
-                completed.push(done);
-            }
+            effects.completed.extend(ended);
 
             // Runs of an `or` family stay visited (the index does not park
             // them), so ending a family's other members is a sweep of the
@@ -4567,9 +4512,7 @@ impl SaseEngine {
                     !r.invalidated
                 });
                 if !losers.is_empty() {
-                    let mut seqs = completed_seq.iter();
-                    completed.retain(|_| seqs.next().is_some_and(|s| !losers.contains(s)));
-                    completed_seq.retain(|s| !losers.contains(s));
+                    effects.completed.retain(|run| !losers.contains(&run.seq()));
                 }
                 // IDX-03: the runs that left an `or` and won are filed now,
                 // as any other run that waits on a step the index plans.
@@ -4590,16 +4533,14 @@ impl SaseEngine {
         }
         self.parts.end_pass();
         for (fork, parent) in in_parent_order(std::mem::take(&mut pass.forks)) {
-            let given = (&mut completed, &mut completed_seq);
+            let given = &mut effects.completed;
             self.admit_fork(fork, parent, Some(partition_key), clocks, given);
         }
         self.check_deadlines();
 
         // Emit in run creation order, as `process_runs_shared` does.
-        debug_assert_eq!(completed.len(), completed_seq.len(), "each has its number");
-        if !completed_seq.is_sorted() {
-            completed = in_creation_order(completed_seq.into_iter().zip(completed).collect());
-        }
+        let mut completed = effects.completed;
+        in_creation_order(&mut completed);
         if hidden {
             self.total_steps_out_of_order += 1;
         }
@@ -4622,7 +4563,7 @@ impl SaseEngine {
         parent: u64,
         partition_key: Option<&PartitionKey>,
         clocks: &StepClocks<'_>,
-        (completed, completed_seq): (&mut Vec<MatchResult>, &mut Vec<u64>),
+        completed: &mut Vec<Completed>,
     ) {
         // Cancelled as it was copied (`Run::let_pass`).
         if fork.invalidated {
@@ -4638,8 +4579,11 @@ impl SaseEngine {
             self.backpressure,
             BackpressureStrategy::EvictOldest | BackpressureStrategy::EvictLeastProgress
         );
+        let given = completed.len();
         let mut room = held < self.max_runs || self.make_room(partition_key, clocks, completed);
-        completed_seq.resize(completed.len(), fork.seq);
+        for wait in &mut completed[given..] {
+            wait.comes_with(fork.seq);
+        }
         if !room && evicting {
             let oldest = matches!(self.backpressure, BackpressureStrategy::EvictOldest);
             let evicted = match partition_key {
@@ -4702,7 +4646,7 @@ impl SaseEngine {
         &mut self,
         event: SharedEvent,
         clocks: &StepClocks<'_>,
-    ) -> (Vec<MatchResult>, Offered) {
+    ) -> (Vec<Completed>, Offered) {
         let past = self.past_end(clocks);
         self.sync_run_index();
         // IDX-02: under processing time a listed run whose deadline has
@@ -4715,9 +4659,6 @@ impl SaseEngine {
                 index.expire_processing_time(Timestamp::now(), drop);
             }
         }
-        let mut completed = Vec::with_capacity(4);
-        // The creation number of the run behind each entry of `completed`.
-        let mut completed_seq: Vec<u64> = Vec::new();
         let mut offered = Offered {
             late: clocks.late(),
             ..Offered::default()
@@ -4744,7 +4685,9 @@ impl SaseEngine {
             self.wake_kept(&event, None, clocks)
         };
         let left = Left::to(&event, past, &self.kept, self.steps.as_ref(), clocks);
-        let left = left.as_ref();
+        // What comes before the loop reads a copy: nothing points to the
+        // loop's own, which it need not load again for each run.
+        let before = left;
 
         // The parts of each condition that read the event alone, once,
         // before any run.
@@ -4754,7 +4697,7 @@ impl SaseEngine {
                 &self.runs,
                 self.run_index.as_deref(),
                 &late,
-                left,
+                before.as_ref(),
                 &event,
                 now,
                 self.evaluator.as_deref(),
@@ -4766,12 +4709,13 @@ impl SaseEngine {
         let refuses = |state| parts.waits() && refuses_after(nfa, parts, state);
         let mut woken = Vec::new();
         if let Some(index) = self.run_index.as_mut() {
-            index.candidates(&event, refuses, left, &mut woken);
+            index.candidates(&event, refuses, before.as_ref(), &mut woken);
         }
         wake_late(&late, refuses, &mut woken);
         let mut pass = OrPass::default();
-        // Filled only by a run at an `or`; reused across the pass.
-        let mut effects = OrEffects::default();
+        // What the runs give as they complete, in its list, and what a run at
+        // an `or` did, taken out after each.
+        let mut effects = Effects::default();
 
         // The listed runs first, then the woken runs, each in the order they
         // were created (`seq`): the list is kept in that order, and a run that
@@ -4792,15 +4736,8 @@ impl SaseEngine {
                 // An absence, or a closure, that ends the pattern gives its
                 // match as its `within` ends it (the index parks no run at one).
                 if run.is_timed_out() {
-                    let done = end_on_the_wall_clock(
-                        &self.nfa,
-                        run,
-                        limits,
-                        self.evaluator.as_deref(),
-                        mode,
-                    );
-                    completed_seq.resize(completed_seq.len() + done.len(), run.seq);
-                    completed.extend(done);
+                    let given = &mut effects.completed;
+                    end_on_the_wall_clock(&self.nfa, run, limits, mode, given);
                 }
                 leaving.end(i);
                 continue;
@@ -4831,15 +4768,9 @@ impl SaseEngine {
                         nfa: &self.nfa,
                         watermark: event.timestamp,
                         limits,
-                        evaluator: self.evaluator.as_deref(),
                         mode,
                     };
-                    let mut keyed = Vec::new();
-                    ending.end(run, &mut keyed);
-                    for (seq, done) in keyed {
-                        completed_seq.push(seq);
-                        completed.push(done);
-                    }
+                    ending.end(run, &mut effects.completed);
                     offered.ended += 1;
                     if !run.or_families.is_empty() {
                         pass.release(&self.nfa, run);
@@ -4923,7 +4854,7 @@ impl SaseEngine {
                 mode,
                 &mut effects,
             );
-            if !effects.is_empty() {
+            if effects.at_an_or() {
                 offered.consumed |= effects.took();
                 pass.take(&mut effects);
             }
@@ -4951,8 +4882,7 @@ impl SaseEngine {
             if !matches!(advanced, RunAdvanceResult::NoMatch) {
                 self.listed_deadlines.moved(was, run);
             }
-            let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
-            completed_seq.resize(completed.len(), seq);
+            let keep = Self::apply_advance(advanced, &mut offered.consumed);
             if !keep {
                 leaving.end(i);
                 continue;
@@ -4983,7 +4913,7 @@ impl SaseEngine {
             index: self.run_index.as_deref_mut(),
             kept: &mut self.kept,
         };
-        for &(seq, at) in &woken {
+        for &(_, at) in &woken {
             let run = apart.run_mut(at);
             if run.is_timed_out() || run.invalidated {
                 drop(apart.remove(at));
@@ -5018,7 +4948,7 @@ impl SaseEngine {
                 mode,
                 &mut effects,
             );
-            if !effects.is_empty() {
+            if effects.at_an_or() {
                 offered.consumed |= effects.took();
                 pass.take(&mut effects);
             }
@@ -5038,8 +4968,7 @@ impl SaseEngine {
                 );
             }
             let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);
-            let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
-            completed_seq.resize(completed.len(), seq);
+            let keep = Self::apply_advance(advanced, &mut offered.consumed);
             match Visit::of(keep, unmoved) {
                 Visit::Unmoved => {}
                 Visit::Moved => moved.push(apart.remove(at)),
@@ -5065,11 +4994,7 @@ impl SaseEngine {
                     self.listed_deadlines.release(&run);
                 }
                 if !losers.is_empty() {
-                    let keep: Vec<bool> =
-                        completed_seq.iter().map(|s| !losers.contains(s)).collect();
-                    let mut keep_iter = keep.iter();
-                    completed.retain(|_| *keep_iter.next().unwrap_or(&true));
-                    completed_seq.retain(|s| !losers.contains(s));
+                    effects.completed.retain(|run| !losers.contains(&run.seq()));
                 }
                 // IDX-02: the runs that left an `or` and won are filed now,
                 // as any other run that waits on a step the index plans.
@@ -5079,7 +5004,7 @@ impl SaseEngine {
                 }
             }
             for (fork, parent) in in_parent_order(std::mem::take(&mut pass.forks)) {
-                let given = (&mut completed, &mut completed_seq);
+                let given = &mut effects.completed;
                 self.admit_fork(fork, parent, None, clocks, given);
             }
         }
@@ -5090,10 +5015,8 @@ impl SaseEngine {
         // each visited in that order, one after the other; the copies an
         // `or` forks are numbered by parent (`in_parent_order`). A run's own
         // matches keep their order (stable sort).
-        debug_assert_eq!(completed.len(), completed_seq.len(), "each has its number");
-        if !completed_seq.is_sorted() {
-            completed = in_creation_order(completed_seq.into_iter().zip(completed).collect());
-        }
+        let mut completed = effects.completed;
+        in_creation_order(&mut completed);
         if hidden {
             self.total_steps_out_of_order += 1;
         }
@@ -5101,44 +5024,22 @@ impl SaseEngine {
         (completed, offered)
     }
 
-    /// Record what advancing a run produced; `true` if the run lives on.
-    fn apply_advance(
-        result: RunAdvanceResult,
-        completed: &mut Vec<MatchResult>,
-        consumed: &mut bool,
-    ) -> bool {
-        match result {
-            RunAdvanceResult::Continue => {
+    /// Whether a run that `advanced` lives on; `consumed` when it took the
+    /// event.
+    const fn apply_advance(advanced: RunAdvanceResult, consumed: &mut bool) -> bool {
+        match advanced {
+            // `.each()` gives a match of a run that goes on.
+            RunAdvanceResult::Continue | RunAdvanceResult::CompleteAndContinue => {
                 *consumed = true;
                 true
             }
-            RunAdvanceResult::Complete(result) => {
+            // `.each()` gave the matches of a run that is drained as it grew.
+            RunAdvanceResult::Complete | RunAdvanceResult::Drained => {
                 *consumed = true;
-                completed.push(result);
-                false
-            }
-            RunAdvanceResult::CompleteAndContinue(result) => {
-                *consumed = true;
-                // Each mode: emit result but keep run active
-                completed.push(result);
-                true
-            }
-            RunAdvanceResult::CompleteMulti(results) => {
-                *consumed = true;
-                completed.extend(results);
-                false
-            }
-            RunAdvanceResult::Drained => {
-                *consumed = true;
-                // Each mode: matches were already emitted; drop the run silently
                 false
             }
             // The event that ends the closure is not in the run.
-            RunAdvanceResult::Broken(results) => {
-                completed.extend(results);
-                false
-            }
-            RunAdvanceResult::Invalidate => false,
+            RunAdvanceResult::Broken | RunAdvanceResult::Invalidate => false,
             // An event that waits in an `and` is not taken.
             RunAdvanceResult::Held | RunAdvanceResult::NoMatch => true,
         }
@@ -5377,7 +5278,7 @@ impl SaseEngine {
 
     /// Drop runs whose deadline has passed, and return the matches that
     /// deadline *completed* — a negated step whose forbidden event never came.
-    fn cleanup_timeouts(&mut self, clocks: &StepClocks<'_>) -> Vec<MatchResult> {
+    fn cleanup_timeouts(&mut self, clocks: &StepClocks<'_>) -> Vec<Completed> {
         // PERF(Opt5): For ProcessingTime, skip cleanup if we ran recently — the per-run
         // is_timed_out() checks in process_partition_shared/process_runs_shared still
         // catch expired runs. For EventTime, always run since watermark can jump
@@ -5419,28 +5320,27 @@ impl SaseEngine {
 
     /// NEG-01: Confirm negations based on processing time (deadline passed),
     /// and complete the closures that end the pattern whose `within` passed.
-    fn confirm_negations_processing_time(&mut self) -> Vec<MatchResult> {
+    fn confirm_negations_processing_time(&mut self) -> Vec<Completed> {
         let (limits, mode) = (self.kleene_limits(), self.resolved_emission_mode());
         let nfa = &self.nfa;
-        let evaluator = self.evaluator.as_deref();
-        let end = |run: &mut Run, keyed: &mut Vec<(u64, MatchResult)>| {
-            let done = end_on_the_wall_clock(nfa, run, limits, evaluator, mode);
-            keyed.extend(done.into_iter().map(|m| (run.seq, m)));
+        let end = |run: &mut Run, completed: &mut Vec<Completed>| {
+            end_on_the_wall_clock(nfa, run, limits, mode, completed);
         };
-        let mut keyed = Vec::new();
+        let mut out = Vec::new();
         for run in &mut self.runs {
-            end(run, &mut keyed);
+            end(run, &mut out);
         }
-        let mut out = in_creation_order(keyed);
+        in_creation_order(&mut out);
         // Each partition's in creation order too.
         let mut by_key = Vec::new();
         for (key, partition) in &mut self.partitioned_runs {
-            let mut keyed = Vec::new();
+            let mut completed = Vec::new();
             for run in &mut partition.runs {
-                end(run, &mut keyed);
+                end(run, &mut completed);
             }
-            if !keyed.is_empty() {
-                by_key.push((key.clone(), in_creation_order(keyed)));
+            if !completed.is_empty() {
+                in_creation_order(&mut completed);
+                by_key.push((key.clone(), completed));
             }
         }
         out.extend(in_key_order(by_key));
@@ -5448,7 +5348,7 @@ impl SaseEngine {
     }
 
     /// Cleanup runs based on watermark (for event-time processing)
-    fn cleanup_by_watermark(&mut self, clocks: Option<&StepClocks<'_>>) -> Vec<MatchResult> {
+    fn cleanup_by_watermark(&mut self, clocks: Option<&StepClocks<'_>>) -> Vec<Completed> {
         let Some(watermark) = self.watermark else {
             return Vec::new();
         };
@@ -5472,7 +5372,7 @@ impl SaseEngine {
         &mut self,
         watermark: DateTime<Utc>,
         clocks: Option<&StepClocks<'_>>,
-    ) -> Vec<MatchResult> {
+    ) -> Vec<Completed> {
         self.plan_kept();
         let steps = self.steps.as_ref();
         let stays = |run: &Run| {
@@ -5493,16 +5393,15 @@ impl SaseEngine {
             nfa: &self.nfa,
             watermark,
             limits: self.kleene_limits(),
-            evaluator: self.evaluator.as_deref(),
             mode: self.resolved_emission_mode(),
         };
         // The `or` families a run completed here has left: no other member
         // of them gives a match.
         let mut settled: Vec<OrLeft> = Vec::new();
-        let mut end = |mut run: Run, keyed: &mut Vec<(u64, MatchResult)>| {
-            let given = keyed.len();
-            ending.end(&mut run, keyed);
-            if keyed.len() > given {
+        let mut end = |mut run: Run, completed: &mut Vec<Completed>| {
+            let given = completed.len();
+            ending.end(&mut run, completed);
+            if completed.len() > given {
                 settled.extend(run.or_families.iter().map(|m| m.left_by(run.seq)));
             }
         };
@@ -5520,7 +5419,7 @@ impl SaseEngine {
             );
             ends
         };
-        let mut keyed = Vec::new();
+        let mut completed = Vec::new();
         // As a rule the watermark has passed no listed run, and none is read:
         // the list is read as far as the last of those it has passed.
         let passed = self.listed_deadlines.take_passed(watermark);
@@ -5529,11 +5428,11 @@ impl SaseEngine {
                 if stays(&run) {
                     self.kept.insert(run, None);
                 } else {
-                    end(run, &mut keyed);
+                    end(run, &mut completed);
                 }
             }
         }
-        let mut completed = in_creation_order(keyed);
+        in_creation_order(&mut completed);
         // IDX-02: parked runs have no pending negation to confirm; expiring
         // them is all the watermark does, in deadline order.
         if let Some(index) = self.run_index.as_mut() {
@@ -5568,14 +5467,14 @@ impl SaseEngine {
                     deadlines.release(run, &key);
                 }
             };
-            let mut keyed = Vec::new();
+            let mut of_key = Vec::new();
             if let Some(partition) = self.partitioned_runs.get_mut(&key) {
                 for run in partition.runs.extract_if(.., |run| ends(run)) {
                     release(deadlines, &run);
                     if stays(&run) {
                         self.kept.insert(run, Some(key.clone()));
                     } else {
-                        end(run, &mut keyed);
+                        end(run, &mut of_key);
                     }
                 }
                 // IDX-03: as for the non-partitioned index, expiring is all
@@ -5593,8 +5492,9 @@ impl SaseEngine {
                 }
             }
             debug_assert_eq!(ended, held, "the runs that held the pair swept");
-            if !keyed.is_empty() {
-                by_key.push((key, in_creation_order(keyed)));
+            if !of_key.is_empty() {
+                in_creation_order(&mut of_key);
+                by_key.push((key, of_key));
             }
         }
         if !settled.is_empty() {
@@ -5604,7 +5504,7 @@ impl SaseEngine {
             self.check_deadlines();
         }
         completed.extend(in_key_order(by_key));
-        completed.sort_by_key(|completed| completed.completed_at);
+        completed.sort_by_key(Completed::completed_at);
         completed
     }
 

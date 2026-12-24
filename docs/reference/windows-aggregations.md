@@ -665,12 +665,9 @@ pattern's `partition by` included.
 `.partition_by(timestamp)` puts together the events of one millisecond.
 
 Two events share a partition, of a pattern or of a window, when their keys
-are equal as `==` compares them: `7` and `"7"` are two keys, as are `true` and
-`"true"`, and `7` and `7.0` are one, as are all the NaNs. An array or a map
-compares element by element, without widening: `[7]` and `[7.0]` are two
-keys. One limit, past 2^53: `==` rounds an int to the nearest float before it
-compares the two, and a key does not, so an int key and a float key there are
-one key only when they are the same number.
+are equal as [`==` compares them](../language/operators.md#what-is-equal-is-one-value):
+`7` and `"7"` are two keys, as are `true` and `"true"`, and `7` and `7.0` are
+one, as are `[7]` and `[7.0]`, and all the NaNs.
 
 An event that does not carry the key joins no partition, and counts in
 `filters_without_value`, as a condition on a field the event does not carry
@@ -707,6 +704,10 @@ window and an unpartitioned pattern engine. Derive the value into a field with
 - A key whose windows hold nothing is dropped once the clock has gone a
   window's length past the last one it gave, so memory scales with the
   keys of the open windows
+- A count window holds a key while it holds an event of it. That of
+  `.window(3)` is dropped with the third event, and starts again with the next
+  one; that of `.window(3, sliding: 1)` always holds its last three. The clock
+  closes none, so a key that comes once keeps its one event
 
 **Example:**
 ```vpl
@@ -818,9 +819,9 @@ counted in `values_left_out`; one where its evaluation is cut (a call nested
 too deep, its [budget](../language/syntax.md#what-an-evaluation-may-spend)
 spent) is skipped and counted in `calls_cut`. Once what the closing of the
 window may spend in all is spent, 128 000 000 steps by default and 5 000 for
-each of its events, no further event is read: a field of the aggregate that
-would miss one has no value, and is left out of the result and counted in
-`values_left_out`.
+each of its events (but for those of the event that fills it), no further event
+is read: a field of the aggregate that would miss one has no value, and is left
+out of the result and counted in `values_left_out`.
 
 Aggregates combine with `+`, `-`, `*` and `/` and with numbers, as in
 `(max(x) - min(x)) * 8` or `count() / count_distinct(k)`, computed as
@@ -998,7 +999,10 @@ Return the last value in the window (by event order).
 
 ### `distinct(field)` / `count_distinct(field)`
 
-Count unique values of a field.
+Count unique values of a field: one for all those that
+[`==` holds equal](../language/operators.md#what-is-equal-is-one-value), `7` and
+`7.0` or `[7]` and `[7.0]`. An event without the field, or with it null, counts
+for none, and a window with no value counts 0.
 
 **Signature:** `count(distinct(field: string)) -> int`
 

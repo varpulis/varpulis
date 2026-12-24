@@ -321,9 +321,10 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
         .collect();
 
     // What its closures took: how many past those they list, and the events
-    // of a closure whose stack names none. Those of the others are on the
-    // stack, where `SaseEngine::resume_after_restore` finds them: read here
-    // too, each would be built twice.
+    // of a closure whose stack has others under its alias, those of a step
+    // beside it, or none. Those of the others are on the stack, where
+    // `SaseEngine::resume_after_restore` finds them: read here too, each would
+    // be built twice.
     let kleene_capture = rc.kleene_events.as_ref().map(|events| {
         let mut taken = KleeneCapture::new();
         let mut events = events.as_slice();
@@ -331,8 +332,9 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
             let (listed, rest) = events.split_at(closure.listed.min(events.len()));
             events = rest;
             let alias = closure.alias.as_deref();
-            let on_the_stack = stack.iter().any(|entry| entry.alias.as_deref() == alias);
-            let listed = if on_the_stack { &[] } else { listed };
+            let named = stack.iter().filter(|entry| entry.alias.as_deref() == alias);
+            let alone = named.count() == listed.len();
+            let listed = if alone { &[] } else { listed };
             let listed = listed.iter();
             let listed = listed.map(|se| Arc::new(restored_event(se, placement)));
             taken.put_back(alias, listed, closure.truncated);
@@ -569,10 +571,13 @@ pub(crate) fn restore_placing(
     // the key the partition "": the first two part, and a run an event
     // without the key opened is in no partition now, so it is dropped.
     let field = engine.partition_by().map(str::to_string);
-    let mut partitions: rustc_hash::FxHashMap<PartitionKey, Vec<Run>> =
+    let mut texts: Vec<_> = cp.partitioned_runs.iter().collect();
+    texts.sort_unstable_by_key(|(text, _)| *text);
+    // The runs of each key, with a text it was under, and whether of another too.
+    let mut partitions: rustc_hash::FxHashMap<PartitionKey, (&str, bool, Vec<Run>)> =
         rustc_hash::FxHashMap::default();
     let mut dropped: u64 = 0;
-    for (k, runs) in &cp.partitioned_runs {
+    for (text, runs) in texts {
         let runs = runs.iter().filter(goes_on);
         for run in runs.map(|rc| restored_run(rc, placement)) {
             let opened_by = run.stack.first().map(|entry| Arc::clone(&entry.event));
@@ -586,7 +591,7 @@ pub(crate) fn restore_placing(
                         continue;
                     }
                 },
-                _ => match persistence::partition_key_from_text(k) {
+                _ => match persistence::partition_key_from_text(text) {
                     Ok(key) => key,
                     Err(_) => {
                         dropped += 1;
@@ -594,16 +599,26 @@ pub(crate) fn restore_placing(
                     }
                 },
             };
-            partitions.entry(key).or_default().push(run);
+            let of_the_key = partitions.entry(key);
+            let (one, two_texts, runs) = of_the_key.or_insert((text, false, Vec::new()));
+            *two_texts |= *one != text;
+            runs.push(run);
         }
     }
-    engine.partitioned_runs = partitions
+    let partitions = partitions
         .into_iter()
-        .map(|(k, mut runs)| {
-            runs.sort_by_key(|r| r.seq);
-            (k, runs.into())
-        })
-        .collect();
+        .map(|(key, (_, two_texts, mut runs))| {
+            // `[7]` and `[7.0]`, of one key, were two: its runs go on in the order
+            // that they began in, and those that began together in that of the texts.
+            if two_texts {
+                runs.sort_by_key(|run| run.event_time_started_at);
+                for run in &mut runs {
+                    run.seq = Run::next_seq();
+                }
+            }
+            (key, runs.into())
+        });
+    engine.partitioned_runs = partitions.collect();
 
     engine.watermark = cp
         .watermark_ns
@@ -624,13 +639,13 @@ pub(crate) fn restore_placing(
     // Not in the checkpoint: rebuilt from the runs.
     engine.resume_after_restore();
     // Each index on or off as it was, whatever the number of runs now.
-    let indexed: Option<rustc_hash::FxHashSet<&str>> = cp
-        .indexed_partitions
-        .as_ref()
-        .map(|texts| texts.iter().map(String::as_str).collect());
+    let indexed: Option<rustc_hash::FxHashSet<_>> = cp.indexed_partitions.as_ref().map(|texts| {
+        let keys = texts
+            .iter()
+            .map(|text| persistence::partition_key_from_text(text));
+        keys.filter_map(Result::ok).collect()
+    });
     engine.restore_predicate_indexes(cp.run_index_on, |key| {
-        indexed
-            .as_ref()
-            .map(|texts| texts.contains(key.snapshot_text().as_str()))
+        indexed.as_ref().map(|keys| keys.contains(key))
     });
 }

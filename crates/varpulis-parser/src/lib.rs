@@ -76,7 +76,7 @@
 //! - [`varpulis_runtime`](../varpulis_runtime): Executing parsed programs
 
 /// Parse error types with source location information.
-/// Top-level constants substituted into the expressions streams evaluate.
+/// Top-level constants, put where the program names them.
 mod constants;
 /// Lines that would continue the statement above them.
 mod continuation;

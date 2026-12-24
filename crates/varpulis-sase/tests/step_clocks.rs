@@ -88,7 +88,7 @@ impl Host {
         let holding = self.engine.holding_types();
         let clocks = holding.iter().map(|ty| self.clocks.get(&**ty).copied());
         match clocks.min().flatten() {
-            Some(slowest) => self.engine.complete_through(slowest),
+            Some(slowest) => self.engine.complete_through(slowest).collect(),
             None => Vec::new(),
         }
     }
@@ -126,7 +126,7 @@ impl Host {
     fn end(&mut self) -> Vec<MatchResult> {
         let latest = self.clocks.values().max().copied();
         match latest.filter(|_| self.engine.follows_host_clock()) {
-            Some(latest) => self.engine.complete_through(latest),
+            Some(latest) => self.engine.complete_through(latest).collect(),
             None => Vec::new(),
         }
     }

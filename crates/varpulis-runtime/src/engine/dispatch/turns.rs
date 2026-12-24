@@ -962,7 +962,7 @@ impl Turns {
     /// back.
     pub(super) fn take_inputs(&mut self, budget: EvalBudget) -> Inputs {
         let mut inputs = std::mem::take(&mut self.inputs);
-        inputs.set_budget(budget);
+        inputs.next_call(budget);
         inputs
     }
 

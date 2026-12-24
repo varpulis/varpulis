@@ -392,6 +392,38 @@ fn a_match_counts_each_of_its_events() {
     }
 }
 
+/// A step may have the name of the closure beside it. A match has the events of
+/// both under that name, and it is still one for each event, or for each subset,
+/// that the closure alone took.
+#[test]
+fn a_step_shares_the_name_of_the_closure_beside_it() {
+    let of = |steps: &str, mode: &str, types: &str| {
+        let emit = ".emit(n: a.x, m: count(a), c: collect(a.x))";
+        let vpl = format!("stream S = {steps}\n    .within(1h){mode}\n    {emit}\n");
+        let line = |(i, ty)| format!("@{0}s {ty} {{ x: {0} }}\n", i + 1);
+        let lines: String = types.chars().enumerate().map(line).collect();
+        given(&vpl, &lines)
+    };
+    let modes = ["", ".longest()", ".subsets()"];
+    for mode in modes {
+        // The step after it: the closure took one event.
+        let after = of("A as z -> all A as a -> B as a", mode, "AAB");
+        assert_eq!(after, ["c=[2,3] m=2 n=3 @3"], "{mode}");
+        let after = of("A as z -> all A as a -> A as a", mode, "AAAA");
+        let twice = ["c=[2,3] m=2 n=3 @3", "c=[3,4] m=2 n=4 @4"];
+        assert_eq!(after, twice, "{mode}");
+    }
+    // The step before it: the first run's closure took two events, the second's
+    // one.
+    let [each, longest, subsets] =
+        modes.map(|mode| of("A as a -> all A as a -> B as b", mode, "AAAB"));
+    let whole = ["c=[1,2,3] m=3 n=3 @4", "c=[2,3] m=2 n=3 @4"];
+    assert_eq!(longest, whole);
+    assert_eq!(each, ["c=[1,2] m=2 n=2 @4", whole[0], whole[1]]);
+    let alone = "c=[1,3] m=2 n=3 @4";
+    assert_eq!(subsets, [alone, "c=[1,2] m=2 n=2 @4", whole[0], whole[1]]);
+}
+
 /// A match of `.subsets()` has a subset of each list, and counts its own
 /// events. It says how many came past the lists, as every match does.
 #[test]

@@ -169,8 +169,10 @@ stream ManyFailures = AuthEvent
 It is read by a stream, a pattern, a function, the parameters of a `connector`,
 of a `.from()` and of a `.to()` (`url: API_URL`), and the text of an
 [`.alert()`](#alert-notifications). `.select(user, LIMIT)` gives it under its
-name, unless an event of the program declares a field `LIMIT`, which it gives
-then.
+name, unless an event of the program declares a field `LIMIT`, or an `.emit()`, a
+`.select()`, an `.aggregate()` or a function gives the event one: it gives that
+field then. On the match of a `join()`, and on the event of an `.emit as T(...)`,
+that holds a field `LIMIT`, it is refused (E018).
 
 An entry of a constant is its value as well: `LIMITS.high`, `LIMITS["high"]`,
 `PORTS[0]`. One that the constant does not hold, `LIMITS.hihg`, is refused where
@@ -196,19 +198,23 @@ function (W055), which keeps nothing from a call to the next.
 
 A constant comes before a field of the same name: `.where(limit > 3)` reads
 `const limit`, whatever the event carries. A stream that reads it so on an event
-whose type declares a field of that name gives a warning (W018). What binds the
-name closer wins: a sequence alias (`as a`), a lambda parameter, a function's
-parameters and the names its body gives a value, a block's own `let`; and
-`lower(x)` stays a call to `lower` even next to a `let lower`.
+whose type declares a field of that name, on the match of a `join()` with such an
+event, or on the match of a pattern that holds the field of a step under that name
+(`t_amount`), gives a warning (W018), and so does one that reads `T` where an
+`.emit as T()` gives such an event on. What binds the name closer wins: a sequence
+alias (`as a`), a lambda parameter, a function's parameters and the names its body
+gives a value, a block's own `let`; and `lower(x)` stays a call to `lower` even
+next to a `let lower`.
 
 A name says one thing. Two `let`, `const` or `var` of one name at the top
 level are refused (E018), unless they are the same line twice, and so is a
 field that an `event` declares twice, with two types. So is the name of a
-constant, read where an `.aggregate()`, an `.emit()` or a
-`.select(total: ...)` above, or of the stream that is read, gives a result of
-that name, where the pattern or the matches that are read have a step of that
-name, and where the `emit` of a function gives a field of it, after a
-`.process()` or by the type it emits:
+constant, read where the event holds something else under that name: what an
+`.aggregate()`, an `.emit()` or a `.select()` gives, in the stream, in one that
+it reads or in a source of its `join()`; a step of the pattern or of the matches
+that are read; and a field that the `emit` of a function gives after a
+`.process()`, or that an `emit T(...)` or an `.emit as T(...)` gives and no
+`event T` declares:
 
 ```vpl
 const highest = 100
@@ -221,15 +227,25 @@ stream Sums = Sale
 ```
 
 Were the constant named `total`, the `total` of the `.where()` would say
-either of the two: rename one of them. A constant given on under its own name
-is the constant still: `limit: limit`, and in an `.aggregate()` also
-`limit: last(limit)`, or `first`, `min` or `max` of it. After a `join()`, a
-result of a source is read under the name of the source, `Sums.total`, and
-`total` alone is the constant. A key is the name of a field, and is refused
-where a constant has that name: `.partition_by(user)` next to a `const user`.
+either of the two: rename one of them. An alias says which: `s.total`, or
+`Sums.total` after a `join()`, is the result. A constant given on under its own
+name is the constant still: `limit: limit`, and in an `.aggregate()` also
+`limit: last(limit)`, or `first`, `min` or `max` of it. A key is the name of a
+field, and is refused where a constant has that name: `.partition_by(user)` next
+to a `const user`. Every event has a `timestamp` and an `event_type`, and every
+match has
+[fields of its own](builtins.md#sequence-pattern-built-in-variables-implemented),
+as `match_count`: a constant with one of these names is refused where it is
+declared, once a stream reads that name where the event, or the match, has it.
 
-The constants of a program, copied in each other, hold at most 1,000,000
-values, and a program past that is refused when it is read.
+A program holds a constant once, however many places read it or an entry of it: a
+hundred streams that look a field up in a list of 10,000 addresses share the list.
+Only a parameter that is no topic and the text of an `.alert()` have their own
+copy. What constants read of each other in an expression, `[A, B]`, and what texts
+read of them, is at most 1,000,000 values in a program: the name of a constant
+alone, `const B = A`, and the path to an entry count for none. A constant nests
+lists and maps 64 deep at most, as any value does. A program past either is
+refused when it is read.
 
 ### What is read once, at load
 
@@ -308,10 +324,14 @@ number among strings.
 A field may hold a value of any kind, and so may what a function of the
 program gives: nothing is refused for those. A name that an `.aggregate()`, a
 `.select()` or an `.emit()` gives is what its expression gives, a number for
-`n: count()`. Where a constant decides a test, as `LIMIT == "none"` does in
-`LIMIT == "none" or n * 2 > LIMIT`, the rest of the stream, or of the function,
-may be written for another value of the constant: only the conditions of its
-`.where()`, `.having()` and `where` are judged, each as a whole.
+`n: count()`. Where constants alone decide a condition, as `LIMIT == "none"`,
+what it leaves out may be written for another value of them, and is not judged:
+the other side of its `and` or its `or`, as in
+`LIMIT == "none" or n * 2 > LIMIT`, the branch of an `if` that it does not take,
+the body of a `while` that it never enters (`while DEBUG:`), what follows an `if`
+that always returns, and a stream whose `.where()` it makes false. The rest is
+judged as anywhere, and an operation on constants that has no value, as `100 / N`
+for an `N` of 0, is refused wherever it stands.
 
 `varpulis check` warns about a field alone as a condition, `.where(active)`,
 unless its event declares it `bool` (W061), and about `not` of a number or a
@@ -328,8 +348,10 @@ value, nor has the condition that reads it, and the event is treated as not
 matching. `errors * 100 / total > 5` has none for a `total` of 0. `null` is
 a value, tested with `is null`, which holds for a null and for a field the
 event does not carry; `==` and `!=` with `null` are refused (E064).
-Otherwise `==` and `!=` have a value for any two values (see
-[Comparison operators](operators.md#comparison-operators)). `and` and `or`
+Otherwise `==` and `!=` have a value for any two values, two lists or two maps
+among them (see [Comparison operators](operators.md#comparison-operators)):
+[what `==` holds equal](operators.md#what-is-equal-is-one-value) is one value for
+`in`, one key and one element of a distinct count. `and` and `or`
 read an operand without a value as false, and stop at the operand that
 decides. `not` of a condition without a value holds, so `selection and not
 filter` keeps the events that lack the filter's field; `not` of a value that
@@ -1616,14 +1638,33 @@ even if a later operator drops it; the events of an evaluation that is cut
 are not emitted and do not count. An input event is an event given to the
 engine, a window or a session that time closes, or the matches a pattern's
 absences complete at one deadline: 128 000 000 steps and 256 MiB by default.
+
+The matches that an event completes are made one at a time: each goes through
+the operators after its pattern before the next one is made. A match, or the
+result of a join, takes a step for each of its fields and for each event that it
+is made of. It takes its bytes, as the result of an `.aggregate()` does, for as
+long as something holds it: they come back once a `.where()` has dropped it,
+once an `.emit()` has made its event, or once the streams that read it have done
+so. A name that the matches of the event give to a field, `a_x`, is paid for
+once, by the first that has it, and does not come back. Where a match stays past
+the event, in the pattern, the join or the window of a stream below, it takes
+the size of all its names and its values too, written out in full, and where it
+goes out as it is, by a `.to()`, it takes all of that until the input event is
+done. A match that finds too few bytes left is not given, and counts in
+`calls_cut`; the one after it may fit. Once the event has no steps left, so does
+each match that it still completes. The pattern itself goes on as after any
+other match: what it gives of the next events does not change.
+
 When a window or a session gives its events, the input event has 5 000 steps
 more for each of them, for whatever reads them next: the operators up to the
-aggregate, the arguments of the aggregate, a `.pattern()`, a stream below. The
-matcher of that `.pattern()` is one evaluation that reads them all, and has as
-many more of its own. An evaluation starts with the lesser of its own budget
-and what its input event has left. An event that waits until the results due
-before it have come is read under what its input event has left, in whichever
-call that is.
+aggregate, the arguments of the aggregate, a `.pattern()`, a stream below. It
+has 2 KiB more for each too, for the results: `.window(1h)` then
+`.partition_by(ip)` gives one for each address. Those that it put in the window
+itself, as the matches that it completes, bring neither. The matcher of that
+`.pattern()` is one evaluation that reads them all, and has as many steps more
+of its own. An evaluation starts with the lesser of its own budget and what its
+input event has left. An event that waits until the results due before it have
+come is read under what its input event has left, in whichever call that is.
 
 The engine compares and hashes values outside an expression too: two fields
 that a sequence's step compares, the key of a `.partition_by()` and of a join's
@@ -1641,8 +1682,8 @@ drop their event, the `.emit()` emits nothing, a `.to()` gives the host
 nothing for that event, an alert's message is not
 logged, a text `.log()` writes is written as `null`, as are the value a
 `.print()` was writing and each after it in its line, and it counts in
-`calls_cut`. A copy past the bytes its input event has left is not made:
-the event goes no further, and it counts in `calls_cut` too. The engine
+`calls_cut`. A match or a copy past the bytes its input event has left is not
+made: it goes no further, and it counts in `calls_cut` too. The engine
 logs why, at most every ten seconds per thread. A top-level variable whose
 initial value is cut refuses the program at load. An embedding host sets both budgets per
 program (`CompileOptions::eval_budget`, `CompileOptions::event_budget`,
@@ -1748,6 +1789,10 @@ engine receives them through `tracing`, under the target
 Both write an event on one line, whatever text it holds: a line break or
 another control character is written as its escape, `\n` or `\u{1b}`. So
 does the message of an `.alert()`.
+
+When one event completes several matches of a pattern, they go down the stream
+one at a time: a `.print()` and the `.log()` after it write their two lines for
+the first match, then for the second.
 
 ---
 

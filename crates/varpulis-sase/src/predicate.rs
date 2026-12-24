@@ -256,7 +256,7 @@ fn truth<H: Held>(
             Truth::NotBool => Truth::Missing,
             Truth::Cut => Truth::Cut,
         },
-        Predicate::Expr(expr) => match (expr.as_ref(), evaluator) {
+        Predicate::Expr(expr) => match (expr.literal(), evaluator) {
             // A literal needs no evaluator.
             (varpulis_core::ast::Expr::Bool(b), _) => Truth::of(*b),
             (_, Some(eval)) => Truth::of_value(eval.eval(expr, event, captured.all()), eval),
@@ -298,7 +298,7 @@ pub(crate) fn predicate_verdict<H: Held>(
             let (r, r_without_value) = predicate_verdict(right, event, captured, evaluator);
             (r, !r && (l_without_value || r_without_value))
         }
-        Predicate::Expr(expr) => match (expr.as_ref(), evaluator) {
+        Predicate::Expr(expr) => match (expr.literal(), evaluator) {
             (varpulis_core::ast::Expr::Bool(b), _) => (*b, false),
             (_, Some(eval)) => eval.verdict(expr, event, captured.all()),
             (_, None) => (false, true),
@@ -344,8 +344,8 @@ pub(crate) fn predicate_value(
 pub(crate) struct WasCut;
 
 /// A comparison as the evaluator makes it: `==` and `!=` always have a
-/// value (`Value::vpl_eq`), an ordering only between values that compare;
-/// a NaN is a number, and compares false with every number.
+/// value (`Value::vpl_eq`), an ordering only between values that compare
+/// (`Value::vpl_ordered`).
 ///
 /// One that walks through two lists, two maps or two long texts is made by
 /// the evaluator ([`ExprEvaluator::compare`]): any other takes nothing.
@@ -356,7 +356,6 @@ fn compare(
     op: CompareOp,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> Truth {
-    let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
     let walk = || walked(left, right, op, evaluator).map_or(Truth::Cut, Truth::of);
     match op {
         CompareOp::Eq | CompareOp::NotEq => match left.vpl_eq_at_once(right) {
@@ -366,11 +365,9 @@ fn compare(
         // Two texts are read up to the end of the shorter.
         _ => match (left, right) {
             (Value::Str(a), Value::Str(b)) if a.len().min(b.len()) > LONG_TEXT => walk(),
-            _ => match values_compare(left, right) {
-                Some(order) => Truth::of(orders(order, op)),
-                None if number(left) && number(right) => Truth::False,
-                None => Truth::Missing,
-            },
+            _ => left
+                .vpl_ordered(right, |order| orders(order, op))
+                .map_or(Truth::Missing, Truth::of),
         },
     }
 }
@@ -409,9 +406,9 @@ pub(crate) fn are_equal(
 
 pub(crate) fn compare_values(left: &Value, right: &Value, op: CompareOp) -> bool {
     match op {
-        CompareOp::Eq => values_equal(left, right),
-        CompareOp::NotEq => !values_equal(left, right),
-        _ => values_compare(left, right).is_some_and(|order| orders(order, op)),
+        CompareOp::Eq => left.vpl_eq(right),
+        CompareOp::NotEq => !left.vpl_eq(right),
+        _ => left.vpl_ordered(right, |order| orders(order, op)) == Some(true),
     }
 }
 
@@ -427,51 +424,22 @@ const fn orders(order: Ordering, op: CompareOp) -> bool {
     }
 }
 
-/// Equality for SASE+ predicates.
-///
-/// Delegates to [`Value::vpl_eq`] so a `->` sequence step and a `.where()`
-/// clause cannot disagree about the same predicate. This used to be a private
-/// re-implementation that coerced int/float (where the expression evaluator did
-/// not) and returned `false` for every non-scalar type (where the expression
-/// evaluator compared them structurally) — two engines, two answers, for
-/// predicates that appear in shipped detections in both forms.
-fn values_equal(left: &Value, right: &Value) -> bool {
-    left.vpl_eq(right)
-}
-
-/// The order between two values, for `<`, `<=`, `>` and `>=`: numbers
-/// (integers widened to `f64` against floats), strings, timestamps and
-/// durations, as the expression evaluator orders them. `None` between
-/// values that do not compare, and for a NaN.
-fn values_compare(left: &Value, right: &Value) -> Option<Ordering> {
-    match (left, right) {
-        (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
-        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
-        (Value::Int(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
-        (Value::Float(a), Value::Int(b)) => a.partial_cmp(&(*b as f64)),
-        (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
-        (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(b)),
-        (Value::Duration(a), Value::Duration(b)) => Some(a.cmp(b)),
-        _ => None,
-    }
-}
-
 // ============================================================================
-// SIGMOD 2014: DEFERRED PREDICATE CLASSIFICATION
+// PREDICATES OF A CLOSURE
 // ============================================================================
 
 /// Classification of a predicate relative to a Kleene closure variable.
 ///
-/// - **Consistent**: The predicate references only the current event or constants
-///   (can be evaluated eagerly during NFA traversal).
-/// - **Inconsistent**: The predicate cross-references a *different* alias (e.g.,
-///   `a[i].price > a[i-1].price`), which cannot be evaluated until all Kleene
-///   events are known.  Must be postponed to the enumeration phase.
+/// - **Consistent**: it reads the event at hand, constants and other aliases:
+///   its answer does not depend on what the closure has taken.
+/// - **Inconsistent**: it reads the closure's own alias (`a[i].price >
+///   a[i-1].price`): it compares an event with the one the closure took before
+///   it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PredicateClass {
-    /// Predicate can be evaluated eagerly during NFA traversal.
+    /// It does not depend on what the closure has taken.
     Consistent,
-    /// Predicate requires cross-event data; postponed to enumeration.
+    /// It reads the event the closure took last.
     Inconsistent,
 }
 

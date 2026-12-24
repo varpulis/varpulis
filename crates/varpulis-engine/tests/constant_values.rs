@@ -29,6 +29,9 @@ const OPERANDS: &[&str] = &[
     "3",
     "-2",
     "9223372036854775807",
+    "9007199254740993",
+    "9007199254740992.0",
+    "9223372036854775808.0",
     "2.5",
     "3.0",
     "-0.5",
@@ -218,9 +221,8 @@ fn a_constant_holds_what_its_expression_gives() {
         let two = OPERATIONS.contains(operation);
         let ys = if two { OPERANDS } else { &OPERANDS[..1] };
         // A list longer than one may be ends the evaluation of the event.
-        let too_long = |(x, y): &(&str, &str)| {
-            operation.starts_with("x..") && y.len() == i64::MAX.to_string().len() && x != y
-        };
+        let too_long =
+            |(x, y): &(&str, &str)| operation.starts_with("x..") && y.len() > 15 && x != y;
         let operands = OPERANDS
             .iter()
             .flat_map(|x| ys.iter().map(move |y| (*x, *y)));
@@ -381,18 +383,28 @@ fn a_constant_reads_another_wherever_it_is_declared() {
     );
 }
 
-/// A chain of constants, each reading the next one, is gone through once.
+/// A chain of constants, each reading the next one, or an entry of it, is gone
+/// through once.
 #[test]
 fn a_long_chain_of_constants_ends() {
-    let mut program = String::from("stream S = A\n    .emit(x: c0)\n");
-    for i in 0..5_000 {
-        program.push_str(&format!("const c{i} = c{} + 1\n", i + 1));
+    for (next, last, read, gives) in [
+        ("@ + 1", "0", "c0", json!(5_000)),
+        ("[@[0]]", "[7]", "c0[0]", json!(7)),
+        ("[[@[0][0], 1]]", "[[7]]", "c0[0][0]", json!(7)),
+        ("{a: @.a, b: 1}", "{a: [7]}", "c0.a[0]", json!(7)),
+        ("{a: [@?.a[-1]]}", "{a: [7]}", "c0[\"a\"][0]", json!(7)),
+    ] {
+        let mut program = format!("stream S = A\n    .emit(x: {read})\n");
+        for i in 0..5_000 {
+            let next = next.replace('@', &format!("c{}", i + 1));
+            program.push_str(&format!("const c{i} = {next}\n"));
+        }
+        check_gives(&format!("{program}const c5000 = {last}\n"), &gives);
+        // The last one reads the first.
+        let error = refused(&format!("{program}const c5000 = c0\n"));
+        assert_eq!(error.matches("error[").count(), 1, "{error}");
+        assert!(error.contains("error[E055]"), "{error}");
     }
-    check_gives(&format!("{program}const c5000 = 0\n"), &json!(5_000));
-    // The last one reads the first.
-    let error = refused(&format!("{program}const c5000 = c0\n"));
-    assert_eq!(error.matches("error[").count(), 1, "{error}");
-    assert!(error.contains("error[E055]"), "{error}");
 }
 
 /// A constant that is computed is refused where it is declared, once, and what
@@ -570,8 +582,8 @@ fn a_let_without_a_value_is_refused_when_nothing_reads_it() {
     }
 }
 
-/// A message quotes the first 160 characters of a value: a constant may hold
-/// thousands.
+/// A message quotes the first 160 characters of a value, which may hold thousands,
+/// and a constant by its name.
 #[test]
 fn a_message_cuts_a_long_value() {
     let list = format!("[{}]", vec!["12345"; 2_000].join(", "));
@@ -579,44 +591,53 @@ fn a_message_cuts_a_long_value() {
     let window = |of: &str| {
         format!("stream S = A\n    .window({of})\n    .aggregate(x: count())\n    .emit(x: x)\n")
     };
-    let within = "stream S = A as a -> B as b\n    .within(K)\n    .emit(x: 1)\n";
+    let says = |program: &str, code: &str| {
+        let error = refused(program);
+        assert!(
+            error.contains(&format!("error[{code}]")),
+            "{code}\n{error:.2000}"
+        );
+        let quoted = error.split('`').skip(1).step_by(2);
+        let longest = quoted.map(|part| part.chars().count()).max();
+        assert!(longest <= Some(163), "{code} {longest:?}\n{error:.2000}");
+        error
+    };
+    let count = "fn count_of(xs: [int]) -> int:\n    return len(xs)\n";
     for (code, program) in [
-        ("E018", "stream S = A\n    .emit(x: v)\n".to_string()),
-        (
-            "E060",
-            "stream S = A\n    .where(K)\n    .emit(x: v)\n".to_string(),
-        ),
-        ("E061", within.to_string()),
+        ("E060", "stream S = A\n    .where(@)\n    .emit(x: v)\n"),
         (
             "E061",
-            "connector M = nats(url: \"nats://h\", topic: [K])\n".to_string(),
+            "stream S = A as a -> B as b\n    .within(@)\n    .emit(x: 1)\n",
+        ),
+        (
+            "E061",
+            "connector M = nats(url: \"nats://h\", topic: [@])\n",
         ),
         (
             "E062",
-            "stream S = A\n    .where(count_of(xs) - K > 1)\n    .emit(x: v)\n".to_string(),
+            "stream S = A\n    .where(count_of(xs) - @ > 1)\n    .emit(x: v)\n",
         ),
         (
             "E064",
-            "stream S = A\n    .where(K == null)\n    .emit(x: v)\n".to_string(),
+            "stream S = A\n    .where(@ == null)\n    .emit(x: v)\n",
         ),
-        ("E013", window("5, sliding: K")),
-        ("E080", window("5, lag: K")),
-        ("E081", window("5").replace("count()", "percentile(v, K)")),
+        ("E013", &window("5, sliding: @")),
+        ("E080", &window("5, lag: @")),
+        ("E081", &window("5").replace("count()", "percentile(v, @)")),
     ] {
         for value in [&list, &text] {
-            let ty = if code == "E018" { ": bool" } else { "" };
-            let count = "fn count_of(xs: [int]) -> int:\n    return len(xs)\n";
-            let program = format!("const K{ty} = {value}\n{count}{program}");
-            let error = refused(&program);
-            assert!(
-                error.contains(&format!("error[{code}]")),
-                "{code}\n{error:.2000}"
-            );
+            let error = says(&format!("{count}{}", program.replace('@', value)), code);
             assert!(error.contains("...`"), "{code}\n{error:.2000}");
-            let quoted = error.split('`').skip(1).step_by(2);
-            let longest = quoted.map(|part| part.chars().count()).max();
-            assert!(longest <= Some(163), "{code} {longest:?}\n{error:.2000}");
+            let named = program.replace('@', "K");
+            let error = says(&format!("const K = {value}\n{count}{named}"), code);
+            assert!(error.contains('K'), "{code}\n{error:.2000}");
+            assert!(!error.contains(&value[..12]), "{code}\n{error:.2000}");
         }
+    }
+    for value in [&list, &text] {
+        let declared = format!("const K: bool = {value}\nstream S = A\n    .emit(x: v)\n");
+        let error = says(&declared, "E018");
+        assert!(error.contains("...`"), "{error:.2000}");
     }
 }
 
@@ -880,6 +901,12 @@ const PLACES: &[(&str, &str, &str)] = &[
         "fn f() -> int:\n    var n = 0\n    for i in @:\n        n := n + i\n    return n\n\
          stream S = A\n    .emit(x: f())\n",
     ),
+    // A line that says what the function is for, and computes nothing.
+    (
+        "\"a\"",
+        "lower(\"A\")",
+        "fn f(v: float) -> float:\n    @\n    return v\nstream S = A\n    .emit(x: f(v))\n",
+    ),
     ("5", "max(1, 5)", "stream S = A\n    .alert(message: \"over {@}\")\n    .emit(x: v)\n"),
     ("5", "max(1, 5)", "let y = @ + 1\nstream S = A\n    .emit(x: y)\n"),
     (
@@ -898,6 +925,26 @@ const PLACES: &[(&str, &str, &str)] = &[
         "lower(\"T\")",
         "connector M = nats(url: \"nats://h\")\nstream S = A.from(M, topic: @)\n    .emit(x: v)\n",
     ),
+];
+
+/// The ways that a program gives a value, `@`, to a constant, and what reads it.
+const FORMS: &[(&str, &str)] = &[
+    ("const K = @\n", "K"),
+    ("let K = @\n", "K"),
+    ("const K = [null, @][1]\n", "K"),
+    ("let K = if N is null then @ else 0\nconst N = null\n", "K"),
+    ("const K = J\nconst J = @\n", "K"),
+    ("const K = {here: @, there: 0}\n", "K.here"),
+    ("const K = [{here: @}]\n", "K[-1][\"here\"]"),
+    // An entry, or an item, that is a constant itself.
+    ("const K = {here: J, there: 0}\nconst J = @\n", "K.here"),
+    ("const K = [{here: J}]\nconst J = @\n", "K[-1][\"here\"]"),
+    ("const K = {by: {here: J}}\nconst J = @\n", "K.by.here"),
+    (
+        "const K = HELD.here\nconst HELD = {here: J}\nconst J = @\n",
+        "K",
+    ),
+    ("const J = @\n", "[J][0]"),
 ];
 
 /// What `program` gives, with the topic of each result, its connectors and
@@ -936,14 +983,7 @@ fn every_place_reads_a_constant_as_its_value() {
             let meant = meant.replace('@', value).replace("{5}", "5");
             let meant = whole(&format!("{declared}{meant}"));
             let read = program.replace('@', "K");
-            for (form, name) in [
-                ("const K = @\n", "K"),
-                ("let K = @\n", "K"),
-                ("const K = [null, @][1]\n", "K"),
-                ("let K = if N is null then @ else 0\nconst N = null\n", "K"),
-                ("const K = {here: @, there: 0}\n", "K.here"),
-                ("const K = [{here: @}]\n", "K[-1][\"here\"]"),
-            ] {
+            for (form, name) in FORMS {
                 // A list of names, and a text that holds one, take no index.
                 if name.len() > 1 && program.contains(".select(v, @)")
                     || name.contains('[') && program.contains("{@}")
@@ -974,6 +1014,37 @@ fn every_place_reads_a_constant_as_its_value() {
                 check_refused(&source, &format!("{line}:1"), "E055", &[&says]);
                 assert_eq!(refused(&source).matches("error[").count(), 1, "{source}");
             }
+        }
+    }
+}
+
+/// What is refused of a value is refused of a constant that holds it, once, and
+/// the message quotes what reads the constant.
+#[test]
+fn a_constant_is_refused_where_its_value_is() {
+    for (value, code, reads) in [
+        ("\"a\"", "E060", ".where(@)"),
+        ("5", "E060", ".where(k == \"a\" or @)"),
+        ("5", "E060", ".select(v, y: if @ then 1 else 0)"),
+        ("0", "E062", ".where(1 / @ > v)"),
+        ("5s", "E062", ".where(len(k) > @)"),
+        ("[1, 2]", "E062", ".where(@ - v > 0)"),
+        ("\"5\"", "E062", ".where(len(k) == @)"),
+    ] {
+        let program = |form: &str, read: &str| {
+            let reads = reads.replace('@', read);
+            let form = form.replace('@', value);
+            format!("{form}stream S = A\n    {reads}\n    .emit(x: v)\n")
+        };
+        for (form, name) in std::iter::once(&("", value)).chain(FORMS) {
+            let source = program(form, name);
+            let error = refused(&source);
+            assert_eq!(error.matches("error[").count(), 1, "{source}\n{error}");
+            let says = format!("error[{code}]");
+            assert!(
+                error.contains(&says) && error.contains(name),
+                "{source}\n{error}"
+            );
         }
     }
 }
@@ -1106,6 +1177,12 @@ fn a_quantile_keeps_its_fraction() {
         ),
         ("", "1 - 50 / 100", "`50 / 100` is 0", "50 / 100.0"),
         ("const Q = 50 / 100\n", "Q", "`50 / 100` is 0", "50 / 100.0"),
+        (
+            "const Q: float = 50 / 100\n",
+            "Q",
+            "`50 / 100` is 0",
+            "50 / 100.0",
+        ),
         (
             "const PCT = 50\nconst Q = PCT / 100\n",
             "Q",

@@ -73,8 +73,6 @@ pub struct State {
     pub and_config: Option<AndConfig>,
     /// NEG-01: For negation states - info about what to forbid
     pub negation_info: Option<NegationInfo>,
-    /// SIGMOD 2014: Inconsistent predicate postponed to enumeration phase
-    pub postponed_predicate: Option<Predicate>,
     /// PERF: Pre-computed flag — true when an epsilon transition leads to Accept.
     /// Avoids per-event iteration over epsilon_transitions in Kleene hot paths.
     pub has_epsilon_to_accept: bool,
@@ -280,7 +278,8 @@ fn paths_through(expr: &varpulis_core::ast::Expr, alias: &str, f: &mut dyn FnMut
         | Expr::Float(_)
         | Expr::Str(_)
         | Expr::Duration(_)
-        | Expr::Timestamp(_) => {}
+        | Expr::Timestamp(_)
+        | Expr::Constant(_) => {}
         Expr::Array(items) => items.iter().for_each(each),
         Expr::Map(entries) => entries.iter().for_each(|(_, value)| each(value)),
         Expr::Binary { left, right, .. } => {
@@ -370,7 +369,6 @@ impl State {
             timeout: None,
             and_config: None,
             negation_info: None,
-            postponed_predicate: None,
             has_epsilon_to_accept: false,
             is_greedy: false,
             trend_group: None,

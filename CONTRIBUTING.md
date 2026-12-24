@@ -197,8 +197,9 @@ crates/
   varpulis-parser/     Pest PEG parser for the VPL language
   varpulis-runtime/    Execution: SASE+ pattern matching, windows, joins, Hamlet
                        trend aggregation, checkpoints
-  varpulis-sase/       SASE+ runs, Kleene closures (over varpulis-zdd)
-  varpulis-zdd/        Zero-suppressed Decision Diagrams
+  varpulis-sase/       SASE+ runs, Kleene closures
+  varpulis-zdd/        Zero-suppressed Decision Diagrams (the trends of several
+                       queries at once, in varpulis-runtime)
   varpulis-hamlet/     Multi-query trend aggregation
   varpulis-simd/       SIMD kernels
   varpulis-cli/        varpulis check / parse / simulate

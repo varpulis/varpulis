@@ -6,15 +6,86 @@
 //! `Order.timestamp`, is read from its events, which the match shares with
 //! whatever else holds them. They stay in the engine: an output has the
 //! fields alone.
+//!
+//! With them, a match has what the engine counts for it as long as something
+//! holds it ([`Held`]).
 
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use smallvec::SmallVec;
 
 use crate::event::{Event, SharedEvent};
 use crate::Value;
+
+/// What a match is made of, and what it pays for as long as it is there.
+#[derive(Debug, Default)]
+pub(crate) struct Made {
+    parts: Vec<Part>,
+    held: Option<Held>,
+}
+
+/// The bytes that a match pays as long as something holds it: they come back
+/// as the last of its holders lets go of it.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Held {
+    bytes: AtomicU64,
+    /// Whether they are those of the match written out in full.
+    whole: AtomicBool,
+    /// Whose bytes they are, for `give_back`: the number of an input event.
+    of: u64,
+    give_back: fn(of: u64, bytes: u64),
+}
+
+impl Held {
+    /// `bytes`, those of the input event `of`, which `give_back` gives back.
+    pub const fn new(bytes: u64, of: u64, give_back: fn(of: u64, bytes: u64)) -> Self {
+        Self {
+            bytes: AtomicU64::new(bytes),
+            whole: AtomicBool::new(false),
+            of,
+            give_back,
+        }
+    }
+
+    /// The bytes that come back: none once they are kept.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// It pays `bytes` more.
+    pub fn add(&self, bytes: u64) {
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Whether the match has paid for its names and its values too.
+    pub fn is_whole(&self) -> bool {
+        self.whole.load(Ordering::Relaxed)
+    }
+
+    /// It pays `bytes` more, for its names and its values.
+    pub fn make_whole(&self, bytes: u64) {
+        self.whole.store(true, Ordering::Relaxed);
+        self.add(bytes);
+    }
+
+    /// Keep them: none comes back.
+    pub fn keep(&self) {
+        self.bytes.store(0, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let bytes = *self.bytes.get_mut();
+        if bytes > 0 {
+            (self.give_back)(self.of, bytes);
+        }
+    }
+}
 
 /// A step of a sequence's match and the events it took, or a source of a
 /// join's and its event.
@@ -130,6 +201,16 @@ impl Part {
         self.held.get(..self.count()?)
     }
 
+    /// The bytes it takes beside its name and its events, which it shares.
+    pub fn size(&self) -> usize {
+        let list = if self.held.spilled() {
+            self.held.capacity()
+        } else {
+            0
+        };
+        size_of::<Self>() + list * size_of::<SharedEvent>()
+    }
+
     fn is_named(&self, name: &str) -> bool {
         *self.name == *name || self.second().is_some_and(|second| **second == *name)
     }
@@ -151,7 +232,7 @@ impl Event {
     /// sources, one without an event among them. None on any other event.
     #[doc(hidden)]
     pub fn parts(&self) -> &[Part] {
-        self.parts.as_deref().map_or(&[], Vec::as_slice)
+        self.parts.as_deref().map_or(&[], |made| &made.parts)
     }
 
     /// The step, or the source, that `name` names in the match this event
@@ -190,8 +271,35 @@ impl Event {
     /// The match whose steps, or sources, are `parts`.
     #[doc(hidden)]
     pub fn made_of(mut self, parts: Vec<Part>) -> Self {
-        self.parts = (!parts.is_empty()).then(|| Arc::new(parts));
+        self.parts = (!parts.is_empty()).then(|| Arc::new(Made { parts, held: None }));
         self
+    }
+
+    /// The match, which pays `held` as long as it is there.
+    #[doc(hidden)]
+    pub fn paying(mut self, held: Held) -> Self {
+        let made = self.parts.get_or_insert_default();
+        if let Some(made) = Arc::get_mut(made) {
+            made.held = Some(held);
+        }
+        self
+    }
+
+    /// What the match pays, when it does.
+    #[doc(hidden)]
+    pub fn held(&self) -> Option<&Held> {
+        self.parts.as_ref()?.held.as_ref()
+    }
+
+    /// A copy, which pays nothing by itself: a clone of a match that pays
+    /// holds what it pays too.
+    #[doc(hidden)]
+    pub fn copy(&self) -> Self {
+        let copy = self.clone();
+        match self.held() {
+            Some(_) => copy.made_of(self.parts().to_vec()),
+            None => copy,
+        }
     }
 
     /// The event with its fields alone, as it leaves the engine.
@@ -528,5 +636,43 @@ mod tests {
         assert_eq!(matched.member("a", "v").as_deref(), Some(&Value::Int(7)));
         assert!(Event::new("M").made_of(Vec::new()).parts.is_none());
         assert_eq!(format!("{:?}", matched.parts()), "[a: 1]");
+    }
+
+    /// What a match pays comes back once, as its last holder lets go of it, and
+    /// not when it is kept. A copy pays nothing and holds nothing of it.
+    #[test]
+    fn what_a_match_pays_comes_back_with_its_last_holder() {
+        thread_local! {
+            static BACK: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let back = || BACK.with_borrow_mut(std::mem::take);
+        let give_back = |of, bytes| BACK.with_borrow_mut(|back| back.push((of, bytes)));
+        let paid = |bytes| {
+            let parts = vec![step("a", &[event("A", 1, 7)], false)];
+            Event::new("M")
+                .made_of(parts)
+                .paying(Held::new(bytes, 3, give_back))
+        };
+        let matched = Arc::new(paid(40));
+        let (other, copy) = (Arc::clone(&matched), matched.copy());
+        assert!(copy.held().is_none());
+        assert_eq!(copy.member("a", "v").as_deref(), Some(&Value::Int(7)));
+        let held = matched.held().unwrap();
+        assert!(!held.is_whole());
+        held.make_whole(2);
+        assert!(held.is_whole());
+        assert_eq!(held.bytes(), 42);
+        drop(matched);
+        assert_eq!(back(), []);
+        drop(other);
+        assert_eq!(back(), [(3, 42)]);
+        let mut sent = paid(50);
+        sent.held().unwrap().keep();
+        sent.drop_parts();
+        drop((sent, copy));
+        assert_eq!(back(), []);
+        // One without a name for any of its steps pays too.
+        drop(Event::new("M").paying(Held::new(60, 4, give_back)));
+        assert_eq!(back(), [(4, 60)]);
     }
 }

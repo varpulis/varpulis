@@ -560,7 +560,9 @@ U@1000 n=2 region=us
 without topic: 2
 
 # the fields of each step, the last event of one that takes several, in a
-# topic at the end and in one before other operators
+# topic at the end and in one before other operators; `a` is the step there
+const a = {host: "h0"}
+
 stream S = A as a
     -> all B as b
     -> C as c
@@ -592,6 +594,22 @@ A@0 host=h1
 B@1000 host=h2 n=1
   S@1000 > Bus:from.h1 b_n=1
   S@1000 > Log:h2 b_n=1
+
+# the same names, after a constant and beside an entry of one
+const FROM = "from."
+const BETWEEN = {hosts: ".to."}
+
+stream M = A as a
+    -> B as b
+    .within(10s)
+
+stream S = M as m
+    .to(Bus, topic: FROM + m.a.host + BETWEEN.hosts + m.b.host)
+--
+shows: b_n
+A@0 host=h1
+B@1000 host=h2 n=1
+  S@1000 > Bus:from.h1.to.h2 b_n=1
 
 # the entries of a constant
 const SITES = {"eu": "par", "us": "nyc", "shard": 3}
@@ -1985,7 +2003,7 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             "connector Bus = nats(url: \"nats://h\")\nconst N = 3\n\n\
              stream S = T\n    .to(Bus, qos: 1, topic: \"shard-\" + N)\n    .emit(n: n)\n",
             "5:22",
-            "`topic: \"shard-\" + 3`: `+` joins strings, and `3` is not one",
+            "`topic: \"shard-\" + N`: `+` joins strings, and `N` is not one",
             PER_TO,
         ),
         (
@@ -2005,7 +2023,7 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             "connector Bus = nats(url: \"nats://h\")\nconst SITES = [\"eu\"] \n\
              stream S = T\n    .to(Bus, topic: \"in.\" + SITES)\n",
             "4:14",
-            "`topic: \"in.\" + [\"eu\"]`: `+` joins strings, and `[\"eu\"]` is not one",
+            "`topic: \"in.\" + SITES`: `+` joins strings, and `SITES` is not one",
             PER_TO,
         ),
         (
@@ -2019,7 +2037,7 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             "connector Bus = nats(url: \"nats://h\")\nconst P = \"in.\"\n\
              stream S = T\n    .to(Bus, topic: P + T.region + \"-\" + (n + 1))\n",
             "4:14",
-            "`topic: \"in.\" + T.region + \"-\" + (n + 1)`: `+` joins strings, and `1` is not one",
+            "`topic: P + T.region + \"-\" + (n + 1)`: `+` joins strings, and `1` is not one",
             PER_TO,
         ),
         (
@@ -2484,8 +2502,9 @@ fn what_the_tos_give_comes_off_the_input_events_bytes() {
     }
 }
 
-/// The copy of a match that a `.to()` takes is paid for the fields it holds:
-/// not for the events of the closure, which the `.emit()` after it reads.
+/// A match that goes out is paid for the fields it holds, and so is the copy
+/// that a second `.to()` takes: not for the events of the closure, which the
+/// `.emit()` after them reads.
 #[test]
 fn a_copy_is_paid_for_the_fields_it_holds() {
     let long = |ty: &str, n: i64| {
@@ -2501,9 +2520,10 @@ fn a_copy_is_paid_for_the_fields_it_holds() {
         "\n    .where(count(b) > 9)\n    .to(Log)\n    .to(Bus)\n    .emit(second: b[1].n)",
     );
     let steps = EvalBudget::EVENT_DEFAULT.steps();
-    // One copy holds three of the texts, one for each alias. With the
-    // closure's ten events it would hold twelve.
-    for (bytes, given, cut) in [(60_000, 3, 0), (20_000, 2, 1)] {
+    // The match has three of the texts, one for each alias, and its copy too.
+    // With the closure's ten events it would have twelve. Where the bytes hold
+    // neither, each `.to()` gives nothing.
+    for (bytes, given, cut) in [(80_000, 3, 0), (60_000, 2, 1), (20_000, 1, 2)] {
         let options = CompileOptions::new().event_budget(EvalBudget::new(steps, bytes));
         let mut program = Program::compile_with(&vpl, &options).unwrap();
         let mut all = Vec::new();
