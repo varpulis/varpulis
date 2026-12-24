@@ -1131,6 +1131,7 @@ impl Engine {
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;
                 c.runs_evicted += sase.total_runs_evicted;
+                c.and_events_evicted += sase.total_and_events_evicted;
                 c.filters_without_value += sase.total_events_without_value;
                 c.sequence_steps_out_of_order += sase.total_steps_out_of_order;
             }
@@ -1485,13 +1486,15 @@ impl Engine {
         let waiting = self.turns.as_ref();
         let waiting = waiting.and_then(|turns| turns.checkpoint(&self.streams, &self.through));
 
-        let mut joins = join_states.values();
-        let owes = waiting.is_some() || joins.any(|join| !join.unmatched.is_empty());
+        // An engine that has no place for what waits, for what a run holds or
+        // for what an outer join has still to give alone refuses to go on
+        // without it, and reads the rest.
+        let of_version_3 = waiting.is_some()
+            || sase_states.values().any(|sase| sase.is_of_version_3())
+            || join_states.values().any(|join| !join.unmatched.is_empty());
 
         EngineCheckpoint {
-            // An engine that knows nothing of what waits refuses to go on
-            // without it, and reads the rest.
-            version: if owes {
+            version: if of_version_3 {
                 crate::persistence::CHECKPOINT_VERSION
             } else {
                 2

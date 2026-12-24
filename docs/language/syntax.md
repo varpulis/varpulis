@@ -438,6 +438,12 @@ it, each event it lets go of while a match could still take it counts in
 the source, or is not found. See
 [Events Out of Order](../reference/joins.md#events-out-of-order).
 
+An event of an `and` that waits for the operand it reads (`B where id == a.id`,
+before the A) may miss its match when more of them wait than a run holds.
+`and_events_evicted` counts each event that comes to a full run, once for each
+stream that reads the pattern. See
+[Both, in any order](../guides/sase-patterns.md#both-in-any-order-and).
+
 At most 10,000 events wait for a stream to read what is due before them, unless
 its host sets another number. Past it, the stream reads on without waiting, and
 each event it reads before a result due before it counts in

@@ -119,23 +119,42 @@ struct Arith {
 /// A field of a captured event, possibly combined with a number: what a
 /// waiting run compares against.
 #[derive(Debug, Clone, PartialEq)]
-struct CapturedRef {
-    alias: String,
+pub(crate) struct CapturedRef {
+    pub(crate) alias: String,
     field: String,
     arith: Option<Arith>,
 }
 
 impl CapturedRef {
+    /// A field of an event at hand, under no alias.
+    pub(crate) fn own(field: &str) -> Self {
+        Self {
+            alias: String::new(),
+            field: field.to_string(),
+            arith: None,
+        }
+    }
+
+    /// The same field of the event under `alias`.
+    pub(crate) fn under(&self, alias: &str) -> Self {
+        Self {
+            alias: alias.to_string(),
+            ..self.clone()
+        }
+    }
+
     /// The value, computed exactly as the predicate computes it: a plain
     /// lookup as `eval_predicate` does it, arithmetic as the expression
     /// evaluator does it. `None` when the predicate would see no value, in
     /// which case the comparison has none for any event, and the run is not
     /// filed.
     fn value<'r>(&self, run: &'r Run) -> Option<Cow<'r, Value>> {
-        let base = run
-            .captured
-            .get(&self.alias)
-            .and_then(|event| event.get(&self.field))?;
+        self.of(run.captured.get(&self.alias)?)
+    }
+
+    /// [`CapturedRef::value`] where `event` is the one under the alias.
+    pub(crate) fn of<'e>(&self, event: &'e Event) -> Option<Cow<'e, Value>> {
+        let base = event.get(&self.field)?;
         match &self.arith {
             None => Some(Cow::Borrowed(base)),
             Some(arith) => {
@@ -1327,6 +1346,21 @@ pub(crate) fn exclude_each_other(one: &Predicate, other: &Predicate, step: Earli
             .iter()
             .any(|b| a.field == b.field && a.captured == b.captured && !both_hold(a.op, b.op))
     })
+}
+
+/// The comparisons of `condition` with fields of earlier events (`step`): each
+/// field of the event they compare, how, and what with. `expressions` as for
+/// [`IndexPlan::new`].
+pub(crate) fn compared_with<'p>(
+    condition: &'p Predicate,
+    step: Earlier<'_>,
+    expressions: bool,
+) -> Vec<(&'p str, CompareOp, CapturedRef)> {
+    let mut parts = Vec::new();
+    collect_conjuncts(condition, &mut parts);
+    parts.retain(|part| expressions || !matches!(part, Predicate::Expr(_)));
+    let compared = parts.into_iter().filter_map(|part| comparison(part, step));
+    compared.map(|c| (c.field, c.op, c.captured)).collect()
 }
 
 /// `cmp` read the other way round: `a op b` is `b flip(op) a`.
