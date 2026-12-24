@@ -13,7 +13,7 @@ use varpulis_core::ast::Arg;
 use varpulis_core::event::TYPE_KEY;
 use varpulis_core::parts::Part;
 use varpulis_core::validate::builtins::OVER_A_STEP;
-use varpulis_core::validate::match_conditions::DURATION_SINCE;
+use varpulis_core::validate::match_conditions::{DURATION_SINCE, FIRST_READ};
 
 use super::*;
 
@@ -102,10 +102,17 @@ pub(super) fn call(
     args: &[Arg],
     event: &Event,
     ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
     bindings: &FxHashMap<String, Value>,
 ) -> Option<Option<Value>> {
     if name == DURATION_SINCE {
         return Some(since(args, event, ctx));
+    }
+    if name == FIRST_READ {
+        let read = |(Arg::Positional(arg) | Arg::Named(_, arg)): &Arg| {
+            eval_inner(arg, event, ctx, functions, bindings)
+        };
+        return Some(args.iter().find_map(read));
     }
     let (Arg::Positional(of) | Arg::Named(_, of), rest) = args.split_first()?;
     if !rest.is_empty() && !matches!(name, "percentile" | "ema") {

@@ -78,10 +78,17 @@ Here each purchase is judged on the four parts, and the run waits for the first
 that passes them all. The form of a part does not matter: a comparison, a
 function of the program or a method, what a field holds (`p.card.country`,
 `p.tags[0]`), an `if`, an `or`. One that compares two steps before the last is
-judged on the later of the two. `match_duration_ms` is the time from the
+judged on the later of the two, and one that reads the first step alone on that
+step: an event that it refuses starts no run. `match_duration_ms` is the time from the
 first event to the one at hand, when the first step takes one event and has a
 name; `p.timestamp` is the time the engine placed the purchase at, as in the
 match.
+
+Until a purchase passes, the run waits, up to its `within`. A pattern holds at most
+[10,000 runs](../language/syntax.md#conditions-without-a-value): past that, a new
+login opens none, and counts in `runs_dropped`. `p.user == l.user` keeps the
+matches of two users apart, and the runs of all of them count towards the one
+maximum. With `.partition_by(user)`, each user has a maximum of their own.
 
 What no single event answers filters the match, and holds back no other part:
 
@@ -92,17 +99,29 @@ What no single event answers filters the match, and holds back no other part:
   (give it `p.amount` as an argument instead);
 - the event of a step in an `and` or an `or`, and of the step that a trend goes
   from;
-- the event of a closure: `b.x` of the closure that ends the pattern, and, under
-  `.each()` and `.subsets()`, one that a later step is compared with otherwise
-  than field by field (`c.geo.city == b.geo.city`);
-- the event of the first step alone. Each such event starts a run of its own, so
-  none is lost, but under `.stnm()`, where one that a run takes starts none;
+- the event of a closure, `b.x`, where each has its match (`.each()`, `.subsets()`),
+  and the last event of a trend;
 - everything after a `.print()`, `.log()`, `.alert()` or `.to()`, which act on
-  each match.
+  each match, and after a `.select()`, where a `.where()` reads the values that it
+  gives.
 
-Such a part can lose a match: the run took one event, and the next one would
-have passed. `check` warns about each part that can (W039), and says what to
-write.
+Under `.longest()` the match has the last event of each closure. The step after the
+closure judges a part that reads `b.x`: the run closes when the last event passes.
+
+Where each event of a closure has its match, the first event of the next step ends the
+closure, and one that would pass after it gives no match. For a closure of the events
+that pass, write the condition in its own step: `all Transfer where amount > 1000 as b`.
+Write a comparison of `b.x` with a later step in that step's `where`, which reads the
+last event of the closure. A part on `b.x`, or on the event of a trend, that an `and`
+joins to a comparison of fields of the last step is judged with it there, by the last
+event.
+
+A part that reads one event can lose a match, where the run took one that fails it
+and could have taken one that passes. `check` warns about each such part (W039), and
+says what to write. It says nothing of a count: the first event of the next step ends
+the closure, whatever it has taken. With `.where(count(b) >= 3)`, two failures, a
+success, a failure and a success raise no alert, since a success starts the count
+again.
 
 The same holds after a `sequence(...)`, and after a named pattern in the stream
 that reads it: `pattern P = Login as l -> Transfer as t within 5m` read by

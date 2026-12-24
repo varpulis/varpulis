@@ -4,6 +4,8 @@
 
 use serde_json::{json, Value};
 use varpulis_engine::Program;
+use varpulis_runtime::codec;
+use varpulis_runtime::persistence::EngineCheckpoint;
 use varpulis_runtime::sase::INDEX_ON_RUNS;
 
 const HEAD: &str = "\
@@ -38,11 +40,22 @@ fn feed(program: &mut Program, kind: &str, ms: u64, fields: &str) -> Vec<Value> 
 /// The `a` of each result, for `events` a second apart, and an alarm two hours
 /// later: what waits for the end of an hour has come.
 fn run(vpl: &str, events: &[(&str, &str)]) -> Vec<Value> {
-    let mut program = compile(vpl);
-    let at = (0..).step_by(1000).zip(events.iter().copied());
+    go_on(&mut compile(vpl), events, 0)
+}
+
+/// As [`run`], for a program that has read the first `from` of `events`.
+fn go_on(program: &mut Program, events: &[(&str, &str)], from: usize) -> Vec<Value> {
+    let at = (0..).step_by(1000).zip(events.iter().copied()).skip(from);
     at.chain([(7_200_000, ("Alarm", "\"n\": 0"))])
-        .flat_map(|(ms, (kind, fields))| feed(&mut program, kind, ms, fields))
+        .flat_map(|(ms, (kind, fields))| feed(program, kind, ms, fields))
         .collect()
+}
+
+/// How many runs a snapshot of `program` holds.
+fn open_runs(program: &Program) -> usize {
+    let snapshot: EngineCheckpoint = codec::deserialize(&program.snapshot().unwrap()).unwrap();
+    let states = snapshot.sase_states.values();
+    states.map(|state| state.active_runs.len()).sum()
 }
 
 /// Whether `check` warns of a condition that filters the match.
@@ -206,43 +219,123 @@ fn check_says_nothing_of_a_filter_that_loses_no_event() {
         "stream S = Login as l -> all Transfer as t\n    .within(1h)\n    .where(sum(t.amount) > 1000)",
         "stream S = Login as l -> all Transfer as t\n    .within(1h)\n    .where(match_rate > 2.0)",
         "stream S = Login as l -> all Transfer as f -> Transfer as t\n    .where(count(f) > 2)",
+        // All the events of a closure, or the one that a call names.
+        "stream S = Login as l -> all Transfer as t -> Logout as o\n    \
+         .where(count(t) > 2 and first(t).amount > 600 and t[0].amount > 600 and sum(t.amount) > 9)",
+        "stream S = Login as l -> all Transfer as t -> Logout as o\n    .longest()\n    \
+         .where(count(t) > 2 and last(t).amount > 600)",
+        // The last event of a closure is the farthest, the first that fits a step the nearest.
+        "stream S = Login as l -> all Transfer as t\n    .within(1h)\n    .longest()\n    \
+         .where(match_duration_ms > 1000)",
+        "pattern P = Login as l -> (Transfer as t or Logout as o) within 1h\nstream S = P\n    \
+         .where(match_duration_ms < 1000)",
+        // The last event of a trend that rises has the greatest value.
+        "stream S = Login as l -> all Transfer.increasing(amount) as t\n    .within(1h)\n    \
+         .where(t.amount > l.lim * 6)",
+        "stream S = Login as l -> all Transfer where amount < t.amount as t\n    .within(1h)\n    \
+         .where(600 >= t_amount)",
         "pattern P = Login as l or Logout as t within 1h\nstream S = P\n    .where(l.lim == 1)",
         // Under `.strict()` a run takes the next event, or ends.
         "stream S = Login as l -> Transfer as t\n    .strict()\n    .where(first(t).user == l.user)",
         "stream S = Login as l -> Transfer as t\n    .stnm()\n    .where(l.lim > 200)",
-        // Two streams that sort the matches of a third.
+        "stream S = Transfer as f -> Transfer as t\n    .stnm()\n    \
+         .where(f.amount > 600 and t.user == \"ann\")",
+        // The step after a closure waits for a last event that passes.
+        "stream S = Login as l -> all Transfer as t -> Logout as o\n    .longest()\n    \
+         .where(t.amount > 600)",
+        // Two streams that sort the matches of a third, or of a pattern by the side of
+        // its `or`.
         "stream M = Login as l -> Transfer as t\n    .within(1h)\nstream T = M\n    \
          .where(t.amount <= 600)\nstream S = M\n    .where(t.amount > 600)",
+        "pattern P = Login as l -> (Transfer as t or Card as t) within 1h\nstream T = P\n    \
+         .where(t.event_type == \"Card\")\nstream S = P\n    .where(t.event_type == \"Transfer\")",
     ] {
         let program = format!("{HEAD}{program}\n    .emit(a: t.amount)\n");
         assert!(!is_warned_about(&program), "{program}");
     }
 }
 
-/// Each event that starts a run has its own, and a condition on it loses none. Not
-/// under `.stnm()`, where an event that a run takes starts none: there `check` warns.
+/// A condition on the event of the first step alone is judged on it: another starts
+/// no run, takes no room, and under `.stnm()` takes no event from the runs of others.
 #[test]
-fn a_condition_on_the_first_event_loses_none_but_under_stnm() {
+fn a_condition_on_the_first_event_starts_no_run_for_another() {
     let events = [
         ("Failed", r#""n": 1, "ip": "ours""#),
         ("Failed", r#""n": 2, "ip": "theirs""#),
         ("Failed", r#""n": 3, "ip": "theirs""#),
         ("Success", "\"n\": 4"),
     ];
-    let with = |first: &str, operators: &str| {
-        let program = format!(
-            "stream S = {first} as f -> all Failed as more -> Success as s\n    .within(1h)\n    \
-             .longest(){operators}\n    .emit(a: [f.n, count(more)])\n"
+    let rest = "all Failed as more -> Success as s";
+    for (first, conditions) in [
+        ("Failed as f", "    .where(f.ip == \"theirs\")\n"),
+        ("Failed as f", "    .where(f_ip == \"theirs\")\n"),
+        (
+            "Failed as f",
+            "    .where(f.ip.lower() == \"theirs\" and s.n > 3)\n",
+        ),
+        (
+            "Failed as f",
+            "    .where(s.n > 3 and f.ip == \"theirs\")\n",
+        ),
+        (
+            "Failed as f",
+            "    .where(s.n > 3)\n    .where(f.ip == \"theirs\")\n",
+        ),
+        (
+            "Failed where n > 0 as f",
+            "    .where(f.ip == \"theirs\")\n",
+        ),
+        ("Failed where ip == \"theirs\" as f", ""),
+    ] {
+        for pattern in [
+            format!("stream S = {first} -> {rest}\n    .within(1h)"),
+            format!("pattern P = {first} -> {rest} within 1h\nstream S = P"),
+        ] {
+            for mode in ["", "    .stnm()\n"] {
+                let vpl = format!(
+                    "{pattern}\n    .longest()\n{mode}{conditions}    .emit(a: [f.n, count(more)])\n"
+                );
+                assert_eq!(run(&vpl, &events), [json!([2, 1])], "{vpl}");
+                assert!(!is_warned_about(&vpl), "{vpl}");
+                let mut program = compile(&vpl);
+                feed(&mut program, "Failed", 0, events[0].1);
+                assert_eq!(open_runs(&program), 0, "{vpl}");
+                feed(&mut program, "Failed", 1000, events[1].1);
+                assert_eq!(open_runs(&program), 1, "{vpl}");
+            }
+        }
+    }
+}
+
+/// A condition on an operand of an `or` filters the match, alone or beside one of a
+/// later step: the run is over with its match, and `check` warns.
+#[test]
+fn a_condition_on_an_operand_filters_the_match_whatever_it_is_joined_to() {
+    let events = [
+        ("Login", r#""user": "ann""#),
+        ("Transfer", "\"amount\": 50"),
+        ("Logout", r#""user": "ann""#),
+        ("Transfer", "\"amount\": 5000"),
+        ("Logout", r#""user": "ann""#),
+    ];
+    for conditions in [
+        ".where(t.amount > 1000)",
+        ".where(t.amount > 1000 and o.user == l.user)",
+        ".where(o.user == l.user)\n    .where(t.amount > 1000)",
+    ] {
+        let vpl = format!(
+            "pattern P = Login as l -> (Transfer as t or Card as c) -> Logout as o within 1h\n\
+             stream S = P\n    {conditions}\n    .emit(a: t.amount)\n"
         );
-        (run(&program, &events), is_warned_about(&program))
-    };
-    let after = "\n    .where(f.ip == \"theirs\")";
-    let found = vec![json!([2, 1])];
-    assert_eq!(with("Failed", after), (found.clone(), false));
-    let under_stnm = format!("\n    .stnm(){after}");
-    assert_eq!(with("Failed", &under_stnm), (Vec::new(), true));
-    let on_the_step = with("Failed where ip == \"theirs\"", "\n    .stnm()");
-    assert_eq!(on_the_step, (found, false));
+        assert_eq!(run(&vpl, &events), Vec::<Value>::new(), "{vpl}");
+        assert!(is_warned_about(&vpl), "{vpl}");
+        let mut program = compile(&vpl);
+        for (ms, held) in [(0, 1), (1000, 1), (2000, 0)] {
+            let (kind, fields) = events[ms as usize / 1000];
+            feed(&mut program, kind, ms, fields);
+            assert_eq!(open_runs(&program), held, "{kind}, {vpl}");
+        }
+    }
 }
 
 /// The parts of a `.where()` are judged each on the step it reads last, and hold
@@ -373,6 +466,58 @@ fn a_later_step_is_compared_with_the_last_event_of_a_closure() {
     assert_eq!(given, (vec![json!([1, 1])], true));
 }
 
+/// The match of a run under `.longest()` has the last event of each closure. The step
+/// after it closes the closure when that event passes, and else the run goes on.
+#[test]
+fn the_step_after_a_closure_waits_for_a_last_event_that_passes() {
+    let events = [
+        ("Login", r#""user": "ann""#),
+        ("Transfer", r#""user": "ann", "amount": 50"#),
+        ("Logout", r#""user": "ann", "n": 1"#),
+        ("Transfer", r#""user": "ann", "amount": 5000"#),
+        ("Logout", r#""user": "bob", "n": 2"#),
+        ("Logout", r#""user": "ann", "n": 3"#),
+        ("Alert", "\"n\": 4"),
+    ];
+    for (logout, conditions, n) in [
+        ("Logout as o", ".where(t.amount > 1000)", 2),
+        ("Logout as o", ".where(a.n == 4 and t.amount > 1000)", 2),
+        ("Logout where t.amount > 1000 as o", ".where(a.n == 4)", 2),
+        (
+            "Logout as o",
+            ".where(l.user == t.user and t_amount + 0 > 1000 and o.user == t.user)",
+            3,
+        ),
+        (
+            "Logout as o",
+            ".where(o.user == l.user)\n    .where(count(t) == 2)\n    .where(t.amount > 1000)",
+            3,
+        ),
+        (
+            "Logout where user == l.user and t.amount > 1000 as o",
+            ".where(count(t) == 2)",
+            3,
+        ),
+    ] {
+        for pattern in [
+            format!(
+                "stream S = Login as l -> all Transfer as t -> {logout} -> Alert as a\n    .within(1h)"
+            ),
+            format!(
+                "pattern P = Login as l -> all Transfer as t -> {logout} -> Alert as a within 1h\n\
+                 stream S = P"
+            ),
+        ] {
+            let vpl = format!(
+                "{pattern}\n    .longest()\n    {conditions}\n    \
+                 .emit(a: [count(t), t.amount, o.n])\n"
+            );
+            assert_eq!(run(&vpl, &events), [json!([2, 5000, n])], "{vpl}");
+            assert!(!is_warned_about(&vpl), "{vpl}");
+        }
+    }
+}
+
 /// A trend goes from the last event of the step before it. A condition on that
 /// event filters the match: on the step, it would start the trend elsewhere.
 #[test]
@@ -431,6 +576,11 @@ fn a_hint_followed_picks_the_event() {
             format!("{after}(t.user == l.user)"),
         ),
         (
+            format!("{after}(max(t.scores) > 5)"),
+            "`t` takes one event: read `t.scores`, or `t.scores.max()` where it is a list",
+            format!("{after}(t.scores.max() > 5)"),
+        ),
+        (
             format!("{after}(timestamp > l.timestamp + 1000)"),
             "write `t.timestamp`",
             format!("{after}(t.timestamp > l.timestamp + 1000)"),
@@ -458,9 +608,9 @@ fn a_hint_followed_picks_the_event() {
             "stream S = Login as l -> Transfer as t\n    .print(\"seen\")\n    \
              .where(t.who.id == l.who.id and match_duration_ms > 1000)"
                 .to_string(),
-            "write the condition in that step's `where`: `who.id == l.who.id`",
-            "stream S = Login as l -> Transfer where who.id == l.who.id \
-             and timestamp - l.timestamp > 1000 as t\n    .print(\"seen\")"
+            "write this `.where()` before the `.print()`",
+            "stream S = Login as l -> Transfer as t\n    \
+             .where(t.who.id == l.who.id and match_duration_ms > 1000)\n    .print(\"seen\")"
                 .to_string(),
         ),
         (
@@ -472,9 +622,26 @@ fn a_hint_followed_picks_the_event() {
                 .to_string(),
         ),
         (
+            "stream M = Login as l -> Transfer as t\nstream S = M\n    \
+             .where(M.t_user == M.l_user)"
+                .to_string(),
+            "write it in `M`, after its last step: `.where(t_user == l_user)`",
+            "stream M = Login as l -> Transfer as t\n    .where(t_user == l_user)\nstream S = M"
+                .to_string(),
+        ),
+        (
             format!("{pattern}\n    .where(t.user == l.user)"),
-            "write the condition in that step's `where`, in the pattern",
+            "write it in that step, `Transfer where user == l.user as t`, in the pattern",
             "pattern P = Login as l -> (Transfer where user == l.user as t or Logout as o) \
+             within 1h\nstream S = P"
+                .to_string(),
+        ),
+        // In the step's `where`, `who.id` is that of the login.
+        (
+            format!("{}\n    .where(t.who.id == \"ann\")", pattern.replace("as l", "as who")),
+            "give the step `who` another name, which hides the field `who`, and write it in that \
+             step's `where`, in the pattern",
+            "pattern P = Login as l -> (Transfer where who.id == \"ann\" as t or Logout as o) \
              within 1h\nstream S = P"
                 .to_string(),
         ),
@@ -482,8 +649,14 @@ fn a_hint_followed_picks_the_event() {
         let of = |program: &str| format!("{HEAD}{program}\n    .emit(a: {})\n", if program.contains("as m") { "m.t.amount" } else { "t.amount" });
         let events = [
             ("Login", r#""user": "ann", "who": {"id": "ann"}, "lim": 100"#),
-            ("Transfer", r#""user": "bob", "who": {"id": "bob"}, "lim": 100, "amount": 550"#),
-            ("Transfer", r#""user": "ann", "who": {"id": "ann"}, "lim": 100, "amount": 700"#),
+            (
+                "Transfer",
+                r#""user": "bob", "who": {"id": "bob"}, "lim": 100, "amount": 550, "scores": [1]"#,
+            ),
+            (
+                "Transfer",
+                r#""user": "ann", "who": {"id": "ann"}, "lim": 100, "amount": 700, "scores": [9]"#,
+            ),
         ];
         let (written, followed) = (of(&written), of(&followed));
         let warnings = compile(&written).warnings().join("\n");
@@ -530,4 +703,336 @@ fn a_spike_is_found_among_the_readings_of_other_devices() {
         !spikes.is_empty() && spikes.iter().all(|found| *found == spike),
         "{spikes:?}"
     );
+}
+
+/// A match holds the fields of a step's event under `alias_field`, with the dots
+/// they have. A name with a dot reads there the field of the whole name, else the
+/// entry of the map before the dot, and it reads the same on the step.
+#[test]
+fn a_name_with_dots_reads_on_the_step_what_it_reads_on_the_match() {
+    let events = [
+        r#""x.y": 1, "x.y.z": 1"#,
+        r#""x": {"y": 2}"#,
+        r#""x.y": 1, "x": {"y": 2, "y.z": 2}, "x.y.z": 3"#,
+        r#""x.y": null, "x": {"y": 2}"#,
+        r#""x.y": {"z": 3}"#,
+        r#""x": {"y": {"z": 4}}"#,
+        r#""z": 1"#,
+    ];
+    // What each name gives for each event of the step `s`. 0: no value. 9: a map.
+    let names = [
+        ("s_x.y", [1, 2, 1, 0, 9, 9, 0]),
+        ("`s_x.y`", [1, 0, 1, 0, 9, 0, 0]),
+        ("s.`x.y`", [1, 0, 1, 0, 9, 0, 0]),
+        ("s.x.y", [0, 2, 2, 2, 0, 9, 0]),
+        ("s_x[\"y\"]", [0, 2, 2, 2, 0, 9, 0]),
+        ("s_x?.y", [1, 2, 1, 0, 9, 9, 0]),
+        ("s_x.y.z", [0, 0, 0, 0, 3, 4, 0]),
+        ("`s_x.y`.z", [1, 0, 3, 0, 3, 0, 0]),
+        ("`s_x.y.z`", [1, 0, 3, 0, 0, 0, 0]),
+        ("s.x.y.z", [0, 0, 0, 0, 0, 4, 0]),
+    ];
+    let mut wrong = Vec::new();
+    for (name, meant) in names {
+        for (step, pattern) in ["a", "b"].into_iter().flat_map(|step| {
+            [
+                "A as a -> B as b\n    .within(1h)\n    .partition_by(k)",
+                "sequence(a: A, b: B)\n    .within(1h)\n    .partition_by(k)",
+                "P",
+            ]
+            .map(|pattern| (step, pattern))
+        }) {
+            let name = name.replace('s', step);
+            let says = |n: i32, holds: bool| {
+                let gives = match n {
+                    0 => format!("{name} is null"),
+                    n => format!("{name} == {n}"),
+                };
+                if holds {
+                    gives
+                } else {
+                    format!("not ({gives})")
+                }
+            };
+            let mut vpl = format!(
+                "pattern P = A as a -> B as b within 1h partition by k\nstream M = {pattern}\n"
+            );
+            for (at, said) in (0..=4)
+                .flat_map(|n| [says(n, true), says(n, false)])
+                .enumerate()
+            {
+                for (place, written) in [
+                    ("after", format!("{pattern}\n    .where({said})")),
+                    // On the last step, whichever the name is of.
+                    (
+                        "last",
+                        format!("{pattern}\n    .where(if b.k > 0 then {said} else false)"),
+                    ),
+                    ("below", format!("M\n    .where({said})")),
+                ] {
+                    let emit = format!("[b.k, '{place}', '{said}']");
+                    vpl += &format!("stream S{at}{place} = {written}\n    .emit(a: {emit})\n");
+                }
+            }
+            let mut program = compile(&vpl);
+            for (k, (fields, value)) in (1..).zip(events.into_iter().zip(meant)) {
+                let of = |kind: &str| if kind == step { fields } else { "\"z\": 1" };
+                feed(&mut program, "A", k, &format!("\"k\": {k}, {}", of("a")));
+                let given = feed(&mut program, "B", k, &format!("\"k\": {k}, {}", of("b")));
+                for place in ["after", "last", "below"] {
+                    let given = given.iter().filter(|a| a[1] == place);
+                    let given: Vec<&str> = given.map(|a| a[2].as_str().unwrap()).collect();
+                    let meant: Vec<String> = (0..=4).map(|n| says(n, n == value)).collect();
+                    if given != meant {
+                        wrong.push(format!("{pattern}, {place}, {{{fields}}}: {given:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// A step that takes the match of a join holds its fields, which have the names of
+/// the sources before a dot.
+#[test]
+fn a_field_of_a_join_picks_the_event() {
+    for name in ["j_Order.amount", "`j_Order.amount`", "j.`Order.amount`"] {
+        let vpl = format!(
+            "stream J = join(Order, Payment)\n    .on(Order.id == Payment.id)\n    .window(1m)\n\
+             stream S = Login as l -> J as j\n    .within(1h)\n    .where({name} > l.least)\n    \
+             .emit(a: {name})\n"
+        );
+        let events = [
+            ("Login", "\"least\": 5"),
+            ("Order", "\"id\": 1, \"amount\": 3"),
+            ("Payment", "\"id\": 1"),
+            ("Order", "\"id\": 2, \"amount\": 9"),
+            ("Payment", "\"id\": 2"),
+        ];
+        assert_eq!(run(&vpl, &events), [json!(9)], "{vpl}");
+    }
+}
+
+/// A lambda or a block may bind the alias of a step: `t_user` is still the field of
+/// that step, and the name alone what they bind.
+#[test]
+fn a_name_that_a_condition_binds_is_not_that_of_a_step() {
+    for condition in [
+        "t.tags.filter(t => t == \"x\" and t_user == l_user).len() == 1",
+        "t.tags.map(t => { let l = t t_user == l_user })[0]",
+        "{ let t = l.user t == \"ann\" and t_user == t }",
+    ] {
+        let program = |place: &str| {
+            format!(
+                "stream M = Login as l -> Transfer as t\n    .within(1h)\nstream S = {place}\n    \
+                 .where({condition})\n    .emit(a: t.amount)\n"
+            )
+        };
+        let after = program("Login as l -> Transfer as t\n    .within(1h)");
+        for vpl in [after, program("M")] {
+            assert_eq!(run(&vpl, &[ANN, ANNS]), [json!(700)], "{vpl}");
+            assert_eq!(run(&vpl, &[ANN, BOBS]), Vec::<Value>::new(), "{vpl}");
+        }
+    }
+}
+
+/// What `check` says of a condition on an event of a closure, where the match of one
+/// that passes is lost, and what each writing that it names gives.
+#[test]
+fn check_warns_of_a_condition_on_an_event_of_a_closure() {
+    const LARGE: (&str, &str) = ("Transfer", r#""user": "ann", "amount": 5000"#);
+    const SMALL: (&str, &str) = ("Transfer", r#""user": "bob", "amount": 50"#);
+    let login = "stream S = Login as l";
+    let end = "\n    .within(1h)";
+    let warnings = |program: &str| compile(program).warnings().join("\n");
+    for (written, events, says, followed) in [
+        // The first logout ends the closure.
+        (
+            format!(
+                "{login} -> all Transfer as t -> Logout as o{end}\n    .where(t.amount > 1000)"
+            ),
+            vec![ANN, SMALL, LOGOUT, LARGE, LOGOUT],
+            vec![
+                "the first `Logout` that fits its step ends the closure",
+                "`all Transfer where amount > 1000 as t`",
+                "`count(t)` is of those alone",
+            ],
+            vec![format!(
+                "{login} -> all Transfer where amount > 1000 as t -> Logout as o{end}"
+            )],
+        ),
+        // The logout is one that the last transfer lets through.
+        (
+            format!(
+                "{login} -> all Transfer as t -> Logout as o{end}\n    \
+                 .where(t.user == l.user and o.user == l.user)"
+            ),
+            vec![ANN, LARGE, SMALL, LOGOUT],
+            vec![
+                "it is judged on a later step, on the last one alone",
+                "`all Transfer where user == l.user as t`",
+            ],
+            vec![format!(
+                "{login} -> all Transfer where user == l.user as t \
+                 -> Logout where user == l.user as o{end}"
+            )],
+        ),
+        (
+            format!(
+                "{login} -> all Transfer as t{end}\n    .longest()\n    .where(t.amount > 1000)"
+            ),
+            vec![ANN, LARGE, SMALL],
+            vec![
+                "the last event of the closure `t`",
+                "`all Transfer where amount > 1000 as t`",
+                "for the last of all, write `last(t).amount > 1000`",
+            ],
+            vec![format!(
+                "{login} -> all Transfer where amount > 1000 as t{end}\n    .longest()"
+            )],
+        ),
+        (
+            format!(
+                "{login} -> all Transfer as t{end}\n    .longest()\n    \
+                 .where(match_duration_ms < 1500)"
+            ),
+            vec![ANN, LARGE, SMALL],
+            vec!["`timestamp - l.timestamp`", "`last(t).timestamp`"],
+            vec![format!(
+                "{login} -> all Transfer where timestamp - l.timestamp < 1500 as t{end}\n    \
+                 .longest()"
+            )],
+        ),
+        // The later step reads the closure's last event.
+        (
+            format!(
+                "{login} -> all Transfer as t -> Logout as o{end}\n    \
+                 .where(o.user == t.user and count(t) > 0)"
+            ),
+            vec![ANN, LARGE, ("Logout", r#""user": "bob""#), LOGOUT],
+            vec![
+                "each event of the closure `t` has a match",
+                "`Logout where user == t.user as o`",
+            ],
+            vec![
+                format!("{login} -> all Transfer as t -> Logout where user == t.user as o{end}"),
+                format!(
+                    "{login} -> all Transfer as t -> Logout where user == t.user as o{end}\n    \
+                     .where(count(t) > 0)"
+                ),
+            ],
+        ),
+    ] {
+        let emit = "\n    .emit(a: [t.amount, count(t)])\n";
+        let program = format!("{written}{emit}");
+        assert_eq!(run(&program, &events), Vec::<Value>::new(), "{program}");
+        let warned = warnings(&program);
+        for says in says.into_iter().chain(["W039"]) {
+            assert!(warned.contains(says), "{says}\n{program}{warned}");
+        }
+        for followed in followed {
+            let followed = format!("{followed}{emit}");
+            assert_eq!(run(&followed, &events), [json!([5000, 1])], "{followed}");
+            assert!(!is_warned_about(&followed), "{followed}");
+        }
+        // Wherever it filters the match.
+        let (pattern, condition) = written.rsplit_once("\n    .where").unwrap();
+        let printed = format!("{pattern}\n    .print(\"seen\")\n    .where{condition}{emit}");
+        let below = pattern.replace("stream S", "stream M");
+        let below = format!("{below}\nstream S = M\n    .where{condition}{emit}");
+        for program in [printed, below] {
+            assert!(is_warned_about(&program), "{program}");
+        }
+    }
+}
+
+/// A snapshot of the pattern alone holds runs that took events which a condition
+/// after it refuses: restored with the condition, those give no match, and the
+/// others go on. A snapshot of the program itself goes on as if it had not stopped.
+#[test]
+fn a_restored_run_whose_event_the_condition_refuses_goes() {
+    let events = [
+        ("A", r#""k": 1, "n": 0, "p": 1"#),
+        ("B", r#""k": 2, "n": 1, "p": 1"#),
+        ("A", r#""k": 2, "n": 2, "p": 2"#),
+        ("B", r#""k": 1, "n": 3, "p": 1"#),
+        ("C", r#""k": 1, "n": 4, "p": 1"#),
+        ("B", r#""k": 2, "n": 5, "p": 2"#),
+        ("A", r#""k": 3, "n": 6, "p": 1"#),
+        ("C", r#""k": 2, "n": 7, "p": 2"#),
+        ("B", r#""k": 3, "n": 8, "p": 1"#),
+        ("C", r#""k": 2, "n": 9, "p": 1"#),
+        ("C", r#""k": 3, "n": 10, "p": 1"#),
+    ];
+    let mut let_go = 0;
+    for (pattern, conditions) in [
+        ("stream S = A as a -> B as b -> C as c\n    .within(1h)", ".where(b.k == a.k)"),
+        (
+            "stream S = A as a -> B as b -> C as c\n    .within(1h)\n    .partition_by(p)",
+            ".where(b.k == a.k and c.k == a.k)",
+        ),
+        (
+            "stream S = A as a -> B as b -> C as c\n    .within(1h)",
+            ".where(b.k == a.k)\n    .where(count(b) == 1)\n    .where(b.n > 3)",
+        ),
+        ("stream S = sequence(a: A, b: B, c: C)\n    .within(1h)", ".where(b.k == a.k)"),
+        (
+            "stream S = A as a -> B as b -> all C as c\n    .within(1h)\n    .longest()",
+            ".where(b.k == a.k)",
+        ),
+        ("stream S = A as a -> B as b -> C as c\n    .within(1h)", ".where(a.k > 1)"),
+        // The step after a closure judges its last event.
+        (
+            "stream S = A as a -> all B as b -> C -> C as c\n    .within(1h)\n    .longest()",
+            ".where(b.k == a.k)",
+        ),
+        (
+            "pattern P = A as a -> B as b -> C as c -> NOT D within 1h\nstream S = P",
+            ".where(b.k == a.k and c.k == a.k)",
+        ),
+        (
+            "pattern P = A as a -> C as c -> B as b -> NOT D within 1h partition by p\nstream S = P",
+            ".where(match_duration_ms > 4500)",
+        ),
+        (
+            "pattern P = A as a -> B -> NOT D within 1h\nstream S = P",
+            ".where(match_duration_ms > 1500)",
+        ),
+    ] {
+        let condition = conditions.replace(".where", " and ").replace("\n    ", "");
+        let condition = condition.trim_start_matches(" and ");
+        let emit = "\n    .emit(a: [a.n, timestamp, ".to_string() + condition + "])\n";
+        let without = format!("{pattern}{emit}");
+        let with = format!("{pattern}\n    {conditions}{emit}");
+        for stop in 0..=events.len() {
+            let restored = |writes: &str| {
+                let mut program = compile(writes);
+                for (ms, (kind, fields)) in (0..).step_by(1000).zip(&events[..stop]) {
+                    feed(&mut program, kind, ms, fields);
+                }
+                let snapshot = program.snapshot().unwrap();
+                let mut with = compile(&with);
+                with.restore(&snapshot).unwrap();
+                (go_on(&mut with, &events, stop), go_on(&mut program, &events, stop))
+            };
+            let (own, meant) = restored(&with);
+            assert_eq!(own, meant, "after {stop} events, {with}");
+            let (given, pattern_alone) = restored(&without);
+            let refused = |a: &Value| a[2] != true;
+            assert!(!given.iter().any(refused), "after {stop} events, {with}: {given:?}");
+            let let_through = pattern_alone.iter().filter(|a| !refused(a));
+            assert!(
+                let_through.clone().all(|a| given.contains(a)),
+                "after {stop} events, {with}: {given:?}, not {pattern_alone:?}"
+            );
+            let_go += pattern_alone.len() - let_through.count();
+        }
+    }
+    assert!(let_go > 50, "{let_go}");
 }

@@ -3649,7 +3649,7 @@ fn eval_inner(
                 if let Some(taken) = steps::event_of(expr, event, ctx, functions, bindings) {
                     return steps::map(taken?, MAX_VALUE_DEPTH - 1);
                 }
-                if let Some(value) = steps::call(func_name, args, event, ctx, bindings) {
+                if let Some(value) = steps::call(func_name, args, event, ctx, functions, bindings) {
                     return value;
                 }
 

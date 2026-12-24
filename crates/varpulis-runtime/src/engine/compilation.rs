@@ -94,7 +94,8 @@ impl Engine {
             let pattern = self.patterns.get(name)?;
             Some((&pattern.expr, pattern.partition_by.as_ref()))
         };
-        let completed = settle(&around.bodies, &declared, &mut source, &mut ops);
+        let settled = settle(&around.bodies, name, &declared, &mut source, &mut ops);
+        let settled = settled.unwrap_or_default();
         let (source, ops) = (&source, ops.as_slice());
         // How far behind a join reads its sources' clocks: its
         // `.watermark(out_of_order:)` and its `.allowed_lateness()`, one on
@@ -158,7 +159,7 @@ impl Engine {
             .compile_ops_with_sequences(
                 name,
                 source,
-                completed.as_ref(),
+                settled.named.as_ref(),
                 ops,
                 &step_aliases,
                 around,
@@ -169,6 +170,7 @@ impl Engine {
         if let Some(sase) = &mut sase_engine {
             sase.follow_host_clock();
             sase.follow_step_clocks();
+            sase.judge_restored_runs(settled.judged);
         }
 
         // What each step of its pattern reads. The pattern gets those types and

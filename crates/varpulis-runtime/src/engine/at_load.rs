@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use varpulis_core::ast::{Expr, NamedArg, StreamOp, StreamSource, WindowArgs};
 use varpulis_core::validate::args::{count, duration_ns, render, source_text};
-use varpulis_core::validate::match_conditions::{and, read_alias_as_event};
+use varpulis_core::validate::match_conditions::{and, and_of_the_source, read_alias_as_event};
 
 use super::error::EngineError;
 use crate::sequence::SequenceContext;
@@ -305,26 +305,12 @@ fn step_conditions(
             clause.filter = Some(and(clause.filter.take(), condition));
             continue;
         }
-        match source {
-            StreamSource::Ident(name) => {
-                *source = StreamSource::IdentWithFilterAndAlias {
-                    name: std::mem::take(name),
-                    filter: condition,
-                    alias: None,
-                };
+        match and_of_the_source(source, condition) {
+            Ok(()) => {}
+            Err(condition) if matches!(source, StreamSource::AllWithAlias { .. }) => {
+                kept.push(StreamOp::Where(condition));
             }
-            StreamSource::IdentWithAlias { name, alias } => {
-                *source = StreamSource::IdentWithFilterAndAlias {
-                    name: std::mem::take(name),
-                    filter: condition,
-                    alias: Some(std::mem::take(alias)),
-                };
-            }
-            StreamSource::IdentWithFilterAndAlias { filter, .. } => {
-                *filter = and(Some(std::mem::replace(filter, Expr::Null)), condition);
-            }
-            StreamSource::AllWithAlias { .. } => kept.push(StreamOp::Where(condition)),
-            _ => {
+            Err(_) => {
                 return Err(refuse(
                     "filters the step it follows, and the stream's source is not a step that \
                      takes a condition: write the condition in a step's `where`, or after the \
