@@ -1435,7 +1435,7 @@ fn a_topic_reads_a_name_as_an_emit_does() {
                 && of_the_topic.1.contains("`+` joins strings, and");
             // An event whole is a value to give, and no topic.
             let is_whole =
-                with_one.is_empty() && of_the_topic.1.contains("alone, it stands for an event");
+                with_one.is_empty() && of_the_topic.1.contains("it stands for an event");
             if of_the_emit != of_the_topic && !no_string && !is_whole {
                 writeln!(
                     wrong,

@@ -941,7 +941,8 @@ stream Settled = Order as o -> Payment where order_id == o.id as p
 The map has the `timestamp` of the event, in milliseconds, and its `event_type`:
 it is what `last(o)` gives. `o["amount"]`, `keys(o)` and, for a name that is
 computed, `get(o, name)` read it, and `o == p` compares two. An alias that took
-no event, one side of an `or`, is null: `p is null` holds.
+no event, one side of an `or`, is null: `p is null` holds, and `.emit(paid: p)`
+leaves the field out, as it does any value that is not there.
 
 The body of a function reads the fields of the event it is called for, beside
 its parameters, and no event by its name (W055): give it the event as a
@@ -957,30 +958,35 @@ took it. `m.o.amount` is a field of it. The match `m` itself is a flat map, with
 
 The alias stands for the event until an operator gives other fields. After
 `.select(total: o.amount)`, `o` is refused (E055): give the event there too,
-`.select(order: o, total: o.amount)`, and read `order`.
+`.select(order: o, total: o.amount)`, and read `order`. `.select(o)` is
+`.select(o: o)`.
 
 The alias of a closure, `all Order as o`, is several events, and is refused
 alone (E055): `last(o)` is the last of them, `collect(o)` their list and
-`count(o)` how many. So is that of a `NOT`, which takes none, and in the
-condition of a step the alias of a later one.
+`count(o)` how many. In the condition of the closure, which judges each of them,
+that event is read by its type: `all Order where is_large(Order) as o`. Refused
+too are the alias of a `NOT`, which takes no event, and, in the condition of a
+step, that of a later one.
 
 A field of the event at hand comes first, where its type declares one of that
-name or an operator gives it. So does the key of a pattern: in a condition of a
-named pattern, that of its own `partition by`, and not of a stream that reads it.
-Else the events may still carry such a field, and what is around the name tells
-which of the two is read. For the event that a stream or a step reads `as user`:
+name, an operator gives it, or every event has it, as `timestamp`. So does the
+key of a pattern: in a condition of a named pattern, that of its own
+`partition by`, and not of a stream that reads it. Else the events may still
+carry such a field, and what is around the name tells which of the two is read.
+For the event that a stream or a step reads `as user`:
 
 | `user` alone | Its type is declared, without `user` | Nothing declares its type |
 |---|---|---|
 | Given to a function of the program, or as a value under another name: `is_valid(user)`, `.emit(login: user)` | the event | the event |
-| Tested for null, read by a key or by a built-in function, given under its own name: `user is null`, `user["id"]`, `len(user)`, `.emit(user: user)` | the event | the field |
-| Compared or computed with: `user == "ann"`, `user ?? "none"` | the field (W034) | the field |
+| Tested for null, read by a key or by a built-in function, given under its own name: `user is null`, `user ?? 0`, `user["id"]`, `len(user)`, `.emit(user: user)` | the event | the field (W055) |
+| Compared or computed with: `user == "ann"`, `user + "@"` | the field (W034) | the field |
 
 Declare the field in the `event` when your events carry it. In
 `Login as user -> Action where user is null as a`, with no declaration of
 `Action`, `user` is the field of the action, and `varpulis check` says that it
-could be the step (W055). Give the step another alias, or write `last(user)`, to
-read the event.
+could be the step (W055). Declare `Action` to read the event, or test one of its
+fields, `user.id is null`. The name of a type that nothing declares is a field in
+each of the forms of the first two rows (W055).
 
 #### A name before a dot
 

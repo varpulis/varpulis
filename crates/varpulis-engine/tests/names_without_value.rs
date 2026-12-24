@@ -702,7 +702,7 @@ fn an_event_taken_out_of_a_list_holds_its_names() {
 /// events that a step took, and its first and its last, are of one match.
 #[test]
 fn an_aggregate_of_a_window_is_over_the_matches() {
-    let alone = "`b` has no value here: alone, it stands for an event";
+    let alone = "`b` has no value here: it stands for an event";
     let own = format!("{SEQ}    .window(1h)\n    .aggregate(x: @)\n    .emit(x: x)\n");
     let below = format!(
         "{}\nstream S = M\n    .window(1h)\n    .aggregate(x: @)\n    .emit(x: x)\n",
@@ -2153,7 +2153,7 @@ fn a_source_of_a_join_alone_is_its_event() {
             ".alert(message: \"{High}\")\n    .emit(x: 1)",
             [
                 "error[E055] `High` has no value here",
-                ": alone, it stands for an event",
+                ": it stands for an event",
                 "hint: read one of its fields: `High.k`",
             ],
         ),
@@ -2162,7 +2162,7 @@ fn a_source_of_a_join_alone_is_its_event() {
             ".alert(message: \"{B}\")\n    .emit(x: 1)",
             [
                 "error[E055] `B` has no value here",
-                ": alone, it stands for an event",
+                ": it stands for an event",
                 "hint: read one of its fields: `B.k`; a field an event holds under the name `B`",
             ],
         ),
@@ -2171,7 +2171,7 @@ fn a_source_of_a_join_alone_is_its_event() {
             ".to(Bus, topic: High)",
             [
                 "error[E055] `High` has no value here",
-                ": alone, it stands for an event",
+                ": it stands for an event",
                 "hint: read one of its fields: `High.k`",
             ],
         ),
@@ -2180,7 +2180,7 @@ fn a_source_of_a_join_alone_is_its_event() {
             ".to(Bus, topic: B)",
             [
                 "error[E055] `B` has no value here",
-                ": alone, it stands for an event",
+                ": it stands for an event",
                 "hint: read one of its fields: `B.k`; a field an event holds under the name `B`",
             ],
         ),
@@ -2410,7 +2410,7 @@ fn a_function_reads_the_matches_it_is_called_for() {
             "B is null",
             "2:5",
             [
-                "`B` has no value here: alone, it stands for an event",
+                "`B` has no value here: it stands for an event",
                 "test its key: `B.k is null`",
             ],
         ),
@@ -3004,7 +3004,7 @@ fn the_steps_of_a_match_that_is_joined_are_read() {
                 "count(b)",
                 "12:5",
                 [
-                    "`b` has no value here: alone, it stands for an event",
+                    "`b` has no value here: it stands for an event",
                     "in an `.aggregate()`, `count` is over the matches: write `sum(count(b))`",
                 ],
             ),
@@ -5931,7 +5931,7 @@ fn a_function_reads_the_steps_that_are_bound_where_it_is_called() {
                    stream S = P\n    .emit(x: 1)\n";
     let said = refused(negated);
     assert!(
-        said.contains("`d` has no value here: alone, it stands for an event"),
+        said.contains("`d` has no value here: it stands for an event"),
         "{said}"
     );
     // The match of a join has no `v`, and the event that a step judges has.

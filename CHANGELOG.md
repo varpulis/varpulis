@@ -21,16 +21,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   judges. `m.Order` is the event of `Order` in the match that `m` is, and
   `m.Order.amount` a field of it: by the name of the stream that makes the match,
   by an alias, and by that of a step which took it.
-- A field of the event at hand comes first, where its type declares it or an
-  operator gives it. An event that nothing declares may have a field of any
+- A field of the event at hand comes first: one that its type declares, that an
+  operator gives, that every event has, `timestamp` and `event_type`, or that is
+  the key of the pattern. An event that nothing declares may have a field of any
   name: compared, computed with, tested for null, read by a key or by a built-in
-  function, or given under its own name, the name is that field
+  function, or given under its own name, the name is that field, and but where it
+  is compared or computed with, a warning says so (W055)
   ([An event by its name](docs/language/syntax.md#an-event-by-its-name)).
-  Where the type is declared without it, `o is null` and `.emit(x: o)` are about
-  the event, and load with no warning.
+- The body of a function reads the fields of the event it is called for, and no
+  event by its name (W055): give it the event as a parameter, `is_valid(o)`.
+- The alias stands for the event until an operator gives other fields. After
+  `.select(total: o.amount)` it is refused (E055), and `.select(o, total:
+  o.amount)` gives the event too.
 - The alias of a closure is several events, and is refused alone (E055):
-  `last(b)`, `collect(b)` and `count(b)` read them. So is the alias of a `NOT`,
-  and in the condition of a step that of a later one.
+  `last(b)`, `collect(b)` and `count(b)` read them, and in the condition of the
+  closure its type is the event judged. So is the alias of a `NOT`, and in the
+  condition of a step that of a later one.
+- `b["x"]` is `b.x`, for a step `b`, also in the key of a trend: `g == first["g"]`
+  makes a group for each `g`.
+
+### Changed (breaking): a name alone is the event whose type is declared without it
+
+An alias, or the name of a type or of a source of a join, is the event where the
+event read is declared, and declared without a field of that name. It is so in
+whatever takes a value: `.emit(user: user)` and `.select(user)`, `user is null`
+and `user ?? 0`, `user["id"]`, `len(user)`, `coalesce(user, 0)`, a list, a map,
+an argument, `last(user)` in an `.aggregate()`. Nothing is said of it at load:
+declare the field in the `event` if your events carry it.
+
+```vpl
+event Login:
+    id: int
+    user: str
+
+stream Logins = Login as user
+    .emit(user: user)
+```
+
+With `user: str`, `Logins` gives the field `user` of each login; without that
+line, the login itself. Compared or computed with, `user == "ann"`, it is the
+field either way, and one that is not declared is warned about (W034).
 
 ### Changed (breaking): a string, a list and a map are shared
 
@@ -2774,7 +2804,8 @@ is refused on its closing brace, and so is `x => {}`: braces right after
   of a step before it (`sensor_id == first.sensor_id`,
   `meta.site == first.meta.site`, either side). A key inside a function,
   under `or` or `not`, between two different fields or paths, or reached
-  through an index makes no group: it is a condition like any other.
+  through a place in a list (`tags[0]`) makes no group: it is a condition like
+  any other.
 - At most one run per group is past its anchor step, waiting for the
   trend's first point or in the trend. Runs inside the anchor step and in
   the steps before it follow the selection and its bounds, as in a

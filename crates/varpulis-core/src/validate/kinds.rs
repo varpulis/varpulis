@@ -31,6 +31,7 @@ use std::borrow::Cow;
 
 use super::args::{self, render};
 use super::calls::{values_given, At, Mode, Use};
+use super::given::event_alone;
 use super::shapes::{may_be_a_list, Shape};
 use super::values::{is_no_integer, NO_VALUE, WRITE_AN_INTEGER};
 use super::{builtins, constants, Severity, Validator};
@@ -314,7 +315,7 @@ fn no_truth(v: &mut Validator, e: &Expr, kinds: Kinds, so: String, hint: String,
 pub(super) fn filter(v: &mut Validator, e: &Expr, at: At<'_, '_>, place: &str, span: Span) {
     let kinds = of(v, e, at);
     if tests_nothing(e, kinds) {
-        never_holds(v, e, kinds, place, span);
+        never_holds(v, e, at, kinds, place, span);
     } else if kinds == Kinds::ANY {
         bare_field(v, e, at, place, span);
     }
@@ -324,12 +325,12 @@ pub(super) fn filter(v: &mut Validator, e: &Expr, at: At<'_, '_>, place: &str, s
 pub(super) fn test(v: &mut Validator, e: &Expr, at: At<'_, '_>, place: &str, span: Span) {
     let kinds = of(v, e, at);
     if at.judged() && tests_nothing(e, kinds) {
-        never_holds(v, e, kinds, place, span);
+        never_holds(v, e, at, kinds, place, span);
     }
 }
 
-fn never_holds(v: &mut Validator, e: &Expr, kinds: Kinds, place: &str, span: Span) {
-    let hint = test_of(e, kinds, true);
+fn never_holds(v: &mut Validator, e: &Expr, at: At<'_, '_>, kinds: Kinds, place: &str, span: Span) {
+    let hint = test_of(v, e, at, kinds, true);
     no_truth(v, e, kinds, format!("{place} never holds"), hint, span);
 }
 
@@ -380,7 +381,7 @@ pub(super) fn operands(v: &mut Validator, e: &Expr, op: BinOp, at: At<'_, '_>, s
     };
     let hint = match meant(v, e, op, (&chain, idle), at) {
         Some(meant) => format!("write {}", quoted(&meant)),
-        None => test_of(chain[idle], kinds, true),
+        None => test_of(v, chain[idle], at.within(v, e, false), kinds, true),
     };
     let so = format!("`{}` reads it as false", op.as_str());
     no_truth(v, chain[idle], kinds, so, hint, span);
@@ -428,7 +429,7 @@ pub(super) fn negated(v: &mut Validator, e: &Expr, within: At<'_, '_>, span: Spa
     if !within.judged() || matches!(e, Expr::Null) || !tests_nothing(e, kinds) {
         return;
     }
-    let hint = test_of(e, kinds, false);
+    let hint = test_of(v, e, within, kinds, false);
     if reads_nothing(v, e, &mut false) {
         no_truth(v, e, kinds, "`not` of it has no value".into(), hint, span);
         return;
@@ -498,13 +499,18 @@ const fn compares(op: BinOp) -> bool {
 
 /// A test on `e`, which is none, for a hint: one that `holds` where `e` would,
 /// or, for a `not` of it, one that does not.
-fn test_of(e: &Expr, kinds: Kinds, holds: bool) -> String {
+fn test_of(v: &Validator, e: &Expr, at: At<'_, '_>, kinds: Kinds, holds: bool) -> String {
     let x = || Expr::Ident("x".to_string());
     let (left, does, does_not, right) = match e {
         Expr::Lambda { .. } => {
             return "write the condition alone, on the fields of the event: `x > 5`".to_string();
         }
         Expr::Null => return "write `x is null`".to_string(),
+        // An event is there or it is not.
+        e if event_alone(v, e, at).is_some() => {
+            let not = if holds { "not " } else { "" };
+            return format!("write a test of it: `{} is {not}null`", render(e));
+        }
         Expr::Array(_) | Expr::Map(_) | Expr::Range { .. } => {
             (x(), BinOp::In, BinOp::NotIn, e.clone())
         }

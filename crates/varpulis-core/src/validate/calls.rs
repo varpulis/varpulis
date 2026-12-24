@@ -322,8 +322,8 @@ impl<'a, 'p> At<'a, 'p> {
             held: Some((e, refused)),
             used: match e {
                 Expr::Array(_) | Expr::Map(_) => Use::Given(None),
-                // A branch is what the whole is.
-                Expr::If { .. } => self.used,
+                // A branch is what the whole is, and so is what a block gives.
+                Expr::If { .. } | Expr::Block { .. } => self.used,
                 Expr::Member { .. } | Expr::OptionalMember { .. }
                     if matches!(self.used, Use::Text) =>
                 {
