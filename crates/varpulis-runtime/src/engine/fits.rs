@@ -29,7 +29,7 @@ use crate::persistence::{
     ClosureCheckpoint, EngineCheckpoint, JoinCheckpoint, OrFamilyCheckpoint,
     PartitionedWindowCheckpoint, RunCheckpoint, SaseCheckpoint, StackEntryCheckpoint, StoreError,
     StreamWaitingCheckpoint, TimerCheckpoint, WaitingCheckpoint, WaitingItem, WaitingStart,
-    WaitingTurn, WindowCheckpoint, WAITING_SINCE,
+    WaitingTurn, WindowCheckpoint,
 };
 use crate::sase::{Held, Paths, SaseEngine, Stands};
 
@@ -109,13 +109,14 @@ impl Engine {
         if let Some(timers) = timers {
             self.timers_fit(timers)?;
         }
+        if written > cp.version_needed() {
+            return unfit(format!(
+                "the snapshot is not whole: it is of version {written}, and holds nothing that \
+                 version is for"
+            ));
+        }
         match waiting {
             Some(waiting) => self.waiting_fits(waiting),
-            None if written >= WAITING_SINCE => unfit(
-                "the snapshot says that events wait to be read, and does not hold them: it is \
-                 not whole"
-                    .to_string(),
-            ),
             None => Ok(()),
         }
     }
@@ -554,6 +555,7 @@ fn pattern_fits(name: &str, here: &SaseEngine, pattern: &SaseCheckpoint) -> Fits
         total_runs_dropped,
         total_runs_evicted,
         total_steps_out_of_order,
+        total_and_events_evicted,
         // Where the runs are looked for, not what they are.
         run_index_on: _,
         indexed_partitions: _,
@@ -571,6 +573,7 @@ fn pattern_fits(name: &str, here: &SaseEngine, pattern: &SaseCheckpoint) -> Fits
         *total_runs_dropped,
         *total_runs_evicted,
         *total_steps_out_of_order,
+        *total_and_events_evicted,
     ])?;
     if layout.is_some_and(|layout| layout != here.layout()) {
         return unfit(format!(
@@ -617,6 +620,7 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint) -> bool {
         and_waiting,
         and_anchored,
         and_waits_for,
+        and_before_forbidden,
         or_families,
         // The key of its partition; what it watches is its step's.
         partition_key: _,
@@ -682,6 +686,7 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint) -> bool {
 
     let waiting_fits = and_waits_for.len() <= and_waiting.len()
         && (!*and_anchored || !and_waiting.is_empty())
+        && and_before_forbidden.is_none_or(|before| (1..=and_waiting.len()).contains(&before))
         && and_waiting.iter().enumerate().all(|(at, event)| {
             let operands = and_waits_for.get(at).map_or(&[][..], Vec::as_slice);
             paths.wait(*current_state, &event.event_type, operands)

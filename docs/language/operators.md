@@ -513,7 +513,8 @@ pattern ShippedUnpaid =
 - After a closure, `A -> all X -> NOT B -> C`, B is forbidden from the
   closure's first event on.
 - Before an `or` or an `and`, the absence ends with the first event of the
-  alternative or operand the run takes.
+  alternative or operand the run takes. One that waits in the `and` for a
+  sibling ends it if an operand takes it once the sibling is there.
 - The event that takes the step after the absence closes the gap and is not
   inside it, even when it fits the forbidden filter too. So
   `A -> NOT B -> B where id == "k1"` reads "the next B for k1, with no other
@@ -556,7 +557,9 @@ pattern Paid =
 - The operands of an `and` are single events, each with its `where` and
   alias, or `or`s of single events (`(A or B) and C`). A `where` that reads a
   sibling's alias (`b`'s above) is judged once that sibling has matched, and
-  what it says of the event alone as the event comes.
+  what it says of the event alone as the event comes. Until then the event waits,
+  in the run it opens and in those already open, so the operands match in
+  whatever order they come.
   `NOT`, `all` and sequences do not go inside an `and`, and `NOT` and `all`
   not inside an `or` either (E035).
 - The alternatives of an `or` can be sequences or `and`s, and a run follows

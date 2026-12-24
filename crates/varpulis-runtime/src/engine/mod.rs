@@ -1131,6 +1131,7 @@ impl Engine {
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;
                 c.runs_evicted += sase.total_runs_evicted;
+                c.and_events_evicted += sase.total_and_events_evicted;
                 c.filters_without_value += sase.total_events_without_value;
                 c.sequence_steps_out_of_order += sase.total_steps_out_of_order;
             }
@@ -1490,13 +1491,8 @@ impl Engine {
         let waiting = self.turns.as_ref();
         let waiting = waiting.and_then(|turns| turns.checkpoint(&self.streams, &self.through));
 
-        EngineCheckpoint {
-            // An engine that knows nothing of what waits refuses to go on
-            // without it, and reads the rest.
-            version: match waiting {
-                Some(_) => crate::persistence::WAITING_SINCE,
-                None => crate::persistence::WAITING_SINCE - 1,
-            },
+        let mut cp = EngineCheckpoint {
+            version: crate::persistence::CHECKPOINT_VERSION,
             window_states,
             sase_states,
             join_states,
@@ -1530,7 +1526,11 @@ impl Engine {
                 .map(|(event_type, at)| (event_type.clone(), time_range::nanos(*at)))
                 .collect(),
             waiting,
-        }
+        };
+        // An engine that has no place for what waits, or for what a run holds,
+        // refuses to go on without it, and reads the rest.
+        cp.version = cp.version_needed();
+        cp
     }
 
     /// Give each event that a pattern's run of `cp` holds as one of a stream

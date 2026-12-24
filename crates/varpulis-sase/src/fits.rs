@@ -414,6 +414,7 @@ fn listing(nfa: &Nfa, key: Option<&str>) -> String {
         if let Some(AndConfig {
             branches,
             join_state,
+            cap_told: _,
         }) = and_config
         {
             for branch in branches {
