@@ -449,9 +449,10 @@ gives more alerts. An input in time order gives the same results at the same cal
 
 - What such a sequence reads for a step stays until the clocks of the steps before have
   passed it: at most 10,000 events for a step, and about 100,000 for all the steps of a
-  program. A small event takes about 1 KB, so a program whose first sources are not read
-  yet can hold 100 MB more. On a live stream, an idle grace
-  (`Program::set_idle_grace`) lets go of what waits for a quiet type.
+  program. A small event takes about 1 KB of memory, and 200 bytes of a snapshot: a
+  program whose first sources are not read yet can hold 100 MB more, and its snapshot
+  20 MB. On a live stream, an idle grace (`Program::set_idle_grace`) lets go of what waits
+  for a quiet type.
 - Past those numbers, the earliest go. A run that comes from before one that has gone
   takes a later event, or finds none, and counts in `late_runs_cut`, a new count of
   `LossCounters`.
@@ -463,8 +464,8 @@ gives more alerts. An input in time order gives the same results at the same cal
 - Nothing changes for a pattern with a `.not()`, an absence, an `and`, an `or` or a
   closure, nor under `.strict()`, nor under `.stnm()` where a later step takes the type of
   the first.
-- A snapshot has what stays so, and one that was saved before is restored. A step takes back
-  what its condition lets through now.
+- A snapshot has what stays so, and one that was saved before is restored. In a rule that
+  was edited since, a step takes back what its condition lets through now.
 - `SaseCheckpoint` has a field `read_ahead`, and `SaseCheckpointExt::checkpoint` takes the
   clocks of the pattern's steps. In `varpulis-sase`, `SaseEngine::follow_step_clocks` takes
   a `HeldAhead`, the room that the patterns of one engine share, and `StepClocks` answer by

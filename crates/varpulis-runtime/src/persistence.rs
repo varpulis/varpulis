@@ -1942,6 +1942,8 @@ pub struct SaseCheckpoint {
     pub layout: Option<u64>,
     /// What it had read ahead of a source that lags. Left out when it held
     /// nothing.
+    // A field that comes after this one has it written always: a positional
+    // array leaves out no place but the last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_ahead: Option<ReadAheadCheckpoint>,
 }
