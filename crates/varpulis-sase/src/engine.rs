@@ -1887,8 +1887,9 @@ impl SaseEngine {
     /// `clocks`, for a snapshot. `None` when that is nothing.
     pub fn read_ahead(&self, clocks: &StepClocks<'_>) -> Option<ReadAhead<&SharedEvent>> {
         let evaluator = self.evaluator.as_deref();
-        let may_take = |step, event: &SharedEvent| self.parts.may_take(step, event, evaluator);
-        self.ahead.as_ref()?.held(clocks, may_take)
+        self.ahead.as_ref()?.held(clocks, |step, event| {
+            self.parts.may_take(step, event, evaluator)
+        })
     }
 
     /// The type of each step that it holds events for, in the order of
@@ -1902,9 +1903,10 @@ impl SaseEngine {
     /// now. A pattern that holds none takes none.
     pub fn restore_read_ahead(&mut self, held: Option<ReadAhead<SharedEvent>>) {
         let evaluator = self.evaluator.as_deref();
-        let may_take = |step, event: &SharedEvent| self.parts.may_take(step, event, evaluator);
         if let Some(ahead) = &mut self.ahead {
-            ahead.hold_again(held, may_take);
+            ahead.hold_again(held, |step, event| {
+                self.parts.may_take(step, event, evaluator)
+            });
         }
     }
 
@@ -1953,7 +1955,7 @@ impl SaseEngine {
     pub fn end_runs_over(&mut self, clocks: &StepClocks<'_>) {
         self.keep_the_passed(None, Some(clocks));
         if let Some(ahead) = &mut self.ahead {
-            ahead.before_the_clocks_go_back(clocks);
+            ahead.let_go(clocks);
         }
         if let Some(steps) = &self.steps {
             let over = |run: &Run| steps.is_over(run, clocks);
@@ -3579,10 +3581,18 @@ impl SaseEngine {
         self.check_global_negations(&event);
 
         if let Some(ahead) = &mut self.ahead {
-            let field = self.partition_by.as_deref();
-            let evaluator = self.evaluator.as_deref();
-            let may_take = |step, event: &SharedEvent| self.parts.may_take(step, event, evaluator);
-            ahead.meet(&event, clocks, &self.nfa, field, evaluator, may_take);
+            if ahead.goes_past(event.timestamp) {
+                let field = self.partition_by.as_deref();
+                let evaluator = self.evaluator.as_deref();
+                ahead.meet(
+                    &event,
+                    clocks,
+                    &self.nfa,
+                    field,
+                    evaluator,
+                    |step, event| self.parts.may_take(step, event, evaluator),
+                );
+            }
         }
 
         // PERF(Opt7): Borrow partition_by instead of cloning per event
@@ -3613,10 +3623,12 @@ impl SaseEngine {
         }
 
         if let Some(ahead) = &mut self.ahead {
-            let evaluator = self.evaluator.as_deref();
-            let refused = |step| self.parts.has_refused(step);
-            let may_take = |step, event: &SharedEvent| self.parts.may_take(step, event, evaluator);
-            ahead.note(&event, clocks, refused, may_take);
+            if ahead.note(&event) {
+                let evaluator = self.evaluator.as_deref();
+                ahead.sort_out(clocks, |step, event| {
+                    self.parts.may_take(step, event, evaluator)
+                });
+            }
         }
         self.hand_on(completed)
     }

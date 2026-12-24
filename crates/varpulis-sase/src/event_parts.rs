@@ -87,6 +87,9 @@ pub(crate) struct SiteMap {
     sited: bool,
     /// By state: the site of the state's own condition.
     step: Vec<Option<usize>>,
+    /// By state: that condition, where it reads the event alone and has no site,
+    /// as only a start reads it.
+    of_a_start: Vec<Option<Predicate>>,
     /// By the state an absence confirms the run to
     /// (`NegationInfo::continue_state`, `NegationConstraint::next_state`):
     /// the site of the negated step's condition.
@@ -154,6 +157,7 @@ impl EventParts {
         let states = nfa.states.len();
         let mut parts = SiteMap {
             step: vec![None; states],
+            of_a_start: vec![None; states],
             absence: vec![None; states],
             options: vec![Vec::new(); states],
             conditions: vec![Vec::new(); states],
@@ -176,6 +180,8 @@ impl EventParts {
                         Some(state.event_type.as_deref()),
                         waited[id],
                     );
+                } else {
+                    parts.of_a_start[id] = Some(predicate.clone());
                 }
             }
             if let Some(info) = &state.negation_info {
@@ -278,13 +284,6 @@ impl EventParts {
         if let Some(site) = self.step[state] {
             self.verdicts[site] = self.generation << 1 | 1;
         }
-    }
-
-    /// Whether the step at `state` has refused the event being processed, on the
-    /// parts of its condition that read the event alone. One that no run waited
-    /// at has refused none.
-    pub(crate) fn has_refused(&self, state: usize) -> bool {
-        self.step[state].and_then(|site| self.verdict(site)) == Some(false)
     }
 }
 
@@ -636,23 +635,17 @@ impl SiteMap {
     }
 }
 
-impl SiteMap {
-    /// Whether the parts of `site` that read the event alone, if it has some, do
-    /// not refuse `event`. They are read now, and count nothing.
-    fn lets(
-        &self,
-        site: Option<usize>,
-        event: &Event,
-        evaluator: Option<&dyn ExprEvaluator>,
-    ) -> bool {
-        site.is_none_or(|site| {
-            let evaluator = evaluator.map(Uncounted);
-            let evaluator = evaluator.as_ref().map(|e| e as &dyn ExprEvaluator);
-            let parts = &self.sites[site].event;
-            quietly(|| takes(parts, event, &FxHashMap::default(), evaluator))
-        })
-    }
+/// Whether the `parts` of a condition that read the event alone, if it has some,
+/// do not refuse `event`. They are read now, and count nothing.
+fn lets(parts: Option<&Predicate>, event: &Event, evaluator: Option<&dyn ExprEvaluator>) -> bool {
+    parts.is_none_or(|parts| {
+        let evaluator = evaluator.map(Uncounted);
+        let evaluator = evaluator.as_ref().map(|e| e as &dyn ExprEvaluator);
+        quietly(|| takes(parts, event, &FxHashMap::default(), evaluator))
+    })
+}
 
+impl SiteMap {
     /// Whether the step at `state` does not refuse `event`, on the parts of its
     /// condition that read the event alone. They are read now, and count nothing.
     pub(crate) fn may_take(
@@ -661,7 +654,8 @@ impl SiteMap {
         event: &Event,
         evaluator: Option<&dyn ExprEvaluator>,
     ) -> bool {
-        self.lets(self.step[state], event, evaluator)
+        let parts = self.step[state].map(|site| &self.sites[site].event);
+        lets(parts.or(self.of_a_start[state].as_ref()), event, evaluator)
     }
 
     /// Whether an option does not refuse `event`, which a snapshot holds
@@ -674,7 +668,8 @@ impl SiteMap {
         event: &Event,
         evaluator: Option<&dyn ExprEvaluator>,
     ) -> bool {
-        self.lets(self.site_of_option(state, branch, option), event, evaluator)
+        let site = self.site_of_option(state, branch, option);
+        lets(site.map(|site| &self.sites[site].event), event, evaluator)
     }
 
     /// What is left to read of the `where` of `option`, the one at `(state,
