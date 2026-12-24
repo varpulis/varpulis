@@ -17,8 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A run holds at most 20 events that wait; past that the oldest leaves, but for the
   one that opened the run, and may miss its match. The log says so once for each
   `and` of a program, and `and_events_evicted`, a new count of `LossCounters`,
-  counts each event that comes to a full run, once at each pattern: `Program::losses`
-  gives it, and `varpulis simulate` a line at the end.
+  counts each event that comes to a full run, once for each stream that reads the
+  pattern: `Program::losses` gives it, and `varpulis simulate` a line at the end.
 - An event that cannot be in a run's match is not taken by the run and does not wait
   in it. In `Login as l and Badge where user == l.user as b and Copy where user ==
   b.user as c`, a run that a copy opened takes the logins of its `user` alone: what
@@ -44,10 +44,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in `((A or (A -> B)) -> C) or D`, an A ends the inner `or`, and a C is next.
 - Under `.stnm()`, an event that starts an alternative of an `or` opens no run,
   though an absence before the `or` forbids it to the other alternatives.
-- Under processing time, an absence gives its match at the first event after its
-  deadline, however busy the stream.
-- `sequence_steps_out_of_order` no longer counts an event that only an alternative
-  already started could have taken.
+- Under processing time, an absence gives its match at the first event that the
+  pattern reads after its deadline, however busy the stream. With `partition by`,
+  events of other keys can leave it up to 100 ms more.
+- `sequence_steps_out_of_order` counts an event out of order that a step, an
+  operand or an alternative not started yet could have taken. One for which only a
+  started alternative has a place is not counted.
+- A snapshot is of version 3 too while a run is in an `or` that starts an
+  alternative of another, or holds in an `and` an event that came before one that
+  the absence forbids.
 
 ### Changed (breaking): a string, a list and a map are shared
 
@@ -110,8 +115,9 @@ gives and the other reads wait for one another.
   `Program::waiting` gives, for each stream, how many events wait, since what
   time and for which type.
 - A snapshot taken while an event waits is of version 3, which an earlier
-  version of Varpulis refuses. A program where nothing can come out of order
-  always writes version 2, which it reads.
+  version of Varpulis refuses. So is one that holds a run of the two kinds named
+  at the end of the entry on `and` and `or`. Any other is of version 2, which it
+  reads.
 - A stream that gives events of the type of a `timer()`, and reads that timer,
   directly or through others, is in a circle, and the program is refused (E042).
 - Where events also come from outside under the name of a stream, declare that

@@ -106,9 +106,9 @@ pub struct LossCounters {
     /// one it takes, but for the one that opened it. The match that one would
     /// have been in takes another event of its operand, or is not found.
     ///
-    /// Counted once at each pattern for each event that finds a run full,
-    /// however many of its runs let one go. An event of another key does not
-    /// wait, and is not counted.
+    /// Counted once for each event that finds a run full, at each stream that
+    /// reads the pattern, however many of its runs let one go. An event of
+    /// another key does not wait, and is not counted.
     pub and_events_evicted: u64,
     /// Events discarded because a condition had no true/false value: a
     /// missing field, a type mismatch, a failed call. The event was treated

@@ -438,11 +438,10 @@ it, each event it lets go of while a match could still take it counts in
 the source, or is not found. See
 [Events Out of Order](../reference/joins.md#events-out-of-order).
 
-A run of a pattern holds at most 20 events of an `and` that wait for the
-operand they read (`B where id == a.id`, before the A). Past it, each event it
-lets go of while an operand could still take it may miss its match, and
-`and_events_evicted` counts one for each event that comes to a full run, once
-at each pattern. See
+An event of an `and` that waits for the operand it reads (`B where id == a.id`,
+before the A) may miss its match when more of them wait than a run holds.
+`and_events_evicted` counts each event that comes to a full run, once for each
+stream that reads the pattern. See
 [Both, in any order](../guides/sase-patterns.md#both-in-any-order-and).
 
 At most 10,000 events wait for a stream to read what is due before them, unless
