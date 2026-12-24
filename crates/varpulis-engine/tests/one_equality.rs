@@ -515,9 +515,9 @@ fn keyed(event_type: &str, k: i64, of: Value) -> Event {
 #[test]
 fn two_keys_of_a_snapshot_that_are_one_are_brought_together() {
     let gives = "    .aggregate(n: count(), ks: sum(k), first: first(k), last: last(k))\n    .emit(n: n, ks: ks, first: first, last: last)\n";
-    let (one, two) = (&Value::Int(7), &Value::Float(7.5));
-    // The window, the events before the snapshot, the next one, and the results.
-    let four: &[(i64, &Value)] = &[(1, one), (2, two), (3, two), (4, one)];
+    // The window, the events before the snapshot, each with one of the two keys,
+    // the next event, and the results.
+    let four: &[(i64, usize)] = &[(1, 0), (2, 1), (3, 1), (4, 0)];
     let rows = [
         // Both windows are open: one, over the five events.
         ("1m", four, 5, vec![(5, 15, 1, 5)]),
@@ -531,41 +531,41 @@ fn two_keys_of_a_snapshot_that_are_one_are_brought_together() {
         // Each of the two had taken two events since its last result.
         ("5, sliding: 5", four, 5, vec![(5, 15, 1, 5)]),
         // The event at 12 closed the window of its key at 11: the next is late.
-        (
-            "10s",
-            &[(1, one), (5, two), (12, one)],
-            10,
-            vec![(2, 17, 5, 12)],
-        ),
+        ("10s", &[(1, 0), (5, 1), (12, 0)], 10, vec![(2, 17, 5, 12)]),
         // One was to open its next window at 6: the first event held is at 4.
         (
             "10s, sliding: 5s",
-            &[(1, two), (4, one), (13, one)],
+            &[(1, 1), (4, 0), (13, 0)],
             14,
             vec![(2, 17, 4, 13), (2, 27, 13, 14), (1, 14, 14, 14)],
         ),
     ];
+    let keys = [Value::Int(7), Value::Float(7.5)];
     for (window, before, next, wanted) in rows {
         let source = format!("stream S = A\n    .partition_by(x)\n    .window({window})\n{gives}");
-        let before = before.iter().map(|&(k, x)| keyed("A", k, x.clone()));
-        let two_keys = with_two_keys(&mut program(&source), before);
+        // Whichever of the two the snapshot names first.
+        for first in [0, 1] {
+            let before = before.iter();
+            let before = before.map(|&(k, key)| keyed("A", k, keys[key ^ first].clone()));
+            let two_keys = with_two_keys(&mut program(&source), before);
 
-        let mut after = program(&source);
-        after.restore(two_keys.as_bytes()).unwrap();
-        // The program takes its own snapshot of what it holds then.
-        let again = after.snapshot().unwrap();
-        let mut after = program(&source);
-        after.restore(&again).unwrap();
-        let out = feed(
-            &mut after,
-            [keyed("A", next, one.clone()), keyed("A", 3600, text("end"))],
-        );
-        let found = |e: &Emit| (int(e, "n"), int(e, "ks"), int(e, "first"), int(e, "last"));
-        assert_eq!(
-            out.iter().map(found).collect::<Vec<_>>(),
-            wanted,
-            "{window}"
-        );
+            let mut after = program(&source);
+            after.restore(two_keys.as_bytes()).unwrap();
+            // The program takes its own snapshot of what it holds then.
+            let again = after.snapshot().unwrap();
+            let mut after = program(&source);
+            after.restore(&again).unwrap();
+            let out = feed(
+                &mut after,
+                [
+                    keyed("A", next, Value::Int(7)),
+                    keyed("A", 3600, text("end")),
+                ],
+            );
+            let found = |e: &Emit| (int(e, "n"), int(e, "ks"), int(e, "first"), int(e, "last"));
+            let found: Vec<_> = out.iter().map(found).collect();
+            assert_eq!(found, wanted, "{window}, {first}");
+        }
     }
 }
 
