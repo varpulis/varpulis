@@ -305,9 +305,9 @@ See [SASE+ Patterns Guide](../guides/sase-patterns.md#selection-and-emission-mod
 ### The Kleene event cap
 
 A Kleene closure (`all X`) lists **at most 20 events per match**, each closure of
-a pattern its own twenty. With n listed events the engine's ZDD enumerates up to
-2^n − 1 combinations, so the bound is what keeps an unbounded closure from
-exhausting memory.
+a pattern its own twenty. With n listed events, `.each()` gives n matches and
+`.subsets()` up to 2^n − 1, so the bound is what keeps an unbounded closure from
+giving matches without end.
 
 The closure goes on past its list. It ends at the event that would end a shorter
 one, a trend at its own first fall, and it still knows the last event it took:

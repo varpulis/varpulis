@@ -7,6 +7,10 @@
 //! which is particularly useful for representing Kleene pattern matches in Complex
 //! Event Processing (CEP).
 //!
+//! In Varpulis it serves the trends of several queries at once (`zdd_unified`, in
+//! `varpulis-runtime`); the matcher, `varpulis-sase`, makes the matches of a
+//! closure one at a time and does without it.
+//!
 //! ## The Problem
 //!
 //! In CEP, Kleene patterns like `A+` (one or more A events) can match exponentially

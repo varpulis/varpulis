@@ -46,14 +46,12 @@ fn a_then_no_b() -> SaseEngine {
 }
 
 /// Each match: the `A` it holds, and the seconds of its deadline.
-fn shown(matches: &[MatchResult]) -> Vec<String> {
-    matches
-        .iter()
-        .map(|m| {
-            let id = m.captured["a"].get_str("id").unwrap();
-            format!("{id}@{}", (m.completed_at.unwrap() - at(0)).num_seconds())
-        })
-        .collect()
+fn shown(matches: impl IntoIterator<Item = MatchResult>) -> Vec<String> {
+    let matches = matches.into_iter().map(|m| {
+        let id = m.captured["a"].get_str("id").unwrap();
+        format!("{id}@{}", (m.completed_at.unwrap() - at(0)).num_seconds())
+    });
+    matches.collect()
 }
 
 /// On its own clock, a pattern goes by the latest time read, whatever the
@@ -64,12 +62,12 @@ fn on_its_own_clock_a_pattern_goes_by_the_latest_time_read() {
     assert!(!engine.follows_host_clock());
     assert!(engine.process(&ev("A", "a1", 0)).is_empty());
     assert!(engine.process(&ev("A", "a2", 10)).is_empty());
-    assert_eq!(shown(&engine.process(&ev("A", "a3", 11))), ["a1@10"]);
+    assert_eq!(shown(engine.process(&ev("A", "a3", 11))), ["a1@10"]);
 
     let mut engine = a_then_no_b().with_max_out_of_orderness(Duration::from_secs(5));
     assert!(engine.process(&ev("A", "a1", 0)).is_empty());
     assert!(engine.process(&ev("A", "a2", 15)).is_empty());
-    assert_eq!(shown(&engine.process(&ev("A", "a3", 16))), ["a1@10"]);
+    assert_eq!(shown(engine.process(&ev("A", "a3", 16))), ["a1@10"]);
 }
 
 /// On its host's, no event it reads completes anything by its time: the
@@ -84,11 +82,11 @@ fn on_its_hosts_clock_a_pattern_completes_what_its_host_says() {
     // Not past the deadline yet.
     assert!(engine.complete_through(at(10)).is_empty());
     assert!(engine.process(&ev("A", "a3", 101)).is_empty());
-    assert_eq!(shown(&engine.complete_through(at(11))), ["a1@10"]);
+    assert_eq!(shown(engine.complete_through(at(11))), ["a1@10"]);
     assert!(engine.process(&ev("A", "a4", 500)).is_empty());
     assert!(engine.process(&ev("B", "b", 501)).is_empty());
     assert_eq!(
-        shown(&engine.complete_through(at(112))),
+        shown(engine.complete_through(at(112))),
         ["a2@110", "a3@111"]
     );
 }
@@ -107,7 +105,7 @@ fn a_measured_call_leaves_the_clock_to_the_host() {
         assert!(engine.process_instrumented(&ev("A", "a1", 0)).is_empty());
         assert!(engine.process_instrumented(&ev("A", "a2", 100)).is_empty());
         assert_eq!(
-            shown(&engine.complete_through(at(50))),
+            shown(engine.complete_through(at(50))),
             ["a1@10"],
             "with a manager: {managed}"
         );
@@ -191,7 +189,7 @@ fn a_wait_behind_its_hosts_clock_completes_when_it_is_said_again() {
     engine.follow_host_clock();
     assert!(engine.complete_through(at(112)).is_empty());
     assert!(engine.process(&ev("A", "a1", 90)).is_empty());
-    assert_eq!(shown(&engine.complete_through(at(112))), ["a1@100"]);
+    assert_eq!(shown(engine.complete_through(at(112))), ["a1@100"]);
 }
 
 /// A pattern whose every match comes with an event keeps its own clock,
@@ -238,7 +236,7 @@ fn the_matches_of_one_deadline_come_by_key_then_as_the_waits_started() {
         }
         let mut given = Vec::new();
         for step in steps {
-            given.extend(shown(&engine.complete_through(at(*step))));
+            given.extend(shown(engine.complete_through(at(*step))));
         }
         assert_eq!(given, wanted, "by steps {steps:?}");
     }
@@ -249,7 +247,7 @@ fn the_matches_of_one_deadline_come_by_key_then_as_the_waits_started() {
         assert!(engine.process(event).is_empty());
     }
     assert_eq!(
-        shown(&engine.complete_through(at(30))),
+        shown(engine.complete_through(at(30))),
         ["b1@10", "c1@20", "b2@20", "a1@20", "b3@20", "a2@21"]
     );
 }
@@ -313,11 +311,11 @@ fn a_late_wait_is_over_once_the_clock_has_passed_its_lateness() {
                     let end = engine.earliest_end();
                     let given = if each_time || end.is_some_and(|end| end < at(clock)) {
                         match draw(3) {
-                            0 => shown(&engine.advance_watermark(at(clock))),
-                            1 => shown(&engine.complete_through(at(clock))),
+                            0 => shown(engine.advance_watermark(at(clock))),
+                            1 => shown(engine.complete_through(at(clock))),
                             _ => {
                                 engine.end_lateness(at(clock));
-                                shown(&engine.complete_through(at(clock)))
+                                shown(engine.complete_through(at(clock)))
                             }
                         }
                     } else {

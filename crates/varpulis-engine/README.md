@@ -106,9 +106,10 @@ also tries a rule from a script, in any language.
   had no value (`filters_without_value`), evaluations cut because a
   user-function call nested more than 256 deep (64 in WebAssembly), because
   they went past their budget of steps or bytes or past what their input
-  event had left, or because a list or map nested past 64 levels
-  (`calls_cut`), values left out of an `.emit()` or
-  an aggregate because their expression had none (`values_left_out`),
+  event had left, or because a list or map nested past 64 levels, and matches
+  past what their input event had left (all in `calls_cut`), values left out of
+  an `.emit()` or an aggregate because their expression had none
+  (`values_left_out`),
   events a `.to()` did not give because the topic it computes had no value
   on them (`outputs_without_topic`: each is an output that goes nowhere),
   statements of a function body that decided on a value they lacked (an
@@ -154,9 +155,10 @@ also tries a rule from a script, in any language.
   and 256 MiB of emitted events, the values in their fields included, and
   of the copies of events held until it is done, by default
   (`EvalBudget::EVENT_DEFAULT`). The events a window gives bring 5 000 steps
-  more each. An evaluation starts with the lesser of
-  its own budget and what its input event has left. A copy past the bytes
-  its input event has left is not made, and counts in `calls_cut`.
+  and 2 KiB more each, but for those that the input event put there itself. An
+  evaluation starts with the lesser of its own budget and what its input event
+  has left. A copy past the bytes its input event has left is not made, and
+  counts in `calls_cut`.
 - **`Program::compile_with` / `next_deadline` / `fire_due`**: `timer()`
   sources, on a clock the host names at load. `Program::compile` refuses a
   timer (E102): nothing would fire it. Compile with

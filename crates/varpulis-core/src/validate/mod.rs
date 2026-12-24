@@ -50,9 +50,9 @@ use crate::types::Type;
 
 /// Safety cap on the events a single Kleene closure lists.
 ///
-/// With n events the pattern engine's ZDD enumerates up to 2^n - 1
-/// combinations: 20 events is ~1 M (safe), 30 is ~1 B (OOM). The closure goes
-/// on past its list, and any count derived from the list plateaus.
+/// The closure goes on past its list, and any count derived from the list
+/// plateaus. A match of it holds the list, or a part of it: `.subsets()` gives
+/// one for each of the 2^n - 1 subsets of n events, up to a cap of its own.
 ///
 /// Declared here, next to the validator that warns about it, and consumed by
 /// `varpulis-sase`, so the number a rule author is told and the number the
