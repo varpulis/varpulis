@@ -3027,11 +3027,11 @@ stream Rise = P.emit(q: p.n, n: count(t))
 stream Rise = P.emit(q: p.n, n: count(t))
 ";
     let lines = "@0s Q { n: 1 }
-@0s X { v: 1 }
+@0s X { v: 0 }
 @1s T { v: 1 }
 @2s T { v: 2 }
 @5s Q { n: 2 }
-@12s X { v: 1 }
+@12s X { v: 0 }
 @8s T { v: 3 }
 @13s T { v: 4 }
 @40s T { v: 0 }
