@@ -62,7 +62,8 @@ pub struct Run {
     /// Creation order, unique in the process. The matches one event
     /// completes are emitted in this order, whichever structure held the
     /// runs (the visited list or the predicate index), so the order does
-    /// not depend on how runs were stored.
+    /// not depend on how runs were stored. A run cut from another, for events of a
+    /// closure that wait on, comes right after it ([`super::each`]).
     pub seq: u64,
     /// The `or` families this run belongs to, innermost last (see
     /// [`crate::nfa::OrGroup`]). Empty unless the run is following an `or`
@@ -244,7 +245,14 @@ impl Run {
     /// A creation number later than every run made so far. A restore takes
     /// one per run, in checkpoint order, which keeps the runs' relative order.
     pub fn next_seq() -> u64 {
-        NEXT_RUN_SEQ.fetch_add(1, Ordering::Relaxed)
+        Self::next_seqs(1)
+    }
+
+    /// The first of `n` creation numbers in a row, each later than every run made so
+    /// far: for a run and those that can be cut from it
+    /// ([`super::each::Waited::for_the_others`]).
+    pub(crate) fn next_seqs(n: u32) -> u64 {
+        NEXT_RUN_SEQ.fetch_add(u64::from(n.max(1)), Ordering::Relaxed)
     }
 
     /// Create a new run starting at the given NFA state.

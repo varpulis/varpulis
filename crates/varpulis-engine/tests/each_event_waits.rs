@@ -331,6 +331,41 @@ fn each_event_of_a_closure_waits_for_its_own() {
             format!("{two_orders}@4s Refund {{ order: \"o1\" }}; @5s Refund {{ order: \"o2\" }}"),
             vec!["n=1 order=\"o1\" @4"],
         ),
+        (
+            "the matches of one deadline come in the order their runs started",
+            "pattern Kept = Login as l -> all Purchase as p -> Refund where order == p.order
+                -> NOT Dispute within 10s
+             stream S = Kept.emit(user: l.user, order: p.order)"
+                .to_string(),
+            format!(
+                "@1s Login {{ user: \"bob\" }}; {two_orders}@4s Refund {{ order: \"o2\" }}; \
+                 @5s Refund {{ order: \"o1\" }}; {ends}"
+            ),
+            vec![
+                "order=\"o2\" user=\"bob\" @11",
+                "order=\"o1\" user=\"bob\" @11",
+                "order=\"o2\" user=\"ann\" @11",
+                "order=\"o1\" user=\"ann\" @11",
+            ],
+        ),
+        (
+            "and so do those of one event",
+            "stream S = Login as l -> all Purchase as p -> Refund where order == p.order
+                -> Logout
+                .within(1h)
+                .emit(user: l.user, order: p.order)"
+                .to_string(),
+            format!(
+                "{two_orders}@4s Login {{ user: \"bob\" }}; @5s Refund {{ order: \"o2\" }}; \
+                 @6s Purchase {{ order: \"o1\" }}; @7s Refund {{ order: \"o1\" }}; \
+                 @8s Logout {{ n: 1 }}"
+            ),
+            vec![
+                "order=\"o2\" user=\"ann\" @8",
+                "order=\"o1\" user=\"ann\" @8",
+                "order=\"o1\" user=\"bob\" @8",
+            ],
+        ),
     ] {
         assert_eq!(given(&vpl, &lines), matches, "{what}\n{vpl}");
     }
@@ -482,6 +517,18 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
     }
     let vpl = alone("", "user == f.user");
     assert_eq!(given(&vpl, lines), ["n=2 @3601"]);
+    // `7` and `7.0` are one value, and one key.
+    let lines = "@1s Login { code: 7 }; @2s Fail { code: 7.0 }; @3s Ok { code: 7 }; \
+         @4s Fail { code: 7 }; @7200s Fail { code: 8 }";
+    for (own, key) in [("where code == l.code", ""), ("", "partition by code")] {
+        let vpl = format!(
+            "pattern P = Login as l -> all Fail {own} as f -> NOT Ok where code == f.code
+                within 1h {key}
+             stream S = P.emit(n: count(f))"
+        );
+        assert_eq!(given(&vpl, lines), Vec::<String>::new(), "{vpl}");
+        assert_eq!(open_runs(&vpl, lines), [1, 1, 0, 0, 0], "{vpl}");
+    }
     // Two events that wait for theirs are two runs from the first answer on.
     let own = "stream S = Login as l -> all Fail as f -> Ok where user == f.user as ok
         .within(1h) .emit(user: ok.user)";

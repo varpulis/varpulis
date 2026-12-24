@@ -13,6 +13,12 @@
 //! An event that waits no more gives no match, and stays in the list of the
 //! closure, in the matches of the events after it.
 //!
+//! The matches of one event, and those of one deadline, come in the order the runs
+//! started, by their numbers ([`Run::seq`]). A run takes as many numbers as its
+//! closure lists events ([`Nfa::numbers_a_run`]). Those that are cut from it share its
+//! events out, so each has one of them: the copy that waits on comes as many places
+//! after the run it is cut from as that run keeps events.
+//!
 //! Which conditions are asked so is known as the pattern loads
 //! ([`Nfa::let_each_wait`]). One whose answer is the same for all the events of a
 //! closure is asked once for the run, as in the other emission modes:
@@ -21,13 +27,16 @@
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
+use varpulis_core::{Event, Value};
 
 use super::kleene::{Answers, KleeneCapture};
-use super::nfa::{aliases_before, aliases_bound, Nfa, State, StateType};
-use super::predicate::takes;
+use super::nfa::{aliases_before, aliases_bound, all_aliases, Nfa, State, StateType};
+use super::predicate::{compare_at_once, takes};
 use super::run::Run;
-use super::run_index::{compares_only, fields_tied, reads_only, Earlier};
-use super::types::{GlobalNegation, Predicate, SharedEvent};
+use super::run_index::{
+    compared_first, compares_only, fields_tied, reads_only, CapturedRef, Earlier,
+};
+use super::types::{CompareOp, GlobalNegation, Predicate, SharedEvent};
 use crate::ExprEvaluator;
 
 /// What a step asks of the events of the closure before it that wait.
@@ -51,12 +60,125 @@ pub(crate) struct Waited {
     /// taken an event: at the negated step right after the closure, or else at
     /// the closure's exit.
     pub(crate) after: usize,
+    /// By state, the look at a run before its step asks each.
+    steps: Vec<Look>,
+    /// By the state that an absence leads to, the look before it asks each.
+    absences: Vec<Look>,
+    /// By `.not()`, in the order they were added, the look before it asks each.
+    clauses: Vec<Look>,
+}
+
+/// A look at a run before a condition is asked of each event that waits: the plain
+/// comparisons with earlier events that it reads first. Most runs that an event
+/// comes to are not for it, and one of these says so, with nothing named, cloned or
+/// counted.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Look {
+    /// Those read before the first that reads the event of the closure.
+    once: Vec<Compared>,
+    /// From that one on, [`Look::MOST`] at most.
+    each: Vec<Compared>,
+}
+
+/// A field of the event at hand, compared with one of an earlier event.
+#[derive(Debug, Clone)]
+struct Compared {
+    field: String,
+    op: CompareOp,
+    with: CapturedRef,
+    /// Whether the earlier event is the one of the closure.
+    of_the_closure: bool,
+}
+
+impl Compared {
+    /// Whether it holds between `own`, the field of the event at hand, and the
+    /// `earlier` event. `None` when the condition has to be read to know: a value is
+    /// missing, which it counts, or the two take a walk, which it pays for.
+    #[inline]
+    fn holds(&self, own: Option<&Value>, earlier: Option<&SharedEvent>) -> Option<bool> {
+        let with = self.with.of(earlier?)?;
+        compare_at_once(own?, &with, self.op)
+    }
+}
+
+impl Look {
+    const MOST: usize = 4;
+
+    /// The look before `condition`, read by a step or an absence that finds earlier
+    /// events under the names `before`, `alias` being the closure's. `expressions` as
+    /// for [`super::run_index::IndexPlan::new`].
+    fn of(
+        condition: Option<&Predicate>,
+        alias: &str,
+        before: &[String],
+        expressions: bool,
+    ) -> Self {
+        let compared = condition.map_or_else(Vec::new, |condition| {
+            compared_first(condition, Earlier { before }, expressions)
+        });
+        let compared = compared.into_iter().map(|(field, op, with)| Compared {
+            field: field.to_owned(),
+            op,
+            of_the_closure: with.alias == alias,
+            with,
+        });
+        let mut once: Vec<Compared> = compared.collect();
+        let first = once.iter().position(|one| one.of_the_closure);
+        let mut each = once.split_off(first.unwrap_or(once.len()));
+        each.truncate(Self::MOST);
+        Self { once, each }
+    }
+
+    /// Whether the condition can hold only with an event under the alias of the
+    /// closure.
+    pub(crate) const fn reads_the_closure(&self) -> bool {
+        !self.each.is_empty()
+    }
+
+    /// Whether the condition may fit `event` for one of the events of the closure
+    /// `waited` that wait in `run`. `false` only where asking each of them would say
+    /// no and count nothing.
+    pub(crate) fn may_fit(&self, waited: &Waited, run: &Run, event: &Event) -> bool {
+        for one in &self.once {
+            let earlier = run.captured.get(&one.with.alias);
+            match one.holds(event.get(&one.field), earlier) {
+                Some(true) => {}
+                Some(false) => return false,
+                None => return true,
+            }
+        }
+        if self.each.is_empty() {
+            return true;
+        }
+        let mut own = [None; Self::MOST];
+        for (own, one) in own.iter_mut().zip(&self.each) {
+            *own = event.get(&one.field);
+        }
+        let may_fit = |of_the_closure: &SharedEvent| {
+            for (one, own) in self.each.iter().zip(own) {
+                let earlier = if one.of_the_closure {
+                    Some(of_the_closure)
+                } else {
+                    run.captured.get(&one.with.alias)
+                };
+                match one.holds(own, earlier) {
+                    Some(true) => {}
+                    Some(false) => return false,
+                    None => return true,
+                }
+            }
+            true
+        };
+        let taken = run.kleene_capture.as_deref();
+        taken.is_some_and(|taken| taken.one_waiting(&waited.alias, may_fit))
+    }
 }
 
 impl Nfa {
     /// Say what each step, each absence and each of `clauses`, the `.not()`s of the
     /// pattern, asks of the events of the last closure: under `.each()` (`each`),
-    /// when no closure ends the pattern. `key` is the field of `partition by`.
+    /// when no closure ends the pattern. `key` is the field of `partition by`, and
+    /// `expressions` as for [`super::run_index::IndexPlan::new`].
     ///
     /// A condition that reads the alias of the closure asks each event, unless
     /// what it reads there is the same in all of them ([`fields_tied`]). An absence
@@ -68,6 +190,7 @@ impl Nfa {
         &mut self,
         each: bool,
         key: Option<&str>,
+        expressions: bool,
         clauses: &mut [GlobalNegation],
     ) {
         for state in &mut self.states {
@@ -107,10 +230,12 @@ impl Nfa {
         };
         let closure = last.id;
 
-        let before = &aliases_before(self)[closure];
+        let before = aliases_before(self);
         let own = last.predicate.as_ref();
-        let mut tied =
-            own.map_or_else(Vec::new, |own| fields_tied(own, &alias, Earlier { before }));
+        let step = Earlier {
+            before: &before[closure],
+        };
+        let mut tied = own.map_or_else(Vec::new, |own| fields_tied(own, &alias, step));
         tied.extend(key);
         let asks_each = |condition: Option<&Predicate>| {
             condition.is_some_and(|condition| !compares_only(condition, &alias, &tied))
@@ -141,7 +266,7 @@ impl Nfa {
             .collect();
         let mut some_stop = !absences.is_empty() || last.gives.is_some();
         if taken_again.is_none() {
-            for clause in clauses {
+            for clause in clauses.iter_mut() {
                 clause.asks_each = forbids_each(clause.predicate.as_ref());
                 some_stop |= clause.asks_each;
             }
@@ -150,10 +275,32 @@ impl Nfa {
             return;
         }
 
+        let look = |condition: Option<&Predicate>, before: &[String]| {
+            Look::of(condition, &alias, before, expressions)
+        };
+        let mut before_steps = vec![Look::default(); self.states.len()];
+        for &step in &steps {
+            before_steps[step] = look(self.states[step].predicate.as_ref(), &before[step]);
+        }
+        let mut before_absences = vec![Look::default(); self.states.len()];
+        for &absence in &absences {
+            if let Some(info) = &self.states[absence].negation_info {
+                if let Some(slot) = before_absences.get_mut(info.continue_state) {
+                    *slot = look(info.predicate.as_ref(), &before[absence]);
+                }
+            }
+        }
+        let all = all_aliases(self);
+        let before_clauses = clauses.iter();
+        let before_clauses = before_clauses.map(|clause| look(clause.predicate.as_ref(), &all));
+        let before_clauses = before_clauses.collect();
         self.waited = Some(Box::new(Waited {
             closure,
             alias,
             after,
+            steps: before_steps,
+            absences: before_absences,
+            clauses: before_clauses,
         }));
         if some_stop {
             for state in &mut self.states[closure + 1..] {
@@ -170,6 +317,11 @@ impl Nfa {
                 info.asks_each = true;
             }
         }
+    }
+
+    /// How many numbers a run takes, `most` being how many events a closure lists.
+    pub(crate) fn numbers_a_run(&self, most: u32) -> u32 {
+        self.waited.as_ref().map_or(1, |_| most.max(1))
     }
 
     /// The closure whose events each wait for their own, if `run` went through it.
@@ -208,6 +360,23 @@ impl Waited {
     fn listed(&self, run: &Run) -> u32 {
         let taken = run.kleene_capture.as_deref();
         taken.map_or(0, |taken| taken.len_of(&self.alias))
+    }
+
+    /// Whether the step at `state` may take `event` for one that waits ([`Look`]).
+    pub(crate) fn step_may_take(&self, state: usize, run: &Run, event: &Event) -> bool {
+        let look = self.steps.get(state);
+        look.is_none_or(|look| look.may_fit(self, run, event))
+    }
+
+    /// Whether the absence that leads to `next` may forbid `event` to one that waits.
+    pub(crate) fn absence_may_forbid(&self, next: usize, run: &Run, event: &Event) -> bool {
+        let look = self.absences.get(next);
+        look.is_none_or(|look| look.may_fit(self, run, event))
+    }
+
+    /// The look before the `.not()` numbered `clause`.
+    pub(crate) fn before_clause(&self, clause: usize) -> Option<&Look> {
+        self.clauses.get(clause)
     }
 
     /// Ask `holds` of each event that waits ([`KleeneCapture::ask`]).
@@ -300,12 +469,25 @@ impl Waited {
         Some(std::mem::replace(named, event))
     }
 
+    /// The number of a copy of `run` that holds some of its events, `run` keeping
+    /// `kept` of them.
+    const fn after(run: &Run, kept: usize) -> u64 {
+        run.seq + kept as u64
+    }
+
+    /// The number of a copy of `run` that holds the events `run` has just let go.
+    pub(crate) fn number_after(&self, run: &Run) -> u64 {
+        let taken = run.kleene_capture.as_deref();
+        let kept = taken.map_or(0, |taken| taken.how_many_wait(&self.alias));
+        Self::after(run, kept)
+    }
+
     /// The copy of `run`, which an event takes further for those of its events at
     /// `places`, that waits on for the others. It takes no more events in the
     /// closure.
     pub(crate) fn for_the_others(&self, nfa: &Nfa, run: &Run, places: &[u32]) -> Run {
         let mut copy = run.clone();
-        copy.seq = Run::next_seq();
+        copy.seq = Self::after(run, places.len());
         if self.is_open(&copy) {
             copy.current_state = self.after;
         }
@@ -529,5 +711,103 @@ mod tests {
             assert_eq!(given[6].0, second, "{max} runs");
             assert_eq!(engine.total_runs_dropped, dropped, "{max} runs");
         }
+    }
+    /// A look at a run, before its events are asked, says no only where each of them
+    /// would, with nothing counted: the engine gives the same matches, holds the same
+    /// runs and counts the same events without it.
+    #[test]
+    fn a_look_before_the_asking_changes_nothing() {
+        use CompareOp::{Eq, Ge, Lt, NotEq};
+        let mut state = 7_u64;
+        let mut pick = |n: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005);
+            state = state.wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % n
+        };
+        let (mut matches, mut uncounted, mut looks) = (0, 0, 0);
+        for _ in 0..3_000 {
+            let mut condition = None;
+            for _ in 0..=pick(3) {
+                let part = match pick(9) {
+                    0..=2 => with("k", Eq, "b", "k"),
+                    3 => with("k", Eq, "a", "k"),
+                    4 => with("v", Ge, "b", "v"),
+                    5 => with("v", NotEq, "b", "k"),
+                    6 => with("v", Lt, "a", "v"),
+                    7 => compare("v", Ge, 1),
+                    _ => Predicate::Not(Box::new(with("v", Eq, "b", "v"))),
+                };
+                condition = Some(match condition {
+                    None => part,
+                    Some(before) if pick(6) == 0 => Predicate::Or(Box::new(before), Box::new(part)),
+                    Some(before) => both(before, part),
+                });
+            }
+            let first = [step("A", "a", None), all("B", "b", None)];
+            let c = |condition| step("C", "c", condition);
+            let shape = pick(4);
+            let last = match shape {
+                0 => vec![c(condition.clone())],
+                1 => vec![P::not(c(condition.clone())), step("D", "d", None)],
+                2 => vec![c(condition.clone()), step("D", "d", None)],
+                _ => vec![step("D", "d", None)],
+            };
+            let pattern = P::seq(first.into_iter().chain(last).collect());
+            let mut engine = SaseEngine::new(pattern.clone());
+            let mut asks_all = SaseEngine::new(pattern);
+            if shape == 3 {
+                engine.add_negation("C".into(), condition.clone());
+                asks_all.add_negation("C".into(), condition.clone());
+            }
+            if let Some(waited) = asks_all.nfa_mut().waited.as_mut() {
+                let seen = |looks: &[Look]| looks.iter().any(|look| !look.each.is_empty());
+                let all = [&waited.steps, &waited.absences, &waited.clauses];
+                looks += u32::from(all.into_iter().any(|looks| seen(looks)));
+                waited.steps.clear();
+                waited.absences.clear();
+                waited.clauses.clear();
+            }
+            for at in 0..14 {
+                let ty = ["A", "B", "B", "C", "C", "D"][if at == 0 { 0 } else { pick(6) }];
+                let mut event = Event::new(ty);
+                for field in ["k", "v"] {
+                    let value = match pick(12) {
+                        0 => continue,
+                        1 => Value::Null,
+                        2 => Value::str("1"),
+                        3 => Value::array(vec![Value::Int(1)]),
+                        4 => Value::Float(1.0),
+                        5 => Value::Float(f64::NAN),
+                        _ => Value::Int(pick(3) as i64),
+                    };
+                    event = event.with_field(field, value);
+                }
+                let at = DateTime::from_timestamp(1_600_000_000 + at, 0).unwrap();
+                let event = event.with_timestamp(at);
+                let given = |engine: &mut SaseEngine| {
+                    let matches = engine.process(&event);
+                    let events = |m: &MatchResult| {
+                        let places = m.stack.iter().map(|e| e.event.timestamp);
+                        (m.captured["b"].timestamp, places.collect::<Vec<_>>())
+                    };
+                    let matches: Vec<_> = matches.iter().map(events).collect();
+                    let stats = engine.stats();
+                    (
+                        matches,
+                        stats.active_runs,
+                        engine.total_events_without_value,
+                    )
+                };
+                let (with_it, without) = (given(&mut engine), given(&mut asks_all));
+                assert_eq!(with_it, without, "shape {shape}, {condition:?}, {event:?}");
+                matches += with_it.0.len();
+                uncounted = with_it.2.max(uncounted);
+            }
+        }
+        // The programs do what is compared: they match, leave values out, and look.
+        assert!(
+            matches > 5_000 && uncounted > 3 && looks > 1_500,
+            "{matches} {uncounted} {looks}"
+        );
     }
 }

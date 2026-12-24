@@ -372,6 +372,20 @@ fn compare(
     }
 }
 
+/// What [`compare`] says where nothing walks: `None` for a walk, and for two values
+/// that do not compare.
+#[inline]
+pub(crate) fn compare_at_once(left: &Value, right: &Value, op: CompareOp) -> Option<bool> {
+    match op {
+        CompareOp::Eq | CompareOp::NotEq => {
+            let equal = left.vpl_eq_at_once(right)?;
+            Some(equal == (op == CompareOp::Eq))
+        }
+        _ if left.is_walked() && right.is_walked() => None,
+        _ => left.vpl_ordered(right, |order| orders(order, op)),
+    }
+}
+
 /// `left op right`, a walk ([`Value::is_walked`]), made by `evaluator`:
 /// `None` when it was cut.
 #[cold]

@@ -979,6 +979,13 @@ fn advance_inner(
 /// the event at hand is forbidden to, by the absences that `run` watches and that
 /// are asked of each.
 fn forbidden_to(ctx: &Step<'_>, waited: &Waited, run: &mut Run) -> Vec<u32> {
+    let mut asked = run.pending_negations.iter().filter(|a| a.asks_each);
+    if !asked.any(|absence| {
+        *ctx.event.event_type == absence.forbidden_type
+            && waited.absence_may_forbid(absence.next_state, run, ctx.event)
+    }) {
+        return Vec::new();
+    }
     let watched = std::mem::take(&mut run.pending_negations);
     let answers = waited.ask(run, |_, captured| {
         let mut of_each = watched.iter().filter(|absence| absence.asks_each);
@@ -1048,7 +1055,7 @@ fn hold_apart(waited: &Waited, run: &mut Run, places: &[u32], effects: &mut Effe
     }
     waited.keep(&mut theirs, places);
     if waited.one_waits(run) {
-        theirs.seq = Run::next_seq();
+        theirs.seq = waited.number_after(run);
         effects.forks.push(Fork {
             run: theirs,
             of: run.seq,
@@ -1778,8 +1785,11 @@ fn could_enter(
     if state.asks != Asks::Nothing {
         if let Some(waited) = nfa.waited_in(run) {
             if state.asks == Asks::Each {
-                let takes =
-                    |captured: &_| step_matches(event, state, captured, evaluator, parts, false);
+                let left = left_to_ask(waited, state, run, event, evaluator, parts, false);
+                let Some(left) = left else {
+                    return false;
+                };
+                let takes = |captured: &_| rest_holds(Some(left), event, captured, evaluator);
                 return waited.one_says(run, takes);
             }
             if !waited.one_waits(run) {
@@ -1888,6 +1898,30 @@ pub(crate) fn step_matches(
     )
 }
 
+/// What is left to ask, for `event`, of each event of the closure `waited` that waits in
+/// `run`, by `state`, a step that asks each: its condition without the parts that read the
+/// event alone, as [`step_matches`] reads it. `None` when it takes the event for none of
+/// them, by its type, by those parts, or at a look ([`super::each::Look`]).
+#[inline]
+#[allow(clippy::option_option)] // as `Reading`
+fn left_to_ask<'a>(
+    waited: &Waited,
+    state: &'a State,
+    run: &Run,
+    event: &varpulis_core::Event,
+    evaluator: Option<&dyn ExprEvaluator>,
+    parts: &'a EventParts,
+    checked: bool,
+) -> super::event_parts::Reading<'a> {
+    let of_another_type = |ty: &String| *event.event_type != *ty;
+    if state.event_type.as_ref().is_some_and(of_another_type) {
+        return None;
+    }
+    let left = parts.step(state, event, evaluator, checked)?;
+    let may_take = waited.step_may_take(state.id, run, event);
+    may_take.then_some(left)
+}
+
 /// Whether `state`, a step the run could take next, takes `event`: its type
 /// and its `where` ([`step_matches`]).
 ///
@@ -1963,7 +1997,7 @@ fn enter(
 /// that wait ([`super::each`]). It takes the event for those that it fits, and a
 /// copy of the run waits on for the others: under strict contiguity there is none,
 /// for the event is not the next of theirs.
-#[cold]
+#[inline(never)]
 fn enter_for_each(
     ctx: &Step<'_>,
     run: &mut Run,
@@ -1972,6 +2006,12 @@ fn enter_for_each(
 ) -> Option<RunAdvanceResult> {
     let nfa = ctx.nfa;
     let next_state = &nfa.states[next_id];
+    let of_another_type = |ty: &String| *ctx.event.event_type != *ty;
+    if next_state.negation_info.is_none()
+        && next_state.event_type.as_ref().is_some_and(of_another_type)
+    {
+        return None;
+    }
     let Some(waited) = nfa.waited_in(run) else {
         return enter_whole(ctx, run, next_id, effects);
     };
@@ -1984,15 +2024,10 @@ fn enter_for_each(
         }
         return entered;
     }
+    let (event, evaluator) = (ctx.event, ctx.evaluator);
+    let left = left_to_ask(waited, next_state, run, event, evaluator, ctx.parts, true)?;
     let answers = waited.ask(run, |_, captured| {
-        step_matches(
-            ctx.event,
-            next_state,
-            captured,
-            ctx.evaluator,
-            ctx.parts,
-            true,
-        )
+        rest_holds(Some(left), event, captured, evaluator)
     });
     if answers.yes.is_empty() {
         return None;

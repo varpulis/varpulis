@@ -1427,6 +1427,24 @@ pub(crate) fn compared_with<'p>(
     compared.map(|c| (c.field, c.op, c.captured)).collect()
 }
 
+/// [`compared_with`], up to the first part that is no such comparison, but for the
+/// answer of the stream that the step names: what a condition in its reading order
+/// ([`in_reading_order`]) reads of a run first.
+pub(crate) fn compared_first<'p>(
+    condition: &'p Predicate,
+    step: Earlier<'_>,
+    expressions: bool,
+) -> Vec<(&'p str, CompareOp, CapturedRef)> {
+    let mut parts = Vec::new();
+    collect_conjuncts(condition, &mut parts);
+    parts.retain(|part| !matches!(part, Predicate::LetThrough(_)));
+    let compared = parts.into_iter().map_while(|part| {
+        let read = expressions || !matches!(part, Predicate::Expr(_));
+        read.then(|| comparison(part, step)).flatten()
+    });
+    compared.map(|c| (c.field, c.op, c.captured)).collect()
+}
+
 /// `cmp` read the other way round: `a op b` is `b flip(op) a`.
 fn flip(op: CompareOp) -> CompareOp {
     match op {

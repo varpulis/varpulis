@@ -197,10 +197,23 @@ impl KleeneCapture {
         Some(answers)
     }
 
+    /// Whether `holds` says yes of an event of the closure `alias` that waits.
+    pub(crate) fn one_waiting(
+        &self,
+        alias: &str,
+        mut holds: impl FnMut(&SharedEvent) -> bool,
+    ) -> bool {
+        let closure = self.named(alias);
+        closure.is_some_and(|closure| closure.waiting().any(|(_, event)| holds(event)))
+    }
+
     /// The last event of the closure `alias` that waits. `None` too when the
     /// run went through no such closure.
     pub(crate) fn last_waiting(&self, alias: &str) -> Option<&SharedEvent> {
-        self.named(alias)?.waiting().last().map(|(_, event)| event)
+        let closure = self.named(alias)?;
+        let mut listed = closure.events.iter().enumerate().rev();
+        let last = listed.find(|(place, _)| !closure.gone.contains(&(*place as u32)))?;
+        Some(last.1)
     }
 
     /// Whether the run went through the closure `alias`.
@@ -220,6 +233,12 @@ impl KleeneCapture {
     pub(crate) fn len_of(&self, alias: &str) -> u32 {
         self.named(alias)
             .map_or(0, |closure| closure.events.len() as u32)
+    }
+
+    /// How many events of the closure `alias` wait.
+    pub(crate) fn how_many_wait(&self, alias: &str) -> usize {
+        self.named(alias)
+            .map_or(0, |closure| closure.events.len() - closure.gone.len())
     }
 
     /// The events at `places` in the list of the closure `alias` wait no more.
