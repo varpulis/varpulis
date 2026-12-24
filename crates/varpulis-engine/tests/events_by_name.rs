@@ -83,6 +83,7 @@ fn forms() -> Vec<(&'static str, Value)> {
         ("@[\"amount\"]", json!(7.0)),
         ("@[\"event_type\"]", json!("Order")),
         ("get(@, \"amount\")", json!(7.0)),
+        ("get(@, to_string(\"amount\"))", json!(7.0)),
         ("@ is null", json!(false)),
         ("@ is not null", json!(true)),
         ("is_null(@)", json!(false)),

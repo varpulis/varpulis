@@ -8,6 +8,7 @@
 //! The events come with their time beside their fields, and have no field
 //! `timestamp`: a read that finds the field and not the time fails here.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::DateTime;
@@ -314,8 +315,16 @@ const OF_A_SEQUENCE: [From; 11] = [
     ),
 ];
 
-/// The first of [`OF_A_SEQUENCE`], that read no other event.
-const NO_OTHER_OF_A_SEQUENCE: usize = 8;
+/// Of [`OF_A_SEQUENCE`], the ways of the match alone, and those of a join that
+/// takes it. After them, another event is read beside it.
+const ALONE: Range<usize> = 0..5;
+const JOINED: Range<usize> = 5..8;
+
+/// The types of the events of [`events`]: a match that a `D` is joined to has no
+/// field named as a step.
+const TYPES: &str = "event A:\n    k: str\n    v: int\n    one: int\n\n\
+                     event B:\n    k: str\n    v: int\n    tag: str\n\n\
+                     event C:\n    k: str\n    v: int\n\nevent D:\n    k: str\n\n";
 
 /// A join of two sources, one of them a stream that has two names.
 const JOIN: &str = "join(Order, Payments)\n    .on(Order.k == Payments.k)\n    .window(1m)";
@@ -445,8 +454,11 @@ struct Matched {
 /// The match of a sequence, and that of a join; and the names alone of the
 /// events that each has, where no other event is read that may have a field of
 /// that name.
-fn matches() -> [Matched; 4] {
+fn matches() -> [Matched; 5] {
     let (sequence, join) = (&OF_A_SEQUENCE, &OF_A_JOIN);
+    // On the match of a join, a name that is compared is a field.
+    let mut of_a_join = names_alone();
+    of_a_join.retain(|(read, _)| !read.contains("==") && !read.contains("??"));
     [
         Matched {
             above: "",
@@ -460,7 +472,14 @@ fn matches() -> [Matched; 4] {
             text: MATCH,
             events: events(),
             reads: names_alone(),
-            from: &sequence[..NO_OTHER_OF_A_SEQUENCE],
+            from: &sequence[ALONE],
+        },
+        Matched {
+            above: TYPES,
+            text: MATCH,
+            events: events(),
+            reads: of_a_join,
+            from: &sequence[JOINED],
         },
         Matched {
             above: PAYMENTS,

@@ -16,11 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two. It is null where the step took no event, on one side of an `or`: `p is
   null` holds there.
 - So is the name of a source on the match of a join, `Payment is null` in a
-  `left_join`; so are the type and the alias of the event that a stream reads,
-  and in the condition of a step those of the event it judges. `m.Order` is the
-  event of `Order` in the match that `m` is, and `m.Order.amount` a field of it:
-  by the name of the stream that makes the match, by an alias, and by that of a
-  step which took it.
+  `left_join`; so are the alias of the event that a stream reads and, once it is
+  declared, its type, and in the condition of a step those of the event it
+  judges. `m.Order` is the event of `Order` in the match that `m` is, and
+  `m.Order.amount` a field of it: by the name of the stream that makes the match,
+  by an alias, and by that of a step which took it.
 - A field of the event at hand comes first, where its type declares it or an
   operator gives it. An event that nothing declares may have a field of any
   name: compared, computed with, tested for null, read by a key or by a built-in

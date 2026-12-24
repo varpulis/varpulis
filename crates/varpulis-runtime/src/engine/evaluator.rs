@@ -3804,9 +3804,8 @@ fn eval_inner(
             }
         }
         Expr::Timestamp(ns) => Some(Value::Timestamp(*ns)),
-        // `a?.b` is `a.b`: member access here already answers nothing, rather
-        // than failing, when `a` is missing or null.
-        // The same, where the event at hand may have the name as a field.
+        // An event by its name alone, where the event at hand may have a field
+        // of that name.
         Expr::OptionalMember { expr, member } if member.is_empty() => {
             let field = eval_inner(expr, event, ctx, functions, bindings);
             if field.is_some() || is_cut() {
@@ -3814,6 +3813,8 @@ fn eval_inner(
             }
             steps::whole(expr, event, ctx)
         }
+        // `a?.b` is `a.b`: member access here already answers nothing, rather
+        // than failing, when `a` is missing or null.
         Expr::OptionalMember {
             expr: object,
             member,

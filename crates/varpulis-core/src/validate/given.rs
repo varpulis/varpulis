@@ -660,6 +660,7 @@ impl<'a, 'p> Stood<'a, 'p> {
         let source = source.and_then(|under| under.events.first());
         source.map_or(self.event, |found| found.event)
     }
+
     /// How to read a field of the event `name` stands for.
     fn field(&self, name: &str) -> String {
         if let Some(under) = &self.source {
@@ -883,15 +884,13 @@ fn field_of_one<'e: 'a, 'a, 'p>(
         _ => return None,
     };
     let (name, event, stood) = of_a_match(v, of, at)?;
-    if field == "LEN"
-        || matches!(at.used, Use::Text)
-        || at.event().is_some_and(|at_hand| {
-            at_hand.alias.is_some_and(|alias| {
-                matches!(of, Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. }
-            if matches!(&**expr, Expr::Ident(of) if of == alias))
-            })
-        })
-    {
+    let the_source = at.event().and_then(|at_hand| at_hand.alias);
+    let is_by_the_source = matches!(
+        of,
+        Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. }
+            if matches!(&**expr, Expr::Ident(of) if the_source == Some(of))
+    );
+    if is_by_the_source || field == "LEN" || matches!(at.used, Use::Text) {
         return None;
     }
     let read = the_event_alone(name, Around::Value, event, &stood, at.is_in_a_body())?;

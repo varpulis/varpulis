@@ -1470,7 +1470,7 @@ fn a_topic_reads_a_name_as_an_emit_does() {
         assert!(values > before, "no name has a value\n{above}");
     }
     assert!(wrong.is_empty(), "{wrong}");
-    assert_eq!((values, missing, refused), (482, 1451, 584));
+    assert_eq!((values, missing, refused), (488, 1451, 578));
 }
 
 /// After an `.emit()`, the topic of a `.to()` reads the event that it made,
