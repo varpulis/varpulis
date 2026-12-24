@@ -409,10 +409,18 @@ fn one_order_with_the_equality() {
         let mut of_a_filter = program(&format!(
             "stream S = P\n    .where(x {op} y)\n    .emit(i: i, j: j)\n"
         ));
-        let mut of_a_step = program(&format!(
-            "stream S = A as a\n    -> B where a.x {op} x as b\n    .within(1h)\n    .emit(i: a.i, j: b.i)\n"
-        ));
-        let (mut filtered, mut stepped) = (BTreeSet::new(), BTreeSet::new());
+        // The field of the event at hand on either side.
+        let of_a_step = [
+            (format!("a.x {op} x"), "i: a.i, j: b.i"),
+            (format!("x {op} a.x"), "i: b.i, j: a.i"),
+        ];
+        let mut of_a_step = of_a_step.map(|(condition, ij)| {
+            let step = program(&format!(
+                "stream S = A as a\n    -> B where {condition} as b\n    .within(1h)\n    .emit({ij})\n"
+            ));
+            (condition, step, BTreeSet::new())
+        });
+        let mut filtered = BTreeSet::new();
         for (at, (j, y)) in (0..).step_by(7200).zip(forms.iter().enumerate()) {
             let each = |event_type| {
                 let forms = forms.iter().enumerate();
@@ -424,11 +432,15 @@ fn one_order_with_the_equality() {
             });
             let ij = |e: &Emit| (int(e, "i"), int(e, "j"));
             filtered.extend(feed(&mut of_a_filter, pairs).iter().map(ij));
-            let meets = each("A").chain([event("B", at + 1, j, y)]);
-            stepped.extend(feed(&mut of_a_step, meets).iter().map(ij));
+            for (_, step, stepped) in &mut of_a_step {
+                let meets = each("A").chain([event("B", at + 1, j, y)]);
+                stepped.extend(feed(step, meets).iter().map(ij));
+            }
         }
         check(&format!(".where(x {op} y)"), &filtered, &wanted);
-        check(&format!("-> B where a.x {op} x"), &stepped, &wanted);
+        for (condition, _, stepped) in &of_a_step {
+            check(&format!("-> B where {condition}"), stepped, &wanted);
+        }
     }
     // Sorted, equal numbers stay in the order they came in.
     let mut sort = program("stream S = A\n    .emit(sorted: sort(reverse(x)))\n");
@@ -441,10 +453,50 @@ fn one_order_with_the_equality() {
     assert_eq!(out[0].event.get("sorted"), Some(&wanted));
 }
 
+/// A NaN, which a host alone gives, makes `<` false, and `>=`: it has no order
+/// with another number, and a list that holds one has no sorted copy.
+#[test]
+fn a_nan_is_in_no_order() {
+    let mut program = program(
+        "stream S = A\n    .emit(orders: [x < 1, x <= 1, x > 1, x >= 1, 1 < x, 1 >= x, x <= x], \
+         sorted: sort([1, x]) is null)\n",
+    );
+    let out = feed(&mut program, [event("A", 0, 0, &Value::Float(f64::NAN))]);
+    let none = Value::array(vec![Value::Bool(false); 7]);
+    assert_eq!(out[0].event.get("orders"), Some(&none));
+    assert_eq!(out[0].event.get("sorted"), Some(&Value::Bool(true)));
+}
+
+/// A number is in a range when `==` holds with one of its integers, past 2^53
+/// too.
+#[test]
+fn one_value_in_a_range() {
+    let mut program = program(&format!(
+        "stream S = A\n    .emit(given: x.map(n => n in {}..{}))\n",
+        PAST + 1,
+        PAST + 3
+    ));
+    let (int, float) = (Value::Int, |n: i64| Value::Float(n as f64));
+    let (numbers, wanted): (Vec<_>, Vec<_>) = [
+        (int(PAST), false),
+        (float(PAST), false),
+        (int(PAST + 1), true),
+        (int(PAST + 2), true),
+        (float(PAST + 2), true),
+        (int(PAST + 3), false),
+        (float(PAST + 4), false),
+    ]
+    .map(|(number, is_in)| (number, Value::Bool(is_in)))
+    .into_iter()
+    .unzip();
+    let out = feed(&mut program, [event("A", 0, 0, &Value::array(numbers))]);
+    assert_eq!(out[0].event.get("given"), Some(&Value::array(wanted)));
+}
+
 /// The snapshot of a program that read `events`, those of the key `[7.5]` under
 /// `[7.0]`: a key apart from `[7]`, as the two were.
 fn with_two_keys(program: &mut Program, events: impl IntoIterator<Item = Event>) -> String {
-    assert_eq!(feed(program, events).len(), 0);
+    feed(program, events);
     let snapshot = String::from_utf8(program.snapshot().unwrap()).unwrap();
     let two_keys = snapshot.replace("7.5", "7.0");
     assert_ne!(snapshot, two_keys);
@@ -458,32 +510,45 @@ fn keyed(event_type: &str, k: i64, of: Value) -> Event {
 
 /// The windows of two keys that a snapshot told apart, `[7]` and `[7.0]`, are
 /// brought together when it is restored: each event counts once, in order of
-/// time, and none is left out.
+/// time, and none is left out, but by a sliding count window that cannot hold
+/// them all with the next one.
 #[test]
 fn two_keys_of_a_snapshot_that_are_one_are_brought_together() {
     let gives = "    .aggregate(n: count(), ks: sum(k), first: first(k), last: last(k))\n    .emit(n: n, ks: ks, first: first, last: last)\n";
+    let (one, two) = (&Value::Int(7), &Value::Float(7.5));
+    // The window, the events before the snapshot, the next one, and the results.
+    let four: &[(i64, &Value)] = &[(1, one), (2, two), (3, two), (4, one)];
     let rows = [
         // Both windows are open: one, over the five events.
-        ("1m", vec![(5, 15, 1, 5)]),
-        ("1m, sliding: 30s", vec![(5, 15, 1, 5)]),
-        ("session: 30s", vec![(5, 15, 1, 5)]),
+        ("1m", four, 5, vec![(5, 15, 1, 5)]),
+        ("1m, sliding: 30s", four, 5, vec![(5, 15, 1, 5)]),
+        ("session: 30s", four, 5, vec![(5, 15, 1, 5)]),
         // Four events hold more than one window: the first three come out with
         // the next event, which starts another with the one left.
-        ("3", vec![(3, 6, 1, 3)]),
+        ("3", four, 5, vec![(3, 6, 1, 3)]),
         // The last three events, the next one among them.
-        ("3, sliding: 2", vec![(3, 12, 3, 5)]),
+        ("3, sliding: 2", four, 5, vec![(3, 12, 3, 5)]),
         // Each of the two had taken two events since its last result.
-        ("5, sliding: 5", vec![(5, 15, 1, 5)]),
+        ("5, sliding: 5", four, 5, vec![(5, 15, 1, 5)]),
+        // The event at 12 closed the window of its key at 11: the next is late.
+        (
+            "10s",
+            &[(1, one), (5, two), (12, one)],
+            10,
+            vec![(2, 17, 5, 12)],
+        ),
+        // One was to open its next window at 6: the first event held is at 4.
+        (
+            "10s, sliding: 5s",
+            &[(1, two), (4, one), (13, one)],
+            14,
+            vec![(2, 17, 4, 13), (2, 27, 13, 14), (1, 14, 14, 14)],
+        ),
     ];
-    for (window, wanted) in rows {
+    for (window, before, next, wanted) in rows {
         let source = format!("stream S = A\n    .partition_by(x)\n    .window({window})\n{gives}");
-        let events = [
-            keyed("A", 1, Value::Int(7)),
-            keyed("A", 2, Value::Float(7.5)),
-            keyed("A", 3, Value::Float(7.5)),
-            keyed("A", 4, Value::Int(7)),
-        ];
-        let two_keys = with_two_keys(&mut program(&source), events);
+        let before = before.iter().map(|&(k, x)| keyed("A", k, x.clone()));
+        let two_keys = with_two_keys(&mut program(&source), before);
 
         let mut after = program(&source);
         after.restore(two_keys.as_bytes()).unwrap();
@@ -493,7 +558,7 @@ fn two_keys_of_a_snapshot_that_are_one_are_brought_together() {
         after.restore(&again).unwrap();
         let out = feed(
             &mut after,
-            [keyed("A", 5, Value::Int(7)), keyed("A", 3600, text("end"))],
+            [keyed("A", next, one.clone()), keyed("A", 3600, text("end"))],
         );
         let found = |e: &Emit| (int(e, "n"), int(e, "ks"), int(e, "first"), int(e, "last"));
         assert_eq!(
