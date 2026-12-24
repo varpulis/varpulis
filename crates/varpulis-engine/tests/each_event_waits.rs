@@ -849,6 +849,42 @@ fn a_program_that_changed_goes_on_for_the_events_that_wait() {
     }
 }
 
+/// An event that a closure took before its `where` changed waits by itself. The run goes on
+/// with those that the closure would take now, and the runs that begin after the restore are
+/// those of the program just compiled.
+#[test]
+fn an_event_taken_under_another_condition_waits_by_itself() {
+    let vpl = |own: &str| {
+        format!(
+            "pattern P = Login as l -> all Fail {own} as f -> NOT Ok where user == f.user within 1h
+            stream S = P.emit(n: f.n)"
+        )
+    };
+    let taken = "@1s Login { user: \"a\" }; @2s Fail { user: \"x\", n: 2 }; \
+         @3s Fail { user: \"a\", n: 3 }";
+    let ok = |user: &str| format!("@4s Ok {{ user: \"{user}\" }}");
+    let next = "@5s Fail { user: \"a\", n: 5 }";
+    let of_a_later_run = "@6s Login { user: \"a\" }; @7s Fail { user: \"a\", n: 7 }; \
+         @8s Ok { user: \"a\" }; @9s Fail { user: \"a\", n: 9 }";
+    for (rest, wanted) in [
+        // The closure takes the events of one user: an `Ok` of that user ends the run.
+        (format!("{}; {next}", ok("a")), &["n=2 @3601"][..]),
+        (format!("{}; {next}", ok("x")), &["n=3 @3601", "n=5 @3601"]),
+        (format!("{}; {of_a_later_run}", ok("a")), &["n=2 @3601"]),
+    ] {
+        let mut before = compile(&vpl(""));
+        for event in events(taken) {
+            before.feed(event).unwrap();
+        }
+        let mut after = restarted(&before, &vpl("where user == l.user"));
+        let mut given = Vec::new();
+        for event in events(&format!("{rest}; @7200s Ok {{ user: \"z\" }}")) {
+            given.extend(shown(&after.feed(event).unwrap()));
+        }
+        assert_eq!(given, wanted, "{rest}");
+    }
+}
+
 /// A snapshot says which events of a closure wait no more, and is of version 3
 /// then: a reader of version 2 would give their matches.
 #[test]

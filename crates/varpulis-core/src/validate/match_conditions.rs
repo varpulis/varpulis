@@ -1669,9 +1669,11 @@ pub struct Judged {
     pub condition: Expr,
 }
 
-/// Makes each part of the `.where()`s after the pattern of a stream, in `ops`,
-/// the condition of the step that judges it, or [`Settled::gives`] where that is a
-/// closure. Nothing of a stream without a pattern.
+/// Makes each part of the `.where()`s after a stream's pattern the condition of the step
+/// that judges it.
+///
+/// It is [`Settled::gives`] where that step is a closure. Nothing of a stream without a
+/// pattern in `ops`.
 pub fn settle<'p>(
     bodies: &Bodies<'_>,
     floats: &Floats,

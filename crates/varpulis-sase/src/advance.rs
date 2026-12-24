@@ -100,23 +100,23 @@ pub(crate) fn holds_whatever_is_taken(
     truth == Some(true) && !cut.get()
 }
 
-/// Whether the events that `run` holds of the closure `alias` meet its condition
-/// `own`, each as the closure takes it after the one before. Nothing is counted.
-pub(crate) fn listed_events_fit(
+/// The places, in the list of the closure `alias`, of the events that wait in `run` and
+/// that its condition `own` would not take next: it changed since it took them. None where
+/// it takes each of the list after the one before. Nothing is counted.
+pub(crate) fn taken_on_other_terms(
     own: &Predicate,
     alias: &str,
     run: &Run,
     evaluator: Option<&dyn ExprEvaluator>,
-) -> bool {
+) -> Vec<u32> {
+    let Some(taken) = run.kleene_capture.as_deref() else {
+        return Vec::new();
+    };
     let uncounted = evaluator.map(Uncounted);
     let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
-    let closures = run.kleene_capture.iter();
-    let closures = closures.flat_map(|taken| taken.by_closure());
-    let events = closures.filter(|(of, ..)| *of == Some(alias));
-    let events = events.flat_map(|(_, events, _)| events);
     let mut captured = run.captured.clone();
     captured.remove(alias);
-    let mut fits = |event: &SharedEvent| {
+    let mut fits_after_the_one_before = |event: &SharedEvent| {
         let fits = if captured.contains_key(alias) {
             takes(own, event, &captured, evaluator)
         } else {
@@ -125,7 +125,17 @@ pub(crate) fn listed_events_fit(
         captured.insert(alias.to_string(), Arc::clone(event));
         fits
     };
-    quietly(|| events.into_iter().all(&mut fits))
+    let mut listed = taken.listed(alias).iter();
+    if quietly(|| listed.all(&mut fits_after_the_one_before)) {
+        return Vec::new();
+    }
+    let fits = |event: &SharedEvent| takes(own, event, &run.captured, evaluator);
+    let mut waiting = taken.waiting_places(alias);
+    waiting.retain(|&place| {
+        let event = &taken.listed(alias)[place as usize];
+        !quietly(|| fits(event))
+    });
+    waiting
 }
 
 /// The value `event` holds at `path`, as the evaluator reads the path

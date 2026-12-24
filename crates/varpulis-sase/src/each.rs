@@ -54,7 +54,7 @@ pub(crate) enum Asks {
 #[derive(Debug, Clone)]
 pub(crate) struct Waited {
     /// Under `.each()`. In another mode, this is for the runs that a restore brings
-    /// back from it, with events that wait no more ([`Restored`]).
+    /// back from it, with events that wait no more.
     pub(crate) each: bool,
     /// Whether something after the closure asks each of its events.
     asks_each: bool,
@@ -191,18 +191,6 @@ pub(crate) fn take_unasked() -> bool {
     UNASKED.with(|noted| noted.replace(false))
 }
 
-/// What the runs that a restore brings back hold of the closure whose events can
-/// wait apart ([`Nfa::waits_apart`]): they took them under the pattern as it was.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct Restored {
-    /// Some of its events wait no more: they give no match, whatever the pattern asks
-    /// now and whatever its mode.
-    pub(crate) some_are_gone: bool,
-    /// Some do not meet the closure's `where` as it is now: a field that it holds
-    /// equal in all the events that it takes may differ in those.
-    pub(crate) some_do_not_fit: bool,
-}
-
 impl Nfa {
     /// The closure whose events can each wait for their own, by the shape of the
     /// pattern alone: its state, its alias, and where a run waits for them once it is
@@ -233,9 +221,10 @@ impl Nfa {
     /// Say what each step, each absence and each of `clauses`, the `.not()`s of the
     /// pattern, asks of the events of the last closure: under `.each()` (`each`),
     /// when no closure ends the pattern. The events of the closure have one value in the
-    /// fields `tied`, and `expressions` is as for [`super::run_index::IndexPlan::new`]. Where runs came back
-    /// with events that wait no more (`restored`), the steps after the closure ask
-    /// for one that waits in every mode.
+    /// fields `tied`, and `expressions` is as for [`super::run_index::IndexPlan::new`].
+    /// Where runs came back from a restore with events that wait no more
+    /// (`some_are_gone`), the steps after the closure ask for one that waits in every
+    /// mode.
     ///
     /// A condition that reads the alias of the closure asks each event, unless
     /// what it reads there is the same in all of them (`tied`). An absence
@@ -246,7 +235,7 @@ impl Nfa {
     pub(crate) fn let_each_wait(
         &mut self,
         each: bool,
-        restored: Restored,
+        some_are_gone: bool,
         tied: &[&str],
         expressions: bool,
         clauses: &mut [GlobalNegation],
@@ -261,7 +250,7 @@ impl Nfa {
             clause.asks_each = false;
         }
         self.waited = None;
-        if !each && !restored.some_are_gone {
+        if !each && !some_are_gone {
             return;
         }
         let Some((closure, alias, after)) = self.waits_apart() else {
@@ -299,7 +288,7 @@ impl Nfa {
             .filter(|state| !apart(state.id) && asks_each(state.predicate.as_ref()))
             .map(|state| state.id)
             .collect();
-        let mut some_stop = restored.some_are_gone || !absences.is_empty() || last.gives.is_some();
+        let mut some_stop = some_are_gone || !absences.is_empty() || last.gives.is_some();
         if taken_again.is_none() {
             for clause in clauses.iter_mut() {
                 clause.asks_each = forbids_each(clause.predicate.as_ref());
@@ -333,7 +322,7 @@ impl Nfa {
         let gives = last.gives.is_some();
         self.waited = Some(Box::new(Waited {
             each,
-            asks_each: !steps.is_empty() || !absences.is_empty() || of_a_clause || gives,
+            asks_each: each && (!steps.is_empty() || !absences.is_empty() || of_a_clause || gives),
             closure,
             alias,
             after,
@@ -559,6 +548,21 @@ impl Waited {
         let state = copy.current_state;
         (copy.or_families).retain(|m| !nfa.or_groups[m.group].is_left_at(state));
         copy
+    }
+
+    /// Give each event of `run` at `places` a run of its own, where it waits alone, and
+    /// leave the others in `run`, when it can still give a match.
+    pub(crate) fn set_apart(&self, nfa: &Nfa, mut run: Run, places: &[u32]) -> Vec<Run> {
+        let taken = run.kleene_capture.as_deref();
+        let waiting = taken.map_or_else(Vec::new, |taken| taken.waiting_places(&self.alias));
+        let alone = |&place: &u32| {
+            let others: Vec<u32> = waiting.iter().copied().filter(|&p| p != place).collect();
+            self.for_the_others(nfa, &run, &others)
+        };
+        let copies: Vec<Run> = places.iter().map(alone).collect();
+        self.let_go(&mut run, places);
+        let goes_on = self.is_open(&run) || self.one_waits(&run);
+        goes_on.then_some(run).into_iter().chain(copies).collect()
     }
 }
 

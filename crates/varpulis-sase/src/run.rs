@@ -63,7 +63,7 @@ pub struct Run {
     /// completes are emitted in this order, whichever structure held the
     /// runs (the visited list or the predicate index), so the order does
     /// not depend on how runs were stored. A run cut from another, for events of a
-    /// closure that wait on, comes right after it ([`super::each`]).
+    /// closure that wait on, comes right after it.
     pub seq: u64,
     /// The `or` families this run belongs to, innermost last (see
     /// [`crate::nfa::OrGroup`]). Empty unless the run is following an `or`

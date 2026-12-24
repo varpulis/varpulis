@@ -10,8 +10,8 @@ use varpulis_core::{PartitionKey, Value};
 
 use super::advance::{
     absence_follows_closure, advance_run_shared, complete_at_deadline, complete_run, could_take,
-    holds_whatever_is_taken, join_ors, leave_or_families, listed_events_fit, of_the_group,
-    offer_to_and, only_holds, passes_over, same_group, says_nothing, step_matches,
+    holds_whatever_is_taken, join_ors, leave_or_families, of_the_group, offer_to_and, only_holds,
+    passes_over, same_group, says_nothing, step_matches, taken_on_other_terms,
     takes_on_first_entry, AndOffer, Effects, Fork, OrLeft, RunAdvanceResult, Step, Uncounted,
 };
 use super::and_op::take_evicted;
@@ -20,7 +20,7 @@ use super::backpressure::{
 };
 use super::completed::{Completed, Matches};
 use super::deadlines::{ListedDeadlines, PartitionDeadlines};
-use super::each::{take_unasked, Asks, Look, Restored, Waited};
+use super::each::{take_unasked, Asks, Look, Waited};
 use super::event_index::EventTypeIndex;
 use super::event_parts::{rest_holds, EventParts};
 use super::event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
@@ -1688,19 +1688,20 @@ impl SaseEngine {
     /// Settle what the parts of the pattern ask of each event of its last closure
     /// ([`Nfa::let_each_wait`]), from what the engine knows now.
     fn let_each_wait(&mut self) {
-        self.let_each_wait_as(Restored::default());
+        self.let_each_wait_where(false);
     }
 
-    /// [`Self::let_each_wait`] for what the runs that came back hold (`restored`).
-    fn let_each_wait_as(&mut self, restored: Restored) {
+    /// [`Self::let_each_wait`], where runs may have come back from a restore with events
+    /// that wait no more (`some_are_gone`).
+    fn let_each_wait_where(&mut self, some_are_gone: bool) {
         let each = self.resolved_emission_mode() == EmissionMode::Each;
-        let tied = self.tied.iter().filter(|_| !restored.some_do_not_fit);
-        let tied = tied.chain(&self.partition_by).map(String::as_str);
+        let tied = self.tied.iter().chain(&self.partition_by);
+        let tied = tied.map(String::as_str);
         let evaluator = self.evaluator.as_deref();
         let expressions = evaluator.is_some_and(|e| e.indexable_comparisons());
         self.nfa.let_each_wait(
             each,
-            restored,
+            some_are_gone,
             &tied.collect::<Vec<_>>(),
             expressions,
             &mut self.global_negations,
@@ -2929,38 +2930,55 @@ impl SaseEngine {
 
     /// Settle what the pattern asks of each event of its last closure with what the
     /// restored runs hold of it: they took it under the pattern as it was, which may
-    /// have had other conditions and another mode ([`Restored`]). The alias of the
-    /// closure names then the last event that waits, but in a run that goes on in a
-    /// closure which compares each event with the one before.
+    /// have had other conditions and another mode.
+    ///
+    /// An event that the closure's condition would not take now can differ from those it
+    /// takes next where the condition holds a field equal in them all
+    /// ([`Self::with_fields_tied`]): it waits in a run of its own. In a run whose events
+    /// do not all wait, the alias of the closure names the last that does, unless the run
+    /// goes on in a closure that compares each event with the one before.
     fn restore_what_each_waits_for(&mut self) {
-        let mut restored = Restored::default();
-        let mut compares_its_own = false;
-        if let Some((closure, alias, _)) = self.nfa.waits_apart() {
-            let evaluator = self.evaluator.as_deref();
-            let own = self.nfa.states[closure].predicate.as_ref();
-            compares_its_own = own.is_some_and(|own| predicate_references_alias(own, alias));
-            let of_the_keys = self.partitioned_runs.values();
-            let of_the_keys = of_the_keys.flat_map(|partition| partition.runs.iter());
-            for run in self.runs.iter().chain(of_the_keys) {
-                let taken = run.kleene_capture.as_deref();
-                let gone = taken.map_or(&[][..], |taken| taken.gone(Some(alias)));
-                restored.some_are_gone |= !gone.is_empty();
-                let fits = |own: &Predicate| listed_events_fit(own, alias, run, evaluator);
-                restored.some_do_not_fit |= !self.tied.is_empty() && !own.is_none_or(fits);
-            }
-        }
-        self.let_each_wait_as(restored);
-        let Some(waited) = self.nfa.waited.as_deref() else {
+        // As where some wait no more, until the runs have told.
+        self.let_each_wait_where(true);
+        let Some(waited) = self.nfa.waited.take() else {
             return;
         };
-        let of_the_keys = self.partitioned_runs.values_mut();
-        let of_the_keys = of_the_keys.flat_map(|partition| partition.runs.iter_mut());
-        for run in self.runs.iter_mut().chain(of_the_keys) {
-            let goes_on = waited.is_open(run) && compares_its_own;
-            if !goes_on && waited.some_are_gone(run) && waited.has_the_alias(run) {
-                waited.name_the_last(run);
+        let nfa = &self.nfa;
+        let own = nfa.states[waited.closure].predicate.as_ref();
+        let compares_its_own =
+            own.is_some_and(|own| predicate_references_alias(own, &waited.alias));
+        let own = own.filter(|_| waited.each && !self.tied.is_empty());
+        let evaluator = self.evaluator.as_deref();
+        let mut some_are_gone = false;
+        let mut settle = |runs: &mut Vec<Run>| {
+            for run in std::mem::take(runs) {
+                let apart = match own.filter(|_| waited.has_the_alias(&run)) {
+                    Some(own) => taken_on_other_terms(own, &waited.alias, &run, evaluator),
+                    None => Vec::new(),
+                };
+                let first = runs.len();
+                if apart.is_empty() {
+                    runs.push(run);
+                } else {
+                    runs.extend(waited.set_apart(nfa, run, &apart));
+                }
+                for run in &mut runs[first..] {
+                    if !waited.some_are_gone(run) {
+                        continue;
+                    }
+                    some_are_gone = true;
+                    let goes_on = waited.is_open(run) && compares_its_own;
+                    if !goes_on && waited.has_the_alias(run) {
+                        waited.name_the_last(run);
+                    }
+                }
             }
+        };
+        settle(&mut self.runs);
+        for partition in self.partitioned_runs.values_mut() {
+            settle(&mut partition.runs);
         }
+        self.let_each_wait_where(some_are_gone);
     }
 
     /// Each partitioned run there is, with its partition.
