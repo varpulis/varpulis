@@ -809,6 +809,21 @@ impl Turns {
         self.anew = true;
     }
 
+    /// Each stream that takes turns, with the types it reads: what can wait
+    /// for it.
+    pub(in super::super) fn reads(&self) -> FxHashMap<&str, Vec<&str>> {
+        let seats = self.seats.iter();
+        let mut reads: FxHashMap<&str, Vec<&str>> =
+            seats.map(|seat| (&*seat.name, Vec::new())).collect();
+        for (ty, readers) in &self.readers {
+            for reader in &readers.seats {
+                let types = reads.entry(&self.seats[reader.seat].name);
+                types.or_default().push(ty);
+            }
+        }
+        reads
+    }
+
     /// What waits, for a snapshot, and what a stream keeps of the order it
     /// reads in: `None` while there is neither.
     pub(in super::super) fn checkpoint(
@@ -868,6 +883,8 @@ impl Turns {
             };
             saved.streams.insert(seat.name.clone(), stream);
         }
+        let items = saved.streams.values().map(|stream| stream.items.len());
+        saved.held = Some((saved.streams.len(), items.sum()));
         (!saved.streams.is_empty()).then_some(saved)
     }
 

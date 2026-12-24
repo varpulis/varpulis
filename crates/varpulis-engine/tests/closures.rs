@@ -758,7 +758,6 @@ fn a_run_of_v0_11_0_goes_on_with_what_each_closure_holds() {
         }
         let snapshot = with_runs(&written, |run| {
             run.closures.clear();
-            run.kleene_truncated = 0;
             run.kleene_events.as_mut().unwrap().truncate(20);
             run.captured.retain(|alias, _| !alias.starts_with('#'));
             for entry in &mut run.stack {

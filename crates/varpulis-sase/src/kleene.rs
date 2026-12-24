@@ -66,17 +66,35 @@ impl KleeneCapture {
         self.list(self.position(alias), event, alias);
     }
 
+    /// The closure `alias` of a run put back from a checkpoint: `events` go to
+    /// the end of its list, and it took `past` more past them.
+    #[doc(hidden)]
+    pub fn put_back(
+        &mut self,
+        alias: Option<&str>,
+        events: impl IntoIterator<Item = SharedEvent>,
+        past: u32,
+    ) {
+        let at = self.position(alias).unwrap_or_else(|| self.open(alias));
+        let closure = &mut self.closures[at];
+        closure.events.extend(events);
+        closure.truncated = closure.truncated.saturating_add(past);
+    }
+
+    /// The closure `alias` takes its first event: its place.
+    fn open(&mut self, alias: Option<&str>) -> usize {
+        self.closures.push(Closure {
+            alias: alias.map(str::to_string),
+            events: Vec::new(),
+            truncated: 0,
+        });
+        self.closures.len() - 1
+    }
+
     /// Put `event` at the end of the list of the closure at `at`, or of
     /// `alias`, which takes its first.
     fn list(&mut self, at: Option<usize>, event: SharedEvent, alias: Option<&str>) {
-        let at = at.unwrap_or_else(|| {
-            self.closures.push(Closure {
-                alias: alias.map(str::to_string),
-                events: Vec::new(),
-                truncated: 0,
-            });
-            self.closures.len() - 1
-        });
+        let at = at.unwrap_or_else(|| self.open(alias));
         self.closures[at].events.push(event);
     }
 
@@ -114,27 +132,31 @@ impl KleeneCapture {
         self
     }
 
-    /// The same closures, each with the entries of `stack` that say what the
-    /// events it lists say, under its alias and in their order: a snapshot
-    /// writes an event of a run once for its stack and once for its closure.
-    /// `None` when one is not there, or when a closure has no alias, as in a
-    /// snapshot that does not say whose its events are.
+    /// The closures of a run put back from a checkpoint, each with the events
+    /// of `stack`, that of the run, that it lists: all of those under its
+    /// alias when it came without any, else those that say what its own say,
+    /// in their order, for a checkpoint writes an event once for the stack and
+    /// once for the closure. `None` when one is not there, or when a closure
+    /// has no alias, as in a checkpoint that does not say whose its events are.
     pub(crate) fn listed_in(&self, stack: &[StackEntry]) -> Option<Self> {
         let mut listed = Self::new();
         for closure in &self.closures {
             let alias = Some(closure.alias.as_deref()?);
-            let mut named = stack.iter().filter(|entry| entry.alias.as_deref() == alias);
-            for event in &closure.events {
-                let says_the_same = |entry: &&StackEntry| {
-                    let of_the_stack = &entry.event;
-                    (
-                        &of_the_stack.event_type,
-                        of_the_stack.timestamp,
-                        &of_the_stack.data,
-                    ) == (&event.event_type, event.timestamp, &event.data)
-                };
-                listed.take(&named.find(says_the_same)?.event, alias, u32::MAX);
+            let named = stack.iter().filter(|entry| entry.alias.as_deref() == alias);
+            let mut named = named.map(|entry| &entry.event).peekable();
+            named.peek()?;
+            if closure.events.is_empty() {
+                listed.put_back(alias, named.cloned(), closure.truncated);
+                continue;
             }
+            for event in &closure.events {
+                let same = named.find(|other| {
+                    (&other.event_type, other.timestamp, &other.data)
+                        == (&event.event_type, event.timestamp, &event.data)
+                });
+                listed.put_back(alias, Some(Arc::clone(same?)), 0);
+            }
+            listed.put_back(alias, None, closure.truncated);
         }
         Some(listed)
     }
@@ -192,7 +214,11 @@ pub(crate) struct Subsets {
 impl Subsets {
     /// How many there are, from the first, or the most a number can say.
     pub(crate) fn count(&self) -> usize {
-        let of_one = |listed| 1usize.checked_shl(listed).map_or(usize::MAX, |n| n - 1);
+        let of_one = |listed| {
+            1usize
+                .checked_shl(listed)
+                .map_or(usize::MAX, |n| (n - 1).max(1))
+        };
         self.of.iter().fold(1, |product: usize, (listed, _)| {
             product.saturating_mul(of_one(*listed))
         })
@@ -284,6 +310,45 @@ mod tests {
             assert_eq!(capture.truncated(), 2 * past);
             assert_eq!(capture.events().count(), 2 * listed);
         }
+    }
+
+    /// A closure put back lists the very events of the run's stack: all those
+    /// under its alias when it came without any, and, where a step has the
+    /// alias too, those that say what its own say.
+    #[test]
+    fn a_closure_put_back_lists_events_of_the_stack() {
+        let numbered = |i: i64| Arc::new(Event::new("E").with_field("i", i));
+        let entry = |alias: &str, i| StackEntry {
+            event: numbered(i),
+            alias: Some(alias.into()),
+            timestamp: Timestamp::now(),
+        };
+        // A step before the closure `b` and one after it have its alias.
+        let stack = [("b", 0), ("b", 1), ("b", 2), ("b", 3), ("c", 4), ("c", 5)];
+        let stack = stack.map(|(alias, i)| entry(alias, i));
+        let put_back = |closures: &[(Option<&str>, &[i64], u32)]| {
+            let mut kept = KleeneCapture::new();
+            for (alias, events, past) in closures {
+                kept.put_back(*alias, events.iter().map(|i| numbered(*i)), *past);
+            }
+            let listed = kept.listed_in(&stack)?;
+            let at = |event| stack.iter().position(|e| Arc::ptr_eq(&e.event, event));
+            let closures = listed.by_closure().map(|(alias, events, past)| {
+                let places: Option<Vec<_>> = events.iter().map(at).collect();
+                (alias.unwrap().to_string(), places.unwrap(), past)
+            });
+            Some(closures.collect::<Vec<_>>())
+        };
+        let b = |places: &[usize], past| ("b".to_string(), places.to_vec(), past);
+        let c = |places: &[usize], past| ("c".to_string(), places.to_vec(), past);
+        assert_eq!(
+            put_back(&[(Some("b"), &[1, 2], 7), (Some("c"), &[], 0)]),
+            Some(vec![b(&[1, 2], 7), c(&[4, 5], 0)])
+        );
+        // An event that is not there, a name that is not, and no name.
+        assert_eq!(put_back(&[(Some("b"), &[1, 9], 0)]), None);
+        assert_eq!(put_back(&[(Some("d"), &[], 0)]), None);
+        assert_eq!(put_back(&[(None, &[1, 2], 0)]), None);
     }
 
     /// A run whose closures list as many events as `listed` says.

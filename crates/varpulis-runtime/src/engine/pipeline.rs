@@ -1015,7 +1015,7 @@ pub(super) fn execute_pipeline_sync(
         let cuts = evaluator::calls_cut();
         let left_out = evaluator::values_left_out();
         let statements = evaluator::statements_without_value();
-        if op.holds_its_events() {
+        if op.keeps() {
             // Another turn of the stream may let go of it, after a snapshot.
             let for_good = stream.in_turns;
             current_events.retain(|event| {

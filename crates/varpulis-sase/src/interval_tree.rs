@@ -13,11 +13,22 @@
 //! ever cloned to maintain it.
 
 use std::cmp::Ordering;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
 
 /// Position of a parked run in the index's slab.
 pub(crate) type Slot = u32;
 
 const NIL: u32 = u32::MAX;
+
+/// Where the priorities of a tree start: a number of the process's own. The
+/// bounds come from the events, and what the events are does not decide how
+/// deep a tree is.
+static FIRST_SEED: LazyLock<u32> = LazyLock::new(|| {
+    let of_the_process = RandomState::new().hash_one(NIL);
+    // xorshift32 stays at zero.
+    (of_the_process as u32).max(1)
+});
 
 #[derive(Debug)]
 struct Node<K> {
@@ -49,7 +60,7 @@ impl<K> Default for IntervalTree<K> {
             free: Vec::new(),
             root: NIL,
             len: 0,
-            seed: 0x9E37_79B9,
+            seed: *FIRST_SEED,
         }
     }
 }
@@ -241,6 +252,35 @@ mod tests {
             .collect();
         v.sort_unstable();
         v
+    }
+
+    /// What a tree answers, in order, does not depend on where its priorities
+    /// start.
+    #[test]
+    fn a_tree_answers_the_same_whatever_its_priorities() {
+        let answers = |seed: u32| {
+            let mut tree = IntervalTree {
+                seed,
+                ..IntervalTree::default()
+            };
+            for slot in 0..500_u32 {
+                let lo = i64::from(slot * 7919 % 251);
+                tree.insert(lo, lo + i64::from(slot % 40), slot);
+            }
+            for slot in (0..500_u32).step_by(3) {
+                assert!(tree.remove(&i64::from(slot * 7919 % 251), slot));
+            }
+            let mut slots = Vec::new();
+            for x in 0..300 {
+                tree.stab(&x, &mut slots);
+            }
+            slots
+        };
+        let own = answers(IntervalTree::<i64>::default().seed);
+        assert!(!own.is_empty());
+        for seed in [1, 2, 0x9E37_79B9, u32::MAX] {
+            assert_eq!(answers(seed), own, "{seed}");
+        }
     }
 
     #[test]

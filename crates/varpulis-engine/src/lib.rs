@@ -970,11 +970,38 @@ impl Program {
     /// counts each event it gives no usable time, and each that it drops
     /// because a window by key holds it without its key.
     ///
-    /// A snapshot whose checkpoint nests deeper than any checkpoint can, a
-    /// value or a partition key in it nested past 64 levels, a match without
-    /// an event that a step of it took, and a float written as anything but
-    /// a number, `"NaN"`, `"inf"` or `"-inf"` are refused
-    /// ([`Error::Snapshot`]); the program is left as it was.
+    /// All of the snapshot is put back, or nothing: a restore that is refused
+    /// ([`Error::Snapshot`]) leaves the program as it was. It is refused when
+    /// the snapshot holds something that the program has no place for: a match
+    /// that had begun, where the pattern has other steps, other aliases or
+    /// another key, or is built another way by another version of the engine;
+    /// an event in a window, where the window is of another length or kind, by
+    /// another key, or over another type or another pattern; one in a join,
+    /// where the join is of another kind, has other sources or other keys, or
+    /// has another window, lag or delay; one that waits to be read, where its
+    /// stream does not read its type, or reads each event as it comes, or where
+    /// it came too late for a filter that is gone; and any of these where the
+    /// stream is not there. The error names the stream, and says of a window or
+    /// of a join what it was and what it is. [`Program::reach`] says how a host
+    /// whose snapshot is refused has the state back.
+    ///
+    /// What can change between the two: a condition, a `.not()`, an `.emit()`,
+    /// an aggregate, a constant, the selection mode of a pattern (`.strict()`,
+    /// `.stnm()`, `.stam()`) or its emission mode (`.each()`, `.longest()`,
+    /// `.subsets()`), a `.within()`, the period of a timer, the `.watermark()`
+    /// or the `.allowed_lateness()` of a pattern or of a window, a stream
+    /// added, a rule that holds nothing, removed or changed; what has been let
+    /// in, and what a stream has given, stays as it was. What was begun goes
+    /// on, until the deadline it had, under the program as it is now; a match
+    /// that holds an event which a `.where()` after the pattern refuses is
+    /// dropped. A rule that held nothing and changed starts as one that is
+    /// added does, and a timer that has another period starts its schedule at
+    /// the time of the snapshot.
+    ///
+    /// What no program writes is refused too: a snapshot cut short, or whose
+    /// parts do not agree with one another, a match without an event that a
+    /// step of it took, a value or a partition key nested past 64 levels, a
+    /// float written as anything but a number, `"NaN"`, `"inf"` or `"-inf"`.
     pub fn restore(&mut self, snapshot: &[u8]) -> Result<(), Error> {
         let checkpoint: varpulis_runtime::persistence::EngineCheckpoint =
             varpulis_runtime::codec::deserialize(snapshot)
@@ -995,11 +1022,61 @@ impl Program {
         self.losses_base.filters_without_value = before.filters_without_value;
         if restored.is_ok() {
             // A timer resumes its schedule: it fires next where it would
-            // have, and a snapshot taken before the timers started leaves
-            // them to start on the next time given.
+            // have, one of another period by its own from there on, and a
+            // snapshot taken before the timers started leaves them to start
+            // on the next time given.
             self.timers.restore(checkpoint.timers.as_ref());
         }
         restored
+    }
+
+    /// How far back the events go that what the program gives next depends on,
+    /// where they come in order within their type, or late by no more than the
+    /// `.watermark()` of what reads them.
+    ///
+    /// A host whose snapshot is lost, or refused ([`Program::restore`]), has
+    /// the state back from the events themselves. It takes the latest time of
+    /// each type that the program reads, and goes back this much from the
+    /// earliest of these, and by how much more its events can be late where
+    /// they can come later than that; it feeds a program just compiled all the
+    /// events from the first one dated since, in the order they came, and drops
+    /// what comes out, which it has had already. From the next event on, the
+    /// results are those of a program that never stopped. An event that comes
+    /// further behind its type keeps its match open that much longer, so a host
+    /// whose sources lag goes as much further back.
+    ///
+    /// A type that never came has no time, and what waits for it has since the
+    /// first event: the host then feeds all of them. Under an idle grace
+    /// ([`Program::set_idle_grace`]), a type that is quiet, or never came, is
+    /// at the wall clock less the grace.
+    ///
+    /// It is the longest `.within()` or join window of the program, or twice
+    /// the window of an outer join, each with its `.watermark()`, and that of a
+    /// join with its `.allowed_lateness()` too. Those of a stream and of the
+    /// streams it reads add up.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use varpulis_engine::Program;
+    ///
+    /// let program = Program::compile(
+    ///     "pattern NoPayment = Order as o\n    -> NOT Payment where order == o.id\n    within 30m\n\n\
+    ///      stream Unpaid = NoPayment\n    .emit(order: o.id)\n",
+    /// )
+    /// .unwrap();
+    /// assert_eq!(program.reach(), Some(Duration::from_secs(30 * 60)));
+    /// ```
+    ///
+    /// `None` when no length is enough, and only the events from the first one
+    /// on give the state back: for a window, of any kind, which opens where the
+    /// one before it ended; for a pattern without a `.within()`, one that is a
+    /// single closure (`all A`), one that follows a trend (`.increasing()`,
+    /// `.decreasing()`), and one under `.stnm()`; and for a `timer()`.
+    ///
+    /// What a cap let go of ([`Program::losses`]) depends on all that came
+    /// before it: a program fed again from here may have kept it.
+    pub fn reach(&self) -> Option<std::time::Duration> {
+        self.engine.reach()?.to_std().ok()
     }
 }
 

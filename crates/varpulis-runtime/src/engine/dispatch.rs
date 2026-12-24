@@ -6,6 +6,7 @@
 
 mod gate;
 mod pass;
+mod reach;
 mod turns;
 
 use std::collections::{BTreeSet, VecDeque};
@@ -1185,7 +1186,7 @@ impl Engine {
                             let output = Output::without_to(side_stream, late_event);
                             self.collected_outputs.push(output);
                         }
-                        None => self.copies_cut += 1,
+                        None => self.events_cut += 1,
                     }
                 }
                 None => {
@@ -1597,6 +1598,7 @@ impl Engine {
                      stopped after {max_chain_depth} streams",
                     event.event_type
                 );
+                self.events_cut = self.events_cut.saturating_add(1);
                 continue;
             }
             self.dispatch_sync_event(&event, passed, None, cause, pending, emitted)?;
@@ -1679,7 +1681,7 @@ impl Engine {
             let _input = inputs.lend(input);
             match event.into_output() {
                 Some(output) => self.collected_outputs.push(output),
-                None => self.copies_cut += 1,
+                None => self.events_cut += 1,
             }
         }
     }
@@ -3189,6 +3191,25 @@ mod tests {
         engine.flush_end_of_input_sync().unwrap();
         for stream in ["S", "P", "Q"] {
             assert_eq!(held(&engine, stream), [None], "{stream} after the end");
+        }
+    }
+
+    /// The load refuses a circle of streams (E042). An event sent round one all
+    /// the same stops after as many streams as the program allows, and counts.
+    #[test]
+    fn an_event_that_goes_round_a_circle_is_stopped_and_counted() {
+        let program = "event A:\n    n: int\n\
+            stream S = A\n    .emit(n: n)\nstream T = S\n    .emit(n: n)\n";
+        let program = varpulis_parser::parse(program).unwrap();
+        let mut engine = Engine::new_sync();
+        engine.load(&program).unwrap();
+        engine.router.add_route("T", "S");
+        for turn in 1..=2 {
+            let event = Event::new("A").with_field("n", 1i64);
+            engine.process_batch_sync(vec![event]).unwrap();
+            assert_eq!(engine.loss_counters().calls_cut, turn);
+            let given = engine.take_outputs().len();
+            assert_eq!(given, engine.max_chain_depth());
         }
     }
 

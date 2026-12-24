@@ -818,6 +818,13 @@ pub struct WindowCheckpoint {
     /// A restore reads it first.
     #[serde(default)]
     pub window_start_ns: Option<i64>,
+    /// What the window reads, its key and its size, as the program writes
+    /// them (`Reading.partition_by(room).window(5m)`), but for a stream that
+    /// only filters, which is its type at the source: a restore in a program
+    /// that writes another is refused while an event is in the window. Absent
+    /// from older snapshots, which are judged by what they hold.
+    #[serde(default)]
+    pub shape: Option<String>,
 }
 
 impl WindowCheckpoint {
@@ -836,6 +843,13 @@ impl WindowCheckpoint {
             window_start_ns: window.window_start_ns,
             ..Self::default()
         }
+    }
+
+    /// Whether no event is in it: its clocks alone say that the window read
+    /// any.
+    pub(crate) fn holds_nothing(&self) -> bool {
+        let mut partitions = self.partitions.values();
+        self.events.is_empty() && partitions.all(|partition| partition.events.is_empty())
     }
 
     /// The window's clock: to the nanosecond, or to the millisecond in a
@@ -941,6 +955,7 @@ impl PartitionedWindowCheckpoint {
 
 /// Why a checkpoint is not written, read or restored
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StoreError {
     /// Serialization error
     #[error("Serialization error: {0}")]
@@ -953,6 +968,14 @@ pub enum StoreError {
         checkpoint_version: u32,
         current_version: u32,
     },
+    /// The checkpoint holds what the program has no place for, or what no
+    /// program writes: what differs, and what to do next, for a person to
+    /// read.
+    #[error(
+        "{0}. Start without it, or feed the events again, as far back as `reach()` says, if it \
+         gives a length"
+    )]
+    Unfit(String),
 }
 
 /// Current checkpoint schema version.
@@ -1062,6 +1085,10 @@ pub struct WaitingCheckpoint {
     /// it.
     #[serde(default)]
     pub(crate) first_behind_ns: HashMap<String, i64>,
+    /// How many streams are in `streams`, and how many items wait for them
+    /// all: one left out on the way is missed.
+    #[serde(default)]
+    pub(crate) held: Option<(usize, usize)>,
 }
 
 /// What one stream has yet to read ([`WaitingCheckpoint`]).
@@ -1138,13 +1165,36 @@ pub struct TimerCheckpoint {
     /// Next fire time per timer event type (`Timer_<stream>`), in
     /// nanoseconds since the epoch.
     pub next_fire_ns: HashMap<String, i64>,
+    /// The period of each, in nanoseconds: a timer that has another starts its
+    /// schedule at the clock. Absent from older checkpoints, whose timers go on
+    /// from the time they were to fire next.
+    #[serde(default)]
+    pub every_ns: HashMap<String, i64>,
 }
 
 impl EngineCheckpoint {
+    /// The version it is written in: the first, from 2 on, that has a place for
+    /// all it holds. One that says a later version has lost what that version
+    /// is for.
+    pub(crate) fn version_needed(&self) -> u32 {
+        let mut patterns = self.sase_states.values();
+        let mut joins = self.join_states.values();
+        let of_version_3 = self.waiting.is_some()
+            || patterns.any(SaseCheckpoint::is_of_version_3)
+            || joins.any(|join| !join.unmatched.is_empty());
+        if of_version_3 {
+            3
+        } else {
+            2
+        }
+    }
+
     /// Validate and migrate a checkpoint to the current schema version.
     ///
     /// Returns `Err` if the checkpoint is from a future version that this
-    /// binary does not understand (forward-incompatible).
+    /// binary does not understand (forward-incompatible). A restore calls it
+    /// on a copy of its own: a checkpoint keeps the version it was written
+    /// with, which says whether it can hold what waits.
     pub const fn validate_and_migrate(&mut self) -> Result<(), StoreError> {
         if self.version > CHECKPOINT_VERSION {
             return Err(StoreError::IncompatibleVersion {
@@ -1240,6 +1290,7 @@ impl EngineCheckpoint {
                 max_timestamp_ns: _,
                 type_clocks_ns: _,
                 total_and_events_evicted: _,
+                layout: _,
             } = pattern;
             let partitioned = partitioned_runs.values().flatten();
             active_runs
@@ -1254,6 +1305,7 @@ impl EngineCheckpoint {
                 join_keys: _,
                 window_duration_ms: _,
                 source_latest_ns: _,
+                shape: _,
                 unmatched,
             } = join;
             let mut events = buffers.values().flat_map(HashMap::values).flatten();
@@ -1288,6 +1340,7 @@ impl WaitingCheckpoint {
             streams,
             numbers: _,
             first_behind_ns: _,
+            held: _,
         } = self;
         events.iter().try_for_each(event_within)?;
         let mut items = streams.iter().flat_map(|(name, stream)| {
@@ -1368,6 +1421,7 @@ fn window_within(window: &WindowCheckpoint) -> Result<(), StoreError> {
         closed_through_ns: _,
         clock_ns: _,
         window_start_ns: _,
+        shape: _,
     } = window;
     events.iter().try_for_each(event_within)?;
     partitions.values().try_for_each(|partition| {
@@ -1408,7 +1462,6 @@ fn run_within(run: &RunCheckpoint) -> Result<(), StoreError> {
         and_anchored: _,
         or_families: _,
         started_at_ns: _,
-        kleene_truncated: _,
         latest_event_ns: _,
         and_after_ns: _,
         earliest_event_ns: _,
@@ -1502,14 +1555,28 @@ pub struct SaseCheckpoint {
     /// `and`. Absent from older checkpoints, which restore it as 0.
     #[serde(default)]
     pub total_and_events_evicted: u64,
+    /// The number of all that a run refers to by number in its pattern
+    /// (`SaseEngine::layout`): a restore in a pattern that has another is
+    /// refused while there is a run. Absent from older checkpoints, whose runs
+    /// are judged one by one, as those of every checkpoint are.
+    #[serde(default)]
+    pub layout: Option<u64>,
 }
 
 impl SaseCheckpoint {
+    fn runs(&self) -> impl Iterator<Item = &RunCheckpoint> {
+        let partitioned = self.partitioned_runs.values().flatten();
+        self.active_runs.iter().chain(partitioned)
+    }
+
     /// Whether one of its runs is (`RunCheckpoint::is_of_version_3`).
     pub(crate) fn is_of_version_3(&self) -> bool {
-        let partitioned = self.partitioned_runs.values().flatten();
-        let mut runs = self.active_runs.iter().chain(partitioned);
-        runs.any(RunCheckpoint::is_of_version_3)
+        self.runs().any(RunCheckpoint::is_of_version_3)
+    }
+
+    /// Whether no match had begun.
+    pub(crate) fn holds_nothing(&self) -> bool {
+        self.runs().next().is_none()
     }
 }
 
@@ -1584,12 +1651,6 @@ pub struct RunCheckpoint {
     /// Absent from older checkpoints, which fall back to `started_at_ms`.
     #[serde(default)]
     pub started_at_ns: Option<i64>,
-    /// How many events the run's closures took past those they list, which
-    /// its match carries as `_kleene_truncated`: the sum of those of
-    /// `closures`, whose restore reads each closure's own. Absent from older
-    /// checkpoints, which restore with none.
-    #[serde(default)]
-    pub kleene_truncated: u32,
     /// The time of the latest event the run took whose time was read, to
     /// the nanosecond: an event stamped before it is hidden from the run
     /// (H45). Absent from older checkpoints, which take the latest time of
@@ -1737,7 +1798,8 @@ pub struct JoinCheckpoint {
     pub buffers: HashMap<String, HashMap<String, Vec<(i64, SerializableEvent)>>>,
     /// Source stream names
     pub sources: Vec<String>,
-    /// Join key field per source
+    /// The field that each source is keyed by. A restore in a program that
+    /// keys one by another is refused while the join holds an event.
     pub join_keys: HashMap<String, String>,
     /// Window duration in milliseconds
     pub window_duration_ms: i64,
@@ -1747,6 +1809,14 @@ pub struct JoinCheckpoint {
     /// time of its events the snapshot holds.
     #[serde(default)]
     pub source_latest_ns: HashMap<String, i64>,
+    /// The kind of join, its keys and its bounds, as the program writes them
+    /// (`left_join(A, B).on(A.k == B.k).window(5m, lag: 1h)`), with what each
+    /// source that only filters reads (`stream F = A` in the place of `F`): a
+    /// restore in a program that writes another is refused while the join holds
+    /// an event. Absent from older snapshots, which are judged by their sources,
+    /// their keys and their window.
+    #[serde(default)]
+    pub shape: Option<String>,
     /// The events of an outer join that are in no pair and still to come out
     /// alone, in the order they came. None in a snapshot written before they
     /// waited: the version that wrote it gave each as it came. It stays the
@@ -1754,6 +1824,14 @@ pub struct JoinCheckpoint {
     /// binary snapshot, which is positional.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmatched: Vec<UnmatchedCheckpoint>,
+}
+
+impl JoinCheckpoint {
+    /// Whether no event is in it, for a match or to come out alone.
+    pub(crate) fn holds_nothing(&self) -> bool {
+        let mut keys = self.buffers.values().flat_map(HashMap::values);
+        self.unmatched.is_empty() && keys.all(Vec::is_empty)
+    }
 }
 
 /// An event of an outer join still to come out alone.

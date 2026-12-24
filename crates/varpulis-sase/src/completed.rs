@@ -161,13 +161,13 @@ impl Completed {
         let mut all = Self::whole(run);
         let closures = run.kleene_capture.iter().flat_map(|of| of.by_closure());
         let mut named = closures.filter(|(of, ..)| of.is_some() && *of == alias);
-        let Some((alias, listed, past)) = named.next() else {
+        let Some((alias, [_, longer @ ..], past)) = named.next() else {
             return all;
         };
         // Each match has the other closures whole.
         all.ready.unlisted -= past;
-        let mut later = Vec::with_capacity(listed.len() - 1);
-        for event in listed[1..].iter().rev() {
+        let mut later = Vec::with_capacity(longer.len());
+        for event in longer.iter().rev() {
             let stack = &mut all.ready.stack;
             let is_it = |entry: &StackEntry| {
                 entry.alias.as_deref() == alias && Arc::ptr_eq(&entry.event, event)

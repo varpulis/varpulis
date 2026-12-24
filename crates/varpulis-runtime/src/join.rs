@@ -986,7 +986,6 @@ impl JoinBuffer {
     }
 
     /// The field each source is keyed by.
-    #[cfg(test)]
     pub(crate) const fn join_keys(&self) -> &FxHashMap<String, String> {
         &self.join_keys
     }
@@ -1084,7 +1083,29 @@ impl JoinBuffer {
                 .zip(&self.clocks)
                 .filter_map(|(source, clock)| Some((source.clone(), time_range::nanos((*clock)?))))
                 .collect(),
+            // The engine's to say: it knows what its sources read.
+            shape: None,
         }
+    }
+
+    /// How far apart in time two events may be and still join.
+    pub(crate) const fn window(&self) -> Duration {
+        self.window_duration
+    }
+
+    /// How far behind the clocks an event can be and still join.
+    pub(crate) const fn reach(&self) -> Duration {
+        self.reach
+    }
+
+    /// Which events it gives alone: the kind of join it is.
+    pub(crate) const fn join_type(&self) -> JoinType {
+        self.join_type
+    }
+
+    /// How far behind the newest clock a source's clock is taken to be.
+    pub(crate) const fn lag(&self) -> Duration {
+        self.lag
     }
 
     /// Restore join buffer state from a checkpoint.
@@ -1570,6 +1591,7 @@ mod tests {
             window_duration_ms: 3_600_000,
             unmatched: Vec::new(),
             source_latest_ns: HashMap::new(),
+            shape: None,
         };
         let mut join_keys = FxHashMap::default();
         join_keys.insert("A".to_string(), "k".to_string());
