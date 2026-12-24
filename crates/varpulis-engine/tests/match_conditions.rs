@@ -488,19 +488,20 @@ fn a_constant_counts_as_its_value_beside_a_closure() {
         ("C", r#""v": 1, "k": "a""#),
     ];
     let constants = "const LIMIT = 5\nconst LIMITS = {high: LIMIT, all: [1, 2], by: {a: 5}}\n";
-    for (written, read) in [
-        ("c.v < 5", "c.v < LIMIT"),
-        ("c.v < 5", "c.v < LIMITS.high"),
-        ("c.v in [1, 2]", "c.v in LIMITS.all"),
-        ("c.v < {a: 5}[c.k]", "c.v < LIMITS.by[c.k]"),
+    for condition in [
+        "c.v < 5",
+        "c.v < LIMIT",
+        "c.v < LIMITS.high",
+        "c.v in [1, 2]",
+        "c.v in LIMITS.all",
+        "c.v < {a: 5}[c.k]",
+        "c.v < LIMITS.by[c.k]",
     ] {
-        for condition in [written, read] {
-            let program = format!(
-                "{constants}stream S = A as a -> all B as b -> C as c\n    .within(1h)\n    \
-                 .where({condition} and b.v > 8)\n    .emit(a: b.v)\n"
-            );
-            assert_eq!(run(&program, &events), [json!(7), json!(9)], "{condition}");
-        }
+        let program = format!(
+            "{constants}stream S = A as a -> all B as b -> C as c\n    .within(1h)\n    \
+             .where({condition} and b.v > 8)\n    .emit(a: b.v)\n"
+        );
+        assert_eq!(run(&program, &events), [json!(7), json!(9)], "{condition}");
     }
 }
 
