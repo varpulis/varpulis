@@ -10,7 +10,7 @@
 //! The run cap bounds the runs held past the pattern's clock: they make room
 //! for a new run, an eighth of them at a time, the earliest deadlines first.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -698,6 +698,14 @@ fn cases() -> Vec<Case> {
 }
 
 impl Case {
+    /// Whether it is a sequence of plain steps, which reads again what it has
+    /// read before the event that a step follows.
+    fn reads_again(&self) -> bool {
+        let mut engine = (self.build)();
+        engine.follow_step_clocks(&HeldAhead::default());
+        engine.read_ahead_types().is_some()
+    }
+
     /// Whether the events of `m` are a match by their own times and keys.
     fn right(&self, m: &MatchResult) -> bool {
         let Some(order) = self.order else {
@@ -844,17 +852,20 @@ fn counted(matches: Vec<String>) -> BTreeMap<String, usize> {
 
 /// Whatever the order events come in, inside a type too, the pattern gives
 /// at each event all it gives on its own clock, and what it gives beyond
-/// that is right by the events' times. The cap refuses no start that it does
-/// not refuse otherwise. A trend aside: its groups hold one run each, and an
-/// event that comes late can go on with the one kept for it, where it would
-/// open another.
+/// that is right by the events' times. A sequence of plain steps takes the
+/// earliest event it has read for a step, which can be another one: each event
+/// that has begun a match on the pattern's own clock has begun one here by
+/// then, up to where the cap lets a run go, which can be another one: the runs
+/// here have read further. The cap refuses no start that it does not refuse
+/// otherwise. A trend aside: its groups hold one run each, and an event that
+/// comes late can go on with the one kept for it, where it would open another.
 #[test]
 fn an_input_out_of_order_gives_nothing_less() {
     for case in cases() {
         if case.name == "a trend, then a step" {
             continue;
         }
-        let mut more = 0;
+        let (mut more, reads_again) = (0, case.reads_again());
         for round in 0..64 {
             let mut rng = Rng(round * 0x51_7CC1 + 3);
             let input = in_time_order(&mut rng, case.types, 300, 1_500);
@@ -873,8 +884,9 @@ fn an_input_out_of_order_gives_nothing_less() {
             let mut own = Host::new(set((case.build)(), round), false);
             let mut by_step = Host::new(set((case.build)(), round), true);
             let (mut all_given, mut all_expected) = (Vec::new(), Vec::new());
+            let mut begun = HashSet::new();
             for (_, event) in &arriving {
-                let expected = all_shown(&own.feed(event));
+                let expected = own.feed(event);
                 let given = by_step.feed(event);
                 for m in &given {
                     assert!(case.right(m), "{}, round {round}: {}", case.name, shown(m));
@@ -882,8 +894,20 @@ fn an_input_out_of_order_gives_nothing_less() {
                 if part_at_the_cap(&own.engine, &by_step.engine) {
                     break;
                 }
-                let given = all_shown(&given);
-                assert_has(&given, &expected, &case, round, event);
+                if reads_again {
+                    if by_step.engine.total_runs_evicted > 0 {
+                        break;
+                    }
+                    let first = |m: &MatchResult| m.captured["a"].timestamp;
+                    begun.extend(given.iter().map(first));
+                    let left_out = expected.iter().find(|m| !begun.contains(&first(m)));
+                    let left_out = left_out.map(shown);
+                    assert_eq!(left_out, None, "{}, round {round}", case.name);
+                }
+                let (given, expected) = (all_shown(&given), all_shown(&expected));
+                if !reads_again {
+                    assert_has(&given, &expected, &case, round, event);
+                }
                 all_given.extend(given);
                 all_expected.extend(expected);
             }
@@ -909,7 +933,7 @@ fn an_input_out_of_order_gives_nothing_less() {
 /// A source that lags behind the others, its own events in order, is found
 /// as they are: the same matches, whatever each type lags, from nothing to a
 /// hundred times the `within`, as long as the events of a match come in the
-/// order of its steps.
+/// order of its steps. In a sequence of plain steps, they come in any order.
 #[test]
 fn sources_that_lag_give_what_they_give_in_time_order() {
     for case in cases() {
@@ -917,10 +941,12 @@ fn sources_that_lag_give_what_they_give_in_time_order() {
         for round in 0..48 {
             let mut rng = Rng(round * 0x2545_F491 + 11);
             let input = in_time_order(&mut rng, case.types, 300, 1_500);
-            // Each source lags at least as much as the one before it.
             let most = [1_000, 10_000, 100_000, 1_000_000][round as usize % 4];
             let mut lags: Vec<u64> = case.types.iter().map(|_| rng.below(most)).collect();
-            lags.sort_unstable();
+            if !case.reads_again() {
+                // Each source lags at least as much as the one before it.
+                lags.sort_unstable();
+            }
             let lag = |event: &Event| {
                 let (_, source) = case
                     .types

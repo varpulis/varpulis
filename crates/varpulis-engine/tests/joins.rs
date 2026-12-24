@@ -1583,7 +1583,8 @@ fn an_order_given_alone_before_the_count_that_matches_it_counts_as_read_early() 
 
 /// Past that number, a stream below an outer join reads early the events of the
 /// burst alone: with the next order the join gives the event it held first, and
-/// what comes from then on waits for the join again.
+/// what comes from then on waits for the join again. The sequence gives the same
+/// either way: the orders that it has read early are still there for that event.
 #[test]
 fn a_stream_waits_again_once_the_outer_join_above_it_has_moved_on() {
     let vpl = paid("")
@@ -1591,16 +1592,13 @@ fn a_stream_waits_again_once_the_outer_join_above_it_has_moved_on() {
            .emit(a: a.order, b: b.id)\n";
     let orders = [0, 11, 12, 13, 30, 35, 43, 51, 59, 67];
     let orders = orders.map(|t| format!("@{t}s Order {{ id: {t} }}"));
-    for (most, first, early) in [
-        (10_000, "Next @11 a=0 b=11", 0),
-        (2, "Next @30 a=0 b=30", 3),
-    ] {
+    for (most, early) in [(10_000, 0), (2, 3)] {
         let mut program = compile(&vpl);
         program.set_max_waiting(most);
         let mut next = by_call(&mut program, &orders.join("\n")).concat();
         next.retain(|line| line.starts_with("Next"));
         let expected = [
-            first,
+            "Next @11 a=0 b=11",
             "Next @30 a=11 b=30",
             "Next @30 a=12 b=30",
             "Next @30 a=13 b=30",

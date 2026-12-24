@@ -1,8 +1,10 @@
 //! H45 on random inputs: events of a few types, stamped at random in 30
 //! seconds, arrive in random order. Every match holds its steps in time
-//! order and inside its window, takes the first event each step could
-//! take, and was cancelled when an absence or a `.not()` saw a forbidden
-//! event arrive while the run was open, stamped inside the run.
+//! order and inside its window, and was cancelled when an absence or a
+//! `.not()` saw a forbidden event arrive while the run was open, stamped
+//! inside the run. A sequence of plain steps has the matches of time order
+//! where each type comes in its own; under `.strict()`, each step takes the
+//! first event it could.
 //!
 //! Each sweep runs a tenth of its inputs by default, in a few seconds. All
 //! of them:
@@ -487,24 +489,86 @@ fn and_partitioned() {
     );
 }
 
+/// Under `.strict()`, which keeps nothing of what it has read, a step takes the
+/// first event to come. The other sequences of plain steps read again what came
+/// before the step it follows. Each type in its own order, however far behind
+/// the others, they give the matches of time order. An event that comes behind
+/// others of its type can have a later partner than in time order: each match
+/// is right by its times, its window and its key.
 #[test]
 fn next_match() {
+    const KINDS: [&str; 3] = ["A", "B", "C"];
+    const STEPS: &[&str] = &["a", "b", "c"];
     for mode in ["", ".stnm()", ".strict()"] {
         for part in ["", ".partition_by(k)"] {
             let code = format!(
                 "stream S = A as a -> B as b -> C as c .within(20s) {part} {mode} .emit(a: a.id, b: b.id, c: c.id)"
             );
             let keyed = !part.is_empty();
-            sweep(
-                &format!("next{mode}{part}"),
-                &code,
-                &["A", "B", "C"],
-                keyed,
-                2000,
-                move |events, out| check_next(events, out, &["a", "b", "c"], keyed),
-            );
+            let name = format!("next{mode}{part}");
+            if mode == ".strict()" {
+                sweep(&name, &code, &KINDS, keyed, 2000, move |events, out| {
+                    check_next(events, out, STEPS, keyed)
+                });
+                continue;
+            }
+            sweep(&name, &code, &KINDS, keyed, 2000, move |events, out| {
+                seq_check(STEPS)(events, out)?;
+                let key = |field: &&str| events[ids(out, field)[0]].key;
+                if keyed && STEPS.iter().any(|step| key(step) != key(&"a")) {
+                    return Err("keys differ".into());
+                }
+                Ok(())
+            });
+            each_type_in_its_own_order(&name, &code, KINDS, keyed, 2000);
         }
     }
+}
+
+/// `code` gives the matches of time order, `a`, `b` and `c`, where each of
+/// `kinds` comes in its own order, from nothing to three windows late.
+fn each_type_in_its_own_order(
+    name: &str,
+    code: &str,
+    kinds: [&'static str; 3],
+    keyed: bool,
+    iters: usize,
+) {
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D ^ (name.len() as u64 * 7919));
+    let mut total = 0;
+    for _ in 0..inputs(iters) {
+        let len = 6 + rng.below(20) as usize;
+        let mut in_time = gen(&mut rng, &kinds, len, keyed);
+        let mut ts = 0;
+        for event in &mut in_time {
+            // No two at one instant.
+            ts += 1 + rng.below(4) as i64;
+            event.ts = ts;
+        }
+        let late = kinds.map(|kind| (kind, rng.below(3 * W as u64) as i64));
+        let comes = |event: &In| {
+            let (_, late) = late.iter().find(|(kind, _)| *kind == event.kind).unwrap();
+            (event.ts + late, event.ts)
+        };
+        let mut arriving = in_time.clone();
+        arriving.sort_by_key(comes);
+        let matches = |events: &[In]| {
+            let of = |out: &Event| ["a", "b", "c"].map(|step| events[ids(out, step)[0]].ts);
+            let mut matches: Vec<_> = run(code, events).iter().map(of).collect();
+            matches.sort_unstable();
+            matches
+        };
+        let expected = matches(&in_time);
+        total += expected.len();
+        assert_eq!(
+            matches(&arriving),
+            expected,
+            "{name}, late {late:?}: {}",
+            show(&arriving)
+        );
+    }
+    eprintln!("{name}: {total} matches of time order");
+    assert!(total > 0, "{name}: nothing matched");
 }
 
 /// Under `.strict()`, every event that arrives between the run's first and

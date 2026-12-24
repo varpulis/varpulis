@@ -492,7 +492,8 @@ fn a_sequence_finds_the_same_runs_whatever_stands_beside_it() {
 
 /// Past the number of events that may wait, a stream reads them all, then
 /// each as it comes, until the clock of the type it waits for moves. Each event
-/// read before what was due before it counts.
+/// read before what was due before it counts; a sequence of plain steps finds it
+/// again then.
 #[test]
 fn past_the_number_that_may_wait_a_stream_reads_on_and_counts() {
     let mut program = Program::compile(TAKEOVER).unwrap();
@@ -508,15 +509,13 @@ fn past_the_number_that_may_wait_a_stream_reads_on_and_counts() {
     assert_eq!(feed("64 Login ip=x\n 65 Login ip=x"), (nothing(), 2, 0));
     assert_eq!(feed("66 Login ip=x"), (nothing(), 0, 3));
     assert_eq!(feed("67 Login ip=x"), (nothing(), 0, 4));
-    // The minute is over: the logins above are read, and the next is not.
+    // The minute is over: the burst comes before the logins above, read early.
+    let burst = ["Burst@61- ip=x n=3", "Takeover@64 ip=x n=3"];
     assert_eq!(
         feed("90 Failed ip=y"),
-        (vec!["Burst@61- ip=x n=3".to_string()], 0, 4)
+        (burst.map(String::from).to_vec(), 0, 4)
     );
-    assert_eq!(
-        feed("91 Login ip=x"),
-        (vec!["Takeover@91 ip=x n=3".to_string()], 0, 4)
-    );
+    assert_eq!(feed("91 Login ip=x"), (nothing(), 0, 4));
     assert_eq!(feed("151 Login ip=x"), (nothing(), 1, 4));
 }
 
