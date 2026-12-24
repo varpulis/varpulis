@@ -1407,7 +1407,7 @@ fn a_call_on_a_step_is_read_by_the_name_of_its_match() {
             (
                 "count(@.b.v)",
                 [
-                    "`count(@.b.v)` counts no event: `@.b.v` is a field of the last event `@.b`",
+                    "`count(@.b.v)` counts no event: `@.b.v` is a field of one event that `@.b` took",
                     "`count(@.b)` counts the events `@.b` took",
                 ],
             ),
