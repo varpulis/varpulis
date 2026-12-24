@@ -1324,9 +1324,10 @@ pub struct EngineCheckpoint {
     #[serde(default)]
     pub events: Vec<SerializableEvent>,
     /// What the streams have yet to read, what they keep of the order they read
-    /// in, and how late what a silence left comes: `None` while there is none of
-    /// it. It stays the last field: left out when there is none, it would shift
-    /// those after it in a binary checkpoint, which is positional.
+    /// in, how late what a silence left comes, and how long each type had been
+    /// silent: `None` while there is none of it. It stays the last field: left
+    /// out when there is none, it would shift those after it in a binary
+    /// checkpoint, which is positional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<WaitingCheckpoint>,
 }
@@ -1353,6 +1354,25 @@ pub struct WaitingCheckpoint {
     /// all: one left out on the way is missed.
     #[serde(default)]
     pub(crate) held: Option<(usize, usize)>,
+    /// How long each type had been silent. It stays the last field, or MessagePack
+    /// reads the field after it in its place: a snapshot of a host that gives no
+    /// arrival has none, and leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) silence: Option<SilenceCheckpoint>,
+}
+
+/// How long each type had been silent, on the arrivals that the host gives with
+/// the events: when the last of it came. An engine that has no place for it
+/// counts silence from its restore. A time is in nanoseconds since the epoch.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct SilenceCheckpoint {
+    /// For each type read, the latest time read and the latest arrival.
+    pub(crate) types: HashMap<String, (i64, i64)>,
+    /// The time and the arrival of the first event read, whatever its type.
+    pub(crate) first: Option<(i64, i64)>,
+    /// The clock of a type not read yet, once it has been silent past the idle
+    /// grace.
+    pub(crate) unread: Option<i64>,
 }
 
 /// What one stream has yet to read ([`WaitingCheckpoint`]).
@@ -1440,8 +1460,10 @@ impl EngineCheckpoint {
     /// The version it is written in: the first, from 2 on, that has a place for
     /// all it holds. One that says a later version has lost what that version
     /// is for.
-    pub(crate) const fn version_needed(&self) -> u32 {
-        if self.events.is_empty() && self.waiting.is_none() {
+    pub(crate) fn version_needed(&self) -> u32 {
+        let waiting = self.waiting.as_ref();
+        let of_version_3 = waiting.is_some_and(WaitingCheckpoint::is_of_version_3);
+        if self.events.is_empty() && !of_version_3 {
             2
         } else {
             3
@@ -1626,6 +1648,21 @@ impl EngineCheckpoint {
 }
 
 impl WaitingCheckpoint {
+    /// Whether an engine that has no place for it would go on wrongly without
+    /// it: it holds more than the silence, which such an engine counts from its
+    /// restore.
+    pub(crate) fn is_of_version_3(&self) -> bool {
+        let Self {
+            budgets: _,
+            streams,
+            numbers: _,
+            first_behind_ns,
+            held: _,
+            silence: _,
+        } = self;
+        !streams.is_empty() || !first_behind_ns.is_empty()
+    }
+
     /// [`EngineCheckpoint::check_contents`]'s test for what waits.
     fn within(&self, listed: &mut Listed) -> Result<(), StoreError> {
         let Self {
@@ -1634,6 +1671,7 @@ impl WaitingCheckpoint {
             numbers: _,
             first_behind_ns: _,
             held: _,
+            silence: _,
         } = self;
         let mut budgets = Listed(vec![false; budgets.len()]);
         for (name, stream) in in_order(streams) {

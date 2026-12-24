@@ -40,6 +40,14 @@
 //!   payload, such as when its log wrote it, gives it with
 //!   [`Program::feed_json_with_time`]: the time of a payload whose fields
 //!   give none, or the time whatever they hold ([`TimeHint`]).
+//! - **A live host says when each event came.** [`Program::feed_json_at`] and
+//!   [`Program::feed_at`] take the arrival of an event: when the bus stored it,
+//!   say. An event with no time takes it, and none is read at a later time,
+//!   whatever clock stamped it. With [`Program::set_idle_grace`], a type that
+//!   has gone silent holds back nothing past the grace. Silence is counted on
+//!   the arrivals, up to that of the event at hand, or to the time
+//!   [`Program::tick_at`] tells while nothing comes: a backlog read at once, and
+//!   a program stopped and restored, give what the live run gives.
 //! - **`connector`, `.from()` and `.to()` are declarations, not
 //!   connections.** They are reported through [`Program::connectors`],
 //!   [`Program::sources`] and [`Program::sinks`] for the host to honour, and
@@ -74,6 +82,7 @@ mod timers;
 pub use chrono::{DateTime, Utc};
 pub use timers::TimerClock;
 pub use varpulis_core::decode::EventDecoder;
+use varpulis_core::event_time::EventTime;
 pub use varpulis_core::event_time::{TimeHint, TimeTaken};
 use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 pub use varpulis_core::{Event, Value};
@@ -108,8 +117,10 @@ pub enum Error {
     /// A snapshot could not be taken or put back.
     #[error("snapshot: {0}")]
     Snapshot(String),
-    /// A time the timers cannot be moved to: outside what nanoseconds since
-    /// the epoch hold in an `i64` (years 1677 to 2262).
+    /// A time the program cannot be moved to, by [`Program::fire_due`],
+    /// [`Program::tick_at`] or the arrival of an event ([`Program::feed_at`]):
+    /// outside what nanoseconds since the epoch hold in an `i64` (years 1677 to
+    /// 2262).
     #[error("time: {0}")]
     Time(String),
 }
@@ -363,6 +374,9 @@ impl Program {
         let sinks = engine.sink_bindings();
         let timers =
             timers::Timers::new(engine.get_timers(), options.timer_clock.unwrap_or_default());
+        if timers.follows_events() {
+            engine.timers_go_by_events();
+        }
         Ok(Self {
             engine,
             streams,
@@ -476,7 +490,8 @@ impl Program {
     /// [`Program::fire_due`]), events with no usable time (`times_unreadable`),
     /// events whose time fields held no time in an accepted form and that
     /// took the host's time instead (`times_unreadable_replaced`, see
-    /// [`Program::feed_json_with_time`]),
+    /// [`Program::feed_json_with_time`]), events stamped more than a minute
+    /// after they came (`times_ahead`, see [`Program::feed_at`]),
     /// events dropped for coming too late (`late_events`), events a join let
     /// go of while a match could still take them, past the number it holds
     /// of a key (`join_events_evicted`), events an `and` let go of while an
@@ -646,15 +661,8 @@ impl Program {
         }
         let mut emits = Vec::new();
         let mut run: Vec<Event> = Vec::with_capacity(events.len());
-        for event in events {
-            // An event with no usable time does not move the timers' clock:
-            // the engine places it at a time it has read, or leaves it at its
-            // arrival.
-            let fired = if event.time_unreadable() {
-                Vec::new()
-            } else {
-                self.timers.advance(event.timestamp)
-            };
+        for mut event in events {
+            let fired = self.fired_by(&mut event, None);
             if !fired.is_empty() {
                 if !run.is_empty() {
                     let run = std::mem::take(&mut run);
@@ -668,6 +676,83 @@ impl Program {
             emits.extend(route(self.engine.process_batch_sync_outputs(run)?));
         }
         Ok(emits)
+    }
+
+    /// [`Program::feed`], for an event whose host knows when it came: when its
+    /// bus stored it, say, which is the same however late the event is read, and
+    /// each time it is.
+    ///
+    /// - Nothing happens after it has come. An event stamped later than
+    ///   `arrival`, by a clock that is ahead, is read at `arrival`, and takes the
+    ///   clock of its type no further. Stamped more than a minute later, it counts
+    ///   in [`LossCounters::times_ahead`], and the log says so of the first, the
+    ///   second, the fourth, and so on. An earlier time stands, however far back:
+    ///   an event can come late.
+    /// - With an idle grace ([`Program::set_idle_grace`]), silence is counted on
+    ///   the arrivals: a type is silent from the arrival of its last event, and
+    ///   one not read yet from that of the first event read. What the silence
+    ///   closes by `arrival` closes first, as if [`Program::tick_at`] had been
+    ///   called with it just before, then the event is read. So neither the
+    ///   number of ticks between two events nor the speed at which a backlog is
+    ///   read changes a result: only the call that returns it, and so its place
+    ///   among those of other calls.
+    ///
+    /// Events are fed in the order they came, and each with its arrival: one
+    /// that is fed without is read as if it came now. An arrival before the last
+    /// one moves nothing back; but a host that reads one partition of its bus to
+    /// the end before another tells that the types of the other are silent
+    /// meanwhile, so it merges them by arrival.
+    ///
+    /// The clock of the machine counts for nothing. An arrival outside the range
+    /// the clocks hold (years 1677 to 2262) is an [`Error::Time`], and nothing of
+    /// the event is read.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use varpulis_engine::{DateTime, Event, Program};
+    ///
+    /// let at = |seconds: i64| DateTime::from_timestamp(1_764_583_200 + seconds, 0).unwrap();
+    /// let mut program = Program::compile(
+    ///     "stream PerMinute = Login\n    .window(1m)\n    .aggregate(logins: count())\n    .emit(logins: logins)\n",
+    /// )
+    /// .unwrap();
+    /// program.set_idle_grace(Some(Duration::from_secs(10)));
+    ///
+    /// // The machine that stamped it is a day ahead.
+    /// let login = Event::new("Login").with_timestamp(at(86_400));
+    /// assert!(program.feed_at(login, at(0)).unwrap().is_empty());
+    /// assert_eq!(program.losses().times_ahead, 1);
+    ///
+    /// // Nothing came since: the minute is over a grace later.
+    /// assert!(program.tick_at(at(69)).unwrap().is_empty());
+    /// assert_eq!(program.tick_at(at(70)).unwrap().len(), 1);
+    /// ```
+    pub fn feed_at(
+        &mut self,
+        mut event: Event,
+        arrival: DateTime<Utc>,
+    ) -> Result<Vec<Emit>, Error> {
+        in_range(arrival, "clocks")?;
+        // What a call that failed had given is not this one's.
+        self.engine.take_outputs();
+        if self.timers.follows_events() {
+            let fired = self.fired_by(&mut event, Some(arrival));
+            self.engine.process_batch_sync_at(fired, arrival)?;
+        }
+        self.engine.process_batch_sync_at(vec![event], arrival)?;
+        Ok(route(self.engine.take_outputs()))
+    }
+
+    /// The timers due by the time of `event`, which is fed next and came at
+    /// `arrival`, when the host says it: no timer fires for a later time. An
+    /// event with no usable time does not move the timers' clock: the engine
+    /// places it at a time it has read, or leaves it at its arrival.
+    fn fired_by(&mut self, event: &mut Event, arrival: Option<DateTime<Utc>>) -> Vec<Event> {
+        self.engine.hold_to_arrival(event, arrival);
+        if event.time_unreadable() {
+            return Vec::new();
+        }
+        self.timers.advance(event.timestamp)
     }
 
     /// When the next `timer()` of this program is due: the time to give
@@ -704,20 +789,19 @@ impl Program {
     /// give one at a time: a window that one of them closes gives its result
     /// before the next one fires.
     ///
+    /// It tells no silence: with an idle grace, [`Program::tick`] and
+    /// [`Program::tick_at`] do.
+    ///
     /// A `now` outside what the timers can hold (nanoseconds since the epoch
     /// in an `i64`: years 1677 to 2262) is an [`Error::Time`], and the clock
     /// does not move.
     pub fn fire_due(&mut self, now: DateTime<Utc>) -> Result<Vec<Emit>, Error> {
-        if now.timestamp_nanos_opt().is_none() {
-            return Err(Error::Time(format!(
-                "{now} is outside the range the timers hold (years 1677 to 2262)"
-            )));
-        }
+        in_range(now, "timers")?;
         let fired = self.timers.advance(now);
         if fired.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(route(self.engine.process_batch_sync_outputs(fired)?))
+        Ok(route(self.engine.process_fired_outputs(fired, now)?))
     }
 
     /// What moves the timers: the [`CompileOptions::timer_clock`] the
@@ -747,11 +831,7 @@ impl Program {
     /// come in, and the event is counted in [`LossCounters::inputs_cut`].
     /// The size of a payload is for the host to bound.
     pub fn feed_json(&mut self, default_event_type: &str, json: &[u8]) -> Result<Vec<Emit>, Error> {
-        let event = self
-            .decoder
-            .decode(default_event_type, json)
-            .map_err(|e| Error::Event(e.to_string()))?;
-        self.feed(event)
+        self.feed_json_with_time(default_event_type, json, TimeHint::None)
     }
 
     /// Decode a JSON payload that says its own type, without feeding it: for
@@ -767,6 +847,11 @@ impl Program {
     /// event's time and the limits of an event included: one that a limit
     /// cuts counts in [`LossCounters::inputs_cut`] when it is read, whether
     /// the host then feeds it or not.
+    ///
+    /// A payload without a time is placed at the time of this call. Fed with its
+    /// arrival ([`Program::feed_at`]) it takes that, and counts in
+    /// [`LossCounters::times_ahead`] when it came more than a minute before it
+    /// was read; [`Program::feed_json_at`] knows that it had none.
     ///
     /// ```
     /// use varpulis_engine::Program;
@@ -784,8 +869,17 @@ impl Program {
             .decoder
             .decode_typed_by(json, TimeHint::None, other_event_type)
             .map_err(|e| Error::Event(e.to_string()))?;
-        let (event, _) = read.ok_or_else(|| Error::Event(NO_EVENT_TYPE_ERROR.to_string()))?;
-        Ok(event)
+        let (event, taken) = read.ok_or_else(|| Error::Event(NO_EVENT_TYPE_ERROR.to_string()))?;
+        Ok(self.stamped(event, taken))
+    }
+
+    /// `event`, read without its arrival: where its time was `taken` from
+    /// nothing, it is that of the clock that silence goes by.
+    fn stamped(&mut self, mut event: Event, taken: TimeTaken) -> Event {
+        if taken == TimeTaken::Fields(EventTime::Absent) {
+            self.engine.stamp_now(&mut event);
+        }
+        event
     }
 
     /// [`Program::feed_json`], with a time the host knows for the event:
@@ -844,10 +938,56 @@ impl Program {
             .decoder
             .decode_with_time(default_event_type, json, hint)
             .map_err(|e| Error::Event(e.to_string()))?;
+        self.count_taken(taken);
+        let event = self.stamped(event, taken);
+        self.feed(event)
+    }
+
+    /// [`Program::feed_json_with_time`], for a payload whose host knows when it
+    /// came, as [`Program::feed_at`] takes an event: an event with no time
+    /// otherwise takes `arrival`, and one that the hint or its fields give a
+    /// later time is read at `arrival`. An arrival outside the range the clocks
+    /// hold is an [`Error::Time`], and nothing of the payload is read.
+    ///
+    /// The arrivals are all on one clock, that of the bus or of the host, never on
+    /// the sender's: a Kafka record carries its producer's time, unless its topic
+    /// is set to `LogAppendTime`.
+    ///
+    /// An event whose time fields hold no time in an accepted form keeps the
+    /// mark `@time_unreadable`, and its fields to mend: it is placed at the
+    /// latest time read of its type, else of any type, and at its arrival
+    /// where nothing was read.
+    ///
+    /// ```
+    /// use varpulis_engine::{DateTime, Program, TimeHint};
+    ///
+    /// let mut program = Program::compile("stream Logins = Login\n    .emit(user: user)\n").unwrap();
+    /// let stored = DateTime::from_timestamp_millis(1_764_583_200_000).unwrap();
+    /// let emits = program
+    ///     .feed_json_at("Login", br#"{"user": "ana"}"#, TimeHint::None, stored)
+    ///     .unwrap();
+    /// assert_eq!(emits[0].event.timestamp, stored, "no time field: when the bus stored it");
+    /// ```
+    pub fn feed_json_at(
+        &mut self,
+        default_event_type: &str,
+        json: &[u8],
+        hint: TimeHint,
+        arrival: DateTime<Utc>,
+    ) -> Result<Vec<Emit>, Error> {
+        in_range(arrival, "clocks")?;
+        let (event, taken) = self
+            .decoder
+            .decode_at(default_event_type, json, hint, arrival)
+            .map_err(|e| Error::Event(e.to_string()))?;
+        self.count_taken(taken);
+        self.feed_at(event, arrival)
+    }
+
+    fn count_taken(&mut self, taken: TimeTaken) {
         if matches!(taken, TimeTaken::HintForUnreadable(_)) {
             self.times_unreadable_replaced += 1;
         }
-        self.feed(event)
     }
 
     /// Keep a trace of each event from now on, or stop: each stream that
@@ -870,11 +1010,11 @@ impl Program {
         self.engine.drain_trace()
     }
 
-    /// For a live host: once an event type has sent nothing for `grace` of
-    /// wall-clock time, its event time moves on with the wall clock, less the
-    /// grace, so the windows it feeds close even when it has nothing more to
-    /// say. A brute force on a sparse source is then raised about a grace
-    /// after its window ends, instead of whenever the source speaks again.
+    /// For a live host: once an event type has sent nothing for `grace`, its
+    /// event time moves on with the time that goes by, less the grace, so the
+    /// windows it feeds close even when it has nothing more to say. A brute
+    /// force on a sparse source is then raised about a grace after its window
+    /// ends, instead of whenever the source speaks again.
     /// A type not read yet that can cancel an absence, or match an event that
     /// an outer join keeps, is quiet from the first event the program read:
     /// where it never comes, the absence is raised, or that event given alone,
@@ -887,22 +1027,50 @@ impl Program {
     /// waits for a quiet type is read about a grace late, and without one,
     /// once the clock of that type moves.
     ///
+    /// The time that goes by is the host's to say, with the arrival of each
+    /// event ([`Program::feed_json_at`], [`Program::feed_at`]) and with
+    /// [`Program::tick_at`] when it has nothing to feed. A snapshot keeps the
+    /// arrivals, and a program restored from it goes on with each silence as it
+    /// stood.
+    ///
+    /// For a host that gives no arrival, an event comes when it is fed. The
+    /// time that goes by is that of the machine, and [`Program::tick`] tells it.
+    /// Under a grace, an event stamped later than the clock of the machine is
+    /// read at the time that clock shows, as one with no time is, and counts in
+    /// [`LossCounters::times_ahead`] when it is ahead by more than a minute. A
+    /// backlog has come when it is read: what a silence closes in it comes that
+    /// much later. And silence counts from a restore, since the host may have
+    /// yet to read what came while it was down.
+    ///
     /// `None`, the default, judges the program in event time alone, as a
     /// replay needs: the same events give the same alerts however fast they
-    /// are fed. A host that sets a grace calls [`Program::tick`] when it has
-    /// nothing to feed.
+    /// are fed.
     pub fn set_idle_grace(&mut self, grace: Option<std::time::Duration>) {
         self.engine.set_idle_grace(grace);
     }
 
-    /// Close what time has closed while nothing arrived, and return what that
-    /// emits. See [`Program::set_idle_grace`].
+    /// Close what time has closed while nothing arrived, by the clock of the
+    /// machine, and return what that emits. See [`Program::set_idle_grace`].
+    ///
+    /// It is the wall clock as this program first read it, then the time that
+    /// has gone by since: a wall clock that is set, back or forward, closes
+    /// nothing. A host that gives arrivals calls [`Program::tick_at`] with the
+    /// time on their clock, once it has fed all that came before.
     pub fn tick(&mut self) -> Result<Vec<Emit>, Error> {
-        self.tick_at(std::time::Instant::now())
+        self.engine.flush_watermark_sync()?;
+        Ok(route(self.engine.take_outputs()))
     }
 
-    /// [`Program::tick`] as of `now`.
-    pub fn tick_at(&mut self, now: std::time::Instant) -> Result<Vec<Emit>, Error> {
+    /// [`Program::tick`] at the time `now`, on the clock of the arrivals that
+    /// the host gives ([`Program::feed_at`]).
+    ///
+    /// Who tells `now` says that every event that came before it has been fed: a
+    /// type with one left to feed is silent for the program, and what the silence
+    /// closes does not wait for that event. A `now` before the last one, or
+    /// before the last arrival, moves nothing back. One outside the range the
+    /// clocks hold (years 1677 to 2262) is an [`Error::Time`], and nothing moves.
+    pub fn tick_at(&mut self, now: DateTime<Utc>) -> Result<Vec<Emit>, Error> {
+        in_range(now, "clocks")?;
         self.engine.tick_sync_at(now)?;
         Ok(route(self.engine.take_outputs()))
     }
@@ -937,7 +1105,9 @@ impl Program {
     /// deadlines, windows, joins, variables and
     /// the watermark, where the timers stand (their clock and each one's
     /// next deadline), and the latest time read of each event type, where an
-    /// event with no usable time goes. The host keeps it next to whatever
+    /// event with no usable time goes. Under an idle grace, it says since when
+    /// each type is silent, for a host that gives arrivals
+    /// ([`Program::feed_at`]). The host keeps it next to whatever
     /// names the position in its input — a stream sequence, an offset — and
     /// gives it to [`Program::restore`] on a `Program` compiled from the
     /// same source, by this version of the engine or a later one: an earlier
@@ -973,6 +1143,14 @@ impl Program {
     /// program counted before the restore stays counted, and the restore
     /// counts each event it gives no usable time, and each that it drops
     /// because a window by key holds it without its key.
+    ///
+    /// Under an idle grace ([`Program::set_idle_grace`]), set before this call
+    /// or before the first event that follows it, each type goes on being
+    /// silent since its last event came, where its host gave the arrival: the
+    /// time the program was down counts, and what it closes comes with the next
+    /// arrival, or the next tick. A host that has events to read that came
+    /// meanwhile feeds them first. Where the host gave no arrival, silence
+    /// counts from the restore.
     ///
     /// All of the snapshot is put back, or nothing: a restore that is refused
     /// ([`Error::Snapshot`]) leaves the program as it was. It is refused when
@@ -1044,7 +1222,8 @@ impl Program {
     /// each type that the program reads, and goes back this much from the
     /// earliest of these, and by how much more its events can be late where
     /// they can come later than that; it feeds a program just compiled all the
-    /// events from the first one dated since, in the order they came, and drops
+    /// events from the first one dated since, in the order they came, each with
+    /// its arrival where the host gives them ([`Program::feed_at`]), and drops
     /// what comes out, which it has had already. From the next event on, the
     /// results are those of a program that never stopped. An event that comes
     /// further behind its type keeps its match open that much longer, so a host
@@ -1053,7 +1232,15 @@ impl Program {
     /// A type that never came has no time, and what waits for it has since the
     /// first event: the host then feeds all of them. Under an idle grace
     /// ([`Program::set_idle_grace`]), a type that is quiet, or never came, is
-    /// at the wall clock less the grace.
+    /// at the time that goes by, less the grace and less what its events take to
+    /// come. Its silence counts from its last event, or from the first of all
+    /// where it never came: the host feeds again too the last event that each
+    /// type gave before those, or the first of all for one that gave none,
+    /// however far back it is. The time that goes by is the latest arrival, or
+    /// that of the last tick, which the host tells again once it has fed the
+    /// events ([`Program::tick_at`]). For a host that gives neither it is the
+    /// clock of the machine, and each silence starts again with the events fed
+    /// again. The length is one of the events' own times: it counts no arrival.
     ///
     /// It is the longest `.within()` or join window of the program, or twice
     /// the window of an outer join, each with its `.watermark()`, and that of a
@@ -1083,6 +1270,16 @@ impl Program {
     pub fn reach(&self) -> Option<std::time::Duration> {
         self.engine.reach()?.to_std().ok()
     }
+}
+
+/// An error for a `now` that the `clocks` do not hold.
+fn in_range(now: DateTime<Utc>, clocks: &str) -> Result<(), Error> {
+    if varpulis_core::time_range::holds(now) {
+        return Ok(());
+    }
+    Err(Error::Time(format!(
+        "{now} is outside the range the {clocks} hold (years 1677 to 2262)"
+    )))
 }
 
 /// The program `vpl` writes, or what does not parse in it, with the hint that

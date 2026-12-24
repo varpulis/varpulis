@@ -1408,10 +1408,11 @@ impl Engine {
         self.with_inputs(events.len(), |engine, inputs| {
             for mut event in events {
                 engine.floats.hold_event(&mut event);
-                let readable = engine.note_time(&mut event);
+                let readable = engine.note_time(&mut event, None);
                 let event = Arc::new(event);
                 let input = inputs.add();
-                let lateness = engine.judge_then_move_clock(&event, readable, inputs, input);
+                let clock = (readable, None);
+                let lateness = engine.judge_then_move_clock(&event, clock, inputs, input);
                 let clocked = readable && !matches!(lateness, Lateness::Unread);
                 let late = if clocked {
                     engine.late_by(&event)

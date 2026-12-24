@@ -12,9 +12,9 @@
 //! from its snapshot after every event: the results and the losses are the
 //! same.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use chrono::TimeDelta;
+use chrono::{TimeDelta, Utc};
 use varpulis_engine::{Emit, LossCounters, Program};
 use varpulis_runtime::persistence::EngineCheckpoint;
 use varpulis_runtime::{codec, Event, StreamingEventReader};
@@ -1178,7 +1178,7 @@ stream Pair = A as a -> {step} where k == a.k as b
             assert!(program.feed(event.clone()).unwrap().is_empty());
         }
         // `B` has been quiet for ten minutes: nine past its grace.
-        let later = Instant::now() + Duration::from_mins(10);
+        let later = Utc::now() + Duration::from_mins(10);
         assert!(program.tick_at(later).unwrap().is_empty());
         let given = shown(&program.feed(input[3].clone()).unwrap());
         assert_eq!(given, pairs, "{step}, {grace:?}");
@@ -1209,7 +1209,7 @@ fn the_first_event_of_a_type_brings_no_run_back() {
             for event in events(&lines) {
                 assert!(program.feed(event).unwrap().is_empty());
             }
-            let later = Instant::now() + Duration::from_mins(20);
+            let later = Utc::now() + Duration::from_mins(20);
             assert!(program.tick_at(later).unwrap().is_empty());
             let first = events("@5s B { k: 1 }\n").remove(0);
             let given = shown(&program.feed(first).unwrap());
@@ -1253,7 +1253,7 @@ stream Alert = P
             program.set_idle_grace(Some(Duration::from_mins(1)));
             assert!(program.feed(input[0].clone()).unwrap().is_empty());
             if silent {
-                let later = Instant::now() + Duration::from_mins(20);
+                let later = Utc::now() + Duration::from_mins(20);
                 assert!(program.tick_at(later).unwrap().is_empty());
             }
             for event in &input[1..7] {
@@ -1331,7 +1331,7 @@ stream Alert = P
                         assert!(program.feed(event).unwrap().is_empty());
                     }
                 }
-                let later = Instant::now() + Duration::from_mins(20);
+                let later = Utc::now() + Duration::from_mins(20);
                 assert!(program.tick_at(later).unwrap().is_empty());
                 let mut given = Vec::new();
                 for event in events(&format!("{after}{last}")) {
@@ -1597,7 +1597,7 @@ stream Out = A as a -> W as w
         for event in events(lines) {
             assert!(program.feed(event).unwrap().is_empty());
         }
-        let later = Instant::now() + Duration::from_mins(20);
+        let later = Utc::now() + Duration::from_mins(20);
         assert_eq!(shown(&program.tick_at(later).unwrap()), pairs, "{gives}");
     }
 }

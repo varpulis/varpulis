@@ -45,9 +45,10 @@ may never happen.
   the streams read the event. So over `Load =
   Login.window(10s).aggregate(n: count())`, `Load as l -> Login as x` pairs
   each count with the login that ended its window. With an idle grace, what
-  a quiet type held back comes after the event that arrives as the grace runs
-  out: the wall clock moves that type, not the event. A stream that reads both
-  reads them in time order all the same.
+  a quiet type held back comes before the event that arrives once the grace has
+  run out, when the host gives the arrivals of its events, and after it when it
+  gives none: the clock of the machine moves that type then, not the event. A
+  stream that reads both reads them in time order all the same.
 - Each stream reads what it is given in time order
   ([What a stream reads first](#what-a-stream-reads-first)): an event waits
   while a window, an absence or an outer join above the stream can still give
@@ -237,14 +238,30 @@ stream SessionsPerHour = Sessions.window(1h).aggregate(sessions: count(), clicks
 A live host can also let time pass when a source goes quiet: with an idle
 grace set (`Program::set_idle_grace`; a Vejas detect unit sets
 `VEJAS_IDLE_CLOSE_SECS`, 60 seconds by default), a type that has sent
-nothing for the grace has its event time move on with the wall clock, less
-the grace, and the host calls `Program::tick()` while nothing arrives. A
-brute force on a sparse source is then raised about a grace after its window
-ends, and an event that waits for a quiet type is read about a grace late. A
-live host needs a grace wherever a type can stay quiet. The type's clock is
-kept in the program's snapshot, so a restarted host picks up where it was.
+nothing for the grace has its event time move on with the time that goes by,
+less the grace. A brute force on a sparse source is then raised about a grace
+after its window ends, and an event that waits for a quiet type is read about a
+grace late. A live host needs a grace wherever a type can stay quiet.
 `varpulis simulate` sets no grace: a replay is
 judged in event time alone, and gives the same alerts however fast it runs.
+
+The host says how much time goes by. It gives each event with its arrival
+(`Program::feed_json_at`): when its bus stored the message, say. While nothing
+comes, it calls `Program::tick_at` with the time on the same clock, once it has
+fed all that came before. A type is silent from the arrival of its last event to
+that of the event at hand, or to the tick, and what the silence has closed by
+then comes out before the event is read. So the same events give the same
+results whether they are read as they come or all at once after an outage, with
+many ticks or with none, and by a program that was stopped: its snapshot keeps
+the arrivals. Only the call that gives a result differs, and so its place among
+those of other calls: what one call closes comes in time order. The
+[time of an event](../language/syntax.md#the-time-of-an-event) is never later
+than its arrival either, whatever clock stamped it.
+
+A host that gives no arrival counts silence on the clock of the machine: from
+when it feeds an event, and from the restore of a snapshot. It calls
+`Program::tick()` while nothing comes. The clock of each type is kept in the
+snapshot all the same.
 
 A snapshot keeps every time window: its events, the windows it has given
 and its stream's clock, each time to the nanosecond. It keeps the events that

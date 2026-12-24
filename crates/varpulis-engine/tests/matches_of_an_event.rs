@@ -8,9 +8,9 @@
 //! after a restore, by the clock or at the end of the input. The tests set
 //! small budgets, so that what they feed stays small.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use varpulis_engine::{CompileOptions, Emit, EvalBudget, Event, Program, Value};
+use varpulis_engine::{CompileOptions, Emit, EvalBudget, Event, Program, Utc, Value};
 
 /// `bytes` for an input event, and all the steps it has by default.
 fn bytes(bytes: u64) -> EvalBudget {
@@ -659,7 +659,7 @@ fn the_matches_of_each_deadline_have_bytes_of_their_own() {
             |program, _| {
                 let two_minutes_and_a_half = Duration::from_secs(150);
                 program
-                    .tick_at(Instant::now() + two_minutes_and_a_half)
+                    .tick_at(Utc::now() + two_minutes_and_a_half)
                     .unwrap()
             },
             &[1, 2, 4, 5, 6],

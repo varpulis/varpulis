@@ -92,8 +92,8 @@
 //!   clock no later than the event: so the close time does not go down;
 //! - a restore comes between batches, and the next batch works out its gate
 //!   anew;
-//! - with an idle grace, the wall clock moves the clocks between events,
-//!   and a pass goes before every event ([`Engine::batch_gate`]).
+//! - with an idle grace, silence moves the clocks between events, and a pass
+//!   goes before every event ([`Engine::batch_gate`]).
 //!
 //! A session window per key also bounds a key that an event opens by the
 //! clock before the event: no pass moves that clock, which moves once each
@@ -250,8 +250,8 @@ impl CloseGate {
 impl Engine {
     /// The gate of a batch of `events` input events; `None` when a pass goes
     /// before each of them, as one event at a time: a batch of one, an idle
-    /// grace (the wall clock moves the clocks too), or streams that a pass
-    /// left out could change otherwise ([`GateShape::every_event`]).
+    /// grace (silence moves the clocks too), or streams that a pass left out
+    /// could change otherwise ([`GateShape::every_event`]).
     #[inline]
     pub(super) fn batch_gate(&mut self, events: usize) -> Option<CloseGate> {
         if events < 2 || self.idle_grace.is_some() {
@@ -622,7 +622,7 @@ mod tests {
     use super::*;
 
     /// A batch leaves out the passes that close nothing, but not with an
-    /// idle grace set: the wall clock moves the clocks then, between the
+    /// idle grace set: silence moves the clocks then, between the
     /// events of a batch too, and a pass goes before each.
     #[test]
     fn an_idle_grace_gives_a_pass_before_every_event_of_a_batch() {

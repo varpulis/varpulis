@@ -534,7 +534,7 @@ fn below_a_merge_a_wait_goes_by_a_source_not_read_yet() {
     let mut live = compile(&src);
     live.set_idle_grace(Some(Duration::from_mins(1)));
     assert!(live.feed(event(&input[0])).unwrap().is_empty());
-    let read = std::time::Instant::now();
+    let read = Utc::now();
     let quiet = |secs| read + Duration::from_secs(secs);
     assert!(live.tick_at(quiet(60)).unwrap().is_empty());
     assert_eq!(
@@ -1244,7 +1244,7 @@ stream Alert = NoAck.emit(id: o.id)
             engine.set_idle_grace(Some(Duration::from_secs(5)));
         }
     }
-    let later = std::time::Instant::now() + Duration::from_mins(1);
+    let later = Utc::now() + Duration::from_mins(1);
     engine.tick_sync_at(later).unwrap();
     let clocks = |engine: &Engine| {
         let mut types: Vec<String> = engine
