@@ -1468,6 +1468,10 @@ impl Engine {
         let mut sase_states = std::collections::HashMap::new();
         let mut join_states = std::collections::HashMap::new();
         let clock_of = self.step_clocks();
+        // What a sequence has read ahead and has not judged yet, it judges as it
+        // would at the next event, at the price of none.
+        let _running = self.enter();
+        let _outside = budget::begin_input(None);
 
         let streams: std::collections::BTreeMap<_, _> = self.streams.iter().collect();
         for (name, stream) in streams {

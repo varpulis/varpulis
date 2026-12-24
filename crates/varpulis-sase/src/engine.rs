@@ -1886,7 +1886,9 @@ impl SaseEngine {
     /// What the pattern has read ahead of a source that lags and still holds, by
     /// `clocks`, for a snapshot. `None` when that is nothing.
     pub fn read_ahead(&self, clocks: &StepClocks<'_>) -> Option<ReadAhead<&SharedEvent>> {
-        self.ahead.as_ref()?.held(clocks)
+        let evaluator = self.evaluator.as_deref();
+        let may_take = |step, event: &SharedEvent| self.parts.may_take(step, event, evaluator);
+        self.ahead.as_ref()?.held(clocks, may_take)
     }
 
     /// The type of each step that it holds events for, in the order of
@@ -1900,11 +1902,9 @@ impl SaseEngine {
     /// now. A pattern that holds none takes none.
     pub fn restore_read_ahead(&mut self, held: Option<ReadAhead<SharedEvent>>) {
         let evaluator = self.evaluator.as_deref();
-        let parts = &self.parts;
+        let may_take = |step, event: &SharedEvent| self.parts.may_take(step, event, evaluator);
         if let Some(ahead) = &mut self.ahead {
-            ahead.hold_again(held, |step, event| {
-                parts.step_may_take(step, event, evaluator)
-            });
+            ahead.hold_again(held, may_take);
         }
     }
 
@@ -3581,7 +3581,8 @@ impl SaseEngine {
         if let Some(ahead) = &mut self.ahead {
             let field = self.partition_by.as_deref();
             let evaluator = self.evaluator.as_deref();
-            ahead.meet(&event, clocks, &self.nfa, field, evaluator);
+            let may_take = |step, event: &SharedEvent| self.parts.may_take(step, event, evaluator);
+            ahead.meet(&event, clocks, &self.nfa, field, evaluator, may_take);
         }
 
         // PERF(Opt7): Borrow partition_by instead of cloning per event
@@ -3613,8 +3614,9 @@ impl SaseEngine {
 
         if let Some(ahead) = &mut self.ahead {
             let evaluator = self.evaluator.as_deref();
-            let may_take = |step| self.parts.may_take(step, &event, evaluator);
-            ahead.note(&event, clocks, may_take);
+            let refused = |step| self.parts.has_refused(step);
+            let may_take = |step, event: &SharedEvent| self.parts.may_take(step, event, evaluator);
+            ahead.note(&event, clocks, refused, may_take);
         }
         self.hand_on(completed)
     }

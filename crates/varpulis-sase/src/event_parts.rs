@@ -272,7 +272,7 @@ impl EventParts {
     }
 
     /// The next event is held for the step at `state`: what its condition reads
-    /// of the event alone let it pass as it was read ([`Self::may_take`]).
+    /// of the event alone lets it pass ([`SiteMap::may_take`]).
     pub(crate) fn hold(&mut self, state: usize) {
         self.generation += 1;
         if let Some(site) = self.step[state] {
@@ -280,18 +280,11 @@ impl EventParts {
         }
     }
 
-    /// Whether the step at `state` does not refuse `event`, the one being
-    /// processed, on the parts of its condition that read the event alone. Those
-    /// no run waited on are read now, and count nothing.
-    pub(crate) fn may_take(
-        &self,
-        state: usize,
-        event: &Event,
-        evaluator: Option<&dyn ExprEvaluator>,
-    ) -> bool {
-        let site = self.step[state];
-        site.and_then(|site| self.verdict(site))
-            .unwrap_or_else(|| self.lets(site, event, evaluator))
+    /// Whether the step at `state` has refused the event being processed, on the
+    /// parts of its condition that read the event alone. One that no run waited
+    /// at has refused none.
+    pub(crate) fn has_refused(&self, state: usize) -> bool {
+        self.step[state].and_then(|site| self.verdict(site)) == Some(false)
     }
 }
 
@@ -660,8 +653,9 @@ impl SiteMap {
         })
     }
 
-    /// [`EventParts::may_take`] for an event that a snapshot holds for the step.
-    pub(crate) fn step_may_take(
+    /// Whether the step at `state` does not refuse `event`, on the parts of its
+    /// condition that read the event alone. They are read now, and count nothing.
+    pub(crate) fn may_take(
         &self,
         state: usize,
         event: &Event,
