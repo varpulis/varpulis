@@ -788,6 +788,45 @@ fn a_function_that_reads_a_field_declared_a_duration_or_a_date() {
     }
 }
 
+/// A range of integers holds the time that is one of its numbers of milliseconds:
+/// one that the program makes, and one that a field declared so holds.
+#[test]
+fn a_time_in_a_range() {
+    let program = "fn second(ms: int) -> any:\n    return 1ms * ms\n\
+         event A:\n    took: duration\n    at: timestamp\n    end: int\n\
+         stream S = A\n    .emit(two: second(end) in 2000..=end, took: took in 1000..=end, \
+         out: took not in 1000..end, called: contains(1990..=end, took), \
+         at: at in 1767225599990..=1767225600000)";
+    let took = [
+        (Value::str("2s"), true),
+        (Value::str("2000ms"), true),
+        (Value::Int(2000), true),
+        (Value::Float(2000.0), true),
+        (Value::Duration(2_000_000_000), true),
+        (Value::str("2000500us"), false),
+        (Value::Float(1999.5), false),
+        (Value::str("1m"), false),
+        (Value::str("none"), false),
+        (Value::Bool(true), false),
+    ];
+    let new_year = [
+        (Value::str("2026-01-01"), true),
+        (Value::str("2026-01-01T01:00:00+01:00"), true),
+        (Value::Int(1_767_225_600_000), true),
+        (Value::str("2026-01-01T00:00:00.0005Z"), false),
+        (Value::str("2026-01-02"), false),
+    ];
+    for ((took, is_in), (at, is_there)) in took.iter().zip(new_year.iter().cycle()) {
+        let event = Event::new("A").with_field("took", took.clone());
+        let event = event.with_field("at", at.clone()).with_field("end", 2000);
+        let (emits, _) = run(program, vec![event]);
+        let given = ["two", "took", "out", "called", "at"].map(|x| emits[0].event.get(x).cloned());
+        // Two seconds are the end of the range, which `1000..end` leaves out.
+        let expected = [true, *is_in, true, *is_in, *is_there].map(|x| Some(Value::Bool(x)));
+        assert_eq!(given, expected, "{took} {at}");
+    }
+}
+
 /// A field declared so is read so wherever a program may compare it.
 #[test]
 fn a_field_declared_a_date_wherever_it_is_compared() {

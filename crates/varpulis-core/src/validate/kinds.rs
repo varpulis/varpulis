@@ -886,9 +886,7 @@ pub(super) fn declared_times(
         Eq | NotEq | Lt | Le | Gt | Ge | Add | Sub => {
             [declared(left, right), declared(right, left)]
         }
-        In | NotIn if !matches!(right.literal(), Expr::Range { .. }) => {
-            [declared(left, right), None]
-        }
+        In | NotIn => [declared(left, right), None],
         _ => [None, None],
     }
 }

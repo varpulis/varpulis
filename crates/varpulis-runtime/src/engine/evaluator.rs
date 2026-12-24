@@ -3674,6 +3674,13 @@ fn eval_inner(
             };
             pay_steps(1)?;
             let left_val = eval_ref(left, event, ctx, functions, bindings)?;
+            if matches!(op, BinOp::In | BinOp::NotIn)
+                && matches!(right.literal(), Expr::Range { .. })
+            {
+                let ends = lazy_range(right, event, ctx, functions, bindings)??;
+                let found = time_in_a_range(&left_val, declared[0], ends);
+                return Some(Value::Bool(found == (*op == BinOp::In)));
+            }
             let right_val = eval_ref(right, event, ctx, functions, bindings)?;
             of_times(*op, [&left_val, &right_val], *declared)
         }
@@ -3891,6 +3898,17 @@ fn of_times(
         }
     }
     binary(op, left, right)
+}
+
+/// Whether `value`, of a field declared to hold a `time`, is one of the milliseconds
+/// of a range.
+#[inline(never)]
+fn time_in_a_range(value: &Value, time: Option<Time>, ends: (i64, i64, bool)) -> bool {
+    let read = match value {
+        Value::Str(_) => time.and_then(|time| time.of(value)),
+        _ => None,
+    };
+    varpulis_core::arith::in_range(read.as_ref().unwrap_or(value), ends)
 }
 
 /// `call`, a `contains` that looks for the value of a field declared to hold a time.

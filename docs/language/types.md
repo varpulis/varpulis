@@ -258,7 +258,8 @@ event that it is called for declares it so. A parameter, a `let` and the name th
 `.select()` gives hold the value that came.
 
 What the field gives is what came: the `ring` that is emitted is 25000 or
-`"25s"`. A text that writes no duration and no date is a text, as in a field that
+`"25s"`, and `ring - 20s` is the number 5000 or the duration `5s`, which both go
+out as 5000. A text that writes no duration and no date is a text, as in a field that
 nothing declares: beside a duration, a date or a number `<` has no value, and two
 texts of which one is such are compared by their characters.
 
