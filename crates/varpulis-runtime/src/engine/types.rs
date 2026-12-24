@@ -16,7 +16,7 @@ use super::budget::ran_out;
 use super::evaluator::walks::key_of;
 use crate::aggregation::Aggregator;
 use crate::event::SharedEvent;
-use crate::field_names::Prefix;
+use crate::field_names::StepNames;
 use crate::join::JoinBuffer;
 use crate::sase::SaseEngine;
 use crate::window::{
@@ -718,12 +718,12 @@ pub struct SequenceMatchConfig {
 }
 
 impl SequenceMatchConfig {
-    /// The matches from here are those of another input event, or of another
-    /// deadline, or come after one that was not made: the first pays for the
-    /// names it shares with those before.
-    pub(super) fn next_input(&mut self) {
+    /// The matches of one event offered to the pattern are over: a few of the
+    /// names of their fields stay, for those to come
+    /// ([`StepNames::keep_few`]).
+    pub(super) fn keep_few_names(&mut self) {
         for step in &mut self.steps {
-            step.fields.next_input();
+            step.fields.keep_few();
         }
     }
 }
@@ -747,7 +747,7 @@ impl SequenceMatchConfig {
     pub fn new(aliases: &[String], read_whole: &FxHashSet<&str>, key: Option<&str>) -> Self {
         let step = |alias: &String| NamedStep {
             alias: alias.as_str().into(),
-            fields: Prefix::new(format!("{alias}_")),
+            fields: StepNames::new(alias),
             time: format!("{alias}_timestamp").into(),
             ty: format!("{alias}_event_type").into(),
             whole: read_whole.contains(alias.as_str()),
@@ -773,7 +773,7 @@ impl SequenceMatchConfig {
 pub struct NamedStep {
     pub alias: Arc<str>,
     /// `a_x` for the field `x` of its last event.
-    pub(crate) fields: Prefix,
+    pub(crate) fields: StepNames,
     /// `a_timestamp`, the field that holds the time of its last event.
     pub time: Arc<str>,
     /// `a_event_type`, the field that holds the type of its last event.

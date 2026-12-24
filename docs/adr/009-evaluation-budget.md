@@ -205,18 +205,25 @@ does not pay as an emitted event does, until the input event is done:
   have, one for each event that it is made of. They bound how many matches one
   event gives;
 - its **bytes** come back when nothing holds it any more: the event and its
-  table of fields, as an emitted event is paid for, the list of the events that
-  it is made of, and the names of its fields that the matches before it, of the
-  same input event, did not have. It shares the other names with them, and its
-  values with the events that it is made of. A stream keeps up to 64 KiB of
-  names for each step of its pattern; a match has those past them to itself;
-- **its names and its values, written out in full**, come beside, where it stays
-  or goes out, which is how a snapshot and an output write it. In a run of the
-  pattern of a stream below, in a join or in a window, it pays for them as long
-  as it is held there. In the output, or where it waits for the turn of a stream
-  (below), they do not come back, nor do its other bytes. To size it takes a
-  step for each element of its lists and maps, and for each 256 bytes of its
-  texts and names.
+  table of fields, as an emitted event is paid for, and the list of the events
+  that it is made of. It shares its values with these events, and its names with
+  the other matches of the input event. The result of a join has its names to
+  itself, and pays for them among its bytes;
+- **a name** that the matches of an input event give to a field of the events
+  that they took, `a_x` for the field `x` of `a`, is made once for all of them.
+  The first that has it pays for it, its text and 176 bytes for what finds it
+  again, and these bytes do not come back: another match may have the name when
+  that one is gone. A stream keeps up to 64 KiB of names for each step of its
+  pattern, for the input events to come; each of them pays all the same for
+  those that its own matches have, so that what it pays does not depend on the
+  ones before it;
+- **all its names and its values, written out in full**, come beside, where it
+  stays or goes out, which is how a snapshot and an output write it. In a run of
+  the pattern of a stream below, in a join or in a window, it pays for them as
+  long as it is held there. In the output, or where it waits for the turn of a
+  stream (below), they do not come back, nor do its other bytes. To size it
+  takes a step for each element of its lists and maps, and for each 256 bytes of
+  its texts and names.
 
 A match that finds too few bytes left is not made, or does not go to what would
 hold it, and counts in `calls_cut`. The next one may be smaller, or find the

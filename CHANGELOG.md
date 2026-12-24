@@ -24,8 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Nothing else changes with it: the pattern goes on as after any other match.
 - A closure and the step after it under one alias, `all A as a -> B as a`, give
   one match with the events of both.
-- The names that a stream gives to the fields of its matches are kept from one
-  match to the next up to 64 KiB for each step.
+- The names that a stream gives to the fields of its matches, `a_x`, are made
+  once for all the matches of an input event, which pays for each once. A stream
+  keeps up to 64 KiB of them for each step, for the events to come.
 - Gone from `varpulis-sase`, whose `Matches` makes the matches of a run one at a
   time: `KleeneCapture::combination_count`, `node_count`, `iter_combinations`,
   `event_count` and `deferred_predicate`, and `State::postponed_predicate`. A

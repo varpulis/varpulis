@@ -77,7 +77,9 @@
 //! A match, of a pattern or of a join, takes a step for each of its fields and
 //! for each event it is made of, and its bytes for as long as something holds
 //! it: they come back then ([`lend`]), since the matches of an event are made
-//! one at a time. What it pays is in `evaluator/matches.rs`.
+//! one at a time. The names that these give to their fields are made once an
+//! input event, and stay paid ([`number`]). What a match pays is in
+//! `evaluator/matches.rs`.
 //!
 //! To compare two values, or to hash one, is to walk through a list, a map or
 //! a long text. A walk that the engine makes outside an expression, for a
@@ -249,8 +251,8 @@ pub(crate) struct Meter {
     bytes: u64,
     /// The budget it started with.
     budget: EvalBudget,
-    /// Its number among all, from the first match that has some of its bytes
-    /// for as long as something holds it ([`lend`]): 0 until then.
+    /// Its number among all, by which what it paid for knows it ([`number`]): 0
+    /// until something asks for it.
     number: u64,
 }
 
@@ -278,6 +280,15 @@ impl Meter {
     /// What is left of it: steps, then bytes.
     pub(crate) const fn left(self) -> (u64, u64) {
         (self.steps, self.bytes)
+    }
+
+    /// Its number, a new one when it has none.
+    #[inline]
+    fn number(&mut self) -> u64 {
+        if self.number == 0 {
+            self.number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+        self.number
     }
 
     /// Of `budget`, `steps` and `bytes` are left.
@@ -410,6 +421,9 @@ impl Drop for Lent<'_> {
 pub(crate) struct Inputs {
     budget: EvalBudget,
     meters: Vec<Meter>,
+    /// The last number given when the last of them came: a meter whose number
+    /// is no greater takes another ([`number`]).
+    numbered: u64,
 }
 
 /// The index of an input event in its batch's [`Inputs`].
@@ -421,6 +435,7 @@ impl Inputs {
         Self {
             budget,
             meters: Vec::with_capacity(capacity),
+            numbered: 0,
         }
     }
 
@@ -432,9 +447,15 @@ impl Inputs {
     /// One more input event, a time window or a session that time closes:
     /// a whole budget, and the steps that its `events` events add.
     pub(crate) fn add_window(&mut self, events: usize) -> InputId {
+        self.number_anew();
         self.meters
             .push(Meter::full(self.budget).with_window(events));
         self.meters.len() - 1
+    }
+
+    /// Those that come before this have another number from here on.
+    fn number_anew(&mut self) {
+        self.numbered = NUMBER.load(Ordering::Relaxed);
     }
 
     /// One more input event, which has `meter` left.
@@ -448,9 +469,11 @@ impl Inputs {
         self.meters[id]
     }
 
-    /// Each input event added from here on starts with a whole `budget`.
-    pub(crate) const fn set_budget(&mut self, budget: EvalBudget) {
+    /// Another call begins: each input event added from here on starts with a
+    /// whole `budget`.
+    pub(crate) fn next_call(&mut self, budget: EvalBudget) {
         self.budget = budget;
+        self.number_anew();
     }
 
     pub(crate) const fn len(&self) -> usize {
@@ -466,7 +489,11 @@ impl Inputs {
     /// returned lives.
     #[inline]
     pub(crate) fn lend(&mut self, id: InputId) -> Option<Lent<'_>> {
-        self.meters.get_mut(id).map(Lent::new)
+        let meter = self.meters.get_mut(id)?;
+        if meter.number <= self.numbered {
+            meter.number = 0;
+        }
+        Some(Lent::new(meter))
     }
 }
 
@@ -505,6 +532,23 @@ impl Drop for Begun {
 /// destructor.
 pub(crate) fn reset_input() {
     INPUT.with(|i| i.set(Meter::NONE));
+}
+
+/// The number of the input event handled on this thread, that no other has.
+///
+/// What it has paid for once, it knows by this number. One whose events wait to
+/// be read is handled again after others came, maybe in another call, and a
+/// snapshot taken in between keeps what it has left, and not what it paid for:
+/// it has another number each time that another input event has come, or that a
+/// call begins, and pays again for what it finds.
+#[inline]
+pub(crate) fn number() -> u64 {
+    INPUT.with(|i| {
+        let mut input = i.get();
+        let number = input.number();
+        i.set(input);
+        number
+    })
 }
 
 /// The budget the next outermost evaluation on this thread starts with.
@@ -712,11 +756,8 @@ pub(crate) fn lend(steps: u64, bytes: u64) -> Result<Held, Cut> {
         let lent = if bytes > input.bytes {
             Err(Cut::Bytes)
         } else {
-            if input.number == 0 {
-                input.number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-            }
             input.bytes -= bytes;
-            Ok(Held::new(bytes, input.number, take_back))
+            Ok(Held::new(bytes, input.number(), take_back))
         };
         i.set(input);
         lent
@@ -1074,6 +1115,32 @@ mod tests {
         // Outside an input event, there is nothing to add to.
         fill_window(usize::MAX);
         assert_eq!(INPUT.with(Cell::get), Meter::NONE);
+    }
+
+    /// What an input event paid for once, it finds again by its number while it
+    /// is handled: not once another has come, nor in another call.
+    #[test]
+    fn an_input_event_has_another_number_after_the_next_one() {
+        let budget = EvalBudget::new(10, 100);
+        let mut inputs = Inputs::new(budget, 2);
+        let numbered = |inputs: &mut Inputs, id| {
+            let _input = inputs.lend(id);
+            assert_eq!(number(), number());
+            number()
+        };
+        let first = inputs.add();
+        let mut seen = vec![numbered(&mut inputs, first)];
+        assert_eq!(numbered(&mut inputs, first), seen[0]);
+        let second = inputs.add();
+        seen.push(numbered(&mut inputs, second));
+        seen.push(numbered(&mut inputs, first));
+        assert_eq!(numbered(&mut inputs, second), seen[1]);
+        inputs.next_call(budget);
+        seen.push(numbered(&mut inputs, second));
+        seen.dedup();
+        assert!(seen.len() == 4 && seen.is_sorted(), "{seen:?}");
+        // What it took of its budget stays so.
+        assert_eq!(inputs.left(first).left(), (10, 100));
     }
 
     #[test]

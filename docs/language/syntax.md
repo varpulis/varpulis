@@ -1507,13 +1507,15 @@ the operators after its pattern before the next one is made. A match, or the
 result of a join, takes a step for each of its fields and for each event that it
 is made of, and its bytes for as long as something holds it. They come back once
 a `.where()` has dropped it, once an `.emit()` has made its event, or once the
-streams that read it have done so. Where it stays past the event, in the pattern,
-the join or the window of a stream below, it takes the size of its names and its
-values too, written out in full, and where it goes out as it is, by a `.to()`, it
-takes all of that until the input event is done. A match that finds too few bytes
-left is not given, and counts in `calls_cut`; the one after it may fit. Once the
-event has no steps left, so does each match that it still completes. The pattern
-goes on as after any other match: what the next events give does not change.
+streams that read it have done so. A name that the matches of the event give to
+a field, `a_x`, is paid for once, by the first that has it, and does not come
+back. Where a match stays past the event, in the pattern, the join or the window
+of a stream below, it takes the size of all its names and its values too,
+written out in full, and where it goes out as it is, by a `.to()`, it takes all
+of that until the input event is done. A match that finds too few bytes left is
+not given, and counts in `calls_cut`; the one after it may fit. Once the event
+has no steps left, so does each match that it still completes. The pattern goes
+on as after any other match: what the next events give does not change.
 
 When a window or a session gives its events, the input event has 5 000 steps
 more for each of them, for whatever reads them next: the operators up to the

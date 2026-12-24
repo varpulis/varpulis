@@ -235,16 +235,39 @@ fn the_bytes_run_out_at_the_same_match_after_a_restore() {
     }
 }
 
-/// Two matches alike are both made, or neither is: the names that one had
-/// first, and could not pay for, are not free for the next.
+/// The matches of an event make each of their names once, and pay for it for
+/// good: another may have it when the first is gone. So an event has the names
+/// that its bytes hold, however few of its matches are held at once.
 #[test]
-fn the_names_of_a_match_that_is_cut_are_not_paid() {
+fn the_names_of_the_matches_of_an_event_stay_paid() {
+    let source = format!("{PAIRS}    .where(match_count < 0)\n    .to(Out)\n");
+    // Forty matches let go of one after the other. The `A` of each has a name of
+    // a kilobyte: that of all the others, or its own.
+    let cut = |own: bool, fed| {
+        let a = |i| {
+            let name = if own { i } else { 0 };
+            at(i, "A", &format!(r#""{name:0>1000}": 1"#))
+        };
+        let events = (0..40).map(a).chain([at(40, "B", r#""k": 1"#)]);
+        given(&source, &events.collect::<Vec<_>>(), bytes(32_000), fed).1
+    };
+    for fed in FED {
+        assert_eq!(cut(false, fed), 0, "{fed:?}");
+        // With what finds it again, one takes 1 178 bytes.
+        assert_eq!(cut(true, fed), 40 - 25, "{fed:?}");
+    }
+}
+
+/// Two matches alike are both made, or neither is: a name that the first cannot
+/// pay for is not made, and the next one does not find it.
+#[test]
+fn two_matches_alike_are_both_made_or_neither_is() {
     let names: Vec<String> = (0..40).map(|i| format!(r#""{i:0>100}": {i}"#)).collect();
     let a = |i| at(i, "A", &names.join(", "));
     let events = [a(0), a(1), at(2, "B", r#""k": 1"#)];
     let source = format!("{PAIRS}    .where(match_count < 0)\n    .to(Out)\n");
     let mut cuts_seen = Vec::new();
-    for of_an_event in (1_000..12_000).step_by(500) {
+    for of_an_event in (1_000..20_000).step_by(500) {
         let cuts = FED.map(|fed| given(&source, &events, bytes(of_an_event), fed).1);
         assert_eq!(cuts, [cuts[0]; 3], "{of_an_event} bytes");
         cuts_seen.push(cuts[0]);

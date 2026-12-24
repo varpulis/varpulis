@@ -176,11 +176,12 @@ const fn should_skip_op(op: &RuntimeOp, flags: SkipFlags) -> bool {
 /// event it took, `a_timestamp` and `a_event_type`, then the pattern's key.
 /// Beside them it is made of the events themselves
 /// ([`varpulis_core::parts`]), which the expressions read. It shares their
-/// values with them, and its names with the matches before it.
+/// values with them, and its names with the matches of its input event.
 ///
 /// Its input event pays for it first, and has the bytes back when nothing
-/// holds it any more ([`matches::hold_match`]). `Err` when it has too little
-/// left, and why: there is no match then.
+/// holds it any more ([`matches::hold_match`]), but for those of the names that
+/// it is the first to have ([`matches::keep_name`]). `Err` when it has too
+/// little left, and why: there is no match then.
 pub(super) fn sequence_match_event(
     stream_name: &Arc<str>,
     seq_cfg: &mut SequenceMatchConfig,
@@ -283,15 +284,16 @@ pub(super) fn sequence_match_event(
         fields.insert(Arc::clone(&names.rate), Value::Float(rate));
     }
 
-    let mut own_names = 0;
+    let input = budget::number();
     for (part, step) in parts.iter().zip(&mut seq_cfg.steps) {
         let Some(last) = part.last() else {
             continue;
         };
-        let mut name = step.fields.names_mut(last);
+        let mut name_of = step.fields.of(last, input, matches::keep_name);
         for (at, (field, value)) in last.data.iter().enumerate() {
+            let name = name_of(at, field).ok_or(Cut::Bytes)?;
             if !varpulis_core::event_time::is_reserved(field) {
-                fields.insert(name(at, field), value.clone());
+                fields.insert(name, value.clone());
             }
         }
         // As `a.timestamp` and `a.event_type` read: the event's time, not a
@@ -303,12 +305,6 @@ pub(super) fn sequence_match_event(
         if last.get(TYPE_KEY).is_none() {
             fields.insert(Arc::clone(&step.ty), Arc::clone(&last.event_type).into());
         }
-        drop(name);
-        own_names += step.fields.take_made() as u64;
-    }
-    // The names that no match of the same input event had before are its own.
-    if own_names > 0 && !budget::lend_more(&held, own_names) {
-        return Err(Cut::Bytes);
     }
 
     // The key of the pattern, which every event of the match has, as the
@@ -1156,20 +1152,16 @@ pub(super) fn run_matches(
     unread: bool,
 ) -> Result<StreamProcessResult, super::error::EngineError> {
     let mut all: Option<StreamProcessResult> = None;
-    let mut names_unpaid = true;
+    let mut any = false;
     while let Some(next) = matches.first() {
         let RuntimeOp::Sequence(config) = &mut stream.operations[idx] else {
             debug_assert!(false, "'{}' has no pattern at {idx}", stream.name);
             break;
         };
-        if std::mem::take(&mut names_unpaid) {
-            config.next_input();
-        }
+        any = true;
         let event = match sequence_match_event(&stream.name_arc, config, next, by) {
             Ok(event) => event,
             Err(reason) => {
-                // Those that it was the first to have are paid by no match.
-                names_unpaid = true;
                 let over = reason == Cut::Steps;
                 let not_made = if over { matches.len() as u64 } else { 1 };
                 evaluator::cut_for_input(not_made);
@@ -1189,6 +1181,9 @@ pub(super) fn run_matches(
             Some(all) => all.take(result),
             None => all = Some(result),
         }
+    }
+    if let Some(RuntimeOp::Sequence(config)) = stream.operations.get_mut(idx).filter(|_| any) {
+        config.keep_few_names();
     }
     let mut all = all.unwrap_or_default();
     super::output::by_route(&mut all.given);

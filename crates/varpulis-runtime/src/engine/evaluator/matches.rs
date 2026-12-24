@@ -5,7 +5,9 @@
 //! `.emit()` makes an event of its own from it, the streams below have read it.
 //! So a match pays its bytes for as long as something holds it, and its input
 //! event has them back then ([`hold_match`]). The steps it takes do not come
-//! back: they bound how many matches one event can give.
+//! back: they bound how many matches one event can give. Nor do the bytes of the
+//! names that it gives to the fields of its events, which its input event makes
+//! once for all of its matches that have them ([`keep_name`]).
 //!
 //! What a pattern, a join or a window keeps of it past that, a snapshot writes
 //! out in full: it pays its full size, as any event that the engine makes does
@@ -18,15 +20,17 @@ use std::sync::Arc;
 use varpulis_core::parts::{Held, Part};
 
 use super::super::budget::{self, Cut};
-use super::{cut_for_input, emitted_size, full_size, named, names_counts, WALK};
+use super::{
+    cut_for_input, emitted_size, full_size, named, names_counts, ALLOC, COUNTS, ENTRY, WALK,
+};
 use crate::event::SharedEvent;
 use crate::Event;
 
 /// What the input event pays for a match of `fields` fields at most, made of
 /// `parts`, whose steps took `events` events: a step for itself, one for each
 /// field and one for each event, and the bytes of its event and of its parts
-/// for as long as something holds it. It shares its names and its values: they
-/// are paid for where it goes whole.
+/// for as long as something holds it. It shares its names ([`keep_name`]) and its
+/// values: they are paid for where it goes whole.
 ///
 /// `Err` when too little is left, of steps ([`Cut::Steps`]) or of bytes: the
 /// match is not made.
@@ -35,6 +39,18 @@ pub(crate) fn hold_match(fields: usize, events: usize, parts: &[Part]) -> Result
     let parts: usize = parts.iter().map(Part::size).sum();
     let bytes = emitted_size(fields).saturating_add(parts as u64);
     budget::lend(steps.saturating_add(1), bytes)
+}
+
+/// What a name takes beside its text: the counts of what shares it, its
+/// allocation, and its entries in the two tables where the matches after find it
+/// again ([`crate::field_names::StepNames`]).
+const NAME: u64 = COUNTS + ALLOC + 2 * ENTRY;
+
+/// Pay for a name of `text` bytes that the input event is to make for the fields
+/// of its matches, for good: those that come after have it too. `false` when it
+/// has too few bytes left: the name is not made.
+pub(crate) fn keep_name(text: usize) -> bool {
+    budget::keep(NAME.saturating_add(text as u64))
 }
 
 /// `event`, which a join has just made of the events it matches, pays as the
