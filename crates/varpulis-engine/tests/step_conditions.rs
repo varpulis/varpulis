@@ -671,7 +671,9 @@ fn a_condition_keeps_the_same_events_wherever_it_is_written() {
 /// In the condition of a step on `T`, `T.x` is read of the event that it judges, as
 /// in the `.where()` of a stream on `T`: its field `x`, else the entry `x` of an
 /// object `T` that it carries, which `T.T.x` always is. So it is by the name `B` of
-/// the stream that the step is written with, and by the type `T` that `B` filters.
+/// the stream that the step is written with, and by the type `T` that `B` filters, also
+/// where the step has that name for its alias, in a sequence and between two operands. A
+/// closure has its last event by what it is written with (`events_by_name.rs`).
 #[test]
 fn a_step_reads_the_event_it_judges_by_its_type() {
     const EVENTS: [&str; 8] = [
@@ -710,7 +712,7 @@ fn a_step_reads_the_event_it_judges_by_its_type() {
     ];
     let declarations = [
         "",
-        "event T:\n    i: int\n    x: any\n    @: any\n    o: any\n    xs: any\n",
+        "event T:\n    i: int\n    x: any\n    T: any\n    o: any\n    xs: any\n",
         "event T:\n    i: int\n",
     ];
     let places = [
@@ -734,6 +736,14 @@ fn a_step_reads_the_event_it_judges_by_its_type() {
          stream S = P\n    .emit(i: t.i)\n",
         "stream S = A as a -> D where i == a.i as d\n    .not(* where i == a.i and (%))\n    \
          .within(1h)\n    .emit(i: d.i)\n",
+        "stream S = A as a -> * where i == a.i and (%) as @ -> D where i == a.i as d\n    \
+         .within(1h)\n    .emit(i: @.i)\n",
+        "pattern P = (* where % as @ and D where i == @.i as d) within 1h\nstream S = P\n    \
+         .emit(i: @.i)\n",
+        "pattern P = (* where % as @ or A where i < 0 as o) within 1h\nstream S = P\n    \
+         .emit(i: @.i)\n",
+        "pattern P = A as a -> (* where i == a.i and (%) as @ or A where i < 0 as o) within 1h\n\
+         stream S = P\n    .emit(i: @.i)\n",
     ];
     let kept = |program: &str, events: &[(&str, String)]| -> Vec<usize> {
         let out = run(&mut compile(program), "S", events);
@@ -784,10 +794,7 @@ fn a_step_reads_the_event_it_judges_by_its_type() {
             .map(|(at, (ty, i))| one(ty, at, i))
             .collect();
         for declared in declarations {
-            let head = format!(
-                "{}fn is_one(v: any) -> bool:\n    return v == 1\n{above}",
-                declared.replace('@', if name == "B" { "B" } else { "T" }),
-            );
+            let head = format!("{declared}fn is_one(v: any) -> bool:\n    return v == 1\n{above}");
             let head = if declared.is_empty() {
                 head
             } else {
@@ -810,6 +817,11 @@ fn a_step_reads_the_event_it_judges_by_its_type() {
                     format!("{head}stream S = {read}\n    .where({written})\n    .emit(i: i)\n");
                 assert_eq!(kept(&alone, &in_turn), *meant, "{alone}");
                 for place in places {
+                    // Nor does it read an event by the alias of a step.
+                    let of_the_last = step == name && place.contains("all *");
+                    if of_the_last || (*condition == "body()" && place.contains("as @")) {
+                        continue;
+                    }
                     let program = place
                         .replace('*', step)
                         .replace('%', &written)

@@ -474,6 +474,7 @@ pub(super) struct Taken<'p> {
     pub(super) negated: bool,
     /// The step whose event ends the match.
     pub(super) ends_run: bool,
+    beside: names::Beside,
     /// Another step has taken its event under this alias, before this one:
     /// not so of the alternatives of an `or`, of which a match has one.
     again: bool,
@@ -486,6 +487,19 @@ pub(super) struct Taken<'p> {
     /// one, or where other steps before have the alias, that of any of them
     /// ([`Shapes::read_by_alias`]).
     pub(super) event: Rc<Shape<'p>>,
+}
+
+impl<'s> From<&'s Taken<'_>> for names::Written<'s> {
+    fn from(step: &'s Taken<'_>) -> Self {
+        Self {
+            event_type: step.event_type,
+            alias: step.alias,
+            closure: step.closure,
+            negated: step.negated,
+            ends_run: step.ends_run,
+            beside: &step.beside,
+        }
+    }
 }
 
 /// A source of a join, whose fields a match gives under the source's name:
@@ -1629,7 +1643,7 @@ impl<'p> StepReads<'p> {
 
     /// Whether `step`, at the place `i`, has taken an event when the condition
     /// is judged.
-    fn is_bound(&self, i: usize, step: &Taken<'p>) -> bool {
+    pub(super) fn is_bound(&self, i: usize, step: &Taken<'p>) -> bool {
         let judged = &self.steps[self.at];
         (i < self.at && !(judged.negated && step.ends_run)) || (i == self.at && step.closure)
     }
@@ -1642,29 +1656,47 @@ impl<'p> StepReads<'p> {
         bound.filter_map(|(_, step)| step.alias)
     }
 
-    /// Whether `name` is the event that the condition judges: what its step is
-    /// written with, a type or a stream, or the type of the event at the source of
-    /// that stream. The alias of another step comes before, and that of a closure,
-    /// which is the last event that it took.
-    pub(super) fn judges(&self, name: &str) -> bool {
-        let judged = &self.steps[self.at];
-        let is_its_type = judged.event_type == name || judged.source == name;
-        let is_an_alias = |(i, step): (usize, &Taken<'_>)| {
-            step.alias == Some(name) && (step.closure || i != self.at) && !step.negated
-        };
-        is_its_type && !self.steps.iter().enumerate().any(is_an_alias)
+    /// Which events `name` is, before a dot, in the condition
+    /// ([`names::events_named`]). In a pattern that is an `and` or an `or`, whose
+    /// steps are in no order, it is the event judged and no other.
+    pub(super) fn named(&self, name: &str) -> names::Named {
+        let source = self.steps[self.at].source;
+        let declares = |field: &str| self.event.fields.declares(field);
+        let named = names::events_named(&self.steps, self.at, source, declares, name);
+        if self.in_order {
+            return named;
+        }
+        names::Named {
+            judged: named.judged,
+            ..names::Named::default()
+        }
     }
 
-    /// Whether `name` is the event judged by the name of a stream which only
-    /// filters. The step reads the event at its source, which has another type.
+    /// Whether `name` is the event that the condition judges, by the name of its
+    /// type or of its stream: before a dot (`field`), or alone. Alone, what the step
+    /// is written with is that event, whatever other steps are written with.
+    pub(super) fn judges(&self, name: &str, field: bool) -> bool {
+        let named = self.named(name);
+        let is_written = || self.steps[self.at].event_type == name;
+        named.judged && (field || is_written() || !named.is_of_several())
+    }
+
+    /// Whether `name`, before a dot, is the event judged where the engine finds none
+    /// or another under it: a stream which only filters gives the event under the
+    /// type at its source, and between the operands of an `and` or an `or` the alias
+    /// of a step is the event that it has taken.
     pub(super) fn judges_through(&self, name: &str) -> bool {
-        self.steps[self.at].source != name && self.judges(name)
+        let judged = &self.steps[self.at];
+        let by_another = judged.source != name;
+        let by_its_alias = !self.in_order && judged.alias == Some(name);
+        (by_another || by_its_alias) && self.judges(name, true)
     }
 
     /// Whether another check refuses the read of `alias` in the condition:
     /// of one of its fields (`field`), or of the alias alone.
     pub(super) fn refused_elsewhere(&self, alias: &str, field: bool) -> bool {
-        let Some((i, step)) = self.alias(alias).filter(|_| !self.judges(alias)) else {
+        let taken = self.alias(alias).filter(|_| !self.judges(alias, field));
+        let Some((i, step)) = taken else {
             return false;
         };
         if self.moved {
@@ -1990,6 +2022,7 @@ impl<'p> Shapes<'p> {
             closure: false,
             negated: false,
             ends_run: false,
+            beside: Rc::from([]),
             again: false,
             answers: true,
             of: None,
@@ -2032,14 +2065,14 @@ impl<'p> Shapes<'p> {
         let ending = names::ending_items(pattern);
         let mut again = Vec::new();
         taken_again(pattern, &mut Vec::new(), &mut again);
-        pattern
-            .items()
-            .into_iter()
-            .zip(again)
-            .map(|(item, again)| Taken {
+        let items = pattern.items().into_iter().zip(again);
+        items
+            .zip(names::beside_each(pattern))
+            .map(|((item, again), beside)| Taken {
                 closure: matches!(item.kleene, Some(KleeneOp::Plus | KleeneOp::Star)),
                 negated: item.event_type.starts_with('!'),
                 ends_run: ending.iter().any(|e| std::ptr::eq(*e, item)),
+                beside,
                 again,
                 ..self.step(
                     item.event_type.trim_start_matches('!'),

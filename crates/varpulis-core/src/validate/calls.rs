@@ -648,7 +648,10 @@ impl<'a, 'p> At<'a, 'p> {
                 Names::Match(step)
             };
         }
-        let is_judged = field && matches!(self.mode, Mode::Step(reads) if reads.judges(name));
+        // Alone, it is a field that the event may have, declared or not.
+        let is_no_field = field || (event.listed() && !event.holds(name));
+        let is_judged =
+            is_no_field && matches!(self.mode, Mode::Step(reads) if reads.judges(name, field));
         if !event.known {
             Names::Unknown
         } else if !bound && (is_judged || event.is_itself(name, field)) {

@@ -18,6 +18,7 @@
 //! They are refused here; the load runs this validator first.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 use super::args::render;
@@ -83,6 +84,7 @@ struct Step<'a> {
     /// does an absence after the last step; each branch of a final `or` ends
     /// it. Set for the steps of a stream only.
     ends_run: bool,
+    beside: Beside,
     filter: Option<&'a Expr>,
     /// Each `.where()` written after the step and before the next `->`,
     /// with its span: the load makes it the step's condition.
@@ -103,6 +105,107 @@ impl Step<'_> {
         } else {
             format!("step '{}'", self.event_type)
         }
+    }
+}
+
+/// The places of the steps in the other operands of each `and` and each `or` that a
+/// step is in: none of them comes before it, nor after.
+pub(super) type Beside = Rc<[Range<usize>]>;
+
+/// A step of a pattern by what says which events a name is in a condition of the
+/// pattern ([`events_named`]).
+#[derive(Clone, Copy)]
+pub(super) struct Written<'s> {
+    /// The type or the stream that it is written with.
+    pub(super) event_type: &'s str,
+    pub(super) alias: Option<&'s str>,
+    pub(super) closure: bool,
+    pub(super) negated: bool,
+    pub(super) ends_run: bool,
+    pub(super) beside: &'s [Range<usize>],
+}
+
+impl<'s> From<&'s Step<'_>> for Written<'s> {
+    fn from(step: &'s Step<'_>) -> Self {
+        Self {
+            event_type: step.event_type,
+            alias: step.alias,
+            closure: step.closure,
+            negated: step.negated,
+            ends_run: step.ends_run,
+            beside: &step.beside,
+        }
+    }
+}
+
+/// The events that the name of a type or of a stream is, before a dot, in the
+/// condition of a step. Where they are several, the name is refused ([`super::given`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Named {
+    /// The event that the step judges.
+    pub(super) judged: bool,
+    /// The last one that the step has taken, a closure.
+    pub(super) last: bool,
+    /// The event of another step, by its place.
+    pub(super) other: Option<usize>,
+}
+
+impl Named {
+    /// Whether it is the event judged and another one.
+    pub(super) const fn is_of_several(self) -> bool {
+        self.judged && (self.last || self.other.is_some())
+    }
+}
+
+/// Which events `name` is, before a dot, in the condition of the step at `at` of
+/// `steps`, whose event has the type `source` and `declares` some fields.
+///
+/// The event judged has the name that its step is written with, a type or a
+/// stream, and the type at the source of a stream that only filters. Another event
+/// that the condition can read has the name that its own step is written with: that
+/// of a step before, which comes in a row with this one, and in a closure the last
+/// one that it took. For a `.not()`, each step of the pattern counts.
+///
+/// The alias of another step comes before all of them, and so does that of a
+/// closure, which is the last event that it took. Two operands may share an alias,
+/// and each has it for its own event. A field that the event declares comes before
+/// them too, but for the name of the event's own type, by which its fields are read
+/// first.
+pub(super) fn events_named<'s, S>(
+    steps: &'s [S],
+    at: usize,
+    source: &str,
+    declares: impl Fn(&str) -> bool,
+    name: &str,
+) -> Named
+where
+    Written<'s>: From<&'s S>,
+{
+    let step = |i: usize| Written::from(&steps[i]);
+    let judged = step(at);
+    let is_beside = |i: &usize| judged.beside.iter().any(|operand| operand.contains(i));
+    let is_an_alias = |i: usize| {
+        let step = step(i);
+        let is_its_own = i == at || (judged.alias == Some(name) && is_beside(&i));
+        step.alias == Some(name) && !step.negated && (step.closure || !is_its_own)
+    };
+    let is_declared = declares(name);
+    if (0..steps.len()).any(is_an_alias) || (is_declared && name != source) {
+        return Named::default();
+    }
+    let has_the_name = |i: &usize| {
+        let step = step(*i);
+        *i != at && !step.negated && step.event_type == name && !is_declared
+    };
+    // A step that a `.not()` cannot read, for it ends the match or comes later, is
+    // the last to be named in a hint.
+    let is_read = |i: &usize| !(judged.negated && step(*i).ends_run);
+    let before = || (0..at).rev().filter(|i| has_the_name(i) && !is_beside(i));
+    let any = || (0..steps.len()).find(|i| judged.negated && has_the_name(i));
+    Named {
+        judged: judged.event_type == name || source == name,
+        last: judged.closure && judged.event_type == name && !is_declared,
+        other: before().find(is_read).or_else(any),
     }
 }
 
@@ -151,6 +254,7 @@ fn stream_steps<'a>(
         closure,
         negated: false,
         ends_run: !closure,
+        beside: Rc::from([]),
         filter,
         moved: Vec::new(),
         span,
@@ -303,6 +407,35 @@ pub(super) fn ending_items(expr: &SasePatternExpr) -> Vec<&SasePatternItem> {
         SasePatternExpr::Or(parts) => parts.iter().flat_map(ending_items).collect(),
         SasePatternExpr::And(_) => Vec::new(),
     }
+}
+
+/// For each item of `pattern`, in order, what is written [beside](Beside) it.
+pub(super) fn beside_each(pattern: &SasePatternExpr) -> Vec<Beside> {
+    fn walk(pattern: &SasePatternExpr, beside: &mut Vec<Range<usize>>, each: &mut Vec<Beside>) {
+        match pattern {
+            SasePatternExpr::Seq(items) => {
+                each.extend(items.iter().map(|_| Rc::from(beside.as_slice())));
+            }
+            SasePatternExpr::FollowedBy(parts) => {
+                for part in parts {
+                    walk(part, beside, each);
+                }
+            }
+            SasePatternExpr::And(parts) | SasePatternExpr::Or(parts) => {
+                let first = each.len();
+                let last = first + pattern.items().len();
+                for part in parts {
+                    let at = each.len();
+                    beside.extend([first..at, at + part.items().len()..last]);
+                    walk(part, beside, each);
+                    beside.truncate(beside.len() - 2);
+                }
+            }
+        }
+    }
+    let mut each = Vec::new();
+    walk(pattern, &mut Vec::new(), &mut each);
+    each
 }
 
 /// The declaration of pattern `name`.
@@ -497,13 +630,11 @@ fn reads_alias(steps: &[Step<'_>], i: usize, root: &str) -> bool {
         || (step.closure && step.alias == Some(root))
 }
 
-/// Whether `root` is the event that the condition of step `i` judges: what the step
-/// is written with, a type or a stream, or the type at the source of that stream,
-/// unless another step has that name for its alias.
-fn judges(filters: &Filters<'_>, steps: &[Step<'_>], i: usize, root: &str) -> bool {
-    let ty = steps[i].event_type;
-    let mut others = steps.iter().enumerate().filter(|(at, _)| *at != i);
-    (root == ty || root == filters.source(ty)) && !others.any(|(_, step)| step.binds(root))
+/// [`events_named`] of `root` in the condition of step `i`.
+fn named(v: &Validator, filters: &Filters<'_>, steps: &[Step<'_>], i: usize, root: &str) -> Named {
+    let source = filters.source(steps[i].event_type);
+    let declares = |field: &str| v.declared.field(source, field).is_some();
+    events_named(steps, i, source, declares, root)
 }
 
 /// The aliases of a stream's sequence, or of the named pattern it reads,
@@ -641,8 +772,8 @@ fn roots_read_as_fields<'a>(steps: &[Step<'a>]) -> Vec<&'a str> {
 /// binds, its own alias in a closure, or a field `z` of its own event.
 /// Refused: the step's own alias elsewhere (never bound while the step is
 /// judged), an alias a later step binds, and the type of the event of another
-/// step. That of its own is the event it judges, unless another step has it for
-/// alias.
+/// step. That of its own is the event it judges, where no other event has the
+/// name ([`events_named`]).
 /// A `.not()` clause is judged against the aliases of the steps written
 /// before it, the step that ends the match excepted: it cancels a run in
 /// flight, and that step's alias is bound only as the run ends. Any other
@@ -669,7 +800,8 @@ fn check_condition(
     for root in sorted_roots(condition) {
         let is_field = v.declared.field(event, root).is_some();
         let ends_run = |s: &Step<'_>| s.binds(root) && s.ends_run;
-        if is_field || judges(filters, steps, i, root) || reads_alias(steps, i, root) {
+        let is_judged = named(v, filters, steps, i, root).judged;
+        if is_field || is_judged || reads_alias(steps, i, root) {
             continue;
         }
         if moved && steps.iter().any(|s| s.binds(root)) {
@@ -775,7 +907,10 @@ fn check_types_compared(
     let is_read = |i: usize, step: &Step<'_>| match read {
         Expr::Ident(name) => name == TYPE_KEY && at_hand == Some(i),
         Expr::Member { expr, member } if member == TYPE_KEY => {
-            let is_judged = |name| at_hand == Some(i) && judges(filters, steps, i, name);
+            let is_judged = |name: &str| {
+                let named = || named(v, filters, steps, i, name);
+                at_hand == Some(i) && named().judged && !named().is_of_several()
+            };
             matches!(&**expr, Expr::Ident(name) if step.binds(name) || is_judged(name))
         }
         _ => false,
@@ -1194,12 +1329,14 @@ fn pattern_steps(expr: &SasePatternExpr, span: Span) -> Option<Vec<Step<'_>>> {
     let (SasePatternExpr::FollowedBy(_) | SasePatternExpr::Seq(_)) = expr else {
         return None;
     };
-    let steps = expr.items().into_iter().map(|i| Step {
+    let items = expr.items().into_iter().zip(beside_each(expr));
+    let steps = items.map(|(i, beside)| Step {
         event_type: i.event_type.trim_start_matches('!'),
         alias: i.alias.as_deref(),
         closure: matches!(i.kleene, Some(KleeneOp::Plus | KleeneOp::Star)),
         negated: i.event_type.starts_with('!'),
         ends_run: false,
+        beside,
         filter: i.filter.as_ref(),
         moved: Vec::new(),
         span,
