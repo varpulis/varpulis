@@ -13,11 +13,13 @@
 //!
 //! An event in time order finds nothing held after it, and no run reads on.
 //! An event is shared by all that hold it ([`SharedEvent`]), and is not held
-//! for a step that refuses it for what it carries alone.
+//! for a step that refuses it for what it carries alone. The patterns of an
+//! engine have room for so many events between them ([`HeldAhead`]).
 
 use std::collections::{BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,12 +41,52 @@ use crate::ExprEvaluator;
 /// earliest goes.
 const MOST: usize = 10_000;
 
+/// How many the patterns of an engine hold between them, but for the
+/// [few](OFTEN) of each list.
+const SHARED: usize = 100_000;
+
 /// A list with more room than this gives it back once it is empty.
 const ROOM: usize = 64;
 
 /// The clocks are asked before a run reads on, and at every so many events that
-/// a step holds: what they have passed goes then.
+/// a step holds: what they have passed goes then. So a list can keep that many
+/// of no more use, which costs less than to ask at each event.
 const OFTEN: usize = 16;
+
+/// The room that the patterns of one engine share for what they have read ahead
+/// of a source that lags.
+///
+/// It is for 100,000 events, in equal parts, one for each step of a pattern that
+/// holds more than a few, and no step holds more than 10,000. A step that has
+/// more than its part, as others have come to need one, lets its earliest events
+/// go when it next holds one.
+#[derive(Clone, Debug, Default)]
+pub struct HeldAhead(Arc<AtomicUsize>);
+
+/// One part of that room, given back when it is dropped.
+#[derive(Debug)]
+struct Part(HeldAhead);
+
+impl HeldAhead {
+    fn part(&self) -> Part {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Part(self.clone())
+    }
+}
+
+impl Part {
+    /// How many events it has room for: the few that count nowhere, at the least.
+    fn room(&self) -> usize {
+        let parts = self.0 .0.load(Ordering::Relaxed);
+        (SHARED / parts).clamp(OFTEN, MOST)
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        self.0 .0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// The time of an event ([`instant`]), then its place among those the pattern
 /// has read: the order in which a run reads on.
@@ -55,6 +97,8 @@ type When = (u64, u64);
 pub(crate) struct Ahead {
     /// In the order of the steps.
     steps: Box<[Awaited]>,
+    /// The room that it shares with the other patterns.
+    room: HeldAhead,
     /// The event at hand: its time, and its place among those read.
     at: When,
     /// Whether some of it is after the event at hand: a run that takes that one
@@ -80,6 +124,8 @@ struct Awaited {
     unasked: usize,
     /// In the order a run reads them.
     events: VecDeque<(When, SharedEvent)>,
+    /// Its part of the room, while it holds more than [`OFTEN`].
+    part: Option<Part>,
     /// How a run finds its next one. `None` until one reads on, and again once
     /// nothing is held.
     filed: Option<Filed>,
@@ -146,13 +192,18 @@ impl Awaited {
         self.unasked = 0;
         while let Some((when, _)) = self.events.front() {
             if Some(when.0) > self.passed {
-                return;
+                break;
             }
             self.let_first_go();
         }
-        self.filed = None;
-        if self.events.capacity() > ROOM {
-            self.events = VecDeque::new();
+        if self.events.len() <= OFTEN {
+            self.part = None;
+        }
+        if self.events.is_empty() {
+            self.filed = None;
+            if self.events.capacity() > ROOM {
+                self.events = VecDeque::new();
+            }
         }
     }
 
@@ -166,10 +217,7 @@ impl Awaited {
         }
     }
 
-    fn hold(&mut self, when: When, event: &SharedEvent) {
-        if self.events.len() >= MOST {
-            self.let_first_go();
-        }
+    fn hold(&mut self, when: When, event: &SharedEvent, room: &HeldAhead) {
         if let Some(filed) = &mut self.filed {
             if let Some(place) = filed.place(event) {
                 filed.places.insert((place, when));
@@ -184,6 +232,15 @@ impl Awaited {
             self.events.insert(at, held);
         }
         self.unasked += 1;
+        if self.events.len() > OFTEN {
+            let most = self.part.get_or_insert_with(|| room.part()).room();
+            while self.events.len() > most {
+                self.let_first_go();
+            }
+            if most == OFTEN {
+                self.part = None;
+            }
+        }
     }
 
     /// Whether something is held after the time `at`.
@@ -244,10 +301,18 @@ impl Awaited {
 }
 
 impl Ahead {
-    /// What a pattern of `nfa` is to hold: for a sequence of steps that each
-    /// take one event. The types whose clocks say how long go to `types`, where
-    /// those of its runs are. `None` when it holds nothing.
-    pub(crate) fn new(nfa: &Nfa, types: &mut Vec<Arc<str>>) -> Option<Self> {
+    /// What a pattern of `nfa` is to hold, in the `room` it shares: for a
+    /// sequence of steps that each take one event. The types whose clocks say how
+    /// long go to `types`, where those of its runs are. `None` when it holds
+    /// nothing: for any other form, and for a later step of the first one's type
+    /// where an event that a run takes opens none (`takes_starts`, `.stnm()`).
+    /// What such an event does depends on the runs that it finds.
+    pub(crate) fn new(
+        nfa: &Nfa,
+        takes_starts: bool,
+        types: &mut Vec<Arc<str>>,
+        room: &HeldAhead,
+    ) -> Option<Self> {
         let [first] = nfa.states[nfa.start_state].transitions[..] else {
             return None;
         };
@@ -261,6 +326,9 @@ impl Ahead {
                 taken.push(one.into());
             }
             let ty: Arc<str> = nfa.states[step].event_type.as_deref()?.into();
+            if takes_starts && nfa.opens_on(&ty) {
+                return None;
+            }
             let others = taken.iter().filter(|other| **other != ty);
             let before: Box<[_]> = others.map(|other| position(types, other)).collect();
             if !before.is_empty() {
@@ -272,6 +340,7 @@ impl Ahead {
                     passed: None,
                     unasked: 0,
                     events: VecDeque::new(),
+                    part: None,
                     filed: None,
                 });
             }
@@ -281,6 +350,7 @@ impl Ahead {
         let whole = nfa.states[from].transitions.is_empty() && states == nfa.states.len();
         (whole && !steps.is_empty()).then(|| Self {
             steps: steps.into_boxed_slice(),
+            room: room.clone(),
             at: (0, 0),
             reads_on: false,
         })
@@ -331,7 +401,7 @@ impl Ahead {
                 step.let_go(clocks);
             }
             if step.passed < Some(self.at.0) && may_take(step.step) {
-                step.hold(self.at, event);
+                step.hold(self.at, event, &self.room);
             }
         }
     }
@@ -470,6 +540,11 @@ mod tests {
         NfaCompiler::new().compile(&SasePattern::Seq(steps))
     }
 
+    /// What a pattern of `nfa` holds, alone in its engine.
+    fn ahead_of(nfa: &Nfa) -> Ahead {
+        Ahead::new(nfa, false, &mut Vec::new(), &HeldAhead::default()).unwrap()
+    }
+
     fn event(ty: &str, k: i64, secs: i64) -> SharedEvent {
         let mut event = Event::new(ty).with_field("k", Value::Int(k));
         event.timestamp = DateTime::from_timestamp(secs, 0).unwrap();
@@ -507,7 +582,7 @@ mod tests {
     fn a_run_reads_on_what_an_earlier_clock_has_not_come_to() {
         let nfa = sequence(vec![step("A", None), step("B", None), step("C", None)]);
         let mut types = Vec::new();
-        let mut ahead = Ahead::new(&nfa, &mut types).unwrap();
+        let mut ahead = Ahead::new(&nfa, false, &mut types, &HeldAhead::default()).unwrap();
         assert_eq!(types.iter().map(|ty| &**ty).collect::<Vec<_>>(), ["A", "B"]);
         let mut reads_on = |ty, secs, clocks| {
             read(&mut ahead, (&nfa, None), &event(ty, 0, secs), clocks);
@@ -545,7 +620,7 @@ mod tests {
     #[test]
     fn what_the_clocks_have_passed_does_not_pile_up() {
         let nfa = sequence(vec![step("A", None), step("B", None)]);
-        let mut ahead = Ahead::new(&nfa, &mut Vec::new()).unwrap();
+        let mut ahead = ahead_of(&nfa);
         for secs in 0..1_000 {
             let clocks = [Some(2_000), None];
             read(&mut ahead, (&nfa, None), &event("B", 0, secs), clocks);
@@ -555,6 +630,61 @@ mod tests {
         assert!(ahead.steps[0].events.is_empty());
     }
 
+    /// Where a run takes what would open another, a later step that takes the
+    /// type of the first is read as it comes: the pattern holds nothing.
+    #[test]
+    fn a_step_that_takes_the_first_type_again_holds_nothing_under_stnm() {
+        let holds = |types: &[&str], takes_starts| {
+            let nfa = sequence(types.iter().map(|ty| step(ty, None)).collect());
+            Ahead::new(&nfa, takes_starts, &mut Vec::new(), &HeldAhead::default()).is_some()
+        };
+        for again in [&["A", "B", "A"][..], &["A", "A", "B"]] {
+            assert!(holds(again, false) && !holds(again, true), "{again:?}");
+        }
+        assert!(holds(&["A", "B", "B"], true));
+    }
+
+    /// The patterns of an engine share the room in equal parts, one for each step
+    /// that holds more than a few events. One that has more than its part lets
+    /// the earliest go as it holds its next.
+    #[test]
+    fn the_steps_that_hold_more_than_a_few_events_share_the_room() {
+        let nfa = sequence(vec![step("A", None), step("B", None)]);
+        let room = HeldAhead::default();
+        let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room).unwrap();
+        let mut patterns: Vec<Ahead> = (0..25).map(pattern).collect();
+        let len = |ahead: &Ahead| ahead.steps[0].events.len();
+        // Read a `B` at each of these seconds, and hold how many then.
+        let hold = |ahead: &mut Ahead, secs: std::ops::Range<i64>| {
+            for secs in secs {
+                read(ahead, (&nfa, None), &event("B", 0, secs), [None, None]);
+            }
+            len(ahead)
+        };
+        assert_eq!(hold(&mut patterns[0], 0..10_100), 10_000);
+        for ahead in &mut patterns[1..] {
+            assert_eq!(hold(ahead, 0..16), 16);
+        }
+        assert_eq!(hold(&mut patterns[0], 10_100..10_101), 10_000);
+        for ahead in &mut patterns[1..] {
+            hold(ahead, 16..4_100);
+        }
+        assert_eq!(len(patterns.last().unwrap()), 4_000);
+        assert_eq!(hold(&mut patterns[0], 10_101..10_102), 4_000);
+        assert_eq!(held(&patterns[0])[0][0], (6_102, 0));
+        // A pattern that goes gives its part back, and so does what the clocks
+        // have passed.
+        patterns.truncate(20);
+        assert_eq!(hold(&mut patterns[0], 10_102..12_000), 5_000);
+        for ahead in &mut patterns[1..] {
+            read(ahead, (&nfa, None), &event("A", 0, 0), [Some(4_099), None]);
+            assert_eq!(len(ahead), 0);
+        }
+        assert_eq!(hold(&mut patterns[0], 12_000..20_000), 10_000);
+        drop(patterns);
+        assert_eq!(room.0.load(Ordering::Relaxed), 0);
+    }
+
     /// A run finds its next event by the values that its step compares, among
     /// those held before it read on and since, in time order whatever the order
     /// they came in, and among those of its partition alone.
@@ -562,7 +692,7 @@ mod tests {
     fn a_run_finds_its_next_event_by_its_values_in_time_order() {
         for (of, field) in [(Some("a"), None), (None, Some("k")), (Some("a"), Some("k"))] {
             let nfa = sequence(vec![step("A", None), step("B", of)]);
-            let mut ahead = Ahead::new(&nfa, &mut Vec::new()).unwrap();
+            let mut ahead = ahead_of(&nfa);
             let read = |ahead: &mut Ahead, ty, k, secs, clock| {
                 let event = event(ty, k, secs);
                 read(ahead, (&nfa, field), &event, [clock, None]);

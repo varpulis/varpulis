@@ -344,24 +344,127 @@ fn each_form_of_a_rule_gives_the_same_whatever_its_later_logs_lag() {
     }
 }
 
+/// The type, the second and the key of each event, as they are read.
+type Read = &'static [(&'static str, i64, i64)];
+type Found = &'static [&'static str];
+
+/// The stream `Out` of the pattern `steps`, within a minute.
+fn pattern(steps: &str, emit: &str) -> String {
+    format!("pattern P = {steps} within 60s\n\nstream Out = P\n    .emit({emit})\n")
+}
+
+/// Each program, its events, what they give as they are read, and what they give
+/// in time order.
+fn give(rows: impl IntoIterator<Item = (String, Read, Found, Found)>) {
+    for (program, read, as_read, in_time_order) in rows {
+        let vpl = format!("{THREE_LOGS}\n{program}");
+        let line = |(ty, at, k): &(&str, i64, i64)| format!("@{at}s {ty} {{ k: {k}, n: {at} }}\n");
+        let lines: Vec<String> = read.iter().map(line).collect();
+        let mut input = events(&lines.concat());
+        assert_eq!(found(&vpl, &input, "Out"), as_read, "as read\n{vpl}");
+        input.sort_by_key(|event| event.timestamp);
+        assert_eq!(found(&vpl, &input, "Out"), in_time_order, "in order\n{vpl}");
+    }
+}
+
+/// A sequence of steps that each take one event finds what it finds in time
+/// order when the log of its first step is read behind the others. Every other
+/// form takes what is read after the event that opens its run, and no more.
+#[test]
+fn what_is_read_before_the_first_event_is_for_a_sequence_of_plain_steps() {
+    let of_two = |after: &str| {
+        pattern("A as a -> B as b", "a: a.n, b: b.n").replace(" P\n", &format!(" P\n{after}"))
+    };
+    let then = |steps: &str| pattern(&format!("A as a -> {steps}"), "a: a.n");
+    let of_two_found: Found = &["Out a=10 b=20 @20"];
+    let rows: [(String, Read, Found, Found); 12] = [
+        (
+            of_two(""),
+            &[("B", 20, 1), ("A", 10, 1)],
+            of_two_found,
+            of_two_found,
+        ),
+        (
+            of_two("    .stnm()\n"),
+            &[("B", 20, 1), ("A", 10, 1)],
+            of_two_found,
+            of_two_found,
+        ),
+        // Whether an `A` opens a run or moves one on is what was read before it.
+        (
+            then("B as b -> A as c").replace(" P\n", " P\n    .stnm()\n"),
+            &[("B", 20, 1), ("A", 10, 1), ("A", 30, 1)],
+            &[],
+            &["Out a=10 @30"],
+        ),
+        (
+            of_two("    .strict()\n"),
+            &[("B", 20, 1), ("A", 10, 1)],
+            &[],
+            of_two_found,
+        ),
+        (
+            of_two("    .not(C)\n"),
+            &[("B", 20, 1), ("A", 10, 1)],
+            &[],
+            of_two_found,
+        ),
+        // The `C` cancels, whenever it is read.
+        (
+            of_two("    .not(C)\n"),
+            &[("C", 15, 1), ("B", 20, 1), ("A", 10, 1)],
+            &[],
+            &[],
+        ),
+        (
+            then("B as b -> NOT C"),
+            &[("B", 20, 1), ("A", 10, 1), ("C", 90, 1)],
+            &[],
+            &["Out a=10 @70"],
+        ),
+        (
+            then("NOT C -> B as b"),
+            &[("B", 20, 1), ("A", 10, 1)],
+            &[],
+            &["Out a=10 @20"],
+        ),
+        (
+            then("(B as b and C as c)"),
+            &[("B", 20, 1), ("C", 25, 1), ("A", 10, 1)],
+            &[],
+            &["Out a=10 @25"],
+        ),
+        (
+            then("(B as b or C as c)"),
+            &[("B", 20, 1), ("A", 10, 1)],
+            &[],
+            &["Out a=10 @20"],
+        ),
+        (
+            then("all B as b -> C as c"),
+            &[("B", 20, 1), ("C", 25, 1), ("A", 10, 1)],
+            &[],
+            &["Out a=10 @25"],
+        ),
+        (
+            pattern("all A as a -> B as b", "a: count(a)"),
+            &[("B", 20, 1), ("A", 10, 1)],
+            &[],
+            &["Out a=1 @20"],
+        ),
+    ];
+    give(rows);
+}
+
 /// A run takes its events in the order they are read. So a lag changes what
 /// these forms find, as the guide to sequences lists them under "Timeout
 /// Handling": the second log is read behind the first.
 #[test]
 fn the_forms_where_a_lag_changes_what_is_found() {
-    /// The type, the second and the key of each event, as they are read.
-    type Read = &'static [(&'static str, i64, i64)];
-    type Found = &'static [&'static str];
-
-    let pattern = |steps: &str, emit: &str| {
-        format!("pattern P = {steps} within 60s\n\nstream Out = P\n    .emit({emit})\n")
-    };
     let trend = pattern(
         "A as a -> all B.increasing(n) as b -> C as c",
         "a: a.n, b: count(b), c: c.n",
     );
-    // The program, its events, what they give, and what they give in time
-    // order.
     let rows: [(String, Read, Found, Found); 7] = [
         (
             pattern(
@@ -435,15 +538,7 @@ fn the_forms_where_a_lag_changes_what_is_found() {
             &["Out a=1 c=20 @20"],
         ),
     ];
-    for (program, read, as_read, in_time_order) in rows {
-        let vpl = format!("{THREE_LOGS}\n{program}");
-        let line = |(ty, at, k): &(&str, i64, i64)| format!("@{at}s {ty} {{ k: {k}, n: {at} }}\n");
-        let lines: Vec<String> = read.iter().map(line).collect();
-        let mut input = events(&lines.concat());
-        assert_eq!(found(&vpl, &input, "Out"), as_read, "as read\n{vpl}");
-        input.sort_by_key(|event| event.timestamp);
-        assert_eq!(found(&vpl, &input, "Out"), in_time_order, "in order\n{vpl}");
-    }
+    give(rows);
 }
 
 /// The clock of an absence does not end a run that still waits for the step

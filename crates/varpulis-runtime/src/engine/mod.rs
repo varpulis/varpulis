@@ -223,6 +223,9 @@ pub struct Engine {
     /// restore, and once a type that streams make gets a clock
     /// (`made_unclocked`).
     pub(super) step_inputs: Option<dispatch::StepInputs>,
+    /// The room its patterns share for what they read ahead of a source that
+    /// lags.
+    pub(super) held_ahead: crate::sase::HeldAhead,
     /// The latest time of an event of each type that a step takes and that
     /// streams make with nothing to bound how far back they date it: its
     /// clock for that step (`dispatch::StepClock`).
@@ -328,6 +331,7 @@ impl Engine {
             pass_clocks: Vec::new(),
             lateness_sources: None,
             step_inputs: None,
+            held_ahead: crate::sase::HeldAhead::default(),
             made_type_clocks: FxHashMap::default(),
             clock_was: DateTime::<Utc>::MIN_UTC,
             late_waits: false,

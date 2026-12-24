@@ -14,7 +14,7 @@ use super::advance::{
     passes_over, same_group, says_nothing, step_matches, taken_on_other_terms,
     takes_on_first_entry, AndOffer, Effects, Fork, OrLeft, RunAdvanceResult, Step, Uncounted,
 };
-use super::ahead::{Ahead, Offering};
+use super::ahead::{Ahead, HeldAhead, Offering};
 use super::and_op::take_evicted;
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
@@ -1826,7 +1826,11 @@ impl SaseEngine {
     /// and under `partition by`, whose keys each have a cap of their own for
     /// the other runs, no more than one cap of them stay in all. The host
     /// sets it once the pattern has its modes.
-    pub fn follow_step_clocks(&mut self) {
+    ///
+    /// A pattern that is a sequence of steps, each of one event, holds what it
+    /// has read for a step while an event of an earlier one can still come
+    /// before it, in the `room` that it shares with the host's other patterns.
+    pub fn follow_step_clocks(&mut self, room: &HeldAhead) {
         if self.time_semantics == TimeSemantics::EventTime {
             self.release_kept();
             let closure_waits = self.resolved_emission_mode() != EmissionMode::Each;
@@ -1836,7 +1840,7 @@ impl SaseEngine {
             self.steps = Steps::new(&self.nfa, closure_waits, takes_starts);
             let mut asked = self.step_types().to_vec();
             let alone = self.steps_decide_alone() && !self.trends.any();
-            let ahead = alone.then(|| Ahead::new(&self.nfa, &mut asked));
+            let ahead = alone.then(|| Ahead::new(&self.nfa, takes_starts, &mut asked, room));
             self.ahead = ahead.flatten();
             if let Some(steps) = &mut self.steps {
                 steps.holds = self.ahead.is_some();
@@ -6342,7 +6346,7 @@ mod tests {
             if by_key {
                 engine = engine.with_partition_by("k".to_string());
             }
-            engine.follow_step_clocks();
+            engine.follow_step_clocks(&HeldAhead::default());
             engine.follow_waits();
             assert!(engine.process(&keyed("A", "k", 0)).is_empty());
             assert_eq!(

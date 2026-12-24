@@ -20,8 +20,8 @@ use rustc_hash::FxHashMap;
 use varpulis_core::ast::{BinOp, Expr};
 use varpulis_core::{Event, Value};
 use varpulis_sase::{
-    BackpressureStrategy, CompareOp, EmissionMode, ExprEvaluator, MatchResult, Predicate,
-    SaseEngine, SasePattern, SharedEvent, StepClocks,
+    BackpressureStrategy, CompareOp, EmissionMode, ExprEvaluator, HeldAhead, MatchResult,
+    Predicate, SaseEngine, SasePattern, SharedEvent, StepClocks,
 };
 
 /// xorshift64*: deterministic, no dependency.
@@ -71,7 +71,7 @@ impl Host {
     fn new(mut engine: SaseEngine, steps: bool) -> Self {
         engine.follow_host_clock();
         if steps {
-            engine.follow_step_clocks();
+            engine.follow_step_clocks(&HeldAhead::default());
         }
         Self {
             engine,
@@ -899,7 +899,7 @@ fn an_input_out_of_order_gives_nothing_less() {
         // A pattern whose waits hold its clock back to the types of all its
         // steps has nothing more to wait for.
         let mut engine = (case.build)();
-        engine.follow_step_clocks();
+        engine.follow_step_clocks(&HeldAhead::default());
         let holding = engine.holding_types();
         let held_back = engine.step_types().iter().all(|ty| holding.contains(ty));
         assert_eq!(more == 0, held_back, "{}: {more} more", case.name);
