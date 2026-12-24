@@ -94,25 +94,26 @@ impl Heard {
     }
 
     /// Where the clock of the type stands at `now`, once it has been silent
-    /// past `grace`: at the latest time read, plus the silence beyond the
-    /// grace, but never less than a grace before a time that the host tells.
-    fn silent_until(&mut self, now: Arrival, grace: std::time::Duration) -> Option<DateTime<Utc>> {
-        let told = now.given || self.arrival.given;
-        let now = now.at;
+    /// since before `past`, a grace earlier: at the latest time read, plus the
+    /// silence beyond the grace, but no later than `past` where the host tells
+    /// the time.
+    fn silent_until(&mut self, now: Arrival, past: DateTime<Utc>) -> Option<DateTime<Utc>> {
         // Not given, it is when this process fed the event or took it from a
         // snapshot, which can be long after the time that the host tells: a
         // host that reads what came while it was down. The silence starts with
         // the first time told.
-        if !self.arrival.given && now < self.arrival.at {
-            self.arrival.at = now;
+        if !self.arrival.given && now.at < self.arrival.at {
+            self.arrival.at = now.at;
         }
-        let silent = (now - self.arrival.at).to_std().ok()?;
-        let beyond = silent.checked_sub(grace)?;
-        let clock = time_range::add_std(self.latest, beyond);
+        if past < self.arrival.at {
+            return None;
+        }
+        let clock = time_range::add(self.latest, past - self.arrival.at);
         // An event that no arrival was given for can be stamped after the time
         // told. It can also be stamped after the host's own clock, and be right
         // ([`Arrival::latest`]).
-        Some(if told { clock.min(now - grace) } else { clock })
+        let told = now.given || self.arrival.given;
+        Some(if told { clock.min(past) } else { clock })
     }
 
     /// For a snapshot, in nanoseconds since the epoch, when the host gave the
@@ -395,13 +396,17 @@ impl Engine {
         let Some(grace) = self.idle_grace else {
             return false;
         };
+        // Worked out once: each type is then judged by a comparison. A grace
+        // longer than the calendar has room for lets no type go.
+        let past = now.at.checked_sub_signed(time_range::delta(grace));
+        let past = past.unwrap_or(DateTime::<Utc>::MIN_UTC);
         self.moved.clear();
         let mut any_moved = false;
         for (source, heard) in &mut self.source_seen {
             if self.never_silent.contains(source) {
                 continue;
             }
-            let Some(moved) = heard.silent_until(now, grace) else {
+            let Some(moved) = heard.silent_until(now, past) else {
                 continue;
             };
             let was = self.source_clocks.get(source).copied();
@@ -415,7 +420,7 @@ impl Engine {
         // A type not read yet has been quiet since the first event read.
         self.moved.unread = Some(self.unread_clock.unwrap_or(DateTime::<Utc>::MIN_UTC));
         let first = self.first_read.as_mut();
-        let unread = first.and_then(|first| first.silent_until(now, grace));
+        let unread = first.and_then(|first| first.silent_until(now, past));
         // `None` is before any time.
         self.unread_clock = self.unread_clock.max(unread);
         any_moved || (self.unread_clock.is_some() && self.gate_shape().unread)
