@@ -828,14 +828,14 @@ fn partition_key_none_for_simple_stream() {
     assert!(engine.partition_key().is_none());
 }
 
-/// A field that two steps have in common is a key. Two events compared whole
-/// name none.
+/// A field that two steps have in common, in a condition that filters their
+/// match, is a key. Two events compared whole name none.
 #[test]
 fn partition_key_from_two_steps_compared() {
     for (condition, key) in [("a.id == b.id", Some("id")), ("a == b", None)] {
         let code = format!(
-            "stream S = A as a -> B as b\n    .within(1h)\n    \
-             .where({condition} and match_count > 0)\n    .emit(x: 1)\n"
+            "stream S = A as a -> B as b\n    .within(1h)\n    .print(a.id)\n    \
+             .where({condition})\n    .emit(x: 1)\n"
         );
         let program = parse(&code).expect("parse");
         let (tx, _rx) = mpsc::channel();
