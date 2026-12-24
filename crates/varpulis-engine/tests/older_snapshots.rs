@@ -467,14 +467,26 @@ fn a_session_window_restored_without_a_clock_goes_on_at_those_of_its_types() {
         assert_eq!(*name, of);
         assert!(!snapshot.contains("clock_ms"), "{name}");
         let whole = run(&mut compile(source, false), &fed);
-        let mut restored = compile(source, false);
-        restored.restore(snapshot.as_bytes()).unwrap();
-        let resumed = run(&mut restored, &fed[cut..]);
-        assert_eq!(resumed, whole[cut..], "{name}");
-        let sessions = resumed.iter().flatten().filter(|(of, ..)| of == "S");
-        let mut sessions = sessions.map(|(.., s)| (s["k"].as_str(), s["n"].as_i64()));
-        assert_eq!(sessions.next(), Some((Some("x"), Some(*held))), "{name}");
-        assert!(sessions.all(|(key, _)| key == Some("x")), "{name}");
+        // And one of this version, of a window that it has given none yet.
+        let mut own = compile(source, false);
+        for (event_type, event) in &fed[..cut] {
+            own.feed_json(event_type, event.as_bytes()).unwrap();
+        }
+        let mut own: serde_json::Value = serde_json::from_slice(&own.snapshot().unwrap()).unwrap();
+        let window = &mut own["window_states"]["S"];
+        assert!(window["shape"].is_string() && window["clock_ms"].is_i64());
+        window["clock_ms"] = serde_json::Value::Null;
+        window["clock_ns"] = serde_json::Value::Null;
+        for snapshot in [snapshot.to_owned(), own.to_string()] {
+            let mut restored = compile(source, false);
+            restored.restore(snapshot.as_bytes()).unwrap();
+            let resumed = run(&mut restored, &fed[cut..]);
+            assert_eq!(resumed, whole[cut..], "{name}");
+            let sessions = resumed.iter().flatten().filter(|(of, ..)| of == "S");
+            let mut sessions = sessions.map(|(.., s)| (s["k"].as_str(), s["n"].as_i64()));
+            assert_eq!(sessions.next(), Some((Some("x"), Some(*held))), "{name}");
+            assert!(sessions.all(|(key, _)| key == Some("x")), "{name}");
+        }
     }
 }
 

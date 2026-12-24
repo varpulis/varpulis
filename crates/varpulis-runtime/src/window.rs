@@ -1237,6 +1237,11 @@ impl<W: EventTimeWindow> Partitioned<W> {
         self.due.first().map(|(at, _)| *at)
     }
 
+    /// Whether a close, or a snapshot, gave it a clock.
+    pub(crate) const fn has_clock(&self) -> bool {
+        self.clock.is_some()
+    }
+
     /// What a close at `wm` does when nothing is due by then: move the
     /// clock the windows were last closed at, which a key opened from then
     /// on takes its bound from ([`EventTimeWindow::opened_at`]), and drop

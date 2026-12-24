@@ -1778,7 +1778,7 @@ impl Engine {
             let waiting = cp.waiting.as_ref();
             turns.restore(waiting, &events, &self.streams, self.event_budget);
         }
-        self.start_session_clocks(&cp.window_states);
+        self.start_session_clocks();
 
         info!(
             "Engine restored: {} events processed, {} streams with state (schema v{})",
