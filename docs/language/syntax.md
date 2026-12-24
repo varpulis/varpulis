@@ -200,7 +200,8 @@ A constant comes before a field of the same name: `.where(limit > 3)` reads
 `const limit`, whatever the event carries. A stream that reads it so on an event
 whose type declares a field of that name, on the match of a `join()` with such an
 event, or on the match of a pattern that holds the field of a step under that name
-(`t_amount`), gives a warning (W018). What binds the name closer wins: a sequence
+(`t_amount`), gives a warning (W018), and so does one that reads `T` where an
+`.emit as T()` gives such an event on. What binds the name closer wins: a sequence
 alias (`as a`), a lambda parameter, a function's parameters and the names its body
 gives a value, a block's own `let`; and `lower(x)` stays a call to `lower` even
 next to a `let lower`.

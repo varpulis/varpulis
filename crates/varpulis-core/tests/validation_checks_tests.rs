@@ -5043,6 +5043,39 @@ fn w018_a_constant_read_in_the_place_of_a_declared_field_is_said() {
         let told = steps("limit", "G", reader);
         assert!(!told.iter().any(|d| d.contains(" W018 ")), "{told:?}");
     }
+    // So does the event that an `.emit as T()` gives on, from one to the next.
+    let given_on = |stream: &str, reads: &str| {
+        told(&format!(
+            "const {reads} = 5\n{events}event On:\n    name: str\nevent Last:\n    name: str\n\
+             {stream}    .emit as On()\nstream T = On\n    .emit as Last()\nstream U = Last\n    \
+             .where({reads} > 3)\n    .emit(x: 1)\n"
+        ))
+    };
+    let of_a_pattern = "stream S = E as e -> F as f\n    .within(1m)\n";
+    let of_a_join = "stream S = join(E, F)\n    .on(E.limit == F.limit)\n    .window(1m)\n";
+    for (stream, reads, field) in [
+        (
+            "stream S = E\n    .where(name != \"a\")\n",
+            "limit",
+            "a field of `event E`",
+        ),
+        (of_a_join, "limit", "a field of `event E`"),
+        (of_a_pattern, "f_limit", "the field `limit` of the step `f`"),
+        (
+            of_a_pattern,
+            "e_timestamp",
+            "the field `timestamp` of the step `e`",
+        ),
+    ] {
+        let says = format!(
+            "1:1 W018 `{reads}` is a constant and {field}: a stream that reads `{reads}` reads \
+             the constant; rename one of them"
+        );
+        let told = given_on(stream, reads);
+        assert!(told.contains(&says), "{told:?}");
+    }
+    let told = given_on("stream S = E\n    .emit(name: name)\n", "limit");
+    assert!(!told.iter().any(|d| d.contains(" W018 ")), "{told:?}");
     // Nothing reads the constant where the event has the field.
     for stream in [
         "",

@@ -128,6 +128,10 @@ fn each_constant(e: &Expr, f: &mut dyn FnMut(&str)) {
     }
 }
 
+/// The most types that are gone through, each given on by an `.emit as T()` from the
+/// one before: a chain of them is as long as the program, and any may be read.
+const MOST_GIVEN_ON: usize = 32;
+
 /// The fields of an `emit T(...)` of a function, or of the `.emit as T(...)` of the
 /// stream of this name.
 type Emit<'p> = (Option<&'p str>, &'p [NamedArg]);
@@ -215,9 +219,10 @@ impl<'p> Clashes<'p> {
             f(giver, None);
         }
         let mut seen = HashSet::new();
-        // The events to look at, each with the `.emit as T()` that gives it whole.
-        let mut todo = vec![(event, None)];
-        while let Some((one, given_as)) = todo.pop() {
+        // The events to look at, each with the `.emit as T()` that gives it whole, and
+        // how many do, from one type to the next.
+        let mut todo = vec![(event, None, 0)];
+        while let Some((one, given_as, passed)) = todo.pop() {
             let mut f = |giver: Giver<'p>, kept| f(given_as.unwrap_or(giver), kept);
             // An `event` of the program has the name of the stream too: it comes
             // from outside with the field that is declared, and the constant is
@@ -249,16 +254,17 @@ impl<'p> Clashes<'p> {
                         }
                         // The type that is read says it, whatever gives its events.
                         let whole = self.whole.get(event_type).into_iter().flatten();
+                        let whole = whole.filter(|_| passed < MOST_GIVEN_ON);
                         todo.extend(whole.map(|(stream, event)| {
                             let by = given_as.unwrap_or(Giver::EmitAs(event_type, stream));
-                            (&**event, Some(by))
+                            (&**event, Some(by), passed + 1)
                         }));
                     }
                     Emitted::By(e) if self.is_emitted(e, name, held) => f(Giver::Function, None),
                     Emitted::By(_) => {}
                 }
             }
-            todo.extend(one.made_of().map(|event| (event, given_as)));
+            todo.extend(one.made_of().map(|event| (event, given_as, passed)));
         }
     }
 
@@ -454,10 +460,38 @@ impl<'p> Clashes<'p> {
             if self.refuse_name(v, name, at, span) {
                 refused = true;
             } else {
-                constants::instead_of_a_field(v, event, name, span);
+                constants::instead_of_a_field(v, event, false, name, span);
+                for given in self.given_on(event) {
+                    constants::instead_of_a_field(v, given, true, name, span);
+                }
             }
         });
         refused
+    }
+
+    /// The events that an `.emit as T()` gives on as `event`, or as one that it is made
+    /// of, from one such type to the next.
+    fn given_on<'s>(&'s self, event: &'s Shape<'p>) -> Vec<&'s Shape<'p>> {
+        let mut given = Vec::new();
+        let mut seen = HashSet::new();
+        let mut todo = vec![(event, 0)];
+        while let Some((event, passed)) = todo.pop() {
+            if passed == MOST_GIVEN_ON || !seen.insert(std::ptr::from_ref(event)) {
+                continue;
+            }
+            for emitted in event.emitted.iter() {
+                let whole = match emitted {
+                    Emitted::As(event_type) => self.whole.get(event_type),
+                    Emitted::By(_) => None,
+                };
+                for (_, event) in whole.into_iter().flatten() {
+                    given.push(&**event);
+                    todo.push((event, passed + 1));
+                }
+            }
+            todo.extend(event.made_of().map(|event| (event, passed)));
+        }
+        given
     }
 
     /// [`Self::refuse`], of the topic of a `.to()`, which keeps the name of a

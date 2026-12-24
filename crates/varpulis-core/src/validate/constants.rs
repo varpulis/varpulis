@@ -506,8 +506,15 @@ fn may_be(v: &Validator, e: &Expr, ty: &Type, aliases: usize) -> bool {
 /// W018 on the constant `name`, once and at its declaration, where the program
 /// reads it at `span` on `event`, whose type declares a field of that name, or
 /// that of a source of the join whose match it is, or which holds under that name
-/// the field of a step, `t_amount`: the constant is read.
-pub(super) fn instead_of_a_field(v: &mut Validator, event: &Shape<'_>, name: &str, span: Span) {
+/// the field of a step, `t_amount`: the constant is read. Whether an `.emit as T()`
+/// gives the event on, as `is_given_on` says, and what is read has the type `T`.
+pub(super) fn instead_of_a_field(
+    v: &mut Validator,
+    event: &Shape<'_>,
+    is_given_on: bool,
+    name: &str,
+    span: Span,
+) {
     let Some(&Constant { span: declared, .. }) = v.constants.get(name) else {
         return;
     };
@@ -530,15 +537,20 @@ pub(super) fn instead_of_a_field(v: &mut Validator, event: &Shape<'_>, name: &st
     };
     let message =
         format!("`{name}` is a constant and {is}: a stream that reads `{name}` reads the constant");
-    let given = match (side, of, step) {
-        (Some(side), ..) => format!("`{}.{name}` gives the field", side.source),
-        (_, None, Some((alias, field))) => format!("`{alias}.{field}` gives the field"),
-        _ => format!(
-            "`.select({name})` gives the field, and so does `e.{name}` where `e` is the alias of \
-             the event"
-        ),
-    };
-    let hint = format!("rename one of them; {given}");
+    let mut hint = "rename one of them".to_string();
+    match (side, of, step) {
+        _ if is_given_on => {}
+        (Some(side), ..) => hint += &format!("; `{}.{name}` gives the field", side.source),
+        (_, None, Some((alias, field))) => {
+            hint += &format!("; `{alias}.{field}` gives the field");
+        }
+        _ => {
+            hint += &format!(
+                "; `.select({name})` gives the field, and so does `e.{name}` where `e` is the \
+                 alias of the event"
+            );
+        }
+    }
     v.diagnostics.push(Diagnostic {
         severity: Severity::Warning,
         span: declared,

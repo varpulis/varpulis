@@ -653,6 +653,34 @@ fn matches_that_wait_are_found_with_a_constant() {
     }
 }
 
+/// What a stream gives is known by its name through the types that it is given on as,
+/// from one to the next: a constant is read beside what has another name.
+#[test]
+fn a_result_is_known_through_the_types_it_is_given_on_as() {
+    let given_on = |name: &str, types: usize| {
+        let on = (0..types).map(|i| {
+            let from = i
+                .checked_sub(1)
+                .map_or("R".to_string(), |i| format!("T{i}"));
+            format!("event T{i}:\n    k: str?\nstream S{i} = {from}\n    .emit as T{i}()\n")
+        });
+        let on: String = on.collect();
+        format!(
+            "const total = 5\nevent A:\n    v: int\nstream R = A\n    .select({name}: v)\n{on}\
+             stream S = T{}\n    .emit(x: total)\n",
+            types - 1
+        )
+    };
+    for types in [1, 2, 32] {
+        let error = refused(&given_on("total", types));
+        assert!(
+            error.contains("error[E018] `total` says two things"),
+            "{error}"
+        );
+        assert_eq!(said_of(&given_on("other", types)), "");
+    }
+}
+
 /// The values that constants read in each other count together, however few they give:
 /// those of a list that `in` looks through, and a text for its length.
 #[test]

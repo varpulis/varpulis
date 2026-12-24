@@ -32,7 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `join()`, as on the event itself: the constant is read, and `Sale.limit` is the
   field. So it does on the match of a pattern, which holds the field `amount` of its
   step `t` as `t_amount`, and its time as `t_timestamp`: the constant `t_amount` is
-  read, and `t.amount` is the field.
+  read, and `t.amount` is the field. An event that an `.emit as T()` gives on, as it
+  is, has its fields for the stream that reads `T` too.
 - A constant named `timestamp` or `event_type`, or as a field that every match has
   (`match_count`, `match_duration_ms`), is refused at its declaration (E018), once a
   stream reads that name where the event, or the match, has it.
