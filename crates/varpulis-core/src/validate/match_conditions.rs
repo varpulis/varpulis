@@ -172,8 +172,7 @@ impl Step<'_> {
             _ => return false,
         };
         match self.monotonic {
-            Some(MonotonicOp::Increasing(field)) => rises && *field == by,
-            Some(MonotonicOp::Decreasing(field)) => !rises && *field == by,
+            Some(trend) => rises == trend.rises() && trend.field() == by,
             // `p > t.p` in its `where`.
             None => {
                 let mut goes_so = false;
@@ -848,8 +847,7 @@ impl<'p> Pattern<'p> {
                 return None;
             };
             let filter = step.filter?;
-            let mut fields = fields_read(filter, alias).into_iter();
-            let field = fields.find(|field| !tied.contains(field))?;
+            let field = read_apart(filter, alias, &tied).into_iter().next()?;
             // Whether an `==` compares it with a field of the operand's event.
             let mut by_equality = false;
             each_operand(filter, &mut |operand| {
@@ -857,7 +855,7 @@ impl<'p> Pattern<'p> {
                     op: BinOp::Eq,
                     left,
                     right,
-                } = operand
+                } = operand.as_written()
                 {
                     let is_it = |e: &Expr| member_of(e, Some(alias)) == Some(&field);
                     let is_its_own = |e: &Expr| self.own_field(later, e).is_some();
@@ -893,13 +891,23 @@ impl<'p> Pattern<'p> {
         losses.collect()
     }
 
-    /// The fields that have one value in all the events of the closure at `at`: the key,
-    /// and those that an `==` gives one, joined to the rest by `and`, in the closure's own
-    /// `where` or in a condition of the streams that it reads its events through. The
-    /// engine has them from here ([`Settled::tied`]).
-    fn tied(&self, at: usize) -> Vec<String> {
+    /// The fields that say one thing of all the events of the closure at `at`, which the
+    /// engine has from here ([`Settled::tied`]).
+    ///
+    /// The key has one value in them. So has a field that an `==` gives one, joined to the
+    /// rest by `and`, in the closure's own `where` or in a condition of the streams that it
+    /// reads its events through: a constant, a value of an earlier step or its own in the
+    /// event before.
+    ///
+    /// An `==` that may read a time, which the checks mark ([`Expr::OfTimes`]), holds the
+    /// field to that time, and each event writes it in its own way: `2000 == 2s` and
+    /// `"2s" == 2s` hold, and `2000 == "2s"` does not ([`Tied::times`]).
+    fn tied(&self, at: usize) -> Tied {
         let (before, step) = (&self.steps[..at], &self.steps[at]);
-        let mut tied: Vec<String> = self.key.into_iter().map(str::to_string).collect();
+        let mut tied = Tied {
+            fields: self.key.into_iter().map(str::to_string).collect(),
+            times: Vec::new(),
+        };
         // `through`: the stream that has the condition, else the closure has it.
         let mut read = |condition: &Expr, through: Option<&Filter<'_>>| {
             each_operand(condition, &mut |operand| {
@@ -907,9 +915,13 @@ impl<'p> Pattern<'p> {
                     op: BinOp::Eq,
                     left,
                     right,
-                } = operand
+                } = operand.as_written()
                 else {
                     return;
+                };
+                let held = match operand {
+                    Expr::OfTimes { .. } => &mut tied.times,
+                    _ => &mut tied.fields,
                 };
                 for (own, with) in [(left, right), (right, left)] {
                     let field = match (through, &**own) {
@@ -924,7 +936,7 @@ impl<'p> Pattern<'p> {
                     // Itself, in the closure's event before.
                     let itself = through.is_none() && member_of(with, step.alias) == Some(own);
                     if itself || has_one_value(with, step.alias, before) {
-                        tied.push(own.clone());
+                        held.push(own.clone());
                     }
                 }
             });
@@ -1130,8 +1142,8 @@ impl<'p> Pattern<'p> {
             ""
         };
         let goes = match step.monotonic {
-            Some(MonotonicOp::Increasing(field)) => format!(".increasing({field})"),
-            Some(MonotonicOp::Decreasing(field)) => format!(".decreasing({field})"),
+            Some(trend) if trend.rises() => format!(".increasing({})", trend.field()),
+            Some(trend) => format!(".decreasing({})", trend.field()),
             None => String::new(),
         };
         let own = step.filter.map_or("", |_| "... and ");
@@ -1298,7 +1310,8 @@ fn of_a_pattern<'p>(
 /// E056: under `.subsets()`, a step, an absence or a `.not()` of `pattern` that reads
 /// the event of a closure before it. A match has any of the closure's events, and one
 /// answer would have to do for all the matches: it does where the field that is read has
-/// one value in all of them ([`Pattern::tied`]).
+/// one value in all of them ([`Pattern::tied`]). Where it holds one time and is read as each
+/// event wrote it, W039: the answer is that of the last event.
 fn check_subsets(v: &mut Validator, pattern: &Pattern<'_>, ops: &[StreamOp], span: Span) {
     if pattern.mode != EmissionMode::Subsets {
         return;
@@ -1328,14 +1341,33 @@ fn check_subsets(v: &mut Validator, pattern: &Pattern<'_>, ops: &[StreamOp], spa
         });
         let read = before.find_map(|(closure, alias)| {
             let tied = pattern.tied(closure);
-            let mut read = fields_read(condition, alias).into_iter();
-            Some((alias, read.find(|field| !tied.contains(field))?))
+            let read = read_apart(condition, alias, &tied);
+            let is_one_time = |field: &&String| tied.times.contains(field);
+            let of_several = read.iter().find(|field| !is_one_time(field));
+            let field = of_several.or(read.first())?;
+            Some((alias, field.clone(), is_one_time(&field)))
         });
-        if let Some((alias, field)) = read {
+        if let Some((alias, field, is_one_time)) = read {
             let read = match field.as_str() {
                 "" => alias.to_string(),
                 field => format!("{alias}.{field}"),
             };
+            if is_one_time {
+                v.emit_with_hint(
+                    Severity::Warning,
+                    span,
+                    FILTERS_THE_MATCH,
+                    format!(
+                        "the `where` of {what} reads `{read}` as the last event of the closure \
+                         `{alias}` writes it, and each may write that time in its own way"
+                    ),
+                    format!(
+                        "declare `{field}` in each type that has it, and compare it alone: a \
+                         comparison then reads the time"
+                    ),
+                );
+                continue;
+            }
             v.emit_with_hint(
                 Severity::Error,
                 span,
@@ -1409,7 +1441,7 @@ fn over<'e>(function: &str, first: &'e Arg, count: usize) -> Option<&'e Expr> {
 
 /// The two sides of `e` where it compares which is the greater, that one first.
 fn greater(e: &Expr) -> Option<(&Expr, &Expr)> {
-    match e {
+    match e.as_written() {
         Expr::Binary {
             op: BinOp::Gt | BinOp::Ge,
             left,
@@ -1617,7 +1649,7 @@ fn member_of<'e>(e: &'e Expr, alias: Option<&str>) -> Option<&'e String> {
 /// the event of one of the steps `before` it holds, or a number made of those.
 fn has_one_value(e: &Expr, own: Option<&str>, before: &[Step<'_>]) -> bool {
     let one = |e| has_one_value(e, own, before);
-    match e {
+    match e.as_written() {
         Expr::Member { expr, .. } => match &**expr {
             Expr::Ident(name) => {
                 let name = Some(name.as_str());
@@ -1636,6 +1668,17 @@ fn has_one_value(e: &Expr, own: Option<&str>, before: &[Step<'_>]) -> bool {
         } => one(expr),
         e => crate::constant::size(e).is_some(),
     }
+}
+
+/// The fields that `condition` reads of an event of the closure `alias` and that do not say
+/// one thing to it of them all: those that are not `tied`.
+fn read_apart(condition: &Expr, alias: &str, tied: &Tied) -> Vec<String> {
+    let mut apart = Vec::new();
+    condition.alias_reads_of_times(alias, &mut |field, as_a_time| {
+        let field = field.filter(|field| !tied.has(field, as_a_time));
+        apart.extend(field.map(str::to_string));
+    });
+    apart
 }
 
 /// The fields `e` reads as `alias.f`.
@@ -1704,8 +1747,26 @@ pub struct Settled {
     /// reads it, where each of its events waits for its own.
     pub gives: Option<Expr>,
     pub judged: Vec<Judged>,
-    /// The fields that have one value in all the events of that closure.
-    pub tied: Vec<String>,
+    /// The fields that say one thing of all the events of that closure.
+    pub tied: Tied,
+}
+
+/// The fields that say one thing of all the events of a closure.
+#[derive(Debug, Clone, Default)]
+pub struct Tied {
+    /// Those that have one value in them.
+    pub fields: Vec<String>,
+    /// Those that hold one time, which each event may write in its own way.
+    pub times: Vec<String>,
+}
+
+impl Tied {
+    /// Whether `field` says one thing to what reads it as it came or, `as_a_time`, alone
+    /// on a side of a comparison that reads the time it is declared to hold.
+    pub fn has(&self, field: &str, as_a_time: bool) -> bool {
+        let has = |fields: &[String]| fields.iter().any(|tied| tied == field);
+        has(&self.fields) || (as_a_time && has(&self.times))
+    }
 }
 
 /// What a step, or a closure, judges of the `.where()`s after its pattern.

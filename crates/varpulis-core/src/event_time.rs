@@ -93,6 +93,12 @@ pub enum EventTime {
     Unreadable,
 }
 
+/// The time that `text` writes as RFC 3339, with `Z` or an offset.
+pub(crate) fn rfc3339(text: &str) -> Option<DateTime<Utc>> {
+    let time = DateTime::parse_from_rfc3339(text).ok()?;
+    Some(time.with_timezone(&Utc))
+}
+
 /// The event's time from its fields: `field(i, name)` gives the value of
 /// `TIME_FIELDS[i]`, if the event has it.
 ///
@@ -100,11 +106,6 @@ pub enum EventTime {
 /// time, as a form that is not accepted: the next field is read, and with
 /// none left the time is [`EventTime::Unreadable`].
 pub fn event_time<'a>(mut field: impl FnMut(usize, &str) -> Option<TimeValue<'a>>) -> EventTime {
-    let rfc3339 = |s: &str| {
-        DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|t| t.with_timezone(&Utc))
-    };
     let mut present = false;
     for (i, name) in TIME_FIELDS.iter().enumerate() {
         let Some(value) = field(i, name) else {

@@ -1843,9 +1843,9 @@ avg(b.x)	138421.47 0.003 587152.609 469423.998 508.37 1.849 0.487 170.581 2.848 
 # A whole number past 32 bits is the one written: `substring` has no value for
 # a bound past the end.
 len(substring("abcdef", x, y))	1	4	3
-len(substring("abcdef", x, y))	0	4294967298	none
-len(substring("abcdef", x, y))	4294967297	4294967299	none
-len(substring("abcdef", x, y))	-4294967295	3	none
+len(substring("abcdef", x, y))	0	4294967298	6
+len(substring("abcdef", x, y))	4294967297	4294967299	0
+len(substring("abcdef", x, y))	-4294967295	3	3
 # How far an evaluation goes within its bytes: as far in every build, and not
 # one pass further.
 len(range(x).map(i => len([{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}])))	11444	-	11444

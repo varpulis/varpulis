@@ -35,11 +35,12 @@ use super::builtins::{
 };
 use super::called::{Aliases, Called, CalledFor};
 use super::kinds::Kinds;
-use super::shapes::{Reads, Shape, StepReads, Taken, MATCH_NUMBERS};
+use super::shapes::{Held, Reads, Shape, StepReads, Taken, MATCH_NUMBERS};
 use super::suggest::{suggest, usual_name};
-use super::values::{is_no_integer, NO_VALUE, WRITE_AN_INTEGER};
+use super::values::{is_no_integer, is_past_the_integers, NO_VALUE, WRITE_AN_INTEGER};
 use super::{given, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{Arg, BinOp, Expr, UnaryOp};
+use crate::beside::Time;
 use crate::span::Span;
 use crate::types::Type;
 
@@ -754,7 +755,7 @@ impl<'a, 'p> At<'a, 'p> {
         self,
         v: &Validator,
         e: &Expr,
-        is: fn(&Type) -> bool,
+        is: impl Fn(&Type) -> bool + Copy,
     ) -> Option<&'a Type> {
         let of_a_source = match e {
             Expr::Ident(name) if !self.binds(name) => Some((None, name)),
@@ -771,6 +772,27 @@ impl<'a, 'p> At<'a, 'p> {
         }
         let (event, field) = self.field(v, e)?;
         event.fields.declared_as(field, is)
+    }
+
+    /// [`Shape::held`] for the field that `e` reads, by each of the names that it may have:
+    /// `x`, `a.x`, `Order?.x` for a source of a join, `Big.x` for a branch of a `merge()`.
+    pub(super) fn held(
+        self,
+        v: &Validator,
+        e: &Expr,
+        time: impl Fn(&Type) -> Option<Time>,
+    ) -> Option<Held> {
+        if let Expr::Member { expr, member } | Expr::OptionalMember { expr, member } = e {
+            if let Expr::Ident(source) = expr.as_ref() {
+                let event = self.event().filter(|_| !self.binds(source));
+                let held = event.and_then(|event| event.held(Some(source), member, &time));
+                if held.is_some() {
+                    return held;
+                }
+            }
+        }
+        let (event, field) = self.field(v, e)?;
+        event.held(None, field, time)
     }
 }
 
@@ -981,6 +1003,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             | Expr::Timestamp(_)
             | Expr::Map(_)
             | Expr::Binary { .. }
+            | Expr::OfTimes { .. }
             | Expr::Unary { .. }
             | Expr::Lambda { .. } => no_list(),
             Expr::Ident(name) => {
@@ -2011,10 +2034,12 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
 
     /// Report a number that is read as an integer and equals none, for which
     /// there is no value on any event: `xs[2.5]`, `round(x, 0.5)`,
-    /// `n & 1.5`.
+    /// `n & 1.5`. A bound that is truncated, as a slice's, is one but past the
+    /// integers: `range(1.0e300)`.
     fn no_integer(&mut self, e: &Expr) {
         use BinOp::{BitAnd, BitOr, BitXor, Shl, Shr};
         let literal = |e: &Expr| matches!(e.literal(), Expr::Int(_) | Expr::Float(_));
+        let mut is_none: fn(&Expr) -> bool = is_no_integer;
         let (read, takes): (Vec<&Expr>, _) = match e {
             Expr::Index { index, .. } => {
                 let takes = "an index is an integer, or in a map a text".to_string();
@@ -2044,12 +2069,15 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                     "substring" => (1, 2),
                     _ => return,
                 };
+                if matches!(name, "range" | "substring") {
+                    is_none = is_past_the_integers;
+                }
                 let read = values_given(func, args).skip(first).take(count);
                 (read.collect(), format!("`{name}` takes an integer"))
             }
             _ => return,
         };
-        if let Some(number) = read.into_iter().find(|e| is_no_integer(e)) {
+        if let Some(number) = read.into_iter().find(|e| is_none(e)) {
             let (written, number) = (render(e), render(number));
             self.refuse(
                 NO_VALUE,

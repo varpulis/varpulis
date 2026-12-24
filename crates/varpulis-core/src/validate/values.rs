@@ -33,10 +33,11 @@ use super::kinds::{LeftOut, WITHOUT_A_VALUE};
 use super::shapes::{Reads, Shapes};
 use super::{args, bodies, constants, given, kinds, names, Severity, Validator};
 use crate::ast::{
-    Arg, BinOp, Expr, FollowedByClause, Program, SelectItem, Stmt, StreamOp, StreamSource, UnaryOp,
+    Arg, BinOp, Expr, FollowedByClause, MonotonicOp, Program, SelectItem, Stmt, StreamOp,
+    StreamSource, UnaryOp,
 };
 use crate::span::{Span, Spanned};
-use crate::{arith, Value};
+use crate::{arith, beside, constant, Value};
 
 /// An operation that has no value.
 pub(super) const NO_VALUE: &str = "E062";
@@ -240,7 +241,7 @@ fn statement<'p>(
                     StreamOp::FollowedBy(FollowedByClause {
                         monotonic: Some(trend),
                         ..
-                    }) => given::check_trend(v, trend.field(), at, op_span),
+                    }) => check_trend(v, trend, at, op_span),
                     _ => {}
                 }
             }
@@ -262,7 +263,7 @@ fn statement<'p>(
             for item in pattern.items() {
                 if let Some(trend) = &item.monotonic {
                     let event = Reads::Event(shapes.event(&item.event_type));
-                    given::check_trend(v, trend.field(), At::of(&event).over(&events), span);
+                    check_trend(v, trend, At::of(&event).over(&events), span);
                 }
             }
             for e in within.iter().chain(partition_by.iter()) {
@@ -287,6 +288,15 @@ fn statement<'p>(
         | Stmt::Emit { .. } => {
             bodies::check(v, &[], std::slice::from_ref(stmt), emitting, None);
         }
+    }
+}
+
+/// The checks of `trend`, `.increasing(x)`, whose field is read where `at` says.
+fn check_trend(v: &mut Validator, trend: &MonotonicOp, at: At<'_, '_>, span: Span) {
+    given::check_trend(v, trend.field(), at, span);
+    let field = Expr::Ident(trend.field().to_string());
+    if let Some(declared) = kinds::declared_time(v, &field, at) {
+        v.of_times.keep_trend(trend, declared);
     }
 }
 
@@ -334,7 +344,7 @@ fn literal(e: &Expr) -> Option<Value> {
     })
 }
 
-const fn is_arithmetic(op: BinOp) -> bool {
+pub(super) const fn is_arithmetic(op: BinOp) -> bool {
     matches!(
         op,
         BinOp::Add
@@ -356,6 +366,11 @@ pub(super) fn is_no_integer(e: &Expr) -> bool {
     number(e).is_some_and(|number| number.as_exact_int().is_none())
 }
 
+/// Whether `e` is a number past the 64-bit integers.
+pub(super) fn is_past_the_integers(e: &Expr) -> bool {
+    number(e).is_some_and(|number| number.as_int().is_none())
+}
+
 /// The number that a literal, or arithmetic on some, gives.
 fn number(e: &Expr) -> Option<Value> {
     use BinOp::{Add, Div, Mod, Mul, Pow, Sub};
@@ -372,6 +387,16 @@ fn number(e: &Expr) -> Option<Value> {
         } => arith::binary(*op, &number(left)?, &number(right)?),
         _ => None,
     }
+}
+
+/// Why `e`, an operation on two literals of two kinds (`5 + 2s`), is refused.
+pub(super) fn of_two_kinds(e: &Expr) -> Option<&'static str> {
+    let Expr::Binary { op, left, right } = e else {
+        return None;
+    };
+    let value = |side: &Expr| constant::value(side, &mut 0).ok();
+    let (left, right) = (value(left)?, value(right)?);
+    beside::is_of_two_kinds(*op, &left, &right).then(|| why(*op, &left, &right))
 }
 
 /// Why `left op right`, two literals, has no value.
@@ -405,8 +430,23 @@ fn why(op: BinOp, left: &Value, right: &Value) -> &'static str {
         (_, Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
             "the result is past the floats"
         }
+        (BinOp::Add, Value::Str(_), Value::Duration(_) | Value::Timestamp(_))
+        | (BinOp::Add, Value::Duration(_) | Value::Timestamp(_), Value::Str(_)) => {
+            "`+` joins two strings: give the other to `to_string()`"
+        }
+        (
+            BinOp::Add | BinOp::Sub,
+            Value::Int(_) | Value::Float(_),
+            Value::Duration(_) | Value::Timestamp(_),
+        )
+        | (
+            BinOp::Add | BinOp::Sub,
+            Value::Duration(_) | Value::Timestamp(_),
+            Value::Int(_) | Value::Float(_),
+        ) => "the number has no unit: write it as a duration, `5s` or `500ms`",
         (_, Value::Timestamp(_), _) | (_, _, Value::Timestamp(_)) => {
-            "a timestamp takes no arithmetic: compare it with another"
+            "a duration is added to a timestamp or taken from it, and a timestamp is taken from \
+             another; the result is within the years 1677 to 2262"
         }
         (_, Value::Duration(_), _) | (_, _, Value::Duration(_)) => {
             "a duration adds to a duration, and multiplies or divides by a number; the \
@@ -512,8 +552,8 @@ fn given_twice(v: &mut Validator, key: &str, span: Span) {
 }
 
 /// E062 on `e`, the operation `left op right`, when it has a value on no
-/// event: one of two literals is computed, and any other is judged by what
-/// its operands can be.
+/// event: arithmetic on two literals is computed, and any other is judged by
+/// what its operands can be.
 fn operation(
     v: &mut Validator,
     e: &Expr,
@@ -521,11 +561,13 @@ fn operation(
     within: At<'_, '_>,
     span: Span,
 ) {
-    let (Some(l), Some(r)) = (literal(left), literal(right)) else {
+    let of_literals = literal(left).zip(literal(right));
+    let Some((l, r)) = of_literals.filter(|_| is_arithmetic(op)) else {
         kinds::operation(v, e, (left, op, right), within, span);
+        on_times(v, (left, op, right), within);
         return;
     };
-    if is_arithmetic(op) && arith::binary(op, &l, &r).is_none() {
+    if beside::is_of_two_kinds(op, &l, &r) || arith::binary(op, &l, &r).is_none() {
         v.emit_with_hint(
             Severity::Error,
             span,
@@ -533,6 +575,29 @@ fn operation(
             format!("`{}` has no value: {}", args::render(e), why(op, &l, &r)),
             WITHOUT_A_VALUE.to_string(),
         );
+    }
+}
+
+/// Keep `left op right` as an operation on times when a side is a field declared to hold
+/// one, and an `==` of a field, `x` or `a.x`, when a side may be one: the field that it holds
+/// may be written in several ways, but where both sides are durations alone, or dates.
+fn on_times(v: &mut Validator, (left, op, right): (&Expr, BinOp, &Expr), within: At<'_, '_>) {
+    let declared = kinds::declared_times(v, (left, op, right), within);
+    let may_be_one = |v: &Validator| {
+        let is_a_field = |e: &Expr| match e {
+            Expr::Member { expr, .. } => matches!(**expr, Expr::Ident(_)),
+            e => matches!(e, Expr::Ident(_)),
+        };
+        let mut sides = [left, right].into_iter();
+        op == BinOp::Eq
+            && within.calls.is_none()
+            && sides.clone().any(is_a_field)
+            && sides.any(|side| kinds::may_be_a_time(v, side, within))
+    };
+    if (declared.iter().any(Option::is_some) || may_be_one(v))
+        && !kinds::are_written_one_way(v, [left, right], within)
+    {
+        v.of_times.keep(left, declared);
     }
 }
 
@@ -586,6 +651,7 @@ fn part(v: &mut Validator, e: &Expr, left_out: &LeftOut, at: At<'_, '_>, span: S
             part(v, left, left_out, within, span);
             part(v, right, left_out, within, span);
         }
+        Expr::OfTimes { operation, .. } => part(v, operation, left_out, at, span),
         // `x is not 3` is `not (x is 3)`: quoted as written.
         Expr::Unary {
             op: UnaryOp::Not,
@@ -629,6 +695,12 @@ fn part(v: &mut Validator, e: &Expr, left_out: &LeftOut, at: At<'_, '_>, span: S
                 (at.mode, func.as_ref(), args.first())
             {
                 kinds::aggregate(v, e, (name, value), within, span);
+            }
+            // `contains(list, at)` is `at in list`, but for a function of that name.
+            let is_own =
+                matches!(&**func, Expr::Ident(name) if v.symbols.functions.contains_key(name));
+            if let Some((value, whole)) = e.searched().filter(|_| !is_own) {
+                on_times(v, (value, BinOp::In, whole), within);
             }
             match func.as_ref() {
                 // A method, of the value before the dot.

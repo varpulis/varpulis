@@ -416,17 +416,20 @@ pub fn format_duration(ns: u64) -> String {
 #[derive(Debug, Clone, Copy)]
 pub struct DurationText(pub u64);
 
+/// The units of a duration, in nanoseconds, with the name that a program gives
+/// each.
+pub(crate) const UNITS: [(u64, &str); 7] = [
+    (86_400_000_000_000, "d"),
+    (3_600_000_000_000, "h"),
+    (60_000_000_000, "m"),
+    (1_000_000_000, "s"),
+    (1_000_000, "ms"),
+    (1_000, "us"),
+    (1, "ns"),
+];
+
 impl std::fmt::Display for DurationText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        const UNITS: [(u64, &str); 7] = [
-            (86_400_000_000_000, "d"),
-            (3_600_000_000_000, "h"),
-            (60_000_000_000, "m"),
-            (1_000_000_000, "s"),
-            (1_000_000, "ms"),
-            (1_000, "us"),
-            (1, "ns"),
-        ];
         let ns = self.0;
         if ns == 0 {
             return f.write_str("0s");
@@ -467,6 +470,7 @@ pub fn source_text(source: &StreamSource) -> String {
 pub fn render(expr: &Expr) -> String {
     match expr {
         Expr::Constant(constant) => render(constant.written()),
+        Expr::OfTimes { operation, .. } => render(operation),
         Expr::Int(i64::MIN) => "(-9223372036854775807 - 1)".to_string(),
         Expr::Int(n) => n.to_string(),
         Expr::Float(f) => float_literal(*f),
@@ -643,6 +647,7 @@ const fn op_tightness(op: BinOp) -> u8 {
 fn tightness(e: &Expr) -> u8 {
     match e {
         Expr::Constant(constant) => tightness(constant.written()),
+        Expr::OfTimes { operation, .. } => tightness(operation),
         Expr::Binary { op, .. } => op_tightness(*op),
         Expr::Unary {
             op: UnaryOp::Not, ..

@@ -2549,7 +2549,8 @@ fn an_operation_on_literals_without_value_is_refused() {
         ("1 >> -1", "shifts by 0 to 63 places"),
         ("0 ** -1", "zero to a power below zero"),
         ("1.5 & 1", "the bit operators take two integers"),
-        ("5s + 1", "a duration adds to a duration"),
+        ("5s + 1", "the number has no unit"),
+        ("5s + true", "a duration adds to a duration"),
         ("1s - 2s", "not below zero"),
         (
             "\"a\" + 1",
@@ -2577,6 +2578,7 @@ fn an_operation_on_literals_without_value_is_refused() {
         "1 + 2",
         "\"a\" + \"b\"",
         "1s + 500ms",
+        "@2026-01-01T00:00:00Z + 1s",
         "7 / 2",
         "2 ** -1",
         "-7 >> 1",
@@ -2616,9 +2618,9 @@ fn a_refusal_quotes_the_expression_as_it_reads() {
         ("10s / 0s", "`10s / 0s`", "a division by zero"),
         ("10s / 0", "`10s / 0`", "a division by zero"),
         (
-            "@2026-01-01T00:00:00Z + 1s",
-            "`@2026-01-01T00:00:00Z + 1s`",
-            "a timestamp takes no arithmetic",
+            "@2026-01-01T00:00:00Z * 2",
+            "`@2026-01-01T00:00:00Z * 2`",
+            "a duration is added to a timestamp or taken from it",
         ),
     ] {
         let d = validate_vpl(&format!("stream S = A\n    .emit(v: {expr})\n"));
@@ -5339,4 +5341,29 @@ fn a_field_of_a_step_by_its_key_is_loaded_as_the_one_after_a_dot() {
     assert_ne!(loaded("of == a[\"LEN\"]"), loaded("of == a.LEN"));
     // On the event at hand, a name alone may be a constant or a parameter.
     assert_ne!(loaded("B[\"of\"] == 1"), loaded("of == 1"));
+}
+
+/// The program that a check gives to load is checked again as it stands: an
+/// operation beside a field declared a duration or a date is written as one on
+/// times once, one inside another too, and the keys of a join never.
+#[test]
+fn a_checked_program_is_checked_again_as_it_is() {
+    let code = "event A:\n    at: timestamp\n    took: duration\n    of: int\n\n\
+                event B:\n    at: timestamp\n\n\
+                fn late(at: timestamp) -> bool:\n    return at > @2026-01-01\n\n\
+                stream S = A as a -> A where at > a.at - took and of == a.of as b\n    .within(1h)\n    \
+                .where(b.at - a.at < 5s or b.took in [a.took, 1])\n    .emit(x: b.took + 1)\n\n\
+                stream C = A\n    .where(contains([5s, 1], took) or [\"5s\"].contains(took))\n    \
+                .emit(x: contains(\"5s\", took), y: contains(took, \"5\"), z: contains([1], of))\n\n\
+                stream T = B as a -> all A.increasing(at) as b\n    .within(1h)\n    .emit(x: b.of)\n\n\
+                pattern P = B as a -> all A.decreasing(took) as b within 1h\n\n\
+                stream J = join(A, B)\n    .on(A.at == B.at)\n    .window(1m)\n    .emit(x: A.of)\n";
+    let load = |program: &varpulis_core::ast::Program| {
+        let (said, program) = validate_to_load(code, program, &HostFunctions::default());
+        assert!(!said.has_errors(), "{:?}", said.diagnostics);
+        program
+    };
+    let once = load(&parse(code).unwrap());
+    assert_eq!(format!("{once:?}").matches("OfTimes").count(), 10);
+    assert_eq!(load(&once), once);
 }

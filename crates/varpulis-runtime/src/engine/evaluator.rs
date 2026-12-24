@@ -31,11 +31,13 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use tracing::debug;
 use varpulis_core::arith::finite;
 use varpulis_core::ast::Expr;
+use varpulis_core::beside::{self, Time};
 use varpulis_core::event::every_event_has;
 use varpulis_core::floats::{Asks, Floats};
+use varpulis_core::lists::{self, Element, Slice};
 use varpulis_core::span::Spanned;
 use varpulis_core::validate::args::TopicPart;
-use varpulis_core::value::FxIndexMap;
+use varpulis_core::value::{FxIndexMap, Outgoing};
 use varpulis_core::{math, Stmt, Type, Value};
 use varpulis_sase::CompareOp;
 
@@ -728,12 +730,12 @@ fn lazy_range(
 }
 
 /// The bounds `range(n)` and `range(a, b)` count between: from 0 to `n`,
-/// or from `a` to `b`, the end left out.
+/// or from `a` to `b`, the end left out. A float is truncated, as in `a..b`.
 fn range_bounds(args: &[Cow<'_, Value>]) -> Option<(i64, i64)> {
     match args {
         [] => None,
-        [n] => Some((0, n.as_exact_int()?)),
-        [a, b, ..] => Some((a.as_exact_int()?, b.as_exact_int()?)),
+        [n] => Some((0, n.as_int()?)),
+        [a, b, ..] => Some((a.as_int()?, b.as_int()?)),
     }
 }
 
@@ -1404,17 +1406,26 @@ fn mentioned_bindings(
     Some(local)
 }
 
-/// `a == b` ([`Value::vpl_eq`]), paying a step for each element of a list or
-/// map and each 256 bytes of a string it compares. Two values nested deeper
-/// than any that an evaluation reads cut it.
-fn equal(a: &Value, b: &Value) -> Option<bool> {
-    a.vpl_eq_paid(b, 0, &|depth, steps| {
-        if depth > MAX_VALUE_DEPTH + 2 {
-            cut(Cut::Nesting);
-            return None;
-        }
-        pay_steps(steps)
-    })
+/// Pay for a comparison: a step for each element of a list or map and each
+/// 256 bytes of a string it reads. Two values nested deeper than any that an
+/// evaluation reads cut it.
+fn pay_compared(depth: usize, steps: u64) -> Option<()> {
+    if depth > MAX_VALUE_DEPTH + 2 {
+        cut(Cut::Nesting);
+        return None;
+    }
+    pay_steps(steps)
+}
+
+/// `a == b` ([`Value::vpl_equals`]). `unread` where it has no value: beside a
+/// duration or a date, a text that writes neither.
+fn equal(a: &Value, b: &Value, unread: Option<bool>) -> Option<bool> {
+    a.vpl_equals(b, unread, &pay_compared)
+}
+
+/// Whether `a` and `b` are one value ([`Value::vpl_eq`]).
+fn same(a: &Value, b: &Value) -> Option<bool> {
+    a.vpl_eq_paid(b, 0, &pay_compared)
 }
 
 /// `a < b`, or another order ([`Value::vpl_ordered`]). Two strings pay a step for
@@ -1429,15 +1440,25 @@ fn ordered(a: &Value, b: &Value, takes: impl Fn(Ordering) -> bool) -> Option<Val
     a.vpl_ordered(b, takes).map(Value::Bool)
 }
 
-/// Whether `items` holds `value`, as `==` compares: a step per element.
-fn contains_value(items: &[Value], value: &Value) -> Option<bool> {
-    for item in items {
+/// `value in whole` ([`lists::is_in`]), as `==` compares: a step per element of a
+/// list, and one per 256 bytes of a text that is searched. An element beside which
+/// `==` has no value is another one.
+fn is_in(value: &Value, whole: &Value) -> Option<bool> {
+    is_in_by(value, whole, |item, value| equal(item, value, Some(false)))
+}
+
+/// [`is_in`], where `equal` compares an element.
+#[inline]
+fn is_in_by(
+    value: &Value,
+    whole: &Value,
+    equal: impl Fn(&Value, &Value) -> Option<bool>,
+) -> Option<bool> {
+    let holds = |item: &Value, value: &Value| {
         pay_steps(1)?;
-        if equal(item, value)? {
-            return Some(true);
-        }
-    }
-    Some(false)
+        equal(item, value)
+    };
+    lists::is_in(value, whole, holds, pay_walk)
 }
 
 /// The address of a local near the top of the stack, as a number: a
@@ -1700,40 +1721,6 @@ fn number_to_float(value: &Value, f: impl Fn(f64) -> f64) -> Option<Value> {
     }
 }
 
-/// The element `i` names in a list of `len`: from the start for 0 and up,
-/// from the end below 0 (`-1` is the last). `None` outside the list, for
-/// `i >= len` and `i < -len`. An index, `get` and `set` read it.
-#[inline]
-fn position(i: i64, len: usize) -> Option<usize> {
-    let len = i64::try_from(len).ok()?;
-    let at = if i < 0 { i.checked_add(len)? } else { i };
-    if (0..len).contains(&at) {
-        usize::try_from(at).ok()
-    } else {
-        None
-    }
-}
-
-/// The elements a slice `[start:end]` of a list or a string of `len` takes,
-/// by the rule of Python slices: a bound below 0 counts from the end, as an
-/// index does, and one past either end stops there; a bound not written is
-/// the start or the end. A start at or past the end takes none (`start ==
-/// end`).
-fn slice_bounds(start: Option<i64>, end: Option<i64>, len: usize) -> (usize, usize) {
-    let n = i64::try_from(len).unwrap_or(i64::MAX);
-    let at = |bound: i64| {
-        let from_start = if bound < 0 {
-            bound.saturating_add(n)
-        } else {
-            bound
-        };
-        usize::try_from(from_start.clamp(0, n)).unwrap_or(len)
-    };
-    let start = start.map_or(0, at);
-    let end = end.map_or(len, at);
-    (start, end.max(start))
-}
-
 /// The bytes chrono writes a time into, as RFC 3339: one allocation of
 /// that size, whatever the time.
 const TIME_TEXT: usize = 38;
@@ -1878,10 +1865,11 @@ struct OutputFields<'e>(&'e Event);
 impl std::fmt::Debug for OutputFields<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use varpulis_core::event_time::TIME_UNREADABLE_FIELD;
+        let given = self.0.data.iter().filter(|(key, value)| {
+            &***key != TIME_UNREADABLE_FIELD || matches!(value, Value::Bool(true))
+        });
         f.debug_map()
-            .entries(self.0.data.iter().filter(|(key, value)| {
-                &***key != TIME_UNREADABLE_FIELD || matches!(value, Value::Bool(true))
-            }))
+            .entries(given.map(|(key, value)| (key, Outgoing(value))))
             .finish()
     }
 }
@@ -2012,7 +2000,7 @@ pub(crate) fn eval_fields(
 pub(crate) const CUT_TEXT: &str = "null";
 
 /// The line `.print()` writes for `event`, in one evaluation: the text of
-/// each of `exprs` as `Display` writes it, but for [`OneLine`], `null` for
+/// each of `exprs` as [`Outgoing`] writes it, but for [`OneLine`], `null` for
 /// one with no value, a space between two; or, when it names none, the
 /// stream's name, the event's type and its fields in their output form
 /// ([`OutputFields`]) as `{:?}` writes them.
@@ -2084,7 +2072,7 @@ pub(crate) fn print_line(
                 writable(&value)?;
             }
             let space = usize::from(i > 0);
-            let text = OneLine(&value);
+            let text = OneLine(Outgoing(&value));
             let len = written_len(format_args!("{text}"))?;
             line.grow(space + len, (values - 1 - i) * NULL)?;
             if i > 0 {
@@ -2111,7 +2099,7 @@ pub(crate) fn print_line(
     line
 }
 
-/// The text `.log()` writes for `event`: the value of `data` as `Display`
+/// The text `.log()` writes for `event`: the value of `data` as [`Outgoing`]
 /// writes it, but for [`OneLine`], nothing when it has none, or the event's
 /// fields in their output form ([`OutputFields`]) as `{:?}` writes them when
 /// no data is named. One evaluation pays for the text, as `to_string` pays
@@ -2135,12 +2123,12 @@ pub(crate) fn log_text(
     })
 }
 
-/// `value` as `Display` writes it, but for [`OneLine`], paid for as
+/// `value` as [`Outgoing`] writes it, but for [`OneLine`], paid for as
 /// [`text_of`] pays for a text: a list or a map walked first, a step for
 /// each element and entry, then each allocation of its text as it grows;
 /// anything else measured, then paid at its length.
 fn display_paid(value: &Value) -> Option<String> {
-    let text = OneLine(value);
+    let text = OneLine(Outgoing(value));
     match value {
         Value::Array(_) | Value::Map(_) => {
             writable(value)?;
@@ -2317,22 +2305,6 @@ fn hold_text(len: usize) -> Option<()> {
     }
 }
 
-/// The characters of `s` from the `start`-th up to the `end`-th, `end` left
-/// out: `start <= end <= ` its number of characters.
-fn char_slice(s: &str, start: usize, end: usize) -> &str {
-    let mut offsets = s
-        .char_indices()
-        .map(|(at, _)| at)
-        .chain(std::iter::once(s.len()));
-    let from = offsets.nth(start).unwrap_or(s.len());
-    let to = if end > start {
-        offsets.nth(end - start - 1).unwrap_or(s.len())
-    } else {
-        from
-    };
-    &s[from..to]
-}
-
 /// Pay for hashing `value`, as it is walked: a step for each element of a
 /// list or map in it, and for each 256 bytes of a string or a key.
 fn pay_hashed(value: &Value) -> Option<()> {
@@ -2388,7 +2360,7 @@ fn unique(mut list: Value) -> Option<Value> {
         let mut seen = false;
         while at != NONE {
             pay_steps(1)?;
-            if equal(&items[at], item)? {
+            if same(&items[at], item)? {
                 seen = true;
                 break;
             }
@@ -2634,19 +2606,11 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             items.sort_by(|a, b| a.vpl_cmp(b).unwrap_or(Ordering::Equal));
             Some(list)
         }
-        "contains" if args.len() == 2 => match (a?, b?) {
-            // As `==` compares: `contains([3.0], 3)` holds.
-            (Value::Array(items), val) => Some(Value::Bool(contains_value(items, val)?)),
-            (Value::Str(s), Value::Str(sub)) => {
-                pay_walk(s.len().saturating_add(sub.len()))?;
-                Some(Value::Bool(s.contains(&**sub)))
-            }
-            (Value::Map(m), Value::Str(key)) => {
-                pay_walk(key.len())?;
-                Some(Value::Bool(m.contains_key(&**key)))
-            }
-            _ => None,
-        },
+        // As `in` finds it: `contains([3.0], 3)` holds.
+        "contains" if args.len() == 2 => {
+            let whole = a?;
+            is_in(b?, whole).map(Value::Bool)
+        }
         "keys" => match a? {
             Value::Map(m) => {
                 pay_items(m.len(), 0)?;
@@ -2661,16 +2625,13 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             }
             _ => None,
         },
+        // As an index, in a list or in a map.
         "get" if args.len() == 2 => match (a?, b?) {
-            // As an index: below 0 from the end, none outside the list.
-            (Value::Array(items), key) => {
-                Some(items[position(key.as_exact_int()?, items.len())?].clone())
-            }
-            (Value::Map(entries), Value::Str(key)) => {
-                pay_walk(key.len())?;
-                entries.get(&**key).cloned()
-            }
-            _ => None,
+            (Value::Str(_), _) => None,
+            (of, key) => match lists::element(of, key, pay_walk)? {
+                Element::Held(value) => Some(value.clone()),
+                Element::Character(_) => None,
+            },
         },
         "set" if args.len() == 3 => {
             let mut args = args.into_iter();
@@ -2679,7 +2640,7 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
                 // As an index: below 0 from the end. A position outside the
                 // list has no value.
                 (Value::Array(items), key) => {
-                    let at = position(key.as_exact_int()?, items.len())?;
+                    let at = lists::position(key.as_exact_int()?, items.len())?;
                     let mut list = container.into_owned();
                     own_items(&mut list, 0)?[at] = held(val)?;
                     Some(list)
@@ -2730,6 +2691,7 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         "to_float" => a.and_then(|v| match v {
             Value::Int(n) => finite(*n as f64),
             Value::Float(f) => finite(*f),
+            Value::Bool(b) => finite(f64::from(*b)),
             Value::Str(s) => {
                 pay_walk(s.len())?;
                 finite(s.parse::<f64>().ok()?)
@@ -2787,6 +2749,18 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         // Each search walks the separator, then the string: both are paid
         // for each of the two searches, and a step for each part.
         "split" if args.len() == 2 => match (a?, b?) {
+            // Nothing stands between two characters: each is a part.
+            (Value::Str(s), Value::Str(sep)) if sep.is_empty() => {
+                pay_walk(s.len())?;
+                let parts = s.chars().count();
+                pay_items(parts, 0)?;
+                let counts = (parts as u64).saturating_mul(COUNTS);
+                pay_bytes((s.len() as u64).saturating_add(counts))?;
+                pay_walk(s.len())?;
+                let mut out = Vec::with_capacity(parts);
+                out.extend(s.chars().map(|c| Value::str(&*c.encode_utf8(&mut [0; 4]))));
+                Some(Value::array(out))
+            }
             (Value::Str(s), Value::Str(sep)) => {
                 let whole = || Value::array(vec![Value::Str(s.clone())]);
                 // A separator longer than the string is not in it.
@@ -2881,24 +2855,19 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             (Value::Str(s), Value::Str(pattern)) => regex::is_match(s, pattern).map(Value::Bool),
             _ => None,
         },
+        // As `s[start:end]`.
         "substring" if args.len() >= 2 => match a? {
-            Value::Str(s) => {
-                // Below 0, past every string.
-                let at = |i: i64| usize::try_from(i).unwrap_or(usize::MAX);
-                let start = at(b?.as_exact_int()?);
-                pay_walk(s.len())?;
-                let chars = s.chars().count();
-                // In characters, as `start`: the default end was the byte
-                // length, past the last character of a non-ASCII string.
+            text @ Value::Str(s) => {
+                let start = b?.as_int()?;
                 let end = if args.len() >= 3 {
-                    at(c?.as_exact_int()?)
+                    Some(c?.as_int()?)
                 } else {
-                    chars
+                    None
                 };
-                if start > end || end > chars {
-                    return None;
+                match lists::slice(text, Some(start), end, pay_walk)? {
+                    Slice::Text(piece) => piece_of(s, piece),
+                    Slice::Items(_) => None,
                 }
-                piece_of(s, char_slice(s, start, end))
             }
             _ => None,
         },
@@ -3514,30 +3483,17 @@ fn eval_inner(
             let container_val = eval_ref(container, event, ctx, functions, bindings)?;
             let index_val = eval_ref(index, event, ctx, functions, bindings)?;
 
-            match (&*container_val, &*index_val) {
-                (Value::Array(arr), index) => {
-                    Some(arr[position(index.as_exact_int()?, arr.len())?].clone())
-                }
-                (Value::Map(m), Value::Str(key)) => {
-                    pay_walk(key.len())?;
-                    m.get(&**key).cloned()
-                }
-                (Value::Str(s), index) => {
-                    let idx = index.as_exact_int()?;
-                    pay_walk(s.len())?;
-                    let at = match usize::try_from(idx) {
-                        Ok(at) => at,
-                        Err(_) => position(idx, s.chars().count())?,
-                    };
-                    let c = s.chars().nth(at)?;
-                    piece_of(s, c.encode_utf8(&mut [0; 4]))
-                }
-                _ => None,
+            match lists::element(&container_val, &index_val, pay_walk)? {
+                Element::Held(value) => Some(value.clone()),
+                Element::Character(character) => match &*container_val {
+                    Value::Str(text) => piece_of(text, character.encode_utf8(&mut [0; 4])),
+                    _ => None,
+                },
             }
         }
 
         // Slice: arr[1:3] or str[0:5], by the rule of Python slices
-        // (`slice_bounds`). A bound written has a value that is an integer,
+        // (`lists::slice`). A bound written has a value that is an integer,
         // or a float `as_int` reads, or the slice has none.
         Expr::Slice {
             expr: container,
@@ -3557,20 +3513,14 @@ fn eval_inner(
             let start_at = bound(start)?;
             let end_at = bound(end)?;
 
-            match &*container_val {
-                Value::Array(arr) => {
-                    let (from, to) = slice_bounds(start_at, end_at, arr.len());
-                    if to - from == arr.len() {
-                        return Some(Value::Array(Arc::clone(arr)));
-                    }
-                    Some(Value::array(copy_items(&arr[from..to], 0)?))
+            let taken = lists::slice(&container_val, start_at, end_at, pay_walk)?;
+            match (&*container_val, taken) {
+                (Value::Array(all), Slice::Items(items)) if items.len() == all.len() => {
+                    Some(Value::Array(Arc::clone(all)))
                 }
-                Value::Str(s) => {
-                    pay_walk(s.len())?;
-                    let (from, to) = slice_bounds(start_at, end_at, s.chars().count());
-                    piece_of(s, char_slice(s, from, to))
-                }
-                _ => None,
+                (_, Slice::Items(items)) => Some(Value::array(copy_items(items, 0)?)),
+                (Value::Str(text), Slice::Text(piece)) => piece_of(text, piece),
+                (_, Slice::Text(_)) => None,
             }
         }
 
@@ -3714,6 +3664,29 @@ fn eval_inner(
             }
             let right_val = eval_ref(right, event, ctx, functions, bindings)?;
             binary(*op, &left_val, &right_val)
+        }
+        Expr::OfTimes {
+            operation,
+            declared: [None, None],
+        } => eval_inner(operation, event, ctx, functions, bindings),
+        Expr::OfTimes {
+            operation,
+            declared,
+        } => {
+            let Expr::Binary { op, left, right } = operation.as_ref() else {
+                return contains_a_time(operation, *declared, event, ctx, functions, bindings);
+            };
+            pay_steps(1)?;
+            let left_val = eval_ref(left, event, ctx, functions, bindings)?;
+            if matches!(op, BinOp::In | BinOp::NotIn)
+                && matches!(right.literal(), Expr::Range { .. })
+            {
+                let ends = lazy_range(right, event, ctx, functions, bindings)??;
+                let found = time_in_a_range(&left_val, declared[0], ends);
+                return Some(Value::Bool(found == (*op == BinOp::In)));
+            }
+            let right_val = eval_ref(right, event, ctx, functions, bindings)?;
+            of_times(*op, [&left_val, &right_val], *declared)
         }
 
         // `not` of a condition that yields no value (a field the event does
@@ -3908,6 +3881,75 @@ fn entry_alone(
     eval_inner(entry, event, ctx, functions, bindings)
 }
 
+/// `left op right`, of which a side is a field declared to hold a time: a text there
+/// is read as the one that it writes ([`beside`]).
+#[inline(never)]
+fn of_times(
+    op: varpulis_core::ast::BinOp,
+    sides: [&Value; 2],
+    declared: [Option<Time>; 2],
+) -> Option<Value> {
+    use varpulis_core::ast::BinOp;
+
+    let [left, right] = sides;
+    match op {
+        BinOp::Add | BinOp::Sub => {
+            if let Some(sum) = beside::added_as_declared(op, sides, declared) {
+                return sum;
+            }
+        }
+        BinOp::In | BinOp::NotIn => {
+            let found = is_in_by(left, right, |item, value| {
+                match beside::as_declared([item, value], [None, declared[0]]) {
+                    Some([item, value]) => equal(&item, &value, Some(false)),
+                    None => equal(item, value, Some(false)),
+                }
+            })?;
+            return Some(Value::Bool(found == (op == BinOp::In)));
+        }
+        _ => {
+            if let Some([left, right]) = beside::as_declared(sides, declared) {
+                return binary(op, &left, &right);
+            }
+        }
+    }
+    binary(op, left, right)
+}
+
+/// Whether `value`, of a field declared to hold a `time`, is one of the milliseconds
+/// of a range.
+#[inline(never)]
+fn time_in_a_range(value: &Value, time: Option<Time>, ends: (i64, i64, bool)) -> bool {
+    let read = match value {
+        Value::Str(_) => time.and_then(|time| time.of(value)),
+        _ => None,
+    };
+    varpulis_core::arith::in_range(read.as_ref().unwrap_or(value), ends)
+}
+
+/// `call`, a `contains` that looks for the value of a field declared to hold a time.
+/// As for any call, what the event does not carry is `null`.
+#[inline(never)]
+fn contains_a_time(
+    call: &varpulis_core::ast::Expr,
+    declared: [Option<Time>; 2],
+    event: &Event,
+    ctx: &SequenceContext,
+    functions: &FxHashMap<String, UserFunction>,
+    bindings: &FxHashMap<String, Value>,
+) -> Option<Value> {
+    let (value, whole) = call.searched()?;
+    pay_steps(3)?;
+    let read = |argument| {
+        eval_ref(argument, event, ctx, functions, bindings).unwrap_or(Cow::Owned(Value::Null))
+    };
+    let (whole, value) = (read(whole), read(value));
+    if is_cut() {
+        return None;
+    }
+    of_times(varpulis_core::ast::BinOp::In, [&value, &whole], declared)
+}
+
 /// `left op right`, for every operator but `and`, `or`, `xor` and `is`. A
 /// string compared or searched takes a step per 256 bytes, a list searched
 /// a step per element; a string built is paid for.
@@ -3936,26 +3978,15 @@ fn binary(op: varpulis_core::ast::BinOp, left_val: &Value, right_val: &Value) ->
             }
             varpulis_core::arith::binary(op, left_val, right_val)
         }
-        BinOp::Eq => Some(Value::Bool(equal(left_val, right_val)?)),
-        BinOp::NotEq => Some(Value::Bool(!equal(left_val, right_val)?)),
+        BinOp::Eq => Some(Value::Bool(equal(left_val, right_val, None)?)),
+        BinOp::NotEq => Some(Value::Bool(!equal(left_val, right_val, None)?)),
         BinOp::Lt => ordered(left_val, right_val, Ordering::is_lt),
         BinOp::Le => ordered(left_val, right_val, Ordering::is_le),
         BinOp::Gt => ordered(left_val, right_val, Ordering::is_gt),
         BinOp::Ge => ordered(left_val, right_val, Ordering::is_ge),
         // As `==` compares: `3 in [3.0]` holds.
         BinOp::In | BinOp::NotIn => {
-            let found = match (left_val, right_val) {
-                (val, Value::Array(arr)) => contains_value(arr, val)?,
-                (Value::Str(key), Value::Map(m)) => {
-                    pay_walk(key.len())?;
-                    m.contains_key(&**key)
-                }
-                (Value::Str(sub), Value::Str(s)) => {
-                    pay_walk(s.len().saturating_add(sub.len()))?;
-                    s.contains(&**sub)
-                }
-                _ => return None,
-            };
+            let found = is_in(left_val, right_val)?;
             Some(Value::Bool(found == (op == BinOp::In)))
         }
         _ => None,
@@ -4215,6 +4246,7 @@ pub(super) fn calls_only_builtins(
         | Expr::Duration(_)
         | Expr::Timestamp(_)
         | Expr::Constant(_) => true,
+        Expr::OfTimes { operation, .. } => walk(operation),
         Expr::Array(items) => items.iter().all(walk),
         Expr::Map(entries) => entries.iter().all(|(_, e)| walk(e)),
         Expr::Binary { left, right, .. } => walk(left) && walk(right),
@@ -4413,12 +4445,18 @@ mod tests {
         values
     }
 
+    /// `==` too answers so, but beside a duration or a date, where it reads the
+    /// other side.
     #[test]
-    fn equal_answers_as_vpl_eq_does() {
+    fn same_answers_as_vpl_eq_does() {
         budget::refill();
+        let is_time = |v: &Value| matches!(v, Value::Duration(_) | Value::Timestamp(_));
         for a in &samples() {
             for b in &samples() {
-                assert_eq!(equal(a, b), Some(a.vpl_eq(b)), "{a:?} == {b:?}");
+                assert_eq!(same(a, b), Some(a.vpl_eq(b)), "{a:?} is {b:?}");
+                if !is_time(a) && !is_time(b) {
+                    assert_eq!(equal(a, b, None), Some(a.vpl_eq(b)), "{a:?} == {b:?}");
+                }
             }
         }
     }
@@ -4448,16 +4486,6 @@ mod tests {
         for (k, e) in kept.iter().zip(&expected) {
             assert!(k.vpl_eq(e) && k == e, "{k:?} != {e:?}");
         }
-    }
-
-    #[test]
-    fn char_slice_counts_characters() {
-        let s = "héllo wörld";
-        assert_eq!(char_slice(s, 0, 2), "hé");
-        assert_eq!(char_slice(s, 1, 1), "");
-        assert_eq!(char_slice(s, 6, 11), "wörld");
-        assert_eq!(char_slice(s, 11, 11), "");
-        assert_eq!(char_slice(s, 0, 11), s);
     }
 
     #[test]

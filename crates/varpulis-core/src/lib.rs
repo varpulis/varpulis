@@ -58,6 +58,8 @@
 pub mod arith;
 pub mod ast;
 #[doc(hidden)]
+pub mod beside;
+#[doc(hidden)]
 pub mod constant;
 pub mod decode;
 pub mod event;
@@ -65,6 +67,8 @@ pub mod event_time;
 #[doc(hidden)]
 pub mod floats;
 pub mod limits;
+#[doc(hidden)]
+pub mod lists;
 #[doc(hidden)]
 pub mod math;
 pub mod partition_key;

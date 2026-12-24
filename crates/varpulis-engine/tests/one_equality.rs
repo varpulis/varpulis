@@ -6,6 +6,10 @@
 //! [`rows`] is the rule, written by hand: a row is one value in each form it
 //! comes in. Every pair of forms goes through every place of the language that
 //! compares two values, groups events or counts what is distinct.
+//!
+//! Beside a duration or a date, `==` reads a text as the one that it writes, and
+//! has no value on one that writes none ([`unread`]). The numbers that `==` reads
+//! there as milliseconds are those of `times_beside.rs`.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -169,6 +173,20 @@ fn pairs(row: &[usize]) -> BTreeSet<(usize, usize)> {
     pairs.filter(|&(i, j)| row[i] == row[j]).collect()
 }
 
+/// The pairs of a duration or a date and of a text: none of these writes one.
+fn unread(forms: &[Value]) -> BTreeSet<(usize, usize)> {
+    let is_time = |v: &Value| matches!(v, Value::Duration(_) | Value::Timestamp(_));
+    let is_text = |v: &Value| matches!(v, Value::Str(_));
+    let of = |is: &dyn Fn(&Value) -> bool| -> Vec<usize> {
+        (0..forms.len()).filter(|&i| is(&forms[i])).collect()
+    };
+    let (times, texts) = (of(&is_time), of(&is_text));
+    let pairs = times
+        .iter()
+        .flat_map(|&i| texts.iter().map(move |&j| (i, j)));
+    pairs.flat_map(|(i, j)| [(i, j), (j, i)]).collect()
+}
+
 /// The forms, one of each row at a time: the first of every row, then the
 /// second of those that have one, and so on.
 fn rounds(row: &[usize]) -> Vec<Vec<usize>> {
@@ -183,25 +201,28 @@ fn rounds(row: &[usize]) -> Vec<Vec<usize>> {
 fn one_value_in_an_expression() {
     let (forms, row) = forms(rows());
     let wanted = pairs(&row);
+    let unread = unread(&forms);
+    // What each gives of two values that `==` has no value on: none, or whether it
+    // holds. A `not` holds of what has none.
     let holds = [
-        "x == y",
-        "not (x != y)",
-        "x in [1, y, 2]",
-        "not (x not in [y])",
-        "contains([y], x)",
-        "len(unique([x, y])) == 1",
-        "[x] == [y]",
-        "{\"a\": x} == {\"a\": y}",
-        "same(x, y)",
-        "if x == y then true else false",
+        ("x == y", None),
+        ("not (x != y)", Some(true)),
+        ("x in [1, y, 2]", Some(false)),
+        ("not (x not in [y])", Some(false)),
+        ("contains([y], x)", Some(false)),
+        ("len(unique([x, y])) == 1", Some(false)),
+        ("[x] == [y]", Some(false)),
+        ("{\"a\": x} == {\"a\": y}", Some(false)),
+        ("same(x, y)", None),
+        ("if x == y then true else false", None),
     ];
     let ys = Value::array(forms.clone());
-    for expression in holds {
+    for (expression, of_unread) in holds {
         let mut program = program(&format!(
             "fn same(a: any, b: any) -> bool:\n    return a == b\n\n\
-             stream S = P\n    .emit(holds: ys.map(y => ({expression})))\n"
+             stream S = P\n    .emit(holds: ys.map(y => coalesce({expression}, \"none\")))\n"
         ));
-        let mut found = BTreeSet::new();
+        let (mut found, mut without) = (BTreeSet::new(), BTreeSet::new());
         for (i, x) in forms.iter().enumerate() {
             let out = feed(
                 &mut program,
@@ -212,12 +233,27 @@ fn one_value_in_an_expression() {
                 panic!("{expression}: {holds:?} for {x:?}");
             };
             assert_eq!(holds.len(), forms.len(), "{expression}");
-            let holds = holds.iter().enumerate();
-            found.extend(
-                holds.filter_map(|(j, holds)| (*holds == Value::Bool(true)).then_some((i, j))),
-            );
+            for (j, holds) in holds.iter().enumerate() {
+                match holds {
+                    Value::Bool(true) => found.insert((i, j)),
+                    Value::Bool(false) => continue,
+                    _ => without.insert((i, j)),
+                };
+            }
         }
-        check(expression, &found, &wanted);
+        let is = |given| of_unread == given;
+        let more = if is(Some(true)) {
+            unread.clone()
+        } else {
+            BTreeSet::new()
+        };
+        check(expression, &found, &wanted.union(&more).copied().collect());
+        let none = if is(None) {
+            unread.clone()
+        } else {
+            BTreeSet::new()
+        };
+        check(&format!("{expression} without a value"), &without, &none);
     }
 
     let mut program = program("stream S = P\n    .where(x == y)\n    .emit(i: i, j: j)\n");
@@ -263,6 +299,16 @@ fn one_value_in_a_step_and_one_key_in_a_pattern_and_a_join() {
             .into(),
     ];
     let wanted = pairs(&row);
+    // A `not` holds of the values that `!=` has no value on: a run takes the first
+    // event that it meets.
+    let of_a_not: BTreeSet<_> = wanted.union(&unread(&forms)).copied().collect();
+    let of_a_not = rounds(&row).into_iter().flat_map(|round| {
+        let met = |i: usize| round.iter().find(|&&j| of_a_not.contains(&(i, j))).copied();
+        (0..forms.len())
+            .filter_map(|i| Some((i, met(i)?)))
+            .collect::<Vec<_>>()
+    });
+    let of_a_not: BTreeSet<_> = of_a_not.collect();
     let first = |j: usize| row.iter().position(|r| *r == row[j]).unwrap();
     for (n, source) in every.iter().chain(&one).enumerate() {
         let mut program = program(source);
@@ -275,7 +321,8 @@ fn one_value_in_a_step_and_one_key_in_a_pattern_and_a_join() {
             found.extend(out.iter().map(|emit| (int(emit, "i"), int(emit, "j"))));
         }
         if n < every.len() {
-            check(source, &found, &wanted);
+            let is_a_not = source.contains("not (");
+            check(source, &found, if is_a_not { &of_a_not } else { &wanted });
         } else {
             let found = found.iter().map(|&(i, j)| (first(i), j)).collect();
             let wanted = (0..forms.len()).map(|j| (first(j), j)).collect();

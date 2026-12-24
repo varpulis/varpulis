@@ -25,8 +25,9 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use crate::ast::{Arg, BinOp, Expr, UnaryOp};
+use crate::lists::{self, free, Element, Slice};
 use crate::value::FxIndexMap;
-use crate::{arith, Value};
+use crate::{arith, beside, Value};
 
 /// The most values that the constants of a program may take from each other,
 /// and that the ranges and the texts computed for them may count, together.
@@ -434,6 +435,7 @@ impl<'e> Reading<'_, 'e> {
                     self.counted(value)
                 }
             },
+            Expr::OfTimes { operation, .. } => self.value(operation),
             Expr::Unary { op, expr } => match op {
                 UnaryOp::Not => match self.perhaps(expr)? {
                     Some(Value::Bool(b)) => Ok(Value::Bool(!b)),
@@ -535,59 +537,38 @@ impl<'e> Reading<'_, 'e> {
 
 /// `left op right`, for an operator that takes two values.
 fn binary(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
+    let equal = || left.vpl_equals(right, None, &|_, _| Some(()));
     let holds = match op {
-        BinOp::Eq => left.vpl_eq(right),
-        BinOp::NotEq => !left.vpl_eq(right),
+        BinOp::Eq => equal()?,
+        BinOp::NotEq => !equal()?,
         BinOp::Lt => left.vpl_ordered(right, Ordering::is_lt)?,
         BinOp::Le => left.vpl_ordered(right, Ordering::is_le)?,
         BinOp::Gt => left.vpl_ordered(right, Ordering::is_gt)?,
         BinOp::Ge => left.vpl_ordered(right, Ordering::is_ge)?,
         BinOp::In => is_in(left, right)?,
         BinOp::NotIn => !is_in(left, right)?,
+        _ if beside::is_of_two_kinds(op, left, right) => return None,
         _ => return arith::binary(op, left, right),
     };
     Some(Value::Bool(holds))
 }
 
-/// Whether `value` is in `whole`: an element of a list, a key of a map, a part
-/// of a text.
+/// Whether `value` is in `whole` ([`lists::is_in`]).
 fn is_in(value: &Value, whole: &Value) -> Option<bool> {
-    match (value, whole) {
-        (value, Value::Array(items)) => Some(items.iter().any(|item| item.vpl_eq(value))),
-        (Value::Str(key), Value::Map(entries)) => Some(entries.contains_key(&**key)),
-        (Value::Str(part), Value::Str(text)) => Some(text.contains(&**part)),
-        _ => None,
-    }
+    let holds = |item: &Value, value: &Value| item.vpl_equals(value, Some(false), &|_, _| Some(()));
+    lists::is_in(value, whole, holds, free)
 }
 
-/// `of[index]`: an element of a list, a character of a text, the value of a
-/// key.
+/// `of[index]` ([`lists::element`]).
 fn element(of: &Value, index: &Value) -> Option<Value> {
-    match of {
-        Value::Array(items) => items.get(position(index, items.len())?).cloned(),
-        Value::Map(entries) => entries.get(index.as_str()?).cloned(),
-        Value::Str(text) => character(text, index).map(Value::Str),
-        _ => None,
-    }
+    Some(match lists::element(of, index, free)? {
+        Element::Held(value) => value.clone(),
+        Element::Character(character) => Value::Str(text_of(character)),
+    })
 }
 
-/// The character of `text` at `index`.
-fn character(text: &str, index: &Value) -> Option<Arc<str>> {
-    let at = position(index, text.chars().count())?;
-    let character = text.chars().nth(at)?;
-    Some((*character.encode_utf8(&mut [0; 4])).into())
-}
-
-/// The place of `index` among `len`: from the start for 0 and up, from the end
-/// below 0.
-fn position(index: &Value, len: usize) -> Option<usize> {
-    let at = index.as_exact_int()?;
-    let from_start = if at < 0 {
-        at.checked_add(i64::try_from(len).ok()?)?
-    } else {
-        at
-    };
-    usize::try_from(from_start).ok().filter(|at| *at < len)
+fn text_of(character: char) -> Arc<str> {
+    (*character.encode_utf8(&mut [0; 4])).into()
 }
 
 /// The entry of a literal that the path `e` reads, as it stands there:
@@ -607,7 +588,10 @@ pub fn entry(e: &Expr) -> Option<Cow<'_, Expr>> {
     };
     size(of)?;
     let entry = match of.literal() {
-        Expr::Str(text) => Cow::Owned(Expr::Str(character(text, &key)?)),
+        Expr::Str(text) => {
+            let character = lists::character(text, key.as_exact_int()?)?;
+            Cow::Owned(Expr::Str(text_of(character)))
+        }
         _ => Cow::Borrowed(at(of, &key)?),
     };
     (!matches!(entry.literal(), Expr::Null)).then_some(entry)
@@ -617,7 +601,7 @@ pub fn entry(e: &Expr) -> Option<Cow<'_, Expr>> {
 /// a key given twice, the last.
 pub fn at<'e>(of: &'e Expr, key: &Value) -> Option<&'e Expr> {
     match of.literal() {
-        Expr::Array(items) => items.get(position(key, items.len())?),
+        Expr::Array(items) => items.get(lists::position(key.as_exact_int()?, items.len())?),
         Expr::Map(entries) => {
             let key = key.as_str()?;
             let held = match of {
@@ -663,34 +647,12 @@ pub fn is_same(a: &Expr, b: &Expr) -> bool {
         }
 }
 
-/// `of[start:end]`: elements of a list, characters of a text. A bound below 0
-/// counts from the end, and one past either end stops there.
+/// `of[start:end]` ([`lists::slice`]).
 fn slice(of: &Value, start: Option<i64>, end: Option<i64>) -> Option<Value> {
-    let bounds = |len: usize| {
-        let last = i64::try_from(len).unwrap_or(i64::MAX);
-        let at = |bound: i64| {
-            let from_start = if bound < 0 {
-                bound.saturating_add(last)
-            } else {
-                bound
-            };
-            usize::try_from(from_start.clamp(0, last)).unwrap_or(len)
-        };
-        let start = start.map_or(0, at);
-        (start, end.map_or(len, at).max(start))
-    };
-    match of {
-        Value::Array(items) => {
-            let (start, end) = bounds(items.len());
-            Some(Value::array(items[start..end].to_vec()))
-        }
-        Value::Str(text) => {
-            let (start, end) = bounds(text.chars().count());
-            let piece: String = text.chars().skip(start).take(end - start).collect();
-            Some(Value::Str(piece.into()))
-        }
-        _ => None,
-    }
+    Some(match lists::slice(of, start, end, free)? {
+        Slice::Items(items) => Value::array(items.to_vec()),
+        Slice::Text(piece) => Value::str(piece),
+    })
 }
 
 #[cfg(test)]

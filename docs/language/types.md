@@ -224,6 +224,58 @@ and none for 2.5 ([Operators](operators.md#where-an-integer-is-read)).
 A window, a sequence or a join that goes on from a snapshot keeps the events of
 the snapshot as they were saved.
 
+### Durations and Dates in a Field
+
+JSON has no duration and no date: they come as a number of milliseconds or as a
+text. A field declared `duration` or `timestamp` keeps what came, and an operator
+beside it [reads it](operators.md#durations-and-dates) as what it is declared, and
+so is the field of a [struct](#struct-types), `customer.since`. In `x in [a, b]` and
+in `contains([a, b], x)` that is `x`: an element of a list is the value it is.
+
+```vpl
+event Call:
+    id: str
+    at: timestamp
+    ring: duration
+
+stream LongRing = Call
+    .where(ring > 20s and at >= "2026-01-01T00:00:00Z")
+    .emit(id: id, ring: ring, over: ring - 20s)
+
+stream Second = Call as a
+    -> Call where at > a.at as b
+    .emit(first: a.id, second: b.id)
+```
+
+A `ring` of 25000 and one of `"25s"` are above `20s`. Two dates that came as texts
+are compared as dates: `"2026-01-01T09:00:00+02:00"` is before
+`"2026-01-01T08:00:00Z"`, and two durations as durations, `"900ms"` below
+`"2s"`. A trend, `all Call.increasing(at)`, goes by the dates too. In a program that
+declares no `Call`, those are texts, and `<` compares their characters.
+
+The declaration holds for each name of the field: `Call.at` and `at` in the condition
+of a step on `Call` and in a join, `a.at` and `a_at` in a match, in that stream and in
+one that reads it. Where several types may have the field, in a `merge()`, under `at`
+alone in a join, and in a function that is called for each of them, the operator reads
+it so when all of them declare it so.
+
+A parameter, a `let` and a name that a `.select()`, an `.aggregate()` or an `.emit()`
+gives hold the value that came. So does what is inside a list or a map: an element of a
+`[timestamp]`, an entry of a `{str: duration}`, and the field of a struct that is there,
+`legs[0].at`. Two of these are compared as dates by their milliseconds since 1970:
+`legs[0].at - @1970-01-01 < legs[1].at - @1970-01-01`.
+
+What the field gives is what came: the `ring` that is emitted is 25000 or
+`"25s"`, and `ring - 20s` is the number 5000 or the duration `5s`, which both go
+out as 5000. An aggregate adds numbers alone: `sum(ring - 20000)` adds both, and
+`sum(ring - 20s)` leaves out the events whose `ring` came as a text.
+
+A text that writes no duration and no date is a text, as in a field that nothing
+declares: beside a duration, a date or a number `<` has no value, and two texts of
+which one is such are compared by their characters, and joined by `+`. To an operator
+any other text of the field is its duration or its date and nothing else: `ring < at`
+has no value, `ring == at` is false, and an `at + ring` past the year 2262 has no value.
+
 ### What one JSON event may hold
 
 An event read from JSON, by a host or in an event file, holds at most:

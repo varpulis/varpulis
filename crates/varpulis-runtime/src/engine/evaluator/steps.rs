@@ -170,7 +170,10 @@ pub(super) fn event_of<'e>(
             if is_alone(expr).is_some() && matches!(index.as_deref(), Some(Value::Str(_))) {
                 return None;
             }
-            index.and_then(|index| part.all()?.get(position(index.as_exact_int()?, count)?))
+            index.and_then(|index| {
+                part.all()?
+                    .get(lists::position(index.as_exact_int()?, count)?)
+            })
         }
         Expr::Call { func, args } => {
             let (Expr::Ident(name), [Arg::Positional(arg) | Arg::Named(_, arg)]) =

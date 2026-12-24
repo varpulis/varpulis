@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustc_hash::FxHashMap;
+use varpulis_core::beside::Time;
 use varpulis_core::{Event, Value};
 
 use crate::clock::Timestamp;
@@ -83,6 +84,16 @@ pub enum Predicate {
         ref_alias: String,
         /// Field name on the referenced captured event.
         ref_field: String,
+    },
+    /// A comparison of which a side is a field that the program declares `timestamp`
+    /// or `duration`: a text there is read as the one that it writes
+    /// ([`varpulis_core::beside`]).
+    #[doc(hidden)]
+    OfTimes {
+        /// A [`Self::Compare`] or a [`Self::CompareRef`].
+        comparison: Box<Self>,
+        /// What the event's field is declared, and what it is compared with.
+        declared: [Option<Time>; 2],
     },
     /// Logical AND
     And(Box<Predicate>, Box<Predicate>),

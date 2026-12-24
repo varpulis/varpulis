@@ -694,6 +694,7 @@ fn expr_to_short_string(expr: &Expr) -> String {
         Expr::Timestamp(ns) => format!("@{ns}"),
         Expr::Ident(name) => name.clone(),
         Expr::Constant(constant) => expr_to_short_string(constant.written()),
+        Expr::OfTimes { operation, .. } => expr_to_short_string(operation),
         Expr::Array(items) => {
             let parts: Vec<String> = items.iter().map(expr_to_short_string).collect();
             format!("[{}]", parts.join(", "))

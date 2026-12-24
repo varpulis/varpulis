@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
-use varpulis_core::validate::match_conditions::Judged;
+use varpulis_core::validate::match_conditions::{Judged, Tied};
 use varpulis_core::{PartitionKey, Value};
 
 use super::advance::{
@@ -216,7 +216,7 @@ pub struct SaseEngine {
     /// or past it, took its event.
     judged_again: Vec<(usize, Judged)>,
     /// [`Self::with_fields_tied`].
-    tied: Vec<String>,
+    tied: Tied,
     /// Where the runs stand with respect to the pattern's trends: one run
     /// per group ([`Self::open_runs`]).
     trends: Trends,
@@ -1412,7 +1412,7 @@ impl SaseEngine {
             leaving: Leaving::default(),
             parts,
             judged_again: Vec::new(),
-            tied: Vec::new(),
+            tied: Tied::default(),
             trends,
             fingerprints,
             #[cfg(test)]
@@ -1700,11 +1700,11 @@ impl SaseEngine {
         self
     }
 
-    /// The fields that have one value in all the events of the pattern's last closure,
-    /// by its own condition or by that of the stream it reads. A condition that reads
-    /// no other of the closure's event says one thing of them all. The key of the
-    /// partition is one of them, said here or not.
-    pub fn with_fields_tied(mut self, fields: Vec<String>) -> Self {
+    /// The fields that say one thing of all the events of the pattern's last closure, by
+    /// its own condition or by that of the stream it reads. A condition that reads no
+    /// other of the closure's event is asked once for them all. The key of the partition
+    /// has one value in them, said here or not.
+    pub fn with_fields_tied(mut self, fields: Tied) -> Self {
         self.tied = fields;
         self.let_each_wait();
         self
@@ -1720,14 +1720,14 @@ impl SaseEngine {
     /// that wait no more (`some_are_gone`).
     fn let_each_wait_where(&mut self, some_are_gone: bool) {
         let each = self.resolved_emission_mode() == EmissionMode::Each;
-        let tied = self.tied.iter().chain(&self.partition_by);
-        let tied = tied.map(String::as_str);
+        let mut tied = self.tied.clone();
+        tied.fields.extend(self.partition_by.clone());
         let evaluator = self.evaluator.as_deref();
         let expressions = evaluator.is_some_and(|e| e.indexable_comparisons());
         self.nfa.let_each_wait(
             each,
             some_are_gone,
-            &tied.collect::<Vec<_>>(),
+            &tied,
             expressions,
             &mut self.global_negations,
         );
@@ -2970,7 +2970,8 @@ impl SaseEngine {
         let own = nfa.states[waited.closure].predicate.as_ref();
         let compares_its_own =
             own.is_some_and(|own| predicate_references_alias(own, &waited.alias));
-        let own = own.filter(|_| waited.each && !self.tied.is_empty());
+        let is_tied = !self.tied.fields.is_empty() || !self.tied.times.is_empty();
+        let own = own.filter(|_| waited.each && is_tied);
         let evaluator = self.evaluator.as_deref();
         let mut some_are_gone = false;
         let mut settle = |runs: &mut Vec<Run>| {

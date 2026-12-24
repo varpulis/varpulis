@@ -449,8 +449,7 @@ impl KeptRuns {
                         .for_each(|slot| finds(state, slot));
                 }
                 Equal::ToNone => {}
-                // Each of them reads a comparison that has no value.
-                Equal::NoValue => self
+                Equal::ToEach => self
                     .order
                     .iter()
                     .filter(|(place, _)| place.end() >= instant(at))

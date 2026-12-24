@@ -28,11 +28,13 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
+use varpulis_core::beside::Time;
+use varpulis_core::validate::match_conditions::Tied;
 use varpulis_core::{Event, Value};
 
 use super::kleene::{Answers, KleeneCapture};
 use super::nfa::{aliases_before, aliases_bound, all_aliases, Nfa, State, StateType};
-use super::predicate::{compare_at_once, takes};
+use super::predicate::{compare_at_once, compare_times_at_once, takes};
 use super::run::Run;
 use super::run_index::{compared_first, compares_only, reads_only, CapturedRef, Earlier};
 use super::types::{CompareOp, GlobalNegation, Predicate, SharedEvent};
@@ -90,6 +92,10 @@ struct Compared {
     field: String,
     op: CompareOp,
     with: CapturedRef,
+    /// The time that each side is declared to hold.
+    declared: [Option<Time>; 2],
+    /// Whether one of them is.
+    of_a_time: bool,
     /// Whether the earlier event is the one of the closure.
     of_the_closure: bool,
 }
@@ -103,10 +109,21 @@ impl Compared {
     fn holds(&self, own: Option<&Value>, base: Option<&Value>) -> Option<bool> {
         let (own, base) = (own?, base?);
         if self.with.is_the_field() {
-            compare_at_once(own, base, self.op)
+            self.is_so(own, base)
         } else {
-            compare_at_once(own, &*self.with.from(base)?, self.op)
+            self.is_so(own, &*self.with.from(base)?)
         }
+    }
+
+    #[allow(clippy::inline_always)] // as `holds`
+    #[inline(always)]
+    fn is_so(&self, own: &Value, base: &Value) -> Option<bool> {
+        // Of a field declared to hold a time, a text alone is read.
+        let is_text = |value: &Value| matches!(value, Value::Str(_));
+        if self.of_a_time && (is_text(own) || is_text(base)) {
+            return compare_times_at_once((own, base), self.op, self.declared);
+        }
+        compare_at_once(own, base, self.op)
     }
 
     /// The field of the earlier event, which `run` holds under its alias.
@@ -130,11 +147,13 @@ impl Look {
         let compared = condition.map_or_else(Vec::new, |condition| {
             compared_first(condition, Earlier { before }, expressions)
         });
-        let compared = compared.into_iter().map(|(field, op, with)| Compared {
-            field: field.to_owned(),
-            op,
-            of_the_closure: with.alias == alias,
-            with,
+        let compared = compared.into_iter().map(|compared| Compared {
+            field: compared.field.to_owned(),
+            op: compared.op,
+            declared: compared.declared,
+            of_a_time: compared.declared != [None, None],
+            of_the_closure: compared.captured.alias == alias,
+            with: compared.captured,
         });
         let mut once: Vec<Compared> = compared.collect();
         let first = once.iter().position(|one| one.of_the_closure);
@@ -231,8 +250,8 @@ impl Nfa {
 
     /// Say what each step, each absence and each of `clauses`, the `.not()`s of the
     /// pattern, asks of the events of the last closure: under `.each()` (`each`),
-    /// when no closure ends the pattern. The events of the closure have one value in the
-    /// fields `tied`, and `expressions` is as for [`super::run_index::IndexPlan::new`].
+    /// when no closure ends the pattern. The fields `tied` say one thing of all the events
+    /// of the closure, and `expressions` is as for [`super::run_index::IndexPlan::new`].
     /// Where runs came back from a restore with events that wait no more
     /// (`some_are_gone`), the steps after the closure ask for one that waits in every
     /// mode.
@@ -247,7 +266,7 @@ impl Nfa {
         &mut self,
         each: bool,
         some_are_gone: bool,
-        tied: &[&str],
+        tied: &Tied,
         expressions: bool,
         clauses: &mut [GlobalNegation],
     ) {
@@ -694,7 +713,10 @@ mod tests {
                 all("B", "b", None),
                 step("C", "c", Some(later)),
             ]);
-            let tied = tied.iter().map(|field| (*field).to_string()).collect();
+            let tied = Tied {
+                fields: tied.iter().map(|field| (*field).to_string()).collect(),
+                times: Vec::new(),
+            };
             let mut engine = SaseEngine::new(pattern).with_fields_tied(tied);
             if let Some(key) = key {
                 engine = engine.with_partition_by(key.into());

@@ -30,6 +30,7 @@ use super::{join, names, Validator};
 use crate::ast::{
     Expr, JoinClause, KleeneOp, Program, SasePatternExpr, SelectItem, Stmt, StreamOp, StreamSource,
 };
+use crate::beside::Time;
 use crate::event::{every_event_has, TIME_KEY, TYPE_KEY};
 use crate::span::Spanned;
 use crate::types::Type;
@@ -43,6 +44,17 @@ pub(super) enum Fields {
     Of(Rc<Declared>, Types),
 }
 
+/// What the events that have a field are declared to hold in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Held {
+    /// Each a duration, or each a date.
+    Time(Time),
+    /// Each the time of an event or the one that a match took, which the engine gives.
+    Milliseconds,
+    /// Something else, or not all the same.
+    Another,
+}
+
 impl Fields {
     /// The type `field` is declared with, when the event holds no list in
     /// it whichever of its types it has.
@@ -52,7 +64,11 @@ impl Fields {
 
     /// The type `field` is declared with, when each of the event's types
     /// declares it with one that `is` looked for.
-    pub(super) fn declared_as(&self, field: &str, is: fn(&Type) -> bool) -> Option<&Type> {
+    pub(super) fn declared_as(
+        &self,
+        field: &str,
+        is: impl Fn(&Type) -> bool + Copy,
+    ) -> Option<&Type> {
         let mut first = None;
         for ty in self.declared(field) {
             let ty = ty.filter(|ty| is(ty))?;
@@ -864,6 +880,14 @@ impl<'p> Shape<'p> {
         matches!(&***given, [given] if matches!(given.by, By::Operator(_)))
     }
 
+    /// Whether it comes from outside, whatever its type declares: neither a stream nor a
+    /// function of the program gives it a field.
+    pub(super) fn is_of_the_outside(&self) -> bool {
+        let is_one = self.one_of.is_empty() && self.branches.is_empty() && self.joins.is_empty();
+        let is_open = matches!(self.names, Names::Open) && self.emitted.is_empty();
+        self.known && is_one && is_open
+    }
+
     /// Whether it is the match that the stream reading it makes.
     pub(super) fn is_made_here(&self) -> bool {
         let Names::Given(given) = &self.names else {
@@ -1374,7 +1398,7 @@ impl<'p> Shape<'p> {
         &self,
         source: Option<&str>,
         field: &str,
-        is: fn(&Type) -> bool,
+        is: impl Fn(&Type) -> bool + Copy,
     ) -> Option<&Type> {
         if !self.is_of_one_join() || (source.is_none() && self.leaves_out(field) == Some(true)) {
             return None;
@@ -1388,6 +1412,60 @@ impl<'p> Shape<'p> {
         let mut types = declared.map(|fields| fields.declared_as(field, is));
         let first = types.next()??;
         types.all(|ty| ty.is_some()).then_some(first)
+    }
+
+    /// Whether `name` is the time of the event, or the one that the match took.
+    fn is_a_time(&self, name: &str) -> bool {
+        // The key of the pattern may have the name of a number of the match.
+        let of_the_match = || !self.matched.is_empty() && self.kinds(name) == Kinds::NUMBER;
+        name == TIME_KEY || (name == "match_duration_ms" && of_the_match())
+    }
+
+    /// What the events that have the field `name`, read alone or as `source.name`, are
+    /// declared to hold in it: the event read here, one that `source` names, of a join or
+    /// of a `merge()`, and one of a step of a match, whose field `x` it has as `a_x`.
+    /// `time` is what a type is. `None` where no event is known to have it. The time of an
+    /// event and the one that a match took are given by the engine.
+    pub(super) fn held(
+        &self,
+        source: Option<&str>,
+        name: &str,
+        time: impl Fn(&Type) -> Option<Time>,
+    ) -> Option<Held> {
+        let under = source.and_then(|source| self.under(source));
+        let found = under.iter().flat_map(|under| &under.events);
+        let events = match source {
+            None => Some(self),
+            Some(source) => self.branch(source),
+        };
+        let events = events.into_iter().chain(found.map(|found| found.event));
+        let mut todo: Vec<_> = events.map(|event| (event, name)).collect();
+        let mut seen = BTreeSet::new();
+        let mut held = None;
+        while let Some((event, name)) = todo.pop() {
+            if !seen.insert((std::ptr::from_ref(event), name.len())) {
+                continue;
+            }
+            let types = event.fields.declared(name).flatten();
+            let mut types = types.map(|ty| time(ty).map_or(Held::Another, Held::Time));
+            let first = event.is_a_time(name).then_some(Held::Milliseconds);
+            if let Some(one) = first.or_else(|| types.next()) {
+                if *held.get_or_insert(one) != one || types.any(|other| other != one) {
+                    return Some(Held::Another);
+                }
+                continue;
+            }
+            let others = todo.len();
+            if event.made_of().next().is_some() {
+                todo.extend(event.made_of().map(|event| (event, name)));
+            } else if !event.is_given(name) {
+                todo.extend(event.of_its_steps(name));
+            }
+            if todo.len() == others && !event.lacks(name) {
+                return Some(Held::Another);
+            }
+        }
+        held
     }
 
     /// Whether the event holds the names it was given and no other. One of a

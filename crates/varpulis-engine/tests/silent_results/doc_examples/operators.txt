@@ -71,6 +71,36 @@ Unusual { user: "bob", amount: 1000.0 }
 Unusual { user: "eve", amount: 4999.5 }
 losses: none
 
+example: stream Fast = Login as a
+says: Durations and Dates: "Beside a duration or a date, an operator reads a
+  number as milliseconds, those of a date since 1970, and a text as the duration
+  or the date that it writes"; "A `latency_ms` of 1800 gives an `over` of 800".
+  "The comparison is exact": 2 s are not under 2 s, and 1500 ms not above
+  1500 ms. The first login and its transfer are of the last two seconds of 2025,
+  before the date.
+  What goes out: "a duration is its number of milliseconds": `"2s" - 1s` is 1 s.
+events:
+@1767225598000 Login { user: "ann" }
+@1767225599000 Transfer { user: "ann" }
+@1767261600000 Login { user: "bob" }
+@1767261601500 Transfer { user: "bob" }
+@1767261660000 Login { user: "cat" }
+@1767261662000 Transfer { user: "cat" }
+@1767261720000 Request { path: "/a", latency_ms: 1800 }
+@1767261721000 Request { path: "/b", latency_ms: 1500 }
+@1767261722000 Request { path: "/c", latency_ms: 1000 }
+@1767261723000 Request { path: "/d", latency_ms: 250 }
+@1767261724000 Request { path: "/e", latency_ms: 1500.5 }
+@1767261725000 Request { path: "/f", latency_ms: "2s" }
+@1767261726000 Request { path: "/g", latency_ms: "slow" }
+expect:
+Fast { user: "bob", took: 1500 }
+Slow { path: "/a", over: 800 }
+Slow { path: "/c", over: 0 }
+Slow { path: "/d", over: -750 }
+Slow { path: "/e", over: 500.5 }
+Slow { path: "/f", over: 1000 }
+
 example: stream BruteForce = AuthEvent where status == "failed" as first
 says: The Kleene event cap: `_kleene_truncated` "is absent when there are none,
   so you can emit it directly". sase-patterns.md: "`.longest()` brings

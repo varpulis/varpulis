@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
+use varpulis_core::beside::{self, Time};
 use varpulis_core::value::LONG_TEXT;
 use varpulis_core::{Event, Value};
 
@@ -239,6 +240,28 @@ fn truth<H: Held>(
                 _ => Truth::Missing,
             }
         }
+        Predicate::OfTimes {
+            comparison,
+            declared,
+        } => {
+            let (field, op, with) = match comparison.as_ref() {
+                Predicate::Compare { field, op, value } => (field, *op, Some(value)),
+                Predicate::CompareRef {
+                    field,
+                    op,
+                    ref_alias,
+                    ref_field,
+                } => {
+                    let held = captured.under(ref_alias);
+                    (field, *op, held.and_then(|e| e.get(ref_field)))
+                }
+                _ => return Truth::Missing,
+            };
+            match event.get(field).zip(with) {
+                Some(sides) => compare_times(sides, op, *declared, evaluator),
+                None => Truth::Missing,
+            }
+        }
         Predicate::And(left, right) => match truth(left, event, captured, evaluator) {
             Truth::True => truth(right, event, captured, evaluator).decided(),
             left => left.decided(),
@@ -343,9 +366,9 @@ pub(crate) fn predicate_value(
 /// A condition was cut: whether it holds is not known.
 pub(crate) struct WasCut;
 
-/// A comparison as the evaluator makes it: `==` and `!=` always have a
-/// value (`Value::vpl_eq`), an ordering only between values that compare
-/// (`Value::vpl_ordered`).
+/// A comparison as the evaluator makes it: `==` and `!=` have a value
+/// (`Value::vpl_equals`) but beside a duration or a date and a text that writes
+/// neither, an ordering only between values that compare (`Value::vpl_ordered`).
 ///
 /// One that walks through two lists, two maps or two long texts is made by
 /// the evaluator ([`ExprEvaluator::compare`]): any other takes nothing.
@@ -358,10 +381,11 @@ fn compare(
 ) -> Truth {
     let walk = || walked(left, right, op, evaluator).map_or(Truth::Cut, Truth::of);
     match op {
-        CompareOp::Eq | CompareOp::NotEq => match left.vpl_eq_at_once(right) {
-            Some(equal) => Truth::of(equal == (op == CompareOp::Eq)),
-            None => walk(),
-        },
+        CompareOp::Eq | CompareOp::NotEq => {
+            let is_equality = op == CompareOp::Eq;
+            let says = move |equal| Truth::of(equal == is_equality);
+            left.vpl_equals_at_once(right, says, walk, || Truth::Missing)
+        }
         // Two texts are read up to the end of the shorter.
         _ => match (left, right) {
             (Value::Str(a), Value::Str(b)) if a.len().min(b.len()) > LONG_TEXT => walk(),
@@ -372,17 +396,60 @@ fn compare(
     }
 }
 
+/// [`compare`], of two values of which one is of a field declared to hold a time
+/// ([`beside::as_declared`]).
+fn compare_times(
+    (left, right): (&Value, &Value),
+    op: CompareOp,
+    declared: [Option<Time>; 2],
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> Truth {
+    match beside::as_declared([left, right], declared) {
+        Some([left, right]) => compare(&left, &right, op, evaluator),
+        None => compare(left, right, op, evaluator),
+    }
+}
+
+/// Whether `left == right`, of two fields that are `declared` to hold a time, if they
+/// are.
+pub(crate) fn equals(
+    (left, right): (&Value, &Value),
+    declared: [Option<Time>; 2],
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    let said = match declared {
+        [None, None] => compare(left, right, CompareOp::Eq, evaluator),
+        declared => compare_times((left, right), CompareOp::Eq, declared, evaluator),
+    };
+    said == Truth::True
+}
+
 /// What [`compare`] says where nothing walks: `None` for a walk, and for two values
 /// that do not compare.
 #[inline]
 pub(crate) fn compare_at_once(left: &Value, right: &Value, op: CompareOp) -> Option<bool> {
     match op {
         CompareOp::Eq | CompareOp::NotEq => {
-            let equal = left.vpl_eq_at_once(right)?;
-            Some(equal == (op == CompareOp::Eq))
+            let is_equality = op == CompareOp::Eq;
+            let says = move |equal| Some(equal == is_equality);
+            left.vpl_equals_at_once(right, says, || None, || None)
         }
         _ if left.is_walked() && right.is_walked() => None,
         _ => left.vpl_ordered(right, |order| orders(order, op)),
+    }
+}
+
+/// [`compare_at_once`], of two values of which one is of a field declared to hold a
+/// time ([`beside::as_declared`]).
+#[inline(never)]
+pub(crate) fn compare_times_at_once(
+    (left, right): (&Value, &Value),
+    op: CompareOp,
+    declared: [Option<Time>; 2],
+) -> Option<bool> {
+    match beside::as_declared([left, right], declared) {
+        Some([left, right]) => compare_at_once(&left, &right, op),
+        None => compare_at_once(left, right, op),
     }
 }
 
@@ -401,9 +468,9 @@ fn walked(
     }
 }
 
-/// Whether `left == right`, for two values that the engine compares outside a
-/// condition: a walk is `evaluator`'s to make, as in [`compare`], and one that
-/// is cut finds them different.
+/// Whether `left` and `right` are one value (`Value::vpl_eq`), for two that the
+/// engine compares outside a condition: a walk is `evaluator`'s to make, as in
+/// [`compare`], and one that is cut finds them different.
 pub(crate) fn are_equal(
     left: &Value,
     right: &Value,
@@ -419,9 +486,10 @@ pub(crate) fn are_equal(
 // ============================================================================
 
 pub(crate) fn compare_values(left: &Value, right: &Value, op: CompareOp) -> bool {
+    let equal = || left.vpl_equals(right, None, &|_, _| Some(()));
     match op {
-        CompareOp::Eq => left.vpl_eq(right),
-        CompareOp::NotEq => !left.vpl_eq(right),
+        CompareOp::Eq => equal() == Some(true),
+        CompareOp::NotEq => equal() == Some(false),
         _ => left.vpl_ordered(right, |order| orders(order, op)) == Some(true),
     }
 }
@@ -481,6 +549,7 @@ pub fn classify_predicate(pred: &Predicate, alias: Option<&str>) -> PredicateCla
             }
         }
         Predicate::Not(inner) => classify_predicate(inner, alias),
+        Predicate::OfTimes { comparison, .. } => classify_predicate(comparison, alias),
         Predicate::Expr(expr) => {
             if let Some(a) = alias {
                 if expr.reads_alias(a) {
@@ -503,6 +572,7 @@ pub fn predicate_references_alias(pred: &Predicate, alias: &str) -> bool {
             predicate_references_alias(l, alias) || predicate_references_alias(r, alias)
         }
         Predicate::Not(inner) => predicate_references_alias(inner, alias),
+        Predicate::OfTimes { comparison, .. } => predicate_references_alias(comparison, alias),
         // The test the validator makes of a step's condition (E017).
         Predicate::Expr(expr) => expr.reads_alias(alias),
         Predicate::Compare { .. } | Predicate::LetThrough(_) => false,

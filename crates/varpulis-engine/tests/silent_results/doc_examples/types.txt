@@ -252,6 +252,37 @@ Rise { symbol: "WHOLE", low: 100.0, rise: 1.08 }
 Rise { symbol: "EXACT", low: 100.0, rise: 1.08 }
 losses: none
 
+example: stream LongRing = Call
+says: Durations and Dates in a Field: "A `ring` of 25000 and one of `"25s"` are
+  above `20s`"; "Two dates that came as texts are compared as dates:
+  `"2026-01-01T09:00:00+02:00"` is before `"2026-01-01T08:00:00Z"`"; "What the
+  field gives is what came". c4 rings for "900ms", below 20 s, and c5's `ring`
+  writes no duration.
+events:
+@0s Call { id: "c1", at: "2026-01-01T09:00:00+02:00", ring: 25000 }
+@1s Call { id: "c2", at: "2026-01-01T08:00:00Z", ring: "25s" }
+@2s Call { id: "c3", at: 1767254400000, ring: "20s" }
+@3s Call { id: "c4", at: "2025-12-31T10:00:00Z", ring: "900ms" }
+@4s Call { id: "c5", at: "2025-12-30T10:00:00Z", ring: "long" }
+expect:
+LongRing { id: "c1", ring: 25000, over: 5000 }
+LongRing { id: "c2", ring: "25s", over: 5000 }
+Second { first: "c1", second: "c2" }
+losses: filters_without_value 1
+
+statement: the same two times, in a program that declares no `Call`
+program:
+stream Second = Call as a
+    -> Call where at > a.at as b
+    .emit(first: a.id, second: b.id)
+says: Durations and Dates in a Field: "In a program that declares no `Call`, those
+  are texts, and `<` compares their characters".
+events:
+@0s Call { id: "c1", at: "2026-01-01T09:00:00+02:00" }
+@1s Call { id: "c2", at: "2026-01-01T08:00:00Z" }
+expect: nothing
+losses: none
+
 statement: the same sequence, in a program that declares no `Quote`
 program:
 stream Rise = Quote as a

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::beside::Time;
 use crate::constant::Constant;
 use crate::span::{Span, Spanned};
 use crate::types::Type;
@@ -718,14 +719,38 @@ pub enum MonotonicOp {
     Increasing(String),
     /// .decreasing(field) — each value < previous
     Decreasing(String),
+    /// One of the two, of a field that the program declares `timestamp` or
+    /// `duration`. The load makes it once the checks are done, as it makes an
+    /// [`Expr::OfTimes`]: no program writes one.
+    #[doc(hidden)]
+    OfTimes {
+        /// The field.
+        field: String,
+        /// Whether each value is above the previous, or below it.
+        rises: bool,
+        /// What the field is declared to hold.
+        declared: Time,
+    },
 }
 
 impl MonotonicOp {
     /// The field whose values rise or fall.
-    pub(crate) fn field(&self) -> &str {
+    #[doc(hidden)]
+    pub fn field(&self) -> &str {
         match self {
-            Self::Increasing(field) | Self::Decreasing(field) => field,
+            Self::Increasing(field) | Self::Decreasing(field) | Self::OfTimes { field, .. } => {
+                field
+            }
         }
+    }
+
+    /// Whether they rise.
+    #[doc(hidden)]
+    pub const fn rises(&self) -> bool {
+        matches!(
+            self,
+            Self::Increasing(_) | Self::OfTimes { rises: true, .. }
+        )
     }
 }
 
@@ -1171,6 +1196,20 @@ pub enum Expr {
         right: Box<Self>,
     },
 
+    /// An operation of which a side is a field that the program declares
+    /// `timestamp` or `duration`, or an `==` of which one may hold a duration or a
+    /// date that the program makes. The load makes it of a [`Self::Binary`] once the
+    /// checks are done: no program writes one.
+    #[doc(hidden)]
+    OfTimes {
+        /// The operation: a [`Self::Binary`], or the [`Self::Call`] of a `contains`,
+        /// whose left side is the value that it looks for ([`Self::searched`]).
+        operation: Box<Self>,
+        /// What its left side and its right side are declared to hold, if it is a
+        /// time.
+        declared: [Option<Time>; 2],
+    },
+
     /// Unary operation: `op expr`.
     Unary {
         /// The unary operator.
@@ -1288,6 +1327,40 @@ impl Expr {
         }
     }
 
+    /// The operation that the checks wrote as an [`Expr::OfTimes`], as the program
+    /// has it. Any other expression is itself.
+    #[doc(hidden)]
+    pub fn as_written(&self) -> &Self {
+        match self {
+            Self::OfTimes { operation, .. } => operation,
+            other => other,
+        }
+    }
+
+    /// The value that `contains(list, value)` or `list.contains(value)` looks for,
+    /// and the list, or the text. `None` for any other expression.
+    #[doc(hidden)]
+    pub fn searched(&self) -> Option<(&Self, &Self)> {
+        let Self::Call { func, args } = self else {
+            return None;
+        };
+        match (func.as_ref(), args.as_slice()) {
+            (Self::Ident(name), [Arg::Positional(whole), Arg::Positional(value)])
+                if name == "contains" =>
+            {
+                Some((value, whole))
+            }
+            (
+                Self::Member {
+                    expr: whole,
+                    member,
+                },
+                [Arg::Positional(value)],
+            ) if member == "contains" => Some((value, whole)),
+            _ => None,
+        }
+    }
+
     /// Whether the expression reads `name` as a variable: `name`, `name.f`,
     /// `name[0].f`, at any depth. Lambda parameters that shadow it count too;
     /// the answer errs on the side of "it does".
@@ -1319,6 +1392,7 @@ impl Expr {
             | Self::Ident(_) => {}
             Self::Array(items) => items.iter().for_each(f),
             Self::Map(entries) => entries.iter().for_each(|(_, value)| f(value)),
+            Self::OfTimes { operation, .. } => f(operation),
             Self::Binary { left, right, .. } => {
                 f(left);
                 f(right);
@@ -1384,6 +1458,7 @@ impl Expr {
             | Self::Ident(_) => {}
             Self::Array(items) => items.iter_mut().for_each(f),
             Self::Map(entries) => entries.iter_mut().for_each(|(_, value)| f(value)),
+            Self::OfTimes { operation, .. } => f(operation),
             Self::Binary { left, right, .. } => {
                 f(left);
                 f(right);
@@ -1444,7 +1519,7 @@ impl Expr {
     /// engine does (E017).
     pub fn reads_alias(&self, alias: &str) -> bool {
         let mut found = false;
-        self.alias_reads(alias, &mut |_| found = true);
+        self.alias_reads_of_times(alias, &mut |_, _| found = true);
         found
     }
 
@@ -1453,6 +1528,14 @@ impl Expr {
     /// `alias.field` written as one name), and with `None` for a read of the
     /// alias as a whole (`alias[0]`).
     pub fn alias_reads(&self, alias: &str, f: &mut dyn FnMut(Option<&str>)) {
+        self.alias_reads_of_times(alias, &mut |field, _| f(field));
+    }
+
+    /// [`Self::alias_reads`], each with whether it reads the field as the time that it is
+    /// declared to hold: alone on a side of a comparison ([`Self::OfTimes`]), which says
+    /// one thing of one time, however it is written.
+    #[doc(hidden)]
+    pub fn alias_reads_of_times(&self, alias: &str, f: &mut dyn FnMut(Option<&str>, bool)) {
         let is_alias = |e: &Self| matches!(e, Self::Ident(name) if name == alias);
         match self {
             Self::Ident(name) => {
@@ -1460,20 +1543,41 @@ impl Expr {
                     .strip_prefix(alias)
                     .and_then(|rest| rest.strip_prefix('.'))
                 {
-                    f(Some(field));
+                    f(Some(field), false);
                 }
             }
             Self::Member { expr, member } | Self::OptionalMember { expr, member }
                 if is_alias(expr) =>
             {
-                f(Some(member));
+                f(Some(member), false);
             }
             Self::Index { expr, index } if is_alias(expr) => {
-                f(None);
-                index.alias_reads(alias, f);
+                f(None, false);
+                index.alias_reads_of_times(alias, f);
             }
-            other => other.each_child(&mut |child| child.alias_reads(alias, f)),
+            Self::OfTimes {
+                operation,
+                declared,
+            } => {
+                let Self::Binary { op, left, right } = &**operation else {
+                    return operation.alias_reads_of_times(alias, f);
+                };
+                let compares = !matches!(op, BinOp::Add | BinOp::Sub | BinOp::In | BinOp::NotIn);
+                for (side, declared) in [left, right].into_iter().zip(declared) {
+                    let is_it = compares && declared.is_some() && side.is_a_field_of(alias);
+                    side.alias_reads_of_times(alias, &mut |field, _| f(field, is_it));
+                }
+            }
+            other => other.each_child(&mut |child| child.alias_reads_of_times(alias, f)),
         }
+    }
+
+    /// Whether it is `alias.field`, or `alias?.field`.
+    fn is_a_field_of(&self, alias: &str) -> bool {
+        let (Self::Member { expr, .. } | Self::OptionalMember { expr, .. }) = self else {
+            return false;
+        };
+        matches!(&**expr, Self::Ident(name) if name == alias)
     }
 
     /// Whether the expression calls a function anywhere (a method call is a

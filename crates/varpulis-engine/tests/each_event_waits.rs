@@ -404,6 +404,319 @@ fn each_event_of_a_closure_waits_for_its_own() {
     }
 }
 
+/// Each waits by its time too: that of a field declared `timestamp` or `duration`, a
+/// number of milliseconds or a text that writes it, and a duration that a program makes.
+#[test]
+fn each_event_waits_by_its_time() {
+    // Purchases at 8:00 and 9:00 UTC, for 2 s and 1.5 s, and refunds at 8:30 and 9:15.
+    let events = "@1s Login { n: 0 }; \
+         @2s Purchase { id: 1, at: \"2026-01-01T10:00:00+02:00\", wait: \"2s\", ms: 2000 }; \
+         @3s Purchase { id: 2, at: \"2026-01-01T09:00:00Z\", wait: 1500, ms: 1500 }; \
+         @4s Refund { id: 8, at: \"2026-01-01T08:30:00Z\", ms: 1500 }; \
+         @5s Purchase { id: 3, at: \"2026-01-01T08:00:00Z\", wait: \"2000ms\", ms: 2000 }; \
+         @6s Refund { id: 9, at: \"2026-01-01T10:15:00+01:00\", ms: 2000 }; \
+         @7s Logout { n: 0 }; @7200s Login { n: 1 }";
+    let declared = "event Login:\n    n: int\nevent Logout:\n    n: int\n\
+         event Purchase:\n    id: int\n    at: timestamp\n    wait: duration\n    ms: int\n\
+         event Refund:\n    id: int\n    at: timestamp\n    ms: float\n";
+    // A step gives the refund that each gets, by its date or by what it waits for. The
+    // first one ends the closure, and an absence or a `.not()` does not.
+    let by_date = ["p=1 r=8 @4", "p=2 r=9 @6"];
+    let by_wait = ["p=2 r=8 @4", "p=1 r=9 @6"];
+    for (what, asked, matches) in [
+        ("a date after another", "at > p.at", by_date),
+        ("a number beside a duration", "ms == p.wait", by_wait),
+        ("read by the evaluator", "ms + 0 == p.wait", by_wait),
+        ("beside a sum", "ms + 1s == p.wait + 1s", by_wait),
+        ("a sum of the purchase", "ms == p.wait - 0", by_wait),
+    ] {
+        let vpl = format!(
+            "{declared}stream S = Login as l -> all Purchase as p -> Refund where {asked} as r
+                .within(1h).emit(p: p.id, r: r.id)"
+        );
+        assert_eq!(given(&vpl, events), matches, "{what}\n{vpl}");
+    }
+    for (what, vpl, matches) in [
+        (
+            "in a `.where()`",
+            "stream S = Login as l -> all Purchase as p -> Refund as r
+                .within(1h).where(r.at > p.at).emit(p: p.id, r: r.id)",
+            &by_date[..],
+        ),
+        (
+            "which purchases give a match",
+            "stream S = Login as l -> all Purchase as p -> Logout
+                .within(1h).where(p.wait >= 2s and p.at < @2026-01-01T08:30:00Z).emit(p: p.id)",
+            &["p=1 @7", "p=3 @7"],
+        ),
+        (
+            "a duration that the program makes",
+            "stream Made = Purchase.select(id: id, wait: 1ms * ms)
+             stream S = Login as l -> all Made as p -> Refund where ms == p.wait as r
+                .within(1h).emit(p: p.id, r: r.id)",
+            &by_wait,
+        ),
+        (
+            "an absence",
+            "pattern Unanswered = Login as l -> all Purchase as p
+                -> NOT Refund where at < p.at within 1h
+             stream S = Unanswered.emit(p: p.id)",
+            &["p=1 @3601", "p=3 @3601"],
+        ),
+        (
+            "an absence by a number",
+            "pattern Unanswered = Login as l -> all Purchase as p
+                -> NOT Refund where ms == p.wait - 500 within 1h
+             stream S = Unanswered.emit(p: p.id)",
+            &["p=2 @3601", "p=3 @3601"],
+        ),
+        (
+            "a `.not()`",
+            "stream S = Login as l -> all Purchase as p -> Logout
+                .within(1h).not(Refund where ms < p.wait).emit(p: p.id)",
+            &["p=2 @7", "p=3 @7"],
+        ),
+    ] {
+        let vpl = format!("{declared}{vpl}");
+        assert_eq!(given(&vpl, events), matches, "{what}\n{vpl}");
+    }
+}
+
+/// A field that an `==` holds to one time says one thing of all the events of a closure,
+/// however each writes it, to a comparison that reads it as that time: an absence, or a
+/// `.not()`, ends the run with it.
+#[test]
+fn a_time_that_an_equality_holds_is_one_for_all_the_events() {
+    let events = "@1s Login { limit: \"2s\", wait: \"2000ms\", at: \"2026-01-01\" }; \
+         @2s Purchase { id: 1, wait: \"2s\", at: \"2026-01-01T01:00:00+01:00\" }; \
+         @3s Purchase { id: 2, wait: 2000, at: \"2026-01-01T00:00:00Z\" }; \
+         @4s Refund { ms: 2000, at: 1767225600000 }; \
+         @5s Purchase { id: 3, wait: \"2000ms\", at: \"2026-01-01\" }; @6s Logout { n: 0 }";
+    for (closure, asked, one) in [
+        ("wait == 2s", "ms == p.wait", true),
+        ("wait == l.limit", "ms == p.wait", true),
+        ("wait == l.limit + 0s", "ms == p.wait", true),
+        ("wait == p.wait", "ms == p.wait", true),
+        ("at == @2026-01-01", "at == p.at", true),
+        ("at == l.at and id < 9", "at <= p.at", true),
+        ("at == p.at", "at - p.at == 0", false),
+        ("at == p.at", "not (at != p.at or ms == 7)", true),
+        ("at == p.at", "@2026-01-01 == p.at", true),
+        ("wait >= 2s", "ms == p.wait", false),
+        ("wait in [2s]", "ms == p.wait", false),
+        ("at >= l.at", "at == p.at", false),
+    ] {
+        let declared = "event Login:\n    limit: duration\n    wait: duration\n    at: timestamp\n\
+             event Purchase:\n    id: int\n    wait: duration\n    at: timestamp\n\
+             event Refund:\n    ms: int\n    at: timestamp\nevent Logout:\n    n: int\n";
+        let taken = format!("Login as l -> all Purchase where {closure} as p");
+        let not = format!(
+            "{declared}stream S = {taken} -> Logout
+                .within(1h).each().not(Refund where {asked}).emit(p: p.id)"
+        );
+        let absence = format!(
+            "{declared}pattern P = {taken} -> NOT Refund where {asked} -> Logout within 1h
+             stream S = P.each().emit(p: p.id)"
+        );
+        // The run is over, or the purchase that comes after the refund waits on.
+        let matches: &[&str] = if one { &[] } else { &["p=3 @6"] };
+        for vpl in [not, absence] {
+            assert_eq!(given(&vpl, events), matches, "{vpl}");
+        }
+        // A step takes the refund for the two purchases before it.
+        let step = format!(
+            "{declared}stream S = {taken} -> Refund where {asked}
+                .within(1h).each().emit(p: p.id)"
+        );
+        assert_eq!(given(&step, events), ["p=1 @4", "p=2 @4"], "{step}");
+    }
+}
+
+/// What reads such a field as each event wrote it is asked of each: a side that no type
+/// declares, a function, an element of a list.
+#[test]
+fn a_time_read_as_it_was_written_is_each_events_own() {
+    let job = "event Job:\n    limit: duration\nevent Step:\n    id: int\n    wait: ";
+    let declared = format!("{job}duration\nevent Done:\n    text: str\n    wait: duration\n");
+    let by_the_job = format!("{job}any\nevent Done:\n    wait: any\n");
+    let undeclared = String::new();
+    let events = "@1s Job { limit: \"5s\" }; @2s Step { id: 1, wait: \"5s\" }; \
+         @3s Step { id: 2, wait: 5000 }; @4s Done { text: \"5s\", wait: \"5s\" }; \
+         @5s Done { text: \"5000\", wait: 5000 }; @7200s Job { limit: 0 }";
+    let five = "stream Five = Step.where(wait == 5s)\n";
+    for (types, streams, taken, asked) in [
+        (
+            &by_the_job,
+            "",
+            "Step where wait == j.limit",
+            "wait == s.wait",
+        ),
+        (&undeclared, "", "Step where wait == 5s", "wait == s.wait"),
+        (&undeclared, five, "Five", "wait == s.wait"),
+        (&undeclared, five, "Five", "not (wait != s.wait)"),
+        (
+            &declared,
+            "",
+            "Step where wait == j.limit",
+            "text == to_string(s.wait)",
+        ),
+        (
+            &declared,
+            "",
+            "Step where wait == 5s",
+            "text in [to_string(s.wait)]",
+        ),
+        (
+            &declared,
+            five,
+            "Five",
+            "to_string(wait) in [to_string(s.wait)]",
+        ),
+    ] {
+        let of = |last: &str, ops: &str| {
+            format!(
+                "{types}{streams}pattern P = Job as j -> all {taken} as s -> {last} within 1h
+                 stream S = P.each(){ops}.emit(id: s.id)"
+            )
+        };
+        let step = of(&format!("Done where {asked}"), "");
+        assert_eq!(given(&step, events), ["id=1 @4", "id=2 @5"], "{step}");
+        // The first `Done` is for the first of the two alone, and so is the second.
+        for (last, ops) in [
+            (format!("NOT Done where {asked}"), String::new()),
+            ("NOT Job".to_string(), format!(".not(Done where {asked})")),
+        ] {
+            let vpl = of(&last, &ops);
+            assert_eq!(given(&vpl, events), Vec::<String>::new(), "{vpl}");
+            let first = events.replace("@5s Done { text: \"5000\", wait: 5000 }; ", "");
+            assert_eq!(given(&vpl, &first), ["id=2 @3601"], "{vpl}");
+        }
+    }
+}
+
+/// The same beside a time that the program makes, by each name that a match has for it.
+#[test]
+fn a_time_of_a_match_holds_a_field_by_each_of_its_names() {
+    let made = "stream Timed = Job.select(wait: 1s * n)
+stream Pair = Timed as t -> Go as g .within(1h)
+stream Trio = Pair as q -> Go as h .within(1h)
+stream Named = Pair.select(w: t_wait)\n";
+    let events = "@1s Job { n: 5 }; @2s Go { n: 1 }; @3s Go { n: 1 }; \
+         @4s Step { id: 1, wait: \"5s\" }; @5s Step { id: 2, wait: 5000 }; \
+         @6s Done { wait: \"5s\" }; @7s Done { wait: 5000 }";
+    for (stream, name) in [
+        ("Pair", "t_wait"),
+        ("Pair", "t.wait"),
+        ("Trio", "q_t_wait"),
+        ("Named", "w"),
+    ] {
+        let vpl = format!(
+            "{made}stream S = {stream} as p -> all Step where wait == p.{name} as s
+            -> Done where wait == s.wait as d .within(1h) .emit(id: s.id)"
+        );
+        let mut of_the_steps = given(&vpl, events);
+        of_the_steps.retain(|result| result.starts_with("id="));
+        assert_eq!(of_the_steps, ["id=1 @6", "id=2 @7"], "{vpl}");
+    }
+}
+
+/// A field whose events write numbers alone holds one value, whatever its type says: the
+/// same matches come where it is declared a date, a number or nothing.
+#[test]
+fn the_type_of_a_number_moves_no_match() {
+    let events = "@1s Start { pid: 7, at: 1000 }; @2s Open { pid: 7, at: 1000, id: 1 }; \
+         @3s Open { pid: 7, at: 1000, id: 2 }; @4s End { pid: 7, at: 1000 }; \
+         @5s Open { pid: 7, at: 1000, id: 3 }; @6s Close { pid: 7, at: 1000 }";
+    let held = "Start as s -> all Open where pid == s.pid and at == s.at as o";
+    let theirs = "pid == o.pid and at == o.at";
+    for (vpl, matches) in [
+        (
+            format!("{held} -> End where {theirs}"),
+            &["id=1 @4", "id=2 @4"][..],
+        ),
+        (format!("{held} -> NOT End where {theirs} -> Close"), &[]),
+        (
+            format!("{held} -> NOT End where pid == o.pid -> Close where {theirs}"),
+            &[],
+        ),
+        (
+            format!("{held} -> Close"),
+            &["id=1 @6", "id=2 @6", "id=3 @6"],
+        ),
+    ] {
+        for ty in ["", "int", "duration", "timestamp"] {
+            let types = ["Start", "Open", "End", "Close"]
+                .map(|name| format!("event {name}:\n    pid: int\n    at: {ty}\n"));
+            let types = if ty.is_empty() {
+                String::new()
+            } else {
+                types.concat()
+            };
+            let vpl =
+                format!("{types}pattern P = {vpl} within 1h\nstream S = P.each().emit(id: o.id)");
+            assert_eq!(given(&vpl, events), matches, "{vpl}");
+        }
+    }
+}
+
+/// What the program makes no time of holds one value, through a function, an `.emit as`
+/// and a `.process()` too: an absence ends the run. A field that may hold one is asked of
+/// each event.
+#[test]
+fn a_field_that_no_time_comes_into_holds_one_value() {
+    let given_by = "
+event Login:
+    user: str
+event Fail:
+    user: str
+    n: int
+event Ok:
+    user: str
+event Named:
+    user: str
+    n: int
+fn plain(user: str):
+    return lower(trim(user))
+fn named(user: str, n: int):
+    emit Told(user: plain(user), n: n)
+fn later(at: timestamp):
+    return at + 5m
+fn slow(wait: duration, user: str, n: int):
+    var given = user
+    if n > 9:
+        given := wait
+    emit Slowed(user: given, n: n)
+stream Plain = Fail.emit(user: plain(user), n: n, due: later(@2026-01-01))
+stream Typed = Fail.emit as Named(user: plain(user), n: n)
+stream Telling = Fail.process(named(user, n))
+stream Rich = Plain.where(n > 0).emit(user: user, n: n + 0)
+";
+    let due = "stream Due = Fail.emit(user: if n > 9 then later(@2026-01-01) else user, n: n)\n";
+    let slowing = "stream Slowing = Fail.process(slow(5s, user, n))\n";
+    let lines = "@1s Login { user: \"a\", n: 1 }; @2s Fail { user: \"a\", n: 2 }; \
+         @3s Ok { user: \"a\", n: 2 }; @4s Fail { user: \"a\", n: 3 }; @7200s Fail { user: \"z\" }";
+    for (stream, closure, one) in [
+        ("", "Fail", true),
+        ("", "Plain", true),
+        ("", "Named", true),
+        ("", "Told", true),
+        ("", "Rich", true),
+        (due, "Fail", true),
+        (due, "Due", false),
+        (slowing, "Slowed", false),
+    ] {
+        let vpl = format!(
+            "{given_by}{stream}pattern P = Login as l -> all {closure} where user == l.user as f
+    -> NOT Ok where user == f.user within 1h
+stream S = P.each().emit(of: f.n)"
+        );
+        let mut of_the_pattern = given(&vpl, lines);
+        of_the_pattern.retain(|result| result.starts_with("of="));
+        let matches: &[&str] = if one { &[] } else { &["of=3 @3601"] };
+        assert_eq!(of_the_pattern, matches, "{vpl}");
+    }
+}
+
 /// What a step, an absence or a `.not()` leaves to the events that wait on, and which of
 /// the closure's events a part that reads one alone reads then.
 #[test]
@@ -628,6 +941,31 @@ fn a_condition_is_judged_alike_in_every_form_and_order() {
                 "{vpl}"
             );
         }
+    }
+}
+
+/// Under `.subsets()` a field that an `==` holds to one time is one in all the subsets for a
+/// comparison that reads the time. One that reads what each event wrote takes that of the last,
+/// and `check` says so (W039).
+#[test]
+fn a_subset_whose_events_write_one_time() {
+    let program =
+        "stream S = Go as g -> all Step where wait == 5s as s -> Done where wait == s.wait as d
+            .within(1h) .subsets() .emit(n: count(s))";
+    let declared = "event Step:\n    wait: duration\nevent Done:\n    wait: duration\n\
+                    event Go:\n    n: int\n";
+    let lines = "@1s Go { n: 1 }; @2s Step { wait: 5000 }; @3s Step { wait: \"5s\" }; \
+         @4s Done { wait: 5000 }";
+    for (declared, subsets, warned) in [(declared, 3, false), ("", 0, true)] {
+        let vpl = format!("{declared}{program}");
+        assert_eq!(given(&vpl, lines).len(), subsets, "{vpl}");
+        let warnings = compile(&vpl).warnings().join("\n");
+        let says = "reads `s.wait` as the last event of the closure `s` writes it";
+        assert_eq!(
+            warnings.contains("W039") && warnings.contains(says),
+            warned,
+            "{warnings}"
+        );
     }
 }
 
@@ -1006,16 +1344,16 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
 #[test]
 fn a_closure_goes_on_past_the_events_that_it_lists() {
     let taken: Vec<String> = (1..=25)
-        .map(|k| format!("@{}s B {{ k: {k} }}", k + 1))
+        .map(|k| format!("@{}s B {{ k: {k}, u: 7 }}", k + 1))
         .collect();
-    let taken = format!("@1s A {{ k: 0 }}; {}", taken.join("; "));
+    let taken = format!("@1s A {{ k: 0, u: 7 }}; {}", taken.join("; "));
     let both = "pattern Both = A as a -> all B as b -> (C where k == b.k as c and D as d) within 1h
         stream S = Both.not(M where k == b.k).emit(k: b.k, c: c.k)";
     let lines = format!("{taken}; @30s C {{ k: 20 }}; @31s C {{ k: 25 }}; @32s D {{ k: 0 }}");
     let of_each: Vec<String> = (1..=20).map(|k| format!("c=25 k={k} @32")).collect();
     assert_eq!(given(both, &lines), of_each);
     // Past them an event waits for nothing: the program counts it where each is asked.
-    let lines = format!("{taken}; @30s C {{ k: 25 }}; @31s C {{ k: 3 }}");
+    let lines = format!("{taken}; @30s C {{ k: 25, u: 7 }}; @31s C {{ k: 3, u: 7 }}");
     let one = |own: &str, step: &str, ops: &str| {
         format!(
             "stream S = A as a -> all B {own} as b -> C {step} as c
@@ -1029,6 +1367,9 @@ fn a_closure_goes_on_past_the_events_that_it_lists() {
         (one("", "", ".not(M where k == b.k)"), 20, 0, 5),
         (one("", "", ""), 20, 0, 0),
         (one("", "where k == a.k + 25", ""), 20, 0, 0),
+        // A field that an `==` holds to one value is asked once.
+        (one("where u == a.u", "where u == b.u", ""), 20, 0, 0),
+        (one("", "where u == b.u", ""), 20, 0, 5),
         (one("", by_k, ".longest()"), 1, 0, 0),
     ] {
         let mut program = compile(&vpl);

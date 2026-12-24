@@ -88,7 +88,9 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use rustc_hash::{FxHashMap, FxHasher};
 use varpulis_core::ast::{BinOp, Expr, UnaryOp};
+use varpulis_core::beside::{self, Time};
 use varpulis_core::event::every_event_has;
+use varpulis_core::validate::match_conditions::Tied;
 use varpulis_core::{Event, Value};
 
 use crate::clock::Timestamp;
@@ -114,6 +116,8 @@ struct Arith {
     op: ArithOp,
     literal: Value,
     literal_first: bool,
+    /// What each side is declared to hold, if it is a time.
+    declared: [Option<Time>; 2],
 }
 
 /// A field of a captured event, possibly combined with a number: what a
@@ -174,7 +178,7 @@ impl CapturedRef {
                 } else {
                     (base, &arith.literal)
                 };
-                apply_arith(arith.op, left, right).map(Cow::Owned)
+                apply_arith(arith, left, right)
             }
         }
     }
@@ -202,15 +206,15 @@ impl CapturedRef {
     }
 }
 
-/// The expression evaluator's `+`, `-`, `*` and `/` on numbers, operation
-/// for operation, so the bound the index computes is the bound the predicate
-/// compares against. A float result that is not finite has no value, as in
-/// the evaluator ([`varpulis_core::arith::finite`]): the run is not filed,
-/// and its predicate judges each event.
-fn apply_arith(op: ArithOp, left: &Value, right: &Value) -> Option<Value> {
+/// The expression evaluator's `+`, `-`, `*` and `/`, operation for operation, so
+/// the bound the index computes is the bound the predicate compares against. A
+/// float result that is not finite has no value, as in the evaluator
+/// ([`varpulis_core::arith::finite`]): the run is not filed, and its predicate
+/// judges each event.
+fn apply_arith(arith: &Arith, left: &Value, right: &Value) -> Option<Cow<'static, Value>> {
     use varpulis_core::arith::finite;
     use Value::{Float, Int};
-    match (op, left, right) {
+    let number = match (arith.op, left, right) {
         (ArithOp::Add, Int(a), Int(b)) => a.checked_add(*b).map(Int),
         (ArithOp::Add, Float(a), Float(b)) => finite(a + b),
         (ArithOp::Add, Int(a), Float(b)) => finite(*a as f64 + b),
@@ -227,8 +231,25 @@ fn apply_arith(op: ArithOp, left: &Value, right: &Value) -> Option<Value> {
         (ArithOp::Div, Float(a), Float(b)) if *b != 0.0 => finite(a / b),
         (ArithOp::Div, Int(a), Float(b)) if *b != 0.0 => finite(*a as f64 / b),
         (ArithOp::Div, Float(a), Int(b)) if *b != 0 => finite(a / *b as f64),
-        _ => None,
-    }
+        _ => return of_another_kind(arith, left, right),
+    };
+    number.map(Cow::Owned)
+}
+
+/// [`apply_arith`] on values that are not two numbers: a duration, a date, or a
+/// text that a field declared so holds.
+#[cold]
+#[inline(never)]
+fn of_another_kind(arith: &Arith, left: &Value, right: &Value) -> Option<Cow<'static, Value>> {
+    let op = match arith.op {
+        ArithOp::Add => BinOp::Add,
+        ArithOp::Sub => BinOp::Sub,
+        ArithOp::Mul => BinOp::Mul,
+        ArithOp::Div => BinOp::Div,
+    };
+    let sum = beside::added_as_declared(op, [left, right], arith.declared);
+    sum.unwrap_or_else(|| varpulis_core::arith::binary(op, left, right))
+        .map(Cow::Owned)
 }
 
 /// `event.field == captured`.
@@ -236,6 +257,19 @@ fn apply_arith(op: ArithOp, left: &Value, right: &Value) -> Option<Value> {
 struct EqTerm {
     event_field: String,
     captured: CapturedRef,
+    /// What a side of it is declared to hold, if it is a time.
+    time: Option<Time>,
+}
+
+/// `value`, of a comparison of which a side is declared to hold a `time`, as the
+/// index files it: a text as the milliseconds of the time that it writes, so that
+/// two that `==` holds equal are filed under one, and in their order. Any other
+/// value as it is.
+fn as_filed(value: Cow<'_, Value>, time: Time) -> Cow<'_, Value> {
+    match &*value {
+        Value::Str(_) => time.milliseconds_of(&value).map_or(value, Cow::Owned),
+        _ => value,
+    }
 }
 
 /// Feed `hasher` the values the equalities `eq` compare with on `run`.
@@ -243,8 +277,12 @@ struct EqTerm {
 #[inline]
 fn hash_captured(eq: &[EqTerm], run: &Run, hasher: &mut FxHasher) -> bool {
     eq.iter().all(|term| {
-        let value = term.captured.value(run);
-        value.is_some_and(|value| hash_eq_value(&value, hasher))
+        term.captured
+            .value(run)
+            .is_some_and(|value| match term.time {
+                None => hash_eq_value(&value, hasher),
+                Some(time) => hash_eq_value(&as_filed(value, time), hasher),
+            })
     })
 }
 
@@ -253,12 +291,12 @@ fn hash_captured(eq: &[EqTerm], run: &Run, hasher: &mut FxHasher) -> bool {
 pub(crate) enum Equal {
     /// A value for each, that a filed run can hold.
     Hashed,
-    /// One that equals no filed run's (a list, a null, a time): an equality
-    /// is false for every run, and none reads further.
+    /// One that equals no filed run's (a list, a null): an equality is false for
+    /// every run, and none reads further.
     ToNone,
-    /// None for one of them: every run of the state reads it without a
-    /// value.
-    NoValue,
+    /// None for one of them, or a duration or a date, beside which `==` reads a
+    /// number and a text: every run of the state compares it.
+    ToEach,
 }
 
 /// Feed `hasher` the values `event` gives the equalities `eq`.
@@ -267,9 +305,16 @@ fn hash_read(eq: &[EqTerm], event: &Event, hasher: &mut FxHasher) -> Equal {
     let mut read = Equal::Hashed;
     for term in eq {
         let Some(value) = event.get(&term.event_field) else {
-            return Equal::NoValue;
+            return Equal::ToEach;
         };
-        if read == Equal::Hashed && !hash_eq_value(value, hasher) {
+        let mut hash = || match term.time {
+            None => hash_eq_value(value, hasher),
+            Some(time) => hash_eq_value(&as_filed(Cow::Borrowed(value), time), hasher),
+        };
+        if read == Equal::Hashed && !hash() {
+            if is_time(value) {
+                return Equal::ToEach;
+            }
             read = Equal::ToNone;
         }
     }
@@ -327,7 +372,7 @@ impl Lookup {
                 && match self.hash_event(event, &mut read) {
                     Equal::Hashed => filed.finish() == read.finish(),
                     Equal::ToNone => false,
-                    Equal::NoValue => true,
+                    Equal::ToEach => true,
                 })
     }
 }
@@ -360,9 +405,11 @@ struct RangePlan {
 struct OtherTerm {
     event_field: String,
     /// `<`, `<=`, `>` or `>=`; else `!=`, which has a value for any two
-    /// values.
+    /// values, but for a duration or a date beside a text.
     ordering: bool,
     captured: CapturedRef,
+    /// What a side of it is declared to hold, if it is a time.
+    time: Option<Time>,
 }
 
 /// The most comparisons other than equalities a planned step may make: a
@@ -564,6 +611,10 @@ fn orders(value: &Value, text: usize, runs: usize) -> bool {
     }
 }
 
+const fn is_time(value: &Value) -> bool {
+    matches!(value, Value::Duration(_) | Value::Timestamp(_))
+}
+
 /// `f` of the position of each bit set in `bits`.
 fn for_each_bit(mut bits: u64, mut f: impl FnMut(usize)) {
     while bits != 0 {
@@ -729,9 +780,15 @@ impl RunIndex {
         let mut text_bounds = 0;
         let (mut lower, mut upper) = (None, None);
         for (at, term) in plan.others.iter().enumerate() {
-            let value = term.captured.value(run)?;
+            let mut value = term.captured.value(run)?;
             if !term.ordering {
+                if is_time(&value) {
+                    return None;
+                }
                 continue;
+            }
+            if let Some(time) = term.time {
+                value = as_filed(value, time);
             }
             match &*value {
                 Value::Int(_) | Value::Float(_) => {}
@@ -903,7 +960,7 @@ impl RunIndex {
             match hash_read(&plan.eq, event, &mut hasher) {
                 Equal::Hashed => {}
                 Equal::ToNone => continue,
-                Equal::NoValue => {
+                Equal::ToEach => {
                     for bucket in buckets.values() {
                         bucket.slots(&mut slots);
                     }
@@ -923,8 +980,13 @@ impl RunIndex {
                     return false;
                 };
                 if !term.ordering {
-                    return true;
+                    return !is_time(value);
                 }
+                let mut value = Cow::Borrowed(value);
+                if let Some(time) = term.time {
+                    value = as_filed(value, time);
+                }
+                let judged = orders(&value, filed.text[at], filed.runs);
                 if plan
                     .range
                     .as_ref()
@@ -932,7 +994,7 @@ impl RunIndex {
                 {
                     range_value = Some(value);
                 }
-                orders(value, filed.text[at], filed.runs)
+                judged
             });
             if !judged {
                 bucket.slots(&mut slots);
@@ -951,7 +1013,7 @@ impl RunIndex {
                 slots.extend_from_slice(&body.plain);
                 continue;
             };
-            match range_value {
+            match range_value.as_deref() {
                 Some(Value::Str(x)) => collect_text(body, range.bounds, x, &mut slots),
                 // NaN compares false with every number.
                 Some(value) => {
@@ -1016,7 +1078,7 @@ impl RunIndex {
                 slots.into_iter().any(found)
             }
             // Its values tell none apart: the last to end is found, or none.
-            Equal::Hashed | Equal::NoValue => found(last),
+            Equal::Hashed | Equal::ToEach => found(last),
         }
     }
 
@@ -1249,10 +1311,20 @@ fn collect_text(body: &BucketBody, bounds: Bounds, x: &Arc<str>, out: &mut Vec<S
 }
 
 /// One comparison between a field of the event and a captured value.
-struct Comparison<'p> {
-    field: &'p str,
-    op: CompareOp,
-    captured: CapturedRef,
+pub(crate) struct Comparison<'p> {
+    pub(crate) field: &'p str,
+    pub(crate) op: CompareOp,
+    pub(crate) captured: CapturedRef,
+    /// The time that the field is declared to hold, and that what it is compared with
+    /// is: one, where the two are.
+    pub(crate) declared: [Option<Time>; 2],
+}
+
+impl Comparison<'_> {
+    /// What a side of it is declared to hold, if it is a time.
+    fn time(&self) -> Option<Time> {
+        self.declared[0].or(self.declared[1])
+    }
 }
 
 /// Where a step reads a conjunct of its condition: see [`in_reading_order`].
@@ -1375,44 +1447,58 @@ pub(crate) fn exclude_each_other(one: &Predicate, other: &Predicate, step: Earli
     };
     let others = comparisons(other);
     comparisons(one).iter().any(|a| {
-        others
-            .iter()
-            .any(|b| a.field == b.field && a.captured == b.captured && !both_hold(a.op, b.op))
+        others.iter().any(|b| {
+            let alike = a.field == b.field && a.captured == b.captured && a.time() == b.time();
+            alike && !both_hold(a.op, b.op)
+        })
     })
 }
 
-/// Whether `condition` reads of the event under `alias` nothing but `fields` of
-/// it, each compared as it is with a field of the event at hand. It holds then for
-/// an event whichever of those that have the same `fields` is under the alias.
-pub(crate) fn compares_only(condition: &Predicate, alias: &str, fields: &[&str]) -> bool {
+/// Whether `condition` reads of the event under `alias` nothing but fields that are
+/// `tied`, each compared as it is with a field of the event at hand. It holds then for
+/// an event whichever of those of the closure is under the alias.
+pub(crate) fn compares_only(condition: &Predicate, alias: &str, tied: &Tied) -> bool {
     let mut parts = Vec::new();
     collect_conjuncts(condition, &mut parts);
     let before = &[alias.to_string()];
     parts.retain(|part| predicate_references_alias(part, alias));
     parts.into_iter().all(|part| {
-        comparison(part, Earlier { before }).is_some_and(|Comparison { captured, .. }| {
-            captured.arith.is_none() && fields.contains(&captured.field.as_str())
+        comparison(part, Earlier { before }).is_some_and(|compared| {
+            let (with, as_a_time) = (compared.captured, compared.declared[1].is_some());
+            with.arith.is_none() && tied.has(&with.field, as_a_time)
         })
     })
 }
 
-/// Whether `condition` reads of the event under `alias` nothing but `fields` of it, in
-/// whatever form: it says one thing of all the events that have the same `fields`.
-pub(crate) fn reads_only(condition: &Predicate, alias: &str, fields: &[&str]) -> bool {
+/// Whether `condition` reads of the event under `alias` nothing but fields that are
+/// `tied`, in whatever form: it says one thing of all the events of the closure.
+pub(crate) fn reads_only(condition: &Predicate, alias: &str, tied: &Tied) -> bool {
     match condition {
         Predicate::CompareRef {
             ref_alias,
             ref_field,
             ..
-        } => ref_alias != alias || fields.contains(&ref_field.as_str()),
+        } => ref_alias != alias || tied.has(ref_field, false),
         Predicate::And(left, right) | Predicate::Or(left, right) => {
-            reads_only(left, alias, fields) && reads_only(right, alias, fields)
+            reads_only(left, alias, tied) && reads_only(right, alias, tied)
         }
-        Predicate::Not(inner) => reads_only(inner, alias, fields),
+        Predicate::Not(inner) => reads_only(inner, alias, tied),
+        Predicate::OfTimes {
+            comparison,
+            declared,
+        } => match &**comparison {
+            Predicate::CompareRef { ref_field, .. }
+                if tied.has(ref_field, declared[1].is_some()) =>
+            {
+                true
+            }
+            comparison => reads_only(comparison, alias, tied),
+        },
         Predicate::Expr(expr) => {
             let mut only = true;
-            let mut of = |field: Option<&str>| only &= field.is_some_and(|f| fields.contains(&f));
-            expr.alias_reads(alias, &mut of);
+            expr.alias_reads_of_times(alias, &mut |field, as_a_time| {
+                only &= field.is_some_and(|field| tied.has(field, as_a_time));
+            });
             only
         }
         Predicate::Compare { .. } | Predicate::LetThrough(_) => true,
@@ -1426,12 +1512,12 @@ pub(crate) fn compared_with<'p>(
     condition: &'p Predicate,
     step: Earlier<'_>,
     expressions: bool,
-) -> Vec<(&'p str, CompareOp, CapturedRef)> {
+) -> Vec<Comparison<'p>> {
     let mut parts = Vec::new();
     collect_conjuncts(condition, &mut parts);
     parts.retain(|part| expressions || !matches!(part, Predicate::Expr(_)));
     let compared = parts.into_iter().filter_map(|part| comparison(part, step));
-    compared.map(|c| (c.field, c.op, c.captured)).collect()
+    compared.collect()
 }
 
 /// [`compared_with`], up to the first part that is no such comparison, but for the
@@ -1441,7 +1527,7 @@ pub(crate) fn compared_first<'p>(
     condition: &'p Predicate,
     step: Earlier<'_>,
     expressions: bool,
-) -> Vec<(&'p str, CompareOp, CapturedRef)> {
+) -> Vec<Comparison<'p>> {
     let mut parts = Vec::new();
     collect_conjuncts(condition, &mut parts);
     parts.retain(|part| !matches!(part, Predicate::LetThrough(_)));
@@ -1449,7 +1535,7 @@ pub(crate) fn compared_first<'p>(
         let read = expressions || !matches!(part, Predicate::Expr(_));
         read.then(|| comparison(part, step)).flatten()
     });
-    compared.map(|c| (c.field, c.op, c.captured)).collect()
+    compared.collect()
 }
 
 /// `cmp` read the other way round: `a op b` is `b flip(op) a`.
@@ -1471,7 +1557,19 @@ fn flip(op: CompareOp) -> CompareOp {
 /// plan files runs by it only under an evaluator that reads it as the index
 /// does ([`IndexPlan::new`]).
 fn comparison<'p>(conjunct: &'p Predicate, step: Earlier<'_>) -> Option<Comparison<'p>> {
+    // Two sides that are declared to hold two kinds are read as two.
+    let of_one_kind = |declared: &[Option<Time>; 2]| match declared {
+        [Some(one), Some(other)] if one != other => None,
+        declared => Some(*declared),
+    };
     match conjunct {
+        Predicate::OfTimes {
+            comparison: of,
+            declared,
+        } => Some(Comparison {
+            declared: of_one_kind(declared)?,
+            ..comparison(of, step)?
+        }),
         Predicate::CompareRef {
             field,
             op,
@@ -1485,9 +1583,17 @@ fn comparison<'p>(conjunct: &'p Predicate, step: Earlier<'_>) -> Option<Comparis
                 field: ref_field.clone(),
                 arith: None,
             },
+            declared: [None, None],
         }),
         Predicate::Expr(expr) => {
-            let Expr::Binary { op, left, right } = expr.as_ref() else {
+            let (expr, [of_left, of_right]) = match expr.as_ref() {
+                Expr::OfTimes {
+                    operation,
+                    declared,
+                } => (operation.as_ref(), of_one_kind(declared)?),
+                expr => (expr, [None, None]),
+            };
+            let Expr::Binary { op, left, right } = expr else {
                 return None;
             };
             let op = match op {
@@ -1509,11 +1615,13 @@ fn comparison<'p>(conjunct: &'p Predicate, step: Earlier<'_>) -> Option<Comparis
                     field,
                     op,
                     captured: captured_term(other, step)?,
+                    declared: [of_left, of_right],
                 }),
                 (other, Expr::Ident(field)) if !every_event_has(field) => Some(Comparison {
                     field,
                     op: flip(op),
                     captured: captured_term(other, step)?,
+                    declared: [of_right, of_left],
                 }),
                 _ => None,
             }
@@ -1566,6 +1674,13 @@ fn captured_term(expr: &Expr, step: Earlier<'_>) -> Option<CapturedRef> {
             arith: None,
         });
     }
+    let (expr, declared) = match expr {
+        Expr::OfTimes {
+            operation,
+            declared,
+        } => (operation.as_ref(), *declared),
+        expr => (expr, [None, None]),
+    };
     let Expr::Binary { op, left, right } = expr else {
         return None;
     };
@@ -1591,6 +1706,7 @@ fn captured_term(expr: &Expr, step: Earlier<'_>) -> Option<CapturedRef> {
             op,
             literal,
             literal_first,
+            declared,
         }),
     })
 }
@@ -1652,19 +1768,19 @@ fn plan_state(
     let mut others = Vec::new();
     let mut ranges: Vec<RangePlan> = Vec::new();
     for conjunct in conjuncts {
-        let Some(Comparison {
+        let earlier = Earlier {
+            before: &before[next_id],
+        };
+        let Some(compared) = comparison(conjunct, earlier) else {
+            continue;
+        };
+        let time = compared.time();
+        let Comparison {
             field,
             op,
             captured,
-        }) = comparison(
-            conjunct,
-            Earlier {
-                before: &before[next_id],
-            },
-        )
-        else {
-            continue;
-        };
+            ..
+        } = compared;
         if !expressions && matches!(conjunct, Predicate::Expr(_)) {
             return None;
         }
@@ -1673,6 +1789,7 @@ fn plan_state(
                 eq.push(EqTerm {
                     event_field: field.to_string(),
                     captured,
+                    time,
                 });
                 continue;
             }
@@ -1681,6 +1798,7 @@ fn plan_state(
                     event_field: field.to_string(),
                     ordering: false,
                     captured,
+                    time,
                 });
                 continue;
             }
@@ -1692,6 +1810,7 @@ fn plan_state(
             event_field: field.to_string(),
             ordering: true,
             captured,
+            time,
         });
         let range = if let Some(i) = ranges.iter().position(|r| r.event_field == field) {
             &mut ranges[i]
@@ -1907,21 +2026,36 @@ mod tests {
         assert!(index.key_for(&run(-1.0e10)).is_none());
         assert!(index.key_for(&run(1.0)).is_some());
 
-        let float = |a: f64, b: f64| apply_arith(ArithOp::Mul, &Value::Float(a), &Value::Float(b));
+        let float = |a: f64, b: f64| given(ArithOp::Mul, Value::Float(a), Value::Float(b));
         assert_eq!(float(1.0e200, 1.0e200), None);
         assert_eq!(float(1.0e200, 2.0), Some(Value::Float(2.0e200)));
-        assert_eq!(
-            apply_arith(ArithOp::Mul, &Value::Int(10), &Value::Float(f64::MAX)),
-            None
-        );
-        assert_eq!(
-            apply_arith(
-                ArithOp::Div,
-                &Value::Float(1.0e300),
-                &Value::Float(1.0e-300)
-            ),
-            None
-        );
+        let int = given(ArithOp::Mul, Value::Int(10), Value::Float(f64::MAX));
+        assert_eq!(int, None);
+        let small = Value::Float(1.0e-300);
+        assert_eq!(given(ArithOp::Div, Value::Float(1.0e300), small), None);
+    }
+
+    /// `a.f op literal`, for a field that the program does not declare.
+    fn given(op: ArithOp, field: Value, literal: Value) -> Option<Value> {
+        let arith = Arith {
+            op,
+            literal,
+            literal_first: false,
+            declared: [None, None],
+        };
+        apply_arith(&arith, &field, &arith.literal).map(Cow::into_owned)
+    }
+
+    /// A bound that is a sum of a duration or a date is what the evaluator adds.
+    #[test]
+    fn a_bound_after_a_time() {
+        const S: u64 = 1_000_000_000;
+        let after = |field| given(ArithOp::Add, field, Value::Int(500));
+        assert_eq!(after(Value::Duration(2 * S)), Some(Value::Int(2500)));
+        let date = |ns: u64| Value::Timestamp(ns as i64);
+        assert_eq!(after(date(2 * S)), Some(date(2 * S + S / 2)));
+        assert_eq!(after(Value::str("2s")), None);
+        assert_eq!(given(ArithOp::Mul, date(S), Value::Int(2)), None);
     }
 
     fn park(index: &mut RunIndex, run: Run) {
@@ -2180,6 +2314,34 @@ mod tests {
             candidates(&mut index, &ev("B", &[("key", Value::Int(7))])).len(),
             1
         );
+    }
+
+    /// An order between two fields declared dates finds the runs by the dates that their
+    /// texts write, whichever way each is written.
+    #[test]
+    fn an_order_of_declared_dates_finds_the_runs_by_their_dates() {
+        let later = Predicate::OfTimes {
+            comparison: Box::new(cref("at", CompareOp::Gt, "a", "at")),
+            declared: [Some(Time::Date); 2],
+        };
+        let nfa = seq(later);
+        let mut index = RunIndex::new(&nfa, true).expect("plannable");
+        let dates = [
+            Value::str("2026-01-01T00:00:00Z"),
+            Value::str("2026-01-02"),
+            Value::str("2026-01-03T09:00:00+09:00"),
+            Value::Int(1_767_484_800_000),
+            Value::str("2026-01-05T00:00:00.000Z"),
+            Value::str("2026-01-06"),
+        ];
+        for at in dates {
+            park(&mut index, run_after(&nfa, ev("A", &[("at", at)])));
+        }
+        // The fourth is the date of the event: the bound itself is found, and refused.
+        let fourth = Value::str("2026-01-04T02:00:00+02:00");
+        let hit = candidates(&mut index, &ev("B", &[("at", fourth)]));
+        assert_eq!(hit.len(), 4);
+        assert_eq!(index.len(), 2);
     }
 
     #[test]

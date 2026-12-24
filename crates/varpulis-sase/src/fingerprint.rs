@@ -306,6 +306,7 @@ fn keys_read_first(state: &State) -> Vec<GroupKey> {
             let key = GroupKey {
                 path: vec![field.clone()],
                 alias: ref_alias.clone(),
+                declared: [None, None],
             };
             (field == ref_field && group.keys.contains(&key)).then_some(key)
         })

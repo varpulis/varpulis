@@ -730,6 +730,7 @@ fn reads_event_alone(
             reads_event_alone(left, names, evaluator) && reads_event_alone(right, names, evaluator)
         }
         Predicate::Not(inner) => reads_event_alone(inner, names, evaluator),
+        Predicate::OfTimes { comparison, .. } => reads_event_alone(comparison, names, evaluator),
         Predicate::Expr(expr) => {
             !names.iter().any(|alias| expr.reads_alias(alias))
                 && evaluator.is_none_or(|evaluator| evaluator.reads_only_events(expr))

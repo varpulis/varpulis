@@ -204,10 +204,10 @@ Available as both functions and methods: `len(s)` or `s.len()`.
 | `contains(s, sub)` / `s.contains(sub)` | Substring check |
 | `starts_with(s, pre)` / `s.starts_with(pre)` | Prefix check |
 | `ends_with(s, suf)` / `s.ends_with(suf)` | Suffix check |
-| `split(s, sep)` / `s.split(sep)` | Split into array |
+| `split(s, sep)` / `s.split(sep)` | The parts of `s` between each `sep`, a list. `split(s, "")` is the list of its characters |
 | `join(arr, sep)` / `arr.join(sep)` | The items' text joined by `sep`: a string as it is, a duration as `5s` |
 | `replace(s, old, new)` / `s.replace(old, new)` | String replacement |
-| `substring(s, start, end?)` / `s.substring(start, end?)` | Characters from `start` up to `end`, not included, counted in characters |
+| `substring(s, start, end?)` / `s.substring(start, end?)` | The slice `s[start:end]`: the characters from `start` up to `end`, not included. A position below 0 counts from the end, one past either end stops there, and a float is truncated |
 | `reverse(s)` / `s.reverse()` | Reverse string |
 | `regex_match(s, pattern)` / `s.regex_match(pattern)` | Whether `pattern` matches anywhere in `s` (see below) |
 
@@ -302,21 +302,21 @@ below 0.0: `min(0.0, -0.0)` is -0.0, and `max(-0.0, 0.0)` is 0.0.
 | Function | Description |
 |----------|-------------|
 | `type_of(x)` | Type name as string |
-| `to_string(x)` / `to_int(x)` / `to_float(x)` | Type conversions; `to_string` writes a string as it is and a duration as `5s` |
+| `to_string(x)` / `to_int(x)` / `to_float(x)` | Type conversions; `to_string` writes a string as it is, a duration as `5s` and a date as `2026-01-01T00:00:00Z`, with an `@` before it inside a list or a map |
 | `is_null(x)` / `is_int(x)` / `is_float(x)` | Type checks |
 | `is_string(x)` / `is_bool(x)` / `is_array(x)` / `is_map(x)` | Type checks |
 
 `to_int(x)` of a float truncates toward zero (`to_int(2.9)` is 2,
-`to_int(-2.9)` is -2). `to_float(s)` of text has no value when the text
-does not read as a finite float: `to_float("inf")`, `to_float("NaN")` and
-`to_float("1e400")` have none.
+`to_int(-2.9)` is -2). `to_int` and `to_float` read `true` as 1 and `false` as 0.
+`to_float(s)` of text has no value when the text does not read as a finite
+float: `to_float("inf")`, `to_float("NaN")` and `to_float("1e400")` have none.
 
 ### Utility Functions (Implemented)
 
 | Function | Description |
 |----------|-------------|
 | `coalesce(a, b, ...)` | First argument that is not null (a field the event lacks is null) |
-| `range(n)` / `range(start, end)` | Generate integer range |
+| `range(n)` / `range(start, end)` | The integers from 0 up to `n`, or from `start` up to `end`, not included: `0..n` and `start..end`. A float is truncated |
 
 There is no `now()`. A rule is judged in the time its events carry, so the
 same log replayed next week raises the same alerts; a wall clock would make

@@ -29,6 +29,8 @@ pub(super) struct Declared {
     places: HashMap<String, usize>,
     /// What each `type` stands for: `None` for one that has fields.
     types: HashMap<String, Option<Type>>,
+    /// The types of the fields of each `type` that has fields.
+    structs: HashMap<String, HashMap<String, Type>>,
     /// The types that hold a `float`.
     pub(super) floats: Floats,
 }
@@ -47,9 +49,16 @@ impl Declared {
         let mut declared = Self::default();
         declared.floats.add(program);
         for stmt in &program.statements {
-            if let Stmt::TypeDecl { name, ty, .. } = &stmt.node {
+            if let Stmt::TypeDecl { name, ty, fields } = &stmt.node {
                 let types = &mut declared.types;
                 types.entry(name.clone()).or_insert_with(|| ty.clone());
+                if ty.is_none() {
+                    let fields = fields.iter().map(|f| (f.name.clone(), f.ty.clone()));
+                    let structs = &mut declared.structs;
+                    structs
+                        .entry(name.clone())
+                        .or_insert_with(|| fields.collect());
+                }
             }
             let Stmt::EventDecl {
                 name,
@@ -98,6 +107,19 @@ impl Declared {
     pub(super) fn field(&self, event: &str, field: &str) -> Option<&Type> {
         self.lineage(self.get(event))
             .find_map(|e| e.types.get(field))
+    }
+
+    /// The type that the field `name` of a value of type `ty`, a struct or an
+    /// event, is declared with.
+    pub(super) fn field_in<'t>(&'t self, ty: &'t Type, name: &str) -> Option<&'t Type> {
+        match self.followed(ty) {
+            Type::Named(of) => match self.structs.get(of) {
+                Some(fields) => fields.get(name),
+                None => self.field(of, name),
+            },
+            Type::Record(fields) => fields.iter().find(|(f, _)| f == name).map(|(_, ty)| ty),
+            _ => None,
+        }
     }
 
     /// The type that `ty` stands for: what `type A = B` names, and the type of
