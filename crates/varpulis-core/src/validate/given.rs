@@ -12,17 +12,22 @@
 //! aggregate by a key that is not there takes no event. Each is refused at
 //! load (E055), with the names the event holds.
 //!
-//! So is an alias read alone, as in `is_valid(o)` and `a == b`: it stands for
-//! an event, which is read by its fields, or whole as `first(o)` after a
-//! sequence. An event of the outside may carry a field of that name: where
-//! one may be meant, as in `order == order.id`, nothing is refused.
+//! A name alone that is no field of the event at hand is the event it stands
+//! for, `is_valid(o)`: the one that a step took, that of a source of a join,
+//! the one that a stream reads ([`the_event_alone`] says which it is, and
+//! [`super::alone`] tells the engine). An event of the outside may carry a
+//! field of that name: where one may be meant, as in `order == order.id`, the
+//! name is that field. The alias of a closure stands for several events, and
+//! alone it is refused (E055), as is one that has taken no event by then. The
+//! body of a function, which several events are read by, reads the fields of
+//! each: there a name alone is no event, and one that would be is warned about
+//! (W055, [`named_where_called`]).
 //!
 //! The match of a join gives the fields of each source under the source's
 //! name, `Payment.id`, and under their own those of the first source that
-//! carries them. A name of no source, `Paymnt.id`, and a source's name alone,
-//! as in `Payment is null`, have no value there. Where a source is an event
-//! of the outside, that event may carry an object `Paymnt`: such a name loads,
-//! and is warned about (W055) where it looks like a mistake.
+//! carries them. A name of no source, `Paymnt.id`, has no value there. Where a
+//! source is an event of the outside, that event may carry an object `Paymnt`:
+//! such a name loads, and is warned about (W055) where it looks like a mistake.
 //!
 //! [`super::shapes`] follows the names through the operators. Where it cannot
 //! tell (an event of the outside, what a `.process()` gives), nothing is
@@ -45,9 +50,10 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+use super::alone::Read;
 use super::args::{self, render, TopicPart};
-use super::called::CalledFor;
-use super::calls::{At, Bind, Mode, Use};
+use super::called::{Called, CalledFor};
+use super::calls::{values_given, At, Bind, Mode, Use};
 use super::checks::{
     bare_in_an_aggregate, of_a_constant, one_name, undeclared_field, TOPIC_OF_A_TO,
 };
@@ -55,10 +61,11 @@ use super::join::{free_name, JOIN_ON};
 use super::kinds::{self, Kinds};
 use super::shapes::{is_no_string, By, Given, Key, Names, Reads, Shape, Taken, Under, OF_A_MATCH};
 use super::suggest::suggest;
-use super::{constants, RelatedSpan, Severity, Validator};
+use super::{builtins, constants, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{Arg, BinOp, ConnectorParam, Expr};
 use crate::constant;
 use crate::event::{every_event_has, TIME_KEY};
+use crate::event_time::is_reserved;
 use crate::span::Span;
 
 /// A name that no event read here holds.
@@ -73,7 +80,11 @@ const NO_NAME: &str = "E092";
 const NOT_A_TOPIC: &str = "E061";
 
 /// Why the name of an event has no value.
-const ALONE: &str = "alone, it stands for an event, which is read by its fields";
+const ALONE: &str = "it stands for an event";
+/// Why the alias of a closure has none.
+const SEVERAL: &str = "alone, it stands for all the events it took";
+/// Why that of a step has none in the condition of the step.
+const NOT_BOUND: &str = "it is the step's own alias, not bound while its event is judged";
 
 /// The most names a message lists.
 const LISTED: usize = 8;
@@ -84,6 +95,19 @@ type Origins<'g, 'p> = &'g [Rc<Given<'p>>];
 /// The name `e` reads, `x` or `x.y`, where `at` says it is read. False when
 /// `e` is another expression, whose parts are the walk's to visit.
 pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) -> bool {
+    if let Some(calls) = at.calls {
+        let said = v.diagnostics.len();
+        let whole = check(v, e, at.where_called(None), span);
+        if v.diagnostics.len() == said {
+            // The walk does not come to the `m.Order` of `m.Order["x"]`.
+            let (named, at) = match e {
+                Expr::Index { expr, .. } if whole => (&**expr, at.within(v, e, false)),
+                e => (e, at),
+            };
+            named_where_called(v, named, at, calls, span);
+        }
+        return whole;
+    }
     if let Some(called) = at.called {
         return check_on_each(v, e, at, called, span);
     }
@@ -103,6 +127,33 @@ pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) -> 
 
 /// [`check`] of `e`, on what the event read there holds.
 fn check_read(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) -> bool {
+    if let Some(alone) = event_alone(v, e, at) {
+        alone.keep(v);
+        return true;
+    }
+    // `m.o.x`, a field of the event `m.o`, and `o["x"]`.
+    if let Some((of, member, alone)) = field_of_one(v, e, at) {
+        alone.keep(v);
+        // `m["o"]`, where `m.o` is the event of the step `o`.
+        if let (Expr::Index { .. }, Expr::Ident(of), Some(_)) = (e, of, alone.event.step(member)) {
+            let (read, write) = (quoted(&render(e)), quoted(&member_of(of, member)));
+            let message = format!("{read} has no value here: a step is no field of the match");
+            say(
+                v,
+                Severity::Error,
+                NOT_GIVEN,
+                message,
+                format!("write {write}"),
+                span,
+            );
+            return true;
+        }
+        check_field_of(v, &render(of), member, alone.event, at, span);
+        if alone.event.gives(member) {
+            undeclared_of(v, member, alone.event.each(), span);
+        }
+        return true;
+    }
     // The event, where `e` is the alias of the source: `a.x` is its field
     // `x`, and over a stream of matches read as `m`, `m.a.x` is `a.x`.
     let the_source = |e: &Expr| match (e, at.mode) {
@@ -184,7 +235,7 @@ fn check_on_each(
             said.clear();
             break;
         }
-        let refused = |found: &[super::Diagnostic]| {
+        let refused = |found: &[Diagnostic]| {
             let mut found = found.iter();
             found.any(|d| d.severity == Severity::Error)
         };
@@ -474,14 +525,19 @@ enum Around<'e> {
     Function(&'e str),
     /// It is compared with another alias.
     Alias(&'e str, BinOp, &'e str),
-    /// It is tested: `x is null`, `is_null(x)`.
+    /// It is tested: `x is null`, `is_null(x)`, `x ?? y`.
     Tested,
     /// It is read by a key: `x["k"]`, `get(x, "k")`.
     Key(&'e str),
-    /// It is read as a list: `x[0:2]`.
+    /// It is read as a list: `x[0]`, `x[0:2]`.
     List,
-    /// It is computed with, compared, or given to a function of the engine.
+    /// It is computed with, or compared.
     Operand,
+    /// A function of the engine that reads a map is given it, or is called on
+    /// it; or it is a branch of what a function is given, or what a lambda gives.
+    Called,
+    /// The same of one that reads none, `upper(x)`.
+    OfNoMap,
     /// It is a value of its own: what an operator gives or shows, an element
     /// of a list.
     Value,
@@ -494,6 +550,8 @@ enum Around<'e> {
     /// It names the field that a trend compares, `.increasing(x)`, and stands
     /// for nothing of the program.
     Trend,
+    /// It is in the text of an alert, or a topic, which write fields.
+    Text,
     /// The checks of calls have looked at it.
     Looked,
 }
@@ -504,6 +562,8 @@ fn around<'e>(v: &Validator, at: At<'e, '_>, name: &str) -> Around<'e> {
         Use::Read => Around::Operand,
         Use::Given(Some(given)) if given == name => Around::Field,
         Use::Given(_) => Around::Value,
+        Use::Taken => Around::Called,
+        Use::Field | Use::Text => Around::Text,
     };
     // A step of the match that is read, or of one that it joins: by its name,
     // or by the alias of the source and its name, `m.b`.
@@ -523,6 +583,11 @@ fn around<'e>(v: &Validator, at: At<'e, '_>, name: &str) -> Around<'e> {
         };
         is_named && (event.has_a_step(name) || at.is_a_step_where_called(name))
     };
+    // `last(m.o)` over the matches `m` is the event `m.o` of the last one.
+    let is_one_of_a_match = |e: &Expr| {
+        let step = at.event().and_then(|event| event.step(name));
+        matches!(e, Expr::Member { .. }) && step.is_some_and(|step| !step.closure)
+    };
     let Some((held, refused)) = at.held else {
         return by_itself();
     };
@@ -534,7 +599,8 @@ fn around<'e>(v: &Validator, at: At<'e, '_>, name: &str) -> Around<'e> {
             }
             (Expr::Ident(function), [Arg::Positional(of)])
                 if matches!(function.as_str(), "count" | "first" | "last" | "collect")
-                    && is_a_step(of) =>
+                    && is_a_step(of)
+                    && !(at.of_the_window() && is_one_of_a_match(of)) =>
             {
                 if at.of_the_window() {
                     Around::Window(function)
@@ -551,7 +617,16 @@ fn around<'e>(v: &Validator, at: At<'e, '_>, name: &str) -> Around<'e> {
             ) => match (function.as_str(), args) {
                 ("get", [.., Arg::Positional(Expr::Str(key))]) => Around::Key(key),
                 ("is_null", _) => Around::Tested,
-                _ => Around::Operand,
+                (function, args) => {
+                    let of_the_window = at.of_the_window() && builtins::is_of_any_value(function);
+                    let takes_it = |given| of_the_window || builtins::takes_a_map(function, given);
+                    let mut given = values_given(func, args).enumerate();
+                    if given.any(|(given, e)| reads(e, name) && takes_it(given)) {
+                        Around::Called
+                    } else {
+                        Around::OfNoMap
+                    }
+                }
             },
             _ => Around::Operand,
         },
@@ -559,9 +634,11 @@ fn around<'e>(v: &Validator, at: At<'e, '_>, name: &str) -> Around<'e> {
             Expr::Str(key) => Around::Key(key),
             Expr::Ident(index) if index == name => Around::Operand,
             _ if is_a_step(expr) => Around::Looked,
+            index if !kinds::of(v, index, at).meets(Kinds::STRING) => Around::List,
             _ => Around::Operand,
         },
         Expr::Slice { .. } => Around::List,
+        Expr::Coalesce { .. } => Around::Tested,
         Expr::Binary { op, left, right } => match (left.as_ref(), op, right.as_ref()) {
             (_, BinOp::Is, _) => Around::Tested,
             (Expr::Ident(a), _, Expr::Ident(b))
@@ -575,6 +652,15 @@ fn around<'e>(v: &Validator, at: At<'e, '_>, name: &str) -> Around<'e> {
     }
 }
 
+/// Whether `e` is the name `name`, or `m.name`.
+fn reads(e: &Expr, name: &str) -> bool {
+    match e {
+        Expr::Ident(read) => read == name,
+        Expr::Member { member, .. } | Expr::OptionalMember { member, .. } => member == name,
+        _ => false,
+    }
+}
+
 /// The event that a name stands for.
 struct Stood<'a, 'p> {
     event: &'a Shape<'p>,
@@ -583,11 +669,47 @@ struct Stood<'a, 'p> {
     /// It is the event the condition of the step is judged on, whose fields
     /// are read by their names.
     judged: bool,
+    /// The step has taken an event under the name by then.
+    taken: bool,
     /// The name is that of a source of the join whose match the event is.
     source: Option<Under<'a, 'p>>,
+    /// The name is that of a type, and nothing says what the event read holds:
+    /// it is a field of it.
+    undeclared: bool,
 }
 
-impl Stood<'_, '_> {
+impl<'a, 'p> Stood<'a, 'p> {
+    /// What `name` stands for on the match `event`: a step of it, or a source
+    /// of the join.
+    fn in_the_match(event: &'a Shape<'p>, name: &str) -> Option<Self> {
+        if has(event, name) {
+            return None;
+        }
+        let step = event.step(name);
+        let source = event.under(name).filter(|_| step.is_none());
+        (step.is_some() || source.is_some()).then(|| Self {
+            event: step.map_or(event, |step| &step.event),
+            step,
+            judged: false,
+            taken: step.is_some_and(|step| !step.negated),
+            source,
+            undeclared: false,
+        })
+    }
+
+    /// Whether `name` is not the type of the event that another step took, which
+    /// is read by the alias of that step.
+    fn is_of(&self, name: &str) -> bool {
+        self.judged || self.step.is_none_or(|step| step.alias == Some(name))
+    }
+
+    /// The one event that the name is, where it is one.
+    fn one(&self) -> &'a Shape<'p> {
+        let source = self.source.as_ref();
+        let source = source.and_then(|under| under.events.first());
+        source.map_or(self.event, |found| found.event)
+    }
+
     /// How to read a field of the event `name` stands for.
     fn field(&self, name: &str) -> String {
         if let Some(under) = &self.source {
@@ -603,19 +725,46 @@ impl Stood<'_, '_> {
     }
 }
 
+/// Whether `event` is known to have the field `name`, its time or its type.
+fn has(event: &Shape<'_>, name: &str) -> bool {
+    every_event_has(name) || event.holds(name)
+}
+
 /// The event that `name`, alone, stands for where `at` says: `name` is an
 /// alias, or, where something lists the fields of the event read, the name
-/// of an event's type, of a stream or of a branch.
+/// of an event's type, of a stream or of a branch. It stands for none once an
+/// operator has given other fields ([`the_event_before`]).
 fn stands_for<'a, 'p>(at: At<'a, 'p>, name: &str) -> Option<Stood<'a, 'p>> {
+    would_stand_for(at, name).filter(|stood| !stood.undeclared)
+}
+
+/// The same, with the name of a type also where nothing says what the event read
+/// holds: a declaration makes it the event.
+fn would_stand_for<'a, 'p>(at: At<'a, 'p>, name: &str) -> Option<Stood<'a, 'p>> {
     let (event, steps, judged) = match at.mode {
+        Mode::Step(reads) if reads.key == Some(name) => return None,
         Mode::Step(reads) => (&*reads.event, &reads.steps, Some(&reads.steps[reads.at])),
         Mode::Event(event) => (event, &event.matched, None),
         Mode::Item(_) | Mode::AtLoad => return None,
     };
-    if at.binds(name) || event.holds(name) {
+    if at.binds(name) || has(event, name) || event.is_of_an_operator() {
         return None;
     }
-    let listed = event.listed();
+    let whole = |event, undeclared| Stood {
+        event,
+        step: None,
+        judged: judged.is_some(),
+        taken: true,
+        source: None,
+        undeclared,
+    };
+    // The alias of the source is the event read, also where that is a match and
+    // one of its steps has the name: `a.x` is its field, and `a.a.x` the step's.
+    if judged.is_none() && event.alias == Some(name) {
+        return Some(whole(event, false));
+    }
+    let undeclared = !event.listed();
+    let by_a_type = !(undeclared && event.closed());
     // In the condition of a step, one of the pattern, or of the match that
     // the step judged takes.
     let bound = match at.mode {
@@ -630,38 +779,472 @@ fn stands_for<'a, 'p>(at: At<'a, 'p>, name: &str) -> Option<Stood<'a, 'p>> {
             event,
             step: None,
             judged: false,
+            taken: false,
             source: Some(under),
+            undeclared: false,
         });
     }
     let by_type = || {
-        let mut steps = steps.iter().filter(|_| listed);
-        steps.find(|step| step.event_type == name)
+        let of_the_type = |step: &&Taken<'_>| by_a_type && step.event_type == name;
+        let judged = judged.filter(of_the_type);
+        judged.or_else(|| steps.iter().find(of_the_type))
     };
     if let Some(step) = aliased.or_else(by_type) {
+        let is_judged = judged.is_some_and(|judged| std::ptr::eq(judged, step));
         return Some(Stood {
+            undeclared: undeclared && aliased.is_none(),
             event: &step.event,
             step: Some(step),
-            judged: judged.is_some_and(|judged| std::ptr::eq(judged, step) && !step.closure),
+            judged: is_judged,
+            // The alias of a step is bound once it has taken its event, which its
+            // condition judges.
+            taken: if is_judged {
+                step.event_type == name
+            } else {
+                !step.negated
+                    && !matches!(at.mode, Mode::Step(reads) if reads.refused_elsewhere(name, true))
+            },
             source: None,
         });
     }
-    let whole = |event| Stood {
-        event,
-        step: None,
-        judged: judged.is_some(),
-        source: None,
-    };
     // The match that the stream makes has the stream's name before a field.
     let is_made_here = event.is_made_by(name) && event.closed() && !event.gives(name);
     if event.is_itself(name, false) || is_made_here {
-        return Some(whole(event));
+        return Some(whole(event, false));
     }
-    event.branch(name).filter(|_| listed).map(whole)
+    let is_its_type = undeclared && event.is_of_type(name) && !event.is_made_by(name);
+    let named = if is_its_type {
+        Some(event)
+    } else {
+        event.branch(name)
+    };
+    let named = named.filter(|_| by_a_type);
+    named.map(|event| whole(event, undeclared))
 }
 
-/// The field `name` that `.select(x)` names by its place.
-pub(super) fn check_field(v: &mut Validator, name: &str, at: At<'_, '_>, span: Span) {
-    named_by_its_place(v, name, Around::Field, at, span);
+/// How the engine reads `name`, which stands for `stood` and is no field that
+/// `event` is known to have, where it is the event it stands for. None where it
+/// is a field, and where it is no one event. An event that nothing declares may
+/// have a field of any name: compared, computed with, tested for null, read by a
+/// key or given under its own name, the name is that field.
+fn the_event_alone(
+    name: &str,
+    around: Around<'_>,
+    event: &Shape<'_>,
+    stood: &Stood<'_, '_>,
+) -> Option<Read> {
+    let asked = match around {
+        Around::Looked | Around::Window(_) | Around::Trend => return None,
+        Around::Text | Around::List | Around::OfNoMap => return None,
+        around => is_asked_for(around),
+    };
+    let is_listed = event.listed() && may_be_either(around);
+    if let Some(under) = &stood.source {
+        // The match of a join has no field under the name of its source, and an
+        // event that a `merge()` gives beside it may have one.
+        let is_read = asked || is_listed || matches!(around, Around::Tested | Around::Key(_));
+        let is_known = event.closed() || (is_read && !event.may_hold(&[name]));
+        return (is_known && under.is_one() && !event.is_held(name)).then_some(Read::Named);
+    }
+    if !(asked || is_listed || event.closed()) {
+        return None;
+    }
+    let by_its_alias = |step: &Taken<'_>| !step.closure && step.alias == Some(name);
+    match stood.step {
+        _ if stood.judged => stood.taken.then_some(Read::AtHand),
+        Some(step) => (stood.taken && by_its_alias(step)).then_some(Read::Taken),
+        None => Some(Read::Named),
+    }
+}
+
+/// Whether a name that has `around` it is that of an event where the type of
+/// the event read there is declared without it, and a field of it where nothing
+/// says what the event holds.
+const fn may_be_either(around: Around<'_>) -> bool {
+    matches!(
+        around,
+        Around::Tested | Around::Key(_) | Around::Called | Around::Field
+    )
+}
+
+/// Whether a name that has `around` it is to be an event, or another value that
+/// is no field's: a function of the program is given it, it is compared with
+/// another alias, or is a value under another name.
+const fn is_asked_for(around: Around<'_>) -> bool {
+    matches!(
+        around,
+        Around::Function(_) | Around::Alias(..) | Around::Value
+    )
+}
+
+/// An event that is read by its name alone.
+pub(super) struct EventAlone<'e, 'a, 'p> {
+    /// The name, in the program.
+    name: &'e String,
+    read: Read,
+    event: &'a Shape<'p>,
+    /// It is the event that the condition of a step judges.
+    judged: bool,
+}
+
+impl<'e, 'a, 'p> EventAlone<'e, 'a, 'p> {
+    /// The event that `name` stands for on `event`, where it is one alone.
+    fn new(
+        name: &'e String,
+        around: Around<'_>,
+        event: &Shape<'_>,
+        stood: &Stood<'a, 'p>,
+    ) -> Option<Self> {
+        Some(Self {
+            name,
+            read: the_event_alone(name, around, event, stood)?,
+            event: stood.one(),
+            judged: stood.judged,
+        })
+    }
+
+    /// Keep that it is one.
+    fn keep(&self, v: &mut Validator) {
+        v.alone.keep(self.name, self.read);
+    }
+
+    /// One of its fields, for a hint: `o.x` for the event that `e` is.
+    pub(super) fn a_field(&self, e: &Expr) -> Expr {
+        let field = self.event.a_field();
+        if self.judged {
+            return Expr::Ident(field);
+        }
+        Expr::Member {
+            expr: Box::new(e.clone()),
+            member: field,
+        }
+    }
+}
+
+/// Whether what is read where `at` says is before a dot: `m.o` in `m.o.x`.
+const fn is_before_a_dot(at: At<'_, '_>) -> bool {
+    matches!(
+        at.held,
+        Some((Expr::Member { .. } | Expr::OptionalMember { .. }, _))
+    )
+}
+
+/// Whether it is an entry of what is read there that is asked for: `B.v`,
+/// `B["v"]`.
+const fn is_read_into(around: Around<'_>, at: At<'_, '_>) -> bool {
+    is_before_a_dot(at) || matches!(around, Around::Key(_))
+}
+
+/// The event that `e` is, where it is one, read by its name alone: `o`, or
+/// `m.o`, by what names the match that has it. Before a dot, `m.o.x`, it is read
+/// with what comes after ([`field_of_one`]). In the body of a function it is
+/// none ([`named_where_called`]).
+pub(super) fn event_alone<'e, 'a, 'p>(
+    v: &Validator,
+    e: &'e Expr,
+    at: At<'a, 'p>,
+) -> Option<EventAlone<'e, 'a, 'p>> {
+    if is_before_a_dot(at) || at.is_in_a_body() {
+        return None;
+    }
+    let (name, event, stood) = match e {
+        Expr::Ident(name) => {
+            let (event, stood) = (at.event()?, stands_for(at, name)?);
+            // An alias comes before a constant of its name. Any other name that a
+            // constant has too says two things.
+            let is_an_alias = stood.step.is_some() || event.alias == Some(name);
+            if !is_an_alias && v.constants.contains_key(name) {
+                return None;
+            }
+            (name, event, stood)
+        }
+        e => of_a_match(v, e, at)?,
+    };
+    EventAlone::new(name, around(v, at, name), event, &stood)
+}
+
+/// `m.o`, by the name before the dot: the match that the name stands for, and
+/// what `o` is there. A name that the program binds holds no match, but a
+/// value, and one that two of the joined matches have is no one match.
+fn of_a_match<'e, 'a, 'p>(
+    v: &Validator,
+    e: &'e Expr,
+    at: At<'a, 'p>,
+) -> Option<(&'e String, &'a Shape<'p>, Stood<'a, 'p>)> {
+    let (Expr::Member { expr, member } | Expr::OptionalMember { expr, member }) = e else {
+        return None;
+    };
+    let Expr::Ident(of) = &**expr else {
+        return None;
+    };
+    let event = the_event(v, expr, at).filter(|_| !at.binds(of))?;
+    let under = at.event().and_then(|at_hand| at_hand.under(of));
+    let is_of_two = under.is_some_and(|under| {
+        let first = under.events.first();
+        !under.is_one() && first.is_some_and(|found| std::ptr::eq(found.event, event))
+    });
+    if is_of_two {
+        return None;
+    }
+    Some((member, event, Stood::in_the_match(event, member)?))
+}
+
+/// The field `x` that `e` is of an event read by its name alone, `m.o.x` or
+/// `o["x"]`: that event, as it is written, and the name of the field.
+fn field_of_one<'e: 'a, 'a, 'p>(
+    v: &Validator,
+    e: &'e Expr,
+    at: At<'a, 'p>,
+) -> Option<(&'e Expr, &'e str, EventAlone<'e, 'a, 'p>)> {
+    let Expr::Index { expr, index } = e else {
+        return member_of_one(v, e, at);
+    };
+    let key = match &**index {
+        Expr::Str(key) if !is_reserved(key) => &**key,
+        _ => return None,
+    };
+    let alone = event_alone(v, expr, at.within(v, e, false))?;
+    Some((expr, key, alone))
+}
+
+/// The same for `m.o.x` alone. By the alias `m` of the source, `m.o.x` is
+/// `o.x`, and how many events a step took is no field of one.
+fn member_of_one<'e, 'a, 'p>(
+    v: &Validator,
+    e: &'e Expr,
+    at: At<'a, 'p>,
+) -> Option<(&'e Expr, &'e str, EventAlone<'e, 'a, 'p>)> {
+    let (Expr::Member { expr: of, member } | Expr::OptionalMember { expr: of, member }) = e else {
+        return None;
+    };
+    let (name, event, stood) = of_a_match(v, of, at)?;
+    let the_source = at.event().and_then(|at_hand| at_hand.alias);
+    let is_by_the_source = matches!(
+        &**of,
+        Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. }
+            if matches!(&**expr, Expr::Ident(of) if the_source == Some(of))
+    );
+    let is_a_field = member == "LEN" || matches!(at.used, Use::Text) || at.is_in_a_body();
+    if is_by_the_source || is_a_field {
+        return None;
+    }
+    let alone = EventAlone::new(name, Around::Value, event, &stood)?;
+    Some((of, member, alone))
+}
+
+/// The event `m.o` that `e`, `m.o.x`, reads a field of, and that field.
+pub(super) fn field_by_two_names<'e, 'a, 'p>(
+    v: &Validator,
+    e: &'e Expr,
+    at: At<'a, 'p>,
+) -> Option<(&'a Shape<'p>, &'e str)> {
+    member_of_one(v, e, at).map(|(_, field, of)| (of.event, field))
+}
+
+/// W055 on the name `e` alone, in the body of a function with these `calls`,
+/// where it is that of an event for one of them, and no field that is known
+/// there. The body reads the fields of the event that it is called for: another
+/// event is given to it.
+fn named_where_called(v: &mut Validator, e: &Expr, at: At<'_, '_>, calls: &Called<'_>, span: Span) {
+    let mut each = calls.each(at);
+    let named = each.find_map(|(at, call)| Some((named_there(v, e, at)?, call)));
+    let Some((there, call)) = named else {
+        return;
+    };
+    let read = quoted(&render(e));
+    let message = format!(
+        "{read} is a field here, and not the event {read}: the body of a function reads the \
+         fields of the event it is called for"
+    );
+    if is_said(v, &message, span) {
+        return;
+    }
+    let function = calls.function;
+    let mut functions = v.symbols.functions.get(function).into_iter();
+    let others = functions.any(|function| function.param_count > 0);
+    let before = if others { "..., " } else { "" };
+    let give = |event| quoted(&format!("{function}({before}{event})"));
+    let give: Vec<String> = there.give.iter().map(give).collect();
+    let mut hint = if give.is_empty() {
+        of_a_not(&render(e))
+    } else {
+        let named = if there.has_no_alias {
+            "end the step with `as x`, and "
+        } else {
+            ""
+        };
+        let give = give.join(" or ");
+        format!("{named}give the function the event as a parameter: {give}")
+    };
+    if let Some(field) = there.may_be_carried {
+        let field = quoted(&written(field));
+        hint.push_str(&format!(
+            ", or declare the field {field} in the `event` that carries it"
+        ));
+    }
+    v.diagnostics.push(Diagnostic {
+        severity: Severity::Warning,
+        span,
+        message,
+        code: Some(MAY_BE_CARRIED),
+        hint: Some(hint),
+        related: vec![RelatedSpan {
+            span: call,
+            message: "the function is called here".to_string(),
+        }],
+    });
+}
+
+/// What to say of `name`, the alias of a `NOT`.
+fn of_a_not(name: &str) -> String {
+    let name = quoted(name);
+    format!("{name} is the alias of a `NOT`, which takes no event: there is nothing to read")
+}
+
+/// What a name alone in the body of a function stands for at one of its calls.
+struct There<'e> {
+    /// What to give the function for it: the event, one of those that a closure
+    /// took, or nothing for the alias of a `.not()`.
+    give: Vec<String>,
+    /// It is the type of a step that has no alias, read by the alias `x`.
+    has_no_alias: bool,
+    /// The field that is meant, where the event read there may carry one.
+    may_be_carried: Option<&'e str>,
+}
+
+/// What the name `e` stands for where `at` says, at a call of the function in
+/// whose body it is: none where the program binds it, and where the event read
+/// there is known to have a field of that name.
+fn named_there<'e>(v: &Validator, e: &'e Expr, at: At<'_, '_>) -> Option<There<'e>> {
+    let (first, of, name) = match e {
+        Expr::Ident(name) => (name, None, name),
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => match &**expr {
+            Expr::Ident(first) => (first, Some(&**expr), member),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let at_hand = at.event()?;
+    let of_the_program = at.owns(first)
+        || v.symbols.variables.contains_key(first)
+        || v.constants.contains_key(first);
+    // `m.o.x`, by the alias of the source, is `o.x`.
+    let by_the_source = of.is_some() && is_before_a_dot(at) && at_hand.alias == Some(first);
+    let around = around(v, at, name);
+    let looked_at = matches!(around, Around::Looked | Around::Window(_));
+    if of_the_program || by_the_source || looked_at {
+        return None;
+    }
+    let (event, stood) = match of {
+        None => (at_hand, stands_for(at, name)),
+        Some(of) => match the_event(v, of, at) {
+            Some(event) => (event, Stood::in_the_match(event, name)),
+            // `Q.o`, by the name of the pattern that the stream reads.
+            None => {
+                let is_a_step = at_hand.step(name).is_some() && !at_hand.gives(first);
+                return (is_a_step && at_hand.closed()).then(|| There {
+                    give: vec![written(name)],
+                    has_no_alias: false,
+                    may_be_carried: None,
+                });
+            }
+        },
+    };
+    let of_one = || of_one_merged(event, name).filter(|_| !is_read_into(around, at));
+    let stood = stood.or_else(|| Some(of_one()?.0));
+    let judged = stood.as_ref().is_some_and(|stood| stood.judged);
+    let step = stood.as_ref().and_then(|stood| stood.step);
+    let give = match &stood {
+        _ if step.is_some_and(|step| step.negated) || event.has_a_not(name) => Vec::new(),
+        // In the condition that judges it, the event is read by its type.
+        Some(stood) if judged && !stood.taken => {
+            vec![step.filter(|_| event.listed())?.event_type.to_string()]
+        }
+        Some(stood) if !(stood.taken || judged || stood.source.is_some()) => return None,
+        Some(_) => match step.filter(|_| !judged) {
+            Some(step) if step.alias != Some(name) => vec![step.alias.unwrap_or("x").to_string()],
+            Some(step) if step.closure => {
+                let read = render(e);
+                vec![format!("last({read})"), format!("collect({read})")]
+            }
+            _ => vec![render(e)],
+        },
+        None if event.may_leave_out(name) => vec![render(e)],
+        None => return None,
+    };
+    Some(There {
+        give,
+        has_no_alias: !judged && step.is_some_and(|step| step.alias.is_none()),
+        may_be_carried: (!event.closed()).then_some(name),
+    })
+}
+
+/// `name`, where it is a field of one of the events that a `merge()` may give
+/// and stands for an event of another, a match: that event, and the one that has
+/// the field.
+fn of_one_merged<'a, 'p>(
+    event: &'a Shape<'p>,
+    name: &str,
+) -> Option<(Stood<'a, 'p>, &'a Shape<'p>)> {
+    let each = event.each().into_iter();
+    let (giving, others): (Vec<_>, Vec<_>) = each.partition(|event| event.holds(name));
+    let mut others = others.into_iter();
+    let giving = *giving.first()?;
+    let stood = others.find_map(|event| Stood::in_the_match(event, name))?;
+    Some((stood, giving))
+}
+
+/// Whether `name`, which the program writes `read`, is so. It is read as the
+/// field, and where the event may be meant a W055 has how to write each; in the
+/// body of a function, [`named_where_called`] has it.
+fn is_of_one_merged(
+    v: &mut Validator,
+    (read, name): (&str, &str),
+    way: Way<'_>,
+    event: &Shape<'_>,
+    around: Around<'_>,
+    at: At<'_, '_>,
+    span: Span,
+) -> bool {
+    let Some((stood, giving)) = of_one_merged(event, name) else {
+        return false;
+    };
+    let may_be_an_event = is_asked_for(around) || may_be_either(around);
+    if at.is_in_a_body() || is_read_into(around, at) || !may_be_an_event {
+        return true;
+    }
+    let (what, (source, field, of_a_step)) = match &stood.source {
+        Some(under) => {
+            let (source, field) = under.a_field_of(name);
+            let of_a_step = under.gives_as_a_step(&field);
+            ("source", (source, field, of_a_step))
+        }
+        None => ("step", (name, stood.event.a_field(), true)),
+    };
+    let message =
+        format!("`{read}` reads the field `{name}` of the events, and not the {what} `{name}`");
+    let of_the_event = quoted(&way.write(source, &field, of_a_step));
+    let its_stream = giving.names_of_itself().next();
+    let the_field = match its_stream {
+        Some(stream) if event.branch(stream).is_some() => {
+            format!("the field is {}", quoted(&member_of(stream, name)))
+        }
+        _ => "give the field another name where a stream gives it".to_string(),
+    };
+    let hint = format!("read one of the fields of the event: {of_the_event}; {the_field}");
+    say(v, Severity::Warning, MAY_BE_CARRIED, message, hint, span);
+    true
+}
+
+/// The field `name` that `.select(x)` names by its place, or the event, as in
+/// `.select(x: x)`.
+pub(super) fn check_field(v: &mut Validator, name: &String, at: At<'_, '_>, span: Span) {
+    let stood = at.event().zip(stands_for(at, name));
+    let read = stood.and_then(|(event, stood)| the_event_alone(name, Around::Field, event, &stood));
+    match read {
+        Some(read) => v.alone.keep(name, read),
+        None => named_by_its_place(v, name, Around::Field, at, span),
+    }
 }
 
 /// The field `name` of a trend, `.increasing(x)`.
@@ -696,8 +1279,18 @@ fn check_name(v: &mut Validator, name: &str, around: Around<'_>, at: At<'_, '_>,
         Mode::Event(shape) | Mode::Item(shape) => shape,
         Mode::AtLoad => return,
     };
-    if let Some(stood) = stands_for(at, name) {
+    let may_be_an_event = is_asked_for(around) || may_be_either(around);
+    let stood = would_stand_for(at, name);
+    if let Some(stood) = stood.filter(|stood| may_be_an_event || !stood.undeclared) {
         return alone(v, name, around, event, &stood, at, span);
+    }
+    let two = (name, name);
+    if is_of_one_merged(v, two, Way::TwoNames, event, around, at, span) {
+        return;
+    }
+    if event.may_leave_out(name) {
+        is_a_source_too(v, two, Way::TwoNames, event, around, at, span);
+        return;
     }
     let of_a_trend = matches!(around, Around::Trend);
     if !of_a_trend && is_computed(v, name, event, at.is_in_a_body(), span) {
@@ -734,6 +1327,8 @@ fn check_name(v: &mut Validator, name: &str, around: Around<'_>, at: At<'_, '_>,
             let of_two = || two.and_then(|two| without_backquotes(two, event));
             let hint = of_the_program
                 .or_else(of_two)
+                .or_else(|| event.has_a_not(name).then(|| of_a_not(name)))
+                .or_else(|| the_event_before(name, event, given))
                 .unwrap_or_else(|| how_to_read(name, None, name, None, event, given));
             refuse_field(v, name, (name, event), given, hint, span);
         }
@@ -746,6 +1341,22 @@ fn check_name(v: &mut Validator, name: &str, around: Around<'_>, at: At<'_, '_>,
         Names::Given(_) => undeclared_of_a_step(v, name, event, span),
         Names::Open => {}
     }
+}
+
+/// What to write for `name`, the event that a stream reads, where `event` is what
+/// an operator made of it with the names `given`: the operator is to give it too.
+fn the_event_before(name: &str, event: &Shape<'_>, given: Origins<'_, '_>) -> Option<String> {
+    if !event.is_of_an_operator() || !event.is_named(name) {
+        return None;
+    }
+    let got = given.iter().find_map(|given| given.got());
+    if got.is_some_and(|got| got.is_itself(name, false)) {
+        let field = own_name(name, "event", &|name| is_taken(given, name));
+        let give = add(given, &field, &written(name));
+        return Some(and_write(given, give, &quoted(&field)));
+    }
+    let field = member_of(name, &event.a_field());
+    Some(format!("read one of its fields: {}", quoted(&field)))
 }
 
 /// W034 on `name`, one name with a dot, `l_source.ip`, which the match `event`
@@ -889,34 +1500,49 @@ fn alone(
         };
         return read.alone(v, name, under, around);
     }
-    let the_event = matches!(
-        around,
-        Around::Function(_) | Around::Alias(..) | Around::Value
-    );
     if matches!(around, Around::Looked) {
         return;
+    }
+    let the_event = !stood.undeclared && (is_asked_for(around) || matches!(around, Around::Text));
+    // The type of the event says that it has no such field.
+    let declared = event.listed() && may_be_either(around);
+    let no_event = no_event(name, around, stood, at);
+    if let Some((why, hint)) = &no_event {
+        if the_event || declared || event.closed() {
+            let message = format!("`{name}` has no value here: {why}");
+            return say(v, Severity::Error, NOT_GIVEN, message, hint.clone(), span);
+        }
     }
     if !event.closed() && !the_event {
         if let Names::Given(given) = &event.names {
             refuse(v, name, given, format!("write `{field}`"), span);
         } else if let Some(event_type) = event.declared_type() {
             let message = format!("reference to undeclared field '{name}' on event '{event_type}'");
-            let hint = format!("`{name}` stands for an event too: `{field}` is one of its fields");
+            let of_the_event = no_event.map_or_else(
+                || {
+                    format!(
+                        "the event `{name}` is read by its fields, {}",
+                        quoted(&field)
+                    )
+                },
+                |(_, hint)| format!("for the event, {hint}"),
+            );
+            let hint = format!(
+                "declare {} in `event {event_type}` to read that field; {of_the_event}",
+                quoted(&written(name)),
+            );
             say(v, Severity::Warning, UNDECLARED_FIELD, message, hint, span);
+        } else if (is_asked_for(around) || may_be_either(around)) && !at.is_in_a_body() {
+            let hint = no_event.map(|(_, hint)| hint);
+            let hint = hint.unwrap_or_else(|| once_declared(v, name, around, event, stood));
+            let message = unless_carried(name, name);
+            say(v, Severity::Warning, MAY_BE_CARRIED, message, hint, span);
         }
         return;
     }
-    // On the match, the events of a step are read whole too.
     let alias = stood.step.and_then(|step| step.alias);
-    let of_the_match = event.matched.iter();
-    let whole = of_the_match
-        .filter(|step| stood.step.is_some_and(|stood| std::ptr::eq(stood, *step)))
-        .find_map(|step| Some(format!("first({})", step.alias?)));
-    let mut hint = match (around, &whole) {
-        _ if stood.step.is_some() && alias.is_none() && !stood.judged => {
-            format!("end that step with `as x` and read its fields: `{field}`")
-        }
-        (Around::Alias(a, op, b), _) => {
+    let mut hint = match (around, alias) {
+        (Around::Alias(a, op, b), Some(_)) => {
             let of = |name| stands_for(at, name).map_or_else(String::new, |s| s.field(name));
             format!(
                 "compare a field of each: `{} {} {}`",
@@ -925,20 +1551,25 @@ fn alone(
                 of(b)
             )
         }
-        (Around::Key(key), _) if stood.judged => format!("write `{key}`"),
-        (Around::Key(key), _) => {
-            format!("write {}", quoted(&member_of(alias.unwrap_or(name), key)))
+        // The type of the event that another step took: it is read by the alias.
+        (around, _) if !stood.is_of(name) && !matches!(around, Around::Text) => {
+            let end = alias.map_or("end that step with `as x`, and ", |_| "");
+            let alias = alias.unwrap_or("x");
+            format!("{end}write `{alias}` for its event, `{field}` for one of its fields")
         }
-        (Around::List, Some(_)) => {
-            let alias = alias.unwrap_or(name);
+        (Around::Window(function), Some(alias)) => over_the_matches(function, alias),
+        (Around::List, Some(alias)) if matches!(at.mode, Mode::Event(_)) => {
             format!("`collect({alias})` is the list of the events `{alias}` took")
         }
-        (Around::Window(function), Some(_)) => over_the_matches(function, alias.unwrap_or(name)),
-        (_, Some(whole)) => whole_or_a_field(around, name, whole, &field),
-        (Around::Function(function), None) => format!(
-            "give `{function}` the fields it reads, each a parameter: `{function}({field})`"
-        ),
-        (_, None) => format!("read one of its fields: `{field}`"),
+        (Around::Text, _) if matches!(at.used, Use::Text) => {
+            let given = own_name(name, "event", &|name| event.holds(name));
+            let read = written(alias.unwrap_or(name));
+            format!(
+                "write one of its fields, `{{{field}}}`, or give it a name first: \
+                 `.select({given}: {read}, ...)`, then `{{{given}}}`"
+            )
+        }
+        _ => format!("read one of its fields: `{field}`"),
     };
     if !event.closed() {
         hint.push_str(&format!(
@@ -947,6 +1578,85 @@ fn alone(
     }
     let message = format!("`{name}` has no value here: {ALONE}");
     say(v, Severity::Error, NOT_GIVEN, message, hint, span);
+}
+
+/// Why `name`, the alias of a step, is no event there, and what to write: a
+/// closure took several, and a step none while its event is judged.
+fn no_event(
+    name: &str,
+    around: Around<'_>,
+    stood: &Stood<'_, '_>,
+    at: At<'_, '_>,
+) -> Option<(&'static str, String)> {
+    let step = stood.step.filter(|step| step.alias == Some(name))?;
+    let of_the_last = || {
+        let field = quoted(&member_of(name, &step.event.a_field()));
+        format!("{field} is a field of the last of them")
+    };
+    if stood.judged {
+        let (why, field) = if step.closure {
+            (SEVERAL, of_the_last())
+        } else {
+            let field = quoted(&step.event.a_field());
+            (NOT_BOUND, format!("{field} is a field of it"))
+        };
+        let is_listed = at.event().is_some_and(Shape::listed);
+        let once = if is_listed {
+            ""
+        } else {
+            ", once an `event` declares it"
+        };
+        let whole = format!("`{}`, its type, the event judged{once}", step.event_type);
+        return (!stood.taken).then(|| (why, format!("{field}, and {whole}")));
+    }
+    if step.closure && !matches!(around, Around::Window(_) | Around::Trend) {
+        // The condition of a step does not go over the events of a closure.
+        let hint = match at.mode {
+            Mode::Step(_) => of_the_last(),
+            _ => format!(
+                "`last({name})` is the last of them, `collect({name})` their list, and \
+                 `count({name})` how many"
+            ),
+        };
+        return Some((SEVERAL, hint));
+    }
+    if step.negated {
+        return Some(("it stands for no event", of_a_not(name)));
+    }
+    (!stood.taken).then(|| {
+        let hint = "a step reads the aliases of the steps before it: compare in the later step";
+        ("it takes its event after this step", hint.to_string())
+    })
+}
+
+/// What to write for `name`, which is read as a field of `event`, of which
+/// nothing says what it holds: with a declaration, it is the event `stood`.
+fn once_declared(
+    v: &Validator,
+    name: &str,
+    around: Around<'_>,
+    event: &Shape<'_>,
+    stood: &Stood<'_, '_>,
+) -> String {
+    let field = stood.field(name);
+    let read = match around {
+        Around::Tested => format!("test one of its fields, `{field} is null`"),
+        Around::Key(key) if stood.judged => format!("read its field {}", quoted(&written(key))),
+        Around::Key(key) if stood.is_of(name) => {
+            format!("read its field {}", quoted(&member_of(name, key)))
+        }
+        _ => format!("read one of its fields, `{field}`"),
+    };
+    if !stood.is_of(name) {
+        return format!("it is the type of the event of another step: {read}");
+    }
+    let is_a_type =
+        |name: &&str| event.alias != Some(*name) && !v.symbols.streams.contains_key(*name);
+    let declare = match event.names_of_itself().find(is_a_type) {
+        Some(event) => quoted(&format!("event {event}")),
+        None => "the type of the event read".to_string(),
+    };
+    format!("declare {declare} for `{name}` to be the event, or {read}")
 }
 
 /// How an `.aggregate()` reads what `function` gives of the step `name` of
@@ -959,27 +1669,17 @@ fn over_the_matches(function: &str, name: &str) -> String {
     )
 }
 
-/// How to read the event that the step `name` took: `whole`, `first(b)`, is
-/// the event itself, and `field` a field of it.
-fn whole_or_a_field(around: Around<'_>, name: &str, whole: &str, field: &str) -> String {
-    if matches!(around, Around::Tested) {
-        format!(
-            "`{whole} is null` holds when `{name}` took no event, and {} when its event has no \
-             such field",
-            quoted(&format!("{field} is null"))
-        )
-    } else {
-        let field = quoted(field);
-        format!("`{whole}` is the event itself, and {field} one of its fields")
-    }
-}
-
 /// The name and the key of the source of a join that `e` names, alone.
 pub(super) fn key_of_a_source(v: &Validator, e: &Expr, at: At<'_, '_>) -> Option<(String, String)> {
     let at = match at.called {
         Some(called) => at.on(&called.events.first()?.0),
         None => at,
     };
+    // On a match, it is null where the match has no event of the source, but in
+    // the body of a function, where it is a field.
+    if at.event().is_some_and(Shape::closed) && !at.is_in_a_body() {
+        return None;
+    }
     let whole;
     let (name, under, way) = match e {
         Expr::Ident(name) => (name, stands_for(at, name)?.source?, Way::TwoNames),
@@ -1050,11 +1750,21 @@ impl OnAMatch<'_, '_> {
             "{} reads the field {field} of the events{why}",
             quoted(self.read)
         );
-        // No `event` declares a field whose name has a dot.
-        let hint = if carried.contains('.') {
-            write.to_string()
-        } else {
-            format!("{write}, or declare the field {field} in the `event` that carries it")
+        let mut sides = self.event.sides();
+        let declared = sides.find(|side| side.event.holds(carried));
+        let its_own = |source| quoted(&self.way.write(source, carried, false));
+        let hint = match declared {
+            // No `event` declares a field whose name has a dot.
+            _ if carried.contains('.') => write.to_string(),
+            Some(side) if self.event.may_leave_out(carried) => format!(
+                "{write}; an object {field} is read as {}: declare the type of that field for \
+                 {field} to be one of the two",
+                its_own(side.source)
+            ),
+            Some(side) => format!("{write}; the field is {}", its_own(side.source)),
+            None => {
+                format!("{write}, or declare the field {field} in the `event` that carries it")
+            }
         };
         say(
             v,
@@ -1072,7 +1782,8 @@ impl OnAMatch<'_, '_> {
     /// that name, which is what `an_object` reads. Else an event of the
     /// outside may carry it, whatever its type declares: a warning where
     /// nothing but a plain value is read so, where the types are declared
-    /// without it, and where the name is that of two sources.
+    /// without it, where one has it and does not say if it is an object, and
+    /// where the name is that of two sources.
     fn severity(
         &self,
         fields: &[&str],
@@ -1082,7 +1793,9 @@ impl OnAMatch<'_, '_> {
         let event = self.event;
         let may_hold = event.may_hold(fields);
         let of_two = event.is_of_one_join() && !under.either.is_empty();
-        if an_object && !may_hold {
+        if fields.iter().any(|field| event.may_leave_out(field)) {
+            Some(Severity::Warning)
+        } else if an_object && !may_hold {
             Some(Severity::Error)
         } else if fields.iter().any(|field| event.is_held(field)) {
             None
@@ -1107,27 +1820,31 @@ impl OnAMatch<'_, '_> {
             return;
         }
         let event = self.event;
+        // Said by [`named_where_called`].
+        if at.is_in_a_body() && event.has_an_object_left_out(name) {
+            return;
+        }
         let (source, key) = under.a_field_of(name);
         let field = |field: &str| {
             let of_a_step = under.gives_as_a_step(field);
             self.way.write(source, field, of_a_step)
         };
         let written = field(&key);
-        let the_event = matches!(
-            around,
-            Around::Function(_)
-                | Around::Alias(..)
-                | Around::Tested
-                | Around::Key(_)
-                | Around::Value
-        );
+        // In a body, `X ?? y` reads a field, and is `y` where no match holds it.
+        let has_a_default =
+            at.is_in_a_body() && matches!(at.held, Some((Expr::Coalesce { .. }, _)));
+        let the_event = is_asked_for(around)
+            || matches!(around, Around::Tested | Around::Key(_) | Around::Text) && !has_a_default;
         let Some(severity) = self.severity(&[name], under, the_event) else {
             return;
         };
         let refused = severity == Severity::Error;
         let is_a_key = under.events.first().is_none_or(|found| found.key.is_some());
-        // On the match itself, the events of its steps are read whole too.
-        let whole = refused && under.is_a_step() && matches!(self.way, Way::TwoNames);
+        // On the match itself, the events of a closure are read whole too.
+        let whole = refused
+            && under.takes_several()
+            && matches!(self.way, Way::TwoNames)
+            && !matches!(around, Around::Text | Around::Window(_));
         // A constant has the name of the source, and is read by it alone.
         let is_a_constant = matches!(self.way, Way::TwoNames) && v.constants.contains_key(name);
         let renamed = of_the_program(v, name, at).filter(|_| is_a_constant);
@@ -1148,7 +1865,16 @@ impl OnAMatch<'_, '_> {
                 format!("compare a field of each: {}", quoted(&compared))
             }
             Around::Key(key) if under.gives(key) => format!("write {}", quoted(&field(key))),
-            _ if whole => whole_or_a_field(around, name, &format!("first({name})"), &written),
+            Around::Tested if whole => format!(
+                "`first({name}) is null` holds when `{name}` took no event, and {} when the last \
+                 of them has no such field",
+                quoted(&format!("{written} is null"))
+            ),
+            _ if whole => format!(
+                "`first({name})` is the first of them, `last({name})` the last, and {} a field \
+                 of the last",
+                quoted(&written)
+            ),
             Around::Function(function) => format!(
                 "give `{function}` the fields it reads, each a parameter: {}",
                 quoted(&format!("{function}({written})"))
@@ -1171,7 +1897,7 @@ impl OnAMatch<'_, '_> {
             ));
         }
         match &*under.either {
-            [] => self.refuse(v, ALONE, hint),
+            [] => self.refuse(v, if whole { SEVERAL } else { ALONE }, hint),
             either => {
                 let could_be = either_of(either.iter().map(|side| side.source));
                 let why = format!("it could be {could_be}, and a source is read by its own name");
@@ -1411,13 +2137,31 @@ fn is_a_source(
     at: At<'_, '_>,
     span: Span,
 ) -> bool {
-    let Some(under) = event.under(name).filter(|_| !event.holds(name)) else {
-        return false;
-    };
     let read = format!("{object}.{name}");
     let around = around(v, at, name);
+    if is_of_one_merged(v, (&read, name), way, event, around, at, span) {
+        return true;
+    }
+    let is_a_field = event.holds(name) && !event.may_leave_out(name);
+    !is_a_field && is_a_source_too(v, (&read, name), way, event, around, at, span)
+}
+
+/// Whether `name`, which the program writes `read`, is a source of the join
+/// whose match `event` is, alone: then it is said of, whatever the match holds.
+fn is_a_source_too(
+    v: &mut Validator,
+    (read, name): (&str, &str),
+    way: Way<'_>,
+    event: &Shape<'_>,
+    around: Around<'_>,
+    at: At<'_, '_>,
+    span: Span,
+) -> bool {
+    let Some(under) = event.under(name) else {
+        return false;
+    };
     let read = OnAMatch {
-        read: &read,
+        read,
         event,
         way,
         at,
@@ -1710,11 +2454,23 @@ fn check_field_of_a_source(
 }
 
 /// W034 on the field `member`, which no source it is read `under` is known to
-/// have: the type of one is declared without it, and the operators of another
-/// give it other names.
+/// have.
 fn undeclared_of_a_source(v: &mut Validator, member: &str, under: &Under<'_, '_>, span: Span) {
+    let events = under.events.iter().flat_map(|found| found.event.each());
+    undeclared_of(v, member, events, span);
+}
+
+/// W034 on the field `member`, which none of `events` is known to have: the
+/// type of one is declared without it, and the operators of another give it
+/// other names.
+fn undeclared_of<'a, 'p: 'a>(
+    v: &mut Validator,
+    member: &str,
+    events: impl IntoIterator<Item = &'a Shape<'p>>,
+    span: Span,
+) {
     let mut said = None;
-    for event in under.events.iter().flat_map(|found| found.event.each()) {
+    for event in events {
         if event.closed() {
             if event.gives(member) {
                 return;
@@ -1771,7 +2527,7 @@ pub(super) fn check_text(v: &mut Validator, text: &str, at: At<'_, '_>, span: Sp
                 continue;
             }
         }
-        super::values::expr(v, &path(name), at.using(Use::Given(None)), span);
+        super::values::expr(v, &path(name), at.using(Use::Text), span);
     }
 }
 
@@ -1825,7 +2581,7 @@ pub(super) fn check_topic(
     };
     // Joined, each is an operand of a `+`.
     let used = match parts.len() {
-        1 => Use::Given(None),
+        1 => Use::Field,
         _ => Use::Read,
     };
     let written = args::render_config(&topic.value);
@@ -1841,10 +2597,13 @@ pub(super) fn check_topic(
             written_at(v),
         );
     };
+    // The names as the program holds them, where the marks are kept.
+    let mut in_the_program = args::names_in(&topic.value).into_iter();
     for part in &parts {
         let Some(read) = part.read() else {
             continue;
         };
+        let written = in_the_program.next();
         let (name, last) = match part {
             TopicPart::Path(names) => (&names[0], &names[names.len() - 1]),
             TopicPart::Name(name) | TopicPart::Text(name) => (name, name),
@@ -1889,7 +2648,7 @@ pub(super) fn check_topic(
             refuse(v, &why, hint);
             continue;
         }
-        super::values::expr(v, &read, at.using(used), span);
+        super::values::expr(v, written.unwrap_or(&read), at.using(used), span);
     }
 }
 
@@ -2826,10 +3585,19 @@ pub(super) fn check_key(v: &mut Validator, key: &Key<'_>, span: Span) {
         let is_given = steps.iter().any(|step| step.event.gives(field));
         is_given.then(|| format!("{alias}_{field}"))
     });
+    let steps = key.event.steps(field);
+    let named = steps.first().map(|step| step.event.a_field());
     let hint = match (of_a_match, of_a_step) {
         (_, Some(name)) => {
             format!(
                 "the match gives it under one name, `{name}`: write {}",
+                by(&name)
+            )
+        }
+        _ if named.is_some() => {
+            let name = format!("{field}_{}", named.unwrap_or_default());
+            format!(
+                "a key is one field, and `{field}` a step: write {}",
                 by(&name)
             )
         }

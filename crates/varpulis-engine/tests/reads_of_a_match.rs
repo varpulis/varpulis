@@ -8,6 +8,7 @@
 //! The events come with their time beside their fields, and have no field
 //! `timestamp`: a read that finds the field and not the time fails here.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::DateTime;
@@ -131,6 +132,37 @@ fn reads() -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// The alias of a step alone, in each form that takes a value: the event the
+/// step took, as a map of its fields.
+fn names_alone() -> Vec<(&'static str, Value)> {
+    let a = json!({ "k": "x", "v": 7, "one": 1, "timestamp": 1000, "event_type": "A" });
+    let c = json!({ "k": "x", "v": 9, "timestamp": 6000, "event_type": "C" });
+    vec![
+        ("a", a.clone()),
+        ("c", c.clone()),
+        ("[a, 1]", json!([a, 1])),
+        ("{ \"of\": c }", json!({ "of": c })),
+        ("if a.v > 1 then a else c", a.clone()),
+        ("a == first(a)", json!(true)),
+        ("a == c", json!(false)),
+        ("a is null", json!(false)),
+        ("is_null(c)", json!(false)),
+        ("a[\"v\"]", json!(7)),
+        ("a[\"timestamp\"]", json!(1000)),
+        ("a[\"zz\"] is null", json!(true)),
+        ("get(c, \"event_type\")", json!("C")),
+        ("len(a)", json!(5)),
+        ("a.len()", json!(5)),
+        ("a.contains(\"one\")", json!(true)),
+        ("coalesce(a, 0)", a.clone()),
+        ("a ?? 0", a),
+        ("[a, c].map(e => e.v)", json!([7, 9])),
+        ("[a, c].filter(e => e.v > 8)", json!([c])),
+        // A parameter comes before the step of its name.
+        ("[2].map(a => a)", json!([2])),
+    ]
+}
+
 /// A name for each read of a program, and the read.
 type Named<'a> = [(String, &'a str, &'a Value)];
 
@@ -145,17 +177,23 @@ fn fields(reads: &Named<'_>, each: impl Fn(&str) -> String) -> String {
 /// The stream that reads `@` by windows, `window`, and gives the last value
 /// each read has there.
 fn aggregated(window: &str, reads: &Named<'_>) -> String {
-    let last = fields(reads, |read| format!("last({read})"));
+    // In an `.aggregate()`, `last(a)` is over the matches: of each, `last(a)`.
+    let last = fields(reads, |read| match read {
+        "a" | "c" => format!("last(last({read}))"),
+        read => format!("last({read})"),
+    });
     let named = reads.iter().map(|(name, ..)| format!("{name}: {name}"));
     let named = named.collect::<Vec<_>>().join(", ");
     format!("stream S = @\n    .window({window})\n    .aggregate({last})\n    .emit({named})\n")
 }
 
-/// Whether each read gives what it is to give, as one condition.
+/// Whether each read gives what it is to give, as one condition. On the match of
+/// a join, a name that is compared is a field: what gives a map is read in a list.
 fn holds(reads: &Named<'_>) -> String {
-    let each = reads
-        .iter()
-        .map(|(_, read, value)| format!("({read}) == {value}"));
+    let each = reads.iter().map(|(_, read, value)| match value {
+        Value::Object(_) => format!("[{read}] == [{value}]"),
+        value => format!("({read}) == {value}"),
+    });
     each.collect::<Vec<_>>().join(" and ")
 }
 
@@ -171,6 +209,8 @@ type Place = (&'static str, Gives, Writes);
 
 /// What writes the program with the reads in a place.
 type Writes = fn(&Named<'_>) -> String;
+
+const BODY: &str = "the body of a function";
 
 /// The operators that a stream may read a match with.
 const OPERATORS: [Place; 8] = [
@@ -196,7 +236,7 @@ const OPERATORS: [Place; 8] = [
     ("a window of time", Gives::Values, |reads| {
         aggregated("10s", reads)
     }),
-    ("the body of a function", Gives::Values, |reads| {
+    (BODY, Gives::Values, |reads| {
         let mut functions = String::new();
         for (name, read, _) in reads {
             functions.push_str(&format!(
@@ -249,17 +289,6 @@ const OF_A_SEQUENCE: [From; 11] = [
         "stream M = @\n    .where(match_count > 0)\n    .emit()\n\nstream N = M\n\n",
         "N",
     ),
-    ("a merge", "stream M = @\n\n", "merge(M, Other)"),
-    (
-        "the branch of a merge",
-        "stream M = @\n\n",
-        "merge(stream Big = M .where(match_count > 0), stream Rest = Other)",
-    ),
-    (
-        "a merge of streams that pass it on",
-        "stream M = @\n\nstream N = M\n    .where(b.v > 0)\n\n",
-        "merge(N, Other)",
-    ),
     // A join gives the match of a source by the names it has.
     (
         "a join that takes it",
@@ -276,7 +305,31 @@ const OF_A_SEQUENCE: [From; 11] = [
         "stream M = @\n\nstream J = join(M, D)\n    .on(M.k == D.k)\n    .window(1m)\n\n",
         "join(J, D)\n    .on(J.k == D.k)\n    .window(1m)",
     ),
+    // Past here another event is read beside it.
+    ("a merge", "stream M = @\n\n", "merge(M, Other)"),
+    (
+        "the branch of a merge",
+        "stream M = @\n\n",
+        "merge(stream Big = M .where(match_count > 0), stream Rest = Other)",
+    ),
+    (
+        "a merge of streams that pass it on",
+        "stream M = @\n\nstream N = M\n    .where(b.v > 0)\n\n",
+        "merge(N, Other)",
+    ),
 ];
+
+/// Of [`OF_A_SEQUENCE`], the ways of the match alone, and those of a join that
+/// takes it. After them, another event is read beside it.
+const ALONE: Range<usize> = 0..5;
+const JOINED: Range<usize> = 5..8;
+
+/// The types of the events of [`events`]: a match that a `D` is joined to has no
+/// field named as a step.
+const TYPES: &str = "event A:\n    k: str\n    v: int\n    one: int\n\n\
+                     event B:\n    k: str\n    v: int\n    tag: str\n\n\
+                     event C:\n    k: str\n    v: int\n\nevent D:\n    k: str\n\n\
+                     event Other:\n    k: str\n\n";
 
 /// A join of two sources, one of them a stream that has two names.
 const JOIN: &str = "join(Order, Payments)\n    .on(Order.k == Payments.k)\n    .window(1m)";
@@ -335,6 +388,28 @@ fn reads_of_a_join() -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// The name of a source alone: the event that it gave the match.
+fn sources_alone() -> Vec<(&'static str, Value)> {
+    let order = json!({
+        "k": "x", "v": 7, "one": 1, "LEN": 40, "timestamp": 1000, "event_type": "Order"
+    });
+    let paid = json!({
+        "k": "x", "v": 9, "tag": "t", "timestamp": 3000, "event_type": "Payments"
+    });
+    vec![
+        ("[Order]", json!([order])),
+        ("[Payments, Payment]", json!([paid, paid])),
+        ("{ \"of\": Payment }", json!({ "of": paid })),
+        ("Order is null", json!(false)),
+        ("is_null(Payment)", json!(false)),
+        ("Order[\"v\"]", json!(7)),
+        ("get(Payments, \"tag\")", json!("t")),
+        ("Payment[\"timestamp\"]", json!(3000)),
+        ("[Order, Payment].map(e => e.v)", json!([7, 9])),
+        ("[2].map(Order => Order)", json!([2])),
+    ]
+}
+
 const OF_A_JOIN: [From; 8] = [
     ("its own stream", "", JOIN),
     (
@@ -349,12 +424,6 @@ const OF_A_JOIN: [From; 8] = [
         "stream M = @\n    .where(Order.v > 0)\n    .emit()\n\nstream N = M\n\n",
         "N",
     ),
-    ("a merge", "stream M = @\n\n", "merge(M, Other)"),
-    (
-        "the branch of a merge",
-        "stream M = @\n\n",
-        "merge(stream Big = M .where(Payment.v > 0), stream Rest = Other)",
-    ),
     (
         "a join of the join",
         "stream M = @\n\n",
@@ -365,10 +434,22 @@ const OF_A_JOIN: [From; 8] = [
         "stream M = @\n\nstream J = join(D, M)\n    .on(M.k == D.k)\n    .window(1m)\n\n",
         "J",
     ),
+    // Past here another event is read beside it.
+    ("a merge", "stream M = @\n\n", "merge(M, Other)"),
+    (
+        "the branch of a merge",
+        "stream M = @\n\n",
+        "merge(stream Big = M .where(Payment.v > 0), stream Rest = Other)",
+    ),
 ];
+
+/// The first of [`OF_A_JOIN`], that read no other event.
+const NO_OTHER_OF_A_JOIN: usize = 6;
 
 /// A match and what is read of it, where.
 struct Matched {
+    /// The reads are names alone, which the body of a function takes for fields.
+    alone: bool,
     /// The streams it reads.
     above: &'static str,
     text: &'static str,
@@ -377,22 +458,54 @@ struct Matched {
     from: &'static [From],
 }
 
-/// The match of a sequence, and that of a join.
-fn matches() -> [Matched; 2] {
+/// The match of a sequence, and that of a join; and the names alone of the
+/// events that each has, where no other event is read that may have a field of
+/// that name.
+fn matches() -> [Matched; 5] {
+    let (sequence, join) = (&OF_A_SEQUENCE, &OF_A_JOIN);
+    // On the match of a join, a name that is compared is a field.
+    let mut of_a_join = names_alone();
+    of_a_join.retain(|(read, _)| !read.contains("==") && !read.contains("??"));
     [
         Matched {
+            alone: false,
             above: "",
             text: MATCH,
             events: events(),
             reads: reads(),
-            from: &OF_A_SEQUENCE,
+            from: sequence,
         },
         Matched {
+            alone: true,
+            above: "",
+            text: MATCH,
+            events: events(),
+            reads: names_alone(),
+            from: &sequence[ALONE],
+        },
+        Matched {
+            alone: true,
+            above: TYPES,
+            text: MATCH,
+            events: events(),
+            reads: of_a_join,
+            from: &sequence[JOINED],
+        },
+        Matched {
+            alone: false,
             above: PAYMENTS,
             text: JOIN,
             events: events_of_a_join(),
             reads: reads_of_a_join(),
-            from: &OF_A_JOIN,
+            from: join,
+        },
+        Matched {
+            alone: true,
+            above: PAYMENTS,
+            text: JOIN,
+            events: events_of_a_join(),
+            reads: sources_alone(),
+            from: &join[..NO_OTHER_OF_A_JOIN],
         },
     ]
 }
@@ -436,7 +549,8 @@ fn places(matched: &Matched) -> Vec<Written> {
         // A join gives each match on its own: nothing gathers them there.
         let of_a_join = stream.replace('@', text).contains("join(");
         for (operator, gives, program) in OPERATORS {
-            if of_a_join && program(&[]).contains(".window(") {
+            let gathers = program(&[]).contains(".window(");
+            if (of_a_join && gathers) || (matched.alone && operator == BODY) {
                 continue;
             }
             let above = format!("{above}{between}").replace('@', text);
@@ -859,6 +973,169 @@ fn a_field_is_a_field_whatever_its_name() {
             &events,
             &[json!({ "k": "x", name: "z" })],
         );
+    }
+}
+
+/// The fields that an event may hold and `user.id` may be of, and what
+/// `user.id` gives of each. The last is none of them.
+fn of_a_dotted_name() -> [(&'static str, Value, Value); 4] {
+    [
+        ("id", json!("of the event"), json!("of the event")),
+        ("user.id", json!("of one name"), json!("of one name")),
+        (
+            "user",
+            json!({ "id": "of the object" }),
+            json!("of the object"),
+        ),
+        ("user_id", json!("of another name"), Value::Null),
+    ]
+}
+
+/// An event of the type `ty`, with these fields beside its key.
+fn holding(ty: &str, second: i64, mut fields: Value) -> Event {
+    fields["k"] = json!("x");
+    fields["@timestamp"] = json!(format!("1970-01-01T00:00:0{second}Z"));
+    event_from_json(ty, fields.to_string().as_bytes()).expect("an event")
+}
+
+/// What the program binds under `user`: a parameter, a variable of a function,
+/// the parameter of a lambda. It comes first, with the entry `id` or without.
+const BOUND: &str = "fn of_it(user: any) -> any:\n    return user.id\n\n\
+                     fn of_its_own() -> any:\n    let user = { \"id\": 2 }\n    \
+                     return user.id\n\n";
+fn bound() -> [(&'static str, Value); 4] {
+    [
+        ("of_it({ \"id\": 1 })", json!(1)),
+        ("of_it({ \"k\": 1 }) is null", json!(true)),
+        ("of_its_own()", json!(2)),
+        ("[{ \"id\": 3 }].map(user => user.id)[0]", json!(3)),
+    ]
+}
+
+/// `user.id` is, in this order: the entry `id` of what the program binds under
+/// `user`; the field `id` of the event of the step, or of the source, of that
+/// name; and on an event that has none, its field `user.id`, in one name, its
+/// field `id` where it is of the type `user`, then the entry `id` of the object
+/// in its field `user`. A field `user_id` is none of them. Each comes before
+/// all those after it, wherever the name is written.
+#[test]
+fn a_name_with_a_dot_is_read_in_one_order() {
+    let step = "Login as user -> Done as d\n    .within(1m)";
+    let join = "join(user, Done)\n    .on(user.k == Done.k)\n    .window(1m)";
+    let below = |of: &str| format!("stream M = {of}\n\n");
+    let (of_its_step, of_its_type) = (&["id"][..], &["user.id", "id", "user"][..]);
+    let of_another = &["user.id", "user"][..];
+    let mut programs = Vec::new();
+    for (above, reads, ty, order) in [
+        (String::new(), step, "Login", of_its_step),
+        (below(step), "M", "Login", of_its_step),
+        (below(step), "M as m", "Login", of_its_step),
+        (String::new(), "Login as user", "Login", of_its_step),
+        (String::new(), join, "user", of_its_step),
+        (below(join), "M", "user", of_its_step),
+        (String::new(), "user", "user", of_its_type),
+        (String::new(), "merge(user, Other)", "user", of_its_type),
+        (String::new(), "Login", "Login", of_another),
+        (String::new(), "Login as l", "Login", of_another),
+        (
+            below("user\n    .where(k == \"x\")"),
+            "M",
+            "user",
+            of_another,
+        ),
+    ] {
+        for held in 0..16 {
+            let mut fields = json!({});
+            let mut gives = Vec::new();
+            for (n, (field, value, of_it)) in of_a_dotted_name().into_iter().enumerate() {
+                if held >> n & 1 == 1 {
+                    fields[field] = value;
+                    gives.push((field, of_it));
+                }
+            }
+            let first = order.iter().find_map(|field| {
+                let of_it = gives.iter().find(|(held, _)| held == field);
+                of_it.map(|(_, of_it)| of_it.clone())
+            });
+            let mut read: Vec<(&str, Value)> = bound().to_vec();
+            read.push(("user.id is null", json!(first.is_none())));
+            if let Some(first) = first {
+                read.extend([("user.id", first.clone()), ("user?.id", first)]);
+            }
+            let fed = vec![holding(ty, 1, fields), event("Done", 2)];
+            programs.push((above.clone(), reads, fed, read));
+        }
+    }
+    on_threads(&programs, |(above, reads, fed, read)| {
+        let named: Vec<(String, &str, &Value)> = read
+            .iter()
+            .enumerate()
+            .map(|(n, (read, value))| (format!("x{n}"), *read, value))
+            .collect();
+        for (_, gives, program) in OPERATORS {
+            let program = program(&named);
+            // Nothing gathers the matches of a join there.
+            if reads.contains("join(") && program.contains(".window(") {
+                continue;
+            }
+            let expected = match gives {
+                Gives::Values => named
+                    .iter()
+                    .map(|(name, _, value)| (name.clone(), (*value).clone()))
+                    .collect(),
+                Gives::Holds => json!({ "holds": true }),
+            };
+            let program = format!("{BOUND}{above}{}", program.replace('@', reads));
+            check_given(&program, fed, &[expected]);
+        }
+    });
+}
+
+/// A key, the topic of a `.to()` and the condition of a later step read
+/// `user.id` in the same order.
+#[test]
+fn a_key_a_topic_and_a_condition_read_a_name_with_a_dot_in_that_order() {
+    // One field is `u`, and each of the others `other`.
+    let fed = |ty: &str, second: i64, one: &str, other: &str| {
+        let mut fields = json!({
+            "id": other, "user.id": other, "user": { "id": other }, "user_id": other
+        });
+        fields[one] = json!("u");
+        holding(ty, second, fields)
+    };
+    // Two events of one user, whose other fields differ.
+    let keyed = "stream S = Login as user\n    .partition_by(user.id)\n    .window(2)\n    \
+                 .aggregate(n: count(), of: last(user.id))\n    .emit(n: n, of: of)\n";
+    let of_one = |second, other: &str| fed("Login", second, "id", other);
+    check_given(
+        keyed,
+        &[of_one(1, "a"), of_one(2, "b")],
+        &[json!({ "n": 2, "of": "u" })],
+    );
+    let condition =
+        "stream S = Login as user -> Done where n == user.id as d\n    .within(1m)\n    \
+                     .emit(of: user.id)\n";
+    let done = |second, n: &str| event("Done", second).with_field("n", n);
+    check_given(
+        condition,
+        &[of_one(1, "a"), done(2, "a"), done(3, "u")],
+        &[json!({ "of": "u" })],
+    );
+    // The topic, on each kind of event.
+    for (reads, ty, one) in [
+        ("Login as user", "Login", "id"),
+        ("user", "user", "user.id"),
+        ("Login", "Login", "user.id"),
+    ] {
+        let vpl = format!(
+            "connector Out = kafka(brokers: [\"k:9092\"], topic: \"t\")\n\n\
+             stream S = {reads}\n    .to(Out, topic: \"t.\" + user.id)\n"
+        );
+        let mut program = Program::compile(&vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+        let emits = program.feed(fed(ty, 1, one, "a")).expect("an event");
+        let topics = emits.iter().filter_map(|emit| emit.sink.as_ref());
+        let topics: Vec<_> = topics.map(|sink| sink.topic.as_deref()).collect();
+        assert_eq!(topics, [Some("t.u")], "{vpl}");
     }
 }
 

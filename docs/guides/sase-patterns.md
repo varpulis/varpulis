@@ -76,13 +76,13 @@ stream Abroad = Login as l -> Purchase as p
 
 Here each purchase is judged on the four parts, and the run waits for the first
 that passes them all. The form of a part does not matter: a comparison, a
-function of the program or a method, what a field holds (`p.card.country`,
-`p.tags[0]`), an `if`, an `or`. One that compares two steps before the last is
-judged on the later of the two, and one that reads the first step alone on that
-step: an event that it refuses starts no run. `match_duration_ms` is the time from the
-first event to the one at hand, when the first step takes one event and has a
-name; `p.timestamp` is the time the engine placed the purchase at, as in the
-match.
+function of the program or a method, the event of a step by its name
+(`is_abroad(p, l)`), what a field holds (`p.card.country`, `p.tags[0]`), an `if`,
+an `or`. One that compares two steps before the last is judged on the later of the
+two, and one that reads the first step alone on that step: an event that it refuses
+starts no run. `match_duration_ms` is the time from the first event to the one at
+hand, when the first step takes one event and has a name; `p.timestamp` is the time
+the engine placed the purchase at, as in the match.
 
 Until a purchase passes, the run waits, up to its `within`. A pattern holds at most
 [10,000 runs](../language/syntax.md#conditions-without-a-value): past that, a new
@@ -92,11 +92,11 @@ maximum. With `.partition_by(user)`, each user has a maximum of their own.
 
 What no single event answers filters the match, and holds back no other part:
 
-- the events of a step as a whole: `count(b)`, `b.LEN`, `first(b)`, `b[0]`,
-  `sum(b.x)`;
+- the events of a step, all of them or one by its place: `count(b)`, `b.LEN`,
+  `first(b)`, `last(b)`, `b[0]`, `sum(b.x)`;
 - what the match alone has: `match_count`, `match_rate`, `timestamp`, the key of
   `.partition_by()`, and what a function reads of the match in its body
-  (give it `p.amount` as an argument instead);
+  (give it `p` or `p.amount` as an argument instead);
 - the event of a step in an `and` or an `or`, and of the step that a trend goes
   from;
 - the event of a closure, `b.x`, where each has its match (`.each()`, `.subsets()`),
@@ -898,7 +898,9 @@ stream Delivered = Paid
 - **Aliases**: only the alternative that matched binds its aliases. Give the
   alternatives the same alias, as `p` above, to read whichever came. A later
   step that reads an alias only some alternatives bind is flagged (W037): after
-  the others it has no value and the comparison fails.
+  the others it has no value and the comparison fails. In the stream that reads
+  the pattern, the alias of an alternative that did not match is null: were the
+  transfer above `as t`, `t is null` would say that the card paid.
 - **Every alternative is followed at once.** When an event starts an
   alternative that needs more events, the run forks: a copy goes on in that
   alternative and the run stays open to the others. In
@@ -1213,7 +1215,7 @@ Readings 10, 9, 8, 9, 12, then 11, of one sensor, give one alert, at the 11: `st
 
 A trend lasts to its own first fall, however many points it has. Past the twenty events a closure lists, `peak` is still its last point, and `steps` stays at 20, with the rest counted in `_kleene_truncated` ([the Kleene event cap](../language/operators.md#the-kleene-event-cap)).
 
-1. **A group is written.** A trend's group is its partition (`.partition_by()`), its run of the steps before the anchor step, and its keys: each field or field path that a part of the trend's condition, among the parts joined by `and` at its top, compares with `==` to the same field or path of the closure's own alias, of the anchor, or of a step before the anchor (`sensor_id == first.sensor_id`, `meta.site == first.meta.site`, either side). The key's value is the base's (below), or that step's; events without a value there, or with `null`, are one more group. Nothing else makes a group: a key inside a function, under `or` or `not`, between two different fields or paths, or reached through an index is a condition like any other, and so is one of `timestamp` or `event_type`, which are no fields. The group's run is its run past the anchor step: waiting for the trend's first point, or in the trend.
+1. **A group is written.** A trend's group is its partition (`.partition_by()`), its run of the steps before the anchor step, and its keys: each field or field path that a part of the trend's condition, among the parts joined by `and` at its top, compares with `==` to the same field or path of the closure's own alias, of the anchor, or of a step before the anchor (`sensor_id == first.sensor_id`, `meta.site == first.meta.site`, either side). The key's value is the base's (below), or that step's; events without a value there, or with `null`, are one more group. Nothing else makes a group: a key inside a function, under `or` or `not`, between two different fields or paths, or reached through a place in a list (`tags[0]`) is a condition like any other, and so is one of `timestamp` or `event_type`, which are no fields. The group's run is its run past the anchor step: waiting for the trend's first point, or in the trend.
 2. **Until the trend's first point, the base moves where the anchor step completes.** A run holds the trend's base, the event its rise is measured from: the last event of the anchor step (`first`), or, in a pattern that starts with the trend and has a step after it, the trend's first event. The anchor step completes at the step itself, at either alternative of an `or`, at the second half of an `and`, or at the last step of a sequence inside them. An event that completes it for a run of the group, and that the trend does not take as its first point, becomes the base, whatever part of the trend's condition refuses it. An event that only starts a part of the anchor step (the first step of a sequence in an `or`, one half of an `and`), or that the anchor's own condition refuses, moves no base: the runs it opens inside the anchor step follow the selection, as in a pattern without a trend. At the pattern's first step, the run that completes the anchor step takes the place of the group's waiting run, and when several do at one event, the one the selection opened last stays; under `.stnm()`, an event another run takes opens no run, and moves no base there. Past it, when the anchor step is one step or an `or` of single steps, the waiting run takes in place an event of its group that the step, or either alternative, takes: it keeps its earlier steps and its `within`, and the other alternative's alias no longer holds an event. An absence between the anchor and the trend changes nothing, and is watched from the new anchor. Under `where temperature > rising.temperature and temperature < first.temperature + 10`, after readings 10 and 5, a 12 rises from the 5, not from the 10, and a 16, too far above the 5, becomes the base. In a pattern that is only a trend, the trend's first event is a point: each reading is in one trend, which may hold that reading alone.
 3. **While the trend lasts,** an event of its type and group that does not continue it ends a trend that ends the pattern: the match comes out, and the event, which is not in the trend, opens the next run, under `.stnm()` as under the default. A reading of another sensor is such an event unless a key or `.partition_by()` sets the sensors apart. In a trend followed by another step, an event of its group that the next step does not take is a dip: the trend skips it, and it opens no run in the group. A run of the group that completes the anchor step while the trend lasts leaves, with the events it holds. In `(T as s and U as u) -> all T.increasing(v) as t`, a `U` completes the runs of the `T`s before it, and opens a run that waits for a `T`. When the next `T` starts or continues the trend, that run completes the `and` while the trend lasts, and leaves: a second rise after the first, with no `U` between them, gives no match, since the `U` went with the run that left.
 4. **An event that says nothing about the trend** opens no run in a group that has one, and neither moves the base, continues, ends nor dips the trend: an event of the trend's type that its condition does not take and that lacks a value the trend compares through the closure's own alias (no such field, or `null` there: the field of `.increasing()` and `.decreasing()` among them), and, on the events' time, an event stamped before the latest event of the group's run, which is hidden from that run (see [Sequence](#sequence)). An event the condition takes is in the trend, whatever it lacks: `where temperature > rising.temperature or alarm == true` takes a reading without `temperature` whose `alarm` is `true`. In a group that has no run, such an event is read as any other.

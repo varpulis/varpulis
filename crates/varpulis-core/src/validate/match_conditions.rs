@@ -698,11 +698,25 @@ impl<'p> Pattern<'p> {
                         }
                         _ => None,
                     },
-                    (_, Expr::Member { expr: of, .. } | Expr::OptionalMember { expr: of, .. })
-                        if own.is_some() && free(of, bound) == own =>
-                    {
-                        Some(entry_of((**expr).clone(), member))
-                    }
+                    (
+                        _,
+                        Expr::Member {
+                            expr: of,
+                            member: field,
+                        }
+                        | Expr::OptionalMember {
+                            expr: of,
+                            member: field,
+                        },
+                    ) if own.is_some() && free(of, bound) == own => Some(if member.is_empty() {
+                        // An event of the match that the step took ([`super::alone`]).
+                        Expr::Member {
+                            expr: Box::new(field_of("", field)),
+                            member: String::new(),
+                        }
+                    } else {
+                        entry_of((**expr).clone(), member)
+                    }),
                     _ => None,
                 }
             }
@@ -903,7 +917,7 @@ impl<'p> Pattern<'p> {
                     _ => None,
                 };
                 let which = of_a_list.map_or_else(
-                    || format!("a field of it, `{alias}.x`"),
+                    || format!("a field of it, `{alias}.x`, or the event, `{alias}`"),
                     |(xs, of)| format!("`{xs}`, or `{xs}.{of}()` where it is a list"),
                 );
                 format!("`{alias}` takes one event: read {which}")
@@ -978,8 +992,9 @@ impl<'p> Pattern<'p> {
             None => String::new(),
         };
         let own = step.filter.map_or("", |_| "... and ");
-        let condition = to_copy(&self.on_the_step(at, condition));
-        let condition = condition.unwrap_or_else(|| "...".to_string());
+        let mut condition = self.on_the_step(at, condition);
+        name_the_event(&mut condition, step.event_type);
+        let condition = to_copy(&condition).unwrap_or_else(|| "...".to_string());
         let named = step
             .alias
             .map_or(String::new(), |alias| format!(" as {alias}"));
@@ -1323,6 +1338,21 @@ fn read_the_last(e: &mut Expr, alias: &str) {
     }
 }
 
+/// The event at hand in `e` by its type, and one of the match that it is by the
+/// name it has there, as the `where` of a step names them.
+fn name_the_event(e: &mut Expr, event_type: &str) {
+    match e {
+        Expr::Member { expr, member } if matches!(&**expr, Expr::Ident(name) if name.is_empty()) => {
+            let name = match std::mem::take(member) {
+                whole if whole.is_empty() => event_type.to_string(),
+                name => name,
+            };
+            *e = Expr::Ident(name);
+        }
+        e => e.each_child_mut(&mut |child| name_the_event(child, event_type)),
+    }
+}
+
 /// `e` as a program writes it, but for the names that no program can write.
 fn to_copy(e: &Expr) -> Option<String> {
     Some(render(e)).filter(|text| !text.contains('\''))
@@ -1341,7 +1371,8 @@ fn call(function: &str, args: Vec<Expr>) -> Expr {
     }
 }
 
-/// `alias.f` in `e` made `f`, the field of the event.
+/// `alias.f` in `e` made `f`, the field of the event, and `alias` alone the event
+/// at hand.
 ///
 /// Not where a lambda parameter or a block's `let` takes the alias's name:
 /// there `alias` names it. One that takes the name of a field read through
@@ -1349,10 +1380,11 @@ fn call(function: &str, args: Vec<Expr>) -> Expr {
 /// renamed first, with its uses, to a name no program can write.
 pub fn read_alias_as_event(e: &mut Expr, alias: &str) {
     match e {
-        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } if matches!(&**expr, Expr::Ident(a) if a == alias) =>
-        {
-            let field = std::mem::take(member);
-            *e = Expr::Ident(field);
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } if matches!(&**expr, Expr::Ident(a) if a == alias) => {
+            match std::mem::take(member) {
+                whole if whole.is_empty() => **expr = Expr::Ident(whole),
+                field => *e = Expr::Ident(field),
+            }
         }
         Expr::Lambda { params, body } => {
             if params.iter().any(|p| p == alias) {
@@ -1574,8 +1606,9 @@ fn counted<'n>(names: impl Iterator<Item = &'n str>) -> HashMap<&'n str, usize> 
 
 /// W039: a condition after a pattern that filters the match, where a run could
 /// have waited for an event that meets it. The stream that reads a pattern's
-/// matches from another stream, alone, filters them so too.
-pub(super) fn check_program(v: &mut Validator, program: &Program, filters: &Filters<'_>) {
+/// matches from another stream, alone, filters them so too. `program` is as the
+/// engine reads it, with each event that is read by its name alone.
+pub(super) fn check_program(v: &mut Validator, program: &Program) {
     let (mut patterns, mut streams) = (HashMap::new(), HashMap::new());
     for stmt in &program.statements {
         match &stmt.node {
@@ -1597,6 +1630,7 @@ pub(super) fn check_program(v: &mut Validator, program: &Program, filters: &Filt
     }
     let bodies = Bodies::of(program);
     let declared = Rc::clone(&v.declared);
+    let filters = Filters::of(program, &declared.floats);
     // How many times the streams read each stream, or the types of a pattern's
     // steps for the pattern, and how many have each name for their source.
     let reads = LazyCell::new(|| counted(stream_reads(program).0.into_values().flatten()));

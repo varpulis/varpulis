@@ -143,10 +143,19 @@ a bare name is; `count(b)` and `first(b)` are of the first that has a step `b`.
 In one name, `` `b.x` `` is the field of a source `b` and never that of a step,
 which the match gives as `b_x`.
 
+The name of a source alone is [its event](../language/syntax.md#an-event-by-its-name),
+a map of its fields: `is_valid(Payment)`, `.emit(payment: Payment)`. It is null
+where the match has none. An object of that name in the event of another source,
+`Payment: map`, is not in its way: the match holds it under the name of its
+source alone. A field that the other source declares otherwise is: `Payment` is
+that field, and for one declared `any`, which may be either, `varpulis check`
+says so (W055).
+
 A step of a sequence below reads the bare fields of a match, `m.amount` in
-`Matches as m -> Refund as r`, and those of a source in one name between
-backquotes, ``m.`Payment.amount` ``. An `.emit()` of the join gives the fields
-it needs names of their own.
+`Matches as m -> Refund as r`, the event of a source, `m.Payment`, and its
+fields, `m.Payment.amount`, or in one name between backquotes
+``m.`Payment.amount` ``. An `.emit()` of the join gives the fields it needs names
+of their own.
 
 ### Names a Match Does Not Hold
 
@@ -156,11 +165,9 @@ matches as they are, and in the functions they call.
 
 | Written | Why it has no value | Write instead |
 |---|---|---|
-| `Payment is null`, `is_null(Payment)`, `.emit(p: Payment)` | alone, the name of a source stands for an event, which is read by its fields | its key, `Payment.order_id is null`, or the field you mean |
 | `Paymnt.amount` | no source has that name | `Payment.amount` |
 | `Payment.amount` where two sources read `Payment`, in a stream below the join | each source's fields are under its own name | `Refunds.amount` or `Charges.amount` |
 | `Order.timestamp` after `.select(id: Order.id)` | the `.select()` gives `id` and nothing else | `.select(id: Order.id, at: Order.timestamp)`, then `at` |
-| `m.Payment.amount` in a step, `Matches as m` | the match gives the field under one name | ``m.`Payment.amount` `` |
 
 A source that is a stream with a `.select()`, an `.aggregate()` or an
 `.emit()` gives the names of that operator and no other: `Paid.region` is
@@ -177,9 +184,10 @@ two sources read `Payment`, and a source's name read as a number or a text,
 gets none.
 
 A stream may read other events beside the matches, `merge(Matches, Alert)`. An
-`Alert` may carry an object `Payment`, so `Payment is null` and
-`m.Payment.amount` load there. They are refused where none of the events read
-can hold one.
+`Alert` may carry an object `Payment`, and a stream may give a field of that
+name: `Payment is null` is about that field there, on the matches too, with a
+warning (W055), and `Payment.amount` reads the source. Where none of the events
+read can hold one, `Payment` alone is the event of the source.
 
 A key of `.partition_by()` is one name, and `region` below a join is that of
 the first source that carries it. To partition by another's, name it first:
@@ -330,10 +338,35 @@ Each type of join gives these results, each at the time it carries:
   then one payment, the payment takes the last order, and the first comes out
   alone. A match that a `.where()` after the join drops is a pair all the
   same: its events do not come out alone.
-- **Test the missing side with `is null`**: `Payment.order_id is null` and
-  `Payment.paid is null` both hold for an unmatched order. `==` and `!=` with
-  `null` are refused (E064): for a field the event does not carry they have no
-  value, and a `.where()` drops the event.
+- **Test the missing side with `is null`**: `Payment is null` holds for an
+  unmatched order, and so do `Payment.order_id is null` and
+  `Payment.paid is null`. `==` and `!=` with `null` are refused (E064): for a
+  field the event does not carry they have no value, and a `.where()` drops the
+  event.
+
+That holds too where the event of one source has an object of the other's name,
+as in log schemas that give each subject its object:
+
+```vpl
+event network:
+    host: str
+    port: int
+    process: map
+
+event process:
+    host: str
+    name: str
+
+stream Unknown = left_join(network, process)
+    .on(network.host == process.host)
+    .window(1m)
+    .where(process is null)
+    .emit(host: network.host, port: port, by: network.process.name)
+```
+
+`Unknown` gives, once, each connection from a host of which no `process` came in
+the minute before it or after it, whatever its own object `process` holds: that
+is `network.process` on the match ([A Match as It Is](#a-match-as-it-is)).
 
 `right_join(A, B)` is `left_join(B, A)` with the roles of the sources swapped. A
 field read by its bare name is still that of the first source written, `A` here,
