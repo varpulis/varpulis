@@ -187,11 +187,13 @@ fn aggregated(window: &str, reads: &Named<'_>) -> String {
     format!("stream S = @\n    .window({window})\n    .aggregate({last})\n    .emit({named})\n")
 }
 
-/// Whether each read gives what it is to give, as one condition.
+/// Whether each read gives what it is to give, as one condition. On the match of
+/// a join, a name that is compared is a field: what gives a map is read in a list.
 fn holds(reads: &Named<'_>) -> String {
-    let each = reads
-        .iter()
-        .map(|(_, read, value)| format!("({read}) == {value}"));
+    let each = reads.iter().map(|(_, read, value)| match value {
+        Value::Object(_) => format!("[{read}] == [{value}]"),
+        value => format!("({read}) == {value}"),
+    });
     each.collect::<Vec<_>>().join(" and ")
 }
 
@@ -324,7 +326,8 @@ const JOINED: Range<usize> = 5..8;
 /// field named as a step.
 const TYPES: &str = "event A:\n    k: str\n    v: int\n    one: int\n\n\
                      event B:\n    k: str\n    v: int\n    tag: str\n\n\
-                     event C:\n    k: str\n    v: int\n\nevent D:\n    k: str\n\n";
+                     event C:\n    k: str\n    v: int\n\nevent D:\n    k: str\n\n\
+                     event Other:\n    k: str\n\n";
 
 /// A join of two sources, one of them a stream that has two names.
 const JOIN: &str = "join(Order, Payments)\n    .on(Order.k == Payments.k)\n    .window(1m)";

@@ -498,7 +498,7 @@ enum Around<'e> {
     Tested,
     /// It is read by a key: `x["k"]`, `get(x, "k")`.
     Key(&'e str),
-    /// It is read as a list: `x[0:2]`.
+    /// It is read as a list: `x[0]`, `x[0:2]`.
     List,
     /// It is computed with, or compared.
     Operand,
@@ -597,6 +597,7 @@ fn around<'e>(v: &Validator, at: At<'e, '_>, name: &str) -> Around<'e> {
             Expr::Str(key) => Around::Key(key),
             Expr::Ident(index) if index == name => Around::Operand,
             _ if is_a_step(expr) => Around::Looked,
+            index if !kinds::of(v, index, at).meets(Kinds::STRING) => Around::List,
             _ => Around::Operand,
         },
         Expr::Slice { .. } => Around::List,
@@ -688,6 +689,18 @@ fn stands_for<'a, 'p>(at: At<'a, 'p>, name: &str) -> Option<Stood<'a, 'p>> {
     if at.binds(name) || event.holds(name) {
         return None;
     }
+    let whole = |event| Stood {
+        event,
+        step: None,
+        judged: judged.is_some(),
+        taken: true,
+        source: None,
+    };
+    // The alias of the source is the event read, also where that is a match and
+    // one of its steps has the name: `a.x` is its field, and `a.a.x` the step's.
+    if judged.is_none() && event.alias == Some(name) {
+        return Some(whole(event));
+    }
     let listed = event.listed();
     // In the condition of a step, one of the pattern, or of the match that
     // the step judged takes.
@@ -721,13 +734,6 @@ fn stands_for<'a, 'p>(at: At<'a, 'p>, name: &str) -> Option<Stood<'a, 'p>> {
             source: None,
         });
     }
-    let whole = |event| Stood {
-        event,
-        step: None,
-        judged: judged.is_some(),
-        taken: true,
-        source: None,
-    };
     // The match that the stream makes has the stream's name before a field.
     let is_made_here = event.is_made_by(name) && event.closed() && !event.gives(name);
     if event.is_itself(name, false) || is_made_here {
@@ -862,40 +868,55 @@ fn of_a_match<'e, 'a, 'p>(
 }
 
 /// The field `x` that `e` is of an event read by its name alone, `m.o.x` or
-/// `o["x"]`: that event, as it is written, and the name of the field. By the
-/// alias `m` of the source, `m.o.x` is `o.x`, and how many events a step took is
-/// no field of one.
+/// `o["x"]`: that event, as it is written, and the name of the field.
 fn field_of_one<'e: 'a, 'a, 'p>(
     v: &Validator,
     e: &'e Expr,
     at: At<'a, 'p>,
 ) -> Option<(&'e Expr, &'e str, EventAlone<'e, 'a, 'p>)> {
-    let (of, field) = match e {
-        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
-            (&**expr, member.as_str())
-        }
-        Expr::Index { expr, index } => match &**index {
-            Expr::Str(key) if !is_reserved(key) => {
-                let alone = event_alone(v, expr, at.within(v, e, false))?;
-                return Some((&**expr, &**key, alone));
-            }
-            _ => return None,
-        },
+    let Expr::Index { expr, index } = e else {
+        return member_of_one(v, e, at);
+    };
+    let key = match &**index {
+        Expr::Str(key) if !is_reserved(key) => &**key,
         _ => return None,
+    };
+    let alone = event_alone(v, expr, at.within(v, e, false))?;
+    Some((expr, key, alone))
+}
+
+/// The same for `m.o.x` alone. By the alias `m` of the source, `m.o.x` is
+/// `o.x`, and how many events a step took is no field of one.
+fn member_of_one<'e, 'a, 'p>(
+    v: &Validator,
+    e: &'e Expr,
+    at: At<'a, 'p>,
+) -> Option<(&'e Expr, &'e str, EventAlone<'e, 'a, 'p>)> {
+    let (Expr::Member { expr: of, member } | Expr::OptionalMember { expr: of, member }) = e else {
+        return None;
     };
     let (name, event, stood) = of_a_match(v, of, at)?;
     let the_source = at.event().and_then(|at_hand| at_hand.alias);
     let is_by_the_source = matches!(
-        of,
+        &**of,
         Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. }
             if matches!(&**expr, Expr::Ident(of) if the_source == Some(of))
     );
-    if is_by_the_source || field == "LEN" || matches!(at.used, Use::Text) {
+    if is_by_the_source || member == "LEN" || matches!(at.used, Use::Text) {
         return None;
     }
     let read = the_event_alone(name, Around::Value, event, &stood, at.is_in_a_body())?;
     let event = stood.one();
-    Some((of, field, EventAlone { name, read, event }))
+    Some((of, member, EventAlone { name, read, event }))
+}
+
+/// The event `m.o` that `e`, `m.o.x`, reads a field of, and that field.
+pub(super) fn field_by_two_names<'e, 'a, 'p>(
+    v: &Validator,
+    e: &'e Expr,
+    at: At<'a, 'p>,
+) -> Option<(&'a Shape<'p>, &'e str)> {
+    member_of_one(v, e, at).map(|(_, field, of)| (of.event, field))
 }
 
 /// What the name `e` is, in the body of a function, on each of the events it is

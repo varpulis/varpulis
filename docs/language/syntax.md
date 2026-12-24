@@ -925,12 +925,14 @@ stream Settled = Order as o -> Payment where order_id == o.id as p
 The event is a map of its fields, with its `timestamp`, in milliseconds, and
 its `event_type`: what `last(o)` gives. `o["amount"]`, `keys(o)` and, for a name
 that is computed, `get(o, name)` read it, and `o == p` compares the two maps. An
-alias that took no event, one side of an `or`, is null: `p is null` holds. So are
-named the event of a source on the match of a join, `Payment is null` in a
-`left_join`; the event a stream reads, by its alias or, once it is declared, by
-its type; and in the condition of a step the event it judges. `m.o` is the event
-of the step or of the source `o` in the match that `m` is: of the stream `m`, of
-one read `as m`, or of a step `m` that took it. `m.o.amount` is a field of it.
+alias that took no event, one side of an `or`, is null: `p is null` holds.
+
+Other names are an event in the same way: on the match of a join, that of a
+source, `Payment is null` in a `left_join`; the alias of the event that a stream
+reads and, once it is declared, its type; in the condition of a step, those of
+the event it judges. `m.o` is the event of the step or of the source `o` in the
+match that `m` is: of the stream `m`, of one read `as m`, or of a step `m` that
+took it. `m.o.amount` is a field of it.
 
 The alias of a closure, `all Order as o`, is several events, and is refused
 alone (E055): `last(o)` is the last of them, `collect(o)` their list and

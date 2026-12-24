@@ -292,6 +292,41 @@ fn a_match_gives_the_event_of_a_source() {
     assert!(said_of(&zz).contains("reference to undeclared field 'zz' on event 'Order'"));
 }
 
+/// The alias that a stream reads a match by is that match, also where a step of
+/// it, or a source, has the name: as `o.x` is a field of the match, and `o.o.x`
+/// one of the step.
+#[test]
+fn an_alias_of_a_match_is_the_match() {
+    let closure = "all Order as o -> Payment as p\n    .within(1m)";
+    for (reads, alias, fields) in [
+        (PAIR, "o", ["o_amount", "p_paid"]),
+        (closure, "o", ["o_amount", "p_paid"]),
+        (JOINED, "Order", ["amount", "paid"]),
+    ] {
+        let program = |read: &str| {
+            format!("stream M = {reads}\nstream S = M as {alias}\n    .emit(x: {read})\n")
+        };
+        for (field, gives) in fields.into_iter().zip([json!(7.0), json!(6.5)]) {
+            for read in [
+                format!("{alias}.{field}"),
+                format!("{alias}[\"{field}\"]"),
+                format!("[{alias}][0].{field}"),
+                format!("[{alias}].map(e => e.{field})[0]"),
+            ] {
+                assert_eq!(x(&program(&read), FED), gives, "{read}");
+            }
+        }
+        // The first is of the step, and no field of the match.
+        if alias == "o" {
+            let wrong = format!("{TYPES}{}", program("o[\"amount\"]"));
+            let place = format!("{}:5", wrong.lines().count());
+            let says = ["`o.amount` has no value here"];
+            check_refused(&wrong, &place, "E055", &says);
+            assert_eq!(x(&program("o.o.amount"), FED), json!(7.0));
+        }
+    }
+}
+
 /// Two of the matches that are joined have an event under one name: it is
 /// neither, alone, and its fields are read by that name.
 #[test]
@@ -479,5 +514,52 @@ fn an_event_is_a_map() {
     ] {
         let program = format!("{TYPES}stream S = {PAIR}\n    .emit(x: {wrong})\n");
         check_refused(&program, "12:5", code, &[says]);
+    }
+}
+
+/// By the two names, `m.o.amount` is of the kind that `o.amount` is, and is
+/// refused where that has no value: it is no list, and its time is a number.
+/// `m.o` is one event, and has none at a place; on the match of a join, `m.Order`
+/// is a field there.
+#[test]
+fn a_field_by_two_names_is_of_its_kind() {
+    let steps = format!("stream M = {PAIR}\n");
+    let joined = format!("stream M = {JOINED}\n");
+    let refund = "M as m -> Refund as r\n    .within(1m)";
+    for (above, reads, of) in [
+        ("", PAIR, "S.o"),
+        ("", JOINED, "S.Order"),
+        (&*steps, "M as m", "M.o"),
+        (&steps, refund, "m.o"),
+        (&joined, refund, "m.Order"),
+    ] {
+        let program = |read: &str| {
+            let read = read.replace('@', of);
+            format!("{above}stream S = {reads}\n    .emit(x: {read})\n")
+        };
+        let of_a_join = of.ends_with("Order");
+        for (wrong, code) in [
+            ("sum(@.amount)", "E053"),
+            ("count(@.amount)", "E053"),
+            ("last(@.amount)", "E053"),
+            ("@.amount.sum()", "E053"),
+            ("@.timestamp + \"a\"", "E062"),
+            ("@[0]", "E055"),
+            ("@[0].amount", "E055"),
+            ("@[-1]", "E055"),
+        ] {
+            if of_a_join && code == "E055" {
+                continue;
+            }
+            let wrong = format!("{TYPES}{}", program(wrong));
+            let place = format!("{}:5", wrong.lines().count());
+            check_refused(&wrong, &place, code, &["has no value"]);
+        }
+        for (right, gives) in [
+            ("@.amount + 1", json!(8.0)),
+            ("max(@.amount, 9.0)", json!(9.0)),
+        ] {
+            assert_eq!(x(&program(right), FED), gives, "{right} {of}");
+        }
     }
 }

@@ -648,7 +648,7 @@ impl<'a, 'p> At<'a, 'p> {
     }
 
     /// The field that `e` reads and the event it reads it of: `x`, `a.x`,
-    /// `b[0].x`.
+    /// `b[0].x`, `m.b.x`.
     pub(super) fn field<'e>(self, v: &Validator, e: &'e Expr) -> Option<(&'a Shape<'p>, &'e str)> {
         match e {
             Expr::Ident(name) if !self.binds(name) => match self.stands_for(name, false) {
@@ -666,7 +666,7 @@ impl<'a, 'p> At<'a, 'p> {
                     Expr::Ident(name) if matches!(self.stands_for(name, true), Names::Event) => {
                         Some((self.event()?, member))
                     }
-                    _ => None,
+                    _ => super::given::field_by_two_names(v, e, self),
                 }
             }
             _ => None,
