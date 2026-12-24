@@ -44,7 +44,10 @@ stream Settled = join(Order, Payments)
   `.on(Order.id == Payment.order_id)`. `timestamp` there is the time of the
   event, in milliseconds, as everywhere else:
   `.on(Order.timestamp == Payment.timestamp)` matches two events of one
-  instant, however each writes it. A source may be named by the event type
+  instant, however each writes it. Two keys match when they are
+  [one value](../language/operators.md#what-is-equal-is-one-value): 2000 and
+  2000.0 do, while a duration and the number of its milliseconds, or a date and
+  a text that writes it, are two keys. A source may be named by the event type
   its stream reads, `Payment.order_id` for `Payments` above, when no other
   source reads that type. A sequence, a join or a merge reads several events
   or types: as a source it has its own name only.
@@ -102,7 +105,7 @@ and `Payments.timestamp` or `Payment.timestamp` that of the payment:
 stream Slow = join(Order, Payment)
     .on(Order.order_id == Payment.order_id)
     .window(1h)
-    .where(Payment.timestamp - Order.timestamp > 600000)
+    .where(Payment.timestamp - Order.timestamp > 10m)
     .emit(order: Order.order_id, ms: Payment.timestamp - Order.timestamp)
 ```
 

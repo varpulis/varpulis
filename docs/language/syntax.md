@@ -312,7 +312,7 @@ refused too (E062):
 
 | In place of | Write |
 |---|---|
-| `b.timestamp - a.timestamp <= 5s` | `b.timestamp - a.timestamp <= 5000` |
+| `(b.timestamp - a.timestamp) / 1000 <= 5s` | `b.timestamp - a.timestamp <= 5s` |
 | `(x > 1) & (y > 2)` | `x > 1 and y > 2` |
 | `(1 < x) < 10` | `1 < x and x < 10` |
 | `sum(x > 7)` | `sum(if x > 7 then 1 else 0)` |
@@ -349,7 +349,8 @@ matching. `errors * 100 / total > 5` has none for a `total` of 0. `null` is
 a value, tested with `is null`, which holds for a null and for a field the
 event does not carry; `==` and `!=` with `null` are refused (E064).
 Otherwise `==` and `!=` have a value for any two values, two lists or two maps
-among them (see [Comparison operators](operators.md#comparison-operators)):
+among them (see [Comparison operators](operators.md#comparison-operators)), but
+for a duration or a date beside a text that writes neither:
 [what `==` holds equal](operators.md#what-is-equal-is-one-value) is one value for
 `in`, one key and one element of a distinct count. `and` and `or`
 read an operand without a value as false, and stop at the operand that
@@ -679,13 +680,15 @@ a closure's `first(b).timestamp`, `last(b).timestamp` and
 
 ```vpl
 stream Slow = Request as req
-    -> Response where id == req.id and timestamp > req.timestamp + 2000 as resp
+    -> Response where id == req.id and timestamp > req.timestamp + 2s as resp
     .within(1m)
     .emit(id: req.id, ms: resp.timestamp - req.timestamp)
 ```
 
-A difference of two times is a number of milliseconds too: one compared with a
-duration, `<= 2s`, is refused (E062), and `<= 2000` is what it means.
+A difference of two times is a number of milliseconds too. A duration and a date
+stand beside either as they are: `resp.timestamp - req.timestamp <= 2s`,
+`timestamp >= @2026-01-01` (see
+[Durations and Dates](operators.md#durations-and-dates)).
 
 After a join, `Order.timestamp` reads the time of the event that the source
 `Order` gave the match (see
@@ -1751,7 +1754,9 @@ stream Hot = Reading
 ```
 
 `.print()` writes its values with a space between them, or the whole event
-when it is given none. It writes on standard error: standard output is for
+when it is given none. A duration is written as its number of milliseconds, and
+a date as its milliseconds since 1970, as in an output. It writes on standard
+error: standard output is for
 results, those of [`varpulis simulate`](../reference/cli-reference.md)
 among them.
 

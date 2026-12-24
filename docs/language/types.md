@@ -224,6 +224,39 @@ and none for 2.5 ([Operators](operators.md#where-an-integer-is-read)).
 A window, a sequence or a join that goes on from a snapshot keeps the events of
 the snapshot as they were saved.
 
+### Durations and Dates in a Field
+
+JSON has no duration and no date: they come as a number of milliseconds or as a
+text. A field declared `duration` or `timestamp` keeps what came, and an operator
+beside it [reads it](operators.md#durations-and-dates) as what it is declared. In
+`x in [a, b]` that is `x`: an element of a list is the value it is.
+
+```vpl
+event Call:
+    id: str
+    at: timestamp
+    ring: duration
+
+stream LongRing = Call
+    .where(ring > 20s and at >= "2026-01-01T00:00:00Z")
+    .emit(id: id, ring: ring, over: ring - 20s)
+
+stream Second = Call as a
+    -> Call where at > a.at as b
+    .emit(first: a.id, second: b.id)
+```
+
+A `ring` of 25000 and one of `"25s"` are above `20s`. Two dates that came as texts
+are compared as dates: `"2026-01-01T09:00:00+02:00"` is before
+`"2026-01-01T08:00:00Z"`, and two durations as durations, `"900ms"` below
+`"2s"`. In a program that declares no `Call`, those are texts, and `<` compares
+their characters.
+
+What the field gives is what came: the `ring` that is emitted is 25000 or
+`"25s"`. A text that writes no duration and no date is a text, as in a field that
+nothing declares: beside a duration, a date or a number `<` has no value, and two
+texts of which one is such are compared by their characters.
+
 ### What one JSON event may hold
 
 An event read from JSON, by a host or in an event file, holds at most:

@@ -32,7 +32,8 @@ float on every machine, `**` included
 Durations add to durations and subtract from them (`1s + 500ms`), and
 multiply or divide by a number (`2 * 5s`, `10s / 4`); a duration divided by
 a duration is a float. A duration below zero or past 292 years has no
-value.
+value. Beside a number, a text or a date, a duration is read as
+[Durations and Dates](#durations-and-dates) says.
 
 An operation on literals that has no value is refused when the program
 loads (E062), with why: `9223372036854775807 + 1`, `1 / 0`, `1 << 64`,
@@ -44,7 +45,7 @@ naming it. The check reads the operators, not the calls: `pow(2, 70)` and
 field an operation has no value on the events where it has none, as any
 expression (see [Conditions without a value](syntax.md#conditions-without-a-value)).
 Nor does it have one between two kinds of value it does not take, a number and
-a duration for `<`: that is refused as well where the program says what the two
+a list for `<`: that is refused as well where the program says what the two
 are (see [What a condition is](syntax.md#what-a-condition-is)).
 
 ## Comparison Operators
@@ -67,14 +68,15 @@ aggregate returns a `float`. This holds past 2^53 too, where a `float` no longer
 holds every integer: `9007199254740993` is greater than `9007199254740992.0`.
 The same rule applies inside a `->` sequence step as in `.where()`. Two strings
 compare in code point order (`"2026-01-15" < "2026-02-01"`, and `"Z" < "a"`),
-two timestamps or two durations in time.
+two timestamps or two durations in time. A duration or a date compares with a
+number and with a text too: see [Durations and Dates](#durations-and-dates).
 
-`==` and `!=` have a value for any two values: values of different types are
-unequal, so `"5" == 5` is false and `"5" != 5` is true. Where the program says
-that the two are never of one type, the comparison says nothing, and is refused
-when the program loads (E062): for `n: count()`, `n == "none"` is true on no
-event, and `n != "none"` on every one. Only `<`, `<=`, `>`
-and `>=` have no value for a pair of
+`==` and `!=` have a value for any two values, but for a duration or a date
+beside a text that writes neither: values of different types are unequal, so
+`"5" == 5` is false and `"5" != 5` is true. Where the program says that the two
+are never of one type, the comparison says nothing, and is refused when the
+program loads (E062): for `n: count()`, `n == "none"` is true on no event, and
+`n != "none"` on every one. `<`, `<=`, `>` and `>=` have no value for a pair of
 different types (a string and an int, say): the predicate is neither true nor
 false, does not match, and counts in `filters_without_value`. A field the event
 does not carry has no value with any of the six (see
@@ -87,12 +89,17 @@ the one in its place, and two maps or two structs when they have the same names,
 each with an equal value, in any order: `[7] == [7.0]` holds, as `7 == 7.0`
 does. A NaN is equal to a NaN, and to nothing else.
 
-What `==` holds equal is one everywhere, in a list or a map as alone:
+What `==` holds equal of two values of one type is one everywhere, in a list or
+a map as alone:
 
 - one value for `==`, `!=`, `in`, `contains` and a step's condition;
 - one key for `.partition_by()`, `partition by` and a join's `.on()`;
 - one element for `unique`, `count_distinct`, `count(distinct())` and
   `distinct_count`.
+
+An `int` and a `float` are of one type here, the numbers. `2s == 2000` holds
+because the operator [reads the number as milliseconds](#durations-and-dates);
+they stay two values, two keys and two elements, and `[2s] == [2000]` is false.
 
 `is` always has a value: `y is null` holds for an event without `y`, and for
 a `y` that is null. It takes `null` on its right and nothing else (E063): to
@@ -259,8 +266,7 @@ Where the engine reads an integer, a float that equals one is that integer:
 
 - as an index, `xs[i]` or `s[i]`, and as the position in `get(xs, i)` and
   `set(xs, i, v)`;
-- in the bounds of `range(start, end)`, the decimals of `round(x, n)` and the
-  positions of `substring(s, start, end)`;
+- as the decimals of `round(x, n)`;
 - on either side of `&`, `|`, `^`, `<<` and `>>`, and after `~`;
 - as what a `for` counts to, `for i in n:`;
 - as the number of events that a window counts, `.window(N)`, and slides by,
@@ -284,11 +290,11 @@ A `rank` of 1 and one of 1.0 pick the second sample. Any other float, with a
 fraction or past the 64-bit integers, has no value there: with a `rank` of 0.5,
 the result has no `ranked`, which counts in `values_left_out`. A number that
 equals no integer is refused when the program writes it there itself (E062, and
-E061 or E013 for a window): `samples[2.5]`, `range(0, 1.5)`, and
+E061 or E013 for a window): `samples[2.5]`, `round(x, 1.5)`, and
 `samples[LAST]` with `const LAST: float = 2.5`.
 
-The bounds of a slice and of `a..b` take any float within the integers,
-truncated.
+A bound takes any float within the integers, truncated toward zero: those of a
+slice and of `substring(s, start, end)`, of `a..b` and of `range(start, end)`.
 
 ## Lambda Operators
 
@@ -631,10 +637,11 @@ that reads an event type's name as a value (W038). The full account is in
 | `.decreasing(field)` | A closure of events whose `field` is each below that of the event before; implies `.longest()` | `all Sensor.decreasing(pressure) as falling` |
 
 
-## Duration Operators
+## Durations and Dates
+
+A duration is written with its unit, and a date after an `@`:
 
 ```vpl
-# Duration suffixes
 5s      # 5 seconds
 10m     # 10 minutes
 2h      # 2 hours
@@ -642,7 +649,73 @@ that reads an event type's name as a value (W038). The full account is in
 500ms   # 500 milliseconds
 100us   # 100 microseconds
 50ns    # 50 nanoseconds
+
+@2026-01-01             # midnight, UTC
+@2026-01-01T08:30:00Z
 ```
+
+**Beside a duration or a date, an operator reads a number as milliseconds, those
+of a date since 1970, and a text as the duration or the date that it writes.**
+The operators are `==`, `!=`, `<`, `<=`, `>`, `>=`, `+`, `-`, and `in` and
+`contains`, which compare as `==` does.
+
+The [time of an event](syntax.md#the-time-of-an-event) is a number of
+milliseconds, so it stands beside a duration and a date as it is, and so does a
+field that holds one:
+
+```vpl
+stream Fast = Login as a
+    -> Transfer where user == a.user as b
+    .within(1h)
+    .where(b.timestamp - a.timestamp < 2s and b.timestamp >= @2026-01-01)
+    .emit(user: a.user, took: match_duration_ms)
+
+stream Slow = Request
+    .where(latency_ms > 1500ms or latency_ms in [250, 1s])
+    .emit(path: path, over: latency_ms - 1s)
+```
+
+A `latency_ms` of 1800 gives an `over` of 800. The comparison is exact, for a
+fraction of a millisecond too: `1.5 == 1500us` holds.
+
+**Two dates subtracted are a number of milliseconds**, as
+`b.timestamp - a.timestamp` is. What `+` and `-` give:
+
+| Operation | Gives |
+|-----------|-------|
+| a duration and a number, in either order | a number of milliseconds: `x + 2s`, `2s - x` |
+| a date, and a duration or a number after it | a date: `at + 5m`, `at - 1000` |
+| a duration or a number, `+` a date | a date: `5m + at` |
+| a date `-` a date | a number of milliseconds |
+| two durations | a duration, with no value below zero |
+
+A number of milliseconds is an integer where it is whole, and a float
+otherwise. It can be below zero: `2s - x` is -3000 for an `x` of 5000. A date
+stays between the years 1677 and 2262, and past them the operation has no value.
+
+A text writes a duration as VPL does, an integer and a unit, `"5s"` or
+`"1500ms"`, and a date as [the time of an event](syntax.md#the-time-of-an-event)
+is written, in RFC 3339: `"2026-01-01T00:00:00Z"`. One that writes neither has no
+value beside a duration or a date, with `==` and `!=` too, and a `.where()` drops
+its event and counts it in `filters_without_value`. Two texts are compared as
+texts, whatever they write.
+
+What never has a value is refused when the program loads (E062): a duration or a
+date beside `true`, a list, a map, or a text written out that writes neither, as
+`at > "yesterday"`. Two more are refused, which are likely a mistake:
+
+- a number and a duration or a date, both written out, added or subtracted:
+  `5 + 2s`. Write the number with its unit, `5s + 2s`;
+- a time that the program divides into seconds, into minutes, into hours or into
+  days, beside a duration or a date: `(b.timestamp - a.timestamp) / 1000 < 5s`.
+  Write `b.timestamp - a.timestamp < 5s`.
+
+A field [declared `duration` or `timestamp`](types.md#durations-and-dates-in-a-field)
+is read so by an operator whatever stands beside it.
+
+A duration and a date leave the engine as the numbers that an operator reads: in
+an output, a `.print()` and a `.log()`, a duration is its number of milliseconds,
+and a date its milliseconds since 1970. `to_string(90s)` is `"90s"`.
 
 ## Operator Precedence (highest to lowest)
 

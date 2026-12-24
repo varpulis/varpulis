@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): a duration and a date are read, and given out, in milliseconds
+
+- **What reads the output of the engine has to change.** A duration leaves it as its
+  number of milliseconds, and a date as its milliseconds since 1970, at every level of
+  a list or a map: in the JSON of an output, `Emit::to_json()` and a serialized `Value`,
+  in the lines of `varpulis simulate`, and in what a `.print()` or a `.log()` writes.
+  `90s` is `90000`, `1500us` is `1.5` and 2020-01-01 is `1577836800000`. JSON had the
+  nanoseconds: take away the division by 1,000,000. A `.print()` and a `.log()` wrote
+  `90s`, as `to_string(90s)` still does. In memory, `Value::Duration` and
+  `Value::Timestamp` hold nanoseconds as before, and a snapshot has its own form: one
+  that was saved before is restored.
+- Beside a duration or a date, an operator reads a number as milliseconds, those of a
+  date since 1970, and a text as the duration or the date that it writes. The operators
+  are `==`, `!=`, `<`, `<=`, `>`, `>=`, `+`, `-`, and `in` and `contains`, which compare
+  as `==` does. So `b.timestamp - a.timestamp < 2s`, `match_duration_ms > 500ms` and
+  `timestamp >= @2026-01-01T00:00:00Z` load, and are true when they say so. A step reads
+  them as a `.where()` does, and so do a `.having()`, a function and a constant. The
+  comparison is exact, past 2^53 too.
+- `+` and `-` give a number of milliseconds for a duration and a number, `2s - 5000` being
+  -3000, and a date for a date and a duration or a number. Two dates subtracted are a
+  number of milliseconds.
+- A text that writes neither has no value beside a duration or a date, with `==` and `!=`
+  too: a `.where()` drops its event, and counts it in `filters_without_value`.
+- A field declared `duration` or `timestamp` is read so by the operator beside it: with
+  `at: timestamp`, `a.at < b.at` compares two dates, where the event has two texts. The
+  field keeps what came. `Expr` of `varpulis-core` has a variant `OfTimes`, which the
+  checker writes around such an operation.
+- Refused at load (E062), with what to write: a number and a duration or a date both
+  written out, added or subtracted (`5 + 2s`), a duration or a date beside a boolean, a
+  list, a map or a text written out that writes neither (`at > "yesterday"`), and a time
+  divided into seconds, minutes, hours or days beside one of the two
+  (`(b.timestamp - a.timestamp) / 1000 < 5s`).
+- As values, a duration, a date, a number and a text stay four: `[2s] == [2000]` is false,
+  and they are four keys of a `.partition_by()` or of a join, and four elements of a
+  `unique()`.
+
+### Fixed: `substring`, `range`, `split` and `to_float` read their arguments as the rest of the language does
+
+- `substring(s, start, end)` is the slice `s[start:end]`: a position past an end of the
+  text stops there, where it had no value, and one below 0 counts from the end. It
+  truncates a float, and so does `range(start, end)`, as `start..end` does. One past the
+  64-bit integers is refused where the program writes it (E062).
+- `split(s, "")` is the list of the characters of `s`, without the empty text that came
+  before the first and after the last.
+- `to_float(true)` is 1.0 and `to_float(false)` is 0.0, as `to_int` gives 1 and 0.
+
 ### Changed (breaking): a constant is held once, and names no result
 
 - Every place that reads a top-level `let` or `const`, in a stream, a pattern, a

@@ -70,7 +70,7 @@ fn is_large(amount: float) -> bool:
 stream Abroad = Login as l -> Purchase as p
     .within(1h)
     .where(p.user == l.user and is_large(p.amount))
-    .where(p.card.country != l.country and match_duration_ms > 2000)
+    .where(p.card.country != l.country and match_duration_ms > 2s)
     .emit(user: l.user, amount: p.amount)
 ```
 
