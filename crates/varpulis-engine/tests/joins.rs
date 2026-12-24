@@ -1404,6 +1404,47 @@ fn of_one_instant_what_a_full_join_gives_first_is_read_first() {
     same_however_fed(vpl, &lines);
 }
 
+/// What stands below a stream changes nothing to what it gives. One event that
+/// comes late makes two rows, both behind what the stream has read: it reads
+/// them as they come, `Priced` first as the program declares it, whether a
+/// stream below waits for something or not.
+#[test]
+fn what_stands_below_a_stream_changes_nothing_to_what_it_gives() {
+    let above = "stream Priced = join(B, A)\n    .on(B.k == A.k)\n    .window(5s)\n    \
+                 .emit(k: A.k, n: A.n * 10)\n\
+                 stream Raw = A\n    .emit(k: k, n: n)\n";
+    let count = "\n    .window(2s)\n    .aggregate(c: count())\n    .emit(c: c)\n";
+    let below = [
+        String::new(),
+        format!("stream Counted = J{count}"),
+        format!(
+            "pattern Quiet = C as c -> NOT D where k == c.k within 3s\n\
+             stream Alert = Quiet\n    .emit(k: c.k)\n\
+             stream Both = merge(J, Alert)\nstream Counted = Both{count}"
+        ),
+    ];
+    let joined = |kind| {
+        let vpl = format!(
+            "stream J = {kind}(Raw, Priced)\n    .on(Raw.k == Priced.k)\n    .window(4s)\n    \
+             .emit(x: Raw.n, y: Priced.n)\n"
+        );
+        (vpl, vec!["J @5 x=7 y=80", "J @3 x=8 y=80"])
+    };
+    let counted = "stream Rows = merge(Raw, Priced)\nstream J = Rows\n    .window(2)\n    \
+                   .aggregate(x: first(n), y: last(n))\n    .emit(x: x, y: y)\n";
+    let streams = ["join", "left_join", "right_join", "full_join"].map(joined);
+    let counted = (counted.to_string(), vec!["J @3 x=80 y=8"]);
+    let lines = "@3s B { k: 1 }\n@5s A { k: 1, n: 7 }\n@1s A { k: 1, n: 8 }";
+    for (stream, gives) in streams.into_iter().chain([counted]) {
+        for below in &below {
+            let vpl = format!("{above}{stream}{below}");
+            let mut late = by_call(&mut compile(&vpl), lines).remove(2);
+            late.retain(|line| line.starts_with("J "));
+            assert_eq!(late, gives, "{vpl}");
+        }
+    }
+}
+
 /// An event that a key lets go of past the thousand it holds comes out alone at
 /// its instant, and is counted.
 #[test]

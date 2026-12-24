@@ -53,7 +53,8 @@
 //! session window whose events go on: the streams below take those events as
 //! they come. What waits is read in time order, the input events too,
 //! whatever order they came in; an event that comes behind what the stream
-//! has read is read as it comes.
+//! has read is read as it comes. A stream that has nothing to wait for reads
+//! all as it comes, whatever the streams below it wait for.
 //!
 //! A stream has something to wait for when the order can change what it
 //! gives ([`order_matters`]), and what it reads can come out of order
@@ -298,8 +299,12 @@ impl Given {
         self.event.timestamp
     }
 
-    /// The order a stream reads its items in.
-    fn order(&self, other: &Self) -> Ordering {
+    /// The order a stream reads its items in: by their times where it waits
+    /// for what others hold ([`Seat::waits`]), and else as they come.
+    fn order(&self, other: &Self, waits: bool) -> Ordering {
+        if !waits {
+            return self.turn.order(&other.turn, DateTime::<Utc>::MIN_UTC);
+        }
         let at = self.at();
         (at.cmp(&other.at())).then_with(|| self.turn.order(&other.turn, at))
     }
@@ -329,31 +334,32 @@ impl Inbox {
         self.items.len() + self.given.len()
     }
 
-    /// Put `given` in its place among the items: the last, for an input event
-    /// that does not lag.
-    fn put(&mut self, given: Given) {
+    /// Put `given` in its place among the items ([`Given::order`]): the last,
+    /// for an input event that does not lag.
+    fn put(&mut self, given: Given, waits: bool) {
         note(&mut self.makes, &given);
         let last = self.items.back();
-        if last.is_none_or(|last| last.order(&given).is_lt()) {
+        if last.is_none_or(|last| last.order(&given, waits).is_lt()) {
             self.items.push_back(given);
         } else {
-            let before = |other: &Given| other.order(&given).is_lt();
+            let before = |other: &Given| other.order(&given, waits).is_lt();
             let at = self.items.partition_point(before);
             self.items.insert(at, given);
         }
     }
 
     /// Put what was given since the last turn in its place.
-    fn sort(&mut self) {
+    fn sort(&mut self, waits: bool) {
         if self.given.len() > 1 + self.items.len() / 8 {
             for given in &self.given {
                 note(&mut self.makes, given);
             }
             self.items.extend(self.given.drain(..));
-            self.items.make_contiguous().sort_by(Given::order);
+            let items = self.items.make_contiguous();
+            items.sort_by(|one, other| one.order(other, waits));
         } else {
             while let Some(given) = self.given.pop() {
-                self.put(given);
+                self.put(given, waits);
             }
         }
     }
@@ -633,7 +639,8 @@ impl Turns {
                 refused: refused.clone(),
                 ..reader.given(event, turn, input)
             };
-            self.seats[reader.seat].inbox.put(given);
+            let seat = &mut self.seats[reader.seat];
+            seat.inbox.put(given, seat.waits);
         }
     }
 
@@ -889,10 +896,11 @@ impl Turns {
                 let turn = Turn::restored(&item.turn, &places);
                 let by = item.refused_by.iter().filter_map(|name| streams.get(name));
                 let by: Arc<[usize]> = by.map(|stream| stream.declared).collect();
-                seat.inbox.put(Given {
+                let given = Given {
                     refused: (!by.is_empty()).then_some(by),
                     ..reader.given(event, turn, item.budget)
-                });
+                };
+                seat.inbox.put(given, seat.waits);
             }
         }
     }
@@ -1463,7 +1471,7 @@ impl Engine {
         turns.reached = None;
         let horizon = turns.horizon(now);
         let seat = &mut turns.seats[now];
-        seat.inbox.sort();
+        seat.inbox.sort(seat.waits);
         let clock_of = |ty: &String| self.source_clocks.get(ty).copied();
         if (seat.stopped.as_ref()).is_some_and(|(ty, clock)| clock_of(ty) != *clock) {
             seat.stopped = None;
