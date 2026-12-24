@@ -210,21 +210,19 @@ fn a_run_restored_mid_and_keeps_what_waits() {
 
 #[test]
 fn a_run_restored_mid_and_is_that_of_the_event_that_opened_it() {
-    // The run that the first B opened holds the second too, and ends with the
-    // first; the second opened one of its own.
-    let src = "pattern P = A as a and B where key == a.key as b";
+    // The run that B opened holds a C too. An A of B's key comes, which refuses
+    // the C: that one leaves, where B could not.
+    let src = "pattern P = A as a and B where key == a.key as b and C where key > a.key as c";
     let mut engine = engine_for(src);
-    for (id, key) in [(1, 7), (2, 8)] {
-        assert!(engine.process(&ev("B", id, key)).is_empty());
+    for (event_type, id, key) in [("B", 1, 7), ("C", 2, 5)] {
+        assert!(engine.process(&ev(event_type, id, key)).is_empty());
     }
 
     let mut engine = restored(&engine, src);
-    let mut given = |event: Event| -> Vec<String> {
-        let given = engine.process(&event);
-        given.iter().map(describe).collect()
-    };
-    assert_eq!(given(ev("A", 3, 7)), ["a=Some(Int(3)),b=Some(Int(1))"]);
-    assert_eq!(given(ev("A", 4, 8)), ["a=Some(Int(4)),b=Some(Int(2))"]);
+    assert!(engine.process(&ev("A", 3, 7)).is_empty());
+    let given = engine.process(&ev("C", 4, 9));
+    let given: Vec<String> = given.iter().map(describe).collect();
+    assert_eq!(given, ["a=Some(Int(3)),b=Some(Int(1)),c=Some(Int(4))"]);
 }
 
 #[test]

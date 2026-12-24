@@ -804,6 +804,33 @@ fn a_run_of_v0_11_0_goes_on_with_what_each_closure_holds() {
     }
 }
 
+/// A program whose closure reads one key is put back with a run of v0.11.0 that
+/// took others: each event waits for its own, as in a run of this version.
+#[test]
+fn a_run_of_v0_11_0_in_a_program_that_changed_has_each_event_wait_for_its_own() {
+    let reading = |condition: &str| {
+        format!(
+            "stream S = A as a -> all B{condition} as b -> C where k == b.k as c .within(5m) .each()
+                .emit(v: b.v, c: c.v)\n"
+        )
+    };
+    let (any, one) = (reading(""), reading(" where k == a.k"));
+    let mut before = compile(&any);
+    let held = "@0s A { k: 1, v: 0 }\n@1s B { k: 1, v: 1 }\n@2s B { k: 2, v: 2 }\n";
+    for event in events(held) {
+        assert!(before.feed(event).unwrap().is_empty());
+    }
+    let [own, of_v0_11_0] = [before.snapshot().unwrap(), as_v0_11_0(&before)].map(|snapshot| {
+        let mut restored = compile(&one);
+        restored.restore(&snapshot).unwrap();
+        let rest = events("@3s C { k: 2, v: 3 }\n@4s C { k: 1, v: 4 }\n").into_iter();
+        let given = rest.map(|event| shown(&restored.feed(event).unwrap()));
+        given.collect::<Vec<_>>()
+    });
+    assert_eq!(own, [["c=3 v=2 @3"], ["c=4 v=1 @4"]]);
+    assert_eq!(of_v0_11_0, own);
+}
+
 /// The step before a closure can read its type under its name, or under none
 /// either: its event is not the closure's once the list of the run is full, nor
 /// before. Of what a closure read past its list, a run of v0.11.0 says nothing,
