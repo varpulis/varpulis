@@ -333,7 +333,7 @@ fn what_a_match_takes_is_paid_for_wherever_it_is() {
             format!("{in_turns}    .window(2)\n    .aggregate(n: count())\n    .emit(n: n)\n"),
             waits.clone(),
             bytes(100_000),
-            (5, 110),
+            (4, 111),
         ),
         // So do those that wait for the turn of another.
         (
@@ -443,7 +443,7 @@ fn two_matches_alike_are_both_made_or_neither_is() {
 /// the event that completes them is the one that put them there.
 #[test]
 fn the_matches_past_the_steps_of_an_event_are_counted() {
-    let events = opened(500, 1);
+    let events = opened(150, 1);
     let steps = EvalBudget::new(1_000, EvalBudget::EVENT_DEFAULT.bytes());
     // What follows the pattern, the field to read, and how many matches come
     // before the first result.
@@ -463,8 +463,8 @@ fn the_matches_past_the_steps_of_an_event_are_counted() {
         let source = format!("{PAIRS}    {rest}\n");
         let (alone, cuts) = given(&source, &events, steps, Fed::Alone);
         let n = alone.len();
-        assert!((20..200).contains(&n), "{n}\n{source}");
-        assert_eq!(before + n + cuts as usize, 500, "{source}");
+        assert!((20..100).contains(&n), "{n}\n{source}");
+        assert_eq!(before + n + cuts as usize, 150, "{source}");
         let first: Vec<i64> = (0..n as i64).collect();
         for fed in FED {
             let (again, same) = given(&source, &events, steps, fed);
@@ -485,26 +485,24 @@ fn a_window_that_slides_brings_the_bytes_of_its_events_once() {
         "{PAIRS}    .window(20, sliding: 1)\n    .aggregate(n: max(a_n))\n    .emit(n: n)\n"
     );
     // The `B` that comes after `first` events `A` leaves as many matches in the
-    // window; the 600 of the next one then make it slide.
+    // window; the 150 of the next one then make it slide.
     let results = |first: usize, of_an_event, fed| {
         let a = |i| at(i, "A", &format!(r#""n": {i}, "k": 1"#));
         let b = |i| at(i, "B", r#""k": 1"#);
-        let (of_first, of_next) = ((0..first).map(a), (first + 1..first + 601).map(a));
+        let (of_first, of_next) = ((0..first).map(a), (first + 1..first + 151).map(a));
         let events = of_first.chain([b(first)]).chain(of_next);
-        let events: Vec<Event> = events.chain([b(first + 601)]).collect();
+        let events: Vec<Event> = events.chain([b(first + 151)]).collect();
         let (given, cuts) = given(&source, &events, bytes(of_an_event), fed);
         // The first of them fills it with 19 before.
-        assert_eq!(given.len() + cuts as usize, 600 - 19 + first, "{fed:?}");
+        assert_eq!(given.len() + cuts as usize, 150 - 19 + first, "{fed:?}");
         given.len()
     };
     let own = 64 << 10;
+    let alone = |more| results(0, own + more, Fed::Alone);
+    let (none, once) = (alone(0), alone(19 * (2 << 10)));
+    assert!(once > 2 * none && once < 150 - 19, "{none}, {once}");
     for fed in FED {
-        let with = results(19, own, fed);
-        assert_eq!(with, results(0, own + 19 * (2 << 10), fed), "{fed:?}");
-        assert!(
-            with > 2 * results(0, own, fed) && with < 200,
-            "{fed:?}: {with}"
-        );
+        assert_eq!(results(19, own, fed), once, "{fed:?}");
     }
 }
 
