@@ -460,7 +460,8 @@ impl Program {
     /// runtime's limit, because they went past their budget of steps or
     /// bytes ([`Program::eval_budget`]) or past what their input event had
     /// left ([`Program::event_budget`]), or because a list or map nested
-    /// too deep (`calls_cut`), values left out of an `.emit()` or
+    /// too deep, and matches past what their input event had left (all in
+    /// `calls_cut`), values left out of an `.emit()` or
     /// an aggregate because their expression had none (`values_left_out`),
     /// events a `.to()` did not give because the topic it computes had no
     /// value on them (`outputs_without_topic`),
@@ -543,7 +544,9 @@ impl Program {
     /// until the input event is done, its bytes, the values in its fields
     /// included. An evaluation starts with the lesser of its own budget and
     /// what the input event has left; one that goes past what the input
-    /// event has left is cut, and counts in [`LossCounters::calls_cut`].
+    /// event has left is cut, and counts in [`LossCounters::calls_cut`]. So
+    /// does each match that the event completes and cannot pay for: a match
+    /// takes a few dozen steps, and its bytes for as long as something holds it.
     pub fn set_event_budget(&mut self, budget: EvalBudget) {
         self.engine.set_event_budget(budget);
     }

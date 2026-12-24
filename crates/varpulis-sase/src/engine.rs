@@ -24,7 +24,7 @@ use super::event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
 use super::fingerprint::Fingerprints;
 use super::interval_tree::Slot;
 use super::kept::{KeptRuns, Late, Left, Room};
-use super::kleene::{KleeneCapture, KleeneLimits};
+use super::kleene::KleeneLimits;
 use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
 use super::nfa::{is_unnamed_closure, Nfa, NfaCompiler, State, StateType};
@@ -2616,9 +2616,10 @@ impl SaseEngine {
 
     /// Give each restored run what its closures took: the events they list, the
     /// same `Arc`s as those of its stack. A checkpoint keeps them, and how many
-    /// each closure took past them. One written before each closure listed its
-    /// own keeps one number for the run, which the last closure to take an event
-    /// has, and a closure then lists the events the stack holds under its alias.
+    /// each closure took past them; one without any is that of a run whose
+    /// closures took none. One written before each closure listed its own keeps
+    /// one number for the run, which the last closure to take an event has, and
+    /// a closure then lists the events the stack holds under its alias.
     fn restore_closures(&mut self) {
         let closures: Vec<&State> = self
             .nfa
@@ -2634,9 +2635,10 @@ impl SaseEngine {
                 .values_mut()
                 .flat_map(|partition| partition.runs.iter_mut()),
         ) {
-            let kept = run.kleene_capture.as_deref();
-            let restored = kept.and_then(|kept| kept.listed_in(&run.stack));
-            let mut restored = restored.unwrap_or_default();
+            let Some(kept) = run.kleene_capture.as_deref() else {
+                continue;
+            };
+            let mut restored = kept.listed_in(&run.stack).unwrap_or_default();
             if restored.is_empty() {
                 for entry in &run.stack {
                     if closures.iter().any(|closure| closure.alias == entry.alias) {
@@ -2649,7 +2651,7 @@ impl SaseEngine {
             }
             let last = restored.by_closure().last();
             let last = last.and_then(|(alias, ..)| alias.map(str::to_string));
-            for (alias, _, past) in kept.into_iter().flat_map(KleeneCapture::by_closure) {
+            for (alias, _, past) in kept.by_closure() {
                 restored = restored.with_truncated(alias.or(last.as_deref()), past);
             }
             run.kleene_capture = Some(Box::new(restored));

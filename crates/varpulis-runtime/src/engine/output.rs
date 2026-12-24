@@ -21,6 +21,7 @@ use varpulis_core::ast::{ConfigValue, ConnectorParam};
 use varpulis_core::event::TYPE_KEY;
 use varpulis_core::validate::args::{declared_topic, topic_parts, TopicPart, TOPIC};
 
+use super::evaluator::matches;
 use super::types::{RuntimeOp, SinkBinding};
 use super::{evaluator, pipeline};
 use crate::event::{Event, SharedEvent};
@@ -111,7 +112,8 @@ impl Route {
 
     /// Give the host `events` this way. One whose topic has no value is not
     /// given, and counts in `outputs_without_topic`; nor is one whose topic
-    /// was cut, which counts in `calls_cut`.
+    /// was cut, or a match that the input event cannot pay for whole
+    /// ([`matches::keep_whole`]), which counts in `calls_cut`.
     pub fn give(
         self: &Arc<Self>,
         events: &[SharedEvent],
@@ -119,22 +121,21 @@ impl Route {
         calls_cut: &mut u64,
         outputs_without_topic: &mut u64,
     ) {
-        let outgoing = |event: &SharedEvent, topic| Outgoing {
-            event: Arc::clone(event),
-            route: Arc::clone(self),
-            topic,
-        };
-        if self.topic.is_empty() {
-            for event in events {
-                given.push(outgoing(event, None));
-            }
-            return;
-        }
         let cuts = evaluator::calls_cut();
         for event in events {
-            let topic = evaluator::topic(&self.topic, event, outputs_without_topic);
-            if topic.is_some() {
-                given.push(outgoing(event, topic));
+            let mut topic = None;
+            if !self.topic.is_empty() {
+                topic = evaluator::topic(&self.topic, event, outputs_without_topic);
+                if topic.is_none() {
+                    continue;
+                }
+            }
+            if matches::keep_whole(event) {
+                given.push(Outgoing {
+                    event: Arc::clone(event),
+                    route: Arc::clone(self),
+                    topic,
+                });
             }
         }
         *calls_cut += evaluator::calls_cut() - cuts;

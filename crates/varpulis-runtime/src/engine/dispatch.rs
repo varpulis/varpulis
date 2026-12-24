@@ -21,6 +21,7 @@ pub(crate) use turns::Turns;
 use varpulis_core::time_range;
 
 use super::budget::{InputId, Inputs};
+use super::evaluator::matches;
 use super::output::{Outgoing, Output};
 use super::trace::TraceEntry;
 use super::types::{
@@ -2586,17 +2587,25 @@ impl Engine {
         }
 
         // A join holds the event for its window, and its pipeline runs on the
-        // result the event gives, if any: `JoinBuffer` is the join's window.
+        // result the event gives, if any: `JoinBuffer` is the join's window. A
+        // match that the input event cannot pay for whole is not offered to it,
+        // and a result that it cannot pay for goes no further: each is a cut.
         if matches!(stream.source, RuntimeSource::Join(_)) {
             let source = stream
                 .event_type_to_source
                 .get(&*event.event_type)
                 .map_or(&*event.event_type, String::as_str);
-            let joined = stream
-                .join_buffer
-                .as_mut()
-                .and_then(|buffer| buffer.add_shared(source, Arc::clone(&event)));
+            let Some(buffer) = stream.join_buffer.as_mut() else {
+                return Ok(StreamProcessResult::default());
+            };
+            let read = |event| buffer.add_shared(source, event);
+            let joined = match matches::offer(Arc::clone(&event), read) {
+                Some(None) => return Ok(StreamProcessResult::default()),
+                Some(Some(joined)) => matches::hold_joined(joined),
+                None => None,
+            };
             let Some(mut joined) = joined else {
+                stream.calls_cut += 1;
                 return Ok(StreamProcessResult::default());
             };
             // Its type inside the stream too, as any result's.

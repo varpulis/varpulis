@@ -171,6 +171,13 @@ pub struct LossCounters {
     /// a window, a pattern's run, another `.to()`), the copy a `.score()`
     /// makes, the copy a side output takes. That event goes no further.
     ///
+    /// And it counts each match, of a pattern or of a join, that its input
+    /// event could not pay for: one that is not made, or that does not go out,
+    /// into a window, a pattern or a join below. What follows the pattern does
+    /// not see one that is not made, and the pattern goes on as after any
+    /// other. Once the input event has no steps left, each match that it still
+    /// completes counts.
+    ///
     /// Counted once per event per operator, however many evaluations the
     /// operator made for it: one per run a sequence offered the event to,
     /// one per field of an `.emit()` or a `.select()`.
@@ -707,6 +714,29 @@ pub struct SequenceMatchConfig {
     /// The key of the pattern's `.partition_by()`, which the match event
     /// carries under that name ([`key_field`]).
     pub key: Option<Arc<str>>,
+    pub(super) names: MatchNames,
+}
+
+impl SequenceMatchConfig {
+    /// The matches from here are those of another input event, or of another
+    /// deadline: the first pays for the names it shares with those before.
+    pub(super) fn next_input(&mut self) {
+        for step in &mut self.steps {
+            step.fields.next_input();
+        }
+    }
+}
+
+/// The names of the fields that a match has of its own, beside those of its
+/// steps. Its engine has them to itself, and its matches share them.
+#[derive(Debug)]
+pub(super) struct MatchNames {
+    pub stream: Arc<str>,
+    pub duration: Arc<str>,
+    pub count: Arc<str>,
+    pub rate: Arc<str>,
+    pub kleene_truncated: Arc<str>,
+    pub enumeration_truncated: Arc<str>,
 }
 
 impl SequenceMatchConfig {
@@ -724,6 +754,14 @@ impl SequenceMatchConfig {
         Self {
             steps: aliases.iter().map(step).collect(),
             key: key.and_then(key_field),
+            names: MatchNames {
+                stream: "stream".into(),
+                duration: "match_duration_ms".into(),
+                count: "match_count".into(),
+                rate: "match_rate".into(),
+                kleene_truncated: "_kleene_truncated".into(),
+                enumeration_truncated: "_enumeration_truncated".into(),
+            },
         }
     }
 }
@@ -806,6 +844,18 @@ impl RuntimeOp {
             Self::Pattern(matcher) => !matcher.windowed,
             op => op.is_count_window(),
         }
+    }
+
+    /// Whether this op holds events past the input event that brings them: a
+    /// window, or the trends of a pattern.
+    pub(super) const fn holds_its_events(&self) -> bool {
+        matches!(
+            self,
+            Self::Window(_)
+                | Self::PartitionedWindow(_)
+                | Self::PartitionedSlidingCountWindow(_)
+                | Self::TrendAggregate(_)
+        )
     }
 
     /// Whether this is a count window.

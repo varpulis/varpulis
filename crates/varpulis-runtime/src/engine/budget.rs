@@ -74,6 +74,11 @@
 //!   evaluation builds and frees along the way is bounded by its own bytes,
 //!   and so are the events that it emits, all together, at that same size.
 //!
+//! A match, of a pattern or of a join, takes a step for each of its fields and
+//! for each event it is made of, and its bytes for as long as something holds
+//! it: they come back then ([`lend`]), since the matches of an event are made
+//! one at a time. What it pays is in `evaluator/matches.rs`.
+//!
 //! To compare two values, or to hash one, is to walk through a list, a map or
 //! a long text. A walk that the engine makes outside an expression, for a
 //! sequence's step, for a key or for `count_distinct`, is an evaluation of its
@@ -83,8 +88,8 @@
 //! input event has left. One that goes past what the input event has left is
 //! cut, for the input event's budget. An `.emit()` that computes no field,
 //! whose event would go past the bytes the input event has left, emits
-//! nothing, and counts as a cut too. A copy past the bytes the input event
-//! has left is not made: the event goes no further, and counts as a cut.
+//! nothing, and counts as a cut too. A match or a copy past the bytes the
+//! input event has left is not made: it goes no further, and counts as a cut.
 //!
 //! An input event is an event given to the engine, each event of a batch
 //! included, or a result that time gives: what a time window or a session
@@ -101,6 +106,9 @@
 //! those that were has no value ([`ran_out`]).
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use varpulis_core::parts::Held;
 
 /// What one outermost evaluation may spend, or one input event across the
 /// evaluations it causes: steps, and bytes.
@@ -123,9 +131,10 @@ use std::cell::Cell;
 /// is cut: it has no value, and it counts in
 /// [`LossCounters::calls_cut`](crate::LossCounters::calls_cut).
 ///
-/// An input event's budget bounds the steps of all the evaluations it
-/// causes, and the bytes of the events they emit, their values included,
-/// written out in full, which are held until it is done.
+/// An input event's budget bounds the steps of all the evaluations it causes
+/// and of the matches it completes, and the bytes of the events they emit,
+/// their values included, written out in full, which are held until it is done,
+/// with those of the matches held at once.
 ///
 /// [`EvalBudget::DEFAULT`] sits above what the rules of the repository's
 /// tests, examples and documentation take on the inputs the tests give them:
@@ -225,19 +234,24 @@ pub(crate) enum Cut {
     Bytes,
     /// A value nested past [`MAX_VALUE_DEPTH`].
     Nesting,
-    /// It went past what the input event that caused it had left: the
-    /// steps of its evaluations, or the bytes of the events they emit.
+    /// It went past what the input event that caused it had left: the steps
+    /// of its evaluations and of its matches, or the bytes of the events it
+    /// holds.
     Input,
 }
 
-/// What an input event has left of its budget: the steps its evaluations
-/// may still take, and the bytes the events they emit may still hold.
+/// What an input event has left of its budget: the steps its evaluations and
+/// its matches may still take, and the bytes that the events made for it may
+/// still hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Meter {
     steps: u64,
     bytes: u64,
     /// The budget it started with.
     budget: EvalBudget,
+    /// Its number among all, from the first match that has some of its bytes
+    /// for as long as something holds it ([`lend`]): 0 until then.
+    number: u64,
 }
 
 impl Meter {
@@ -247,6 +261,7 @@ impl Meter {
         steps: u64::MAX,
         bytes: u64::MAX,
         budget: EvalBudget::new(u64::MAX, u64::MAX),
+        number: 0,
     };
 
     /// A whole `budget`, for an input event.
@@ -256,6 +271,7 @@ impl Meter {
             steps: budget.steps,
             bytes: budget.bytes,
             budget,
+            number: 0,
         }
     }
 
@@ -270,6 +286,7 @@ impl Meter {
             steps,
             bytes,
             budget,
+            number: 0,
         }
     }
 
@@ -321,6 +338,10 @@ thread_local! {
     /// What the input event handled on this thread has left.
     static INPUT: Cell<Meter> = const { Cell::new(Meter::NONE) };
 }
+
+/// The last [`Meter::number`] given: an engine may go from one thread to
+/// another while its runs hold matches.
+static NUMBER: AtomicU64 = AtomicU64::new(0);
 
 /// Make `budget` the one each outermost evaluation on this thread starts
 /// with, until the guard returned is dropped, which puts back the one
@@ -661,6 +682,62 @@ pub(crate) fn keep(n: u64) -> bool {
     })
 }
 
+/// Take `n` steps from the input event's, for what the engine does for it
+/// outside any evaluation, or none and `false` when fewer are left.
+#[inline]
+pub(crate) fn spend(n: u64) -> bool {
+    INPUT.with(|i| {
+        let mut input = i.get();
+        if n > input.steps {
+            return false;
+        }
+        input.steps -= n;
+        i.set(input);
+        true
+    })
+}
+
+/// Take `n` bytes from the input event's for a match, which has them for as
+/// long as something holds it: they come back as what this gives is dropped,
+/// unless it is [kept](Held::keep), and to no other input event. `None` when
+/// fewer are left.
+pub(crate) fn lend(n: u64) -> Option<Held> {
+    INPUT.with(|i| {
+        let mut input = i.get();
+        if n > input.bytes {
+            return None;
+        }
+        if input.number == 0 {
+            input.number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+        input.bytes -= n;
+        i.set(input);
+        Some(Held::new(n, input.number, take_back))
+    })
+}
+
+/// Take `n` bytes more for the match that has `held`, or none and `false` when
+/// fewer are left.
+pub(crate) fn lend_more(held: &Held, n: u64) -> bool {
+    let taken = keep(n);
+    if taken {
+        held.add(n);
+    }
+    taken
+}
+
+/// The input event `number` has back `bytes` bytes that it [lent](lend),
+/// when it is the one handled on this thread.
+fn take_back(number: u64, bytes: u64) {
+    INPUT.with(|i| {
+        let mut input = i.get();
+        if input.number == number {
+            input.bytes = input.bytes.saturating_add(bytes);
+            i.set(input);
+        }
+    });
+}
+
 /// The evaluation under way is cut, for `reason` unless it was already:
 /// nothing more of it may be paid for, so every loop and built-in stops at
 /// its next step. Out of steps, or of bytes, that were what the input event
@@ -725,18 +802,18 @@ const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 /// per thread, with the number cut since the last line. WebAssembly has no
 /// clock to read here: it logs the 1st, 2nd, 4th, 8th... cut.
 pub(super) fn report() {
-    report_cut(REASON.with(Cell::get).unwrap_or(Cut::Calls));
+    report_cuts(REASON.with(Cell::get).unwrap_or(Cut::Calls), 1);
 }
 
-/// [`report`], for `reason`. One for the input event's budget counts in
-/// [`ran_out`].
-pub(super) fn report_cut(reason: Cut) {
+/// [`report`], for `cuts` cuts for `reason`. Those for the input event's
+/// budget count in [`ran_out`].
+pub(super) fn report_cuts(reason: Cut, cuts: u64) {
     if reason == Cut::Input {
-        RAN_OUT.with(|r| r.set(r.get() + 1));
+        RAN_OUT.with(|r| r.set(r.get() + cuts));
     }
     UNREPORTED.with(|u| {
         let mut state = u.get();
-        state.cuts += 1;
+        state.cuts += cuts;
         #[cfg(not(target_arch = "wasm32"))]
         let due = {
             let now = std::time::Instant::now();
@@ -755,7 +832,7 @@ pub(super) fn report_cut(reason: Cut) {
         };
         if due {
             tracing::warn!(
-                "an evaluation was cut ({} on this thread since the last such line): {}",
+                "an evaluation or a match was cut ({} on this thread since the last such line): {}",
                 state.cuts,
                 why(reason)
             );
@@ -788,8 +865,8 @@ fn why(reason: Cut) -> String {
         Cut::Input => {
             let budget = INPUT.with(Cell::get).budget;
             format!(
-                "the input event's budget ran out: {} steps across the evaluations it causes, \
-                 {} bytes of the events they emit",
+                "the input event's budget ran out: {} steps across the evaluations it causes and \
+                 the matches it completes, {} bytes of the events made for it",
                 budget.steps, budget.bytes
             )
         }
@@ -1012,11 +1089,13 @@ mod tests {
     fn the_cuts_for_an_input_events_budget_are_counted_apart() {
         let before = ran_out();
         for reason in [Cut::Calls, Cut::Steps, Cut::Bytes, Cut::Nesting] {
-            report_cut(reason);
+            report_cuts(reason, 1);
         }
         assert_eq!(ran_out(), before);
-        report_cut(Cut::Input);
+        report_cuts(Cut::Input, 1);
         assert_eq!(ran_out(), before + 1);
+        report_cuts(Cut::Input, 40);
+        assert_eq!(ran_out(), before + 41);
     }
 
     #[test]

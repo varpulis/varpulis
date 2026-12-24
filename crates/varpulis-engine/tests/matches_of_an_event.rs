@@ -1,0 +1,433 @@
+//! What the matches of a pattern or of a join take of the budget of the input
+//! event that completes them (ADR-009). They are made one at a time, and each
+//! pays its bytes for as long as something holds it, with its names and its
+//! values where it goes out or stays past the event. One that finds too few
+//! bytes left is not given and counts in `calls_cut`, and once the event has no
+//! steps left, so does each match that it still completes. It is so whatever
+//! completes them, and however the events are fed: one by one, in a batch,
+//! after a restore, by the clock or at the end of the input. The tests set
+//! small budgets, so that what they feed stays small.
+
+use std::time::{Duration, Instant};
+
+use varpulis_engine::{CompileOptions, Emit, EvalBudget, Event, Program, Value};
+
+/// `bytes` for an input event, and all the steps it has by default.
+fn bytes(bytes: u64) -> EvalBudget {
+    EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), bytes)
+}
+
+fn compile(source: &str, budget: EvalBudget) -> Program {
+    let source = format!("connector Out = console()\n\n{source}");
+    Program::check(&source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+    let options = CompileOptions::new().event_budget(budget);
+    let mut program = Program::compile_with(&source, &options).unwrap();
+    program.set_idle_grace(Some(Duration::from_mins(1)));
+    program
+}
+
+/// `program` as a program that has just loaded `source` restores it.
+fn restored(program: &Program, source: &str, budget: EvalBudget) -> Program {
+    let mut next = compile(source, budget);
+    next.restore(&program.snapshot().unwrap()).unwrap();
+    next
+}
+
+/// An event of type `ty`, `second` seconds into an hour, with `fields`.
+fn at(second: usize, ty: &str, fields: &str) -> Event {
+    let (minute, second) = (second / 60, second % 60);
+    let json = format!(r#"{{"@timestamp": "2026-12-24T10:{minute:02}:{second:02}Z", {fields}}}"#);
+    varpulis_engine::event_from_json(ty, json.as_bytes()).unwrap()
+}
+
+/// `n` events `A`, one a second, numbered from 0, each with a text of `text`
+/// bytes; then a `B`.
+fn opened(n: usize, text: usize) -> Vec<Event> {
+    let text = "x".repeat(text);
+    let event = |i| at(i, "A", &format!(r#""n": {i}, "k": 1, "s": "{text}""#));
+    (0..n).map(event).chain([at(n, "B", r#""k": 1"#)]).collect()
+}
+
+/// An `A`, `n` events `B` and a `C`: a closure of `n` events.
+fn closure(n: usize) -> Vec<Event> {
+    let b = |i| at(i, "B", &format!(r#""n": {i}"#));
+    let events = std::iter::once(at(0, "A", r#""k": 1"#)).chain((1..=n).map(b));
+    events.chain([at(n + 1, "C", r#""k": 1"#)]).collect()
+}
+
+/// How a host gives its events: one by one, all of them in a batch, or one by
+/// one with a restore before each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fed {
+    Alone,
+    AtOnce,
+    Restored,
+}
+
+const FED: [Fed; 3] = [Fed::Alone, Fed::AtOnce, Fed::Restored];
+
+/// What `source` gives for `events`, then for the end of the input, each input
+/// event under `budget`, and how many cuts it counts. A program restored counts
+/// from there.
+fn given(source: &str, events: &[Event], budget: EvalBudget, fed: Fed) -> (Vec<Emit>, u64) {
+    let mut program = compile(source, budget);
+    let calls = events.chunks(if fed == Fed::AtOnce { events.len() } else { 1 });
+    let (mut all, mut cuts) = (Vec::new(), 0);
+    for call in calls {
+        if fed == Fed::Restored {
+            cuts += program.losses().calls_cut;
+            program = restored(&program, source, budget);
+        }
+        all.extend(program.feed_batch(call.to_vec()).unwrap());
+    }
+    all.extend(program.end_of_input().unwrap());
+    (all, cuts + program.losses().calls_cut)
+}
+
+/// The field `name` of each event given.
+fn field(given: &[Emit], name: &str) -> Vec<i64> {
+    let int = |emit: &Emit| emit.event.get(name).and_then(Value::as_int);
+    let ints: Option<Vec<i64>> = given.iter().map(int).collect();
+    ints.unwrap_or_else(|| panic!("`{name}` in {given:?}"))
+}
+
+const PAIRS: &str = "stream S = A as a\n    -> B as b\n    .within(1h)\n";
+
+/// Hundreds of matches of more than a kilobyte go through what follows their
+/// pattern within six kilobytes: each has let go of its bytes when the next one
+/// is made.
+#[test]
+fn a_match_let_go_of_gives_its_bytes_back() {
+    let all = "stream S = A as a\n    -> all B as b\n    -> C as c\n    .within(1h)\n";
+    // What follows the pattern, its events, and what comes out.
+    let cases: [(&str, &str, Vec<Event>, &[i64]); 5] = [
+        (
+            PAIRS,
+            ".where(match_duration_ms < 0)\n    .to(Out)",
+            opened(400, 9),
+            &[],
+        ),
+        (
+            PAIRS,
+            ".where(match_duration_ms in [2000, 300000])\n    .emit(n: a.n)",
+            opened(400, 9),
+            &[100, 398],
+        ),
+        // One for each event that the closure lists, then for each subset.
+        (
+            all,
+            ".where(match_count == 9)\n    .emit(n: b.n)",
+            closure(20),
+            &[7],
+        ),
+        (
+            all,
+            ".subsets()\n    .where(match_count == 11)\n    .emit(n: count(b))",
+            closure(9),
+            &[9],
+        ),
+        // A window lets go of the matches that it has given.
+        (
+            PAIRS,
+            ".window(2)\n    .aggregate(n: max(a_n))\n    .having(n > 397)\n    .emit(n: n)",
+            opened(400, 9),
+            &[399],
+        ),
+    ];
+    for (pattern, rest, events, wanted) in cases {
+        let source = format!("{pattern}    {rest}\n");
+        for fed in FED {
+            let (given, cuts) = given(&source, &events, bytes(6 << 10), fed);
+            assert_eq!(
+                (&*field(&given, "n"), cuts),
+                (wanted, 0),
+                "{fed:?}\n{source}"
+            );
+        }
+    }
+}
+
+/// What holds the matches of an event past their making, the output, the runs
+/// of a pattern, a window or a join, or the list of what the streams below have
+/// yet to read, holds as many as the bytes of the event allow. Each other one
+/// counts, once.
+#[test]
+fn an_event_gives_the_matches_that_its_bytes_hold() {
+    let events = opened(100, 1000);
+    let with_c = [events.clone(), vec![at(101, "C", r#""k": 1"#)]].concat();
+    // What reads the matches, their events, and how many matches it says it
+    // had, by what it gives.
+    type Had = fn(&[Emit]) -> usize;
+    let one_each: Had = <[Emit]>::len;
+    let counted: Had = |given| field(given, "n").iter().sum::<i64>() as usize;
+    let readers: [(&str, &[Event], Had); 6] = [
+        ("    .to(Out)\n", &events, one_each),
+        ("    .emit(n: a.n, s: a.s)\n", &events, one_each),
+        (
+            "\nstream T = S as s\n    -> C as c\n    .within(1h)\n    .emit(n: s.a_n)\n",
+            &with_c,
+            one_each,
+        ),
+        (
+            "\nstream T = S\n    .window(1h)\n    .aggregate(n: count())\n",
+            &events,
+            counted,
+        ),
+        (
+            "\nstream T = S\n    .emit(n: a_n, s: a_s)\n",
+            &events,
+            one_each,
+        ),
+        (
+            "\nstream T = S\n    .where(a_k == 1)\n    .to(Out)\n",
+            &events,
+            one_each,
+        ),
+    ];
+    for (reader, events, had) in readers {
+        let source = format!("{PAIRS}{reader}");
+        let (whole, cuts) = given(&source, events, EvalBudget::EVENT_DEFAULT, Fed::Alone);
+        assert_eq!((had(&whole), cuts), (100, 0), "{source}");
+        let (alone, cuts) = given(&source, events, bytes(64 << 10), Fed::Alone);
+        let n = had(&alone);
+        assert!((10..60).contains(&n), "{n}\n{source}");
+        assert_eq!(n + cuts as usize, 100, "{source}");
+        let json = |given: &[Emit]| given.iter().map(Emit::to_json).collect::<Vec<_>>();
+        for fed in FED {
+            let (again, same) = given(&source, events, bytes(64 << 10), fed);
+            assert!(json(&again) == json(&alone), "{fed:?}\n{source}");
+            assert_eq!(same, cuts, "{fed:?}\n{source}");
+        }
+    }
+}
+
+/// Whatever the bytes of an event are, they run out at the same match however
+/// the events are fed: what the matches of an event pay does not follow those
+/// of the events before it, whose names a stream still has and a restore does
+/// not bring back.
+#[test]
+fn the_bytes_run_out_at_the_same_match_after_a_restore() {
+    let long = "x".repeat(400);
+    let a = |i| at(i, "A", &format!(r#""n": {i}, "{long}": 1"#));
+    let b = |i| at(i, "B", r#""k": 1"#);
+    let ten = (2..12).map(a).collect();
+    let twice = [vec![a(0), b(1)], ten, vec![b(12), b(13)]].concat();
+    for reader in [
+        "    .to(Out)\n",
+        "\nstream T = S as s\n    -> B as b\n    .within(1h)\n    .emit(n: s.a_n)\n",
+        "\nstream T = S\n    .window(4)\n    .aggregate(n: count())\n",
+    ] {
+        let source = format!("{PAIRS}{reader}");
+        let mut cuts_seen = Vec::new();
+        for of_an_event in (4_000..7_000).step_by(150) {
+            let of = |fed| {
+                let (given, cuts) = given(&source, &twice, bytes(of_an_event), fed);
+                (given.len(), cuts)
+            };
+            let alone = of(Fed::Alone);
+            for fed in [Fed::AtOnce, Fed::Restored] {
+                assert_eq!(of(fed), alone, "{of_an_event} bytes, {fed:?}\n{source}");
+            }
+            cuts_seen.push(alone.1);
+        }
+        cuts_seen.dedup();
+        assert!(cuts_seen.len() > 2, "{cuts_seen:?}\n{source}");
+    }
+}
+
+/// Once an event has no steps left, no other match that it completes is made,
+/// and each of them counts.
+#[test]
+fn the_matches_past_the_steps_of_an_event_are_counted() {
+    let source = format!("{PAIRS}    .to(Out)\n");
+    let events = opened(500, 1);
+    let steps = EvalBudget::new(1_000, EvalBudget::EVENT_DEFAULT.bytes());
+    let (alone, cuts) = given(&source, &events, steps, Fed::Alone);
+    let n = alone.len();
+    assert!((20..200).contains(&n), "{n}");
+    assert_eq!(n + cuts as usize, 500);
+    let first: Vec<i64> = (0..n as i64).collect();
+    for fed in FED {
+        let (again, same) = given(&source, &events, steps, fed);
+        assert_eq!(
+            (field(&again, "a_n"), same),
+            (first.clone(), cuts),
+            "{fed:?}"
+        );
+    }
+}
+
+/// `n` streams, the first of which pairs the events of type `A`, each with the
+/// next, and each other one the matches of the stream above it. A match has the
+/// fields of the two that it takes, so it is larger than they are.
+fn pairs(n: usize) -> String {
+    chain(n, |name, above| {
+        format!("stream {name} = {above} as x\n    -> {above} as y\n    .within(1h)\n")
+    })
+}
+
+/// `n` joins, the first of `A` with `B`, and each other one of the join above
+/// it with `B`. A match has the fields of the one that it takes, under their
+/// names and under that of its join, so it is larger than that one.
+fn joins(n: usize) -> String {
+    chain(n, |name, above| {
+        format!("stream {name} = join({above}, B)\n    .on({above}.k == B.k)\n    .window(1m)\n")
+    })
+}
+
+/// Each stream on the one above, and `Out`, which says when the last one gives.
+fn chain(n: usize, stream: impl Fn(&str, &str) -> String) -> String {
+    let mut above = "A".to_string();
+    let mut source = String::new();
+    for level in 1..=n {
+        let name = format!("S{level}");
+        source += &format!("{}\n", stream(&name, &above));
+        above = name;
+    }
+    source + &format!("stream Last = {above}\n    .emit(level: {n})\n")
+}
+
+/// The matches of the first streams of a chain fit in the bytes of an event, one
+/// of each. The first that does not is cut, once each time it would be given,
+/// and nothing comes to the streams below it, however many they are.
+#[test]
+fn a_chain_of_matches_ends_where_they_pass_the_bytes_of_an_event() {
+    let of_a: Vec<Event> = (0..12).map(|i| at(i, "A", r#""v": 1"#)).collect();
+    let both = [
+        at(0, "A", r#""k": 1, "v": 1"#),
+        at(1, "B", r#""k": 1, "v": 2"#),
+    ];
+    let shapes = [
+        (pairs as fn(usize) -> String, &of_a[..]),
+        (joins, &both[..]),
+    ];
+    for (source, events) in shapes {
+        let of = |level: usize, fed| {
+            let (given, cuts) = given(&source(level), events, bytes(64 << 10), fed);
+            (given.len(), cuts)
+        };
+        let whole = |level: usize| {
+            let (given, cuts) = given(
+                &source(level),
+                events,
+                EvalBudget::EVENT_DEFAULT,
+                Fed::Alone,
+            );
+            assert_eq!(cuts, 0);
+            (given.len(), 0)
+        };
+        let fit = (1..9)
+            .take_while(|&level| of(level, Fed::Alone).1 == 0)
+            .count();
+        assert!((3..8).contains(&fit), "{fit}");
+        let past = of(fit + 1, Fed::Alone);
+        assert_eq!(past.0, 0);
+        for level in 1..=9 {
+            let wanted = if level <= fit { whole(level) } else { past };
+            for fed in FED {
+                assert_eq!(of(level, fed), wanted, "{fed:?}\n{}", source(level));
+            }
+        }
+    }
+}
+
+/// A match past the bytes left is lost, and nothing else: the events after the
+/// one that completed it give what they give where it was given.
+#[test]
+fn a_match_cut_changes_nothing_of_what_the_next_events_give() {
+    let sources = [
+        "stream S = A as a\n    -> B as b\n    .within(1h)",
+        "stream S = A as a\n    -> all B as b\n    .within(1h)",
+        "stream S = A as a\n    -> all B as b\n    -> C as c\n    .within(1h)",
+        "stream S = A as a\n    -> all B as b\n    -> C as c\n    .within(1h)\n    .subsets()",
+        "pattern Alone = A as a -> NOT B within 2s\n\nstream S = Alone",
+        "stream S = join(A, B)\n    .on(A.k == B.k)\n    .window(1m)",
+        "stream S = left_join(A, B)\n    .on(A.k == B.k)\n    .window(1m)",
+        "stream S = join(A, B, C)\n    .on(A.k == B.k and B.k == C.k)\n    .window(1m)",
+    ];
+    let types = [
+        "A", "B", "A", "B", "B", "C", "A", "A", "C", "B", "A", "C", "C", "B",
+    ];
+    let events = types.iter().enumerate();
+    let events = events.map(|(i, ty)| at(i, ty, &format!(r#""k": 1, "v": {i}"#)));
+    let events: Vec<Event> = events.collect();
+    // What each event gives, that at `short`, when there is one, having no
+    // bytes; and how many matches are cut.
+    let given = |source: &str, short: Option<usize>| {
+        let mut program = compile(source, EvalBudget::EVENT_DEFAULT);
+        let mut given = Vec::new();
+        for (i, event) in events.iter().enumerate() {
+            let none = short == Some(i);
+            program.set_event_budget(if none {
+                bytes(0)
+            } else {
+                EvalBudget::EVENT_DEFAULT
+            });
+            let outputs = program.feed(event.clone()).unwrap();
+            given.push(outputs.iter().map(Emit::to_json).collect::<Vec<_>>());
+        }
+        (given, program.losses().calls_cut)
+    };
+    for source in sources {
+        let source = format!("{source}\n    .to(Out)\n");
+        let (whole, cut) = given(&source, None);
+        let gives = whole.iter().filter(|given| !given.is_empty()).count();
+        assert!(cut == 0 && gives > 1, "{source}{whole:?}");
+        for short in 0..events.len() {
+            let mut wanted = whole.clone();
+            let lost = std::mem::take(&mut wanted[short]).len() as u64;
+            assert_eq!(
+                given(&source, Some(short)),
+                (wanted, lost),
+                "{short}: {source}"
+            );
+        }
+    }
+}
+
+/// The matches that time completes at one deadline are one input event, and
+/// those of the next deadline another, whatever passes them: an event of the
+/// type that could cancel them, alone or with those before it in a batch, the
+/// host's clock or the end of the input, after a restore too.
+#[test]
+fn the_matches_of_each_deadline_have_bytes_of_their_own() {
+    let source = "pattern Alone = A as a -> NOT B within 10s\n\nstream S = Alone\n    .to(Out)\n";
+    // A match holds a string of 10 000 bytes: 25 KiB hold two.
+    let budget = bytes(25 << 10);
+    let text = "x".repeat(10_000);
+    let a = |(second, id)| at(second, "A", &format!(r#""id": {id}, "s": "{text}""#));
+    let b = at(55, "B", r#""v": 1"#);
+    // Three deadlines: 10, 15 and 60 seconds.
+    let events = [(0, 1), (0, 2), (0, 3), (5, 4), (5, 5), (50, 6)].map(a);
+    type Close = fn(&mut Program, &Event) -> Vec<Emit>;
+    let closes: [(Close, &[i64]); 3] = [
+        (|program, b| program.feed(b.clone()).unwrap(), &[1, 2, 4, 5]),
+        (
+            |program, _| {
+                let two_minutes_and_a_half = Duration::from_secs(150);
+                program
+                    .tick_at(Instant::now() + two_minutes_and_a_half)
+                    .unwrap()
+            },
+            &[1, 2, 4, 5, 6],
+        ),
+        (|program, _| program.end_of_input().unwrap(), &[1, 2, 4, 5]),
+    ];
+    for (i, (close, wanted)) in closes.into_iter().enumerate() {
+        for after_a_restore in [false, true] {
+            let mut program = compile(source, budget);
+            assert!(program.feed_batch(events.to_vec()).unwrap().is_empty());
+            if after_a_restore {
+                program = restored(&program, source, budget);
+            }
+            let given = close(&mut program, &b);
+            let given = (&*field(&given, "a_id"), program.losses().calls_cut);
+            assert_eq!(given, (wanted, 1), "{i}, {after_a_restore}");
+        }
+    }
+    let mut program = compile(source, budget);
+    let all = [&events[..], &[b]].concat();
+    let given = program.feed_batch(all).unwrap();
+    assert_eq!(field(&given, "a_id"), [1, 2, 4, 5]);
+    assert_eq!(program.losses().calls_cut, 1);
+}
