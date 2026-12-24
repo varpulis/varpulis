@@ -455,4 +455,8 @@ pub struct NegationInfo {
     /// `A -> NOT B`, and `A -> NOT B -> NOT C`, where B cancels the run until
     /// the deadline that completes it, as C does.
     pub ends_pattern: bool,
+    /// Whether it is asked of each event of the last closure that waits
+    /// ([`super::nfa::Nfa::let_each_wait`]): it ends the wait of those that it
+    /// fits, and the run once none waits.
+    pub(crate) asks_each: bool,
 }

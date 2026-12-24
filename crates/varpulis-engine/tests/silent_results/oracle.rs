@@ -556,6 +556,10 @@ struct KleeneRun {
     start: i64,
     first: Ev,
     taken: Vec<Ev>,
+    /// The places in `taken` of the events that wait for theirs, under `.each()`.
+    waiting: Vec<usize>,
+    /// Whether the step after the closure took an event for one of them.
+    over: bool,
     key: Option<Val>,
 }
 
@@ -611,8 +615,12 @@ fn kleene_fields(
 /// "each binds `b` to its own B and holds the closure as it stood at that
 /// B. If `End` never arrives, there is no match"; `.longest()` emits one
 /// match, `b` bound to the last. "A closure that ends the pattern ... emits
-/// as it grows: one match each time it takes a B." `b.field` is "the
-/// **last** captured B" ("Kleene-bound Variables as Arrays").
+/// as it grows: one match each time it takes a B."
+///
+/// "Each event waits for its own": under `.each()`, the condition of `End` reads
+/// `b` as each B that waits, in turn. "The closure ends at the first event that
+/// the step takes for one of them, and the others wait on for theirs". Under
+/// `.longest()` it reads the last.
 ///
 /// Under `.longest()`, a closure that ends the pattern gives "its match ...
 /// when the `within` passes, holding every transfer the run took", "on the
@@ -671,26 +679,35 @@ fn kleene(
             if let Some(b) = run.taken.last() {
                 bound.insert(all.alias.clone(), b.clone());
             }
-            if let Some(l) = last {
-                if l.ty == ev.ty
-                    && !run.taken.is_empty()
-                    && holds(l.pred.as_ref(), Some(ev), &bound)?
-                {
-                    bound.insert(l.alias.clone(), ev.clone());
-                    if mode == Emission::Longest {
-                        out.push(kleene_fields(emit, &bound, &all.alias, &run.taken)?);
-                    } else if mode == Emission::Subsets {
-                        out.extend(subsets(emit, &bound, &all.alias, &run.taken)?);
-                    } else {
-                        for n in 1..=run.taken.len() {
-                            bound.insert(all.alias.clone(), run.taken[n - 1].clone());
-                            out.push(kleene_fields(emit, &bound, &all.alias, &run.taken[..n])?);
+            if let Some(l) = last.filter(|l| l.ty == ev.ty && !run.taken.is_empty()) {
+                if matches!(mode, Emission::Longest | Emission::Subsets) {
+                    if holds(l.pred.as_ref(), Some(ev), &bound)? {
+                        bound.insert(l.alias.clone(), ev.clone());
+                        if mode == Emission::Longest {
+                            out.push(kleene_fields(emit, &bound, &all.alias, &run.taken)?);
+                        } else {
+                            out.extend(subsets(emit, &bound, &all.alias, &run.taken)?);
                         }
+                        continue;
                     }
-                    continue;
+                } else {
+                    for at in std::mem::take(&mut run.waiting) {
+                        let mut bound = bound.clone();
+                        bound.insert(all.alias.clone(), run.taken[at].clone());
+                        if !holds(l.pred.as_ref(), Some(ev), &bound)? {
+                            run.waiting.push(at);
+                            continue;
+                        }
+                        bound.insert(l.alias.clone(), ev.clone());
+                        out.push(kleene_fields(emit, &bound, &all.alias, &run.taken[..=at])?);
+                        run.over = true;
+                    }
+                    if run.waiting.is_empty() {
+                        continue;
+                    }
                 }
             }
-            if all.ty == ev.ty {
+            if all.ty == ev.ty && !run.over {
                 // The closure's own alias is not read by its filter here.
                 let mut before = Bound::new();
                 before.insert(first.alias.clone(), run.first.clone());
@@ -698,6 +715,7 @@ fn kleene(
                     if run.taken.len() == KLEENE_CAP {
                         return Err(Ambiguous("a closure past the 20-event cap"));
                     }
+                    run.waiting.push(run.taken.len());
                     run.taken.push(ev.clone());
                     if last.is_none() && !on_time {
                         bound.insert(all.alias.clone(), ev.clone());
@@ -713,6 +731,8 @@ fn kleene(
                 start: ev.ts,
                 first: ev.clone(),
                 taken: Vec::new(),
+                waiting: Vec::new(),
+                over: false,
                 key,
             });
         }

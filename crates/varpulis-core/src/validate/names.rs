@@ -65,6 +65,8 @@ const ALIASES_COLLIDE: &str = "E047";
 const ALIAS_OF_THE_MATCH: &str = "W047";
 /// An alias that a later step takes again.
 const ALIAS_AGAIN: &str = "W036";
+/// One alias for two closures.
+const TWO_CLOSURES: &str = "E057";
 /// The type of the event of a step is compared with one it never has.
 const NEVER_ITS_TYPE: &str = "W065";
 
@@ -1125,11 +1127,28 @@ fn check_alias_prefixes(v: &mut Validator, aliases: &[&str], span: Span) {
 /// `A as a -> B as a` is that of `B`, though `first(a).x` is that of `A`. A
 /// step whose `where` reads the alias compares its event with the one before,
 /// `T as t -> T where x > t.x as t`, and nothing is said of it.
+///
+/// E057 where both are closures: `all A as a -> all B as a`.
 fn check_alias_again(v: &mut Validator, steps: &[Step<'_>]) {
     for (i, step) in steps.iter().enumerate() {
         let Some(alias) = step.alias.filter(|_| !step.negated) else {
             continue;
         };
+        let mut closures = steps[..i].iter().filter(|before| before.closure);
+        if let Some(first) = closures.find(|before| step.closure && before.binds(alias)) {
+            v.emit_with_hint(
+                Severity::Error,
+                step.span,
+                TWO_CLOSURES,
+                format!(
+                    "`{alias}` names two closures, 'all {}' and 'all {}': `count({alias})` and \
+                     `{alias}.x` can be of the events of either",
+                    first.event_type, step.event_type
+                ),
+                "give each closure an alias of its own".to_string(),
+            );
+            continue;
+        }
         let first = steps[..i].iter().rev().find(|before| before.binds(alias));
         let (Some(first), false) = (
             first,
