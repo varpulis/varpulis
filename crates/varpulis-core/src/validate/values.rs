@@ -37,7 +37,7 @@ use crate::ast::{
     StreamSource, UnaryOp,
 };
 use crate::span::{Span, Spanned};
-use crate::{arith, beside, Value};
+use crate::{arith, beside, constant, Value};
 
 /// An operation that has no value.
 pub(super) const NO_VALUE: &str = "E062";
@@ -389,6 +389,16 @@ fn number(e: &Expr) -> Option<Value> {
     }
 }
 
+/// Why `e`, an operation on two literals of two kinds (`5 + 2s`), is refused.
+pub(super) fn of_two_kinds(e: &Expr) -> Option<&'static str> {
+    let Expr::Binary { op, left, right } = e else {
+        return None;
+    };
+    let value = |side: &Expr| constant::value(side, &mut 0).ok();
+    let (left, right) = (value(left)?, value(right)?);
+    beside::is_of_two_kinds(*op, &left, &right).then(|| why(*op, &left, &right))
+}
+
 /// Why `left op right`, two literals, has no value.
 fn why(op: BinOp, left: &Value, right: &Value) -> &'static str {
     use BinOp::{BitAnd, BitOr, BitXor, Shl, Shr};
@@ -569,17 +579,20 @@ fn operation(
 }
 
 /// Keep `left op right` as an operation on times when a side is a field declared to hold
-/// one, and an `==` when a side may be one: a field that it holds equal to it may be
-/// written in several ways, but where both sides are durations alone, or dates.
+/// one, and an `==` of a field, `x` or `a.x`, when a side may be one: the field that it holds
+/// may be written in several ways, but where both sides are durations alone, or dates.
 fn on_times(v: &mut Validator, (left, op, right): (&Expr, BinOp, &Expr), within: At<'_, '_>) {
     let declared = kinds::declared_times(v, (left, op, right), within);
     let may_be_one = |v: &Validator| {
-        let sides = [left, right];
+        let is_a_field = |e: &Expr| match e {
+            Expr::Member { expr, .. } => matches!(**expr, Expr::Ident(_)),
+            e => matches!(e, Expr::Ident(_)),
+        };
+        let mut sides = [left, right].into_iter();
         op == BinOp::Eq
             && within.calls.is_none()
-            && sides
-                .into_iter()
-                .any(|side| kinds::may_be_a_time(v, side, within))
+            && sides.clone().any(is_a_field)
+            && sides.any(|side| kinds::may_be_a_time(v, side, within))
     };
     if (declared.iter().any(Option::is_some) || may_be_one(v))
         && !kinds::are_written_one_way(v, [left, right], within)

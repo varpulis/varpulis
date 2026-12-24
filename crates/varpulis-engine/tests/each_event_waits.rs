@@ -1179,14 +1179,6 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
         );
         assert_eq!(open_runs(vpl, lines), [1, 2, 3, 4, 4, 5, 4, 2], "{vpl}");
     }
-    // Two trends that begin at one date are one, in whatever way each writes it.
-    let of_a_day =
-        "event Open:\n    day: timestamp\nevent Trade:\n    day: timestamp\n    n: int\n\
-         stream S = Open as o -> all Trade where day == o.day and n > t.n as t
-            .within(1h).longest().emit(n: count(t))";
-    let opened = "@1s Open { day: \"2026-01-01\" }; @2s Open { day: \"2026-01-01T00:00:00Z\" }; \
-         @3s Trade { day: 1767225600000, n: 1 }; @4s Trade { day: \"2026-01-01\", n: 2 }";
-    assert_eq!(open_runs(of_a_day, opened), [1, 1, 1, 1]);
     // An absence that says one thing of all the events ends the run, the closure with it,
     // in whatever form it is written. One that does not is each event's own.
     let lines = "@1s Login { user: \"a\" }; @2s Fail { user: \"a\" }; @3s Ok { user: \"a\" }; \

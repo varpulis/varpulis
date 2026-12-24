@@ -877,6 +877,28 @@ fn a_key_declared_a_time() {
     }
 }
 
+/// So is a key that is a field of a struct: two trends that begin at one date are one.
+#[test]
+fn a_key_that_is_a_declared_date_of_a_struct() {
+    let program = "type Trip:\n    day: timestamp\nevent Open:\n    trip: Trip\n\
+         event Trade:\n    trip: Trip\n    n: int\n\
+         stream S = Open as o\n    -> all Trade where trip.day == o.trip.day and n > t.n as t\n    \
+         .within(1h)\n    .longest()\n    .emit(x: count(t))";
+    let event = |ty: &str, day: &str, n: i64| {
+        let trip = Value::map(std::iter::once(("day".into(), Value::str(day))).collect());
+        Event::new(ty).with_field("trip", trip).with_field("n", n)
+    };
+    let (day, midnight) = ("2026-01-01", "2026-01-01T00:00:00Z");
+    let events = vec![
+        event("Open", day, 0),
+        event("Open", midnight, 0),
+        event("Trade", day, 1),
+        event("Trade", midnight, 2),
+        event("Trade", day, 0),
+    ];
+    assert_eq!(passed(&run(program, events).0), [2]);
+}
+
 /// To an operator the text of a declared field is the duration or the date that it writes:
 /// where the two sides have no value, there is none, and their characters are not read
 /// instead. One that writes neither is a text. So in a filter, in a step, beside a field of
@@ -971,7 +993,8 @@ fn a_join_on_fields_declared_dates() {
 }
 
 /// A step that gives up on a run at its `>` has read the `!=` before it, which has no value
-/// for a duration beside a text that writes none: the program counts the event.
+/// for a duration beside a text that writes none: the program counts the event, however many
+/// runs wait.
 #[test]
 fn a_duration_that_is_not_equal_to_a_text_is_counted() {
     let program = "stream Held = A.emit(k: k, wait: 1s * n, n: n)\n\
@@ -983,11 +1006,13 @@ fn a_duration_that_is_not_equal_to_a_text_is_counted() {
         event.with_field("v", Value::str(v))
     };
     for (v, counted) in [("soon", 1), ("7s", 0)] {
-        let events = (5..10).map(held).chain([next(v, 1)]).collect();
-        let (emits, losses) = run(program, events);
-        let of_the_pattern = emits.iter().filter(|emit| emit.event.get("x").is_some());
-        assert_eq!(of_the_pattern.count(), 0);
-        assert_eq!(losses.filters_without_value, counted, "{v}");
+        for runs in [3, 30] {
+            let events = (5..5 + runs).map(held).chain([next(v, 1)]).collect();
+            let (emits, losses) = run(program, events);
+            let of_the_pattern = emits.iter().filter(|emit| emit.event.get("x").is_some());
+            assert_eq!(of_the_pattern.count(), 0);
+            assert_eq!(losses.filters_without_value, counted, "{v}, {runs}");
+        }
     }
 }
 
