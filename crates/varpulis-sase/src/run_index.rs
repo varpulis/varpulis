@@ -1538,7 +1538,6 @@ fn plain_step(nfa: &Nfa, state_id: usize) -> Option<usize> {
         || next.self_loop
         || next.and_config.is_some()
         || next.negation_info.is_some()
-        || next.postponed_predicate.is_some()
     {
         return None;
     }

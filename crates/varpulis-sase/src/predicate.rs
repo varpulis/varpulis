@@ -427,21 +427,21 @@ const fn orders(order: Ordering, op: CompareOp) -> bool {
 }
 
 // ============================================================================
-// SIGMOD 2014: DEFERRED PREDICATE CLASSIFICATION
+// PREDICATES OF A CLOSURE
 // ============================================================================
 
 /// Classification of a predicate relative to a Kleene closure variable.
 ///
-/// - **Consistent**: The predicate references only the current event or constants
-///   (can be evaluated eagerly during NFA traversal).
-/// - **Inconsistent**: The predicate cross-references a *different* alias (e.g.,
-///   `a[i].price > a[i-1].price`), which cannot be evaluated until all Kleene
-///   events are known.  Must be postponed to the enumeration phase.
+/// - **Consistent**: it reads the event at hand, constants and other aliases:
+///   its answer does not depend on what the closure has taken.
+/// - **Inconsistent**: it reads the closure's own alias (`a[i].price >
+///   a[i-1].price`): it compares an event with the one the closure took before
+///   it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PredicateClass {
-    /// Predicate can be evaluated eagerly during NFA traversal.
+    /// It does not depend on what the closure has taken.
     Consistent,
-    /// Predicate requires cross-event data; postponed to enumeration.
+    /// It reads the event the closure took last.
     Inconsistent,
 }
 

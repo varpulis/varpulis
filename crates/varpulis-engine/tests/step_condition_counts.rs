@@ -1345,11 +1345,12 @@ fn a_step_that_binds_an_earlier_alias_again_reads_its_comparison_first() {
 
 /// `A as a -> NOT B where id == a.id`, within a second, by part. `Spend`
 /// reads each B before the sequence does, and its `.where()` takes more
-/// than 6 steps.
+/// than 100 steps.
 const UNANSWERED: &str = "event A:\n    id: int\n    part: int\n\
                           event B:\n    id: int\n    part: int\n\n\
-                          stream Spend = B\n    \
-                          .where(id + id + id + id + id + id + id + id < 0)\n\n\
+                          fn spent(n: int) -> int:\n    var c = 0\n    \
+                          for i in 0..n:\n        c := c + 1\n    return c\n\n\
+                          stream Spend = B\n    .where(spent(id + 91) < 0)\n\n\
                           pattern Lone =\n    A as a\n    -> NOT B where id == a.id\n    \
                           within 1s\n    partition by part\n\n\
                           stream Out = Lone\n    .emit(i: a.id)\n";
@@ -1357,27 +1358,23 @@ const UNANSWERED: &str = "event A:\n    id: int\n    part: int\n\
 /// Two runs of part 1 hold one deadline, 09:00:01. The clock of the B at
 /// 09:00:03 passes it, and that of part 2's run, 09:00:02: the sweep takes
 /// the pair out and ends both runs, which no condition decides, then the
-/// third. What each deadline gives has a budget of its own, two steps for
-/// each `.emit()`, whatever `Spend` spends of the B's after it. Restored from
-/// a snapshot taken after that B, the B at 09:00:05 gives what it gives in
-/// the sequence that never stopped: the absence of the A of 09:00:03 alone.
+/// third. What each deadline gives has a budget of its own, twelve steps for
+/// each match and two for its `.emit()`, whatever `Spend` spends of the B's
+/// after it. Restored from a snapshot taken after that B, the B at 09:00:05
+/// gives what it gives in the sequence that never stopped: the absence of the
+/// A of 09:00:03 alone.
 #[test]
 fn a_sweep_under_a_spent_budget_ends_every_run_that_holds_its_pair() {
     let a = |id: u32, part: u32, secs: u32| a_at(secs, &format!(r#""id": {id}, "part": {part}, "#));
     let b = |secs: u32| a_at(secs, r#""id": 9, "part": 2, "#);
-    for steps in 1..=6 {
+    // The `.where()` of `Spend` is cut, and what the budget of each deadline
+    // does not reach of its matches and of their `.emit()`s: two, then one.
+    for (steps, cut) in [(1, 4), (13, 4), (14, 2), (27, 2), (28, 1), (30, 1)] {
         let mut program = compile(UNANSWERED);
         for (id, part, secs) in [(1, 1, 0), (2, 1, 0), (3, 2, 1), (4, 2, 3)] {
             feed(&mut program, "A", &a(id, part, secs));
         }
         program.set_event_budget(EvalBudget::new(steps, 1 << 20));
-        // The `.where()` of `Spend` is cut, and what the budget of each
-        // deadline does not reach of its `.emit()`s: two, then one.
-        let cut = match steps {
-            1 => 4,
-            2 | 3 => 2,
-            _ => 1,
-        };
         assert_eq!(
             counts(&mut program, "B", &b(3)),
             (0, 0, cut),

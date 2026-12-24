@@ -254,7 +254,8 @@ fn the_copies_passed_down_each_path_of_a_program_come_off_the_input_events_bytes
 fn open_runs_whose_condition_loops_are_cut_past_the_input_events_budget() {
     on_stack(2, || {
         // The match emits a literal: an `.emit()` that computes nothing,
-        // whose event the input event's bytes pay for.
+        // whose event the input event's bytes pay for. The match itself takes
+        // steps.
         let source = format!(
             "event A:\n    k: int\n\nevent B:\n    n: int\n\n{SPIN}\nstream P = A as a\n    -> B where spin(n) > a.k as b\n    .within(1h)\n    .emit(matched: 1)\n"
         );
@@ -266,10 +267,18 @@ fn open_runs_whose_condition_loops_are_cut_past_the_input_events_budget() {
         }
         // Each of the ten runs evaluates `spin(100)`, about 300 steps: the
         // conditions past the input event's 2 000 steps are cut, the event
-        // counted once.
+        // counted once. The six before them held, and no step is left for the
+        // matches of their runs, each of which counts.
         let matched = fed(&mut program, "B", &b(100), "matched");
-        assert!((1..10).contains(&matched.len()), "{matched:?}");
-        assert_eq!(program.losses().calls_cut, 1);
+        assert!(matched.is_empty(), "{matched:?}");
+        assert_eq!(program.losses().calls_cut, 1 + 6);
+        // With the steps for all of it, each run gives its match.
+        let mut program = compile_with(&source, &per_event(EvalBudget::new(4_000, 1 << 20)));
+        for k in 0..10 {
+            assert!(fed(&mut program, "A", &a(k), "matched").is_empty());
+        }
+        assert_eq!(fed(&mut program, "B", &b(100), "matched").len(), 10);
+        assert_eq!(program.losses().calls_cut, 0);
     });
 }
 
@@ -624,15 +633,16 @@ fn each_window_time_closes_holds_the_copies_of_its_events_within_its_own_bytes()
         // `W` emits an event for each window it closes, with a string of
         // 1 000 bytes, about 1.7 KB; three streams pass it on to a sink, and
         // the output takes a copy for three of the four that send it. Each
-        // window closed is an input event, whose 4 KiB hold its event and one
-        // copy: the two copies past them are not made, each counted.
+        // window closed is an input event, whose 2 KiB, and the 2 KiB that its
+        // one event brings, hold what it emits and one copy: the two copies
+        // past them are not made, each counted.
         let mut source = String::from(
             "connector Out = console()\n\nevent T:\n    k: str\n    s: str\n\nstream W = T\n    .partition_by(k)\n    .window(1m)\n    .aggregate(k: last(k), s: last(s))\n    .emit(k: k, s: s)\n",
         );
         for p in 1..=3 {
             source.push_str(&format!("\nstream P{p} = W\n    .to(Out)\n"));
         }
-        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 4 << 10);
+        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 2 << 10);
         let mut program = compile_with(&source, &per_event(budget));
         let t = |time: &str, k: &str| {
             format!(
@@ -670,11 +680,15 @@ fn each_event_of_a_fed_batch_has_its_own_budget() {
 }
 
 /// The steps an input event has beside its budget for each event of a window
-/// it closes.
+/// it closes or fills, but for those that it put there itself.
 const WINDOW_EVENT: i64 = 5_000;
 
 /// The steps of the budget of an input event in the tests of windows below.
 const OWN: i64 = 1_000;
+
+/// The same for a window that an event fills, which comes out with the others:
+/// it has as many steps as if it brought its own.
+const FILLS: i64 = OWN + WINDOW_EVENT;
 
 /// `rest` on the windows of `T`, a stream with `spin`.
 fn windowed(window: &str, rest: &str) -> String {
@@ -708,36 +722,50 @@ fn given(program: &mut Program, events: &[String], batch: bool) -> Vec<serde_jso
     emits.iter().map(|e| e.to_json()).collect()
 }
 
-/// The windows of each form, as [`twenty_then_one`] closes them: how many of
-/// the twenty each holds, and whether it holds the last event too.
-const WINDOWS: [(&str, &[(i64, bool)]); 11] = [
-    (".window(1m)", &[(20, false)]),
-    (".window(20s, sliding: 10s)", &[(20, false), (10, false)]),
-    (".window(session: 1m)", &[(20, false)]),
-    (".window(20)", &[(20, false)]),
-    (".window(20, sliding: 1)", &[(20, false), (19, true)]),
+/// How many of the twenty events of [`twenty_then_one`] a window holds, and
+/// whether it holds the last one too.
+type Holds = (i64, bool);
+
+/// The windows of each form, as [`twenty_then_one`] closes them, and the steps
+/// of the budget of an input event.
+const WINDOWS: [(&str, i64, &[Holds]); 11] = [
+    (".window(1m)", OWN, &[(20, false)]),
+    (
+        ".window(20s, sliding: 10s)",
+        OWN,
+        &[(20, false), (10, false)],
+    ),
+    (".window(session: 1m)", OWN, &[(20, false)]),
+    (".window(20)", FILLS, &[(20, false)]),
+    (".window(20, sliding: 1)", FILLS, &[(20, false), (19, true)]),
     (
         ".partition_by(k)\n    .window(1m)",
+        OWN,
         &[(10, false), (10, false)],
     ),
     (
         ".partition_by(k)\n    .window(20s, sliding: 10s)",
+        OWN,
         &[(10, false), (10, false), (5, false), (5, false)],
     ),
     (
         ".partition_by(k)\n    .window(session: 1m)",
+        OWN,
         &[(10, false), (10, false)],
     ),
     (
         ".partition_by(k)\n    .window(10)",
+        FILLS,
         &[(10, false), (10, false)],
     ),
     (
         ".partition_by(k)\n    .window(10, sliding: 1)",
+        FILLS,
         &[(10, false), (10, false)],
     ),
     (
         ".partition_by(k)\n    .window(8, sliding: 2)",
+        FILLS,
         &[(8, false), (8, false), (8, false), (8, false)],
     ),
 ];
@@ -749,8 +777,8 @@ const WINDOWS: [(&str, &[(i64, bool)]); 11] = [
 #[test]
 fn the_close_of_a_window_has_steps_for_each_event_the_window_gives() {
     on_stack(2, || {
-        let options = per_event(EvalBudget::new(OWN as u64, 1 << 20));
-        for (window, windows) in WINDOWS {
+        for (window, own, windows) in WINDOWS {
+            let options = per_event(EvalBudget::new(own as u64, 1 << 20));
             let source = windowed(
                 window,
                 ".aggregate(c: count(), s: sum(spin(n)))\n    .emit(c: c, s: s)",
@@ -783,6 +811,51 @@ fn the_close_of_a_window_has_steps_for_each_event_the_window_gives() {
                     "{window}, n {n}, batch {batch}"
                 );
             }
+        }
+    });
+}
+
+/// A window gives a result for each of its keys, and each of its events may have
+/// one of its own: they bring the bytes of as many results, whichever of the
+/// window and of `.partition_by()` comes first. What the aggregate makes for a
+/// key is let go of as the `.emit()` makes its event of it.
+#[test]
+fn a_window_whose_events_each_have_a_key_gives_a_result_for_each() {
+    on_stack(2, || {
+        // The budget alone holds little more than half of the results of three
+        // fields. With what the events bring, it holds those of twelve, but not
+        // what the aggregate makes for all the keys beside them.
+        let keys = 6_000;
+        let sums = |fields: std::ops::Range<usize>, of: fn(usize) -> String| {
+            fields.map(of).collect::<Vec<_>>().join(", ")
+        };
+        let budget = EvalBudget::new(
+            EvalBudget::EVENT_DEFAULT.steps(),
+            EvalBudget::EVENT_DEFAULT.bytes() / 100,
+        );
+        for (window, fields) in [
+            (".window(1h)\n    .partition_by(k)", 3),
+            (".window(1h)\n    .partition_by(k)", 12),
+            (".partition_by(k)\n    .window(1h)", 3),
+            (".window(session: 1h)\n    .partition_by(k)", 3),
+            (".window(6000)\n    .partition_by(k)", 3),
+            (".window(6000, sliding: 1)\n    .partition_by(k)", 12),
+        ] {
+            let computed = sums(1..fields, |i| format!("s{i}: sum(n)"));
+            let given = sums(1..fields, |i| format!("s{i}: s{i}"));
+            let rest = format!(".aggregate(k: last(k), {computed})\n    .emit(k: k, {given})");
+            let mut program = compile_with(&windowed(window, &rest), &per_event(budget));
+            let event = |i: usize| {
+                let json = format!(
+                    r#"{{"@timestamp": "2026-12-12T10:00:{:02}Z", "k": "{i}", "n": 1}}"#,
+                    i / 100
+                );
+                varpulis_engine::event_from_json("T", json.as_bytes()).unwrap()
+            };
+            let mut given = program.feed_batch((0..keys).map(event).collect()).unwrap();
+            given.extend(program.end_of_input().unwrap());
+            let had = (given.len(), program.losses().calls_cut);
+            assert_eq!(had, (keys, 0), "{fields} fields, {window}");
         }
     });
 }
@@ -833,18 +906,18 @@ fn whatever_reads_the_events_of_a_window_has_steps_for_each_of_them() {
                 1,
             ),
         ];
-        // The matcher's own budget has the steps too.
-        let own = EvalBudget::new(OWN as u64, 64 << 20);
+        // The matcher's own budget has the steps too, those of all the events.
+        let own = |steps: i64| EvalBudget::new(steps as u64, 64 << 20);
         for (reader, all, some) in readers
             .iter()
             .map(|(r, all, some, cut)| (r, (all, 0), (some, *cut)))
         {
-            let options = if reader.contains(".pattern") {
-                CompileOptions::new().eval_budget(own)
-            } else {
-                per_event(own)
-            };
-            for window in [".window(1m)", ".window(20)"] {
+            for (window, steps) in [(".window(1m)", OWN), (".window(20)", FILLS)] {
+                let options = if reader.contains(".pattern") {
+                    CompileOptions::new().eval_budget(own(OWN))
+                } else {
+                    per_event(own(steps))
+                };
                 let source = windowed(window, reader);
                 for (n, (wanted, cut)) in [(1650, all), (1710, some)] {
                     let mut program = compile_with(&source, &options);

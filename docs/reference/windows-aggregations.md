@@ -801,9 +801,9 @@ counted in `values_left_out`; one where its evaluation is cut (a call nested
 too deep, its [budget](../language/syntax.md#what-an-evaluation-may-spend)
 spent) is skipped and counted in `calls_cut`. Once what the closing of the
 window may spend in all is spent, 128 000 000 steps by default and 5 000 for
-each of its events, no further event is read: a field of the aggregate that
-would miss one has no value, and is left out of the result and counted in
-`values_left_out`.
+each of its events (but for those of the event that fills it), no further event
+is read: a field of the aggregate that would miss one has no value, and is left
+out of the result and counted in `values_left_out`.
 
 Aggregates combine with `+`, `-`, `*` and `/` and with numbers, as in
 `(max(x) - min(x)) * 8` or `count() / count_distinct(k)`, computed as

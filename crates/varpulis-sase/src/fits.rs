@@ -385,7 +385,6 @@ fn listing(nfa: &Nfa, key: Option<&str>) -> String {
             timeout: _,
             and_config,
             negation_info,
-            postponed_predicate: _,
             has_epsilon_to_accept: _,
             is_greedy,
             trend_group: _,

@@ -134,15 +134,15 @@ The exponential blowup hits when you need *aggregates* over Kleene matches. If y
 
 Varpulis tackles this at the engine level with two complementary approaches, chosen automatically at compile time based on the query:
 
-**Detection mode (SASE+ with ZDD)** — When you need the actual matches, like in the `SlowTransactionStep` example, the engine uses Zero-suppressed Decision Diagrams (ZDD) to represent all 2^n match combinations as a compact boolean function. The full match space is encoded in O(poly(n)) nodes through structure sharing, rather than allocating memory for each combination individually.
+**Detection mode (SASE+)** — When you need the actual matches, like in the `SlowTransactionStep` example, a run of the pattern holds each event once, however many matches it will give. When it completes, the matches are made one at a time, and each goes through the operators after the pattern before the next one is made. By default there is one for each event of the closure; `.longest()` gives one for the whole closure, and `.subsets()` one for each combination, up to a cap.
 
 **Aggregation mode (Hamlet), refused at load until it is rewritten (E090)**: when you only need statistics over the matches, like in `TransactionStats`, the engine doesn't enumerate trends at all. Hamlet computes aggregates — count, sum, avg, max, min — directly in O(n) per event using propagation coefficients. It answers "what's the average duration across all possible trends?" without ever building the match set.
 
-If your query has `.trend_aggregate()`, the load refuses it until it is rewritten. If not, it uses SASE+ with ZDD.
+If your query has `.trend_aggregate()`, the load refuses it until it is rewritten. If not, it uses SASE+.
 
 | Mode | Engine | What it does | Complexity |
 |------|--------|-------------|-----------|
-| Detection | SASE+ with ZDD | Represents all Kleene matches compactly | 2^n matches in O(poly(n)) memory |
+| Detection | SASE+ | Holds the events of a run once, makes its matches one at a time | n events held, one match at a time |
 
 This is the kind of optimization that's invisible in the query language but makes the difference between "works on a demo" and "works on a million events per second." A transaction with 50 processing steps produces 2^50 — over a quadrillion — possible trends.
 

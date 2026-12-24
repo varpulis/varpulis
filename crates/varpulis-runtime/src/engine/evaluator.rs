@@ -45,6 +45,7 @@ use crate::event::SharedEvent;
 use crate::sequence::SequenceContext;
 use crate::{simd, Event};
 
+pub(super) mod matches;
 pub(crate) mod steps;
 pub(super) mod through;
 pub(crate) mod walks;
@@ -641,11 +642,18 @@ pub(crate) fn hold_fields<'e>(
     match full_size(fields.map(named), own, usize::MAX, left, &mut |_, _| true) {
         Ok(bytes) if budget::keep(bytes) => true,
         _ => {
-            CUTS.with(|c| c.set(c.get() + 1));
-            budget::report_cut(Cut::Input);
+            cut_for_input(1);
             false
         }
     }
+}
+
+/// The input event has too little left for `n` events that the engine makes or
+/// holds outside any evaluation: each counts in [`calls_cut`], as an
+/// evaluation cut for the input event's budget does.
+pub(crate) fn cut_for_input(n: u64) {
+    CUTS.with(|c| c.set(c.get() + n));
+    budget::report_cuts(Cut::Input, n);
 }
 
 /// One pass of a `for` loop: `var` bound to `item`, the body run. Each
@@ -833,8 +841,9 @@ pub fn reset_open_calls() {
 /// user-function call in it went past [`MAX_CALL_DEPTH`], when it went past
 /// its budget of steps or bytes ([`EvalBudget`](crate::EvalBudget)) or past
 /// what the budget of the input event that caused it had left, or when a
-/// list or map in it nested past [`MAX_VALUE_DEPTH`]. Monotonic; a caller
-/// counts the difference across the work it attributes.
+/// list or map in it nested past [`MAX_VALUE_DEPTH`]. A match, or a copy of an
+/// event, that the input event has too little left for counts too. Monotonic; a
+/// caller counts the difference across the work it attributes.
 pub fn calls_cut() -> u64 {
     CUTS.with(std::cell::Cell::get)
 }

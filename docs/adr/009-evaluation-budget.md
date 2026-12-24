@@ -4,7 +4,7 @@
 **Date:** 2026-12-11
 **Amended:** 2026-12-12, a budget per input event; 2026-12-23, what a
 regular expression pays, values that are shared, the walks through them, and
-what waits to be read
+what waits to be read; 2026-12-24, what a match pays
 **Authors:** Varpulis Team
 
 ## Context
@@ -38,7 +38,8 @@ An evaluation pays for what it allocates, before it allocates it, and nothing
 for a value that it shares; the events that it emits take at most its bytes all
 together, written out in full, as if they shared nothing. An input event pays
 for each event that the engine emits or copies while it handles it, at that
-same size.
+same size. It pays for each match too, of a pattern or of a join, for as long as
+something holds it.
 
 ### A budget per evaluation
 
@@ -193,6 +194,54 @@ are the matches a pattern's absences complete at one deadline. Each starts
 with its whole budget; two engines on one thread each handle theirs under
 their own.
 
+**A match pays for as long as it is held.** The matches that an event completes,
+or that one deadline does, are made one at a time: each goes through the
+operators after its pattern before the next one is made. What holds one soon
+lets go of it: a `.where()` refuses it, an `.emit()` makes an event of its own
+from it, the streams below have read it. So a match, of a pattern or of a join,
+does not pay as an emitted event does, until the input event is done, and
+neither does the event that an `.aggregate()` makes for a window or for a group:
+
+- its **steps** do not come back: one for itself, one for each field that it can
+  have, one for each event that it is made of. They bound how many matches one
+  event gives. What an `.aggregate()` makes takes none: there is one at most for
+  each event of the window, which brought its own steps (below), or is a match
+  that paid for them;
+- its **bytes** come back when nothing holds it any more: the event and its
+  table of fields, as an emitted event is paid for, and the list of the events
+  that it is made of. It shares its values with these events, and its names with
+  the other matches of the input event. The result of a join, or of an
+  `.aggregate()`, has its names to itself, and pays for them among its bytes;
+- **a name** that the matches of an input event give to a field of the events
+  that they took, `a_x` for the field `x` of `a`, is made once for all of them.
+  The first that has it pays for it, its text and 176 bytes for what finds it
+  again, and these bytes do not come back: another match may have the name when
+  that one is gone. A stream keeps up to 64 KiB of names for each step of its
+  pattern, for the input events to come; each of them pays all the same for
+  those that its own matches have, so that what it pays does not depend on the
+  ones before it;
+- **all its names and its values, written out in full**, come beside, where it
+  stays or goes out, which is how a snapshot and an output write it. In a run of
+  the pattern of a stream below, in a join or in a window, it pays for them as
+  long as it is held there. In the output, or where it waits for the turn of a
+  stream (below), they do not come back, nor do its other bytes. To size it
+  takes a step for each element of its lists and maps, and for each 256 bytes of
+  its texts and names.
+
+A match that finds too few bytes left is not made, or does not go to what would
+hold it, and counts in `calls_cut`. The next one may be smaller, or find the
+bytes that another gave back. Once the input event has no steps left, none is
+made, and each match that it still completes counts. The pattern itself goes on
+as after any other: a match that is cut changes nothing of what it gives of the
+next events. A stream below that would have held the match does not have it.
+
+So what one event holds follows what it gives, not how many matches it has. A
+stream that ends in an `.emit()` holds one match at a time, and the events that
+it emits. A stream that another reads gives it the matches of an event all
+together, and they wait there until each has been read: about 3,200 bytes each for
+a pattern of three steps whose events have seven fields, one of the steps a
+closure that lists twenty events, so that 256 MiB hold 83,000 of them.
+
 **What waits keeps the budget of its input event.** An event that a stream has
 yet to read, because something due before it can still come
 ([What a stream reads first](../reference/windows-aggregations.md#what-a-stream-reads-first)),
@@ -202,25 +251,36 @@ and what it has left. An event that comes is read first by the streams that wait
 for nothing, then by those that take turns to read in time order, under the same
 budget. So one input event takes one budget at most, however many streams read
 it and whenever they do, and where the input is cut into calls changes nothing.
+A restore can move a cut, once an event has too few bytes left: the output's copy
+of an event that something else holds is paid for, and that can be a run which is
+over, and which a restore leaves behind.
 A call can take more than one: the event that ends a wait has all that waited
 read in its call, up to `Program::max_waiting` events for each stream, 10,000
 unless the host sets another number, each under its own budget. A host whose
 calls must stay short sets a lower number, or an idle grace.
 
-**The events a window gives bring their own steps.** They came one at a time,
+**The events a window gives bring their own budget.** They came one at a time,
 and what reads them once the window gives them was counted when none of them
 came: the operators between the window and its aggregate, the arguments of the
 aggregate, a `.pattern()`, a stream below. So when a window gives its events,
-because time or the end of the input closes it or because an event fills it,
-the input event has 5 000 steps more for each of them, whoever reads them next.
-A session gives its events as a window does. The matcher of a `.pattern()`
-after a window is one evaluation that reads them all, and its own budget has
-5 000 steps more for each too.
+because time or the end of the input closes it or because an event fills it, the
+input event has 5 000 steps more for each of them, whoever reads them next, and
+2 KiB more, for what comes of them: `.window(1h)` then `.partition_by(ip)` gives
+a result for each address, and a window may hold one event of each. Those that
+the input event put in the window itself bring neither: it pays for what reads
+them as it does without a window, so that its budget bounds its matches where a
+count window follows their pattern too. A session gives its events as a window
+does. The matcher of a `.pattern()` after a window is one evaluation that reads
+them all, and its own budget has 5 000 steps more for each.
 
 What an input event may take then follows what its windows give: 128 000 000
-steps, and 5 000 for each event of a window that it closes or fills. A count
-window that slides by one event gives all it holds at each: the events of
-`.window(1000, sliding: 1)` may cost 133 000 000 steps each.
+steps and 256 MiB, and 5 000 steps and 2 KiB for each event of a window that it
+closes, or that it fills and that came before it. A count window that slides by
+one event gives all it holds at each: the events of `.window(1000, sliding: 1)`
+may cost 132 995 000 steps each. An input event whose matches make such a window
+slide several times is given the same events again: they bring their steps each
+time, and their bytes once, so that what it may hold follows what the window
+holds.
 
 An evaluation that reads one event of a window and goes past its own budget is
 cut and counted, and leaves that event out: of what an operator passes on, of
@@ -247,7 +307,9 @@ The most steps came from one event read by 100 streams, each of which
 reads a constant list of 10 000 strings with `in`, 10 045 steps each; the
 next most was the 247 911 above. The most bytes came from a deadline that
 completes 10 000 matches of a pattern, one for each subset of a closure's
-events, the most that a run gives. A rule may take more on other input.
+events, the most that a run gives. What the matches take themselves (above) is
+not in these figures: a few dozen steps each, and the bytes of those held at
+once. A rule may take more on other input.
 
 An embedding host sets it per engine: `Engine::set_event_budget` in
 `varpulis-runtime`, `CompileOptions::event_budget` and
@@ -296,7 +358,8 @@ of what it had emitted, an alert whose message is cut is not sent, a text
 writing and each after it in its line, and it counts in
 `LossCounters::calls_cut`. That counter is the count of evaluations cut,
 for any of five reasons: calls nested too deep, steps spent, bytes spent,
-a value nested too deep, the input event's budget spent. The engine logs
+a value nested too deep, the input event's budget spent; and of the matches
+that their input event could not pay for (above). The engine logs
 the reason in words, at most once every ten seconds per thread, with the
 number of evaluations cut since the previous line (WebAssembly, which has
 no clock there, logs the 1st, 2nd, 4th, 8th...).
@@ -546,8 +609,8 @@ fields, paid for the same way.
   in all, by default, and 5 000 for each event of the windows it closes or
   fills, however many streams, stages and runs it reaches, and the events
   they emit, with the copies of events the engine holds until the input
-  event is done, take at most 256 MiB, their values included, whatever those
-  share.
+  event is done, take at most 256 MiB, and 2 KiB for each of those events,
+  their values included, whatever those share.
 - One counter and one log line tell a host that an evaluation was cut and
   why.
 - Reading a name copies nothing, whether its value is kept or not: `len(xs)`
@@ -570,9 +633,15 @@ fields, paid for the same way.
   streams in the order they read the event, the runs of a pattern in the
   order they were opened.
 - The input event's bytes count the events that an `emit` statement, an
-  `.emit()` or a `.select()` emits, with their values, and the copies of
-  events the engine holds until the input event is done. The events an
-  aggregate, a join or a sequence match makes are not counted against them.
+  `.emit()` or a `.select()` emits, with their values, the copies of events
+  the engine holds until the input event is done, and the matches and the
+  results of joins and of aggregates held at once.
+- What the runs of a pattern hold while they wait is no input event's, and has
+  no budget of its own: up to `max_runs` of them (10,000 unless the host sets
+  another number), each with the twenty events that a closure lists, for each
+  closure, and one for each other step. The runs share the events that several
+  took. When each has its own, as under a key, that is 10,000 times twenty
+  events of a closure: 200 MB for events of a kilobyte.
 - A list or map nested past 64 levels cannot be built in VPL, although the
   parser accepts expressions nested up to 256 levels.
 - A loop that copies a growing list on each pass (`xs := push(xs, v)`)
@@ -598,7 +667,8 @@ fields, paid for the same way.
 - `crates/varpulis-runtime/src/engine/budget.rs`: `EvalBudget`,
   `MAX_VALUE_DEPTH`, the meters and the log line.
 - `crates/varpulis-runtime/src/engine/evaluator.rs`: where steps and bytes
-  are paid.
+  are paid; `evaluator/matches.rs` beside it: what a match pays, and what
+  gives its bytes back.
 - `crates/varpulis-runtime/src/engine/evaluator/regex.rs`: the search of a
   regular expression, its table and what it pays;
   `crates/varpulis-core/src/regexes.rs`: what a pattern costs to compile, its
@@ -612,4 +682,6 @@ fields, paid for the same way.
   budget, across chained stages, open runs, windows closed at once, the
   copies of events, the evaluations cut, the points where an input event
   waits, a handling dropped where it waits, and the events of a batch.
+- `crates/varpulis-engine/tests/matches_of_an_event.rs`: the matches of one
+  event, given or cut, whatever reads them and however the events are fed.
 - [Syntax: What an evaluation may spend](../language/syntax.md#what-an-evaluation-may-spend)

@@ -74,6 +74,15 @@
 //!   evaluation builds and frees along the way is bounded by its own bytes,
 //!   and so are the events that it emits, all together, at that same size.
 //!
+//! A match, of a pattern or of a join, takes a step for each of its fields and
+//! for each event it is made of, and its bytes for as long as something holds
+//! it: they come back then ([`lend`]), since the matches of an event are made
+//! one at a time. The names that these give to their fields are made once an
+//! input event, and stay paid ([`number`]). What an `.aggregate()` makes pays
+//! the bytes that the result of a join does, and no step: there is one at most
+//! for each event of a window, which brought its steps (below), or is a match
+//! that paid for its own. All of it is in `evaluator/matches.rs`.
+//!
 //! To compare two values, or to hash one, is to walk through a list, a map or
 //! a long text. A walk that the engine makes outside an expression, for a
 //! sequence's step, for a key or for `count_distinct`, is an evaluation of its
@@ -83,8 +92,8 @@
 //! input event has left. One that goes past what the input event has left is
 //! cut, for the input event's budget. An `.emit()` that computes no field,
 //! whose event would go past the bytes the input event has left, emits
-//! nothing, and counts as a cut too. A copy past the bytes the input event
-//! has left is not made: the event goes no further, and counts as a cut.
+//! nothing, and counts as a cut too. A match or a copy past the bytes the
+//! input event has left is not made: it goes no further, and counts as a cut.
 //!
 //! An input event is an event given to the engine, each event of a batch
 //! included, or a result that time gives: what a time window or a session
@@ -93,14 +102,21 @@
 //!
 //! One that closes a window has [`WINDOW_EVENT`] steps more for each event
 //! the window gives, whatever reads them: what follows the window in its
-//! stream, and the streams below. For a count window it is the event that
-//! fills it, each time it fills one. The matcher of a `.pattern()` reads
-//! all of a window's events in one evaluation, which has as many steps more
-//! than its own budget ([`enter_with`]). When the input event's budget runs
-//! out before every event has been read, what an `.aggregate()` computes of
-//! those that were has no value ([`ran_out`]).
+//! stream, and the streams below. It has [`WINDOW_EVENT_BYTES`] more for each
+//! too, for what comes of it. For a count window it is the event that fills
+//! it, each time it fills one, and those that it put there itself bring none:
+//! its matches would bring the steps that bound them. A window that slides
+//! gives the same events again, which bring their steps each time, and their
+//! bytes once an input event. The matcher of a `.pattern()` reads all of a
+//! window's events in one evaluation, which has as many steps more than its
+//! own budget ([`enter_with`]). When the input
+//! event's budget runs out before every event has been read, what an
+//! `.aggregate()` computes of those that were has no value ([`ran_out`]).
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use varpulis_core::parts::Held;
 
 /// What one outermost evaluation may spend, or one input event across the
 /// evaluations it causes: steps, and bytes.
@@ -123,9 +139,10 @@ use std::cell::Cell;
 /// is cut: it has no value, and it counts in
 /// [`LossCounters::calls_cut`](crate::LossCounters::calls_cut).
 ///
-/// An input event's budget bounds the steps of all the evaluations it
-/// causes, and the bytes of the events they emit, their values included,
-/// written out in full, which are held until it is done.
+/// An input event's budget bounds the steps of all the evaluations it causes
+/// and of the matches it completes, and the bytes of the events they emit,
+/// their values included, written out in full, which are held until it is done,
+/// with those of the matches held at once.
 ///
 /// [`EvalBudget::DEFAULT`] sits above what the rules of the repository's
 /// tests, examples and documentation take on the inputs the tests give them:
@@ -201,6 +218,10 @@ impl Default for EvalBudget {
 /// before it closes, which no budget of its own size covers.
 const WINDOW_EVENT: u64 = 5_000;
 
+/// The bytes it has beside them: a result of a few fields, and what it is made
+/// of. A window whose events each have a key of their own gives one for each.
+const WINDOW_EVENT_BYTES: u64 = 2 << 10;
+
 /// The steps beside a budget for `events` events of a window.
 const fn window_steps(events: usize) -> u64 {
     WINDOW_EVENT.saturating_mul(events as u64)
@@ -225,19 +246,24 @@ pub(crate) enum Cut {
     Bytes,
     /// A value nested past [`MAX_VALUE_DEPTH`].
     Nesting,
-    /// It went past what the input event that caused it had left: the
-    /// steps of its evaluations, or the bytes of the events they emit.
+    /// It went past what the input event that caused it had left: the steps
+    /// of its evaluations and of its matches, or the bytes of the events it
+    /// holds.
     Input,
 }
 
-/// What an input event has left of its budget: the steps its evaluations
-/// may still take, and the bytes the events they emit may still hold.
+/// What an input event has left of its budget: the steps its evaluations and
+/// its matches may still take, and the bytes that the events made for it may
+/// still hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Meter {
     steps: u64,
     bytes: u64,
     /// The budget it started with.
     budget: EvalBudget,
+    /// Its number among all, by which what it paid for knows it ([`number`]): 0
+    /// until something asks for it.
+    number: u64,
 }
 
 impl Meter {
@@ -247,6 +273,7 @@ impl Meter {
         steps: u64::MAX,
         bytes: u64::MAX,
         budget: EvalBudget::new(u64::MAX, u64::MAX),
+        number: 0,
     };
 
     /// A whole `budget`, for an input event.
@@ -256,6 +283,7 @@ impl Meter {
             steps: budget.steps,
             bytes: budget.bytes,
             budget,
+            number: 0,
         }
     }
 
@@ -264,20 +292,34 @@ impl Meter {
         (self.steps, self.bytes)
     }
 
+    /// Its number, a new one when it has none.
+    #[inline]
+    fn number(&mut self) -> u64 {
+        if self.number == 0 {
+            self.number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+        self.number
+    }
+
     /// Of `budget`, `steps` and `bytes` are left.
     pub(crate) const fn of(budget: EvalBudget, (steps, bytes): (u64, u64)) -> Self {
         Self {
             steps,
             bytes,
             budget,
+            number: 0,
         }
     }
 
-    /// With the steps that `events` events of a window it closes add.
-    const fn with_window(mut self, events: usize) -> Self {
-        let more = window_steps(events);
-        self.steps = self.steps.saturating_add(more);
-        self.budget.steps = self.budget.steps.saturating_add(more);
+    /// With the steps that `events` events of a window it closes add, and the
+    /// bytes of the `anew` among them that it had not been given yet.
+    const fn with_window(mut self, events: usize, anew: usize) -> Self {
+        let steps = window_steps(events);
+        let bytes = WINDOW_EVENT_BYTES.saturating_mul(anew as u64);
+        self.steps = self.steps.saturating_add(steps);
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.budget.steps = self.budget.steps.saturating_add(steps);
+        self.budget.bytes = self.budget.bytes.saturating_add(bytes);
         self
     }
 }
@@ -321,6 +363,10 @@ thread_local! {
     /// What the input event handled on this thread has left.
     static INPUT: Cell<Meter> = const { Cell::new(Meter::NONE) };
 }
+
+/// The last [`Meter::number`] given: an engine may go from one thread to
+/// another while its runs hold matches.
+static NUMBER: AtomicU64 = AtomicU64::new(0);
 
 /// Make `budget` the one each outermost evaluation on this thread starts
 /// with, until the guard returned is dropped, which puts back the one
@@ -389,6 +435,9 @@ impl Drop for Lent<'_> {
 pub(crate) struct Inputs {
     budget: EvalBudget,
     meters: Vec<Meter>,
+    /// The last number given when the last of them came: a meter whose number
+    /// is no greater takes another ([`number`]).
+    numbered: u64,
 }
 
 /// The index of an input event in its batch's [`Inputs`].
@@ -400,6 +449,7 @@ impl Inputs {
         Self {
             budget,
             meters: Vec::with_capacity(capacity),
+            numbered: 0,
         }
     }
 
@@ -409,12 +459,18 @@ impl Inputs {
     }
 
     /// One more input event, a time window or a session that time closes, or
-    /// the one event that an outer join gives alone: a whole budget, and the
-    /// steps that its `events` events add.
+    /// the one event that an outer join gives alone: a whole budget, and what
+    /// its `events` events add.
     pub(crate) fn add_window(&mut self, events: usize) -> InputId {
+        self.number_anew();
         self.meters
-            .push(Meter::full(self.budget).with_window(events));
+            .push(Meter::full(self.budget).with_window(events, events));
         self.meters.len() - 1
+    }
+
+    /// Those that come before this have another number from here on.
+    fn number_anew(&mut self) {
+        self.numbered = NUMBER.load(Ordering::Relaxed);
     }
 
     /// One more input event, which has `meter` left.
@@ -428,9 +484,11 @@ impl Inputs {
         self.meters[id]
     }
 
-    /// Each input event added from here on starts with a whole `budget`.
-    pub(crate) const fn set_budget(&mut self, budget: EvalBudget) {
+    /// Another call begins: each input event added from here on starts with a
+    /// whole `budget`.
+    pub(crate) fn next_call(&mut self, budget: EvalBudget) {
         self.budget = budget;
+        self.number_anew();
     }
 
     pub(crate) const fn len(&self) -> usize {
@@ -446,7 +504,11 @@ impl Inputs {
     /// returned lives.
     #[inline]
     pub(crate) fn lend(&mut self, id: InputId) -> Option<Lent<'_>> {
-        self.meters.get_mut(id).map(Lent::new)
+        let meter = self.meters.get_mut(id)?;
+        if meter.number <= self.numbered {
+            meter.number = 0;
+        }
+        Some(Lent::new(meter))
     }
 }
 
@@ -462,9 +524,11 @@ pub(crate) fn begin_input(budget: Option<EvalBudget>) -> Begun {
 }
 
 /// The input event handled on this thread filled a count window, which gives
-/// its `events` events: it has the steps they add.
-pub(crate) fn fill_window(events: usize) {
-    INPUT.with(|i| i.set(i.get().with_window(events)));
+/// `events` events that came with others before it, `anew` of them for the first
+/// time: it has the steps, and the bytes, that they add. Those that it put there
+/// itself, it pays for as it does without a window.
+pub(crate) fn fill_window(events: usize, anew: usize) {
+    INPUT.with(|i| i.set(i.get().with_window(events, anew)));
 }
 
 /// An input event begun by [`begin_input`], handled while it lives.
@@ -485,6 +549,23 @@ impl Drop for Begun {
 /// destructor.
 pub(crate) fn reset_input() {
     INPUT.with(|i| i.set(Meter::NONE));
+}
+
+/// The number of the input event handled on this thread, that no other has.
+///
+/// What it has paid for once, it knows by this number. One whose events wait to
+/// be read is handled again after others came, maybe in another call, and a
+/// snapshot taken in between keeps what it has left, and not what it paid for:
+/// it has another number each time that another input event has come, or that a
+/// call begins, and pays again for what it finds.
+#[inline]
+pub(crate) fn number() -> u64 {
+    INPUT.with(|i| {
+        let mut input = i.get();
+        let number = input.number();
+        i.set(input);
+        number
+    })
 }
 
 /// The budget the next outermost evaluation on this thread starts with.
@@ -662,6 +743,66 @@ pub(crate) fn keep(n: u64) -> bool {
     })
 }
 
+/// Take `n` steps from the input event's, for what the engine does for it
+/// outside any evaluation, or none and `false` when fewer are left.
+#[inline]
+pub(crate) fn spend(n: u64) -> bool {
+    INPUT.with(|i| {
+        let mut input = i.get();
+        if n > input.steps {
+            return false;
+        }
+        input.steps -= n;
+        i.set(input);
+        true
+    })
+}
+
+/// Take `steps` steps from the input event's for a match, and `bytes` bytes,
+/// which it has for as long as something holds it: they come back as what this
+/// gives is dropped, unless it is [kept](Held::keep), and to no other input
+/// event. [`Cut::Steps`] when fewer steps are left, and none is taken;
+/// [`Cut::Bytes`] when fewer bytes are, and the steps are taken.
+pub(crate) fn lend(steps: u64, bytes: u64) -> Result<Held, Cut> {
+    INPUT.with(|i| {
+        let mut input = i.get();
+        if steps > input.steps {
+            return Err(Cut::Steps);
+        }
+        input.steps -= steps;
+        let lent = if bytes > input.bytes {
+            Err(Cut::Bytes)
+        } else {
+            input.bytes -= bytes;
+            Ok(Held::new(bytes, input.number(), take_back))
+        };
+        i.set(input);
+        lent
+    })
+}
+
+/// Take `n` bytes more for the match that has `held`, or none and `false` when
+/// fewer are left.
+pub(crate) fn lend_more(held: &Held, n: u64) -> bool {
+    let taken = keep(n);
+    if taken {
+        held.add(n);
+    }
+    taken
+}
+
+/// The input event `number` has back `bytes` bytes that it [lent](lend),
+/// when it is the one handled on this thread.
+fn take_back(number: u64, bytes: u64) {
+    INPUT.with(|i| {
+        let mut input = i.get();
+        if input.number == number {
+            input.bytes = input.bytes.saturating_add(bytes);
+            i.set(input);
+        }
+    });
+}
+
 /// The evaluation under way is cut, for `reason` unless it was already:
 /// nothing more of it may be paid for, so every loop and built-in stops at
 /// its next step. Out of steps, or of bytes, that were what the input event
@@ -726,18 +867,18 @@ const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 /// per thread, with the number cut since the last line. WebAssembly has no
 /// clock to read here: it logs the 1st, 2nd, 4th, 8th... cut.
 pub(super) fn report() {
-    report_cut(REASON.with(Cell::get).unwrap_or(Cut::Calls));
+    report_cuts(REASON.with(Cell::get).unwrap_or(Cut::Calls), 1);
 }
 
-/// [`report`], for `reason`. One for the input event's budget counts in
-/// [`ran_out`].
-pub(super) fn report_cut(reason: Cut) {
+/// [`report`], for `cuts` cuts for `reason`. Those for the input event's
+/// budget count in [`ran_out`].
+pub(super) fn report_cuts(reason: Cut, cuts: u64) {
     if reason == Cut::Input {
-        RAN_OUT.with(|r| r.set(r.get() + 1));
+        RAN_OUT.with(|r| r.set(r.get() + cuts));
     }
     UNREPORTED.with(|u| {
         let mut state = u.get();
-        state.cuts += 1;
+        state.cuts += cuts;
         #[cfg(not(target_arch = "wasm32"))]
         let due = {
             let now = std::time::Instant::now();
@@ -756,7 +897,7 @@ pub(super) fn report_cut(reason: Cut) {
         };
         if due {
             tracing::warn!(
-                "an evaluation was cut ({} on this thread since the last such line): {}",
+                "an evaluation or a match was cut ({} on this thread since the last such line): {}",
                 state.cuts,
                 why(reason)
             );
@@ -789,8 +930,8 @@ fn why(reason: Cut) -> String {
         Cut::Input => {
             let budget = INPUT.with(Cell::get).budget;
             format!(
-                "the input event's budget ran out: {} steps across the evaluations it causes, \
-                 {} bytes of the events they emit",
+                "the input event's budget ran out: {} steps across the evaluations it causes and \
+                 the matches it completes, {} bytes of the events made for it",
                 budget.steps, budget.bytes
             )
         }
@@ -969,28 +1110,58 @@ mod tests {
     }
 
     #[test]
-    fn a_window_adds_steps_for_each_event_it_gives() {
+    fn a_window_adds_steps_and_bytes_for_each_event_it_gives() {
         let mut inputs = Inputs::new(EvalBudget::new(10, 100), 2);
         let (event, close) = (inputs.add(), inputs.add_window(3));
         assert_eq!(inputs.meters[event], Meter::full(EvalBudget::new(10, 100)));
-        assert_eq!(inputs.meters[close].steps, 10 + 3 * WINDOW_EVENT);
-        assert_eq!(inputs.meters[close].bytes, 100);
+        let of_three = (10 + 3 * WINDOW_EVENT, 100 + 3 * WINDOW_EVENT_BYTES);
+        assert_eq!(inputs.meters[close].left(), of_three);
         {
-            // An event fills a count window of two events, then another.
+            // An event fills a window of two others, which slides then: it gives
+            // one of the two again.
             let _input = inputs.lend(event);
-            fill_window(2);
-            fill_window(1);
+            fill_window(2, 2);
+            fill_window(1, 0);
             refill();
             assert!(take_steps(10 + 3 * WINDOW_EVENT));
+            assert!(keep(100 + 2 * WINDOW_EVENT_BYTES) && !keep(1));
             exhaust(Cut::Steps);
             // The line says what it had in all.
-            assert!(reason_text().unwrap().contains(" 15010 steps"));
+            let reason = reason_text().unwrap();
+            let had = [" 15010 steps", " 4196 bytes"];
+            assert!(had.iter().all(|had| reason.contains(had)), "{reason}");
             settle();
         }
-        assert_eq!(inputs.meters[event].steps, 0);
+        assert_eq!(inputs.meters[event].left(), (0, 0));
         // Outside an input event, there is nothing to add to.
-        fill_window(usize::MAX);
+        fill_window(usize::MAX, usize::MAX);
         assert_eq!(INPUT.with(Cell::get), Meter::NONE);
+    }
+
+    /// What an input event paid for once, it finds again by its number while it
+    /// is handled: not once another has come, nor in another call.
+    #[test]
+    fn an_input_event_has_another_number_after_the_next_one() {
+        let budget = EvalBudget::new(10, 100);
+        let mut inputs = Inputs::new(budget, 2);
+        let numbered = |inputs: &mut Inputs, id| {
+            let _input = inputs.lend(id);
+            assert_eq!(number(), number());
+            number()
+        };
+        let first = inputs.add();
+        let mut seen = vec![numbered(&mut inputs, first)];
+        assert_eq!(numbered(&mut inputs, first), seen[0]);
+        let second = inputs.add();
+        seen.push(numbered(&mut inputs, second));
+        seen.push(numbered(&mut inputs, first));
+        assert_eq!(numbered(&mut inputs, second), seen[1]);
+        inputs.next_call(budget);
+        seen.push(numbered(&mut inputs, second));
+        seen.dedup();
+        assert!(seen.len() == 4 && seen.is_sorted(), "{seen:?}");
+        // What it took of its budget stays so.
+        assert_eq!(inputs.left(first).left(), (10, 100));
     }
 
     #[test]
@@ -1013,11 +1184,13 @@ mod tests {
     fn the_cuts_for_an_input_events_budget_are_counted_apart() {
         let before = ran_out();
         for reason in [Cut::Calls, Cut::Steps, Cut::Bytes, Cut::Nesting] {
-            report_cut(reason);
+            report_cuts(reason, 1);
         }
         assert_eq!(ran_out(), before);
-        report_cut(Cut::Input);
+        report_cuts(Cut::Input, 1);
         assert_eq!(ran_out(), before + 1);
+        report_cuts(Cut::Input, 40);
+        assert_eq!(ran_out(), before + 41);
     }
 
     #[test]
