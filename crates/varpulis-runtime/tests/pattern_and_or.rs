@@ -195,6 +195,24 @@ fn a_run_restored_mid_and_keeps_what_waits() {
     assert_eq!(got, ["a=Some(Int(3)),b=Some(Int(1))"]);
 }
 
+/// A run full of waiting events lets go of the oldest for each one that comes,
+/// and the count of them goes on across a restore.
+#[test]
+fn the_count_of_what_a_full_and_lets_go_is_restored() {
+    // Two fields of A are read, so nothing says that a C is not for the B.
+    let src = "pattern P = A as a and B where key == a.key as b and C where id == a.id as c";
+    let mut engine = engine_for(src);
+    engine.process(&ev("B", 0, 1));
+    for id in 1..=21 {
+        engine.process(&ev("C", id, 0));
+    }
+    assert_eq!(engine.total_and_events_evicted, 2);
+    let mut engine = restored(&engine, src);
+    assert_eq!(engine.total_and_events_evicted, 2);
+    engine.process(&ev("C", 22, 0));
+    assert_eq!(engine.total_and_events_evicted, 3);
+}
+
 #[test]
 fn a_checkpoint_from_before_and_existed_still_restores() {
     // The fields an `and` adds are absent from older snapshots.

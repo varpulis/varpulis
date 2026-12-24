@@ -6,19 +6,23 @@
 //! that time completes: a negated step (`-> NOT B`), or a closure that ends
 //! the pattern under `.longest()` or `.subsets()`, the mode a closure whose
 //! condition reads a field of its alias takes when none is written. The
-//! check reads the pattern as the engine compiles it. A session window with no
-//! `.aggregate()` after it passes each of its events on at its own time,
-//! once its session closes. An event out of order within the gap before a
-//! session's first event joins the session, so a chain of them takes it
-//! back as far as where the session before it closed, whatever the clock:
-//! nothing bounds how far behind the clock what such a window gives can
-//! be. A count window of more than one event with no `.aggregate()` after
-//! it, sliding or not, by key or not, passes each event it holds on at its
-//! own time when it gives a result, and a window that does not fill, or a
-//! key that gets no more events, holds its events for as long as the input
-//! goes on: nothing bounds how far behind the clock what it gives can be
-//! either. A window or a pattern below either would count those events
-//! late, complete before them, or wait for sessions that may never close.
+//! check reads the pattern as the engine compiles it. An outer join does
+//! too: it gives an event alone once the clocks have passed the last instant
+//! at which another can match it.
+//!
+//! A session window with no `.aggregate()` after it passes each of its
+//! events on at its own time, once its session closes. An event out of
+//! order within the gap before a session's first event joins the session,
+//! so a chain of them takes it back as far as where the session before it
+//! closed, whatever the clock: nothing bounds how far behind the clock what
+//! such a window gives can be. A count window of more than one event with
+//! no `.aggregate()` after it, sliding or not, by key or not, passes each
+//! event it holds on at its own time when it gives a result, and a window
+//! that does not fill, or a key that gets no more events, holds its events
+//! for as long as the input goes on: nothing bounds how far behind the
+//! clock what it gives can be either. A window, a pattern or an outer join
+//! below either would count those events late, complete before them, or
+//! wait for sessions that may never close.
 //! Such a program is refused when it loads, by this validator and by the
 //! engine. A count window of one event gives an event on only as it comes,
 //! and holds none: any stream reads it.
@@ -26,9 +30,9 @@
 //! With an `.aggregate()`, each session gives one result, at its last
 //! instant, which the clock that closes the session has just passed, and
 //! each count window one result, at the time of the event that filled it.
-//! A join below takes an event out of order by its own rule (its `lag:`), a
-//! pattern that time does not complete takes events in the order they
-//! arrive, and a count window or a stream that only emits does not close
+//! An inner join below takes an event out of order by its own rule (its
+//! `lag:`), a pattern that time does not complete takes events in the order
+//! they arrive, and a count window or a stream that only emits does not close
 //! on the clock: these read such a window as it is, in place of a stream
 //! that closes on the clock. The walk goes on through them, so a stream
 //! that closes on the clock below one of them is refused too.
@@ -37,8 +41,8 @@ use std::collections::BTreeMap;
 
 use super::{Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{
-    BinOp, EmissionMode, Expr, FollowedByClause, Program, SasePatternExpr, SasePatternItem, Stmt,
-    StreamOp, StreamSource, UnaryOp, WindowArgs,
+    BinOp, EmissionMode, Expr, FollowedByClause, JoinType, Program, SasePatternExpr,
+    SasePatternItem, Stmt, StreamOp, StreamSource, UnaryOp, WindowArgs,
 };
 use crate::event::every_event_has;
 use crate::span::Span;
@@ -111,14 +115,14 @@ impl UnboundedRead {
         match self.kind {
             Unbounded::Session => format!(
                 "{why}; with an `.aggregate()`, each session gives one result, at its last \
-                 instant. A join, a count window or a stream that only emits may read the \
-                 session window as it is"
+                 instant. An inner join, a count window or a stream that only emits may read \
+                 the session window as it is"
             ),
             Unbounded::Count | Unbounded::SlidingCount => format!(
                 "{why}. With an `.aggregate()` after the {kind}, each result is one event, at \
-                 the time of the event that filled it. In place of stream '{reader}', a join, \
-                 a pattern that time does not complete, a count window or a stream that only \
-                 emits may read the {kind} itself"
+                 the time of the event that filled it. In place of stream '{reader}', an inner \
+                 join, a pattern that time does not complete, a count window or a stream that \
+                 only emits may read the {kind} itself"
             ),
         }
     }
@@ -368,13 +372,21 @@ pub(super) fn check_session_reads(v: &mut Validator, program: &Program) {
 
 /// Whether a stream closes on the clock: it holds a time window, a join's
 /// window aside (how far apart the events of a match can be), or time
-/// completes some of its pattern's matches.
+/// completes some of its pattern's matches, or it is an outer join, which
+/// gives alone the events that nothing can match any more.
 fn closes_on_the_clock(
     patterns: &BTreeMap<&str, &SasePatternExpr>,
     source: &StreamSource,
     ops: &[StreamOp],
 ) -> bool {
-    let time_window = !matches!(source, StreamSource::Join(_))
+    let join = match source {
+        StreamSource::Join(clauses) => clauses.first().map(|clause| clause.join_type),
+        _ => None,
+    };
+    if join.is_some_and(|kind| kind != JoinType::Inner) {
+        return true;
+    }
+    let time_window = join.is_none()
         && ops
             .iter()
             .any(|op| matches!(op, StreamOp::Window(w) if is_time_window(w)));

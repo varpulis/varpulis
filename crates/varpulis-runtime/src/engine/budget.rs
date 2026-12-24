@@ -402,8 +402,9 @@ impl Inputs {
         self.add_window(0)
     }
 
-    /// One more input event, a time window or a session that time closes:
-    /// a whole budget, and the steps that its `events` events add.
+    /// One more input event, a time window or a session that time closes, or
+    /// the one event that an outer join gives alone: a whole budget, and the
+    /// steps that its `events` events add.
     pub(crate) fn add_window(&mut self, events: usize) -> InputId {
         self.meters
             .push(Meter::full(self.budget).with_window(events));

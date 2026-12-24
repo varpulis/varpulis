@@ -22,7 +22,7 @@ use std::sync::mpsc;
 use chrono::{DateTime, Utc};
 use common::Engine;
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
-use varpulis_runtime::persistence::EngineCheckpoint;
+use varpulis_runtime::persistence::{EngineCheckpoint, UnmatchedEvent};
 use varpulis_runtime::{EvalBudget, Event, LossCounters};
 
 const JOIN: &str = "
@@ -378,23 +378,99 @@ fn a_quiet_source_lets_the_join_hold_no_more_than_the_lag_and_the_window() {
 }
 
 /// In a left join, an A older than A's clock less the window is late and
-/// gives nothing either, not even a result without its B.
+/// gives nothing either: it does not come out alone, as those that came in
+/// time do once A's clock less the lag is a window past them.
 #[test]
 fn a_late_event_gives_nothing_in_an_outer_join() {
     let mut join = engine(LEFT_JOIN, EvalBudget::EVENT_DEFAULT);
     let mut gives = Vec::new();
-    for e in [a(61 * S, 1, 1), a(500_000_000, 2, 2), a(30 * S, 3, 3)] {
+    for e in [
+        a(61 * S, 1, 1),
+        a(500_000_000, 2, 2),
+        a(30 * S, 3, 3),
+        a(182 * S, 4, 4),
+    ] {
         let (results, counts) = join.feed(e);
         gives.push((results, counts[LATE]));
     }
     assert_eq!(
         gives,
         [
-            (joined(&["k=1 v=1 w=-"]), 0),
+            (joined(&[]), 0),
             (joined(&[]), 1),
-            (joined(&["k=3 v=3 w=-"]), 0),
+            (joined(&[]), 0),
+            (joined(&["k=3 v=3 w=-", "k=1 v=1 w=-"]), 0),
         ]
     );
+}
+
+/// [`LEFT_JOIN`] with three events that wait to come out alone.
+fn with_three_left() -> Running {
+    let mut join = engine(LEFT_JOIN, EvalBudget::EVENT_DEFAULT);
+    for event in [a(0, 1, 1), a(S, 2, 2), a(2 * S, 3, 3)] {
+        assert_eq!(join.feed(event).0, joined(&[]));
+    }
+    join
+}
+
+/// A snapshot in version 2 names no event that waits to come out alone: after a
+/// restore from it, those it holds are matched as any other and do not come out
+/// alone. Those that come after the restore do.
+#[test]
+fn a_snapshot_that_names_no_event_left_gives_none_of_them_alone() {
+    let mut join = with_three_left();
+    let mut cp = join.engine.create_checkpoint();
+    let state = cp.join_states.get_mut("J").unwrap();
+    assert_eq!((cp.version, state.unmatched.len()), (3, 3));
+    state.unmatched.clear();
+    cp.version = 2;
+    let mut restored = engine(LEFT_JOIN, EvalBudget::EVENT_DEFAULT);
+    restored.engine.restore_checkpoint(&cp).unwrap();
+    assert_eq!(restored.engine.create_checkpoint().version, 2);
+
+    let gives = |join: &mut Running| {
+        [b(3 * S, 1, 7), a(4 * S, 4, 4), b(200 * S, 9, 9)].map(|event| join.feed(event).0)
+    };
+    assert_eq!(
+        gives(&mut restored),
+        [
+            joined(&["k=1 v=1 w=7"]),
+            joined(&[]),
+            joined(&["k=4 v=4 w=-"]),
+        ]
+    );
+    assert_eq!(
+        gives(&mut join),
+        [
+            joined(&["k=1 v=1 w=7"]),
+            joined(&[]),
+            joined(&["k=2 v=2 w=-", "k=3 v=3 w=-", "k=4 v=4 w=-"]),
+        ]
+    );
+}
+
+/// A snapshot whose join is to give alone an event that it does not hold is
+/// refused, and the engine stays as it was.
+#[test]
+fn a_snapshot_whose_event_left_is_not_held_is_refused() {
+    let whole = with_three_left().engine.create_checkpoint();
+    let mut join = with_three_left();
+    for (source, key, at) in [("SA", None, 1), ("SA", Some("?"), 0), ("SC", None, 0)] {
+        let mut cp = whole.clone();
+        let left = &mut cp.join_states.get_mut("J").unwrap().unmatched[1];
+        left.source = source.to_string();
+        left.key = key.map_or_else(|| left.key.clone(), str::to_string);
+        left.event = UnmatchedEvent::Held(at);
+        let refused = join.engine.restore_checkpoint(&cp).unwrap_err().to_string();
+        assert!(
+            refused.contains(&format!(
+                "an event of '{source}' waits in a join that does not hold it"
+            )),
+            "{refused}"
+        );
+    }
+    let left = joined(&["k=1 v=1 w=-", "k=2 v=2 w=-", "k=3 v=3 w=-"]);
+    assert_eq!(join.feed(b(200 * S, 9, 9)).0, left);
 }
 
 /// Made-up events of three keys, stamped inside a millisecond of each
@@ -658,11 +734,12 @@ stream J = full_join(SA, SB)
 ";
 
 /// With `lag: 0s` a join has one clock, the latest time it has taken: an
-/// event older than it less the window is late, and any other gives, in a
-/// full join, one result, with the event of its key that the other source
-/// took last among those not older than that bound. Checked against that
-/// rule over made-up events of two sources, forward by up to 0.3 s, now and
-/// then back by up to 1.5 s.
+/// event older than it less the window is late, and any other is matched with
+/// the event of its key that the other source took last among those not older
+/// than that bound. In a full join, one that is in no match comes out alone
+/// when the clock is past its time and the window, before the event that moves
+/// the clock is matched. Checked against that rule over made-up events of two
+/// sources, forward by up to 0.3 s, now and then back by up to 1.5 s.
 #[test]
 fn with_lag_0s_the_join_has_one_clock() {
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
@@ -677,7 +754,13 @@ fn with_lag_0s_the_join_has_one_clock() {
     let mut latest: Option<i64> = None;
     let mut taken: std::collections::HashMap<(usize, i64), Vec<(i64, i64)>> =
         std::collections::HashMap::new();
-    let mut lates = 0;
+    // The events in no match yet: the time of each, its number and its source.
+    let mut alone: Vec<(i64, i64, usize)> = Vec::new();
+    let shown = |side: usize, x: i64, other: &str| match side {
+        0 => format!("k=- v={x} w={other}"),
+        _ => format!("k=- v={other} w={x}"),
+    };
+    let (mut lates, mut lone) = (0, 0);
     for x in 0..600 {
         t = match next(10) {
             0 => t - next(1_500_000_000) as i64,
@@ -697,18 +780,24 @@ fn with_lag_0s_the_join_has_one_clock() {
         }
         latest = Some(newest);
         taken.entry((side, k)).or_default().push((t, x));
+        alone.sort_unstable();
+        let past = alone.partition_point(|(ts, ..)| *ts < bound);
+        lone += past;
+        let past = alone.drain(..past);
+        let mut results: Vec<String> = past.map(|(_, x, side)| shown(side, x, "-")).collect();
         let other = taken
             .get(&(1 - side, k))
-            .and_then(|events| events.iter().rev().find(|(ts, _)| *ts >= bound))
-            .map_or("-".to_string(), |(_, x)| x.to_string());
-        let result = if side == 0 {
-            format!("k=- v={x} w={other}")
-        } else {
-            format!("k=- v={other} w={x}")
-        };
-        assert_eq!(gives, (joined(&[&result]), 0), "{x}");
+            .and_then(|events| events.iter().rev().find(|(ts, _)| *ts >= bound));
+        match other {
+            Some((_, other)) => {
+                alone.retain(|(_, x, _)| x != other);
+                results.push(shown(side, x, &other.to_string()));
+            }
+            None => alone.push((t, x, side)),
+        }
+        assert_eq!(gives, (results, 0), "{x}");
     }
-    assert!(lates > 20, "{lates} late");
+    assert!(lates > 20 && lone > 20, "{lates} late, {lone} alone");
 }
 
 /// [`WINDOW`] with `lag: 0s`, and with `lag: 2s`, over made-up events: a

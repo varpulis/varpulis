@@ -448,6 +448,12 @@ it, each event it lets go of while a match could still take it counts in
 the source, or is not found. See
 [Events Out of Order](../reference/joins.md#events-out-of-order).
 
+An event of an `and` that waits for the operand it reads (`B where id == a.id`,
+before the A) may miss its match when more of them wait than a run holds.
+`and_events_evicted` counts each event that comes to a full run, once for each
+stream that reads the pattern. See
+[Both, in any order](../guides/sase-patterns.md#both-in-any-order-and).
+
 At most 10,000 events wait for a stream to read what is due before them, unless
 its host sets another number. Past it, the stream reads on without waiting, and
 each event it reads before a result due before it counts in
@@ -858,8 +864,8 @@ it names that type, and a host finds it in `Emit::event`.
 
 A stream that reads that type is below the stream that emits it, as when
 it reads the stream by its name. Its clock waits for the types feeding the
-stream above, and the windows and the absences above close first, so what
-they give reaches it before its own windows and absences close
+stream above, and the windows, the absences and the outer joins above close
+first, so what they give reaches it before its own windows and absences close
 ([When windows close](../reference/windows-aggregations.md#when-windows-close)).
 When events of that type also come from outside, it waits for their clock
 as well, whether the type is `T`, a type a function emits or the stream's
@@ -1090,28 +1096,29 @@ stream EnrichedOrders = join(OrderEvent, CustomerEvent)
 ### Outer Joins
 
 ```vpl
-# LEFT JOIN: every order, at once, and again when its payment arrives
+# LEFT JOIN: every order, with its payment, or alone when none can come any more
 stream WithPayments = left_join(OrderEvent, PaymentEvent)
     .on(OrderEvent.order_id == PaymentEvent.order_id)
     .window(5m)
     .emit(order_id: OrderEvent.order_id, paid: PaymentEvent.amount)
 
-# RIGHT JOIN: every payment, at once, and again when its order arrives
+# RIGHT JOIN: every payment, with its order, or alone when none can come any more
 stream AllPayments = right_join(OrderEvent, PaymentEvent)
     .on(OrderEvent.order_id == PaymentEvent.order_id)
     .window(5m)
     .emit(order_id: PaymentEvent.order_id, order_amount: OrderEvent.amount)
 
-# FULL JOIN: the events of both sides
+# FULL JOIN: the events of both sides, in pairs or alone
 stream Reconciliation = full_join(OrderEvent, PaymentEvent)
     .on(OrderEvent.order_id == PaymentEvent.order_id)
     .window(5m)
     .emit(order_id: OrderEvent.order_id, payment_ref: PaymentEvent.order_id)
 ```
 
-A side with no match gives its key as `null` and none of its other fields:
-test it with `is null`. An outer join has two sources; a third is joined to
-the result.
+An event alone comes out once, when nothing can match it any more, dated at its
+time plus the window. The side with no match gives its key as `null` and none of
+its other fields: test it with `is null`. An outer join has two sources; a
+third is joined to the result.
 
 See the [Joins Reference](../reference/joins.md) for complete semantics and the [Outer Joins Tutorial](../tutorials/outer-joins-tutorial.md) for step-by-step examples.
 

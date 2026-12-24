@@ -619,9 +619,9 @@ stream S = J
 /// that name in the result too. With `stream Payments = Payment.where(...)`
 /// keyed by `Payment.order_id`, the result gave `Payments.amount` and no
 /// `Payment.amount`: the stream's results reach the join under its name
-/// (J1). An outer join's unmatched side has its key `null` under both
-/// names, and an `.emit()` that reads its other fields leaves them out, and
-/// counts them. Where two sources read the type, neither takes its name,
+/// (J1). An order that a left join gives alone, at the end of the input here,
+/// has the key of the payment `null` under both names, and an `.emit()` that
+/// reads the payment's other fields leaves them out, and counts them. Where two sources read the type, neither takes its name,
 /// and a field read by it is refused, as `.on()` refuses it.
 #[test]
 fn a_source_named_by_its_type_in_on_is_read_by_it_in_the_result() {
@@ -643,6 +643,7 @@ fn a_source_named_by_its_type_in_on_is_read_by_it_in_the_result() {
         for e in events {
             engine.process(e).unwrap();
         }
+        engine.flush_end_of_input().unwrap();
         let mut out = Vec::new();
         while let Ok(e) = rx.try_recv() {
             if &*e.event_type != "J" {
@@ -687,12 +688,11 @@ fn a_source_named_by_its_type_in_on_is_read_by_it_in_the_result() {
         run(&vpl, orders_and_payments()),
         (
             vec![
-                "by_name=null by_type=null o=\"o1\"".to_string(),
-                "by_name=null by_type=null o=\"o2\"".to_string(),
                 "by_name=\"o1\" by_type=\"o1\" o=\"o1\" paid=10".to_string(),
+                "by_name=null by_type=null o=\"o2\"".to_string(),
             ],
-            // `paid`, on each order that comes out alone.
-            2
+            // `paid`, on the order that comes out alone.
+            1
         ),
         "{vpl}"
     );

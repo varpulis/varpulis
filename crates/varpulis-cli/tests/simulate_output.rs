@@ -309,6 +309,13 @@ fn what_a_run_lost_is_said() {
             &step(0, "A { k: 1 }").repeat(1_002),
             Some(("join_events_evicted", 2)),
         ),
+        // A run holds the B and nineteen Cs that wait for an A.
+        (
+            "pattern P = A as a and B where k == a.k as b and C where v == a.v as c\n    \
+             within 1h\n\nstream S = P\n    .emit(k: a.k)\n",
+            &format!("B {{ k: 1 }}\n{}", "C { v: 1 }\n".repeat(21)),
+            Some(("and_events_evicted", 2)),
+        ),
         (
             "stream Beat = timer(1s)\n    .emit(at: timestamp)\n",
             "@1s A { v: 1 }\n@5s A { v: 1 }\n",

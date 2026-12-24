@@ -18,47 +18,65 @@ events:
 end
 
 example: stream OrdersWithPayments = left_join(OrderEvent, PaymentEvent)
-says: Part 2: LEFT JOIN, its table; "An order comes out at once ... The
-  payment side gives its key, `PaymentEvent.order_id`, as `null`, and none of
-  its other fields: `payment_status` and `paid` have no value and are left
-  out of the emitted event"; "A paid order comes out twice". syntax.md,
-  Conditions without a value: each field an `.emit()` leaves out counts in
-  `values_left_out`.
+says: Part 2: LEFT JOIN, its table; "Each order comes out once: in its pair, or
+  alone when no payment can match it any more. ... It gives it at the first
+  payment stamped after that, whatever its order, or at the end of the input,
+  as here"; "`payment_status` and `paid` have no value and are left out of the
+  emitted event". syntax.md, Conditions without a value: each field an
+  `.emit()` leaves out counts in `values_left_out`.
 events:
 @0s OrderEvent { order_id: "O1", customer: "alice", amount: 100 }
-=> OrdersWithPayments { order_id: "O1", amount: 100 }
 @1s OrderEvent { order_id: "O2", customer: "bob", amount: 200 }
-=> OrdersWithPayments { order_id: "O2", amount: 200 }
 @2s OrderEvent { order_id: "O3", customer: "charlie", amount: 300 }
-=> OrdersWithPayments { order_id: "O3", amount: 300 }
 @3s PaymentEvent { order_id: "O1", status: "paid", amount: 100 }
 => OrdersWithPayments { order_id: "O1", amount: 100, payment_status: "paid", paid: 100 }
 @4s PaymentEvent { order_id: "O3", status: "partial", amount: 150 }
 => OrdersWithPayments { order_id: "O3", amount: 300, payment_status: "partial", paid: 150 }
 @5s PaymentEvent { order_id: "O4", status: "refund", amount: 50 }
 end
-losses: values_left_out 6
+=> OrdersWithPayments { order_id: "O2", amount: 200 }
+losses: values_left_out 2
+
+example: stream OrdersWithPayments = left_join(OrderEvent, PaymentEvent)
+says: Part 2: "the join dates O2 alone at 5m 1s. It gives it at the first
+  payment stamped after that, whatever its order"; joins.md, Outer Joins, "It
+  comes out once the other source's clock has passed that instant": at 5m 1s
+  itself a payment can still match it.
+events:
+@0s OrderEvent { order_id: "O1", customer: "alice", amount: 100 }
+@1s OrderEvent { order_id: "O2", customer: "bob", amount: 200 }
+@2s OrderEvent { order_id: "O3", customer: "charlie", amount: 300 }
+@3s PaymentEvent { order_id: "O1", status: "paid", amount: 100 }
+=> OrdersWithPayments { order_id: "O1", amount: 100, payment_status: "paid", paid: 100 }
+@4s PaymentEvent { order_id: "O3", status: "partial", amount: 150 }
+=> OrdersWithPayments { order_id: "O3", amount: 300, payment_status: "partial", paid: 150 }
+@5s PaymentEvent { order_id: "O4", status: "refund", amount: 50 }
+@301s PaymentEvent { order_id: "O5", status: "paid", amount: 10 }
+@302s PaymentEvent { order_id: "O6", status: "paid", amount: 10 }
+=> OrdersWithPayments { order_id: "O2", amount: 200 }
+end
+losses: values_left_out 2
 
 example: stream OrdersWithPayments = left_join(OrderEvent, PaymentEvent)
 says: joins.md, Writing a Join: "When an event comes, it is matched with the
   latest event of each other source that has the same key value"; Join
   Types: a left join keeps right events "Only matched"; Window Interaction:
-  "stamped at most that long before it". A payment before its order gives
-  one matched result when the order comes; a payment 7 minutes after its
-  order gives nothing.
+  "stamped at most that far apart, either way". A payment before its order
+  gives one matched result when the order comes; an order whose payment comes 7
+  minutes after it comes out alone, at that payment, which matches nothing.
 events:
 @0s PaymentEvent { order_id: "O7", status: "paid", amount: 70 }
 @1s OrderEvent { order_id: "O7", customer: "eve", amount: 75 }
 => OrdersWithPayments { order_id: "O7", amount: 75, payment_status: "paid", paid: 70 }
 @2s OrderEvent { order_id: "O8", customer: "fay", amount: 80 }
-=> OrdersWithPayments { order_id: "O8", amount: 80 }
 @7m PaymentEvent { order_id: "O8", status: "paid", amount: 80 }
+=> OrdersWithPayments { order_id: "O8", amount: 80 }
 end
 losses: values_left_out 2
 
 example: stream PaymentReconciliation = right_join(OrderEvent, PaymentEvent)
-says: Part 3: RIGHT JOIN, its table; "The orders alone emit nothing. Payment
-  O4 comes out with no order: `OrderEvent.order_id` is `null` and
+says: Part 3: RIGHT JOIN, its table; "O2 does not come out. Payment O4 comes
+  out alone, 5 minutes after it came: `OrderEvent.order_id` is `null` and
   `order_amount` is left out."
 events:
 @0s OrderEvent { order_id: "O1", customer: "alice", amount: 100 }
@@ -69,90 +87,90 @@ events:
 @4s PaymentEvent { order_id: "O3", status: "partial", amount: 150 }
 => PaymentReconciliation { order_id: "O3", order_amount: 300, payment_amount: 150, status: "partial" }
 @5s PaymentEvent { order_id: "O4", status: "refund", amount: 50 }
-=> PaymentReconciliation { order_id: "O4", payment_amount: 50, status: "refund" }
 end
+=> PaymentReconciliation { order_id: "O4", payment_amount: 50, status: "refund" }
 losses: values_left_out 1
 
 example: stream PaymentReconciliation = right_join(OrderEvent, PaymentEvent)
-says: Quick Reference: "Right | `right_join(A, B).on(A.k == B.k)` | Each `B`
-  at once, and again when matched"; joins.md, Outer Joins: "It comes out
-  again when its match arrives" and "`right_join(A, B)` is `left_join(B, A)`
-  with the roles of the sources swapped". A payment before its order.
+says: Quick Reference: "Right | `right_join(A, B).on(A.k == B.k)` | The same, and
+  each `B` in none of them, once, alone"; joins.md, Outer Joins:
+  "`right_join(A, B)` is `left_join(B, A)` with the roles of the sources
+  swapped". A payment before its order comes out in its pair alone.
 events:
 @0s PaymentEvent { order_id: "O7", status: "paid", amount: 70 }
-=> PaymentReconciliation { order_id: "O7", payment_amount: 70, status: "paid" }
 @1s OrderEvent { order_id: "O7", customer: "eve", amount: 75 }
 => PaymentReconciliation { order_id: "O7", order_amount: 75, payment_amount: 70, status: "paid" }
 end
-losses: values_left_out 1
+losses: none
 
 example: stream FullReconciliation = full_join(OrderEvent, PaymentEvent)
-says: Part 4: FULL JOIN, its table: "A FULL JOIN emits the events of both
-  sides, matched or not"; an *absent* field is left out of the emitted event
-  (Part 2) and counts in `values_left_out` (syntax.md).
+says: Part 4: FULL JOIN, its table: "A FULL JOIN gives the pairs, and the events
+  of both sides that are in none"; an *absent* field is left out of the emitted
+  event (Part 2) and counts in `values_left_out` (syntax.md).
 events:
 @0s OrderEvent { order_id: "O1", customer: "alice", amount: 100 }
-=> FullReconciliation { order_id: "O1", payment_ref: null, order_amount: 100 }
 @1s OrderEvent { order_id: "O2", customer: "bob", amount: 200 }
-=> FullReconciliation { order_id: "O2", payment_ref: null, order_amount: 200 }
 @2s OrderEvent { order_id: "O3", customer: "charlie", amount: 300 }
-=> FullReconciliation { order_id: "O3", payment_ref: null, order_amount: 300 }
 @3s PaymentEvent { order_id: "O1", status: "paid", amount: 100 }
 => FullReconciliation { order_id: "O1", payment_ref: "O1", order_amount: 100, payment_amount: 100 }
 @4s PaymentEvent { order_id: "O3", status: "partial", amount: 150 }
 => FullReconciliation { order_id: "O3", payment_ref: "O3", order_amount: 300, payment_amount: 150 }
 @5s PaymentEvent { order_id: "O4", status: "refund", amount: 50 }
-=> FullReconciliation { order_id: null, payment_ref: "O4", payment_amount: 50 }
 end
-losses: values_left_out 4
+=> FullReconciliation { order_id: "O2", payment_ref: null, order_amount: 200 }
+=> FullReconciliation { order_id: null, payment_ref: "O4", payment_amount: 50 }
+losses: values_left_out 2
 
-example: stream OrdersAsTheyCome = left_join(OrderEvent, PaymentEvent)
+example: stream OrderStatus = left_join(OrderEvent, PaymentEvent)
 says: Part 5: Null Handling: "The side with no match gives its key as `null`
   and none of its other fields. Test it with `is null`, which holds for a
-  `null` and for a field the event does not carry"; when results come, as in
-  Part 2: "An order comes out at once", "A paid order comes out twice".
+  `null` and for a field the event does not carry"; "O1 comes out `paid`, O3
+  `partial`, and O2 `unpaid` once its 5 minutes have passed."
 events:
 @0s OrderEvent { order_id: "O1", customer: "alice", amount: 100 }
-=> OrdersAsTheyCome { order_id: "O1", status: "awaiting_payment" }
 @1s OrderEvent { order_id: "O2", customer: "bob", amount: 200 }
-=> OrdersAsTheyCome { order_id: "O2", status: "awaiting_payment" }
 @2s OrderEvent { order_id: "O3", customer: "charlie", amount: 300 }
-=> OrdersAsTheyCome { order_id: "O3", status: "awaiting_payment" }
 @3s PaymentEvent { order_id: "O1", status: "paid", amount: 100 }
-=> OrdersAsTheyCome { order_id: "O1", status: "paid" }
+=> OrderStatus { order_id: "O1", status: "paid" }
 @4s PaymentEvent { order_id: "O3", status: "partial", amount: 150 }
-=> OrdersAsTheyCome { order_id: "O3", status: "partial" }
+=> OrderStatus { order_id: "O3", status: "partial" }
 @5s PaymentEvent { order_id: "O4", status: "refund", amount: 50 }
 end
+=> OrderStatus { order_id: "O2", status: "unpaid" }
 
-statement: `.where(PaymentEvent.order_id is null)` on the left join
-program:
-stream AwaitingPayment = left_join(OrderEvent, PaymentEvent)
-    .on(OrderEvent.order_id == PaymentEvent.order_id)
-    .window(5m)
-    .where(PaymentEvent.order_id is null)
-    .emit(order_id: OrderEvent.order_id)
-says: Part 5, Orders with no payment: "`.where(PaymentEvent.order_id is
-  null)` on the left join keeps O1, O2 and O3: each order comes out
-  unmatched when it arrives, paid later or not."
+example: stream UnpaidOrders = left_join(OrderEvent, PaymentEvent)
+says: Part 5, Orders with no payment: "`.where(PaymentEvent.order_id is null)`
+  on the left join keeps the orders that no payment matched, O2 here"; "At the
+  end of the input, the left join gives the orders that are left".
 events:
 @0s OrderEvent { order_id: "O1", customer: "alice", amount: 100 }
-=> AwaitingPayment { order_id: "O1" }
 @1s OrderEvent { order_id: "O2", customer: "bob", amount: 200 }
-=> AwaitingPayment { order_id: "O2" }
 @2s OrderEvent { order_id: "O3", customer: "charlie", amount: 300 }
-=> AwaitingPayment { order_id: "O3" }
 @3s PaymentEvent { order_id: "O1", status: "paid", amount: 100 }
 @4s PaymentEvent { order_id: "O3", status: "partial", amount: 150 }
 @5s PaymentEvent { order_id: "O4", status: "refund", amount: 50 }
+end
+=> UnpaidOrders { order_id: "O2", amount: 200, alert: "unpaid_order" }
+
+example: stream UnpaidOrders = left_join(OrderEvent, PaymentEvent)
+says: Part 5, Orders with no payment: "Both emit O2, dated 5m 1s, at the first
+  payment after that time."
+events:
+@0s OrderEvent { order_id: "O1", customer: "alice", amount: 100 }
+@1s OrderEvent { order_id: "O2", customer: "bob", amount: 200 }
+@2s OrderEvent { order_id: "O3", customer: "charlie", amount: 300 }
+@3s PaymentEvent { order_id: "O1", status: "paid", amount: 100 }
+@4s PaymentEvent { order_id: "O3", status: "partial", amount: 150 }
+@5s PaymentEvent { order_id: "O4", status: "refund", amount: 50 }
+@6m PaymentEvent { order_id: "O5", status: "paid", amount: 10 }
+=> UnpaidOrders { order_id: "O2", amount: 200, alert: "unpaid_order" }
 end
 
 example: stream UnpaidOrders = Unpaid
-says: Part 5, Orders with no payment: "It emits each order left unpaid, once
-  its 5 minutes have passed. With the events above, it emits O2 once the
-  time of the events passes 5m 1s." The events above end at 5s: operators.md,
-  Absence: "an absence whose deadline that time has passed is raised, one
-  whose deadline is later is not", so a replay of them alone gives nothing.
+says: Part 5, Orders with no payment: "At the end of the input, the left join
+  gives the orders that are left, and the absence only those whose 5 minutes
+  the events have passed." The events of the page end at 5s, so a replay of them
+  alone gives nothing.
 events:
 @0s OrderEvent { order_id: "O1", customer: "alice", amount: 100 }
 @1s OrderEvent { order_id: "O2", customer: "bob", amount: 200 }
@@ -163,8 +181,8 @@ events:
 expect: nothing
 
 example: stream UnpaidOrders = Unpaid
-says: Part 5, Orders with no payment: "it emits O2 once the time of the
-  events passes 5m 1s"; operators.md, Absence: "the alert comes with the
+says: Part 5, Orders with no payment: "Both emit O2, dated 5m 1s, at the first
+  payment after that time"; operators.md, Absence: "the alert comes with the
   first event that takes that type's event time past the deadline" (the type
   that can cancel it, PaymentEvent). O1 and O3 are paid within 5 minutes.
 events:
@@ -179,22 +197,21 @@ events:
 end
 
 example: stream Reconciliation = full_join(OrderEvent, PaymentEvent)
-says: Part 6: Reconciliation: "Every order comes out first as `order_first`,
-  since it arrives before its payment. A payment with no order in the window
-  comes out as `payment_no_order`: O4 here"; when each result comes, as in
-  Part 4; operators.md: `is not null` "Holds when the value is not null and
-  the event carries it".
+says: Part 6: Reconciliation: "O1 and O3 come out as `matched`, each with its
+  payment. O2 comes out as `order_no_payment` and O4 as `payment_no_order`, each
+  10 minutes after it came"; operators.md: `is not null` "Holds when the value
+  is not null and the event carries it".
 events:
 @0s OrderEvent { order_id: "O1", customer: "alice", amount: 100 }
-=> Reconciliation { order_id: "O1", payment_ref: null, match_status: "order_first" }
 @1s OrderEvent { order_id: "O2", customer: "bob", amount: 200 }
-=> Reconciliation { order_id: "O2", payment_ref: null, match_status: "order_first" }
 @2s OrderEvent { order_id: "O3", customer: "charlie", amount: 300 }
-=> Reconciliation { order_id: "O3", payment_ref: null, match_status: "order_first" }
 @3s PaymentEvent { order_id: "O1", status: "paid", amount: 100 }
 => Reconciliation { order_id: "O1", payment_ref: "O1", match_status: "matched" }
 @4s PaymentEvent { order_id: "O3", status: "partial", amount: 150 }
 => Reconciliation { order_id: "O3", payment_ref: "O3", match_status: "matched" }
 @5s PaymentEvent { order_id: "O4", status: "refund", amount: 50 }
-=> Reconciliation { order_id: null, payment_ref: "O4", match_status: "payment_no_order" }
+@20m PaymentEvent { order_id: "O5", status: "paid", amount: 10 }
+=> Reconciliation { order_id: "O2", payment_ref: null, match_status: "order_no_payment" }
 end
+=> Reconciliation { order_id: null, payment_ref: "O4", match_status: "payment_no_order" }
+=> Reconciliation { order_id: null, payment_ref: "O5", match_status: "payment_no_order" }

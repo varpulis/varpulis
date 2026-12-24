@@ -273,6 +273,37 @@ fn open_runs_whose_condition_loops_are_cut_past_the_input_events_budget() {
     });
 }
 
+/// An event whose condition is cut is one that the condition does not hold
+/// for, and is counted: a `.where()` drops it, a step does not take it, and an
+/// absence holds, whose match comes out.
+#[test]
+fn a_condition_that_is_cut_does_not_hold_in_a_where_a_step_and_an_absence() {
+    on_stack(2, || {
+        let declared = format!("event A:\n    k: int\n\nevent B:\n    n: int\n\n{SPIN}\n");
+        let sources = [
+            ("stream P = B\n    .where(spin(n) > 0)\n    .emit(n: 1)\n", 0),
+            ("pattern Q = A as a -> B where spin(n) > a.k\n    within 1m\nstream P = Q\n    .emit(n: 1)\n", 0),
+            ("pattern Q = A as a -> NOT B where spin(n) > a.k\n    within 1m\nstream P = Q\n    .emit(n: 1)\n", 1),
+        ];
+        for (source, matches) in sources {
+            let budget = per_event(EvalBudget::new(2_000, 1 << 20));
+            let mut program = compile_with(&format!("{declared}{source}"), &budget);
+            let a = r#"{"@timestamp": "2026-12-12T10:00:00Z", "k": 0}"#;
+            let mut out = fed(&mut program, "A", a, "n");
+            // The first goes past the budget; the second is past the `within`.
+            for (minute, n) in [(0, 100_000), (5, 0)] {
+                let b = format!(r#"{{"@timestamp": "2026-12-12T10:0{minute}:30Z", "n": {n}}}"#);
+                out.extend(fed(&mut program, "B", &b, "n"));
+            }
+            assert_eq!(
+                (out.len(), program.losses().calls_cut),
+                (matches, 1),
+                "{source}"
+            );
+        }
+    });
+}
+
 /// A step that names a stream which only filters evaluates the stream's
 /// condition, and the stream does too: whichever of the two goes past what
 /// the input event has left is cut and counted, once.
@@ -443,6 +474,41 @@ fn each_window_the_end_of_the_input_closes_is_an_input_event_of_its_own() {
         let wanted = ["a", "b", "c", "d"].map(Value::str);
         assert_eq!(keys, wanted.iter().map(Some).collect::<Vec<_>>());
         assert_eq!(program.losses().calls_cut, 0);
+    });
+}
+
+/// As the window of each key, so each event that an outer join gives alone,
+/// those of one instant too: the `.where()` of the join takes about 5 400 steps
+/// for each of the four.
+#[test]
+fn each_event_an_outer_join_gives_alone_is_an_input_event_of_its_own() {
+    on_stack(2, || {
+        let source = format!(
+            "event T:\n    k: str\n    n: int\n\nevent U:\n    k: str\n\n{SPIN}\nstream J = left_join(T, U)\n    .on(T.k == U.k)\n    .window(1m)\n    .where(spin(T.n) > 0)\n    .emit(k: T.k)\n"
+        );
+        for ends in [false, true] {
+            let mut program = compile_with(&source, &per_event(EvalBudget::new(500, 1 << 20)));
+            let at = |time: &str, k: &str| {
+                format!(r#"{{"@timestamp": "2026-12-12T{time}Z", "k": "{k}", "n": 1800}}"#)
+            };
+            for k in ["a", "b", "c", "d"] {
+                assert!(fed(&mut program, "T", &at("10:00:00", k), "k").is_empty());
+            }
+            // The four come out at once, by one `U` or as the input ends.
+            let alone = if ends {
+                let given = program.end_of_input().unwrap();
+                let keys = given.iter().filter_map(|e| e.event.data.get("k"));
+                keys.cloned().collect()
+            } else {
+                fed(&mut program, "U", &at("10:02:00", "e"), "k")
+            };
+            assert_eq!(
+                alone,
+                ["a", "b", "c", "d"].map(Value::str),
+                "at the end: {ends}"
+            );
+            assert_eq!(program.losses().calls_cut, 0);
+        }
     });
 }
 
