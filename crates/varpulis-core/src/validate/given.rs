@@ -784,7 +784,7 @@ fn the_event_alone(
     let by_its_alias = |step: &Taken<'_>| !step.closure && step.alias == Some(name);
     match stood.step {
         _ if stood.judged => Some(Read::AtHand),
-        Some(step) => (stood.taken && by_its_alias(step)).then_some(Read::Named),
+        Some(step) => (stood.taken && by_its_alias(step)).then_some(Read::Taken),
         None => Some(Read::Named),
     }
 }

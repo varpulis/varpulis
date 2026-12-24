@@ -113,9 +113,9 @@ pub struct GroupKey {
 /// A trend has one run per group. Its group is its partition
 /// (`.partition_by()`), its run of the steps before its anchor, and its
 /// keys ([`GroupKey`]). A key written inside a function call, under `or`
-/// or `not`, between two different fields or paths, or reached through an
-/// index is a condition like any other, and makes no group. So is one of
-/// the time or the type of an event, which are no fields.
+/// or `not`, between two different fields or paths, or reached through a
+/// place in a list (`tags[0]`) is a condition like any other, and makes no
+/// group. So is one of the time or the type of an event, which are no fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrendGroup {
     /// The keys, in the order the condition writes them.

@@ -857,6 +857,70 @@ fn an_event_is_given_by_the_operator_that_gives_other_fields() {
     assert_eq!(fields(&x(&below, FED)), whole);
 }
 
+/// `b["x"]` is `b.x`: a `.where()` after the last step is its condition, which an
+/// event that fails leaves the run open, and a key of a trend makes a group of its
+/// events.
+#[test]
+fn a_field_of_a_step_by_its_key_is_the_one_after_a_dot() {
+    let types = "event A:\n    id: int\nevent B:\n    x: int\n\n";
+    let fed: Events<'_> = &[("A", r#""id": 1"#), ("B", r#""x": 1"#), ("B", r#""x": 2"#)];
+    for read in ["b.x", "b[\"x\"]"] {
+        let program = format!(
+            "{types}stream S = A as a -> B as b\n    .within(1h)\n    .where({read} == 2)\n    .emit(x: {read})\n"
+        );
+        assert_eq!(results(&program, fed), [json!({ "x": 2 })], "{program}");
+    }
+    let of = |g: &str, v: i64| ("T", format!(r#""g": "{g}", "v": {v}"#));
+    let fed = [
+        of("x", 10),
+        of("y", 50),
+        of("x", 12),
+        of("y", 60),
+        of("x", 14),
+        of("y", 1),
+        of("x", 1),
+    ];
+    let fed: Vec<_> = fed
+        .iter()
+        .map(|(ty, fields)| (*ty, fields.as_str()))
+        .collect();
+    for same in ["g == first.g", "g == first[\"g\"]", "first[\"g\"] == g"] {
+        let program = format!(
+            "event T:\n    g: str\n    v: int\n\nstream S = T as first -> all T where {same} and v > rising.v as rising\n    \
+             .longest()\n    .within(1h)\n    .emit(g: first.g, start: first.v, peak: rising.v)\n"
+        );
+        let expected = [
+            json!({ "g": "y", "start": 50, "peak": 60 }),
+            json!({ "g": "x", "start": 10, "peak": 14 }),
+        ];
+        assert_eq!(results(&program, &fed), expected, "{program}");
+    }
+}
+
+/// The event that a condition judges, by a key: the field of the event, also
+/// where the key is the name of a constant, of a parameter or of a step.
+#[test]
+fn a_key_of_the_event_at_hand_is_no_other_name() {
+    let fed: Events<'_> = &[("B", r#""x": 1"#), ("B", r#""x": 2, "a": 5"#)];
+    let types = "const a = 7\n\nevent B:\n    x: int\n    a: int?\n\n";
+    for (condition, x) in [
+        ("b[\"a\"] == 5", 2),
+        ("b[\"a\"] is null", 1),
+        ("[1].map(x => x + b[\"x\"]).contains(3)", 2),
+    ] {
+        let program = format!("{types}stream S = B where {condition} as b\n    .emit(x: b.x)\n");
+        assert_eq!(results(&program, fed), [json!({ "x": x })], "{program}");
+    }
+    let of_a_step = "event A:\n    id: int\nevent B:\n    x: int\n    a: int?\n\n\
+                     stream S = A as a -> B where b[\"a\"] is null as b\n    .within(1h)\n    .emit(x: b.x)\n";
+    let fed: Events<'_> = &[
+        ("A", r#""id": 1"#),
+        ("B", r#""x": 2, "a": 5"#),
+        ("B", r#""x": 1"#),
+    ];
+    assert_eq!(results(of_a_step, fed), [json!({ "x": 1 })]);
+}
+
 /// One body that several events are read by: each reads its own field, or none.
 #[test]
 fn a_body_reads_the_field_of_each_event_it_is_called_for() {

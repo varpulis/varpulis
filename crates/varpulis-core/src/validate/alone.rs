@@ -8,7 +8,8 @@
 //! writes the program for the engine with each name that is an event written
 //! as one, `o.` with no name after the dot, which no program can write. So
 //! the checks and the engine go by one rule, and all that looks for the steps
-//! an expression reads by `o.x` finds a whole event as it finds a field.
+//! an expression reads by `o.x` finds a whole event as it finds a field. It
+//! finds `o["x"]` too, which is written `o.x`.
 
 use std::collections::HashMap;
 
@@ -22,9 +23,11 @@ pub(super) struct Alone {
 }
 
 /// What such a name is.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Read {
-    /// The event that it names, wherever the event is held.
+    /// The event that the step of that alias took.
+    Taken,
+    /// Another event that it names, wherever the event is held.
     Named,
     /// The event at hand.
     AtHand,
@@ -86,12 +89,16 @@ impl Alone {
 
     /// Write `e`, of which what it holds is written. Whether it is a name kept.
     fn write_one(&self, e: &mut Expr) -> bool {
-        // `o["x"]` is the field `x` of the event.
+        // `o["x"]` is the field `x` of the event, and `o.x` where the step `o`
+        // took it. `o.LEN` is how many events it took.
         if let Expr::Index { expr, index } = e {
-            if let (true, Expr::Str(key)) = (is_an_event(expr), &**index) {
+            if let (Some(event), Expr::Str(key)) = (an_event(expr), &**index) {
                 if !is_reserved(key) {
+                    let is_a_step = matches!(&**event, Expr::Ident(name)
+                        if &**key != "LEN" && self.of(name) == Some(Read::Taken));
                     let member = key.to_string();
-                    let expr = std::mem::replace(expr, Box::new(Expr::Null));
+                    let event = if is_a_step { event } else { expr };
+                    let expr = std::mem::replace(event, Box::new(Expr::Null));
                     *e = Expr::Member { expr, member };
                 }
             }
@@ -108,7 +115,7 @@ impl Alone {
         };
         let named = match read {
             Read::AtHand => Expr::Ident(String::new()),
-            Read::Named => std::mem::replace(e, Expr::Null),
+            Read::Taken | Read::Named => std::mem::replace(e, Expr::Null),
         };
         let (expr, member) = (Box::new(named), String::new());
         *e = Expr::Member { expr, member };
@@ -116,7 +123,10 @@ impl Alone {
     }
 }
 
-/// Whether `e` is an event, read by its name alone, as the engine loads it.
-fn is_an_event(e: &Expr) -> bool {
-    matches!(e, Expr::Member { member, .. } if member.is_empty())
+/// The name of the event that `e` is, read by it alone, as the engine loads it.
+fn an_event(e: &mut Expr) -> Option<&mut Box<Expr>> {
+    match e {
+        Expr::Member { expr, member } if member.is_empty() => Some(expr),
+        _ => None,
+    }
 }
