@@ -7,6 +7,8 @@
 //! sub-pattern (e.g., B+) is shareable across queries, all queries share
 //! the same graphlet structure but with different snapshot values.
 
+use std::time::Instant;
+
 use smallvec::SmallVec;
 use varpulis_core::SharedEvent;
 
@@ -81,6 +83,10 @@ pub struct Graphlet {
     pub sharing_queries: SmallVec<[QueryId; 8]>,
     /// Whether this graphlet is being processed in shared mode
     pub is_shared: bool,
+    /// Start time of the graphlet
+    pub start_time: Instant,
+    /// End time (set when graphlet becomes inactive)
+    pub end_time: Option<Instant>,
     /// Predecessor graphlet IDs (graphlets that can precede this one)
     pub predecessor_graphlets: SmallVec<[GraphletId; 4]>,
     /// Successor graphlet IDs (graphlets that can follow this one)
@@ -97,6 +103,8 @@ impl Graphlet {
             nodes: Vec::with_capacity(64),
             sharing_queries: SmallVec::new(),
             is_shared: false,
+            start_time: Instant::now(),
+            end_time: None,
             predecessor_graphlets: SmallVec::new(),
             successor_graphlets: SmallVec::new(),
         }
@@ -113,6 +121,7 @@ impl Graphlet {
     /// Mark graphlet as inactive
     pub fn deactivate(&mut self) {
         self.status = GraphletStatus::Inactive;
+        self.end_time = Some(Instant::now());
     }
 
     /// Mark graphlet as processed
@@ -239,6 +248,8 @@ impl GraphletPool {
             graphlet.nodes.clear();
             graphlet.sharing_queries.clear();
             graphlet.is_shared = false;
+            graphlet.start_time = Instant::now();
+            graphlet.end_time = None;
             graphlet.predecessor_graphlets.clear();
             graphlet.successor_graphlets.clear();
             self.next_id += 1;

@@ -842,6 +842,11 @@ impl Program {
     /// cuts counts in [`LossCounters::inputs_cut`] when it is read, whether
     /// the host then feeds it or not.
     ///
+    /// A payload without a time is placed at the time of this call. Fed with its
+    /// arrival ([`Program::feed_at`]) it takes that, and counts in
+    /// [`LossCounters::times_ahead`] when it came more than a minute before it
+    /// was read; [`Program::feed_json_at`] knows that it had none.
+    ///
     /// ```
     /// use varpulis_engine::Program;
     ///
@@ -1201,10 +1206,12 @@ impl Program {
     /// A type that never came has no time, and what waits for it has since the
     /// first event: the host then feeds all of them. Under an idle grace
     /// ([`Program::set_idle_grace`]), a type that is quiet, or never came, is
-    /// at the time that goes by less the grace: the latest arrival the host
-    /// gave, or the time of its last tick, and the clock of the machine for a
-    /// host that gives neither, whose silences start again with the events fed
-    /// again. The length is one of the events' own times: it counts no arrival.
+    /// at the time that goes by, less the grace and less what its events take to
+    /// come. The time that goes by is the latest arrival, or that of the last
+    /// tick, which the host tells again once it has fed the events
+    /// ([`Program::tick_at`]). For a host that gives neither it is the clock of
+    /// the machine, and each silence starts again with the events fed again. The
+    /// length is one of the events' own times: it counts no arrival.
     ///
     /// It is the longest `.within()` or join window of the program, or twice
     /// the window of an outer join, each with its `.watermark()`, and that of a

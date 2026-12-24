@@ -111,8 +111,9 @@ impl Heard {
     /// For a snapshot, in nanoseconds since the epoch, when the host gave the
     /// arrival.
     fn saved(&self) -> Option<(i64, i64)> {
-        let at = [self.latest, self.arrival.at].map(time_range::nanos);
-        self.arrival.given.then_some((at[0], at[1]))
+        let latest = time_range::nanos(self.latest);
+        let arrival = time_range::nanos(self.arrival.at);
+        self.arrival.given.then_some((latest, arrival))
     }
 
     const fn restored((latest_ns, arrival_ns): (i64, i64)) -> Self {
@@ -419,11 +420,11 @@ impl Engine {
         let types = self.source_seen.iter();
         let types = types.filter_map(|(source, heard)| Some((source.clone(), heard.saved()?)));
         let saved = SilenceCheckpoint {
-            types_ns: types.collect(),
-            first_ns: self.first_read.as_ref().and_then(Heard::saved),
-            unread_ns: self.unread_clock.map(time_range::nanos),
+            types: types.collect(),
+            first: self.first_read.as_ref().and_then(Heard::saved),
+            unread: self.unread_clock.map(time_range::nanos),
         };
-        (!saved.types_ns.is_empty() || saved.first_ns.is_some()).then_some(saved)
+        (!saved.types.is_empty() || saved.first.is_some()).then_some(saved)
     }
 
     /// The silence goes on as it stood in a snapshot, `saved`, or counts from
@@ -447,12 +448,12 @@ impl Engine {
 
     /// The silence of the types that this program reads, as it stood.
     fn take_up_silence(&mut self, saved: &SilenceCheckpoint) {
-        let types = saved.types_ns.iter();
+        let types = saved.types.iter();
         self.source_seen = types
             .filter(|(source, _)| self.source_clocks.contains_key(*source))
             .map(|(source, at)| (source.clone(), Heard::restored(*at)))
             .collect();
-        self.first_read = saved.first_ns.map(Heard::restored);
-        self.unread_clock = saved.unread_ns.map(DateTime::from_timestamp_nanos);
+        self.first_read = saved.first.map(Heard::restored);
+        self.unread_clock = saved.unread.map(DateTime::from_timestamp_nanos);
     }
 }

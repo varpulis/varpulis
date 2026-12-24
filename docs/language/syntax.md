@@ -716,6 +716,9 @@ same however late the message is read.
 | no time | the arrival | now |
 | none in an accepted form | as above, and never after the arrival | as above |
 
+That time is the event's from then on, and `timestamp` reads it. The arrival is
+no field: no rule reads it.
+
 An event stamped more than a minute after it came counts in the `times_ahead`
 loss counter: the clock of what stamped it is ahead, or the field is not when
 it happened. Under an idle grace
@@ -729,9 +732,9 @@ of these fields is at the time of the line before it. An `@` or a `BATCH`
 gives the time in place of the fields, and one past 2262 gives none. See
 [The time of a line](../reference/cli-reference.md#the-time-of-a-line).
 
-The event moves no type's clock, no watermark and no sequence's
-watermark, so a replay does not jump to the present, and the runs and
-windows it does not join keep their times. The ones it joins go by the
+An event with no usable time moves no type's clock, no watermark and no
+sequence's watermark, so a replay does not jump to the present, and the runs
+and windows it does not join keep their times. The ones it joins go by the
 time it was given, which is a guess. At another type's time, or at its
 arrival when nothing has been read yet, it can be hours off, and a
 `.within()`, an absence or a window judges the event on it. The order of

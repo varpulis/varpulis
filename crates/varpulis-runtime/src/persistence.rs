@@ -1097,17 +1097,17 @@ pub struct WaitingCheckpoint {
 }
 
 /// How long each type had been silent, on the arrivals that the host gives with
-/// the events: when the last of it came, in nanoseconds since the epoch. An
-/// engine that has no place for it counts silence from its restore.
+/// the events: when the last of it came. An engine that has no place for it
+/// counts silence from its restore. A time is in nanoseconds since the epoch.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct SilenceCheckpoint {
     /// For each type read, the latest time read and the latest arrival.
-    pub(crate) types_ns: HashMap<String, (i64, i64)>,
+    pub(crate) types: HashMap<String, (i64, i64)>,
     /// The time and the arrival of the first event read, whatever its type.
-    pub(crate) first_ns: Option<(i64, i64)>,
+    pub(crate) first: Option<(i64, i64)>,
     /// The clock of a type not read yet, once it has been silent past the idle
     /// grace.
-    pub(crate) unread_ns: Option<i64>,
+    pub(crate) unread: Option<i64>,
 }
 
 /// What one stream has yet to read ([`WaitingCheckpoint`]).

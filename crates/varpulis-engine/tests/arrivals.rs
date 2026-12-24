@@ -323,6 +323,33 @@ fn an_unreadable_time_is_placed_no_later_than_the_arrival() {
     }
 }
 
+/// What a rule reads of the time of an event, by its name, by its key or in the
+/// map of the event, is the time it was held to. The arrival is no field of it.
+#[test]
+fn a_rule_reads_the_time_that_an_event_was_held_to() {
+    let mut program = compile(
+        "stream Paid = Order as o -> Payment where timestamp - o.timestamp < 2000 as p\n    \
+         .within(1h)\n    .emit(at: o.timestamp, by_key: o[\"timestamp\"], whole: o, paid: \
+         p.timestamp)\n",
+    );
+    let ahead = (t0() + ms(DAY)).timestamp_millis();
+    let mut feed = |ty: &str, stamped: i64, came: i64| {
+        let payload = json!({ "id": 7, "timestamp": stamped }).to_string();
+        let came = t0() + ms(came);
+        let emits = program.feed_json_at(ty, payload.as_bytes(), TimeHint::None, came);
+        emits.unwrap()
+    };
+    assert!(feed("Order", ahead, 0).is_empty());
+    let emits = feed("Payment", ahead + 500, 1_000);
+    let came = t0().timestamp_millis();
+    let paid = emits[0].to_json();
+    let order = json!({ "id": 7, "timestamp": came, "event_type": "Order" });
+    assert_eq!(paid["at"], came);
+    assert_eq!(paid["by_key"], came);
+    assert_eq!(paid["whole"], order);
+    assert_eq!(paid["paid"], came + 1_000);
+}
+
 // ---------------------------------------------------------------------------
 // Inputs, and the ways to give them
 // ---------------------------------------------------------------------------
@@ -445,7 +472,7 @@ fn logins_and_orders(ahead: i64) -> Input {
 /// it comes, as if its clock were right.
 #[test]
 fn a_clock_a_day_ahead_changes_no_result() {
-    for grace in [None, Some(Duration::from_secs(60))] {
+    for grace in [None, Some(Duration::from_mins(1))] {
         let mut runs = [0, DAY].map(|ahead| {
             let mut program = compile(BY_HOST);
             program.set_idle_grace(grace);
@@ -879,8 +906,8 @@ fn a_backlog_a_live_run_and_a_restarted_one_give_the_same() {
     let grace = Duration::from_secs(5);
     let mut given_in_all = BTreeMap::new();
     for (what, vpl) in WAITING {
-        for seed in 1..=40 {
-            let mut dice = Dice(seed * 0x9E37_79B9_7F4A_7C15);
+        for seed in 1..=40_u64 {
+            let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let input = made_up(&mut dice);
             let live = with_ticks(&mut dice, &input);
             let run = |input: &Input| {
@@ -905,9 +932,9 @@ fn a_backlog_a_live_run_and_a_restarted_one_give_the_same() {
     );
 }
 
-/// No clock of the machine is read for events that come with an arrival: moved
-/// by a century, before the machine's present or after it, they give the same
-/// results, a century away.
+/// The clock of the machine counts for nothing where events come with their
+/// arrival: moved by a century, before the machine's present or after it, they
+/// give the same results, a century away.
 #[test]
 fn the_same_events_a_century_away_give_the_same() {
     for (what, vpl) in WAITING {
