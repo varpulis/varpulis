@@ -207,6 +207,19 @@ impl Value {
         }
     }
 
+    /// Whether the order of two values is one that `takes`, `Ordering::is_lt` for
+    /// `<`. A NaN is a number, in no order with another: false. Any other two that
+    /// have no order give no value.
+    #[allow(clippy::inline_always)] // as [`Self::vpl_cmp`]
+    #[inline(always)]
+    #[must_use]
+    pub fn vpl_ordered(&self, other: &Self, takes: impl Fn(Ordering) -> bool) -> Option<bool> {
+        match self.vpl_cmp(other) {
+            Some(order) => Some(takes(order)),
+            None => self.as_float().and(other.as_float()).map(|_| false),
+        }
+    }
+
     /// Whether comparing or hashing the value walks through it: it is a list,
     /// a map, or a text of more than [`LONG_TEXT`] bytes. The engine pays for
     /// such a walk, off what an evaluation or an input event may spend.

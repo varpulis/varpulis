@@ -1417,23 +1417,16 @@ fn equal(a: &Value, b: &Value) -> Option<bool> {
     })
 }
 
-/// Whether the order of two values is one that `holds` takes. Two strings pay a
-/// step for each 256 bytes of the shorter. No value for two that have no order,
-/// but for a NaN: it is a number, in no order with another.
-fn ordered(a: &Value, b: &Value, holds: impl Fn(Ordering) -> bool) -> Option<Value> {
-    let order = match (a, b) {
+/// `a < b`, or another order ([`Value::vpl_ordered`]). Two strings pay a step for
+/// each 256 bytes of the shorter.
+fn ordered(a: &Value, b: &Value, takes: impl Fn(Ordering) -> bool) -> Option<Value> {
+    match (a, b) {
         // The pair that most comparisons are between comes first.
-        (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
-        (Value::Str(a), Value::Str(b)) => {
-            pay_walk(a.len().min(b.len()))?;
-            Some(a.cmp(b))
-        }
-        _ => a.vpl_cmp(b),
-    };
-    match order {
-        Some(order) => Some(Value::Bool(holds(order))),
-        None => a.as_float().and(b.as_float()).map(|_| Value::Bool(false)),
+        (Value::Int(a), Value::Int(b)) => return Some(Value::Bool(takes(a.cmp(b)))),
+        (Value::Str(a), Value::Str(b)) => pay_walk(a.len().min(b.len()))?,
+        _ => {}
     }
+    a.vpl_ordered(b, takes).map(Value::Bool)
 }
 
 /// Whether `items` holds `value`, as `==` compares: a step per element.

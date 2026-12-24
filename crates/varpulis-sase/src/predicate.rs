@@ -344,8 +344,8 @@ pub(crate) fn predicate_value(
 pub(crate) struct WasCut;
 
 /// A comparison as the evaluator makes it: `==` and `!=` always have a
-/// value (`Value::vpl_eq`), an ordering only between values that compare;
-/// a NaN is a number, and compares false with every number.
+/// value (`Value::vpl_eq`), an ordering only between values that compare
+/// (`Value::vpl_ordered`).
 ///
 /// One that walks through two lists, two maps or two long texts is made by
 /// the evaluator ([`ExprEvaluator::compare`]): any other takes nothing.
@@ -365,11 +365,9 @@ fn compare(
         // Two texts are read up to the end of the shorter.
         _ => match (left, right) {
             (Value::Str(a), Value::Str(b)) if a.len().min(b.len()) > LONG_TEXT => walk(),
-            _ => match left.vpl_cmp(right) {
-                Some(order) => Truth::of(orders(order, op)),
-                None if left.as_float().and(right.as_float()).is_some() => Truth::False,
-                None => Truth::Missing,
-            },
+            _ => left
+                .vpl_ordered(right, |order| orders(order, op))
+                .map_or(Truth::Missing, Truth::of),
         },
     }
 }
@@ -410,7 +408,7 @@ pub(crate) fn compare_values(left: &Value, right: &Value, op: CompareOp) -> bool
     match op {
         CompareOp::Eq => left.vpl_eq(right),
         CompareOp::NotEq => !left.vpl_eq(right),
-        _ => left.vpl_cmp(right).is_some_and(|order| orders(order, op)),
+        _ => left.vpl_ordered(right, |order| orders(order, op)) == Some(true),
     }
 }
 
