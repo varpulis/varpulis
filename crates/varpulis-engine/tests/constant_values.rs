@@ -1033,6 +1033,14 @@ fn a_constant_is_refused_where_its_value_is() {
         ("true", "E062", ".where(len(k) > @)"),
         ("[1, 2]", "E062", ".where(@ - v > 0)"),
         ("\"5\"", "E062", ".where(len(k) == @)"),
+        // On constants alone, and on a part of one.
+        ("\"fast\"", "E062", ".where(@ > 1 or v > 1)"),
+        (
+            "\"fast\"",
+            "E062",
+            ".select(v, y: if not (1 < @) then 1 else 0)",
+        ),
+        ("[1, 2, 3]", "E062", ".where(v > @[1:])"),
     ] {
         let program = |form: &str, read: &str| {
             let reads = reads.replace('@', read);

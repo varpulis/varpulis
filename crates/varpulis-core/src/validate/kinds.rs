@@ -154,7 +154,11 @@ pub(super) fn of(v: &Validator, e: &Expr, at: At<'_, '_>) -> Kinds {
         Expr::Timestamp(_) => Kinds::TIME,
         Expr::Lambda { .. } => Kinds::NEVER,
         Expr::Null | Expr::Index { .. } => Kinds::ANY,
-        Expr::Slice { .. } => Kinds::LIST.or(Kinds::STRING),
+        // A part of a list is one, and a part of a text is one.
+        Expr::Slice { expr, .. } => match inner(expr).among(Kinds::LIST.or(Kinds::STRING)) {
+            Kinds::NEVER => Kinds::LIST.or(Kinds::STRING),
+            kinds => kinds,
+        },
         Expr::Ident(_) | Expr::Member { .. } | Expr::OptionalMember { .. } => at.kinds_of(v, e),
         // `literal` has read through it.
         Expr::Constant(_) => Kinds::ANY,
@@ -419,6 +423,9 @@ fn no_truth(v: &mut Validator, e: &Expr, kinds: Kinds, so: String, hint: String,
 /// keeps an event or drops it.
 pub(super) fn filter(v: &mut Validator, e: &Expr, at: At<'_, '_>, place: &str, span: Span) {
     let kinds = of(v, e, at);
+    if !at.judged() {
+        return;
+    }
     if tests_nothing(e, kinds) {
         never_holds(v, e, at, kinds, place, span);
     } else if kinds == Kinds::ANY {
@@ -591,6 +598,10 @@ fn is_plain(e: &Expr) -> bool {
         } => matches!(**expr, Expr::Int(_) | Expr::Float(_)),
         _ => false,
     }
+}
+
+const fn is_in(op: BinOp) -> bool {
+    matches!(op, BinOp::In | BinOp::NotIn)
 }
 
 const fn compares(op: BinOp) -> bool {
@@ -811,7 +822,7 @@ pub(super) fn operation(
         .iter()
         .filter(|(_, kinds)| *kinds != Kinds::ANY)
         .map(|(e, kinds)| match e.literal() {
-            Expr::Array(_) if matches!(op, BinOp::In | BinOp::NotIn) && std::ptr::eq(*e, right) => {
+            Expr::Array(_) if is_in(op) && std::ptr::eq(*e, right) => {
                 format!("each value of {} is {kinds}", quoted(e))
             }
             _ => format!("{} is {kinds}", quoted(e)),
@@ -819,7 +830,11 @@ pub(super) fn operation(
         .collect();
     let known = known.join(" and ");
     let written = quoted(e);
-    let message = if listed.is_some() {
+    // `==` has none for a duration or a date beside a string that writes neither.
+    let is_unread =
+        |time: Kinds, text| time.without(TIMES).is_never() && text == Kinds::STRING && !is_in(op);
+    let is_unread = is_unread(on_left, on_right) || is_unread(on_right, on_left);
+    let message = if listed.is_some() && !is_unread {
         // For an event without what it reads, it has no value.
         let on = match op {
             BinOp::Eq | BinOp::In => "true on no event",
@@ -864,14 +879,13 @@ pub(super) fn declared_times(
 ) -> [Option<Time>; 2] {
     use BinOp::{Add, Eq, Ge, Gt, In, Le, Lt, NotEq, NotIn, Sub};
     let declared = |e: &Expr, other: &Expr| {
-        let is_a_time = matches!(other.literal(), Expr::Duration(_) | Expr::Timestamp(_));
-        let as_one = |is: fn(&Type) -> bool| within.declared_as(v, e, is).is_some();
-        match () {
-            () if is_a_time => None,
-            () if as_one(|ty| is_a(ty, &[Type::Timestamp])) => Some(Time::Date),
-            () if as_one(|ty| is_a(ty, &[Type::Duration])) => Some(Time::Duration),
-            () => None,
-        }
+        let as_one = |time| {
+            let is_one = |ty: &Type| time_of(v, ty) == Some(time);
+            within.declared_as(v, e, is_one).is_some()
+        };
+        let is_beside = matches!(other.literal(), Expr::Duration(_) | Expr::Timestamp(_));
+        let mut times = [Time::Date, Time::Duration].into_iter();
+        times.find(|time| !is_beside && as_one(*time))
     };
     match op {
         Eq | NotEq | Lt | Le | Gt | Ge | Add | Sub => {
@@ -882,6 +896,22 @@ pub(super) fn declared_times(
         }
         _ => [None, None],
     }
+}
+
+/// The time that a value of type `ty` is, the one that it is an option of, or that
+/// its name stands for.
+fn time_of<'t>(v: &'t Validator, mut ty: &'t Type) -> Option<Time> {
+    // `type T = T` leads to itself.
+    for _ in 0..=constants::MOST_ALIASES {
+        ty = match ty {
+            Type::Timestamp => return Some(Time::Date),
+            Type::Duration => return Some(Time::Duration),
+            Type::Optional(inner) => inner,
+            Type::Named(name) => v.aliases.get(name)?,
+            _ => return None,
+        };
+    }
+    None
 }
 
 /// E062 on `e`, which reads as milliseconds, beside a duration or a date, a
@@ -1243,7 +1273,10 @@ fn taken_by(op: BinOp) -> String {
     let takes = match op {
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             "takes two numbers, two strings, two durations or two timestamps, and reads a number \
-             beside one of these as milliseconds"
+             beside a duration or a timestamp as milliseconds, a string as the one that it writes"
+        }
+        BinOp::Eq | BinOp::NotEq => {
+            "reads a string beside a duration or a timestamp as the one that it writes"
         }
         BinOp::In | BinOp::NotIn => "looks in a list, or for a string in a map or a string",
         BinOp::Add => {
@@ -1532,10 +1565,9 @@ fn decided(v: &Validator, e: &Expr) -> Option<Decided> {
     }
     match constant::value(e, &mut 0) {
         Ok(Value::Bool(said)) => Some(Decided::To(said)),
-        // An entry that a constant does not hold is refused there (E062).
-        Err(NoLiteral::WithoutValue(
-            Expr::Member { .. } | Expr::OptionalMember { .. } | Expr::Index { .. },
-        )) => None,
+        // What has no value is refused there (E062): an entry that a constant does
+        // not hold, a text that is ordered with a number.
+        Err(NoLiteral::WithoutValue(_)) => None,
         _ => Some(Decided::ToOne),
     }
 }

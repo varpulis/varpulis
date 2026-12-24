@@ -26,6 +26,36 @@ const ALONE: &str = "{}";
 /// and gives the same.
 const PAIRS: &[(&str, &str, &str, &[&str])] = &[
     (
+        "a duration, a date or a text that writes one, beside a number",
+        IN_AN_EMIT,
+        "[v < @, v == @, v + @, v in [7, @], 1ms + @]",
+        &[
+            "5ms",
+            "@2026-01-01",
+            "\"5ms\"",
+            "\"2026-01-01T00:00:00Z\"",
+            "5",
+        ],
+    ),
+    (
+        "a time read in the condition of a step",
+        IN_A_STEP,
+        "timestamp - a.timestamp < @ and v > a.v - @",
+        &["1m", "60000", "\"soon\""],
+    ),
+    (
+        "a number of seconds beside a duration",
+        IN_AN_EMIT,
+        "timestamp / 1000 < @",
+        &["5s", "5"],
+    ),
+    (
+        "what a field declared a date is compared with",
+        ALONE,
+        "event A:\n    k: timestamp\nstream S = A\n    .where(k != @)\n    .emit(x: v)\n",
+        &["@2026-01-01", "\"2026-01-01T00:00:00Z\"", "\"monday\"", "5"],
+    ),
+    (
         "a step read by a key",
         AFTER_A_CLOSURE,
         "b[@]",

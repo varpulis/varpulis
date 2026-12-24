@@ -674,10 +674,13 @@ fn texts_that_write_one_time() {
     let longer = "2m";
     for (ty, texts, other) in [
         ("timestamp", &dates[..], earlier),
+        ("When?", &dates[..], earlier),
         ("duration", &durations[..], longer),
+        ("Wait", &durations[..], longer),
     ] {
         let program = format!(
-            "event A:\n    v: {ty}\nevent B:\n    v: {ty}\n\
+            "type When = timestamp\ntype Long = duration?\ntype Wait = Long\n\
+             event A:\n    v: {ty}\nevent B:\n    v: {ty}\n\
              stream Same = A as a\n    -> B where v == a.v as b\n    .within(1h)\n    .emit(x: 0)\n\
              stream Another = A as a\n    -> B where v != a.v as b\n    .within(1h)\n    .emit(x: 1)\n\
              stream Less = A as a\n    -> B where v < a.v as b\n    .within(1h)\n    .emit(x: 2)"
@@ -696,7 +699,7 @@ fn texts_that_write_one_time() {
             let mut events = vec![event("A", one); copies];
             events.push(event("B", other));
             // Half an hour less for the date, half a minute more for the duration.
-            let kinds: &[usize] = if ty == "timestamp" { &[1, 2] } else { &[1] };
+            let kinds: &[usize] = if other == earlier { &[1, 2] } else { &[1] };
             let expected: Vec<_> = kinds.iter().flat_map(|kind| vec![*kind; copies]).collect();
             assert_eq!(passed(&run(&program, events).0), expected, "{one} {other}");
         }

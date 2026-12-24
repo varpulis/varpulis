@@ -542,8 +542,8 @@ fn given_twice(v: &mut Validator, key: &str, span: Span) {
 }
 
 /// E062 on `e`, the operation `left op right`, when it has a value on no
-/// event: one of two literals is computed, and any other is judged by what
-/// its operands can be.
+/// event: arithmetic on two literals is computed, and any other is judged by
+/// what its operands can be.
 fn operation(
     v: &mut Validator,
     e: &Expr,
@@ -551,7 +551,8 @@ fn operation(
     within: At<'_, '_>,
     span: Span,
 ) {
-    let (Some(l), Some(r)) = (literal(left), literal(right)) else {
+    let of_literals = literal(left).zip(literal(right));
+    let Some((l, r)) = of_literals.filter(|_| is_arithmetic(op)) else {
         kinds::operation(v, e, (left, op, right), within, span);
         let declared = kinds::declared_times(v, (left, op, right), within);
         if declared.iter().any(Option::is_some) {
@@ -559,8 +560,7 @@ fn operation(
         }
         return;
     };
-    let is_none = || beside::is_of_two_kinds(op, &l, &r) || arith::binary(op, &l, &r).is_none();
-    if is_arithmetic(op) && is_none() {
+    if beside::is_of_two_kinds(op, &l, &r) || arith::binary(op, &l, &r).is_none() {
         v.emit_with_hint(
             Severity::Error,
             span,

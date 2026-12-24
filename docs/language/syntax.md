@@ -330,8 +330,11 @@ the other side of its `and` or its `or`, as in
 `LIMIT == "none" or n * 2 > LIMIT`, the branch of an `if` that it does not take,
 the body of a `while` that it never enters (`while DEBUG:`), what follows an `if`
 that always returns, and a stream whose `.where()` it makes false. The rest is
-judged as anywhere, and an operation on constants that has no value, as `100 / N`
-for an `N` of 0, is refused wherever it stands.
+judged as anywhere. An operation on constants that has no value, as `100 / N`
+for an `N` of 0, is refused wherever it stands. The entry that a constant does
+not hold, as `LIMITS.eu`, is refused where nothing around it answers for one that
+is missing: `LIMITS.eu ?? 10` loads, and so do `LIMITS.eu is null` and
+`not LIMITS.eu`.
 
 `varpulis check` warns about a field alone as a condition, `.where(active)`,
 unless its event declares it `bool` (W061), and about `not` of a number or a

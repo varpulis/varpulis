@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checker writes around such an operation.
 - Refused at load (E062), with what to write: a number and a duration or a date both
   written out, added or subtracted (`5 + 2s`), a duration or a date beside a boolean, a
-  list, a map or a text written out that writes neither (`at > "yesterday"`), and a time
+  list, a map or a text written out that writes neither (`5s > "soon"`), and a time
   divided into seconds, minutes, hours or days beside one of the two
   (`(b.timestamp - a.timestamp) / 1000 < 5s`).
 - As values, a duration, a date, a number and a text stay four: `[2s] == [2000]` is false,
@@ -88,7 +88,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   branch of an `if` that it does not take, the body of a `while` that it never
   enters (`while DEBUG:`), and a stream whose `.where()` it makes false. All the
   rest is judged as if the program wrote the value of the constant in the place of
-  its name, and a message quotes the name.
+  its name, so `MODE > 1` is refused (E062) for a `MODE` that is a text, and a
+  message quotes the name.
 - A constant nests lists and maps 64 deep at most, as any value does. One deeper
   is refused at its declaration.
 - `Expr` of `varpulis-core` has a variant `Constant`, which holds what the program

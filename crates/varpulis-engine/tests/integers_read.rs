@@ -128,6 +128,68 @@ fn a_float_that_equals_an_integer_is_that_integer() {
     }
 }
 
+/// `substring(s, a, b)` is `s[a:b]`, whatever the two bounds: before the text, after
+/// it, crossed, or with a fraction.
+#[test]
+fn a_part_of_a_text_is_its_slice() {
+    let bounds = ["-9", "-4", "-1.5", "-1", "0", "0.9", "1", "2.5", "4", "9"];
+    let mut read = String::new();
+    for (i, (a, b)) in bounds
+        .iter()
+        .flat_map(|a| bounds.iter().map(move |b| (a, b)))
+        .enumerate()
+    {
+        let _ = write!(read, "p{i}: substring(s, {a}, {b}), q{i}: s[{a}:{b}], ");
+    }
+    for (i, a) in bounds.iter().enumerate() {
+        let _ = write!(read, "from{i}: s.substring({a}), to_end{i}: s[{a}:], ");
+    }
+    let program = format!("{TYPES}stream S = E\n    .emit({read}all: substring(s, 0, 99))\n");
+    for text in ["abcd", "h\u{e9}\u{20ac}\u{1f600}", "a", ""] {
+        let fields = json!({ "s": text }).to_string();
+        let fields = fields.trim_matches(['{', '}']);
+        let given = results(&program, &[("E", fields)]).remove(0);
+        assert_eq!(given["all"], json!(text));
+        for (part, slice) in [("p", "q"), ("from", "to_end")] {
+            let count = if part == "p" { 100 } else { 10 };
+            for i in 0..count {
+                let (part, slice) = (&given[format!("{part}{i}")], &given[format!("{slice}{i}")]);
+                assert!(part.is_string(), "{text:?} {i}: {part}");
+                assert_eq!(part, slice, "{text:?} {i}");
+            }
+        }
+    }
+}
+
+/// Nothing stands between two characters, so a text split by nothing is its
+/// characters; and `true` is 1, a float for the function that gives one.
+#[test]
+fn a_text_split_by_nothing_and_a_boolean_as_a_float() {
+    for (read, value) in [
+        ("split(s, \"\")", json!(["a", "\u{e9}", "b"])),
+        ("s.split(\"\")", json!(["a", "\u{e9}", "b"])),
+        ("split(none, \"\")", json!([])),
+        ("split(s, \"\u{e9}\")", json!(["a", "b"])),
+        ("join(split(s, \"\"), \"-\")", json!("a-\u{e9}-b")),
+        ("to_float(yes)", json!(1.0)),
+        ("to_float(false)", json!(0.0)),
+        ("to_float(yes) / 2", json!(0.5)),
+        ("to_int(yes)", json!(1)),
+    ] {
+        for program in [
+            format!("stream S = E\n    .emit(x: {read})\n"),
+            format!("fn f(s: str, none: str, yes: bool):\n    return {read}\nstream S = E\n    .emit(x: f(s, none, yes))\n"),
+        ] {
+            let fields = "\"s\": \"a\u{e9}b\", \"none\": \"\", \"yes\": true";
+            assert_eq!(
+                results(&program, &[("E", fields)]),
+                [json!({ "x": value })],
+                "{program}"
+            );
+        }
+    }
+}
+
 /// `b[i]` is the event of the closure `b` that `i` gives.
 #[test]
 fn an_index_picks_an_event_of_a_closure_alike() {

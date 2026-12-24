@@ -732,7 +732,7 @@ impl<'a, 'p> At<'a, 'p> {
         self,
         v: &Validator,
         e: &Expr,
-        is: fn(&Type) -> bool,
+        is: impl Fn(&Type) -> bool + Copy,
     ) -> Option<&'a Type> {
         let of_a_source = match e {
             Expr::Ident(name) if !self.binds(name) => Some((None, name)),

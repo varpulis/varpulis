@@ -702,7 +702,7 @@ texts, whatever they write.
 
 What never has a value is refused when the program loads (E062): a duration or a
 date beside `true`, a list, a map, or a text written out that writes neither, as
-`at > "yesterday"`. Two more are refused, which are likely a mistake:
+`2 * 5s > "soon"`. Two more are refused, which are likely a mistake:
 
 - a number and a duration or a date, both written out, added or subtracted:
   `5 + 2s`. Write the number with its unit, `5s + 2s`;

@@ -52,7 +52,11 @@ impl Fields {
 
     /// The type `field` is declared with, when each of the event's types
     /// declares it with one that `is` looked for.
-    pub(super) fn declared_as(&self, field: &str, is: fn(&Type) -> bool) -> Option<&Type> {
+    pub(super) fn declared_as(
+        &self,
+        field: &str,
+        is: impl Fn(&Type) -> bool + Copy,
+    ) -> Option<&Type> {
         let mut first = None;
         for ty in self.declared(field) {
             let ty = ty.filter(|ty| is(ty))?;
@@ -1347,7 +1351,7 @@ impl<'p> Shape<'p> {
         &self,
         source: Option<&str>,
         field: &str,
-        is: fn(&Type) -> bool,
+        is: impl Fn(&Type) -> bool + Copy,
     ) -> Option<&Type> {
         if !self.is_of_one_join() || (source.is_none() && self.leaves_out(field) == Some(true)) {
             return None;

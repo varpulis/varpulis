@@ -448,10 +448,13 @@ fn emitted(emits: Result<Vec<Emit>, varpulis_engine::Error>) -> Result<Vec<Rec>,
     Ok(emits.map_err(|e| e.to_string())?.iter().map(rec).collect())
 }
 
+/// A number, as an output has it: a duration and a date are their milliseconds.
 fn number(v: &Value) -> Option<f64> {
     match v {
         Value::Int(i) => Some(*i as f64),
         Value::Float(f) => Some(*f),
+        Value::Duration(ns) => Some(*ns as f64 / 1.0e6),
+        Value::Timestamp(ns) => Some(*ns as f64 / 1.0e6),
         _ => None,
     }
 }

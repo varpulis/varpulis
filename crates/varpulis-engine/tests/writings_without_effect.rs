@@ -664,6 +664,39 @@ fn a_time_is_compared_in_milliseconds() {
     );
 }
 
+/// A string written out beside a duration or a date is the one that it writes, and
+/// is refused where it writes neither.
+#[test]
+fn a_string_beside_a_time_writes_one() {
+    let declared = "event A:\n    at: timestamp\n    v: float\n";
+    let program = |test: &str| format!("{declared}{}", WHERE.replace('@', test));
+    for test in [
+        "at != \"2020-01-01T00:00:00Z\"",
+        "at in [\"2020-01-01T00:00:00Z\"]",
+        "5s < \"6s\"",
+        "at - \"1d\" < @2020-01-01",
+    ] {
+        assert_eq!(common::said_of(&program(test)), "", "{test}");
+    }
+    let neither =
+        "where `@` reads a string beside a duration or a timestamp as the one that it writes";
+    let ordered = "as milliseconds, a string as the one that it writes";
+    for (test, says) in [
+        ("@2026-01-01 == \"soon\"", neither.replace('@', "==")),
+        ("5s != \"soon\"", neither.replace('@', "!=")),
+        ("@2026-01-01 - 1m > \"soon\"", ordered.to_string()),
+        ("\"5 s\" >= 5s", ordered.to_string()),
+        (
+            "@2026-01-01 + \"soon\" > at",
+            "`+` joins two strings".to_string(),
+        ),
+    ] {
+        let program = program(test);
+        check_refused(&program, "5:5", NO_VALUE, &["has no value: ", &says]);
+        once(&program);
+    }
+}
+
 /// A hint put in the place of what it is for keeps the events that were meant,
 /// and no other: of two events, or of two matches, one.
 #[test]
@@ -868,9 +901,12 @@ fn a_result_is_what_its_expression_gives() {
                 ),
                 (
                     program,
-                    "n == [2]",
+                    "n == \"2\"",
                     place,
-                    &["is true on no event", "`n` is a number and `[2]` is a list"],
+                    &[
+                        "is true on no event",
+                        "`n` is a number and `\"2\"` is a string",
+                    ],
                     json!(2),
                 ),
             ],
@@ -894,16 +930,7 @@ fn a_result_is_what_its_expression_gives() {
     }
     // A field declared a number, too.
     let declared = format!("{DECLARED}{WHERE}");
-    check(
-        NO_VALUE,
-        &[(
-            &declared,
-            "v < \"9\"",
-            "13:5",
-            &["`v` is a number and `\"9\"` is a string", "`v < 9`"],
-            json!(5.0),
-        )],
-    );
+    check_fair(&declared.replace('@', "v < 5001us"), &json!(5.0));
     // Of a step, `t.LEN` is how many events it took, and no field.
     check_fair(
         "stream T = A\n    .select(LEN: \"long\", v)\nstream S = T as t -> C as c\n    \
@@ -1384,7 +1411,20 @@ fn a_test_that_a_constant_decides_loads() {
              return v * \"slow\"\nstream S = A\n    .emit(x: f(v))\n",
             json!(5.0),
         ),
-        // A stream, a step and a pattern that it turns off.
+        // An order that has no value is judged where the constant leaves it in.
+        (
+            "const LIMIT = \"none\"\nstream S = A\n    .where(LIMIT == \"none\" or LIMIT > 5)\n    \
+             .emit(x: v)\n",
+            json!(5.0),
+        ),
+        // A stream, a step and a pattern that it turns off, whatever condition the
+        // stream has below.
+        (
+            "const ON = false\nstream Off = A\n    .where(ON)\n    .where(len(s))\n    .where(k)\n    \
+             .window(2)\n    .aggregate(n: count())\n    .having(n)\n    .emit(x: n)\n\
+             stream S = A\n    .emit(x: v)\n",
+            json!(5.0),
+        ),
         (
             "const ON = false\nstream Off = A\n    .where(ON)\n    .emit(x: v * \"off\")\n\
              stream S = A\n    .emit(x: v)\n",
@@ -1468,15 +1508,8 @@ fn a_test_that_a_constant_decides_excuses_nothing_else() {
     let of_a_join = of_a_join.replace("A.@", "@");
     let written = r#"A.s == "abc" or "def""#;
     check(NO_TRUTH, &[(&of_a_join, written, "6:5", says, json!(5.0))]);
-    // Each condition of a stream is judged as a whole, and an operation on
-    // constants is worked out, wherever they stand.
+    // An operation on constants is worked out wherever it stands.
     for (program, place, code, says) in [
-        (
-            "const ON = false\nstream S = A\n    .where(ON)\n    .where(5)\n    .emit(x: v)\n",
-            "4:5",
-            NO_TRUTH,
-            "`5` is a number, neither true nor false: the `.where()` never holds",
-        ),
         (
             "const UNIT = \"a\"\nstream S = A\n    .where(UNIT + 5 > 1)\n    .emit(x: v)\n",
             "3:5",
