@@ -332,6 +332,39 @@ fn each_event_of_a_closure_waits_for_its_own() {
             vec!["n=1 order=\"o1\" @4"],
         ),
         (
+            "past a step that takes the closure's alias again, it is that step's event",
+            "pattern Again = A as a -> all B as x -> NOT N where k == x.k -> C as x
+                -> D where k == x.k as d within 1h
+             stream S = Again.emit(k: x.k, d: d.v)"
+                .to_string(),
+            "@1s A { v: 0 }; @2s B { k: 1 }; @3s C { k: 2 }; @4s D { k: 1, v: 1 }; \
+             @5s D { k: 2, v: 2 }"
+                .to_string(),
+            vec!["d=2 k=2 @5"],
+        ),
+        (
+            "and for a `.not()`",
+            "pattern Again = A as a -> all B as x -> NOT N where k == x.k -> C as x -> D as d
+                within 1h
+             stream S = Again.not(M where k == x.k).emit(k: x.k, d: d.v)"
+                .to_string(),
+            "@1s A { v: 0 }; @2s B { k: 1 }; @3s B { k: 3 }; @4s N { k: 3 }; @5s C { k: 2 }; \
+             @6s M { k: 1 }; @7s D { k: 9, v: 2 }"
+                .to_string(),
+            vec!["d=2 k=2 @7"],
+        ),
+        (
+            "either alternative of an `or` is for an event that waits",
+            "pattern Either = A as a -> all B as x -> NOT N where k == x.k -> (C as x or D as d)
+                within 1h
+             stream S = Either.emit(k: x.k)"
+                .to_string(),
+            "@1s A { v: 0 }; @2s B { k: 1 }; @3s N { k: 1 }; @4s D { k: 8 }; @5s B { k: 2 }; \
+             @6s D { k: 9 }"
+                .to_string(),
+            vec!["k=2 @6"],
+        ),
+        (
             "the matches of one deadline come in the order their runs started",
             "pattern Kept = Login as l -> all Purchase as p -> Refund where order == p.order
                 -> NOT Dispute within 10s
@@ -583,6 +616,169 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
     let lines = "@1s Login { user: \"x\" }; @2s Fail { user: \"a\" }; @3s Fail { user: \"b\" }; \
          @4s Ok { user: \"c\" }; @5s Ok { user: \"b\" }; @6s Ok { user: \"a\" }";
     assert_eq!(open_runs(own, lines), [1, 1, 1, 1, 1, 0]);
+}
+
+/// A closure goes on past the twenty events that it lists. While each of those waits,
+/// an operand reads the last that it took.
+#[test]
+fn a_closure_goes_on_past_the_events_that_it_lists() {
+    let taken: Vec<String> = (1..=25)
+        .map(|k| format!("@{}s B {{ k: {k} }}", k + 1))
+        .collect();
+    let taken = format!("@1s A {{ k: 0 }}; {}", taken.join("; "));
+    let both = "pattern Both = A as a -> all B as b -> (C where k == b.k as c and D as d) within 1h
+        stream S = Both.not(M where k == b.k).emit(k: b.k, c: c.k)";
+    let lines = format!("{taken}; @30s C {{ k: 20 }}; @31s C {{ k: 25 }}; @32s D {{ k: 0 }}");
+    let of_each: Vec<String> = (1..=20).map(|k| format!("c=25 k={k} @32")).collect();
+    assert_eq!(given(both, &lines), of_each);
+}
+
+/// A program can change between a snapshot and its restore ([`Program::restore`]). An
+/// event that waits no more gives no match under the new one, whatever it asks and
+/// whatever its mode. The others go on by its rules.
+#[test]
+fn a_program_that_changed_goes_on_for_the_events_that_wait() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Gives {
+        Each,
+        /// The next event is for those that it fits, and for no other.
+        EachStrict,
+        Longest,
+        Subsets,
+    }
+    let input = events(
+        "@1s Login { user: \"u\" }; @2s Purchase { order: 1, user: \"u\" }; \
+         @3s Purchase { order: 2, user: \"u\" }; @4s Purchase { order: 3, user: \"w\" }; \
+         @5s Purchase { order: 4, user: \"u\" }; @6s Cancel { order: 4 }; \
+         @7s Refund { order: 2, user: \"u\" }; @8s Refund { order: 2, user: \"u\" }; \
+         @9s Refund { order: 4, user: \"u\" }; @10s Refund { order: 3, user: \"w\" }; \
+         @11s Refund { order: 1, user: \"u\" }",
+    );
+    // The second and the order of each refund.
+    let refunds = [(7, 2), (8, 2), (9, 4), (10, 3), (11, 1)];
+    let program = |own: &str, refund: &str, ops: &str| {
+        format!(
+            "stream S = Login as l -> all Purchase {own} as p -> Refund {refund} as r
+                .within(1h) {ops} .emit(p: p.order, n: count(p))"
+        )
+    };
+    let (by_order, cancelled) = (
+        "where order == p.order",
+        ".not(Cancel where order == p.order)",
+    );
+    let was = program("", by_order, cancelled);
+    // Whether a refund fits a purchase, each by its order: only the third has another user.
+    type Fits = fn(usize, usize) -> bool;
+    let (order, any): (Fits, Fits) = (|p, r| p == r, |_, _| true);
+    let user: Fits = |p, r| (p == 3) == (r == 3);
+    for (what, vpl, fits, gives) in [
+        ("nothing", was.clone(), order, Gives::Each),
+        ("the `within`", was.replace("1h", "2h"), order, Gives::Each),
+        ("no `.not()`", program("", by_order, ""), order, Gives::Each),
+        (
+            "a `.not()`",
+            program("", by_order, ".not(Cancel)"),
+            order,
+            Gives::Each,
+        ),
+        ("no condition", program("", "", cancelled), any, Gives::Each),
+        (
+            "a condition on the first step",
+            program("", "where l.user == \"u\"", ""),
+            any,
+            Gives::Each,
+        ),
+        (
+            "a closure of one user, whose events were not",
+            program("where user == l.user", "where user == p.user", ""),
+            user,
+            Gives::Each,
+        ),
+        (
+            "a `.where()` on the purchase",
+            program("", by_order, ".where(p.order > 1)"),
+            |p, r| p == r && p > 1,
+            Gives::Each,
+        ),
+        (
+            "`.strict()`",
+            program("", by_order, ".strict()"),
+            order,
+            Gives::EachStrict,
+        ),
+        (
+            "`.stnm()`",
+            program("", by_order, ".stnm()"),
+            order,
+            Gives::Each,
+        ),
+        (
+            "`.longest()`",
+            program("", by_order, ".longest()"),
+            order,
+            Gives::Longest,
+        ),
+        (
+            "`.longest()` alone",
+            program("", "", ".longest()"),
+            any,
+            Gives::Longest,
+        ),
+        (
+            "`.subsets()`",
+            program("", "", ".subsets()"),
+            any,
+            Gives::Subsets,
+        ),
+    ] {
+        // From the first cancellation on, an event waits no more.
+        for cut in 6..11 {
+            let mut before = compile(&was);
+            for event in &input[..cut] {
+                before.feed(event.clone()).unwrap();
+            }
+            let mut after = compile(&vpl);
+            after.restore(&before.snapshot().unwrap()).unwrap();
+            let rest = input[cut..].iter();
+            let given: Vec<String> = rest
+                .flat_map(|event| shown(&after.feed(event.clone()).unwrap()))
+                .collect();
+
+            let mut waits = match cut {
+                6 => vec![1, 2, 3],
+                7..=9 => vec![1, 3],
+                _ => vec![1],
+            };
+            let mut wanted = Vec::new();
+            for (at, refund) in refunds.into_iter().filter(|(at, _)| *at > cut) {
+                let last = waits.last().copied();
+                let of_one = |p: &usize| fits(*p, refund);
+                match gives {
+                    Gives::Each | Gives::EachStrict => {
+                        let its = waits.iter().filter(|p| of_one(p));
+                        wanted.extend(its.map(|p| format!("n={p} p={p} @{at}")));
+                        waits.retain(|p| gives == Gives::Each && !of_one(p));
+                    }
+                    Gives::Longest if last.as_ref().is_some_and(of_one) => {
+                        wanted.extend(last.map(|p| format!("n={p} p={p} @{at}")));
+                        waits.clear();
+                    }
+                    Gives::Longest => {}
+                    Gives::Subsets => {
+                        // Each subset by its last: those before it are in it or not.
+                        for subset in 1..1 << waits.len() {
+                            let of: Vec<_> =
+                                (0..waits.len()).filter(|i| subset >> i & 1 == 1).collect();
+                            let p = waits[*of.last().unwrap()];
+                            wanted.push(format!("n={} p={p} @{at}", of.len()));
+                        }
+                        waits.clear();
+                    }
+                }
+            }
+            assert_eq!(given, wanted, "{what} changed after {cut} events\n{vpl}");
+        }
+    }
 }
 
 /// A snapshot says which events of a closure wait no more, and is of version 3

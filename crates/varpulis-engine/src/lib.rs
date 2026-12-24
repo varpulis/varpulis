@@ -994,7 +994,11 @@ impl Program {
     /// in, and what a stream has given, stays as it was. What was begun goes
     /// on, until the deadline it had, under the program as it is now; a match
     /// that holds an event which a `.where()` after the pattern refuses is
-    /// dropped. A rule that held nothing and changed starts as one that is
+    /// dropped. Of a closure, an event that has had its match, or that an
+    /// absence or a `.not()` let go, gives none whatever the pattern asks
+    /// now. The others give theirs by its mode: a match each, one for the last
+    /// of them under `.longest()`, or those of their subsets, where `count()`
+    /// has them alone. A rule that held nothing and changed starts as one that is
     /// added does, and a timer that has another period starts its schedule at
     /// the time of the snapshot.
     ///

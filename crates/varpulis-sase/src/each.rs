@@ -54,6 +54,9 @@ pub(crate) enum Asks {
 /// The closure whose events each wait for their own.
 #[derive(Debug, Clone)]
 pub(crate) struct Waited {
+    /// Under `.each()`. In another mode, this is for the runs that a restore brings
+    /// back from it, with events that wait no more ([`Restored`]).
+    pub(crate) each: bool,
     pub(crate) closure: usize,
     pub(crate) alias: Arc<str>,
     /// Where a run waits once the closure is over and before the next step has
@@ -174,11 +177,51 @@ impl Look {
     }
 }
 
+/// What the runs that a restore brings back hold of the closure whose events can
+/// wait apart ([`Nfa::waits_apart`]): they took them under the pattern as it was.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Restored {
+    /// Some of its events wait no more: they give no match, whatever the pattern asks
+    /// now and whatever its mode.
+    pub(crate) some_are_gone: bool,
+    /// Some do not meet the closure's `where` as it is now: a field that it holds
+    /// equal in all the events that it takes may differ in those.
+    pub(crate) some_do_not_fit: bool,
+}
+
 impl Nfa {
+    /// The closure whose events can each wait for their own, by the shape of the
+    /// pattern alone: its state, its alias, and where a run waits for them once it is
+    /// over ([`Waited::after`]). `None` when no closure is followed by a step, or when
+    /// another before it has its alias.
+    pub(crate) fn waits_apart(&self) -> Option<(usize, &Arc<str>, usize)> {
+        if self.has_final_kleene() {
+            return None;
+        }
+        let is_closure = |state: &&State| state.state_type == StateType::Kleene && state.self_loop;
+        let mut closures = self.states.iter().filter(is_closure);
+        let last = closures.next_back()?;
+        let alias = last.alias.as_ref()?;
+        if closures.any(|state| takes_the_alias(state, alias)) {
+            return None;
+        }
+        let mut exits = last.epsilon_transitions.iter();
+        let exit = *exits.find(|&&to| to != last.id)?;
+        // An `or` right after the closure can start with an absence: the run is
+        // before all its alternatives.
+        let after = match self.states[exit].transitions[..] {
+            [next] if self.states[next].negation_info.is_some() => next,
+            _ => exit,
+        };
+        Some((last.id, alias, after))
+    }
+
     /// Say what each step, each absence and each of `clauses`, the `.not()`s of the
     /// pattern, asks of the events of the last closure: under `.each()` (`each`),
     /// when no closure ends the pattern. `key` is the field of `partition by`, and
-    /// `expressions` as for [`super::run_index::IndexPlan::new`].
+    /// `expressions` as for [`super::run_index::IndexPlan::new`]. Where runs came back
+    /// with events that wait no more (`restored`), the steps after the closure ask
+    /// for one that waits in every mode.
     ///
     /// A condition that reads the alias of the closure asks each event, unless
     /// what it reads there is the same in all of them ([`fields_tied`]). An absence
@@ -189,6 +232,7 @@ impl Nfa {
     pub(crate) fn let_each_wait(
         &mut self,
         each: bool,
+        restored: Restored,
         key: Option<&str>,
         expressions: bool,
         clauses: &mut [GlobalNegation],
@@ -203,49 +247,33 @@ impl Nfa {
             clause.asks_each = false;
         }
         self.waited = None;
-        if !each || self.has_final_kleene() {
+        if !each && !restored.some_are_gone {
             return;
         }
-        let is_closure = |state: &&State| state.state_type == StateType::Kleene && state.self_loop;
-        let mut closures = self.states.iter().filter(is_closure);
-        let Some((last, alias)) = closures
-            .next_back()
-            .and_then(|last| Some((last, last.alias.clone()?)))
-        else {
+        let Some((closure, alias, after)) = self.waits_apart() else {
             return;
         };
-        let takes_it = |state: &State| aliases_bound(state).any(|bound| bound == &*alias);
-        if closures.any(takes_it) {
-            return;
-        }
-        let exit = last.epsilon_transitions.iter().find(|&&to| to != last.id);
-        let Some(&exit) = exit else {
-            return;
-        };
-        // An `or` right after the closure can start with an absence: the run is
-        // before all its alternatives.
-        let after = match self.states[exit].transitions[..] {
-            [next] if self.states[next].negation_info.is_some() => next,
-            _ => exit,
-        };
-        let closure = last.id;
+        let alias = Arc::clone(alias);
+        let last = &self.states[closure];
 
         let before = aliases_before(self);
         let own = last.predicate.as_ref();
+        let own = own.filter(|_| !restored.some_do_not_fit);
         let step = Earlier {
             before: &before[closure],
         };
         let mut tied = own.map_or_else(Vec::new, |own| fields_tied(own, &alias, step));
         tied.extend(key);
         let asks_each = |condition: Option<&Predicate>| {
-            condition.is_some_and(|condition| !compares_only(condition, &alias, &tied))
+            each && condition.is_some_and(|condition| !compares_only(condition, &alias, &tied))
         };
         let forbids_each = |condition: Option<&Predicate>| {
-            condition.is_some_and(|condition| !reads_only(condition, &alias, &tied))
+            each && condition.is_some_and(|condition| !reads_only(condition, &alias, &tied))
         };
         // The states come in the order of the pattern.
         let later = &self.states[closure + 1..];
-        let taken_again = later.iter().find(|state| takes_it(state)).map(|s| s.id);
+        let mut taken_again = later.iter().filter(|state| takes_the_alias(state, &alias));
+        let taken_again = taken_again.next().map(|state| state.id);
         let apart = |at: usize| {
             taken_again.is_some_and(|by| at > by)
                 || (self.or_groups.iter()).any(|group| group.inside.contains(&at))
@@ -264,7 +292,7 @@ impl Nfa {
             .filter(|state| !apart(state.id) && asks_each(state.predicate.as_ref()))
             .map(|state| state.id)
             .collect();
-        let mut some_stop = !absences.is_empty() || last.gives.is_some();
+        let mut some_stop = restored.some_are_gone || !absences.is_empty() || last.gives.is_some();
         if taken_again.is_none() {
             for clause in clauses.iter_mut() {
                 clause.asks_each = forbids_each(clause.predicate.as_ref());
@@ -295,6 +323,7 @@ impl Nfa {
         let before_clauses = before_clauses.map(|clause| look(clause.predicate.as_ref(), &all));
         let before_clauses = before_clauses.collect();
         self.waited = Some(Box::new(Waited {
+            each,
             closure,
             alias,
             after,
@@ -303,10 +332,10 @@ impl Nfa {
             clauses: before_clauses,
         }));
         if some_stop {
-            for state in &mut self.states[closure + 1..] {
-                if state.event_type.is_some() || state.and_config.is_some() {
-                    state.asks = Asks::Any;
-                }
+            // The steps that an event takes a run to from the closure. Past them one
+            // event waits, always, and the alias names the last until a step takes it.
+            for step in self.steps_after(closure) {
+                self.states[step].asks = Asks::Any;
             }
         }
         for step in steps {
@@ -330,6 +359,11 @@ impl Nfa {
         let taken = run.kleene_capture.as_deref()?;
         taken.lists(&waited.alias).then_some(waited)
     }
+}
+
+/// Whether `state` takes an event under `alias`.
+fn takes_the_alias(state: &State, alias: &str) -> bool {
+    aliases_bound(state).any(|bound| bound == alias)
 }
 
 impl State {
@@ -420,8 +454,24 @@ impl Waited {
         self.last(run).is_some()
     }
 
+    /// The last event that waits. Where the match is not one event's (`each`), one
+    /// that the closure takes past its list waits as those before it.
     fn last<'r>(&self, run: &'r Run) -> Option<&'r SharedEvent> {
-        run.kleene_capture.as_deref()?.last_waiting(&self.alias)
+        let taken = run.kleene_capture.as_deref()?;
+        if !self.each && taken.past(&self.alias) > 0 {
+            return run.captured.get(&*self.alias);
+        }
+        taken.last_waiting(&self.alias)
+    }
+
+    /// Whether the alias names an event of the closure in `run`: no step past it has
+    /// taken the alias again.
+    pub(crate) fn has_the_alias(&self, run: &Run) -> bool {
+        let alias = Some(&*self.alias);
+        let mut taken = run.stack.iter().rev();
+        let last = taken.find(|entry| entry.alias.as_deref() == alias);
+        let listed = run.kleene_capture.as_deref().zip(last);
+        listed.is_some_and(|(listed, last)| listed.place_of(alias, &last.event).is_some())
     }
 
     /// Whether nothing can come of `run` any more: none of its events waits, and
@@ -432,10 +482,13 @@ impl Waited {
 
     /// The events at `places` wait no more.
     pub(crate) fn let_go(&self, run: &mut Run, places: &[u32]) {
+        if places.is_empty() {
+            return;
+        }
         if let Some(taken) = run.kleene_capture.as_deref_mut() {
             taken.let_go(&self.alias, places);
         }
-        if !self.is_open(run) {
+        if !self.is_open(run) && self.has_the_alias(run) {
             self.name_the_last(run);
         }
     }

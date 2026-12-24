@@ -140,6 +140,30 @@ impl Completed {
         Self::of(run, captured, stack)
     }
 
+    /// Leave out of `run` the events of the closure `alias` that wait no more
+    /// ([`KleeneCapture::gone`]), which it holds under `.longest()` or `.subsets()` when
+    /// a restore brought it back from under `.each()`. The match of `.longest()` ends
+    /// with the last that waits, and no subset has another (`all`). `false` when none
+    /// waits: the run gives nothing.
+    pub(crate) fn leave_out_gone(run: &mut Run, alias: Option<&str>, all: bool) -> bool {
+        let Some((taken, alias)) = run.kleene_capture.as_deref_mut().zip(alias) else {
+            return true;
+        };
+        let gone = taken.take_out_gone(alias, all);
+        if gone.is_empty() {
+            return true;
+        }
+        let one_waits = taken.len_of(alias) > 0;
+        let is_gone = |entry: &StackEntry| gone.iter().any(|gone| Arc::ptr_eq(gone, &entry.event));
+        run.stack.retain(|entry| !is_gone(entry));
+        let mut stack = run.stack.iter().rev();
+        let last = stack.find(|entry| entry.alias.as_deref() == Some(alias));
+        if let Some((named, last)) = run.captured.get_mut(alias).zip(last) {
+            *named = Arc::clone(&last.event);
+        }
+        one_waits
+    }
+
     /// The match of `run` as it stands, which goes on.
     pub(crate) fn so_far(run: &Run) -> Self {
         Self::of(run, run.captured.clone(), run.stack.clone())

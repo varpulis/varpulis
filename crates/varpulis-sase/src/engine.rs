@@ -10,9 +10,9 @@ use varpulis_core::{PartitionKey, Value};
 
 use super::advance::{
     absence_follows_closure, advance_run_shared, complete_at_deadline, complete_run, could_take,
-    join_ors, leave_or_families, of_the_group, offer_to_and, only_holds, passes_over, same_group,
-    says_nothing, step_matches, takes_on_first_entry, AndOffer, Effects, Fork, OrLeft,
-    RunAdvanceResult, Step, Uncounted,
+    holds_whatever_is_taken, join_ors, leave_or_families, listed_events_fit, of_the_group,
+    offer_to_and, only_holds, passes_over, same_group, says_nothing, step_matches,
+    takes_on_first_entry, AndOffer, Effects, Fork, OrLeft, RunAdvanceResult, Step, Uncounted,
 };
 use super::and_op::take_evicted;
 use super::backpressure::{
@@ -20,7 +20,7 @@ use super::backpressure::{
 };
 use super::completed::{Completed, Matches};
 use super::deadlines::{ListedDeadlines, PartitionDeadlines};
-use super::each::{Asks, Look, Waited};
+use super::each::{Asks, Look, Restored, Waited};
 use super::event_index::EventTypeIndex;
 use super::event_parts::{rest_holds, EventParts};
 use super::event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
@@ -33,7 +33,7 @@ use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
 use super::nfa::{is_unnamed_closure, Nfa, NfaCompiler, State, StateType};
 use super::partition::Partition;
-use super::predicate::{quietly, take_without_value};
+use super::predicate::{predicate_references_alias, quietly, take_without_value};
 use super::run::{Arrival, OrFamily, Run};
 use super::run_index::{in_reading_order, Earlier, IndexPlan, ParkKey, RunIndex, Woken};
 use super::steps::{is_wait, StepClocks, Steps};
@@ -1665,12 +1665,18 @@ impl SaseEngine {
     /// Settle what the parts of the pattern ask of each event of its last closure
     /// ([`Nfa::let_each_wait`]), from what the engine knows now.
     fn let_each_wait(&mut self) {
+        self.let_each_wait_as(Restored::default());
+    }
+
+    /// [`Self::let_each_wait`] for what the runs that came back hold (`restored`).
+    fn let_each_wait_as(&mut self, restored: Restored) {
         let each = self.resolved_emission_mode() == EmissionMode::Each;
         let key = self.partition_by.as_deref();
         let evaluator = self.evaluator.as_deref();
         let expressions = evaluator.is_some_and(|e| e.indexable_comparisons());
+        let clauses = &mut self.global_negations;
         self.nfa
-            .let_each_wait(each, key, expressions, &mut self.global_negations);
+            .let_each_wait(each, restored, key, expressions, clauses);
     }
 
     /// Whether time alone completes some of this pattern's matches: an
@@ -2494,8 +2500,9 @@ impl SaseEngine {
         self.held_at_restore = self.latest_time_held();
         self.name_closures_of_older_runs();
         self.date_restored_runs();
-        self.restore_pending_negations();
         self.restore_closures();
+        self.restore_what_each_waits_for();
+        self.restore_pending_negations();
         self.number_restored_runs();
         self.drop_refused_runs();
         self.restore_what_waits();
@@ -2543,7 +2550,8 @@ impl SaseEngine {
                     return true;
                 }
                 let of_each = |waited: &&Waited| {
-                    *state == waited.closure || nfa.states[*state].asks == Asks::Each
+                    let of_the_closure = waited.each && *state == waited.closure;
+                    of_the_closure || nfa.states[*state].asks == Asks::Each
                 };
                 if let Some(waited) = nfa.waited_in(run).filter(of_each) {
                     let at_hand = it.alias.as_ref().and_then(|alias| run.captured.get(alias));
@@ -2885,15 +2893,44 @@ impl SaseEngine {
                 }
                 restored
             });
-            if restored.is_empty() {
-                continue;
+            if !restored.is_empty() {
+                run.kleene_capture = Some(Box::new(restored));
             }
-            run.kleene_capture = Some(Box::new(restored));
-            // Past the closure, its alias names the last that waits.
-            if let Some(waited) = self.nfa.waited_in(run) {
-                if !waited.is_open(run) && waited.some_are_gone(run) {
-                    waited.name_the_last(run);
-                }
+        }
+    }
+
+    /// Settle what the pattern asks of each event of its last closure with what the
+    /// restored runs hold of it: they took it under the pattern as it was, which may
+    /// have had other conditions and another mode ([`Restored`]). The alias of the
+    /// closure names then the last event that waits, but in a run that goes on in a
+    /// closure which compares each event with the one before.
+    fn restore_what_each_waits_for(&mut self) {
+        let mut restored = Restored::default();
+        let mut compares_its_own = false;
+        if let Some((closure, alias, _)) = self.nfa.waits_apart() {
+            let evaluator = self.evaluator.as_deref();
+            let own = self.nfa.states[closure].predicate.as_ref();
+            compares_its_own = own.is_some_and(|own| predicate_references_alias(own, alias));
+            let of_the_keys = self.partitioned_runs.values();
+            let of_the_keys = of_the_keys.flat_map(|partition| partition.runs.iter());
+            for run in self.runs.iter().chain(of_the_keys) {
+                let taken = run.kleene_capture.as_deref();
+                let gone = taken.map_or(&[][..], |taken| taken.gone(Some(alias)));
+                restored.some_are_gone |= !gone.is_empty();
+                restored.some_do_not_fit = restored.some_do_not_fit
+                    || own.is_some_and(|own| !listed_events_fit(own, alias, run, evaluator));
+            }
+        }
+        self.let_each_wait_as(restored);
+        let Some(waited) = self.nfa.waited.as_deref() else {
+            return;
+        };
+        let of_the_keys = self.partitioned_runs.values_mut();
+        let of_the_keys = of_the_keys.flat_map(|partition| partition.runs.iter_mut());
+        for run in self.runs.iter_mut().chain(of_the_keys) {
+            let goes_on = waited.is_open(run) && compares_its_own;
+            if !goes_on && waited.some_are_gone(run) && waited.has_the_alias(run) {
+                waited.name_the_last(run);
             }
         }
     }

@@ -43,6 +43,9 @@ pub struct Paths<'n> {
     /// For each state, those the next event can take a run at it into
     /// ([`Nfa::steps_after`]).
     next: Vec<Vec<usize>>,
+    /// The closure whose events can wait apart, and where a run waits for them once it
+    /// is over ([`Nfa::waits_apart`]).
+    waits: Option<(usize, usize)>,
 }
 
 /// Where the events a run took so far can have left it.
@@ -63,6 +66,7 @@ impl<'n> Paths<'n> {
             nfa,
             entries,
             next: next.collect(),
+            waits: (nfa.waits_apart()).map(|(closure, _, after)| (closure, after)),
         }
     }
 
@@ -224,12 +228,12 @@ impl<'n> Paths<'n> {
 
     /// A run arrives at `state`: it is there, or at the negated step right
     /// after it, which it enters at once, or past the closure it is at, some of
-    /// whose events wait there ([`super::each`]).
+    /// whose events wait there ([`super::each`]): whatever the pattern asks of them,
+    /// and in every mode, for it may have asked another thing when the run was taken.
     fn arrive(&self, state: usize, after: &mut Vec<Place>) {
         put(Place::At(state), after);
-        let waited = self.nfa.waited.as_deref();
-        if let Some(waited) = waited.filter(|waited| waited.closure == state) {
-            put(Place::At(waited.after), after);
+        if let Some((_, past)) = self.waits.filter(|(closure, _)| *closure == state) {
+            put(Place::At(past), after);
         }
         let arrived = &self.nfa.states[state];
         let steps = arrived.epsilon_transitions.iter();

@@ -16,7 +16,7 @@ use super::negation::NegationConstraint;
 use super::nfa::{GroupKey, Nfa, State, StateType};
 use super::predicate::{
     are_equal, eval_predicate, note_without_value, predicate_references_alias, predicate_value,
-    predicate_verdict, quietly, takes_after_base, WasCut,
+    predicate_verdict, quietly, takes, takes_after_base, WasCut,
 };
 use super::types::{CompareOp, Predicate};
 
@@ -98,6 +98,34 @@ pub(crate) fn holds_whatever_is_taken(
     let reading = Reading::Condition;
     let (truth, _) = first_entry_verdict(pred, event, captured, alias, evaluator, reading, &cut);
     truth == Some(true) && !cut.get()
+}
+
+/// Whether the events that `run` holds of the closure `alias` meet its condition
+/// `own`, each as the closure takes it after the one before. Nothing is counted.
+pub(crate) fn listed_events_fit(
+    own: &Predicate,
+    alias: &str,
+    run: &Run,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    let uncounted = evaluator.map(Uncounted);
+    let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
+    let closures = run.kleene_capture.iter();
+    let closures = closures.flat_map(|taken| taken.by_closure());
+    let events = closures.filter(|(of, ..)| *of == Some(alias));
+    let events = events.flat_map(|(_, events, _)| events);
+    let mut captured = run.captured.clone();
+    captured.remove(alias);
+    let mut fits = |event: &SharedEvent| {
+        let fits = if captured.contains_key(alias) {
+            takes(own, event, &captured, evaluator)
+        } else {
+            takes_on_first_entry(own, event, &captured, alias, evaluator)
+        };
+        captured.insert(alias.to_string(), Arc::clone(event));
+        fits
+    };
+    quietly(|| events.into_iter().all(&mut fits))
 }
 
 /// The value `event` holds at `path`, as the evaluator reads the path
@@ -727,7 +755,9 @@ pub(crate) fn advance_run(
 /// - **Longest**: one match, of all that the run took.
 /// - **Subsets**: one match per non-empty subset of what each closure lists.
 ///
-/// A run that went through no closure gives one match.
+/// A run that went through no closure gives one match. An event that waited no more
+/// under `.each()`, before a restore, gives none in another mode
+/// ([`Completed::leave_out_gone`]).
 pub(crate) fn complete_run(
     run: &mut Run,
     limits: KleeneLimits,
@@ -738,8 +768,18 @@ pub(crate) fn complete_run(
         _ if run.kleene_capture.is_none() => Completed::whole(run),
         EmissionMode::Each if nfa.has_final_kleene() => return None,
         EmissionMode::Each => return Completed::each(run, nfa.followed_closure_alias()),
-        EmissionMode::Longest => Completed::whole(run),
-        EmissionMode::Subsets => Completed::subsets(run, limits.max_results),
+        EmissionMode::Longest => {
+            if !Completed::leave_out_gone(run, nfa.followed_closure_alias(), false) {
+                return None;
+            }
+            Completed::whole(run)
+        }
+        EmissionMode::Subsets => {
+            if !Completed::leave_out_gone(run, nfa.followed_closure_alias(), true) {
+                return None;
+            }
+            Completed::subsets(run, limits.max_results)
+        }
     })
 }
 
@@ -2032,6 +2072,10 @@ fn enter_for_each(
         return enter_whole(ctx, run, next_id, effects);
     };
     if next_state.asks == Asks::Any {
+        // Each waits: the step reads the last that the closure took, listed or not.
+        if !waited.some_are_gone(run) {
+            return enter_whole(ctx, run, next_id, effects);
+        }
         // Put back when the closure goes on: it takes more events after its last.
         let last = waited.name_the_last(run)?;
         let entered = enter_whole(ctx, run, next_id, effects);

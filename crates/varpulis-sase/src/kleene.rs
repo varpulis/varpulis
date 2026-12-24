@@ -216,6 +216,39 @@ impl KleeneCapture {
         Some(last.1)
     }
 
+    /// How many events the closure `alias` took past those it lists.
+    pub(crate) fn past(&self, alias: &str) -> u32 {
+        self.named(alias).map_or(0, |closure| closure.truncated)
+    }
+
+    /// Take out of the list of the closure `alias` the events that wait no more: `all`
+    /// of them, or those after the last that waits, unless the closure took others
+    /// past its list. Returns those taken out.
+    pub(crate) fn take_out_gone(&mut self, alias: &str, all: bool) -> Vec<SharedEvent> {
+        let Some(closure) = self.position(Some(alias)).map(|at| &mut self.closures[at]) else {
+            return Vec::new();
+        };
+        if closure.gone.is_empty() || (!all && closure.truncated > 0) {
+            return Vec::new();
+        }
+        let last = closure.waiting().last().map(|(place, _)| place);
+        let goes = |place: u32| all || last.is_none_or(|last| place > last);
+        let gone = std::mem::take(&mut closure.gone);
+        let (out, stay): (Vec<u32>, Vec<u32>) = gone.into_iter().partition(|&place| goes(place));
+        closure.gone = stay;
+        let mut left_out = Vec::with_capacity(out.len());
+        let mut place = 0;
+        closure.events.retain(|event| {
+            let goes = out.contains(&place);
+            place += 1;
+            if goes {
+                left_out.push(Arc::clone(event));
+            }
+            !goes
+        });
+        left_out
+    }
+
     /// Whether the run went through the closure `alias`.
     pub(crate) fn lists(&self, alias: &str) -> bool {
         self.position(Some(alias)).is_some()
