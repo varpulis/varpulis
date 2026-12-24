@@ -266,7 +266,7 @@ fn a_value_to_change_is_found_among_floats() {
         for some in 0..1_u32 << fields.len() {
             let mut given = serde_json::Map::new();
             for i in 0..others {
-                given.insert(format!("n{i}"), json!(i));
+                given.insert(format!("N{i}"), json!(i));
             }
             let mut is = given.clone();
             for (i, (name, comes, float)) in fields.iter().enumerate() {
