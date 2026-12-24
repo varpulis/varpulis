@@ -355,7 +355,7 @@ impl Gathered {
             filled_at: Some(at),
             ..Self::new()
         };
-        budget::fill_window(filled.of_others);
+        budget::fill_window(filled.of_others, filled.anew);
         filled.events
     }
 

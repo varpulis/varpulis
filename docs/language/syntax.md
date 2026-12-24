@@ -1611,8 +1611,10 @@ the next events does not change.
 
 When a window or a session gives its events, the input event has 5 000 steps
 more for each of them, for whatever reads them next: the operators up to the
-aggregate, the arguments of the aggregate, a `.pattern()`, a stream below. Those
-that it put in the window itself, as the matches that it completes, bring none.
+aggregate, the arguments of the aggregate, a `.pattern()`, a stream below. It has
+2 KiB more for each too, for the results: `.window(1h)` then `.partition_by(ip)`
+gives one for each address. Those that it put in the window itself, as the
+matches that it completes, bring neither.
 The matcher of that `.pattern()` is one evaluation that reads them all, and has
 as many more of its own. An evaluation starts with the lesser of its own budget
 and what its input event has left. An event that waits until the results due

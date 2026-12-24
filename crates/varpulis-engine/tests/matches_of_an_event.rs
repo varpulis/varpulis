@@ -477,6 +477,37 @@ fn the_matches_past_the_steps_of_an_event_are_counted() {
     }
 }
 
+/// The events of others in a window bring their bytes once to the event whose
+/// matches make it slide, however often it gives them again.
+#[test]
+fn a_window_that_slides_brings_the_bytes_of_its_events_once() {
+    let source = format!(
+        "{PAIRS}    .window(20, sliding: 1)\n    .aggregate(n: max(a_n))\n    .emit(n: n)\n"
+    );
+    // The `B` that comes after `first` events `A` leaves as many matches in the
+    // window; the 600 of the next one then make it slide.
+    let results = |first: usize, of_an_event, fed| {
+        let a = |i| at(i, "A", &format!(r#""n": {i}, "k": 1"#));
+        let b = |i| at(i, "B", r#""k": 1"#);
+        let (of_first, of_next) = ((0..first).map(a), (first + 1..first + 601).map(a));
+        let events = of_first.chain([b(first)]).chain(of_next);
+        let events: Vec<Event> = events.chain([b(first + 601)]).collect();
+        let (given, cuts) = given(&source, &events, bytes(of_an_event), fed);
+        // The first of them fills it with 19 before.
+        assert_eq!(given.len() + cuts as usize, 600 - 19 + first, "{fed:?}");
+        given.len()
+    };
+    let own = 64 << 10;
+    for fed in FED {
+        let with = results(19, own, fed);
+        assert_eq!(with, results(0, own + 19 * (2 << 10), fed), "{fed:?}");
+        assert!(
+            with > 2 * results(0, own, fed) && with < 200,
+            "{fed:?}: {with}"
+        );
+    }
+}
+
 /// `n` streams, the first of which pairs the events of type `A`, each with the
 /// next, and each other one the matches of the stream above it. A match has the
 /// fields of the two that it takes, so it is larger than they are.
@@ -570,9 +601,10 @@ fn a_match_cut_changes_nothing_of_what_the_next_events_give() {
     let types = [
         "A", "B", "A", "B", "B", "C", "A", "A", "C", "B", "A", "C", "C", "B",
     ];
-    let events = types.iter().enumerate();
-    let events = events.map(|(i, ty)| at(i, ty, &format!(r#""k": 1, "v": {i}"#)));
-    let events: Vec<Event> = events.collect();
+    // An event that a join gives alone brings 2 KiB: these do not hold it.
+    let text = "x".repeat(3_000);
+    let event = |(i, ty)| at(i, ty, &format!(r#""k": 1, "v": {i}, "s": "{text}""#));
+    let events: Vec<Event> = types.into_iter().enumerate().map(event).collect();
     // What each event gives, that at `short`, when there is one, having no
     // bytes; and how many matches are cut.
     let given = |source: &str, short: Option<usize>| {

@@ -633,15 +633,16 @@ fn each_window_time_closes_holds_the_copies_of_its_events_within_its_own_bytes()
         // `W` emits an event for each window it closes, with a string of
         // 1 000 bytes, about 1.7 KB; three streams pass it on to a sink, and
         // the output takes a copy for three of the four that send it. Each
-        // window closed is an input event, whose 4 KiB hold its event and one
-        // copy: the two copies past them are not made, each counted.
+        // window closed is an input event, whose 2 KiB, and the 2 KiB that its
+        // one event brings, hold what it emits and one copy: the two copies
+        // past them are not made, each counted.
         let mut source = String::from(
             "connector Out = console()\n\nevent T:\n    k: str\n    s: str\n\nstream W = T\n    .partition_by(k)\n    .window(1m)\n    .aggregate(k: last(k), s: last(s))\n    .emit(k: k, s: s)\n",
         );
         for p in 1..=3 {
             source.push_str(&format!("\nstream P{p} = W\n    .to(Out)\n"));
         }
-        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 4 << 10);
+        let budget = EvalBudget::new(EvalBudget::EVENT_DEFAULT.steps(), 2 << 10);
         let mut program = compile_with(&source, &per_event(budget));
         let t = |time: &str, k: &str| {
             format!(
@@ -810,6 +811,42 @@ fn the_close_of_a_window_has_steps_for_each_event_the_window_gives() {
                     "{window}, n {n}, batch {batch}"
                 );
             }
+        }
+    });
+}
+
+/// A window gives a result for each of its keys, and each of its events may have
+/// one of its own: they bring the bytes of as many results, whichever of the
+/// window and of `.partition_by()` comes first.
+#[test]
+fn a_window_whose_events_each_have_a_key_gives_a_result_for_each() {
+    on_stack(2, || {
+        // The budget alone holds little more than half of them.
+        let keys = 6_000;
+        let budget = EvalBudget::new(
+            EvalBudget::EVENT_DEFAULT.steps(),
+            EvalBudget::EVENT_DEFAULT.bytes() / 100,
+        );
+        for window in [
+            ".window(1h)\n    .partition_by(k)",
+            ".partition_by(k)\n    .window(1h)",
+            ".window(session: 1h)\n    .partition_by(k)",
+            ".window(6000)\n    .partition_by(k)",
+            ".window(6000, sliding: 1)\n    .partition_by(k)",
+        ] {
+            let rest = ".aggregate(k: last(k), c: count(), s: sum(n))\n    .emit(k: k, c: c, s: s)";
+            let mut program = compile_with(&windowed(window, rest), &per_event(budget));
+            let event = |i: usize| {
+                let json = format!(
+                    r#"{{"@timestamp": "2026-12-12T10:00:{:02}Z", "k": "{i}", "n": 1}}"#,
+                    i / 100
+                );
+                varpulis_engine::event_from_json("T", json.as_bytes()).unwrap()
+            };
+            let mut given = program.feed_batch((0..keys).map(event).collect()).unwrap();
+            given.extend(program.end_of_input().unwrap());
+            let had = (given.len(), program.losses().calls_cut);
+            assert_eq!(had, (keys, 0), "{window}");
         }
     });
 }

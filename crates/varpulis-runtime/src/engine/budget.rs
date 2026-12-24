@@ -100,11 +100,14 @@
 //!
 //! One that closes a window has [`WINDOW_EVENT`] steps more for each event
 //! the window gives, whatever reads them: what follows the window in its
-//! stream, and the streams below. For a count window it is the event that
-//! fills it, each time it fills one, and those that it put there itself bring
-//! none: its matches would bring the steps that bound them. The matcher of a
-//! `.pattern()` reads all of a window's events in one evaluation, which has
-//! as many steps more than its own budget ([`enter_with`]). When the input
+//! stream, and the streams below. It has [`WINDOW_EVENT_BYTES`] more for each
+//! too, for what comes of it. For a count window it is the event that fills
+//! it, each time it fills one, and those that it put there itself bring none:
+//! its matches would bring the steps that bound them. A window that slides
+//! gives the same events again, which bring their steps each time, and their
+//! bytes once an input event. The matcher of a `.pattern()` reads all of a
+//! window's events in one evaluation, which has as many steps more than its
+//! own budget ([`enter_with`]). When the input
 //! event's budget runs out before every event has been read, what an
 //! `.aggregate()` computes of those that were has no value ([`ran_out`]).
 
@@ -213,6 +216,10 @@ impl Default for EvalBudget {
 /// before it closes, which no budget of its own size covers.
 const WINDOW_EVENT: u64 = 5_000;
 
+/// The bytes it has beside them: a result of a few fields, and what it is made
+/// of. A window whose events each have a key of their own gives one for each.
+const WINDOW_EVENT_BYTES: u64 = 2 << 10;
+
 /// The steps beside a budget for `events` events of a window.
 const fn window_steps(events: usize) -> u64 {
     WINDOW_EVENT.saturating_mul(events as u64)
@@ -302,11 +309,15 @@ impl Meter {
         }
     }
 
-    /// With the steps that `events` events of a window it closes add.
-    const fn with_window(mut self, events: usize) -> Self {
-        let more = window_steps(events);
-        self.steps = self.steps.saturating_add(more);
-        self.budget.steps = self.budget.steps.saturating_add(more);
+    /// With the steps that `events` events of a window it closes add, and the
+    /// bytes of the `anew` among them that it had not been given yet.
+    const fn with_window(mut self, events: usize, anew: usize) -> Self {
+        let steps = window_steps(events);
+        let bytes = WINDOW_EVENT_BYTES.saturating_mul(anew as u64);
+        self.steps = self.steps.saturating_add(steps);
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.budget.steps = self.budget.steps.saturating_add(steps);
+        self.budget.bytes = self.budget.bytes.saturating_add(bytes);
         self
     }
 }
@@ -446,12 +457,12 @@ impl Inputs {
     }
 
     /// One more input event, a time window or a session that time closes, or
-    /// the one event that an outer join gives alone: a whole budget, and the
-    /// steps that its `events` events add.
+    /// the one event that an outer join gives alone: a whole budget, and what
+    /// its `events` events add.
     pub(crate) fn add_window(&mut self, events: usize) -> InputId {
         self.number_anew();
         self.meters
-            .push(Meter::full(self.budget).with_window(events));
+            .push(Meter::full(self.budget).with_window(events, events));
         self.meters.len() - 1
     }
 
@@ -511,10 +522,11 @@ pub(crate) fn begin_input(budget: Option<EvalBudget>) -> Begun {
 }
 
 /// The input event handled on this thread filled a count window, which gives
-/// `events` events that came with others before it: it has the steps they add.
-/// Those that it put there itself, it pays for as it does without a window.
-pub(crate) fn fill_window(events: usize) {
-    INPUT.with(|i| i.set(i.get().with_window(events)));
+/// `events` events that came with others before it, `anew` of them for the first
+/// time: it has the steps, and the bytes, that they add. Those that it put there
+/// itself, it pays for as it does without a window.
+pub(crate) fn fill_window(events: usize, anew: usize) {
+    INPUT.with(|i| i.set(i.get().with_window(events, anew)));
 }
 
 /// An input event begun by [`begin_input`], handled while it lives.
@@ -1096,27 +1108,31 @@ mod tests {
     }
 
     #[test]
-    fn a_window_adds_steps_for_each_event_it_gives() {
+    fn a_window_adds_steps_and_bytes_for_each_event_it_gives() {
         let mut inputs = Inputs::new(EvalBudget::new(10, 100), 2);
         let (event, close) = (inputs.add(), inputs.add_window(3));
         assert_eq!(inputs.meters[event], Meter::full(EvalBudget::new(10, 100)));
-        assert_eq!(inputs.meters[close].steps, 10 + 3 * WINDOW_EVENT);
-        assert_eq!(inputs.meters[close].bytes, 100);
+        let of_three = (10 + 3 * WINDOW_EVENT, 100 + 3 * WINDOW_EVENT_BYTES);
+        assert_eq!(inputs.meters[close].left(), of_three);
         {
-            // An event fills a count window of two events, then another.
+            // An event fills a window of two others, which slides then: it gives
+            // one of the two again.
             let _input = inputs.lend(event);
-            fill_window(2);
-            fill_window(1);
+            fill_window(2, 2);
+            fill_window(1, 0);
             refill();
             assert!(take_steps(10 + 3 * WINDOW_EVENT));
+            assert!(keep(100 + 2 * WINDOW_EVENT_BYTES) && !keep(1));
             exhaust(Cut::Steps);
             // The line says what it had in all.
-            assert!(reason_text().unwrap().contains(" 15010 steps"));
+            let reason = reason_text().unwrap();
+            let had = [" 15010 steps", " 4196 bytes"];
+            assert!(had.iter().all(|had| reason.contains(had)), "{reason}");
             settle();
         }
-        assert_eq!(inputs.meters[event].steps, 0);
+        assert_eq!(inputs.meters[event].left(), (0, 0));
         // Outside an input event, there is nothing to add to.
-        fill_window(usize::MAX);
+        fill_window(usize::MAX, usize::MAX);
         assert_eq!(INPUT.with(Cell::get), Meter::NONE);
     }
 

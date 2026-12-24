@@ -155,10 +155,10 @@ also tries a rule from a script, in any language.
   and 256 MiB of emitted events, the values in their fields included, and
   of the copies of events held until it is done, by default
   (`EvalBudget::EVENT_DEFAULT`). The events a window gives bring 5 000 steps
-  more each, but for those that the input event put there itself. An evaluation
-  starts with the lesser of its own budget and what its input event has left. A
-  copy past the bytes its input event has left is not made, and counts in
-  `calls_cut`.
+  and 2 KiB more each, but for those that the input event put there itself. An
+  evaluation starts with the lesser of its own budget and what its input event
+  has left. A copy past the bytes its input event has left is not made, and
+  counts in `calls_cut`.
 - **`Program::compile_with` / `next_deadline` / `fire_due`**: `timer()`
   sources, on a clock the host names at load. `Program::compile` refuses a
   timer (E102): nothing would fire it. Compile with

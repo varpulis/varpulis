@@ -257,23 +257,28 @@ read in its call, up to `Program::max_waiting` events for each stream, 10,000
 unless the host sets another number, each under its own budget. A host whose
 calls must stay short sets a lower number, or an idle grace.
 
-**The events a window gives bring their own steps.** They came one at a time,
+**The events a window gives bring their own budget.** They came one at a time,
 and what reads them once the window gives them was counted when none of them
 came: the operators between the window and its aggregate, the arguments of the
 aggregate, a `.pattern()`, a stream below. So when a window gives its events,
 because time or the end of the input closes it or because an event fills it, the
-input event has 5 000 steps more for each of them, whoever reads them next.
-Those that the input event put in the window itself bring none: it pays for what
-reads them as it does without a window, so that its steps bound its matches
-where a count window follows their pattern too. A session gives its events as a
-window does. The matcher of a `.pattern()` after a window is one evaluation that
-reads them all, and its own budget has 5 000 steps more for each.
+input event has 5 000 steps more for each of them, whoever reads them next, and
+2 KiB more, for what comes of them: `.window(1h)` then `.partition_by(ip)` gives
+a result for each address, and a window may hold one event of each. Those that
+the input event put in the window itself bring neither: it pays for what reads
+them as it does without a window, so that its budget bounds its matches where a
+count window follows their pattern too. A session gives its events as a window
+does. The matcher of a `.pattern()` after a window is one evaluation that reads
+them all, and its own budget has 5 000 steps more for each.
 
 What an input event may take then follows what its windows give: 128 000 000
-steps, and 5 000 for each event of a window that it closes, or that it fills and
-that came before it. A count window that slides by one event gives all it holds
-at each: the events of `.window(1000, sliding: 1)` may cost 132 995 000 steps
-each.
+steps and 256 MiB, and 5 000 steps and 2 KiB for each event of a window that it
+closes, or that it fills and that came before it. A count window that slides by
+one event gives all it holds at each: the events of `.window(1000, sliding: 1)`
+may cost 132 995 000 steps each. An input event whose matches make such a window
+slide several times is given the same events again: they bring their steps each
+time, and their bytes once, so that what it may hold follows what the window
+holds.
 
 An evaluation that reads one event of a window and goes past its own budget is
 cut and counted, and leaves that event out: of what an operator passes on, of
@@ -602,8 +607,8 @@ fields, paid for the same way.
   in all, by default, and 5 000 for each event of the windows it closes or
   fills, however many streams, stages and runs it reaches, and the events
   they emit, with the copies of events the engine holds until the input
-  event is done, take at most 256 MiB, their values included, whatever those
-  share.
+  event is done, take at most 256 MiB, and 2 KiB for each of those events,
+  their values included, whatever those share.
 - One counter and one log line tell a host that an evaluation was cut and
   why.
 - Reading a name copies nothing, whether its value is kept or not: `len(xs)`

@@ -29,9 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The names that a stream gives to the fields of its matches, `a_x`, are made
   once for all the matches of an input event, which pays for each once. A stream
   keeps up to 64 KiB of them for each step, for the events to come.
-- The events that a count window gives bring 5 000 steps each to the input event
-  that fills it, but for those that it put there itself: its steps bound the
-  matches that it completes where such a window follows the pattern too.
+- Each event that a window gives brings 2 KiB beside its 5 000 steps to the input
+  event that closes or fills the window: `.window(1h)` then `.partition_by(ip)`
+  gives a result of a few fields for each address, however many there are. Those
+  that an input event put in a count window itself bring neither: its budget
+  bounds the matches that it completes where such a window follows the pattern
+  too.
 - Gone from `varpulis-sase`, whose `Matches` makes the matches of a run one at a
   time: `KleeneCapture::combination_count`, `node_count`, `iter_combinations`,
   `event_count` and `deferred_predicate`, and `State::postponed_predicate`. A
