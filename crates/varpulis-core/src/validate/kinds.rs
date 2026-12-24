@@ -1321,7 +1321,7 @@ fn instead(
     }
     // `len(tags) in ["1", "2"]`.
     if let (BinOp::In | BinOp::NotIn, Expr::Array(items)) = (op, right.literal()) {
-        let number = |item| as_a_number(item).filter(|_| on_left == Kinds::NUMBER);
+        let number = |item| written_in(item, op).filter(|_| on_left == Kinds::NUMBER);
         let numbers = items.iter().map(number).collect::<Option<Vec<_>>>()?;
         return write(again(left, &Expr::Array(numbers)));
     }
@@ -1347,11 +1347,11 @@ fn instead(
     }
     // A number beside another kind, on either side.
     if on_left == Kinds::NUMBER {
-        if let Some(number) = as_a_number(right) {
+        if let Some(number) = written_in(right, op) {
             return write(again(left, &number));
         }
     } else if on_right == Kinds::NUMBER {
-        if let Some(number) = as_a_number(left) {
+        if let Some(number) = written_in(left, op) {
             return write(again(&number, right));
         }
     }
@@ -1372,17 +1372,24 @@ fn instead(
     }
 }
 
-/// The number that `e`, a string beside a number, writes.
-fn as_a_number(e: &Expr) -> Option<Expr> {
+/// What `e`, a string that `op` has beside a number, writes: a number, or a duration
+/// or a date where `op` reads one beside a number.
+fn written_in(e: &Expr, op: BinOp) -> Option<Expr> {
     let evaluated = args::literal(e);
     let Expr::Str(text) = evaluated.as_ref().unwrap_or_else(|| e.literal()) else {
         return None;
     };
-    let number = text.parse().map(Expr::Int).ok();
-    number.or_else(|| {
-        let float: f64 = text.parse().ok()?;
-        float.is_finite().then_some(Expr::Float(float))
-    })
+    let int = text.parse().map(Expr::Int).ok();
+    let float = || text.parse().ok().filter(|f: &f64| f.is_finite());
+    let time = || match beside::written(text)? {
+        Value::Duration(ns) => Some(Expr::Duration(ns)),
+        // A program writes a date at a whole second.
+        Value::Timestamp(ns) if ns % 1_000_000_000 == 0 => Some(Expr::Timestamp(ns)),
+        _ => None,
+    };
+    let reads_a_time = compares(op) || matches!(op, BinOp::Add | BinOp::Sub);
+    int.or_else(|| float().map(Expr::Float))
+        .or_else(|| time().filter(|_| reads_a_time))
 }
 
 /// A millisecond, in nanoseconds.

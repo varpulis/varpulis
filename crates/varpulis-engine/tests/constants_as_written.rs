@@ -44,6 +44,12 @@ const PAIRS: &[(&str, &str, &str, &[&str])] = &[
         &["1m", "60000", "\"soon\""],
     ),
     (
+        "a time that is written in a string, beside a number",
+        IN_A_STEP,
+        "timestamp - a.timestamp < @",
+        &["\"5s\"", "\"1970-01-02\"", "\"5\"", "5s"],
+    ),
+    (
         "a number of seconds beside a duration",
         IN_AN_EMIT,
         "timestamp / 1000 < @",

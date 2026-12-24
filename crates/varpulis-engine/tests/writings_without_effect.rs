@@ -678,6 +678,22 @@ fn a_string_beside_a_time_writes_one() {
     ] {
         assert_eq!(common::said_of(&program(test)), "", "{test}");
     }
+    // Beside a number too, once it is written as one.
+    for (test, says) in [
+        (
+            "timestamp >= \"1970-01-01\"",
+            "write `timestamp >= @1970-01-01T00:00:00Z`",
+        ),
+        ("\"2h\" > timestamp - 1", "write `2h > timestamp - 1`"),
+        (
+            "timestamp not in [\"5s\", \"6ms\"]",
+            "write `timestamp not in [5s, 6ms]`",
+        ),
+    ] {
+        let program = program(test);
+        check_refused(&program, "5:5", NO_VALUE, &[says]);
+        check_gives(&followed(&program, test), &json!(5.0));
+    }
     let neither =
         "where `@` reads a string beside a duration or a timestamp as the one that it writes";
     let ordered = "as milliseconds, a string as the one that it writes";

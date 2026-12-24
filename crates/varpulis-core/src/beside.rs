@@ -67,10 +67,11 @@ impl Time {
     }
 }
 
-/// The two sides of a comparison of which one is `declared` to hold a time and one
-/// is a text: each text as what it writes, one that is not declared as the other
-/// is. `None` where a comparison reads them as they came: neither is a text, one
-/// writes no such time, or two are in the order of their dates.
+/// The two sides of a comparison of which one is `declared` to hold a time.
+///
+/// Each text is what it writes, one that is not declared as the other is. `None`
+/// where the comparison reads the two as they came: neither is a text, one writes
+/// no such time, or two are in the order of their dates.
 pub fn as_declared<'v>(
     [left, right]: [&'v Value; 2],
     declared: [Option<Time>; 2],
@@ -88,9 +89,10 @@ pub fn as_declared<'v>(
     Some([read(left, declared[0])?, read(right, declared[1])?])
 }
 
-/// `left op right`, a `+` or a `-` of which a side is `declared` to hold a time and
-/// one is a text: what is declared is the time that it holds. `None` where it has
-/// the value that the two have as they came, if they have one.
+/// `left op right`, a `+` or a `-` of which a side is `declared` to hold a time.
+///
+/// Where one is a text, what is declared is the time that it holds. `None` where
+/// the operation has the value that the two have as they came, if they have one.
 pub fn added_as_declared(
     op: BinOp,
     [left, right]: [&Value; 2],
@@ -108,9 +110,14 @@ pub fn added_as_declared(
 }
 
 /// Whether the order of two texts is that of the dates they write, when they
-/// write two: both in UTC, with a `Z`, and as precise, or of two seconds.
+/// write two: two days, or two times in UTC, with a `Z`, as precise or of two
+/// seconds.
 fn as_texts(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
+    let is_day = |text: &[u8]| text.len() == 10 && text[4] == b'-' && text[7] == b'-';
+    if is_day(a) && is_day(b) {
+        return true;
+    }
     // `23:59:60`, a leap second, is the midnight that follows it.
     let is_utc = |text: &[u8]| {
         text.len() >= 20 && text[10] == b'T' && text[17] != b'6' && text.last() == Some(&b'Z')
@@ -163,10 +170,14 @@ fn duration_of(text: &str) -> Option<u64> {
         .filter(|ns| *ns <= MAX_DURATION_NS)
 }
 
-/// The date that `text` writes, as the time of an event is read in its fields
-/// ([`event_time::rfc3339`]). In nanoseconds since 1970.
+/// The date that `text` writes, as a program writes one after its `@`, with a
+/// fraction of a second or without: a day is the midnight that begins it, and a
+/// time without an offset is UTC. In nanoseconds since 1970.
 fn date_of(text: &str) -> Option<i64> {
-    event_time::rfc3339(text)?.timestamp_nanos_opt()
+    let read = |text: &str| event_time::rfc3339(text)?.timestamp_nanos_opt();
+    read(text)
+        .or_else(|| read(&format!("{text}Z")))
+        .or_else(|| read(&format!("{text}T00:00:00Z")))
 }
 
 const fn is_time(value: &Value) -> bool {
@@ -484,8 +495,11 @@ mod tests {
             "99999999999999999999s",
             "none",
             "2026",
-            "2026-01-01",
-            "2026-01-01T00:00:00",
+            "2026-01",
+            "2026-1-1",
+            "2026-02-30",
+            "2026-01-01Z",
+            "2026-01-01T00:00",
             "2026-13-01T00:00:00Z",
             "1600-01-01T00:00:00Z",
         ] {
@@ -499,6 +513,9 @@ mod tests {
         let same = [
             "2026-01-01T02:00:00+02:00",
             "2025-12-31T23:00:00.000-01:00",
+            "2026-01-01",
+            "2026-01-01T00:00:00",
+            "2026-01-01T00:00:00.000",
             DAY,
         ];
         for text in same {

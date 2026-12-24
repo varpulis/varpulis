@@ -694,11 +694,12 @@ otherwise. It can be below zero: `2s - x` is -3000 for an `x` of 5000. A date
 stays between the years 1677 and 2262, and past them the operation has no value.
 
 A text writes a duration as VPL does, an integer and a unit, `"5s"` or
-`"1500ms"`, and a date as [the time of an event](syntax.md#the-time-of-an-event)
-is written, in RFC 3339: `"2026-01-01T00:00:00Z"`. One that writes neither has no
-value beside a duration or a date, with `==` and `!=` too, and a `.where()` drops
-its event and counts it in `filters_without_value`. Two texts are compared as
-texts, whatever they write.
+`"1500ms"`, and a date as VPL does after its `@`, `"2026-01-01"` or
+`"2026-01-01T08:30:00+02:00"`, or with a fraction of a second: a day is its
+midnight, and a time without a `Z` or an offset is UTC. One that writes neither
+has no value beside a duration or a date, with `==` and `!=` too, and a `.where()`
+drops its event and counts it in `filters_without_value`. Two texts are compared
+as texts, whatever they write.
 
 What never has a value is refused when the program loads (E062): a duration or a
 date beside `true`, a list, a map, or a text written out that writes neither, as

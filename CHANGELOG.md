@@ -28,8 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `+` and `-` give a number of milliseconds for a duration and a number, `2s - 5000` being
   -3000, and a date for a date and a duration or a number. Two dates subtracted are a
   number of milliseconds.
-- A text that writes neither has no value beside a duration or a date, with `==` and `!=`
-  too: a `.where()` drops its event, and counts it in `filters_without_value`.
+- A text writes a duration as VPL does, `"5s"`, and a date as VPL does after its `@`,
+  `"2026-01-01"` or `"2026-01-01T08:30:00Z"`, or with a fraction of a second. One that
+  writes neither has no value beside a duration or a date, with `==` and `!=` too: a
+  `.where()` drops its event, and counts it in `filters_without_value`.
 - A field declared `duration` or `timestamp` is read so by the operator beside it: with
   `at: timestamp`, `a.at < b.at` compares two dates, where the event has two texts. The
   field keeps what came. `Expr` of `varpulis-core` has a variant `OfTimes`, which the
