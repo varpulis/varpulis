@@ -52,6 +52,9 @@ pub(crate) type Reading<'a> = Option<Option<&'a Predicate>>;
 /// siblings that match before it is read.
 pub(crate) type LeftToRead = (Vec<usize>, Predicate);
 
+/// The generation of an event that the pattern has held ([`EventParts::of_held`]).
+const HELD: u64 = u64::MAX;
+
 /// A condition with parts that read the event alone.
 #[derive(Debug)]
 struct Site {
@@ -99,8 +102,11 @@ pub(crate) struct EventParts {
     equal: Vec<EqualFields>,
     /// By `.not()` clause, in the order they were added.
     clauses: Vec<Option<usize>>,
-    /// The event being processed, counted from 1; 0 never matches.
-    generation: u64,
+    /// The event being processed, counted from 1; 0 never matches, nor does
+    /// [`HELD`].
+    generation: Cell<u64>,
+    /// While [`HELD`] is read: the site of the step it is held for.
+    held_for: Cell<Option<usize>>,
     /// By site: `generation << 1`, and whether the parts held, for the
     /// event they were last read for.
     verdicts: Vec<u64>,
@@ -140,7 +146,7 @@ impl EventParts {
             conditions: vec![Vec::new(); states],
             equal: vec![EqualFields::default(); states],
             walked: vec![0; states],
-            generation: 1,
+            generation: Cell::new(1),
             ..Self::default()
         };
         let before = aliases_before(nfa);
@@ -301,7 +307,7 @@ impl EventParts {
         now: Timestamp,
         evaluator: Option<&dyn ExprEvaluator>,
     ) {
-        self.generation += 1;
+        self.generation.set(self.generation.get() + 1);
         #[cfg(debug_assertions)]
         {
             self.pass = true;
@@ -337,7 +343,7 @@ impl EventParts {
         typed: Option<usize>,
     ) {
         let ty: &str = &event.event_type;
-        let generation = self.generation;
+        let generation = self.generation.get();
         let stride = self.types.len();
         let Self {
             sites,
@@ -458,7 +464,7 @@ impl EventParts {
     #[inline]
     fn verdict(&self, site: usize) -> Option<bool> {
         let verdict = self.verdicts[site];
-        (verdict >> 1 == self.generation).then_some(verdict & 1 == 1)
+        (verdict >> 1 == self.generation.get()).then_some(verdict & 1 == 1)
     }
 
     /// Of a condition, what a run reads for `event` once the parts read once
@@ -497,6 +503,7 @@ impl EventParts {
     ) -> Reading<'_> {
         let holds = match self.verdict(site) {
             Some(holds) => holds,
+            None if self.generation.get() == HELD => self.held_for.get() == Some(site),
             None => {
                 #[cfg(debug_assertions)]
                 assert!(
@@ -514,6 +521,36 @@ impl EventParts {
             }
         };
         holds.then_some(self.sites[site].rest.as_ref())
+    }
+
+    /// `read`, of an event that the pattern has held for the step at `state`
+    /// since these parts let it pass ([`EventParts::may_take`]).
+    pub(crate) fn of_held<R>(&self, state: usize, read: impl FnOnce() -> R) -> R {
+        let at_hand = self.generation.replace(HELD);
+        self.held_for.set(self.step[state]);
+        let result = read();
+        self.generation.set(at_hand);
+        result
+    }
+
+    /// Whether the step at `state` does not refuse `event`, the one being
+    /// processed, on the parts of its condition that read the event alone. Those
+    /// no run waited on are read now, and count nothing.
+    pub(crate) fn may_take(
+        &self,
+        state: usize,
+        event: &Event,
+        evaluator: Option<&dyn ExprEvaluator>,
+    ) -> bool {
+        let Some(site) = self.step[state] else {
+            return true;
+        };
+        self.verdict(site).unwrap_or_else(|| {
+            let evaluator = evaluator.map(Uncounted);
+            let evaluator = evaluator.as_ref().map(|e| e as &dyn ExprEvaluator);
+            let parts = &self.sites[site].event;
+            quietly(|| takes(parts, event, &FxHashMap::default(), evaluator))
+        })
     }
 
     /// [`EventParts::reading`] of the condition of the step at `state`.

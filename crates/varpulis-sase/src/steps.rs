@@ -40,7 +40,7 @@ const FEW_STATES: usize = 8;
 /// when the pattern reads an event.
 ///
 /// The host is asked for that of the `n`th of
-/// [`crate::SaseEngine::step_types`], and gives `None` for one that has none
+/// [`crate::SaseEngine::asked_types`], and gives `None` for one that has none
 /// yet, which ends no run. Nothing is asked before an answer is needed.
 pub struct StepClocks<'a> {
     of: Option<&'a dyn Fn(usize) -> Option<DateTime<Utc>>>,
@@ -107,6 +107,13 @@ impl<'a> StepClocks<'a> {
         self.late
     }
 
+    /// The clock of the `n`th type the pattern asks for
+    /// ([`crate::SaseEngine::asked_types`]).
+    #[inline]
+    pub(crate) fn of(&self, n: usize) -> Option<DateTime<Utc>> {
+        self.of?(n)
+    }
+
     /// No clock but the pattern's own: a run is over once that has passed it.
     pub const fn own() -> Self {
         Self {
@@ -154,6 +161,10 @@ pub(crate) struct Steps {
     /// deadlines ([`crate::SaseEngine::completes_on_time`]): one with an
     /// absence in the middle too, where time completes nothing.
     pub(crate) on_time: bool,
+    /// Whether the pattern holds what it reads ahead of a type that lags
+    /// ([`super::ahead`]): the events a run needs after its next step can have
+    /// been read, so their clocks do not say that it is over.
+    pub(crate) holds: bool,
     /// How long past its end a run of use stays where it is, at the least
     /// ([`crate::SaseEngine::follow_step_clocks`]): an eighth of the `within`.
     pub(crate) stays: Duration,
@@ -207,6 +218,7 @@ impl Steps {
             next,
             order: order.into_boxed_slice(),
             on_time: nfa.has_negation() || (closure_waits && nfa.has_final_kleene()),
+            holds: false,
             stays: within.unwrap_or_default() / 8,
         })
     }
@@ -278,7 +290,8 @@ impl Steps {
     /// By state, the time by which no run there can complete any more. It
     /// goes on by one of its next steps, the slowest of them decides; and
     /// through a step it needs that step's events and what comes after: the
-    /// first of those clocks to pass its end is enough.
+    /// first of those clocks to pass its end is enough, but for the clocks of
+    /// what the pattern [holds](Self::holds).
     fn passed(&self, of: &dyn Fn(usize) -> Option<DateTime<Utc>>) -> Passed {
         let mut passed = Passed::none(self.next.len());
         let by_state = passed.by_state_mut();
@@ -289,7 +302,7 @@ impl Steps {
                     step.events
                         .iter()
                         .map(|types| types.iter().map(|&ty| of(ty)).min().flatten())
-                        .chain([by_state[step.then]])
+                        .chain((!self.holds).then(|| by_state[step.then]))
                         .max()
                         .flatten()
                 })
@@ -360,7 +373,7 @@ fn operands(state: &State, types: &mut Vec<Arc<str>>) -> Vec<Box<[usize]>> {
 }
 
 /// The position of `ty` in `types`, added when it is new.
-fn position(types: &mut Vec<Arc<str>>, ty: &str) -> usize {
+pub(crate) fn position(types: &mut Vec<Arc<str>>, ty: &str) -> usize {
     types
         .iter()
         .position(|known| &**known == ty)

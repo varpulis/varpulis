@@ -9,11 +9,12 @@ use varpulis_core::validate::match_conditions::{Judged, Tied};
 use varpulis_core::{PartitionKey, Value};
 
 use super::advance::{
-    absence_follows_closure, advance_run_shared, complete_at_deadline, complete_run, could_take,
+    absence_follows_closure, complete_at_deadline, complete_run, could_take,
     holds_whatever_is_taken, join_ors, leave_or_families, of_the_group, offer_to_and, only_holds,
     passes_over, same_group, says_nothing, step_matches, taken_on_other_terms,
     takes_on_first_entry, AndOffer, Effects, Fork, OrLeft, RunAdvanceResult, Step, Uncounted,
 };
+use super::ahead::{Ahead, Offering};
 use super::and_op::take_evicted;
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
@@ -97,6 +98,10 @@ pub struct SaseEngine {
     /// What its runs wait for, when its host gives the clock of each type
     /// ([`Self::follow_step_clocks`]).
     steps: Option<Steps>,
+    /// The types whose clocks it asks for ([`Self::asked_types`]).
+    asked: Box<[Arc<str>]>,
+    /// What it has read ahead of a source that lags.
+    ahead: Option<Ahead>,
     /// The runs long past their end that wait for a step whose events can
     /// still come. They are in none of the lists, indexes and partitions
     /// above, so an event in time order visits none of them.
@@ -1370,6 +1375,8 @@ impl SaseEngine {
             partition_deadlines: PartitionDeadlines::default(),
             listed_deadlines: ListedDeadlines::default(),
             steps: None,
+            asked: Box::default(),
+            ahead: None,
             kept: KeptRuns::default(),
             unswept: turn(&pattern),
             swept_at: [None; STAYS],
@@ -1827,6 +1834,14 @@ impl SaseEngine {
             let takes_starts =
                 self.strategy == SelectionStrategy::SkipTillNextMatch && !self.trends.any();
             self.steps = Steps::new(&self.nfa, closure_waits, takes_starts);
+            let mut asked = self.step_types().to_vec();
+            let alone = self.steps_decide_alone() && !self.trends.any();
+            let ahead = alone.then(|| Ahead::new(&self.nfa, &mut asked));
+            self.ahead = ahead.flatten();
+            if let Some(steps) = &mut self.steps {
+                steps.holds = self.ahead.is_some();
+            }
+            self.asked = asked.into_boxed_slice();
             let states = self.wait_states();
             self.partition_deadlines.time_completes(Arc::clone(&states));
             self.listed_deadlines.time_completes(states);
@@ -1849,11 +1864,19 @@ impl SaseEngine {
         self.judged_again = judged.collect();
     }
 
-    /// The types the pattern's runs wait for at a step, in the order
-    /// [`StepClocks`] asks for their clocks. Empty before
+    /// The types the pattern's runs wait for at a step, the first that
+    /// [`StepClocks`] asks the clocks of ([`Self::asked_types`]). Empty before
     /// [`Self::follow_step_clocks`], and when no run waits for a step.
     pub fn step_types(&self) -> &[Arc<str>] {
         self.steps.as_ref().map_or(&[], Steps::types)
+    }
+
+    /// The types whose clock [`StepClocks`] gives, in that order: those its runs
+    /// wait for ([`Self::step_types`]), then the others that a step takes before
+    /// another. What the pattern has read ahead of the slowest of them stays with
+    /// it, for the runs that come behind.
+    pub fn asked_types(&self) -> &[Arc<str>] {
+        &self.asked
     }
 
     /// Whether an event behind the clocks can leave, among the runs the host's
@@ -3516,6 +3539,11 @@ impl SaseEngine {
         // Check global negations - invalidate runs that match
         self.check_global_negations(&event);
 
+        if let Some(ahead) = &mut self.ahead {
+            let field = self.partition_by.as_deref();
+            ahead.meet(&event, &self.nfa, field, self.evaluator.as_deref());
+        }
+
         // PERF(Opt7): Borrow partition_by instead of cloning per event
         if let Some(ref partition_field) = self.partition_by {
             let Some(partition_key) =
@@ -3543,6 +3571,11 @@ impl SaseEngine {
             self.open_runs(&event, None, offered, clocks, &mut completed, |_, _, _| {});
         }
 
+        if let Some(ahead) = &mut self.ahead {
+            let evaluator = self.evaluator.as_deref();
+            let may_take = |step| self.parts.may_take(step, &event, evaluator);
+            ahead.note(&event, clocks, &self.nfa, may_take);
+        }
         self.hand_on(completed)
     }
 
@@ -3644,7 +3677,11 @@ impl SaseEngine {
         let mut open = |this: &mut Self, mut run: Run| {
             run.late = clocks.late();
             completed.extend(this.post_start_kleene_handling(&mut run, event, mode));
-            let (added, warning) = this.admit_new_run(run, key, clocks, completed);
+            let (added, warning) = if this.ends_reading_on(&mut run, key, completed) {
+                (true, None)
+            } else {
+                this.admit_new_run(run, key, clocks, completed)
+            };
             if added {
                 this.total_runs_created += 1;
             }
@@ -3655,6 +3692,35 @@ impl SaseEngine {
             open(self, run);
         }
         expired
+    }
+
+    /// Offer `run`, which an event has just opened in the partition `key`, what
+    /// the pattern holds after that event ([`Offering::read_on`]), and whether it
+    /// has ended there.
+    fn ends_reading_on(
+        &self,
+        run: &mut Run,
+        key: Option<&PartitionKey>,
+        completed: &mut Vec<Completed>,
+    ) -> bool {
+        let Some(ahead) = Ahead::after_the_event(&self.ahead) else {
+            return false;
+        };
+        let offering = Offering {
+            nfa: &self.nfa,
+            strategy: self.strategy,
+            limits: self.kleene_limits(),
+            arrival: Arrival::in_time(),
+            evaluator: self.evaluator.as_deref(),
+            parts: &self.parts,
+            mode: self.resolved_emission_mode(),
+            ahead: Some(ahead),
+            key,
+        };
+        let mut effects = Effects::default();
+        let advanced = offering.read_on(ahead, run, &mut effects);
+        completed.append(&mut effects.completed);
+        !Self::apply_advance(advanced, &mut false)
     }
 
     /// At the pattern's first step ([`Trends::anchors`]), move the base of
@@ -4439,6 +4505,7 @@ impl SaseEngine {
         let trends = &self.trends;
         let strategy = self.strategy;
         let evaluator = self.evaluator.as_deref();
+        let ahead = Ahead::after_the_event(&self.ahead);
         let deadlines = &mut self.partition_deadlines;
         let steps = self.steps.as_ref();
         let kept = &mut self.kept;
@@ -4506,6 +4573,18 @@ impl SaseEngine {
                 }
             }
 
+            let offering = Offering {
+                nfa,
+                strategy,
+                limits,
+                arrival,
+                evaluator,
+                parts,
+                mode,
+                ahead,
+                key: Some(partition_key),
+            };
+
             // The runs a `within` ends at this event.
             let mut ended = Vec::new();
             // Advance one run: whether it lives on, and moved. `deadlines` are
@@ -4517,18 +4596,7 @@ impl SaseEngine {
                                offered: &mut Offered|
              -> Visit {
                 let was = run.held();
-                let advanced = advance_run_shared(
-                    nfa,
-                    strategy,
-                    run,
-                    Arc::clone(&event),
-                    limits,
-                    &arrival,
-                    evaluator,
-                    parts,
-                    mode,
-                    &mut effects,
-                );
+                let advanced = offering.offer(run, &event, &mut effects);
                 if effects.are_to_settle() {
                     offered.consumed |= effects.took();
                     pass.take(&mut effects);
@@ -4936,6 +5004,17 @@ impl SaseEngine {
             index.candidates(&event, refuses, before.as_ref(), &mut woken);
         }
         wake_late(&late, refuses, &mut woken);
+        let offering = Offering {
+            nfa,
+            strategy: self.strategy,
+            limits,
+            arrival,
+            evaluator: self.evaluator.as_deref(),
+            parts,
+            mode,
+            ahead: Ahead::after_the_event(&self.ahead),
+            key: None,
+        };
         let mut pass = OrPass::default();
         // What the runs give as they complete, in its list, and what a run at
         // an `or` did, taken out after each.
@@ -5072,18 +5151,7 @@ impl SaseEngine {
 
             let seq = run.seq;
             let was = run.held();
-            let advanced = advance_run_shared(
-                &self.nfa,
-                self.strategy,
-                run,
-                Arc::clone(&event),
-                limits,
-                &arrival,
-                self.evaluator.as_deref(),
-                &self.parts,
-                mode,
-                &mut effects,
-            );
+            let advanced = offering.offer(run, &event, &mut effects);
             if effects.are_to_settle() {
                 offered.consumed |= effects.took();
                 pass.take(&mut effects);
@@ -5166,18 +5234,7 @@ impl SaseEngine {
                 continue;
             }
             let before = run.current_state;
-            let advanced = advance_run_shared(
-                &self.nfa,
-                self.strategy,
-                run,
-                Arc::clone(&event),
-                limits,
-                &arrival,
-                self.evaluator.as_deref(),
-                &self.parts,
-                mode,
-                &mut effects,
-            );
+            let advanced = offering.offer(run, &event, &mut effects);
             if effects.are_to_settle() {
                 offered.consumed |= effects.took();
                 pass.take(&mut effects);

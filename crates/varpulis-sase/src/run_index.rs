@@ -348,6 +348,11 @@ impl Lookup {
         })
     }
 
+    /// Whether it compares nothing: every run finds every event.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.eq.is_empty()
+    }
+
     /// Whether the step takes events of type `ty`.
     pub(crate) fn takes(&self, ty: &str) -> bool {
         self.event_type == ty
@@ -1725,7 +1730,7 @@ fn waits_for_its_step_alone(run: &Run) -> bool {
 
 /// The one step the runs waiting in `state_id` can take next, when an event's
 /// type and that step's condition decide alone whether the event moves them.
-fn plain_step(nfa: &Nfa, state_id: usize) -> Option<usize> {
+pub(crate) fn plain_step(nfa: &Nfa, state_id: usize) -> Option<usize> {
     let state = &nfa.states[state_id];
     if state.state_type != StateType::Normal
         || state.self_loop

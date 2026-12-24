@@ -272,8 +272,8 @@ fn earliest_deadline(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
 /// What the runs of each pattern wait for at a step.
 #[derive(Default)]
 pub(crate) struct StepInputs {
-    /// By stream, the clock of each type its pattern's steps take, in the
-    /// order of [`crate::sase::SaseEngine::step_types`].
+    /// By stream, the clock of each type its pattern asks for, in the order of
+    /// [`crate::sase::SaseEngine::asked_types`].
     by_stream: FxHashMap<String, Box<[StepClock]>>,
     /// The types that a pattern reads and that have a clock of their own
     /// ([`StepClock::Own`]): what comes late of them does by that clock.
@@ -417,8 +417,8 @@ impl StepTimes<'_> {
         held.map_or(self.late, |held| self.late.saturating_sub(*held))
     }
 
-    /// The clock of the `step`th type the runs of the pattern of `stream`
-    /// wait for. `None` while a type feeding it has none: it ends no run.
+    /// The clock of the `step`th type the pattern of `stream` asks for.
+    /// `None` while a type feeding it has none: it ends no run.
     pub(super) fn of(&self, stream: &str, step: usize) -> Option<DateTime<Utc>> {
         let clock = || match self.steps?.by_stream.get(stream)?.get(step)? {
             StepClock::Fed(clock) => clock.slowest_of(|source| self.clock_of(source)),
@@ -1294,11 +1294,12 @@ impl Engine {
             let Some(sase) = &stream.sase_engine else {
                 continue;
             };
-            let steps = sase.step_types().iter();
-            let of: Box<[_]> = steps.map(|ty| graph.step_clock(name, ty)).collect();
+            let asked = sase.asked_types().iter();
+            let of: Box<[_]> = asked.map(|ty| graph.step_clock(name, ty)).collect();
             inputs.own.extend(graph.undated_input(name));
             let waits = graph.pattern_input(name).unwrap_or_default();
-            let steps = of.iter().flat_map(StepClock::held_back);
+            let steps = &of[..sase.step_types().len()];
+            let steps = steps.iter().flat_map(StepClock::held_back);
             let held = steps.chain(waits.iter().map(|(_, behind)| *behind)).min();
             let held = held.and_then(|held| held.to_std().ok());
             if let Some(held) = held.filter(|held| !held.is_zero()) {

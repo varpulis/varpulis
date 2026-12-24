@@ -22,6 +22,7 @@
 
 // Module declarations
 mod advance;
+mod ahead;
 mod and_op;
 mod backpressure;
 mod builder;

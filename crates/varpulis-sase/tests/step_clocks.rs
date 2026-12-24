@@ -100,7 +100,7 @@ impl Host {
         let clock = clock.or_insert(event.timestamp);
         *clock = (*clock).max(event.timestamp);
         let mut given = self.complete();
-        let steps: Vec<Arc<str>> = self.engine.step_types().to_vec();
+        let steps: Vec<Arc<str>> = self.engine.asked_types().to_vec();
         let of = |step: usize| self.clocks.get(&*steps[step]).copied();
         let read = Arc::new(event.clone());
         given.extend(self.engine.process_shared_by(read, &StepClocks::new(&of)));
@@ -110,14 +110,14 @@ impl Host {
 
     /// The runs its clock has passed are kept, none left where it was.
     fn keep(&mut self) {
-        let steps: Vec<Arc<str>> = self.engine.step_types().to_vec();
+        let steps: Vec<Arc<str>> = self.engine.asked_types().to_vec();
         let of = |step: usize| self.clocks.get(&*steps[step]).copied();
         self.engine.end_runs_over(&StepClocks::new(&of));
     }
 
     /// The open runs, but for those that are over.
     fn open(&self) -> usize {
-        let steps: Vec<Arc<str>> = self.engine.step_types().to_vec();
+        let steps: Vec<Arc<str>> = self.engine.asked_types().to_vec();
         let of = |step: usize| self.clocks.get(&*steps[step]).copied();
         self.engine.open_run_count(&StepClocks::new(&of))
     }
