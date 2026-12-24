@@ -95,14 +95,14 @@ What no single event answers filters the match, and holds back no other part:
 - the event of a closure: `b.x` of the closure that ends the pattern, and, under
   `.each()` and `.subsets()`, one that a later step is compared with otherwise
   than field by field (`c.geo.city == b.geo.city`);
-- the event of the first step alone, which loses nothing: each such event starts
-  a run of its own;
+- the event of the first step alone. Each such event starts a run of its own, so
+  none is lost, but under `.stnm()`, where one that a run takes starts none;
 - everything after a `.print()`, `.log()`, `.alert()` or `.to()`, which act on
   each match.
 
-Where such a part reads an event that the run waited for, the next one could
-have passed it, and gives no match: `check` warns about it (W039), and says what
-to write.
+Such a part can lose a match: the run took one event, and the next one would
+have passed. `check` warns about each part that can (W039), and says what to
+write.
 
 The same holds after a `sequence(...)`, and after a named pattern in the stream
 that reads it: `pattern P = Login as l -> Transfer as t within 5m` read by

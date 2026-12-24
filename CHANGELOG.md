@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): a condition after a pattern says which event the run takes
+
+A `.where()` after the last step of a pattern is split at its `and`s, and each
+part is judged on the events of the last step it reads, as the `where` of that
+step is ([Inline Stream
+Patterns](docs/guides/sase-patterns.md#inline-stream-patterns)). The run waits for
+the first event that passes. The form of a part does not matter: a comparison, a
+function of the program, a method, what a field holds (`t.card.country`,
+`t.tags[0]`), an `if`, an `or`, `match_duration_ms`. It is so after a sequence
+written in the stream, after a `sequence(...)` and after a named pattern, and on a
+step before the last.
+
+With `stream S = Login as l -> Transfer as t .within(1h)
+.where(is_large(t.amount))`:
+
+- A small transfer does not end the run: the first large one gives the match. A
+  rule about the first transfer after the login, whatever it is, says that no
+  small one comes before: `.not(Transfer where not is_large(amount))`.
+- A run that no event passes waits until its `within`. Such a rule holds more
+  runs, and judges each transfer for each of them. `t.user == l.user` beside the
+  condition keeps apart the runs of the other users, and `.partition_by(user)`
+  does so for every condition.
+
+What no single event answers filters the match, and holds back no other part:
+`count(b)`, `first(b)`, `match_count`, `timestamp`, the event of a closure, of an
+operand of an `and` or an `or`, and what comes after a `.print()`, `.log()`,
+`.alert()` or `.to()`. `varpulis check` warns (W039) about each of these that can
+lose a match, the run having taken one event where the next one would have passed,
+and says what to write. It warns so too about a stream that filters the matches of
+a pattern that nothing else reads.
+
 ### Changed (breaking): each stream reads what it is given in time order
 
 A stream that reads the results of a window or of an absence, and other events

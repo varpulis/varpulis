@@ -26,7 +26,8 @@ use super::session_reads::{is_closure, is_step_closure, Closure, Compiled};
 use super::shapes::OF_A_MATCH;
 use super::{Severity, Validator};
 use crate::ast::{
-    Arg, BinOp, EmissionMode, Expr, Program, SasePatternExpr, Stmt, StreamOp, StreamSource,
+    Arg, BinOp, EmissionMode, Expr, Program, SasePatternExpr, SelectionMode, Stmt, StreamOp,
+    StreamSource,
 };
 use crate::constant::names;
 use crate::event::every_event_has;
@@ -102,8 +103,9 @@ struct Step<'p> {
     event_type: &'p str,
     alias: Option<&'p str>,
     takes: Takes,
-    /// Whether a run waits for its event. None waits for the one that starts
-    /// it: each such event has its run.
+    /// Its place in the pattern: the steps of an `and` or an `or` share one.
+    rank: usize,
+    /// Whether its event may come after the one that starts the run.
     waited_for: bool,
 }
 
@@ -120,38 +122,23 @@ enum Takes {
     Nothing,
 }
 
-impl<'p> Step<'p> {
-    /// The step that takes `event_type`, `!T` for an absence, as `group` or as
-    /// `closure`, which `is_trend` tells from a trend.
-    fn new(
-        (event_type, alias): (&'p str, Option<&'p String>),
-        waited_for: bool,
-        group: Option<&'static str>,
+impl Takes {
+    /// What a step takes: as a closure of the pattern, or as an operand of
+    /// `group`.
+    fn of(
+        compiled: &Compiled<'_>,
         closure: Option<Closure<'_>>,
-        is_trend: &dyn Fn(Closure<'_>) -> bool,
+        group: Option<&'static str>,
     ) -> Self {
-        let absent = event_type.strip_prefix('!');
-        Self {
-            event_type: absent.unwrap_or(event_type),
-            alias: alias.map(String::as_str),
-            takes: match closure {
-                _ if absent.is_some() => Takes::Nothing,
-                Some(closure) if is_trend(closure) => Takes::Trend,
-                Some(_) => Takes::Several,
-                None => group.map_or(Takes::One, Takes::OneOf),
-            },
-            waited_for,
+        match closure {
+            Some(closure) if compiled.is_trend(closure) => Self::Trend,
+            Some(_) => Self::Several,
+            None => group.map_or(Self::One, Self::OneOf),
         }
     }
 
-    /// Whether it takes one event, for which a run waits: another could have met
-    /// the condition that this one does not.
-    const fn waits_for_one(&self) -> bool {
-        self.waited_for && matches!(self.takes, Takes::One | Takes::OneOf(_))
-    }
-
-    const fn is_a_closure(&self) -> bool {
-        matches!(self.takes, Takes::Several | Takes::Trend)
+    const fn is_a_closure(self) -> bool {
+        matches!(self, Self::Several | Self::Trend)
     }
 }
 
@@ -249,6 +236,7 @@ struct Pattern<'p> {
     /// Whether a run gives one match, with the last event of each closure
     /// (`.longest()`): the one that the steps after the closure read.
     one_match: bool,
+    selection: Option<SelectionMode>,
     key: Option<&'p str>,
     /// The named pattern that the stream reads, if it reads one.
     named: Option<&'p SasePatternExpr>,
@@ -263,7 +251,6 @@ impl<'p> Pattern<'p> {
         declared: &dyn Fn(&str) -> Option<Declared<'p>>,
     ) -> Option<Self> {
         let compiled = Compiled::of(source, ops, &|name| declared(name).map(|(expr, _)| expr))?;
-        let is_trend = |closure: Closure<'_>| compiled.is_trend(closure);
         let mut key = ops.iter().find_map(|op| match op {
             StreamOp::PartitionBy(key) => Some(key),
             _ => None,
@@ -272,22 +259,31 @@ impl<'p> Pattern<'p> {
         match &compiled {
             Compiled::Written { source, clauses } => {
                 of_the_source(source, &mut steps);
-                steps.extend(clauses.iter().map(|clause| {
-                    let name = (clause.event_type.as_str(), clause.alias.as_ref());
+                for clause in clauses {
                     let closure = is_step_closure(clause).then(|| Closure::from(*clause));
-                    Step::new(name, true, None, closure, &is_trend)
-                }));
+                    steps.push(Step {
+                        event_type: &clause.event_type,
+                        alias: clause.alias.as_deref(),
+                        takes: Takes::of(&compiled, closure, None),
+                        rank: steps.len(),
+                        waited_for: true,
+                    });
+                }
             }
             Compiled::Named { name, expr } => {
                 named = Some(*expr);
                 key = key.or(declared(name)?.1);
-                of_a_pattern(expr, None, false, &is_trend, &mut steps);
+                of_a_pattern(expr, &compiled, None, false, &mut steps);
             }
         }
         let subsets = StreamOp::EmissionMode(EmissionMode::Subsets);
         Some(Self {
             steps,
             one_match: compiled.emits_at_end(ops) && !ops.contains(&subsets),
+            selection: ops.iter().find_map(|op| match op {
+                StreamOp::SelectionMode(mode) => Some(*mode),
+                _ => None,
+            }),
             key: key.and_then(|key| match key {
                 Expr::Ident(field) | Expr::Member { member: field, .. } => Some(field.as_str()),
                 _ => None,
@@ -427,7 +423,7 @@ impl<'p> Pattern<'p> {
             let (at, of_a_step) = match read.read {
                 Read::Field(alias, _) => {
                     let at = self.taken_as(alias);
-                    let closure = at.is_some_and(|at| self.steps[at].is_a_closure());
+                    let closure = at.is_some_and(|at| self.steps[at].takes.is_a_closure());
                     (at, closures || !closure)
                 }
                 Read::Events(alias) => (self.taken_as(alias), false),
@@ -456,11 +452,46 @@ impl<'p> Pattern<'p> {
     /// Whether the step at `at` can take a condition written after the pattern:
     /// one event, for which a run waits, that no trend goes from.
     fn takes_conditions(&self, at: usize) -> bool {
-        let mut after = self.steps[at + 1..].iter().map(|step| step.takes);
-        let next = after.find(|takes| *takes != Takes::Nothing);
-        self.steps[at].takes == Takes::One
-            && (self.steps[at].waited_for || self.steps.len() == 1)
-            && next != Some(Takes::Trend)
+        let step = &self.steps[at];
+        step.takes == Takes::One
+            && (step.waited_for || self.steps.len() == 1)
+            && !self.is_before_a_trend(at)
+    }
+
+    /// Whether a trend goes from the step at `at`, or from the `and` or the `or`
+    /// it is in.
+    fn is_before_a_trend(&self, at: usize) -> bool {
+        let rank = self.steps[at].rank;
+        let mut after = self.steps[at..].iter().filter(|step| step.rank > rank);
+        let next = after.find(|step| step.takes != Takes::Nothing);
+        next.is_some_and(|step| step.takes == Takes::Trend)
+    }
+
+    /// Whether the step at `at` takes one event where another could have been
+    /// taken: a condition on it that filters the match may lose the match of that
+    /// other one.
+    fn has_a_choice(&self, at: usize, filters: &Filters<'_>) -> bool {
+        let step = &self.steps[at];
+        if !matches!(step.takes, Takes::One | Takes::OneOf(_)) {
+            return false;
+        }
+        if step.waited_for {
+            // Under `.strict()` a run takes the next event or ends, but where a
+            // closure takes what the step refuses.
+            let closure = self.steps[..at]
+                .iter()
+                .any(|step| step.takes.is_a_closure());
+            return self.selection != Some(SelectionMode::Strict) || closure;
+        }
+        // Each event that starts a run has its own, but for one run a trend, and
+        // under `.stnm()`, where an event that a run takes starts none.
+        let source = filters.source(step.event_type);
+        let takes_it = |later: &Step<'_>| {
+            let same = filters.source(later.event_type) == source;
+            later.rank > step.rank && later.takes != Takes::Nothing && same
+        };
+        self.is_before_a_trend(at)
+            || self.selection == Some(SelectionMode::Stnm) && self.steps.iter().any(takes_it)
     }
 
     /// The alias of the event that starts the run, where one step takes it, and
@@ -604,15 +635,15 @@ impl<'p> Pattern<'p> {
 
     /// The parts of the `.where()`s of `ops` that filter the match where a run
     /// could have waited for another event.
-    fn losses(&self, ops: &[StreamOp]) -> Vec<Loss> {
+    fn losses(&self, ops: &[StreamOp], filters: &Filters<'_>) -> Vec<Loss> {
         let mut losses = Vec::new();
         for Condition {
             op, parts, follows, ..
         } in self.conditions(ops)
         {
             for part in parts {
-                let Some((at, read)) = part.last.filter(|(at, _)| self.steps[*at].waits_for_one())
-                else {
+                let last = part.last.filter(|(at, _)| self.has_a_choice(*at, filters));
+                let Some((at, read)) = last else {
                     continue;
                 };
                 let (why, hint) = match (part.place, follows) {
@@ -638,11 +669,17 @@ impl<'p> Pattern<'p> {
 
     /// The parts of `condition` that say which event a run waits for, where a
     /// stream filters by it the matches of `stream`, which has the pattern.
-    fn losses_below(&self, stream: &str, op: Option<usize>, condition: &Expr) -> Vec<Loss> {
+    fn losses_below(
+        &self,
+        stream: &str,
+        op: Option<usize>,
+        condition: &Expr,
+        filters: &Filters<'_>,
+    ) -> Vec<Loss> {
         let mut losses = Vec::new();
         each_operand(condition, &mut |operand| {
             let part = self.part(operand, self.one_match);
-            let last = part.last.filter(|(at, _)| self.steps[*at].waits_for_one());
+            let last = part.last.filter(|(at, _)| self.has_a_choice(*at, filters));
             losses.extend(last.map(|(at, read)| {
                 let written = render(operand);
                 let lost = self.lost(at);
@@ -664,10 +701,16 @@ impl<'p> Pattern<'p> {
 
     /// What a condition on the match loses of the step at `at`.
     fn lost(&self, at: usize) -> String {
+        let event = self.steps[at].event_type;
+        if self.is_before_a_trend(at) {
+            return format!(
+                "and a trend goes from one `{event}`, so another that passes the condition gives \
+                 no match"
+            );
+        }
         format!(
-            "and a run takes the first `{}` that fits its step, so one that passes the condition \
-             after one that fails it gives no match",
-            self.steps[at].event_type
+            "and a run takes the first `{event}` that fits its step, so one that passes the \
+             condition after one that fails it gives no match"
         )
     }
 
@@ -680,19 +723,24 @@ impl<'p> Pattern<'p> {
             None => format!("`x.{field}`, with `{} as x`", step.event_type),
         };
         let Place::Match(found) = part.place else {
-            let by = render(read.by);
-            return match step.takes {
+            let (why, which) = match step.takes {
                 Takes::OneOf(word) => (
-                    format!("reads `{by}`, and the last step it reads is in an `{word}`"),
-                    "write the condition in that step's `where`, in the pattern".to_string(),
+                    format!("the last step it reads is in an `{word}`"),
+                    ", in the pattern",
+                ),
+                _ if self.is_before_a_trend(at) => (
+                    "a trend goes from the last step it reads".to_string(),
+                    ", if the trend is to go from an event that meets it",
                 ),
                 _ => (
-                    format!("reads `{by}`, and a trend goes from the last step it reads"),
-                    "write the condition in that step's `where`, if the trend is to go from an \
-                     event that meets it"
-                        .to_string(),
+                    "under `.stnm()` an event that a run takes starts none of its own".to_string(),
+                    "",
                 ),
             };
+            return (
+                format!("reads `{}`, and {why}", render(read.by)),
+                format!("write the condition in that step's `where`{which}"),
+            );
         };
         if let (Some(name), Expr::Call { func, .. }) = (found.inside, found.by) {
             let function = render(func);
@@ -708,7 +756,7 @@ impl<'p> Pattern<'p> {
         let by = render(found.by);
         let one = |alias: &str| {
             let at = self.taken_as(alias);
-            at.is_some_and(|at| !self.steps[at].is_a_closure())
+            at.is_some_and(|at| !self.steps[at].takes.is_a_closure())
         };
         let hint = match found.read {
             Read::Events(alias) if one(alias) => {
@@ -784,75 +832,79 @@ const OF_VALUES: &[&str] = &[
 
 /// Adds the steps that the source of a sequence written in a stream makes.
 fn of_the_source<'p>(source: &'p StreamSource, steps: &mut Vec<Step<'p>>) {
-    let mut add = |event_type, alias, takes, waited_for| {
-        steps.push(Step {
-            event_type,
-            alias,
-            takes,
-            waited_for,
-        });
-    };
-    match source {
+    let (event_type, alias, takes) = match source {
         StreamSource::Sequence(decl) => {
-            for (at, step) in decl.steps.iter().enumerate() {
-                add(
-                    &step.event_type,
-                    Some(step.alias.as_str()),
-                    Takes::One,
-                    at > 0,
-                );
-            }
+            steps.extend(decl.steps.iter().enumerate().map(|(at, step)| Step {
+                event_type: &step.event_type,
+                alias: Some(&step.alias),
+                takes: Takes::One,
+                rank: at,
+                waited_for: at > 0,
+            }));
+            return;
         }
-        StreamSource::Ident(name) => add(name, None, Takes::One, false),
-        StreamSource::IdentWithAlias { name, alias } => add(name, Some(alias), Takes::One, false),
+        StreamSource::Ident(name) => (name.as_str(), None, Takes::One),
+        StreamSource::IdentWithAlias { name, alias } => (name.as_str(), Some(alias), Takes::One),
         StreamSource::IdentWithFilterAndAlias { name, alias, .. } => {
-            add(name, alias.as_deref(), Takes::One, false);
+            (name.as_str(), alias.as_ref(), Takes::One)
         }
         StreamSource::AllWithAlias { name, alias } => {
-            add(name, alias.as_deref(), Takes::Several, false);
+            (name.as_str(), alias.as_ref(), Takes::Several)
         }
-        // They start no sequence.
-        StreamSource::FromConnector { .. }
-        | StreamSource::Merge(_)
-        | StreamSource::Join(_)
-        | StreamSource::Timer(_) => add("", None, Takes::Nothing, false),
-    }
+        // It starts no sequence.
+        _ => ("", None, Takes::Nothing),
+    };
+    steps.push(Step {
+        event_type,
+        alias: alias.map(String::as_str),
+        takes,
+        rank: 0,
+        waited_for: false,
+    });
 }
 
-/// Adds the steps of a named pattern, in the order of
-/// [`SasePatternExpr::items`]. `group`: the `and` or the `or` they are operands
-/// of; `after`: whether a step comes before them.
+/// Adds the steps of `expr`, a part of the named pattern `compiled`, in the order
+/// of [`SasePatternExpr::items`]. `group`: the `and` or the `or` they are operands
+/// of, with its rank; `after`: whether a step comes before them.
 fn of_a_pattern<'p>(
     expr: &'p SasePatternExpr,
-    group: Option<&'static str>,
+    compiled: &Compiled<'_>,
+    group: Option<(&'static str, usize)>,
     after: bool,
-    is_trend: &dyn Fn(Closure<'_>) -> bool,
     steps: &mut Vec<Step<'p>>,
 ) {
-    match expr {
+    let (operands, word) = match expr {
         SasePatternExpr::Seq(items) => {
-            steps.extend(items.iter().enumerate().map(|(at, item)| {
-                let name = (item.event_type.as_str(), item.alias.as_ref());
+            for (at, item) in items.iter().enumerate() {
+                let absent = item.event_type.strip_prefix('!');
                 let closure = is_closure(item).then(|| Closure::from(item));
-                Step::new(name, after || at > 0, group, closure, is_trend)
-            }));
+                steps.push(Step {
+                    event_type: absent.unwrap_or(&item.event_type),
+                    alias: item.alias.as_deref(),
+                    takes: match absent {
+                        Some(_) => Takes::Nothing,
+                        None => Takes::of(compiled, closure, group.map(|(word, _)| word)),
+                    },
+                    rank: group.map_or(steps.len(), |(_, rank)| rank),
+                    waited_for: after || at > 0,
+                });
+            }
+            return;
         }
         SasePatternExpr::FollowedBy(parts) => {
             for (at, part) in parts.iter().enumerate() {
-                of_a_pattern(part, group, after || at > 0, is_trend, steps);
+                of_a_pattern(part, compiled, group, after || at > 0, steps);
             }
+            return;
         }
-        // Any of them may come after another has started the run.
-        SasePatternExpr::And(parts) => {
-            for part in parts {
-                of_a_pattern(part, Some("and"), true, is_trend, steps);
-            }
-        }
-        SasePatternExpr::Or(parts) => {
-            for part in parts {
-                of_a_pattern(part, Some("or"), after, is_trend, steps);
-            }
-        }
+        SasePatternExpr::And(operands) => (operands, "and"),
+        SasePatternExpr::Or(operands) => (operands, "or"),
+    };
+    let rank = group.map_or(steps.len(), |(_, rank)| rank);
+    for operand in operands {
+        // Any operand of an `and` may come after another has started the run.
+        let after = after || word == "and";
+        of_a_pattern(operand, compiled, Some((word, rank)), after, steps);
     }
 }
 
@@ -1189,7 +1241,7 @@ pub(super) fn check_program(v: &mut Validator, program: &Program, filters: &Filt
         else {
             continue;
         };
-        let losses = pattern((source, ops)).map(|own| own.losses(ops));
+        let losses = pattern((source, ops)).map(|own| own.losses(ops, filters));
         let losses = losses.unwrap_or_else(|| {
             let (name, alias, written) = match source {
                 StreamSource::Ident(name) => (name, None, None),
@@ -1220,7 +1272,7 @@ pub(super) fn check_program(v: &mut Validator, program: &Program, filters: &Filt
                 if let Some(alias) = alias {
                     read_alias_as_event(&mut condition, alias);
                 }
-                pattern.losses_below(stream, op, &condition)
+                pattern.losses_below(stream, op, &condition, filters)
             })
             .collect()
         });

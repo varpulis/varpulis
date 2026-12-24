@@ -35,16 +35,14 @@ fn feed(program: &mut Program, kind: &str, ms: u64, fields: &str) -> Vec<Value> 
         .collect()
 }
 
-/// The `a` of each result, for `events` a second apart.
+/// The `a` of each result, for `events` a second apart, and an alarm two hours
+/// later: what waits for the end of an hour has come.
 fn run(vpl: &str, events: &[(&str, &str)]) -> Vec<Value> {
     let mut program = compile(vpl);
-    let at = (0..).step_by(1000).zip(events);
-    let mut given: Vec<Value> = at
+    let at = (0..).step_by(1000).zip(events.iter().copied());
+    at.chain([(7_200_000, ("Alarm", "\"n\": 0"))])
         .flat_map(|(ms, (kind, fields))| feed(&mut program, kind, ms, fields))
-        .collect();
-    let last = program.end_of_input().unwrap();
-    given.extend(last.iter().map(|emit| emit.to_json()["a"].clone()));
-    given
+        .collect()
 }
 
 /// Whether `check` warns of a condition that filters the match.
@@ -209,6 +207,9 @@ fn check_says_nothing_of_a_filter_that_loses_no_event() {
         "stream S = Login as l -> all Transfer as t\n    .within(1h)\n    .where(match_rate > 2.0)",
         "stream S = Login as l -> all Transfer as f -> Transfer as t\n    .where(count(f) > 2)",
         "pattern P = Login as l or Logout as t within 1h\nstream S = P\n    .where(l.lim == 1)",
+        // Under `.strict()` a run takes the next event, or ends.
+        "stream S = Login as l -> Transfer as t\n    .strict()\n    .where(first(t).user == l.user)",
+        "stream S = Login as l -> Transfer as t\n    .stnm()\n    .where(l.lim > 200)",
         // Two streams that sort the matches of a third.
         "stream M = Login as l -> Transfer as t\n    .within(1h)\nstream T = M\n    \
          .where(t.amount <= 600)\nstream S = M\n    .where(t.amount > 600)",
@@ -216,6 +217,32 @@ fn check_says_nothing_of_a_filter_that_loses_no_event() {
         let program = format!("{HEAD}{program}\n    .emit(a: t.amount)\n");
         assert!(!is_warned_about(&program), "{program}");
     }
+}
+
+/// Each event that starts a run has its own, and a condition on it loses none. Not
+/// under `.stnm()`, where an event that a run takes starts none: there `check` warns.
+#[test]
+fn a_condition_on_the_first_event_loses_none_but_under_stnm() {
+    let events = [
+        ("Failed", r#""n": 1, "ip": "ours""#),
+        ("Failed", r#""n": 2, "ip": "theirs""#),
+        ("Failed", r#""n": 3, "ip": "theirs""#),
+        ("Success", "\"n\": 4"),
+    ];
+    let with = |first: &str, operators: &str| {
+        let program = format!(
+            "stream S = {first} as f -> all Failed as more -> Success as s\n    .within(1h)\n    \
+             .longest(){operators}\n    .emit(a: [f.n, count(more)])\n"
+        );
+        (run(&program, &events), is_warned_about(&program))
+    };
+    let after = "\n    .where(f.ip == \"theirs\")";
+    let found = vec![json!([2, 1])];
+    assert_eq!(with("Failed", after), (found.clone(), false));
+    let under_stnm = format!("\n    .stnm(){after}");
+    assert_eq!(with("Failed", &under_stnm), (Vec::new(), true));
+    let on_the_step = with("Failed where ip == \"theirs\"", "\n    .stnm()");
+    assert_eq!(on_the_step, (found, false));
 }
 
 /// The parts of a `.where()` are judged each on the step it reads last, and hold
@@ -253,22 +280,16 @@ fn each_part_is_judged_on_the_step_it_reads_last() {
 /// the millisecond, for a run read back from a snapshot as for another.
 #[test]
 fn the_duration_picks_the_event_that_ends_the_match() {
-    for (pattern, ends) in [
-        ("stream S = A as a -> B as b", "B"),
-        ("stream S = A as a -> B", "B"),
-        ("stream S = A as a -> C -> B as b", "B"),
-        (
-            "stream S = A as a -> all C as c -> B as b\n    .longest()",
-            "B",
-        ),
-        (
-            "pattern P = A as a -> (C as c and D as d) -> B as b\nstream S = P",
-            "B",
-        ),
+    for pattern in [
+        "stream S = A as a -> B as b\n    .within(1h)",
+        "stream S = A as a -> B\n    .within(1h)",
+        "stream S = A as a -> C -> B as b\n    .within(1h)",
+        "stream S = A as a -> all C as c -> B as b\n    .within(1h)\n    .longest()",
+        "pattern P = A as a -> (C as c and D as d) -> B as b within 1h\nstream S = P",
     ] {
         for (least, meant) in [(1000, 1000), (1001, 2500), (2500, 2500), (2501, 4000)] {
             let vpl = format!(
-                "{pattern}\n    .within(1h)\n    .where(match_duration_ms >= {least})\n    \
+                "{pattern}\n    .where(match_duration_ms >= {least})\n    \
                  .emit(a: match_duration_ms)\n"
             );
             assert!(!is_warned_about(&vpl), "{vpl}");
@@ -284,7 +305,7 @@ fn the_duration_picks_the_event_that_ends_the_match() {
                 }
                 let times = [1010, 2510, 4010].into_iter();
                 let given: Vec<Value> = times
-                    .flat_map(|ms| feed(&mut program, ends, ms, "\"n\": 1"))
+                    .flat_map(|ms| feed(&mut program, "B", ms, "\"n\": 1"))
                     .collect();
                 assert_eq!(given, [json!(meant)], "restored: {restored}, {vpl}");
             }
@@ -358,8 +379,8 @@ fn a_later_step_is_compared_with_the_last_event_of_a_closure() {
 fn a_condition_on_the_step_before_a_trend_filters_the_match() {
     let program = |step: &str, condition: &str| {
         format!(
-            "stream S = Open as o -> {step} -> all Tick.increasing(p) as t -> Close as c\n    \
-             .within(1h)\n    .where({condition})\n    .emit(a: [b.p, t.p, c.p])\n"
+            "stream S = {step} -> all Tick.increasing(p) as t -> Close as c\n    .within(1h)\n    \
+             .where({condition})\n    .emit(a: [b.p, t.p, c.p])\n"
         )
     };
     let events = [
@@ -371,14 +392,24 @@ fn a_condition_on_the_step_before_a_trend_filters_the_match() {
         ("Close", "\"p\": 0"),
         ("Close", "\"p\": 5"),
     ];
-    let filters = program("Tick as b", "b.p > o.p");
-    assert_eq!(
-        (run(&filters, &events), is_warned_about(&filters)),
-        (Vec::new(), true)
-    );
-    let on_the_step = program("Tick where p > o.p as b", "c.p > t.p");
-    let given = (run(&on_the_step, &events), is_warned_about(&on_the_step));
-    assert_eq!(given, (vec![json!([2, 4, 5])], false));
+    let given = |program: String| (run(&program, &events), is_warned_about(&program));
+    for (step, condition, on_the_step) in [
+        (
+            "Open as o -> Tick as b",
+            "b.p > o.p",
+            "Open as o -> Tick where p > o.p as b",
+        ),
+        // Of a trend that starts the pattern too, there is one run.
+        ("Tick as b", "b.p > 1", "Tick where p > 1 as b"),
+    ] {
+        assert_eq!(
+            given(program(step, condition)),
+            (Vec::new(), true),
+            "{step}"
+        );
+        let found = (vec![json!([2, 4, 5])], false);
+        assert_eq!(given(program(on_the_step, "c.p > t.p")), found, "{step}");
+    }
 }
 
 /// What each hint of W039 says to write, written: the condition picks the event,
