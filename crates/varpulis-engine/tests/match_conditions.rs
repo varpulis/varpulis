@@ -491,6 +491,34 @@ fn a_later_step_is_compared_with_the_last_event_of_a_closure() {
     assert_eq!(given, (vec![json!([1, 1])], true));
 }
 
+/// A condition beside it that reads a constant, whole, by an entry or by the key that
+/// a field names, is one that reads the value of the constant.
+#[test]
+fn a_constant_counts_as_its_value_beside_a_closure() {
+    let events = [
+        ("A", "\"v\": 0"),
+        ("B", "\"v\": 7"),
+        ("B", "\"v\": 9"),
+        ("C", r#""v": 1, "k": "a""#),
+    ];
+    let constants = "const LIMIT = 5\nconst LIMITS = {high: LIMIT, all: [1, 2], by: {a: 5}}\n";
+    for condition in [
+        "c.v < 5",
+        "c.v < LIMIT",
+        "c.v < LIMITS.high",
+        "c.v in [1, 2]",
+        "c.v in LIMITS.all",
+        "c.v < {a: 5}[c.k]",
+        "c.v < LIMITS.by[c.k]",
+    ] {
+        let program = format!(
+            "{constants}stream S = A as a -> all B as b -> C as c\n    .within(1h)\n    \
+             .where({condition} and b.v > 8)\n    .emit(a: b.v)\n"
+        );
+        assert_eq!(run(&program, &events), [json!(7), json!(9)], "{condition}");
+    }
+}
+
 /// The match of a run under `.longest()` has the last event of each closure. The step
 /// after it closes the closure when that event passes, and else the run goes on.
 #[test]

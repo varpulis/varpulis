@@ -19,6 +19,15 @@ pub const MAX_STRING_VALUE_BYTES: usize = 262_144;
 /// Prevents stack overflow from deeply nested payloads.
 pub const MAX_JSON_DEPTH: usize = 32;
 
+/// How deep the lists and maps an evaluation builds or reads may nest: a
+/// list of numbers is one level, a list of such lists two. A message's
+/// values nest 32 levels at most when they are decoded.
+///
+/// The maps a pattern's match builds of its events nest no deeper: a field
+/// that would is left out of them. The parser refuses a constant that would
+/// nest deeper.
+pub const MAX_VALUE_DEPTH: usize = 64;
+
 /// Maximum number of elements in an array value. The first ones are kept.
 pub const MAX_ARRAY_ELEMENTS: usize = 10_000;
 

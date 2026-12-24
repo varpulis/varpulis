@@ -1740,6 +1740,7 @@ const NOPE = null
 const AT = @2026-12-01T09:00:00Z
 const HOLES = [1, null]
 const PORTS = 1..1024
+const HOURS = {\"day\": 8..18, \"all\": [8..18, 0], \"from\": @2026-12-01T09:00:00Z}
 const SITE = upper(\"eu\")
 var last = \"eu\"
 const JOINED = \"in.\" + \"eu\"
@@ -1774,13 +1775,13 @@ fn with_parameter(param: &str, value: &str) -> [String; 5] {
 const REFUSED: &str = r#"
 topic | null | `topic: null`: null is not a topic
 topic | 5s | `topic: 5s`: a duration is not a topic
-topic | WAIT | `topic: 5s`: a duration is not a topic
+topic | WAIT | `topic: WAIT`: a duration is not a topic
 topic | ["a"] | `topic: ["a"]`: a list is not a topic
-topic | PAIR | `topic: ["a", 1]`: a list is not a topic
-topic | BOTH | `topic: {"a": 1}`: a map is not a topic
-topic | "x-" + N | `topic: "x-" + 3`: `+` joins strings, and `3` is not one
+topic | PAIR | `topic: PAIR`: a list is not a topic
+topic | BOTH | `topic: BOTH`: a map is not a topic
+topic | "x-" + N | `topic: "x-" + N`: `+` joins strings, and `N` is not one
 topic | "x-" + null | `topic: "x-" + null`: `+` joins strings, and `null` is not one
-topic | "x-" + PAIR | `topic: "x-" + ["a", 1]`: `+` joins strings, and `["a", 1]` is not one
+topic | "x-" + PAIR | `topic: "x-" + PAIR`: `+` joins strings, and `PAIR` is not one
 topic | NOPE | `topic: NOPE`: the constant `NOPE` is not a literal a parameter can hold
 topic | AT | `topic: AT`: the constant `AT` is not a literal a parameter can hold
 topic | HOLES | `topic: HOLES`: the constant `HOLES` is not a literal a parameter can hold
@@ -1788,7 +1789,7 @@ topic | @2026-12-01T09:00:00Z | `topic: @2026-12-01T09:00:00Z`: a timestamp is n
 topic | {"a": null} | `topic: {"a": null}`: a map is not a topic
 topic | {"a": region} | `topic: {"a": region}`: a map is not a topic
 topic | {"a": "x-" + region} | `topic: {"a": "x-" + region}`: a map is not a topic
-topic | [{"a": REGION, "b": [region]}] | `topic: [{"a": "eu", "b": [region]}]`: a list is not a topic
+topic | [{"a": REGION, "b": [region]}] | `topic: [{"a": REGION, "b": [region]}]`: a list is not a topic
 topic | ["a", upper(region)] | `topic: ["a", upper(region)]`: a list is not a topic
 topic | upper(region) | `topic: upper(region)`: a topic reads names, and does not compute `upper(region)`
 topic | "x-" + upper(region) | `topic: "x-" + upper(region)`: a topic reads names, and does not compute `upper(region)`
@@ -1798,17 +1799,17 @@ topic | "x-" + 5 | `topic: "x-" + 5`: `+` joins strings, and `5` is not one
 topic | "x-" + true | `topic: "x-" + true`: `+` joins strings, and `true` is not one
 topic | false + region | `topic: false + region`: `+` joins strings, and `false` is not one
 topic | SITES | `topic: SITES`: the constant `SITES` is not a literal a parameter can hold
-topic | SITES.in | `topic: {"us": "nyc"}`: a map is not a topic
+topic | SITES.in | topic: SITES.`in`: a map is not a topic
 topic | SITES.xx | `topic: SITES.xx`: the constant `SITES` has no value under `xx`
 topic | SITES.no | `topic: SITES.no`: the constant `SITES` has no value under `no`
 topic | SITES.eu.x | `topic: SITES.eu.x`: the constant `SITES` has no value under `eu.x`
 topic | REGION.x | `topic: REGION.x`: the constant `REGION` has no value under `x`
-topic | "x-" + SITES.n | `topic: "x-" + 4`: `+` joins strings, and `4` is not one
+topic | "x-" + SITES.n | `topic: "x-" + SITES.n`: `+` joins strings, and `SITES.n` is not one
 topic | "x-" + SITES.xx + region | `topic: "x-" + SITES.xx + region`: the constant `SITES` has no value under `xx`
-topic | [SITES.eu, SITES.xx] | `topic: ["par", SITES.xx]`: a list is not a topic
+topic | [SITES.eu, SITES.xx] | `topic: [SITES.eu, SITES.xx]`: a list is not a topic
 topic | upper(REGION) | `topic: upper(REGION)`: a topic reads names, and does not compute `upper(REGION)`
 topic | SITES["xx"] | `topic: SITES["xx"]`: a topic reads names, and does not compute `SITES["xx"]`
-topic | N + 2 + "-x" | `topic: 5 + "-x"`: `+` joins strings, and `5` is not one
+topic | N + 2 + "-x" | `topic: N + 2 + "-x"`: `+` joins strings, and `N + 2` is not one
 topic | PORTS | `topic: PORTS`: the constant `PORTS` is not a literal a parameter can hold
 qos | T.region | `qos`: a parameter is worked out when the program loads: it calls no function and reads no event
 qos | upper(SITE) | `qos`: a parameter is worked out when the program loads: it calls no function and reads no event
@@ -1825,6 +1826,9 @@ qos | ["a", T.n + 2] | `qos`: a parameter is worked out when the program loads: 
 qos | SITES["xx"] | `qos`: the constant `SITES` has no value under `xx`
 qos | SITES.in["xx"] | `qos`: the constant `SITES` has no value under `in.xx`
 qos | PAIR[9] | `qos`: the constant `PAIR` has no value under `9`
+qos | HOURS["day"] | `qos`: the constant `HOURS` holds a range under `day`, which no parameter takes
+qos | HOURS.all[0] | `qos`: the constant `HOURS` holds a range under `all.0`, which no parameter takes
+qos | HOURS.from | `qos`: the constant `HOURS` holds a timestamp under `from`, which no parameter takes
 qos | SITES.xx | `qos`: the constant `SITES` has no value under `xx`
 qos | {"a": SITES.in.xx} | `qos`: the constant `SITES` has no value under `in.xx`
 qos | null | `qos`: a parameter cannot hold null
@@ -5001,6 +5005,7 @@ fn w018_a_constant_read_in_the_place_of_a_declared_field_is_said() {
         "stream S = E\n    .select(limit, more: limit + 1)\n    .emit(x: 1)\n",
         "stream S = E\n    .emit(x: [name, limit])\n",
         "stream S = E\n    .where(name != \"a # b\" and limit > 3)\n    .emit(x: 1)\n",
+        "stream T = E\n    .emit(x: 1)\nstream S = merge(T, F)\n    .where(limit > 3)\n    .emit(x: 1)\n",
     ] {
         let told = reads(stream);
         assert!(
@@ -5008,6 +5013,69 @@ fn w018_a_constant_read_in_the_place_of_a_declared_field_is_said() {
             "{stream}{told:?}"
         );
     }
+    // The match of a join holds the field of each source, and its name says whose.
+    let joined = reads(
+        "stream S = join(E, F)\n    .on(E.limit == F.limit)\n    .window(1m)\n    \
+         .where(limit > 3)\n    .emit(x: 1)\n",
+    );
+    let says =
+        "1:1 W018 `limit` is a constant and a field of `event E`: a stream that reads `limit` \
+                reads the constant; rename one of them; `E.limit` gives the field";
+    assert!(joined.iter().any(|d| d == says), "{joined:?}");
+    // The match of a pattern holds the field of each step, under the name of the step.
+    let steps = |field: &str, first: &str, reader: &str| {
+        told(&format!(
+            "const e_{field} = 5\n{events}stream M = {first} as e -> F as f\n    .within(1m)\n\
+             {reader}.where(e_{field} > 3)\n    .emit(x: 1)\n"
+        ))
+    };
+    for reader in ["    ", "stream S = M\n    "] {
+        // Every event has its time and its type.
+        for (field, first) in [("limit", "E"), ("timestamp", "G"), ("event_type", "G")] {
+            let says = format!(
+                "1:1 W018 `e_{field}` is a constant and the field `{field}` of the step `e`: a \
+                 stream that reads `e_{field}` reads the constant; rename one of them; \
+                 `e.{field}` gives the field"
+            );
+            let told = steps(field, first, reader);
+            assert!(told.contains(&says), "{told:?}");
+        }
+        let told = steps("limit", "G", reader);
+        assert!(!told.iter().any(|d| d.contains(" W018 ")), "{told:?}");
+    }
+    // So does the event that an `.emit as T()` gives on, from one to the next.
+    let given_on = |stream: &str, reads: &str| {
+        told(&format!(
+            "const {reads} = 5\n{events}event On:\n    name: str\nevent Last:\n    name: str\n\
+             {stream}    .emit as On()\nstream T = On\n    .emit as Last()\nstream U = Last\n    \
+             .where({reads} > 3)\n    .emit(x: 1)\n"
+        ))
+    };
+    let of_a_pattern = "stream S = E as e -> F as f\n    .within(1m)\n";
+    let of_a_join = "stream S = join(E, F)\n    .on(E.limit == F.limit)\n    .window(1m)\n";
+    for (stream, reads, field) in [
+        (
+            "stream S = E\n    .where(name != \"a\")\n",
+            "limit",
+            "a field of `event E`",
+        ),
+        (of_a_join, "limit", "a field of `event E`"),
+        (of_a_pattern, "f_limit", "the field `limit` of the step `f`"),
+        (
+            of_a_pattern,
+            "e_timestamp",
+            "the field `timestamp` of the step `e`",
+        ),
+    ] {
+        let says = format!(
+            "1:1 W018 `{reads}` is a constant and {field}: a stream that reads `{reads}` reads \
+             the constant; rename one of them"
+        );
+        let told = given_on(stream, reads);
+        assert!(told.contains(&says), "{told:?}");
+    }
+    let told = given_on("stream S = E\n    .emit(name: name)\n", "limit");
+    assert!(!told.iter().any(|d| d.contains(" W018 ")), "{told:?}");
     // Nothing reads the constant where the event has the field.
     for stream in [
         "",
@@ -5233,9 +5301,12 @@ fn w063_is_said_of_a_timer_that_has_a_duration() {
 /// What the engine does not run is said with its value cut, as the rest is.
 #[test]
 fn e102_a_message_on_a_timer_cuts_a_long_value() {
-    let list = vec!["12345"; 500].join(", ");
-    for timer in ["timer(K)", "timer(1m, initial_delay: K)"] {
-        let vpl = format!("const K = [{list}]\nstream S = {timer}\n    .emit(x: 1)\n");
+    let list = format!("[{}]", vec!["12345"; 500].join(", "));
+    for timer in ["timer(@)", "timer(1m, initial_delay: @)"] {
+        let vpl = format!(
+            "stream S = {}\n    .emit(x: 1)\n",
+            timer.replace('@', &list)
+        );
         let said = check_sync_engine_support(&parse(&vpl).unwrap()).diagnostics;
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0].code, Some("E102"));

@@ -32,6 +32,14 @@ fn constructs(n: usize) -> Vec<(&'static str, String)> {
         // A method is an access and a call.
         ("call", emit(&format!("x{}", ".abs()".repeat(n / 2)))),
         ("index", emit(&format!("x{}", "[0]".repeat(n)))),
+        // Past the lists that the constant holds, there is no value.
+        (
+            "index of a constant",
+            format!(
+                "const K = [[1]]\n{}",
+                emit(&format!("K{} ?? 1", "[0]".repeat(n)))
+            ),
+        ),
         (
             "where",
             format!(

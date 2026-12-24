@@ -13,7 +13,8 @@ description = "Core types and AST for VPL"
 # variant added to an exhaustive public enum is reported as a breaking change;
 # it is taken against the 0.11.0 baseline, as the runtime's are (and without
 # `#[non_exhaustive]`, which would break every exhaustive match outside this
-# crate once more).
+# crate once more). `Expr` gains `Constant` in the same way: the name of a
+# constant and what it holds, which every place that reads it shares.
 #
 # `WindowArgs` gains `lag`, the lag a join's window sets
 # (`.window(1m, lag: 5m)`): the AST holds what the program writes. A field

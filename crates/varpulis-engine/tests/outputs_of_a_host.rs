@@ -560,7 +560,9 @@ U@1000 n=2 region=us
 without topic: 2
 
 # the fields of each step, the last event of one that takes several, in a
-# topic at the end and in one before other operators
+# topic at the end and in one before other operators; `a` is the step there
+const a = {host: "h0"}
+
 stream S = A as a
     -> all B as b
     -> C as c
@@ -592,6 +594,22 @@ A@0 host=h1
 B@1000 host=h2 n=1
   S@1000 > Bus:from.h1 b_n=1
   S@1000 > Log:h2 b_n=1
+
+# the same names, after a constant and beside an entry of one
+const FROM = "from."
+const BETWEEN = {hosts: ".to."}
+
+stream M = A as a
+    -> B as b
+    .within(10s)
+
+stream S = M as m
+    .to(Bus, topic: FROM + m.a.host + BETWEEN.hosts + m.b.host)
+--
+shows: b_n
+A@0 host=h1
+B@1000 host=h2 n=1
+  S@1000 > Bus:from.h1.to.h2 b_n=1
 
 # the entries of a constant
 const SITES = {"eu": "par", "us": "nyc", "shard": 3}
@@ -1985,7 +2003,7 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             "connector Bus = nats(url: \"nats://h\")\nconst N = 3\n\n\
              stream S = T\n    .to(Bus, qos: 1, topic: \"shard-\" + N)\n    .emit(n: n)\n",
             "5:22",
-            "`topic: \"shard-\" + 3`: `+` joins strings, and `3` is not one",
+            "`topic: \"shard-\" + N`: `+` joins strings, and `N` is not one",
             PER_TO,
         ),
         (
@@ -2005,7 +2023,7 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             "connector Bus = nats(url: \"nats://h\")\nconst SITES = [\"eu\"] \n\
              stream S = T\n    .to(Bus, topic: \"in.\" + SITES)\n",
             "4:14",
-            "`topic: \"in.\" + [\"eu\"]`: `+` joins strings, and `[\"eu\"]` is not one",
+            "`topic: \"in.\" + SITES`: `+` joins strings, and `SITES` is not one",
             PER_TO,
         ),
         (
@@ -2019,7 +2037,7 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             "connector Bus = nats(url: \"nats://h\")\nconst P = \"in.\"\n\
              stream S = T\n    .to(Bus, topic: P + T.region + \"-\" + (n + 1))\n",
             "4:14",
-            "`topic: \"in.\" + T.region + \"-\" + (n + 1)`: `+` joins strings, and `1` is not one",
+            "`topic: P + T.region + \"-\" + (n + 1)`: `+` joins strings, and `1` is not one",
             PER_TO,
         ),
         (

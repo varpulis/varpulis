@@ -635,6 +635,8 @@ impl<'p> Pattern<'p> {
         let is_a_field =
             |alias: &str, member: &str| self.taken_as(alias).is_some() && member != "LEN";
         let mut plain = match e {
+            // An entry of a constant, `LIMITS.high`.
+            e if !std::ptr::eq(e.literal(), e) => return true,
             Expr::Ident(name) => name.split_once('.').is_some_and(|(a, f)| is_a_field(a, f)),
             Expr::Member { expr, member } => {
                 return matches!(&**expr, Expr::Ident(alias) if is_a_field(alias, member));
@@ -648,7 +650,7 @@ impl<'p> Pattern<'p> {
                         .iter()
                         .all(|arg| matches!(arg, Arg::Positional(e) if self.is_plain(e)));
             }
-            Expr::Index { expr, .. } => matches!(**expr, Expr::Array(_) | Expr::Map(_)),
+            Expr::Index { expr, .. } => matches!(expr.literal(), Expr::Array(_) | Expr::Map(_)),
             Expr::Slice { .. }
             | Expr::OptionalMember { .. }
             | Expr::If { .. }
