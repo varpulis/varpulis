@@ -7,9 +7,11 @@
 //! back. [`codec`](crate::codec) writes one to bytes and reads it; where the
 //! bytes are kept is the host's.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use indexmap::map::Entry;
 use indexmap::IndexMap;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
@@ -782,6 +784,10 @@ mod value_format {
     }
 }
 
+/// The windows of a [`WindowCheckpoint`] by key, one for each.
+type WindowsByKey<'a> =
+    IndexMap<varpulis_core::PartitionKey, Cow<'a, PartitionedWindowCheckpoint>, FxBuildHasher>;
+
 /// Checkpoint for window state
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WindowCheckpoint {
@@ -843,6 +849,26 @@ impl WindowCheckpoint {
             window_start_ns: window.window_start_ns,
             ..Self::default()
         }
+    }
+
+    /// The window of each value of `field`, and how many events are in none.
+    ///
+    /// Two partitions of a snapshot can be of one key: `[7]` and `[7.0]` were
+    /// two. Their windows are brought together, in the order of their texts
+    /// ([`PartitionedWindowCheckpoint::join`]).
+    pub(crate) fn by_key(&self, field: &str) -> (WindowsByKey<'_>, u64) {
+        let mut without_key = self.events.len() as u64;
+        let mut partitions: Vec<_> = self.partitions.iter().collect();
+        partitions.sort_unstable_by_key(|(text, _)| *text);
+        let mut windows = WindowsByKey::default();
+        for (text, window) in partitions {
+            match window.key(field, text).map(|key| windows.entry(key)) {
+                Some(Entry::Vacant(entry)) => _ = entry.insert(Cow::Borrowed(window)),
+                Some(Entry::Occupied(mut entry)) => entry.get_mut().to_mut().join(window),
+                None => without_key += window.events.len() as u64,
+            }
+        }
+        (windows, without_key)
     }
 
     /// Whether no event is in it: its clocks alone say that the window read
@@ -918,6 +944,23 @@ impl PartitionedWindowCheckpoint {
     /// A sliding window's next start, read as [`Self::closed_through`] is.
     pub(crate) fn window_start(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         time_of(self.window_start_ns, self.window_start_ms)
+    }
+
+    /// Bring in the window of a key that is this one: the events of both, in
+    /// the order of their times. What comes before the end of the last window
+    /// that either closed is late. A sliding window opens with the first
+    /// event held, so that each is in one. A sliding count window has taken
+    /// since its last result what each of the two has.
+    fn join(&mut self, other: &Self) {
+        self.events.extend_from_slice(&other.events);
+        self.events.sort_by_key(SerializableEvent::time);
+        if other.closed_through() > self.closed_through() {
+            self.closed_through_ms = other.closed_through_ms;
+            self.closed_through_ns = other.closed_through_ns;
+        }
+        (self.window_start_ms, self.window_start_ns) = (None, None);
+        let since = self.since_emit.zip(other.since_emit);
+        self.since_emit = since.map(|(a, b)| a.saturating_add(b));
     }
 
     /// This checkpoint, filed under `key`.

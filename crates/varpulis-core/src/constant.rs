@@ -21,6 +21,7 @@
 //! in a constant and in the body of a function, which the evaluator computes.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use crate::ast::{Arg, BinOp, Expr, UnaryOp};
@@ -188,7 +189,7 @@ pub fn size(e: &Expr) -> Option<Size> {
         } if matches!(**expr, Expr::Int(_) | Expr::Float(_)) => Some(one(1)),
         Expr::Constant(constant) => Some(constant.size),
         // Its bounds alone, however long the list is.
-        Expr::Range { start, end, .. } if is_number(start) && is_number(end) => {
+        Expr::Range { start, end, .. } if is_an_end(start) && is_an_end(end) => {
             all(&mut [&**start, &**end].into_iter())
         }
         Expr::Array(items) => all(&mut items.iter()),
@@ -197,14 +198,19 @@ pub fn size(e: &Expr) -> Option<Size> {
     }
 }
 
-/// Whether `e` is a number: `5`, `-5`.
-fn is_number(e: &Expr) -> bool {
-    match e.literal() {
-        Expr::Int(_) | Expr::Float(_) => true,
+/// Whether `e` is a number that a range can end at: `5`, `-5`, `2.5`, and no float
+/// past the integers.
+fn is_an_end(e: &Expr) -> bool {
+    let (number, sign) = match e.literal() {
         Expr::Unary {
             op: UnaryOp::Neg,
             expr,
-        } => matches!(**expr, Expr::Int(_) | Expr::Float(_)),
+        } => (&**expr, -1.0),
+        e => (e, 1.0),
+    };
+    match number {
+        Expr::Int(_) => true,
+        Expr::Float(f) => arith::whole(sign * f).is_some(),
         _ => false,
     }
 }
@@ -532,35 +538,15 @@ fn binary(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
     let holds = match op {
         BinOp::Eq => left.vpl_eq(right),
         BinOp::NotEq => !left.vpl_eq(right),
-        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            let order = order(left, right)?;
-            match op {
-                BinOp::Lt => order.is_lt(),
-                BinOp::Le => order.is_le(),
-                BinOp::Gt => order.is_gt(),
-                _ => order.is_ge(),
-            }
-        }
+        BinOp::Lt => left.vpl_ordered(right, Ordering::is_lt)?,
+        BinOp::Le => left.vpl_ordered(right, Ordering::is_le)?,
+        BinOp::Gt => left.vpl_ordered(right, Ordering::is_gt)?,
+        BinOp::Ge => left.vpl_ordered(right, Ordering::is_ge)?,
         BinOp::In => is_in(left, right)?,
         BinOp::NotIn => !is_in(left, right)?,
         _ => return arith::binary(op, left, right),
     };
     Some(Value::Bool(holds))
-}
-
-/// How two values of one kind are ordered: two numbers, two texts, two
-/// durations or two times.
-fn order(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
-    match (left, right) {
-        (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
-        (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
-            left.as_float()?.partial_cmp(&right.as_float()?)
-        }
-        (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
-        (Value::Duration(a), Value::Duration(b)) => Some(a.cmp(b)),
-        (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(b)),
-        _ => None,
-    }
 }
 
 /// Whether `value` is in `whole`: an element of a list, a key of a map, a part

@@ -29,6 +29,9 @@ const OPERANDS: &[&str] = &[
     "3",
     "-2",
     "9223372036854775807",
+    "9007199254740993",
+    "9007199254740992.0",
+    "9223372036854775808.0",
     "2.5",
     "3.0",
     "-0.5",
@@ -218,9 +221,8 @@ fn a_constant_holds_what_its_expression_gives() {
         let two = OPERATIONS.contains(operation);
         let ys = if two { OPERANDS } else { &OPERANDS[..1] };
         // A list longer than one may be ends the evaluation of the event.
-        let too_long = |(x, y): &(&str, &str)| {
-            operation.starts_with("x..") && y.len() == i64::MAX.to_string().len() && x != y
-        };
+        let too_long =
+            |(x, y): &(&str, &str)| operation.starts_with("x..") && y.len() > 15 && x != y;
         let operands = OPERANDS
             .iter()
             .flat_map(|x| ys.iter().map(move |y| (*x, *y)));

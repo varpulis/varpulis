@@ -54,8 +54,8 @@ impl Val {
     }
 
     /// A text two equal values share: numbers by value, so `3` and `3.0`
-    /// compare equal (the docs say numeric aggregates are floats and
-    /// comparisons widen; whether an emit prints `3` or `3.0` is not a
+    /// compare equal (the docs say that numeric aggregates are floats, and that
+    /// the two are one number; whether an emit prints `3` or `3.0` is not a
     /// result).
     pub fn canon(&self) -> String {
         match self {
