@@ -626,12 +626,14 @@ fn structural_condition(
             } = right.as_ref()
             {
                 return match object.as_ref() {
-                    Expr::Ident(alias) if is_alias(alias) => Predicate::CompareRef {
-                        field: field.clone(),
-                        op: compare_op,
-                        ref_alias: alias.clone(),
-                        ref_field: member.clone(),
-                    },
+                    Expr::Ident(alias) if is_alias(alias) && !member.is_empty() => {
+                        Predicate::CompareRef {
+                            field: field.clone(),
+                            op: compare_op,
+                            ref_alias: alias.clone(),
+                            ref_field: member.clone(),
+                        }
+                    }
                     _ => whole(),
                 };
             }

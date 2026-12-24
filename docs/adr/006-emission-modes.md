@@ -139,8 +139,8 @@ trend:
    it, either side. The key's value is the base's, or that alias's; the
    events without a value there, or with `null`, are one more group. A key
    inside a function, under `or` or `not`, between two different fields
-   or paths, or reached through an index is a condition like any other.
-   The engine reads the keys from the condition once, at load.
+   or paths, or reached through a place in a list (`tags[0]`) is a condition
+   like any other. The engine reads the keys from the condition once, at load.
 2. **Until the trend's first point, the base moves where the anchor step
    completes:** at the step, at either alternative of an `or`, at the
    second half of an `and`, or at the last step of a sequence inside them.

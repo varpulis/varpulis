@@ -51,6 +51,50 @@ fn step<'e>(
     event.step(name)
 }
 
+/// The event that `named`, a name alone, is ([`alone`]), as a map ([`map`]).
+pub(super) fn whole(named: &Expr, event: &Event, ctx: &SequenceContext) -> Option<Value> {
+    pay_steps(1)?;
+    map(alone(named, event, ctx)?, MAX_VALUE_DEPTH - 1)
+}
+
+/// The name in `e`, where `e` is the event of a name alone: `o` in `o.`, as the
+/// load writes it.
+pub(super) fn is_alone(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::Member { expr, member } if member.is_empty() => Some(expr),
+        _ => None,
+    }
+}
+
+/// The event that `named`, a name alone, is: in this order, the event at hand by
+/// the alias of the stream's source, the one a run holds under an alias of the
+/// pattern, and what the event at hand has under the name ([`Event::named`]).
+/// `m.b` is what the match that `m` is has under the name `b`.
+pub(super) fn alone<'e>(
+    named: &Expr,
+    event: &'e Event,
+    ctx: &'e SequenceContext,
+) -> Option<&'e Event> {
+    match named {
+        Expr::Ident(name) => {
+            pay_walk(name.len())?;
+            if ctx.names_the_event(name) {
+                return Some(event);
+            }
+            let held = ctx.get(name);
+            if held.is_some() || ctx.is_alias(name) {
+                return held;
+            }
+            event.named(name)
+        }
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
+            pay_walk(member.len())?;
+            alone(expr, event, ctx)?.named(member)
+        }
+        _ => None,
+    }
+}
+
 /// The event that `expr` names whole: `first(b)`, `last(b)` or `b[i]`.
 /// `None` when it names none of a step; `Some(None)` when the step took no
 /// such event.

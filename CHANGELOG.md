@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: the alias of a step is its event
+
+- The alias of a step, read alone, is the event that the step took, as a map of
+  its fields, its `timestamp` and its `event_type`: what `last(o)` gives. A
+  function of the program takes it, `is_valid(o)`, an `.emit()` gives it,
+  `.emit(order: o)`, `o["amount"]` and `keys(o)` read it, and `o == p` compares
+  two. It is null where the step took no event, on one side of an `or`: `p is
+  null` holds there.
+- So is the name of a source on the match of a join, `Payment is null` in a
+  `left_join`; so are the alias of the event that a stream reads and, once it is
+  declared, its type, and in the condition of a step the type of the event it
+  judges, `Payment where is_large(Payment) as p`. `m.Order` is the event of
+  `Order` in the match that `m` is, and `m.Order.amount` a field of it: by the
+  name of the stream that makes the match, by an alias, and by that of a step
+  which took it.
+- A field of the event at hand comes first: one that its type declares, that an
+  operator gives, that every event has, `timestamp` and `event_type`, or that is
+  the key of the pattern. An event that nothing declares may have a field of any
+  name: compared, computed with, tested for null, read by a key or by a built-in
+  function, or given under its own name, the name is that field, and but where it
+  is compared or computed with, a warning says so (W055)
+  ([An event by its name](docs/language/syntax.md#an-event-by-its-name)).
+- The body of a function reads the fields of the event it is called for, and no
+  event by its name (W055): give it the event as a parameter, `is_valid(o)`.
+- The alias stands for the event until an operator gives other fields. After
+  `.select(total: o.amount)` it is refused (E055), and `.select(o, total:
+  o.amount)` gives the event too.
+- The alias of a closure is several events, and is refused alone (E055):
+  `last(b)`, `collect(b)` and `count(b)` read them. So is the alias of a `NOT`,
+  and in the condition of a step its own, which is bound once the event is taken,
+  and that of a later step.
+- `b["x"]` is `b.x`, for a step `b`, also in the key of a trend: `g == first["g"]`
+  makes a group for each `g`.
+
+### Changed (breaking): a name alone is the event whose type is declared without it
+
+An alias, or the name of a type or of a source of a join, is the event where the
+event read is declared, and declared without a field of that name. It is so in
+whatever takes a value: `.emit(user: user)` and `.select(user)`, `user is null`
+and `user ?? 0`, `user["id"]`, `len(user)`, `coalesce(user, 0)`, a list, a map,
+an argument, `last(user)` in an `.aggregate()`. Nothing is said of it at load:
+declare the field in the `event` if your events carry it. An alias that stands
+for no one event there, that of a closure, of a `NOT`, and in the condition of a
+step its own or that of a later step, is refused in these forms (E055).
+
+```vpl
+event Login:
+    id: int
+    user: str
+
+stream Logins = Login as user
+    .emit(user: user)
+```
+
+With `user: str`, `Logins` gives the field `user` of each login; without that
+line, the login itself. Compared or computed with, `user == "ann"`, it is the
+field either way, and one that is not declared is warned about (W034).
+
 ### Changed (breaking): a snapshot is put back whole, or refused with what differs
 
 `Program::restore` compares the whole of a snapshot with the program before it
@@ -1697,22 +1755,13 @@ at load, with the line, the construct as written and what is accepted.
 - A name that no match of a join gives (E055), in the join, in the streams
   below that read its matches as they are and in the functions they call:
   `Paymnt.amount`, where no source is `Paymnt`; `Payment.amount`, where two
-  sources read `Payment`; a field that a source does not give, in the `.on()`
-  too; and `m.Payment.amount` in a step that takes the matches as `m`: write
-  ``m.`Payment.amount` ``. An event from outside may carry an object `Paymnt`
-  or `Payment`: where a source is one, the first two load, and are warned
-  about (W055) where they look like a mistake. `varpulis check` warns about a
+  sources read `Payment`; and a field that a source does not give, in the
+  `.on()` too. An event from outside may carry an object `Paymnt` or `Payment`:
+  where a source is one, the first two load, and are warned about (W055) where
+  they look like a mistake. `varpulis check` warns about a
   field that a source is not declared with (W034) in the operators of the join
   and in those of a stream below it, and about a bare name in the `.where()` of
   a join (W035) only where every source is declared.
-- An alias read alone, or the name of an event's type, of a stream or of a
-  source of a join (E055): `is_valid(o)`, `a == b`, `p is null`,
-  `.emit(order: o)`, `Payment is null`. It stands for the event, which is no
-  value: give a function the fields it reads, compare a field of each, after a
-  sequence read the event whole as `first(p)`, and on a join test the key of
-  the source, `Payment.id is null`. An event from outside may carry a field
-  with the name of its alias: declare it where it is given or passed to a
-  function.
 - A `var` read in a stream, where the event holds no field of that name (E055):
   a stream reads none, since its value can change. Declare it `let limit = 5`.
   On an event from outside that is not declared with the field, it is warned
@@ -2974,7 +3023,8 @@ is refused on its closing brace, and so is `x => {}`: braces right after
   of a step before it (`sensor_id == first.sensor_id`,
   `meta.site == first.meta.site`, either side). A key inside a function,
   under `or` or `not`, between two different fields or paths, or reached
-  through an index makes no group: it is a condition like any other.
+  through a place in a list (`tags[0]`) makes no group: it is a condition like
+  any other.
 - At most one run per group is past its anchor step, waiting for the
   trend's first point or in the trend. Runs inside the anchor step and in
   the steps before it follow the selection and its bounds, as in a

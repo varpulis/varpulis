@@ -493,17 +493,17 @@ impl Engine {
         source: &str,
         program: &Program,
     ) -> Result<(), error::EngineError> {
-        self.check(Some(source), program)?;
+        let written = self.check(Some(source), program)?;
         Self::check_support(Some(source), program)?;
-        self.load_program(program)
+        self.load_program(&written)
     }
 
     /// [`Engine::load_with_source`] with no source text: an error names no
     /// position. It refuses a second program too.
     pub fn load(&mut self, program: &Program) -> Result<(), error::EngineError> {
-        self.check(None, program)?;
+        let written = self.check(None, program)?;
         Self::check_support(None, program)?;
-        self.load_program(program)
+        self.load_program(&written)
     }
 
     /// The error a load of `program` gives beside the constructs the engine
@@ -512,7 +512,7 @@ impl Engine {
     /// engine, so nothing runs a program that a load refuses.
     pub fn error_beside(mut self, program: &Program) -> Option<error::EngineError> {
         self.check(None, program)
-            .and_then(|()| self.load_program(program))
+            .and_then(|written| self.load_program(&written))
             .err()
     }
 
@@ -531,11 +531,17 @@ impl Engine {
             program,
             &varpulis_core::validate::HostFunctions::default(),
         )
+        .map(drop)
     }
 
     /// [`Self::validate`], with the aggregate functions registered on this
-    /// engine from Rust taken as known. A second program is refused.
-    fn check(&self, source: Option<&str>, program: &Program) -> Result<(), error::EngineError> {
+    /// engine from Rust taken as known. A second program is refused. Gives the
+    /// program as it is loaded.
+    fn check(
+        &self,
+        source: Option<&str>,
+        program: &Program,
+    ) -> Result<Program, error::EngineError> {
         if self.loaded {
             return Err(error::EngineError::Compilation(
                 "an engine runs one program: make another engine for this one".to_string(),
@@ -572,9 +578,10 @@ impl Engine {
         source: Option<&str>,
         program: &Program,
         host: &varpulis_core::validate::HostFunctions,
-    ) -> Result<(), error::EngineError> {
-        let validation =
-            varpulis_core::validate::validate_hosted(source.unwrap_or_default(), program, host);
+    ) -> Result<Program, error::EngineError> {
+        let source_text = source.unwrap_or_default();
+        let (validation, written) =
+            varpulis_core::validate::validate_to_load(source_text, program, host);
         Self::refuse_errors(source, &validation)?;
         for warning in validation
             .diagnostics
@@ -583,7 +590,7 @@ impl Engine {
         {
             warn!(target: VALIDATOR_LOG_TARGET, "{}", warning.message);
         }
-        Ok(())
+        Ok(written)
     }
 
     /// A named pattern, its `within` read once, here: one the engine cannot

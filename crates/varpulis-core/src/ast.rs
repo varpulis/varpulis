@@ -60,6 +60,41 @@ impl Program {
             }
         }
     }
+
+    /// [`Self::each_expr`], to change them: what an expression holds comes
+    /// before it, so that `f` does not see what it writes.
+    pub(crate) fn each_expr_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        fn inside(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+            e.each_child_mut(&mut |child| inside(child, f));
+            f(e);
+        }
+        let mut each = |e: &mut Expr| inside(e, f);
+        for Spanned { node, .. } in &mut self.statements {
+            match node {
+                Stmt::FnDecl { body, .. } => {
+                    for stmt in body {
+                        stmt.node.each_expr_mut(&mut each);
+                    }
+                }
+                Stmt::StreamDecl { source, ops, .. } => {
+                    source.expressions_mut().into_iter().for_each(&mut each);
+                    for op in ops {
+                        op.expressions_mut().into_iter().for_each(&mut each);
+                    }
+                }
+                Stmt::PatternDecl {
+                    expr,
+                    within,
+                    partition_by,
+                    ..
+                } => {
+                    expr.each_filter_mut(&mut each);
+                    within.iter_mut().chain(partition_by).for_each(&mut each);
+                }
+                _ => node.each_expr_mut(&mut each),
+            }
+        }
+    }
 }
 
 /// Top-level statement
@@ -298,6 +333,46 @@ impl Stmt {
             | Self::ContextDecl { .. } => {}
         }
     }
+
+    /// [`Self::each_expr`], to change them.
+    pub(crate) fn each_expr_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        fn block(body: &mut [Spanned<Stmt>], f: &mut dyn FnMut(&mut Expr)) {
+            for stmt in body {
+                stmt.node.each_expr_mut(f);
+            }
+        }
+        match self {
+            Self::VarDecl { value, .. }
+            | Self::ConstDecl { value, .. }
+            | Self::Assignment { value, .. }
+            | Self::Expr(value)
+            | Self::Return(Some(value)) => f(value),
+            Self::If {
+                cond,
+                then_branch,
+                elif_branches,
+                else_branch,
+            } => {
+                f(cond);
+                block(then_branch, f);
+                for (cond, branch) in elif_branches {
+                    f(cond);
+                    block(branch, f);
+                }
+                block(else_branch.as_deref_mut().unwrap_or_default(), f);
+            }
+            Self::For { iter, body, .. } => {
+                f(iter);
+                block(body, f);
+            }
+            Self::While { cond, body } => {
+                f(cond);
+                block(body, f);
+            }
+            Self::Emit { fields, .. } => fields.iter_mut().for_each(|field| f(&mut field.value)),
+            _ => {}
+        }
+    }
 }
 
 /// Connector parameter: `host: "localhost"` or `port: 1883`
@@ -344,6 +419,22 @@ impl SasePatternExpr {
             Self::FollowedBy(parts) | Self::And(parts) | Self::Or(parts) => {
                 for p in parts {
                     p.collect_items(out);
+                }
+            }
+        }
+    }
+
+    /// Calls `f` with the condition of each item, in source order, to change
+    /// it.
+    fn each_filter_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        match self {
+            Self::Seq(items) => items
+                .iter_mut()
+                .filter_map(|i| i.filter.as_mut())
+                .for_each(f),
+            Self::FollowedBy(parts) | Self::And(parts) | Self::Or(parts) => {
+                for part in parts {
+                    part.each_filter_mut(f);
                 }
             }
         }
