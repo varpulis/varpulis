@@ -526,20 +526,17 @@ mod tests {
             reads_on("B", 3, clocks),
             (true, vec![vec![(3, 0)], both.clone()])
         );
-        // The clock of the `B`s is behind that of the `A`s.
+        // No `A` can come before that `B`. The clock of the `B`s is behind.
         let clocks = [Some(6), Some(3)];
-        assert_eq!(reads_on("A", 6, clocks), (true, vec![vec![(3, 0)], both]));
+        assert_eq!(reads_on("A", 6, clocks), (true, vec![vec![], both]));
         // Both have come to 6, and a `B` comes late.
         let clocks = [Some(6), Some(6)];
-        assert_eq!(
-            reads_on("B", 4, clocks),
-            (true, vec![vec![(3, 0), (4, 0)], vec![(7, 0)]])
-        );
+        assert_eq!(reads_on("B", 4, clocks), (true, vec![vec![], vec![(7, 0)]]));
         // Nothing is held after this one.
         let clocks = [Some(8), Some(6)];
         assert_eq!(
             reads_on("A", 8, clocks),
-            (false, vec![vec![(3, 0), (4, 0)], vec![(7, 0)]])
+            (false, vec![vec![], vec![(7, 0)]])
         );
     }
 
