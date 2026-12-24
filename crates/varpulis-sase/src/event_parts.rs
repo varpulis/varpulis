@@ -289,15 +289,9 @@ impl EventParts {
         event: &Event,
         evaluator: Option<&dyn ExprEvaluator>,
     ) -> bool {
-        let Some(site) = self.step[state] else {
-            return true;
-        };
-        self.verdict(site).unwrap_or_else(|| {
-            let evaluator = evaluator.map(Uncounted);
-            let evaluator = evaluator.as_ref().map(|e| e as &dyn ExprEvaluator);
-            let parts = &self.sites[site].event;
-            quietly(|| takes(parts, event, &FxHashMap::default(), evaluator))
-        })
+        let site = self.step[state];
+        site.and_then(|site| self.verdict(site))
+            .unwrap_or_else(|| self.lets(site, event, evaluator))
     }
 }
 
@@ -649,10 +643,35 @@ impl SiteMap {
     }
 }
 
-impl EventParts {
+impl SiteMap {
+    /// Whether the parts of `site` that read the event alone, if it has some, do
+    /// not refuse `event`. They are read now, and count nothing.
+    fn lets(
+        &self,
+        site: Option<usize>,
+        event: &Event,
+        evaluator: Option<&dyn ExprEvaluator>,
+    ) -> bool {
+        site.is_none_or(|site| {
+            let evaluator = evaluator.map(Uncounted);
+            let evaluator = evaluator.as_ref().map(|e| e as &dyn ExprEvaluator);
+            let parts = &self.sites[site].event;
+            quietly(|| takes(parts, event, &FxHashMap::default(), evaluator))
+        })
+    }
+
+    /// [`EventParts::may_take`] for an event that a snapshot holds for the step.
+    pub(crate) fn step_may_take(
+        &self,
+        state: usize,
+        event: &Event,
+        evaluator: Option<&dyn ExprEvaluator>,
+    ) -> bool {
+        self.lets(self.step[state], event, evaluator)
+    }
+
     /// Whether an option does not refuse `event`, which a snapshot holds
-    /// waiting, on the parts of its `where` that read the event alone. They
-    /// are read now, and count nothing.
+    /// waiting, on the parts of its `where` that read the event alone.
     pub(crate) fn option_may_take(
         &self,
         state: usize,
@@ -661,17 +680,9 @@ impl EventParts {
         event: &Event,
         evaluator: Option<&dyn ExprEvaluator>,
     ) -> bool {
-        let site = self.site_of_option(state, branch, option);
-        site.is_none_or(|site| {
-            let evaluator = evaluator.map(Uncounted);
-            let evaluator = evaluator.as_ref().map(|e| e as &dyn ExprEvaluator);
-            let parts = &self.sites[site].event;
-            quietly(|| takes(parts, event, &FxHashMap::default(), evaluator))
-        })
+        self.lets(self.site_of_option(state, branch, option), event, evaluator)
     }
-}
 
-impl SiteMap {
     /// What is left to read of the `where` of `option`, the one at `(state,
     /// branch, option)`, condition by condition, each with the siblings that
     /// match before it is read: those it reads, or all that the option waits

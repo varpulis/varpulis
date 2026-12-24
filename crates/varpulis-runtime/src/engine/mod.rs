@@ -1467,6 +1467,7 @@ impl Engine {
         let mut window_states = std::collections::HashMap::new();
         let mut sase_states = std::collections::HashMap::new();
         let mut join_states = std::collections::HashMap::new();
+        let clock_of = self.step_clocks();
 
         let streams: std::collections::BTreeMap<_, _> = self.streams.iter().collect();
         for (name, stream) in streams {
@@ -1508,7 +1509,9 @@ impl Engine {
             }
 
             if let Some(ref sase) = stream.sase_engine {
-                sase_states.insert(name.clone(), sase.checkpoint(&mut list));
+                let clock_of = |step| clock_of(name, step);
+                let clocks = crate::sase::StepClocks::new(&clock_of);
+                sase_states.insert(name.clone(), sase.checkpoint(&mut list, &clocks));
             }
 
             if let Some(ref jb) = stream.join_buffer {

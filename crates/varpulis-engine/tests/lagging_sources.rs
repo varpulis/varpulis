@@ -474,12 +474,57 @@ fn a_run_further_behind_than_what_its_sequence_keeps_is_counted() {
     let read_ahead = (0..10_050).map(|n| event("B", n)).collect();
     assert!(program.feed_batch(read_ahead).unwrap().is_empty());
     assert_eq!(program.losses(), LossCounters::default());
-    // The second of an `A`, that of the `B` it takes, and the runs counted then.
-    for (a, b, counted) in [(20, 50, 1), (48, 50, 2), (49, 50, 2), (20, 50, 2)] {
-        let given = shown(&program.feed(event("A", a)).unwrap());
-        assert_eq!(given, [format!("Out a={a} b={b} @{b}")]);
-        assert_eq!(program.losses().late_runs_cut, counted, "A @{a}");
+    // The second of an `A`, that of the `B` it takes, and whether the run counts.
+    for (a, b, counts) in [(20, 50, 1), (48, 50, 1), (49, 50, 0), (20, 50, 0)] {
+        let mut restarted = compile(&vpl);
+        restarted.restore(&program.snapshot().unwrap()).unwrap();
+        let before = program.losses().late_runs_cut;
+        for (program, before) in [(&mut program, before), (&mut restarted, 0)] {
+            let given = shown(&program.feed(event("A", a)).unwrap());
+            assert_eq!(given, [format!("Out a={a} b={b} @{b}")]);
+            assert_eq!(program.losses().late_runs_cut - before, counts, "A @{a}");
+        }
     }
+}
+
+/// Once a source has been silent for the idle grace, an event of its own can
+/// come before none of what was read since: what a sequence held for it goes.
+/// The source then starts behind, and finds what was read after that alone,
+/// restarted or not.
+#[test]
+fn a_silence_past_the_idle_grace_lets_go_of_what_waits_for_its_source() {
+    let vpl = format!(
+        "{THREE_LOGS}\n{}",
+        pattern("A as a -> B as b", "a: a.n, b: b.n")
+    );
+    let load = || {
+        let mut program = compile(&vpl);
+        program.set_idle_grace(Some(Duration::from_secs(10)));
+        program
+    };
+    let at = |secs: i64| DateTime::from_timestamp(secs, 0).unwrap();
+    let event = |ty: &str, n: i64| {
+        let mut event = Event::new(ty).with_field("n", n);
+        event.timestamp = at(n);
+        event
+    };
+    let mut program = load();
+    let mut restarted = load();
+    let mut given = Vec::new();
+    // What comes, by its time and that of its arrival. The last `B` that the
+    // silence of the `A`s has passed is that of 21 s.
+    let seconds = (0..=30).map(|n| ("B", n, n));
+    for (ty, n, arrival) in seconds.chain([("A", 5, 31), ("A", 22, 31)]) {
+        let results = shown(&program.feed_at(event(ty, n), at(arrival)).unwrap());
+        let snapshot = restarted.snapshot().unwrap();
+        restarted = load();
+        restarted.restore(&snapshot).unwrap();
+        let after_a_restore = restarted.feed_at(event(ty, n), at(arrival)).unwrap();
+        assert_eq!(shown(&after_a_restore), results, "{ty} @{n}");
+        given.extend(results);
+    }
+    assert_eq!(given, ["Out a=5 b=22 @22", "Out a=22 b=23 @23"]);
+    assert_eq!(program.losses(), LossCounters::default());
 }
 
 /// A run takes its events in the order they are read. So a lag changes what

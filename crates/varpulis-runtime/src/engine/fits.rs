@@ -33,11 +33,12 @@ use super::Engine;
 use crate::join::JoinBuffer;
 use crate::persistence::{
     in_order, ClosureCheckpoint, EngineCheckpoint, HeldEvent, JoinCheckpoint, OrFamilyCheckpoint,
-    PartitionedWindowCheckpoint, RunCheckpoint, SaseCheckpoint, SerializableEvent,
-    StackEntryCheckpoint, StoreError, StreamWaitingCheckpoint, UnmatchedCheckpoint,
-    WaitingCheckpoint, WaitingItem, WaitingStart, WaitingTurn, WindowCheckpoint,
+    PartitionedWindowCheckpoint, ReadAheadCheckpoint, RunCheckpoint, SaseCheckpoint,
+    SerializableEvent, StackEntryCheckpoint, StepAheadCheckpoint, StoreError,
+    StreamWaitingCheckpoint, UnmatchedCheckpoint, WaitingCheckpoint, WaitingItem, WaitingStart,
+    WaitingTurn, WindowCheckpoint,
 };
-use crate::sase::{Held, Paths, SaseEngine, Stands};
+use crate::sase::{Held, HeldAhead, Paths, SaseEngine, Stands};
 
 type Fits = Result<(), StoreError>;
 
@@ -118,6 +119,15 @@ impl Engine {
         counted(&[*events_processed, *output_events_emitted])?;
         self.chains_fit(events)?;
         self.drop_runs_that_are_over(sase_states, events);
+        for (name, pattern) in in_order(sase_states) {
+            if let Some(ahead) = &pattern.read_ahead {
+                let here = self.streams.get(name);
+                let here = here.and_then(|stream| stream.sase_engine.as_ref());
+                if !ahead_fits(ahead, pattern.layout, here, events) {
+                    return not_as_written(name, "had read ahead");
+                }
+            }
+        }
         let pattern = |name: &str, pattern: &SaseCheckpoint| {
             let Some(here) = &self.stream_of(name)?.sase_engine else {
                 return unfit(format!(
@@ -691,6 +701,8 @@ fn pattern_fits(
         total_runs_evicted,
         total_steps_out_of_order,
         total_and_events_evicted,
+        // Judged before, whether a match had begun or not (`ahead_fits`).
+        read_ahead: _,
         // Where the runs are looked for, not what they are.
         run_index_on: _,
         indexed_partitions: _,
@@ -739,6 +751,48 @@ fn pattern_fits(
         "the pattern of `{name}` is not the one that it was taken with: a match that had begun \
          has no place in it"
     ))
+}
+
+/// Whether a pattern built as `layout` says can hold `ahead`, those of the
+/// snapshot's list being `events`: its events are in time order, each held for a
+/// step, and a step holds no more of them than it has room for, in that order.
+/// Where the pattern `here` is built so and holds events for its later steps,
+/// each is of the type of its step. A pattern that holds none, or that is built
+/// another way and has no match begun, leaves them out.
+fn ahead_fits(
+    ahead: &ReadAheadCheckpoint,
+    layout: Option<u64>,
+    here: Option<&SaseEngine>,
+    events: &[SerializableEvent],
+) -> bool {
+    let ReadAheadCheckpoint {
+        events: held,
+        steps,
+    } = ahead;
+    let event_at = |at: usize| Some(&events[held.get(at)?.place()]);
+    let times = (0..held.len()).map(|at| event_at(at)?.time_read());
+    let times: Option<Vec<_>> = times.collect();
+    let of_a_step = |step: &StepAheadCheckpoint, ty: Option<&str>| {
+        let StepAheadCheckpoint { holds, cut_ns: _ } = step;
+        let mut types = holds.iter().map(|at| Some(&*event_at(*at)?.event_type));
+        holds.len() <= HeldAhead::A_STEP
+            && holds.is_sorted_by(|one, next| one < next)
+            && types.all(|of| of.is_some_and(|of| ty.is_none_or(|ty| of == ty)))
+    };
+    let here = here.filter(|here| layout == Some(here.layout()));
+    let types = here.and_then(SaseEngine::read_ahead_types);
+    let types = types.map_or_else(
+        || vec![None; steps.len()],
+        |types| types.into_iter().map(Some).collect(),
+    );
+    let places: BTreeSet<usize> = steps.iter().flat_map(|step| &step.holds).copied().collect();
+    times.is_some_and(|times| times.is_sorted())
+        && steps.len() == types.len()
+        && steps
+            .iter()
+            .zip(types)
+            .all(|(step, ty)| of_a_step(step, ty))
+        && places.len() == held.len()
 }
 
 /// The events that `run` took, those of the snapshot's list being `events`, and

@@ -15,6 +15,7 @@ use varpulis_core::{Event, Value};
 use varpulis_runtime::engine::evaluator::RuntimeExprEvaluator;
 use varpulis_runtime::sase::{
     BackpressureStrategy, MatchResult, Predicate, SaseEngine, SasePattern, SelectionStrategy,
+    StepClocks,
 };
 
 struct Rng(u64);
@@ -311,7 +312,7 @@ fn a_restore_keeps_the_indexed_runs_and_their_order() {
             "{name}: no run was in the index at the checkpoint"
         );
         let mut list = EventList::default();
-        let checkpoint = original.checkpoint(&mut list);
+        let checkpoint = original.checkpoint(&mut list, &StepClocks::own());
         let events = shared_events(list.into_events());
 
         let mut matches = 0;
@@ -409,7 +410,7 @@ fn a_restore_keeps_the_partition_indexes_and_their_order() {
             "{name}: no run was in a partition's index at the checkpoint"
         );
         let mut list = EventList::default();
-        let checkpoint = original.checkpoint(&mut list);
+        let checkpoint = original.checkpoint(&mut list, &StepClocks::own());
         let events = shared_events(list.into_events());
 
         let mut matches = 0;

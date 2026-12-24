@@ -1796,6 +1796,24 @@ impl Engine {
         }
     }
 
+    /// The clock of each type that the pattern of a stream asks for, by the name
+    /// of the stream and the place of the type
+    /// ([`crate::sase::SaseEngine::asked_types`]), as they stand between two
+    /// calls.
+    pub(super) fn step_clocks(&self) -> impl Fn(&str, usize) -> Option<DateTime<Utc>> + '_ {
+        let turns = self.turns.as_deref();
+        let seen_by = turns.map_or_else(FxHashMap::default, Turns::seen);
+        move |name, step| {
+            let seen = seen_by.get(name).copied();
+            let times = StepTimes {
+                upto: seen.map_or(DateTime::<Utc>::MAX_UTC, turns::Seen::through),
+                seen,
+                ..step_times!(self)
+            };
+            times.of(name, step)
+        }
+    }
+
     /// Every stream, upstream first: a stream comes after those that give
     /// what it reads, the types their results carry
     /// ([`StreamDefinition::carries`]), then in the order the program

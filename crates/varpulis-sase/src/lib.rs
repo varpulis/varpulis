@@ -52,7 +52,7 @@ mod trend_differential;
 mod types;
 
 // Re-export all public types to maintain API compatibility
-pub use ahead::HeldAhead;
+pub use ahead::{HeldAhead, ReadAhead};
 pub use and_op::{AndBranch, AndConfig, AndOption, AndState, NegationInfo, WaitingEvent};
 pub use backpressure::{
     BackpressureError, BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning,

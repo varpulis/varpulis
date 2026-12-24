@@ -14,7 +14,7 @@ use super::advance::{
     passes_over, same_group, says_nothing, step_matches, taken_on_other_terms,
     takes_on_first_entry, AndOffer, Effects, Fork, OrLeft, RunAdvanceResult, Step, Uncounted,
 };
-use super::ahead::{Ahead, HeldAhead, Offering};
+use super::ahead::{Ahead, HeldAhead, Offering, ReadAhead};
 use super::and_op::take_evicted;
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
@@ -1883,6 +1883,31 @@ impl SaseEngine {
         &self.asked
     }
 
+    /// What the pattern has read ahead of a source that lags and still holds, by
+    /// `clocks`, for a snapshot. `None` when that is nothing.
+    pub fn read_ahead(&self, clocks: &StepClocks<'_>) -> Option<ReadAhead<&SharedEvent>> {
+        self.ahead.as_ref()?.held(clocks)
+    }
+
+    /// The type of each step that it holds events for, in the order of
+    /// [`ReadAhead::steps`]. `None` for a pattern that holds none.
+    pub fn read_ahead_types(&self) -> Option<Vec<&str>> {
+        Some(self.ahead.as_ref()?.types().collect())
+    }
+
+    /// Hold what a snapshot has ([`Self::read_ahead`]) in place of what the
+    /// pattern holds, but for the events that a condition of the program refuses
+    /// now. A pattern that holds none takes none.
+    pub fn restore_read_ahead(&mut self, held: Option<ReadAhead<SharedEvent>>) {
+        let evaluator = self.evaluator.as_deref();
+        let parts = &self.parts;
+        if let Some(ahead) = &mut self.ahead {
+            ahead.hold_again(held, |step, event| {
+                parts.step_may_take(step, event, evaluator)
+            });
+        }
+    }
+
     /// How many times a run that takes a late event has gone on without all that
     /// the pattern had read after it: some had made room for later ones. Not in a
     /// snapshot.
@@ -1924,9 +1949,12 @@ impl SaseEngine {
     /// calls it before the clock of a type goes back (that of a type it reads
     /// for the first time itself, once a stream or the host's own clock has
     /// moved it): what the clock has passed is over, whenever the pattern
-    /// next sorts its runs out.
+    /// next sorts its runs out, and what it has read ahead of that clock goes.
     pub fn end_runs_over(&mut self, clocks: &StepClocks<'_>) {
         self.keep_the_passed(None, Some(clocks));
+        if let Some(ahead) = &mut self.ahead {
+            ahead.before_the_clocks_go_back(clocks);
+        }
         if let Some(steps) = &self.steps {
             let over = |run: &Run| steps.is_over(run, clocks);
             self.kept.sort_out(steps.over_before(clocks), over);

@@ -11,8 +11,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use varpulis_core::event_time::TIME_UNREADABLE_FIELD;
 use varpulis_core::{time_range, PartitionKey};
 use varpulis_sase::{
-    AndState, Fingerprint, KleeneCapture, OrFamily, Run, SaseEngine, StackEntry, Timestamp,
-    WaitingEvent,
+    AndState, Fingerprint, KleeneCapture, OrFamily, ReadAhead, Run, SaseEngine, StackEntry,
+    StepClocks, Timestamp, WaitingEvent,
 };
 
 use crate::event::SharedEvent;
@@ -340,8 +340,13 @@ fn restore_and_state(
 /// Extension trait for checkpointing/restoring a SASE Engine.
 pub trait SaseCheckpointExt {
     /// Create a checkpoint of the entire SASE engine state, its events in
-    /// `list`.
-    fn checkpoint<'a>(&'a self, list: &mut EventList<'a>) -> persistence::SaseCheckpoint;
+    /// `list`. What the pattern has read ahead of a source that lags is in it, but
+    /// for what `clocks` have passed.
+    fn checkpoint<'a>(
+        &'a self,
+        list: &mut EventList<'a>,
+        clocks: &StepClocks<'_>,
+    ) -> persistence::SaseCheckpoint;
 
     /// Restore engine state from a checkpoint, `events` being those of the
     /// checkpoint's list ([`persistence::shared_events`]).
@@ -349,7 +354,11 @@ pub trait SaseCheckpointExt {
 }
 
 impl SaseCheckpointExt for SaseEngine {
-    fn checkpoint<'a>(&'a self, list: &mut EventList<'a>) -> persistence::SaseCheckpoint {
+    fn checkpoint<'a>(
+        &'a self,
+        list: &mut EventList<'a>,
+        clocks: &StepClocks<'_>,
+    ) -> persistence::SaseCheckpoint {
         // Runs parked in the predicate index are active runs too, and so
         // are those kept past their end. They are written in creation order,
         // which a restore keeps (`Run::seq`): it numbers the runs in the
@@ -399,6 +408,18 @@ impl SaseCheckpointExt for SaseEngine {
             type_clocks_ns: None,
             total_and_events_evicted: self.total_and_events_evicted,
             layout: Some(self.layout()),
+            read_ahead: self.read_ahead(clocks).map(|ahead| {
+                let events = ahead.events.into_iter();
+                let steps = ahead.steps.into_iter();
+                let steps = steps.map(|(holds, cut)| persistence::StepAheadCheckpoint {
+                    holds,
+                    cut_ns: cut.map(time_range::nanos),
+                });
+                persistence::ReadAheadCheckpoint {
+                    events: events.map(|e| HeldEvent::At(list.place(e))).collect(),
+                    steps: steps.collect(),
+                }
+            }),
         }
     }
 
@@ -479,6 +500,18 @@ impl SaseCheckpointExt for SaseEngine {
         self.total_runs_evicted = cp.total_runs_evicted;
         self.total_steps_out_of_order = cp.total_steps_out_of_order;
         self.total_and_events_evicted = cp.total_and_events_evicted;
+        let ahead = cp.read_ahead.as_ref();
+        self.restore_read_ahead(ahead.map(|ahead| {
+            let steps = ahead.steps.iter();
+            let steps = steps.map(|step| {
+                let cut = step.cut_ns.map(DateTime::from_timestamp_nanos);
+                (step.holds.clone(), cut)
+            });
+            ReadAhead {
+                events: ahead.events.iter().map(|held| held.of(events)).collect(),
+                steps: steps.collect(),
+            }
+        }));
         // Not in the checkpoint: rebuilt from the runs.
         self.resume_after_restore();
         // Each index on or off as it was, whatever the number of runs now.
