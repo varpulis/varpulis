@@ -12,7 +12,7 @@ use super::types::{SharedEvent, StackEntry, MAX_ENUMERATION_RESULTS, MAX_KLEENE_
 ///
 /// `.subsets()` gives a match for each subset of the events listed, 2^n - 1
 /// of them for n events. They are counted off one by one as the matches are
-/// made ([`Subsets`]), and a run holds none of them.
+/// made, and a run holds none of them.
 #[derive(Debug, Clone, Default)]
 pub struct KleeneCapture {
     /// The closures that took an event, in the order they took their first.
