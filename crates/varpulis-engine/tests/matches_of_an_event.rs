@@ -599,9 +599,9 @@ fn a_match_cut_changes_nothing_of_what_the_next_events_give() {
     let types = [
         "A", "B", "A", "B", "B", "C", "A", "A", "C", "B", "A", "C", "C", "B",
     ];
-    // An event that a join gives alone brings 2 KiB: these do not hold it.
-    let text = "x".repeat(3_000);
-    let event = |(i, ty)| at(i, ty, &format!(r#""k": 1, "v": {i}, "s": "{text}""#));
+    // An event that a join gives alone brings 2 KiB: its fields take more.
+    let more: String = (0..30).map(|i| format!(r#", "f{i}": 0"#)).collect();
+    let event = |(i, ty)| at(i, ty, &format!(r#""k": 1, "v": {i}{more}"#));
     let events: Vec<Event> = types.into_iter().enumerate().map(event).collect();
     // What each event gives, that at `short`, when there is one, having no
     // bytes; and how many matches are cut.
