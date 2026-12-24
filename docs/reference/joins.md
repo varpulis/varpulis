@@ -329,7 +329,9 @@ Each type of join gives these results, each at the time it carries:
   `null` are refused (E064): for a field the event does not carry they have no
   value, and a `.where()` drops the event.
 
-`right_join(A, B)` is `left_join(B, A)` with the roles of the sources swapped.
+`right_join(A, B)` is `left_join(B, A)` with the roles of the sources swapped. A
+field read by its bare name is still that of the first source written, `A` here,
+that carries it.
 
 ### When an Event Comes Out Alone
 

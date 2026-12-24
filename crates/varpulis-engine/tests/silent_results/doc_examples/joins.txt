@@ -498,6 +498,27 @@ end
 => Paid { order: null, payment: "o3", paid: 5.0, unpaid: false }
 losses: none
 
+statement: a right join reads a bare name from the first source written
+program:
+stream Right = right_join(A, B)
+    .on(A.k == B.k)
+    .window(5s)
+    .emit(v: v)
+stream Left = left_join(B, A)
+    .on(A.k == B.k)
+    .window(5s)
+    .emit(v: v)
+says: Outer Joins: "`right_join(A, B)` is `left_join(B, A)` with the roles of
+  the sources swapped. A field read by its bare name is still that of the first
+  source written, `A` here, that carries it".
+events:
+@0s A { k: 1, v: 10 }
+@1s B { k: 1, v: 20 }
+=> Right { v: 10 }
+=> Left { v: 20 }
+end
+losses: none
+
 statement: the measured table of Outer Joins, column `full_join`
 program:
 stream Paid = full_join(Order, Payment)
