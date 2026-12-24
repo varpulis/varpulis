@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   end the absence: the order cancelled after it gives no match. Under
   `.strict()`, an event that waited and that no operand takes ends the run. Under
   `.stnm()`, an event that waits opens a run.
+- A `.not()` lets pass an event stamped before the one that opened the run, also
+  while that one waits in an `and`. It cancels the run if an operand stamped at or
+  before it comes later.
 - Under `.strict()`, an event stamped more than the `within` before those that a
   starting `and` holds is hidden from the run, as an event out of order is.
 - An `or` inside an `or` gives its match when one event completes two of its

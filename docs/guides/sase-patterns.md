@@ -475,9 +475,9 @@ of an `and` come in any order, all at or after the step before the `and`.
 An absence after a closure is watched from the closure's first event, and
 a `.not()` from the run's earliest event: a forbidden event stamped inside
 the run cancels it, even when it arrives after a later step. One stamped
-before the run's earliest event is let pass, and cancels the run if an
-operand of an `and` that starts the pattern, stamped at or before it,
-comes later. A forbidden event that arrives while the run is open, stamped
+before the run's earliest event, one that waits in an `and` included, is let
+pass, and cancels the run if an operand of an `and` that starts the pattern,
+stamped at or before it, comes later. A forbidden event that arrives while the run is open, stamped
 after the event that will end the run, still cancels it: that event has
 not arrived to tell. An event whose time could not be read was placed at a
 time already read and moves no clock: a run takes it, and a `.not()`

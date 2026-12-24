@@ -295,6 +295,33 @@ fn events_that_can_no_longer_be_taken_leave_their_place() {
     );
 }
 
+/// A run begins at the event that opened it, while that one waits too: what a
+/// `.not()` forbids is let pass when it is stamped before, and is inside the
+/// run once an operand is stamped at or before it.
+#[test]
+fn a_forbidden_event_stamped_before_the_one_that_waits_is_let_pass() {
+    let pattern = "Vpn as v and Badge where u == v.u as b";
+    let vpl = program(pattern, "\n    .not(Cancel)", "v: v.n, b: b.n");
+    let gives = |of: [(&str, i64); 3]| {
+        let mut loaded = Program::compile(&vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"));
+        let mut out = Vec::new();
+        for (kind, at) in of {
+            let time = format!("2026-12-22T10:00:{at:02}Z");
+            let json = format!(r#"{{"@timestamp": "{time}", "u": "ann", "n": {at}}}"#);
+            out.extend(loaded.feed_json(kind, json.as_bytes()).unwrap());
+        }
+        out.iter().map(fields_of).collect::<Vec<Value>>()
+    };
+    for last in [6, 4] {
+        let given = gives([("Badge", 5), ("Cancel", 3), ("Vpn", last)]);
+        assert_eq!(given, [json!({"v": last, "b": 5})], "a Vpn at {last} s");
+    }
+    for (forbidden, last) in [(3, 3), (3, 2), (5, 6), (6, 7)] {
+        let given = gives([("Badge", 5), ("Cancel", forbidden), ("Vpn", last)]);
+        assert!(given.is_empty(), "a Cancel at {forbidden} s: {given:?}");
+    }
+}
+
 /// No match has an event without a field that an equality needs. It is left out
 /// as it comes, before or after what it is compared with, takes the place of no
 /// other, and counts.

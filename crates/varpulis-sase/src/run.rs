@@ -293,13 +293,17 @@ impl Run {
     /// stamped after `event_ts`, under event time: an event stamped before
     /// the run began is not inside it, and a `.not()` clause does not cancel
     /// the run for it (H45), unless the run later takes an event stamped at
-    /// or before it ([`Run::let_pass`]). A run that holds no such event
-    /// began at no known time, and this is false. As for [`Run::hides`],
-    /// the caller asks only for an event whose time was read.
+    /// or before it ([`Run::let_pass`]). A run that has taken none yet began
+    /// at the event that opened it, which waits in an `and` and is in its
+    /// match. One that holds no such event began at no known time, and this
+    /// is false. As for [`Run::hides`], the caller asks only for an event
+    /// whose time was read.
     #[inline]
     pub fn began_after(&self, event_ts: DateTime<Utc>) -> bool {
-        self.earliest_event_time
-            .is_some_and(|first| event_ts < first)
+        let opening = || self.and_state.as_ref()?.anchor.as_ref();
+        let waits_at = || Some(opening().filter(|e| !e.time_unreadable())?.timestamp);
+        let first = self.earliest_event_time.or_else(waits_at);
+        first.is_some_and(|first| event_ts < first)
     }
 
     /// A `.not()` clause forbids an event stamped `event_ts`, which it
