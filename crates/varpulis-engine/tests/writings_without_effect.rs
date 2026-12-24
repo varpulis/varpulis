@@ -684,7 +684,7 @@ fn a_string_beside_a_time_writes_one() {
             "timestamp >= \"1970-01-01\"",
             "write `timestamp >= @1970-01-01T00:00:00Z`",
         ),
-        ("\"2h\" > timestamp - 1", "write `2h > timestamp - 1`"),
+        ("\"2h\" < timestamp - 1", "write `2h < timestamp - 1`"),
         (
             "timestamp not in [\"5s\", \"6ms\"]",
             "write `timestamp not in [5s, 6ms]`",

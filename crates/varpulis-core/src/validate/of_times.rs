@@ -46,6 +46,12 @@ impl Found {
         }
         let mut written = 0;
         program.each_expr_mut(&mut |e| {
+            // The operation of one that a check before this one wrote, seen first.
+            if let Expr::OfTimes { operation, .. } = e {
+                if matches!(**operation, Expr::OfTimes { .. }) {
+                    *e = std::mem::replace(&mut **operation, Expr::Null);
+                }
+            }
             let Expr::Binary { left, .. } = &*e else {
                 return;
             };

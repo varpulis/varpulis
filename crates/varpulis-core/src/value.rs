@@ -488,17 +488,22 @@ impl Value {
     }
 }
 
-/// How a timestamp and a duration are serialized.
+/// How a timestamp and a duration are serialized. Out of line: the function that
+/// serializes any value pays nothing for them.
 mod milliseconds {
     use serde::{Serialize, Serializer};
 
     use super::Value;
     use crate::beside;
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn of_timestamp<S: Serializer>(ns: &i64, to: S) -> Result<S::Ok, S::Error> {
         beside::out(&Value::Timestamp(*ns)).serialize(to)
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn of_duration<S: Serializer>(ns: &u64, to: S) -> Result<S::Ok, S::Error> {
         beside::out(&Value::Duration(*ns)).serialize(to)
     }

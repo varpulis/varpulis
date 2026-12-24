@@ -233,7 +233,7 @@ stream S = A
     let result = &said.results()[0];
     assert_eq!(result["d"], 90_000);
     assert_eq!(result["held"], json!([86_400_000]));
-    let printed = "printed 90000 86400000 1.5 [90000, {at: 86400000}] 90s";
+    let printed = r#""printed" 90000 86400000 1.5 [90000, {at: 86400000}] "90s""#;
     assert!(said.stderr.contains(printed), "{}", said.stderr);
     let logged = said.stderr.lines().any(|line| line.ends_with("90000"));
     assert!(logged, "{}", said.stderr);

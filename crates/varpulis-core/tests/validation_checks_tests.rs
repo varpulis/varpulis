@@ -5342,3 +5342,24 @@ fn a_field_of_a_step_by_its_key_is_loaded_as_the_one_after_a_dot() {
     // On the event at hand, a name alone may be a constant or a parameter.
     assert_ne!(loaded("B[\"of\"] == 1"), loaded("of == 1"));
 }
+
+/// The program that a check gives to load is checked again as it stands: an
+/// operation beside a field declared a duration or a date is written as one on
+/// times once, one inside another too, and the keys of a join never.
+#[test]
+fn a_checked_program_is_checked_again_as_it_is() {
+    let code = "event A:\n    at: timestamp\n    took: duration\n    of: int\n\n\
+                event B:\n    at: timestamp\n\n\
+                fn late(at: timestamp) -> bool:\n    return at > @2026-01-01\n\n\
+                stream S = A as a -> A where at > a.at - took and of == a.of as b\n    .within(1h)\n    \
+                .where(b.at - a.at < 5s or b.took in [a.took, 1])\n    .emit(x: b.took + 1)\n\n\
+                stream J = join(A, B)\n    .on(A.at == B.at)\n    .window(1m)\n    .emit(x: A.of)\n";
+    let load = |program: &varpulis_core::ast::Program| {
+        let (said, program) = validate_to_load(code, program, &HostFunctions::default());
+        assert!(!said.has_errors(), "{:?}", said.diagnostics);
+        program
+    };
+    let once = load(&parse(code).unwrap());
+    assert_eq!(format!("{once:?}").matches("OfTimes").count(), 5);
+    assert_eq!(load(&once), once);
+}
