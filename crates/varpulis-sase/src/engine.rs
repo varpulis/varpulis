@@ -118,7 +118,9 @@ pub struct SaseEngine {
     held_at_restore: Option<DateTime<Utc>>,
     /// BP-01: Backpressure strategy
     backpressure: BackpressureStrategy,
-    /// Cumulative count of runs dropped due to backpressure.
+    /// Cumulative count of runs dropped due to backpressure: those not opened
+    /// at the cap, and those that gave their place there while how late their
+    /// events came alone kept them open, for a step they waited for.
     pub total_runs_dropped: u64,
     /// Cumulative count of runs evicted due to backpressure.
     pub total_runs_evicted: u64,
@@ -1298,6 +1300,14 @@ fn confirm_absences(
     completes
 }
 
+/// How many of the runs of `left`, which gave their place at the cap, could
+/// still have given their match ([`Steps::late_alone_keeps`]).
+fn lost(left: &[Run], steps: &Steps, clocks: &StepClocks<'_>) -> u64 {
+    let lost = left.iter();
+    lost.filter(|run| steps.late_alone_keeps(run, clocks))
+        .count() as u64
+}
+
 /// What the wall clock completes on `run`, whose deadline it may have passed:
 /// an absence, and a closure that ends the pattern.
 fn end_on_the_wall_clock(
@@ -2347,8 +2357,9 @@ impl SaseEngine {
             self.kept.sort_out(steps.over_before(clocks), over);
         }
         if self.partition_by.is_some() && self.kept.len() > self.max_runs {
-            self.kept
-                .make_room(steps.over_before(clocks), over, self.max_runs);
+            let before = steps.over_before(clocks);
+            let left = self.kept.make_room(before, over, self.max_runs);
+            self.total_runs_dropped += lost(&left, steps, clocks);
         }
         if !self.kept.reaches(event.timestamp) {
             return;
@@ -3881,8 +3892,10 @@ impl SaseEngine {
                     None => false,
                     Some(steps) if kept > 0 => {
                         let over = |run: &Run| steps.is_over(run, clocks);
-                        self.kept
-                            .make_room(steps.over_before(clocks), over, self.max_runs)
+                        let before = steps.over_before(clocks);
+                        let left = self.kept.make_room(before, over, self.max_runs);
+                        self.total_runs_dropped += lost(&left, steps, clocks);
+                        !left.is_empty()
                     }
                     Some(_) => self.make_room_among_the_passed(key, clocks),
                 };
@@ -3987,6 +4000,7 @@ impl SaseEngine {
         let mut leave = room.leave(self.max_runs);
         leave.sort_unstable();
         let mut leaving = Leaving::default();
+        let mut left = Vec::with_capacity(leave.len());
         for &at in &leave {
             if at < listed {
                 leaving.end(at);
@@ -3995,13 +4009,18 @@ impl SaseEngine {
                 if let Some(key) = key {
                     self.partition_deadlines.release(&run, key);
                 }
+                left.push(run);
             }
         }
-        leaving.take_out(runs, None, |run| match key {
-            Some(key) => self.partition_deadlines.release(&run, key),
-            None => self.listed_deadlines.release(&run),
+        leaving.take_out(runs, None, |run| {
+            match key {
+                Some(key) => self.partition_deadlines.release(&run, key),
+                None => self.listed_deadlines.release(&run),
+            }
+            left.push(run);
         });
-        !leave.is_empty()
+        self.total_runs_dropped += lost(&left, steps, clocks);
+        !left.is_empty()
     }
 
     /// BP-01: Handle backpressure for non-partitioned runs
@@ -4619,11 +4638,13 @@ impl SaseEngine {
         }
         self.parts.end_pass();
         for (fork, parent) in in_parent_order(std::mem::take(&mut pass.forks)) {
-            self.admit_fork(fork, parent, Some(partition_key), clocks, &mut completed);
+            let given = (&mut completed, &mut completed_seq);
+            self.admit_fork(fork, parent, Some(partition_key), clocks, given);
         }
         self.check_deadlines();
 
         // Emit in run creation order, as `process_runs_shared` does.
+        debug_assert_eq!(completed.len(), completed_seq.len(), "each has its number");
         if !completed_seq.is_sorted() {
             completed = in_creation_order(completed_seq.into_iter().zip(completed).collect());
         }
@@ -4640,14 +4661,16 @@ impl SaseEngine {
     /// cannot (a strategy that does not evict, or only its family to evict),
     /// the parent commits to the alternative itself: the copy takes its
     /// place, and the alternatives the parent still held open are lost,
-    /// counted as a dropped run.
+    /// counted as a dropped run. The matches of the waits that make room for the
+    /// copy go to `completed`, under the number of the copy: they come after
+    /// those that the event gives.
     fn admit_fork(
         &mut self,
         fork: Run,
         parent: u64,
         partition_key: Option<&PartitionKey>,
         clocks: &StepClocks<'_>,
-        completed: &mut Vec<MatchResult>,
+        (completed, completed_seq): (&mut Vec<MatchResult>, &mut Vec<u64>),
     ) {
         // Cancelled as it was copied (`Run::let_pass`).
         if fork.invalidated {
@@ -4664,6 +4687,7 @@ impl SaseEngine {
             BackpressureStrategy::EvictOldest | BackpressureStrategy::EvictLeastProgress
         );
         let mut room = held < self.max_runs || self.make_room(partition_key, clocks, completed);
+        completed_seq.resize(completed.len(), fork.seq);
         if !room && evicting {
             let oldest = matches!(self.backpressure, BackpressureStrategy::EvictOldest);
             let evicted = match partition_key {
@@ -5103,7 +5127,8 @@ impl SaseEngine {
                 }
             }
             for (fork, parent) in in_parent_order(std::mem::take(&mut pass.forks)) {
-                self.admit_fork(fork, parent, None, clocks, &mut completed);
+                let given = (&mut completed, &mut completed_seq);
+                self.admit_fork(fork, parent, None, clocks, given);
             }
         }
         self.parts.end_pass();
@@ -5113,6 +5138,7 @@ impl SaseEngine {
         // each visited in that order, one after the other; the copies an
         // `or` forks are numbered by parent (`in_parent_order`). A run's own
         // matches keep their order (stable sort).
+        debug_assert_eq!(completed.len(), completed_seq.len(), "each has its number");
         if !completed_seq.is_sorted() {
             completed = in_creation_order(completed_seq.into_iter().zip(completed).collect());
         }

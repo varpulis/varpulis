@@ -233,6 +233,16 @@ impl Steps {
         passed[run.current_state].is_some_and(|clock| run.is_over_by(clock))
     }
 
+    /// Whether how late its events came is all that keeps `run` open, which
+    /// waits for a step: the clock of the step has passed its deadline, and its
+    /// match can still come. One that gives its place at the cap is lost.
+    pub(crate) fn late_alone_keeps(&self, run: &Run, clocks: &StepClocks<'_>) -> bool {
+        let passed = || self.passed_by(clocks)?[run.current_state];
+        !run.late.is_zero()
+            && passed()
+                .is_some_and(|clock| run.is_timed_out_event_time(clock) && !run.is_over_by(clock))
+    }
+
     /// No run that waits for a step and whose deadline is at this time or later
     /// is over by `clocks`: a late one is over later than its deadline says.
     /// `None` when none is at all, before a type it needs has come.

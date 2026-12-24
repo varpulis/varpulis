@@ -257,7 +257,8 @@ fn the_matches_of_one_deadline_come_by_key_then_as_the_waits_started() {
 /// A wait that an event behind its type starts is over once the clock has
 /// passed its deadline by as much as that event came late. Its match is dated
 /// at the deadline, in its place among the others. A host that says where its
-/// clock is only once that has passed what the pattern has due gets the same.
+/// clock is only once that has passed what the pattern has due gets the same,
+/// and so does one that asks for the matches at once.
 #[test]
 fn a_late_wait_is_over_once_the_clock_has_passed_its_lateness() {
     struct Wait {
@@ -311,8 +312,14 @@ fn a_late_wait_is_over_once_the_clock_has_passed_its_lateness() {
                     late_ones += due.iter().filter(|wait| wait.late > 0).count();
                     let end = engine.earliest_end();
                     let given = if each_time || end.is_some_and(|end| end < at(clock)) {
-                        engine.end_lateness(at(clock));
-                        shown(&engine.complete_through(at(clock)))
+                        match draw(3) {
+                            0 => shown(&engine.advance_watermark(at(clock))),
+                            1 => shown(&engine.complete_through(at(clock))),
+                            _ => {
+                                engine.end_lateness(at(clock));
+                                shown(&engine.complete_through(at(clock)))
+                            }
+                        }
                     } else {
                         left_out += 1;
                         Vec::new()

@@ -1636,6 +1636,7 @@ impl Engine {
             self.source_seen.clear();
             self.first_read = None;
             self.unread_clock = None;
+            self.first_behind.clear();
         }
         self.seed_quiet_sources();
     }
@@ -2071,7 +2072,8 @@ impl Engine {
     /// deadline says, and that the clocks have passed: they are due from now
     /// on ([`crate::sase::SaseEngine::end_lateness`]). It goes before the
     /// closes are put in order, each wait at its deadline. `late_waits` says
-    /// whether some are left.
+    /// whether some are left, in the streams that take turns too, each of which
+    /// asks it as its turn comes.
     #[cold]
     fn end_lateness(&mut self) {
         let orders = [self.window_close_order(), self.turns_close_order()];
