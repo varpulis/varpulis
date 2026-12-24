@@ -92,8 +92,18 @@ pub struct Read {
 pub struct Reads(BTreeMap<String, Read>);
 
 impl Reads {
-    /// What each stream of `program` reads.
+    /// What each stream of `program` reads, where it has a join: nothing else
+    /// asks.
     pub fn of(program: &Program) -> Self {
+        let is_a_join = |stmt: &Stmt| {
+            let Stmt::StreamDecl { source, .. } = stmt else {
+                return false;
+            };
+            matches!(source, StreamSource::Join(_))
+        };
+        if !program.statements.iter().any(|stmt| is_a_join(&stmt.node)) {
+            return Self(BTreeMap::new());
+        }
         let (mut patterns, mut events) = (BTreeSet::new(), BTreeSet::new());
         for stmt in &program.statements {
             match &stmt.node {
