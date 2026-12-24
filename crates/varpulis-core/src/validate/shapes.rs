@@ -609,6 +609,8 @@ pub(super) struct Shape<'p> {
     /// The steps of the match it is, or that a stream passed on: empty when
     /// it is none.
     pub(super) matched: Rc<[Taken<'p>]>,
+    /// The aliases of its `.not()` clauses, which take no event.
+    nots: Rc<[&'p str]>,
     /// The checker follows what the event holds of a match: no name but an
     /// alias of `matched` answers for a step's events.
     pub(super) known: bool,
@@ -644,6 +646,7 @@ impl<'p> Shape<'p> {
             left_out: Rc::default(),
             made_here: false,
             matched: Rc::from([]),
+            nots: Rc::from([]),
             known: true,
             given: None,
             fields: Fields::Unknown,
@@ -936,6 +939,20 @@ impl<'p> Shape<'p> {
     /// the match does not have under that name, and may be another value.
     pub(super) fn may_leave_out(&self, name: &str) -> bool {
         self.leaves_out(name).is_none()
+    }
+
+    /// Whether an event that the match of a join is made of has a field `name`
+    /// that is an object, or may be one: the match has no such object under that
+    /// name.
+    pub(super) fn has_an_object_left_out(&self, name: &str) -> bool {
+        let is_a_field = || self.joined(name).any(|(event, _)| event.holds(name));
+        self.leaves_out(name) != Some(false) && is_a_field()
+    }
+
+    /// Whether `name` is the alias of a `.not()` clause of the match, and of no
+    /// field.
+    pub(super) fn has_a_not(&self, name: &str) -> bool {
+        self.nots.contains(&name) && !self.holds(name)
     }
 
     /// Whether the field `name`, which the event is known to hold, is an object:
@@ -2055,9 +2072,11 @@ impl<'p> Shapes<'p> {
                     None => keys.extend(steps.iter().map(|step| key(step, None))),
                 }
             }
+            let nots = steps.iter().filter(|step| step.negated);
             Rc::new(Shape {
                 own: Some(name),
                 matched: steps.iter().filter(|s| !s.negated).cloned().collect(),
+                nots: nots.filter_map(|step| step.alias).collect(),
                 ..Shape::given(names, By::Match)
             })
         };

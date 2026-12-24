@@ -210,6 +210,8 @@ type Place = (&'static str, Gives, Writes);
 /// What writes the program with the reads in a place.
 type Writes = fn(&Named<'_>) -> String;
 
+const BODY: &str = "the body of a function";
+
 /// The operators that a stream may read a match with.
 const OPERATORS: [Place; 8] = [
     ("an `.emit()`", Gives::Values, |reads| {
@@ -234,7 +236,7 @@ const OPERATORS: [Place; 8] = [
     ("a window of time", Gives::Values, |reads| {
         aggregated("10s", reads)
     }),
-    ("the body of a function", Gives::Values, |reads| {
+    (BODY, Gives::Values, |reads| {
         let mut functions = String::new();
         for (name, read, _) in reads {
             functions.push_str(&format!(
@@ -446,6 +448,8 @@ const NO_OTHER_OF_A_JOIN: usize = 6;
 
 /// A match and what is read of it, where.
 struct Matched {
+    /// The reads are names alone, which the body of a function takes for fields.
+    alone: bool,
     /// The streams it reads.
     above: &'static str,
     text: &'static str,
@@ -464,6 +468,7 @@ fn matches() -> [Matched; 5] {
     of_a_join.retain(|(read, _)| !read.contains("==") && !read.contains("??"));
     [
         Matched {
+            alone: false,
             above: "",
             text: MATCH,
             events: events(),
@@ -471,6 +476,7 @@ fn matches() -> [Matched; 5] {
             from: sequence,
         },
         Matched {
+            alone: true,
             above: "",
             text: MATCH,
             events: events(),
@@ -478,6 +484,7 @@ fn matches() -> [Matched; 5] {
             from: &sequence[ALONE],
         },
         Matched {
+            alone: true,
             above: TYPES,
             text: MATCH,
             events: events(),
@@ -485,6 +492,7 @@ fn matches() -> [Matched; 5] {
             from: &sequence[JOINED],
         },
         Matched {
+            alone: false,
             above: PAYMENTS,
             text: JOIN,
             events: events_of_a_join(),
@@ -492,6 +500,7 @@ fn matches() -> [Matched; 5] {
             from: join,
         },
         Matched {
+            alone: true,
             above: PAYMENTS,
             text: JOIN,
             events: events_of_a_join(),
@@ -540,7 +549,8 @@ fn places(matched: &Matched) -> Vec<Written> {
         // A join gives each match on its own: nothing gathers them there.
         let of_a_join = stream.replace('@', text).contains("join(");
         for (operator, gives, program) in OPERATORS {
-            if of_a_join && program(&[]).contains(".window(") {
+            let gathers = program(&[]).contains(".window(");
+            if (of_a_join && gathers) || (matched.alone && operator == BODY) {
                 continue;
             }
             let above = format!("{above}{between}").replace('@', text);

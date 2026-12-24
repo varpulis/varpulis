@@ -479,7 +479,7 @@ impl<'a, 'p> At<'a, 'p> {
     }
 
     /// Whether `name` is bound here, or by a loop around: above its `let`, a pass
-    /// reads what the one before gave it. Such a name stands for no event.
+    /// reads what the one before gave it.
     pub(super) fn owns(self, name: &str) -> bool {
         self.binds(name) || self.again.is_some_and(|again| again.contains(name))
     }
@@ -721,7 +721,7 @@ impl<'a, 'p> At<'a, 'p> {
         if self.a_number(v, e) {
             return Kinds::NUMBER;
         }
-        if self.called.is_none() && super::given::event_alone(v, e, self).is_some() {
+        if super::given::event_alone(v, e, self).is_some() {
             return Kinds::MAP;
         }
         // `a.LEN` can be how many events the step took, whatever its event

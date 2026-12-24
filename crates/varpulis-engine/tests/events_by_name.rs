@@ -146,7 +146,9 @@ fn sources() -> Vec<(String, String, &'static str)> {
     ]
 }
 
-/// Every form in every place that reads the order by its name, for each source.
+/// Every form in every place that reads the order by its name, for each source,
+/// but the body of a function
+/// ([`the_body_of_a_function_reads_fields_of_the_event_it_is_called_for`]).
 #[test]
 fn a_name_alone_is_the_event_wherever_it_is_written() {
     for (above, source, name) in sources() {
@@ -162,9 +164,6 @@ fn a_name_alone_is_the_event_wherever_it_is_written() {
         };
         let read = each(&|n, read| format!("x{n}: {read}")).join(", ");
         let again = each(&|n, _| format!("x{n}: x{n}")).join(", ");
-        let bodies =
-            each(&|n, read| format!("fn f{n}() -> any:\n    let read = {read}\n    return read\n"));
-        let calls = each(&|n, _| format!("x{n}: f{n}()")).join(", ");
         let holds: Vec<_> = forms
             .iter()
             .filter(|(_, gives)| *gives == json!(true))
@@ -178,14 +177,6 @@ fn a_name_alone_is_the_event_wherever_it_is_written() {
             format!("{above}stream S = {source}\n    .emit({read})\n"),
             format!("{above}stream S = {source}\n    .select({read})\n    .emit({again})\n"),
             format!("{above}stream S = {source}\n    .where({holds})\n    .emit({read})\n"),
-            format!(
-                "{}{above}stream S = {source}\n    .emit({calls})\n",
-                bodies.concat()
-            ),
-            format!(
-                "fn f():\n    emit Out({read})\n{above}stream T = {source}\n    .process(f())\n\
-                 stream S = Out\n    .emit({again})\n"
-            ),
         ];
         // The operators of a join take each match as it comes.
         if !source.contains("join(") {
@@ -310,7 +301,7 @@ fn an_object_that_has_the_name_of_a_source_is_no_field_of_the_match() {
         format!(
             "type Proc:\n    pid: int\ntype Object = {{str: any}}\nevent network:\n    host: str\n    \
              port: int\n    process: {of}\nevent process:\n    host: str\n    name: str\nevent login:\n    \
-             host: str\n    user: str\n\nfn is_there() -> bool:\n    return process is not null\n\n\
+             host: str\n    user: str\n\n\
              fn name_of(e: any) -> any:\n    return e.name\n\n{streams}"
         )
     };
@@ -321,8 +312,7 @@ fn an_object_that_has_the_name_of_a_source_is_no_field_of_the_match() {
     };
     let direct = on("network, process");
     let both = format!("stream J = {direct}\n");
-    let forms = "gone: process is null, all: process, name: name_of(process), there: is_there(), \
-                 is: [process]";
+    let forms = "gone: process is null, all: process, name: name_of(process), is: [process]";
     let of_the_source = [
         (String::new(), direct.clone(), forms.to_string()),
         (
@@ -352,7 +342,6 @@ fn an_object_that_has_the_name_of_a_source_is_no_field_of_the_match() {
             forms.to_string(),
         ),
     ];
-    let whole = json!({ "host": "h1", "name": "curl", "event_type": "process" });
     for of in ["map", "map?", "{str: any}", "Proc", "Object"] {
         for (above, source, forms) in &of_the_source {
             let program = declared(
@@ -362,8 +351,10 @@ fn an_object_that_has_the_name_of_a_source_is_no_field_of_the_match() {
             assert_eq!(warnings(&program), Vec::<String>::new(), "{program}");
             let given = results(&program, fed);
             let last = given.last().unwrap();
+            let named = ["process", "Named"][usize::from(above.contains("Named"))];
+            let whole = json!({ "host": "h1", "name": "curl", "event_type": named });
             let expected = json!({
-                "gone": false, "all": whole, "name": "curl", "there": true, "is": [whole]
+                "gone": false, "all": whole, "name": "curl", "is": [whole]
             });
             assert_eq!(fields(last), expected, "{program}");
         }
@@ -371,6 +362,25 @@ fn an_object_that_has_the_name_of_a_source_is_no_field_of_the_match() {
     let unmatched = "    .where(process is null)\n    .emit(port: network.port)\n";
     let unmatched = declared("map", &format!("stream S = {direct}\n{unmatched}"));
     assert_eq!(results(&unmatched, fed), [json!({ "port": 443 })]);
+    // In the body of a function it is a field, which the match does not have.
+    let body = "fn f() -> any:\n    return process is null\n";
+    let body = declared(
+        "map",
+        &format!("{body}stream S = {direct}\n    .emit(x: f())\n"),
+    );
+    let line = body
+        .lines()
+        .position(|line| line.ends_with("process is null"));
+    let place = format!("{}:5", line.unwrap() + 1);
+    let says = [
+        "`process` is a field here, and not the event `process`",
+        "`f(process)`",
+    ];
+    check_warned(&body, &place, "W055", &says);
+    assert_eq!(
+        results(&body, fed),
+        [json!({ "x": true }), json!({ "x": true })]
+    );
 
     // What is no object is the field.
     let read = "    .emit(gone: process is null, all: process)\n";
@@ -676,9 +686,141 @@ fn a_field_by_two_names_is_of_its_kind() {
     }
 }
 
-/// A name that a loop binds is the function's, and no event, in all of the loop:
-/// above its `let` it has no value on the first pass, then the one that the pass
-/// before gave. Outside a loop, a name above its `let` is the event.
+/// The body of a function reads the fields of the event that it is called for,
+/// under a name alone too: a name of nothing gives the same, in every form. It is
+/// said that the name is an event's, and on the match of a join, which holds no
+/// field of the name, it is refused.
+#[test]
+fn the_body_of_a_function_reads_fields_of_the_event_it_is_called_for() {
+    let forms: Vec<_> = forms().into_iter().map(|(form, _)| form).collect();
+    for (above, source, name) in sources() {
+        let program = |name: &str| {
+            let mut program = format!("{VALID}{TYPES}");
+            let mut calls = Vec::new();
+            for (n, form) in forms.iter().enumerate() {
+                let read = form.replace('@', name);
+                program += &format!("fn f{n}() -> any:\n    let read = {read}\n    return read\n");
+                calls.push(format!("x{n}: f{n}()"));
+            }
+            let emitted = calls.join(", ");
+            format!("{program}{above}stream S = {source}\n    .emit({emitted})\n")
+        };
+        let read = program(name);
+        let on_a_join = source.starts_with("join(")
+            || source.starts_with("left_join(")
+            || (above.contains("join(") && !source.contains("->"));
+        let said = said_of(&read);
+        let says = if on_a_join {
+            format!("error[E055] `{name}")
+        } else {
+            format!("warning[W055] `{name}` is a field here, and not the event `{name}`")
+        };
+        assert_eq!(said.matches(&says).count(), forms.len(), "{read}\n{said}");
+        if !on_a_join {
+            let nothing = program(&name.replace("Order", "o").replace('o', "zz"));
+            assert_eq!(results(&read, FED), results(&nothing, FED), "{read}");
+        }
+    }
+}
+
+/// What is said of a name alone in the body of a function, and what to write in
+/// its place, which gives the value. `@` is the name there, and then the call.
+#[test]
+fn a_body_is_given_the_event_as_a_parameter() {
+    let of = "fn f(e: any) -> any:\n    return e.id\n";
+    let pattern = "pattern Q = Order as o -> Payment as p within 1m\n";
+    let matches = format!("stream M = {PAIR}\n");
+    let below = "M as m -> Refund as r\n    .within(1m)";
+    let joined = format!("stream M = {JOINED}\n");
+    let merged = "stream M = Payment as order -> Refund as r\n    .within(1m)\n\
+                  stream Last = Order\n    .emit(order: id)\n";
+    let not = "Order as o -> Payment as p\n    .not(Refund as n)\n    .within(1m)";
+    for (above, reads, name, give) in [
+        ("", PAIR, "o", "`f(o)`"),
+        (
+            "",
+            "all Order as o -> Payment as p\n    .within(1m)",
+            "o",
+            "`f(last(o))` or `f(collect(o))`",
+        ),
+        ("", "Order as o", "o", "`f(o)`"),
+        ("", "Order", "Order", "`f(Order)`"),
+        // The type of a step, by its alias.
+        ("", PAIR, "Order", "`f(o)`"),
+        (&*matches, "M as m", "m.o", "`f(m.o)`"),
+        (&matches, below, "m.o", "`f(m.o)`"),
+        (&joined, below, "m.Order", "`f(m.Order)`"),
+        (pattern, "Q", "Q.o", "`f(o)`"),
+        (merged, "merge(M, Last)", "order", "`f(order)`"),
+        ("", not, "n", "takes no event"),
+    ] {
+        let program = |f: &str, call: &str| {
+            format!("{f}{TYPES}{above}stream S = {reads}\n    .emit(x: {call})\n")
+        };
+        let body = format!("fn f() -> any:\n    return {name}\n");
+        let says = [
+            &*format!(
+                "`{name}` is a field here, and not the event `{name}`: the body of a function"
+            ),
+            give,
+            "the function is called here",
+        ];
+        check_warned(&program(&body, "f()"), "2:5", "W055", &says);
+        let given = give.split('`').nth(1).unwrap();
+        // The name alone is the field there, one of the merged events has it.
+        if given.starts_with("f(") && !above.contains("Last") {
+            assert_eq!(
+                x(&program(of, given).replace(TYPES, ""), FED),
+                json!(1),
+                "{name}"
+            );
+        }
+    }
+    // Of two parameters, the name is one more. An event that nothing declares may
+    // carry the field.
+    let open =
+        "fn f(n: int) -> any:\n    return user\nstream S = Login as user\n    .emit(x: f(1))\n";
+    let says = ["`f(..., user)`, or declare the field `user` in the `event` that carries it"];
+    check_warned(open, "2:5", "W055", &says);
+    let fed: Events<'_> = &[("Login", r#""id": 1, "user": "ann""#)];
+    assert_eq!(results(open, fed), [json!({ "x": "ann" })]);
+    // In the condition of a step, of the step before and of the event it judges.
+    for (name, holds) in [("o", "f(o) == 1"), ("p", "f(p) == 1")] {
+        let program = |f: &str, condition: &str| {
+            format!("{f}{TYPES}stream S = Order as o -> Payment where {condition} as p\n    .within(1m)\n    .emit(x: 1)\n")
+        };
+        let body = format!("fn f() -> any:\n    return {name}\n");
+        let says = [&*format!(
+            "give the function the event as a parameter: `f({name})`"
+        )];
+        let read = program(&body, "f() is null");
+        check_warned(&read, "2:5", "W055", &says);
+        assert_eq!(results(&read, FED), [json!({ "x": 1 })]);
+        assert_eq!(results(&program(of, holds), FED), [json!({ "x": 1 })]);
+    }
+}
+
+/// One body that several events are read by: each reads its own field, or none.
+#[test]
+fn a_body_reads_the_field_of_each_event_it_is_called_for() {
+    let program = "event Order:\n    id: int\n    o: str\nevent Payment:\n    id: int\n\n\
+                   fn f() -> any:\n    return o\n\n\
+                   stream T = Order\n    .emit(of: f())\n\
+                   stream P = Order as o -> Payment as p\n    .within(1m)\n    .emit(of: f())\n\
+                   stream S = merge(T, P)\n    .emit(x: of)\n";
+    let fed: Events<'_> = &[
+        ("Order", r#""id": 1, "o": "field""#),
+        ("Payment", r#""id": 1"#),
+    ];
+    assert_eq!(results(program, fed), [json!({ "x": "field" }), json!({})]);
+    let says = ["give the function the event as a parameter: `f(o)`", "14:5"];
+    check_warned(program, "8:5", "W055", &says);
+}
+
+/// A name that a function or a loop around binds is the function's, above its
+/// `let` in the loop too, where it has no value on the first pass, then the one
+/// that the pass before gave. So are a parameter, a constant of the program and a
+/// `var`. None is said to be an event.
 #[test]
 fn a_name_that_a_loop_binds_is_the_functions() {
     let last = "    for i in [1, 2, 3]:\n        let was = o\n        let o = i\n    return was\n";
@@ -699,7 +841,7 @@ fn a_name_that_a_loop_binds_is_the_functions() {
                  return was\n";
     let match_ = "    var seen = []\n    for i in [1, 2]:\n        seen := push(seen, S.o is null)\n        \
                   let S = i\n    return seen\n";
-    let above = "    let o = set(o, \"k\", 1)\n    return o.k + o.id\n";
+    let parameter = "    return [1, 2].map(o => o + 1)\n";
     for (body, gives) in [
         (last, json!(2)),
         (first, json!(1)),
@@ -710,10 +852,27 @@ fn a_name_that_a_loop_binds_is_the_functions() {
         (kept, json!({ "k": 2 })),
         (field, json!(5)),
         (match_, json!([true, true])),
-        (above, json!(2)),
+        (parameter, json!([2, 3])),
     ] {
         let of = format!("fn of() -> any:\n    var n = 0\n    var m = 0\n{body}\n");
         let program = format!("{of}{TYPES}stream S = {PAIR}\n    .emit(x: of())\n");
         assert_eq!(results(&program, FED), [json!({ "x": gives })], "{body}");
+        assert_eq!(warnings(&program), Vec::<String>::new(), "{body}");
     }
+    let of = "fn of() -> any:\n    return o\n";
+    let constant = format!("const o = 5\n{of}{TYPES}stream S = Order as o\n    .emit(x: of())\n");
+    assert_eq!(warnings(&constant), Vec::<String>::new());
+    assert_eq!(results(&constant, FED), [json!({ "x": 5 })]);
+    let variable = constant.replace("const o", "var o");
+    let said = warnings(&variable).join("\n");
+    assert!(!said.contains("is a field here"), "{said}");
+    // Outside of a loop, a name above its `let` is a field.
+    let above = format!("fn of() -> any:\n    let was = o\n    let o = 5\n    return was\n{TYPES}stream S = Order as o\n    .emit(x: of())\n");
+    check_warned(
+        &above,
+        "2:5",
+        "W055",
+        &["`o` is a field here, and not the event `o`"],
+    );
+    assert_eq!(results(&above, FED), [json!({})]);
 }

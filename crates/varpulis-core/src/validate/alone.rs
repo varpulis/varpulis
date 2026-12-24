@@ -22,15 +22,12 @@ pub(super) struct Alone {
 }
 
 /// What such a name is.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(super) enum Read {
     /// The event that it names, wherever the event is held.
     Named,
     /// The event at hand.
     AtHand,
-    /// In the body of a function, the event for some of the events that it is
-    /// called for, and a field of the others.
-    NamedOrField,
 }
 
 /// The place of a name of the program. It takes a `String`, which owns its text:
@@ -111,14 +108,10 @@ impl Alone {
         };
         let named = match read {
             Read::AtHand => Expr::Ident(String::new()),
-            Read::Named | Read::NamedOrField => std::mem::replace(e, Expr::Null),
+            Read::Named => std::mem::replace(e, Expr::Null),
         };
         let (expr, member) = (Box::new(named), String::new());
-        *e = if read == Read::NamedOrField {
-            Expr::OptionalMember { expr, member }
-        } else {
-            Expr::Member { expr, member }
-        };
+        *e = Expr::Member { expr, member };
         true
     }
 }

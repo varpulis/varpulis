@@ -2404,16 +2404,24 @@ fn a_function_reads_the_matches_it_is_called_for() {
              if unpaid():\n        return 0\n    return A.v + B.v\n"
         )
     };
-    for test in ["B is null", "B.k is null"] {
-        let program = format!("{}{joined}    .emit(x: worth())\n", unpaid(test));
-        check_gives(&program, &json!(14.0));
-    }
-    let of_streams = format!("{LOW_HIGH}stream S = {OF_STREAMS}    .emit(x: worth())\n");
-    let misspelt = unpaid("Hgh.k is null").replace("A.v + B.v", "Low.low + High.high");
-    let said = refused(&format!("{misspelt}{of_streams}"));
-    assert!(said.contains("did you mean `High.k`?"), "{said}");
+    check(vec![row(
+        format!("{}{joined}    .emit(x: worth())\n", unpaid("@")),
+        (
+            "B is null",
+            "2:5",
+            [
+                "`B` has no value here: alone, it stands for an event",
+                "test its key: `B.k is null`",
+            ],
+        ),
+        ("B.k is null", json!(14.0)),
+    )]);
+    let said = refused(&format!(
+        "{}{joined}    .emit(x: worth())\n",
+        unpaid("B is null")
+    ));
     assert!(
-        said.contains("  14:5: the function is called here"),
+        said.contains("  10:5: the function is called here"),
         "{said}"
     );
     // A name that the function binds is its own, and so is a field that
@@ -2527,15 +2535,24 @@ fn a_body_reads_constants_and_its_own_names() {
             ),
             ("let", json!(3)),
         ),
+        row(
+            format!("fn f():\n    return @\n{types}    .emit(x: f())\n"),
+            (
+                "B",
+                "2:5",
+                [
+                    "`B` has no value here: alone",
+                    "read one of its fields: `B.k`",
+                ],
+            ),
+            ("B.k", json!("a")),
+        ),
     ]);
-    // A source alone is its event there too.
-    let whole = "fn f():\n    let b = B\n    return b.v + A.v\n";
-    check_gives(&format!("{whole}{types}    .emit(x: f())\n"), &json!(14.0));
-    let above = types.replace("stream S", "stream J");
-    let emitted = format!(
-        "fn g():\n    emit Out(b: B)\n{above}    .process(g())\nstream S = Out\n    .emit(x: b[\"v\"])\n"
-    );
-    check_gives(&emitted, &json!(9.0));
+    let emitted = format!("fn g():\n    emit Out(x: B)\n{types}    .process(g())\n");
+    check_refused(&emitted, "2:5", NAMES, &["`B` has no value here", "`B.k`"]);
+    // Its event is given to the function, which reads it as a map.
+    let given = "fn f(b: any):\n    return b.v + A.v\n";
+    check_gives(&format!("{given}{types}    .emit(x: f(B))\n"), &json!(14.0));
     // What it reads twice is said once.
     let twice = format!("fn f():\n    return Hgh.high == Hgh.high\n{streams}    .emit(x: f())\n");
     check_refused(&twice, "2:5", NAMES, &["did you mean `High.high`?"]);
