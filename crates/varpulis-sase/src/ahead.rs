@@ -70,10 +70,10 @@ struct Awaited {
     /// The state of the step, and the type that it takes.
     step: usize,
     ty: Arc<str>,
-    /// The types that the steps before it take, each with its position in those
-    /// that the pattern asks the clock of ([`Ahead::new`]). Its own is not among
-    /// them: its clock has come to the time of an event as that is read.
-    before: Box<[(usize, Arc<str>)]>,
+    /// The types that the steps before it take, by position in those that the
+    /// pattern asks the clock of ([`Ahead::new`]). Its own is not among them: its
+    /// clock has come to the time of an event as that is read.
+    before: Box<[usize]>,
     /// How far the slowest clock of these had come when it was last asked, and
     /// how many events are held since.
     passed: Option<u64>,
@@ -141,7 +141,7 @@ impl Awaited {
     /// Let go of the events that every clock of the steps before has passed. A
     /// type with no clock yet has passed nothing.
     fn let_go(&mut self, clocks: &StepClocks<'_>) {
-        let clock = |(ty, _): &(usize, Arc<str>)| clocks.of(*ty).map(instant);
+        let clock = |&ty: &usize| clocks.of(ty).map(instant);
         self.passed = self.before.iter().map(clock).min().flatten();
         self.unasked = 0;
         while let Some((when, _)) = self.events.front() {
@@ -186,11 +186,6 @@ impl Awaited {
         self.unasked += 1;
     }
 
-    /// Whether a step before takes events of type `ty`.
-    fn follows(&self, ty: &str) -> bool {
-        self.before.iter().any(|(_, before)| **before == *ty)
-    }
-
     /// Whether something is held after the time `at`.
     #[inline]
     fn goes_past(&self, at: u64) -> bool {
@@ -219,26 +214,32 @@ impl Awaited {
         &self,
         run: &Run,
         key: Option<&PartitionKey>,
-        after: When,
+        mut after: When,
     ) -> Option<&(When, SharedEvent)> {
         let first = self.events.partition_point(|(when, _)| *when <= after);
         let Some(filed) = &self.filed else {
             return self.events.get(first);
         };
+        let of_its_key = |(_, event): &&(When, SharedEvent)| {
+            let of = filed.key_of(event);
+            of.is_some_and(|of| of.as_ref() == key)
+        };
         let mut hasher = filed.start(key);
         if !filed.by.hash_run(run, &mut hasher) {
             // What it compares with has no value: it reads each.
-            let mut rest = self.events.range(first..);
-            return rest.find(|(_, event)| {
-                let of = filed.key_of(event);
-                of.is_some_and(|of| of.as_ref() == key)
-            });
+            return self.events.range(first..).find(of_its_key);
         }
-        let one = filed.next_at(hasher.finish(), after);
-        let other = filed.next_at(filed.for_each(key), after);
-        let when = one.into_iter().chain(other).min()?;
-        let at = self.events.binary_search_by_key(&when, |(w, _)| *w).ok()?;
-        self.events.get(at)
+        let places = [hasher.finish(), filed.for_each(key)];
+        loop {
+            let next = places.iter().filter_map(|&at| filed.next_at(at, after));
+            after = next.min()?;
+            let at = self.events.binary_search_by_key(&after, |(when, _)| *when);
+            // Two keys can have one hash.
+            let event = self.events.get(at.ok()?).filter(of_its_key);
+            if event.is_some() {
+                return event;
+            }
+        }
     }
 }
 
@@ -261,9 +262,7 @@ impl Ahead {
             }
             let ty: Arc<str> = nfa.states[step].event_type.as_deref()?.into();
             let others = taken.iter().filter(|other| **other != ty);
-            let before: Box<[_]> = others
-                .map(|other| (position(types, other), Arc::clone(other)))
-                .collect();
+            let before: Box<[_]> = others.map(|other| position(types, other)).collect();
             if !before.is_empty() {
                 steps.push(Awaited {
                     from,
@@ -288,8 +287,8 @@ impl Ahead {
     }
 
     /// The pattern is to read `event`. Where a step holds something after its
-    /// time, and one before takes its type, a run that takes it reads on: what
-    /// the clocks have passed goes, and the rest is filed.
+    /// time, a run that takes it reads on: what the clocks have passed goes, and
+    /// the rest is filed.
     #[inline]
     pub(crate) fn meet(
         &mut self,
@@ -301,17 +300,14 @@ impl Ahead {
     ) {
         let at = instant(event.timestamp);
         self.at = (at, self.at.1 + 1);
-        self.reads_on = false;
-        for step in &mut self.steps {
-            // In time order, nothing is.
-            if !step.goes_past(at) || event.time_unreadable() || !step.follows(&event.event_type) {
-                continue;
-            }
-            step.let_go(clocks);
-            if step.goes_past(at) {
-                self.reads_on = true;
-                if step.filed.is_none() {
-                    let expressions = evaluator.is_some_and(ExprEvaluator::indexable_comparisons);
+        // In time order, no step does.
+        self.reads_on =
+            self.steps.iter().any(|step| step.goes_past(at)) && !event.time_unreadable();
+        if self.reads_on {
+            let expressions = evaluator.is_some_and(ExprEvaluator::indexable_comparisons);
+            for step in &mut self.steps {
+                step.let_go(clocks);
+                if step.filed.is_none() && !step.events.is_empty() {
                     step.file(nfa, field, expressions);
                 }
             }
@@ -540,7 +536,11 @@ mod tests {
             (true, vec![vec![(3, 0), (4, 0)], vec![(7, 0)]])
         );
         // Nothing is held after this one.
-        assert!(!reads_on("A", 8, [Some(8), Some(6)]).0);
+        let clocks = [Some(8), Some(6)];
+        assert_eq!(
+            reads_on("A", 8, clocks),
+            (false, vec![vec![(3, 0), (4, 0)], vec![(7, 0)]])
+        );
     }
 
     /// Where the sources of the earlier steps do not lag, a step holds a few
@@ -594,7 +594,7 @@ mod tests {
             assert_eq!(held(&ahead), [[(9, 1)]]);
             assert_eq!(ahead.steps[0].filed.as_ref().unwrap().places.len(), 1);
             read(&mut ahead, "A", 3, 8, Some(9));
-            assert!(!ahead.reads_on && ahead.steps[0].filed.is_none());
+            assert!(ahead.steps[0].events.is_empty() && ahead.steps[0].filed.is_none());
         }
     }
 }
