@@ -242,6 +242,7 @@ mod tests {
             latest_event_time: None,
             latest_event_time_by_type: Default::default(),
             made_type_clocks: Default::default(),
+            events: Default::default(),
             waiting: None,
         };
 
@@ -274,6 +275,7 @@ mod tests {
             latest_event_time: None,
             latest_event_time_by_type: Default::default(),
             made_type_clocks: Default::default(),
+            events: Default::default(),
             waiting: None,
         };
 
@@ -321,6 +323,7 @@ mod tests {
             latest_event_time: None,
             latest_event_time_by_type: Default::default(),
             made_type_clocks: Default::default(),
+            events: Default::default(),
             waiting: None,
         };
 

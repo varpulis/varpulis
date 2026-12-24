@@ -16,7 +16,9 @@ use varpulis_core::{time_range, PartitionKey};
 
 use crate::engine::evaluator::walks::key_of;
 use crate::event::{Event, SharedEvent};
-use crate::persistence::{PartitionedWindowCheckpoint, SerializableEvent, WindowCheckpoint};
+use crate::persistence::{
+    by_key_text, EventList, HeldEvent, PartitionedWindowCheckpoint, WindowCheckpoint,
+};
 
 // =============================================================================
 // TIME WINDOWS
@@ -114,20 +116,29 @@ impl TimeOrdered {
         self.events.extend(later.events);
     }
 
-    fn serialized(&self) -> Vec<SerializableEvent> {
-        self.events
-            .iter()
-            .map(|e| SerializableEvent::from(e.as_ref()))
-            .collect()
-    }
-
-    fn restored(events: &[SerializableEvent]) -> Self {
+    fn restored(events: Vec<SharedEvent>) -> Self {
         let mut held = Self::default();
-        for se in events {
-            held.insert(Arc::new(Event::from(se.clone())));
+        for event in events {
+            held.insert(event);
         }
         held
     }
+}
+
+/// `events` as a checkpoint names them, by their places in `list`.
+fn named<'a>(
+    events: impl IntoIterator<Item = &'a SharedEvent>,
+    list: &mut EventList<'a>,
+) -> Vec<HeldEvent> {
+    let events = events.into_iter();
+    events
+        .map(|event| HeldEvent::At(list.place(event)))
+        .collect()
+}
+
+/// The events that a checkpoint names, `list` being those of its list.
+fn of_list(events: &[HeldEvent], list: &[SharedEvent]) -> Vec<SharedEvent> {
+    events.iter().map(|event| event.of(list)).collect()
 }
 
 /// `at + span`, held at the latest time a `DateTime` can carry.
@@ -193,9 +204,11 @@ pub trait EventTimeWindow: std::fmt::Debug {
     /// Whether it holds no event.
     fn is_empty(&self) -> bool;
 
-    fn checkpoint_partition(&self) -> PartitionedWindowCheckpoint;
+    /// What it holds, its events in `list`.
+    fn checkpoint_partition<'a>(&'a self, list: &mut EventList<'a>) -> PartitionedWindowCheckpoint;
 
-    fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint);
+    /// Put `cp` back, `list` being the events of the checkpoint's list.
+    fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint, list: &[SharedEvent]);
 
     /// The last instant of the window [`Self::close_next`] closes next: the
     /// latest time an event of that window can carry, and the time the
@@ -355,12 +368,14 @@ impl TumblingWindow {
         self.late_events
     }
 
-    pub fn checkpoint(&self) -> WindowCheckpoint {
-        WindowCheckpoint::single(self.checkpoint_partition(), self.clock)
+    /// What it holds, its events in `list`.
+    pub fn checkpoint<'a>(&'a self, list: &mut EventList<'a>) -> WindowCheckpoint {
+        WindowCheckpoint::single(self.checkpoint_partition(list), self.clock)
     }
 
-    pub fn restore(&mut self, cp: &WindowCheckpoint) {
-        self.restore_partition(&cp.as_partition());
+    /// Put `cp` back, `list` being the events of the checkpoint's list.
+    pub fn restore(&mut self, cp: &WindowCheckpoint, list: &[SharedEvent]) {
+        self.restore_partition(&cp.as_partition(), list);
         self.clock = cp.clock();
     }
 }
@@ -412,9 +427,9 @@ impl EventTimeWindow for TumblingWindow {
         self.pending.is_empty()
     }
 
-    fn checkpoint_partition(&self) -> PartitionedWindowCheckpoint {
+    fn checkpoint_partition<'a>(&'a self, list: &mut EventList<'a>) -> PartitionedWindowCheckpoint {
         PartitionedWindowCheckpoint {
-            events: self.pending.serialized(),
+            events: named(&self.pending.events, list),
             window_start_ms: millis(self.pending.first_time()),
             closed_through_ms: millis(self.closed_through),
             since_emit: None,
@@ -424,8 +439,8 @@ impl EventTimeWindow for TumblingWindow {
         }
     }
 
-    fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint) {
-        self.pending = TimeOrdered::restored(&cp.events);
+    fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint, list: &[SharedEvent]) {
+        self.pending = TimeOrdered::restored(of_list(&cp.events, list));
         self.closed_through = cp.closed_through();
     }
 }
@@ -540,12 +555,14 @@ impl SlidingWindow {
         self.late_events
     }
 
-    pub fn checkpoint(&self) -> WindowCheckpoint {
-        WindowCheckpoint::single(self.checkpoint_partition(), self.clock)
+    /// What it holds, its events in `list`.
+    pub fn checkpoint<'a>(&'a self, list: &mut EventList<'a>) -> WindowCheckpoint {
+        WindowCheckpoint::single(self.checkpoint_partition(list), self.clock)
     }
 
-    pub fn restore(&mut self, cp: &WindowCheckpoint) {
-        self.restore_partition(&cp.as_partition());
+    /// Put `cp` back, `list` being the events of the checkpoint's list.
+    pub fn restore(&mut self, cp: &WindowCheckpoint, list: &[SharedEvent]) {
+        self.restore_partition(&cp.as_partition(), list);
         self.clock = cp.clock();
     }
 
@@ -614,9 +631,9 @@ impl EventTimeWindow for SlidingWindow {
         self.pending.is_empty()
     }
 
-    fn checkpoint_partition(&self) -> PartitionedWindowCheckpoint {
+    fn checkpoint_partition<'a>(&'a self, list: &mut EventList<'a>) -> PartitionedWindowCheckpoint {
         PartitionedWindowCheckpoint {
-            events: self.pending.serialized(),
+            events: named(&self.pending.events, list),
             window_start_ms: millis(self.next_start),
             closed_through_ms: millis(self.closed_through),
             since_emit: None,
@@ -626,8 +643,8 @@ impl EventTimeWindow for SlidingWindow {
         }
     }
 
-    fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint) {
-        self.pending = TimeOrdered::restored(&cp.events);
+    fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint, list: &[SharedEvent]) {
+        self.pending = TimeOrdered::restored(of_list(&cp.events, list));
         self.next_start = cp.window_start();
         self.closed_through = cp.closed_through();
     }
@@ -769,12 +786,14 @@ impl SessionWindow {
         self.late_events
     }
 
-    pub fn checkpoint(&self) -> WindowCheckpoint {
-        WindowCheckpoint::single(self.checkpoint_partition(), self.clock)
+    /// What it holds, its events in `list`.
+    pub fn checkpoint<'a>(&'a self, list: &mut EventList<'a>) -> WindowCheckpoint {
+        WindowCheckpoint::single(self.checkpoint_partition(list), self.clock)
     }
 
-    pub fn restore(&mut self, cp: &WindowCheckpoint) {
-        self.restore_partition(&cp.as_partition());
+    /// Put `cp` back, `list` being the events of the checkpoint's list.
+    pub fn restore(&mut self, cp: &WindowCheckpoint, list: &[SharedEvent]) {
+        self.restore_partition(&cp.as_partition(), list);
         self.clock = cp.clock();
     }
 
@@ -907,13 +926,10 @@ impl EventTimeWindow for SessionWindow {
         self.open().is_empty()
     }
 
-    fn checkpoint_partition(&self) -> PartitionedWindowCheckpoint {
+    fn checkpoint_partition<'a>(&'a self, list: &mut EventList<'a>) -> PartitionedWindowCheckpoint {
+        let sessions = self.open().iter();
         PartitionedWindowCheckpoint {
-            events: self
-                .open()
-                .iter()
-                .flat_map(|s| s.events.serialized())
-                .collect(),
+            events: named(sessions.flat_map(|s| &s.events.events), list),
             window_start_ms: None,
             closed_through_ms: millis(self.closed_through),
             since_emit: None,
@@ -923,12 +939,12 @@ impl EventTimeWindow for SessionWindow {
         }
     }
 
-    fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint) {
+    fn restore_partition(&mut self, cp: &PartitionedWindowCheckpoint, list: &[SharedEvent]) {
         // The sessions are rebuilt from the events' times.
         self.sessions.clear();
         self.first_open = 0;
-        for se in &cp.events {
-            self.insert(Arc::new(Event::from(se.clone())));
+        for event in of_list(&cp.events, list) {
+            self.insert(event);
         }
         self.closed_through = cp.closed_through();
     }
@@ -1248,19 +1264,17 @@ impl<W: EventTimeWindow> Partitioned<W> {
         self.clock.max(self.next_clock) == self.clock.max(wm)
     }
 
-    pub fn checkpoint(&self) -> WindowCheckpoint {
+    /// What it holds, key by key in the order of their texts, its events in
+    /// `list`.
+    pub fn checkpoint<'a>(&'a self, list: &mut EventList<'a>) -> WindowCheckpoint {
         WindowCheckpoint {
             events: Vec::new(),
             window_start_ms: None,
             last_emit_ms: None,
-            partitions: self
-                .windows
-                .iter()
-                .map(|(key, window)| {
-                    (
-                        key.snapshot_text(),
-                        window.checkpoint_partition().with_key(key),
-                    )
+            partitions: by_key_text(&self.windows)
+                .into_iter()
+                .map(|(text, (key, window))| {
+                    (text, window.checkpoint_partition(list).with_key(key))
                 })
                 .collect(),
             closed_through_ms: None,
@@ -1279,18 +1293,18 @@ impl<W: EventTimeWindow> Partitioned<W> {
     /// event, and one of events without the key is dropped and counted. So
     /// are the events of a snapshot whose window had no key, as that of a
     /// named pattern's matches had before they carried the pattern's.
-    pub fn restore(&mut self, cp: &WindowCheckpoint) {
+    pub fn restore(&mut self, cp: &WindowCheckpoint, list: &[SharedEvent]) {
         self.windows.clear();
         self.due.clear();
         self.empty.clear();
         self.without_key += cp.events.len() as u64;
         for (text, pcp) in &cp.partitions {
-            let Some(key) = pcp.key(&self.partition_key, text) else {
+            let Some(key) = pcp.key(&self.partition_key, text, list) else {
                 self.without_key += pcp.events.len() as u64;
                 continue;
             };
             let mut window = self.template.fresh();
-            window.restore_partition(pcp);
+            window.restore_partition(pcp, list);
             if let Some(at) = window.wake_at() {
                 let filed = if window.is_empty() {
                     &mut self.empty
@@ -1501,35 +1515,18 @@ impl CountWindow {
         self.count
     }
 
-    /// Create a checkpoint of the current window state.
-    pub fn checkpoint(&self) -> WindowCheckpoint {
+    /// Create a checkpoint of the current window state, its events in `list`.
+    pub fn checkpoint<'a>(&'a self, list: &mut EventList<'a>) -> WindowCheckpoint {
         WindowCheckpoint {
-            events: self
-                .events
-                .iter()
-                .map(|e| SerializableEvent::from(e.as_ref()))
-                .collect(),
-            window_start_ms: None,
-            last_emit_ms: None,
-            partitions: std::collections::HashMap::new(),
-            closed_through_ms: None,
-            clock_ms: None,
-            since_emit: None,
-            closed_through_ns: None,
-            clock_ns: None,
-            window_start_ns: None,
-            shape: None,
+            events: named(&self.events, list),
+            ..WindowCheckpoint::default()
         }
     }
 
-    /// Restore window state from a checkpoint.
-    pub fn restore(&mut self, cp: &WindowCheckpoint) {
-        let events: Vec<SharedEvent> = cp
-            .events
-            .iter()
-            .map(|se| Arc::new(Event::from(se.clone())))
-            .collect();
-        self.events = events;
+    /// Restore window state from a checkpoint, `list` being the events of the
+    /// checkpoint's list.
+    pub fn restore(&mut self, cp: &WindowCheckpoint, list: &[SharedEvent]) {
+        self.events = of_list(&cp.events, list);
     }
 }
 
@@ -1605,36 +1602,20 @@ impl SlidingCountWindow {
         (self.window_size, self.slide_size)
     }
 
-    /// Create a checkpoint of the current window state.
-    pub fn checkpoint(&self) -> WindowCheckpoint {
+    /// Create a checkpoint of the current window state, its events in `list`.
+    pub fn checkpoint<'a>(&'a self, list: &mut EventList<'a>) -> WindowCheckpoint {
         WindowCheckpoint {
-            events: self
-                .events
-                .iter()
-                .map(|e| SerializableEvent::from(e.as_ref()))
-                .collect(),
-            window_start_ms: None,
-            last_emit_ms: None,
-            partitions: std::collections::HashMap::new(),
-            closed_through_ms: None,
-            clock_ms: None,
+            events: named(&self.events, list),
             since_emit: Some(self.events_since_emit),
-            closed_through_ns: None,
-            clock_ns: None,
-            window_start_ns: None,
-            shape: None,
+            ..WindowCheckpoint::default()
         }
     }
 
-    /// Restore window state from a checkpoint. A snapshot written before it
+    /// Restore window state from a checkpoint, `list` being the events of the
+    /// checkpoint's list. A snapshot written before it
     /// kept the count since the last emission counts from the restore.
-    pub fn restore(&mut self, cp: &WindowCheckpoint) {
-        self.events = cp
-            .events
-            .iter()
-            .map(|se| Arc::new(Event::from(se.clone())))
-            .collect::<Vec<_>>()
-            .into();
+    pub fn restore(&mut self, cp: &WindowCheckpoint, list: &[SharedEvent]) {
+        self.events = of_list(&cp.events, list).into();
         self.events_since_emit = cp.since_emit.unwrap_or(0);
     }
 }
@@ -2048,6 +2029,7 @@ mod tests {
     use varpulis_core::Value;
 
     use super::*;
+    use crate::persistence::shared_events;
 
     /// A window whose end is past what a date holds is held at its latest
     /// time. The end of a bounded input closes it there with every event it
@@ -2621,12 +2603,14 @@ mod tests {
         let mut count = CountWindow::new(3);
         count.add(event(1));
         count.add(event(2));
-        let cp = count.checkpoint();
+        let mut list = EventList::default();
+        let cp = count.checkpoint(&mut list);
+        let list = shared_events(list.into_events());
         assert!(no_time(&cp));
         let mut plain = CountWindow::new(3);
-        plain.restore(&cp);
+        plain.restore(&cp, &list);
         let mut with_times = CountWindow::new(3);
-        with_times.restore(&timed(&cp));
+        with_times.restore(&timed(&cp), &list);
         for i in 3..8 {
             assert_eq!(
                 values(plain.add(event(i))),
@@ -2638,12 +2622,14 @@ mod tests {
         for i in 1..5 {
             sliding.add(event(i));
         }
-        let cp = sliding.checkpoint();
+        let mut list = EventList::default();
+        let cp = sliding.checkpoint(&mut list);
+        let list = shared_events(list.into_events());
         assert!(no_time(&cp));
         let mut plain = SlidingCountWindow::new(3, 2);
-        plain.restore(&cp);
+        plain.restore(&cp, &list);
         let mut with_times = SlidingCountWindow::new(3, 2);
-        with_times.restore(&timed(&cp));
+        with_times.restore(&timed(&cp), &list);
         for i in 5..10 {
             assert_eq!(
                 values(plain.add(event(i))),
@@ -2663,11 +2649,13 @@ mod tests {
         assert!(window.add(e2).is_none());
 
         // Checkpoint
-        let cp = window.checkpoint();
+        let mut list = EventList::default();
+        let cp = window.checkpoint(&mut list);
+        let list = shared_events(list.into_events());
 
         // Restore into a new window
         let mut restored = CountWindow::new(3);
-        restored.restore(&cp);
+        restored.restore(&cp, &list);
 
         // Add 1 more event to fill window
         let e3 = Event::new("Test").with_field("value", 3i64);
@@ -2689,11 +2677,13 @@ mod tests {
         assert!(window.add(e2).is_none());
 
         // Checkpoint
-        let cp = window.checkpoint();
+        let mut list = EventList::default();
+        let cp = window.checkpoint(&mut list);
+        let list = shared_events(list.into_events());
 
         // Restore into a new window
         let mut restored = SlidingCountWindow::new(4, 2);
-        restored.restore(&cp);
+        restored.restore(&cp, &list);
 
         // Add 2 more events to fill the window (4 total) and reach slide_size
         let e3 = Event::new("Test").with_field("seq", 3i64);
@@ -2824,9 +2814,11 @@ mod tests {
         w.add(ev(30.0));
         w.close_through(at(30.0));
         w.add(ev(31.0));
-        let cp = w.checkpoint();
+        let mut list = EventList::default();
+        let cp = w.checkpoint(&mut list);
+        let list = shared_events(list.into_events());
         let mut r = TumblingWindow::new(Duration::seconds(5));
-        r.restore(&cp);
+        r.restore(&cp, &list);
         assert!(!r.add(ev(4.0)), "the closed window is remembered");
         assert!(!r.add(ev(10.0)), "so is the clock");
         assert!(r.add(ev(26.0)));
@@ -2886,9 +2878,11 @@ mod tests {
                 w.add(ev(t));
                 out.extend(w.close_through(at(t)));
                 if restore_after == Some(i) {
-                    let cp = w.checkpoint();
+                    let mut list = EventList::default();
+                    let cp = w.checkpoint(&mut list);
+                    let list = shared_events(list.into_events());
                     w = SlidingWindow::new(Duration::seconds(5), Duration::seconds(2));
-                    w.restore(&cp);
+                    w.restore(&cp, &list);
                 }
             }
             out.extend(w.close_through(DateTime::<Utc>::MAX_UTC));
@@ -3026,9 +3020,11 @@ mod tests {
         assert!(w.add(keyed_ms(30_000, "v")));
         assert!(w.close_through(ms(30_000)).is_empty());
         assert!(w.add(keyed_ms(26_000, "w")));
-        let cp = w.checkpoint();
+        let mut list = EventList::default();
+        let cp = w.checkpoint(&mut list);
+        let list = shared_events(list.into_events());
         let mut r = PartitionedSessionWindow::new("k".to_string(), gap);
-        r.restore(&cp);
+        r.restore(&cp, &list);
         assert!(r.add(keyed_ms(22_000, "w")), "two gaps before 30 s");
         assert!(!r.add(keyed_ms(21_999, "w")), "past the bound");
         // A key opened after the restore: its bound is from the clock restored.
@@ -3268,13 +3264,15 @@ mod tests {
         w.add(keyed(1.0, "b"));
         w.add(keyed(3.0, "a"));
         w.close_through(at(4.0));
-        let cp = w.checkpoint();
+        let mut list = EventList::default();
+        let cp = w.checkpoint(&mut list);
+        let list = shared_events(list.into_events());
         let mut r = PartitionedSlidingWindow::new(
             "k".to_string(),
             Duration::seconds(4),
             Duration::seconds(2),
         );
-        r.restore(&cp);
+        r.restore(&cp, &list);
         assert!(!r.add(keyed(2.0, "a")), "a's first window has closed");
         let mut straight: Vec<(PartitionKey, usize)> = w
             .close_through(DateTime::<Utc>::MAX_UTC)
@@ -3341,11 +3339,13 @@ mod tests {
         let mut w = PartitionedTumblingWindow::new("k".to_string(), Duration::seconds(5));
         assert!(w.add(ev(0.0).with_field("k", 7_i64)));
         assert!(w.add(ev(1.0).with_field("k", "u")));
-        let mut cp = w.checkpoint();
+        let mut list = EventList::default();
+        let mut cp = w.checkpoint(&mut list);
+        let list = shared_events(list.into_events());
         let mut int_key = cp.partitions.remove("\u{1}n7").expect("the int key");
         int_key.key = None;
         let mut keyless = int_key.clone();
-        keyless.events = vec![SerializableEvent::from(&ev(2.0))];
+        keyless.events = vec![HeldEvent::Whole(Box::new((&ev(2.0)).into()))];
         cp.partitions.insert("7".to_string(), int_key);
         cp.partitions.insert("default".to_string(), keyless);
         if let Some(u) = cp.partitions.get_mut("u") {
@@ -3353,7 +3353,7 @@ mod tests {
         }
 
         let mut r = PartitionedTumblingWindow::new("k".to_string(), Duration::seconds(5));
-        r.restore(&cp);
+        r.restore(&cp, &list);
         assert_eq!(r.events_without_key(), 1);
         assert_eq!(r.partition_count(), 2);
         assert!(r.add(ev(3.0).with_field("k", 7_i64)));
@@ -3380,9 +3380,11 @@ mod tests {
         // still gives its result on the second.
         let mut w = SlidingCountWindow::new(2, 2);
         assert!(w.add(ev(17.0)).is_none());
-        let cp = w.checkpoint();
+        let mut list = EventList::default();
+        let cp = w.checkpoint(&mut list);
+        let list = shared_events(list.into_events());
         let mut r = SlidingCountWindow::new(2, 2);
-        r.restore(&cp);
+        r.restore(&cp, &list);
         assert_eq!(r.add(ev(18.0)).map(|e| e.len()), Some(2));
     }
 }

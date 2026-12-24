@@ -6,7 +6,7 @@ use varpulis_core::Value;
 use varpulis_parser::parse;
 use varpulis_runtime::engine::compiler::compile_sase_pattern_expr;
 use varpulis_runtime::event::Event;
-use varpulis_runtime::persistence::SaseCheckpoint;
+use varpulis_runtime::persistence::{shared_events, EventList, SaseCheckpoint, SerializableEvent};
 use varpulis_runtime::sase::{MatchResult, SaseEngine, SasePattern};
 use varpulis_runtime::sase_persistence::SaseCheckpointExt;
 
@@ -151,13 +151,26 @@ fn engine_for(src: &str) -> SaseEngine {
     SaseEngine::new(compiled(src).expect("compiles"))
 }
 
+/// What `engine` holds, as a snapshot stores it: its checkpoint, then the
+/// events of it.
+fn saved(engine: &SaseEngine) -> serde_json::Value {
+    let mut list = EventList::default();
+    let checkpoint = engine.checkpoint(&mut list);
+    serde_json::to_value((checkpoint, list.into_events())).expect("serializes")
+}
+
+/// Give `engine` what `saved` holds.
+fn restore(engine: &mut SaseEngine, saved: serde_json::Value) {
+    let saved = serde_json::from_value(saved).expect("deserializes");
+    let (checkpoint, events): (SaseCheckpoint, Vec<SerializableEvent>) = saved;
+    engine.restore(&checkpoint, &shared_events(events));
+}
+
 /// Checkpoint `engine`, through JSON as a snapshot is stored, and restore
 /// the result into a fresh engine for the same pattern.
 fn restored(engine: &SaseEngine, src: &str) -> SaseEngine {
-    let json = serde_json::to_string(&engine.checkpoint()).expect("serializes");
-    let cp: SaseCheckpoint = serde_json::from_str(&json).expect("deserializes");
     let mut fresh = engine_for(src);
-    fresh.restore(&cp);
+    restore(&mut fresh, saved(engine));
     fresh
 }
 
@@ -220,17 +233,15 @@ fn a_checkpoint_from_before_and_existed_still_restores() {
     let src = "pattern P = A as a -> B as b";
     let mut engine = engine_for(src);
     engine.process(&ev("A", 1, 0));
-    let mut json: serde_json::Value =
-        serde_json::to_value(engine.checkpoint()).expect("serializes");
-    for run in json["active_runs"].as_array_mut().expect("runs") {
+    let mut json = saved(&engine);
+    for run in json[0]["active_runs"].as_array_mut().expect("runs") {
         let run = run.as_object_mut().expect("run");
         run.remove("and_completed");
         run.remove("and_waiting");
         run.remove("and_anchored");
     }
-    let cp: SaseCheckpoint = serde_json::from_value(json).expect("old shape deserializes");
     let mut fresh = engine_for(src);
-    fresh.restore(&cp);
+    restore(&mut fresh, json);
     let got: Vec<String> = fresh.process(&ev("B", 2, 0)).iter().map(describe).collect();
     assert_eq!(got, ["a=Some(Int(1)),b=Some(Int(2))"]);
 }
@@ -295,10 +306,8 @@ fn a_restore_keeps_the_winner_of_a_tie_in_a_partition() {
 
     let mut before = make();
     let mut got = feed(&mut before, &first);
-    let json = serde_json::to_string(&before.checkpoint()).expect("serializes");
-    let cp: SaseCheckpoint = serde_json::from_str(&json).expect("deserializes");
     let mut after = make();
-    after.restore(&cp);
+    restore(&mut after, saved(&before));
     got.extend(feed(&mut after, &second));
 
     assert_eq!(got, want);
@@ -329,18 +338,16 @@ fn a_restore_keeps_which_run_is_oldest_below_the_millisecond() {
     let mut engine = capped();
     engine.process(&ev("A", 1, 0));
     engine.process(&ev("A", 2, 0));
-    let mut json: serde_json::Value =
-        serde_json::to_value(engine.checkpoint()).expect("serializes");
-    let runs = json["active_runs"].as_array_mut().expect("runs");
+    let mut json = saved(&engine);
+    let runs = json[0]["active_runs"].as_array_mut().expect("runs");
     assert_eq!(runs.len(), 2);
     let ms = runs[0]["started_at_ms"].as_i64().expect("started_at_ms");
     for (run, offset_ns) in runs.iter_mut().zip([600_000, 200_000]) {
         run["started_at_ms"] = ms.into();
         run["started_at_ns"] = (ms * 1_000_000 + offset_ns).into();
     }
-    let cp: SaseCheckpoint = serde_json::from_value(json).expect("deserializes");
     let mut fresh = capped();
-    fresh.restore(&cp);
+    restore(&mut fresh, json);
     // A third run: the cap evicts the oldest, the one A2 opened.
     fresh.process(&ev("A", 3, 0));
     let got: Vec<String> = fresh.process(&ev("B", 4, 0)).iter().map(describe).collect();

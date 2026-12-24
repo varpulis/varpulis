@@ -389,12 +389,11 @@ fn an_outer_join_is_put_back_with_what_it_is_to_give_alone() {
     assert!(is_alone(&given), "{given:?}");
 
     // An event that the join has let go of, and holds for this alone.
-    let mut let_go = waits.clone();
+    let mut let_go = waits;
     let join = &mut let_go["join_states"]["J"];
-    let key = join["unmatched"][0]["key"].as_str().unwrap().to_string();
-    let event = join["buffers"]["A"][&key][0][1].take();
-    join["unmatched"][0]["event"] = json!({ "LetGo": event });
+    assert_eq!(join["unmatched"], json!([{ "source": "A", "event": 0 }]));
     join["buffers"] = json!({});
+    let_go["events"].as_array_mut().unwrap().truncate(1);
     let given = feed_each(&mut restored(&left, &let_go), &after[2..]);
     assert!(is_alone(&given), "{given:?}");
     assert_eq!(
@@ -402,22 +401,14 @@ fn an_outer_join_is_put_back_with_what_it_is_to_give_alone() {
         "it holds the state of a stream `J`, which this program does not have"
     );
     let mut undated = let_go.clone();
-    let event = &mut undated["join_states"]["J"]["unmatched"][0]["event"]["LetGo"];
-    event["timestamp_ns"] = json!(null);
-    event["timestamp_ms"] = json!(i64::MAX);
+    undated["events"][0]["timestamp_ns"] = json!(null);
+    undated["events"][0]["timestamp_ms"] = json!(i64::MAX);
     assert_eq!(
         refusal(&left, &undated),
         "it was changed since it was taken: what `J` had to join is not as it was written"
     );
     let_go["join_states"]["J"]["unmatched"][0]["source"] = json!("B");
     assert_eq!(refusal(&left, &let_go), of_side("B", "left_join"));
-
-    let mut lost = waits;
-    lost["join_states"]["J"]["unmatched"] = json!([]);
-    assert_eq!(
-        refusal(&left, &lost),
-        "it is not whole: it is of version 3, and holds nothing that version is for"
-    );
 }
 
 /// A rule that holds nothing as the snapshot is taken is removed, or changed:
@@ -908,8 +899,9 @@ stream S = P
         (SEQUENCE, 2, "current_state", json!(99)),
         (SEQUENCE, 2, "stack", json!([])),
         (SEQUENCE, 2, "stack/0/alias", json!("z")),
-        (SEQUENCE, 2, "stack/0/event/event_type", json!("C")),
-        (SEQUENCE, 2, "captured/a/event_type", json!("C")),
+        // The place of the `B`.
+        (SEQUENCE, 2, "stack/0/event", json!(1)),
+        (SEQUENCE, 2, "captured/a", json!(1)),
         (SEQUENCE, 2, "captured", json!({})),
         (SEQUENCE, 2, "and_completed", json!([true])),
         (SEQUENCE, 2, "and_completed", json!([])),
@@ -918,10 +910,12 @@ stream S = P
             SEQUENCE,
             2,
             "closures",
-            json!([{ "alias": "b", "listed": 1, "truncated": 0 }]),
+            json!([{ "alias": "b", "events": [1], "truncated": 0 }]),
         ),
         (CLOSURE, 4, "closures/0/alias", json!("a")),
-        (CLOSURE, 4, "closures/0/listed", json!(0)),
+        (CLOSURE, 4, "closures/0/events", json!([])),
+        // That of the event of `a`.
+        (CLOSURE, 4, "closures/0/events", json!([0])),
         (PATTERN, 1, "and_completed", json!([true, false, false])),
         (PATTERN, 1, "and_completed", json!([false, true])),
         (PATTERN, 1, "and_waits_for", json!([[[0, 0]]])),
@@ -945,10 +939,9 @@ stream S = P
     let mut listed_twice = taken(CLOSURE, 4);
     let runs = &mut listed_twice["sase_states"]["S"]["active_runs"];
     let run = runs.as_array_mut().unwrap().last_mut().unwrap();
-    let events = run["kleene_events"].as_array_mut().unwrap();
+    let events = run["closures"][0]["events"].as_array_mut().unwrap();
     assert_eq!(events.len(), 1);
     events.push(events[0].clone());
-    run["closures"][0]["listed"] = json!(2);
     assert!(refusal(CLOSURE, &listed_twice).contains(RUN));
 
     let keyed = SEQUENCE.replace("    .within", "    .partition_by(k)\n    .within");
@@ -977,8 +970,9 @@ stream S = P
         stream S = P\n    .emit(a: a.n, b: b.n, c: c.n)\n";
     let held = taken_after(absence, &[("A", 0, 0), ("C", 1, 5), ("D", 2, 2)]);
     let mut another = held.clone();
-    let waits = &mut another["sase_states"]["S"]["active_runs"][0]["and_waiting"][0];
-    waits["event_type"] = json!("D");
+    let waits = &another["sase_states"]["S"]["active_runs"][0]["and_waiting"];
+    assert_eq!(waits, &json!([1]));
+    another["events"][1]["event_type"] = json!("D");
     assert!(refusal(absence, &another).contains(RUN));
     let before = "/sase_states/S/active_runs/0/and_before_forbidden";
     assert_eq!(held.pointer(before), Some(&json!(1)));
@@ -991,12 +985,6 @@ stream S = P
         let refused = refusal(absence, &changed);
         assert!(refused.contains(RUN), "{number}: {refused}");
     }
-    let mut lost = held;
-    *lost.pointer_mut(before).unwrap() = json!(null);
-    assert_eq!(
-        refusal(absence, &lost),
-        "it is not whole: it is of version 3, and holds nothing that version is for"
-    );
 
     let count =
         "stream W = A\n    .window(5, sliding: 2)\n    .aggregate(n: count())\n    .emit(n: n)\n";
@@ -1036,14 +1024,14 @@ stream S = P
     }
     let mut renamed = taken(JOIN, 9);
     let mut undated = renamed.clone();
-    let kept = &mut renamed["join_states"]["J"]["buffers"];
-    *kept = json!({ "Z": kept["A"] });
+    let kept = renamed["join_states"]["J"]["buffers"].as_object_mut();
+    let kept = kept.unwrap();
+    let of_a = kept.remove("A").unwrap();
+    kept.insert("Z".to_string(), of_a);
     assert!(refusal(JOIN, &renamed).contains(CHANGED));
     // The event is at a count of milliseconds that no date has.
-    let kept = &mut undated["join_states"]["J"]["buffers"]["A"];
-    let kept = kept.as_object_mut().unwrap().values_mut().next().unwrap();
-    kept[0][1]["timestamp_ns"] = json!(null);
-    kept[0][1]["timestamp_ms"] = json!(i64::MAX);
+    undated["events"][0]["timestamp_ns"] = json!(null);
+    undated["events"][0]["timestamp_ms"] = json!(i64::MAX);
     assert!(refusal(JOIN, &undated).contains(CHANGED));
 
     // A clock of a type, or the place of an event among those of its instant,
@@ -1082,35 +1070,35 @@ fn no_event_that_waits_is_left_out() {
     let waiting = &snapshot["waiting"];
     let inbox = &waiting["streams"]["S"];
     assert_eq!(inbox["items"].as_array().map(Vec::len), Some(2));
-    const NOT_WHOLE: &str = "it is not whole: some of the events that wait to be read in it wait \
-        for no stream";
+    const NOT_WHOLE: &str = "it is not whole: it has events that nothing in it holds";
 
     let mut one_less = inbox.clone();
     one_less["items"].as_array_mut().unwrap().pop();
-    let mut another = waiting["events"].clone();
-    another[0]["event_type"] = json!("C");
-    let one_more = |part: &str| {
-        let mut part = waiting[part].as_array().unwrap().clone();
+    let mut another = snapshot["events"].clone();
+    let first = inbox["items"][0]["event"].as_u64().unwrap();
+    another[usize::try_from(first).unwrap()]["event_type"] = json!("C");
+    let one_more = |part: &Value| {
+        let mut part = part.as_array().unwrap().clone();
         part.push(part[0].clone());
         json!(part)
     };
     for (path, to, says) in [
-        ("/waiting/events", one_more("events"), NOT_WHOLE),
-        ("/waiting/budgets", one_more("budgets"), NOT_WHOLE),
+        ("/events", one_more(&snapshot["events"]), NOT_WHOLE),
+        (
+            "/waiting/budgets",
+            one_more(&waiting["budgets"]),
+            "it is not whole: some of the events that wait to be read in it wait for no stream",
+        ),
         ("/waiting/streams", json!({}), NOT_WHOLE),
         ("/waiting/streams/S", one_less, NOT_WHOLE),
-        (
-            "/waiting",
-            json!(null),
-            "it is not whole: it is of version 3, and holds nothing that version is for",
-        ),
+        ("/waiting", json!(null), NOT_WHOLE),
         (
             "/waiting/streams",
             json!({ "S": inbox, "Z": inbox }),
             "it holds the state of a stream `Z`, which this program does not have",
         ),
         (
-            "/waiting/events",
+            "/events",
             another,
             "an event of type `C` waits for `S` in it, and `S` reads none in this program",
         ),

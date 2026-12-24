@@ -12,7 +12,7 @@ use super::advance::{
     absence_follows_closure, advance_run_shared, complete_at_deadline, complete_run, could_take,
     join_ors, leave_or_families, of_the_group, offer_to_and, only_holds, passes_over, same_group,
     says_nothing, step_matches, takes_on_first_entry, AndOffer, Effects, OrLeft, RunAdvanceResult,
-    Step,
+    Step, Uncounted,
 };
 use super::and_op::take_evicted;
 use super::backpressure::{
@@ -30,18 +30,28 @@ use super::kept::{KeptRuns, Late, Left, PastEnd, Room};
 use super::kleene::{KleeneCapture, KleeneLimits};
 use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
-use super::nfa::{is_unnamed_closure, Nfa, NfaCompiler, State, StateType};
+use super::nfa::{Nfa, NfaCompiler, State, StateType};
 use super::partition::Partition;
-use super::predicate::take_without_value;
+use super::predicate::{eval_predicate, quietly, take_without_value};
 use super::run::{Arrival, OrFamily, Run};
 use super::run_index::{in_reading_order, Earlier, IndexPlan, ParkKey, RunIndex, Woken};
 use super::steps::{is_wait, StepClocks, Steps};
 use super::types::{
     EmissionMode, GlobalNegation, MatchResult, Predicate, SasePattern, SaseStats,
-    SelectionStrategy, SharedEvent, TimeSemantics, MAX_ENUMERATION_RESULTS, MAX_KLEENE_EVENTS,
+    SelectionStrategy, SharedEvent, StackEntry, TimeSemantics, MAX_ENUMERATION_RESULTS,
+    MAX_KLEENE_EVENTS,
 };
 use crate::clock::Timestamp;
 use crate::ExprEvaluator;
+
+/// Whether the clock of a pattern, at `own`, has passed `run`, which waits for
+/// one of its `steps`: a restore keeps such a run apart from the others
+/// ([`SaseEngine::keep_the_passed`]).
+fn is_passed(run: &Run, steps: &Steps, own: DateTime<Utc>) -> bool {
+    run.is_timed_out_event_time(own)
+        && !run.invalidated
+        && steps.waits_for_a_step(run.current_state)
+}
 
 /// PERF: Static empty captured map to avoid allocations in try_start_run
 static EMPTY_CAPTURED: LazyLock<FxHashMap<String, SharedEvent>> = LazyLock::new(FxHashMap::default);
@@ -1545,6 +1555,21 @@ impl SaseEngine {
         self.run_index.is_some()
     }
 
+    /// IDX-02: the keys whose predicate index a restore puts back, for a
+    /// checkpoint: those that have one, with a run that stays there. A restore
+    /// takes out those that the pattern's clock has passed, which the clock
+    /// leaves in for a while ([`Self::sweep`]).
+    pub fn indexed_keys(&self) -> impl Iterator<Item = &PartitionKey> {
+        let clock = self.steps.as_ref().zip(self.watermark);
+        let stays = move |run: &Run| {
+            !run.invalidated && clock.is_none_or(|(steps, own)| !is_passed(run, steps, own))
+        };
+        let partitions = self.partitioned_runs.iter();
+        partitions
+            .filter(move |(_, runs)| runs.is_indexed() && runs.all_runs().any(stays))
+            .map(|(key, _)| key)
+    }
+
     /// IDX-02: once a restore has put the runs back
     /// ([`SaseEngine::resume_after_restore`]), put the predicate indexes
     /// back as the checkpoint had them: the index of the runs not
@@ -2310,11 +2335,7 @@ impl SaseEngine {
         let (Some(steps), Some(own)) = (&self.steps, self.watermark) else {
             return;
         };
-        let leaves = |run: &mut Run| {
-            run.is_timed_out_event_time(own)
-                && !run.invalidated
-                && steps.waits_for_a_step(run.current_state)
-        };
+        let leaves = |run: &mut Run| is_passed(run, steps, own);
         let kept = &mut self.kept;
         let mut keep = |run: Run, key: Option<&PartitionKey>| {
             if clocks.is_none_or(|clocks| !steps.is_over(&run, clocks)) {
@@ -2446,21 +2467,18 @@ impl SaseEngine {
 
     /// Rebuild what a checkpoint does not keep, after its runs were put back:
     /// the latest time read of the events they hold
-    /// ([`Self::held_at_restore`]), the name of a closure written without one
-    /// in the runs of an older checkpoint, the deadline of each run that came back
-    /// without the one this engine's time semantics end it by, the
-    /// constraint of each run waiting out a negated step, each closure's
-    /// capture as the run took it, the operands of an `and` that a waiting
+    /// ([`Self::held_at_restore`]), what each closure took in the runs of an
+    /// older checkpoint, the deadline of each run that came back without the
+    /// one this engine's time semantics end it by, the constraint of each run
+    /// waiting out a negated step, the operands of an `and` that a waiting
     /// event waits for, and the order of the runs' deadlines. The
     /// runs that were kept past their end are kept again. Those that hold an
     /// event their step refuses go ([`Self::judge_restored_runs`]).
     pub fn resume_after_restore(&mut self) {
         self.held_at_restore = self.latest_time_held();
         self.drop_refused_runs();
-        self.name_closures_of_older_runs();
         self.date_restored_runs();
         self.restore_pending_negations();
-        self.restore_closures();
         self.restore_what_waits();
         self.rebuild_deadlines();
         self.keep_the_passed(None, None);
@@ -2542,51 +2560,69 @@ impl SaseEngine {
             .max()
     }
 
-    /// Put the events of a closure written without an alias under the name the
-    /// engine gives it, in the runs of a checkpoint of v0.11.0, which holds
-    /// them under none. They are those of the closure's type, unless another
-    /// step without an alias takes that type: a run that holds such an event
-    /// keeps it without a name.
-    fn name_closures_of_older_runs(&mut self) {
-        // The steps without an alias, by type: the name of each closure.
-        let mut unnamed: FxHashMap<&str, Vec<Option<&str>>> = FxHashMap::default();
-        for state in &self.nfa.states {
-            let ty = state.event_type.as_deref();
-            let ty = ty.filter(|_| state.state_type != StateType::Negation);
-            let alias = state.alias.as_deref();
-            if let Some(ty) = ty.filter(|_| alias.is_none_or(is_unnamed_closure)) {
-                unnamed.entry(ty).or_default().push(alias);
-            }
-            let operands = state.and_config.iter().flat_map(|and| &and.branches);
-            for option in operands.flat_map(|operand| &operand.options) {
-                if option.alias.is_none() {
-                    unnamed.entry(&option.event_type).or_default().push(None);
-                }
-            }
-        }
-        let names: FxHashMap<&str, &str> = unnamed
-            .into_iter()
-            .filter_map(|(ty, steps)| match steps[..] {
-                [Some(closure)] => Some((ty, closure)),
-                _ => None,
-            })
-            .collect();
-        if names.is_empty() {
+    /// Say which closure took each event that a run of v0.11.0 lists for its
+    /// closures, `paths` and `entries` as in [`Self::date_as_opened`]. Such a
+    /// run has one list for all of them, in the order it took them, and comes
+    /// back with it under no alias ([`KleeneCapture::put_back`]). Its stack
+    /// has these events too, those of a closure written without an alias under
+    /// none: they take the name the engine gives it.
+    ///
+    /// An event of the stack is a closure's when it is the next of the list,
+    /// or when no other step takes its type under its alias: the list has
+    /// twenty events at the most, and the first of a closure that comes after
+    /// them is on the stack alone. It is of a closure from which the run's
+    /// events still lead where it is; of several, of the first whose condition
+    /// takes it, or of the first when none does, the condition being that of
+    /// another program.
+    fn share_out_closures(&self, run: &mut Run, paths: &Paths<'_>, entries: &[usize]) {
+        let listed = run.kleene_capture.take_if(|taken| {
+            let mut closures = taken.by_closure();
+            closures.any(|(alias, ..)| alias.is_none())
+        });
+        let Some(listed) = listed else {
             return;
-        }
-        for run in self.runs.iter_mut().chain(
-            self.partitioned_runs
-                .values_mut()
-                .flat_map(|partition| partition.runs.iter_mut()),
-        ) {
-            for entry in run.stack.iter_mut().filter(|entry| entry.alias.is_none()) {
-                if let Some(&name) = names.get(&*entry.event.event_type) {
-                    entry.alias = Some(name.into());
-                    run.captured
-                        .insert(name.to_string(), Arc::clone(&entry.event));
-                }
+        };
+        let evaluator = self.evaluator.as_deref().map(Uncounted);
+        let evaluator = evaluator.as_ref().map(|e| e as &dyn ExprEvaluator);
+        let mut listed = listed.events().peekable();
+        let mut closures = KleeneCapture::new();
+        for at in 0..run.stack.len() {
+            let StackEntry { event, alias, .. } = run.stack[at].clone();
+            let (mut taken_by, another_step) = paths.taken_by(&Held {
+                event_type: &event.event_type,
+                alias: alias.as_deref(),
+            });
+            let is_next = listed.peek().is_some_and(|next| Arc::ptr_eq(next, &event));
+            if another_step && !is_next {
+                continue;
             }
+            taken_by.retain(|closure| {
+                run.stack[at].alias.clone_from(&closure.alias);
+                self.entry_through(paths, entries, run).is_some()
+            });
+            let takes = |closure: &&&State| {
+                let condition = closure.predicate.as_ref();
+                condition.is_none_or(|it| {
+                    quietly(|| eval_predicate(it, &event, &run.captured, evaluator))
+                })
+            };
+            let first = taken_by.first();
+            let closure = match taken_by.len() {
+                0 | 1 => first,
+                _ => taken_by.iter().find(takes).or(first),
+            };
+            let Some(name) = closure.and_then(|closure| closure.alias.clone()) else {
+                run.stack[at].alias = alias;
+                continue;
+            };
+            listed.next_if(|_| is_next);
+            closures.put_back(Some(&name), Some(Arc::clone(&event)), 0);
+            if alias.is_none() {
+                run.captured.insert(name.to_string(), event);
+            }
+            run.stack[at].alias = Some(name);
         }
+        run.kleene_capture = (!closures.is_empty()).then(|| Box::new(closures));
     }
 
     /// Date each restored run that came back without the deadline this
@@ -2615,6 +2651,9 @@ impl SaseEngine {
     /// A run that holds the deadline of this engine's time semantics keeps
     /// it, as under event time a run that holds its start; a run whose entry
     /// has no `within` gets its start alone.
+    ///
+    /// The closures of a run of v0.11.0 have their events first
+    /// ([`Self::share_out_closures`]).
     fn date_restored_runs(&mut self) {
         // Out of the engine while they are dated.
         let mut runs = std::mem::take(&mut self.runs);
@@ -2626,6 +2665,7 @@ impl SaseEngine {
                 .values_mut()
                 .flat_map(|partition| partition.runs.iter_mut()),
         ) {
+            self.share_out_closures(run, &paths, &entries);
             self.date_as_opened(run, &paths, &entries);
         }
         self.runs = runs;
@@ -2774,49 +2814,6 @@ impl SaseEngine {
                     waiting.options = options.filter(of_its_type).filter(may_take).collect();
                 }
             }
-        }
-    }
-
-    /// Give each restored run what its closures took: the events that each
-    /// lists, the same `Arc`s as those of its stack, and how many it took past
-    /// them. An older checkpoint does not say whose its events are: a closure
-    /// then lists those that the stack holds under its alias. The events of one
-    /// that the stack does not name are those of the checkpoint.
-    fn restore_closures(&mut self) {
-        let closures: Vec<&State> = self
-            .nfa
-            .states
-            .iter()
-            .filter(|state| state.state_type == StateType::Kleene && state.alias.is_some())
-            .collect();
-        if closures.is_empty() {
-            return;
-        }
-        for run in self.runs.iter_mut().chain(
-            self.partitioned_runs
-                .values_mut()
-                .flat_map(|partition| partition.runs.iter_mut()),
-        ) {
-            let Some(kept) = run.kleene_capture.as_deref() else {
-                continue;
-            };
-            let restored = kept.listed_in(&run.stack).unwrap_or_else(|| {
-                let mut restored = KleeneCapture::new();
-                for entry in &run.stack {
-                    if closures.iter().any(|closure| closure.alias == entry.alias) {
-                        let event = Arc::clone(&entry.event);
-                        restored.put_back(entry.alias.as_deref(), Some(event), 0);
-                    }
-                }
-                for (alias, _, past) in kept.by_closure() {
-                    restored = restored.with_truncated(alias, past);
-                }
-                restored
-            });
-            if restored.is_empty() {
-                continue;
-            }
-            run.kleene_capture = Some(Box::new(restored));
         }
     }
 

@@ -669,8 +669,8 @@ fn a_match_without_an_event_of_its_steps_is_not_restored() {
             let changed: EngineCheckpoint = serde_json::from_value(changed).unwrap();
             let changed = serialize(&changed, CheckpointFormat::active()).unwrap();
             let refused = program.restore(&changed).map_err(|e| e.to_string());
-            let why =
-                "snapshot: Serialization error: a match without an event that its step 'b' took";
+            let why = "snapshot: Serialization error: \
+                       a match of 'M' without an event that its step 'b' took";
             assert_eq!(refused, Err(why.into()), "change {i}:\n{vpl}");
             assert_eq!(held(&program), before, "change {i}:\n{vpl}");
         }

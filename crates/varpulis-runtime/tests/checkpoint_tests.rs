@@ -552,11 +552,11 @@ fn test_checkpoint_with_an_event_waiting_is_of_version_3() {
     let given: Vec<&str> = given.iter().map(|event| &*event.event_type).collect();
     assert_eq!(given, ["Count", "Next"]);
 
-    let mut lost = serde_json::to_value(&cp).unwrap();
-    lost["waiting"]["events"] = serde_json::json!([]);
-    let lost: EngineCheckpoint = serde_json::from_value(lost).unwrap();
+    let mut lost = cp;
+    lost.events.pop().unwrap();
     let err = engine().restore_checkpoint(&lost).unwrap_err();
-    assert!(err.to_string().contains("does not hold"), "{err}");
+    let says = "stream 'Next' holds an event that the checkpoint does not have";
+    assert!(err.to_string().contains(says), "{err}");
 }
 
 /// Test that restoring a checkpoint with a future version is rejected.

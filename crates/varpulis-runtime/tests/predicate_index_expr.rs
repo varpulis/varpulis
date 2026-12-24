@@ -289,6 +289,7 @@ fn expression_steps_match_the_same_with_and_without_the_index() {
 /// emits, in the same order.
 #[test]
 fn a_restore_keeps_the_indexed_runs_and_their_order() {
+    use varpulis_runtime::persistence::{shared_events, EventList};
     use varpulis_runtime::sase_persistence::SaseCheckpointExt;
 
     for (name, pattern) in patterns() {
@@ -308,19 +309,21 @@ fn a_restore_keeps_the_indexed_runs_and_their_order() {
             original.parked_run_count() > 0,
             "{name}: no run was in the index at the checkpoint"
         );
-        let checkpoint = original.checkpoint();
+        let mut list = EventList::default();
+        let checkpoint = original.checkpoint(&mut list);
+        let events = shared_events(list.into_events());
 
         let mut matches = 0;
         for index in [Some(true), Some(false), None] {
             let mut restored = engine(&pattern, SelectionStrategy::SkipTillAnyMatch, index);
-            restored.restore(&checkpoint);
+            restored.restore(&checkpoint, &events);
             assert_eq!(
                 restored.stats().active_runs,
                 original.stats().active_runs,
                 "{name}: runs lost by the restore"
             );
             let mut reference = engine(&pattern, SelectionStrategy::SkipTillAnyMatch, Some(true));
-            reference.restore(&checkpoint);
+            reference.restore(&checkpoint, &events);
             for (i, event) in after.iter().enumerate() {
                 let expected: Vec<String> = reference.process(event).iter().map(describe).collect();
                 let actual: Vec<String> = restored.process(event).iter().map(describe).collect();
@@ -330,7 +333,7 @@ fn a_restore_keeps_the_indexed_runs_and_their_order() {
         }
         // The original keeps going too, and matches like a restored engine.
         let mut restored = engine(&pattern, SelectionStrategy::SkipTillAnyMatch, Some(false));
-        restored.restore(&checkpoint);
+        restored.restore(&checkpoint, &events);
         for event in after {
             let expected: Vec<String> = original.process(event).iter().map(describe).collect();
             let actual: Vec<String> = restored.process(event).iter().map(describe).collect();
@@ -380,6 +383,7 @@ fn expression_steps_match_the_same_in_partitions() {
 /// engine, with the index or without, emits what the original one emits.
 #[test]
 fn a_restore_keeps_the_partition_indexes_and_their_order() {
+    use varpulis_runtime::persistence::{shared_events, EventList};
     use varpulis_runtime::sase_persistence::SaseCheckpointExt;
 
     for (name, pattern) in patterns() {
@@ -399,12 +403,14 @@ fn a_restore_keeps_the_partition_indexes_and_their_order() {
             original.parked_run_count() > 0,
             "{name}: no run was in a partition's index at the checkpoint"
         );
-        let checkpoint = original.checkpoint();
+        let mut list = EventList::default();
+        let checkpoint = original.checkpoint(&mut list);
+        let events = shared_events(list.into_events());
 
         let mut matches = 0;
         for index in [Some(true), Some(false), None] {
             let mut restored = partitioned(&pattern, SelectionStrategy::SkipTillAnyMatch, index);
-            restored.restore(&checkpoint);
+            restored.restore(&checkpoint, &events);
             assert_eq!(
                 restored.stats().active_runs,
                 original.stats().active_runs,
@@ -412,7 +418,7 @@ fn a_restore_keeps_the_partition_indexes_and_their_order() {
             );
             let mut reference =
                 partitioned(&pattern, SelectionStrategy::SkipTillAnyMatch, Some(false));
-            reference.restore(&checkpoint);
+            reference.restore(&checkpoint, &events);
             for (i, event) in after.iter().enumerate() {
                 let expected: Vec<String> = reference.process(event).iter().map(describe).collect();
                 let actual: Vec<String> = restored.process(event).iter().map(describe).collect();
@@ -422,7 +428,7 @@ fn a_restore_keeps_the_partition_indexes_and_their_order() {
         }
         // The original keeps going too, and matches like a restored engine.
         let mut restored = partitioned(&pattern, SelectionStrategy::SkipTillAnyMatch, Some(false));
-        restored.restore(&checkpoint);
+        restored.restore(&checkpoint, &events);
         for event in after {
             let expected: Vec<String> = original.process(event).iter().map(describe).collect();
             let actual: Vec<String> = restored.process(event).iter().map(describe).collect();

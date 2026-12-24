@@ -3,226 +3,138 @@
 //! Extension traits that add checkpoint/restore to varpulis-sase types
 //! using runtime persistence types.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use rustc_hash::{FxHashMap, FxHashSet};
+use varpulis_core::event_time::TIME_UNREADABLE_FIELD;
 use varpulis_core::{time_range, PartitionKey};
 use varpulis_sase::{
     AndState, Fingerprint, KleeneCapture, OrFamily, Run, SaseEngine, StackEntry, Timestamp,
     WaitingEvent,
 };
 
-use crate::persistence;
+use crate::event::SharedEvent;
+use crate::persistence::{self, EventList, HeldEvent, SerializableEvent, SerializableValue};
 
 /// Extension trait for checkpointing/restoring a SASE Run.
 pub trait RunCheckpointExt {
-    fn checkpoint(&self) -> persistence::RunCheckpoint;
+    /// What the run holds, its events in `list`.
+    fn checkpoint<'a>(&'a self, list: &mut EventList<'a>) -> persistence::RunCheckpoint;
 
-    /// Restore a run from a checkpoint. An event it holds stamped outside
-    /// the clocks' range, which a snapshot written before the engine read
-    /// times only inside that range can hold, comes back with no usable
-    /// time (`@time_unreadable`), at the latest time read of its type that
-    /// the run's events hold, else of any type they hold, else at the
-    /// restore's time. Live, the engine places such an event at the latest
-    /// time it read of the type, else of any type, else at its arrival: the
-    /// run holds that time only when it holds the event read then.
-    fn from_checkpoint(rc: &persistence::RunCheckpoint) -> Self;
+    /// Restore a run from a checkpoint, `events` being those of the
+    /// checkpoint's list ([`persistence::shared_events`]).
+    fn from_checkpoint(rc: &persistence::RunCheckpoint, events: &[SharedEvent]) -> Self;
 }
 
-/// Where a restore places an event a run's checkpoint holds stamped outside
-/// the clocks' range, which a snapshot written before the engine read times
-/// only inside that range can hold: at the latest time read of its type
-/// that the restored runs hold, else of any type they hold, else at the
-/// restore's time. Live, the engine places such an event at the latest time
-/// it read of the type, else of any type, else at its arrival. A snapshot
-/// of v0.11.0 keeps none of those times, and the restore knows only the
-/// times its runs hold: where the time reading the event live uses is in no
-/// run, or a run holds a later one read after the event, the restore places
-/// the event elsewhere.
-pub(crate) struct Placement {
-    /// The latest time read of each type.
-    by_type: rustc_hash::FxHashMap<String, DateTime<Utc>>,
-    /// The latest of them.
-    latest: Option<DateTime<Utc>>,
-    /// The restore's time.
-    restored_at: DateTime<Utc>,
-}
-
-impl Placement {
-    /// From the times read of the events `runs` hold, of the types `reads`
-    /// keeps ([`persistence::SerializableEvent::time_read`]).
-    pub(crate) fn of<'a>(
-        runs: impl IntoIterator<Item = &'a persistence::RunCheckpoint>,
-        reads: impl Fn(&str) -> bool,
-    ) -> Self {
-        let mut by_type = rustc_hash::FxHashMap::<String, DateTime<Utc>>::default();
-        for event in runs.into_iter().flat_map(held_events) {
-            let Some(at) = event.time_read() else {
-                continue;
-            };
-            if !reads(&event.event_type) {
-                continue;
+/// Give the runs of `patterns` the events they hold as they read them. Such an
+/// event is a copy at the end of the list, `events`, which the runs that held
+/// it hold in its place: a window, a join or a match that holds it too keeps it
+/// as it was written.
+///
+/// One of a stream that only filters takes the type it has at the source of
+/// that stream, which `source` gives: a step that names the stream is compiled
+/// with it.
+///
+/// One stamped outside the clocks' range, which a snapshot written before the
+/// engine read times only inside that range can hold, has no usable time
+/// (`@time_unreadable`). It goes to the latest time read of its type that the
+/// runs hold, `reads` saying of which types the engine keeps a time, else of
+/// any type they hold, else to the restore's time. Live, the engine places such
+/// an event at the latest time it read of the type, else of any type, else at
+/// its arrival. A snapshot of v0.11.0 keeps none of those times, and the
+/// restore knows only the times its runs hold: where the time reading the event
+/// live uses is in no run, or a run holds a later one read after the event, the
+/// restore places the event elsewhere.
+///
+/// Returns how many of the second kind there are, once however many runs hold
+/// it. Two events alike in type, time and fields count once.
+pub(crate) fn as_the_runs_read<'a, 's>(
+    events: &mut Vec<SerializableEvent>,
+    patterns: impl Iterator<Item = &'a mut persistence::SaseCheckpoint>,
+    source: impl Fn(&str) -> Option<&'s str>,
+    reads: impl Fn(&str) -> bool,
+) -> u64 {
+    let as_written =
+        |event: &SerializableEvent| event.time_in_range() && source(&event.event_type).is_none();
+    if events.iter().all(as_written) {
+        return 0;
+    }
+    let mut copies: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut held: Vec<&mut HeldEvent> = patterns
+        .flat_map(persistence::SaseCheckpoint::held_mut)
+        .collect();
+    for held in &mut held {
+        let place = held.place();
+        if as_written(&events[place]) {
+            continue;
+        }
+        let copy = copies.entry(place).or_insert_with(|| {
+            let mut copy = events[place].clone();
+            if let Some(source) = source(&copy.event_type) {
+                copy.event_type = source.to_string();
             }
-            let latest = by_type.entry(event.event_type.clone()).or_insert(at);
+            events.push(copy);
+            events.len() - 1
+        });
+        **held = HeldEvent::At(*copy);
+    }
+
+    let mut latest: FxHashMap<String, DateTime<Utc>> = FxHashMap::default();
+    for event in held.iter().map(|held| &events[held.place()]) {
+        if let Some(at) = event.time_read().filter(|_| reads(&event.event_type)) {
+            let latest = latest.entry(event.event_type.clone()).or_insert(at);
             *latest = (*latest).max(at);
         }
-        let latest = by_type.values().copied().max();
-        Self {
-            by_type,
-            latest,
-            restored_at: Utc::now(),
+    }
+    let of_any = latest.values().copied().max();
+    let of_any = of_any.unwrap_or_else(Utc::now);
+    let mut outside = FxHashSet::default();
+    for copy in copies.into_values() {
+        let event = &mut events[copy];
+        if event.time_in_range() {
+            continue;
         }
+        outside.insert(event.key());
+        let at = latest.get(&event.event_type).copied().unwrap_or(of_any);
+        event.timestamp_ms = at.timestamp_millis();
+        event.timestamp_ns = at.timestamp_nanos_opt();
+        let unreadable = SerializableValue::Bool(true);
+        (event.fields).insert(TIME_UNREADABLE_FIELD.to_string(), unreadable);
     }
-
-    /// Where an event of `event_type` stamped outside the clocks' range
-    /// goes.
-    fn at(&self, event_type: &str) -> DateTime<Utc> {
-        self.by_type
-            .get(event_type)
-            .copied()
-            .or(self.latest)
-            .unwrap_or(self.restored_at)
-    }
-}
-
-/// The events a run's checkpoint holds: taken, captured, taken by a closure
-/// or waiting in an `and`.
-fn held_events(
-    rc: &persistence::RunCheckpoint,
-) -> impl Iterator<Item = &persistence::SerializableEvent> {
-    rc.stack
-        .iter()
-        .map(|entry| &entry.event)
-        .chain(rc.captured.values())
-        .chain(rc.kleene_events.iter().flatten())
-        .chain(&rc.and_waiting)
-}
-
-/// [`held_events`] of each run of a pattern's checkpoint.
-pub(crate) fn held_events_mut(
-    cp: &mut persistence::SaseCheckpoint,
-) -> impl Iterator<Item = &mut persistence::SerializableEvent> {
-    let partitioned = cp.partitioned_runs.values_mut().flatten();
-    cp.active_runs.iter_mut().chain(partitioned).flat_map(|rc| {
-        rc.stack
-            .iter_mut()
-            .map(|entry| &mut entry.event)
-            .chain(rc.captured.values_mut())
-            .chain(rc.kleene_events.iter_mut().flatten())
-            .chain(&mut rc.and_waiting)
-    })
-}
-
-/// How many events `runs` hold stamped outside the clocks' range, each of
-/// which a restore gives no usable time: once however many runs, or places
-/// in a run, hold it. Two events alike in type, time and fields count once.
-pub(crate) fn outside_the_clocks<'a>(
-    runs: impl IntoIterator<Item = &'a persistence::RunCheckpoint>,
-) -> u64 {
-    let mut seen = rustc_hash::FxHashSet::default();
-    for event in runs.into_iter().flat_map(held_events) {
-        if !event.time_in_range() {
-            seen.insert(event_key(event));
-        }
-    }
-    seen.len() as u64
-}
-
-/// What tells an event a checkpoint holds from another: its type, its time
-/// and its fields, in no order. A checkpoint can write the fields of one
-/// event in one order in a run's stack and in another in what the run
-/// captured.
-fn event_key(event: &persistence::SerializableEvent) -> String {
-    let mut fields: Vec<_> = event
-        .fields
-        .iter()
-        .map(|(name, value)| (name, in_key_order(value)))
-        .collect();
-    fields.sort_by(|a, b| a.0.cmp(b.0));
-    format!(
-        "{:?}",
-        (
-            &event.event_type,
-            event.timestamp_ms,
-            event.timestamp_ns,
-            fields
-        )
-    )
-}
-
-/// `value` with the entries of its maps, at every level, in the order of
-/// their keys. A restore reads no value nested deeper than
-/// `EngineCheckpoint::check_contents` allows.
-fn in_key_order(value: &persistence::SerializableValue) -> persistence::SerializableValue {
-    use persistence::SerializableValue as V;
-    match value {
-        V::Array(items) => V::Array(items.iter().map(in_key_order).collect()),
-        V::Map(entries) => {
-            let mut entries: Vec<_> = entries
-                .iter()
-                .map(|(key, value)| (key.clone(), in_key_order(value)))
-                .collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            V::Map(entries)
-        }
-        other => other.clone(),
-    }
-}
-
-/// An event a run's checkpoint holds, as [`restored_run`] brings it back.
-fn restored_event(
-    se: &persistence::SerializableEvent,
-    placement: &Placement,
-) -> crate::event::Event {
-    let mut event = crate::event::Event::from(se.clone());
-    if !se.time_in_range() {
-        varpulis_core::event_time::stamp(
-            &mut event,
-            varpulis_core::event_time::EventTime::Unreadable,
-        );
-        event.timestamp = placement.at(&se.event_type);
-    }
-    event
+    outside.len() as u64
 }
 
 impl RunCheckpointExt for Run {
-    /// Create a checkpoint of this run's state.
-    fn checkpoint(&self) -> persistence::RunCheckpoint {
-        use crate::persistence::{SerializableEvent, StackEntryCheckpoint};
-
-        let stack = self
-            .stack
-            .iter()
-            .map(|se| StackEntryCheckpoint {
-                event: SerializableEvent::from(se.event.as_ref()),
-                alias: se.alias.as_deref().map(str::to_string),
-            })
-            .collect();
-
-        let captured = self
-            .captured
-            .iter()
-            .map(|(k, v)| (k.clone(), SerializableEvent::from(v.as_ref())))
-            .collect();
-
-        let kleene_events = self.kleene_capture.as_ref().map(|kc| {
-            kc.events()
-                .map(|e| SerializableEvent::from(e.as_ref()))
-                .collect()
+    fn checkpoint<'a>(&'a self, list: &mut EventList<'a>) -> persistence::RunCheckpoint {
+        let mut held = |event: &'a SharedEvent| HeldEvent::At(list.place(event));
+        let stack = self.stack.iter();
+        let stack = stack.map(|se| persistence::StackEntryCheckpoint {
+            event: held(&se.event),
+            alias: se.alias.as_deref().map(str::to_string),
         });
-        let closures = self
-            .kleene_capture
-            .as_deref()
-            .into_iter()
-            .flat_map(KleeneCapture::by_closure)
-            .map(
-                |(alias, events, truncated)| persistence::ClosureCheckpoint {
-                    alias: alias.map(str::to_string),
-                    listed: events.len(),
-                    truncated,
-                },
-            )
-            .collect();
+        let stack = stack.collect();
+
+        let closures = self.kleene_capture.as_deref().into_iter();
+        let closures =
+            closures
+                .flat_map(KleeneCapture::by_closure)
+                .map(
+                    |(alias, events, truncated)| persistence::ClosureCheckpoint {
+                        alias: alias.map(str::to_string),
+                        events: events.iter().map(&mut held).collect(),
+                        truncated,
+                    },
+                );
+        let closures = closures.collect();
+
+        // By alias, so that what a closure took past its list has the same
+        // place each time.
+        let captured: BTreeMap<_, _> = self.captured.iter().collect();
+        let captured = captured.into_iter();
+        let captured = captured.map(|(alias, event)| (alias.clone(), held(event)));
+        let captured = captured.collect();
 
         let waiting = self.and_state.as_ref().map_or(&[][..], |and| &and.waiting);
 
@@ -238,12 +150,9 @@ impl RunCheckpointExt for Run {
             partition_key: self.partition_key.as_ref().map(persistence::value_to_ser),
             invalidated: self.invalidated,
             pending_negation_count: self.pending_negations.len(),
-            kleene_events,
+            kleene_events: None,
             and_completed: self.and_state.as_ref().map(|a| a.completed.clone()),
-            and_waiting: waiting
-                .iter()
-                .map(|w| SerializableEvent::from(w.event.as_ref()))
-                .collect(),
+            and_waiting: waiting.iter().map(|w| held(&w.event)).collect(),
             and_anchored: self.and_state.as_ref().is_some_and(|a| a.anchor.is_some()),
             or_families: self
                 .or_families
@@ -279,166 +188,121 @@ impl RunCheckpointExt for Run {
         }
     }
 
-    fn from_checkpoint(rc: &persistence::RunCheckpoint) -> Self {
-        restored_run(rc, &Placement::of(std::iter::once(rc), |_| true))
-    }
-}
-
-/// A run restored from its checkpoint. An event it holds stamped outside
-/// the clocks' range comes back with no usable time (`@time_unreadable`),
-/// where `placement` places it.
-fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
-    let stack: Vec<StackEntry> = rc
-        .stack
-        .iter()
-        .map(|se| StackEntry {
-            event: Arc::new(restored_event(&se.event, placement)),
+    fn from_checkpoint(rc: &persistence::RunCheckpoint, events: &[SharedEvent]) -> Self {
+        let stack = rc.stack.iter().map(|se| StackEntry {
+            event: se.event.of(events),
             alias: se.alias.as_deref().map(Arc::from),
             timestamp: Timestamp::now(),
-        })
-        .collect();
+        });
+        let stack: Vec<StackEntry> = stack.collect();
+        let captured = rc.captured.iter();
+        let captured = captured.map(|(alias, event)| (alias.clone(), event.of(events)));
 
-    // The last event a step took is one its stack holds, unless a closure
-    // took more than it lists: the run holds it once.
-    let captured = rc
-        .captured
-        .iter()
-        .map(|(alias, se)| {
-            let is = |named: Option<&str>| named == Some(alias);
-            let past_its_list =
-                |c: &persistence::ClosureCheckpoint| is(c.alias.as_deref()) && c.truncated > 0;
-            let held = if rc.closures.iter().any(past_its_list) {
-                None
-            } else {
-                stack.iter().rfind(|entry| is(entry.alias.as_deref()))
-            };
-            let event = held.map_or_else(
-                || Arc::new(restored_event(se, placement)),
-                |entry| Arc::clone(&entry.event),
-            );
-            (alias.clone(), event)
-        })
-        .collect();
-
-    // What its closures took: how many past those they list, and the events
-    // of a closure whose stack has others under its alias, those of a step
-    // beside it, or none. Those of the others are on the stack, where
-    // `SaseEngine::resume_after_restore` finds them: read here too, each would
-    // be built twice.
-    let kleene_capture = rc.kleene_events.as_ref().map(|events| {
-        let mut taken = KleeneCapture::new();
-        let mut events = events.as_slice();
-        for closure in &rc.closures {
-            let (listed, rest) = events.split_at(closure.listed.min(events.len()));
-            events = rest;
+        let closures = rc.closures.iter().map(|closure| {
             let alias = closure.alias.as_deref();
-            let named = stack.iter().filter(|entry| entry.alias.as_deref() == alias);
-            let alone = named.count() == listed.len();
-            let listed = if alone { &[] } else { listed };
-            let listed = listed.iter();
-            let listed = listed.map(|se| Arc::new(restored_event(se, placement)));
-            taken.put_back(alias, listed, closure.truncated);
+            (alias, &closure.events, closure.truncated)
+        });
+        // Whose these are, `SaseEngine::resume_after_restore` finds.
+        let of_any = rc.kleene_events.iter().map(|events| (None, events, 0));
+        let mut taken = KleeneCapture::new();
+        for (alias, listed, truncated) in closures.chain(of_any) {
+            taken.put_back(
+                alias,
+                listed.iter().map(|event| event.of(events)),
+                truncated,
+            );
         }
-        // Those left are of an older checkpoint, which does not say whose they
-        // are. With none left, no closure opens.
-        if !events.is_empty() {
-            let events = events.iter();
-            let events = events.map(|se| Arc::new(restored_event(se, placement)));
-            taken.put_back(None, events, 0);
+        // A checkpoint written before the fields: the latest and the
+        // earliest of its events whose time was read, to the millisecond.
+        let read_times = || {
+            stack
+                .iter()
+                .filter(|e| !e.event.time_unreadable())
+                .map(|e| e.event.timestamp)
+        };
+        let latest_event_time = rc
+            .latest_event_ns
+            .map(DateTime::from_timestamp_nanos)
+            .or_else(|| read_times().max());
+        let earliest_event_time = rc
+            .earliest_event_ns
+            .map(DateTime::from_timestamp_nanos)
+            .or_else(|| read_times().min());
+        // An older checkpoint does not say from when its run watches an
+        // absence. The restore reads it only for an absence after a closure,
+        // which then watches from the run's earliest event: it sees more,
+        // never less. A run on a negated step watches from its latest event
+        // (`SaseEngine::restore_pending_negations`).
+        let absences_from = match rc.absences_from_ns {
+            Some(persistence::ABSENCES_FROM_NO_TIME) => None,
+            Some(ns) => Some(DateTime::from_timestamp_nanos(ns)),
+            None => earliest_event_time,
+        };
+
+        Self {
+            current_state: rc.current_state,
+            stack,
+            captured: captured.collect(),
+            // Both wall-clock fields are absolute instants, not monotonic
+            // offsets, so they come back as written. A run whose checkpoint
+            // has no deadline for the engine's time semantics gets one from
+            // `SaseEngine::resume_after_restore`, once every run is back.
+            //
+            // A time kept in milliseconds comes back held to the clocks'
+            // range: a deadline held at their last instant comes back there
+            // and still does not expire (`time_range::from_millis`).
+            started_at: rc
+                .started_at_ns
+                .map(DateTime::from_timestamp_nanos)
+                .or_else(|| rc.started_at_ms.map(time_range::from_millis))
+                .map_or_else(Timestamp::now, Timestamp::from_datetime),
+            deadline: rc
+                .deadline_ms
+                .map(time_range::from_millis)
+                .map(Timestamp::from_datetime),
+            event_time_started_at: rc
+                .event_time_started_at_ns
+                .map(DateTime::from_timestamp_nanos)
+                .or_else(|| rc.event_time_started_at_ms.map(time_range::from_millis)),
+            event_time_deadline: rc
+                .event_time_deadline_ns
+                .map(DateTime::from_timestamp_nanos)
+                .or_else(|| rc.event_time_deadline_ms.map(time_range::from_millis)),
+            event_time_within: rc.event_time_within_ns.map(std::time::Duration::from_nanos),
+            partition_key: rc
+                .partition_key
+                .as_ref()
+                .map(|sv| persistence::ser_to_value(sv.clone())),
+            invalidated: rc.invalidated,
+            pending_negations: Vec::new(),
+            and_state: restore_and_state(rc, events),
+            kleene_capture: (!taken.is_empty()).then(|| Box::new(taken)),
+            // A fresh number, taken in checkpoint order: the checkpoint lists
+            // runs in creation order, so the restored runs keep theirs.
+            seq: Self::next_seq(),
+            or_families: rc
+                .or_families
+                .iter()
+                .map(|m| {
+                    // Families formed after the restore must not take an id
+                    // a restored run carries.
+                    OrFamily::reserve_past(m.family);
+                    OrFamily {
+                        group: m.group,
+                        family: m.family,
+                        forked: m.forked.clone(),
+                        rank: m.rank,
+                    }
+                })
+                .collect(),
+            latest_event_time,
+            earliest_event_time,
+            forbidden_let_pass: rc.forbidden_let_pass_ns.map(DateTime::from_timestamp_nanos),
+            absences_from,
+            // Taken again at the first event that asks for it.
+            fingerprint: Fingerprint::default(),
+            late: std::time::Duration::from_nanos(rc.late_ns.unwrap_or(0)),
         }
-        Box::new(taken)
-    });
-
-    // A checkpoint written before the fields: the latest and the
-    // earliest of its events whose time was read, to the millisecond.
-    let read_times = || {
-        stack
-            .iter()
-            .filter(|e| !e.event.time_unreadable())
-            .map(|e| e.event.timestamp)
-    };
-    let latest_event_time = rc
-        .latest_event_ns
-        .map(DateTime::from_timestamp_nanos)
-        .or_else(|| read_times().max());
-    let earliest_event_time = rc
-        .earliest_event_ns
-        .map(DateTime::from_timestamp_nanos)
-        .or_else(|| read_times().min());
-    // An older checkpoint does not say from when its run watches an
-    // absence. The restore reads it only for an absence after a closure,
-    // which then watches from the run's earliest event: it sees more,
-    // never less. A run on a negated step watches from its latest event
-    // (`SaseEngine::restore_pending_negations`).
-    let absences_from = match rc.absences_from_ns {
-        Some(persistence::ABSENCES_FROM_NO_TIME) => None,
-        Some(ns) => Some(DateTime::from_timestamp_nanos(ns)),
-        None => earliest_event_time,
-    };
-
-    Run {
-        current_state: rc.current_state,
-        stack,
-        captured,
-        // Both wall-clock fields are absolute instants, not monotonic
-        // offsets, so they come back as written. A run whose checkpoint
-        // has no deadline for the engine's time semantics gets one from
-        // `SaseEngine::resume_after_restore`, once every run is back.
-        //
-        // A time kept in milliseconds comes back held to the clocks'
-        // range: a deadline held at their last instant comes back there
-        // and still does not expire (`time_range::from_millis`).
-        started_at: rc
-            .started_at_ns
-            .map(DateTime::from_timestamp_nanos)
-            .or_else(|| rc.started_at_ms.map(time_range::from_millis))
-            .map_or_else(Timestamp::now, Timestamp::from_datetime),
-        deadline: rc
-            .deadline_ms
-            .map(time_range::from_millis)
-            .map(Timestamp::from_datetime),
-        event_time_started_at: rc
-            .event_time_started_at_ns
-            .map(DateTime::from_timestamp_nanos)
-            .or_else(|| rc.event_time_started_at_ms.map(time_range::from_millis)),
-        event_time_deadline: rc
-            .event_time_deadline_ns
-            .map(DateTime::from_timestamp_nanos)
-            .or_else(|| rc.event_time_deadline_ms.map(time_range::from_millis)),
-        event_time_within: rc.event_time_within_ns.map(std::time::Duration::from_nanos),
-        partition_key: rc
-            .partition_key
-            .as_ref()
-            .map(|sv| persistence::ser_to_value(sv.clone())),
-        invalidated: rc.invalidated,
-        pending_negations: Vec::new(),
-        and_state: restore_and_state(rc, placement),
-        kleene_capture,
-        // A fresh number, taken in checkpoint order: the checkpoint lists
-        // runs in creation order, so the restored runs keep theirs.
-        seq: Run::next_seq(),
-        or_families: rc
-            .or_families
-            .iter()
-            .map(|m| {
-                // Families formed after the restore must not take an id
-                // a restored run carries.
-                OrFamily::reserve_past(m.family);
-                OrFamily {
-                    group: m.group,
-                    family: m.family,
-                    forked: m.forked.clone(),
-                    rank: m.rank,
-                }
-            })
-            .collect(),
-        latest_event_time,
-        earliest_event_time,
-        forbidden_let_pass: rc.forbidden_let_pass_ns.map(DateTime::from_timestamp_nanos),
-        absences_from,
-        // Taken again at the first event that asks for it.
-        fingerprint: Fingerprint::default(),
-        late: std::time::Duration::from_nanos(rc.late_ns.unwrap_or(0)),
     }
 }
 
@@ -446,7 +310,7 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
 /// its waiting events.
 fn restore_and_state(
     rc: &persistence::RunCheckpoint,
-    placement: &Placement,
+    events: &[SharedEvent],
 ) -> Option<Box<AndState>> {
     if rc.and_completed.is_none() && rc.and_waiting.is_empty() {
         return None;
@@ -456,7 +320,7 @@ fn restore_and_state(
     let waiting = rc.and_waiting.iter().enumerate();
     and_state.waiting = waiting
         .map(|(at, held)| WaitingEvent {
-            event: Arc::new(restored_event(held, placement)),
+            event: held.of(events),
             options: waits_for(at),
         })
         .collect();
@@ -470,23 +334,27 @@ fn restore_and_state(
 
 /// Extension trait for checkpointing/restoring a SASE Engine.
 pub trait SaseCheckpointExt {
-    fn checkpoint(&self) -> persistence::SaseCheckpoint;
-    fn restore(&mut self, cp: &persistence::SaseCheckpoint);
+    /// Create a checkpoint of the entire SASE engine state, its events in
+    /// `list`.
+    fn checkpoint<'a>(&'a self, list: &mut EventList<'a>) -> persistence::SaseCheckpoint;
+
+    /// Restore engine state from a checkpoint, `events` being those of the
+    /// checkpoint's list ([`persistence::shared_events`]).
+    fn restore(&mut self, cp: &persistence::SaseCheckpoint, events: &[SharedEvent]);
 }
 
 impl SaseCheckpointExt for SaseEngine {
-    /// Create a checkpoint of the entire SASE engine state.
-    fn checkpoint(&self) -> persistence::SaseCheckpoint {
+    fn checkpoint<'a>(&'a self, list: &mut EventList<'a>) -> persistence::SaseCheckpoint {
         // Runs parked in the predicate index are active runs too, and so
         // are those kept past their end. They are written in creation order,
         // which a restore keeps (`Run::seq`): it numbers the runs in the
         // order written, and the clock sorts out those past their end again.
-        let in_creation_order = |mut runs: Vec<&Run>| {
+        let mut in_creation_order = |mut runs: Vec<&'a Run>| {
             runs.sort_by_key(|r| r.seq);
-            runs.into_iter().map(|r| r.checkpoint()).collect()
+            runs.into_iter().map(|r| r.checkpoint(list)).collect()
         };
         let mut runs: Vec<&Run> = self.runs.iter().chain(self.parked_runs()).collect();
-        let mut partitions: rustc_hash::FxHashMap<String, Vec<&Run>> = self
+        let mut partitions: BTreeMap<String, Vec<&Run>> = self
             .partitioned_runs
             .iter()
             .map(|(k, partition)| (k.snapshot_text(), partition.all_runs().collect()))
@@ -516,12 +384,8 @@ impl SaseCheckpointExt for SaseEngine {
             total_steps_out_of_order: self.total_steps_out_of_order,
             run_index_on: Some(self.is_indexed()),
             indexed_partitions: Some({
-                let mut indexed: Vec<String> = self
-                    .partitioned_runs
-                    .iter()
-                    .filter(|(_, partition)| partition.is_indexed())
-                    .map(|(k, _)| k.snapshot_text())
-                    .collect();
+                let indexed = self.indexed_keys();
+                let mut indexed: Vec<String> = indexed.map(PartitionKey::snapshot_text).collect();
                 indexed.sort_unstable();
                 indexed
             }),
@@ -533,106 +397,83 @@ impl SaseCheckpointExt for SaseEngine {
         }
     }
 
-    /// Restore engine state from a checkpoint. An event a run holds stamped
-    /// outside the clocks' range, which a snapshot written before the
-    /// engine read times only inside that range can hold, comes back with
-    /// no usable time (`@time_unreadable`), at the latest time read of its
-    /// type that the pattern's runs hold, else of any type they hold, else
-    /// at the restore's time. A program's restore places it by the runs of
-    /// every pattern it restores (`Engine::restore_checkpoint`).
-    fn restore(&mut self, cp: &persistence::SaseCheckpoint) {
-        let runs = cp
-            .active_runs
-            .iter()
-            .chain(cp.partitioned_runs.values().flatten());
-        restore_placing(self, cp, &Placement::of(runs, |_| true));
-    }
-}
+    fn restore(&mut self, cp: &persistence::SaseCheckpoint, events: &[SharedEvent]) {
+        // Every run is replaced. The predicate indexes are put back as the
+        // checkpoint had them, once the runs are.
+        self.discard_parked_runs();
+        // One that was cancelled is over.
+        let goes_on = |rc: &&persistence::RunCheckpoint| !rc.invalidated;
+        let runs = cp.active_runs.iter().filter(goes_on);
+        self.runs = runs.map(|rc| Run::from_checkpoint(rc, events)).collect();
 
-/// [`SaseCheckpointExt::restore`], an event a run holds stamped outside the
-/// clocks' range placed by `placement`: a program's restore places it by
-/// the runs of every pattern it restores.
-pub(crate) fn restore_placing(
-    engine: &mut SaseEngine,
-    cp: &persistence::SaseCheckpoint,
-    placement: &Placement,
-) {
-    // Every run is replaced. The predicate indexes are put back as the
-    // checkpoint had them, once the runs are.
-    engine.discard_parked_runs();
-    // One that was cancelled is over.
-    let goes_on = |rc: &&persistence::RunCheckpoint| !rc.invalidated;
-    let runs = cp.active_runs.iter().filter(goes_on);
-    engine.runs = runs.map(|rc| restored_run(rc, placement)).collect();
-
-    // Each run goes back to the partition of the key on the event that
-    // opened it. A snapshot taken before keys had a type gave a number
-    // and a string of the same text one partition, and an event without
-    // the key the partition "": the first two part, and a run an event
-    // without the key opened is in no partition now, so it is dropped.
-    let field = engine.partition_by().map(str::to_string);
-    let mut partitions: rustc_hash::FxHashMap<PartitionKey, Vec<Run>> =
-        rustc_hash::FxHashMap::default();
-    let mut dropped: u64 = 0;
-    for (k, runs) in &cp.partitioned_runs {
-        let runs = runs.iter().filter(goes_on);
-        for run in runs.map(|rc| restored_run(rc, placement)) {
-            let opened_by = run.stack.first().map(|entry| Arc::clone(&entry.event));
-            // `EngineCheckpoint::check_partition_texts` refuses a text
-            // naming a key nested too deep before a restore.
-            let key = match (&field, opened_by) {
-                (Some(field), Some(event)) => match PartitionKey::read(&event, field) {
-                    Some(key) => key,
-                    None => {
-                        dropped += 1;
-                        continue;
-                    }
-                },
-                _ => match persistence::partition_key_from_text(k) {
-                    Ok(key) => key,
-                    Err(_) => {
-                        dropped += 1;
-                        continue;
-                    }
-                },
-            };
-            partitions.entry(key).or_default().push(run);
+        // Each run goes back to the partition of the key on the event that
+        // opened it. A snapshot taken before keys had a type gave a number
+        // and a string of the same text one partition, and an event without
+        // the key the partition "": the first two part, and a run an event
+        // without the key opened is in no partition now, so it is dropped.
+        let field = self.partition_by().map(str::to_string);
+        let mut partitions: FxHashMap<PartitionKey, Vec<Run>> = FxHashMap::default();
+        let mut dropped: u64 = 0;
+        for (k, runs) in persistence::in_order(&cp.partitioned_runs) {
+            let runs = runs.iter().filter(goes_on);
+            for run in runs.map(|rc| Run::from_checkpoint(rc, events)) {
+                let opened_by = run.stack.first().map(|entry| Arc::clone(&entry.event));
+                // `EngineCheckpoint::check_partition_texts` refuses a text
+                // naming a key nested too deep before a restore.
+                let key = match (&field, opened_by) {
+                    (Some(field), Some(event)) => match PartitionKey::read(&event, field) {
+                        Some(key) => key,
+                        None => {
+                            dropped += 1;
+                            continue;
+                        }
+                    },
+                    _ => match persistence::partition_key_from_text(k) {
+                        Ok(key) => key,
+                        Err(_) => {
+                            dropped += 1;
+                            continue;
+                        }
+                    },
+                };
+                partitions.entry(key).or_default().push(run);
+            }
         }
-    }
-    engine.partitioned_runs = partitions
-        .into_iter()
-        .map(|(k, mut runs)| {
-            runs.sort_by_key(|r| r.seq);
-            (k, runs.into())
-        })
-        .collect();
+        self.partitioned_runs = partitions
+            .into_iter()
+            .map(|(k, mut runs)| {
+                runs.sort_by_key(|r| r.seq);
+                (k, runs.into())
+            })
+            .collect();
 
-    engine.watermark = cp
-        .watermark_ns
-        .map(DateTime::from_timestamp_nanos)
-        .or_else(|| cp.watermark_ms.map(time_range::from_millis));
-    engine.max_timestamp = cp
-        .max_timestamp_ns
-        .map(DateTime::from_timestamp_nanos)
-        .or_else(|| cp.max_timestamp_ms.map(time_range::from_millis));
-    engine.total_runs_created = cp.total_runs_created;
-    engine.total_runs_completed = cp.total_runs_completed;
-    // The runs dropped before the snapshot, and those this restore
-    // dropped.
-    engine.total_runs_dropped = cp.total_runs_dropped.saturating_add(dropped);
-    engine.total_runs_evicted = cp.total_runs_evicted;
-    engine.total_steps_out_of_order = cp.total_steps_out_of_order;
-    engine.total_and_events_evicted = cp.total_and_events_evicted;
-    // Not in the checkpoint: rebuilt from the runs.
-    engine.resume_after_restore();
-    // Each index on or off as it was, whatever the number of runs now.
-    let indexed: Option<rustc_hash::FxHashSet<&str>> = cp
-        .indexed_partitions
-        .as_ref()
-        .map(|texts| texts.iter().map(String::as_str).collect());
-    engine.restore_predicate_indexes(cp.run_index_on, |key| {
-        indexed
+        self.watermark = cp
+            .watermark_ns
+            .map(DateTime::from_timestamp_nanos)
+            .or_else(|| cp.watermark_ms.map(time_range::from_millis));
+        self.max_timestamp = cp
+            .max_timestamp_ns
+            .map(DateTime::from_timestamp_nanos)
+            .or_else(|| cp.max_timestamp_ms.map(time_range::from_millis));
+        self.total_runs_created = cp.total_runs_created;
+        self.total_runs_completed = cp.total_runs_completed;
+        // The runs dropped before the snapshot, and those this restore
+        // dropped.
+        self.total_runs_dropped = cp.total_runs_dropped.saturating_add(dropped);
+        self.total_runs_evicted = cp.total_runs_evicted;
+        self.total_steps_out_of_order = cp.total_steps_out_of_order;
+        self.total_and_events_evicted = cp.total_and_events_evicted;
+        // Not in the checkpoint: rebuilt from the runs.
+        self.resume_after_restore();
+        // Each index on or off as it was, whatever the number of runs now.
+        let indexed: Option<FxHashSet<&str>> = cp
+            .indexed_partitions
             .as_ref()
-            .map(|texts| texts.contains(key.snapshot_text().as_str()))
-    });
+            .map(|texts| texts.iter().map(String::as_str).collect());
+        self.restore_predicate_indexes(cp.run_index_on, |key| {
+            indexed
+                .as_ref()
+                .map(|texts| texts.contains(key.snapshot_text().as_str()))
+        });
+    }
 }

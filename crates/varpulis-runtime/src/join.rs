@@ -1031,45 +1031,41 @@ impl JoinBuffer {
     /// Create a checkpoint of the join buffer state: each source's clock,
     /// each key's events the join holds, in the order it took them, and those
     /// of an outer join that wait to come out alone.
-    pub fn checkpoint(&self) -> crate::persistence::JoinCheckpoint {
-        use crate::persistence::{SerializableEvent, UnmatchedCheckpoint, UnmatchedEvent};
+    ///
+    /// Its events are in `list`: one that waits to come out alone and that a
+    /// match can still take is there once.
+    pub fn checkpoint<'a>(
+        &'a self,
+        list: &mut crate::persistence::EventList<'a>,
+    ) -> crate::persistence::JoinCheckpoint {
+        use crate::persistence::{by_key_text, HeldEvent, UnmatchedCheckpoint};
         let mut buffers = HashMap::new();
-        let mut unmatched: Vec<(u64, UnmatchedCheckpoint)> = Vec::new();
-        for (source, waiting) in self.sources.iter().zip(&self.unmatched) {
-            let mut keyed = HashMap::new();
-            // Most of those that wait are among the events held, and are
-            // written once.
-            let mut let_go: BTreeMap<_, _> = waiting.iter().collect();
-            let mut wrote = |waiting: &Waiting, event: UnmatchedEvent| {
-                let (source, key) = (source.clone(), waiting.key.snapshot_text());
-                unmatched.push((waiting.number, UnmatchedCheckpoint { source, key, event }));
-            };
-            for (key, events) in self.buffers.get(source).into_iter().flatten() {
-                if !let_go.is_empty() {
-                    for (at, (_, event)) in events.events.iter().enumerate() {
-                        if let Some(waiting) = let_go.remove(&place_of(event)) {
-                            wrote(waiting, UnmatchedEvent::Held(at));
-                        }
-                    }
-                }
-                let serialized: Vec<(i64, SerializableEvent)> = events
-                    .events
-                    .iter()
-                    .map(|(ts, e)| (ts.timestamp_millis(), SerializableEvent::from(&**e)))
-                    .collect();
-                keyed.insert(key.snapshot_text(), serialized);
-            }
-            for waiting in let_go.into_values() {
-                let event = Box::new(SerializableEvent::from(&*waiting.event));
-                wrote(waiting, UnmatchedEvent::LetGo(event));
-            }
-            buffers.insert(source.clone(), keyed);
+        for source in &self.sources {
+            let keyed = self.buffers.get(source).map(by_key_text);
+            let keyed = keyed.into_iter().flatten().map(|(text, (_, events))| {
+                let events = events.events.iter();
+                let events = events
+                    .map(|(ts, event)| (ts.timestamp_millis(), HeldEvent::At(list.place(event))));
+                (text, events.collect())
+            });
+            buffers.insert(source.clone(), keyed.collect());
         }
-        unmatched.sort_by_key(|(number, _)| *number);
+        let unmatched = self.sources.iter().zip(&self.unmatched);
+        let unmatched =
+            unmatched.flat_map(|(source, unmatched)| unmatched.values().map(move |w| (source, w)));
+        let mut unmatched: Vec<_> = unmatched.collect();
+        unmatched.sort_by_key(|(_, waiting)| waiting.number);
+        let unmatched = unmatched
+            .into_iter()
+            .map(|(source, waiting)| UnmatchedCheckpoint {
+                source: source.clone(),
+                event: list.place(&waiting.event),
+            });
+        let unmatched = unmatched.collect();
 
         crate::persistence::JoinCheckpoint {
             buffers,
-            unmatched: unmatched.into_iter().map(|(_, event)| event).collect(),
+            unmatched,
             sources: self.sources.clone(),
             join_keys: self
                 .join_keys
@@ -1108,7 +1104,8 @@ impl JoinBuffer {
         self.lag
     }
 
-    /// Restore join buffer state from a checkpoint.
+    /// Restore join buffer state from a checkpoint, `list` being the events of
+    /// the checkpoint's list.
     ///
     /// Each source takes back its clock, and each key the events the
     /// snapshot wrote, in the order the join took them, each at the time
@@ -1127,8 +1124,7 @@ impl JoinBuffer {
     /// The events of an outer join that wait to come out alone still do,
     /// where the join keeps their side. A snapshot written before they waited
     /// has none: the version that wrote it gave each as it came.
-    pub fn restore(&mut self, cp: &crate::persistence::JoinCheckpoint) {
-        use crate::persistence::UnmatchedEvent;
+    pub fn restore(&mut self, cp: &crate::persistence::JoinCheckpoint, list: &[SharedEvent]) {
         self.buffers.clear();
         for index in &mut self.expiry {
             index.clear();
@@ -1137,13 +1133,6 @@ impl JoinBuffer {
             unmatched.clear();
         }
         self.waited = cp.unmatched.len() as u64;
-        // Those among the events held, each with its number.
-        let mut held: FxHashMap<(&str, &str, usize), u64> = FxHashMap::default();
-        for (number, waiting) in (1..).zip(&cp.unmatched) {
-            if let UnmatchedEvent::Held(at) = waiting.event {
-                held.insert((&waiting.source, &waiting.key, at), number);
-            }
-        }
 
         // Each event is filed under the key its own join field gives: a
         // snapshot written before keys had a kind filed `7` and `"7"` under
@@ -1157,10 +1146,8 @@ impl JoinBuffer {
             let mut text_of: FxHashMap<PartitionKey, &str> = FxHashMap::default();
             let mut under_two: Vec<PartitionKey> = Vec::new();
             for (text, events) in texts {
-                for (at, (_, se)) in events.iter().enumerate() {
-                    let Some(event) = restored(se) else {
-                        continue;
-                    };
+                for (_, event) in events {
+                    let event = event.of(list);
                     let ts = event.timestamp;
                     // `EngineCheckpoint::check_partition_texts` refuses a
                     // text naming a key nested too deep before a restore.
@@ -1183,17 +1170,6 @@ impl JoinBuffer {
                         }
                         Some(_) => {}
                     }
-                    let event = Arc::new(event);
-                    if let Some(number) = held.get(&(source.as_str(), text.as_str(), at)) {
-                        if self.keeps(s) {
-                            let waiting = Waiting {
-                                number: *number,
-                                key: key.clone(),
-                                event: Arc::clone(&event),
-                            };
-                            self.unmatched[s].insert(place_of(&event), waiting);
-                        }
-                    }
                     let events = keyed_buffer.entry(key).or_default();
                     events.push(ts, event);
                 }
@@ -1208,20 +1184,18 @@ impl JoinBuffer {
                 Some(ns) => Some(DateTime::from_timestamp_nanos(*ns)),
                 None => held_latest,
             };
-            // Those the join had let go of wait apart from the others.
             let kept = self.keeps(s);
             let waiting = (1..).zip(&cp.unmatched);
             let waiting = waiting.filter(|(_, waiting)| kept && waiting.source == *source);
             for (number, waiting) in waiting {
-                let UnmatchedEvent::LetGo(event) = &waiting.event else {
+                let event = Arc::clone(&list[waiting.event]);
+                let field = field.as_deref();
+                let Some(key) = field.and_then(|field| PartitionKey::read(&event, field)) else {
+                    self.without_key += 1;
                     continue;
                 };
-                let key = crate::persistence::partition_key_from_text(&waiting.key);
-                if let (Some(event), Ok(key)) = (restored(event), key) {
-                    let event = Arc::new(event);
-                    let waiting = Waiting { number, key, event };
-                    self.unmatched[s].insert(place_of(&waiting.event), waiting);
-                }
+                let waiting = Waiting { number, key, event };
+                self.unmatched[s].insert(place_of(&waiting.event), waiting);
             }
             self.buffers.insert(source.clone(), keyed_buffer);
         }
@@ -1255,18 +1229,6 @@ impl JoinBuffer {
     }
 }
 
-/// The event `saved` in a snapshot, at the time it carries; `None` when that
-/// is no time.
-fn restored(saved: &crate::persistence::SerializableEvent) -> Option<Event> {
-    let at = saved
-        .timestamp_ns
-        .map(DateTime::from_timestamp_nanos)
-        .or_else(|| DateTime::from_timestamp_millis(saved.timestamp_ms))?;
-    let mut event = Event::from(saved.clone());
-    event.timestamp = at;
-    Some(event)
-}
-
 /// Statistics about the JoinBuffer state
 #[derive(Debug)]
 pub struct JoinBufferStats {
@@ -1286,6 +1248,24 @@ mod tests {
         Event::new(event_type)
             .with_field("symbol", symbol)
             .with_field("value", value)
+    }
+
+    /// What `join` holds as a checkpoint has it, and the events of its list.
+    fn saved(join: &JoinBuffer) -> (crate::persistence::JoinCheckpoint, Vec<SharedEvent>) {
+        let mut list = crate::persistence::EventList::default();
+        let cp = join.checkpoint(&mut list);
+        (cp, crate::persistence::shared_events(list.into_events()))
+    }
+
+    /// Give `join` what `held` holds, by way of a checkpoint.
+    fn put_back(join: &mut JoinBuffer, held: &JoinBuffer) {
+        let (cp, events) = saved(held);
+        join.restore(&cp, &events);
+    }
+
+    /// `event` as a checkpoint of v0.11.0 holds it.
+    fn whole(event: &Event) -> crate::persistence::HeldEvent {
+        crate::persistence::HeldEvent::Whole(Box::new(event.into()))
     }
 
     /// What `join` gives alone once no event before the times `passed` can come.
@@ -1512,7 +1492,7 @@ mod tests {
         let keyed = |ty: &str, k: Value| Event::new(ty).with_field("k", k);
         buffer.add_event("A", keyed("A", Value::Int(7)));
         buffer.add_event("A", keyed("A", Value::str("7")));
-        let mut cp = buffer.checkpoint();
+        let (mut cp, events) = saved(&buffer);
         // As an older build wrote it: both events under "7".
         let side = cp.buffers.get_mut("A").unwrap();
         let mut merged: Vec<_> = side.drain().flat_map(|(_, events)| events).collect();
@@ -1520,7 +1500,7 @@ mod tests {
         side.insert("7".to_string(), merged);
 
         let mut restored = JoinBuffer::new(sources, join_keys, Duration::minutes(1));
-        restored.restore(&cp);
+        restored.restore(&cp, &events);
         let joined = restored
             .add_event("B", keyed("B", Value::str("7")))
             .expect("the string key joins");
@@ -1547,11 +1527,11 @@ mod tests {
         };
         buffer.add_event("A", keyed("A", Value::Int(7), 1));
         buffer.add_event("A", keyed("A", Value::Float(7.0), 2));
-        let cp = buffer.checkpoint();
+        let (cp, events) = saved(&buffer);
         assert_eq!(cp.buffers["A"].len(), 2, "two keys, two entries");
 
         let mut restored = JoinBuffer::new(sources, join_keys, Duration::minutes(1));
-        restored.restore(&cp);
+        restored.restore(&cp, &events);
         for (seven, x) in [(Value::Int(7), 1), (Value::Float(7.0), 2)] {
             let joined = restored
                 .add_event("B", keyed("B", seven.clone(), 0))
@@ -1576,14 +1556,7 @@ mod tests {
         let cp = crate::persistence::JoinCheckpoint {
             buffers: std::iter::once((
                 "A".to_string(),
-                std::iter::once((
-                    text,
-                    vec![
-                        (ts, crate::persistence::SerializableEvent::from(&without)),
-                        (ts, crate::persistence::SerializableEvent::from(&with)),
-                    ],
-                ))
-                .collect(),
+                std::iter::once((text, vec![(ts, whole(&without)), (ts, whole(&with))])).collect(),
             ))
             .collect(),
             sources: vec!["A".to_string()],
@@ -1596,7 +1569,7 @@ mod tests {
         let mut join_keys = FxHashMap::default();
         join_keys.insert("A".to_string(), "k".to_string());
         let mut buffer = JoinBuffer::new(vec!["A".to_string()], join_keys, Duration::hours(1));
-        buffer.restore(&cp);
+        buffer.restore(&cp, &[]);
         assert_eq!(buffer.stats().total_events, 1);
         assert_eq!(buffer.events_without_key(), 1);
     }
@@ -1693,13 +1666,13 @@ mod tests {
         );
 
         // Checkpoint the buffer state
-        let cp = buffer.checkpoint();
+        let (cp, events) = saved(&buffer);
 
         // Create a new buffer with the same configuration
         let mut buffer2 = JoinBuffer::new(sources, join_keys, Duration::minutes(1));
 
         // Restore from the checkpoint
-        buffer2.restore(&cp);
+        buffer2.restore(&cp, &events);
 
         // Add event from source B with matching symbol to the restored buffer
         let event_b = create_event("B", "BTC", 200.0);
@@ -1725,7 +1698,7 @@ mod tests {
         let buffer = JoinBuffer::new(sources.clone(), join_keys.clone(), Duration::minutes(1));
 
         // Checkpoint with no events added
-        let cp = buffer.checkpoint();
+        let (cp, events) = saved(&buffer);
 
         // Verify the checkpoint has empty buffers
         for keyed in cp.buffers.values() {
@@ -1734,7 +1707,7 @@ mod tests {
 
         // Restore into a new buffer
         let mut buffer2 = JoinBuffer::new(sources, join_keys, Duration::minutes(1));
-        buffer2.restore(&cp);
+        buffer2.restore(&cp, &events);
 
         // Verify the restored buffer works normally
         let event_a = create_event("A", "BTC", 100.0);
@@ -1992,10 +1965,10 @@ mod tests {
                 .add_event("A", at("A", s * 1000, Value::Int(1), x))
                 .is_none());
         }
-        let cp = join.checkpoint();
+        let (cp, events) = saved(&join);
         assert_eq!(cp.buffers["A"].values().map(Vec::len).sum::<usize>(), 3);
         let mut restored = keyed_join(3);
-        restored.restore(&cp);
+        restored.restore(&cp, &events);
         for j in [&mut join, &mut restored] {
             assert!(j.add_event("A", at("A", 9_500, Value::Int(1), 9)).is_none());
             assert_eq!(j.late_events(), 1);
@@ -2013,7 +1986,7 @@ mod tests {
         let mut join = keyed_join(1000);
         join.add_event("A", at("A", 10_000, Value::Int(1), 1));
         join.add_event("A", at("A", 5_000, Value::Int(1), 2));
-        let mut cp = join.checkpoint();
+        let (mut cp, events) = saved(&join);
         let side = cp.buffers.get_mut("A").unwrap();
         for (text, ms, seven, x) in [
             ("7", 12_000, Value::Int(7), 1),
@@ -2022,14 +1995,11 @@ mod tests {
             let event = at("A", ms, seven, x);
             side.insert(
                 text.to_string(),
-                vec![(
-                    event.timestamp.timestamp_millis(),
-                    crate::persistence::SerializableEvent::from(&event),
-                )],
+                vec![(event.timestamp.timestamp_millis(), whole(&event))],
             );
         }
         let mut restored = keyed_join(1000);
-        restored.restore(&cp);
+        restored.restore(&cp, &events);
         let joined =
             |j: &mut JoinBuffer, k: Value| x_of(j.add_event("B", at("B", 13_000, k, 0)), "A");
         assert_eq!(joined(&mut join, Value::Int(1)), Some(Value::Int(2)));
@@ -2046,11 +2016,11 @@ mod tests {
         let mut join = keyed_join(1000);
         join.add_event("A", at("A", 61_000, Value::Int(1), 1));
         join.add_event("A", at("A", 30_000, Value::Int(1), 2));
-        let mut cp = join.checkpoint();
+        let (mut cp, events) = saved(&join);
         assert_eq!(cp.source_latest_ns.len(), 1);
         cp.source_latest_ns.clear();
         let mut restored = keyed_join(1000);
-        restored.restore(&cp);
+        restored.restore(&cp, &events);
         assert!(restored
             .add_event("A", at("A", 500, Value::Int(1), 0))
             .is_none());
@@ -2134,7 +2104,7 @@ mod tests {
                 .add_event("A", at("A", s * 1000, Value::Int(s % 3), s))
                 .is_none());
         }
-        let held: usize = join.checkpoint().buffers["A"].values().map(Vec::len).sum();
+        let held: usize = saved(&join).0.buffers["A"].values().map(Vec::len).sum();
         assert_eq!(held, 121, "the A from 479 s to 599 s");
         assert_eq!(join.stats().events_per_source["A"], 121);
     }
@@ -2442,14 +2412,14 @@ mod tests {
             assert!(held.add_event("A", one(s, s)).is_none());
         }
         let mut restored = keyed_join(3);
-        restored.restore(&held.checkpoint());
+        put_back(&mut restored, &held);
         assert_eq!(restored.events_evicted(), 2);
         let mut held = keyed_join(1000).with_lag(Duration::hours(1));
         for s in [120, 60, 61, 122] {
             assert!(held.add_event("A", one(s, s)).is_none());
         }
         let mut restored = keyed_join(3).with_lag(Duration::zero());
-        restored.restore(&held.checkpoint());
+        put_back(&mut restored, &held);
         assert_eq!(restored.stats().events_per_source["A"], 2);
         assert_eq!(restored.events_evicted(), 0);
     }
@@ -2486,7 +2456,7 @@ mod tests {
         assert!(join.add_event("A", unreadable).is_none());
         assert_eq!(join.events_without_key(), 1);
         let mut restored = new();
-        restored.restore(&join.checkpoint());
+        put_back(&mut restored, &join);
         assert_eq!(restored.events_without_key(), 0);
         for join in [&mut join, &mut restored] {
             for (ms, x) in [(1_000, Some(1)), (2_000, Some(2)), (2, None)] {
@@ -2518,7 +2488,7 @@ mod tests {
         };
         let restored = || {
             let mut restored = new();
-            restored.restore(&held().checkpoint());
+            put_back(&mut restored, &held());
             restored
         };
         let paired = held().add_shared("B", Arc::clone(&b)).unwrap();
@@ -2664,14 +2634,13 @@ mod tests {
                 for e in &events[..cut] {
                     gives(&mut never, &sources, e);
                 }
-                let cp = never.checkpoint();
                 let mut restored = new();
-                restored.restore(&cp);
+                put_back(&mut restored, &never);
                 let mut back = new();
                 for e in events.iter().take(cut + 5) {
                     gives(&mut back, &sources, e);
                 }
-                back.restore(&cp);
+                put_back(&mut back, &never);
                 for e in &events[cut..] {
                     let want = gives(&mut never, &sources, e);
                     let at = format!("{count} sources, cut {cut}");
@@ -2809,23 +2778,21 @@ mod tests {
     /// 1,000: it keeps those from 500 ms on.
     #[test]
     fn a_restore_holds_no_more_than_the_cap_per_key() {
-        use crate::persistence::SerializableValue;
         let mut join = keyed_join(1000);
         for i in 0..1_000 {
             assert!(join.add_event("A", at("A", i, Value::Int(7), i)).is_none());
         }
-        let mut cp = join.checkpoint();
+        let (mut cp, events) = saved(&join);
         let texts = cp.buffers.get_mut("A").unwrap();
         assert_eq!(texts.len(), 1);
         let mut second = texts.values().next().unwrap().clone();
         for (_, event) in &mut second {
-            event
-                .fields
-                .insert("k".to_string(), SerializableValue::Float(7.0));
+            let as_a_float = Event::clone(&event.of(&events)).with_field("k", 7.0);
+            *event = whole(&as_a_float);
         }
         texts.insert("7.0".to_string(), second);
         let mut restored = keyed_join(1000);
-        restored.restore(&cp);
+        restored.restore(&cp, &events);
         let held = &restored.buffers["A"][&PartitionKey::of(&Value::Int(7))];
         assert_eq!(held.len(), 1_000);
         assert_eq!(
@@ -2848,7 +2815,7 @@ mod tests {
             assert!(join.add_event("A", at("A", ms, Value::Int(1), x)).is_none());
         }
         let mut restored = keyed_join(3).with_lag(Duration::zero());
-        restored.restore(&join.checkpoint());
+        put_back(&mut restored, &join);
         let held = &restored.buffers["A"][&PartitionKey::of(&Value::Int(1))];
         let xs: Vec<_> = held
             .events
@@ -2870,10 +2837,10 @@ mod tests {
                 .add_event("A", at("A", s * 1000, Value::Int(s % 3), s))
                 .is_none());
         }
-        let cp = join.checkpoint();
+        let (cp, events) = saved(&join);
         assert_eq!(cp.buffers["A"].values().map(Vec::len).sum::<usize>(), 600);
         let mut restored = keyed_join(1000);
-        restored.restore(&cp);
+        restored.restore(&cp, &events);
         assert_eq!(restored.stats().events_per_source["A"], 121);
         assert_eq!(restored.expiry[0].len(), 3);
     }
@@ -2957,9 +2924,9 @@ mod tests {
             join.add_event(&sources[s], event);
             join.take_unmatched(&[now; 2]);
             if i % 500 == 499 {
-                let cp = join.checkpoint();
+                let (cp, events) = saved(&join);
                 join = new();
-                join.restore(&cp);
+                join.restore(&cp, &events);
             }
             for (s, index) in join.expiry.iter().enumerate() {
                 let keys = &join.buffers[&sources[s]];

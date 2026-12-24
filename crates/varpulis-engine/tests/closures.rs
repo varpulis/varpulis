@@ -16,7 +16,7 @@
 //! fed in one batch ([`at_once`]).
 
 use varpulis_engine::{Emit, Program};
-use varpulis_runtime::persistence::{EngineCheckpoint, RunCheckpoint};
+use varpulis_runtime::persistence::{EngineCheckpoint, HeldEvent};
 use varpulis_runtime::{codec, Event, StreamingEventReader};
 
 /// The events of an event file's lines, `@60s Order { id: 1 }`.
@@ -709,16 +709,33 @@ fn a_closure_at_its_edges_gives_what_the_guide_says() {
     }
 }
 
-/// The checkpoint of a program, changed by `change` in each of its runs.
-fn with_runs(program: &Program, change: impl Fn(&mut RunCheckpoint)) -> Vec<u8> {
+/// The checkpoint of a program, with its runs as v0.11.0 writes them: each event
+/// whole wherever a run holds it, the first twenty that its closures took in one
+/// list, and no name for a closure written without one.
+fn as_v0_11_0(program: &Program) -> Vec<u8> {
     let snapshot = program.snapshot().unwrap();
     let mut checkpoint: EngineCheckpoint = codec::deserialize(&snapshot).unwrap();
+    let events = std::mem::take(&mut checkpoint.events);
+    let whole = |held: &mut HeldEvent| {
+        if let HeldEvent::At(place) = held {
+            *held = HeldEvent::Whole(Box::new(events[*place].clone()));
+        }
+    };
+    checkpoint.version = 2;
     for sase in checkpoint.sase_states.values_mut() {
         let partitions = sase.partitioned_runs.values_mut().flatten();
-        sase.active_runs
-            .iter_mut()
-            .chain(partitions)
-            .for_each(&change);
+        for run in sase.active_runs.iter_mut().chain(partitions) {
+            let taken = run.closures.drain(..).flat_map(|closure| closure.events);
+            let mut listed: Vec<_> = taken.take(20).collect();
+            run.captured.retain(|alias, _| !alias.starts_with('#'));
+            for entry in &mut run.stack {
+                entry.alias = entry.alias.take().filter(|alias| !alias.starts_with('#'));
+                whole(&mut entry.event);
+            }
+            let held = run.captured.values_mut().chain(&mut listed);
+            held.for_each(whole);
+            run.kleene_events = Some(listed);
+        }
     }
     codec::serialize(&checkpoint, codec::CheckpointFormat::active()).unwrap()
 }
@@ -756,16 +773,8 @@ fn a_run_of_v0_11_0_goes_on_with_what_each_closure_holds() {
         for event in events(&lines(20, 1)) {
             assert!(written.feed(event).unwrap().is_empty());
         }
-        let snapshot = with_runs(&written, |run| {
-            run.closures.clear();
-            run.kleene_events.as_mut().unwrap().truncate(20);
-            run.captured.retain(|alias, _| !alias.starts_with('#'));
-            for entry in &mut run.stack {
-                entry.alias = entry.alias.take().filter(|alias| !alias.starts_with('#'));
-            }
-        });
         let mut restored = compile(&vpl);
-        restored.restore(&snapshot).unwrap();
+        restored.restore(&as_v0_11_0(&written)).unwrap();
         let mut out = Vec::new();
         for event in events(&(risen("C", 102, 2) + "@200s D { v: 0 }\n")) {
             out.extend(shown(&restored.feed(event).unwrap()));

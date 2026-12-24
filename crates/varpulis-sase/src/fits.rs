@@ -92,6 +92,19 @@ impl<'n> Paths<'n> {
         })
     }
 
+    /// The closures that can have given a run `held`, in the order of the
+    /// pattern, and whether another step can have.
+    pub(crate) fn taken_by(&self, held: &Held<'_>) -> (Vec<&'n State>, bool) {
+        let states = self.nfa.states.iter();
+        let (closures, steps): (Vec<_>, Vec<_>) = states
+            .clone()
+            .filter(|state| takes(state, held))
+            .partition(|state| state.state_type == StateType::Kleene);
+        let operands = states.flat_map(|state| state.and_config.iter().flat_map(|and| &and.branches));
+        let mut options = operands.flat_map(|operand| &operand.options);
+        (closures, !steps.is_empty() || options.any(|option| option_takes(option, held)))
+    }
+
     /// Whether an event of this type can wait in the `and` at `state` for
     /// `operands`, each by its branch and its place there, or for one of its
     /// operands when the run does not say which.
@@ -290,6 +303,11 @@ fn takes(state: &State, held: &Held<'_>) -> bool {
             .is_none_or(|event_type| event_type == held.event_type)
 }
 
+/// [`takes`] for an operand of an `and`.
+fn option_takes(option: &AndOption, held: &Held<'_>) -> bool {
+    option.event_type == held.event_type && option.alias.as_deref() == held.alias
+}
+
 /// Whether each of `events` can be that of an operand of `and` of its own,
 /// among those that have one (`has`).
 ///
@@ -297,9 +315,8 @@ fn takes(state: &State, held: &Held<'_>) -> bool {
 /// finds another, and so on.
 fn each_has_an_operand(and: &AndConfig, events: &[Held<'_>], has: impl Fn(usize) -> bool) -> bool {
     let can_take = |operand: usize, event: usize| {
-        let Held { event_type, alias } = events[event];
         let mut options = and.branches[operand].options.iter();
-        options.any(|option| option.event_type == event_type && option.alias.as_deref() == alias)
+        options.any(|option| option_takes(option, &events[event]))
     };
     let operands = 0..and.branches.len();
     let mut event_of: Vec<Option<usize>> = vec![None; operands.len()];
