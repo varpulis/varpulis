@@ -416,17 +416,20 @@ pub fn format_duration(ns: u64) -> String {
 #[derive(Debug, Clone, Copy)]
 pub struct DurationText(pub u64);
 
+/// The units of a duration, in nanoseconds, with the name that a program gives
+/// each.
+pub(crate) const UNITS: [(u64, &str); 7] = [
+    (86_400_000_000_000, "d"),
+    (3_600_000_000_000, "h"),
+    (60_000_000_000, "m"),
+    (1_000_000_000, "s"),
+    (1_000_000, "ms"),
+    (1_000, "us"),
+    (1, "ns"),
+];
+
 impl std::fmt::Display for DurationText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        const UNITS: [(u64, &str); 7] = [
-            (86_400_000_000_000, "d"),
-            (3_600_000_000_000, "h"),
-            (60_000_000_000, "m"),
-            (1_000_000_000, "s"),
-            (1_000_000, "ms"),
-            (1_000, "us"),
-            (1, "ns"),
-        ];
         let ns = self.0;
         if ns == 0 {
             return f.write_str("0s");

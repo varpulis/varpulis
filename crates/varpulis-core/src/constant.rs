@@ -27,7 +27,7 @@ use std::sync::Arc;
 use crate::ast::{Arg, BinOp, Expr, UnaryOp};
 use crate::lists::{self, free, Element, Slice};
 use crate::value::FxIndexMap;
-use crate::{arith, Value};
+use crate::{arith, beside, Value};
 
 /// The most values that the constants of a program may take from each other,
 /// and that the ranges and the texts computed for them may count, together.
@@ -536,15 +536,17 @@ impl<'e> Reading<'_, 'e> {
 
 /// `left op right`, for an operator that takes two values.
 fn binary(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
+    let equal = || left.vpl_equals(right, None, &|_, _| Some(()));
     let holds = match op {
-        BinOp::Eq => left.vpl_eq(right),
-        BinOp::NotEq => !left.vpl_eq(right),
+        BinOp::Eq => equal()?,
+        BinOp::NotEq => !equal()?,
         BinOp::Lt => left.vpl_ordered(right, Ordering::is_lt)?,
         BinOp::Le => left.vpl_ordered(right, Ordering::is_le)?,
         BinOp::Gt => left.vpl_ordered(right, Ordering::is_gt)?,
         BinOp::Ge => left.vpl_ordered(right, Ordering::is_ge)?,
         BinOp::In => is_in(left, right)?,
         BinOp::NotIn => !is_in(left, right)?,
+        _ if beside::is_of_two_kinds(op, left, right) => return None,
         _ => return arith::binary(op, left, right),
     };
     Some(Value::Bool(holds))
@@ -552,7 +554,8 @@ fn binary(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
 
 /// Whether `value` is in `whole` ([`lists::is_in`]).
 fn is_in(value: &Value, whole: &Value) -> Option<bool> {
-    lists::is_in(value, whole, |item, value| Some(item.vpl_eq(value)), free)
+    let holds = |item: &Value, value: &Value| item.vpl_equals(value, Some(false), &|_, _| Some(()));
+    lists::is_in(value, whole, holds, free)
 }
 
 /// `of[index]` ([`lists::element`]).

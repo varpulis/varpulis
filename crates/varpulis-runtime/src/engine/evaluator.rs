@@ -36,7 +36,7 @@ use varpulis_core::floats::{Asks, Floats};
 use varpulis_core::lists::{self, Element, Slice};
 use varpulis_core::span::Spanned;
 use varpulis_core::validate::args::TopicPart;
-use varpulis_core::value::FxIndexMap;
+use varpulis_core::value::{FxIndexMap, Outgoing};
 use varpulis_core::{math, Stmt, Type, Value};
 use varpulis_sase::CompareOp;
 
@@ -729,12 +729,12 @@ fn lazy_range(
 }
 
 /// The bounds `range(n)` and `range(a, b)` count between: from 0 to `n`,
-/// or from `a` to `b`, the end left out.
+/// or from `a` to `b`, the end left out. A float is truncated, as in `a..b`.
 fn range_bounds(args: &[Cow<'_, Value>]) -> Option<(i64, i64)> {
     match args {
         [] => None,
-        [n] => Some((0, n.as_exact_int()?)),
-        [a, b, ..] => Some((a.as_exact_int()?, b.as_exact_int()?)),
+        [n] => Some((0, n.as_int()?)),
+        [a, b, ..] => Some((a.as_int()?, b.as_int()?)),
     }
 }
 
@@ -1405,17 +1405,26 @@ fn mentioned_bindings(
     Some(local)
 }
 
-/// `a == b` ([`Value::vpl_eq`]), paying a step for each element of a list or
-/// map and each 256 bytes of a string it compares. Two values nested deeper
-/// than any that an evaluation reads cut it.
-fn equal(a: &Value, b: &Value) -> Option<bool> {
-    a.vpl_eq_paid(b, 0, &|depth, steps| {
-        if depth > MAX_VALUE_DEPTH + 2 {
-            cut(Cut::Nesting);
-            return None;
-        }
-        pay_steps(steps)
-    })
+/// Pay for a comparison: a step for each element of a list or map and each
+/// 256 bytes of a string it reads. Two values nested deeper than any that an
+/// evaluation reads cut it.
+fn pay_compared(depth: usize, steps: u64) -> Option<()> {
+    if depth > MAX_VALUE_DEPTH + 2 {
+        cut(Cut::Nesting);
+        return None;
+    }
+    pay_steps(steps)
+}
+
+/// `a == b` ([`Value::vpl_equals`]). `unread` where it has no value: beside a
+/// duration or a date, a text that writes neither.
+fn equal(a: &Value, b: &Value, unread: Option<bool>) -> Option<bool> {
+    a.vpl_equals(b, unread, &pay_compared)
+}
+
+/// Whether `a` and `b` are one value ([`Value::vpl_eq`]).
+fn same(a: &Value, b: &Value) -> Option<bool> {
+    a.vpl_eq_paid(b, 0, &pay_compared)
 }
 
 /// `a < b`, or another order ([`Value::vpl_ordered`]). Two strings pay a step for
@@ -1431,11 +1440,12 @@ fn ordered(a: &Value, b: &Value, takes: impl Fn(Ordering) -> bool) -> Option<Val
 }
 
 /// `value in whole` ([`lists::is_in`]), as `==` compares: a step per element of a
-/// list, and one per 256 bytes of a text that is searched.
+/// list, and one per 256 bytes of a text that is searched. An element beside which
+/// `==` has no value is another one.
 fn is_in(value: &Value, whole: &Value) -> Option<bool> {
     let holds = |item: &Value, value: &Value| {
         pay_steps(1)?;
-        equal(item, value)
+        equal(item, value, Some(false))
     };
     lists::is_in(value, whole, holds, pay_walk)
 }
@@ -1844,10 +1854,11 @@ struct OutputFields<'e>(&'e Event);
 impl std::fmt::Debug for OutputFields<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use varpulis_core::event_time::TIME_UNREADABLE_FIELD;
+        let given = self.0.data.iter().filter(|(key, value)| {
+            &***key != TIME_UNREADABLE_FIELD || matches!(value, Value::Bool(true))
+        });
         f.debug_map()
-            .entries(self.0.data.iter().filter(|(key, value)| {
-                &***key != TIME_UNREADABLE_FIELD || matches!(value, Value::Bool(true))
-            }))
+            .entries(given.map(|(key, value)| (key, Outgoing(value))))
             .finish()
     }
 }
@@ -1978,7 +1989,7 @@ pub(crate) fn eval_fields(
 pub(crate) const CUT_TEXT: &str = "null";
 
 /// The line `.print()` writes for `event`, in one evaluation: the text of
-/// each of `exprs` as `Display` writes it, but for [`OneLine`], `null` for
+/// each of `exprs` as [`Outgoing`] writes it, but for [`OneLine`], `null` for
 /// one with no value, a space between two; or, when it names none, the
 /// stream's name, the event's type and its fields in their output form
 /// ([`OutputFields`]) as `{:?}` writes them.
@@ -2050,7 +2061,7 @@ pub(crate) fn print_line(
                 writable(&value)?;
             }
             let space = usize::from(i > 0);
-            let text = OneLine(&value);
+            let text = OneLine(Outgoing(&value));
             let len = written_len(format_args!("{text}"))?;
             line.grow(space + len, (values - 1 - i) * NULL)?;
             if i > 0 {
@@ -2077,7 +2088,7 @@ pub(crate) fn print_line(
     line
 }
 
-/// The text `.log()` writes for `event`: the value of `data` as `Display`
+/// The text `.log()` writes for `event`: the value of `data` as [`Outgoing`]
 /// writes it, but for [`OneLine`], nothing when it has none, or the event's
 /// fields in their output form ([`OutputFields`]) as `{:?}` writes them when
 /// no data is named. One evaluation pays for the text, as `to_string` pays
@@ -2101,12 +2112,12 @@ pub(crate) fn log_text(
     })
 }
 
-/// `value` as `Display` writes it, but for [`OneLine`], paid for as
+/// `value` as [`Outgoing`] writes it, but for [`OneLine`], paid for as
 /// [`text_of`] pays for a text: a list or a map walked first, a step for
 /// each element and entry, then each allocation of its text as it grows;
 /// anything else measured, then paid at its length.
 fn display_paid(value: &Value) -> Option<String> {
-    let text = OneLine(value);
+    let text = OneLine(Outgoing(value));
     match value {
         Value::Array(_) | Value::Map(_) => {
             writable(value)?;
@@ -2338,7 +2349,7 @@ fn unique(mut list: Value) -> Option<Value> {
         let mut seen = false;
         while at != NONE {
             pay_steps(1)?;
-            if equal(&items[at], item)? {
+            if same(&items[at], item)? {
                 seen = true;
                 break;
             }
@@ -2669,6 +2680,7 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         "to_float" => a.and_then(|v| match v {
             Value::Int(n) => finite(*n as f64),
             Value::Float(f) => finite(*f),
+            Value::Bool(b) => finite(f64::from(*b)),
             Value::Str(s) => {
                 pay_walk(s.len())?;
                 finite(s.parse::<f64>().ok()?)
@@ -2726,6 +2738,18 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
         // Each search walks the separator, then the string: both are paid
         // for each of the two searches, and a step for each part.
         "split" if args.len() == 2 => match (a?, b?) {
+            // Nothing stands between two characters: each is a part.
+            (Value::Str(s), Value::Str(sep)) if sep.is_empty() => {
+                pay_walk(s.len())?;
+                let parts = s.chars().count();
+                pay_items(parts, 0)?;
+                let counts = (parts as u64).saturating_mul(COUNTS);
+                pay_bytes((s.len() as u64).saturating_add(counts))?;
+                pay_walk(s.len())?;
+                let mut out = Vec::with_capacity(parts);
+                out.extend(s.chars().map(|c| Value::str(&*c.encode_utf8(&mut [0; 4]))));
+                Some(Value::array(out))
+            }
             (Value::Str(s), Value::Str(sep)) => {
                 let whole = || Value::array(vec![Value::Str(s.clone())]);
                 // A separator longer than the string is not in it.
@@ -2820,24 +2844,19 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             (Value::Str(s), Value::Str(pattern)) => regex::is_match(s, pattern).map(Value::Bool),
             _ => None,
         },
+        // As `s[start:end]`.
         "substring" if args.len() >= 2 => match a? {
-            Value::Str(s) => {
-                // Below 0, past every string.
-                let at = |i: i64| usize::try_from(i).unwrap_or(usize::MAX);
-                let start = at(b?.as_exact_int()?);
-                pay_walk(s.len())?;
-                let chars = s.chars().count();
-                // In characters, as `start`: the default end was the byte
-                // length, past the last character of a non-ASCII string.
+            text @ Value::Str(s) => {
+                let start = b?.as_int()?;
                 let end = if args.len() >= 3 {
-                    at(c?.as_exact_int()?)
+                    Some(c?.as_int()?)
                 } else {
-                    chars
+                    None
                 };
-                if start > end || end > chars {
-                    return None;
+                match lists::slice(text, Some(start), end, pay_walk)? {
+                    Slice::Text(piece) => piece_of(s, piece),
+                    Slice::Items(_) => None,
                 }
-                piece_of(s, lists::characters(s, start, end))
             }
             _ => None,
         },
@@ -3844,8 +3863,8 @@ fn binary(op: varpulis_core::ast::BinOp, left_val: &Value, right_val: &Value) ->
             }
             varpulis_core::arith::binary(op, left_val, right_val)
         }
-        BinOp::Eq => Some(Value::Bool(equal(left_val, right_val)?)),
-        BinOp::NotEq => Some(Value::Bool(!equal(left_val, right_val)?)),
+        BinOp::Eq => Some(Value::Bool(equal(left_val, right_val, None)?)),
+        BinOp::NotEq => Some(Value::Bool(!equal(left_val, right_val, None)?)),
         BinOp::Lt => ordered(left_val, right_val, Ordering::is_lt),
         BinOp::Le => ordered(left_val, right_val, Ordering::is_le),
         BinOp::Gt => ordered(left_val, right_val, Ordering::is_gt),
@@ -4310,12 +4329,18 @@ mod tests {
         values
     }
 
+    /// `==` too answers so, but beside a duration or a date, where it reads the
+    /// other side.
     #[test]
-    fn equal_answers_as_vpl_eq_does() {
+    fn same_answers_as_vpl_eq_does() {
         budget::refill();
+        let is_time = |v: &Value| matches!(v, Value::Duration(_) | Value::Timestamp(_));
         for a in &samples() {
             for b in &samples() {
-                assert_eq!(equal(a, b), Some(a.vpl_eq(b)), "{a:?} == {b:?}");
+                assert_eq!(same(a, b), Some(a.vpl_eq(b)), "{a:?} is {b:?}");
+                if !is_time(a) && !is_time(b) {
+                    assert_eq!(equal(a, b, None), Some(a.vpl_eq(b)), "{a:?} == {b:?}");
+                }
             }
         }
     }

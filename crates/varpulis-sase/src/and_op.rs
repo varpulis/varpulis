@@ -5,7 +5,7 @@ use std::sync::{Arc, Once};
 
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
-use varpulis_core::{Event, Value};
+use varpulis_core::{beside, Event, Value};
 
 use super::nfa::{operand_aliases, operand_names};
 use super::predicate::{are_equal, note_without_value};
@@ -283,14 +283,18 @@ fn is_always_read(alias: &str, read: &[Vec<Option<Vec<Comparison>>>]) -> bool {
     })
 }
 
-/// Whether two values are equal: not when there is none, nor when it is cut.
+/// Whether the events that hold two values can be in one match that has them
+/// equal: not when there is none, nor when it is cut. Two that are not equal can
+/// each be, beside a duration or a date, the milliseconds or the text of it
+/// (`a.k == b.k and b.k == c.k`).
 fn equal(
     one: Option<&Value>,
     other: Option<&Value>,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
-    one.zip(other)
-        .is_some_and(|(one, other)| are_equal(one, other, evaluator))
+    one.zip(other).is_some_and(|(one, other)| {
+        are_equal(one, other, evaluator) || beside::is_one_time(one, other)
+    })
 }
 
 /// An event an AND holds until the siblings its operands read have matched.

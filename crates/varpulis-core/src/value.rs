@@ -11,8 +11,8 @@ use indexmap::IndexMap;
 use rustc_hash::FxBuildHasher;
 use serde::{Deserialize, Serialize};
 
-use crate::arith;
 use crate::validate::args::DurationText;
+use crate::{arith, beside};
 
 /// Type alias for IndexMap with FxBuildHasher for faster key lookups.
 pub type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
@@ -29,6 +29,10 @@ pub type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
 ///
 /// Rust's `==` tells the kinds apart: `7` is not `7.0`. A program's `==` is
 /// [`Value::vpl_eq`], and values that it holds equal hash alike.
+///
+/// Serialized, a timestamp and a duration are numbers of milliseconds, as the
+/// time of an event is in a program: an integer, or a float when there is a part
+/// of one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 #[derive(Default)]
@@ -45,8 +49,10 @@ pub enum Value {
     /// A text.
     Str(Arc<str>),
     /// Timestamp as nanoseconds since epoch.
+    #[serde(serialize_with = "milliseconds::of_timestamp")]
     Timestamp(i64),
     /// Duration in nanoseconds.
+    #[serde(serialize_with = "milliseconds::of_duration")]
     Duration(u64),
     /// A list of values.
     Array(Arc<Vec<Self>>),
@@ -154,6 +160,36 @@ impl Value {
         depth: usize,
         pay: &impl Fn(usize, u64) -> Option<()>,
     ) -> Option<bool> {
+        self.eq_paid(other, depth, pay, |_, _| Some(false))
+    }
+
+    /// What the `==` of a program says of two values, paid for as
+    /// [`Self::vpl_eq_paid`] is: beside a duration or a date it reads a number
+    /// and a text ([`beside::compared`]), and beside a text that writes neither
+    /// it gives `unread`. Any other two are equal as [`Self::vpl_eq`] says, and
+    /// so are the elements of two lists and the values of two maps.
+    #[doc(hidden)]
+    #[inline]
+    pub fn vpl_equals(
+        &self,
+        other: &Self,
+        unread: Option<bool>,
+        pay: &impl Fn(usize, u64) -> Option<()>,
+    ) -> Option<bool> {
+        let beside = |a: &Self, b: &Self| beside::compared(a, b).equal().or(unread);
+        self.eq_paid(other, 0, pay, beside)
+    }
+
+    /// [`Self::vpl_eq_paid`], where `beside` compares a duration or a date with a
+    /// number or a text.
+    #[inline]
+    fn eq_paid(
+        &self,
+        other: &Self,
+        depth: usize,
+        pay: &impl Fn(usize, u64) -> Option<()>,
+        beside: impl Fn(&Self, &Self) -> Option<bool>,
+    ) -> Option<bool> {
         let read = |text: &str, depth| match text.len() / LONG_TEXT {
             0 => Some(()),
             steps => pay(depth, steps as u64),
@@ -184,7 +220,7 @@ impl Value {
                 }
                 Some(true)
             }
-            _ => Some(self.vpl_eq_at_once(other).unwrap_or(false)),
+            _ => self.eq_at_once(other, Some, || Some(false), || beside(self, other)),
         }
     }
 
@@ -208,15 +244,17 @@ impl Value {
     }
 
     /// Whether the order of two values is one that `takes`, `Ordering::is_lt` for
-    /// `<`. A NaN is a number, in no order with another: false. Any other two that
-    /// have no order give no value.
+    /// `<`. A NaN is a number, in no order with another: false. Beside a duration
+    /// or a date, a number is milliseconds and a text the duration or the date
+    /// that it writes ([`beside::compared`]). Any other two that have no order give
+    /// no value.
     #[allow(clippy::inline_always)] // as [`Self::vpl_cmp`]
     #[inline(always)]
     #[must_use]
     pub fn vpl_ordered(&self, other: &Self, takes: impl Fn(Ordering) -> bool) -> Option<bool> {
         match self.vpl_cmp(other) {
             Some(order) => Some(takes(order)),
-            None => self.as_float().and(other.as_float()).map(|_| false),
+            None => beside::compared(self, other).ordered(takes),
         }
     }
 
@@ -241,10 +279,44 @@ impl Value {
     #[inline]
     #[must_use]
     pub fn vpl_eq_at_once(&self, other: &Self) -> Option<bool> {
-        Some(match (self, other) {
+        self.eq_at_once(other, Some, || None, || Some(false))
+    }
+
+    /// [`Self::vpl_equals`] where no walk decides it: `says` whether the two are
+    /// equal, or `none` where `==` has no value. `walk` for the two values that
+    /// [`Self::vpl_eq_at_once`] gives none for.
+    #[doc(hidden)]
+    #[inline]
+    pub fn vpl_equals_at_once<R>(
+        &self,
+        other: &Self,
+        says: impl Fn(bool) -> R,
+        walk: impl FnOnce() -> R,
+        none: impl FnOnce() -> R,
+    ) -> R {
+        self.eq_at_once(other, &says, walk, || {
+            beside::compared(self, other)
+                .equal()
+                .map_or_else(none, &says)
+        })
+    }
+
+    /// Whether the two are equal, as `says` gives it: by `walk` where that
+    /// decides it ([`Self::is_walked`]), and by `beside` for a duration or a date
+    /// and a number or a text.
+    #[allow(clippy::inline_always)] // as [`Self::vpl_cmp`]
+    #[inline(always)]
+    fn eq_at_once<R>(
+        &self,
+        other: &Self,
+        says: impl Fn(bool) -> R,
+        walk: impl FnOnce() -> R,
+        beside: impl FnOnce() -> R,
+    ) -> R {
+        says(match (self, other) {
             (Self::Str(a), Self::Str(b)) => {
                 if a.len() > LONG_TEXT && a.len() == b.len() {
-                    return None;
+                    return walk();
                 }
                 a == b
             }
@@ -257,7 +329,15 @@ impl Value {
             (Self::Null, Self::Null) => true,
             (Self::Timestamp(a), Self::Timestamp(b)) => a == b,
             (Self::Duration(a), Self::Duration(b)) => a == b,
-            (Self::Array(_), Self::Array(_)) | (Self::Map(_), Self::Map(_)) => return None,
+            (Self::Array(_), Self::Array(_)) | (Self::Map(_), Self::Map(_)) => return walk(),
+            (
+                Self::Timestamp(_) | Self::Duration(_),
+                Self::Int(_) | Self::Float(_) | Self::Str(_),
+            )
+            | (
+                Self::Int(_) | Self::Float(_) | Self::Str(_),
+                Self::Timestamp(_) | Self::Duration(_),
+            ) => return beside(),
             _ => false,
         })
     }
@@ -339,8 +419,8 @@ impl Value {
     /// None for a float with a fraction or past the integers, which
     /// [`Self::as_int`] truncates or refuses, and for any other value.
     ///
-    /// Whatever the engine takes as an integer is read with it: an index, the
-    /// bounds of `range()`, the operands of `&`.
+    /// What the engine takes as an integer is read with it: an index, the decimals
+    /// of `round()`, the operands of `&`.
     pub fn as_exact_int(&self) -> Option<i64> {
         match self {
             Self::Int(n) => Some(*n),
@@ -408,26 +488,54 @@ impl Value {
     }
 }
 
+/// How a timestamp and a duration are serialized.
+mod milliseconds {
+    use serde::{Serialize, Serializer};
+
+    use super::Value;
+    use crate::beside;
+
+    pub(super) fn of_timestamp<S: Serializer>(ns: &i64, to: S) -> Result<S::Ok, S::Error> {
+        beside::out(&Value::Timestamp(*ns)).serialize(to)
+    }
+
+    pub(super) fn of_duration<S: Serializer>(ns: &u64, to: S) -> Result<S::Ok, S::Error> {
+        beside::out(&Value::Duration(*ns)).serialize(to)
+    }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, false)
+    }
+}
+
+impl Value {
+    /// Write the value as text. A timestamp and a duration are written as a program
+    /// writes them, or as the numbers of milliseconds that they are where they are
+    /// `going_out`, at every level.
+    fn write(&self, f: &mut fmt::Formatter<'_>, going_out: bool) -> fmt::Result {
         match self {
             Self::Null => write!(f, "null"),
             Self::Bool(b) => write!(f, "{b}"),
             Self::Int(n) => write!(f, "{n}"),
             Self::Float(n) => write!(f, "{n}"),
             Self::Str(s) => write!(f, "\"{s}\""),
+            Self::Timestamp(_) | Self::Duration(_) if going_out => {
+                beside::out(self).unwrap_or_default().write(f, going_out)
+            }
             Self::Timestamp(ts) => {
                 let dt = DateTime::<Utc>::from_timestamp_nanos(*ts);
                 write!(f, "@{}", dt.format("%Y-%m-%dT%H:%M:%SZ"))
             }
-            Self::Duration(ns) => DurationText(*ns).fmt(f),
+            Self::Duration(ns) => fmt::Display::fmt(&DurationText(*ns), f),
             Self::Array(a) => {
                 write!(f, "[")?;
                 for (i, v) in a.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "{v}")?;
+                    v.write(f, going_out)?;
                 }
                 write!(f, "]")
             }
@@ -437,10 +545,50 @@ impl fmt::Display for Value {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "{k}: {v}")?;
+                    write!(f, "{k}: ")?;
+                    v.write(f, going_out)?;
                 }
                 write!(f, "}}")
             }
+        }
+    }
+}
+
+/// A value as a line has it that leaves the engine, `.print()`'s or `.log()`'s:
+/// as [`Value`] writes itself, but for a timestamp and a duration, which are the
+/// numbers of milliseconds that a serialized value has.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct Outgoing<'v>(pub &'v Value);
+
+impl fmt::Display for Outgoing<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.write(f, true)
+    }
+}
+
+impl fmt::Debug for Outgoing<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Items<'v>(&'v [Value]);
+        impl fmt::Debug for Items<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list().entries(self.0.iter().map(Outgoing)).finish()
+            }
+        }
+        struct Entries<'v>(&'v FxIndexMap<Arc<str>, Value>);
+        impl fmt::Debug for Entries<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let entries = self.0.iter().map(|(name, value)| (name, Outgoing(value)));
+                f.debug_map().entries(entries).finish()
+            }
+        }
+        match self.0 {
+            Value::Timestamp(_) | Value::Duration(_) => {
+                fmt::Debug::fmt(&beside::out(self.0).unwrap_or_default(), f)
+            }
+            Value::Array(items) => f.debug_tuple("Array").field(&Items(items)).finish(),
+            Value::Map(entries) => f.debug_tuple("Map").field(&Entries(entries)).finish(),
+            other => fmt::Debug::fmt(other, f),
         }
     }
 }

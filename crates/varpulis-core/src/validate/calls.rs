@@ -1991,9 +1991,7 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 let name = call_name(e);
                 let (first, count) = match name {
                     _ if self.v.symbols.functions.contains_key(name) => return,
-                    "range" => (0, 2),
                     "round" | "get" | "set" => (1, 1),
-                    "substring" => (1, 2),
                     _ => return,
                 };
                 let read = values_given(func, args).skip(first).take(count);

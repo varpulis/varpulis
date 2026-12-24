@@ -36,7 +36,7 @@ use crate::ast::{
     Arg, BinOp, Expr, FollowedByClause, Program, SelectItem, Stmt, StreamOp, StreamSource, UnaryOp,
 };
 use crate::span::{Span, Spanned};
-use crate::{arith, Value};
+use crate::{arith, beside, Value};
 
 /// An operation that has no value.
 pub(super) const NO_VALUE: &str = "E062";
@@ -405,8 +405,23 @@ fn why(op: BinOp, left: &Value, right: &Value) -> &'static str {
         (_, Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
             "the result is past the floats"
         }
+        (BinOp::Add, Value::Str(_), Value::Duration(_) | Value::Timestamp(_))
+        | (BinOp::Add, Value::Duration(_) | Value::Timestamp(_), Value::Str(_)) => {
+            "`+` joins two strings: give the other to `to_string()`"
+        }
+        (
+            BinOp::Add | BinOp::Sub,
+            Value::Int(_) | Value::Float(_),
+            Value::Duration(_) | Value::Timestamp(_),
+        )
+        | (
+            BinOp::Add | BinOp::Sub,
+            Value::Duration(_) | Value::Timestamp(_),
+            Value::Int(_) | Value::Float(_),
+        ) => "the number has no unit: write it as a duration, `5s` or `500ms`",
         (_, Value::Timestamp(_), _) | (_, _, Value::Timestamp(_)) => {
-            "a timestamp takes no arithmetic: compare it with another"
+            "a duration is added to a timestamp or taken from it, and a timestamp is taken from \
+             another; the result is within the years 1677 to 2262"
         }
         (_, Value::Duration(_), _) | (_, _, Value::Duration(_)) => {
             "a duration adds to a duration, and multiplies or divides by a number; the \
@@ -525,7 +540,8 @@ fn operation(
         kinds::operation(v, e, (left, op, right), within, span);
         return;
     };
-    if is_arithmetic(op) && arith::binary(op, &l, &r).is_none() {
+    let is_none = || beside::is_of_two_kinds(op, &l, &r) || arith::binary(op, &l, &r).is_none();
+    if is_arithmetic(op) && is_none() {
         v.emit_with_hint(
             Severity::Error,
             span,

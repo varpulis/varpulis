@@ -343,9 +343,9 @@ pub(crate) fn predicate_value(
 /// A condition was cut: whether it holds is not known.
 pub(crate) struct WasCut;
 
-/// A comparison as the evaluator makes it: `==` and `!=` always have a
-/// value (`Value::vpl_eq`), an ordering only between values that compare
-/// (`Value::vpl_ordered`).
+/// A comparison as the evaluator makes it: `==` and `!=` have a value
+/// (`Value::vpl_equals`) but beside a duration or a date and a text that writes
+/// neither, an ordering only between values that compare (`Value::vpl_ordered`).
 ///
 /// One that walks through two lists, two maps or two long texts is made by
 /// the evaluator ([`ExprEvaluator::compare`]): any other takes nothing.
@@ -358,10 +358,12 @@ fn compare(
 ) -> Truth {
     let walk = || walked(left, right, op, evaluator).map_or(Truth::Cut, Truth::of);
     match op {
-        CompareOp::Eq | CompareOp::NotEq => match left.vpl_eq_at_once(right) {
-            Some(equal) => Truth::of(equal == (op == CompareOp::Eq)),
-            None => walk(),
-        },
+        CompareOp::Eq | CompareOp::NotEq => left.vpl_equals_at_once(
+            right,
+            |equal| Truth::of(equal == (op == CompareOp::Eq)),
+            walk,
+            || Truth::Missing,
+        ),
         // Two texts are read up to the end of the shorter.
         _ => match (left, right) {
             (Value::Str(a), Value::Str(b)) if a.len().min(b.len()) > LONG_TEXT => walk(),
@@ -387,9 +389,9 @@ fn walked(
     }
 }
 
-/// Whether `left == right`, for two values that the engine compares outside a
-/// condition: a walk is `evaluator`'s to make, as in [`compare`], and one that
-/// is cut finds them different.
+/// Whether `left` and `right` are one value (`Value::vpl_eq`), for two that the
+/// engine compares outside a condition: a walk is `evaluator`'s to make, as in
+/// [`compare`], and one that is cut finds them different.
 pub(crate) fn are_equal(
     left: &Value,
     right: &Value,
@@ -405,9 +407,10 @@ pub(crate) fn are_equal(
 // ============================================================================
 
 pub(crate) fn compare_values(left: &Value, right: &Value, op: CompareOp) -> bool {
+    let equal = || left.vpl_equals(right, None, &|_, _| Some(()));
     match op {
-        CompareOp::Eq => left.vpl_eq(right),
-        CompareOp::NotEq => !left.vpl_eq(right),
+        CompareOp::Eq => equal() == Some(true),
+        CompareOp::NotEq => equal() == Some(false),
         _ => left.vpl_ordered(right, |order| orders(order, op)) == Some(true),
     }
 }

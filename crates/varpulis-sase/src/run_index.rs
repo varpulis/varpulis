@@ -220,12 +220,12 @@ fn hash_captured(eq: &[EqTerm], run: &Run, hasher: &mut FxHasher) -> bool {
 pub(crate) enum Equal {
     /// A value for each, that a filed run can hold.
     Hashed,
-    /// One that equals no filed run's (a list, a null, a time): an equality
-    /// is false for every run, and none reads further.
+    /// One that equals no filed run's (a list, a null): an equality is false for
+    /// every run, and none reads further.
     ToNone,
-    /// None for one of them: every run of the state reads it without a
-    /// value.
-    NoValue,
+    /// None for one of them, or a duration or a date, beside which `==` reads a
+    /// number and a text: every run of the state compares it.
+    ToEach,
 }
 
 /// Feed `hasher` the values `event` gives the equalities `eq`.
@@ -234,9 +234,12 @@ fn hash_read(eq: &[EqTerm], event: &Event, hasher: &mut FxHasher) -> Equal {
     let mut read = Equal::Hashed;
     for term in eq {
         let Some(value) = event.get(&term.event_field) else {
-            return Equal::NoValue;
+            return Equal::ToEach;
         };
         if read == Equal::Hashed && !hash_eq_value(value, hasher) {
+            if matches!(value, Value::Duration(_) | Value::Timestamp(_)) {
+                return Equal::ToEach;
+            }
             read = Equal::ToNone;
         }
     }
@@ -294,7 +297,7 @@ impl Lookup {
                 && match self.hash_event(event, &mut read) {
                     Equal::Hashed => filed.finish() == read.finish(),
                     Equal::ToNone => false,
-                    Equal::NoValue => true,
+                    Equal::ToEach => true,
                 })
     }
 }
@@ -870,7 +873,7 @@ impl RunIndex {
             match hash_read(&plan.eq, event, &mut hasher) {
                 Equal::Hashed => {}
                 Equal::ToNone => continue,
-                Equal::NoValue => {
+                Equal::ToEach => {
                     for bucket in buckets.values() {
                         bucket.slots(&mut slots);
                     }
@@ -983,7 +986,7 @@ impl RunIndex {
                 slots.into_iter().any(found)
             }
             // Its values tell none apart: the last to end is found, or none.
-            Equal::Hashed | Equal::NoValue => found(last),
+            Equal::Hashed | Equal::ToEach => found(last),
         }
     }
 

@@ -58,6 +58,8 @@
 pub mod arith;
 pub mod ast;
 #[doc(hidden)]
+pub mod beside;
+#[doc(hidden)]
 pub mod constant;
 pub mod decode;
 pub mod event;

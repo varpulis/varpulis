@@ -27,6 +27,8 @@
 //!   ([`crate::validate::args`]): a duration plus or minus a duration, a
 //!   duration times or divided by a number, and a duration divided by a
 //!   duration, which is a float.
+//! - `+` and `-` of a duration or a date and a value of another kind, and two
+//!   dates subtracted: what [`beside::added`] reads.
 //! - Two strings: `+` joins them.
 
 use std::cmp::Ordering;
@@ -34,7 +36,7 @@ use std::cmp::Ordering;
 use crate::ast::BinOp;
 use crate::validate::args::MAX_DURATION_NS;
 use crate::value::joined;
-use crate::{math, Value};
+use crate::{beside, math, Value};
 
 /// `left op right`, for the arithmetic and bit operators. `None` when the
 /// result has no value, and for any other operator.
@@ -95,6 +97,13 @@ fn binary_rest(op: BinOp, left: &Value, right: &Value) -> Option<Value> {
         (Value::Float(a), Value::Float(b)) => floats(op, *a, *b),
         (Value::Int(a), Value::Float(b)) => floats(op, *a as f64, *b),
         (Value::Float(a), Value::Int(b)) => floats(op, *a, *b as f64),
+        (Value::Duration(_), Value::Duration(_)) => durations(op, left, right),
+        (Value::Duration(_) | Value::Timestamp(_), _)
+        | (_, Value::Duration(_) | Value::Timestamp(_))
+            if matches!(op, BinOp::Add | BinOp::Sub) =>
+        {
+            beside::added(op, left, right)
+        }
         (Value::Duration(_), _) | (_, Value::Duration(_)) => durations(op, left, right),
         (Value::Str(a), Value::Str(b)) if op == BinOp::Add => Some(Value::Str(joined(&[a, b]))),
         _ => None,
@@ -166,7 +175,11 @@ pub const fn whole(f: f64) -> Option<i64> {
 /// `"3"` are not. The two ends are read, however far apart they are.
 pub fn in_range(value: &Value, (start, end, inclusive): (i64, i64, bool)) -> bool {
     let within = |n| start <= n && (n < end || (inclusive && n == end));
-    value.as_exact_int().is_some_and(within)
+    match value.as_exact_int() {
+        Some(n) => within(n),
+        // A duration or a date: its number of milliseconds, as `==` reads one.
+        None => beside::out(value).is_some_and(|ms| ms.as_exact_int().is_some_and(within)),
+    }
 }
 
 /// The integer a float equals, when it has no fraction and an `i64` holds it.
@@ -256,7 +269,7 @@ pub(crate) fn rounded_quotient(a: i128, b: i128) -> Option<i128> {
 
 /// A duration from nanoseconds: none below zero or past what the engine
 /// holds.
-fn exact(ns: Option<i128>) -> Option<Value> {
+pub(crate) fn exact(ns: Option<i128>) -> Option<Value> {
     ns.filter(|ns| (0..=i128::from(MAX_DURATION_NS)).contains(ns))
         .and_then(|ns| u64::try_from(ns).ok())
         .map(Value::Duration)
@@ -432,7 +445,11 @@ mod tests {
             binary(BinOp::Div, &d(3 * S), &d(2 * S)),
             Some(Value::Float(1.5))
         );
-        assert_eq!(binary(BinOp::Add, &d(S), &Value::Int(1)), None);
+        // Beside a number, it is a number of milliseconds (`beside::added`).
+        assert_eq!(
+            binary(BinOp::Add, &d(S), &Value::Int(1)),
+            Some(Value::Int(1001))
+        );
         assert_eq!(binary(BinOp::Mul, &d(S), &d(S)), None);
         assert_eq!(
             binary(BinOp::Mul, &d(MAX_DURATION_NS), &Value::Int(2)),
