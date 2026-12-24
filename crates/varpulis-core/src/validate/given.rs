@@ -1396,7 +1396,12 @@ fn alone(
             refuse(v, name, given, format!("write `{field}`"), span);
         } else if let Some(event_type) = event.declared_type() {
             let message = format!("reference to undeclared field '{name}' on event '{event_type}'");
-            let hint = format!("`{name}` stands for an event too: `{field}` is one of its fields");
+            let hint = format!(
+                "declare {} in `event {event_type}` to read that field; the event `{name}` is read \
+                 by its fields, {}",
+                quoted(&written(name)),
+                quoted(&field)
+            );
             say(v, Severity::Warning, UNDECLARED_FIELD, message, hint, span);
         } else if let Some(hint) = either_way(name, around, stood) {
             let message = unless_carried(name, name);

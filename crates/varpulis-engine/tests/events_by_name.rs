@@ -570,6 +570,27 @@ fn a_field_of_the_event_at_hand_comes_first() {
     assert_eq!(results(&declared, fed), Vec::<Value>::new());
     let tested = declared.replace("user is null", "user is not null");
     assert_eq!(results(&tested, fed), vec![json!({ "x": 5 })]);
+
+    // Compared or computed with, it is the field, which the event may carry.
+    let fed: Events<'_> = &[
+        ("Login", r#""user": "ann""#),
+        ("Action", r#""n": 5, "user": "ann""#),
+    ];
+    for compared in [
+        "user == \"ann\"",
+        "user in [\"ann\"]",
+        "(user ?? \"\") == \"ann\"",
+        "user + \"\" == \"ann\"",
+    ] {
+        let program = declared.replace("user is null", compared);
+        assert_eq!(results(&program, fed), [json!({ "x": 5 })], "{program}");
+        let says = &[
+            "field 'user' on event 'Action'",
+            "declare `user` in `event Action` to read that field",
+            "the event `user` is read by its fields, `user.user`",
+        ];
+        check_warned(&program, "5:26", "W034", says);
+    }
 }
 
 /// The key of a pattern is a field of the event of each step, so it is that field
