@@ -452,6 +452,26 @@ fn those_that_wait_on_are_asked_as_the_run_was() {
             &["b=1 n=1 @7"],
         ),
         (
+            "a late event forbids those before it, of those that wait on past a step",
+            apart,
+            "",
+            format!(
+                "{two}@6s B {{ n: 3, k: 3 }}; @7s C {{ k: 1 }}; @4s X {{ k: 2 }}; \
+                 @8s C {{ k: 2 }}; @9s C {{ k: 3 }}"
+            ),
+            &["b=1 n=1 @7", "b=3 n=3 @9"],
+        ),
+        (
+            "an event that the step takes for one, and that an absence forbids to all, ends the run",
+            "all B as b -> NOT X where k == b.k -> NOT X where v > 5 -> X where n == b.n as x",
+            "",
+            format!(
+                "{two}@4s B {{ n: 3, k: 3 }}; @5s X {{ n: 2, k: 1, v: 9 }}; \
+                 @6s X {{ n: 3, k: 0, v: 1 }}"
+            ),
+            &["b=2 n=2 @5"],
+        ),
+        (
             "no step takes an event while none waits",
             "all B as b -> C as c",
             not_theirs,
@@ -480,7 +500,7 @@ fn those_that_wait_on_are_asked_as_the_run_was() {
         (
             "and when those that wait are asked again",
             rising,
-            each_not_theirs,
+            ".each().not(M where k + 0 == b.k)",
             "@1s A { n: 0 }; @2s B { n: 1, k: 1, v: 1 }; @3s B { n: 2, k: 2, v: 5 }; \
              @4s M { k: 2 }; @5s M { k: 9 }; @6s B { n: 3, k: 3, v: 3 }; \
              @7s B { n: 4, k: 4, v: 6 }; @8s D { v: 1 }"
@@ -856,7 +876,7 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
         let vpl = format!(
             "{streams}
             pattern P = Login as l -> all {closure} as f -> NOT Ok where {absence} within 1h
-            stream S = P.emit(n: count(f))"
+            stream S = P.each().emit(n: count(f))"
         );
         given(&vpl, lines)
     };
@@ -896,6 +916,14 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
         let wanted: &[&str] = if tied { &[] } else { &["n=2 @3601"] };
         assert_eq!(watched(closure, user), wanted, "{closure}");
     }
+    // So does an `==` with a value that the event before gives anew.
+    let next =
+        "pattern P = A as a -> all B where k == b.k + 1 as b -> NOT X where k == b.k -> C as c
+            within 1h
+        stream S = P.each().emit(k: b.k)";
+    let one_by_one = "@1s A { k: 0 }; @2s B { k: 1 }; @3s B { k: 2 }; @4s B { k: 3 }; \
+         @5s X { k: 2 }; @6s C { k: 0 }";
+    assert_eq!(given(next, one_by_one), ["k=1 @6", "k=3 @6"]);
     // Two events that wait for theirs are two runs from the first answer on.
     let own = "stream S = Login as l -> all Fail as f -> Ok where user == f.user as ok
         .within(1h) .emit(user: ok.user)";
@@ -937,18 +965,23 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
         assert_eq!(open_runs(&vpl, &lines), runs, "{lines}\n{vpl}");
     }
     // An event that comes late for a step counts when it fits one that waits.
-    let vpl = "stream S = A as a -> all B as b -> C where k == b.k as c
-        .within(1h).not(M where k == b.k).emit(k: b.k)";
-    for (k, counted) in [(1, 1), (2, 0), (9, 0)] {
-        let mut program = compile(vpl);
-        let lines = format!(
-            "@1s A {{ k: 0 }}; @2s B {{ k: 1 }}; @3s B {{ k: 2 }}; @5s B {{ k: 3 }}; \
-             @6s M {{ k: 2 }}; @4s C {{ k: {k} }}"
+    for fits in ["k == b.k", "k + 0 == b.k"] {
+        let vpl = format!(
+            "stream S = A as a -> all B as b -> C where {fits} as c
+                .within(1h).not(M where k == b.k).emit(k: b.k)"
         );
-        for event in events(&lines) {
-            program.feed(event).unwrap();
+        for (k, counted) in [(1, 1), (2, 0), (9, 0)] {
+            let mut program = compile(&vpl);
+            let lines = format!(
+                "@1s A {{ k: 0 }}; @2s B {{ k: 1 }}; @3s B {{ k: 2 }}; @5s B {{ k: 3 }}; \
+                 @6s M {{ k: 2 }}; @4s C {{ k: {k} }}"
+            );
+            for event in events(&lines) {
+                program.feed(event).unwrap();
+            }
+            let late = program.losses().sequence_steps_out_of_order;
+            assert_eq!(late, counted, "{fits}, {k}");
         }
-        assert_eq!(program.losses().sequence_steps_out_of_order, counted, "{k}");
     }
 }
 
@@ -991,6 +1024,19 @@ fn a_closure_goes_on_past_the_events_that_it_lists() {
         assert_eq!(of, [of_the_25th, of_the_3rd], "{vpl}");
         assert_eq!(program.losses().closure_events_unasked, unasked, "{vpl}");
     }
+    // Put back under `.longest()`, a closure that goes on has its last event asked, past
+    // its list too.
+    let forbidden = ".not(M where k == b.k)";
+    let mut before = compile(&one("", by_k, forbidden));
+    for event in events(&format!("{taken}; @30s M {{ k: 3 }}")) {
+        before.feed(event).unwrap();
+    }
+    let longest = one("", by_k, &format!(".longest(){forbidden}"));
+    let mut after = restarted(&before, &longest);
+    let later = "@31s B { k: 26 }; @32s C { k: 20 }; @33s C { k: 26 }";
+    let given = events(later).into_iter().map(|event| after.feed(event));
+    let given: Vec<String> = given.flat_map(|results| shown(&results.unwrap())).collect();
+    assert_eq!(given, ["c=26 k=26 @33"]);
 }
 
 /// A program can change between a snapshot and its restore ([`Program::restore`]). An
