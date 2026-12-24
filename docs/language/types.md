@@ -253,6 +253,10 @@ are compared as dates: `"2026-01-01T09:00:00+02:00"` is before
 `"2s"`. A trend, `all Call.increasing(at)`, goes by the dates too. In a program that
 declares no `Call`, those are texts, and `<` compares their characters.
 
+A function that reads a field of the event it is called for reads it so when each
+event that it is called for declares it so. A parameter, a `let` and the name that a
+`.select()` gives hold the value that came.
+
 What the field gives is what came: the `ring` that is emitted is 25000 or
 `"25s"`. A text that writes no duration and no date is a text, as in a field that
 nothing declares: beside a duration, a date or a number `<` has no value, and two

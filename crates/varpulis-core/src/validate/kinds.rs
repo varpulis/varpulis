@@ -893,8 +893,22 @@ pub(super) fn declared_times(
     }
 }
 
-/// The time that `e` is declared to hold, when it is a field declared one.
+/// The time that `e` is declared to hold, when it is a field declared one. In the
+/// body of a function, one that each event it is called for declares so.
 pub(super) fn declared_time(v: &Validator, e: &Expr, within: At<'_, '_>) -> Option<Time> {
+    let Some(calls) = within.calls else {
+        return declared_there(v, e, within);
+    };
+    if matches!(e, Expr::Ident(name) if within.owns(name)) {
+        return None;
+    }
+    let mut on_each = calls.each(within).map(|(at, _)| declared_there(v, e, at));
+    let time = on_each.next()??;
+    on_each.all(|other| other == Some(time)).then_some(time)
+}
+
+/// [`declared_time`] on the event that `within` is read on.
+fn declared_there(v: &Validator, e: &Expr, within: At<'_, '_>) -> Option<Time> {
     [Time::Date, Time::Duration].into_iter().find(|time| {
         let is_one = |ty: &Type| time_of(v, ty) == Some(*time);
         within.declared_as(v, e, is_one).is_some()

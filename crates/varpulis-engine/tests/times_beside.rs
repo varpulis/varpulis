@@ -753,6 +753,72 @@ fn a_trend_of_a_field_declared_a_duration_or_a_date() {
     }
 }
 
+/// A function reads the fields of the event that it is called for as they are
+/// declared, when each event that it is called for declares them alike.
+#[test]
+fn a_function_that_reads_a_field_declared_a_duration_or_a_date() {
+    // The first is the lesser time, and the greater text.
+    let given = |ty: &str| match ty {
+        "timestamp" => ["2026-01-01T09:00:00+02:00", "2026-01-01T08:00:00Z"],
+        _ => ["900ms", "2s"],
+    };
+    let types = ["timestamp", "duration", "str", "any"];
+    for of_a in types {
+        for of_b in types {
+            let program = format!(
+                "event A:\n    l: {of_a}\n    r: {of_a}\nevent B:\n    l: {of_b}\n    r: {of_b}\n\
+                 fn less() -> bool:\n    return l < r\n\
+                 fn is_less() -> bool:\n    let l_there = l\n    return less() and l_there == l\n\
+                 stream OfA = A\n    .where(is_less())\n    .emit(x: 0)\n\
+                 stream OfB = B as b\n    -> B where is_less() as c\n    .within(1h)\n    .emit(x: 1)"
+            );
+            let event = |ty: &str, [l, r]: [&str; 2]| {
+                let event = Event::new(ty).with_field("l", Value::str(l));
+                event.with_field("r", Value::str(r))
+            };
+            let events = vec![
+                event("A", given(of_a)),
+                event("B", given(of_b)),
+                event("B", given(of_b)),
+            ];
+            let is_read = of_a == of_b && matches!(of_a, "timestamp" | "duration");
+            let expected: &[usize] = if is_read { &[0, 1] } else { &[] };
+            assert_eq!(passed(&run(&program, events).0), expected, "{program}");
+        }
+    }
+}
+
+/// A field declared so is read so wherever a program may compare it.
+#[test]
+fn a_field_declared_a_date_wherever_it_is_compared() {
+    let program = "event A:\n    l: timestamp\n    r: timestamp\n    k: int\n\
+         stream Selected = A\n    .select(is: l < r)\n    .where(is)\n    .emit(x: 0)\n\
+         stream Emitted = A\n    .emit(x: if l < r then 1 else 100)\n\
+         stream Lambda = A\n    .where([l].filter(v => v < r).len() == 1)\n    .emit(x: 2)\n\
+         stream Windowed = A\n    .window(1)\n    .aggregate(x: max(if l < r then 3 else 100))\n    \
+         .emit(x: x)\n\
+         stream Kept = A as a\n    .where(a.l < a.r and not (l >= r))\n    .emit(x: 4)\n\
+         stream Of = A as a\n    -> A where a.l < r as b\n    .within(1h)\n    \
+         .where(a.l < b.r and b.l < a.r)\n    .emit(x: 5)\n\
+         stream Taken = A as a\n    -> all A where l < r as b\n    -> A where r > b.l as c\n    \
+         .within(1h)\n    .emit(x: if count(b) == 1 then 6 else 100)\n\
+         event B:\n    r: timestamp\n    k: int\n\
+         stream Joined = join(A, B)\n    .on(A.k == B.k)\n    .window(1h)\n    \
+         .where(A.l < B.r)\n    .emit(x: 7)";
+    let of = |ty: &str, k: i64| {
+        let event = Event::new(ty).with_field("k", k);
+        let event = event.with_field("l", Value::str("2026-01-01T09:00:00+02:00"));
+        event.with_field("r", Value::str("2026-01-01T08:00:00Z"))
+    };
+    let (emits, _) = run(
+        program,
+        vec![of("A", 0), of("A", 1), of("A", 2), of("B", 2)],
+    );
+    let mut places = passed(&emits);
+    places.dedup();
+    assert_eq!(places, [0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
 /// The kind of a value in the grids.
 fn given_kind(value: Option<&Value>) -> char {
     match value {
