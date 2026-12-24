@@ -955,9 +955,11 @@ pub enum StoreError {
     },
 }
 
-/// Current checkpoint schema version: that of a checkpoint with an
-/// [`EngineCheckpoint::waiting`]. One without is written in version 2, which
-/// has no such field.
+/// Current checkpoint schema version.
+///
+/// A checkpoint is written in it when it holds what version 2 has no place for:
+/// an [`EngineCheckpoint::waiting`], or a run that
+/// `RunCheckpoint::is_of_version_3` names. Any other is written in version 2.
 pub const CHECKPOINT_VERSION: u32 = 3;
 
 /// Default version for deserialized checkpoints that lack a version field (pre-versioning).
@@ -1142,7 +1144,8 @@ impl EngineCheckpoint {
         // v1 → v2: source_offsets added. `#[serde(default)]` on the field
         // means older payloads deserialize with an empty map, so the only
         // migration step is bumping the stored version.
-        // v2 → v3: waiting added, which a v2 checkpoint has none of.
+        // v2 → v3: waiting and and_before_forbidden added, which a v2
+        // checkpoint has none of.
         if self.version < CHECKPOINT_VERSION {
             self.version = CHECKPOINT_VERSION;
         }
@@ -1465,6 +1468,15 @@ pub struct SaseCheckpoint {
     pub total_and_events_evicted: u64,
 }
 
+impl SaseCheckpoint {
+    /// Whether one of its runs is (`RunCheckpoint::is_of_version_3`).
+    pub(crate) fn is_of_version_3(&self) -> bool {
+        let partitioned = self.partitioned_runs.values().flatten();
+        let mut runs = self.active_runs.iter().chain(partitioned);
+        runs.any(RunCheckpoint::is_of_version_3)
+    }
+}
+
 /// Checkpoint for a single SASE+ run (partial match).
 ///
 /// The binary codec writes it as a positional array. The fields v0.11.0
@@ -1613,6 +1625,20 @@ pub struct RunCheckpoint {
     /// checkpoints.
     #[serde(default)]
     pub and_before_forbidden: Option<usize>,
+}
+
+impl RunCheckpoint {
+    /// Whether version 2 has no place for something the run holds: an
+    /// [`and_before_forbidden`](Self::and_before_forbidden), or two places in
+    /// one family. It tells the families by their number alone, and a run has
+    /// two under one number in an `or` that starts an alternative of another.
+    fn is_of_version_3(&self) -> bool {
+        let families = &self.or_families;
+        let again = |(at, own): (usize, &OrFamilyCheckpoint)| {
+            families[..at].iter().any(|m| m.family == own.family)
+        };
+        self.and_before_forbidden.is_some() || families.iter().enumerate().any(again)
+    }
 }
 
 /// What a closure of a run took, in a [`RunCheckpoint`].

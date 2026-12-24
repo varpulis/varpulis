@@ -1483,11 +1483,12 @@ impl Engine {
         let waiting = waiting.and_then(|turns| turns.checkpoint(&self.streams, &self.through));
 
         EngineCheckpoint {
-            // An engine that knows nothing of what waits refuses to go on
-            // without it, and reads the rest.
-            version: match waiting {
-                Some(_) => crate::persistence::CHECKPOINT_VERSION,
-                None => 2,
+            // An engine that has no place for what waits, or for what a run
+            // holds, refuses to go on without it, and reads the rest.
+            version: if waiting.is_some() || sase_states.values().any(|s| s.is_of_version_3()) {
+                crate::persistence::CHECKPOINT_VERSION
+            } else {
+                2
             },
             window_states,
             sase_states,
