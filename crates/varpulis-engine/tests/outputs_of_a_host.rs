@@ -2003,7 +2003,7 @@ fn a_topic_no_event_could_have_is_refused_at_load() {
             "connector Bus = nats(url: \"nats://h\")\nconst SITES = [\"eu\"] \n\
              stream S = T\n    .to(Bus, topic: \"in.\" + SITES)\n",
             "4:14",
-            "`topic: \"in.\" + [\"eu\"]`: `+` joins strings, and `[\"eu\"]` is not one",
+            "`topic: \"in.\" + SITES`: `+` joins strings, and `SITES` is not one",
             PER_TO,
         ),
         (
