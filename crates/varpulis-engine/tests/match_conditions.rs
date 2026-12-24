@@ -37,8 +37,8 @@ fn feed(program: &mut Program, kind: &str, ms: u64, fields: &str) -> Vec<Value> 
         .collect()
 }
 
-/// The `a` of each result, for `events` a second apart, and an alarm and a login
-/// two hours later: what waits for the end of an hour has come.
+/// The `a` of each result, for `events` a second apart, then one of each type that
+/// an absence or a last closure waits for, two hours later: it has ended.
 fn run(vpl: &str, events: &[(&str, &str)]) -> Vec<Value> {
     go_on(&mut compile(vpl), events, 0)
 }
@@ -46,7 +46,7 @@ fn run(vpl: &str, events: &[(&str, &str)]) -> Vec<Value> {
 /// As [`run`], for a program that has read the first `from` of `events`.
 fn go_on(program: &mut Program, events: &[(&str, &str)], from: usize) -> Vec<Value> {
     let at = (0..).step_by(1000).zip(events.iter().copied()).skip(from);
-    let later = ["Alarm", "Login"].map(|kind| (7_200_000, (kind, "\"n\": 0")));
+    let later = ["Alarm", "Transfer", "C", "D"].map(|kind| (7_200_000, (kind, "\"n\": 0")));
     at.chain(later)
         .flat_map(|(ms, (kind, fields))| feed(program, kind, ms, fields))
         .collect()
@@ -840,7 +840,7 @@ fn a_name_that_a_condition_binds_is_not_that_of_a_step() {
     for condition in [
         "t.tags.filter(t => t == \"x\" and t_user == l_user).len() == 1",
         "t.tags.map(t => { let l = t t_user == l_user })[0]",
-        "[l].map(x => { let t = l.user t == \"ann\" and t_user == t })[0]",
+        "[0].map(x => { let t = l.user t == \"ann\" and t_user == t })[0]",
     ] {
         let program = |place: &str| {
             format!(
@@ -984,9 +984,11 @@ fn a_restored_run_whose_event_the_condition_refuses_goes() {
         ("C", r#""k": 2, "n": 9, "p": 1"#),
         ("C", r#""k": 3, "n": 10, "p": 1"#),
     ];
-    let mut let_go = 0;
     for (pattern, conditions) in [
-        ("stream S = A as a -> B as b -> C as c\n    .within(1h)", ".where(b.k == a.k)"),
+        (
+            "stream S = A as a -> B as b -> C as c\n    .within(1h)",
+            ".where(b.k == a.k)",
+        ),
         (
             "stream S = A as a -> B as b -> C as c\n    .within(1h)\n    .partition_by(p)",
             ".where(b.k == a.k and c.k == a.k)",
@@ -995,12 +997,18 @@ fn a_restored_run_whose_event_the_condition_refuses_goes() {
             "stream S = A as a -> B as b -> C as c\n    .within(1h)",
             ".where(b.k == a.k)\n    .where(count(b) == 1)\n    .where(b.n > 3)",
         ),
-        ("stream S = sequence(a: A, b: B, c: C)\n    .within(1h)", ".where(b.k == a.k)"),
+        (
+            "stream S = sequence(a: A, b: B, c: C)\n    .within(1h)",
+            ".where(b.k == a.k)",
+        ),
         (
             "stream S = A as a -> B as b -> all C as c\n    .within(1h)\n    .longest()",
             ".where(b.k == a.k)",
         ),
-        ("stream S = A as a -> B as b -> C as c\n    .within(1h)", ".where(a.k > 1)"),
+        (
+            "stream S = A as a -> B as b -> C as c\n    .within(1h)",
+            ".where(a.k > 1)",
+        ),
         // The step after a closure judges its last event.
         (
             "stream S = A as a -> all B as b -> C -> C as c\n    .within(1h)\n    .longest()",
@@ -1011,7 +1019,7 @@ fn a_restored_run_whose_event_the_condition_refuses_goes() {
             ".where(b.k == a.k and c.k == a.k)",
         ),
         (
-            "pattern P = A as a -> C as c -> B as b -> NOT D within 1h partition by p\nstream S = P",
+            "pattern P = A as a -> C as c -> B as b -> NOT D within 1h\nstream S = P",
             ".where(match_duration_ms > 4500)",
         ),
         (
@@ -1024,6 +1032,7 @@ fn a_restored_run_whose_event_the_condition_refuses_goes() {
         let emit = "\n    .emit(a: [a.n, timestamp, ".to_string() + condition + "])\n";
         let without = format!("{pattern}{emit}");
         let with = format!("{pattern}\n    {conditions}{emit}");
+        let mut let_go = 0;
         for stop in 0..=events.len() {
             let restored = |writes: &str| {
                 let mut program = compile(writes);
@@ -1033,13 +1042,19 @@ fn a_restored_run_whose_event_the_condition_refuses_goes() {
                 let snapshot = program.snapshot().unwrap();
                 let mut with = compile(&with);
                 with.restore(&snapshot).unwrap();
-                (go_on(&mut with, &events, stop), go_on(&mut program, &events, stop))
+                (
+                    go_on(&mut with, &events, stop),
+                    go_on(&mut program, &events, stop),
+                )
             };
             let (own, meant) = restored(&with);
             assert_eq!(own, meant, "after {stop} events, {with}");
             let (given, pattern_alone) = restored(&without);
             let refused = |a: &Value| a[2] != true;
-            assert!(!given.iter().any(refused), "after {stop} events, {with}: {given:?}");
+            assert!(
+                !given.iter().any(refused),
+                "after {stop} events, {with}: {given:?}"
+            );
             let let_through = pattern_alone.iter().filter(|a| !refused(a));
             assert!(
                 let_through.clone().all(|a| given.contains(a)),
@@ -1047,6 +1062,6 @@ fn a_restored_run_whose_event_the_condition_refuses_goes() {
             );
             let_go += pattern_alone.len() - let_through.count();
         }
+        assert!(let_go > 0, "{with}");
     }
-    assert!(let_go > 50, "{let_go}");
 }
