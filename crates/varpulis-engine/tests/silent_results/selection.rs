@@ -6,7 +6,7 @@
 //! - Default, `.stam()`: "any event that could start a new pattern instance
 //!   does so, in addition to extending existing runs"; a run takes the first
 //!   event that matches its next step, and "Each run completes once, with
-//!   the first partner that comes after it": A, B1, B2 gives one match.
+//!   the first partner read after it": A, B1, B2 gives one match.
 //! - `.stnm()`: "An event that a run takes, to extend it or to complete it,
 //!   does not also open a new run. That is the only difference from the
 //!   default": A1, A2, B1 gives two matches.
@@ -17,8 +17,8 @@
 //!   the pattern's `within`"; "Each operand takes a different event. ... An
 //!   event takes the first operand, in source order, that it satisfies";
 //!   "The window counts from the earliest of the events"; under the default
-//!   "every DocumentA and every DocumentB opens a run, so A1, A2, B gives two
-//!   matches"; "`.stnm()` and `.strict()` behave as they do for a sequence".
+//!   "every event opens a run", and "A1, A2, B gives two matches, (A1, B) and
+//!   (A2, B)"; "`.stnm()` and `.strict()` behave as they do for a sequence".
 //! - Partition-By Attribute: each key's runs see only its events.
 //!
 //! The cases keep away from what the docs leave open: under `.strict()` the
