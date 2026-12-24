@@ -381,7 +381,9 @@ they came in.
   input event that comes behind others that wait is read before them. One that
   comes behind what the stream has read is read as it comes. So are the events of
   a session window without an `.aggregate()`, since nothing bounds how far back
-  they lie.
+  they lie. A sequence whose steps each take one event then finds the steps that
+  it read before ([Timeout
+  Handling](../guides/sase-patterns.md#timeout-handling)).
 - Where events also come from outside under the name of a stream, declare that
   name with an `event`: they are then put in time order among what the stream
   gives. Without it, a stream that has nothing else to wait for reads them as
@@ -397,7 +399,8 @@ they came in.
   outer join above has let go of the event it held first. Each event it reads so
   before what was due before it counts in `events_read_early`, as does each that
   an outer join gives alone while a stream above it can still give one that
-  matches it, and a line in the log names the stream and what it waited for.
+  matches it, and a line in the log names the stream and what it waited for. A
+  sequence whose steps each take one event finds again those that it read so.
 - The event that ends a wait has all that waited read in its call, and so has the
   one past the maximum: up to 10,000 events for each stream, each under the
   budget of its own input event. Most rules read them in a fraction of a second.

@@ -585,12 +585,15 @@ not arrived to tell. An event whose time could not be read was placed at a
 time already read and moves no clock: a run takes it, and a `.not()`
 judges it, in the order it arrives.
 
-An input event is read as it comes. A step that arrives before the run that
-needs it is opened is not matched, and an absence the run has already passed
-is not cancelled by an event that arrives after. The results of a window, of
-an absence or of an outer join above the pattern take their place among the
-events by their time: an event waits for the results due before it, and what
-waits is read in time order, whatever order it came in ([What a stream reads
+An input event is read as it comes. Where the source of an earlier step lags, a
+sequence whose steps each take one event finds the steps that arrived before the
+run that needs them ([Timeout Handling](#timeout-handling)). In any other form,
+a step that arrives before that run is opened is not matched, and an absence the
+run has already passed is not cancelled by an event that arrives after. The
+results of a window, of an absence or of an outer join above the pattern take
+their place among the events by their time: an event waits for the results due
+before it, and what waits is read in time order, whatever order it came in
+([What a stream reads
 first](../reference/windows-aggregations.md#what-a-stream-reads-first)).
 An event that a run hides,
 and could have taken in a step, counts once in the
@@ -1174,12 +1177,30 @@ a login stamped 10:25 has been read by then.
   past theirs: beyond that, those with the earliest deadlines go, these with
   their match.
 
-A run takes its events in the order they are read ([Sequence](#sequence)): a
-step read before the run that needs it is not matched. So where the log of an
-earlier step lags behind that of a later one, as in `A -> B` where the As lag
-behind the Bs, the pairs whose B is read first are missed, and nothing counts
-them. Besides that, where one source lags behind another, five forms can find
-other matches than the same events in time order:
+A sequence whose steps each take one event gives the matches of time order
+whichever source lags, where each source comes in its own order. What it reads
+for a step stays until the clocks of the steps before have passed it. In
+`A -> B` where the As lag behind the Bs, an A takes the first B after it by their
+times, already read or still to come. Where the logins of the rule above are read
+fifteen minutes behind the uploads, each alert comes with its login.
+
+- At most 10,000 events stay for a step, over all the keys, and about 100,000 for
+  the steps of all the patterns of a program, which share them equally. Past that,
+  the earliest go. A run that comes from before one that has gone takes a later
+  one, if any, and counts in
+  [`late_runs_cut`](../language/syntax.md#conditions-without-a-value).
+- An event that comes behind a later one of its own type finds what is still
+  there, so it can have a later partner than in time order. A
+  `.watermark(out_of_order: ...)` as long as its delay, on the stream of the
+  sequence or on the one that the step reads, keeps the right one for it.
+- Nothing stays under `.strict()`, nor under `.stnm()` where a later step takes
+  the type of the first, nor in a pattern with a `.not()`, an absence, an `and`,
+  an `or` or a closure. There a run takes what is read after the event that opens
+  it. In `A -> NOT B -> C` where the As lag behind the Cs, the matches whose C is
+  read first are missed, and nothing counts them.
+
+Where one source lags behind another, five forms can also find other matches than
+the same events in time order:
 
 - An absence is judged as the events come. In `A -> NOT B -> C`, where the Cs
   lag behind the Bs, a B stamped after a C cancels the run when it is read before

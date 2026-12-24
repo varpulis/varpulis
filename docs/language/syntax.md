@@ -430,6 +430,13 @@ before the latest event the run holds counts in
 once per event at each pattern, however many of its runs hid it. See
 [Sequence](../guides/sase-patterns.md#sequence).
 
+What a sequence whose steps each take one event reads for a step stays until the
+sources of the steps before have come as far: at most 10,000 events for a step,
+and about 100,000 for all the steps of a program. Past that, the earliest go. A
+run that comes from before one that has gone takes a later event, or finds none,
+and counts in `late_runs_cut`. See [Timeout
+Handling](../guides/sase-patterns.md#timeout-handling).
+
 A statement of a function body that decides on a value it lacks counts in
 `statements_without_value`: an `if`, an `elif` or a `while` whose condition
 does not hold for want of a value (it is not `true` or `false`, or it is
