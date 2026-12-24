@@ -456,9 +456,12 @@ gives more alerts. An input in time order gives the same results at the same cal
 - Past those numbers, the earliest go. A run that comes from before one that has gone
   takes a later event, or finds none, and counts in `late_runs_cut`, a new count of
   `LossCounters`.
-- An event that comes behind a later one of its own type can take another partner than it
-  took: the first after it among what is still there. `.watermark(out_of_order: ...)`,
-  as long as its delay, gives it that of time order.
+- In `A -> B -> C`, a partial match that waits for its B ends once the clock of B has
+  passed its deadline, whatever has been read of C.
+- Each source is taken to be in its own order. Where one is not, a match can have
+  another event than it had, or be missing: a run takes the first event after its last
+  among those read by then. For an event that comes behind a later one of its own type,
+  `.watermark(out_of_order: ...)`, as long as its delay, keeps those that follow it.
 - An event that a stream has read early, past the number that may wait
   (`Program::set_max_waiting`), is found too.
 - Nothing changes for a pattern with a `.not()`, an absence, an `and`, an `or` or a

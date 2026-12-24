@@ -149,7 +149,7 @@ fn show(events: &[In]) -> String {
 }
 
 /// Steps in order: each field's ids (a list for a closure), in pattern
-/// order. Their stamps must not go down, and their arrivals must go up.
+/// order. Their stamps must not go down.
 fn check_order(events: &[In], out: &Event, fields: &[&str]) -> Result<Vec<usize>, String> {
     let mut seq = Vec::new();
     for f in fields {

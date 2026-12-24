@@ -1127,6 +1127,42 @@ events:
 end
 losses: none
 
+statement: three steps, the last source ahead of the second
+program:
+stream Exported = Login as l
+    -> Query where user == l.user as q
+    -> Upload where user == l.user as u
+    .within(10m)
+    .emit(user: l.user, bytes: u.bytes)
+says: Timeout Handling: "In `A -> B -> C`, a run that holds its A ends once the
+  clock of B has passed its deadline: the C that it needs can have been read
+  before its B".
+events:
+@0s Login { user: "ana" }
+@5m Upload { user: "ana", bytes: 10 }
+@30m Upload { user: "cy", bytes: 20 }
+@3m Query { user: "ana" }
+=> Exported { user: "ana", bytes: 10 }
+@11m Query { user: "ana" }
+end
+
+statement: the same with a closure at the end
+program:
+stream Exported = Login as l
+    -> Query where user == l.user as q
+    -> all Upload where user == l.user as u
+    .within(10m)
+    .emit(user: l.user, bytes: u.bytes)
+says: Timeout Handling: "Where nothing stays, as in `A -> B -> all C`, that run
+  needs a C still to come, and ends once the clock of either has passed its
+  deadline." The upload of 30 minutes ends it.
+events:
+@0s Login { user: "ana" }
+@30m Upload { user: "cy", bytes: 20 }
+@3m Query { user: "ana" }
+@5m Upload { user: "ana", bytes: 10 }
+expect: nothing
+
 statement: a login behind more uploads than a step keeps
 program:
 stream Exfiltration = Login as l
@@ -1198,6 +1234,21 @@ events:
 => Seen { user: "ana" }
 => Exfiltration { user: "ana", bytes: 10 }
 @13m Upload { user: "ana", bytes: 20 }
+end
+
+statement: an upload that comes behind a later one, already taken
+program:
+stream Exfiltration = Login as l
+    -> Upload where user == l.user as u
+    .within(10m)
+    .emit(user: l.user, bytes: u.bytes)
+says: Timeout Handling: "A run takes the first event after its last among those
+  read, and does not go back for one that comes behind it."
+events:
+@5m Upload { user: "ana", bytes: 10 }
+@1m Login { user: "ana" }
+=> Exfiltration { user: "ana", bytes: 10 }
+@2m Upload { user: "ana", bytes: 20 }
 end
 
 statement: an absence before the last step, the first step read behind

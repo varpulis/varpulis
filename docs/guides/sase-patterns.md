@@ -1126,12 +1126,14 @@ Where the uploads are read fifteen minutes behind the logins, a login stamped
 10:00 waits for them. It ends once an upload stamped after 10:10 is read, though
 a login stamped 10:25 has been read by then.
 
-- In `A -> B -> C`, a run that holds its A needs a B and a C: it ends once the
-  clock of either has passed its deadline. One that waits for `B or C` ends once
-  both clocks have, and so does one that holds one event of `B and C`. In
-  `all A -> B` under `.stnm()`, an A that an open run takes opens none: the run
-  ends once the clocks of B and of A both have, so an A that comes late, but
-  inside its `within`, is still taken by it.
+- In `A -> B -> C`, a run that holds its A ends once the clock of B has passed its
+  deadline: the C that it needs can have been read before its B (below). Where
+  nothing stays, as in `A -> B -> all C`, that run needs a C still to come, and
+  ends once the clock of either has passed its deadline. One that waits for
+  `B or C` ends once both clocks have, and so does one that holds one event of
+  `B and C`. In `all A -> B` under `.stnm()`, an A that an open run takes opens
+  none: the run ends once the clocks of B and of A both have, so an A that comes
+  late, but inside its `within`, is still taken by it.
 - An event that comes behind another of its own type gives its run as much
   longer as it came late: what else the run needs can lag as much, where one
   key's events come behind another's. A login of a slow site, read eight minutes
@@ -1189,10 +1191,12 @@ fifteen minutes behind the uploads, each alert comes with its login.
   the earliest go. A run that comes from before one that has gone takes a later
   one, if any, and counts in
   [`late_runs_cut`](../language/syntax.md#conditions-without-a-value).
-- An event that comes behind a later one of its own type finds what is still
-  there, so it can have a later partner than in time order. A
-  `.watermark(out_of_order: ...)` as long as its delay, on the stream of the
-  sequence or on the one that the step reads, keeps the right one for it.
+- Each source is taken to be in its own order. An event that comes behind a later
+  one of its own type finds what is still there, so it can have a later partner
+  than in time order. A `.watermark(out_of_order: ...)` as long as its delay, on
+  the stream of the sequence or on the one that the step reads, keeps the right
+  one for it. A run takes the first event after its last among those read, and
+  does not go back for one that comes behind it.
 - Nothing stays under `.strict()`, nor under `.stnm()` where a later step takes
   the type of the first, nor in a pattern with a `.not()`, an absence, an `and`,
   an `or` or a closure. There a run takes what is read after the event that opens
