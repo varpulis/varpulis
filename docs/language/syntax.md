@@ -1606,8 +1606,8 @@ names and its values too, written out in full, and where it goes out as it is,
 by a `.to()`, it takes all of that until the input event is done. A match that
 finds too few bytes left is not given, and counts in `calls_cut`; the one after
 it may fit. Once the event has no steps left, so does each match that it still
-completes. The pattern goes on as after any other match: what the next events
-give does not change.
+completes. The pattern itself goes on as after any other match: what it gives of
+the next events does not change.
 
 When a window or a session gives its events, the input event has 5 000 steps
 more for each of them, for whatever reads them next: the operators up to the

@@ -12,8 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The matches that an event completes, or a deadline, or the end of the input,
   are made one at a time: each goes through the operators after its pattern
   before the next one is made. What one event holds follows what it gives, and
-  not how many matches it has. The results are the same, in the same order; the
-  lines that a `.print()` and the `.log()` after it write come match by match.
+  not how many matches it has. The results are the same, in the same order, as
+  long as no budget runs out; the lines that a `.print()` and the `.log()` after
+  it write come match by match.
 - A match, and the result of a join or of an `.aggregate()`, takes from the
   budget of its input event ([ADR-009](docs/adr/009-evaluation-budget.md)): a
   step for each field and for each event that it is made of, and its bytes for
@@ -21,10 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   join or a window below, or goes out as it is, by a `.to()`, it takes the size
   of its names and values too, written out in full. One that finds too few bytes
   left is not given, and counts in `calls_cut`; so does each one left once the
-  steps have run out. Nothing else changes with it: the pattern goes on as after
-  any other match.
-- A closure and the step after it under one alias, `all A as a -> B as a`, give
-  one match with the events of both.
+  steps have run out. The pattern itself goes on as after any other match.
+- A closure and a step before or after it under one alias,
+  `all A as a -> B as a`: each match has the events of both, and there is one
+  for each event, or each subset, of the closure alone.
 - The names that a stream gives to the fields of its matches, `a_x`, are made
   once for all the matches of an input event, which pays for each once. A stream
   keeps up to 64 KiB of them for each step, for the events to come.

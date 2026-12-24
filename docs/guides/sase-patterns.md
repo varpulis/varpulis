@@ -986,8 +986,10 @@ of a step `login` is `login_source.ip` on the match, and `p.login_source.ip` for
 a step `p` that takes the match. Give each step an alias of its own: after
 `A as a -> B as a`, `a.x` is the field of the last event taken under `a`, that
 of `B`, which `varpulis check` warns about (W036). `first(a).x` is that of `A`,
-and `count(a)` and `collect(a.x)` take both. A step that compares its event
-with the one before under the same alias is no such case:
+and `count(a)` and `collect(a.x)` take both. Where one of the two is a closure,
+each match has the events of both, and there is one for each event, or each
+subset, of the closure alone. A step that compares its event with the one before
+under the same alias is no such case:
 `T as t -> T where x > t.x as t`. The alternatives of an `or` may share an
 alias, which then stands for the event of the one that came: in
 `(Card as p or Transfer as p)`, `p.x` is read where either has an `x`. In a

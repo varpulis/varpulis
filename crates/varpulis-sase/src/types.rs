@@ -24,9 +24,9 @@ pub type SharedEvent = Arc<Event>;
 /// the same number by construction.
 pub const MAX_KLEENE_EVENTS: u32 = varpulis_core::validate::MAX_KLEENE_EVENTS;
 
-/// Safety cap on results emitted by `enumerate_with_filter`.
-/// Prevents unbounded memory growth when the deferred predicate
-/// passes most combinations of a large Kleene closure.
+/// How many matches one run gives under `.subsets()`, at most: the first ones,
+/// each of which says that there were more
+/// ([`MatchResult::enumeration_truncated`]).
 pub const MAX_ENUMERATION_RESULTS: usize = 10_000;
 
 // ============================================================================

@@ -229,8 +229,9 @@ neither does the event that an `.aggregate()` makes for a window or for a group:
 A match that finds too few bytes left is not made, or does not go to what would
 hold it, and counts in `calls_cut`. The next one may be smaller, or find the
 bytes that another gave back. Once the input event has no steps left, none is
-made, and each match that it still completes counts. The pattern goes on as after
-any other: a match that is cut changes nothing of what the next events give.
+made, and each match that it still completes counts. The pattern itself goes on
+as after any other: a match that is cut changes nothing of what it gives of the
+next events. A stream below that would have held the match does not have it.
 
 So what one event holds follows what it gives, not how many matches it has. A
 stream that ends in an `.emit()` holds one match at a time, and the events that
@@ -248,6 +249,9 @@ and what it has left. An event that comes is read first by the streams that wait
 for nothing, then by those that take turns to read in time order, under the same
 budget. So one input event takes one budget at most, however many streams read
 it and whenever they do, and where the input is cut into calls changes nothing.
+A restore can move a cut, once an event has too few bytes left: the output's copy
+of an event that something else holds is paid for, and that can be a run which is
+over, and which a restore leaves behind.
 A call can take more than one: the event that ends a wait has all that waited
 read in its call, up to `Program::max_waiting` events for each stream, 10,000
 unless the host sets another number, each under its own budget. A host whose
