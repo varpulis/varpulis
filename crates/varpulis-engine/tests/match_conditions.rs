@@ -497,6 +497,38 @@ fn a_later_step_is_compared_with_the_events_of_a_closure_that_have_a_match() {
     }
 }
 
+/// A condition that reads a constant, whole, by an entry or by the key that a field
+/// names, is judged where one that reads the value of the constant is: on the step,
+/// and on the closure. The first `C` is taken by no `B`.
+#[test]
+fn a_constant_counts_as_its_value_beside_a_closure() {
+    let events = [
+        ("A", "\"v\": 0"),
+        ("B", "\"v\": 7"),
+        ("C", r#""v": 1, "k": "a", "n": 1"#),
+        ("B", "\"v\": 9"),
+        ("C", r#""v": 1, "k": "a", "n": 2"#),
+    ];
+    let constants = "const LIMIT = 5\nconst LEAST = 8\nconst LIMITS = {high: LIMIT, all: [1, 2], \
+                     by: {a: 5}, least: LEAST, nine: [9], nine_by: {a: 9}}\n";
+    for (of_the_step, of_the_closure) in [
+        ("c.v < 5", "b.v > 8"),
+        ("c.v < LIMIT", "b.v > LEAST"),
+        ("c.v < LIMITS.high", "b.v > LIMITS.least"),
+        ("c.v in [1, 2]", "b.v in [9]"),
+        ("c.v in LIMITS.all", "b.v in LIMITS.nine"),
+        ("c.v < {a: 5}[c.k]", "b.v == {a: 9}[c.k]"),
+        ("c.v < LIMITS.by[c.k]", "b.v == LIMITS.nine_by[c.k]"),
+    ] {
+        let program = format!(
+            "{constants}stream S = A as a -> all B as b -> C as c\n    .within(1h)\n    \
+             .where({of_the_step} and {of_the_closure})\n    .emit(a: [b.v, c.n])\n"
+        );
+        assert_eq!(run(&program, &events), [json!([9, 2])], "{of_the_closure}");
+        assert!(!is_warned_about(&program), "{program}");
+    }
+}
+
 /// The match of a run under `.longest()` has the last event of each closure. The step
 /// after it closes the closure when that event passes, and else the run goes on.
 #[test]

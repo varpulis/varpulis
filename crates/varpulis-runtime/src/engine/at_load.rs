@@ -785,7 +785,7 @@ mod tests {
             ),
             (
                 format!("{BUS}const N = 3\nstream S = T\n    .to(Bus, topic: \"x-\" + N)\n"),
-                "stream 'S': `topic: \"x-\" + 3`: `+` joins strings, and `3` is not one",
+                "stream 'S': `topic: \"x-\" + N`: `+` joins strings, and `N` is not one",
             ),
             (
                 "connector Own = nats(topic: \"in.\" + T.k)\n".to_string(),

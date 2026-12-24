@@ -20,6 +20,7 @@ use crate::constant::{self, NoLiteral, MOST_VALUES};
 use crate::event::{every_event_has, TIME_KEY, TYPE_KEY};
 use crate::span::Span;
 use crate::types::Type;
+use crate::Value;
 
 // ---------------------------------------------------------------------------
 // Pass 1: Declaration Collection
@@ -721,7 +722,7 @@ fn check_stream_ops<'p>(
                 // Validate workers value if present
                 for arg in args {
                     if arg.name == "workers" {
-                        if let crate::ast::Expr::Int(n) = &arg.value {
+                        if let crate::ast::Expr::Int(n) = arg.value.literal() {
                             if *n < 1 || *n > 128 {
                                 v.emit(
                                     Severity::Error,
@@ -1775,12 +1776,6 @@ fn check_connector_params(
 /// A name that is the text of a parameter.
 const ITS_OWN_TEXT: &str = "W082";
 
-/// What the topic of a `.to()` is, for what is none.
-pub(super) const TOPIC_OF_A_TO: &str = "\
-    a topic is a string, a number or a boolean, a name read on the event (`topic: region`, \
-    `topic: Order.region`), or strings and names joined by `+` (`topic: \"events-\" + region`); \
-    compute another value in a `.select()` or an `.emit()` before the `.to()`, and write its name";
-
 /// What the parameters of a `connector`, a `.from()` or a `.to()` hold is
 /// read when the program loads: one that holds nothing the engine can read
 /// is refused at its place (E061), whatever the connector's type. A name that
@@ -1805,14 +1800,12 @@ fn check_param_values(v: &mut Validator, params: &[ConnectorParam], ctx: ParamCo
         } else {
             format!("`{name}`")
         };
-        let holds = match ctx {
-            _ if !is_a_topic => {
-                "a parameter holds a string, a number, a boolean, a duration, or a list or a map \
-                 of them, written there, or worked out from them, from a constant (`URL`) or from \
-                 its entry (`URLS.eu`)"
-            }
-            ParamContext::Sink => TOPIC_OF_A_TO,
-            _ => "a topic is a string, a number or a boolean, or strings joined by `+`",
+        let holds = if is_a_topic {
+            "a topic is a string, a number or a boolean, or strings joined by `+`"
+        } else {
+            "a parameter holds a string, a number, a boolean, a duration, or a list or a map of \
+             them, written there, or worked out from them, from a constant (`URL`) or from its \
+             entry (`URLS.eu`)"
         };
         let (severity, code, message, hint) = match held {
             Held::Computed(constant) => {
@@ -1860,14 +1853,14 @@ enum Held {
 
 /// What is to be said of the value of `param`: the first thing that refuses it,
 /// or a name that is its own text. A topic is refused when it is that of no
-/// event ([`args::topic_parts`]), and the names in the topic of a `.to()` are
-/// for [`super::given::check_topic`].
+/// event ([`args::topic_parts`]). That of a `.to()` is read on one, and is for
+/// [`super::given::check_topic`].
 fn held(v: &Validator, param: &ConnectorParam, ctx: ParamContext) -> Option<Held> {
     let mut all = Vec::new();
     if param.name == args::TOPIC {
         match args::topic_parts(&param.value) {
+            _ if matches!(ctx, ParamContext::Sink) => {}
             Err(message) => all.push(Held::NoTopic(message)),
-            Ok(_) if matches!(ctx, ParamContext::Sink) => {}
             Ok(parts) => {
                 let of_parts = parts.iter().filter_map(|part| match part {
                     TopicPart::Text(_) => None,
@@ -1937,13 +1930,13 @@ fn held_in(v: &Validator, value: &ConfigValue, all: &mut Vec<Held>) {
 /// holds as it stands.
 fn held_in_an_expression(v: &Validator, e: &Expr, all: &mut Vec<Held>) {
     match e {
-        Expr::Null => all.push(cannot_hold("null")),
-        Expr::Timestamp(_) => all.push(cannot_hold("a timestamp")),
-        Expr::Range { .. } => all.push(cannot_hold("a range")),
+        Expr::Null | Expr::Timestamp(_) | Expr::Range { .. } => {
+            all.extend(taken_by_none(e).map(cannot_hold));
+        }
         Expr::Array(_) | Expr::Map(_) | Expr::Binary { op: BinOp::Add, .. } => {
             e.each_child(&mut |e| held_in_an_expression(v, e, all));
         }
-        e if args::is_literal(e) => {}
+        e if constant::size(e).is_some() => {}
         e => {
             let said = entry(e).and_then(|names| left(v, &names));
             all.push(said.unwrap_or_else(|| computes(e)));
@@ -1959,8 +1952,8 @@ fn entry(e: &Expr) -> Option<Vec<Box<str>>> {
     };
     let mut room = MOST_VALUES;
     let key = match constant::value(index, &mut room) {
-        Ok(Expr::Str(key)) => (*key).into(),
-        Ok(Expr::Int(place)) => place.to_string().into(),
+        Ok(Value::Str(key)) => (*key).into(),
+        Ok(Value::Int(place)) => place.to_string().into(),
         _ => return None,
     };
     let mut names = entry(expr)?;
@@ -1989,9 +1982,21 @@ fn cannot_hold(what: &str) -> Held {
     Held::Nothing(format!("a parameter cannot hold {what}"))
 }
 
+/// What no parameter takes, which the literal `e` is or holds.
+fn taken_by_none(e: &Expr) -> Option<&'static str> {
+    match e.literal() {
+        Expr::Null => Some("null"),
+        Expr::Timestamp(_) => Some("a timestamp"),
+        Expr::Range { .. } => Some("a range"),
+        Expr::Array(items) => items.iter().find_map(taken_by_none),
+        Expr::Map(entries) => entries.iter().find_map(|(_, value)| taken_by_none(value)),
+        _ => None,
+    }
+}
+
 /// What is to be said of `names`, a name or a path that the parser has left where
-/// no event is read: it puts the value of a constant in the place of its name,
-/// and that of an entry in the place of the path to it. `None` for a path that
+/// no event is read: a parameter holds what a constant does in the place of its
+/// name, and an entry in the place of the path to it. `None` for a path that
 /// starts at the name of nothing.
 fn left(v: &Validator, names: &[Box<str>]) -> Option<Held> {
     let (first, under) = names.split_first()?;
@@ -2026,13 +2031,27 @@ pub(super) fn of_a_constant(v: &Validator, part: &TopicPart) -> Option<String> {
 fn no_value_of(v: &Validator, name: &str, under: &[Box<str>]) -> Option<String> {
     let constant = v.constants.get(name)?;
     if !under.is_empty() {
+        let held = under.iter().try_fold(constant.held.literal(), |of, key| {
+            let key = match of.literal() {
+                Expr::Array(_) => Value::Int(key.parse().ok()?),
+                _ => Value::str(key),
+            };
+            constant::at(of, &key)
+        });
         let under = under.join(".");
-        return Some(format!(
-            "the constant `{name}` has no value under `{under}`"
-        ));
+        let held = held.filter(|held| !matches!(held.literal(), Expr::Null));
+        return Some(match held.and_then(taken_by_none) {
+            Some(what) => {
+                format!(
+                    "the constant `{name}` holds {what} under `{under}`, which no parameter takes"
+                )
+            }
+            None => format!("the constant `{name}` has no value under `{under}`"),
+        });
     }
     let is_none = || format!("the constant `{name}` is not a literal a parameter can hold");
-    (!constants::fits_a_parameter(&constant.value)).then(is_none)
+    let held = ConfigValue::of_literal(constant.held.literal());
+    held.is_none().then(is_none)
 }
 
 // ---------------------------------------------------------------------------

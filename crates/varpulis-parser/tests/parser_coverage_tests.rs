@@ -11,13 +11,18 @@ use varpulis_parser::parse;
 // Helper: extract the first statement from a parse result
 // ============================================================================
 
+/// The first statement of `source`, with the literal that a constant holds.
 fn parse_first_stmt(source: &str) -> Stmt {
     let program = parse(source).unwrap_or_else(|e| panic!("Parse failed: {e:?}"));
     assert!(
         !program.statements.is_empty(),
         "Expected at least one statement"
     );
-    program.statements[0].node.clone()
+    let mut stmt = program.statements[0].node.clone();
+    if let Stmt::VarDecl { value, .. } | Stmt::ConstDecl { value, .. } = &mut stmt {
+        *value = value.literal().clone();
+    }
+    stmt
 }
 
 // ============================================================================
@@ -4346,7 +4351,7 @@ fn a_constant_is_read_in_a_join_on_and_the_join_refused() {
     assert!(
         refused.diagnostics.iter().any(|d| d.code == Some("E016")
             && d.message
-                .contains("`L.n == R.n + 1` in `.on()` is not an equality")),
+                .contains("`L.n == R.n + K` in `.on()` is not an equality")),
         "{refused:?}"
     );
     let on = program
