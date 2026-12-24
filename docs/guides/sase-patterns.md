@@ -986,6 +986,11 @@ a login stamped 10:25 has been read by then.
   the uploads. Of the events a run holds, the one furthest behind decides.
   Whether an event is inside the `within` is still judged by its own time. What
   a `.watermark()` holds back already covers as much of that lag.
+- The lag of an event is counted from the latest event of its type that has been
+  read, so it shows short by the time since the others' latest one. Where their
+  logins come often, that is little. Where they come less often than a site is
+  behind, a login of that site can show no lag at all, and its run end before its
+  upload is read: `.watermark(out_of_order: 8m)` covers it whatever the rate.
 - A run is given up at an event the pattern itself reads past that. An event
   that lags more than those its run holds, read after a later one of its type,
   may still find it when a stream on the way kept that later one from the
@@ -1008,10 +1013,11 @@ a login stamped 10:25 has been read by then.
   type, less the pattern's `.watermark()`, has passed: an eighth of them go at
   a time, the earliest deadlines first. Before them go the waits of an absence,
   or of a closure that ends the pattern, whose deadline the clock has passed and
-  that wait on for a slow key: each gives its match then. With `partition by`, each key has a
-  maximum of its own, and the runs whose deadline that time has passed are at
-  most as many over all the keys: past that, those with the earliest deadlines
-  go.
+  that wait on for a slow key: each gives its match then. With `partition by`,
+  each key has a maximum of its own. Over all the keys, the runs that wait for a
+  step past their deadline are at most as many, and so are the waits that wait on
+  past theirs: beyond that, those with the earliest deadlines go, these with
+  their match.
 
 A run takes its events in the order they are read ([Sequence](#sequence)): a
 step read before the run that needs it is not matched. So where the log of an

@@ -15,17 +15,24 @@ once the clock it waits for has passed its deadline by that much
 ([Absence](docs/language/operators.md#absence-not-b), [Timeout
 Handling](docs/guides/sase-patterns.md#timeout-handling)). Where every event of a
 site comes ten minutes behind those of another, its sequences find their steps
-and its acknowledgements cancel its alerts, with no `.watermark()`. Which events
-join or cancel a partial match is still judged by their own time against the
-`within`. An input in time order gives the same results at the same calls.
+and its acknowledgements cancel its alerts, with no `.watermark()`, while the
+other's keep coming. Which events join or cancel a partial match is still judged
+by their own time against the `within`. An input in time order gives the same
+results at the same calls.
 
+- The lag of an event is counted from the latest event of its type that has been
+  read, so it shows short by the time since the others' latest one: not at all
+  where theirs come less often than the lag is long.
+  `.watermark(out_of_order: 10m)` covers it whatever the rate.
 - The alert of an absence that started late comes later, still dated at its
-  deadline: after the alerts of other keys whose deadline is later. A window
-  below waits for it.
+  deadline: after the alerts of other keys whose deadline is later. A window, in
+  its stream or in one below, waits for it, once an event of the type that can
+  cancel it has been read.
 - One event stamped far ahead takes the clock of its type with it, and what the
   type starts after it waits that much longer. At the maximum of open runs
   (`Program::set_max_runs`), an absence whose deadline the clock has passed gives
-  its alert, the earliest first.
+  its alert, the earliest first; with `partition by`, at most as many stay open
+  past theirs over all the keys.
 - An event that lags more than the events before it in its partial match can
   still find it given up: `.watermark(out_of_order: ...)` covers that lag. What
   it holds back covers as much of the wait: only the rest of a lag makes a

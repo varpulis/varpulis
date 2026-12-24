@@ -1977,6 +1977,38 @@ stream Alert = Late{own}.emit(id: o.id)
     }
 }
 
+/// The lag of an event is counted from the latest event of its type that has been
+/// read. Site b is ten minutes behind here, and the others' orders come less often
+/// than that: its order shows no lag, and its wait ends before its `Ack` is read.
+/// A tolerance of ten minutes covers it.
+#[test]
+fn a_lag_is_counted_from_the_latest_event_read_of_its_type() {
+    let lines = "@0s Order { site: \"a\" }
+@240s Ack { site: \"a\" }
+@300s Order { site: \"b\" }
+@1260s Ack { site: \"a\" }
+@900s Ack { site: \"b\" }
+";
+    let rule = |clause: &str| {
+        format!(
+            "pattern Unacked = Order as o -> NOT Ack within 15m partition by site
+
+stream Late = Unacked{clause}.emit(site: o.site)
+"
+        )
+    };
+    assert_eq!(
+        given(&rule(""), lines, "Late"),
+        ["1260: Late site=\"b\" @1200"]
+    );
+    let covered = rule(".watermark(out_of_order: 10m)");
+    assert!(given(&covered, lines, "Late").is_empty());
+    // One that another site sends as it is read shows its lag whole.
+    let shown = "@900s Order { site: \"c\" }\n@900s Ack { site: \"c\" }\n@300s Order";
+    let often = lines.replace("@300s Order", shown);
+    assert!(given(&rule(""), &often, "Late").is_empty());
+}
+
 /// Three keys send half a `within`, three and a hundred behind a fourth, whose
 /// own acks come one `within` behind its orders. What time completes is what it
 /// is with every event in time.

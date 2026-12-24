@@ -436,7 +436,8 @@ inside the `within` ([Timeout
 Handling](../guides/sase-patterns.md#timeout-handling)), though an `Ack` stamped
 past its deadline has been read. A C that comes then, stamped inside the
 `within`, starts the wait, and unless that C came behind another (below), the
-alert follows at once: the clock of `Ack` has passed the deadline. The events are judged in the order they are read, so an
+alert follows at once: the clock of `Ack` has passed the deadline. The events are
+judged in the order they are read, so an
 `Ack` read before that C does not cancel, though it is stamped after it and
 inside the `within`.
 
@@ -477,12 +478,18 @@ which lags as much, still cancels it:
 Which events cancel a run is judged by their own time against the deadline, and
 the alert is dated at the deadline: it comes after alerts of other keys with a
 later one. What a window, an absence or a timer gives comes behind nothing, and
-a run it starts waits no longer. An `Ack` that lags more than the events of its
-run did can still come after the wait has ended, and it cancels nothing.
-`.watermark(out_of_order: 30s)` on the stream holds every deadline 30 seconds
+a run it starts waits no longer.
+
+The lag of an event is counted from the latest event of its type that has been
+read, so it shows short by the time since the others' latest one. Where their
+`Order`s come often, that is little. Where they come less often than a site is
+behind, an `Order` of that site can show no lag at all, and its `Ack` come after
+the wait has ended. An `Ack` that lags more than the events of its run did can
+come too late as well, and it cancels nothing. `.watermark(out_of_order: 30s)` on
+the stream covers both, whatever the rate: it holds every deadline 30 seconds
 longer, so a lag within that bound still cancels. It covers as much of the lag
-of a run's events: where every type the run waits for is held back, only what
-its events lag beyond the least of these bounds makes it wait longer still.
+of a run's events: where every type of the pattern is held back, only what its
+events lag beyond the least of these bounds makes it wait longer still.
 
 One event stamped far ahead, from a machine whose clock is a day fast, takes the
 clock of its type with it: the others of that type then come a day behind, and
