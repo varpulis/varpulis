@@ -11,8 +11,8 @@ use varpulis_core::{PartitionKey, Value};
 use super::advance::{
     absence_follows_closure, advance_run_shared, complete_at_deadline, complete_run, could_take,
     join_ors, leave_or_families, of_the_group, offer_to_and, only_holds, passes_over, same_group,
-    says_nothing, step_matches, takes_on_first_entry, AndOffer, Effects, OrLeft, RunAdvanceResult,
-    Step,
+    says_nothing, step_matches, takes_on_first_entry, AndOffer, Effects, Fork, OrLeft,
+    RunAdvanceResult, Step, Uncounted,
 };
 use super::and_op::take_evicted;
 use super::backpressure::{
@@ -20,6 +20,7 @@ use super::backpressure::{
 };
 use super::completed::{Completed, Matches};
 use super::deadlines::{ListedDeadlines, PartitionDeadlines};
+use super::each::{Asks, Waited};
 use super::event_index::EventTypeIndex;
 use super::event_parts::{rest_holds, EventParts};
 use super::event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
@@ -32,7 +33,7 @@ use super::metrics::SaseMetrics;
 use super::negation::NegationConstraint;
 use super::nfa::{is_unnamed_closure, Nfa, NfaCompiler, State, StateType};
 use super::partition::Partition;
-use super::predicate::take_without_value;
+use super::predicate::{quietly, take_without_value};
 use super::run::{Arrival, OrFamily, Run};
 use super::run_index::{in_reading_order, Earlier, IndexPlan, ParkKey, RunIndex, Woken};
 use super::steps::{is_wait, StepClocks, Steps};
@@ -387,12 +388,12 @@ fn sync_index(
 }
 
 /// What happened to `or` families during one pass over the runs: the
-/// copies forked (with the `seq` of the run each was copied from), the
-/// members that left their `or`, and the alternatives whose copy died
+/// copies made of runs, those that wait for the other events of a closure among
+/// them, the members that left their `or`, and the alternatives whose copy died
 /// otherwise, as (family, first state of the alternative).
 #[derive(Default)]
 struct OrPass {
-    forks: Vec<(Run, u64)>,
+    forks: Vec<Fork>,
     left: Vec<OrLeft>,
     released: Vec<(u64, usize)>,
 }
@@ -414,7 +415,8 @@ impl OrPass {
     /// member wins every `or` it left. Every other member ends
     /// ([`Run::others_left`]):
     /// marked invalidated in `runs` (the caller sweeps them out), dropped
-    /// from the forks. Returns the `seq` of the members whose matches this
+    /// from the forks, where the copy that a loser left to wait goes with it.
+    /// Returns the `seq` of the members whose matches this
     /// pass must take back, the losers of a tie.
     fn settle(&mut self, nfa: &Nfa, runs: &mut [Run]) -> Vec<u64> {
         if self.left.is_empty() {
@@ -452,8 +454,10 @@ impl OrPass {
             run.invalidated |= losers.contains(&run.seq);
         }
         let ends = |r: &Run| r.or_families.iter().any(|m| m.is_left(&self.left));
-        self.forks
-            .retain(|(r, _)| !losers.contains(&r.seq) && !ends(r));
+        let lost = |f: &Fork| {
+            losers.contains(&f.run.seq) || (f.waits && losers.contains(&f.of)) || ends(&f.run)
+        };
+        self.forks.retain(|fork| !lost(fork));
         self.left.clear();
         losers
     }
@@ -538,14 +542,14 @@ fn reopen_alternatives(runs: &mut [Run], released: &[(u64, usize)]) {
 /// are admitted in their numbering, which decides which one a full run cap
 /// keeps, and their matches later come out in it. Numbering them by parent
 /// makes both independent of the visit order.
-fn in_parent_order(mut forks: Vec<(Run, u64)>) -> Vec<(Run, u64)> {
+fn in_parent_order(mut forks: Vec<Fork>) -> Vec<Fork> {
     if forks.len() < 2 {
         return forks;
     }
     // Stable: a parent's own copies keep the order it forked them in.
-    forks.sort_by_key(|(fork, parent)| (*parent, fork.seq));
-    for (fork, _) in &mut forks {
-        fork.seq = Run::next_seq();
+    forks.sort_by_key(|fork| (fork.of, fork.run.seq));
+    for fork in &mut forks {
+        fork.run.seq = Run::next_seq();
     }
     forks
 }
@@ -1333,7 +1337,7 @@ impl SaseEngine {
         let parts = EventParts::new(&nfa, &[], None);
         let trends = Trends::of(&nfa);
         let fingerprints = Fingerprints::of(&nfa, |at| trends.site(at).map(|site| site.trend));
-        Self {
+        let mut engine = Self {
             nfa,
             runs: Vec::new(),
             max_runs: 10000,
@@ -1388,7 +1392,9 @@ impl SaseEngine {
             fingerprints,
             #[cfg(test)]
             bases_moved: 0,
-        }
+        };
+        engine.let_each_wait();
+        engine
     }
 
     /// How many times an event left a run alone, of another group by their
@@ -1635,7 +1641,32 @@ impl SaseEngine {
     /// use `Longest`, all others use `Each` (one emit per Kleene event).
     pub fn with_emission_mode(mut self, mode: EmissionMode) -> Self {
         self.emission_mode_override = Some(mode);
+        self.let_each_wait();
         self
+    }
+
+    /// What an event of the pattern's last closure has to meet to give a match
+    /// under `.each()`: a condition on that event, read as the closure lists it,
+    /// with the event at hand and those the run took before. An event that does not
+    /// meet it is in the closure as any other, is counted with those before the
+    /// next, and waits for nothing: no step takes an event for it.
+    pub fn with_matches_where(mut self, condition: Predicate) -> Self {
+        let mut closures = self.nfa.states.iter_mut().rev();
+        let is_closure = |s: &&mut State| s.state_type == StateType::Kleene && s.self_loop;
+        if let Some(last) = closures.find(is_closure) {
+            last.gives = Some(Box::new(condition));
+        }
+        self.let_each_wait();
+        self
+    }
+
+    /// Settle what the parts of the pattern ask of each event of its last closure
+    /// ([`Nfa::let_each_wait`]), from what the engine knows now.
+    fn let_each_wait(&mut self) {
+        let each = self.resolved_emission_mode() == EmissionMode::Each;
+        let key = self.partition_by.as_deref();
+        self.nfa
+            .let_each_wait(each, key, &mut self.global_negations);
     }
 
     /// Whether time alone completes some of this pattern's matches: an
@@ -2456,11 +2487,11 @@ impl SaseEngine {
     /// event their step refuses go ([`Self::judge_restored_runs`]).
     pub fn resume_after_restore(&mut self) {
         self.held_at_restore = self.latest_time_held();
-        self.drop_refused_runs();
         self.name_closures_of_older_runs();
         self.date_restored_runs();
         self.restore_pending_negations();
         self.restore_closures();
+        self.drop_refused_runs();
         self.restore_what_waits();
         self.rebuild_deadlines();
         self.keep_the_passed(None, None);
@@ -2473,29 +2504,49 @@ impl SaseEngine {
     }
 
     /// Let go of the restored runs that hold an event which its step refuses
-    /// ([`Self::judge_restored_runs`]).
+    /// ([`Self::judge_restored_runs`]). A condition that is asked of each event of
+    /// a closure ends the wait of those that do not meet it, and the run goes once
+    /// nothing can come of it.
     fn drop_refused_runs(&mut self) {
         let Some(evaluator) = self.evaluator.as_deref() else {
             return;
         };
+        let nfa = &self.nfa;
+        let most = self.max_kleene_events;
         let judged_again = &self.judged_again;
-        let meets = |run: &Run| {
+        let holds = |condition: &_, event: &SharedEvent, captured: &_| {
+            evaluator.eval_uncounted(condition, event, captured) == Some(Value::Bool(true))
+        };
+        let meets = |run: &mut Run| {
             judged_again.iter().all(|(state, it)| {
+                if run.current_state < *state {
+                    return true;
+                }
+                let of_each = |waited: &&Waited| {
+                    *state == waited.closure || nfa.states[*state].asks == Asks::Each
+                };
+                if let Some(waited) = nfa.waited_in(run).filter(of_each) {
+                    let at_hand = it.alias.as_ref().and_then(|alias| run.captured.get(alias));
+                    let at_hand = at_hand.or_else(|| run.stack.last().map(|entry| &entry.event));
+                    let at_hand = at_hand.cloned();
+                    let answers = waited.ask(run, |taken, captured| {
+                        let event = at_hand.as_ref().filter(|_| *state != waited.closure);
+                        !holds(&it.condition, event.unwrap_or(taken), captured)
+                    });
+                    waited.let_go(run, &answers.yes);
+                    return !waited.is_over(run, most);
+                }
                 let event = match &it.alias {
-                    _ if run.current_state < *state => None,
                     Some(alias) => run.captured.get(alias),
                     // It ends the pattern, or the condition does not read it.
                     None => run.stack.last().map(|entry| &entry.event),
                 };
-                event.is_none_or(|event| {
-                    let value = evaluator.eval_uncounted(&it.condition, event, &run.captured);
-                    value == Some(Value::Bool(true))
-                })
+                event.is_none_or(|event| holds(&it.condition, event, &run.captured))
             })
         };
-        self.runs.retain(meets);
+        self.runs.retain_mut(meets);
         self.partitioned_runs.retain(|_, partition| {
-            partition.runs.retain(meets);
+            partition.runs.retain_mut(meets);
             !partition.runs.is_empty()
         });
     }
@@ -2810,6 +2861,7 @@ impl SaseEngine {
                 }
                 for (alias, _, past) in kept.by_closure() {
                     restored = restored.with_truncated(alias, past);
+                    restored.put_back_gone(alias, kept.gone(alias));
                 }
                 restored
             });
@@ -2817,6 +2869,12 @@ impl SaseEngine {
                 continue;
             }
             run.kleene_capture = Some(Box::new(restored));
+            // Past the closure, its alias names the last that waits.
+            if let Some(waited) = self.nfa.waited_in(run) {
+                if !waited.is_open(run) && waited.some_are_gone(run) {
+                    waited.name_the_last(run);
+                }
+            }
         }
     }
 
@@ -2857,7 +2915,8 @@ impl SaseEngine {
     /// On a negated step, that is its latest event: the step before took
     /// it, and the run takes none while it waits, so watching again gives
     /// the time back. After a closure, in it or on the negated step once
-    /// strict contiguity has ended it, it is the closure's first event,
+    /// strict contiguity has ended it or the run waits there for some of the
+    /// closure's events ([`super::each`]), it is the closure's first event,
     /// which the run's times do not give: the checkpoint keeps it, and an
     /// older checkpoint, written without it, gives the run's earliest event.
     ///
@@ -2888,7 +2947,10 @@ impl SaseEngine {
                 let negated = run.current_state;
                 super::advance::watch_negations(nfa, run, negated);
                 let left = |state| super::advance::absence_after_closure(nfa, state);
-                if nfa.states.iter().any(|state| left(state) == Some(negated)) {
+                let waited = nfa.waited.as_deref();
+                if waited.is_some_and(|waited| waited.after == negated)
+                    || nfa.states.iter().any(|state| left(state) == Some(negated))
+                {
                     run.absences_from = absences_from;
                 }
             } else if only_holds(run) {
@@ -2917,7 +2979,9 @@ impl SaseEngine {
         self.global_negations.push(GlobalNegation {
             event_type,
             predicate: predicate.map(|p| in_reading_order(p, step)),
+            asks_each: false,
         });
+        self.let_each_wait();
         self.parts = EventParts::new(&self.nfa, &self.global_negations, self.evaluator.as_deref());
     }
 
@@ -2997,6 +3061,7 @@ impl SaseEngine {
     pub fn with_partition_by(mut self, field: String) -> Self {
         self.release_run_index();
         self.partition_by = Some(field);
+        self.let_each_wait();
         self
     }
 
@@ -3260,6 +3325,10 @@ impl SaseEngine {
             state.alias.as_deref(),
             self.max_kleene_events,
         );
+        if state.gives.is_some() {
+            let evaluator = self.evaluator.as_deref();
+            state.let_the_last_go(run, &self.nfa, event, evaluator);
+        }
 
         // For Each mode, emit immediately with current bindings, when the
         // closure ends the pattern
@@ -4325,7 +4394,7 @@ impl SaseEngine {
                     mode,
                     &mut effects,
                 );
-                if effects.at_an_or() {
+                if effects.are_to_settle() {
                     offered.consumed |= effects.took();
                     pass.take(&mut effects);
                 }
@@ -4411,7 +4480,7 @@ impl SaseEngine {
                 // H45: hidden from a run whose latest event is later, as
                 // in `process_runs_shared`.
                 if ordered && run.hides(event.timestamp) {
-                    if run.absence_ends_with(&event, evaluator, parts) {
+                    if run.absence_ends_with(nfa, &event, limits, evaluator, parts) {
                         if !run.or_families.is_empty() {
                             pass.release(nfa, run);
                         }
@@ -4532,9 +4601,9 @@ impl SaseEngine {
             parts.read_before_runs(nfa, &[], None, &[], None, &event, now, evaluator);
         }
         self.parts.end_pass();
-        for (fork, parent) in in_parent_order(std::mem::take(&mut pass.forks)) {
+        for fork in in_parent_order(std::mem::take(&mut pass.forks)) {
             let given = &mut effects.completed;
-            self.admit_fork(fork, parent, Some(partition_key), clocks, given);
+            self.admit_fork(fork, Some(partition_key), clocks, given);
         }
         self.check_deadlines();
 
@@ -4548,29 +4617,35 @@ impl SaseEngine {
         (completed, offered)
     }
 
-    /// File a copy a run (`parent`, by `seq`) forked into an `or`
-    /// alternative. Within the run cap it is simply filed. At the cap, under
-    /// an evicting strategy it evicts a run outside its own family; when it
-    /// cannot (a strategy that does not evict, or only its family to evict),
-    /// the parent commits to the alternative itself: the copy takes its
-    /// place, and the alternatives the parent still held open are lost,
-    /// counted as a dropped run. The matches of the waits that make room for the
-    /// copy go to `completed`, under the number of the copy: they come after
-    /// those that the event gives.
+    /// File a copy that a run forked into an `or` alternative, or that waits for
+    /// the events of its closure that the event did not fit. Within the run cap
+    /// it is simply filed. At the cap, under an evicting strategy it evicts a run
+    /// outside its own family; when it cannot (a strategy that does not evict, or
+    /// only its family to evict), the parent commits to the alternative itself:
+    /// the copy takes its place, and the alternatives the parent still held open
+    /// are lost, counted as a dropped run. A copy that waits is lost itself, and
+    /// counted so: the parent has taken the event. The matches of the waits that
+    /// make room for the copy go to `completed`, under the number of the copy:
+    /// they come after those that the event gives.
     fn admit_fork(
         &mut self,
-        fork: Run,
-        parent: u64,
+        fork: Fork,
         partition_key: Option<&PartitionKey>,
         clocks: &StepClocks<'_>,
         completed: &mut Vec<Completed>,
     ) {
+        let Fork {
+            run: fork,
+            of: parent,
+            waits,
+        } = fork;
         // Cancelled as it was copied (`Run::let_pass`).
         if fork.invalidated {
             return;
         }
         let families: Vec<u64> = fork.or_families.iter().map(|m| m.family).collect();
-        let kin = |r: &Run| r.or_families.iter().any(|m| families.contains(&m.family));
+        let kin =
+            |r: &Run| r.seq == parent || r.or_families.iter().any(|m| families.contains(&m.family));
         let held = match partition_key {
             Some(key) => self.partitioned_runs.get(key).map_or(0, Partition::len),
             None => self.runs.len() + self.listed_parked_count() + self.kept.len(),
@@ -4610,7 +4685,8 @@ impl SaseEngine {
             }
         }
         if room {
-            // A member of an `or` family: never parked.
+            // A member of an `or` family, or a run that holds a closure: never
+            // parked.
             let runs = match partition_key {
                 Some(key) => {
                     self.partition_deadlines.hold(&fork, key);
@@ -4623,6 +4699,10 @@ impl SaseEngine {
             };
             runs.push(fork);
             self.total_runs_created += 1;
+            return;
+        }
+        if waits {
+            self.total_runs_dropped += 1;
             return;
         }
         // No room: the parent commits to this alternative.
@@ -4813,7 +4893,13 @@ impl SaseEngine {
             // since before its time forbids it; it opens no run in the
             // group of a run at a trend, and may open one elsewhere.
             if event_time && run.hides(event.timestamp) {
-                if run.absence_ends_with(&event, self.evaluator.as_deref(), &self.parts) {
+                if run.absence_ends_with(
+                    &self.nfa,
+                    &event,
+                    limits,
+                    self.evaluator.as_deref(),
+                    &self.parts,
+                ) {
                     if !run.or_families.is_empty() {
                         pass.release(&self.nfa, run);
                     }
@@ -4854,7 +4940,7 @@ impl SaseEngine {
                 mode,
                 &mut effects,
             );
-            if effects.at_an_or() {
+            if effects.are_to_settle() {
                 offered.consumed |= effects.took();
                 pass.take(&mut effects);
             }
@@ -4948,7 +5034,7 @@ impl SaseEngine {
                 mode,
                 &mut effects,
             );
-            if effects.at_an_or() {
+            if effects.are_to_settle() {
                 offered.consumed |= effects.took();
                 pass.take(&mut effects);
             }
@@ -5003,9 +5089,11 @@ impl SaseEngine {
                     file_settled(&mut self.runs, index, &left, &mut self.leaving, filed);
                 }
             }
-            for (fork, parent) in in_parent_order(std::mem::take(&mut pass.forks)) {
+        }
+        if !pass.forks.is_empty() {
+            for fork in in_parent_order(std::mem::take(&mut pass.forks)) {
                 let given = &mut effects.completed;
-                self.admit_fork(fork, parent, None, clocks, given);
+                self.admit_fork(fork, None, clocks, given);
             }
         }
         self.parts.end_pass();
@@ -5542,6 +5630,7 @@ impl SaseEngine {
         // judged in the order it arrives.
         let ordered = self.time_semantics == TimeSemantics::EventTime && !event.time_unreadable();
         let evaluator = self.evaluator.as_deref();
+        let limits = self.kleene_limits();
         for (clause, negation) in self.global_negations.iter().enumerate() {
             // Check if event type matches the negation
             if *event.event_type != negation.event_type {
@@ -5576,9 +5665,20 @@ impl SaseEngine {
             };
 
             // Invalidate runs where the predicate matches (or all runs if no
-            // predicate), as `judge_not` judges each.
+            // predicate), as `judge_not` judges each. A clause that is asked of
+            // each event of a closure ends the wait of those that it fits.
+            let nfa = &self.nfa;
+            let judge = |run: &mut Run| {
+                let waited = nfa.waited.as_deref().filter(|_| negation.asks_each);
+                match waited.filter(|_| nfa.waited_in(run).is_some()) {
+                    None => judge_not(run, rest, event, ordered, evaluator),
+                    Some(waited) => {
+                        judge_not_of_each(waited, run, rest, event, ordered, limits, evaluator);
+                    }
+                }
+            };
             for run in &mut self.runs {
-                judge_not(run, rest, event, ordered, evaluator);
+                judge(run);
             }
 
             // Also check partitioned runs — but only the partition this event
@@ -5603,16 +5703,12 @@ impl SaseEngine {
                 // of the partition is parked.
                 Some(Some(key)) => {
                     if let Some(partition) = self.partitioned_runs.get_mut(&key) {
-                        for run in &mut partition.runs {
-                            judge_not(run, rest, event, ordered, evaluator);
-                        }
+                        partition.runs.iter_mut().for_each(judge);
                     }
                 }
                 None => {
                     for partition in self.partitioned_runs.values_mut() {
-                        for run in &mut partition.runs {
-                            judge_not(run, rest, event, ordered, evaluator);
-                        }
+                        partition.runs.iter_mut().for_each(judge);
                     }
                 }
             }
@@ -5705,6 +5801,46 @@ fn judge_not(
     if ordered && run.began_after(event.timestamp) {
         run.let_pass(event.timestamp);
     } else {
+        run.invalidated = true;
+    }
+}
+
+/// [`judge_not`] for a clause that is asked of each event of the closure `waited`
+/// (`each`), which `run` went through: it ends the wait of the events that it fits
+/// and that come before `event`, and cancels the run once nothing can come of it.
+///
+/// A run in the closure stands for the events still to come too. For them the
+/// clause is read as for a run that the closure has given no event yet, which
+/// `event` cancels when the clause fits it whatever the closure takes
+/// (`where kind == "all" or order == p.order`).
+fn judge_not_of_each(
+    waited: &Waited,
+    run: &mut Run,
+    rest: Option<&Predicate>,
+    event: &varpulis_core::Event,
+    ordered: bool,
+    limits: KleeneLimits,
+    evaluator: Option<&dyn ExprEvaluator>,
+) {
+    if run.event_time_excludes(event.timestamp) {
+        return;
+    }
+    if waited.is_open(run)
+        && waited.without(run, |run| {
+            let uncounted = evaluator.map(Uncounted);
+            let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
+            quietly(|| rest_holds(Some(rest), event, &run.captured, evaluator))
+        })
+    {
+        judge_not(run, None, event, ordered, evaluator);
+        return;
+    }
+    let answers = waited.ask(run, |taken, captured| {
+        !(ordered && taken.timestamp > event.timestamp)
+            && rest_holds(Some(rest), event, captured, evaluator)
+    });
+    waited.let_go(run, &answers.yes);
+    if waited.is_over(run, limits.max_events) {
         run.invalidated = true;
     }
 }

@@ -28,6 +28,7 @@ mod builder;
 pub mod clock;
 mod completed;
 mod deadlines;
+mod each;
 mod engine;
 mod event_index;
 mod event_parts;

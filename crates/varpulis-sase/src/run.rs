@@ -12,7 +12,7 @@ use super::advance::OrLeft;
 use super::and_op::AndState;
 use super::event_parts::EventParts;
 use super::fingerprint::Fingerprint;
-use super::kleene::KleeneCapture;
+use super::kleene::{KleeneCapture, KleeneLimits};
 use super::negation::NegationConstraint;
 use super::nfa::Nfa;
 use super::types::{SharedEvent, StackEntry, TimeSemantics};
@@ -307,19 +307,44 @@ impl Run {
     /// alone are those the engine read once for the event (`EventParts`).
     /// Where an `and` holds an event that came before it, that one may have
     /// ended the absence: it is noted, as an event that the run does not hide.
+    ///
+    /// An absence that is asked of each event of a closure ([`super::each`])
+    /// ends the wait of those that it fits and that are not after `event`, and
+    /// cancels the run once nothing can come of it.
     pub(crate) fn absence_ends_with(
         &mut self,
+        nfa: &Nfa,
         event: &varpulis_core::Event,
+        limits: KleeneLimits,
         evaluator: Option<&dyn ExprEvaluator>,
         parts: &EventParts,
     ) -> bool {
-        self.absences_from
-            .is_none_or(|from| event.timestamp >= from)
-            && self
-                .pending_negations
-                .iter()
-                .any(|n| n.violated_in(event, &self.captured, evaluator, parts))
+        if (self.absences_from).is_some_and(|from| event.timestamp < from) {
+            return false;
+        }
+        let of_each = |n: &NegationConstraint| n.asks_each && *event.event_type == n.forbidden_type;
+        let asked = self.pending_negations.iter().any(of_each);
+        let waited = nfa.waited_in(self).filter(|_| asked);
+        let forbids =
+            |n: &NegationConstraint, captured: &_| n.violated_in(event, captured, evaluator, parts);
+        let of_the_run = |n: &&NegationConstraint| waited.is_none() || !n.asks_each;
+        let mut of_the_run = self.pending_negations.iter().filter(of_the_run);
+        if of_the_run.any(|n| forbids(n, &self.captured))
             && !(self.and_state.as_mut()).is_some_and(|and| and.note_forbidden())
+        {
+            return true;
+        }
+        let Some(waited) = waited else {
+            return false;
+        };
+        let watched = std::mem::take(&mut self.pending_negations);
+        let answers = waited.ask(self, |taken, captured| {
+            let mut of_each = watched.iter().filter(|n| n.asks_each);
+            taken.timestamp <= event.timestamp && of_each.any(|n| forbids(n, captured))
+        });
+        self.pending_negations = watched;
+        waited.let_go(self, &answers.yes);
+        waited.is_over(self, limits.max_events)
     }
 
     /// Whether the earliest event the run has taken whose time was read is
@@ -687,6 +712,7 @@ mod tests {
                 event_time_deadline: None,
                 next_state: 8,
                 until_next: true,
+                asks_each: false,
             }],
             and_state: Some(Box::new(AndState::new())),
             kleene_capture: Some(Box::new(KleeneCapture::new())),

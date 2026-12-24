@@ -210,19 +210,19 @@ impl RunCheckpointExt for Run {
                 .map(|e| SerializableEvent::from(e.as_ref()))
                 .collect()
         });
-        let closures = self
-            .kleene_capture
-            .as_deref()
-            .into_iter()
-            .flat_map(KleeneCapture::by_closure)
-            .map(
-                |(alias, events, truncated)| persistence::ClosureCheckpoint {
+        let closure_checkpoints = |taken: &KleeneCapture| {
+            let closures = taken.by_closure().map(|(alias, events, truncated)| {
+                persistence::ClosureCheckpoint {
                     alias: alias.map(str::to_string),
                     listed: events.len(),
                     truncated,
-                },
-            )
-            .collect();
+                    gone: taken.gone(alias).to_vec(),
+                }
+            });
+            closures.collect()
+        };
+        let closures = self.kleene_capture.as_deref();
+        let closures = closures.map_or_else(Vec::new, closure_checkpoints);
 
         let waiting = self.and_state.as_ref().map_or(&[][..], |and| &and.waiting);
 
@@ -338,6 +338,7 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
             let listed = listed.iter();
             let listed = listed.map(|se| Arc::new(restored_event(se, placement)));
             taken.put_back(alias, listed, closure.truncated);
+            taken.put_back_gone(alias, &closure.gone);
         }
         // Those left are of an older checkpoint, which does not say whose they
         // are. With none left, no closure opens.

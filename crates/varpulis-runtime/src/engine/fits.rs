@@ -740,12 +740,14 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint) -> bool {
             alias,
             listed,
             truncated: _,
+            gone,
         } = closure;
         let fits = alias.as_deref().is_none_or(|alias| {
             let of_it = held.iter().filter(|held| held.alias == Some(alias));
             paths.is_closure(alias) && *listed <= of_it.count()
         });
-        fits.then_some(*listed)
+        let is_listed = |place: &u32| usize::try_from(*place).is_ok_and(|place| place < *listed);
+        (fits && gone.iter().all(is_listed)).then_some(*listed)
     });
     // An older snapshot does not say whose its events are.
     let closures_fit = closures.is_empty()

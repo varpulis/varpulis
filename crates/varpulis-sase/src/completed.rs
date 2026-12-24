@@ -104,11 +104,21 @@ pub(crate) struct Completed {
 /// How a match becomes the one after it.
 #[derive(Debug)]
 enum Then {
-    /// It takes one more event of a closure: those left, the next one last,
-    /// each with its place in the stack.
-    Longer(Vec<(usize, StackEntry)>),
+    /// It takes a closure further, up to the next of its events that gives a
+    /// match: those left, the next one last.
+    Longer(Vec<Later>),
     /// It holds the next subset of what the closures list.
     Subset(Walk),
+}
+
+/// An event of a closure that the matches from one on hold.
+#[derive(Debug)]
+struct Later {
+    /// Its place in the stack.
+    at: usize,
+    entry: StackEntry,
+    /// Whether that match is its own: it waited until the run completed.
+    gives: bool,
 }
 
 /// The subsets of what the closures of a run list.
@@ -154,31 +164,42 @@ impl Completed {
     }
 
     /// `.each()` for a closure that a step follows, or an absence that ends the
-    /// pattern: a match for each event that the closure `alias` lists, with the
-    /// closure as it stood at that event and all the other events of the run.
-    /// One match when the run took none there.
-    pub(crate) fn each(run: &mut Run, alias: Option<&str>) -> Self {
+    /// pattern: a match for each event that the closure `alias` lists and that
+    /// waits ([`KleeneCapture::ask`]), with the closure as it stood at that event
+    /// and all the other events of the run. One match when the run took none
+    /// there, and none when none of them waits.
+    pub(crate) fn each(run: &mut Run, alias: Option<&str>) -> Option<Self> {
         let mut all = Self::whole(run);
         let closures = run.kleene_capture.iter().flat_map(|of| of.by_closure());
         let mut named = closures.filter(|(of, ..)| of.is_some() && *of == alias);
-        let Some((alias, [_, longer @ ..], past)) = named.next() else {
-            return all;
+        let Some((alias, listed, past)) = named.next() else {
+            return Some(all);
         };
+        let gone = run.kleene_capture.as_deref().map(|of| of.gone(alias));
+        let gone = gone.unwrap_or_default();
+        let waits = |place: usize| !gone.contains(&(place as u32));
+        let first = (0..listed.len()).find(|&place| waits(place))?;
         // Each match has the other closures whole.
         all.ready.unlisted -= past;
-        let mut later = Vec::with_capacity(longer.len());
-        for event in longer.iter().rev() {
+        let mut later = Vec::with_capacity(listed.len() - first - 1);
+        for (place, event) in listed.iter().enumerate().skip(first + 1).rev() {
             let stack = &mut all.ready.stack;
             let is_it = |entry: &StackEntry| {
                 entry.alias.as_deref() == alias && Arc::ptr_eq(&entry.event, event)
             };
-            let at = stack.iter().rposition(is_it);
-            later.extend(at.map(|at| (at, stack.remove(at))));
+            let gives = waits(place);
+            if let Some(at) = stack.iter().rposition(is_it) {
+                let entry = stack.remove(at);
+                // One after the last that waits is in no match.
+                if gives || !later.is_empty() {
+                    all.left += usize::from(gives);
+                    later.push(Later { at, entry, gives });
+                }
+            }
         }
-        all.left += later.len();
         all.then = (!later.is_empty()).then(|| Box::new(Then::Longer(later)));
         note_last(&mut all.ready, alias);
-        all
+        Some(all)
     }
 
     /// `.subsets()`: a match for each subset of what the closures of `run` list
@@ -236,10 +257,13 @@ impl Completed {
         }
         match self.then.as_deref_mut() {
             Some(Then::Longer(later)) => {
-                if let Some((at, entry)) = later.pop() {
+                while let Some(Later { at, entry, gives }) = later.pop() {
                     let alias = entry.alias.clone();
                     self.ready.stack.insert(at, entry);
-                    note_last(&mut self.ready, alias.as_deref());
+                    if gives {
+                        note_last(&mut self.ready, alias.as_deref());
+                        break;
+                    }
                 }
             }
             Some(Then::Subset(walk)) => {
@@ -318,6 +342,11 @@ mod tests {
         given
     }
 
+    /// What `run`, one of whose events of the closure `alias` waits, gives.
+    fn each(mut run: Run, alias: &str) -> Completed {
+        Completed::each(&mut run, Some(alias)).unwrap()
+    }
+
     fn held(run: Completed) -> Vec<Vec<i64>> {
         given(run).into_iter().map(|(events, _)| events).collect()
     }
@@ -338,7 +367,7 @@ mod tests {
             ("*d", 6),
             ("e", 7),
         ];
-        let matches = given(Completed::each(&mut run_of(&steps), Some("d")));
+        let matches = given(each(run_of(&steps), "d"));
         let events: Vec<_> = matches.iter().map(|(events, _)| &events[..]).collect();
         assert_eq!(
             events,
@@ -353,7 +382,7 @@ mod tests {
             assert_eq!(["a", "b", "c", "d", "e"].map(last_of), [0, 2, 4, last, 7]);
         }
         // The run took nothing in the closure: one match.
-        let whole = held(Completed::each(&mut run_of(&steps), Some("x")));
+        let whole = held(each(run_of(&steps), "x"));
         assert_eq!(whole, [[0, 1, 2, 3, 4, 5, 6, 7]]);
     }
 
@@ -366,7 +395,7 @@ mod tests {
             ([("a", 0), ("*a", 1), ("*a", 2), ("b", 3)], [1, 2]),
             ([("z", 0), ("*a", 1), ("*a", 2), ("a", 3)], [3, 3]),
         ] {
-            let each = given(Completed::each(&mut run_of(&steps), Some("a")));
+            let each = given(each(run_of(&steps), "a"));
             let events: Vec<_> = each.iter().map(|(events, _)| &events[..]).collect();
             assert_eq!(events, [&[0, 1, 3][..], &[0, 1, 2, 3]], "{steps:?}");
             let read = |(_, m): &(_, MatchResult)| i_of(&m.captured["a"]);
@@ -400,7 +429,7 @@ mod tests {
             let entries = |m: MatchResult| m.stack.iter().map(entry).collect::<Vec<_>>().join(" ");
             given(run).into_iter().map(|(_, m)| entries(m)).collect()
         };
-        let each = shown(Completed::each(&mut run(), Some("b")));
+        let each = shown(each(run(), "b"));
         assert_eq!(each, ["a0 b1 c2", "a0 b1 b2 c2", "a0 b1 b2 b2 c2"]);
         let subsets = shown(Completed::subsets(&mut run(), 10));
         assert_eq!(
@@ -488,7 +517,7 @@ mod tests {
         let at = |secs| DateTime::from_timestamp(secs, 0);
         let run = |first: i64, deadline| {
             let steps = [("*a", first), ("*a", first + 1), ("b", first + 2)];
-            Completed::each(&mut run_of(&steps), Some("a")).at(deadline)
+            each(run_of(&steps), "a").at(deadline)
         };
         let mut all = Matches::from(vec![run(0, at(5)), run(10, at(5)), run(20, at(6))]);
         assert_eq!(all.len(), 6);

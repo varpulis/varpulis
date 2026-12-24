@@ -9,6 +9,7 @@ use varpulis_core::Value;
 
 use super::and_op::{note_evicted, AndConfig, AndOption, AndState, NegationInfo, WaitingEvent};
 use super::completed::Completed;
+use super::each::{Asks, Waited};
 use super::event_parts::{rest_holds, EventParts};
 use super::kleene::KleeneLimits;
 use super::negation::NegationConstraint;
@@ -561,6 +562,7 @@ fn constraint_for(nfa: &Nfa, info: &NegationInfo, run: &Run) -> NegationConstrai
         },
         next_state: info.continue_state,
         until_next,
+        asks_each: info.asks_each,
     }
 }
 
@@ -624,14 +626,25 @@ pub(crate) fn watch_absence_after_closure(nfa: &Nfa, run: &mut Run) {
 }
 
 /// What advancing a run did besides the run itself: what it gives when it
-/// completes, the copies it forked into the alternatives of an `or`, each with
-/// the `seq` of the run it was copied from, and the `or` families one of whose
-/// members just left the `or`. The engine ends the other members.
+/// completes, the copies made of it, and the `or` families one of whose members
+/// just left the `or`. The engine ends the other members.
 #[derive(Debug, Default)]
 pub(crate) struct Effects {
     pub completed: Vec<Completed>,
-    pub forks: Vec<(Run, u64)>,
+    pub forks: Vec<Fork>,
     pub left: Vec<OrLeft>,
+}
+
+/// A copy of a run, made as the run was offered an event.
+#[derive(Debug)]
+pub(crate) struct Fork {
+    pub run: Run,
+    /// The `seq` of the run it was copied from.
+    pub of: u64,
+    /// It stands where the run stood before the event, for the events of the
+    /// closure that this one does not fit ([`super::each`]). Another copy went
+    /// into an alternative of an `or`.
+    pub waits: bool,
 }
 
 /// A member leaving its `or` family's `or`.
@@ -647,14 +660,15 @@ pub(crate) struct OrLeft {
 }
 
 impl Effects {
-    /// Whether the run forked at an `or`, or left one.
-    pub fn at_an_or(&self) -> bool {
+    /// Whether the run was copied, or left an `or`.
+    pub fn are_to_settle(&self) -> bool {
         !self.forks.is_empty() || !self.left.is_empty()
     }
 
     /// Whether a copy took the event: one that its `and` holds is not taken.
     pub fn took(&self) -> bool {
-        (self.forks.iter()).any(|(copy, _)| !copy.invalidated && !only_holds(copy))
+        let took = |copy: &Run| !copy.invalidated && !only_holds(copy);
+        (self.forks.iter()).any(|fork| !fork.waits && took(&fork.run))
     }
 }
 
@@ -691,8 +705,9 @@ pub(crate) fn advance_run(
 /// dispatching on the engine's emission mode.
 ///
 /// - **Each**: one match per event of the last closure that a step or an
-///   absence follows. Those of a closure that ends the pattern were given as it
-///   took each event ([`grown`]): the run gives none (`None`).
+///   absence follows, of those that wait ([`super::each`]): `None` when none
+///   does. Those of a closure that ends the pattern were given as it took each
+///   event ([`grown`]): the run gives none.
 /// - **Longest**: one match, of all that the run took.
 /// - **Subsets**: one match per non-empty subset of what each closure lists.
 ///
@@ -706,7 +721,7 @@ pub(crate) fn complete_run(
     Some(match mode {
         _ if run.kleene_capture.is_none() => Completed::whole(run),
         EmissionMode::Each if nfa.has_final_kleene() => return None,
-        EmissionMode::Each => Completed::each(run, nfa.followed_closure_alias()),
+        EmissionMode::Each => return Completed::each(run, nfa.followed_closure_alias()),
         EmissionMode::Longest => Completed::whole(run),
         EmissionMode::Subsets => Completed::subsets(run, limits.max_results),
     })
@@ -833,8 +848,12 @@ fn advance_inner(
     // the gap: it is for one of those that came by then to do so
     // (`AndState::before_forbidden`).
     let mut inside_gap = false;
+    let mut of_each = false;
     for neg in &run.pending_negations {
-        if neg.violated_in(&event, &run.captured, evaluator, parts) {
+        let of_its_type = || *event.event_type == neg.forbidden_type;
+        if neg.asks_each && of_its_type() && nfa.waited_in(run).is_some() {
+            of_each = true;
+        } else if neg.violated_in(&event, &run.captured, evaluator, parts) {
             if !neg.until_next {
                 return RunAdvanceResult::Invalidate;
             }
@@ -842,11 +861,18 @@ fn advance_inner(
         }
     }
     let in_and = current_state.state_type == StateType::And;
+    if of_each && !in_and && !inside_gap {
+        if let Some(result) = forbid_each(&step(), run, effects) {
+            return result;
+        }
+    }
     if inside_gap && !in_and {
         // Copies an `or` forked took the event into an alternative; the run
         // they came from did not take it, and the event falls in its gap.
         let followed = leave_absence(&step(), run, effects);
-        let copies = effects.forks.iter_mut().map(|(copy, _)| copy);
+        // Nor does it leave a gap to the events that the step does not fit.
+        effects.forks.retain(|fork| !fork.waits);
+        let copies = effects.forks.iter_mut().map(|fork| &mut fork.run);
         for holding in copies.chain(std::iter::once(&mut *run)) {
             if let Some(and) = holding.and_state.as_mut().filter(|and| and.only_holds()) {
                 and.note_forbidden();
@@ -867,6 +893,15 @@ fn advance_inner(
             && !and_state.is_some_and(|and| and.note_forbidden())
         {
             return RunAdvanceResult::Invalidate;
+        }
+        if of_each && matches!(offer, AndOffer::NotTaken | AndOffer::Held) {
+            if let Some(waited) = nfa.waited_in(run) {
+                let forbidden = forbidden_to(&step(), waited, run);
+                hold_apart(waited, run, &forbidden, effects);
+                if !waited.one_waits(run) {
+                    return RunAdvanceResult::Invalidate;
+                }
+            }
         }
         return match offer {
             AndOffer::Completed => finish_and(&step(), run, effects),
@@ -937,6 +972,90 @@ fn advance_inner(
     match strategy {
         SelectionStrategy::StrictContiguous => RunAdvanceResult::Invalidate,
         _ => RunAdvanceResult::NoMatch,
+    }
+}
+
+/// The places in the list of the closure `waited` of the events that wait and that
+/// the event at hand is forbidden to, by the absences that `run` watches and that
+/// are asked of each.
+fn forbidden_to(ctx: &Step<'_>, waited: &Waited, run: &mut Run) -> Vec<u32> {
+    let watched = std::mem::take(&mut run.pending_negations);
+    let answers = waited.ask(run, |_, captured| {
+        let mut of_each = watched.iter().filter(|absence| absence.asks_each);
+        of_each.any(|a| a.violated_in(ctx.event, captured, ctx.evaluator, ctx.parts))
+    });
+    run.pending_negations = watched;
+    answers.yes
+}
+
+/// The event at hand is of the type that an absence asked of each event of the
+/// closure forbids ([`super::each`]). In the middle of the pattern it is offered to
+/// the step after the absence first, as when the absence is asked of the run;
+/// then the events that it is forbidden to, and that the step did not take it for,
+/// wait no more. What became of the run, or `None` when it goes on and the event
+/// with it: the closure may take the event yet.
+#[cold]
+fn forbid_each(ctx: &Step<'_>, run: &mut Run, effects: &mut Effects) -> Option<RunAdvanceResult> {
+    let waited = ctx.nfa.waited_in(run)?;
+    let forbidden = forbidden_to(ctx, waited, run);
+    if forbidden.is_empty() {
+        return None;
+    }
+    let mut asked = run.pending_negations.iter().filter(|a| a.asks_each);
+    let followed = if asked.any(|absence| absence.until_next) {
+        leave_absence(ctx, run, effects)
+    } else {
+        Followed::Nothing
+    };
+    for fork in &mut effects.forks {
+        if fork.waits {
+            waited.let_go(&mut fork.run, &forbidden);
+        } else if let Some(and) = fork.run.and_state.as_mut().filter(|and| and.only_holds()) {
+            and.note_forbidden();
+        }
+    }
+    (effects.forks).retain(|fork| !fork.waits || waited.one_waits(&fork.run));
+    match followed {
+        Followed::Moved(RunAdvanceResult::Held) => {
+            hold_apart(waited, run, &forbidden, effects);
+            Some(if waited.one_waits(run) {
+                RunAdvanceResult::Held
+            } else {
+                RunAdvanceResult::Invalidate
+            })
+        }
+        Followed::Moved(result) => Some(result),
+        Followed::Forked | Followed::Nothing => {
+            waited.let_go(run, &forbidden);
+            let over = waited.is_over(run, ctx.limits.max_events);
+            over.then_some(RunAdvanceResult::Invalidate)
+        }
+    }
+}
+
+/// The `and` where `run` is only holds events, and the absence before it forbids
+/// the event at hand to the events of the closure at `places`. They wait on when
+/// the absence can have ended with an event held by then
+/// ([`AndState::note_forbidden`]), in a copy of the run when others wait too.
+fn hold_apart(waited: &Waited, run: &mut Run, places: &[u32], effects: &mut Effects) {
+    if places.is_empty() {
+        return;
+    }
+    let mut theirs = run.clone();
+    waited.let_go(run, places);
+    if !(theirs.and_state.as_mut()).is_some_and(|and| and.note_forbidden()) {
+        return;
+    }
+    waited.keep(&mut theirs, places);
+    if waited.one_waits(run) {
+        theirs.seq = Run::next_seq();
+        effects.forks.push(Fork {
+            run: theirs,
+            of: run.seq,
+            waits: true,
+        });
+    } else {
+        *run = theirs;
     }
 }
 
@@ -1075,8 +1194,24 @@ fn take_in_closure(ctx: &Step<'_>, run: &mut Run, closure: &State) -> bool {
 /// event. Otherwise it is silent: a closure followed by another step is no
 /// match until that step arrives, and `.longest()` and `.subsets()` give
 /// theirs as the closure ends.
-fn grown(ctx: &Step<'_>, run: &Run, closure: &State, effects: &mut Effects) -> RunAdvanceResult {
+///
+/// Where something follows the closure, an event that does not meet the condition
+/// on those that give a match ([`State::gives`]) waits for nothing. The run is over
+/// when no other event waits and the closure lists no more.
+fn grown(
+    ctx: &Step<'_>,
+    run: &mut Run,
+    closure: &State,
+    effects: &mut Effects,
+) -> RunAdvanceResult {
     if ctx.mode != EmissionMode::Each || !closure.has_epsilon_to_accept {
+        if closure.gives.is_some() {
+            closure.let_the_last_go(run, ctx.nfa, ctx.event, ctx.evaluator);
+            let waited = ctx.nfa.waited_in(run);
+            if waited.is_some_and(|waited| waited.is_over(run, ctx.limits.max_events)) {
+                return RunAdvanceResult::Drained;
+            }
+        }
         return RunAdvanceResult::Continue;
     }
     effects.completed.push(Completed::so_far(run));
@@ -1270,7 +1405,11 @@ fn follow(
                 copy.seq = Run::next_seq();
                 join_ors(nfa, &mut copy, family, split, next_id);
                 leave_or_families(nfa, &mut copy, &mut effects.left);
-                effects.forks.push((copy, run.seq));
+                effects.forks.push(Fork {
+                    run: copy,
+                    of: run.seq,
+                    waits: false,
+                });
                 forked = true;
             }
         }
@@ -1321,7 +1460,8 @@ fn leave_absence(ctx: &Step<'_>, run: &mut Run, effects: &mut Effects) -> Follow
 /// in the middle of the pattern. The step that takes it ends every absence
 /// the run was watching until its next step: the run, or the copy an `or`
 /// forked, moves on without them. A run the event does not move keeps them,
-/// and so does one whose `and` only holds the event.
+/// and so do one whose `and` only holds the event and the copy that waits on for the
+/// events of a closure that the step does not fit.
 fn follow_past_negation(
     ctx: &Step<'_>,
     run: &mut Run,
@@ -1334,9 +1474,10 @@ fn follow_past_negation(
     let watched = std::mem::take(&mut run.pending_negations);
     run.pending_negations = watched.iter().filter(|n| !n.until_next).cloned().collect();
     let followed = follow(ctx, run, info.continue_state, true, effects);
-    let copies = effects.forks.iter_mut().map(|(copy, _)| copy);
-    for copy in copies.filter(|copy| only_holds(copy)) {
-        copy.pending_negations.clone_from(&watched);
+    for fork in &mut effects.forks {
+        if fork.waits || only_holds(&fork.run) {
+            fork.run.pending_negations.clone_from(&watched);
+        }
     }
     if !matches!(followed, Followed::Moved(_)) || only_holds(run) {
         run.pending_negations = watched;
@@ -1634,6 +1775,18 @@ fn could_enter(
     evaluator: Option<&dyn ExprEvaluator>,
     parts: &EventParts,
 ) -> bool {
+    if state.asks != Asks::Nothing {
+        if let Some(waited) = nfa.waited_in(run) {
+            if state.asks == Asks::Each {
+                let takes =
+                    |captured: &_| step_matches(event, state, captured, evaluator, parts, false);
+                return waited.one_says(run, takes);
+            }
+            if !waited.one_waits(run) {
+                return false;
+            }
+        }
+    }
     match state.state_type {
         StateType::Negation => state.negation_info.as_ref().is_some_and(|info| {
             negation_in_middle(nfa, info)
@@ -1799,10 +1952,73 @@ fn enter(
     next_id: usize,
     effects: &mut Effects,
 ) -> Option<RunAdvanceResult> {
+    if ctx.nfa.states[next_id].asks == Asks::Nothing {
+        enter_whole(ctx, run, next_id, effects)
+    } else {
+        enter_for_each(ctx, run, next_id, effects)
+    }
+}
+
+/// [`enter`] where the step asks something of the events of the closure before it
+/// that wait ([`super::each`]). It takes the event for those that it fits, and a
+/// copy of the run waits on for the others: under strict contiguity there is none,
+/// for the event is not the next of theirs.
+#[cold]
+fn enter_for_each(
+    ctx: &Step<'_>,
+    run: &mut Run,
+    next_id: usize,
+    effects: &mut Effects,
+) -> Option<RunAdvanceResult> {
+    let nfa = ctx.nfa;
+    let next_state = &nfa.states[next_id];
+    let Some(waited) = nfa.waited_in(run) else {
+        return enter_whole(ctx, run, next_id, effects);
+    };
+    if next_state.asks == Asks::Any {
+        // Put back when the closure goes on: it takes more events after its last.
+        let last = waited.name_the_last(run)?;
+        let entered = enter_whole(ctx, run, next_id, effects);
+        if entered.is_none() {
+            waited.name(run, last);
+        }
+        return entered;
+    }
+    let answers = waited.ask(run, |_, captured| {
+        step_matches(
+            ctx.event,
+            next_state,
+            captured,
+            ctx.evaluator,
+            ctx.parts,
+            true,
+        )
+    });
+    if answers.yes.is_empty() {
+        return None;
+    }
+    if answers.others && !ctx.strict {
+        effects.forks.push(Fork {
+            run: waited.for_the_others(nfa, run, &answers.yes),
+            of: run.seq,
+            waits: true,
+        });
+    }
+    waited.keep(run, &answers.yes);
+    Some(take(ctx, run, next_id, effects))
+}
+
+/// [`enter`] where the step is asked once for the run.
+#[inline]
+fn enter_whole(
+    ctx: &Step<'_>,
+    run: &mut Run,
+    next_id: usize,
+    effects: &mut Effects,
+) -> Option<RunAdvanceResult> {
     let Step {
         nfa,
         event,
-        arrival,
         evaluator,
         parts,
         ..
@@ -1846,24 +2062,36 @@ fn enter(
     if !step_takes(run, event, next_state, evaluator, parts, true) {
         return None;
     }
+    Some(take(ctx, run, next_id, effects))
+}
+
+/// The step `next_id` takes the event.
+#[inline]
+fn take(ctx: &Step<'_>, run: &mut Run, next_id: usize, effects: &mut Effects) -> RunAdvanceResult {
+    let nfa = ctx.nfa;
+    let next_state = &nfa.states[next_id];
     run.current_state = next_id;
-    run.push_at(Arc::clone(event), next_state.alias.clone(), *arrival);
+    run.push_at(
+        Arc::clone(ctx.event),
+        next_state.alias.clone(),
+        *ctx.arrival,
+    );
 
     if next_state.state_type == StateType::Accept {
-        return Some(complete(ctx, run, effects));
+        return complete(ctx, run, effects);
     }
 
     // Arrive at a negated step now rather than on the next event.
     if enter_negation_if_next(nfa, run) {
-        return Some(RunAdvanceResult::Continue);
+        return RunAdvanceResult::Continue;
     }
 
     if next_state.state_type == StateType::Kleene && next_state.self_loop {
         take_in_closure(ctx, run, next_state);
-        return Some(grown(ctx, run, next_state, effects));
+        return grown(ctx, run, next_state, effects);
     }
 
-    Some(RunAdvanceResult::Continue)
+    RunAdvanceResult::Continue
 }
 
 /// What an AND state did with an event offered to it.

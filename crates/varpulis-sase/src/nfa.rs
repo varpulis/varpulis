@@ -6,6 +6,7 @@ use std::time::Duration;
 use varpulis_core::event::every_event_has;
 
 use super::and_op::{AndBranch, AndConfig, AndOption, NegationInfo};
+use super::each::{Asks, Waited};
 use super::run_index::{exclude_each_other, in_reading_order, Earlier};
 use super::types::{Predicate, SasePattern};
 
@@ -89,6 +90,12 @@ pub struct State {
     /// ([`Nfa::excludes_next`]). It is asked first then, which gives the same
     /// matches and reads one condition for each event it takes.
     pub(crate) excludes_next: bool,
+    /// What it asks of the events of the last closure, each of which waits for
+    /// its own ([`Nfa::let_each_wait`]).
+    pub(crate) asks: Asks,
+    /// For the last closure under `.each()`: what an event it lists has to meet
+    /// to give a match ([`crate::SaseEngine::with_matches_where`]).
+    pub(crate) gives: Option<Box<Predicate>>,
 }
 
 /// A key of a trend's group: a part of the top-level `and` of the trend's
@@ -372,6 +379,8 @@ impl State {
             is_greedy: false,
             trend_group: None,
             excludes_next: false,
+            asks: Asks::Nothing,
+            gives: None,
         }
     }
 
@@ -420,6 +429,9 @@ pub struct Nfa {
     pub accept_states: Vec<usize>,
     /// The `or`s of the pattern, outermost first. See [`OrGroup`].
     pub or_groups: Vec<OrGroup>,
+    /// The closure whose events each wait for their own
+    /// ([`Self::let_each_wait`]). `None` for a pattern that asks nothing of each.
+    pub(crate) waited: Option<Box<Waited>>,
 }
 
 /// An `or` of the pattern, with what a run needs to follow every
@@ -458,6 +470,7 @@ impl Nfa {
             start_state: 0,
             accept_states: Vec::new(),
             or_groups: Vec::new(),
+            waited: None,
         }
     }
 
@@ -924,6 +937,7 @@ impl NfaCompiler {
                     predicate,
                     continue_state,
                     ends_pattern: false,
+                    asks_each: false,
                 });
 
                 let neg_state_id = self.nfa.add_state(neg_state);
@@ -1171,7 +1185,7 @@ fn extract_event_info(pattern: &SasePattern) -> (Option<String>, Option<Predicat
 
 /// The aliases `state` binds: its own, and those of the operands of its
 /// `and`.
-fn aliases_bound(state: &State) -> impl Iterator<Item = &str> {
+pub(crate) fn aliases_bound(state: &State) -> impl Iterator<Item = &str> {
     state
         .alias
         .iter()
