@@ -1812,8 +1812,9 @@ pub struct RunCheckpoint {
 impl RunCheckpoint {
     /// Whether version 2 has no place for something the run holds: a
     /// [`late_ns`](Self::late_ns), an
-    /// [`and_before_forbidden`](Self::and_before_forbidden), or two places in
-    /// one family. It tells the families by their number alone, and a run has
+    /// [`and_before_forbidden`](Self::and_before_forbidden), an event of a closure
+    /// that waits no more ([`ClosureCheckpoint::gone`]), or two places in one
+    /// family. It tells the families by their number alone, and a run has
     /// two under one number in an `or` that starts an alternative of another.
     fn is_of_version_3(&self) -> bool {
         let families = &self.or_families;
@@ -1822,6 +1823,7 @@ impl RunCheckpoint {
         };
         self.late_ns.is_some()
             || self.and_before_forbidden.is_some()
+            || self.closures.iter().any(|closure| !closure.gone.is_empty())
             || families.iter().enumerate().any(again)
     }
 }
@@ -1838,6 +1840,11 @@ pub struct ClosureCheckpoint {
     /// How many events it took past them. The last of these is the one
     /// [`RunCheckpoint::captured`] holds under its alias.
     pub truncated: u32,
+    /// The places in its list of the events that wait no more for what comes
+    /// after it, and give no match, in order. Absent when each waits, and from
+    /// older checkpoints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<u32>,
 }
 
 /// [`RunCheckpoint::absences_from_ns`] of a run that watches its absences

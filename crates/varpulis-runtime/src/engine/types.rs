@@ -63,8 +63,8 @@ pub struct EngineMetrics {
 ///
 /// On an [`crate::Engine`], the run counters, `and_events_evicted` and
 /// `sequence_steps_out_of_order` are part of a checkpoint and restoring one
-/// sets them to the checkpoint's values, while `filters_without_value` is
-/// not and keeps counting. `varpulis-engine`'s
+/// sets them to the checkpoint's values, while `filters_without_value` and
+/// `closure_events_unasked` are not and keep counting. `varpulis-engine`'s
 /// `Program::losses` evens this out: there all of them count since the
 /// `Program` was built, whatever is restored.
 ///
@@ -391,6 +391,16 @@ pub struct LossCounters {
     /// `varpulis simulate` that of its event file. An [`crate::Engine`] is
     /// given events, not payloads, and leaves it at 0.
     pub inputs_cut: u64,
+    /// Events that a closure (`all B as b`) took past the twenty that it lists, where a
+    /// later step, an absence, a `.not()` or the `.where()` asks each event of the
+    /// closure: such an event waits for nothing, and the match that it would have given
+    /// does not come.
+    ///
+    /// Counted once per event at each stream whose pattern takes it so, however many of
+    /// its runs did. A closure whose events all have the same answer counts none, nor
+    /// does one under `.longest()` or `.subsets()`: its matches say in
+    /// `_kleene_truncated` how many came past the list.
+    pub closure_events_unasked: u64,
 }
 
 impl LossCounters {
@@ -422,6 +432,7 @@ impl LossCounters {
             sequence_steps_out_of_order,
             events_read_early,
             inputs_cut,
+            closure_events_unasked,
         } = *self;
         [
             ("runs_dropped", runs_dropped),
@@ -442,6 +453,7 @@ impl LossCounters {
             ("sequence_steps_out_of_order", sequence_steps_out_of_order),
             ("events_read_early", events_read_early),
             ("inputs_cut", inputs_cut),
+            ("closure_events_unasked", closure_events_unasked),
         ]
         .into_iter()
     }
@@ -469,6 +481,7 @@ impl LossCounters {
             sequence_steps_out_of_order,
             events_read_early,
             inputs_cut,
+            closure_events_unasked,
         } = self;
         Self {
             runs_dropped: f(runs_dropped, other.runs_dropped),
@@ -495,6 +508,7 @@ impl LossCounters {
             ),
             events_read_early: f(events_read_early, other.events_read_early),
             inputs_cut: f(inputs_cut, other.inputs_cut),
+            closure_events_unasked: f(closure_events_unasked, other.closure_events_unasked),
         }
     }
 }
@@ -1682,6 +1696,7 @@ mod loss_counters_tests {
             sequence_steps_out_of_order: 16,
             events_read_early: 17,
             inputs_cut: 18,
+            closure_events_unasked: 19,
         }
     }
 
@@ -1702,9 +1717,9 @@ mod loss_counters_tests {
         }
         assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
         let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
-        assert_eq!(counts, (1..=18).collect::<Vec<u64>>());
+        assert_eq!(counts, (1..=19).collect::<Vec<u64>>());
         assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
-        assert_eq!(LossCounters::default().iter().count(), 18);
+        assert_eq!(LossCounters::default().iter().count(), 19);
     }
 
     /// `zip_with` combines two counters kind by kind.
@@ -1723,7 +1738,7 @@ mod loss_counters_tests {
         let since = counters.zip_with(base, u64::saturating_sub);
         assert_eq!(
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 6, 5, 8, 9, 10, 11, 12, 13, 0, 15, 16, 17, 18]
+            vec![1, 2, 3, 4, 5, 6, 5, 8, 9, 10, 11, 12, 13, 0, 15, 16, 17, 18, 19]
         );
     }
 }

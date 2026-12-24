@@ -104,6 +104,9 @@ pub struct Losses {
     /// going past a limit of an input: 1,024 fields, a text of 262,144
     /// bytes, a list of 10,000 elements, 32 levels. Once per event.
     pub inputs_cut: u64,
+    /// Events that a closure took past the twenty it lists, where what comes after it
+    /// asks each: such an event waits for nothing. Once per event at each stream.
+    pub closure_events_unasked: u64,
 }
 
 impl From<LossCounters> for Losses {
@@ -124,6 +127,7 @@ impl From<LossCounters> for Losses {
             sequence_steps_out_of_order: l.sequence_steps_out_of_order,
             events_read_early: l.events_read_early,
             inputs_cut: l.inputs_cut,
+            closure_events_unasked: l.closure_events_unasked,
         }
     }
 }

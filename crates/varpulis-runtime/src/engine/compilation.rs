@@ -11,7 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, info, warn};
 use varpulis_core::ast::{Expr, StreamOp, StreamSource};
 use varpulis_core::validate::filters::Filters;
-use varpulis_core::validate::match_conditions::{and, settle, Bodies};
+use varpulis_core::validate::match_conditions::{and, settle, Bodies, Settled};
 
 use super::types::{
     AlertConfig, EmitConfig, EmitExprConfig, EmitSource, FieldAggregateInfo, LogConfig,
@@ -99,12 +99,12 @@ impl Engine {
         let settled = settle(
             &around.bodies,
             &self.floats,
+            &around.filters,
             name,
             &declared,
             &mut source,
             &mut ops,
         );
-        let settled = settled.unwrap_or_default();
         let (source, ops) = (&source, ops.as_slice());
         // How far behind a join reads its sources' clocks: its
         // `.watermark(out_of_order:)` and its `.allowed_lateness()`, one on
@@ -165,15 +165,8 @@ impl Engine {
         }
 
         // Check if we have sequence operations and build SASE+ engine
-        let (mut runtime_ops, mut sase_engine, hamlet_aggregator) = self
-            .compile_ops_with_sequences(
-                name,
-                source,
-                settled.named.as_ref(),
-                ops,
-                &step_aliases,
-                around,
-            )?;
+        let (mut runtime_ops, mut sase_engine, hamlet_aggregator) =
+            self.compile_ops_with_sequences(name, source, &settled, ops, &step_aliases, around)?;
         // The engine knows what feeds each type the pattern reads: it gives
         // it its clock (`dispatch::PatternClock`), and those of its steps
         // (`dispatch::StepTimes`).
@@ -447,7 +440,7 @@ impl Engine {
         &self,
         name: &str,
         source: &StreamSource,
-        completed: Option<&varpulis_core::ast::SasePatternExpr>,
+        settled: &Settled,
         ops: &[StreamOp],
         step_aliases: &[String],
         around: &Around<'_>,
@@ -1150,7 +1143,7 @@ impl Engine {
         // === Detection Mode (SASE) ===
         let sase_engine = self.compile_sase_detection(
             source,
-            completed,
+            settled,
             first_step_condition.as_ref(),
             &followed_by_clauses,
             &negation_clauses,
@@ -1473,7 +1466,7 @@ impl Engine {
     fn compile_sase_detection(
         &self,
         source: &StreamSource,
-        completed: Option<&varpulis_core::ast::SasePatternExpr>,
+        settled: &Settled,
         first_step_condition: Option<&Expr>,
         followed_by_clauses: &[varpulis_core::ast::FollowedByClause],
         negation_clauses: &[varpulis_core::ast::FollowedByClause],
@@ -1504,6 +1497,10 @@ impl Engine {
             is_alias: &is_alias,
             streams: &read_through,
         };
+        // Which events of its last closure give a match, by a `.where()` after the
+        // pattern.
+        let gives = settled.gives.as_ref();
+        let gives = gives.map(|condition| compiler::step_condition(condition, &is_alias));
 
         if !followed_by_clauses.is_empty() || matches!(source, StreamSource::Sequence(_)) {
             // The matches come before the other operators.
@@ -1535,6 +1532,10 @@ impl Engine {
 
                 // Apply explicit selection / emission mode operators
                 engine = apply_sase_modes(engine, selection_mode, emission_mode);
+                engine = engine.with_fields_tied(settled.tied.clone());
+                if let Some(condition) = gives {
+                    engine = engine.with_matches_where(condition);
+                }
 
                 // Add global negation conditions
                 for clause in negation_clauses {
@@ -1595,7 +1596,7 @@ impl Engine {
             // Compile the named pattern expression to a SASE pattern: the
             // stream's copy when a `.where()` after it completes its last
             // step (`match_conditions::settle`).
-            let expr = completed.unwrap_or(&named_pattern.expr);
+            let expr = settled.named.as_ref().unwrap_or(&named_pattern.expr);
             if let Some(pattern) = compiler::compile_named_pattern(expr, within_duration, names) {
                 let mut engine = time_semantics.apply(SaseEngine::new(pattern));
 
@@ -1608,6 +1609,10 @@ impl Engine {
 
                 // Apply explicit selection / emission mode operators
                 engine = apply_sase_modes(engine, selection_mode, emission_mode);
+                engine = engine.with_fields_tied(settled.tied.clone());
+                if let Some(condition) = gives {
+                    engine = engine.with_matches_where(condition);
+                }
 
                 // `.not(C)` on the stream cancels the pattern's runs, as it
                 // does an inline sequence's.

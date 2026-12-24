@@ -9,6 +9,9 @@
 //!
 //! Then snapshots that hold the events of a step by the name of the stream it
 //! reads them through ([`OVER_A_FILTER`]).
+//!
+//! And snapshots whose runs hold events of a closure that a `.where()` refuses
+//! ([`CLOSURES`]).
 
 use varpulis_engine::{CompileOptions, Program, TimerClock};
 
@@ -401,4 +404,74 @@ fn a_run_of_v0_11_0_starts_at_the_earliest_event_of_an_and_over_a_filter() {
         restored_count += 1;
     }
     assert_eq!(restored_count, 2);
+}
+
+/// The programs whose snapshots are in `fixtures/snapshots_of_closures_at_7c1b29bc.txt`.
+/// Their `.where()` says which events of the closure wait, and for what. Where the
+/// snapshots were written it filtered the matches, and the runs hold every event.
+const CLOSURES: [(&str, &str); 2] = [
+    (
+        "closure",
+        "
+stream S = Login as l -> all Purchase as p -> Refund as r
+    .within(1h)
+    .where(p.amount > 100)
+    .emit(order: p.order)
+",
+    ),
+    (
+        "step",
+        "
+stream S = Login as l -> all Purchase as p -> Refund as r -> Logout
+    .within(1h)
+    .where(r.order == p.order)
+    .emit(order: p.order)
+",
+    ),
+];
+
+/// A run that an older snapshot holds is judged event by event: those that fail the
+/// condition wait no more, in the closure and past the step that reads them. The run
+/// goes on as the one that never stopped, and gives no match for them.
+#[test]
+fn the_events_of_a_closure_that_an_older_snapshot_holds_are_judged() {
+    let declared = ["Login", "Purchase", "Refund", "Logout"]
+        .map(|ty| format!("event {ty}:\n    order: str\n    amount: int\n"));
+    let fed = [
+        ("Login", r#""order": "", "amount": 0"#),
+        ("Purchase", r#""order": "o1", "amount": 50"#),
+        ("Purchase", r#""order": "o2", "amount": 500"#),
+        ("Refund", r#""order": "o2", "amount": 0"#),
+        ("Logout", r#""order": "", "amount": 0"#),
+    ];
+    let events: Vec<(&str, String)> = (1..)
+        .zip(fed)
+        .map(|(n, (ty, fields))| {
+            let at = 1_764_583_200_000_i64 + 1000 * n;
+            (ty, format!(r#"{{"timestamp": {at}, {fields}}}"#))
+        })
+        .collect();
+    let fixture = include_str!("fixtures/snapshots_of_closures_at_7c1b29bc.txt");
+    let mut read = 0;
+    for line in fixture.lines().filter(|line| !line.starts_with('#')) {
+        let [name, cut, snapshot] = line.splitn(3, ' ').collect::<Vec<_>>()[..] else {
+            panic!("{line}");
+        };
+        let cut: usize = cut.parse().unwrap();
+        let (_, vpl) = CLOSURES.iter().find(|(known, _)| *known == name).unwrap();
+        let vpl = format!("{}{vpl}", declared.concat());
+        let whole = run(&mut compile(&vpl, false), &events);
+        let mut restored = compile(&vpl, false);
+        restored.restore(snapshot.as_bytes()).unwrap();
+        let resumed = run(&mut restored, &events[cut..]);
+        assert_eq!(resumed, whole[cut..], "{name} after {cut} events");
+        let orders: Vec<_> = resumed
+            .iter()
+            .flatten()
+            .map(|(.., e)| &e["order"])
+            .collect();
+        assert_eq!(orders, ["o2"], "{name} after {cut} events");
+        read += 1;
+    }
+    assert_eq!(read, 4);
 }

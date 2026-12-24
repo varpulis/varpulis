@@ -32,6 +32,8 @@ pub struct NegationConstraint {
     /// confirms it. A trailing negated step (`A -> NOT B`) is the opposite:
     /// its deadline passing is what completes the match.
     pub until_next: bool,
+    /// [`super::and_op::NegationInfo::asks_each`].
+    pub(crate) asks_each: bool,
 }
 
 impl NegationConstraint {
