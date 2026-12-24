@@ -693,9 +693,6 @@ struct Trends {
     /// for the trend holds its base only, and the event that moves the base
     /// opens no other run ([`SaseEngine::move_base`]). None otherwise.
     anchors: Box<[usize]>,
-    /// A `.not()` clause of the pattern forbids another type than that of one
-    /// of its trends.
-    forbids_another: bool,
 }
 
 /// A state a run is at a trend from ([`Trends`]).
@@ -940,14 +937,7 @@ impl Trends {
             opens_at_sites,
             keyed_by_event,
             anchors: anchors.into_boxed_slice(),
-            forbids_another: false,
         }
-    }
-
-    /// The pattern has a `.not()` clause that forbids `event_type`.
-    fn forbid(&mut self, nfa: &Nfa, event_type: &str) {
-        let mut trends = self.sites.iter().flatten().map(|site| site.trend);
-        self.forbids_another |= trends.any(|trend| !takes_type(&nfa.states[trend], event_type));
     }
 
     /// Whether the pattern has a trend.
@@ -972,30 +962,21 @@ impl Trends {
         run: &Run,
         event: &varpulis_core::Event,
         mode: EmissionMode,
-        strategy: SelectionStrategy,
         evaluator: Option<&dyn ExprEvaluator>,
     ) -> bool {
         self.site(run.current_state)
             .is_some_and(|site| of_the_group(&nfa.states[site.trend], run, event, evaluator))
-            && self.ends_by(nfa, run, &event.event_type, mode, strategy)
+            && self.ends_by(nfa, run, &event.event_type, mode)
     }
 
     /// Whether an event of `event_type` and of the group of `run`, at a trend or
     /// waiting for it, ends the run where it is past its `within`. When time
-    /// completes the run, one of the trend's type does: the group's readings
-    /// have come that far. One of another type says nothing of them. And where
-    /// another type can still end the run or cancel it (that of a `.not()`
-    /// clause or of the absence after the trend, or under `.strict()` any the
-    /// pattern reads), no event does: the clock ends it, once each of those types
-    /// has come that far too ([`SaseEngine::holding_types`]).
-    fn ends_by(
-        &self,
-        nfa: &Nfa,
-        run: &Run,
-        event_type: &str,
-        mode: EmissionMode,
-        strategy: SelectionStrategy,
-    ) -> bool {
+    /// completes the run, one of the trend's type does, as a dip does: the
+    /// group's readings have come that far. One of another type says nothing of
+    /// them. With an absence after the trend no event does: the clock ends the
+    /// run, once the type the absence forbids has come that far too, as it ends
+    /// a run whose group has gone silent ([`SaseEngine::holding_types`]).
+    fn ends_by(&self, nfa: &Nfa, run: &Run, event_type: &str, mode: EmissionMode) -> bool {
         let Some(site) = self.site(run.current_state) else {
             return false;
         };
@@ -1003,12 +984,7 @@ impl Trends {
         if !is_wait(nfa, state, mode != EmissionMode::Each) {
             return true;
         }
-        let trend = &nfa.states[site.trend];
-        let strict = strategy == SelectionStrategy::StrictContiguous;
-        takes_type(trend, event_type)
-            && !self.forbids_another
-            && !absence_follows_closure(nfa, state)
-            && (!strict || nfa.types_read().all(|ty| takes_type(trend, ty)))
+        takes_type(&nfa.states[site.trend], event_type) && !absence_follows_closure(nfa, state)
     }
 }
 
@@ -2944,7 +2920,6 @@ impl SaseEngine {
         // It judges a run wherever it waits: every step's alias is earlier.
         let aliases = super::nfa::all_aliases(&self.nfa);
         let step = Earlier { before: &aliases };
-        self.trends.forbid(&self.nfa, &event_type);
         self.global_negations.push(GlobalNegation {
             event_type,
             predicate: predicate.map(|p| in_reading_order(p, step)),
@@ -3631,7 +3606,7 @@ impl SaseEngine {
                 .filter(|r| !r.invalidated && !arrived.contains(&r.seq) && group(r))
             {
                 if ordered && run.event_time_excludes(event.timestamp) {
-                    if !trends.ends_by(&self.nfa, run, &event.event_type, mode, self.strategy) {
+                    if !trends.ends_by(&self.nfa, run, &event.event_type, mode) {
                         continue;
                     }
                     if steps.is_some_and(|steps| steps.is_of_use(run, clocks)) {
@@ -4415,7 +4390,7 @@ impl SaseEngine {
                 // thing that can promise no such event is coming.
                 if run.event_time_excludes(event.timestamp) {
                     // One run per trend, as in `process_runs_shared`.
-                    if trend && trends.ends_at(nfa, run, &event, mode, strategy, evaluator) {
+                    if trend && trends.ends_at(nfa, run, &event, mode, evaluator) {
                         if steps.is_some_and(|steps| steps.is_of_use(run, clocks)) {
                             offered.aside.push(run.seq);
                             continue;
@@ -4808,7 +4783,6 @@ impl SaseEngine {
                         run,
                         &event,
                         mode,
-                        self.strategy,
                         self.evaluator.as_deref(),
                     )
                 {

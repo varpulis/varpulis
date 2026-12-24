@@ -42,16 +42,18 @@ A trend (`.increasing()`, `.decreasing()`, a closure whose condition reads its
 own alias) that ends the pattern, once its `within` has passed, gives its match
 at its group's next event of the trend's type, or when the clock of that type has
 passed its end. An event of another type does not end it: a reading that comes
-late, but inside the `within`, goes on with the trend. Where a `.not()` or an
-absence after the trend forbids another type, the match waits for the clock of
-that type as well, so a forbidden event that comes late cancels it; under
-`.strict()`, it waits for every type the pattern reads ([One run per
+late, but inside the `within`, goes on with the trend. A match that an event
+completes comes at once, and a forbidden event read after it cancels nothing;
+one that time completes waits for the clock of the types that can cancel it, that
+of a `.not()` or of an absence after the trend, or under `.strict()` any the
+pattern reads ([One run per
 trend](docs/guides/sase-patterns.md#one-run-per-trend)).
 
 - Over an input in time order too, some matches come at a later call, with the
   same date: in `Login as l -> all Reading.increasing(v) as r`, at the next
-  `Reading` past the `within`, whatever `Login` comes first; with `.not(Reset)`,
-  once a `Reset` past it has been read as well, or at the end of the input.
+  `Reading` past the `within`, whatever `Login` comes first; with `-> NOT Reset`
+  after the trend, once a `Reset` past it has been read, or at the end of the
+  input.
 
 ### Changed (breaking): a string, a list and a map are shared
 

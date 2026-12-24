@@ -2388,9 +2388,8 @@ stream Out = P.emit(k: a.k)
     assert!(given(vpl, lines, "Out").is_empty());
 }
 
-/// A trend past its `within` ends by the readings of its own group, or by
-/// their clock: an event of another type ends none, and one that can cancel its
-/// match holds it as it holds an absence.
+/// A trend past its `within` ends by the readings of its own group, or by the
+/// clocks of all that can cancel its match: an event of another type ends none.
 #[test]
 fn a_trend_past_its_within_ends_by_its_own_readings() {
     let after_a_step = "stream Rise = Q as p -> all T.increasing(v) as t
@@ -2426,20 +2425,17 @@ fn a_trend_past_its_within_ends_by_its_own_readings() {
     assert_eq!(rises, ["20: Rise a=6 n=2 @8"]);
 
     // Under `.strict()` a `Q` that comes late, inside the `within`, ends the
-    // rise where it is stamped.
+    // rise where it is stamped, unless a reading past the `within` has.
     let strict = after_a_step.replace(".within(5s)", ".within(5s)\n    .strict()");
-    let lines = "@0s Q { n: 1 }
-@1s T { v: 1 }
-@2s T { v: 2 }
-@11s T { v: 5 }
-@4s Q { n: 2 }
-@30s Q { n: 3 }
-@30s T { v: 0 }
-";
-    assert_eq!(given(&strict, lines, "Rise"), ["4: Rise n=2 q=1 @4"]);
+    let rise = "@0s Q { n: 1 }\n@1s T { v: 1 }\n@2s T { v: 2 }\n";
+    let next = "@30s Q { n: 3 }\n@30s T { v: 0 }\n";
+    let inside = format!("{rise}@4s Q {{ n: 2 }}\n@11s T {{ v: 5 }}\n{next}");
+    assert_eq!(given(&strict, &inside, "Rise"), ["4: Rise n=2 q=1 @4"]);
+    let after = format!("{rise}@11s T {{ v: 5 }}\n@4s Q {{ n: 2 }}\n{next}");
+    assert_eq!(given(&strict, &after, "Rise"), ["11: Rise n=2 q=1 @5"]);
 
-    // A `D` cancels a rise it is inside of, whenever it is read, and cuts none
-    // short that it comes after.
+    // A `D` cancels a rise it is inside of while that is open: a reading past
+    // the `within` ends it at once, and what the clock ends waits for the `D`s.
     let with_a_not = "stream Rise = T as a -> all T.increasing(v) as t
     .within(10s)
     .partition_by(k)
@@ -2448,10 +2444,14 @@ fn a_trend_past_its_within_ends_by_its_own_readings() {
 ";
     let rise = "@0s D { k: 9 }\n@1s T { k: 1, v: 1 }\n@2s T { k: 1, v: 2 }\n";
     let beats = "@30s D { k: 9 }\n@40s T { k: 9, v: 0 }\n";
-    let late = format!("{rise}@20s T {{ k: 1, v: 5 }}\n@5s D {{ k: 1 }}\n{beats}");
-    assert!(given(with_a_not, &late, "Rise").is_empty());
-    let after = format!("{rise}@20s T {{ k: 1, v: 5 }}\n@15s D {{ k: 1 }}\n{beats}");
-    assert_eq!(given(with_a_not, &after, "Rise"), ["15: Rise k=1 n=1 @11"]);
+    for late in ["@5s D { k: 1 }", "@15s D { k: 1 }"] {
+        let ended = format!("{rise}@20s T {{ k: 1, v: 5 }}\n{late}\n{beats}");
+        assert_eq!(given(with_a_not, &ended, "Rise"), ["20: Rise k=1 n=1 @11"]);
+    }
+    let silent = format!("{rise}@20s T {{ k: 9, v: 0 }}\n@5s D {{ k: 1 }}\n{beats}");
+    assert!(given(with_a_not, &silent, "Rise").is_empty());
+    let silent = format!("{rise}@20s T {{ k: 9, v: 0 }}\n@15s D {{ k: 1 }}\n{beats}");
+    assert_eq!(given(with_a_not, &silent, "Rise"), ["15: Rise k=1 n=1 @11"]);
     let ahead =
         format!("{rise}@60s D {{ k: 1 }}\n@3s T {{ k: 1, v: 3 }}\n@40s T {{ k: 9, v: 0 }}\n");
     assert_eq!(given(with_a_not, &ahead, "Rise"), ["40: Rise k=1 n=2 @11"]);
@@ -2465,4 +2465,38 @@ stream Rise = P.emit(n: count(t))
     assert!(given(then_silence, &cancelled, "Rise").is_empty());
     let not = format!("{rise}@10s X {{ v: 0 }}\n@30s T {{ v: 0 }}\n");
     assert_eq!(given(then_silence, &not, "Rise"), ["10: Rise n=2 @9"]);
+}
+
+/// A reading past the `within` ends the rise of its group whatever could still
+/// cancel it: of twelve rises one after the other, none waits for a `D` that
+/// never comes, and few runs are open.
+#[test]
+fn a_rise_gives_its_place_to_the_next() {
+    let forms = [
+        "stream Rise = T as a -> all T.increasing(v) as t
+    .within(10s)
+    .not(D)
+    .emit(n: count(t))
+",
+        "stream Rise = (Q as a or T as a) -> all T.increasing(v) as t
+    .within(10s)
+    .strict()
+    .emit(n: count(t))
+",
+    ];
+    let mut input = "@0s Q { n: 1 }\n".to_string();
+    let mut rises = Vec::new();
+    for start in (100..340).step_by(20) {
+        for v in 0..3 {
+            input += &format!("@{}s T {{ v: {v} }}\n", start + v);
+        }
+        let next = start + 20;
+        let call = if next < 340 { next.to_string() } else { "end".to_string() };
+        rises.push(format!("{call}: Rise n=2 @{}", start + 10));
+    }
+    for form in forms {
+        let (given, losses) = given_at_most(Some(5), form, &input, "Rise");
+        assert_eq!(given, rises, "{form}");
+        assert_eq!(losses.runs_dropped, 0, "{form}");
+    }
 }
