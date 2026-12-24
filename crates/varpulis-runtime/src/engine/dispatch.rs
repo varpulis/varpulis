@@ -1391,7 +1391,8 @@ impl Engine {
 
     /// [`Self::process_batch_sync`], for events that came at the time `given`,
     /// when their host says it.
-    #[inline]
+    #[allow(clippy::inline_always)] // a call of one event costs it no other
+    #[inline(always)]
     fn process(
         &mut self,
         events: Vec<Event>,

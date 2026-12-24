@@ -96,8 +96,9 @@ also tries a rule from a script, in any language.
   how far back the events go that the program can still need, where they come in
   order within their type, or late by no more than the `.watermark()`. A host
   whose snapshot is refused, or lost, feeds again what it kept of that length,
-  and of how much later its events can come, each event with the arrival it had,
-  drops what comes out of it, and has the state back.
+  and of how much later its events can come, each event with the arrival it had;
+  under an idle grace, the last event of a quiet type too, however far back. It
+  drops what comes out of them, and has the state back.
 - **`Program::set_trace` / `take_trace`**: the streams that read each event,
   whether each gave a result, the open runs of its pattern and what it emits,
   for a host that explains a rule.

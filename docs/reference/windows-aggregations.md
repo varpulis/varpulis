@@ -253,9 +253,11 @@ that of the event at hand, or to the tick, and what the silence has closed by
 then comes out before the event is read. So the same events give the same
 results whether they are read as they come or all at once after an outage, with
 many ticks or with none, and by a program that was stopped: its snapshot keeps
-the arrivals. The [time of an event](../language/syntax.md#the-time-of-an-event)
-is never later than its arrival either, so a source whose clock is ahead closes
-no window of the others.
+the arrivals. Only the call that gives a result differs, and so its place among
+those of other calls: what one call closes comes in time order. The
+[time of an event](../language/syntax.md#the-time-of-an-event) is never later
+than its arrival either, so a source whose clock is ahead closes no window of
+the others.
 
 A host that gives no arrival counts silence on the clock of the machine: from
 when it feeds an event, and from the restore of a snapshot. It calls

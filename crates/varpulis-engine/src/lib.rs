@@ -687,7 +687,8 @@ impl Program {
     ///   closes by `arrival` closes first, as if [`Program::tick_at`] had been
     ///   called with it just before, then the event is read. So neither the
     ///   number of ticks between two events nor the speed at which a backlog is
-    ///   read changes a result, but for the call that returns it.
+    ///   read changes a result: only the call that returns it, and so its place
+    ///   among those of other calls.
     ///
     /// Events are fed in the order they came, and each with its arrival: one
     /// that is fed without is read as if it came now. An arrival before the last
@@ -1207,7 +1208,9 @@ impl Program {
     /// first event: the host then feeds all of them. Under an idle grace
     /// ([`Program::set_idle_grace`]), a type that is quiet, or never came, is
     /// at the time that goes by, less the grace and less what its events take to
-    /// come. The time that goes by is the latest arrival, or that of the last
+    /// come. Its silence counts from its last event, or from the first of all
+    /// where it never came: the host feeds that one again too, however far back
+    /// it is. The time that goes by is the latest arrival, or that of the last
     /// tick, which the host tells again once it has fed the events
     /// ([`Program::tick_at`]). For a host that gives neither it is the clock of
     /// the machine, and each silence starts again with the events fed again. The

@@ -884,23 +884,20 @@ fn with_ticks(dice: &mut Dice, input: &Input) -> Input {
     ticked
 }
 
-/// The results of each stream, in the order it gives them.
-fn by_stream(given: &[Vec<String>]) -> BTreeMap<String, Vec<String>> {
-    let mut streams: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for line in given.iter().flatten() {
-        let (stream, _) = line.split_once(' ').unwrap();
-        streams
-            .entry(stream.to_string())
-            .or_default()
-            .push(line.clone());
-    }
-    streams
+/// The results given, whatever the call. One call gives them by date, two as
+/// they fall due, and an absence that a late event started falls due as much
+/// after its deadline as that event came late.
+fn results(given: &[Vec<String>]) -> Vec<String> {
+    let mut results = given.concat();
+    results.sort_unstable();
+    results
 }
 
 /// The same events, with the same arrivals, give the same results at the same
-/// dates, in the same order for each stream, and lose the same: read as a
-/// backlog; with ticks between them; and stopped and restored after every event
-/// and every tick. Only the call that gives a result differs.
+/// dates, and lose the same, read as a backlog or with ticks between them: only
+/// the call that gives a result differs. Stopped and restored after every event
+/// and every tick, a program gives what the one that never stopped gives, call
+/// for call.
 #[test]
 fn a_backlog_a_live_run_and_a_restarted_one_give_the_same() {
     let grace = Duration::from_secs(5);
@@ -914,22 +911,20 @@ fn a_backlog_a_live_run_and_a_restarted_one_give_the_same() {
                 let mut program = compile(vpl);
                 program.set_idle_grace(Some(grace));
                 let given = by_step(&mut program, input);
-                (by_stream(&given), counted(&program.losses()))
+                (given, counted(&program.losses()))
             };
-            let backlog = run(&input);
+            let (backlog, lost) = run(&input);
+            let (as_it_came, lost_live) = run(&live);
             let says = || format!("{what}, seed {seed}:\n{vpl}\n{live:#?}");
-            assert_eq!(run(&live), backlog, "{}", says());
-            let stopped = by_stream(&stopped_at_every_cut(vpl, grace, &live));
-            assert_eq!(stopped, backlog.0, "{}", says());
-            *given_in_all.entry(what).or_insert(0) +=
-                backlog.0.values().map(Vec::len).sum::<usize>();
+            assert_eq!(results(&as_it_came), results(&backlog), "{}", says());
+            assert_eq!(lost_live, lost, "{}", says());
+            let stopped = stopped_at_every_cut(vpl, grace, &live);
+            assert_eq!(stopped, as_it_came, "{}", says());
+            *given_in_all.entry(what).or_insert(0) += results(&backlog).len();
         }
     }
     // Each program has something to give.
-    assert!(
-        given_in_all.len() == WAITING.len() && given_in_all.values().all(|n| *n > 0),
-        "{given_in_all:?}"
-    );
+    assert!(given_in_all.values().all(|n| *n > 50), "{given_in_all:?}");
 }
 
 /// The clock of the machine counts for nothing where events come with their
@@ -938,30 +933,32 @@ fn a_backlog_a_live_run_and_a_restarted_one_give_the_same() {
 #[test]
 fn the_same_events_a_century_away_give_the_same() {
     for (what, vpl) in WAITING {
-        let input = made_up(&mut Dice(7));
-        let given = [-36_525, 0, 36_525].map(|days| {
-            let away = TimeDelta::days(days);
-            let mut program = compile(vpl);
-            program.set_idle_grace(Some(Duration::from_secs(5)));
-            let mut given = Vec::new();
-            for (came, step) in &input {
-                let mut step = step.clone();
-                if let Step::Feed(_, payload) = &mut step {
-                    let time = payload.get("@timestamp").and_then(Value::as_str);
-                    let time = time.and_then(|time| DateTime::parse_from_rfc3339(time).ok());
-                    if let Some(time) = time {
-                        payload["@timestamp"] = (time + away).to_rfc3339().into();
+        let mut results = 0;
+        for seed in 1..=6 {
+            let input = made_up(&mut Dice(seed));
+            let given = [-36_525, 0, 36_525].map(|days| {
+                let away = TimeDelta::days(days);
+                let mut program = compile(vpl);
+                program.set_idle_grace(Some(Duration::from_secs(5)));
+                let mut given = Vec::new();
+                for (came, step) in &input {
+                    let mut step = step.clone();
+                    if let Step::Feed(_, payload) = &mut step {
+                        let time = payload.get("@timestamp").and_then(Value::as_str);
+                        let time = time.and_then(|time| DateTime::parse_from_rfc3339(time).ok());
+                        if let Some(time) = time {
+                            payload["@timestamp"] = (time + away).to_rfc3339().into();
+                        }
                     }
+                    let step = (*came + away, step);
+                    given.push(shown(&give(&mut program, &step), t0() + away));
                 }
-                given.push(shown(
-                    &give(&mut program, &(*came + away, step)),
-                    t0() + away,
-                ));
-            }
-            (given, counted(&program.losses()))
-        });
-        assert!(!given[1].0.concat().is_empty(), "{what}");
-        assert_eq!(given[0], given[1], "{what}");
-        assert_eq!(given[2], given[1], "{what}");
+                (given, counted(&program.losses()))
+            });
+            assert_eq!(given[0], given[1], "{what}, {seed}");
+            assert_eq!(given[2], given[1], "{what}, {seed}");
+            results += given[1].0.concat().len();
+        }
+        assert!(results > 0, "{what}");
     }
 }
