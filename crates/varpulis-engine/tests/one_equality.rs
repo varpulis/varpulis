@@ -214,7 +214,7 @@ fn one_value_in_an_expression() {
         ("[x] == [y]", Some(false)),
         ("{\"a\": x} == {\"a\": y}", Some(false)),
         ("same(x, y)", None),
-        ("if x == y then true else false", Some(false)),
+        ("if x == y then true else false", None),
     ];
     let ys = Value::array(forms.clone());
     for (expression, of_unread) in holds {

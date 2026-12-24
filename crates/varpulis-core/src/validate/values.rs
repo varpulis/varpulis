@@ -36,7 +36,7 @@ use crate::ast::{
     Arg, BinOp, Expr, FollowedByClause, Program, SelectItem, Stmt, StreamOp, StreamSource, UnaryOp,
 };
 use crate::span::{Span, Spanned};
-use crate::{arith, beside, Value};
+use crate::{arith, beside, constant, Value};
 
 /// An operation that has no value.
 pub(super) const NO_VALUE: &str = "E062";
@@ -384,7 +384,8 @@ pub(super) fn of_two_kinds(e: &Expr) -> Option<&'static str> {
     let Expr::Binary { op, left, right } = e else {
         return None;
     };
-    let (left, right) = (literal(left)?, literal(right)?);
+    let value = |side: &Expr| constant::value(side, &mut 0).ok();
+    let (left, right) = (value(left)?, value(right)?);
     beside::is_of_two_kinds(*op, &left, &right).then(|| why(*op, &left, &right))
 }
 

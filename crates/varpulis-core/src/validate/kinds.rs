@@ -811,7 +811,7 @@ pub(super) fn operation(
         .iter()
         .filter(|(_, kinds)| *kinds != Kinds::ANY)
         .map(|(e, kinds)| match e.literal() {
-            Expr::Array(_) if listed.is_some() && std::ptr::eq(*e, right) => {
+            Expr::Array(_) if matches!(op, BinOp::In | BinOp::NotIn) && std::ptr::eq(*e, right) => {
                 format!("each value of {} is {kinds}", quoted(e))
             }
             _ => format!("{} is {kinds}", quoted(e)),

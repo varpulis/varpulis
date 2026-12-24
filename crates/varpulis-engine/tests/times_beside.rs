@@ -221,8 +221,16 @@ impl Declared {
             // The grid of a comparison is one whichever side is declared.
             "l > r" => less(r, l),
             "l >= r" => at_most(r, l),
-            "l in [r]" => Some(equal(l, r).unwrap_or(false)),
-            "l not in [r]" => Some(!equal(l, r).unwrap_or(false)),
+            // An element of a list is the value it is, whatever its field is declared.
+            "l in [r]" | "l not in [r]" => {
+                let is_declared = self.left;
+                let equal = if is_declared {
+                    equal(l, r)
+                } else {
+                    self::equal(l, r)
+                };
+                Some(equal.unwrap_or(false) == (test == "l in [r]"))
+            }
             _ => unreachable!("{test}"),
         }
     }
