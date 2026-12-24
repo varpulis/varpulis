@@ -5933,7 +5933,9 @@ fn judge_not(
     let captured = &run.captured;
     let forbids = match closure {
         None => rest_holds(Some(rest), event, captured, evaluator),
-        Some(alias) => fits_whatever_is_taken(rest, event, captured, alias, evaluator),
+        Some(alias) => {
+            rest.is_none_or(|rest| holds_whatever_is_taken(rest, event, captured, alias, evaluator))
+        }
     };
     if !forbids {
         return;
@@ -5943,22 +5945,6 @@ fn judge_not(
     } else {
         run.invalidated = true;
     }
-}
-
-/// Whether `rest`, what is left of the `where` of a `.not()`, holds of `event` whatever
-/// the closure `alias` takes. Nothing is counted: the clause is asked again.
-fn fits_whatever_is_taken(
-    rest: Option<&Predicate>,
-    event: &varpulis_core::Event,
-    captured: &FxHashMap<String, SharedEvent>,
-    alias: &str,
-    evaluator: Option<&dyn ExprEvaluator>,
-) -> bool {
-    rest.is_none_or(|rest| {
-        let uncounted = evaluator.map(Uncounted);
-        let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
-        quietly(|| holds_whatever_is_taken(rest, event, captured, alias, evaluator))
-    })
 }
 
 /// [`judge_not`] for a clause that is asked of each event of the closure `waited`
@@ -5987,7 +5973,13 @@ fn judge_not_of_each(
     }
     if waited.is_open(run)
         && !look.is_some_and(Look::reads_the_closure)
-        && fits_whatever_is_taken(rest, event, &run.captured, &waited.alias, evaluator)
+        && rest.is_none_or(|rest| {
+            // Counted as each is asked.
+            let uncounted = evaluator.map(Uncounted);
+            let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
+            let (alias, captured) = (&waited.alias, &run.captured);
+            quietly(|| holds_whatever_is_taken(rest, event, captured, alias, evaluator))
+        })
     {
         judge_not(run, None, event, ordered, evaluator, None);
         return;

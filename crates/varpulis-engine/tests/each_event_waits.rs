@@ -614,6 +614,15 @@ fn a_not_on_a_closure_that_ends_the_pattern_leaves_the_events_to_come() {
         assert_eq!(bought(own, ops, refund), first, "{ops}");
     }
     assert_eq!(bought("", kind, "kind: \"one\", order: 2"), all);
+    // One without an order says nothing, and counts once.
+    let vpl = "stream Paid = Login as l -> all Purchase as p
+        .within(1h).not(Refund where order == p.order).emit(order: p.order)";
+    let mut program = compile(vpl);
+    let lines = "@1s Login { n: 1 }; @1s Login { n: 2 }; @2s Purchase { order: 1 }; \
+         @3s Refund { n: 1 }; @4s Purchase { order: 2 }";
+    let fed = |event| program.feed(event).unwrap().len();
+    assert_eq!(events(lines).into_iter().map(fed).sum::<usize>(), 4);
+    assert_eq!(program.losses().filters_without_value, 1);
     // The events of one match are given together: the last says for them all.
     let together = &format!(".longest() {by_order}");
     assert_eq!(bought("", together, "order: 2"), Vec::<String>::new());

@@ -33,8 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An event past the twenty that a closure lists waits for nothing. Where what comes
   after the closure asks each of its events, `losses().closure_events_unasked` counts
   those past the list.
-- The matches of one event, and those of one deadline, come in the order their runs
-  started.
+- The matches of one event, and those of one deadline for each key, come in the order
+  their runs started.
 - Under `.subsets()`, a step, an absence or a `.not()` that reads the event of a
   closure, in a field that does not have one value in all of them, is refused (E056). Write `.each()`, `.longest()`, or the condition in a
   `.where()` after the last step.

@@ -86,7 +86,8 @@ pub(crate) fn takes_on_first_entry(
 
 /// Whether the condition `pred` holds of `event` whatever event the alias names,
 /// read in three values ([`first_entry_verdict`]): `kind == "all" or
-/// order == p.order` does of a `kind` of `all`, and `not p.vip` turns on `p`.
+/// order == p.order` does of a `kind` of `all`, and `not p.vip` turns on `p`. An event
+/// without a value that the condition reads is noted, as at a step.
 pub(crate) fn holds_whatever_is_taken(
     pred: &Predicate,
     event: &varpulis_core::Event,
@@ -96,7 +97,11 @@ pub(crate) fn holds_whatever_is_taken(
 ) -> bool {
     let cut = Cell::new(false);
     let reading = Reading::Condition;
-    let (truth, _) = first_entry_verdict(pred, event, captured, alias, evaluator, reading, &cut);
+    let (truth, without_value) =
+        first_entry_verdict(pred, event, captured, alias, evaluator, reading, &cut);
+    if without_value {
+        note_without_value();
+    }
     truth == Some(true) && !cut.get()
 }
 

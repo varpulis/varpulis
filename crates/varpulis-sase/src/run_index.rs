@@ -157,6 +157,12 @@ impl CapturedRef {
         self.from(event.get(&self.field)?)
     }
 
+    /// Whether the value is that of the field as it is.
+    #[inline]
+    pub(crate) const fn is_the_field(&self) -> bool {
+        self.arith.is_none()
+    }
+
     /// The value, `base` being that of the field.
     #[inline]
     pub(crate) fn from<'e>(&self, base: &'e Value) -> Option<Cow<'e, Value>> {
@@ -174,8 +180,8 @@ impl CapturedRef {
     }
 
     /// The field in `event`, one of several of a type. Their fields come most often in one
-    /// order, under names that they share: `last` is where the event before has it, and
-    /// its name there.
+    /// order, under names that they share: `last` is where the event before has it, if
+    /// one does, and its name there.
     #[inline]
     pub(crate) fn field_of_the_next<'e>(
         &self,

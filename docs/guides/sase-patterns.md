@@ -351,14 +351,14 @@ The closure ends at the first event that the step takes for one of its events, a
 - A `.not()` that fits whatever the closure takes ends the run too: `.not(Cancel where kind == "all" or order == p.order)`, at a `Cancel` of kind `all`, ends the purchases to come with those that wait, since it comes between their start and their end. An absence begins after the purchase: there the purchases to come go on.
 - A closure that ends the pattern gives a match as each of its events comes, so none waits: there a `.not()` ends the run where it fits whatever the closure takes, or says the same of all its events. `Login as l -> all Purchase as p .within(1h).not(Refund where order == p.order)` gives every purchase, and `.not(Refund)` those that come before the refund.
 - A `.where()` on the closure's event, `.where(p.amount > 100)`, says which purchases give a match. The others are in the closure, and in `count(p)`, and wait for nothing: a refund that no purchase waits for is not taken.
-- A step that takes its event for some of the purchases leaves the others in a run of their own, which counts among the [10,000](../language/syntax.md#conditions-without-a-value) that a pattern holds open: past them a run that would begin does not, and `runs_dropped` counts it.
+- A step that takes its event for some of the purchases leaves the others in a run of their own, which counts among the [10,000](../language/syntax.md#conditions-without-a-value) that a pattern holds open. When there is no place for it, those purchases wait no more, and `runs_dropped` counts it.
 - The closure lists its first twenty events ([the Kleene event cap](../language/operators.md#the-kleene-event-cap)), and it is those that wait. One past them waits for nothing: the match that it would have given does not come, and the program counts it in `closure_events_unasked`.
 - In a pattern with two closures it is each event of the second that waits. The first is over by then, and `b` alone names its last event.
 - An `and` or an `or` after the closure reads its last event, and `check` warns (W039) where another of its events would have another answer. Compare with an event before the closure there, `l.user`, and write `where user == l.user` in the closure.
 
 What asks each event costs by their number: an event of the step's type is compared with each event of each run that waits for one. Give the pattern a key (`partition by`), or write an equality with an earlier step beside the condition: with `user == l.user and order == p.order`, the runs of the other users are passed over before their events are asked.
 
-The matches of one event, and those of one deadline, come in the order their runs started. Of one run, the events that a step took for first come first, then the order is that of the closure.
+The matches of one event come in the order their runs started, and so do, for each key, those of [one deadline](#timeout-handling). Of one run, the events that a step took for first come first, then the order is that of the closure.
 
 For one match, by the last event of the closure, write `.longest()`.
 

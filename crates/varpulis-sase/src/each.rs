@@ -98,9 +98,15 @@ impl Compared {
     /// Whether it holds between `own`, the field of the event at hand, and `base`, that
     /// of the earlier event. `None` when the condition has to be read to know: a value
     /// is missing, which it counts, or the two take a walk, which it pays for.
-    #[inline]
+    #[allow(clippy::inline_always)] // it costs each event that waits no call
+    #[inline(always)]
     fn holds(&self, own: Option<&Value>, base: Option<&Value>) -> Option<bool> {
-        compare_at_once(own?, &*self.with.from(base?)?, self.op)
+        let (own, base) = (own?, base?);
+        if self.with.is_the_field() {
+            compare_at_once(own, base, self.op)
+        } else {
+            compare_at_once(own, &*self.with.from(base)?, self.op)
+        }
     }
 
     /// The field of the earlier event, which `run` holds under its alias.
@@ -158,7 +164,7 @@ impl Look {
             return true;
         }
         // The field of the event at hand, and where that of the last one asked was.
-        let mut own = [(None, (0, "")); Self::MOST];
+        let mut own = [(None, (usize::MAX, "")); Self::MOST];
         for ((own, _), one) in own.iter_mut().zip(&self.each) {
             *own = event.get(&one.field);
         }
