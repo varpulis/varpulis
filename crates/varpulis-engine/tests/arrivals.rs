@@ -884,12 +884,19 @@ fn a_type_not_read_yet_is_silent_since_the_first_event() {
     ]);
 }
 
-/// A time told before the last one moves nothing back, neither the clock of a
-/// type nor that of the types not read yet. An order that comes behind it waits
-/// as much longer.
+/// A time told before the last one moves nothing back, neither the silence of a
+/// type, nor its clock, nor that of the types not read yet. An order that comes
+/// behind it waits as much longer.
 #[test]
 fn a_time_told_before_the_last_moves_no_clock_back() {
     play(&[
+        (
+            "a visit that came before the last one, which came late",
+            "Visit 30 10
+             Visit 0
+             tick 81
+             tick 82: Visits @59.999 n=2",
+        ),
         (
             "an order that came before the last payment",
             "Order 0

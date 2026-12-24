@@ -613,6 +613,30 @@ stream Read = E
         }
     }
 
+    /// A silence that began with a time told takes no clock past the engine's
+    /// own, less the grace, whatever the type was stamped before it.
+    #[test]
+    fn a_silence_that_began_with_a_time_told_ends_a_grace_before_now() {
+        let mut engine = engine(0);
+        let from = Utc::now();
+        for (event_type, stamped, came) in [
+            ("Payment", -60, None),
+            ("Payment", -120, Some(-120)),
+            ("Order", -5, Some(-5)),
+        ] {
+            let at = |minutes| from + TimeDelta::minutes(minutes);
+            let event = Event::new(event_type).with_field("id", 7i64);
+            let event = vec![event.with_timestamp(at(stamped))];
+            match came {
+                Some(came) => engine.process_batch_sync_at(event, at(came)).unwrap(),
+                None => engine.process_batch_sync(event).unwrap(),
+            }
+        }
+        // The order has five minutes left.
+        engine.flush_watermark_sync().unwrap();
+        assert_eq!(given(&mut engine, from), []);
+    }
+
     /// A time outside the range of the clocks tells nothing: a tick moves no
     /// clock, and an event is read as if no arrival was told for it.
     #[test]

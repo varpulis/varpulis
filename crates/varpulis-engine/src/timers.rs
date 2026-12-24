@@ -38,7 +38,9 @@ pub enum TimerClock {
     /// fires before the event is processed. A replay of the same events fires
     /// the same timers at the same places. [`crate::Program::fire_due`] still
     /// moves the clock, for a host that knows event time has advanced while
-    /// nothing arrived.
+    /// nothing arrived. Under an idle grace
+    /// ([`crate::Program::set_idle_grace`]) the type of a timer is never silent:
+    /// what waits for it comes with its next event.
     EventTime,
 }
 

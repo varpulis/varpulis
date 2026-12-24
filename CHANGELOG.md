@@ -23,7 +23,8 @@ host](crates/varpulis-engine/README.md#a-live-host)).
   before that event is read. A backlog read at once gives what the live run
   gives, however often the host ticks, and so does a program stopped anywhere
   and restored: a snapshot keeps the arrivals. The type of a `timer()` that the
-  events fire is never silent.
+  events fire (`TimerClock::EventTime`) is never silent: what waits for it comes
+  with its next event.
 - `Program::tick_at` and `Engine::tick_sync_at` take the time, a `DateTime<Utc>`
   on the clock of the arrivals, in place of an `Instant`; one before the last
   moves nothing back. `Program` refuses a tick or an arrival outside years 1677
