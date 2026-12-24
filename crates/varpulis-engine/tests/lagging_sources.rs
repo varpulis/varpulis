@@ -2560,10 +2560,11 @@ stream Paid = P.emit(id: o.id)
         before += &format!("@{id}0s Order {{ id: {id} }}\n");
     }
     let fifth = "@50s Order { id: 5 }\n";
-    let paid: String = (1..=5)
-        .map(|id| format!("@{id}5s Pay {{ id: {id} }}\n"))
-        .collect();
-    let paid_and_silent = format!("{paid}@2000s Ack {{ id: 98 }}\n");
+    let mut paid_and_silent = String::new();
+    for id in 1..=5 {
+        paid_and_silent += &format!("@{id}5s Pay {{ id: {id} }}\n");
+    }
+    paid_and_silent += "@2000s Ack { id: 98 }\n";
     for vpl in &rules {
         let of_the_five = |lines: &str| {
             let (found, losses) = given_at_most(Some(4), vpl, lines, "Paid");
