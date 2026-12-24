@@ -955,6 +955,50 @@ events:
 end
 losses: join_events_evicted 1
 
+statement: a source whose types come one behind the other
+program:
+stream Paid = merge(Card, Transfer)
+stream Orders = left_join(Order, Paid)
+    .on(Order.order_id == Paid.order_id)
+    .window(5m)
+    .emit(order: Order.order_id, paid: Paid.amount)
+says: Clocks and Bounds: "For the pairs, a source that reads several types,
+  `stream Paid = merge(Card, Transfer)`, is as far as the one that is ahead.
+  With `.window(5m)`, a card payment of 9:06 lets the order of 9:00 go from the
+  pairs, and a transfer of 9:04 that comes after it does not match the order".
+  The order waits for both types all the same, and comes out alone when the
+  slower one has passed 9:05.
+events:
+@0s Order { order_id: "a1" }
+@6m Card { order_id: "b2", amount: 20.0 }
+@4m Transfer { order_id: "a1", amount: 10.0 }
+@20m Transfer { order_id: "c3", amount: 1.0 }
+=> Orders { order: "a1" }
+@20m Card { order_id: "c3", amount: 1.0 }
+end
+losses: values_left_out 1
+
+statement: the same, with the lag of one type in the `.watermark()` of the join
+program:
+stream Paid = merge(Card, Transfer)
+stream Orders = left_join(Order, Paid)
+    .on(Order.order_id == Paid.order_id)
+    .window(5m)
+    .watermark(out_of_order: 2m)
+    .emit(order: Order.order_id, paid: Paid.amount)
+says: Clocks and Bounds: "Write how far one type comes behind the other in the
+  `.watermark()` of the join: with `.watermark(out_of_order: 2m)`, that transfer
+  does".
+events:
+@0s Order { order_id: "a1" }
+@6m Card { order_id: "b2", amount: 20.0 }
+@4m Transfer { order_id: "a1", amount: 10.0 }
+=> Orders { order: "a1", paid: 10.0 }
+@20m Transfer { order_id: "c3", amount: 1.0 }
+@20m Card { order_id: "c3", amount: 1.0 }
+end
+losses: none
+
 statement: how long a join waits, row 1: a longer `.window()`
 program:
 stream Paid = join(Order, Payment)

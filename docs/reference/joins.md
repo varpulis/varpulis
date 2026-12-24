@@ -371,7 +371,10 @@ It comes out in time order among the closes of windows and the ends of
 absences. A stream below the join reads it in its place, as it reads the
 result of a window ([What a stream reads
 first](windows-aggregations.md#what-a-stream-reads-first)): a window below
-takes it in the window that holds 9:05.
+takes it in the window that holds 9:05. Events of one instant come out in the
+order the join took them. In a full join each side goes by the clock of the
+other, so one of the two can let its event out in an earlier call: that event
+comes first, below the join too.
 
 An event that has come out alone is let go of, and an event of the other
 source that comes later still does not match it. The delay is there for those:
@@ -556,6 +559,13 @@ sources, as said here. The events that an outer join gives alone go by what
 the program has read of the types feeding them, those that a filter stops and
 those without a key included
 ([When an Event Comes Out Alone](#when-an-event-comes-out-alone)).
+
+For the pairs, a source that reads several types,
+`stream Paid = merge(Card, Transfer)`, is as far as the one that is ahead. With
+`.window(5m)`, a card payment of 9:06 lets the order of 9:00 go from the pairs,
+and a transfer of 9:04 that comes after it does not match the order. Write how
+far one type comes behind the other in the `.watermark()` of the join: with
+`.watermark(out_of_order: 2m)`, that transfer does.
 
 Each source of a join has a clock: the latest time of an event the join has
 taken from it, none before its first. The newest clock is the latest of

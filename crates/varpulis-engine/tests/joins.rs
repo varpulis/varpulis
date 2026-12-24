@@ -1378,6 +1378,32 @@ fn each_side_of_a_full_join_comes_out_by_the_clock_of_the_other() {
     same_however_fed(vpl, lines);
 }
 
+/// Of one instant, the events a full join gives alone come out in the order it
+/// took them. Where the clock of one side alone has passed that instant, the
+/// event it lets out comes first, and the stream below reads it first.
+#[test]
+fn of_one_instant_what_a_full_join_gives_first_is_read_first() {
+    let vpl = "stream J = full_join(A, B)\n    .on(A.k == B.k)\n    .window(5s)\n    \
+               .emit(k: coalesce(A.k, B.k))\n\
+               stream W = J\n    .window(2)\n    .aggregate(a: first(k), b: last(k))\n    \
+               .emit(a: a, b: b)\n";
+    let lines = "@1s A { k: 1 }\n@1s B { k: 2 }";
+    assert_eq!(
+        same_however_fed(vpl, lines),
+        ["J @6 k=1", "J @6 k=2", "W @6 a=1 b=2"]
+    );
+    let lines = format!("{lines}\n@7s A {{ k: 3 }}\n@7s B {{ k: 4 }}");
+    assert_eq!(
+        by_call(&mut compile(vpl), &lines)[2..],
+        [
+            vec!["J @6 k=2"],
+            vec!["J @6 k=1", "W @6 a=2 b=1"],
+            vec!["J @12 k=3", "J @12 k=4", "W @12 a=3 b=4"]
+        ]
+    );
+    same_however_fed(vpl, &lines);
+}
+
 /// An event that a key lets go of past the thousand it holds comes out alone at
 /// its instant, and is counted.
 #[test]
@@ -1656,5 +1682,8 @@ fn a_source_gives_the_events_of_its_type_through_streams_with_no_operator() {
                stream J = join(A, P2)\n    .on(A.k == P2.k)\n    .window(1m)\n    \
                .emit(k: P2.k, type: P2.event_type)\n";
     let lines = "@1s A { k: 1 }\n@2s B { k: 1 }\n@3s P1 { k: 1 }";
-    assert_eq!(run(vpl, lines).0, ["J @2 k=1 type=P1", "J @3 k=1 type=P1"]);
+    assert_eq!(
+        run(vpl, lines).0,
+        ["J @2 k=1 type=\"P1\"", "J @3 k=1 type=\"P1\""]
+    );
 }
