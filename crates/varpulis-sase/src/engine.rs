@@ -9,7 +9,7 @@ use varpulis_core::PartitionKey;
 
 use super::advance::{
     advance_run_shared, complete_at_deadline, complete_run, could_take, of_the_group, passes_over,
-    same_group, says_nothing, step_matches, takes_on_first_entry, OrEffects, OrLeft,
+    same_group, says_nothing, step_matches, takes_on_first_entry, Effects, OrLeft,
     RunAdvanceResult,
 };
 use super::and_op::AndConfig;
@@ -384,9 +384,9 @@ struct OrPass {
 }
 
 impl OrPass {
-    /// Move what a run's advance produced into the pass, leaving `effects`
-    /// empty for the next run.
-    fn take(&mut self, effects: &mut OrEffects) {
+    /// Move what a run's advance did to its `or`s into the pass, leaving none
+    /// of it in `effects` for the next run.
+    fn take(&mut self, effects: &mut Effects) {
         self.forks.append(&mut effects.forks);
         self.left.append(&mut effects.left);
     }
@@ -1052,9 +1052,7 @@ impl Offered {
         };
         match advanced {
             // Into the trend: its first point, or one more.
-            RunAdvanceResult::Continue | RunAdvanceResult::CompleteAndContinue(_)
-                if !site.waiting =>
-            {
+            RunAdvanceResult::Continue | RunAdvanceResult::CompleteAndContinue if !site.waiting => {
                 self.group_holds |= site.first;
             }
             // Out of an anchor step, the pattern's first, that it was in.
@@ -1183,7 +1181,7 @@ impl Ending<'_> {
     fn end(&self, run: &mut Run, completed: &mut Vec<Completed>) {
         let passed = |of: &NegationConstraint| of.is_confirmed_event_time(self.watermark);
         if let Some(absence) = confirm_absences(self.nfa, run, passed) {
-            let done = complete_run(run, self.limits, self.mode, self.nfa).completed();
+            let done = complete_run(run, self.limits, self.mode, self.nfa);
             completed.extend(done.map(|done| done.at(absence.event_time_deadline)));
         }
         if run.is_timed_out_event_time(self.watermark) {
@@ -3955,7 +3953,6 @@ impl SaseEngine {
         }
         let usable = self.index_usable();
         let own = self.leaves_the_passed(clocks);
-        let mut completed: Vec<Completed> = Vec::new();
         let mut offered = Offered::default();
         // One run per trend (`Self::open_runs`): what the runs did with the
         // event, noted only for a pattern with a trend.
@@ -3971,8 +3968,9 @@ impl SaseEngine {
         let ordered = !processing_time && !event.time_unreadable();
 
         let mut pass = OrPass::default();
-        // Filled only by a run at an `or`; reused across the pass.
-        let mut effects = OrEffects::default();
+        // What the runs give as they complete, in its list, and what a run at
+        // an `or` did, taken out after each.
+        let mut effects = Effects::default();
         let nfa = &self.nfa;
         let trends = &self.trends;
         let strategy = self.strategy;
@@ -4039,7 +4037,8 @@ impl SaseEngine {
             // run with a closure).
             if processing_time {
                 for run in partition.runs.iter_mut().filter(|r| r.is_timed_out()) {
-                    completed.extend(complete_at_deadline(nfa, run, limits, mode));
+                    let given = complete_at_deadline(nfa, run, limits, mode);
+                    effects.completed.extend(given);
                 }
             }
 
@@ -4066,7 +4065,7 @@ impl SaseEngine {
                     mode,
                     &mut effects,
                 );
-                if !effects.is_empty() {
+                if effects.at_an_or() {
                     pass.take(&mut effects);
                 }
                 deadlines.moved(was, run, partition_key);
@@ -4083,7 +4082,7 @@ impl SaseEngine {
                     );
                 }
                 let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);
-                let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
+                let keep = Self::apply_advance(advanced, &mut offered.consumed);
                 Visit::of(keep, unmoved)
             };
 
@@ -4230,7 +4229,7 @@ impl SaseEngine {
             if partition.runs.len() > listed {
                 back_in_creation_order(&mut partition.runs);
             }
-            completed.extend(ended);
+            effects.completed.extend(ended);
 
             // Runs of an `or` family stay visited (the index does not park
             // them), so ending a family's other members is a sweep of the
@@ -4247,7 +4246,7 @@ impl SaseEngine {
                     !r.invalidated
                 });
                 if !losers.is_empty() {
-                    completed.retain(|run| !losers.contains(&run.seq()));
+                    effects.completed.retain(|run| !losers.contains(&run.seq()));
                 }
                 // IDX-03: the runs that left an `or` and won are filed now,
                 // as any other run that waits on a step the index plans.
@@ -4273,6 +4272,7 @@ impl SaseEngine {
         self.check_deadlines();
 
         // Emit in run creation order, as `process_runs_shared` does.
+        let mut completed = effects.completed;
         in_creation_order(&mut completed);
         if hidden {
             self.total_steps_out_of_order += 1;
@@ -4385,7 +4385,6 @@ impl SaseEngine {
                 index.expire_processing_time(Timestamp::now(), drop);
             }
         }
-        let mut completed: Vec<Completed> = Vec::new();
         let mut offered = Offered::default();
         // One run per trend (`Self::open_runs`): what the runs did with the
         // event, noted only for a pattern with a trend.
@@ -4431,8 +4430,9 @@ impl SaseEngine {
         }
         wake_late(&late, refuses, &mut woken);
         let mut pass = OrPass::default();
-        // Filled only by a run at an `or`; reused across the pass.
-        let mut effects = OrEffects::default();
+        // What the runs give as they complete, in its list, and what a run at
+        // an `or` did, taken out after each.
+        let mut effects = Effects::default();
 
         // The listed runs first, then the woken runs, each in the order they
         // were created (`seq`): the list is kept in that order, and a run that
@@ -4453,7 +4453,8 @@ impl SaseEngine {
                 // A closure that ends the pattern gives its match as its
                 // `within` ends it (the index parks no run with a closure).
                 if run.is_timed_out() {
-                    completed.extend(complete_at_deadline(&self.nfa, run, limits, mode));
+                    let given = complete_at_deadline(&self.nfa, run, limits, mode);
+                    effects.completed.extend(given);
                 }
                 leaving.end(i);
                 continue;
@@ -4486,7 +4487,7 @@ impl SaseEngine {
                         limits,
                         mode,
                     };
-                    ending.end(run, &mut completed);
+                    ending.end(run, &mut effects.completed);
                     offered.ended += 1;
                     if !run.or_families.is_empty() {
                         pass.release(&self.nfa, run);
@@ -4570,7 +4571,7 @@ impl SaseEngine {
                 mode,
                 &mut effects,
             );
-            if !effects.is_empty() {
+            if effects.at_an_or() {
                 pass.take(&mut effects);
             }
             if matches!(advanced, RunAdvanceResult::Invalidate) && !run.or_families.is_empty() {
@@ -4597,7 +4598,7 @@ impl SaseEngine {
             if !matches!(advanced, RunAdvanceResult::NoMatch) {
                 self.listed_deadlines.moved(was, run);
             }
-            let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
+            let keep = Self::apply_advance(advanced, &mut offered.consumed);
             if !keep {
                 leaving.end(i);
                 continue;
@@ -4663,7 +4664,7 @@ impl SaseEngine {
                 mode,
                 &mut effects,
             );
-            if !effects.is_empty() {
+            if effects.at_an_or() {
                 pass.take(&mut effects);
             }
             if run.invalidated {
@@ -4682,7 +4683,7 @@ impl SaseEngine {
                 );
             }
             let unmoved = matches!(advanced, RunAdvanceResult::NoMatch);
-            let keep = Self::apply_advance(advanced, &mut completed, &mut offered.consumed);
+            let keep = Self::apply_advance(advanced, &mut offered.consumed);
             match Visit::of(keep, unmoved) {
                 Visit::Unmoved => {}
                 Visit::Moved => moved.push(apart.remove(at)),
@@ -4708,7 +4709,7 @@ impl SaseEngine {
                     self.listed_deadlines.release(&run);
                 }
                 if !losers.is_empty() {
-                    completed.retain(|run| !losers.contains(&run.seq()));
+                    effects.completed.retain(|run| !losers.contains(&run.seq()));
                 }
                 // IDX-02: the runs that left an `or` and won are filed now,
                 // as any other run that waits on a step the index plans.
@@ -4727,6 +4728,7 @@ impl SaseEngine {
         // Emit in run creation order. The listed runs and the woken runs are
         // each visited in that order, one after the other; the copies an
         // `or` forks are numbered by parent (`in_parent_order`).
+        let mut completed = effects.completed;
         in_creation_order(&mut completed);
         if hidden {
             self.total_steps_out_of_order += 1;
@@ -4735,39 +4737,22 @@ impl SaseEngine {
         (completed, offered)
     }
 
-    /// Record what advancing a run produced; `true` if the run lives on.
-    fn apply_advance(
-        result: RunAdvanceResult,
-        completed: &mut Vec<Completed>,
-        consumed: &mut bool,
-    ) -> bool {
-        match result {
-            RunAdvanceResult::Continue => {
+    /// Whether a run that `advanced` lives on; `consumed` when it took the
+    /// event.
+    const fn apply_advance(advanced: RunAdvanceResult, consumed: &mut bool) -> bool {
+        match advanced {
+            // `.each()` gives a match of a run that goes on.
+            RunAdvanceResult::Continue | RunAdvanceResult::CompleteAndContinue => {
                 *consumed = true;
                 true
             }
-            RunAdvanceResult::Complete(result) => {
+            // `.each()` gave the matches of a run that is drained as it grew.
+            RunAdvanceResult::Complete | RunAdvanceResult::Drained => {
                 *consumed = true;
-                completed.push(result);
-                false
-            }
-            RunAdvanceResult::CompleteAndContinue(result) => {
-                *consumed = true;
-                // Each mode: emit result but keep run active
-                completed.push(result);
-                true
-            }
-            RunAdvanceResult::Drained => {
-                *consumed = true;
-                // Each mode: matches were already emitted; drop the run silently
                 false
             }
             // The event that ends the closure is not in the run.
-            RunAdvanceResult::Broken(result) => {
-                completed.extend(result);
-                false
-            }
-            RunAdvanceResult::Invalidate => false,
+            RunAdvanceResult::Broken | RunAdvanceResult::Invalidate => false,
             RunAdvanceResult::NoMatch => true,
         }
     }
@@ -5056,7 +5041,7 @@ impl SaseEngine {
         let passed = |of: &NegationConstraint| of.is_confirmed_processing_time();
         let end = |run: &mut Run, completed: &mut Vec<Completed>| {
             if confirm_absences(nfa, run, passed).is_some() {
-                completed.extend(complete_run(run, limits, mode, nfa).completed());
+                completed.extend(complete_run(run, limits, mode, nfa));
             }
             if run.is_timed_out() {
                 completed.extend(complete_at_deadline(nfa, run, limits, mode));
