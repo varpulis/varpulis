@@ -13,6 +13,8 @@ const LIMIT = 500
 const FLOORS = {FR: 100, BE: 600}
 fn same(x: str, y: str) -> bool:
     return x == y
+fn are_of_one(x: any, y: any) -> bool:
+    return x.user == y.user
 fn is_theirs() -> bool:
     return t.user == l.user
 fn is_long_enough() -> bool:
@@ -116,6 +118,17 @@ const OF_THE_EVENT: &[&str] = &[
     "match_duration_ms > 1000 and match_duration_ms < 3000",
     "t_user == l_user",
     "t_who.id == l.who.id",
+    // A step by its name alone is its event.
+    "are_of_one(t, l)",
+    "are_of_one(t, l) and match_count >= 2",
+    "not are_of_one(l, {user: \"bob\"}) and are_of_one(l, t)",
+    "t[\"user\"] == l[\"user\"]",
+    "get(t, \"user\") == get(l, \"user\")",
+    "[t, l].map(e => e.user == \"ann\")[0]",
+    "[l].map(e => are_of_one(e, t))[0]",
+    "{e: t}.e.user == l.user",
+    "if t is null then false else t.user == l.user",
+    "coalesce(t, l).user == l.user",
     // What the match alone has stays there, and holds back no other part.
     "t.user == l.user and match_count >= 2",
     "count(l) == 1 and t.user == l.user",
@@ -129,6 +142,7 @@ const OF_THE_MATCH: &[&str] = &[
     "first(t).user == l.user",
     "t[0].user == l.user",
     "last(t).who.id == l.who.id",
+    "are_of_one(last(t), l)",
     "sum(t.amount) > 600",
     "t.user == l.user or match_count > 9",
     "if count(t) == 1 then t.user == l.user else false",

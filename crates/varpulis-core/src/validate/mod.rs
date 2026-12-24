@@ -4,6 +4,7 @@
 //! - **Pass 1**: Build symbol table from declarations, detect duplicates.
 //! - **Pass 2**: Validate references, operation ordering, parameters, expressions, aggregates.
 
+mod alone;
 pub mod args;
 mod at_load;
 mod bodies;
@@ -238,6 +239,8 @@ struct Validator {
     computed: HashMap<String, Computed>,
     /// What each `type A = B` stands for.
     aliases: HashMap<String, Type>,
+    /// The names that are read alone, and are an event.
+    alone: alone::Alone,
 }
 
 impl Validator {
@@ -254,6 +257,7 @@ impl Validator {
             listed: HashMap::new(),
             computed: HashMap::new(),
             aliases: HashMap::new(),
+            alone: alone::Alone::default(),
         }
     }
 
@@ -320,8 +324,21 @@ pub fn validate(source: &str, program: &Program) -> ValidationResult {
 
 /// [`validate`], for a host that registered functions of its own.
 pub fn validate_hosted(source: &str, program: &Program, host: &HostFunctions) -> ValidationResult {
-    let (diagnostics, _symbols) = validate_inner(source, program, host);
-    ValidationResult { diagnostics }
+    validate_to_load(source, program, host).0
+}
+
+/// [`validate_hosted`], and `program` as the engine runs it: each name that is
+/// read alone and is an event is written as one, so that the engine reads by
+/// the rule of the checks.
+#[doc(hidden)]
+pub fn validate_to_load(
+    source: &str,
+    program: &Program,
+    host: &HostFunctions,
+) -> (ValidationResult, Program) {
+    let mut program = program.clone();
+    let diagnostics = validate_inner(source, &mut program, host).diagnostics;
+    (ValidationResult { diagnostics }, program)
 }
 
 /// Validate a parsed VPL program and return both diagnostics and the symbol table.
@@ -331,15 +348,13 @@ pub fn validate_with_symbols(
     source: &str,
     program: &Program,
 ) -> (ValidationResult, scope::SymbolTable) {
-    let (diagnostics, symbols) = validate_inner(source, program, &HostFunctions::default());
-    (ValidationResult { diagnostics }, symbols)
+    let validator = validate_inner(source, &mut program.clone(), &HostFunctions::default());
+    let diagnostics = validator.diagnostics;
+    (ValidationResult { diagnostics }, validator.symbols)
 }
 
-fn validate_inner(
-    source: &str,
-    program: &Program,
-    host: &HostFunctions,
-) -> (Vec<Diagnostic>, scope::SymbolTable) {
+/// The checks of `program`, which is left as the engine runs it.
+fn validate_inner(source: &str, program: &mut Program, host: &HostFunctions) -> Validator {
     let mut v = Validator::new(source, host);
     v.made_types = results::stream_results(program)
         .into_values()
@@ -363,10 +378,13 @@ fn validate_inner(
     values::check_program(&mut v, program, &shapes, &emitting);
     outputs::check_program(&mut v, program);
     patterns::check_program(&mut v, program);
-    match_conditions::check_program(&mut v, program, &shapes.filters);
+
+    // As the engine reads it: which step judges a condition, and which does not.
+    v.alone.write(program);
+    match_conditions::check_program(&mut v, program);
 
     cut_what_is_quoted(&mut v.diagnostics);
-    (v.diagnostics, v.symbols)
+    v
 }
 
 /// Cuts what each message and each hint quotes: a value may be long.

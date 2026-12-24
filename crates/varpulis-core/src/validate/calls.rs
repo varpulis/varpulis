@@ -33,7 +33,7 @@ use super::bodies::DOES_NOTHING;
 use super::builtins::{
     self, Gives, Signature, AGGREGATE_FUNCTIONS, BUILTIN_FUNCTIONS, OVER_A_STEP,
 };
-use super::called::{Aliases, CalledFor};
+use super::called::{Aliases, Called, CalledFor};
 use super::kinds::Kinds;
 use super::shapes::{Reads, Shape, StepReads, Taken, MATCH_NUMBERS};
 use super::suggest::{suggest, usual_name};
@@ -96,8 +96,12 @@ pub(super) struct At<'a, 'p> {
     bound: Option<&'a Bound<'a, 'p>>,
     /// In the body of a function, the names its statements bind so far.
     locals: Option<&'a HashSet<&'a str>>,
+    /// Those that the loops around bind, before this place or after it.
+    again: Option<&'a HashSet<&'a str>>,
     /// In the body of a function, the aliases of the matches it is called for.
     aliases: Option<&'a Aliases<'a>>,
+    /// In the body of a function, its calls.
+    pub(super) calls: Option<&'a Called<'p>>,
     /// In a stream or a pattern, the names that stand for its events
     /// ([`super::names::of_the_events`]).
     events: Option<&'a BTreeSet<&'a str>>,
@@ -128,6 +132,15 @@ pub(super) enum Use<'a> {
     Read,
     /// It is given as it is, under this name in `.emit(k: v)`, or shown.
     Given(Option<&'a str>),
+    /// A function takes it, or a list: a branch of an argument, `f(if a then x
+    /// else y)`, and what a lambda gives, `.map(n => x)`.
+    Taken,
+    /// It is a topic, which writes a field.
+    Field,
+    /// It is a name in the text of an alert, which writes one: the engine reads
+    /// it in the text, where no name is written as an event
+    /// ([`super::alone`]).
+    Text,
 }
 
 /// [`Reads`], borrowed.
@@ -184,7 +197,9 @@ impl<'a, 'p> At<'a, 'p> {
             used: Use::Read,
             bound: None,
             locals: None,
+            again: None,
             aliases: None,
+            calls: None,
             events: None,
             aggregated: None,
             counted: false,
@@ -237,10 +252,16 @@ impl<'a, 'p> At<'a, 'p> {
         }
     }
 
-    /// The same place, in the body of a function that binds `locals` so far.
-    pub(super) fn in_a_body(self, locals: &'a HashSet<&'a str>) -> Self {
+    /// The same place, in the body of a function that binds `locals` so far, and
+    /// in the loops around, `again`.
+    pub(super) fn in_a_body(
+        self,
+        locals: &'a HashSet<&'a str>,
+        again: &'a HashSet<&'a str>,
+    ) -> Self {
         Self {
             locals: Some(locals),
+            again: Some(again),
             ..self
         }
     }
@@ -249,6 +270,11 @@ impl<'a, 'p> At<'a, 'p> {
     /// read by these `aliases`.
     pub(super) fn with_aliases(self, aliases: Option<&'a Aliases<'a>>) -> Self {
         Self { aliases, ..self }
+    }
+
+    /// The same place, in the body of a function that is called so.
+    pub(super) fn where_called(self, calls: Option<&'a Called<'p>>) -> Self {
+        Self { calls, ..self }
     }
 
     /// Whether `name`, in the body of a function that does not bind it, is the
@@ -299,8 +325,15 @@ impl<'a, 'p> At<'a, 'p> {
             held: Some((e, refused)),
             used: match e {
                 Expr::Array(_) | Expr::Map(_) => Use::Given(None),
-                // A branch is what the whole is.
-                Expr::If { .. } => self.used,
+                // A branch is what the whole is, and so is what a block gives.
+                Expr::If { .. } | Expr::Block { .. } => self.used,
+                Expr::Member { .. } | Expr::OptionalMember { .. }
+                    if matches!(self.used, Use::Text) =>
+                {
+                    Use::Text
+                }
+                Expr::Call { func, args } if self.takes_an_event(v, func, args) => Use::Taken,
+                Expr::Lambda { .. } if self.condition_of_a_lambda().is_none() => Use::Taken,
                 _ => Use::Read,
             },
             counted: matches!(
@@ -333,6 +366,19 @@ impl<'a, 'p> At<'a, 'p> {
         at
     }
 
+    /// Whether the function that is called here takes an event whole: one of the
+    /// program, one that reads a map, one of the window over values of any kind.
+    fn takes_an_event(self, v: &Validator, func: &Expr, args: &[Arg]) -> bool {
+        let (Expr::Ident(name) | Expr::Member { member: name, .. }) = func else {
+            return false;
+        };
+        let of_the_window = matches!(self.mode, Mode::Item(_)) && builtins::is_of_any_value(name);
+        let mut places = 0..values_given(func, args).count();
+        v.symbols.functions.contains_key(name)
+            || of_the_window
+            || places.any(|at| builtins::takes_a_map(name, at))
+    }
+
     /// Whether it is an argument of a call of the window's, `x` in
     /// `.aggregate(n: sum(x))`, and not of a call written in one.
     pub(super) fn of_the_window(self) -> bool {
@@ -353,9 +399,15 @@ impl<'a, 'p> At<'a, 'p> {
 
     /// The same place, read on `event`.
     pub(super) fn on(self, event: &'a Shape<'p>) -> Self {
+        self.reading(Mode::Event(event))
+    }
+
+    /// The same place, for one of the calls of the function it is in.
+    pub(super) fn reading(self, mode: Mode<'a, 'p>) -> Self {
         Self {
-            mode: Mode::Event(event),
+            mode,
             called: None,
+            calls: None,
             ..self
         }
     }
@@ -427,6 +479,12 @@ impl<'a, 'p> At<'a, 'p> {
 
     pub(super) fn binds(self, name: &str) -> bool {
         self.bind(name).is_some()
+    }
+
+    /// Whether `name` is bound here, or by a loop around: above its `let`, a pass
+    /// reads what the one before gave it.
+    pub(super) fn owns(self, name: &str) -> bool {
+        self.binds(name) || self.again.is_some_and(|again| again.contains(name))
     }
 
     /// Whether it is read in the body of a function.
@@ -599,7 +657,7 @@ impl<'a, 'p> At<'a, 'p> {
     }
 
     /// The field that `e` reads and the event it reads it of: `x`, `a.x`,
-    /// `b[0].x`.
+    /// `b[0].x`, `m.b.x`.
     pub(super) fn field<'e>(self, v: &Validator, e: &'e Expr) -> Option<(&'a Shape<'p>, &'e str)> {
         match e {
             Expr::Ident(name) if !self.binds(name) => match self.stands_for(name, false) {
@@ -617,7 +675,7 @@ impl<'a, 'p> At<'a, 'p> {
                     Expr::Ident(name) if matches!(self.stands_for(name, true), Names::Event) => {
                         Some((self.event()?, member))
                     }
-                    _ => None,
+                    _ => super::given::field_by_two_names(v, e, self),
                 }
             }
             _ => None,
@@ -656,6 +714,9 @@ impl<'a, 'p> At<'a, 'p> {
     pub(super) fn kinds_of(self, v: &Validator, e: &Expr) -> Kinds {
         if self.a_number(v, e) {
             return Kinds::NUMBER;
+        }
+        if super::given::event_alone(v, e, self).is_some() {
+            return Kinds::MAP;
         }
         // `a.LEN` can be how many events the step took, whatever its event
         // holds under that name.
@@ -1127,7 +1188,12 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 return;
             }
             if let Some(alias) = self.the_source(receiver) {
-                return self.of_the_source(call, name, alias, args);
+                // The event is a map, which `len` and `keys` read.
+                let within = self.at.within(self.v, call, false);
+                if super::given::event_alone(self.v, receiver, within).is_none() {
+                    self.of_the_source(call, name, alias, args);
+                }
+                return;
             }
             let aggregate = builtins::is_aggregate_function(name) || name == "variance";
             match receiver {
@@ -1568,9 +1634,9 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
         (event.alias == Some(name.as_str()) && !self.at.binds(name)).then_some(name.as_str())
     }
 
-    /// A method of the alias of the source, `a.len()`. Before a `.`, that
-    /// name is the event and never a field it holds under it: the method is
-    /// called on nothing.
+    /// A method of the alias of the source that reads no map, `a.sum()`, or one
+    /// where the event may have a field of that name. Before a `.`, the name is
+    /// the event and never that field: the method is called on nothing.
     fn of_the_source(&mut self, call: &Expr, name: &str, alias: &str, args: &[Arg]) {
         let written = render(call);
         let of_a_list = matches!(name, "len" | "filter" | "map") || OF_A_LIST.contains(&name);

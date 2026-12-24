@@ -4,6 +4,10 @@
 //! the steps before find the runs that wait for them, each source in its own
 //! order, as windows and absences do.
 //!
+//! An event can also come behind the others of its own type: one site sends
+//! later than another. What starts then waits as much longer as that event came
+//! late, so the rest of that site's events find it.
+//!
 //! Each program here is fed one event at a time, in batches, and restarted
 //! from its snapshot after every event: the results and the losses are the
 //! same.
@@ -422,6 +426,7 @@ fn the_forms_where_a_lag_changes_what_is_found() {
             &[
                 ("A", 0, 1),
                 ("C", 11, 2),
+                ("A", 11, 2),
                 ("A", 8, 1),
                 ("A", 12, 1),
                 ("C", 20, 1),
@@ -593,9 +598,8 @@ stream Pair = A as a -> Big as b
 /// What a stream makes of the event that opens a run can be read by the run's
 /// next step. Read an hour after its time, behind a later one of its type, it
 /// moves the run on all the same, though the clocks have passed the deadline
-/// of the run already: that is judged once the event has gone through every
-/// stream. A stream that only filters makes nothing of it: the next step waits
-/// for another event of the source, and the run is over before it comes.
+/// of the run already. A stream that only filters makes nothing of it: the next
+/// step waits for another event of the source.
 #[test]
 fn a_run_opened_late_takes_what_comes_with_its_first_event() {
     let activity = "stream Activity = merge(Login, Upload)\n\n";
@@ -607,8 +611,17 @@ fn a_run_opened_late_takes_what_comes_with_its_first_event() {
     .emit(user: user, n: n)
 
 ";
-    // At 70 s and 100 s: what the two logins give, each at its deadline.
-    let both = ["70: Out user=\"ann\" @670", "100: Out user=\"ann\" @700"];
+    // What the two logins give, each at its deadline: they come an hour late,
+    // so their runs wait an hour longer, to the end of the input here.
+    let both = ["end: Out user=\"ann\" @670", "end: Out user=\"ann\" @700"];
+    // Either half of an `and` opens a run: the upload does, and the activity
+    // that the first login makes, which the second one completes.
+    let each_pair = [
+        "end: Out user=\"ann\" @640",
+        "end: Out user=\"ann\" @670",
+        "end: Out user=\"ann\" @670",
+        "end: Out user=\"ann\" @700",
+    ];
     for (above, steps, tail, expected) in [
         (
             activity,
@@ -622,13 +635,18 @@ fn a_run_opened_late_takes_what_comes_with_its_first_event() {
             "",
             &both,
         ),
-        (known, "Login as l -> Known as k -> NOT Logout", "", &[]),
-        (two, "Login as l -> Two as t -> NOT Logout", "", &both[1..]),
+        (
+            known,
+            "Login as l -> Known as k -> NOT Logout",
+            "",
+            &both[..1],
+        ),
+        (two, "Login as l -> Two as t -> NOT Logout", "", &both),
         (
             activity,
             "(Login as l and Activity as a) -> NOT Logout",
             "",
-            &both,
+            &each_pair,
         ),
         (
             activity,
@@ -730,7 +748,8 @@ fn an_event_counts_for_the_runs_past_their_end_that_it_finds() {
 
 /// What a pass closes finds the clocks no earlier than they stood before it:
 /// a run they had passed takes nothing the pass gives, however many others
-/// wait beside it.
+/// wait beside it. One that they have not passed, as late as what the pass
+/// gives, takes it.
 #[test]
 fn a_pass_brings_no_run_back() {
     let below = "pattern Q = B as b -> NOT C where k == b.k
@@ -751,12 +770,24 @@ stream Quiet = Q
             let others: Vec<String> = (0..others)
                 .map(|n| format!("@{}s A {{ k: {} }}\n", 41 + n, 100 + n))
                 .collect();
+            // The `A` comes 3 s late, and its run is over past 22 s; the `B`
+            // comes 14 s late, and what its wait gives comes at once.
+            let lines = format!(
+                "@12s A {{ k: 9 }}\n@9s A {{ k: 1 }}\n@24s B {{ k: 9 }}\n@40s C {{ k: 9 }}\n{}@10s B {{ k: 1 }}\n",
+                others.concat()
+            );
+            assert_eq!(given(&vpl, &lines, "Out"), [""; 0], "{lines}{vpl}");
+            assert_eq!(
+                given(&vpl, &lines, "Quiet").last().unwrap(),
+                "10: Quiet k=1 @13"
+            );
             // Every clock is at 40 s, then a source comes 30 s behind.
             let lines = format!(
                 "@40s A {{ k: 9 }}\n@40s B {{ k: 9 }}\n@40s C {{ k: 9 }}\n@9s A {{ k: 1 }}\n{}@10s B {{ k: 1 }}\n",
                 others.concat()
             );
-            assert_eq!(given(&vpl, &lines, "Out"), [""; 0], "{lines}{vpl}");
+            let late = given(&vpl, &lines, "Out");
+            assert_eq!(late, ["end: Out k=1 @13"], "{lines}{vpl}");
         }
     }
 }
@@ -1188,9 +1219,10 @@ fn the_first_event_of_a_type_brings_no_run_back() {
 }
 
 /// Live, after a silence that the wall clock went through, the events of the
-/// time before come at once, the first of the type that cancels among them:
-/// it takes the clock of the waits back, and they complete by the events as
-/// they would have without the silence.
+/// time before come at once, the first of the type that cancels among them: it
+/// takes the clock of the waits back. Each wait completes by the events of that
+/// type, once they are past its deadline by as much as its own came behind the
+/// clock that the silence had moved.
 #[test]
 fn the_waits_of_a_silence_complete_by_its_events() {
     for by_key in ["", "\n    partition by user"] {
@@ -1228,11 +1260,92 @@ stream Alert = P
                 let given = shown(&program.feed(event.clone()).unwrap());
                 assert_eq!(given, [""; 0], "at {event:?}, silent: {silent}");
             }
+            let mut given = shown(&program.feed(input[7].clone()).unwrap());
+            if silent {
+                assert_eq!(given, [""; 0], "{by_key}");
+                let last =
+                    events("@1149s Logout { user: \"eve\" }\n@1160s Logout { user: \"eve\" }\n");
+                assert!(program.feed(last[0].clone()).unwrap().is_empty());
+                given = shown(&program.feed(last[1].clone()).unwrap());
+            }
             assert_eq!(
-                shown(&program.feed(input[7].clone()).unwrap()),
+                given,
                 ["Alert user=\"ann\" @15", "Alert user=\"bob\" @18"],
                 "silent: {silent}{by_key}"
             );
+        }
+    }
+}
+
+/// Live, what happened in a silence comes at its end, behind the clocks that the
+/// wall clock took through it, whether a type was read before or not. A run opens
+/// as late, so its next step finds it, and so does what cancels it, though the
+/// clock is past its deadline. Its alert comes later than its deadline by as much,
+/// whether the `within` is shorter than the silence or longer, and all the same
+/// where the program restarts at each of these events.
+#[test]
+fn the_runs_of_a_silence_find_the_rest_of_its_events() {
+    let before = "@0s Logout { user: \"eve\" }
+@0s Login { user: \"eve\" }
+@0s Upload { user: \"eve\" }
+@1s Logout { user: \"eve\" }
+";
+    let after = "@60s Login { user: \"ann\" }
+@61s Upload { user: \"ann\" }
+@62s Login { user: \"bob\" }
+@63s Upload { user: \"bob\" }
+@65s Login { user: \"cat\" }
+@66s Upload { user: \"cat\" }
+@80s Logout { user: \"eve\" }
+@64s Logout { user: \"bob\" }
+";
+    for (within, still, past, [ann, cat]) in [
+        ("10s", 1149, 1160, [70, 75]),
+        ("30m", 2939, 2950, [1860, 1865]),
+    ] {
+        let alerts = [("ann", ann), ("cat", cat)]
+            .map(|(user, due)| format!("{past}: Alert user=\"{user}\" @{due}"));
+        let last =
+            format!("@{still}s Logout {{ user: \"eve\" }}\n@{past}s Logout {{ user: \"eve\" }}\n");
+        let upload = "\n    -> Upload where user == l.user as u";
+        let by_user = "\n    partition by user";
+        for (step, by_key) in [(upload, ""), (upload, by_user), ("", ""), ("", by_user)] {
+            let vpl = format!(
+                "pattern P = Login as l{step}
+    -> NOT Logout where user == l.user
+    within {within}{by_key}
+
+stream Alert = P
+    .emit(user: l.user)
+"
+            );
+            let started = || {
+                let mut program = compile(&vpl);
+                program.set_idle_grace(Some(Duration::from_mins(1)));
+                program
+            };
+            for (login, restarts) in [(true, false), (false, false), (true, true), (false, true)] {
+                let mut program = started();
+                for event in events(before) {
+                    if login || *event.event_type != *"Login" {
+                        assert!(program.feed(event).unwrap().is_empty());
+                    }
+                }
+                let later = Instant::now() + Duration::from_mins(20);
+                assert!(program.tick_at(later).unwrap().is_empty());
+                let mut given = Vec::new();
+                for event in events(&format!("{after}{last}")) {
+                    let call = event.timestamp.timestamp();
+                    let results = shown(&program.feed(event).unwrap());
+                    given.extend(results.iter().map(|result| format!("{call}: {result}")));
+                    if restarts {
+                        let snapshot = program.snapshot().unwrap();
+                        program = started();
+                        program.restore(&snapshot).unwrap();
+                    }
+                }
+                assert_eq!(given, alerts, "a login before: {login}, {restarts}, {vpl}");
+            }
         }
     }
 }
@@ -1613,4 +1726,1394 @@ fn an_event_in_time_order_counts_for_no_run_past_its_end() {
     let (given, losses) = given_at_most(None, vpl, lines, "Out");
     assert!(given.is_empty(), "{given:?}");
     assert_eq!(losses.filters_without_value, 0);
+}
+
+/// Two sites send the same types, and what `b` sends comes seven to nine
+/// seconds behind what `a` does, more than the `within`.
+const LAGGING_SITE: &str = "\
+@0s Login { site: \"a\", ok: false }
+@1s Login { site: \"a\", ok: true }
+@20s Login { site: \"a\", ok: false }
+@21s Login { site: \"a\", ok: true }
+@12s Login { site: \"b\", ok: false }
+@13s Login { site: \"b\", ok: true }
+@40s Login { site: \"a\", ok: false }
+@41s Login { site: \"a\", ok: true }
+@32s Login { site: \"b\", ok: false }
+@33s Login { site: \"b\", ok: true }
+@60s Login { site: \"a\", ok: false }
+";
+
+/// A sequence finds each pair of a site that lags behind the other, whether
+/// its steps read the type or a stream of it, and with a `.watermark()` or
+/// none.
+#[test]
+fn a_sequence_waits_longer_for_a_site_that_lags() {
+    let rule = |above: &str, ty: &str, held: &str| {
+        format!(
+            "{above}stream Rule = {ty} as f .where(ok == false) -> {ty} as g .where(g.ok == true)
+    .within(5s){held}
+    .partition_by(site)
+    .emit(site: f.site)
+"
+        )
+    };
+    let held = "\n    .watermark(out_of_order: 10s)";
+    let programs = [
+        rule("", "Login", ""),
+        rule("stream Logins = Login\n\n", "Logins", ""),
+        rule("stream Logins = Login\n\n", "Logins", held),
+        rule(&format!("stream Logins = Login{held}\n\n"), "Logins", ""),
+    ];
+    for vpl in &programs {
+        assert_eq!(
+            given(vpl, LAGGING_SITE, "Rule"),
+            [
+                "1: Rule site=\"a\" @1",
+                "21: Rule site=\"a\" @21",
+                "13: Rule site=\"b\" @13",
+                "41: Rule site=\"a\" @41",
+                "33: Rule site=\"b\" @33",
+            ],
+            "{vpl}"
+        );
+    }
+}
+
+/// The orders of site `b` come eight and six seconds behind those of site
+/// `a`. Its first is acknowledged in time; the wait of the other ends once an
+/// ack is read past its deadline and those six seconds, and its alert is dated
+/// at the deadline.
+#[test]
+fn an_absence_waits_longer_for_a_site_that_lags() {
+    let lines = "@0s Order { site: \"a\", id: 1 }
+@1s Ack { site: \"a\", id: 1 }
+@20s Order { site: \"a\", id: 2 }
+@21s Ack { site: \"a\", id: 2 }
+@12s Order { site: \"b\", id: 3 }
+@13s Ack { site: \"b\", id: 3 }
+@14s Order { site: \"b\", id: 4 }
+@24s Order { site: \"a\", id: 5 }
+@25s Ack { site: \"a\", id: 5 }
+";
+    let program = |ty: &str, above: &str| {
+        format!(
+            "{above}pattern Unacked = {ty} as o -> NOT Ack where id == o.id
+    within 5s partition by site
+
+stream Late = Unacked
+    .emit(site: o.site, id: o.id)
+"
+        )
+    };
+    let more =
+        format!("{lines}@40s Order {{ site: \"a\", id: 6 }}\n@41s Ack {{ site: \"a\", id: 6 }}\n");
+    for vpl in [
+        program("Order", ""),
+        program("Placed", "stream Placed = Order.where(id > 0)\n\n"),
+    ] {
+        assert_eq!(
+            given(&vpl, &more, "Late"),
+            ["41: Late id=4 site=\"b\" @19"],
+            "{vpl}"
+        );
+        // The end of the input goes by the deadline.
+        assert_eq!(
+            given(&vpl, lines, "Late"),
+            ["end: Late id=4 site=\"b\" @19"],
+            "{vpl}"
+        );
+    }
+}
+
+/// A run waits for as long as the latest of its events came late, not its
+/// first alone: `x` starts five seconds late, and goes on thirteen late.
+#[test]
+fn a_run_waits_as_long_as_the_latest_of_its_events_came_late() {
+    let vpl = "pattern Quiet = A as a -> B where k == a.k as b -> NOT C where k == a.k within 10s
+
+stream Out = Quiet
+    .emit(k: a.k)
+";
+    let lines = "@100s A { k: \"y\" }
+@95s A { k: \"x\" }
+@109s B { k: \"y\" }
+@96s B { k: \"x\" }
+@117s C { k: \"z\" }
+";
+    let alert = format!("{lines}@119s C {{ k: \"z\" }}\n");
+    assert_eq!(
+        given(vpl, &alert, "Out"),
+        ["117: Out k=\"y\" @110", "119: Out k=\"x\" @105"]
+    );
+    let cancelled = format!("{lines}@97s C {{ k: \"x\" }}\n@119s C {{ k: \"z\" }}\n");
+    assert_eq!(given(vpl, &cancelled, "Out"), ["117: Out k=\"y\" @110"]);
+}
+
+/// One host's clock is a day ahead: what the others send finds its runs still.
+#[test]
+fn an_event_a_day_ahead_ends_no_run_of_the_others() {
+    let vpl = "stream Rule = Login as f .where(ok == false) -> Login as g .where(g.ok == true)
+    .within(5s)
+    .partition_by(host)
+    .emit(host: f.host)
+";
+    let lines = "@0s Login { host: \"h1\", ok: false }
+@1s Login { host: \"h1\", ok: true }
+@86400s Login { host: \"skewed\", ok: true }
+@20s Login { host: \"h1\", ok: false }
+@21s Login { host: \"h1\", ok: true }
+@30s Login { host: \"h2\", ok: false }
+@31s Login { host: \"h2\", ok: true }
+";
+    assert_eq!(
+        given(vpl, lines, "Rule"),
+        [
+            "1: Rule host=\"h1\" @1",
+            "21: Rule host=\"h1\" @21",
+            "31: Rule host=\"h2\" @31",
+        ]
+    );
+}
+
+/// A run that a late event starts, and that waits for a step first, comes to
+/// its absence by an event in time order: its alert is over as much later, and
+/// comes in its place, before what is dated after its deadline.
+#[test]
+fn an_alert_of_a_run_late_at_a_step_comes_in_its_place() {
+    let vpl = "pattern P = A as a -> B where k == a.k as b -> NOT C where k == a.k within 10s
+
+stream Late = P.emit(k: a.k)
+
+stream Win = C.window(5s).aggregate(n: count()).emit(n: n)
+";
+    let lines = "@20s A { k: 9 }
+@12s A { k: 1 }
+@14s B { k: 1 }
+@21s B { k: 9 }
+@21s C { k: 5 }
+@30s C { k: 5 }
+@31s C { k: 5 }
+";
+    let late = ["31: Late k=1 @22", "31: Late k=9 @30"];
+    assert_eq!(given(vpl, lines, "Late"), late);
+    // One event passes the ends of both waits and of the window between them.
+    let calls = calls(vpl, &events(&lines.replace("@30s C { k: 5 }\n", "")));
+    let of = |result: &String| result.split(' ').next().unwrap().to_string();
+    let last: Vec<String> = calls[5].iter().map(of).collect();
+    assert_eq!(last, ["Late", "Win", "Late"], "{calls:?}");
+}
+
+/// Under `.stnm()`, a failed login that comes late goes on with the attempts it
+/// belongs to, though the login of another user has passed their end: it starts
+/// no others, so the next ones are found as in time order.
+#[test]
+fn a_run_of_a_first_closure_takes_what_comes_late_inside_it() {
+    let input = events(
+        "@0s Failed { user: \"ann\" }
+@480s Failed { user: \"ann\" }
+@630s Success { user: \"bob\" }
+@720s Failed { user: \"ann\" }
+@1200s Success { user: \"ann\" }
+",
+    );
+    for by_key in ["", "\n    partition by user"] {
+        let vpl = format!(
+            "pattern Guess = all Failed as f
+    -> Success where user == f.user as s
+    within 10m{by_key}
+
+stream Alert = Guess
+    .stnm()
+    .longest()
+    .emit(user: s.user, failures: count(f))
+"
+        );
+        for lag in [0, 156, 400] {
+            let input = lagging(&input, &[("Failed", lag)]);
+            let alert = ["Alert failures=1 user=\"ann\" @1200"];
+            assert_eq!(
+                found(&vpl, &input, "Alert"),
+                alert,
+                "{lag} s behind{by_key}"
+            );
+        }
+    }
+}
+
+/// What a `.watermark()` holds back, wherever it is declared, covers as much of
+/// the lag of a run's events: the run waits longer only for the rest.
+#[test]
+fn a_tolerance_covers_as_much_of_the_lag() {
+    let lines = "@20s Order { id: 1, ok: true }
+@21s Ack { id: 1, ok: true }
+@12s Order { id: 2, ok: true }
+";
+    for (tolerance, still) in [("", 25), ("5s", 25), ("8s", 25), ("30s", 47)] {
+        let holds = match tolerance {
+            "" => String::new(),
+            tolerance => format!(".watermark(out_of_order: {tolerance})"),
+        };
+        for (above, own) in [(holds.as_str(), ""), ("", holds.as_str())] {
+            let vpl = format!(
+                "stream Good = Ack{above}.where(ok == true)
+
+pattern Late = Order as o -> NOT Good where id == o.id within 5s
+
+stream Alert = Late{own}.emit(id: o.id)
+"
+            );
+            let past = still + 1;
+            let acks = format!(
+                "@{still}s Ack {{ id: 9, ok: true }}\n@{past}s Ack {{ id: 9, ok: true }}\n"
+            );
+            let alert = format!("{past}: Alert id=2 @17");
+            assert_eq!(
+                given(&vpl, &format!("{lines}{acks}"), "Alert"),
+                [alert],
+                "{vpl}"
+            );
+        }
+    }
+}
+
+/// The lag of an event is counted from the latest event of its type that has been
+/// read. Site b is ten minutes behind here, and the others' orders come less often
+/// than that: its order shows no lag, and its wait ends before its `Ack` is read.
+/// A tolerance of ten minutes covers it.
+#[test]
+fn a_lag_is_counted_from_the_latest_event_read_of_its_type() {
+    let lines = "@0s Order { site: \"a\" }
+@240s Ack { site: \"a\" }
+@300s Order { site: \"b\" }
+@1260s Ack { site: \"a\" }
+@900s Ack { site: \"b\" }
+";
+    let rule = |clause: &str| {
+        format!(
+            "pattern Unacked = Order as o -> NOT Ack within 15m partition by site
+
+stream Late = Unacked{clause}.emit(site: o.site)
+"
+        )
+    };
+    assert_eq!(
+        given(&rule(""), lines, "Late"),
+        ["1260: Late site=\"b\" @1200"]
+    );
+    let covered = rule(".watermark(out_of_order: 10m)");
+    assert!(given(&covered, lines, "Late").is_empty());
+    // One that another site sends as it is read shows its lag whole.
+    let shown = "@900s Order { site: \"c\" }\n@900s Ack { site: \"c\" }\n@300s Order";
+    let often = lines.replace("@300s Order", shown);
+    assert!(given(&rule(""), &often, "Late").is_empty());
+}
+
+/// The lines of events written `b.B@102s=5`: a `B` of site `b` stamped 102 s,
+/// whose `n` is 5, or 0 where none is given.
+fn of_sites(script: &str) -> String {
+    let line = |word: &str| {
+        let (site, rest) = word.split_once('.').unwrap();
+        let (ty, rest) = rest.split_once('@').unwrap();
+        let (at, n) = rest.split_once('=').unwrap_or((rest, "0"));
+        format!("@{at} {ty} {{ site: \"{site}\", n: {n} }}\n")
+    };
+    script.split_whitespace().map(line).collect()
+}
+
+/// What `script` ([`of_sites`]) gives of site `b` in the stream `Out`.
+fn of_site_b(vpl: &str, script: &str) -> Vec<String> {
+    let mut found = given(vpl, &of_sites(script), "Out");
+    found.retain(|result| result.contains(" site=\"b\" "));
+    found
+}
+
+/// Of the events that a run holds, the one furthest behind decides, wherever the
+/// run took it. One event of site `b` comes 8 s behind another of its type here;
+/// the others come in time. Its match comes once the clocks it waits for have
+/// passed the deadline by those 8 s.
+#[test]
+fn an_event_that_comes_late_counts_wherever_a_run_takes_it() {
+    let longest = ".longest()";
+    let twenty_four = (0..24).map(|i| format!("b.B@{}ms ", 101_000 + 10 * i));
+    let past_the_listed = format!(
+        "b.A@100s {}z.B@110s b.B@102s",
+        twenty_four.collect::<String>()
+    );
+    // The steps, the clause after them, the `within`, the events, the types
+    // whose clocks complete the match, and its deadline.
+    let rows = [
+        (
+            "A as a -> NOT C",
+            "",
+            10,
+            "z.C@100s z.A@108s b.A@100s",
+            "C",
+            110,
+        ),
+        (
+            "A as a -> B as b -> NOT C",
+            "",
+            10,
+            "z.C@100s b.A@100s z.B@110s b.B@102s",
+            "C",
+            110,
+        ),
+        // A closure: its second event, and one past the twenty it lists.
+        (
+            "A as a -> all B as b -> NOT C",
+            longest,
+            10,
+            "z.C@100s b.A@100s b.B@101s z.B@110s b.B@102s",
+            "B C",
+            110,
+        ),
+        (
+            "A as a -> all B as b",
+            longest,
+            10,
+            "b.A@100s b.B@101s z.B@110s b.B@102s",
+            "B",
+            110,
+        ),
+        (
+            "A as a -> all B as b",
+            longest,
+            10,
+            &past_the_listed,
+            "B",
+            110,
+        ),
+        (
+            "all A as x -> B as a -> NOT C",
+            longest,
+            10,
+            "z.C@100s b.A@100s z.A@110s b.A@102s b.B@103s",
+            "C",
+            110,
+        ),
+        // A trend: its second point, then its base, which moves to a late event.
+        (
+            "A as a -> all B.increasing(n) as b",
+            "",
+            10,
+            "b.A@100s b.B@101s=1 z.B@110s b.B@102s=2",
+            "B",
+            110,
+        ),
+        (
+            "A as a -> all B.increasing(n) as b",
+            "",
+            10,
+            "b.A@100s z.A@117s b.A@109s b.B@110s=1 b.B@111s=2",
+            "B",
+            119,
+        ),
+        (
+            "E as e -> A as a -> all B.increasing(n) as b",
+            "",
+            20,
+            "b.E@100s b.A@101s z.A@117s b.A@109s b.B@110s=1 b.B@111s=2",
+            "B",
+            120,
+        ),
+        // An `and`: the operand that waits for the other, the one that completes
+        // it, one that waits to be read against `b`, and the first event.
+        (
+            "A as a -> (B as b and C as c) -> NOT D",
+            "",
+            10,
+            "z.D@100s b.A@100s z.B@110s b.B@102s z.C@103s b.C@103s",
+            "D",
+            110,
+        ),
+        (
+            "A as a -> (B as b and C as c) -> NOT D",
+            "",
+            10,
+            "z.D@100s b.A@100s b.C@101s z.B@110s b.B@102s",
+            "D",
+            110,
+        ),
+        (
+            "A as a -> (B as b and C where n > b.n as c) -> NOT D",
+            "",
+            10,
+            "z.D@100s b.A@100s z.C@110s b.C@102s=5 b.B@103s=1",
+            "D",
+            110,
+        ),
+        (
+            "(A as a and B as b) -> NOT C",
+            "",
+            10,
+            "z.C@100s z.A@108s b.A@100s b.B@101s",
+            "C",
+            110,
+        ),
+        (
+            "A as a -> (B as b or C as b) -> NOT D",
+            "",
+            10,
+            "z.D@100s b.A@100s z.B@110s b.B@102s",
+            "D",
+            110,
+        ),
+    ];
+    for (steps, clause, within, read, clocks, deadline) in rows {
+        let vpl = format!(
+            "pattern P = {steps} within {within}s partition by site
+
+stream Out = P{clause}.emit(site: a.site)
+"
+        );
+        let end = deadline + 8;
+        let mut read = read.to_string();
+        for at in [deadline + 1, end, end + 1] {
+            for ty in clocks.split(' ') {
+                read += &format!(" z.{ty}@{at}s");
+            }
+        }
+        let mut found = of_site_b(&vpl, &read);
+        // A closure that starts the pattern starts a run at each of its events.
+        found.retain(|result| result.ends_with(&format!(" @{deadline}")));
+        let wanted = format!("{}: Out site=\"b\" @{deadline}", end + 1);
+        assert_eq!(found, [wanted], "{vpl}{read}");
+    }
+}
+
+/// A run that started 8 s late waits for its step until the clock of that step
+/// has passed its deadline by as much, that instant included, in a pattern that
+/// ends with an absence as in another. An event that a stream on the way keeps
+/// from the pattern ends no run: the pattern has read nothing past the deadline.
+#[test]
+fn a_run_late_at_a_step_is_over_once_its_pattern_has_read_past_its_end() {
+    let hot = "stream Hot = B.where(n > 5).emit(site: site, n: n)\n\n";
+    for absence in ["", " -> NOT C where site == a.site"] {
+        for (above, ty) in [("", "B"), (hot, "Hot")] {
+            let vpl = format!(
+                "{above}pattern P = A as a -> {ty} where site == a.site as b{absence} within 10s
+
+stream Out = P.emit(site: a.site)
+"
+            );
+            for clock in [111, 118, 119] {
+                let read = format!(
+                    "z.B@100s=9 z.C@100s z.A@108s b.A@100s z.B@{clock}s b.B@109s=9 z.C@200s"
+                );
+                let taken = clock <= 118 || !above.is_empty();
+                let found = of_site_b(&vpl, &read);
+                assert_eq!(found.len(), usize::from(taken), "{vpl}{read}\n{found:?}");
+            }
+        }
+    }
+}
+
+/// Of the tolerances on the types that a run waits for, the least covers its lag,
+/// so a `.watermark()` on one of two covers none of it. The `A` of site `b` comes
+/// 20 s late here: what lags less than that is still for its run.
+#[test]
+fn the_least_of_the_tolerances_covers_a_lag() {
+    let held = ".watermark(out_of_order: 30s)";
+    let start = "z.B@100s z.C@100s z.A@120s b.A@100s";
+    let rows = [
+        (held, "", "b.B@101s z.C@118s b.C@105s z.C@200s", None),
+        (held, "", "b.B@101s z.C@118s z.C@130s z.C@131s", Some(131)),
+        ("", held, "z.B@118s b.B@105s z.C@160s z.C@161s", Some(161)),
+        (held, held, "z.B@118s b.B@105s z.C@140s z.C@141s", Some(141)),
+    ];
+    for (on_b, on_c, read, alert) in rows {
+        let vpl = format!(
+            "stream Bs = B{on_b}
+
+stream Cs = C{on_c}
+
+pattern P = A as a -> Bs where site == a.site as b -> NOT Cs where site == a.site within 10s
+
+stream Out = P.emit(site: a.site)
+"
+        );
+        let alert = alert.map(|at| format!("{at}: Out site=\"b\" @110"));
+        let found = of_site_b(&vpl, &format!("{start} {read}"));
+        assert_eq!(found, Vec::from_iter(alert), "{vpl}{read}");
+    }
+}
+
+/// An event that a count window lets go on comes late by the latest time among
+/// those that it let go on, whichever event it is that lets this one go; so it
+/// does in a stream that takes turns.
+#[test]
+fn what_a_count_window_lets_go_on_comes_late_by_what_it_gave() {
+    let threes = "stream Threes = A.window(3)\n\n";
+    let at_once = format!(
+        "{threes}stream Out = Threes as a -> C where site == a.site as c
+    .within(10s)
+    .emit(site: a.site)
+"
+    );
+    let in_turn = format!(
+        "{threes}stream Seen = Door.window(5s).aggregate(k: count()).emit(k: k)
+
+stream Out = Seen as s -> Threes where n > 0 as a -> C where site == a.site as c
+    .within(10s)
+    .emit(site: a.site)
+"
+    );
+    // The events, when the `C` of site `b` is stamped, and the last time to
+    // which the clock of the `C`s leaves its run open.
+    let rows = [
+        // 14 s behind the last of the window before.
+        (
+            &at_once,
+            "z.A@100s z.A@105s z.A@120s b.A@106s z.A@130s z.A@131s",
+            116,
+            130,
+        ),
+        // In time, though the event that lets it go comes late.
+        (
+            &at_once,
+            "z.A@100s z.A@105s z.A@120s b.A@121s z.A@125s z.A@117s",
+            131,
+            131,
+        ),
+        // 10 s behind another of its own window.
+        (&at_once, "z.A@100s z.A@120s b.A@110s", 120, 130),
+        // 7 s behind, in a run that a window of the doors started at 105 s.
+        (
+            &in_turn,
+            "z.Door@100s z.A@100s z.A@105s z.A@113s z.Door@101s z.Door@108s b.A@106s=1
+             z.A@114s z.A@114s z.Door@125s",
+            110,
+            121,
+        ),
+    ];
+    for (vpl, read, at, last) in rows {
+        for clock in [last, last + 1] {
+            let read =
+                format!("z.C@100s {read} z.C@{clock}s b.C@{at}s z.Door@200s z.C@200s z.A@200s");
+            let found = of_site_b(vpl, &read);
+            assert_eq!(
+                found.len(),
+                usize::from(clock == last),
+                "{vpl}{read}\n{found:?}"
+            );
+        }
+    }
+}
+
+/// An event that waits for its turn in a stream keeps how late it came, in a
+/// snapshot too: the `Door` of site `b` waits there for what the window over the
+/// badges can still give before it.
+#[test]
+fn an_event_in_its_turn_keeps_how_late_it_came() {
+    let vpl = "stream Seen = Badge.window(5s).aggregate(site: last(site)).emit(site: site)
+
+pattern Alone = Door as d -> NOT Seen where site == d.site within 10s partition by site
+
+stream Out = Alone.emit(site: d.site)
+";
+    let start = "z.Badge@100s a.Door@120s b.Door@112s";
+    let mut program = compile(vpl);
+    program.feed_batch(events(&of_sites(start))).unwrap();
+    let saved: EngineCheckpoint = codec::deserialize(&program.snapshot().unwrap()).unwrap();
+    let saved = serde_json::to_value(&saved).unwrap();
+    assert_eq!(saved["waiting"].to_string().matches("late_ns").count(), 1);
+
+    let badges = (104..140).step_by(2).map(|at| format!(" z.Badge@{at}s"));
+    let lines = of_sites(&format!("{start}{}", badges.collect::<String>()));
+    assert_eq!(
+        given(vpl, &lines, "Out"),
+        ["132: Out site=\"b\" @122", "132: Out site=\"a\" @130"]
+    );
+}
+
+/// Three keys send half a `within`, three and a hundred behind a fourth, whose
+/// own acks come one `within` behind its orders. What time completes is what it
+/// is with every event in time.
+#[test]
+fn a_key_that_lags_alike_loses_nothing_to_a_clock_that_lags_too() {
+    let absence = |by: &str| {
+        format!(
+            "pattern P = A as a -> NOT B where k == a.k within 60s{by}
+
+stream Out = P.emit(k: a.k, a: a.n)
+"
+        )
+    };
+    let closure = |by: &str| {
+        format!(
+            "stream Out = A as a -> all B where k == a.k as b
+    .within(60s)
+    .longest(){by}
+    .emit(k: a.k, a: a.n, bs: count(b))
+"
+        )
+    };
+    let forms = [
+        absence(""),
+        absence(" partition by k"),
+        closure(""),
+        closure("\n    .partition_by(k)"),
+    ];
+    let of_the_keys = three_logs(3374, 40);
+    let last = of_the_keys.last().unwrap().timestamp.timestamp() + 100;
+    // The clocks go on while a key sends, on time or 6000 s behind.
+    let beats = |ty: &str| {
+        let beats = (0..last).step_by(30).chain((5970..6000 + last).step_by(30));
+        let beats = beats.map(|at| format!("@{at}s {ty} {{ k: 9, n: 0, ok: false }}\n"));
+        events(&beats.collect::<String>())
+    };
+    let beats = [beats("A"), beats("B")].concat();
+    // How late each key comes, and the acks of the one that beats.
+    let coming = |lags: [i64; 3], acks: i64| {
+        let comes = |event: &Event| {
+            let lag = match event.get_int("k").unwrap() {
+                9 if *event.event_type == *"B" => acks,
+                key => lags.get(key as usize).copied().unwrap_or(0),
+            };
+            event.timestamp + TimeDelta::seconds(lag)
+        };
+        let mut input: Vec<Event> = beats.iter().chain(&of_the_keys).cloned().collect();
+        input.retain(|event| *event.event_type != *"C");
+        input.sort_by_key(comes);
+        input
+    };
+    for form in &forms {
+        let vpl = format!("{THREE_LOGS}\n{form}");
+        let found = |input: &[Event]| {
+            let mut found = calls(&vpl, input).concat();
+            found.retain(|result| result.starts_with("Out ") && !result.contains(" k=9 "));
+            found.sort();
+            found
+        };
+        let in_time = found(&coming([0; 3], 0));
+        assert!(in_time.len() > 5, "{form}: {in_time:?}");
+        for lags in [[30, 180, 6000], [6000, 30, 180]] {
+            assert_eq!(found(&coming(lags, 60)), in_time, "{lags:?}\n{form}");
+        }
+    }
+}
+
+/// What cancels a wait can come from the input event that starts it, by
+/// another way: it does so for one that comes late too. And what a window
+/// gives comes behind nothing: a wait it starts behind the clock of what can
+/// cancel it is over in the same call.
+#[test]
+fn what_an_event_starts_late_and_what_a_window_starts() {
+    let vpl = "event B:
+    k: str
+
+event C:
+    k: str
+
+stream BC = merge(C, B).emit(k: k)
+
+pattern P = B as x -> NOT BC where k == x.k within 2s
+
+stream Out = P.emit(k: x.k)
+";
+    let lines = "@100s C { k: \"c\" }
+@100s B { k: \"j\" }
+@50s B { k: \"k\" }
+@200s C { k: \"c\" }
+@200s B { k: \"z\" }
+";
+    assert!(given(vpl, lines, "Out").is_empty());
+
+    let vpl = "stream Busy = Door
+    .window(10s)
+    .aggregate(site: last(site), n: count())
+    .having(n >= 2)
+    .emit(site: site, n: n)
+
+pattern Alone = Busy as b -> NOT Guard where site == b.site within 5s
+
+stream Alert = Alone.emit(site: b.site, n: b.n)
+";
+    let lines = "@1s Door { site: \"a\" }
+@2s Guard { site: \"z\" }
+@4s Door { site: \"a\" }
+@3600s Guard { site: \"z\" }
+@3601s Door { site: \"a\" }
+@3603s Guard { site: \"z\" }
+";
+    assert_eq!(
+        given(vpl, lines, "Alert"),
+        ["3601: Alert n=2 site=\"a\" @15.999999"]
+    );
+}
+
+/// At the cap, a wait whose deadline the clock has passed gives its alert
+/// then, the earliest deadline first, and no run is lost.
+#[test]
+fn at_the_cap_a_wait_past_its_deadline_gives_its_alert() {
+    let vpl = "pattern Unacked = Order as o -> NOT Ack where id == o.id within 5s
+
+stream Late = Unacked.emit(id: o.id)
+";
+    let lines = "@1000s Ack { id: 99 }
+@2000s Order { id: 0 }
+@10s Order { id: 1 }
+@20s Order { id: 2 }
+@30s Order { id: 3 }
+@31s Ack { id: 3 }
+@40s Order { id: 4 }
+@2006s Ack { id: 0 }
+";
+    let (alerts, losses) = given_at_most(None, vpl, lines, "Late");
+    let later = ["1: Late id=1 @15", "1: Late id=2 @25", "1: Late id=4 @45"];
+    let later = later.map(|alert| alert.replacen("1:", "2006:", 1));
+    assert_eq!(alerts[..3], later);
+    assert_eq!(alerts[3..], ["2006: Late id=0 @2005"]);
+    assert_eq!(losses.runs_dropped + losses.runs_evicted, 0);
+
+    let (alerts, losses) = given_at_most(Some(2), vpl, lines, "Late");
+    assert_eq!(
+        alerts,
+        [
+            "20: Late id=1 @15",
+            "30: Late id=2 @25",
+            "2006: Late id=4 @45",
+            "2006: Late id=0 @2005",
+        ]
+    );
+    assert_eq!(losses.runs_dropped + losses.runs_evicted, 0);
+
+    // Here an `Ack` passes the deadline of the one that waits on.
+    let lines = "@0s Ack { id: 99 }
+@10s Order { id: 1 }
+@3s Order { id: 2 }
+@9s Ack { id: 99 }
+@11s Order { id: 3 }
+@30s Ack { id: 99 }
+";
+    let (alerts, losses) = given_at_most(Some(2), vpl, lines, "Late");
+    let wanted = ["11: Late id=2 @8", "30: Late id=1 @15", "30: Late id=3 @16"];
+    assert_eq!(alerts, wanted);
+    assert_eq!(losses.runs_dropped + losses.runs_evicted, 0);
+    // None passes one here: the waits stay, and the order finds no room.
+    let none_passed = lines.replace("@9s Ack { id: 99 }\n", "");
+    let (alerts, losses) = given_at_most(Some(2), vpl, &none_passed, "Late");
+    assert_eq!(alerts, ["30: Late id=2 @8", "30: Late id=1 @15"]);
+    assert_eq!(losses.runs_dropped, 1);
+
+    // An eighth of the maximum leaves at a time, in the order of the deadlines.
+    let latest_first = (25..41).rev();
+    let orders = latest_first.map(|id| format!("@{id}s Order {{ id: {id} }}\n"));
+    let lines = format!(
+        "@100s Order {{ id: 99 }}\n@100s Ack {{ id: 99 }}\n{}@100s Order {{ id: 98 }}\n",
+        orders.collect::<String>()
+    );
+    let (alerts, losses) = given_at_most(Some(16), vpl, &lines, "Late");
+    let at_the_end = (27..41).map(|id| format!("end: Late id={id} @{}", id + 5));
+    let mut wanted = vec!["100: Late id=25 @30".into(), "100: Late id=26 @31".into()];
+    wanted.extend(at_the_end);
+    assert_eq!(alerts, wanted);
+    assert_eq!(losses.runs_dropped + losses.runs_evicted, 0);
+
+    // A wait goes before the runs that wait for a step: order 3 is still paid.
+    let vpl =
+        "pattern Unacked = Order as o -> Pay where id == o.id as p -> NOT Ack where id == o.id
+    within 10s
+
+stream Late = Unacked.emit(id: o.id)
+";
+    let lines = "@50s Ack { id: 99 }
+@100s Order { id: 1 }
+@30s Order { id: 2 }
+@31s Pay { id: 2 }
+@60s Order { id: 3 }
+@101s Order { id: 4 }
+@61s Pay { id: 3 }
+@200s Ack { id: 99 }
+";
+    let (alerts, losses) = given_at_most(Some(3), vpl, lines, "Late");
+    assert_eq!(alerts, ["101: Late id=2 @40", "200: Late id=3 @70"]);
+    assert_eq!(losses.runs_dropped + losses.runs_evicted, 0);
+}
+
+/// At the cap, a run that waits for a step past its deadline gives its place. One
+/// that only the lag of its events kept open could still have given its match, and
+/// is counted; one whose step has no more to come is not. So it is over the runs
+/// of one pattern as over those of all its keys.
+#[test]
+fn a_late_run_that_gives_its_place_for_want_of_room_is_counted() {
+    let rule = |steps: &str, by: &str| {
+        format!(
+            "pattern P = Order as o -> Pay where id == o.id as p{steps} within 10s{by}
+
+stream Paid = P.emit(id: o.id)
+"
+        )
+    };
+    let rules = [
+        rule("", ""),
+        rule("", " partition by id"),
+        rule(" -> NOT Ack where id == o.id", ""),
+    ];
+    let mut before = "@1000s Order { id: 99 }
+@1000s Pay { id: 99 }
+@1000s Ack { id: 99 }
+"
+    .to_string();
+    for id in 1..=4 {
+        before += &format!("@{id}0s Order {{ id: {id} }}\n");
+    }
+    let fifth = "@50s Order { id: 5 }\n";
+    let mut paid_and_silent = String::new();
+    for id in 1..=5 {
+        paid_and_silent += &format!("@{id}5s Pay {{ id: {id} }}\n");
+    }
+    paid_and_silent += "@2000s Ack { id: 98 }\n";
+    for vpl in &rules {
+        let of_the_five = |lines: &str| {
+            let (found, losses) = given_at_most(Some(4), vpl, lines, "Paid");
+            let ids = found.iter().map(|result| result.split(' ').nth(2).unwrap());
+            let ids: Vec<String> = ids.map(str::to_string).collect();
+            let ids: Vec<String> = ids.into_iter().filter(|id| id != "id=99").collect();
+            (ids, losses.runs_dropped)
+        };
+        // The first to end leaves its place to the fifth order.
+        let four_left = ["id=2", "id=3", "id=4", "id=5"].map(str::to_string);
+        let lines = format!("{before}{fifth}{paid_and_silent}");
+        assert_eq!(of_the_five(&lines), (four_left.to_vec(), 1), "{vpl}");
+        // Here payments past the end of the four have been read before it.
+        let over = format!("{before}@1500s Pay {{ id: 98 }}\n{fifth}{paid_and_silent}");
+        assert_eq!(of_the_five(&over), (Vec::new(), 0), "{vpl}");
+    }
+}
+
+/// With a key of its own for each order, as many waits stay past their deadline
+/// over all the keys as the maximum of open runs: the others give their match,
+/// the earliest deadline first. A run that waits for a step gives none.
+#[test]
+fn over_all_the_keys_as_many_waits_stay_past_their_deadline_as_the_maximum() {
+    let rule = |steps: &str, clause: &str| {
+        format!(
+            "pattern P = {steps} within 10s partition by id
+
+stream Late = P{clause}
+    .emit(id: o.id)
+"
+        )
+    };
+    let absence = rule("Order as o -> NOT Ack", "");
+    let (day, hour) = ("@86400s Order { id: 99 }\n", "@3600s Order { id: 99 }\n");
+    // The orders of an hour are behind one stamped a day ahead: one in four is
+    // acknowledged, and each `Ack` passes the deadlines of those before it.
+    let mut ahead = day.to_string();
+    for id in 0..16 {
+        ahead += &format!("@{}s Order {{ id: {id} }}\n", 5 * id);
+        if id % 4 == 0 {
+            ahead += &format!("@{}s Ack {{ id: {id} }}\n", 5 * id + 3);
+        }
+    }
+    ahead += "@200s Ack { id: 98 }\n";
+    let past_an_order_ahead = vec![
+        "43: Late id=1 @15",
+        "63: Late id=2 @20",
+        "63: Late id=3 @25",
+        "63: Late id=5 @35",
+        "200: Late id=6 @40",
+        "200: Late id=7 @45",
+        "200: Late id=9 @55",
+        "200: Late id=10 @60",
+        "end: Late id=11 @65",
+        "end: Late id=13 @75",
+        "end: Late id=14 @80",
+        "end: Late id=15 @85",
+    ];
+
+    // The orders of a site an hour behind another, one in two acknowledged: none
+    // of these gives an alert.
+    let mut behind = format!("{hour}@3601s Ack {{ id: 99 }}\n");
+    for id in 0..12 {
+        behind += &format!("@{}s Order {{ id: {id} }}\n", 10 * id);
+        if id % 2 == 1 {
+            behind += &format!("@{}s Ack {{ id: {id} }}\n", 10 * id + 3);
+        }
+    }
+    let of_a_site_behind = vec![
+        "70: Late id=0 @10",
+        "90: Late id=2 @30",
+        "110: Late id=4 @50",
+        "end: Late id=6 @70",
+        "end: Late id=8 @90",
+        "end: Late id=10 @110",
+    ];
+
+    // One order in two is paid: four of the eight others give up their place,
+    // where a `Pay` could still have come.
+    let mut paid = day.to_string();
+    for id in 0..16 {
+        paid += &format!("@{}s Order {{ id: {id} }}\n", 5 * id);
+        if id % 2 == 1 {
+            paid += &format!("@{}s Pay {{ id: {id} }}\n", 5 * id + 1);
+        }
+    }
+    paid += "@200s Ack { id: 98 }\n";
+    let of_those_paid = vec![
+        "200: Late id=1 @15",
+        "200: Late id=3 @25",
+        "200: Late id=5 @35",
+        "200: Late id=7 @45",
+        "end: Late id=9 @55",
+        "end: Late id=11 @65",
+        "end: Late id=13 @75",
+        "end: Late id=15 @85",
+    ];
+
+    let mut read = format!("{hour}@3601s Reading {{ id: 99 }}\n");
+    for id in 0..6 {
+        read += &format!(
+            "@{0}0s Order {{ id: {id} }}\n@{0}1s Reading {{ id: {id} }}\n",
+            id
+        );
+    }
+    let of_a_closure = vec![
+        "41: Late id=0 @10",
+        "51: Late id=1 @20",
+        "end: Late id=2 @30",
+        "end: Late id=3 @40",
+        "end: Late id=4 @50",
+        "end: Late id=5 @60",
+    ];
+
+    let rows = [
+        (absence.clone(), ahead, past_an_order_ahead, 0),
+        (absence, behind, of_a_site_behind, 0),
+        (
+            rule("Order as o -> Pay as p -> NOT Ack", ""),
+            paid,
+            of_those_paid,
+            4,
+        ),
+        (
+            rule("Order as o -> all Reading as r", "\n    .longest()"),
+            read,
+            of_a_closure,
+            0,
+        ),
+    ];
+    for (vpl, lines, wanted, lost) in rows {
+        let (given, losses) = given_at_most(Some(4), &vpl, &lines, "Late");
+        assert_eq!(given, wanted, "{vpl}");
+        let counted = (losses.runs_dropped, losses.runs_evicted);
+        assert_eq!(counted, (lost, 0), "{vpl}");
+    }
+}
+
+/// A window waits for an alert that comes late, in the stream of the pattern as
+/// in one below: it gives what it gives of the same events in time order, and
+/// none is late for it.
+#[test]
+fn a_window_waits_for_an_alert_that_comes_late() {
+    let absence = "Order as o -> NOT Ack where site == o.site";
+    let closure = "Order as o -> all Ack where site == o.site as a";
+    let rows = [
+        (absence, "", ""),
+        (absence, " partition by site", ""),
+        (closure, "", "\n    .longest()"),
+        (closure, " partition by site", "\n    .longest()"),
+        (
+            "Order as o -> all Ack.increasing(n) as a",
+            " partition by site",
+            "",
+        ),
+    ];
+    let windows = [
+        ".window(1s)",
+        ".window(2s, sliding: 1s)",
+        ".window(session: 1s)",
+        ".watermark(out_of_order: 1s)\n    .window(1s)",
+        ".partition_by(site)\n    .window(1s)",
+        ".partition_by(site)\n    .window(2s, sliding: 1s)",
+        ".partition_by(site)\n    .window(session: 1s)",
+    ];
+    // Site b's events come 3 s behind those of the others. Its match is due at
+    // 22 s, and its `Ack` is for a closure.
+    let read = |acked: bool| {
+        let acked = if acked {
+            "@18s Ack { site: \"b\", n: 1 }"
+        } else {
+            ""
+        };
+        events(&format!(
+            "@20s Order {{ site: \"a\" }}
+@20s Ack {{ site: \"a\", n: 1 }}
+@17s Order {{ site: \"b\" }}
+{acked}
+@24s Order {{ site: \"a\" }}
+@24s Ack {{ site: \"a\", n: 1 }}
+@40s Order {{ site: \"a\" }}
+@40s Ack {{ site: \"a\", n: 1 }}
+"
+        ))
+    };
+    for (steps, by, clause) in rows {
+        let input = read(steps != absence);
+        let mut in_time = input.clone();
+        in_time.sort_by_key(|event| event.timestamp);
+        for window in windows {
+            let pattern = format!("pattern P = {steps} within 5s{by}\n");
+            let count = format!("    {window}\n    .aggregate(n: count())\n    .emit(n: n)\n");
+            let own = format!("stream Seen = P{clause}\n    .select(site: o.site)\n{count}");
+            let below = format!(
+                "stream Late = P{clause}\n    .emit(site: o.site)\n\nstream Seen = Late\n{count}"
+            );
+            for streams in [own, below] {
+                let vpl = format!("{pattern}\n{streams}");
+                let wanted = found(&vpl, &in_time, "Seen");
+                assert!(!wanted.is_empty(), "{vpl}");
+                assert_eq!(found(&vpl, &input, "Seen"), wanted, "{vpl}");
+                let (_, losses) = calls_at_most(None, &vpl, &input);
+                assert_eq!(losses.late_events, 0, "{vpl}");
+            }
+        }
+    }
+}
+
+/// The window that a late wait holds back closes with the event that ends the
+/// wait, however it ends it, in the stream of the pattern as in one below.
+#[test]
+fn a_window_goes_on_with_the_event_that_ends_a_late_wait() {
+    // Site c's alert opens the window of 21.5 s, which ends at 31.5 s. Site b's
+    // order comes 9.5 s behind: it is due at 28.5 s, once `Ack` is past 38 s.
+    let before = "@16s Cancel { site: \"z\" }
+@16500ms Order { site: \"c\" }
+@23s Order { site: \"a\" }
+@23s Ack { site: \"a\" }
+@33s Order { site: \"a\" }
+@23500ms Order { site: \"b\" }
+@33s Ack { site: \"a\" }
+@33s Cancel { site: \"z\" }
+";
+    let rows = [
+        // Cancelled by its own `Ack`, then by the `.not()`.
+        (
+            "@28200ms Ack { site: \"b\" }",
+            None,
+            "28.2: Seen n=1 @31.499999",
+        ),
+        (
+            "@28300ms Cancel { site: \"b\" }",
+            None,
+            "28.3: Seen n=1 @31.499999",
+        ),
+        // It gives its alert at the maximum of open runs, and by the clock.
+        (
+            "@34s Order { site: \"d\" }\n@35s Order { site: \"e\" }\n@36s Order { site: \"f\" }",
+            Some(3),
+            "36: Seen n=2 @31.499999",
+        ),
+        (
+            "@38500ms Cancel { site: \"z\" }\n@39s Ack { site: \"a\" }",
+            None,
+            "39: Seen n=2 @31.499999",
+        ),
+    ];
+    let pattern = "pattern P = Order as o -> NOT Ack where site == o.site within 5s\n";
+    let not = "\n    .not(Cancel where site == o.site)";
+    let count = "    .window(10s)\n    .aggregate(n: count())\n    .emit(n: n)\n";
+    let own = format!("stream Seen = P{not}\n{count}");
+    let below =
+        format!("stream Late = P{not}\n    .emit(site: o.site)\n\nstream Seen = Late\n{count}");
+    for streams in [own, below] {
+        let vpl = format!("{pattern}\n{streams}");
+        for (last, max_runs, wanted) in rows {
+            let lines = format!("{before}{last}\n");
+            let (given, losses) = given_at_most(max_runs, &vpl, &lines, "Seen");
+            assert_eq!(given[0], wanted, "{last}\n{vpl}");
+            assert_eq!(losses.late_events, 0, "{last}\n{vpl}");
+            // The event leaves nothing due: a tick after it gives nothing.
+            let mut program = compile(&vpl);
+            if let Some(max_runs) = max_runs {
+                program.set_max_runs(max_runs);
+            }
+            for event in events(&lines) {
+                program.feed(event).unwrap();
+            }
+            assert!(program.tick().unwrap().is_empty(), "{last}\n{vpl}");
+        }
+    }
+}
+
+/// A rule over three logs, by key, where each key sends its events a constant
+/// time behind, up to twenty-five times the `within`, and one sends every five
+/// seconds in time: each form finds what it finds of the same events in time.
+#[test]
+fn each_form_of_a_rule_finds_the_same_whatever_its_keys_lag() {
+    let pattern = |steps: &str, emit: &str| {
+        format!("pattern P = {steps} within 60s\n\nstream Out = P\n    .emit({emit})\n")
+    };
+    let by_steps = |steps: &str, clauses: &str, emit: &str| {
+        format!("stream Out = {steps}\n    .within(60s)\n    {clauses}\n    .emit({emit})\n")
+    };
+    let good = "stream Good = B.where(ok == true).emit(k: k)\n\n";
+    let forms = [
+        pattern(
+            "A as a -> B where k == a.k as b -> C where k == a.k as c",
+            "k: a.k, a: a.n, b: b.n, c: c.n",
+        ),
+        by_steps(
+            "A as a -> B as b -> C as c",
+            ".partition_by(k)",
+            "k: a.k, a: a.n, b: b.n, c: c.n",
+        ),
+        pattern(
+            "A as a -> (B where k == a.k as b and C where k == a.k as c)",
+            "k: a.k, a: a.n, b: b.n, c: c.n",
+        ),
+        pattern(
+            "A as a -> (B where k == a.k as b or C where k == a.k as c)",
+            "k: a.k, a: a.n",
+        ),
+        pattern("A as a -> NOT B where k == a.k", "k: a.k, a: a.n"),
+        // A run is late by an operand it has taken, and by one it waits past.
+        pattern(
+            "A as a -> (B where k == a.k as b and C where k == a.k as c) -> NOT A where k == a.k",
+            "k: a.k, a: a.n, b: b.n, c: c.n",
+        ),
+        pattern(
+            "A as a -> (B where k == a.k as b or C where k == a.k as c) -> NOT A where k == a.k",
+            "k: a.k, a: a.n",
+        ),
+        pattern(
+            "A as a -> (B where k == a.k as b or C where k == a.k as c) -> all C where k == a.k as d",
+            "k: a.k, a: a.n, ds: count(d)",
+        )
+        .replace(".emit(", ".longest()\n    .emit("),
+        pattern(
+            "A as a -> NOT B where k == a.k -> C where k == a.k as c",
+            "k: a.k, a: a.n, c: c.n",
+        ),
+        format!(
+            "{good}{}",
+            pattern(
+                "A as a -> C where k == a.k as c -> NOT Good where k == a.k",
+                "k: a.k, a: a.n, c: c.n",
+            )
+        ),
+        by_steps(
+            "A as a -> all B where k == a.k as b",
+            ".longest()",
+            "k: a.k, a: a.n, bs: count(b)",
+        ),
+        by_steps(
+            "A as a -> C where k == a.k as c",
+            ".not(B where k == a.k)",
+            "k: a.k, a: a.n, c: c.n",
+        ),
+    ];
+    let of_the_keys = three_logs(0x1A7E, 90);
+    let end = of_the_keys.last().unwrap().timestamp.timestamp() + 1600;
+    let beats = (0..end).step_by(5).flat_map(|at| {
+        ["A", "B", "C"].map(|ty| format!("@{at}s {ty} {{ k: 9, n: 0, ok: false }}\n"))
+    });
+    let beats = events(&beats.collect::<String>());
+    let coming = |lags: [i64; 3]| {
+        let comes = |event: &Event| {
+            let key = event.get_int("k").unwrap() as usize;
+            event.timestamp + TimeDelta::seconds(lags.get(key).copied().unwrap_or(0))
+        };
+        let mut input: Vec<Event> = beats.iter().chain(&of_the_keys).cloned().collect();
+        input.sort_by_key(comes);
+        input
+    };
+    for form in &forms {
+        let vpl = format!("{THREE_LOGS}\n{form}");
+        let found = |input: Vec<Event>| {
+            let mut program = compile(&vpl);
+            let mut out = Vec::new();
+            for batch in input.chunks(64) {
+                out.extend(shown(&program.feed_batch(batch.to_vec()).unwrap()));
+            }
+            out.extend(shown(&program.end_of_input().unwrap()));
+            out.retain(|result| result.starts_with("Out ") && !result.contains(" k=9 "));
+            out.sort();
+            out
+        };
+        let in_time = found(coming([0, 0, 0]));
+        assert!(in_time.len() > 3, "{form}: {in_time:?}");
+        for lags in [[0, 45, 90], [700, 0, 61], [1500, 600, 60]] {
+            assert_eq!(found(coming(lags)), in_time, "{lags:?}\n{form}");
+        }
+    }
+}
+
+/// A pattern that time completes gives up a run that waits for a step once the
+/// clock of that step's type has passed its deadline, as any other: a `C`
+/// stamped inside it and read after is not for the run.
+#[test]
+fn a_run_before_an_absence_is_given_up_at_its_step() {
+    let vpl = "pattern P = B as a -> C as b -> NOT X within 4s
+
+stream Out = P.emit(a: a.v, b: b.v)
+";
+    let lines = "@11s B { v: 1 }
+@16s C { v: 1 }
+@14500ms C { v: 2 }
+@30s X { v: 0 }
+";
+    assert!(given(vpl, lines, "Out").is_empty());
+
+    let vpl = "pattern P = D as a -> A where k == a.k as b -> NOT C where k == a.k within 10s
+
+stream Out = P.emit(k: a.k)
+";
+    let lines = "@44500ms D { k: \"y\" }
+@55s A { k: \"x\" }
+@53500ms A { k: \"y\" }
+@56500ms C { k: \"y\" }
+@70s C { k: \"y\" }
+";
+    assert!(given(vpl, lines, "Out").is_empty());
+}
+
+/// A trend past its `within` ends by the readings of its own group, or by the
+/// clocks of all that can cancel its match: an event of another type ends none.
+#[test]
+fn a_trend_past_its_within_ends_by_its_own_readings() {
+    let after_a_step = "stream Rise = Q as p -> all T.increasing(v) as t
+    .within(5s)
+    .emit(q: p.n, n: count(t))
+";
+    // The second `Q` is past the `within` of the first: the readings are not.
+    let lines = "@0s Q { n: 1 }
+@1s T { v: 1 }
+@2s T { v: 2 }
+@10s Q { n: 2 }
+@4s T { v: 3 }
+@11s T { v: 0 }
+@30s T { v: 0 }
+";
+    let rises = ["11: Rise n=3 q=1 @5", "30: Rise n=1 q=2 @15"];
+    assert_eq!(given(after_a_step, lines, "Rise"), rises);
+
+    let before_its_base = "stream Rise = Q as p -> T as a -> all T.increasing(v) as t
+    .within(5s)
+    .stnm()
+    .emit(a: a.v, n: count(t))
+";
+    let lines = "@3s Q { n: 1 }
+@5s T { v: 6 }
+@6500ms T { v: 7 }
+@13s Q { n: 2 }
+@7500ms T { v: 9 }
+@20s T { v: 1 }
+@20s Q { n: 3 }
+";
+    let rises = given(before_its_base, lines, "Rise");
+    assert_eq!(rises, ["20: Rise a=6 n=2 @8"]);
+
+    // Nor does one that brings another run to the rise.
+    let either = "pattern P = Q as p -> (X as a or T as a) -> all T.increasing(v) as t within 10s
+
+stream Rise = P.emit(q: p.n, n: count(t))
+";
+    let lines = "@0s Q { n: 1 }
+@0s T { v: 1 }
+@1s T { v: 2 }
+@5s Q { n: 2 }
+@12s X { v: 1 }
+@8s T { v: 3 }
+@13s T { v: 4 }
+@40s T { v: 0 }
+";
+    let rises = ["13: Rise n=2 q=1 @10", "40: Rise n=1 q=2 @15"];
+    assert_eq!(given(either, lines, "Rise"), rises);
+    let both = "pattern P = (Q as p and X as x) -> all T.increasing(v) as t within 10s
+
+stream Rise = P.emit(q: p.n, n: count(t))
+";
+    let lines = "@0s Q { n: 1 }
+@0s X { v: 0 }
+@1s T { v: 1 }
+@2s T { v: 2 }
+@5s Q { n: 2 }
+@12s X { v: 0 }
+@8s T { v: 3 }
+@13s T { v: 4 }
+@40s T { v: 0 }
+";
+    let rises = ["13: Rise n=3 q=1 @10", "40: Rise n=1 q=2 @15"];
+    assert_eq!(given(both, lines, "Rise"), rises);
+
+    // Under `.strict()` a `Q` that comes late, inside the `within`, ends the
+    // rise where it is stamped, unless a reading past the `within` has.
+    let strict = after_a_step.replace(".within(5s)", ".within(5s)\n    .strict()");
+    let rise = "@0s Q { n: 1 }\n@1s T { v: 1 }\n@2s T { v: 2 }\n";
+    let next = "@30s Q { n: 3 }\n@30s T { v: 0 }\n";
+    let inside = format!("{rise}@4s Q {{ n: 2 }}\n@11s T {{ v: 5 }}\n{next}");
+    assert_eq!(given(&strict, &inside, "Rise"), ["4: Rise n=2 q=1 @4"]);
+    let after = format!("{rise}@11s T {{ v: 5 }}\n@4s Q {{ n: 2 }}\n{next}");
+    assert_eq!(given(&strict, &after, "Rise"), ["11: Rise n=2 q=1 @5"]);
+
+    // A `D` cancels a rise it is inside of while that is open: a reading past
+    // the `within` ends it at once, and what the clock ends waits for the `D`s.
+    let with_a_not = "stream Rise = T as a -> all T.increasing(v) as t
+    .within(10s)
+    .partition_by(k)
+    .not(D where k == a.k)
+    .emit(k: a.k, n: count(t))
+";
+    let rise = "@0s D { k: 9 }\n@1s T { k: 1, v: 1 }\n@2s T { k: 1, v: 2 }\n";
+    let beats = "@30s D { k: 9 }\n@40s T { k: 9, v: 0 }\n";
+    for late in ["@5s D { k: 1 }", "@15s D { k: 1 }"] {
+        let ended = format!("{rise}@20s T {{ k: 1, v: 5 }}\n{late}\n{beats}");
+        assert_eq!(given(with_a_not, &ended, "Rise"), ["20: Rise k=1 n=1 @11"]);
+    }
+    let silent = format!("{rise}@20s T {{ k: 9, v: 0 }}\n@5s D {{ k: 1 }}\n{beats}");
+    assert!(given(with_a_not, &silent, "Rise").is_empty());
+    let silent = format!("{rise}@20s T {{ k: 9, v: 0 }}\n@15s D {{ k: 1 }}\n{beats}");
+    assert_eq!(given(with_a_not, &silent, "Rise"), ["15: Rise k=1 n=1 @11"]);
+    let ahead =
+        format!("{rise}@60s D {{ k: 1 }}\n@3s T {{ k: 1, v: 3 }}\n@40s T {{ k: 9, v: 0 }}\n");
+    assert_eq!(given(with_a_not, &ahead, "Rise"), ["40: Rise k=1 n=2 @11"]);
+
+    let then_silence = "pattern P = T as a -> all T.increasing(v) as t -> NOT X within 8s
+
+stream Rise = P.emit(n: count(t))
+";
+    let rise = "@1s T { v: 1 }\n@2s T { v: 2 }\n@3s T { v: 3 }\n@12s T { v: 9 }\n";
+    let cancelled = format!("{rise}@5s X {{ v: 0 }}\n@30s X {{ v: 0 }}\n@30s T {{ v: 0 }}\n");
+    assert!(given(then_silence, &cancelled, "Rise").is_empty());
+    let not = format!("{rise}@10s X {{ v: 0 }}\n@30s T {{ v: 0 }}\n");
+    assert_eq!(given(then_silence, &not, "Rise"), ["10: Rise n=2 @9"]);
+}
+
+/// A reading past the `within` ends the rise of its group whatever could still
+/// cancel it: of twelve rises one after the other, each comes with the first
+/// reading of the next, none waits for a `D` that never comes, and few runs are
+/// open.
+#[test]
+fn a_rise_gives_its_place_to_the_next() {
+    let forms = [
+        "stream Rise = T as a -> all T.increasing(v) as t
+    .within(10s)
+    .not(D)
+    .emit(n: count(t))
+",
+        "pattern P = (Q as a or T as a) -> all T.increasing(v) as t within 10s
+
+stream Rise = P
+    .strict()
+    .emit(n: count(t))
+",
+    ];
+    let mut input = "@0s Q { n: 1 }\n".to_string();
+    let mut rises = Vec::new();
+    for start in (100..340).step_by(20) {
+        if start > 100 {
+            rises.push(format!("{start}: Rise n=2 @{}", start - 10));
+        }
+        for v in 0..3 {
+            input += &format!("@{}s T {{ v: {v} }}\n", start + v);
+        }
+    }
+    for form in forms {
+        let (given, losses) = given_at_most(Some(5), form, &input, "Rise");
+        assert_eq!(given, rises, "{form}");
+        assert_eq!(losses.runs_dropped, 0, "{form}");
+    }
 }

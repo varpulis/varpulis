@@ -716,6 +716,11 @@ fn expr_to_short_string(expr: &Expr) -> String {
         Expr::Unary { op, expr } => {
             format!("{}{}", op.as_str(), expr_to_short_string(expr))
         }
+        // An event, read by its name alone.
+        Expr::Member { expr: e, member } if member.is_empty() => match e.as_ref() {
+            Expr::Ident(name) if name.is_empty() => "the event".to_string(),
+            e => expr_to_short_string(e),
+        },
         Expr::Member { expr: e, member } => {
             format!("{}.{member}", expr_to_short_string(e))
         }

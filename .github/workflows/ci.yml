@@ -375,7 +375,7 @@ jobs:
       # MessagePack fixtures too: a build that writes JSON reads them as the
       # binary codec does, this one restores them through `Program::restore`.
       - if: ${{ matrix.feature == 'binary-codec' }}
-        run: cargo test -p varpulis-engine --features varpulis-runtime/binary-codec --test snapshot_reads_back --test older_snapshots --test snapshot_nested_too_deep --test snapshots_of_v0_11_0 --test snapshots_of_v0_11_0_on_processing_time --test snapshot_of_an_unreleased_layout
+        run: cargo test -p varpulis-engine --features varpulis-runtime/binary-codec --test snapshot_reads_back --test older_snapshots --test snapshot_nested_too_deep --test snapshots_of_v0_11_0 --test snapshots_of_v0_11_0_on_processing_time --test snapshot_of_an_unreleased_layout --test snapshot_fits
 
   wasm:
     name: WASM Build

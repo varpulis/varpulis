@@ -12,7 +12,7 @@
 //!
 //! The checker tells such a constant from one whose value is computed
 //! (`let SITE = upper("eu")`), which nothing reads. The parser and the checker
-//! both ask [`literal`], once the other constants are in the expression.
+//! both ask [`work_out`], once the other constants are in the expression.
 //!
 //! The value is the one that the evaluator gives the expression on an event:
 //! the arithmetic is [`crate::arith`], an equality is [`Value::vpl_eq`], and

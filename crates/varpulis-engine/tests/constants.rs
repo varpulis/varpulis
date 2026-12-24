@@ -238,7 +238,7 @@ fn an_entry_is_read_without_the_ranges_beside_it() {
     let of_a_function = "fn read(n: int, k: str, i: int) -> any:\n    return @\n\
                          stream R = T\n    .emit(v: read(n, k, i))\n";
     let of_a_step =
-        "stream R = T as a -> T where (@ == a.w) as b\n    .within(1m)\n    .emit(v: b.w)\n";
+        "stream R = T as a -> T where ((@) == a.w) as b\n    .within(1m)\n    .emit(v: b.w)\n";
     let options = CompileOptions::new().eval_budget(EvalBudget::new(100, 10_000));
     let check = |program: &str, gives: &serde_json::Value| {
         let program = format!("{declared}{program}");

@@ -247,9 +247,11 @@ impl<'p> Clashes<'p> {
                             let giver = stream.map(|stream| Giver::EmitAs(event_type, stream));
                             f(giver.unwrap_or(Giver::Function), None);
                         }
+                        // The type that is read says it, whatever gives its events.
                         let whole = self.whole.get(event_type).into_iter().flatten();
                         todo.extend(whole.map(|(stream, event)| {
-                            (&**event, Some(Giver::EmitAs(event_type, stream)))
+                            let by = given_as.unwrap_or(Giver::EmitAs(event_type, stream));
+                            (&**event, Some(by))
                         }));
                     }
                     Emitted::By(e) if self.is_emitted(e, name, held) => f(Giver::Function, None),

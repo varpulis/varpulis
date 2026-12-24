@@ -253,7 +253,7 @@ fn statement<'p>(
         } => {
             let events = names::of_the_steps(pattern);
             let is_off = kinds::never_matches(v, pattern);
-            for (e, reads) in &shapes.pattern(pattern) {
+            for (e, reads) in &shapes.pattern(pattern, partition_by.as_ref()) {
                 if let Reads::Step(step) = reads {
                     let at = At::of(reads).left_out_when(is_off).over(&events);
                     filter(v, clashes, e, at.unheard(emitting), &step.place(), span);
@@ -721,8 +721,9 @@ fn part(v: &mut Validator, e: &Expr, left_out: &LeftOut, at: At<'_, '_>, span: S
         Expr::Block { stmts, result } => {
             // Each name is bound from its `let` on.
             let mut bound = within.names(std::iter::empty());
+            let kept = within.using(Use::Taken);
             for (name, _, value, _) in stmts {
-                part(v, value, left_out, within.binding(&bound), span);
+                part(v, value, left_out, kept.binding(&bound), span);
                 bound.bind(name);
             }
             part(v, result, left_out, within.binding(&bound), span);

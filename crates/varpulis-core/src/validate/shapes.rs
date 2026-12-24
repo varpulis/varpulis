@@ -67,6 +67,20 @@ impl Fields {
         self.declared(field).flatten().any(may_be_a_list)
     }
 
+    /// Whether `field` is an object, for each of the event's types that declares
+    /// it ([`Declared::is_an_object`]).
+    fn are_objects<'s, 'f>(
+        &'s self,
+        field: &'f str,
+    ) -> impl Iterator<Item = Option<bool>> + use<'s, 'f> {
+        let declared = match self {
+            Self::Unknown => None,
+            Self::Of(declared, _) => Some(declared),
+        };
+        let types = self.declared(field).flatten();
+        types.filter_map(move |ty| Some(declared?.is_an_object(ty)))
+    }
+
     /// Whether one of the event's types is declared with `field`.
     pub(super) fn declares(&self, field: &str) -> bool {
         self.declared(field).flatten().next().is_some()
@@ -256,6 +270,9 @@ pub(super) struct Given<'p> {
     pub(super) names: Vec<&'p str>,
     /// The same, each with what its value can be.
     holds: BTreeMap<&'p str, Kinds>,
+    /// Of those that are a field of a declared type, whether it is an object:
+    /// `None` where it may be one, and may not.
+    objects: BTreeMap<&'p str, Option<bool>>,
     pub(super) by: By<'p>,
     /// The items of an operator: the name of each, and what it computes, but
     /// for a field it keeps under its name.
@@ -283,11 +300,23 @@ impl<'p> Given<'p> {
         Self {
             names,
             holds,
+            objects: BTreeMap::new(),
             by,
             items: Rc::from([]),
             of_a_match: false,
             got: Weak::new(),
         }
+    }
+
+    /// Whether the value under `name`, which it gives, is an object: `None`
+    /// where its type says that it may be one, and may not. A value of which
+    /// nothing is known is what the program names so.
+    fn is_an_object(&self, name: &str) -> Option<bool> {
+        let kinds = self.holds.get(name).copied().unwrap_or(Kinds::ANY);
+        if kinds == Kinds::MAP || !kinds.meets(Kinds::MAP) {
+            return Some(kinds == Kinds::MAP);
+        }
+        self.objects.get(name).copied().unwrap_or(Some(false))
     }
 
     /// The event that the operator got, which it reads its items on.
@@ -474,6 +503,9 @@ pub(super) struct Under<'a, 'p> {
     /// The sources that read the name, two or more, where nothing answers to
     /// it: each gives its fields under its own name alone.
     pub(super) either: Vec<&'a Side<'p>>,
+    /// Two of the matches that one match joins have the name: each is asked in
+    /// turn for a field, and the name is no one event.
+    pub(super) two: bool,
 }
 
 /// An event that a match gives fields of, under the name of its source or of
@@ -486,9 +518,22 @@ pub(super) struct Found<'a, 'p> {
     /// It is that of a step `o`, of a sequence whose matches are joined: the
     /// match has its field `id` as `o_id`, and that of a source as `Order.id`.
     pub(super) of_a_step: bool,
+    /// That step is a closure, which takes several events.
+    pub(super) several: bool,
 }
 
 impl Under<'_, '_> {
+    /// Whether the name is that of a closure, `all B as b`, in a sequence
+    /// whose matches are joined.
+    pub(super) fn takes_several(&self) -> bool {
+        self.events.first().is_some_and(|found| found.several)
+    }
+
+    /// Whether the name is one event, and not several, nor that of one of two.
+    pub(super) fn is_one(&self) -> bool {
+        self.either.is_empty() && !self.two && !self.takes_several()
+    }
+
     /// The name, or the first of the sources it could be, and a field of it:
     /// the key it is joined by, which tells whether the match has an event of
     /// it.
@@ -591,6 +636,8 @@ pub(super) struct Shape<'p> {
     /// The steps of the match it is, or that a stream passed on: empty when
     /// it is none.
     pub(super) matched: Rc<[Taken<'p>]>,
+    /// The aliases of its `.not()` clauses, which take no event.
+    nots: Rc<[&'p str]>,
     /// The checker follows what the event holds of a match: no name but an
     /// alias of `matched` answers for a step's events.
     pub(super) known: bool,
@@ -629,6 +676,7 @@ impl<'p> Shape<'p> {
             left_out: Rc::default(),
             made_here: false,
             matched: Rc::from([]),
+            nots: Rc::from([]),
             known: true,
             given: None,
             emitted: Rc::from([]),
@@ -779,6 +827,15 @@ impl<'p> Shape<'p> {
         })
     }
 
+    /// Whether an operator of the stream that reads it gave it other fields: it
+    /// is no longer the event that the stream reads.
+    pub(super) fn is_of_an_operator(&self) -> bool {
+        let Names::Given(given) = &self.names else {
+            return false;
+        };
+        matches!(&***given, [given] if matches!(given.by, By::Operator(_)))
+    }
+
     /// Whether it is the match that the stream reading it makes.
     pub(super) fn is_made_here(&self) -> bool {
         let Names::Given(given) = &self.names else {
@@ -838,13 +895,10 @@ impl<'p> Shape<'p> {
                 continue;
             }
             let may_have_any = every_event_has(name) || !event.listed();
-            if may_have_any || event.of_a_source(name).is_some() {
+            if may_have_any || event.of_a_source(name).is_some() || event.holds(name) {
                 return false;
             }
             for event in std::iter::once(event).chain(event.events_behind()) {
-                if event.is_given(name) {
-                    return false;
-                }
                 todo.extend(event.of_its_steps(name));
             }
         }
@@ -895,18 +949,77 @@ impl<'p> Shape<'p> {
     pub(super) fn holds(&self, name: &str) -> bool {
         // An event that is given all its names has those of what it is made of.
         let behind = || self.events_behind().any(|event| event.is_given(name));
-        self.is_given(name) || (matches!(self.names, Names::Open) && behind())
+        let of_a_join = || behind() && self.leaves_out(name) != Some(true);
+        self.is_given(name) || (matches!(self.names, Names::Open) && of_a_join())
     }
 
     /// Whether an operator gave the event the field `name`, or its type
     /// declares it: not so of a field that a join reads of its sources.
     pub(super) fn is_given(&self, name: &str) -> bool {
         match &self.names {
-            Names::Given(all) => all.names.contains(name),
+            Names::Given(all) => all.names.contains(name) && self.leaves_out(name) != Some(true),
             Names::Open => {
                 self.fields.declares(name) || self.branches.iter().any(|e| e.is_given(name))
             }
         }
+    }
+
+    /// Whether the match of a join is without the field `name` that events it
+    /// is made of have: it has no object under the name of a source
+    /// ([`Self::joined`]). `None` where the field may be one, and may not.
+    fn leaves_out(&self, name: &str) -> Option<bool> {
+        if !self.is_of_a_join() || name.contains('.') {
+            return Some(false);
+        }
+        let mut left_out = Some(true);
+        for (event, its_objects) in self.joined(name) {
+            if !event.holds(name) {
+                continue;
+            }
+            match event.is_an_object(name) {
+                Some(true) if !its_objects => {}
+                None if !its_objects => left_out = None,
+                _ => return Some(false),
+            }
+        }
+        left_out
+    }
+
+    /// Whether the field `name` of the match of a join may be an object, which
+    /// the match does not have under that name, and may be another value.
+    pub(super) fn may_leave_out(&self, name: &str) -> bool {
+        self.leaves_out(name).is_none()
+    }
+
+    /// Whether an event that the match of a join is made of has a field `name`
+    /// that is an object, or may be one: the match has no such object under that
+    /// name.
+    pub(super) fn has_an_object_left_out(&self, name: &str) -> bool {
+        let is_a_field = || self.joined(name).any(|(event, _)| event.holds(name));
+        self.leaves_out(name) != Some(false) && is_a_field()
+    }
+
+    /// Whether `name` is the alias of a `.not()` clause of the match, and of no
+    /// field.
+    pub(super) fn has_a_not(&self, name: &str) -> bool {
+        self.nots.contains(&name) && !self.holds(name)
+    }
+
+    /// Whether the field `name`, which the event is known to hold, is an object:
+    /// `None` where it may be one, and may not.
+    fn is_an_object(&self, name: &str) -> Option<bool> {
+        let mut is = BTreeSet::new();
+        for event in std::iter::once(self).chain(self.events_behind()) {
+            match &event.names {
+                Names::Given(all) => {
+                    let giving = all.iter().filter(|given| given.holds.contains_key(name));
+                    is.extend(giving.map(|given| given.is_an_object(name)));
+                }
+                Names::Open => is.extend(event.fields.are_objects(name)),
+            }
+        }
+        let first = is.pop_first()?;
+        first.filter(|_| is.is_empty())
     }
 
     /// Whether the event, of which the checker says nothing, may hold the field
@@ -970,42 +1083,49 @@ impl<'p> Shape<'p> {
     /// Whether an event read here may hold one of `fields` of its own, for
     /// what is known of it: an object `user`, whose entry `name` is then read
     /// as `user.name`, or a field `user.name`, whose name has a dot. They
-    /// begin with one name. An event of the outside may hold any.
-    ///
-    /// The match of a join gives it as its event holds it, but where its name,
-    /// or what stands before the dot, is that of a source, or one that the
-    /// events of another source give fields under (`JoinBuffer::gives_bare` in
-    /// varpulis-runtime). A value that is no object it gives all the same:
-    /// that is not looked at.
+    /// begin with one name. An event of the outside may hold any. A value that
+    /// is no object the match of a join gives all the same: that is not looked
+    /// at.
     pub(super) fn may_hold(&self, fields: &[&str]) -> bool {
+        let may = |event: &Self| {
+            let gives = || fields.iter().any(|field| event.gives(field));
+            !event.closed() || gives()
+        };
         if !self.is_of_a_join() {
-            return !self.closed() || fields.iter().any(|field| self.gives(field));
+            return may(self);
         }
         let name = fields[0];
         let name = name.split_once('.').map_or(name, |(name, _)| name);
+        let mut events = self.joined(name);
+        events.any(|(event, its_objects)| its_objects && may(event))
+    }
+
+    /// The events that the match of a join is made of, at any depth and itself
+    /// no match of one: each with whether the match has an object `name` of that
+    /// event, or a field `name.x`, under its own name. It has it under the name
+    /// of its source alone where `name` is that of a source, or one that the
+    /// events of another source give fields under (`JoinBuffer::gives_bare` in
+    /// varpulis-runtime).
+    fn joined<'s>(&'s self, name: &'s str) -> impl Iterator<Item = (&'s Self, bool)> {
         let under = self.giving_under(name);
-        let gives_under = |event: &Self| under.contains(&std::ptr::from_ref(event));
         let mut seen = BTreeSet::new();
-        let mut todo = vec![self];
-        while let Some(event) = todo.pop() {
-            if !seen.insert(std::ptr::from_ref(event)) {
-                continue;
-            }
-            if !event.is_of_one_join() {
-                if event.is_of_a_join() {
-                    todo.extend(event.made_of());
-                } else if !event.closed() || fields.iter().any(|field| event.gives(field)) {
-                    return true;
+        let mut todo = vec![(self, true)];
+        std::iter::from_fn(move || {
+            while let Some((event, has)) = todo.pop() {
+                if !seen.insert((std::ptr::from_ref(event), has)) {
+                    continue;
                 }
-                continue;
+                if !event.is_of_a_join() {
+                    return Some((event, has));
+                }
+                let gives_under = |event: &Self| under.contains(&std::ptr::from_ref(event));
+                let has = has && !event.names_a_source(name);
+                let another = event.is_of_one_join() && event.made_of().any(gives_under);
+                let made_of = event.made_of();
+                todo.extend(made_of.map(|of| (of, has && (!another || gives_under(of)))));
             }
-            if event.names_a_source(name) {
-                continue;
-            }
-            let another = event.made_of().any(gives_under);
-            todo.extend((event.made_of()).filter(|event| !another || gives_under(event)));
-        }
-        false
+            None
+        })
     }
 
     /// Those of the events it is made of, at any depth and with itself, that
@@ -1079,12 +1199,17 @@ impl<'p> Shape<'p> {
     /// `None` where it gives no field under that name.
     pub(super) fn under(&self, name: &str) -> Option<Under<'_, 'p>> {
         let mut under = Under::default();
-        let mut seen = BTreeSet::new();
+        let mut seen = BTreeMap::new();
         // A match, then the match that each source gave it, as the engine looks
-        // for the name.
-        let mut todo = vec![self];
-        while let Some(event) = todo.pop() {
-            if !seen.insert(std::ptr::from_ref(event)) {
+        // for the name: with each, which of the matches that a `merge()` may
+        // give it is of, and those of them that have the name.
+        let mut todo = vec![(self, 0)];
+        let mut have = BTreeSet::new();
+        while let Some((event, one)) = todo.pop() {
+            if let Some(before) = seen.insert(std::ptr::from_ref(event), one) {
+                // A match that is joined twice.
+                let is_a_match = !event.matched.is_empty() || event.is_of_a_join();
+                under.two |= before == one && is_a_match;
                 continue;
             }
             // The steps of the match read are read by their aliases.
@@ -1098,24 +1223,33 @@ impl<'p> Shape<'p> {
                 event: &step.event,
                 key: None,
                 of_a_step: true,
+                several: step.closure,
             }));
+            under.two |= !steps.is_empty() && !have.insert(one);
             if of_one_match && !steps.is_empty() {
                 continue;
             }
-            for sides in event.joins.iter() {
+            for (at, sides) in event.joins.iter().enumerate() {
+                let one = if std::ptr::eq(event, self) {
+                    at + 1
+                } else {
+                    one
+                };
                 let found = named(sides, name);
                 if let [side] = *found {
+                    under.two |= !have.insert(one);
                     under.events.push(Found {
                         event: &side.event,
                         key: side.key.as_deref(),
                         of_a_step: false,
+                        several: false,
                     });
                     continue;
                 }
                 if !found.is_empty() {
                     under.either = found;
                 }
-                todo.extend(sides.iter().rev().map(|side| &*side.event));
+                todo.extend(sides.iter().rev().map(|side| (&*side.event, one)));
             }
         }
         if !under.events.is_empty() {
@@ -1135,6 +1269,19 @@ impl<'p> Shape<'p> {
         under.events.retain(|found| !found.of_a_step);
         let answers = !under.events.is_empty() || !under.either.is_empty();
         answers.then_some((under, field))
+    }
+
+    /// The event and the field that `e` reads of a source of the join,
+    /// `Order.id`.
+    fn of_one_source<'e>(&self, e: &'e Expr) -> Option<(&Self, &'e str)> {
+        let (Expr::Member { expr, member } | Expr::OptionalMember { expr, member }) = e else {
+            return None;
+        };
+        let Expr::Ident(source) = &**expr else {
+            return None;
+        };
+        let event = self.under(source)?.events.first()?.event;
+        Some((event, member))
     }
 
     /// The names under which the match of a join gives fields.
@@ -1201,7 +1348,7 @@ impl<'p> Shape<'p> {
         field: &str,
         is: fn(&Type) -> bool,
     ) -> Option<&Type> {
-        if !self.is_of_one_join() {
+        if !self.is_of_one_join() || (source.is_none() && self.leaves_out(field) == Some(true)) {
             return None;
         }
         let read: Vec<&Side<'p>> = match source {
@@ -1435,6 +1582,8 @@ pub(super) struct StepReads<'p> {
     /// field of an alias not bound yet is refused (E039). Not so between
     /// the operands of an `and` or an `or`.
     pub(super) in_order: bool,
+    /// The key written with the pattern, a field of the event of each step.
+    pub(super) key: Option<&'p str>,
 }
 
 impl<'p> StepReads<'p> {
@@ -1866,8 +2015,14 @@ impl<'p> Shapes<'p> {
             .collect()
     }
 
-    /// The condition of each step of a named pattern that has one.
-    pub(super) fn pattern(&self, pattern: &'p SasePatternExpr) -> Vec<(&'p Expr, Reads<'p>)> {
+    /// The condition of each step of a named pattern that has one, by its
+    /// `partition by`. The key that a stream gives the pattern is not read here:
+    /// another may give none.
+    pub(super) fn pattern(
+        &self,
+        pattern: &'p SasePatternExpr,
+        key: Option<&'p Expr>,
+    ) -> Vec<(&'p Expr, Reads<'p>)> {
         let steps = self.read_by_alias(self.pattern_steps(pattern));
         let in_order = matches!(
             pattern,
@@ -1884,6 +2039,7 @@ impl<'p> Shapes<'p> {
                     at,
                     moved: false,
                     in_order,
+                    key: key.and_then(key_field),
                 });
                 Some((item.filter.as_ref()?, reads))
             })
@@ -1903,6 +2059,10 @@ impl<'p> Shapes<'p> {
             .iter()
             .rposition(|op| matches!(op, StreamOp::FollowedBy(_)));
         let steps = self.read_by_alias(self.steps(source, ops, last_arrow));
+        let written = ops.iter().enumerate().find_map(|(at, op)| match op {
+            StreamOp::PartitionBy(e) => Some((key_field(e)?, key_of(e), Some(at))),
+            _ => None,
+        });
         let judged = |at: usize, moved: bool| {
             Reads::Step(StepReads {
                 event: self.event(steps[at].event_type),
@@ -1910,6 +2070,7 @@ impl<'p> Shapes<'p> {
                 at,
                 moved,
                 in_order: true,
+                key: written.map(|(field, ..)| field),
             })
         };
         // The key of a pattern is the stream's.
@@ -1938,10 +2099,6 @@ impl<'p> Shapes<'p> {
             }
             shape
         } else {
-            let written = ops.iter().enumerate().find_map(|(at, op)| match op {
-                StreamOp::PartitionBy(e) => Some((key_field(e)?, key_of(e), Some(at))),
-                _ => None,
-            });
             // The numbers of the match, but where a step `match` may have a
             // field `count`.
             let a_step = steps.iter().any(|step| step.alias == Some("match"));
@@ -1979,9 +2136,11 @@ impl<'p> Shapes<'p> {
                     None => keys.extend(steps.iter().map(|step| key(step, None))),
                 }
             }
+            let nots = steps.iter().filter(|step| step.negated);
             Rc::new(Shape {
                 own: Some(name),
                 matched: steps.iter().filter(|s| !s.negated).cloned().collect(),
+                nots: nots.filter_map(|step| step.alias).collect(),
                 ..Shape::given(names, By::Match)
             })
         };
@@ -2422,6 +2581,7 @@ fn after<'p>(
     let made = |event_type: Option<&'p str>, names: Vec<(&'p str, Kinds)>, by: &'static str| {
         let mut given = Given::new(names, By::Operator(by));
         given.items = items(op);
+        given.objects = objects(v, &given.items, &shape);
         given.of_a_match = of_a_match;
         given.got = Rc::downgrade(&shape);
         Rc::new(Shape {
@@ -2528,6 +2688,24 @@ fn matches_as_one<'p>(events: impl Iterator<Item = Rc<Shape<'p>>>) -> Vec<Rc<Sha
     };
     each.push(Rc::new(all));
     each
+}
+
+/// Of the `items` of an operator that got the event `shape`, those that are a
+/// field of a declared type: whether each is an object.
+fn objects<'p>(
+    v: &Validator,
+    items: &[Item<'p>],
+    shape: &Rc<Shape<'p>>,
+) -> BTreeMap<&'p str, Option<bool>> {
+    let reads = Reads::Event(Rc::clone(shape));
+    let at = At::of(&reads);
+    let is_one = |(name, e): &Item<'p>| {
+        let read = |e| at.field(v, e).or_else(|| shape.of_one_source(e));
+        let (event, field) = e.map_or(Some((&**shape, *name)), read)?;
+        let is_known = event.holds(field);
+        is_known.then(|| (*name, event.is_an_object(field)))
+    };
+    items.iter().filter_map(is_one).collect()
 }
 
 /// The items of an operator that gives names.

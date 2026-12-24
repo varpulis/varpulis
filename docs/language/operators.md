@@ -412,18 +412,18 @@ window's end is (see [When windows
 close](../reference/windows-aggregations.md#when-windows-close)). It waits
 for the clock of the type that can cancel it, `Ack` in the example: the
 alert comes with the first event that takes that type's event time past the
-deadline. A faster type does not decide it, nor the type that starts the
-run, so an `Ack` that comes late, but stamped inside the `within`, still
-cancels the run. A type not read yet holds the deadline too, since its first
-event may still come stamped inside the `within`. A `.not()` clause holds
-the deadline the same way, on the clock of the type it reads, and an event
-of that type stamped past the deadline cancels nothing, nor does one stamped
-before the run's earliest event, unless the run then takes an event stamped
-at or before it. A trailing `-> NOT B` is not cancelled by a B stamped
-before the step it follows. In `A -> NOT B -> NOT C`, the clocks of B and C
-both hold it, and in `A -> all B -> NOT C` too: the run takes the Bs that
-come before its deadline. The alert is dated at the deadline, whichever
-event moved the clock past it.
+deadline, later for an order read behind others (below). A faster type does not
+decide it, nor the type that starts the run, so an `Ack` that comes late, but
+stamped inside the `within`, still cancels the run. A type not read yet holds
+the deadline too, since its first event may still come stamped inside the
+`within`. A `.not()` clause holds the deadline the same way, on the clock of the
+type it reads, and an event of that type stamped past the deadline cancels
+nothing, nor does one stamped before the run's earliest event, unless the run
+then takes an event stamped at or before it. A trailing `-> NOT B` is not
+cancelled by a B stamped before the step it follows. In `A -> NOT B -> NOT C`,
+the clocks of B and C both hold it, and in `A -> all B -> NOT C` too: the run
+takes the Bs that come before its deadline. The alert is dated at the deadline,
+whichever event moved the clock past it.
 
 After a closure, the deadline gives the matches the [emission
 mode](#emission-mode-how-matches-are-produced) says, as a step after the closure
@@ -435,10 +435,10 @@ A run that has not reached the absence yet does not go by that clock. In
 inside the `within` ([Timeout
 Handling](../guides/sase-patterns.md#timeout-handling)), though an `Ack` stamped
 past its deadline has been read. A C that comes then, stamped inside the
-`within`, starts the wait, and the alert follows at once: the clock of `Ack` has
-passed the deadline. The events are judged in the order they are read, so an
-`Ack` read before that C does not cancel, though it is stamped after it and
-inside the `within`.
+`within`, starts the wait, and unless that C came behind another (below), the
+alert follows at once: the clock of `Ack` has passed the deadline. The events
+are judged in the order they are read, so an `Ack` read before that C does not
+cancel, though it is stamped after it and inside the `within`.
 
 A step that reads a stream waits for the input types feeding that stream,
 through any chain of streams, and not for the stream to give something. So
@@ -460,11 +460,38 @@ its open run counts against the maximum of
 which gives each key its own maximum, or leave that source out of the merge.
 
 A type's clock is the latest time read of that type, across all keys and
-partitions. Where one key's events lag behind another's, an `Ack` of the
-slow key stamped inside its `within` can arrive after the fast key's acks
-took the clock past its deadline, and it cancels nothing.
-`.watermark(out_of_order: 30s)` on the stream holds every deadline 30
-seconds longer, so a lag within that bound still cancels.
+partitions. Where one key's events lag behind another's, a run of the slow key
+waits as much longer as its events came late: the wait ends once the clock has
+passed the deadline by as much as an event of the run was behind the latest of
+its own type when it was read, the one furthest behind deciding. An `Order` read
+8 seconds behind another waits 8 seconds more, so an `Ack` of the same key,
+which lags as much, still cancels it:
+
+| Read, in this order | What it does |
+|---|---|
+| `Order` of site a, at 20 s | takes the clock of `Order` to 20 s |
+| `Order` of site b, at 12 s, `within 5s` | starts a wait, due at 17 s, 8 s behind |
+| `Ack` of site a, at 21 s | passes 17 s, and not 25 s |
+| `Ack` of site b, at 13 s | cancels the wait of site b |
+
+Which events cancel a run is judged by their own time against the deadline, and
+the alert is dated at the deadline: it comes after alerts of other keys with a
+later one.
+
+The lag of an event is counted from the latest event of its type that has been
+read, so it shows short by the time since the others' latest one. Where their
+`Order`s come often, that is little. Where they come less often than a site is
+behind, an `Order` of that site can show no lag at all, and its `Ack` come after
+the wait has ended. An `Ack` that lags more than the events of its run did can
+come too late as well, and it cancels nothing. `.watermark(out_of_order: 30s)`
+on the stream covers both, whatever the rate: it holds every deadline 30 seconds
+longer, so a lag within that bound still cancels. Under a watermark of 30
+seconds, an order 40 seconds behind makes its run wait 10 seconds more.
+
+One event stamped far ahead, from a machine whose clock is a day fast, takes the
+clock of its type with it: the others of that type then come a day behind, and
+the waits they start end a day later, or at the [maximum of open
+runs](../guides/sase-patterns.md#timeout-handling), until the type catches up.
 
 - On a live stream that goes silent after the trigger, the alert comes all
   the same where the host sets an idle grace (a Vejas detect unit does, 60
@@ -474,8 +501,12 @@ seconds longer, so a lag within that bound still cancels.
   read yet moves on the same way from the first event the program read, so
   where no `Ack` ever comes each alert is raised about a grace after its
   deadline, and later still by how far behind the program was when it read
-  that first event, on a backlog for example. Without a grace (`varpulis
-  simulate`, a replay) only events move time.
+  that first event, on a backlog for example. What happened in a silence and
+  is read at its end comes behind the clock that the grace has moved: an
+  `Order` of that time waits for its `Ack` as much longer, and its alert comes
+  later than its deadline by as much as the `Order` was read late, and by as
+  much again where the `Ack`s read with it are late too and no other comes.
+  Without a grace (`varpulis simulate`, a replay) only events move time.
 - The end of a replayed file releases the quiet types, and those not read
   yet, to the latest time read of the types feeding the pattern, or of the
   events and results the pattern reads, those of the windows the end of the

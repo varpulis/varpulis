@@ -10,6 +10,7 @@ pub mod compiler;
 mod dispatch;
 pub mod error;
 pub mod evaluator;
+mod fits;
 #[cfg(test)]
 mod given_names_tests;
 pub mod graph;
@@ -128,10 +129,12 @@ pub struct Engine {
     /// Events dropped behind the watermark ([`LossCounters::late_events`]);
     /// the windows count their own.
     pub(super) late_events: u64,
-    /// Events the output, or a side output, did not take because the copy
-    /// they needed was past the bytes their input event had left
-    /// ([`LossCounters::calls_cut`]); the streams count their own.
-    pub(super) copies_cut: u64,
+    /// Events that go no further ([`LossCounters::calls_cut`]): those the
+    /// output, or a side output, did not take because the copy they needed
+    /// was past the bytes their input event had left, and those stopped on
+    /// their way round a circle of streams ([`Self::max_chain_depth`]). The
+    /// streams count their own.
+    pub(super) events_cut: u64,
     pub(super) output_events_emitted: u64,
     /// Per-source watermark tracker for event-time processing
     pub(super) watermark_tracker: Option<PerSourceWatermarkTracker>,
@@ -161,6 +164,10 @@ pub struct Engine {
     /// events of outer joins that type would hold back. None while it holds
     /// them.
     pub(super) unread_clock: Option<DateTime<Utc>>,
+    /// The types whose first event came behind [`Self::unread_clock`], as what
+    /// happened in a silence does at its end, each with that clock, until its
+    /// own has passed it: their events are late by it ([`Self::late_by`]).
+    pub(super) first_behind: FxHashMap<String, DateTime<Utc>>,
     /// The streams holding a time window or an absence, and the outer joins,
     /// that a pass closes, upstream first, with the types feeding them
     /// (`dispatch::WindowCloser`); `None` once the streams have changed,
@@ -211,6 +218,10 @@ pub struct Engine {
     /// The clock of the last input event's type before that event moved it:
     /// the first time there is when it had none.
     pub(super) clock_was: DateTime<Utc>,
+    /// Whether a pattern can have a wait that is over later than its deadline
+    /// says (`Engine::end_lateness`): one had one as it read an event, or a
+    /// restore brought its runs back, since a pass found none.
+    pub(super) late_waits: bool,
     /// The clocks that the pass or the turns in progress follow, as they
     /// stood before (`dispatch::StepTimes`). Empty between two of them.
     pub(super) moved: dispatch::Moved,
@@ -291,6 +302,7 @@ impl Engine {
             source_seen: FxHashMap::default(),
             first_read: None,
             unread_clock: None,
+            first_behind: FxHashMap::default(),
             window_close_order: None,
             turns_close_order: None,
             batch_gate_shape: None,
@@ -303,6 +315,7 @@ impl Engine {
             step_inputs: None,
             made_type_clocks: FxHashMap::default(),
             clock_was: DateTime::<Utc>::MIN_UTC,
+            late_waits: false,
             moved: dispatch::Moved::default(),
             turns: None,
             max_waiting: DEFAULT_MAX_WAITING,
@@ -316,7 +329,7 @@ impl Engine {
             latest_event_time: None,
             latest_event_time_by_type: FxHashMap::default(),
             late_events: 0,
-            copies_cut: 0,
+            events_cut: 0,
             trace_collector: trace::TraceCollector::new(),
         }
     }
@@ -480,17 +493,17 @@ impl Engine {
         source: &str,
         program: &Program,
     ) -> Result<(), error::EngineError> {
-        self.check(Some(source), program)?;
+        let written = self.check(Some(source), program)?;
         Self::check_support(Some(source), program)?;
-        self.load_program(program)
+        self.load_program(&written)
     }
 
     /// [`Engine::load_with_source`] with no source text: an error names no
     /// position. It refuses a second program too.
     pub fn load(&mut self, program: &Program) -> Result<(), error::EngineError> {
-        self.check(None, program)?;
+        let written = self.check(None, program)?;
         Self::check_support(None, program)?;
-        self.load_program(program)
+        self.load_program(&written)
     }
 
     /// The error a load of `program` gives beside the constructs the engine
@@ -499,7 +512,7 @@ impl Engine {
     /// engine, so nothing runs a program that a load refuses.
     pub fn error_beside(mut self, program: &Program) -> Option<error::EngineError> {
         self.check(None, program)
-            .and_then(|()| self.load_program(program))
+            .and_then(|written| self.load_program(&written))
             .err()
     }
 
@@ -518,11 +531,17 @@ impl Engine {
             program,
             &varpulis_core::validate::HostFunctions::default(),
         )
+        .map(drop)
     }
 
     /// [`Self::validate`], with the aggregate functions registered on this
-    /// engine from Rust taken as known. A second program is refused.
-    fn check(&self, source: Option<&str>, program: &Program) -> Result<(), error::EngineError> {
+    /// engine from Rust taken as known. A second program is refused. Gives the
+    /// program as it is loaded.
+    fn check(
+        &self,
+        source: Option<&str>,
+        program: &Program,
+    ) -> Result<Program, error::EngineError> {
         if self.loaded {
             return Err(error::EngineError::Compilation(
                 "an engine runs one program: make another engine for this one".to_string(),
@@ -559,9 +578,10 @@ impl Engine {
         source: Option<&str>,
         program: &Program,
         host: &varpulis_core::validate::HostFunctions,
-    ) -> Result<(), error::EngineError> {
-        let validation =
-            varpulis_core::validate::validate_hosted(source.unwrap_or_default(), program, host);
+    ) -> Result<Program, error::EngineError> {
+        let source_text = source.unwrap_or_default();
+        let (validation, written) =
+            varpulis_core::validate::validate_to_load(source_text, program, host);
         Self::refuse_errors(source, &validation)?;
         for warning in validation
             .diagnostics
@@ -570,7 +590,7 @@ impl Engine {
         {
             warn!(target: VALIDATOR_LOG_TARGET, "{}", warning.message);
         }
-        Ok(())
+        Ok(written)
     }
 
     /// A named pattern, its `within` read once, here: one the engine cannot
@@ -1113,7 +1133,7 @@ impl Engine {
         let mut c = LossCounters {
             times_unreadable: self.times_unreadable,
             late_events: self.late_events,
-            calls_cut: self.copies_cut,
+            calls_cut: self.events_cut,
             events_read_early: self.turns.as_ref().map_or(0, |turns| turns.read_early),
             ..LossCounters::default()
         };
@@ -1468,12 +1488,18 @@ impl Engine {
                 }
             }
 
+            if let Some(window) = window_states.get_mut(name) {
+                window.shape = self.window_written(stream);
+            }
+
             if let Some(ref sase) = stream.sase_engine {
                 sase_states.insert(name.clone(), sase.checkpoint());
             }
 
             if let Some(ref jb) = stream.join_buffer {
-                join_states.insert(name.clone(), jb.checkpoint());
+                let mut join = jb.checkpoint();
+                join.shape = Some(self.join_written(jb));
+                join_states.insert(name.clone(), join);
             }
         }
 
@@ -1485,21 +1511,15 @@ impl Engine {
 
         let watermark_state = self.watermark_tracker.as_ref().map(|t| t.checkpoint());
         let waiting = self.turns.as_ref();
-        let waiting = waiting.and_then(|turns| turns.checkpoint(&self.streams, &self.through));
+        let mut waiting = waiting.and_then(|turns| turns.checkpoint(&self.streams, &self.through));
+        if !self.first_behind.is_empty() {
+            let clocks = self.first_behind.iter();
+            let clocks = clocks.map(|(ty, at)| (ty.clone(), time_range::nanos(*at)));
+            waiting.get_or_insert_default().first_behind_ns = clocks.collect();
+        }
 
-        // An engine that has no place for what waits, for what a run holds or
-        // for what an outer join has still to give alone refuses to go on
-        // without it, and reads the rest.
-        let of_version_3 = waiting.is_some()
-            || sase_states.values().any(|sase| sase.is_of_version_3())
-            || join_states.values().any(|join| !join.unmatched.is_empty());
-
-        EngineCheckpoint {
-            version: if of_version_3 {
-                crate::persistence::CHECKPOINT_VERSION
-            } else {
-                2
-            },
+        let mut cp = EngineCheckpoint {
+            version: crate::persistence::CHECKPOINT_VERSION,
             window_states,
             sase_states,
             join_states,
@@ -1533,7 +1553,12 @@ impl Engine {
                 .map(|(event_type, at)| (event_type.clone(), time_range::nanos(*at)))
                 .collect(),
             waiting,
-        }
+        };
+        // An engine that has no place for what waits, for what a run holds or
+        // for what an outer join has still to give alone refuses to go on
+        // without it, and reads the rest.
+        cp.version = cp.version_needed();
+        cp
     }
 
     /// Give each event that a pattern's run of `cp` holds as one of a stream
@@ -1543,11 +1568,16 @@ impl Engine {
         self.through.none_at_hand();
         let patterns = cp.sase_states.values_mut();
         for event in patterns.flat_map(crate::sase_persistence::held_events_mut) {
-            let stream = self.streams.get(&event.event_type);
-            if let Some(source) = stream.and_then(|s| self.through.source(s.declared)) {
+            if let Some(source) = self.type_behind(&event.event_type) {
                 event.event_type = source.to_string();
             }
         }
+    }
+
+    /// The type of the events of the stream `name` at their source, if it
+    /// only filters. A step that names it is compiled with that type.
+    fn type_behind(&self, name: &str) -> Option<&str> {
+        self.through.source(self.streams.get(name)?.declared)
     }
 
     /// Restore engine state from a checkpoint.
@@ -1573,11 +1603,18 @@ impl Engine {
     /// run holds a later one read after the event, it places the event
     /// elsewhere.
     ///
-    /// A checkpoint that holds a list or a map nested past
-    /// [`MAX_VALUE_DEPTH`] levels, files a partition under a key nested that
-    /// deep, or holds a match without an event that a step of it took, is
-    /// refused before anything changes. A value is refused with the error
-    /// [`codec::serialize`](crate::codec::serialize) gives for it.
+    /// A checkpoint is put back whole, or refused before anything changes.
+    /// One of a later version is refused; one that holds a list or a map
+    /// nested past [`MAX_VALUE_DEPTH`] levels, with the error
+    /// [`codec::serialize`](crate::codec::serialize) gives for it; one that
+    /// files a partition under a key nested that deep; one that holds a match
+    /// without an event that a step of it took; and one that holds what this
+    /// program has no place for, as the events of a stream, of a window, of a
+    /// join or of a step that it does not have ([`StoreError::Unfit`]). The
+    /// part of a stream that holds nothing is put back where it fits, and left
+    /// out elsewhere: the stream starts as one that is added does.
+    ///
+    /// [`StoreError::Unfit`]: crate::persistence::StoreError::Unfit
     pub fn restore_checkpoint(
         &mut self,
         cp: &crate::persistence::EngineCheckpoint,
@@ -1590,6 +1627,8 @@ impl Engine {
         let _running = self.enter();
         let _outside = budget::begin_input(None);
         self.read_at_the_source(&mut migrated);
+        self.fit(&mut migrated, cp.version)?;
+        // Nothing refuses from here on.
         let cp = &migrated;
 
         self.events_processed = cp.events_processed;
@@ -1697,6 +1736,8 @@ impl Engine {
             }
         }
 
+        self.late_waits = true;
+
         match (&cp.watermark_state, &mut self.watermark_tracker) {
             (Some(wcp), tracker) => tracker
                 .get_or_insert_with(PerSourceWatermarkTracker::new)
@@ -1723,6 +1764,11 @@ impl Engine {
         self.first_read = None;
         self.unread_clock = None;
         self.seed_quiet_sources();
+        let behind = cp.waiting.iter().flat_map(|saved| &saved.first_behind_ns);
+        self.first_behind = behind
+            .filter(|(source, _)| self.router.get_routes(source).is_some())
+            .map(|(source, ns)| (source.clone(), DateTime::from_timestamp_nanos(*ns)))
+            .collect();
 
         // Where an event with no usable time goes: the times the snapshot
         // had read, of the types this program reads. A snapshot written

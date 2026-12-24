@@ -62,6 +62,43 @@ impl Program {
             }
         }
     }
+
+    /// [`Self::each_expr`], to change them: what an expression holds comes
+    /// before it, so that `f` does not see what it writes.
+    pub(crate) fn each_expr_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        fn inside(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+            e.each_child_mut(&mut |child| inside(child, f));
+            f(e);
+        }
+        let mut each = |e: &mut Expr| inside(e, f);
+        for Spanned { node, .. } in &mut self.statements {
+            match node {
+                Stmt::FnDecl { body, .. } => {
+                    for stmt in body {
+                        stmt.node.each_expr_mut(&mut each);
+                    }
+                }
+                Stmt::StreamDecl { source, ops, .. } => {
+                    source.expressions_mut().into_iter().for_each(&mut each);
+                    for op in ops {
+                        op.expressions_mut().into_iter().for_each(&mut each);
+                    }
+                }
+                Stmt::PatternDecl {
+                    expr,
+                    within,
+                    partition_by,
+                    ..
+                } => {
+                    let filters = expr.items_mut().into_iter();
+                    let filters = filters.filter_map(|i| i.filter.as_mut());
+                    let all = filters.chain(within.as_mut()).chain(partition_by);
+                    all.for_each(&mut each);
+                }
+                _ => node.each_expr_mut(&mut each),
+            }
+        }
+    }
 }
 
 /// Top-level statement

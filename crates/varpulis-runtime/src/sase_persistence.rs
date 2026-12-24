@@ -255,10 +255,6 @@ impl RunCheckpointExt for Run {
                     rank: m.rank,
                 })
                 .collect(),
-            kleene_truncated: self
-                .kleene_capture
-                .as_deref()
-                .map_or(0, KleeneCapture::truncated),
             // Held to what nanoseconds in an `i64` hold, so that none is
             // dropped: every time read is inside that range.
             latest_event_ns: self.latest_event_time.map(time_range::nanos),
@@ -273,14 +269,13 @@ impl RunCheckpointExt for Run {
                 self.absences_from
                     .map_or(persistence::ABSENCES_FROM_NO_TIME, time_range::nanos),
             ),
-            event_time_within_ns: self
-                .event_time_within
-                .map(|within| u64::try_from(within.as_nanos()).unwrap_or(u64::MAX)),
+            event_time_within_ns: self.event_time_within.map(persistence::span_ns),
             event_time_started_at_ns: self.event_time_started_at.map(time_range::nanos),
             event_time_deadline_ns: self.event_time_deadline.map(time_range::nanos),
             closures,
             and_waits_for: waiting.iter().map(|w| w.options.clone()).collect(),
             and_before_forbidden: self.and_state.as_ref().and_then(|and| and.before_forbidden),
+            late_ns: (!self.late.is_zero()).then(|| persistence::span_ns(self.late)),
         }
     }
 
@@ -325,25 +320,31 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
         })
         .collect();
 
+    // What its closures took: how many past those they list, and the events
+    // of a closure whose stack names none. Those of the others are on the
+    // stack, where `SaseEngine::resume_after_restore` finds them: read here
+    // too, each would be built twice.
     let kleene_capture = rc.kleene_events.as_ref().map(|events| {
-        let mut kc = KleeneCapture::new();
-        let events = events.iter();
-        let mut events = events.map(|se| Arc::new(restored_event(se, placement)));
+        let mut taken = KleeneCapture::new();
+        let mut events = events.as_slice();
         for closure in &rc.closures {
-            for event in events.by_ref().take(closure.listed) {
-                kc.extend(event, closure.alias.clone());
-            }
-            kc = kc.with_truncated(closure.alias.as_deref(), closure.truncated);
+            let (listed, rest) = events.split_at(closure.listed.min(events.len()));
+            events = rest;
+            let alias = closure.alias.as_deref();
+            let on_the_stack = stack.iter().any(|entry| entry.alias.as_deref() == alias);
+            let listed = if on_the_stack { &[] } else { listed };
+            let listed = listed.iter();
+            let listed = listed.map(|se| Arc::new(restored_event(se, placement)));
+            taken.put_back(alias, listed, closure.truncated);
         }
-        // An older checkpoint does not say whose its events are, and has one
-        // count for the run (`SaseEngine::resume_after_restore`).
-        for event in events {
-            kc.extend(event, None);
+        // Those left are of an older checkpoint, which does not say whose they
+        // are. With none left, no closure opens.
+        if !events.is_empty() {
+            let events = events.iter();
+            let events = events.map(|se| Arc::new(restored_event(se, placement)));
+            taken.put_back(None, events, 0);
         }
-        if rc.closures.is_empty() {
-            kc = kc.with_truncated(None, rc.kleene_truncated);
-        }
-        Box::new(kc)
+        Box::new(taken)
     });
 
     // A checkpoint written before the fields: the latest and the
@@ -435,6 +436,7 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
         absences_from,
         // Taken again at the first event that asks for it.
         fingerprint: Fingerprint::default(),
+        late: std::time::Duration::from_nanos(rc.late_ns.unwrap_or(0)),
     }
 }
 
@@ -525,6 +527,7 @@ impl SaseCheckpointExt for SaseEngine {
             max_timestamp_ns: self.max_timestamp.map(time_range::nanos),
             type_clocks_ns: None,
             total_and_events_evicted: self.total_and_events_evicted,
+            layout: Some(self.layout()),
         }
     }
 
@@ -555,11 +558,10 @@ pub(crate) fn restore_placing(
     // Every run is replaced. The predicate indexes are put back as the
     // checkpoint had them, once the runs are.
     engine.discard_parked_runs();
-    engine.runs = cp
-        .active_runs
-        .iter()
-        .map(|rc| restored_run(rc, placement))
-        .collect();
+    // One that was cancelled is over.
+    let goes_on = |rc: &&persistence::RunCheckpoint| !rc.invalidated;
+    let runs = cp.active_runs.iter().filter(goes_on);
+    engine.runs = runs.map(|rc| restored_run(rc, placement)).collect();
 
     // Each run goes back to the partition of the key on the event that
     // opened it. A snapshot taken before keys had a type gave a number
@@ -571,7 +573,8 @@ pub(crate) fn restore_placing(
         rustc_hash::FxHashMap::default();
     let mut dropped: u64 = 0;
     for (k, runs) in &cp.partitioned_runs {
-        for run in runs.iter().map(|rc| restored_run(rc, placement)) {
+        let runs = runs.iter().filter(goes_on);
+        for run in runs.map(|rc| restored_run(rc, placement)) {
             let opened_by = run.stack.first().map(|entry| Arc::clone(&entry.event));
             // `EngineCheckpoint::check_partition_texts` refuses a text
             // naming a key nested too deep before a restore.

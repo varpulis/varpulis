@@ -658,14 +658,20 @@ fn where_before_arrow(
         .find(|(a, bound_at)| *bound_at >= at && condition.mentions_name(a))
     {
         let (message, hint) = if bound_at == at {
+            let whole = if v.declared.contains(event_type) {
+                format!(", and `{event_type}`, its type, for the event itself")
+            } else {
+                String::new()
+            };
             (
                 format!(
                     "`.where()` before `->` filters step '{event_type}' and reads `{alias}`, \
                      that step's own alias"
                 ),
-                "the step's event is not bound to its alias while it is judged: write its \
-                 fields bare, `.where(x > 5)`"
-                    .to_string(),
+                format!(
+                    "the step's event is not bound to its alias while it is judged: write its \
+                     fields bare, `.where(x > 5)`{whole}"
+                ),
             )
         } else {
             (

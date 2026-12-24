@@ -939,6 +939,20 @@ events:
 end
 losses: values_left_out 3
 
+example: stream Unknown = left_join(network, process)
+says: Outer Joins: "`Unknown` gives, once, each connection from a host of which
+  no `process` came in the minute before it or after it, whatever its own object
+  `process` holds: that is `network.process` on the match".
+events:
+@0s process { host: "a", name: "sshd" }
+@1s {"event_type": "network", "host": "a", "port": 22, "process": {"name": "sshd"}}
+@2s {"event_type": "network", "host": "b", "port": 53, "process": {"name": "dnsmasq"}}
+@3s network { host: "c", port: 80 }
+@4s process { host: "c", name: "nginx" }
+@63s process { host: "a", name: "sshd" }
+=> Unknown { host: "b", port: 53, by: "dnsmasq" }
+end
+
 statement: an event without its key in an outer join
 program:
 stream Paid = left_join(Order, Payment)

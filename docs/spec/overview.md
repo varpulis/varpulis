@@ -44,7 +44,7 @@ Varpulis is a next-generation streaming analytics engine combining:
 | Hamlet trend aggregation | Refused at load (E090) | Until it is rewritten |
 | User-defined functions | ✅ Implemented | fn keyword (parsed, basic eval) |
 | Connectors | ✅ Declared | `connector`, `.from()` and `.to()` are given to the host, which opens the connections |
-| Snapshots | ✅ Implemented | `Program::snapshot` and `Program::restore`; the host stores the bytes |
+| Snapshots | ✅ Implemented | `Program::snapshot` and `Program::restore`; the host stores the bytes. `Program::reach`: how far back the events go that give the state back without them |
 | Contexts, `.concurrent()` | Refused at load (E101, E090) | A program runs on one thread; run several programs to use several cores |
 | Lookups (`.enrich()`) | Refused at load (E103) | The host enriches the event before feeding it |
 

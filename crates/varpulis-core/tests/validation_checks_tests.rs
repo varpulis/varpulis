@@ -6,7 +6,8 @@
 use varpulis_core::span::Span;
 use varpulis_core::validate::support::check_sync_engine_support;
 use varpulis_core::validate::{
-    diagnostic_position, validate, Diagnostic, Severity, ValidationResult,
+    diagnostic_position, validate, validate_to_load, Diagnostic, HostFunctions, Severity,
+    ValidationResult,
 };
 use varpulis_parser::parse;
 
@@ -5281,4 +5282,28 @@ fn e102_a_message_on_a_timer_cuts_a_long_value() {
         let longest = message.split('`').map(|part| part.chars().count()).max();
         assert!(longest <= Some(163), "{message}");
     }
+}
+
+/// `a["id"]` is `a.id` in the program that the engine loads, for all that looks
+/// for the field of a step: the index of the runs, a `.where()` that is the
+/// condition of the last step, the groups of a trend.
+#[test]
+fn a_field_of_a_step_by_its_key_is_loaded_as_the_one_after_a_dot() {
+    // Each condition takes the same room: what follows it is at one place.
+    let loaded = |condition: &str| {
+        let code = format!(
+            "event A:\n    id: int\n    LEN: int\n\nevent B:\n    of: int\n\n\
+             stream S = A as a -> B where {condition:<20} as b\n    .within(1h)\n    \
+             .emit(x: b.of)\n"
+        );
+        let (said, program) =
+            validate_to_load(&code, &parse(&code).unwrap(), &HostFunctions::default());
+        assert!(said.diagnostics.is_empty(), "{:?}", said.diagnostics);
+        format!("{program:?}")
+    };
+    assert_eq!(loaded("of == a[\"id\"]"), loaded("of == a.id"));
+    // `a.LEN` is how many events the step took.
+    assert_ne!(loaded("of == a[\"LEN\"]"), loaded("of == a.LEN"));
+    // On the event at hand, a name alone may be a constant or a parameter.
+    assert_ne!(loaded("B[\"of\"] == 1"), loaded("of == 1"));
 }

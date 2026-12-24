@@ -13,6 +13,10 @@
 //! moves on past its end is there until then for what else comes with that
 //! event.
 //!
+//! An event that comes behind the others of its type gives its run that much
+//! longer: what else the run needs can lag as much, so its end is its deadline
+//! and how late the latest of its events came ([`Run::is_over_by`]).
+//!
 //! The clock of a type grows, but for once: a type that streams make, or
 //! that the host's own clock moved while it was quiet, goes by its own
 //! events from the first that comes from outside. The runs it had passed
@@ -40,6 +44,8 @@ const FEW_STATES: usize = 8;
 /// yet, which ends no run. Nothing is asked before an answer is needed.
 pub struct StepClocks<'a> {
     of: Option<&'a dyn Fn(usize) -> Option<DateTime<Utc>>>,
+    /// [`Self::late_by`].
+    late: Duration,
     /// [`Steps::passed`], worked out once.
     passed: OnceCell<Passed>,
 }
@@ -81,14 +87,31 @@ impl<'a> StepClocks<'a> {
     pub fn new(of: &'a dyn Fn(usize) -> Option<DateTime<Utc>>) -> Self {
         Self {
             of: Some(of),
+            late: Duration::ZERO,
             passed: OnceCell::new(),
         }
+    }
+
+    /// The input event at hand came this far behind the clock of its own
+    /// type, or what the pattern reads is made of one that did: the clock as
+    /// it stood before the event, less the event's time. Zero, as without
+    /// this, for the latest of its type, for the first, for one whose time
+    /// could not be read, and for what a clock gives.
+    #[must_use]
+    pub const fn late_by(mut self, late: Duration) -> Self {
+        self.late = late;
+        self
+    }
+
+    pub(crate) const fn late(&self) -> Duration {
+        self.late
     }
 
     /// No clock but the pattern's own: a run is over once that has passed it.
     pub const fn own() -> Self {
         Self {
             of: None,
+            late: Duration::ZERO,
             passed: OnceCell::new(),
         }
     }
@@ -120,8 +143,7 @@ struct Next {
 /// What the runs of a pattern wait for, read once from its states.
 #[derive(Debug)]
 pub(crate) struct Steps {
-    /// The types of the events the runs wait for: those the steps after the
-    /// first take.
+    /// The types of the events the runs wait for ([`Self::types`]).
     types: Box<[Arc<str>]>,
     /// By state, the steps a run there can take next. Empty where time
     /// completes the run (a wait), and where no run stays.
@@ -153,8 +175,10 @@ pub(crate) fn is_wait(nfa: &Nfa, state: &State, closure_waits: bool) -> bool {
 
 impl Steps {
     /// `None` when no run waits for a step: each step after the first is an
-    /// absence that ends the pattern, say.
-    pub(crate) fn new(nfa: &Nfa, closure_waits: bool) -> Option<Self> {
+    /// absence that ends the pattern, say. `takes_starts`: an event that a run
+    /// takes opens none (`.stnm()`), so a run in a closure whose events open
+    /// runs waits for them too.
+    pub(crate) fn new(nfa: &Nfa, closure_waits: bool, takes_starts: bool) -> Option<Self> {
         let mut types: Vec<Arc<str>> = Vec::new();
         let next: Box<[Box<[Next]>]> = nfa
             .states
@@ -165,7 +189,7 @@ impl Steps {
                 }
                 match state.state_type {
                     StateType::Start | StateType::Accept => Box::default(),
-                    _ => next_of(nfa, state, &mut types),
+                    _ => next_of(nfa, state, takes_starts, &mut types),
                 }
             })
             .collect();
@@ -187,7 +211,8 @@ impl Steps {
         })
     }
 
-    /// The types the runs wait for: those the steps after the first take.
+    /// The types the runs wait for: those the steps after the first take, and
+    /// that of a first closure under `.stnm()`.
     pub(crate) fn types(&self) -> &[Arc<str>] {
         &self.types
     }
@@ -205,13 +230,22 @@ impl Steps {
         let Some(passed) = self.passed_by(clocks) else {
             return true;
         };
-        run.event_time_deadline
-            .zip(passed[run.current_state])
-            .is_some_and(|(end, passed)| passed > end)
+        passed[run.current_state].is_some_and(|clock| run.is_over_by(clock))
     }
 
-    /// No run that waits for a step and ends at this time or later is over by
-    /// `clocks`. `None` when none is at all, before a type it needs has come.
+    /// Whether how late its events came is all that keeps `run` open, which
+    /// waits for a step: the clock of the step has passed its deadline, and its
+    /// match can still come. One that gives its place at the cap is lost.
+    pub(crate) fn late_alone_keeps(&self, run: &Run, clocks: &StepClocks<'_>) -> bool {
+        let passed = || self.passed_by(clocks)?[run.current_state];
+        !run.late.is_zero()
+            && passed()
+                .is_some_and(|clock| run.is_timed_out_event_time(clock) && !run.is_over_by(clock))
+    }
+
+    /// No run that waits for a step and whose deadline is at this time or later
+    /// is over by `clocks`: a late one is over later than its deadline says.
+    /// `None` when none is at all, before a type it needs has come.
     pub(crate) fn over_before(&self, clocks: &StepClocks<'_>) -> Option<DateTime<Utc>> {
         match self.passed_by(clocks) {
             Some(passed) => passed.iter().copied().flatten().max(),
@@ -267,8 +301,9 @@ impl Steps {
 }
 
 /// The steps a run at `state` can take next. In the middle of an `and`, it
-/// waits for one operand or another: which one is not asked.
-fn next_of(nfa: &Nfa, state: &State, types: &mut Vec<Arc<str>>) -> Box<[Next]> {
+/// waits for one operand or another: which one is not asked. `takes_starts`: as
+/// for [`Steps::new`].
+fn next_of(nfa: &Nfa, state: &State, takes_starts: bool, types: &mut Vec<Arc<str>>) -> Box<[Next]> {
     if let Some(and) = &state.and_config {
         return operands(state, types)
             .into_iter()
@@ -280,8 +315,10 @@ fn next_of(nfa: &Nfa, state: &State, types: &mut Vec<Arc<str>>) -> Box<[Next]> {
     }
     let mut steps = nfa.steps_after(state.id);
     steps.retain(|&step| step != state.id);
-    if steps.is_empty() && state.self_loop {
-        // A closure that ends the pattern under `.each()`: one more event.
+    let takes_starts = takes_starts && state.takes().any(|ty| nfa.opens_on(ty));
+    if state.self_loop && (steps.is_empty() || takes_starts) {
+        // One more event of the closure: it ends the pattern under `.each()`,
+        // or the event would open a run if this one had ended.
         steps.push(state.id);
     }
     steps
@@ -370,7 +407,18 @@ mod tests {
     /// any more, at each state with a step to wait for, in the order of the
     /// states, for the clocks given by type.
     fn over_by(nfa: &Nfa, closure_waits: bool, clocks: &[(&str, i64)]) -> Vec<Option<i64>> {
-        let steps = Steps::new(nfa, closure_waits).unwrap();
+        over_when(nfa, closure_waits, false, clocks)
+    }
+
+    /// [`over_by`], where an event that a run takes opens none when
+    /// `takes_starts`.
+    fn over_when(
+        nfa: &Nfa,
+        closure_waits: bool,
+        takes_starts: bool,
+        clocks: &[(&str, i64)],
+    ) -> Vec<Option<i64>> {
+        let steps = Steps::new(nfa, closure_waits, takes_starts).unwrap();
         let of = |ty: usize| {
             clocks
                 .iter()
@@ -392,11 +440,29 @@ mod tests {
         SasePattern::Not(Box::new(step(ty)))
     }
 
+    /// Under `.stnm()`, a run in a closure whose events open runs is over once
+    /// those have come as far too; one in another closure waits for its next
+    /// step alone.
+    #[test]
+    fn a_run_that_takes_what_would_open_others_waits_for_it() {
+        let clocks = [("A", 3), ("B", 8), ("C", 5)];
+        let first = within(vec![all("A"), step("B")]);
+        // In the closure, and past it.
+        let over = |takes_starts, clocks| over_when(&first, false, takes_starts, clocks);
+        assert_eq!(over(false, &clocks), [Some(8), Some(8)]);
+        assert_eq!(over(true, &clocks), [Some(3), Some(8)]);
+        assert_eq!(over(true, &clocks[1..]), [None, Some(8)]);
+        let later = within(vec![step("A"), all("B"), step("C")]);
+        let either = over_when(&later, false, false, &clocks);
+        assert_eq!(over_when(&later, false, true, &clocks), either);
+    }
+
     /// All the runs are over by the time that ends the last of them, by none
     /// while the clock of one is not there, and by none without a host.
     #[test]
     fn all_are_over_once_the_last_of_them_is() {
-        let steps = Steps::new(&within(vec![step("A"), step("B"), step("C")]), false).unwrap();
+        let nfa = within(vec![step("A"), step("B"), step("C")]);
+        let steps = Steps::new(&nfa, false, false).unwrap();
         let by = |clocks: &[(&str, i64)]| {
             let of = |ty: usize| {
                 let of = clocks.iter().find(|(name, _)| *name == &*steps.types()[ty]);
@@ -465,8 +531,8 @@ mod tests {
     /// end: those wait for no step.
     #[test]
     fn a_wait_is_no_step() {
-        assert!(Steps::new(&within(vec![step("A"), not("B")]), false).is_none());
-        assert!(Steps::new(&within(vec![step("A")]), false).is_none());
+        assert!(Steps::new(&within(vec![step("A"), not("B")]), false, false).is_none());
+        assert!(Steps::new(&within(vec![step("A")]), false, false).is_none());
         let nfa = within(vec![step("A"), step("C"), not("B")]);
         assert_eq!(over_by(&nfa, false, &[("B", 9), ("C", 5)]), [Some(5)]);
         // Before the closure; the closure waits with the absence.
