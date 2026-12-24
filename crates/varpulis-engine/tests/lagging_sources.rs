@@ -2181,7 +2181,13 @@ stream Late = Unacked.emit(id: o.id)
 #[test]
 fn over_all_the_keys_as_many_waits_stay_past_their_deadline_as_the_maximum() {
     let rule = |steps: &str, clause: &str| {
-        format!("pattern P = {steps} within 10s partition by id\n\nstream Late = P{clause}\n    .emit(id: o.id)\n")
+        format!(
+            "pattern P = {steps} within 10s partition by id
+
+stream Late = P{clause}
+    .emit(id: o.id)
+"
+        )
     };
     let absence = rule("Order as o -> NOT Ack", "");
     let (day, hour) = ("@86400s Order { id: 99 }\n", "@3600s Order { id: 99 }\n");
@@ -2220,9 +2226,9 @@ fn over_all_the_keys_as_many_waits_stay_past_their_deadline_as_the_maximum() {
         }
     }
     let of_a_site_behind = vec![
-        "73: Late id=0 @10",
-        "93: Late id=2 @30",
-        "113: Late id=4 @50",
+        "70: Late id=0 @10",
+        "90: Late id=2 @30",
+        "110: Late id=4 @50",
         "end: Late id=6 @70",
         "end: Late id=8 @90",
         "end: Late id=10 @110",
@@ -2256,8 +2262,8 @@ fn over_all_the_keys_as_many_waits_stay_past_their_deadline_as_the_maximum() {
         );
     }
     let of_a_closure = vec![
-        "50: Late id=0 @10",
-        "end: Late id=1 @20",
+        "41: Late id=0 @10",
+        "51: Late id=1 @20",
         "end: Late id=2 @30",
         "end: Late id=3 @40",
         "end: Late id=4 @50",
@@ -2623,8 +2629,9 @@ stream Rise = P.emit(n: count(t))
 }
 
 /// A reading past the `within` ends the rise of its group whatever could still
-/// cancel it: of twelve rises one after the other, none waits for a `D` that
-/// never comes, and few runs are open.
+/// cancel it: of twelve rises one after the other, each comes with the first
+/// reading of the next, none waits for a `D` that never comes, and few runs are
+/// open.
 #[test]
 fn a_rise_gives_its_place_to_the_next() {
     let forms = [
@@ -2642,16 +2649,12 @@ fn a_rise_gives_its_place_to_the_next() {
     let mut input = "@0s Q { n: 1 }\n".to_string();
     let mut rises = Vec::new();
     for start in (100..340).step_by(20) {
+        if start > 100 {
+            rises.push(format!("{start}: Rise n=2 @{}", start - 10));
+        }
         for v in 0..3 {
             input += &format!("@{}s T {{ v: {v} }}\n", start + v);
         }
-        let next = start + 20;
-        let call = if next < 340 {
-            next.to_string()
-        } else {
-            "end".to_string()
-        };
-        rises.push(format!("{call}: Rise n=2 @{}", start + 10));
     }
     for form in forms {
         let (given, losses) = given_at_most(Some(5), form, &input, "Rise");
