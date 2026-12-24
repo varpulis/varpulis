@@ -1348,20 +1348,19 @@ pub(crate) fn exclude_each_other(one: &Predicate, other: &Predicate, step: Earli
     })
 }
 
-/// The equalities of `condition` with fields of earlier events (`step`): each
-/// field of the event they compare, and what with. `expressions` as for
+/// The comparisons of `condition` with fields of earlier events (`step`): each
+/// field of the event they compare, how, and what with. `expressions` as for
 /// [`IndexPlan::new`].
-pub(crate) fn equalities<'p>(
+pub(crate) fn compared_with<'p>(
     condition: &'p Predicate,
     step: Earlier<'_>,
     expressions: bool,
-) -> Vec<(&'p str, CapturedRef)> {
+) -> Vec<(&'p str, CompareOp, CapturedRef)> {
     let mut parts = Vec::new();
     collect_conjuncts(condition, &mut parts);
     parts.retain(|part| expressions || !matches!(part, Predicate::Expr(_)));
     let compared = parts.into_iter().filter_map(|part| comparison(part, step));
-    let equal = compared.filter(|compared| compared.op == CompareOp::Eq);
-    equal.map(|equal| (equal.field, equal.captured)).collect()
+    compared.map(|c| (c.field, c.op, c.captured)).collect()
 }
 
 /// `cmp` read the other way round: `a op b` is `b flip(op) a`.

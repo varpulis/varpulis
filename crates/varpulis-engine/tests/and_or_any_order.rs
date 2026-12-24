@@ -360,8 +360,8 @@ fn an_event_without_a_field_that_is_compared_is_left_out() {
     }
 }
 
-/// An option of an `or` that does not bind the alias that a sibling's equality
-/// reads is in no match: it takes no event, and the run waits for another. One
+/// An option of an `or` that does not bind the alias that a sibling compares
+/// with is in no match: it takes no event, and the run waits for another. One
 /// that the sibling can do without takes it.
 #[test]
 fn an_option_that_a_sibling_cannot_read_takes_no_event() {
@@ -375,6 +375,7 @@ fn an_option_that_a_sibling_cannot_read_takes_no_event() {
     let vpn = "Order as o -> ((Vpn where n > 5 as v or Vpn as w)";
     for (badge, expected) in [
         ("Badge where u == v.u as b", json!({"v": 7, "b": 2})),
+        ("Badge where n != v.n as b", json!({"v": 7, "b": 2})),
         (
             "(Badge where u == v.u as b or Badge where u == w.u as b)",
             json!({"w": 1, "b": 2}),
@@ -410,6 +411,19 @@ fn an_option_that_a_sibling_cannot_read_takes_no_event() {
             .collect();
         assert_eq!(given, [expected], "{badge}");
     }
+
+    // What is left of its operand has the equality in every option: the copy
+    // of another user is no partner of the badge.
+    let pattern = "(Vpn where n > 5 and u == c.u as v or Vpn as w) and Badge where u == v.u as b and Copy as c";
+    let of = [
+        ("Badge", "ann", 2),
+        ("Copy", "bob", 4),
+        ("Copy", "ann", 3),
+        ("Vpn", "ann", 7),
+    ];
+    let expected = [json!({"v": 7, "b": 2, "c": 3})];
+    let vpl = program(pattern, "", "v: v.n, b: b.n, c: c.n");
+    assert_eq!(gives(&vpl, &of), expected);
 }
 
 /// The key is compared as the operands compare it: a float is equal to an

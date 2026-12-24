@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the conditions have equal follows through any number of siblings. Another condition
   is judged as soon as what it reads is there. An event without a field that such an
   equality reads is in no match, and counts in `filters_without_value`. An option of
-  an `or` that does not bind the alias it reads takes no event.
+  an `or` that does not bind the alias a sibling compares with takes no event.
 - An event that waits in an `and` is not taken until an operand takes it. In
   `Order as o -> NOT Cancel where id == o.id -> (Invoice where id == o.id as i and
   Shipment where invoice == i.no as s)`, a shipment of another invoice does not

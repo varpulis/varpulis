@@ -9,8 +9,8 @@ use varpulis_core::{Event, Value};
 
 use super::nfa::{operand_aliases, operand_names};
 use super::predicate::{are_equal, note_without_value};
-use super::run_index::{equalities, CapturedRef, Earlier};
-use super::types::{Predicate, SharedEvent};
+use super::run_index::{compared_with, CapturedRef, Earlier};
+use super::types::{CompareOp, Predicate, SharedEvent};
 use super::ExprEvaluator;
 
 thread_local! {
@@ -72,6 +72,10 @@ pub struct AndConfig {
 /// here takes, or, under its alias, of an earlier step's.
 type Compared = (Option<usize>, CapturedRef);
 
+/// A comparison that an option makes: the alias that it reads, without which it
+/// does not hold, and, of an `==`, the two fields, its own event's first.
+type Comparison = (String, Option<[Compared; 2]>);
+
 /// What the events of a match of an `and` have equal: each `==` that its
 /// `where`s make between a field of an operand's event and one of a sibling's
 /// or of an earlier step's, and what follows from them, through any number of
@@ -115,37 +119,56 @@ impl EqualFields {
             let one = has.next().is_none() && !(operand.is_some() && before.contains(alias));
             one.then_some(operand)
         };
-        // Each with the alias that the option reads.
-        let compared = |idx: usize, option: &AndOption| -> Vec<(String, [Compared; 2])> {
+        let compared = |idx: usize, option: &AndOption| -> Vec<Comparison> {
             let (conditions, before) = (option.predicate.iter(), &names[idx]);
-            let equal = conditions.flat_map(|c| equalities(c, Earlier { before }, expressions));
-            let equal = equal.filter_map(|(field, with)| {
+            let all = conditions.flat_map(|c| compared_with(c, Earlier { before }, expressions));
+            let all = all.filter_map(|(field, op, with)| {
                 let operand = whose(&with.alias)?;
                 let same = operand.map_or(with.clone(), |_| with.under(""));
                 let pair = [(Some(idx), CapturedRef::own(field)), (operand, same)];
-                Some((with.alias, pair))
+                Some((with.alias, (op == CompareOp::Eq).then_some(pair)))
             });
-            equal.collect()
+            all.collect()
         };
         let branches = config.branches.iter().enumerate();
-        let equal: Vec<Vec<_>> = branches
-            .map(|(idx, branch)| branch.options.iter().map(|o| compared(idx, o)).collect())
+        let mut read: Vec<Vec<Option<Vec<Comparison>>>> = branches
+            .map(|(idx, branch)| {
+                let options = branch.options.iter();
+                options.map(|o| Some(compared(idx, o))).collect()
+            })
             .collect();
+        // The options that no match has go first: what a match has equal does
+        // not depend on them.
+        let unread = |read: &[Vec<Option<Vec<Comparison>>>]| {
+            let branches = config.branches.iter().enumerate();
+            let mut places = branches.flat_map(|(idx, branch)| {
+                let options = branch.options.iter().enumerate();
+                options.map(move |(at, option)| (idx, at, option.alias.as_deref()))
+            });
+            places.find(|&(idx, at, binds)| {
+                let mut others = aliases[idx].iter().filter(|a| binds != Some(a.as_str()));
+                read[idx][at].is_some() && others.any(|alias| is_always_read(alias, read))
+            })
+        };
+        while let Some((idx, at, _)) = unread(&read) {
+            read[idx][at] = None;
+        }
 
         // Fields that are equal whichever options are taken, together.
         let mut classes: Vec<Vec<Compared>> = Vec::new();
         let of = |classes: &[Vec<Compared>], field| classes.iter().position(|c| c.contains(field));
-        for field in equal.iter().flatten().flatten().flat_map(|(_, pair)| pair) {
+        let left = read.iter().flatten().flatten();
+        for field in left.flat_map(|all| equalities(all)).flatten() {
             if of(&classes, field).is_none() {
                 classes.push(vec![field.clone()]);
             }
         }
-        for options in &equal {
-            for (_, pair) in options.iter().flatten() {
-                let [one, other] = pair.each_ref().map(|field| of(&classes, field));
-                if let (Some(one), Some(other)) = (one, other) {
-                    let has = |all: &Vec<(String, _)>| all.iter().any(|(_, same)| same == pair);
-                    if one != other && options.iter().all(has) {
+        for options in &read {
+            for pair in options.iter().flatten().flat_map(|all| equalities(all)) {
+                let has = |all: &Vec<Comparison>| equalities(all).any(|same| same == pair);
+                let numbers = pair.each_ref().map(|field| of(&classes, field));
+                if let [Some(one), Some(other)] = numbers {
+                    if one != other && options.iter().flatten().all(has) {
                         let same = std::mem::take(&mut classes[other]);
                         classes[one].extend(same);
                     }
@@ -158,25 +181,14 @@ impl EqualFields {
             fields.filter(move |((of, _), _)| *of == operand)
         };
 
-        let is_read = |alias: &String| {
-            let reads = |equal: &Vec<(String, _)>| equal.iter().any(|(with, _)| with == alias);
-            equal.iter().any(|options| options.iter().all(reads))
-        };
-        let own = equal.iter().enumerate().map(|(idx, options)| {
-            let own = options.iter().enumerate().map(|(at, equal)| {
-                let binds = config.branches[idx].options[at].alias.as_deref();
-                if aliases[idx]
-                    .iter()
-                    .any(|alias| binds != Some(alias.as_str()) && is_read(alias))
-                {
-                    return None;
-                }
+        let own = read.iter().enumerate().map(|(idx, options)| {
+            let own = options.iter().map(|all| {
                 let fields = numbered(Some(idx)).map(|((_, field), number)| OwnField {
                     field: field.clone(),
                     number,
                     needed: classes[number].len() > 1,
                 });
-                let of_its_own = equal.iter().filter_map(|(_, [(_, field), with])| {
+                let of_its_own = equalities(all.as_ref()?).filter_map(|[(_, field), with]| {
                     Some(OwnField {
                         field: field.clone(),
                         number: of(&classes, with)?,
@@ -256,6 +268,21 @@ impl EqualFields {
             })
         })
     }
+}
+
+/// The `==`s among the comparisons of an option.
+fn equalities(all: &[Comparison]) -> impl Iterator<Item = &[Compared; 2]> {
+    all.iter().filter_map(|(_, equal)| equal.as_ref())
+}
+
+/// Whether an operand reads `alias` whichever option it takes, of those that a
+/// match can have.
+fn is_always_read(alias: &str, read: &[Vec<Option<Vec<Comparison>>>]) -> bool {
+    read.iter().any(|options| {
+        let mut options = options.iter().flatten().peekable();
+        let reads = |all: &Vec<Comparison>| all.iter().any(|(with, _)| with == alias);
+        options.peek().is_some() && options.all(reads)
+    })
 }
 
 /// Whether two values can be equal, or each equal to a third: an integer is
