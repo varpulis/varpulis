@@ -1074,6 +1074,597 @@ fn the_type_of_the_event_judged_is_that_event() {
     }
 }
 
+/// The types that the rows below read, the streams that their steps name, and events.
+const LOGINS: &str = "event Login:\n    n: int\n    o: {x: int}\nevent Out:\n    n: int\n\
+                      event Order:\n    id: int\nevent Payment:\n    id: int\n\n";
+const OF_LOGINS: &str = "stream Big = Login\n    .where(n > 0)\nstream Small = Login\n    \
+                         .where(n < 9)\nstream b = Login\n    .where(n > 0)\nstream M = \
+                         Out as a -> all Login as b\n    .within(1m)\nstream N = Out as a -> \
+                         Login as b\n    .within(1m)\nstream FN = N\n    .where(a.n > 0)\n\
+                         stream J = join(Order, Payment)\n    .on(Order.id == Payment.id)\n    \
+                         .window(1m)\nstream K = J\n    .where(Order.id > 0)\n\n\
+                         fn n_of(e: any) -> any:\n    return e.n\n\n";
+const LOGGED: Events<'_> = &[
+    ("Login", r#""n": 1, "o": {"x": 1}"#),
+    ("Login", r#""n": 2, "o": {"x": 2}"#),
+    ("Out", r#""n": 7"#),
+    ("Login", r#""n": 3, "o": {"x": 3}"#),
+    ("Login", r#""n": 2, "o": {"x": 2}"#),
+    ("Login", r#""n": 3, "o": {"x": 3}"#),
+    ("Out", r#""n": 8"#),
+];
+const PAID: Events<'_> = &[
+    ("Payment", r#""id": 1"#),
+    ("Payment", r#""id": 2"#),
+    ("Order", r#""id": 1"#),
+    ("Order", r#""id": 2"#),
+    ("Out", r#""n": 7"#),
+    ("Payment", r#""id": 9"#),
+];
+
+/// The stream `S` whose `row` is `steps => x`, with what each match gives; the steps are
+/// those of a named pattern that it reads in `pattern steps => x`.
+fn of_steps(row: &str) -> String {
+    let (steps, x) = row.rsplit_once(" => ").unwrap();
+    let source = match steps.strip_prefix("pattern ") {
+        Some(steps) => format!("pattern P = ({steps}) within 1m\nstream S = P\n"),
+        None => format!("stream S = {steps}\n    .within(1m)\n"),
+    };
+    format!("{source}    .longest()\n    .emit(x: {x})\n")
+}
+
+/// `x` of each result of [`of_steps`], as JSON.
+fn each_x(program: &str) -> String {
+    let fed = if program.contains("m.Payment") {
+        PAID
+    } else {
+        LOGGED
+    };
+    let given = results(program, fed);
+    let given: Vec<_> = given.iter().map(|result| result["x"].clone()).collect();
+    json!(given).to_string()
+}
+
+/// In the condition of a step, the name of a type or of a stream before a dot is the
+/// event judged where no other event that the condition can read is written with it.
+/// Else it is refused, with how to write each: a step before may be written with the
+/// name, and a closure is, which reads the last event that it took; for a `.not()`
+/// each step of the pattern counts. Each writing reads the event that the hint says.
+#[test]
+fn a_name_of_two_events_is_refused_with_how_to_write_each() {
+    const BEFORE: &str = "write `n` for the event judged, `f.n` for the one that `f` took";
+    const ITSELF: &str = "write `n` for the event judged, `s.n` for the last one taken";
+    const AFTER: &str = "n: [[1,2],[2,2],[3,2]]; f.n: [[2,3],[2,3]]";
+    const TAKEN: &str = "n: [[7,3]]; s.n: [[7,2]]";
+    // The steps, with `@` for the name read and `~` where the hint says to add an alias;
+    // the name; the hint; and what each of its writings gives.
+    for (row, name, hint, writings) in [
+        // A step before, wherever the condition is written.
+        (
+            "Login as f -> Login where @ == 2 as s => [f.n, s.n]",
+            "Login.n",
+            BEFORE,
+            AFTER,
+        ),
+        (
+            "Login as f -> Login as s .where(@ == 2) -> Out as o => [f.n, s.n]",
+            "Login.n",
+            BEFORE,
+            AFTER,
+        ),
+        (
+            "sequence(f: Login, s: Login where @ == 2) => [f.n, s.n]",
+            "Login.n",
+            BEFORE,
+            AFTER,
+        ),
+        (
+            "pattern Login as f -> Login where @ == 2 as s => [f.n, s.n]",
+            "Login.n",
+            BEFORE,
+            AFTER,
+        ),
+        (
+            "Login as f -> Out as o -> Login where @ == 2 as s => [f.n, s.n]",
+            "Login.n",
+            BEFORE,
+            "n: [[1,2],[2,2]]; f.n: [[2,3]]",
+        ),
+        (
+            "Out as o -> all Login as f -> Login where @ == 2 as s => [f.n, s.n]",
+            "Login.n",
+            "write `n` for the event judged, `f.n` for the last one that `f` took",
+            "n: [[3,2]]; f.n: [[2,3]]",
+        ),
+        (
+            "Login~ -> Login where @ == 2 as s => s.n",
+            "Login.n",
+            "write `n` for the event judged, `x.n` for the one of step 'Login', which ends \
+             with `as x`",
+            "n: [2,2,2]; x.n: [3,3]",
+        ),
+        // The writings are as deep as what is read.
+        (
+            "Login as f -> Login where @ == 2 as s => [f.n, s.n]",
+            "Login.o.x",
+            "write `o.x` for the event judged, `f.o.x` for the one that `f` took",
+            "o.x: [[1,2],[2,2],[3,2]]; f.o.x: [[2,3],[2,3]]",
+        ),
+        // On a stream that filters, by the type at its source and by its own name.
+        (
+            "Login as f -> Big where @ == 2 as s => [f.n, s.n]",
+            "Login.n",
+            BEFORE,
+            AFTER,
+        ),
+        (
+            "Big as f -> Big where @ == 2 as s => [f.n, s.n]",
+            "Big.n",
+            BEFORE,
+            AFTER,
+        ),
+        // An operand after a step, and a step after two operands.
+        (
+            "pattern Login as f -> (Login where @ == 2 as s or Order as o) => [f.n, s.n]",
+            "Login.n",
+            BEFORE,
+            AFTER,
+        ),
+        (
+            "pattern (Login as f and Out as o) -> Login where @ == 2 as s => [f.n, s.n]",
+            "Login.n",
+            BEFORE,
+            "n: [[1,2],[2,2],[3,2]]; f.n: [[2,3]]",
+        ),
+        // A closure, by what it is written with.
+        (
+            "Out as o -> all Login where @ != 2 as s -> Out as p => [o.n, s.n]",
+            "Login.n",
+            ITSELF,
+            TAKEN,
+        ),
+        (
+            "pattern Out as o -> all Login where @ != 2 as s -> Out as p => [o.n, s.n]",
+            "Login.n",
+            ITSELF,
+            TAKEN,
+        ),
+        (
+            "Out as o -> all Big where @ != 2 as s -> Out as p => [o.n, s.n]",
+            "Big.n",
+            ITSELF,
+            TAKEN,
+        ),
+        (
+            "Out as o -> all Login as s .where(@ != 2) -> Out as p => [o.n, s.n]",
+            "Login.n",
+            "write `n` for the event judged, `s.n`, in the `where` of the closure, for the last \
+             one taken",
+            "n: [[7,3]]",
+        ),
+        (
+            "Out as o -> all Login where @ != 2~ -> Out as p => [o.n, p.n]",
+            "Login.n",
+            "write `n` for the event judged, `x.n` for the last one taken, once the closure ends \
+             with `as x`",
+            "n: [[7,8]]; x.n: [[7,8]]",
+        ),
+        (
+            "Login as f -> all Login where @ == 2 as s -> Out as o => [f.n, s.n]",
+            "Login.n",
+            "write `n` for the event judged, `f.n` for the one that `f` took, `s.n` for the last \
+             one taken",
+            "n: [[1,2],[2,2],[3,2]]; f.n: [[2,3],[2,3]]; s.n: [[2,3]]",
+        ),
+        // An absence, which reads no event of the step that ends the match.
+        (
+            "Login as f -> Out as o .not(Login where @ == 2) => [f.n, o.n]",
+            "Login.n",
+            BEFORE,
+            "n: [[2,7],[2,8],[3,8]]; f.n: [[1,7],[2,7],[3,8],[3,8]]",
+        ),
+        (
+            "pattern Login as f -> NOT Login where @ == 2 -> Out as o => [f.n, o.n]",
+            "Login.n",
+            BEFORE,
+            "n: [[2,7],[2,8],[3,8]]; f.n: [[1,7],[2,7],[3,8],[3,8]]",
+        ),
+        (
+            "Login as f -> Out as o -> Login as s .not(Login where @ == 2) => [f.n, s.n]",
+            "Login.n",
+            BEFORE,
+            "n: [[2,3]]; f.n: [[1,3]]",
+        ),
+        (
+            "Out as o -> Login where n == 2 as f .not(Login where @ == 1) => [o.n, f.n]",
+            "Login.n",
+            "write `n` for the event judged; a `.not()` reads no event of the step that ends the \
+             match, nor of a later one",
+            "n: [[7,2]]",
+        ),
+        // A match, by its name, and what it has under the name of another step.
+        (
+            "M as q -> M where @ == 2 as r => [q.b.LEN, r.b.LEN]",
+            "M.b.LEN",
+            "write `b.LEN` for the event judged, `q.b.LEN` for the one that `q` took",
+            "b.LEN: [[1,2]]; q.b.LEN: [[2,3]]",
+        ),
+        (
+            "Payment as p -> J where @ == 2 as m => [p.id, m.Payment.id]",
+            "Payment.id",
+            "write `J.Payment.id` for the one of the match judged, `p.id` for the one that `p` \
+             took",
+            "J.Payment.id: [[1,2],[2,2]]; p.id: [[2,1]]",
+        ),
+        (
+            "Payment as p -> all J where @ == 2 as m -> Out as o => [p.id, m.Payment.id]",
+            "Payment.id",
+            "write `Payment.id`, one name in backquotes, for the one of the match judged, `p.id` \
+             for the one that `p` took",
+            "`Payment.id`: [[1,2],[2,2]]; p.id: [[2,2]]",
+        ),
+        (
+            "Payment as p -> J as j -> J where @ == 2 as m => [p.id, m.Payment.id]",
+            "Payment.id",
+            "write `Payment.id`, one name in backquotes, for the one of the match judged, `p.id` \
+             for the one that `p` took",
+            "`Payment.id`: [[1,2],[2,2]]; p.id: [[2,2]]",
+        ),
+        (
+            "J as p -> J where @ == 2 as m => [p.Payment.id, m.Payment.id]",
+            "J.Payment.id",
+            "write `Payment.id` for the event judged, `p.Payment.id` for the one that `p` took",
+            "Payment.id: [[1,2]]; p.Payment.id: []",
+        ),
+        (
+            "Order as p -> all J where @ != 1 as m -> Out as o => [p.id, m.Payment.id]",
+            "J.Payment.id",
+            "write `Payment.id` for the event judged, `m.Payment.id` for the last one taken",
+            "Payment.id: [[1,2],[2,2]]; m.Payment.id: [[1,1]]",
+        ),
+        (
+            "b as q -> M as r -> M where @ == 2 as m => [q.n, r.b.LEN, m.b.LEN]",
+            "b.LEN",
+            "write `count(b)` for the one of the match judged, `q.LEN` for the one that `q` took",
+            "count(b): [[1,1,2],[2,1,2],[3,1,2]]; q.LEN: []",
+        ),
+        (
+            "b as q -> all N where @ != 1 as m -> Out as o => [q.n, m.b.n]",
+            "b.n",
+            "write `b_n` for the one of the match judged, `q.n` for the one that `q` took",
+            "b_n: [[1,3],[2,3],[3,3]]; q.n: [[2,3],[3,3]]",
+        ),
+    ] {
+        for types in ["", LOGINS] {
+            let written = |read: &str| {
+                let alias = if read.starts_with("x.") { " as x" } else { "" };
+                let program = of_steps(&row.replace('@', read).replace('~', alias));
+                format!("{types}{OF_LOGINS}{program}")
+            };
+            let error = refused(&written(name));
+            let (root, _) = name.split_once('.').unwrap();
+            let says = format!("reads `{root}.`: more than one event has this name here");
+            assert_eq!(error.matches("error[").count(), 1, "{row}\n{error}");
+            for says in ["error[E039]", &says, &format!("hint: {hint}\n")] {
+                assert!(
+                    format!("{error}\n").contains(says),
+                    "{says}\n{row}\n{error}"
+                );
+            }
+            for writing in writings.split("; ") {
+                let (read, gives) = writing.split_once(": ").unwrap();
+                assert!(hint.contains(read), "{read}\n{hint}");
+                let program = written(read);
+                assert_eq!(each_x(&program), gives, "{program}");
+            }
+        }
+    }
+}
+
+/// Where no other event that the condition can read is written with the name, it is the
+/// event judged: before a later step of the type, after a step on a filter of it, beside
+/// an operand of it, in a closure on a filter. The alias of a step comes first, also that
+/// of the closure itself. Each row has the name, and another writing that reads the same.
+#[test]
+fn a_name_of_the_event_judged_alone_is_that_event() {
+    for (row, name, other, gives) in [
+        ("Login where @ == 2 as f -> Login as s => [f.n, s.n]", "Login.n", "n", "[[2,3],[2,3]]"),
+        (
+            "Login as f .where(@ == 2) -> Login as s => [f.n, s.n]",
+            "Login.n",
+            "n",
+            "[[2,3],[2,3]]",
+        ),
+        ("Big where @ == 2 as f -> Login as s => [f.n, s.n]", "Login.n", "n", "[[2,3],[2,3]]"),
+        (
+            "Big as f -> Login where @ == 2 as s => [f.n, s.n]",
+            "Login.n",
+            "n",
+            "[[1,2],[2,2],[3,2]]",
+        ),
+        (
+            "Login as f -> Big where @ == 2 as s => [f.n, s.n]",
+            "Big.n",
+            "n",
+            "[[1,2],[2,2],[3,2]]",
+        ),
+        (
+            "Small as f -> Big where @ == 2 as s => [f.n, s.n]",
+            "Login.n",
+            "n",
+            "[[1,2],[2,2],[3,2]]",
+        ),
+        // Two operands of one type, alone, before a step and after one.
+        (
+            "pattern Login where @ == 2 as f and Login where n == 3 as s => [f.n, s.n]",
+            "Login.n",
+            "n",
+            "[[2,3],[2,3],[2,3]]",
+        ),
+        (
+            "pattern Login where n == 3 as f or Login where @ == 2 as s => f.n ?? s.n",
+            "Login.n",
+            "n",
+            "[2,3,2,3]",
+        ),
+        (
+            "pattern Login where @ == 1 as Login or Login where n == 3 as Login => Login.n",
+            "Login.n",
+            "n",
+            "[1,3,3]",
+        ),
+        (
+            "pattern (Login where n == 1 as f and Login where @ == 2 as s) -> Out as o => [f.n, s.n]",
+            "Login.n",
+            "n",
+            "[[1,2]]",
+        ),
+        (
+            "pattern (Login where n == 1 as f or Login where @ == 2 as s) -> Out as o => f.n ?? s.n",
+            "Login.n",
+            "n",
+            "[1,2,2]",
+        ),
+        (
+            "pattern Out as o -> (Login where n == 3 as f or Login where @ == 2 as s) => f.n ?? s.n",
+            "Login.n",
+            "n",
+            "[3]",
+        ),
+        (
+            "pattern Out as o -> (Login where n == 3 as f and Login where @ == 2 as s) => [f.n, s.n]",
+            "Login.n",
+            "n",
+            "[[3,2]]",
+        ),
+        // A closure on a filter, by the type of its events.
+        (
+            "Out as o -> all Big where @ != 2 as s -> Out as p => [o.n, s.n]",
+            "Login.n",
+            "n",
+            "[[7,3]]",
+        ),
+        // The alias of the closure, and that of a step before.
+        (
+            "Out as o -> all Login where @ != 2 as Login -> Out as p => [o.n, Login.n]",
+            "Login.n",
+            "(null ?? Login.n)",
+            "[[7,2]]",
+        ),
+        (
+            "Login as Login -> Login where @ == 2 as s => [Login.n, s.n]",
+            "Login.n",
+            "(null ?? Login.n)",
+            "[[2,3],[2,3]]",
+        ),
+        (
+            "Login as Big -> Big where @ == 2 as s => [Big.n, s.n]",
+            "Big.n",
+            "(null ?? Big.n)",
+            "[[2,3],[2,3]]",
+        ),
+        // An absence of what no step is written with, and its alias, which is no event's.
+        (
+            "Out as o -> Out as p .not(Login where @ == 1) => [o.n, p.n]",
+            "Login.n",
+            "n",
+            "[[7,8]]",
+        ),
+        (
+            "pattern Out as o -> NOT Order where id == 9 as Login -> Login where @ == 2 as s => \
+             [o.n, s.n]",
+            "Login.n",
+            "n",
+            "[[7,2]]",
+        ),
+        // A source of a join, by its name, and by the match of a stream that filters it.
+        (
+            "J where @ == 2 as m -> Payment as p => [m.Payment.id, p.id]",
+            "Payment.id",
+            "`Payment.id`",
+            "[[2,9]]",
+        ),
+        (
+            "Order as o -> J where @ == 2 as m => [o.id, m.Payment.id]",
+            "Payment.id",
+            "`Payment.id`",
+            "[[1,2],[2,2]]",
+        ),
+        ("K where @ == 2 as m -> Out as o => m.Payment.id", "J.Payment.id", "Payment.id", "[2]"),
+        (
+            "pattern K where @ == 2 as m -> Out as o => m.Payment.id",
+            "J.Payment.id",
+            "Payment.id",
+            "[2]",
+        ),
+        // The field of a match by the name of a filter of it.
+        ("FN where @ == 3 as m -> Out as o => m.b.n", "FN.b_n", "b.n", "[3]"),
+        // Alone, the event whole, where its type is declared: else a field that it may have.
+        ("Big where @ == 2 as f -> Login as s => [f.n, s.n]", "n_of(Login)", "n", "[[2,3],[2,3]]"),
+        (
+            "Big where @ as f -> Login as s => [f.n, s.n]",
+            "Login is not null and n == 2",
+            "n == 2",
+            "[[2,3],[2,3]]",
+        ),
+        // The parameter of a lambda is no event.
+        (
+            "Big where n == 2 and ([{\"n\": 5}].map(@))[0] == 5 as s -> Out as o => [o.n, s.n]",
+            "Big => Big.n",
+            "e => e.n",
+            "[[7,2],[8,2]]",
+        ),
+    ] {
+        let undeclared = name.contains('.').then_some("");
+        for types in undeclared.into_iter().chain([LOGINS]) {
+            for read in [name, other] {
+                let program = format!("{types}{OF_LOGINS}{}", of_steps(&row.replace('@', read)));
+                assert_eq!(each_x(&program), gives, "{program}");
+            }
+        }
+    }
+}
+
+/// A field that the type of the event judged declares has its name, also where that is
+/// the name of the stream that the step is written with, or the type of another step.
+/// By the type, `T.B.x` is an entry of the same field, and `T.x` is of the event.
+#[test]
+fn a_field_that_the_event_declares_comes_before_a_stream_of_its_name() {
+    let fed: Events<'_> = &[
+        ("Out", r#""n": 7"#),
+        (
+            "Login",
+            r#""n": 1, "x": 1, "Big": {"x": 2}, "Out": {"x": 2}"#,
+        ),
+        (
+            "Login",
+            r#""n": 2, "x": 2, "Big": {"x": 1}, "Out": {"x": 1}"#,
+        ),
+        ("Out", r#""n": 8"#),
+    ];
+    let check = |types: &str, row: &str, gives: &[i64]| {
+        let program = format!(
+            "{types}stream Big = Login\n    .where(n > 0)\n\nfn is_one(v: any) -> bool:\n    \
+             return v == 1\n\n{}",
+            of_steps(row)
+        );
+        let given = results(&program, fed);
+        let given: Vec<_> = given.iter().map(|result| result["x"].clone()).collect();
+        assert_eq!(given, gives, "{program}");
+    };
+    // What the type declares beside its numbers, a name, and which event passes: the
+    // second where `name.x` is the entry of the object, the first where it is the field.
+    for (declares, name, passes) in [
+        ("    Big: {x: int}\n", "Big", 2),
+        ("    Big: any\n", "Big", 2),
+        ("    Big: any\n", "Login.Big", 2),
+        ("    Big: any\n", "Login", 1),
+        ("    Out: {x: int}\n", "Out", 2),
+        ("    Out: any\n", "Login.Out", 2),
+        ("", "Big", 1),
+        ("", "Big.Big", 2),
+        ("", "Login", 1),
+    ] {
+        let types =
+            format!("event Out:\n    n: int\nevent Login:\n    n: int\n    x: int\n{declares}\n");
+        for read in ["@.x == 1", "@?.x == 1", "is_one(@.x)", "n > 0 and @.x == 1"] {
+            let read = read.replace('@', name);
+            for row in [
+                format!("Big where {read} as s -> Out as o => s.n"),
+                format!("Out as o -> Big where {read} as s => s.n"),
+                format!("Out as o -> Big as s .where({read}) -> Out as p => s.n"),
+                format!("pattern Big where {read} as s and Out where n == 8 as o => s.n"),
+            ] {
+                check(&types, &row, &[passes]);
+            }
+            // Here `Big` is of two events, where it is not declared.
+            if name == "Big" && !declares.is_empty() {
+                check(
+                    &types,
+                    &format!("Out as o -> all Big where {read} as s -> Out as p => s.n"),
+                    &[2],
+                );
+                check(
+                    &types,
+                    &format!("Big where n == 1 as f -> Big where {read} as s => s.n"),
+                    &[2],
+                );
+            }
+            for n in [1, 2] {
+                let row =
+                    format!("Out as o -> Out as s .not(Big where {read} and n == {n}) => s.n");
+                check(&types, &row, if n == passes { &[] } else { &[8] });
+            }
+        }
+    }
+    // A type may declare a field of its own name, by which each step on it reads its event.
+    let types = "event Out:\n    n: int\nevent Login:\n    n: int\n    x: int\n    Login: any\n\n";
+    for row in [
+        "Login where n == 1 as f -> Login where Login.x == 2 as s => s.n",
+        "Out as o -> all Login where Login.x == 2 as s -> Out as p => s.n",
+        "Login as f -> Out as s .not(Login where Login.x == 2) => f.n",
+    ] {
+        check(types, row, &[2]);
+    }
+}
+
+/// The type of another step is no event of the condition: before a dot it is refused, once
+/// and with nothing said beside it. So is the type of the step's own event where a later
+/// step has the name for its alias.
+#[test]
+fn the_type_of_another_step_is_refused_once() {
+    for (row, says) in [
+        (
+            "Out as a -> Login where Out.n == 1 as b => b.n",
+            [
+                "the `where` of step 'Login' reads `Out.`: `Out` is an event type, and a step is \
+                 read through its alias",
+                "end that step with `as x` and read `x.field`: `Out as x`",
+            ],
+        ),
+        (
+            "Login where Login.n == 2 as b -> Out as Login => b.n",
+            [
+                "the `where` of step 'Login' reads `Login.`: `Login` is bound by a later step",
+                "compare in the later step",
+            ],
+        ),
+    ] {
+        for types in ["", LOGINS] {
+            let error = refused(&format!("{types}{}", of_steps(row)));
+            let said = error.matches("error[").count() + error.matches("warning[").count();
+            assert_eq!(
+                (error.matches("error[E039]").count(), said),
+                (1, 1),
+                "{error}"
+            );
+            for says in says {
+                assert!(error.contains(says), "{says}\n{error}");
+            }
+        }
+    }
+}
+
+/// In the body of a function, a step by the name of its match and an event by the name
+/// of its stream are fields of the event that the function is called for: they have no
+/// value, which is said.
+#[test]
+fn a_body_reads_no_event_by_the_name_of_a_stream() {
+    let matches = "stream M = Out as a -> Login as b\n    .within(1m)\n\nstream S = M\n    \
+                   .emit(x: f())\n";
+    let step = of_steps("Out as o -> Big where f() as s => s.n");
+    let step = format!("stream Big = Login\n    .where(n > 0)\n\n{step}");
+    for (read, streams, name, gives) in [
+        ("M.b[0].n", matches, "M.b", "[null]"),
+        ("Big.n == 2", &step, "Big", "[]"),
+    ] {
+        let program = format!("{LOGINS}fn f() -> any:\n    return {read}\n\n{streams}");
+        let says = format!("`{name}` is a field here, and not the event `{name}`");
+        check_warned(&program, "12:5", "W055", &[&says]);
+        assert_eq!(each_x(&program), gives, "{program}");
+    }
+}
+
 /// `.select(o)` gives what `.select(o: o)` does.
 #[test]
 fn a_name_by_its_place_in_a_select_is_the_event() {
@@ -1447,8 +2038,8 @@ fn an_event_is_a_map() {
 
 /// By the two names, `m.o.amount` is of the kind that `o.amount` is, and is
 /// refused where that has no value: it is no list, and its time is a number.
-/// `m.o` is one event, and has none at a place; on the match of a join, `m.Order`
-/// is a field there.
+/// `m.o` is the step `o`: `sum()` reads its events, and it has one at a place. The
+/// match of a join has a field `Order` there.
 #[test]
 fn a_field_by_two_names_is_of_its_kind() {
     let steps = format!("stream M = {PAIR}\n");
@@ -1467,18 +2058,11 @@ fn a_field_by_two_names_is_of_its_kind() {
         };
         let of_a_join = of.ends_with("Order");
         for (wrong, code) in [
-            ("sum(@.amount)", "E053"),
             ("count(@.amount)", "E053"),
             ("last(@.amount)", "E053"),
             ("@.amount.sum()", "E053"),
             ("@.timestamp + \"a\"", "E062"),
-            ("@[0]", "E055"),
-            ("@[0].amount", "E055"),
-            ("@[-1]", "E055"),
         ] {
-            if of_a_join && code == "E055" {
-                continue;
-            }
             let wrong = format!("{TYPES}{}", program(wrong));
             let place = format!("{}:5", wrong.lines().count());
             check_refused(&wrong, &place, code, &["has no value"]);
@@ -1486,8 +2070,67 @@ fn a_field_by_two_names_is_of_its_kind() {
         for (right, gives) in [
             ("@.amount + 1", json!(8.0)),
             ("max(@.amount, 9.0)", json!(9.0)),
+            ("sum(@.amount)", json!(7.0)),
+            ("@[0].amount + @[-1].amount", json!(14.0)),
         ] {
-            assert_eq!(x(&program(right), FED), gives, "{right} {of}");
+            if !(of_a_join && right.contains('[')) {
+                assert_eq!(x(&program(right), FED), gives, "{right} {of}");
+            }
+        }
+    }
+}
+
+/// The event of a source is one, whose number `sum()` and the others give: its time, and
+/// a field that holds a number, a time or a duration, declared or not. A field declared
+/// with another type has none: it is refused by the two names.
+#[test]
+fn the_sum_of_a_source_is_the_number_of_its_event() {
+    let types = "event Order:\n    id: int\n    amount: float?\n    at: timestamp\n    \
+                 took: duration\n    to: str\nevent Payment:\n    id: int\nevent Refund:\n    \
+                 id: int\n\n";
+    let fed: Events<'_> = &[
+        (
+            "Order",
+            r#""id": 1, "amount": 7.5, "at": 1797933601000, "took": 5000, "to": "a""#,
+        ),
+        ("Payment", r#""id": 1"#),
+        ("Refund", r#""id": 1"#),
+    ];
+    let joined = format!("stream M = {JOINED}\n");
+    let refund = "M as m -> Refund as r\n    .within(1m)";
+    for (above, reads, of) in [
+        ("", JOINED, "Order"),
+        ("", JOINED, "S.Order"),
+        (&*joined, "M as m", "m.Order"),
+        (&joined, "M", "M.Order"),
+        (&joined, refund, "m.Order"),
+    ] {
+        let program = |types: &str, read: &str| {
+            format!("{types}{above}stream S = {reads}\n    .emit(x: {read})\n")
+        };
+        for types in ["", types] {
+            for name in ["sum", "avg", "min", "max"] {
+                for (field, gives) in [
+                    ("id", json!(1.0)),
+                    ("amount", json!(7.5)),
+                    ("at", json!(1797933601000.0)),
+                    ("took", json!(5000.0)),
+                    ("timestamp", json!(1797933600000.0)),
+                ] {
+                    let program = program(types, &format!("{name}({of}.{field})"));
+                    let said = Program::check_with_warnings(&program)
+                        .unwrap_or_else(|e| panic!("{e}\n{program}"));
+                    assert!(said.is_empty(), "{said:?}\n{program}");
+                    let given = results(&program, fed);
+                    let given: Vec<_> = given.iter().map(|result| &result["x"]).collect();
+                    assert_eq!(given, [&gives], "{program}");
+                }
+            }
+        }
+        if of.contains('.') && reads != "M as m" {
+            let wrong = program(types, &format!("sum({of}.to)"));
+            let place = format!("{}:5", wrong.lines().count());
+            check_refused(&wrong, &place, "E053", &["has no value", "declared `str`"]);
         }
     }
 }
@@ -1717,6 +2360,21 @@ fn a_field_of_a_step_by_its_key_is_the_one_after_a_dot() {
         );
         assert_eq!(results(&program, fed), [json!({ "x": 2 })], "{program}");
     }
+    // By the two names of a step, with the key that another event gives, or one name in
+    // backquotes, which its type does not declare.
+    let of_a_match = |read: &str| {
+        format!(
+            "{types}event D:\n    tag: str\n\nstream M = A as a -> B as b\n    .within(1h)\n\n\
+             stream S = M as m -> D as d\n    .within(1h)\n    .emit(x: {read})\n"
+        )
+    };
+    let program = of_a_match("m.b[d.tag]");
+    let tagged: Events<'_> = &[fed[0], fed[1], ("D", r#""tag": "x""#)];
+    assert_eq!(results(&program, tagged), [json!({ "x": 1 })], "{program}");
+    let program = of_a_match("m.b[0].`o.x`");
+    let place = format!("{}:5", program.lines().count());
+    let says = &["undeclared field 'o.x' on event 'B'"];
+    check_warned(&program, &place, "W034", says);
     let of = |g: &str, v: i64| ("T", format!(r#""g": "{g}", "v": {v}"#));
     let fed = [
         of("x", 10),

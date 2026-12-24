@@ -21,18 +21,39 @@ use super::*;
 static TIME_AND_TYPE: LazyLock<[Arc<str>; 2]> =
     LazyLock::new(|| ["timestamp".into(), TYPE_KEY.into()]);
 
-/// The step of the match `event` that `expr` names, `b`, or `s.b` by the
-/// alias of the stream's source, and how many events it took. `None` when it
-/// is no name, when the program binds the name (a parameter, a variable),
-/// which comes first, and when the name is an alias of the pattern whose
-/// condition is read: `event` is then judged for it, not yet a match of it.
-/// A source of a join is no step.
+/// The step of the match `event` that `expr` names ([`in_a_match`]), and how
+/// many events it took. A source of a join is no step.
 fn step<'e>(
     expr: &Expr,
     event: &'e Event,
-    ctx: &SequenceContext,
+    ctx: &'e SequenceContext,
     bindings: &FxHashMap<String, Value>,
 ) -> Option<(&'e Part, usize)> {
+    let (of, name) = in_a_match(expr, event, ctx, bindings)?;
+    of.step(name)
+}
+
+/// The match in which `expr` names a step or a source, and the name: `b`, or
+/// `s.b` by the alias of the stream's source, of the match `event`. `None` when
+/// it is no name, when the program binds the name (a parameter, a variable),
+/// which comes first, and when the name is an alias of the pattern whose
+/// condition is read: `event` is then judged for it, not yet a match of it.
+///
+/// `m.b`, which the load writes as an event ([`is_alone`]), is the `b` of the
+/// match that `m` is ([`alone`]).
+fn in_a_match<'e, 'n>(
+    expr: &'n Expr,
+    event: &'e Event,
+    ctx: &'e SequenceContext,
+    bindings: &FxHashMap<String, Value>,
+) -> Option<(&'e Event, &'n str)> {
+    let named = is_alone(expr);
+    if let Some((of, name)) = named.and_then(two_names) {
+        pay_walk(name.len())?;
+        return Some((alone(of, event, ctx)?, name));
+    }
+    // `m.b["x"]` is written so, by the alias `m` of the source.
+    let expr = named.unwrap_or(expr);
     if event.parts().is_empty() {
         return None;
     }
@@ -48,7 +69,31 @@ fn step<'e>(
     if by_the_alias.is_none() && is_another() {
         return None;
     }
-    event.step(name)
+    Some((event, name))
+}
+
+/// The two names of `m.b`: what is before the dot, and what is after it.
+fn two_names(e: &Expr) -> Option<(&Expr, &str)> {
+    match e {
+        Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
+            Some((expr, member))
+        }
+        _ => None,
+    }
+}
+
+/// How many events the step took that `object` names by two names, `m.b.LEN`.
+/// `None` for a name alone, `o`, whose `LEN` is a field of its event.
+#[allow(clippy::option_option)] // two names or not, and the count if any
+pub(super) fn count_by_two_names(
+    object: &Expr,
+    event: &Event,
+    ctx: &SequenceContext,
+    bindings: &FxHashMap<String, Value>,
+) -> Option<Option<Value>> {
+    two_names(is_alone(object)?)?;
+    let step = step(object, event, ctx, bindings);
+    Some(step.map(|(_, count)| Value::Int(count as i64)))
 }
 
 /// The event that `named`, a name alone, is ([`alone`]), as a map ([`map`]).
@@ -62,6 +107,17 @@ pub(super) fn whole(named: &Expr, event: &Event, ctx: &SequenceContext) -> Optio
 pub(super) fn is_alone(e: &Expr) -> Option<&Expr> {
     match e {
         Expr::Member { expr, member } if member.is_empty() => Some(expr),
+        _ => None,
+    }
+}
+
+/// The name `B` by which `named`, a name alone, is the event at hand, which has
+/// another type: `.B`, as the load writes it.
+pub(super) fn at_hand_by(named: &Expr) -> Option<&str> {
+    match named {
+        Expr::Member { expr, member } if matches!(&**expr, Expr::Ident(of) if of.is_empty()) => {
+            Some(member)
+        }
         _ => None,
     }
 }
@@ -102,15 +158,19 @@ pub(super) fn alone<'e>(
 pub(super) fn event_of<'e>(
     expr: &Expr,
     event: &'e Event,
-    ctx: &SequenceContext,
+    ctx: &'e SequenceContext,
     functions: &FxHashMap<String, UserFunction>,
     bindings: &FxHashMap<String, Value>,
 ) -> Option<Option<&'e Event>> {
     let taken = match expr {
         Expr::Index { expr, index } => {
             let (part, count) = step(expr, event, ctx, bindings)?;
-            eval_ref(index, event, ctx, functions, bindings)
-                .and_then(|index| part.all()?.get(position(index.as_exact_int()?, count)?))
+            let index = eval_ref(index, event, ctx, functions, bindings);
+            // `m.o[key]` reads a field of the event `m.o`.
+            if is_alone(expr).is_some() && matches!(index.as_deref(), Some(Value::Str(_))) {
+                return None;
+            }
+            index.and_then(|index| part.all()?.get(position(index.as_exact_int()?, count)?))
         }
         Expr::Call { func, args } => {
             let (Expr::Ident(name), [Arg::Positional(arg) | Arg::Named(_, arg)]) =
@@ -173,13 +233,19 @@ pub(super) fn call(
     }
     let (of, field) = match of {
         Expr::Member { expr, member } | Expr::OptionalMember { expr, member }
-            if read_by_the_alias(of, ctx, bindings).is_none() =>
+            if !member.is_empty() && read_by_the_alias(of, ctx, bindings).is_none() =>
         {
             (expr.as_ref(), Some(member.as_str()))
         }
         _ => (of, None),
     };
-    let (part, count) = step(of, event, ctx, bindings)?;
+    let Some((part, count)) = step(of, event, ctx, bindings) else {
+        // The event of a source of a join is one, as that of a step may be.
+        let field = field.filter(|_| matches!(name, "sum" | "avg" | "min" | "max"))?;
+        let (of, source) = in_a_match(of, event, ctx, bindings)?;
+        let one = of.part(source)?.last()?;
+        return over_events(name, std::slice::from_ref(one), field, rest);
+    };
     let Some(field) = field else {
         return match name {
             "count" => Some(Some(Value::Int(count as i64))),
@@ -190,9 +256,22 @@ pub(super) fn call(
     if !reads_every_event(name) {
         return None;
     }
-    let Some(events) = part.all() else {
-        return Some(None);
-    };
+    match part.all() {
+        Some(events) => over_events(name, events, field, rest),
+        None => Some(None),
+    }
+}
+
+/// What the function `name` gives over the `field` of `events`, with the
+/// arguments `rest` after it. `None` when it is the function's on the value of
+/// the field ([`of_numbers`]).
+#[allow(clippy::option_option)] // as `call`
+fn over_events(
+    name: &str,
+    events: &[SharedEvent],
+    field: &str,
+    rest: &[Arg],
+) -> Option<Option<Value>> {
     // A step for each event, and for each 256 bytes of the name looked up
     // in it.
     if pay_steps(

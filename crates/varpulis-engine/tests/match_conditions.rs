@@ -1076,7 +1076,8 @@ fn check_warns_of_an_operand_that_reads_the_event_of_a_closure() {
     ];
     let pattern = |order: &str, user: &str, word: &str| {
         format!(
-            "pattern P = Login as l -> all Order {order} as o\n    \
+            "stream Some = Order\n    .where(true)\n\
+             pattern P = Login as l -> all Order {order} as o\n    \
              -> (Paid where user == {user} as p {word} Sent where user == {user} as s)\n    \
              within 1h\nstream S = P\n    .emit(a: o.user)\n"
         )
@@ -1104,6 +1105,10 @@ fn check_warns_of_an_operand_that_reads_the_event_of_a_closure() {
             let vpl = pattern(order, user, word);
             assert_eq!(run(&vpl, &events), [json!("ann")], "{vpl}");
             assert!(!is_warned_about(&vpl), "{vpl}");
+            // By the type of the event, over a stream that filters it.
+            let by_type = vpl.replace("all Order where user", "all Some where Order.user");
+            assert_eq!(run(&by_type, &events), [json!("ann")], "{by_type}");
+            assert!(!is_warned_about(&by_type), "{by_type}");
         }
         for longest in [
             last.replace("stream S = P", "stream S = P\n    .longest()"),
@@ -1115,8 +1120,24 @@ fn check_warns_of_an_operand_that_reads_the_event_of_a_closure() {
         // before the closure can stand for its events in an equality alone.
         let equal = "`l.user` there, and `where user == l.user` in the closure".to_string();
         let without = format!("write the step without the `{word}`, or `.longest()`");
+        let by_type = |paid: &str, sent: &str| {
+            let paid = last.replace("Paid where user == o.user", &format!("Paid where {paid}"));
+            paid.replace("Sent where user == o.user", &format!("Sent where {sent}"))
+        };
         for (vpl, hint) in [
             (pattern("where user == geo.user", "o.user", word), &equal),
+            (
+                by_type("Paid.user == o.user", "o.user == Sent.user"),
+                &equal,
+            ),
+            (
+                by_type("Paid.user != o.user", "o.user != Sent.user"),
+                &without,
+            ),
+            (
+                by_type("user == l.user", "o.user == Paid.user").replace("Sent", "Paid"),
+                &equal,
+            ),
             (last.replace("user == o.user", "user != o.user"), &without),
             (last.replace("user == o.user", "at > o.at"), &without),
             (last.replace("user == o.user", "at > o.at + 5"), &without),

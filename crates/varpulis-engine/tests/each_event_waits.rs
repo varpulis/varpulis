@@ -677,10 +677,17 @@ fn what_has_two_meanings_is_refused() {
             }
         }
     }
-    // A field that has one value in all the events of the closure has one in a subset.
-    for (own, ops) in [("where user == l.user", ""), ("", ".partition_by(user)")] {
+    // A field that has one value in all the events of the closure has one in a subset, by
+    // the type of the event too.
+    for (closure, ops) in [
+        ("Transfer where user == l.user", ""),
+        ("Transfer", ".partition_by(user)"),
+        ("Some where Transfer.user == l.user", ""),
+        ("Some where l.user == Transfer.user and k > 0", ""),
+    ] {
         let vpl = format!(
-            "stream S = Login as l -> all Transfer {own} as t -> Logout where user == t.user as o
+            "stream Some = Transfer.where(k > 0)
+            stream S = Login as l -> all {closure} as t -> Logout where user == t.user as o
                 .within(1h) {ops} .subsets() .emit(n: count(t), last: t.k)"
         );
         let lines = "@1s Login { user: \"x\" }; @2s Transfer { user: \"x\", k: 1 }; \
@@ -871,6 +878,7 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
          @3s Ok { user: \"a\", n: 2 }; @4s Fail { user: \"a\", n: 2 }; @7200s Fail { user: \"z\" }";
     let streams = "stream Admin = Fail.where(user == \"a\")
         stream Named = Fail as x .where(\"a\" == x.user)
+        stream Some = Fail.where(n > 0)
         stream Again = Admin.where(n > 0)";
     let watched = |closure: &str, absence: &str| {
         let vpl = format!(
@@ -891,6 +899,11 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
         ("Named", user),
         ("Again", user),
         ("Admin where n > 0", "not (user != f.user)"),
+        // By the type of the event, which another step may take under another name.
+        ("Some where Fail.user == \"a\"", user),
+        ("Some where l.user == Fail.user and n > 0", user),
+        ("Some where Fail.user == f.user", user),
+        ("Some where Fail.n == l.n + 1", "Ok.n == f.n"),
     ] {
         assert!(watched(closure, absence).is_empty(), "{closure}, {absence}");
     }
@@ -911,6 +924,9 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
         "Fail where user in [\"a\"]",
         "Fail where not (user != l.user)",
         "Fail where n > 0 or user == l.user",
+        "Fail where l.user == \"a\"",
+        "Some where Fail.user in [\"a\"]",
+        "Some where n > 0 or Fail.user == l.user",
     ] {
         let tied = closure.starts_with("Again");
         let wanted: &[&str] = if tied { &[] } else { &["n=2 @3601"] };

@@ -327,6 +327,14 @@ impl Event {
     /// field looks like it, and so has a source.
     #[doc(hidden)]
     pub fn member(&self, name: &str, member: &str) -> Option<Cow<'_, Value>> {
+        self.member_by::<false>(name, member)
+    }
+
+    /// [`member`](Self::member), where `ITS` says that `name` is the event's own
+    /// whatever its type: that of a stream which gives it as it came.
+    #[doc(hidden)]
+    #[inline]
+    pub fn member_by<const ITS: bool>(&self, name: &str, member: &str) -> Option<Cow<'_, Value>> {
         let value = self.member_of_a_part(name, member);
         if value.is_some() || self.part(name).is_some() {
             return value;
@@ -334,7 +342,7 @@ impl Event {
         if let Some(value) = self.field_of(name, member) {
             return Some(value);
         }
-        if *name == *self.event_type {
+        if ITS || *name == *self.event_type {
             if let Some(value) = self.read(member) {
                 return Some(value);
             }

@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: the condition of a step reads its event by its type
+
+- In the `where` of a step on `Transfer`, `Transfer.amount` is the `amount` of the
+  event that the step judges, as in the `.where()` of a stream on `Transfer`, and
+  `Transfer.Transfer.x` the entry `x` of an object `Transfer` that it carries. So it
+  is in a `.not()`, in an `and` and an `or`, and in a `.where()` between two steps. A
+  step on a stream that only filters reads its event by the name of the stream and by
+  the type at its source.
+- A type names the event judged where no other event that the condition can read is
+  written with that name. After a step on `Transfer`, and in a closure on it, which
+  reads the last event it took, the name is of two events and is refused (E039), with
+  how to write each: `amount` and `t.amount`. The alias of a step comes before the type
+  of another, and so does a field that the event declares.
+- `Transfer.event_type` compared with a type that the event judged never has is warned
+  of (W065), as `event_type` is.
+- Where many runs wait, write the key by the field alone, `user_id == l.user_id`: an
+  event finds its runs by it, and `Transfer.user_id == l.user_id` is read by each run.
+- The `where` of a step on the matches of a join reads the event of a source by the
+  name of that source, `J where Payment.id == 1 as m`, also before a step on `Payment`.
+
+### Added: a step is read by the name of its match and its own
+
+- `m.b` is the step `b` of the match that `m` is, wherever a step is read by its
+  events: `sum(m.b.v)`, `avg()`, `min()` and `max()`, `count(m.b)`, `m.b.LEN`,
+  `first(m.b).v`, `m.b[1].v`, `collect(m.b.v)`, `stddev(m.b.v)` and the others give
+  what they give over `b` on the match itself, and `m.b.v` is of the last event of a
+  closure. The match `m` is one that a step took, `Matches as m -> Refund as r`, a
+  source of a join, or that of a stream by its name, `Matches.b`, as it was already
+  by the alias of a source, `Matches as m`.
+- `sum(Payment.amount)`, `avg()`, `min()` and `max()` of a number of a source of a
+  join, or of its time, are that number, `sum(m.Payment.amount)` too.
+
+### Changed (breaking): an operand of an `and` or an `or` reads its event by its type
+
+- In an operand on a stream `F` that only filters, `(F where F.x == 1 as f and B as b)`,
+  `F.x` is the field `x` of the event that the operand judges, as in a step of a
+  sequence, and the entry `x` of an object `F` where the event has no such field. Write
+  `F.F.x` for the entry; where the type of the event declares `F`, `F.x` is the entry.
+- What has no value there is refused at load, as in a sequence: an aggregate over the
+  event judged, `sum(C.x)` in an operand on a filter of `C` (E053), where `C.x` is the
+  number, and a field that the `.emit()` of a stream `E` does not give, `E.z` (E055):
+  give it in that `.emit()`.
+- In a step on a filter of a declared type `C`, `C` alone is the event judged, as in a
+  step on `C`: `is_large(C)`. Declare a field `C` of that event to read it.
+
 ### Changed (breaking): each event of a closure waits for its own
 
 - Under `.each()`, the default, what comes after a closure and reads its event is
