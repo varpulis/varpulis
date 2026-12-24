@@ -14,7 +14,7 @@ use super::advance::{
     passes_over, same_group, says_nothing, step_matches, taken_on_other_terms,
     takes_on_first_entry, AndOffer, Effects, Fork, OrLeft, RunAdvanceResult, Step, Uncounted,
 };
-use super::ahead::{Ahead, HeldAhead, Offering, ReadAhead};
+use super::ahead::{offer, Ahead, HeldAhead, ReadAhead, ReadingOn};
 use super::and_op::take_evicted;
 use super::backpressure::{
     BackpressureStrategy, ProcessResult, ProcessStats, ProcessWarning, SaseExtendedStats,
@@ -3751,8 +3751,7 @@ impl SaseEngine {
     }
 
     /// Offer `run`, which an event has just opened in the partition `key`, what
-    /// the pattern holds after that event ([`Offering::read_on`]), and whether it
-    /// has ended there.
+    /// the pattern holds after that event, and whether it has ended there.
     fn ends_reading_on(
         &self,
         run: &mut Run,
@@ -3762,7 +3761,7 @@ impl SaseEngine {
         let Some(ahead) = Ahead::after_the_event(&self.ahead) else {
             return false;
         };
-        let offering = Offering {
+        let reading = ReadingOn {
             nfa: &self.nfa,
             strategy: self.strategy,
             limits: self.kleene_limits(),
@@ -3770,11 +3769,11 @@ impl SaseEngine {
             evaluator: self.evaluator.as_deref(),
             parts: &self.parts,
             mode: self.resolved_emission_mode(),
-            ahead: Some(ahead),
+            ahead,
             key,
         };
         let mut effects = Effects::default();
-        let advanced = offering.read_on(ahead, run, &mut effects);
+        let advanced = reading.read_on(run, &mut effects);
         completed.append(&mut effects.completed);
         !Self::apply_advance(advanced, &mut false)
     }
@@ -4629,18 +4628,6 @@ impl SaseEngine {
                 }
             }
 
-            let offering = || Offering {
-                nfa,
-                strategy,
-                limits,
-                arrival,
-                evaluator,
-                parts,
-                mode,
-                ahead,
-                key: Some(partition_key),
-            };
-
             // The runs a `within` ends at this event.
             let mut ended = Vec::new();
             // Advance one run: whether it lives on, and moved. `deadlines` are
@@ -4652,7 +4639,20 @@ impl SaseEngine {
                                offered: &mut Offered|
              -> Visit {
                 let was = run.held();
-                let advanced = offering().offer(run, &event, &mut effects);
+                let advanced = offer(
+                    nfa,
+                    strategy,
+                    run,
+                    Arc::clone(&event),
+                    limits,
+                    &arrival,
+                    evaluator,
+                    parts,
+                    mode,
+                    &mut effects,
+                    ahead,
+                    Some(partition_key),
+                );
                 if effects.are_to_settle() {
                     offered.consumed |= effects.took();
                     pass.take(&mut effects);
@@ -5060,17 +5060,7 @@ impl SaseEngine {
             index.candidates(&event, refuses, before.as_ref(), &mut woken);
         }
         wake_late(&late, refuses, &mut woken);
-        let offering = || Offering {
-            nfa,
-            strategy: self.strategy,
-            limits,
-            arrival,
-            evaluator: self.evaluator.as_deref(),
-            parts,
-            mode,
-            ahead: Ahead::after_the_event(&self.ahead),
-            key: None,
-        };
+        let ahead = Ahead::after_the_event(&self.ahead);
         let mut pass = OrPass::default();
         // What the runs give as they complete, in its list, and what a run at
         // an `or` did, taken out after each.
@@ -5207,7 +5197,20 @@ impl SaseEngine {
 
             let seq = run.seq;
             let was = run.held();
-            let advanced = offering().offer(run, &event, &mut effects);
+            let advanced = offer(
+                &self.nfa,
+                self.strategy,
+                run,
+                Arc::clone(&event),
+                limits,
+                &arrival,
+                self.evaluator.as_deref(),
+                &self.parts,
+                mode,
+                &mut effects,
+                ahead,
+                None,
+            );
             if effects.are_to_settle() {
                 offered.consumed |= effects.took();
                 pass.take(&mut effects);
@@ -5290,7 +5293,20 @@ impl SaseEngine {
                 continue;
             }
             let before = run.current_state;
-            let advanced = offering().offer(run, &event, &mut effects);
+            let advanced = offer(
+                &self.nfa,
+                self.strategy,
+                run,
+                Arc::clone(&event),
+                limits,
+                &arrival,
+                self.evaluator.as_deref(),
+                &self.parts,
+                mode,
+                &mut effects,
+                ahead,
+                None,
+            );
             if effects.are_to_settle() {
                 offered.consumed |= effects.took();
                 pass.take(&mut effects);

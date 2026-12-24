@@ -7,7 +7,7 @@
 //! come before it any more.
 //!
 //! A run that such an earlier step opens or moves on, at an event stamped
-//! before some of those held, *reads on* ([`Offering`]): it is offered those
+//! before some of those held, *reads on* ([`ReadingOn`]): it is offered those
 //! stamped after it, in time order, as if they came then. So what a rule finds
 //! does not depend on how far behind one another its sources are read.
 //!
@@ -679,88 +679,81 @@ impl Ahead {
     }
 }
 
-/// What a pattern offers its runs an event with ([`advance_run_shared`]), and
-/// what it holds after that event.
-#[derive(Clone, Copy)]
-pub(crate) struct Offering<'a> {
+/// Offer `event` to `run` ([`advance_run_shared`]), which reads on when it has
+/// taken it and `ahead` has some that comes after ([`Ahead::meet`]). `key` is the
+/// partition of the run.
+#[allow(clippy::inline_always)] // an event in time order costs no other call
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn offer(
+    nfa: &Nfa,
+    strategy: SelectionStrategy,
+    run: &mut Run,
+    event: SharedEvent,
+    limits: KleeneLimits,
+    arrival: &Arrival,
+    evaluator: Option<&dyn ExprEvaluator>,
+    parts: &EventParts,
+    mode: EmissionMode,
+    effects: &mut Effects,
+    ahead: Option<&Ahead>,
+    key: Option<&PartitionKey>,
+) -> RunAdvanceResult {
+    let advanced = advance_run_shared(
+        nfa, strategy, run, event, limits, arrival, evaluator, parts, mode, effects,
+    );
+    match ahead {
+        Some(ahead) if matches!(advanced, RunAdvanceResult::Continue) => ReadingOn {
+            nfa,
+            strategy,
+            limits,
+            arrival: Arrival {
+                late: Duration::ZERO,
+                ..*arrival
+            },
+            evaluator,
+            parts,
+            mode,
+            ahead,
+            key,
+        }
+        .read_on(run, effects),
+        _ => advanced,
+    }
+}
+
+/// What a run that has just taken an event reads what `ahead` holds after it with.
+pub(crate) struct ReadingOn<'a> {
     pub(crate) nfa: &'a Nfa,
     pub(crate) strategy: SelectionStrategy,
     pub(crate) limits: KleeneLimits,
+    /// None of these events comes behind another.
     pub(crate) arrival: Arrival,
     pub(crate) evaluator: Option<&'a dyn ExprEvaluator>,
     pub(crate) parts: &'a EventParts,
     pub(crate) mode: EmissionMode,
-    /// What the pattern holds, when some of it is after the event
-    /// ([`Ahead::meet`]).
-    pub(crate) ahead: Option<&'a Ahead>,
-    /// The partition of the runs.
+    pub(crate) ahead: &'a Ahead,
+    /// The partition of the run.
     pub(crate) key: Option<&'a PartitionKey>,
 }
 
-impl Offering<'_> {
-    /// Offer `event` to `run`, which reads on when it has taken it.
-    #[inline]
-    pub(crate) fn offer(
-        &self,
-        run: &mut Run,
-        event: &SharedEvent,
-        effects: &mut Effects,
-    ) -> RunAdvanceResult {
-        let advanced = self.advance(run, event, &self.arrival, self.parts, effects);
-        match self.ahead {
-            Some(ahead) if matches!(advanced, RunAdvanceResult::Continue) => {
-                self.read_on(ahead, run, effects)
-            }
-            _ => advanced,
-        }
-    }
-
-    fn advance(
-        &self,
-        run: &mut Run,
-        event: &SharedEvent,
-        arrival: &Arrival,
-        parts: &EventParts,
-        effects: &mut Effects,
-    ) -> RunAdvanceResult {
-        advance_run_shared(
-            self.nfa,
-            self.strategy,
-            run,
-            Arc::clone(event),
-            self.limits,
-            arrival,
-            self.evaluator,
-            parts,
-            self.mode,
-            effects,
-        )
-    }
-
-    /// Offer `run`, which has just taken an event, what the pattern holds after
-    /// it, in time order, until it has ended or there is no more.
-    pub(crate) fn read_on(
-        &self,
-        ahead: &Ahead,
-        run: &mut Run,
-        effects: &mut Effects,
-    ) -> RunAdvanceResult {
+impl ReadingOn<'_> {
+    /// Offer `run` these events, in time order, until it has ended or there is no
+    /// more.
+    pub(crate) fn read_on(&self, run: &mut Run, effects: &mut Effects) -> RunAdvanceResult {
         let goes_on = RunAdvanceResult::Continue;
         let Some(at) = run.latest_event_time else {
             return goes_on;
         };
         // One read before it at the same time is before it.
         let mut after = (at, u64::MAX);
-        let arrival = Arrival {
-            late: Duration::ZERO,
-            ..self.arrival
-        };
         let mut parts = self.parts.for_held();
         let mut cut = false;
-        while let Some(step) = ahead.steps.iter().find(|s| s.from == run.current_state) {
+        let steps = &self.ahead.steps;
+        while let Some(step) = steps.iter().find(|s| s.from == run.current_state) {
             if !cut && step.cut > Some(after.0) {
                 cut = true;
-                ahead.note_cut();
+                self.ahead.note_cut();
             }
             let Some((when, event)) = step.next(run, self.key, after) else {
                 break;
@@ -770,7 +763,18 @@ impl Offering<'_> {
             }
             after = *when;
             parts.hold(step.step);
-            let advanced = self.advance(run, event, &arrival, &parts, effects);
+            let advanced = advance_run_shared(
+                self.nfa,
+                self.strategy,
+                run,
+                Arc::clone(event),
+                self.limits,
+                &self.arrival,
+                self.evaluator,
+                &parts,
+                self.mode,
+                effects,
+            );
             if !matches!(
                 advanced,
                 RunAdvanceResult::Continue | RunAdvanceResult::NoMatch
