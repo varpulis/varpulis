@@ -26,7 +26,7 @@ use super::kleene::{Answers, KleeneCapture};
 use super::nfa::{aliases_before, aliases_bound, Nfa, State, StateType};
 use super::predicate::takes;
 use super::run::Run;
-use super::run_index::{compares_only, fields_tied, Earlier};
+use super::run_index::{compares_only, fields_tied, reads_only, Earlier};
 use super::types::{GlobalNegation, Predicate, SharedEvent};
 use crate::ExprEvaluator;
 
@@ -59,7 +59,9 @@ impl Nfa {
     /// when no closure ends the pattern. `key` is the field of `partition by`.
     ///
     /// A condition that reads the alias of the closure asks each event, unless
-    /// what it reads there is the same in all of them ([`fields_tied`]). In an
+    /// what it reads there is the same in all of them ([`fields_tied`]). An absence
+    /// or a `.not()` that says one thing of them all ends the run, whatever the form
+    /// of its condition: the closure takes no event after it. In an
     /// `and` or an `or` it is read with the last event that waits, and so is the
     /// one of a step past another that takes the same alias.
     pub(crate) fn let_each_wait(
@@ -113,6 +115,9 @@ impl Nfa {
         let asks_each = |condition: Option<&Predicate>| {
             condition.is_some_and(|condition| !compares_only(condition, &alias, &tied))
         };
+        let forbids_each = |condition: Option<&Predicate>| {
+            condition.is_some_and(|condition| !reads_only(condition, &alias, &tied))
+        };
         // The states come in the order of the pattern.
         let later = &self.states[closure + 1..];
         let taken_again = later.iter().find(|state| takes_it(state)).map(|s| s.id);
@@ -125,7 +130,7 @@ impl Nfa {
             .filter(|state| !apart(state.id))
             .filter(|state| {
                 let info = state.negation_info.as_ref();
-                info.is_some_and(|info| asks_each(info.predicate.as_ref()))
+                info.is_some_and(|info| forbids_each(info.predicate.as_ref()))
             })
             .map(|state| state.id)
             .collect();
@@ -137,7 +142,7 @@ impl Nfa {
         let mut some_stop = !absences.is_empty() || last.gives.is_some();
         if taken_again.is_none() {
             for clause in clauses {
-                clause.asks_each = asks_each(clause.predicate.as_ref());
+                clause.asks_each = forbids_each(clause.predicate.as_ref());
                 some_stop |= clause.asks_each;
             }
         }

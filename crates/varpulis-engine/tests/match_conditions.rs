@@ -255,6 +255,11 @@ fn check_says_nothing_of_a_filter_that_loses_no_event() {
         "stream S = Login as l -> Transfer as t\n    .stnm()\n    .where(l.lim > 200)",
         "stream S = Transfer as f -> Transfer as t\n    .stnm()\n    \
          .where(f.amount > 600 and t.user == \"ann\")",
+        // Under `.stnm()`, one that no run takes starts its own.
+        "stream S = Login as l -> Transfer as t\n    .stnm()\n    .print(\"seen\")\n    \
+         .where(l.lim > 200)",
+        "stream S = all Transfer as t -> Logout as o\n    .stnm()\n    .print(\"seen\")\n    \
+         .where(t.amount > 600)",
         // The step after a closure waits for a last event that passes.
         "stream S = Login as l -> all Transfer as t -> Logout as o\n    .longest()\n    \
          .where(t.amount > 600)",
@@ -999,6 +1004,25 @@ fn check_warns_of_a_condition_on_an_event_of_a_closure() {
                  .longest()"
             )],
         ),
+        // Of two closures, the match has the last event of the first, and each of the
+        // last one.
+        (
+            format!(
+                "stream S = all Transfer as t -> all Logout as o{end}\n    \
+                 .where(t.amount > 1000)"
+            ),
+            vec![LARGE, SMALL, LOGOUT],
+            vec![
+                "the last event of the closure `t`",
+                "gives no match where one that fails it comes last",
+                "`all Transfer where amount > 1000 as t`, of a named pattern",
+            ],
+            vec![
+                "pattern P = all Transfer where amount > 1000 as t -> all Logout as o within 1h\n\
+                 stream S = P"
+                    .to_string(),
+            ],
+        ),
         // Which logout is that of a subset's last transfer.
         (
             format!(
@@ -1034,6 +1058,53 @@ fn check_warns_of_a_condition_on_an_event_of_a_closure() {
         // Wherever it filters the match.
         for program in elsewhere(&written, emit) {
             assert!(is_warned_about(&program), "{program}");
+        }
+    }
+}
+
+/// An operand of an `and` or an `or` reads the last event of the closure before it, so
+/// `check` warns of one that would have another answer for another event, with a writing
+/// where none has.
+#[test]
+fn check_warns_of_an_operand_that_reads_the_event_of_a_closure() {
+    let events = [
+        ("Login", r#""user": "ann""#),
+        ("Order", r#""user": "ann""#),
+        ("Order", r#""user": "bob""#),
+        ("Paid", r#""user": "ann""#),
+        ("Sent", r#""user": "ann""#),
+    ];
+    let pattern = |order: &str, user: &str, word: &str| {
+        format!(
+            "pattern P = Login as l -> all Order {order} as o\n    \
+             -> (Paid where user == {user} as p {word} Sent where user == {user} as s)\n    \
+             within 1h\nstream S = P\n    .emit(a: o.user)\n"
+        )
+    };
+    for word in ["and", "or"] {
+        let last = pattern("", "o.user", word);
+        assert_eq!(run(&last, &events), Vec::<Value>::new(), "{last}");
+        let warned = compile(&last).warnings().join("\n");
+        for says in [
+            "W039",
+            "reads `o.user` of the last event of the closure `o`",
+            "`l.user` there, and `where user == l.user` in the closure",
+        ] {
+            assert!(warned.contains(says), "{says}\n{last}{warned}");
+        }
+        for (order, user) in [
+            ("where user == l.user", "l.user"),
+            ("where user == l.user", "o.user"),
+        ] {
+            let vpl = pattern(order, user, word);
+            assert_eq!(run(&vpl, &events), [json!("ann")], "{vpl}");
+            assert!(!is_warned_about(&vpl), "{vpl}");
+        }
+        for longest in [
+            last.replace("stream S = P", "stream S = P\n    .longest()"),
+            pattern("", "o.user", word).replace("within 1h", "within 1h partition by user"),
+        ] {
+            assert!(!is_warned_about(&longest), "{longest}");
         }
     }
 }

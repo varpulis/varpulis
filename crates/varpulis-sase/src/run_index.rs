@@ -1389,6 +1389,29 @@ pub(crate) fn compares_only(condition: &Predicate, alias: &str, fields: &[&str])
     })
 }
 
+/// Whether `condition` reads of the event under `alias` nothing but `fields` of it, in
+/// whatever form: it says one thing of all the events that have the same `fields`.
+pub(crate) fn reads_only(condition: &Predicate, alias: &str, fields: &[&str]) -> bool {
+    match condition {
+        Predicate::CompareRef {
+            ref_alias,
+            ref_field,
+            ..
+        } => ref_alias != alias || fields.contains(&ref_field.as_str()),
+        Predicate::And(left, right) | Predicate::Or(left, right) => {
+            reads_only(left, alias, fields) && reads_only(right, alias, fields)
+        }
+        Predicate::Not(inner) => reads_only(inner, alias, fields),
+        Predicate::Expr(expr) => {
+            let mut only = true;
+            let mut of = |field: Option<&str>| only &= field.is_some_and(|f| fields.contains(&f));
+            expr.alias_reads(alias, &mut of);
+            only
+        }
+        Predicate::Compare { .. } | Predicate::LetThrough(_) => true,
+    }
+}
+
 /// The comparisons of `condition` with fields of earlier events (`step`): each
 /// field of the event they compare, how, and what with. `expressions` as for
 /// [`IndexPlan::new`].

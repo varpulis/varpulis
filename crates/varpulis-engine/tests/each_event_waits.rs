@@ -298,6 +298,31 @@ fn each_event_of_a_closure_waits_for_its_own() {
             ],
         ),
         (
+            "an absence of the closure's type is asked before the closure takes the event",
+            "pattern Alone = Login as l -> all Transfer as t
+                -> NOT Transfer where user == t.user within 1h
+             stream S = Alone.emit(n: count(t), user: t.user, id: t.id)"
+                .to_string(),
+            "@1s Login { user: \"x\" }; @2s Transfer { id: 1, user: \"ann\" }; \
+             @3s Transfer { id: 2, user: \"bob\" }; @4s Transfer { id: 3, user: \"ann\" }; \
+             @7200s Transfer { id: 4, user: \"cid\" }"
+                .to_string(),
+            vec!["id=2 n=2 user=\"bob\" @3601", "id=3 n=3 user=\"ann\" @3601"],
+        ),
+        (
+            "one that reads no event of the closure ends the run",
+            "pattern Small = Login as l -> all Transfer as t
+                -> NOT Transfer where amount > 100 within 1h
+             stream S = Small.emit(n: count(t), amount: t.amount)"
+                .to_string(),
+            "@1s Login { user: \"x\" }; @2s Transfer { amount: 10 }; \
+             @3s Transfer { amount: 500 }; @4s Transfer { amount: 20 }; \
+             @10s Login { user: \"y\" }; @11s Transfer { amount: 30 }; \
+             @7200s Transfer { amount: 1 }"
+                .to_string(),
+            vec!["amount=30 n=1 @3610"],
+        ),
+        (
             "one after the other, with nothing between them",
             "stream S = Login as l -> all Purchase as p -> Refund where order == p.order as r
                 .strict()
@@ -309,6 +334,108 @@ fn each_event_of_a_closure_waits_for_its_own() {
     ] {
         assert_eq!(given(&vpl, &lines), matches, "{what}\n{vpl}");
     }
+}
+
+/// The parts of a `.where()` go where they are judged one by one, whatever form each
+/// is written in, whatever stands beside it, and in whatever order.
+#[test]
+fn a_condition_is_judged_alike_in_every_form_and_order() {
+    let lines = "@1s Login { user: \"ann\" }; @2s Transfer { user: \"ann\", amount: 5000 }; \
+         @3s Transfer { user: \"bob\", amount: 50 }; @4s Logout { user: \"bob\" }; \
+         @5s Transfer { user: \"bob\", amount: 7000 }; @6s Logout { user: \"ann\" }; \
+         @7s Logout { user: \"bob\" }";
+    for (large, own) in [
+        ("t.amount > 1000", "o.user == t.user"),
+        ("1000 < t_amount", "t_user == o_user"),
+        ("large(t.amount)", "same(o.user, t.user)"),
+        ("[t.amount][0] > 1000", "{u: o.user}.u == {u: t.user}.u"),
+        (
+            "(if t.amount > 1000 then true else false)",
+            "not (o.user != t.user)",
+        ),
+    ] {
+        for wheres in [
+            format!(".where({large} and {own})"),
+            format!(".where({own} and {large})"),
+            format!(".where({large}).where({own})"),
+            format!(".where({own}).where({large})"),
+            format!(".where(count(t) > 0 and {own}).where({large} and count(l) == 1)"),
+        ] {
+            let vpl = format!(
+                "fn large(x: int) -> bool:
+                    x > 1000
+                fn same(a: str, b: str) -> bool:
+                    a == b
+                stream S = Login as l -> all Transfer as t -> Logout as o
+                    .within(1h)
+                    {wheres}
+                    .emit(user: o.user, amount: t.amount, n: count(t))"
+            );
+            let vpl = vpl.replace("\n                ", "\n");
+            assert_eq!(
+                given(&vpl, lines),
+                [
+                    "amount=5000 n=1 user=\"ann\" @6",
+                    "amount=7000 n=3 user=\"bob\" @7",
+                ],
+                "{vpl}"
+            );
+        }
+    }
+}
+
+/// Under `.subsets()` a match has any of the events of a closure: what follows the
+/// closure and reads its event is refused, and each writing that the hint names loads.
+/// So are two closures under one alias.
+#[test]
+fn what_has_two_meanings_is_refused() {
+    let start = "Login as l -> all Transfer as t ->";
+    let end = "within 1h stream S = P";
+    let subset = "under `.subsets()` a match has any of the events of the closure `t`";
+    for (vpl, code, says) in [
+        (
+            format!("pattern P = {start} Logout where user == t.user as o {end}.subsets()"),
+            "E056",
+            format!("the `where` of `Logout` reads `t.user`, and {subset}"),
+        ),
+        (
+            format!("pattern P = {start} NOT Logout where user == t.user {end}.subsets()"),
+            "E056",
+            format!("the `where` of `NOT Logout` reads `t.user`, and {subset}"),
+        ),
+        (
+            format!(
+                "pattern P = {start} Logout as o {end}.subsets()
+                    .not(Refund where l.user == user or not (t.user != user))"
+            ),
+            "E056",
+            format!("the `where` of `.not(Refund)` reads `t.user`, and {subset}"),
+        ),
+        (
+            "pattern P = all A as a -> all B where k == a.k as a -> C as c within 1h
+             stream S = P"
+                .to_string(),
+            "E057",
+            "`a` names two closures, 'all A' and 'all B'".to_string(),
+        ),
+    ] {
+        let refused = Program::compile(&vpl).err().map(|e| e.to_string());
+        let refused = refused.unwrap_or_else(|| panic!("loads\n{vpl}"));
+        for says in [code, &says] {
+            assert!(refused.contains(says), "{says}\n{vpl}\n{refused}");
+        }
+        for mode in [".each()", ".longest()"] {
+            if code == "E056" {
+                compile(&vpl.replace(".subsets()", mode));
+            }
+        }
+    }
+    // The first transfer, the second, and both.
+    let vpl = "stream S = Login as l -> all Transfer as t -> Logout as o
+        .within(1h).subsets().where(o.user == t.user).emit(n: count(t))";
+    let lines = "@1s Login { user: \"x\" }; @2s Transfer { user: \"ann\" }; \
+         @3s Transfer { user: \"bob\" }; @4s Logout { user: \"bob\" }";
+    assert_eq!(given(vpl, lines), ["n=1 @4", "n=2 @4"]);
 }
 
 /// `where user == first.user` in the closure gives all its events one user: what
@@ -337,6 +464,24 @@ fn a_run_is_asked_once_where_all_the_events_give_the_same_answer() {
         );
         assert_eq!(open_runs(vpl, lines), [1, 2, 3, 4, 4, 5, 4, 2], "{vpl}");
     }
+    // An absence that says one thing of all the events ends the run, the closure with it,
+    // in whatever form it is written. One that does not is each event's own.
+    let lines = "@1s Login { user: \"a\" }; @2s Fail { user: \"a\" }; @3s Ok { user: \"a\" }; \
+         @4s Fail { user: \"a\" }; @7200s Fail { user: \"z\" }";
+    let alone = |own: &str, condition: &str| {
+        format!(
+            "pattern P = Login as l -> all Fail {own} as f -> NOT Ok where {condition} within 1h
+            stream S = P.emit(n: count(f))"
+        )
+    };
+    let one_user = "where user == l.user";
+    for condition in ["user == l.user", "user == f.user", "not (user != f.user)"] {
+        let vpl = alone(one_user, condition);
+        assert_eq!(given(&vpl, lines), Vec::<String>::new(), "{vpl}");
+        assert_eq!(open_runs(&vpl, lines), [1, 1, 0, 0, 0], "{vpl}");
+    }
+    let vpl = alone("", "user == f.user");
+    assert_eq!(given(&vpl, lines), ["n=2 @3601"]);
     // Two events that wait for theirs are two runs from the first answer on.
     let own = "stream S = Login as l -> all Fail as f -> Ok where user == f.user as ok
         .within(1h) .emit(user: ok.user)";

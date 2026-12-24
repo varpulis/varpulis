@@ -856,14 +856,29 @@ One that would have waited is.
     X as x -> (A as a and B where k == a.k as b) within 1h
     X@100 B@95
     sequence_steps_out_of_order=1
+
+An N comes while a B waits that no A will fit.
+    X as x -> NOT N -> (A as a and B where k == a.k as b) within 1h
+    X B.9 N B.1 A.1
+    nothing
+
+An N dated in the closure comes once a B waits.
+    X as x -> all Y as y -> NOT N -> (A as a and B where k == a.k as b) within 1h
+    X@0 Y@5 Y@8 B.9@10 N@6 B.1@11 A.1@12
+    nothing
+
+The first of two absences is broken while a B waits.
+    X as x -> NOT N -> NOT D -> (A as a and B where k == a.k as b) within 1h
+    X B.9 N B.1 A.1
+    nothing
 ";
 
-/// Each of [`PROGRAMS`] gives what it says.
+/// Each of [`PROGRAMS`] gives what it says, stopped and restored before each event too.
 #[test]
 fn each_program_gives_what_it_says() {
     let mut wrong = Vec::new();
     let programs: Vec<&str> = PROGRAMS.trim().split("\n\n").collect();
-    assert_eq!(programs.len(), 28);
+    assert_eq!(programs.len(), 31);
     for text in programs {
         let (says, lines) = text.split_once("\n    ").unwrap();
         let lines: Vec<&str> = lines.lines().map(str::trim).collect();
@@ -884,11 +899,17 @@ fn each_program_gives_what_it_says() {
             emit.join(", ")
         );
         let mut loaded = Program::compile(&vpl).unwrap_or_else(|e| panic!("{says}\n{e}"));
-        let mut out = Vec::new();
+        let mut again = Program::compile(&vpl).unwrap();
+        let (mut out, mut after) = (Vec::new(), Vec::new());
         for (kind, json) in read_events(events) {
             out.extend(loaded.feed_json(&kind, json.as_bytes()).unwrap());
+            let snapshot = again.snapshot().unwrap();
+            again = Program::compile(&vpl).unwrap();
+            again.restore(&snapshot).unwrap();
+            after.extend(again.feed_json(&kind, json.as_bytes()).unwrap());
         }
         out.extend(loaded.end_of_input().unwrap());
+        after.extend(again.end_of_input().unwrap());
         let of_match = |emit: &varpulis_engine::Emit| {
             let fields = fields_of(emit);
             let of = |a: &&str| fields.get(*a).map(|n| format!("{a}{n}"));
@@ -896,6 +917,8 @@ fn each_program_gives_what_it_says() {
             events.join(" ")
         };
         let mut given: Vec<String> = out.iter().map(of_match).collect();
+        let after: Vec<String> = after.iter().map(of_match).collect();
+        assert_eq!(after, given, "restored: {says}\n{vpl}");
         let losses = loaded.losses();
         for (name, count) in [
             ("and_events_evicted", losses.and_events_evicted),
@@ -942,4 +965,70 @@ fn read_events(line: &str) -> Vec<(String, String)> {
         }
     }
     events
+}
+
+/// Operands that compare their key with one another, each with any of those before it,
+/// give what a pattern partitioned by that key does, whatever the order of the events.
+#[test]
+fn a_chain_of_equal_keys_is_a_partition() {
+    let mut state = 11_u64;
+    let mut pick = |n: u64| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005);
+        state = state.wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % n
+    };
+    let mut matches = 0;
+    for _ in 0..120 {
+        let count = 3 + pick(2) as usize;
+        let names = &["A", "B", "C", "D"][..count];
+        let alias = |at: usize| names[at].to_lowercase();
+        let own = |at: usize| format!("{} as {}", names[at], alias(at));
+        let compared: Vec<String> = (0..count)
+            .map(|at| match at {
+                0 => own(0),
+                _ => {
+                    let other = alias(pick(at as u64) as usize);
+                    let (name, own) = (names[at], alias(at));
+                    format!("{name} where k == {other}.k as {own}")
+                }
+            })
+            .collect();
+        let keyed: Vec<String> = (0..count).map(own).collect();
+        let emit: Vec<String> = (0..count)
+            .map(alias)
+            .map(|a| format!("{a}: {a}.n"))
+            .collect();
+        let program = |operands: &[String], key: &str| {
+            format!(
+                "pattern P = ({}) within 1h{key}\nstream S = P.emit({})\n",
+                operands.join(" and "),
+                emit.join(", ")
+            )
+        };
+        let events: Vec<(&str, String)> = (0..12)
+            .map(|n| {
+                let name = names[pick(count as u64) as usize];
+                (name, format!("{{\"k\": {}, \"n\": {n}}}", pick(2)))
+            })
+            .collect();
+        let given = |vpl: &str| {
+            let mut loaded = Program::compile(vpl).unwrap_or_else(|e| panic!("{e}\n{vpl}"));
+            let mut out = Vec::new();
+            for (kind, json) in &events {
+                let emits = loaded.feed_json(kind, json.as_bytes()).unwrap();
+                let mut texts: Vec<String> = emits
+                    .iter()
+                    .map(|e| format!("{:?}", fields_of(e)))
+                    .collect();
+                texts.sort();
+                out.push(texts);
+            }
+            out
+        };
+        let (chain, partition) = (program(&compared, ""), program(&keyed, " partition by k"));
+        let meant = given(&partition);
+        assert_eq!(given(&chain), meant, "{chain}{partition}{events:?}");
+        matches += meant.concat().len();
+    }
+    assert!(matches > 300, "{matches}");
 }
