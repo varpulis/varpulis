@@ -12,6 +12,11 @@
 //! left completes in the first call after which nothing that would cancel it
 //! can still come before its deadline: [`Model::floor`] is the docs' clock, a
 //! few lines with no engine in it.
+//!
+//! An absence below a window or another absence reads in time order: an event
+//! waits for the results due before it. So over sources in step, it gives in
+//! all the alerts of one reading of the whole in time order; and over any
+//! sources, none before the docs' clock has passed its deadline.
 
 use std::collections::BTreeMap;
 
@@ -245,6 +250,10 @@ struct Model<'a> {
     /// The latest time each absence read.
     read: Vec<Option<i64>>,
     open: Vec<Vec<Wait>>,
+    /// What came in and what the streams gave, in the order it came.
+    came: Vec<Item>,
+    /// The alerts of the absences that read in time order.
+    given: Vec<Item>,
 }
 
 impl<'a> Model<'a> {
@@ -254,7 +263,19 @@ impl<'a> Model<'a> {
             clocks: [None; 3],
             read: vec![None; streams.len()],
             open: streams.iter().map(|_| Vec::new()).collect(),
+            came: Vec::new(),
+            given: Vec::new(),
         }
+    }
+
+    /// Whether a window or an absence, which hold what time gives, is above
+    /// `stream`.
+    fn waits(&self, stream: &Stream) -> bool {
+        let reads = self.reads(stream).into_iter();
+        reads.filter_map(|i| self.stream(i)).any(|above| {
+            matches!(above.op, Op::Window(_) | Op::Aggregate(_) | Op::Absence(..))
+                || self.waits(above)
+        })
     }
 
     /// What `stream` reads, a pattern step by step, its `.not()` last.
@@ -337,8 +358,67 @@ impl<'a> Model<'a> {
         reads.flat_map(|i| self.sources(i)).collect()
     }
 
+    /// What an absence of `stream` makes of `item`, the waits `open` as it
+    /// reads it.
+    fn read(&self, stream: &Stream, open: &mut Vec<Wait>, item: &Item) {
+        let Op::Absence(other, secs, clause) = stream.op else {
+            return;
+        };
+        let takes = |i: usize| {
+            let (of, filters) = self.read_as(i);
+            item.of == of && !(filters && item.n % 3 == 0)
+        };
+        // An event that starts a wait does not cancel it.
+        if takes(other) || clause.is_some_and(takes) {
+            open.retain(|wait| wait.k != item.k || item.at < wait.since || item.at > wait.deadline);
+        }
+        if takes(stream.from) {
+            open.push(Wait {
+                k: item.k.clone(),
+                n: item.n,
+                since: item.at,
+                deadline: item.at + secs * SECOND,
+            });
+        }
+    }
+
+    /// Whether the absence `stream` reads `item`, as [`Self::read`] takes it.
+    fn is_read(&self, stream: &Stream, item: &Item) -> bool {
+        let mut reads = self.reads(stream).into_iter();
+        matches!(stream.op, Op::Absence(..)) && reads.any(|i| self.read_as(i).0 == item.of)
+    }
+
+    /// The clock that ends the waits of the absence `i`; at the end of the
+    /// input, `ended`, the latest time of what it reads and of its sources.
+    fn clock(&self, i: usize, ended: bool) -> Option<i64> {
+        let stream = &self.streams[i];
+        if ended {
+            let sources = self.sources(RAW.len() + i);
+            let latest = sources.iter().filter_map(|&raw| self.clocks[raw]).max();
+            return latest.max(self.read[i]);
+        }
+        self.deadlines(&self.reads(stream))
+            .map(|floor| floor - stream.tolerance * SECOND)
+    }
+
+    /// The alerts of the absence `i` for the waits of `open` that `clock` has
+    /// passed, which are done.
+    fn done(i: usize, open: &mut Vec<Wait>, clock: Option<i64>) -> Vec<Item> {
+        let done = |wait: &Wait| clock.is_some_and(|clock| wait.deadline < clock);
+        let alerts = open.iter().filter(|wait| done(wait)).map(|wait| Item {
+            of: RAW.len() + i,
+            k: wait.k.clone(),
+            n: wait.n,
+            at: wait.deadline,
+        });
+        let alerts = alerts.collect();
+        open.retain(|wait| !done(wait));
+        alerts
+    }
+
     /// The results of the absences in a call that read `event`, none for the
-    /// end of the input, and gave `results`.
+    /// end of the input, and gave `results`: of those that read as events
+    /// come. The others give none before its time.
     fn call(&mut self, event: Option<&Item>, results: &[Item]) -> Vec<Item> {
         if let Some(event) = event {
             self.clocks[event.of] = self.clocks[event.of].max(Some(event.at));
@@ -346,60 +426,69 @@ impl<'a> Model<'a> {
         let ended = |item: &&Item| event.is_none_or(|event| item.at < event.at);
         let before = results.iter().filter(ended);
         let after = results.iter().filter(|item| !ended(item));
-        let read_in_order: Vec<&Item> = before.chain(event).chain(after).collect();
+        let came: Vec<Item> = before.chain(event).chain(after).cloned().collect();
         let mut wanted = Vec::new();
         for (i, stream) in self.streams.iter().enumerate() {
-            let Op::Absence(other, secs, clause) = stream.op else {
+            if !matches!(stream.op, Op::Absence(..)) {
                 continue;
-            };
-            let (from, other) = (self.read_as(stream.from), self.read_as(other));
-            let clause = clause.map(|clause| self.read_as(clause));
-            let read = [from.0, other.0, clause.unwrap_or(other).0];
-            for &item in &read_in_order {
-                let takes =
-                    |(of, filters): (usize, bool)| item.of == of && !(filters && item.n % 3 == 0);
-                // An event that starts a wait does not cancel it.
-                if takes(other) || clause.is_some_and(takes) {
-                    self.open[i].retain(|wait| {
-                        wait.k != item.k || item.at < wait.since || item.at > wait.deadline
-                    });
-                }
-                if takes(from) {
-                    self.open[i].push(Wait {
-                        k: item.k.clone(),
-                        n: item.n,
-                        since: item.at,
-                        deadline: item.at + secs * SECOND,
-                    });
-                }
-                if read.contains(&item.of) {
-                    self.read[i] = self.read[i].max(Some(item.at));
+            }
+            let mut open = std::mem::take(&mut self.open[i]);
+            let waits = self.waits(stream);
+            let read = came.iter().filter(|item| self.is_read(stream, item));
+            for item in read.collect::<Vec<_>>() {
+                self.read[i] = self.read[i].max(Some(item.at));
+                if !waits {
+                    self.read(stream, &mut open, item);
                 }
             }
-            let clock = if event.is_some() {
-                self.deadlines(&self.reads(stream))
-                    .map(|floor| floor - stream.tolerance * SECOND)
-            } else {
-                let sources = self.sources(RAW.len() + i);
-                let latest = sources.iter().filter_map(|&raw| self.clocks[raw]).max();
-                latest.max(self.read[i])
-            };
-            let done = |wait: &Wait| clock.is_some_and(|clock| wait.deadline < clock);
-            wanted.extend(
-                self.open[i]
+            let clock = self.clock(i, event.is_none());
+            wanted.extend(Self::done(i, &mut open, clock));
+            self.open[i] = open;
+            if waits {
+                let given = results.iter().filter(|item| item.of == RAW.len() + i);
+                self.given.extend(given.cloned());
+                let early = |item: &&Item| clock.is_none_or(|clock| item.at >= clock);
+                let early: Vec<_> = results
                     .iter()
-                    .filter(|wait| done(wait))
-                    .map(|wait| Item {
-                        of: RAW.len() + i,
-                        k: wait.k.clone(),
-                        n: wait.n,
-                        at: wait.deadline,
-                    }),
-            );
-            self.open[i].retain(|wait| !done(wait));
+                    .filter(|item| item.of == RAW.len() + i)
+                    .filter(early)
+                    .collect();
+                assert!(early.is_empty(), "before the clock, {clock:?}: {early:?}");
+            }
         }
+        self.came.extend(came);
         wanted.sort();
         wanted
+    }
+
+    /// Once the input has ended: the alerts of each absence that reads in
+    /// time order, and those of one reading of all that came to it in that
+    /// order. An absence that a tie decides, two events of one key at one
+    /// instant, is left out.
+    fn in_time_order(&self) -> Vec<(Vec<Item>, Vec<Item>)> {
+        let absences = self.streams.iter().enumerate();
+        let absences = absences.filter(|(_, stream)| matches!(stream.op, Op::Absence(..)));
+        let waits = absences.filter(|(_, stream)| self.waits(stream));
+        let alerts = waits.filter_map(|(i, stream)| {
+            let mut read: Vec<&Item> = self.came.iter().collect();
+            read.retain(|item| self.is_read(stream, item));
+            read.sort_by_key(|item| (item.at, item.k.clone()));
+            let tie = |two: &[&Item]| (two[0].at, &two[0].k) == (two[1].at, &two[1].k);
+            if read.windows(2).any(tie) {
+                return None;
+            }
+            let mut open = Vec::new();
+            for item in read {
+                self.read(stream, &mut open, item);
+            }
+            let mut wanted = Self::done(i, &mut open, self.clock(i, true));
+            let given = self.given.iter().filter(|item| item.of == RAW.len() + i);
+            let mut given: Vec<Item> = given.cloned().collect();
+            given.sort();
+            wanted.sort();
+            Some((given, wanted))
+        });
+        alerts.collect()
     }
 }
 
@@ -422,11 +511,13 @@ fn calls(src: &str, events: &[Item], size: usize, restart: Option<usize>) -> Vec
 }
 
 /// Each absence of a generated program gives the alerts of the model, each
-/// in the call of the model; the same in batches and after a restart.
+/// in the call of the model where nothing waits; the same in batches and
+/// after a restart.
 #[test]
 fn an_absence_gives_an_alert_once_nothing_can_still_cancel_it() {
     let (mut live, mut at_the_end, mut on_an_absence) = (0, 0, 0);
-    for seed in 1..=200_u64 {
+    let mut in_order = 0;
+    for seed in 1..=350_u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let streams = streams(&mut rng);
         let src = program(&streams);
@@ -447,6 +538,7 @@ fn an_absence_gives_an_alert_once_nothing_can_still_cancel_it() {
             let mut given: Vec<Item> = results
                 .iter()
                 .filter(|result| absence(result.of))
+                .filter(|result| !model.waits(&streams[result.of - RAW.len()]))
                 .cloned()
                 .collect();
             given.sort();
@@ -473,6 +565,17 @@ fn an_absence_gives_an_alert_once_nothing_can_still_cancel_it() {
                 at_the_end += wanted.len();
             }
         }
+        if lags == [0; 3] {
+            for (given, wanted) in model.in_time_order() {
+                in_order += wanted.len();
+                assert_eq!(
+                    given,
+                    wanted,
+                    "seed {seed}, in time order\n{src}{}",
+                    log(&events, &one_by_one)
+                );
+            }
+        }
         on_an_absence += streams
             .iter()
             .filter(|stream| matches!(stream.op, Op::Absence(other, ..) if absence(other)))
@@ -492,8 +595,9 @@ fn an_absence_gives_an_alert_once_nothing_can_still_cancel_it() {
         );
     }
     assert!(
-        live > 1000 && at_the_end > 150 && on_an_absence > 15,
-        "{live} alerts live, {at_the_end} at the end, {on_an_absence} absences of an absence"
+        live > 1000 && at_the_end > 150 && on_an_absence > 15 && in_order > 150,
+        "{live} alerts live, {at_the_end} at the end, {in_order} in time order, \
+         {on_an_absence} absences of an absence"
     );
 }
 

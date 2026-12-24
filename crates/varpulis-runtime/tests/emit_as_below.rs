@@ -985,7 +985,8 @@ fn lateness_is_measured_from_the_clock_the_windows_close_on() {
             let (out, late) = given(&src, &input, true);
             let with_late = of(&out, "R");
             let as_told = if name == "join" {
-                with_late == of(&out, "R0") && with_late.len() == r.len() + 1 && late == 0
+                let joined = with_late.iter().any(|of| of.ends_with(" w=100000"));
+                joined && with_late == of(&out, "R0") && late == 0
             } else {
                 with_late == r && late == 1
             };

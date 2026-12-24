@@ -201,6 +201,11 @@ impl Through {
         std::iter::successors(at(place), move |stream| at(stream.above))
     }
 
+    /// The name of the stream at `place`, which only filters.
+    pub(in crate::engine) fn name(&self, place: usize) -> Option<String> {
+        Some(self.stream(place)?.name.to_string())
+    }
+
     /// The place of the first stream on the way to the one at `place`.
     pub(in crate::engine) fn first(&self, place: Option<usize>) -> Option<usize> {
         Some(self.stream(place?)?.first)

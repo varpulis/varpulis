@@ -293,3 +293,44 @@ fn a_group_short_of_an_event_gives_no_number() {
         assert_eq!(program.losses().calls_cut > 0, wanted.is_none());
     }
 }
+
+/// Windows that end together come by key: those of short lists as the lists
+/// are ordered, then those of lists of more than 256 elements, in an order that
+/// the events do not change, nor a snapshot in the middle.
+#[test]
+fn windows_of_long_keys_that_end_together_come_in_one_order() {
+    let source = "stream S = A\n    .partition_by(x)\n    .window(1m)\n    .aggregate(n: count(), k: last(k))\n    .emit(k: k, n: n)\n";
+    let event = |k: i64, minute: u32| {
+        let len = if k < 10 { 3 } else { 300 };
+        let list = vec![k.to_string(); len].join(", ");
+        format!(r#"{{"k": {k}, "timestamp": "2026-01-01T00:0{minute}:00Z", "x": [{list}]}}"#)
+    };
+    let keys: Vec<i64> = (1..5).chain(11..19).collect();
+    let given = |keys: &[i64], restored: bool| {
+        let mut program = Program::compile(source).unwrap();
+        for k in keys {
+            program.feed_json("A", event(*k, 0).as_bytes()).unwrap();
+        }
+        if restored {
+            let snapshot = program.snapshot().unwrap();
+            program = Program::compile(source).unwrap();
+            program.restore(&snapshot).unwrap();
+        }
+        for k in keys {
+            program.feed_json("A", event(*k, 0).as_bytes()).unwrap();
+        }
+        let closed = program.feed_json("A", event(9, 5).as_bytes()).unwrap();
+        let fields = closed
+            .iter()
+            .map(|e| (e.event.get_int("k").unwrap(), e.event.get_int("n").unwrap()));
+        fields.collect::<Vec<_>>()
+    };
+    let first = given(&keys, false);
+    assert_eq!(first[..4], [(1, 2), (2, 2), (3, 2), (4, 2)]);
+    let mut long = first[4..].to_vec();
+    long.sort_unstable();
+    assert_eq!(long, (11..19).map(|k| (k, 2)).collect::<Vec<_>>());
+    let backwards: Vec<i64> = keys.iter().rev().copied().collect();
+    assert_eq!(given(&backwards, false), first);
+    assert_eq!(given(&backwards, true), first);
+}

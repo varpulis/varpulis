@@ -96,12 +96,26 @@ also tries a rule from a script, in any language.
   timer periods skipped
   because the clock jumped past them (`timer_periods_skipped`), events
   a sequence's open run did not take because they are stamped before the
-  run's latest event (`sequence_steps_out_of_order`), and JSON payloads
+  run's latest event (`sequence_steps_out_of_order`), events a stream read
+  before what was due before them, once as many as may were waiting
+  (`events_read_early`), and JSON payloads
   that hold more than an event can (1,024 fields, texts of 262,144 bytes,
   lists of 10,000 elements, 32 levels), whose event came in without the
   rest (`inputs_cut`). Counted since the `Program` was
   built, across restores. Publish them; each is a detection that may have
   been missed.
+- **`Program::waiting` / `set_max_waiting` / `set_idle_grace`**: a stream reads
+  what it is given in time order, so an event waits while a window or an
+  absence above the stream can still give it something dated before that event:
+  `Burst as b -> Success as s` reads a success once the minutes that end before
+  it are counted. What closes a window is the next event of the types that feed
+  it. A live host sets an idle grace, and calls `Program::tick` when it has
+  nothing to feed: without one, what waits for a type that has gone quiet waits
+  until the clock of that type moves. `waiting()` gives, for each stream, how
+  many events wait, since what time and for which type: publish it. At most
+  10,000 wait for a stream, or as many as `set_max_waiting` says; past them the
+  stream reads on without waiting, and counts in `losses().events_read_early`.
+  The event that ends a wait has all that waited read in its call.
 - **`CompileOptions::eval_budget` / `Program::set_eval_budget`** — what
   each evaluation of the program may spend: 1 000 000 steps (a node of an
   expression, a statement, a condition of an `if` or an `elif`, a loop

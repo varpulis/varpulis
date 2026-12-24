@@ -44,8 +44,13 @@ may never happen.
   closes, then the streams read the event. So over `Load =
   Login.window(10s).aggregate(n: count())`, `Load as l -> Login as x` pairs
   each count with the login that ended its window. With an idle grace, what
-  a quiet type held back comes after the event being read when the grace
-  runs out: the wall clock moves that type, not the event.
+  a quiet type held back comes after the event that arrives as the grace runs
+  out: the wall clock moves that type, not the event. A stream that reads both
+  reads them in time order all the same.
+- Each stream reads what it is given in time order
+  ([What a stream reads first](#what-a-stream-reads-first)): an event waits
+  while a window or an absence above the stream can still give it something
+  dated before that event.
 - Events come one at a time, as `varpulis simulate` and a Vejas detect unit
   feed them, or in batches: a batch gives what its events give one at a
   time, the same results at the same times and in the same order. The timers
@@ -78,11 +83,10 @@ may never happen.
   keeps behind an absence above it closes right after the match or the
   cancellation that lets it. A window whose events go on gives them at their
   own times when it closes (below), and what they start or feed comes then.
-  Within the pass, a join, a sequence or an absence below two windowed
-  streams takes their results as it takes the same results fed in time order
-  after what the earlier passes gave it, but for those two things. A result
-  behind the clock its type has reached is late, and the lateness rules
-  apply to it as to an input event: for an absence, see
+  A join, a sequence or an absence below two windowed streams reads what they
+  give in time order all the same, in one pass or in several (above). A
+  result behind the clock its type has reached is late, and the lateness
+  rules apply to it as to an input event: for an absence, see
   [Absence](../language/operators.md#absence-not-b). The end of the input
   takes no pass: it takes the streams one after another (below).
 - What a window emits reaches the streams below it before their own windows
@@ -133,8 +137,9 @@ may never happen.
     below a join waits for the clocks of the join's sources and no longer:
     the join's `.window()` is how far apart the events of a match can be,
     and holds no match back.
-- A sequence takes results in the order they come out, as it takes events
-  in the order they arrive, and its steps go forward in time. Over
+- A sequence takes what waits for it, results and events, in time order
+  ([What a stream reads first](#what-a-stream-reads-first)), and its steps
+  go forward in time. Over
   `W1 = A.window(1h)` and `W2 = W1.window(5m)`, each result of W1 carries
   the last instant of its hour and opens a window of W2, which comes out
   once the clock is 5 minutes past that instant: in a pass that closes
@@ -173,9 +178,10 @@ may never happen.
   two closes of one instant come the other way round: the clock gives what
   the first one lets go before the second closes. What a stream does through
   `.process()` with what it reads at the end happens as it reads, stream by
-  stream. A result the end gives that is dated before an event or a result
-  its reader took during the input reaches that reader after it, as an event
-  that comes late does.
+  stream. Over input in time order, a program gives as its events come what
+  it would give if it had them all before it gave anything, but below a
+  session window without an `.aggregate()`, whose events are read as they
+  come.
 - An event that comes too late is dropped and counted in `late_events`: one
   stamped before the end of a window that has given its result (for a
   session window, within the gap of a session that has given its result),
@@ -223,12 +229,16 @@ grace set (`Program::set_idle_grace`; a Vejas detect unit sets
 nothing for the grace has its event time move on with the wall clock, less
 the grace, and the host calls `Program::tick()` while nothing arrives. A
 brute force on a sparse source is then raised about a grace after its window
-ends. The type's clock is kept in the program's snapshot, so a restarted
-host picks up where it was. `varpulis simulate` sets no grace: a replay is
+ends, and an event that waits for a quiet type is read about a grace late. A
+live host needs a grace wherever a type can stay quiet. The type's clock is
+kept in the program's snapshot, so a restarted host picks up where it was.
+`varpulis simulate` sets no grace: a replay is
 judged in event time alone, and gives the same alerts however fast it runs.
 
 A snapshot keeps every time window: its events, the windows it has given
-and its stream's clock, each time to the nanosecond. In event time, a
+and its stream's clock, each time to the nanosecond. It keeps the events that
+wait to be read too, and a version of Varpulis that does not read those
+refuses it. In event time, a
 program restored from a snapshot gives what the program that never
 stopped gives: the same results, in the same order, and the same counts,
 whether it was just compiled or went on past the snapshot. This holds for
@@ -249,7 +259,9 @@ comes late, but stamped inside the four hours, still cancels the run,
 however far the other types' clocks have gone. A closure that ends its
 pattern under `.longest()` or `.subsets()` waits likewise for the clock of
 its own type, whose late events still extend it, and so does an absence that
-follows a closure (`-> all C -> NOT B`), for C as for B. Each waits for the
+follows a closure (`-> all C -> NOT B`), for C as for B. Under `.strict()`, a
+closure that ends its pattern waits for the clocks of all the types the
+pattern reads: an event of any of them can end it sooner. Each waits for the
 type of each `.not()` clause too. When a stream makes that type, they wait
 for the slowest clock of the input types feeding it, held back as the clock
 of a window below it is: by the `.watermark()` of each stream on the way,
@@ -268,6 +280,87 @@ later does not. Each is dated at its deadline, so a stream below the pattern
 keeps its clock behind the earliest deadline of the runs still open: at the
 end of the input, a window below takes the match a later result completes
 before it closes.
+
+### What a stream reads first
+
+A count over a window is dated at the last instant of the window, and comes
+once the clock has passed it. By then, later events of other types may have
+come. A stream that reads both reads them in time order:
+
+```vpl
+stream Burst = Failed
+    .partition_by(user)
+    .window(1m)
+    .aggregate(user: last(user), n: count())
+    .having(n >= 3)
+    .emit(user: user, n: n)
+
+stream Breach = Burst as b
+    -> Success where user == b.user as s
+    .within(10m)
+    .emit(user: b.user, failed: b.n)
+```
+
+A user fails to log in three times from 9:00:01 on, and succeeds at 9:01:04.
+The minute ends at 9:01:01, and the next failed login, of any user, at 9:01:30,
+closes it. `Breach` then reads the count, and the success after it, which has
+waited since 9:01:04: the alert comes at 9:01:30, dated 9:01:04.
+
+An input event is read as it comes. In a stream that waits for a result of
+another, what waits is read in time order, the input events too, whatever order
+they came in.
+
+- An event waits while a window or an absence above its stream, directly or
+  through any chain of streams, can still give something dated before it. A
+  window that holds an event can from its last instant on, or from its start
+  when its events go on. An absence that ends its pattern can from its deadline
+  on, once a run has come to it, and so can a closure that ends its pattern
+  under `.longest()` or `.subsets()`, once it has taken an event. A join, a count
+  window and a run that waits for a step give something only when an event comes:
+  nothing waits for them.
+- A pattern that ends on an absence gives each match at its deadline. So what a
+  stream above it can still give, and what already waits for it, holds the
+  streams below it from a `within` later on where it can start a run, from its
+  own time on where a later step can take it, and not at all where it can only
+  cancel a run. An input event still to come holds nothing.
+- A sequence, an absence, a join and a window wait, since the order can change
+  what they give. A stream that only filters or emits reads each event as it
+  comes, and the streams below it wait in their turn. Where nothing can come out
+  of order, as in a count over a count, nothing waits. Nor does an event wait
+  for what no stream above can give: a rule gives the same results at the same
+  calls whatever other rules stand beside it, those that read the same input
+  events included.
+- An absence is complete once what can cancel it has come past its deadline: it
+  does not wait for what can only start another. An event that can cancel it,
+  dated before its deadline, may itself wait for that, and is read first.
+- This puts in order what has come in, and does not wait for what has not. An
+  input event that comes behind others that wait is read before them. One that
+  comes behind what the stream has read is read as it comes. So are the events of
+  a session window without an `.aggregate()`, since nothing bounds how far back
+  they lie.
+- Where events also come from outside under the name of a stream, declare that
+  name with an `event`: they are then put in time order among what the stream
+  gives. Without it, a stream that has nothing else to wait for reads them as
+  they come.
+- What waits is read once the clocks that close the window or the absence have
+  passed it: here, at the next failed login. Where a type can stay quiet, a live
+  host sets an idle grace, and what waits for that type is read about a grace
+  late; without one, it waits until the clock of that type moves.
+- At most 10,000 events wait for one stream, unless the host sets another number
+  (`Program::set_max_waiting`). Past it, the stream reads all it has, then each
+  event as it comes, until the clock of the type that lags behind moves. Each
+  event it reads so before what was due before it counts in `events_read_early`,
+  and a line in the log names the stream and the type.
+- The event that ends a wait has all that waited read in its call, and so has the
+  one past the maximum: up to 10,000 events for each stream, each under the
+  budget of its own input event. Most rules read them in a fraction of a second.
+  A closure under `.longest()` that takes 9,900 of them reads them in about 5
+  seconds. A host whose calls must stay short sets a lower maximum, or an idle
+  grace. A small event that waits takes about 1.1 KB of memory: 11 MB for a stream
+  where 10,000 wait.
+- `Program::waiting` says how many events wait for each stream, since what time
+  and for which type. After a restore, it gives the type again from the next event
+  or tick on.
 
 ## Window Types
 
@@ -550,7 +643,8 @@ window and an unpartitioned pattern engine. Derive the value into a field with
 - Each key has its own windows, opened by its own events; the stream's
   clock closes them all, the earliest end first, and keys in order when
   two windows end together: `null`, bools, numbers by value, strings, then
-  the other kinds
+  the other kinds. A list or a map of more than 256 elements comes after the
+  shorter ones, and among its like in an order that is the same at each run
 - Each result of `.aggregate()` carries the last instant of its window,
   so the results leave in time order: the earliest last instant first,
   and by key when two windows end together. A join of them judges each at

@@ -334,6 +334,19 @@ pub struct LossCounters {
     /// its `.strict()` contiguity, is not counted: the run is right to
     /// ignore it. A pattern under processing time hides nothing.
     pub sequence_steps_out_of_order: u64,
+    /// Events and results a stream read without waiting for what was due
+    /// before them, as many already waiting as may
+    /// ([`crate::Engine::set_max_waiting`]). A stream reads what it is given
+    /// in time order, so an event waits for the results that the streams
+    /// above can still give with an earlier time: when the type that would
+    /// bring them stays behind, up to 10,000 wait, unless the host set
+    /// another number. Past it the stream reads them all, then each as it
+    /// comes, until the clock of that type moves; a result that comes later is
+    /// read after events it precedes, and a match, a join or a window can lack
+    /// it.
+    ///
+    /// Counted once per event at each stream that reads it so.
+    pub events_read_early: u64,
     /// Input events that a limit of an input cut ([`varpulis_core::limits`]):
     /// the fields of an object past the first 1,024, the end of a text past
     /// 262,144 bytes, the elements of a list past 10,000 or a value nested
@@ -373,6 +386,7 @@ impl LossCounters {
             late_events,
             streams_reset,
             sequence_steps_out_of_order,
+            events_read_early,
             inputs_cut,
         } = *self;
         [
@@ -390,6 +404,7 @@ impl LossCounters {
             ("late_events", late_events),
             ("streams_reset", streams_reset),
             ("sequence_steps_out_of_order", sequence_steps_out_of_order),
+            ("events_read_early", events_read_early),
             ("inputs_cut", inputs_cut),
         ]
         .into_iter()
@@ -414,6 +429,7 @@ impl LossCounters {
             late_events,
             streams_reset,
             sequence_steps_out_of_order,
+            events_read_early,
             inputs_cut,
         } = self;
         Self {
@@ -437,9 +453,27 @@ impl LossCounters {
                 sequence_steps_out_of_order,
                 other.sequence_steps_out_of_order,
             ),
+            events_read_early: f(events_read_early, other.events_read_early),
             inputs_cut: f(inputs_cut, other.inputs_cut),
         }
     }
+}
+
+/// What a stream has yet to read ([`crate::Engine::waiting`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Waiting {
+    /// The stream.
+    pub stream: String,
+    /// How many events and results wait for it to read them.
+    pub events: usize,
+    /// The time of the earliest of them.
+    pub since: DateTime<Utc>,
+    /// The type whose next events let it read on: of the types that what is
+    /// due first goes by, the one whose clock is furthest behind, or one
+    /// that has not been read yet. After a restore, `None` until the next
+    /// event or tick.
+    pub awaits: Option<String>,
 }
 
 /// Source connector binding from .from() declarations
@@ -525,6 +559,10 @@ pub struct StreamDefinition {
     /// declared: what decides between two streams at one instant when
     /// neither reads what the other gives (`Engine::upstream_first`).
     pub declared: usize,
+    /// It takes turns while events come (`dispatch::Turns`): it has something
+    /// to wait for, or is joined to a stream that has. A pass and an input
+    /// event leave it out. Set at the end of the load.
+    pub in_turns: bool,
     /// Cached `Arc<str>` of the stream name — avoids repeated `String→Arc<str>` conversions
     /// in the hot path (output event renaming, emit/sequence event construction).
     pub name_arc: Arc<str>,
@@ -1035,9 +1073,10 @@ impl PartitionedAggregatorState {
         // The close of a partitioned window gives the events of one key:
         // nothing to group. A key that takes a walk is paid for below.
         let field = &self.partition_key;
-        if let Some(first) = events.first().and_then(|e| e.read(field)) {
+        let first = events.first().and_then(|e| e.read(field));
+        if let Some(first) = first.filter(|first| !first.is_walked()) {
             let key = PartitionKey::of(&first);
-            if !first.is_walked() && events[1..].iter().all(|e| key.is_read_on(e, field)) {
+            if events[1..].iter().all(|e| key.is_read_on(e, field)) {
                 let result = give(&self.aggregator_template, events);
                 return vec![(first.into_owned(), result)];
             }
@@ -1518,7 +1557,8 @@ mod loss_counters_tests {
             late_events: 12,
             streams_reset: 13,
             sequence_steps_out_of_order: 14,
-            inputs_cut: 15,
+            events_read_early: 15,
+            inputs_cut: 16,
         }
     }
 
@@ -1539,9 +1579,9 @@ mod loss_counters_tests {
         }
         assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
         let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
-        assert_eq!(counts, (1..=15).collect::<Vec<u64>>());
+        assert_eq!(counts, (1..=16).collect::<Vec<u64>>());
         assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
-        assert_eq!(LossCounters::default().iter().count(), 15);
+        assert_eq!(LossCounters::default().iter().count(), 16);
     }
 
     /// `zip_with` combines two counters kind by kind.
@@ -1560,7 +1600,7 @@ mod loss_counters_tests {
         let since = counters.zip_with(base, u64::saturating_sub);
         assert_eq!(
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 4, 7, 8, 9, 10, 11, 0, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 4, 7, 8, 9, 10, 11, 0, 13, 14, 15, 16]
         );
     }
 }
