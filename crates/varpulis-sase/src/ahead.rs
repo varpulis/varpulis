@@ -59,13 +59,16 @@ const ROOM: usize = 64;
 
 /// The clocks are asked before a run reads on, and once the pattern keeps so many
 /// more events: what they have passed goes then. So it can keep that many of no
-/// more use, which costs less than to ask at each event.
+/// more use, which costs less than to ask at each event. The patterns of an
+/// engine do so in turn, and not all at one event.
 const OFTEN: usize = 64;
 
-/// How many events a pattern keeps at most without having asked what they are
-/// for. It asks of them all then, at the price of the event at hand. For eighty
-/// rules, that is 20,480 conditions of up to a dozen steps where each compares a
-/// field or matches a short text, and an input event may spend 128,000,000.
+/// With so many events that the clocks have not passed when it asks them, a
+/// pattern asks what those are for. So it keeps less than [`OFTEN`] more without
+/// having asked. It asks at the price of the event at hand, as it does for one
+/// that comes behind them. Should eighty rules ask at once, that is 25,600
+/// conditions, of up to a dozen steps where each compares a field or matches a
+/// short text, and an input event may spend 128,000,000 steps.
 const RECENT: usize = 256;
 
 /// What a pattern holds for the steps after its first, as a snapshot has it.
@@ -86,7 +89,15 @@ pub struct ReadAhead<E> {
 /// more than its part, as others have come to need one, lets its earliest events
 /// go when it next holds one.
 #[derive(Clone, Debug, Default)]
-pub struct HeldAhead(Arc<AtomicUsize>);
+pub struct HeldAhead(Arc<Room>);
+
+#[derive(Debug, Default)]
+struct Room {
+    /// How many parts it is in.
+    parts: AtomicUsize,
+    /// How many patterns have come to share it.
+    patterns: AtomicUsize,
+}
 
 /// One part of that room, given back when it is dropped.
 #[derive(Debug)]
@@ -97,22 +108,28 @@ impl HeldAhead {
     pub const A_STEP: usize = MOST;
 
     fn part(&self) -> Part {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.0.parts.fetch_add(1, Ordering::Relaxed);
         Part(self.clone())
+    }
+
+    /// With how many events a pattern that comes to share it asks the clocks first
+    /// ([`OFTEN`]): the next one, one event before.
+    fn asks_first_at(&self) -> usize {
+        OFTEN - self.0.patterns.fetch_add(1, Ordering::Relaxed) % OFTEN
     }
 }
 
 impl Part {
     /// How many events it has room for: the few that count nowhere, at the least.
     fn room(&self) -> usize {
-        let parts = self.0 .0.load(Ordering::Relaxed);
+        let parts = self.0 .0.parts.load(Ordering::Relaxed);
         (SHARED / parts).clamp(FEW, MOST)
     }
 }
 
 impl Drop for Part {
     fn drop(&mut self) {
-        self.0 .0.fetch_sub(1, Ordering::Relaxed);
+        self.0 .0.parts.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -130,8 +147,8 @@ pub(crate) struct Ahead {
     /// The room that it shares with the other patterns.
     room: HeldAhead,
     /// The latest events read, in the order they were, each with its place among
-    /// all of them, as long as nothing has asked which steps take it: at most
-    /// [`RECENT`].
+    /// all of them, as long as nothing has asked which steps take it
+    /// ([`RECENT`]).
     recent: Vec<(u64, SharedEvent)>,
     /// How many events it has kept there.
     read: u64,
@@ -455,7 +472,7 @@ impl Ahead {
             room: room.clone(),
             recent: Vec::new(),
             read: 0,
-            asks_at: OFTEN,
+            asks_at: room.asks_first_at(),
             latest: None,
             reads_on: false,
             runs_cut: AtomicU64::new(0),
@@ -541,7 +558,7 @@ impl Ahead {
         if self.recent.len() >= RECENT {
             self.sort(None, may_take);
         }
-        self.asks_at = RECENT.min(self.recent.len() + OFTEN);
+        self.asks_at = self.recent.len() + OFTEN;
     }
 
     /// Let go of the events that every clock of the steps before theirs has
@@ -632,7 +649,6 @@ impl Ahead {
         let (events, steps) = held.unwrap_or_default();
         self.recent.clear();
         self.read = events.len() as u64;
-        self.asks_at = OFTEN;
         self.reads_on = false;
         let mut steps = steps.into_iter();
         for step in &mut self.steps {
@@ -788,7 +804,7 @@ impl ReadingOn<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use chrono::DateTime;
     use varpulis_core::{Event, Value};
@@ -919,7 +935,7 @@ mod tests {
         for secs in 0..1_000 {
             let clocks = [Some(2_000), None];
             read(&mut ahead, (&nfa, None), &event("B", 0, secs), clocks);
-            assert!(ahead.recent.len() < RECENT);
+            assert!(ahead.recent.len() < RECENT + OFTEN);
         }
         assert!(ahead.steps[0].events.is_empty());
     }
@@ -1064,7 +1080,32 @@ mod tests {
         }
         assert_eq!(hold(&mut patterns[0], 12_000..20_000), 10_000);
         drop(patterns);
-        assert_eq!(room.0.load(Ordering::Relaxed), 0);
+        assert_eq!(room.0.parts.load(Ordering::Relaxed), 0);
+    }
+
+    /// No more than two of a hundred and twenty-eight patterns ask at one event
+    /// what the events they have kept are for.
+    #[test]
+    fn the_patterns_of_an_engine_ask_in_turn() {
+        let nfa = sequence(vec![step("A", None), step("B", None)]);
+        let room = HeldAhead::default();
+        let pattern = |_| Ahead::new(&nfa, false, &mut Vec::new(), &room).unwrap();
+        let mut patterns: Vec<Ahead> = (0..2 * OFTEN).map(pattern).collect();
+        let asked = Cell::new(0);
+        let may_take = |_, _: &SharedEvent| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let mut all = 0;
+        for secs in 0..1_000 {
+            let event = event("B", 0, secs);
+            for ahead in &mut patterns {
+                read_if(ahead, (&nfa, None), &event, [None, None], &may_take);
+            }
+            assert!(asked.get() <= 2 * (RECENT + OFTEN));
+            all += asked.take();
+        }
+        assert!(all > patterns.len() * (1_000 - RECENT - OFTEN));
     }
 
     /// The keys of the events that a snapshot of `ahead` has, and the snapshot, the
