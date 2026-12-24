@@ -483,7 +483,8 @@ fn each_event_waits_by_its_time() {
 }
 
 /// A field that an `==` holds to one time says one thing of all the events of a closure,
-/// however each writes it: an absence, or a `.not()`, ends the run with it.
+/// however each writes it, to a comparison that reads it as that time: an absence, or a
+/// `.not()`, ends the run with it.
 #[test]
 fn a_time_that_an_equality_holds_is_one_for_all_the_events() {
     let events = "@1s Login { limit: \"2s\", wait: \"2000ms\", at: \"2026-01-01\" }; \
@@ -498,7 +499,9 @@ fn a_time_that_an_equality_holds_is_one_for_all_the_events() {
         ("wait == p.wait", "ms == p.wait", true),
         ("at == @2026-01-01", "at == p.at", true),
         ("at == l.at and id < 9", "at <= p.at", true),
-        ("at == p.at", "at - p.at == 0", true),
+        ("at == p.at", "at - p.at == 0", false),
+        ("at == p.at", "not (at != p.at or ms == 7)", true),
+        ("at == p.at", "@2026-01-01 == p.at", true),
         ("wait >= 2s", "ms == p.wait", false),
         ("wait in [2s]", "ms == p.wait", false),
         ("at >= l.at", "at == p.at", false),
@@ -526,6 +529,165 @@ fn a_time_that_an_equality_holds_is_one_for_all_the_events() {
                 .within(1h).each().emit(p: p.id)"
         );
         assert_eq!(given(&step, events), ["p=1 @4", "p=2 @4"], "{step}");
+    }
+}
+
+/// What reads such a field as each event wrote it is asked of each: a side that no type
+/// declares, a function, an element of a list.
+#[test]
+fn a_time_read_as_it_was_written_is_each_events_own() {
+    let job = "event Job:\n    limit: duration\nevent Step:\n    id: int\n    wait: ";
+    let declared = format!("{job}duration\nevent Done:\n    text: str\n    wait: duration\n");
+    let by_the_job = format!("{job}any\nevent Done:\n    wait: any\n");
+    let undeclared = String::new();
+    let events = "@1s Job { limit: \"5s\" }; @2s Step { id: 1, wait: \"5s\" }; \
+         @3s Step { id: 2, wait: 5000 }; @4s Done { text: \"5s\", wait: \"5s\" }; \
+         @5s Done { text: \"5000\", wait: 5000 }; @7200s Job { limit: 0 }";
+    let five = "stream Five = Step.where(wait == 5s)\n";
+    for (types, streams, taken, asked) in [
+        (
+            &by_the_job,
+            "",
+            "Step where wait == j.limit",
+            "wait == s.wait",
+        ),
+        (&undeclared, "", "Step where wait == 5s", "wait == s.wait"),
+        (&undeclared, five, "Five", "wait == s.wait"),
+        (&undeclared, five, "Five", "not (wait != s.wait)"),
+        (
+            &declared,
+            "",
+            "Step where wait == j.limit",
+            "text == to_string(s.wait)",
+        ),
+        (
+            &declared,
+            "",
+            "Step where wait == 5s",
+            "text in [to_string(s.wait)]",
+        ),
+        (
+            &declared,
+            five,
+            "Five",
+            "to_string(wait) in [to_string(s.wait)]",
+        ),
+    ] {
+        let of = |last: &str, ops: &str| {
+            format!(
+                "{types}{streams}pattern P = Job as j -> all {taken} as s -> {last} within 1h
+                 stream S = P.each(){ops}.emit(id: s.id)"
+            )
+        };
+        let step = of(&format!("Done where {asked}"), "");
+        assert_eq!(given(&step, events), ["id=1 @4", "id=2 @5"], "{step}");
+        // The first `Done` is for the first of the two alone, and so is the second.
+        for (last, ops) in [
+            (format!("NOT Done where {asked}"), String::new()),
+            ("NOT Job".to_string(), format!(".not(Done where {asked})")),
+        ] {
+            let vpl = of(&last, &ops);
+            assert_eq!(given(&vpl, events), Vec::<String>::new(), "{vpl}");
+            let first = events.replace("@5s Done { text: \"5000\", wait: 5000 }; ", "");
+            assert_eq!(given(&vpl, &first), ["id=2 @3601"], "{vpl}");
+        }
+    }
+}
+
+/// A field whose events write numbers alone holds one value, whatever its type says: the
+/// same matches come where it is declared a date, a number or nothing.
+#[test]
+fn the_type_of_a_number_moves_no_match() {
+    let events = "@1s Start { pid: 7, at: 1000 }; @2s Open { pid: 7, at: 1000, id: 1 }; \
+         @3s Open { pid: 7, at: 1000, id: 2 }; @4s End { pid: 7, at: 1000 }; \
+         @5s Open { pid: 7, at: 1000, id: 3 }; @6s Close { pid: 7, at: 1000 }";
+    let held = "Start as s -> all Open where pid == s.pid and at == s.at as o";
+    let theirs = "pid == o.pid and at == o.at";
+    for (vpl, matches) in [
+        (
+            format!("{held} -> End where {theirs}"),
+            &["id=1 @4", "id=2 @4"][..],
+        ),
+        (format!("{held} -> NOT End where {theirs} -> Close"), &[]),
+        (
+            format!("{held} -> NOT End where pid == o.pid -> Close where {theirs}"),
+            &[],
+        ),
+        (
+            format!("{held} -> Close"),
+            &["id=1 @6", "id=2 @6", "id=3 @6"],
+        ),
+    ] {
+        for ty in ["", "int", "duration", "timestamp"] {
+            let types = ["Start", "Open", "End", "Close"]
+                .map(|name| format!("event {name}:\n    pid: int\n    at: {ty}\n"));
+            let types = if ty.is_empty() {
+                String::new()
+            } else {
+                types.concat()
+            };
+            let vpl =
+                format!("{types}pattern P = {vpl} within 1h\nstream S = P.each().emit(id: o.id)");
+            assert_eq!(given(&vpl, events), matches, "{vpl}");
+        }
+    }
+}
+
+/// What the program makes no time of holds one value, through a function, an `.emit as`
+/// and a `.process()` too: an absence ends the run. A field that may hold one is asked of
+/// each event.
+#[test]
+fn a_field_that_no_time_comes_into_holds_one_value() {
+    let given_by = "
+event Login:
+    user: str
+event Fail:
+    user: str
+    n: int
+event Ok:
+    user: str
+event Named:
+    user: str
+    n: int
+fn plain(user: str):
+    return lower(trim(user))
+fn named(user: str, n: int):
+    emit Told(user: plain(user), n: n)
+fn later(at: timestamp):
+    return at + 5m
+fn slow(wait: duration, user: str, n: int):
+    var given = user
+    if n > 9:
+        given := wait
+    emit Slowed(user: given, n: n)
+stream Plain = Fail.emit(user: plain(user), n: n, due: later(@2026-01-01))
+stream Typed = Fail.emit as Named(user: plain(user), n: n)
+stream Telling = Fail.process(named(user, n))
+stream Rich = Plain.where(n > 0).emit(user: user, n: n + 0)
+";
+    let due = "stream Due = Fail.emit(user: if n > 9 then later(@2026-01-01) else user, n: n)\n";
+    let slowing = "stream Slowing = Fail.process(slow(5s, user, n))\n";
+    let lines = "@1s Login { user: \"a\", n: 1 }; @2s Fail { user: \"a\", n: 2 }; \
+         @3s Ok { user: \"a\", n: 2 }; @4s Fail { user: \"a\", n: 3 }; @7200s Fail { user: \"z\" }";
+    for (stream, closure, one) in [
+        ("", "Fail", true),
+        ("", "Plain", true),
+        ("", "Named", true),
+        ("", "Told", true),
+        ("", "Rich", true),
+        (due, "Fail", true),
+        (due, "Due", false),
+        (slowing, "Slowed", false),
+    ] {
+        let vpl = format!(
+            "{given_by}{stream}pattern P = Login as l -> all {closure} where user == l.user as f
+    -> NOT Ok where user == f.user within 1h
+stream S = P.each().emit(of: f.n)"
+        );
+        let mut of_the_pattern = given(&vpl, lines);
+        of_the_pattern.retain(|result| result.starts_with("of="));
+        let matches: &[&str] = if one { &[] } else { &["of=3 @3601"] };
+        assert_eq!(of_the_pattern, matches, "{vpl}");
     }
 }
 

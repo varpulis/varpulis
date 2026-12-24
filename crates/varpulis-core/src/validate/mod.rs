@@ -19,6 +19,7 @@ pub mod filters;
 mod given;
 pub mod join;
 mod kinds;
+mod made_times;
 #[doc(hidden)]
 pub mod match_conditions;
 pub mod names;
@@ -244,6 +245,8 @@ struct Validator {
     alone: alone::Alone,
     /// The operations on fields declared `timestamp` or `duration`.
     of_times: of_times::Found,
+    /// The names that may stand for a duration or a date that the program makes.
+    made_times: made_times::MadeTimes,
 }
 
 impl Validator {
@@ -262,6 +265,7 @@ impl Validator {
             aliases: HashMap::new(),
             alone: alone::Alone::default(),
             of_times: of_times::Found::default(),
+            made_times: made_times::MadeTimes::default(),
         }
     }
 
@@ -369,6 +373,7 @@ fn validate_inner(source: &str, program: &mut Program, host: &HostFunctions) -> 
         .flatten()
         .collect();
     v.declared = Rc::new(Declared::of(program));
+    v.made_times = made_times::MadeTimes::of(program);
 
     // Pass 1: collect declarations and detect duplicates
     checks::pass1_declarations(&mut v, program);
@@ -385,8 +390,8 @@ fn validate_inner(source: &str, program: &mut Program, host: &HostFunctions) -> 
 
     // As the engine reads it: which step judges a condition, and which does not.
     v.alone.write(program);
-    match_conditions::check_program(&mut v, program);
     v.of_times.write(program);
+    match_conditions::check_program(&mut v, program);
 
     cut_what_is_quoted(&mut v.diagnostics);
     v

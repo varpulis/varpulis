@@ -880,6 +880,14 @@ impl<'p> Shape<'p> {
         matches!(&***given, [given] if matches!(given.by, By::Operator(_)))
     }
 
+    /// Whether it comes from outside, whatever its type declares: neither a stream nor a
+    /// function of the program gives it a field.
+    pub(super) fn is_of_the_outside(&self) -> bool {
+        let is_one = self.one_of.is_empty() && self.branches.is_empty() && self.joins.is_empty();
+        let is_open = matches!(self.names, Names::Open) && self.emitted.is_empty();
+        self.known && is_one && is_open
+    }
+
     /// Whether it is the match that the stream reading it makes.
     pub(super) fn is_made_here(&self) -> bool {
         let Names::Given(given) = &self.names else {

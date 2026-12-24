@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use varpulis_core::beside::Time;
+use varpulis_core::validate::match_conditions::Tied;
 use varpulis_core::{Event, Value};
 
 use super::kleene::{Answers, KleeneCapture};
@@ -249,8 +250,8 @@ impl Nfa {
 
     /// Say what each step, each absence and each of `clauses`, the `.not()`s of the
     /// pattern, asks of the events of the last closure: under `.each()` (`each`),
-    /// when no closure ends the pattern. The events of the closure have one value in the
-    /// fields `tied`, and `expressions` is as for [`super::run_index::IndexPlan::new`].
+    /// when no closure ends the pattern. The fields `tied` say one thing of all the events
+    /// of the closure, and `expressions` is as for [`super::run_index::IndexPlan::new`].
     /// Where runs came back from a restore with events that wait no more
     /// (`some_are_gone`), the steps after the closure ask for one that waits in every
     /// mode.
@@ -265,7 +266,7 @@ impl Nfa {
         &mut self,
         each: bool,
         some_are_gone: bool,
-        tied: &[&str],
+        tied: &Tied,
         expressions: bool,
         clauses: &mut [GlobalNegation],
     ) {
@@ -712,7 +713,10 @@ mod tests {
                 all("B", "b", None),
                 step("C", "c", Some(later)),
             ]);
-            let tied = tied.iter().map(|field| (*field).to_string()).collect();
+            let tied = Tied {
+                fields: tied.iter().map(|field| (*field).to_string()).collect(),
+                times: Vec::new(),
+            };
             let mut engine = SaseEngine::new(pattern).with_fields_tied(tied);
             if let Some(key) = key {
                 engine = engine.with_partition_by(key.into());

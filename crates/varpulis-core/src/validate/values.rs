@@ -344,7 +344,7 @@ fn literal(e: &Expr) -> Option<Value> {
     })
 }
 
-const fn is_arithmetic(op: BinOp) -> bool {
+pub(super) const fn is_arithmetic(op: BinOp) -> bool {
     matches!(
         op,
         BinOp::Add
@@ -578,11 +578,22 @@ fn operation(
     }
 }
 
-/// Keep `left op right` as an operation on times when a side is a field declared to
-/// hold one.
+/// Keep `left op right` as an operation on times when a side is a field declared to hold
+/// one, and an `==` when a side may be one: a field that it holds equal to it may be
+/// written in several ways, but where both sides are durations alone, or dates.
 fn on_times(v: &mut Validator, (left, op, right): (&Expr, BinOp, &Expr), within: At<'_, '_>) {
     let declared = kinds::declared_times(v, (left, op, right), within);
-    if declared.iter().any(Option::is_some) {
+    let may_be_one = |v: &Validator| {
+        let sides = [left, right];
+        op == BinOp::Eq
+            && within.calls.is_none()
+            && sides
+                .into_iter()
+                .any(|side| kinds::may_be_a_time(v, side, within))
+    };
+    if (declared.iter().any(Option::is_some) || may_be_one(v))
+        && !kinds::are_written_one_way(v, [left, right], within)
+    {
         v.of_times.keep(left, declared);
     }
 }

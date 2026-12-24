@@ -90,6 +90,7 @@ use rustc_hash::{FxHashMap, FxHasher};
 use varpulis_core::ast::{BinOp, Expr, UnaryOp};
 use varpulis_core::beside::{self, Time};
 use varpulis_core::event::every_event_has;
+use varpulis_core::validate::match_conditions::Tied;
 use varpulis_core::{Event, Value};
 
 use crate::clock::Timestamp;
@@ -1453,39 +1454,51 @@ pub(crate) fn exclude_each_other(one: &Predicate, other: &Predicate, step: Earli
     })
 }
 
-/// Whether `condition` reads of the event under `alias` nothing but `fields` of
-/// it, each compared as it is with a field of the event at hand. It holds then for
-/// an event whichever of those that have the same `fields` is under the alias.
-pub(crate) fn compares_only(condition: &Predicate, alias: &str, fields: &[&str]) -> bool {
+/// Whether `condition` reads of the event under `alias` nothing but fields that are
+/// `tied`, each compared as it is with a field of the event at hand. It holds then for
+/// an event whichever of those of the closure is under the alias.
+pub(crate) fn compares_only(condition: &Predicate, alias: &str, tied: &Tied) -> bool {
     let mut parts = Vec::new();
     collect_conjuncts(condition, &mut parts);
     let before = &[alias.to_string()];
     parts.retain(|part| predicate_references_alias(part, alias));
     parts.into_iter().all(|part| {
-        comparison(part, Earlier { before }).is_some_and(|Comparison { captured, .. }| {
-            captured.arith.is_none() && fields.contains(&captured.field.as_str())
+        comparison(part, Earlier { before }).is_some_and(|compared| {
+            let (with, as_a_time) = (compared.captured, compared.declared[1].is_some());
+            with.arith.is_none() && tied.has(&with.field, as_a_time)
         })
     })
 }
 
-/// Whether `condition` reads of the event under `alias` nothing but `fields` of it, in
-/// whatever form: it says one thing of all the events that have the same `fields`.
-pub(crate) fn reads_only(condition: &Predicate, alias: &str, fields: &[&str]) -> bool {
+/// Whether `condition` reads of the event under `alias` nothing but fields that are
+/// `tied`, in whatever form: it says one thing of all the events of the closure.
+pub(crate) fn reads_only(condition: &Predicate, alias: &str, tied: &Tied) -> bool {
     match condition {
         Predicate::CompareRef {
             ref_alias,
             ref_field,
             ..
-        } => ref_alias != alias || fields.contains(&ref_field.as_str()),
+        } => ref_alias != alias || tied.has(ref_field, false),
         Predicate::And(left, right) | Predicate::Or(left, right) => {
-            reads_only(left, alias, fields) && reads_only(right, alias, fields)
+            reads_only(left, alias, tied) && reads_only(right, alias, tied)
         }
-        Predicate::Not(inner) => reads_only(inner, alias, fields),
-        Predicate::OfTimes { comparison, .. } => reads_only(comparison, alias, fields),
+        Predicate::Not(inner) => reads_only(inner, alias, tied),
+        Predicate::OfTimes {
+            comparison,
+            declared,
+        } => match &**comparison {
+            Predicate::CompareRef { ref_field, .. }
+                if tied.has(ref_field, declared[1].is_some()) =>
+            {
+                true
+            }
+            comparison => reads_only(comparison, alias, tied),
+        },
         Predicate::Expr(expr) => {
             let mut only = true;
-            let mut of = |field: Option<&str>| only &= field.is_some_and(|f| fields.contains(&f));
-            expr.alias_reads(alias, &mut of);
+            expr.alias_reads_of_times(alias, &mut |field, as_a_time| {
+                only &= field.is_some_and(|field| tied.has(field, as_a_time));
+            });
             only
         }
         Predicate::Compare { .. } | Predicate::LetThrough(_) => true,

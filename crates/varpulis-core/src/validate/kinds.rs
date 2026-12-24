@@ -872,16 +872,25 @@ pub(super) fn operation(
 
 /// What the sides of `left op right` are declared to hold, for an operator that
 /// reads a time beside a number or a string. Nothing beside a duration or a date:
-/// the operator reads a string there whatever is declared.
+/// the operator reads a string there whatever is declared. But a comparison with one of
+/// the time that `b.at` is declared to hold says so: it is one for all the events of a
+/// closure that hold this time ([`Expr::alias_reads_of_times`]).
 pub(super) fn declared_times(
     v: &Validator,
     (left, op, right): (&Expr, BinOp, &Expr),
     within: At<'_, '_>,
 ) -> [Option<Time>; 2] {
     use BinOp::{Add, Eq, Ge, Gt, In, Le, Lt, NotEq, NotIn, Sub};
-    let declared = |e: &Expr, other: &Expr| match other.literal() {
-        Expr::Duration(_) | Expr::Timestamp(_) => None,
-        _ => declared_time(v, e, within),
+    let of_an_event = |e: &Expr| matches!(e, Expr::Member { .. }) && !matches!(op, Add | Sub);
+    let declared = |e: &Expr, other: &Expr| {
+        let written = match other.literal() {
+            Expr::Duration(_) => Time::Duration,
+            Expr::Timestamp(_) => Time::Date,
+            _ => return declared_time(v, e, within),
+        };
+        let is_so = |time: &Time| *time == written;
+        let time = declared_time(v, e, within).filter(is_so);
+        time.filter(|_| of_an_event(e))
     };
     match op {
         Eq | NotEq | Lt | Le | Gt | Ge | Add | Sub => {
@@ -899,6 +908,22 @@ pub(super) fn declared_time(v: &Validator, e: &Expr, within: At<'_, '_>) -> Opti
         Held::Time(time) => Some(time),
         Held::Milliseconds | Held::Another => None,
     }
+}
+
+/// Whether the value of `e` may be a duration or a date that the program makes. A field of an
+/// event of the outside is a text or a number there, which an operator may read as a time.
+pub(super) fn may_be_a_time(v: &Validator, e: &Expr, at: At<'_, '_>) -> bool {
+    let from_outside = |(event, _): (&Shape<'_>, _)| event.is_of_the_outside();
+    of(v, e, at).meets(TIMES)
+        && v.made_times.may_be_in(e)
+        && !at.field(v, e).is_some_and(from_outside)
+}
+
+/// Whether both `sides` are durations and nothing else, or dates: two that `==` holds equal
+/// are then one value.
+pub(super) fn are_written_one_way(v: &Validator, sides: [&Expr; 2], at: At<'_, '_>) -> bool {
+    let [left, right] = sides.map(|side| of(v, side, at));
+    left == right && (left == Kinds::DURATION || left == Kinds::TIME)
 }
 
 /// What `e` is declared to hold, when it is a field that events have. In the body of a

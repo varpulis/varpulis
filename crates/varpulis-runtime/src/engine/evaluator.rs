@@ -3667,6 +3667,10 @@ fn eval_inner(
         }
         Expr::OfTimes {
             operation,
+            declared: [None, None],
+        } => eval_inner(operation, event, ctx, functions, bindings),
+        Expr::OfTimes {
+            operation,
             declared,
         } => {
             let Expr::Binary { op, left, right } = operation.as_ref() else {

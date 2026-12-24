@@ -646,6 +646,10 @@ fn structural_condition(
         } => Predicate::Not(Box::new(structural_condition(inner, is_alias))),
         Expr::OfTimes {
             operation,
+            declared: [None, None],
+        } => structural_condition(operation, is_alias),
+        Expr::OfTimes {
+            operation,
             declared,
         } => match structural_condition(operation, is_alias) {
             comparison @ (Predicate::Compare { .. } | Predicate::CompareRef { .. }) => {

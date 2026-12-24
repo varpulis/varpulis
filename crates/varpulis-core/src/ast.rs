@@ -1197,15 +1197,16 @@ pub enum Expr {
     },
 
     /// An operation of which a side is a field that the program declares
-    /// `timestamp` or `duration`. The load makes it of a [`Self::Binary`] once
-    /// the checks are done: no program writes one.
+    /// `timestamp` or `duration`, or an `==` of which one may hold a duration or a
+    /// date that the program makes. The load makes it of a [`Self::Binary`] once the
+    /// checks are done: no program writes one.
     #[doc(hidden)]
     OfTimes {
         /// The operation: a [`Self::Binary`], or the [`Self::Call`] of a `contains`,
         /// whose left side is the value that it looks for ([`Self::searched`]).
         operation: Box<Self>,
         /// What its left side and its right side are declared to hold, if it is a
-        /// time: one of them at least is.
+        /// time.
         declared: [Option<Time>; 2],
     },
 
@@ -1527,6 +1528,14 @@ impl Expr {
     /// `alias.field` written as one name), and with `None` for a read of the
     /// alias as a whole (`alias[0]`).
     pub fn alias_reads(&self, alias: &str, f: &mut dyn FnMut(Option<&str>)) {
+        self.alias_reads_of_times(alias, &mut |field, _| f(field));
+    }
+
+    /// [`Self::alias_reads`], each with whether it reads the field as the time that it is
+    /// declared to hold: alone on a side of a comparison ([`Self::OfTimes`]), which says
+    /// one thing of one time, however it is written.
+    #[doc(hidden)]
+    pub fn alias_reads_of_times(&self, alias: &str, f: &mut dyn FnMut(Option<&str>, bool)) {
         let is_alias = |e: &Self| matches!(e, Self::Ident(name) if name == alias);
         match self {
             Self::Ident(name) => {
@@ -1534,20 +1543,41 @@ impl Expr {
                     .strip_prefix(alias)
                     .and_then(|rest| rest.strip_prefix('.'))
                 {
-                    f(Some(field));
+                    f(Some(field), false);
                 }
             }
             Self::Member { expr, member } | Self::OptionalMember { expr, member }
                 if is_alias(expr) =>
             {
-                f(Some(member));
+                f(Some(member), false);
             }
             Self::Index { expr, index } if is_alias(expr) => {
-                f(None);
-                index.alias_reads(alias, f);
+                f(None, false);
+                index.alias_reads_of_times(alias, f);
             }
-            other => other.each_child(&mut |child| child.alias_reads(alias, f)),
+            Self::OfTimes {
+                operation,
+                declared,
+            } => {
+                let Self::Binary { op, left, right } = &**operation else {
+                    return operation.alias_reads_of_times(alias, f);
+                };
+                let compares = !matches!(op, BinOp::Add | BinOp::Sub | BinOp::In | BinOp::NotIn);
+                for (side, declared) in [left, right].into_iter().zip(declared) {
+                    let is_it = compares && declared.is_some() && side.is_a_field_of(alias);
+                    side.alias_reads_of_times(alias, &mut |field, _| f(field, is_it));
+                }
+            }
+            other => other.each_child(&mut |child| child.alias_reads_of_times(alias, f)),
         }
+    }
+
+    /// Whether it is `alias.field`, or `alias?.field`.
+    fn is_a_field_of(&self, alias: &str) -> bool {
+        let (Self::Member { expr, .. } | Self::OptionalMember { expr, .. }) = self else {
+            return false;
+        };
+        matches!(&**expr, Self::Ident(name) if name == alias)
     }
 
     /// Whether the expression calls a function anywhere (a method call is a
