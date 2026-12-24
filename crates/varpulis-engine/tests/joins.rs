@@ -1537,7 +1537,7 @@ fn what_reads_an_outer_join_reads_it_in_time_order() {
     let waiting = program.waiting();
     assert_eq!(waiting.len(), 1, "{waiting:?}");
     assert_eq!(waiting[0].stream, "Next");
-    assert_eq!(waiting[0].awaits.as_deref(), Some("Payment"));
+    assert_eq!(waiting[0].awaits, None);
     let next = events("@101s Payment { id: 9, paid: 1 }").remove(0);
     assert_eq!(
         shown(&program.feed(next).unwrap()),
@@ -1581,6 +1581,39 @@ fn an_order_given_alone_before_the_count_that_matches_it_counts_as_read_early() 
     }
 }
 
+/// Past that number, a stream below an outer join reads early the events of the
+/// burst alone: with the next order the join gives the event it held first, and
+/// what comes from then on waits for the join again.
+#[test]
+fn a_stream_waits_again_once_the_outer_join_above_it_has_moved_on() {
+    let vpl = paid("")
+        + "stream Next = Paid as a -> Order as b\n    .within(1m)\n    \
+           .emit(a: a.order, b: b.id)\n";
+    let orders = [0, 11, 12, 13, 30, 35, 43, 51, 59, 67];
+    let orders = orders.map(|t| format!("@{t}s Order {{ id: {t} }}"));
+    for (most, first, early) in [
+        (10_000, "Next @11 a=0 b=11", 0),
+        (2, "Next @30 a=0 b=30", 3),
+    ] {
+        let mut program = compile(&vpl);
+        program.set_max_waiting(most);
+        let mut next = by_call(&mut program, &orders.join("\n")).concat();
+        next.retain(|line| line.starts_with("Next"));
+        let expected = [
+            first,
+            "Next @30 a=11 b=30",
+            "Next @30 a=12 b=30",
+            "Next @30 a=13 b=30",
+            "Next @43 a=30 b=43",
+            "Next @51 a=35 b=51",
+            "Next @59 a=43 b=59",
+            "Next @67 a=51 b=67",
+        ];
+        assert_eq!(next, expected, "{most}");
+        assert_eq!(program.losses().events_read_early, early, "{most}");
+    }
+}
+
 /// On a live host, the clock of a quiet type moves on with the wall clock past
 /// the idle grace: an event comes out alone at a tick then, that of a type never
 /// read too.
@@ -1599,6 +1632,22 @@ fn an_event_comes_out_alone_about_a_grace_after_its_instant() {
         assert_eq!(tick(75), ["Paid @10 order=1"]);
         assert_eq!(tick(200), Vec::<String>::new());
     }
+}
+
+/// Past the grace, an event read says that one is due as well as a tick does:
+/// the order before it comes out alone in its call.
+#[test]
+fn an_event_past_a_grace_lets_out_the_one_before_it() {
+    use std::time::Duration;
+    let mut program = compile(&paid("").replace("10s", "1ms, lag: 1h"));
+    program.set_idle_grace(Some(Duration::from_millis(50)));
+    let mut given = Vec::new();
+    for order in events("@0s Order { id: 1 }\n@1s Order { id: 2 }") {
+        given.push(shown(&program.feed(order).unwrap()));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(given.concat(), ["Paid @0.001 order=1"]);
+    assert_eq!(given[0].len(), 0);
 }
 
 /// `left_join` filtered on the missing payment gives what an absence gives,
@@ -1819,4 +1868,120 @@ fn a_source_gives_the_events_of_its_type_through_streams_with_no_operator() {
         run(vpl, lines).0,
         ["J @2 k=1 type=\"P1\"", "J @3 k=1 type=\"P1\""]
     );
+}
+
+/// Small programs over an outer join: each says what it shows, and with which
+/// call each result comes.
+#[test]
+fn small_programs_of_outer_joins() {
+    let join = |kind: &str, settings: &str| {
+        format!(
+            "stream J = {kind}\n    .on(Order.id == Payment.id)\n    {settings}\n    \
+             .emit(o: Order.id, p: Payment.id)\n"
+        )
+    };
+    let left = |settings: &str| join("left_join(Order, Payment)", settings);
+    let count = "stream Count = J.window(5s).aggregate(n: count()).emit(n: n)\n";
+    let named = left(".window(10s).where(event_type == \"J\")").replace("Order.id,", "event_type,");
+    let late = |kind: &str| {
+        let join = join(kind, ".window(10s)").replace("Order", "Late");
+        "stream Late = A.where(id > 0).watermark(out_of_order: 1m)\n\
+         stream Both = merge(A, B).where(id > 10)\n"
+            .to_string()
+            + &join.replace("Payment", "Both")
+    };
+    let of_both = "@0s B { id: 99 }\n@1s A { id: 1 }\n@21s A { id: 50 }\n@22s A { id: 51 }";
+    let given: &[(usize, &str)] = &[
+        (3, "J @21 o=50 p=50"),
+        (4, "J @11 o=1 p=null"),
+        (4, "J @22 o=51 p=51"),
+    ];
+    let paid = "stream Paid = merge(Payment, Card).partition_by(id).window(1m)\n    \
+                .aggregate(id: last(id), n: count()).emit(id: id, n: n)\n"
+        .to_string()
+        + &left(".window(10s)").replace("Payment", "Paid");
+    let waits = 10_000;
+    for (shows, most, vpl, lines, expected) in [
+        (
+            "of two orders of one key, the join lets go of the one given alone",
+            waits,
+            left(".window(10s, lag: 1h)"),
+            "@5s Order { id: 1 }\n@3s Order { id: 1 }\n@13500ms Payment { id: 9 }\n\
+             @14s Payment { id: 1 }",
+            &[(3, "J @13 o=1 p=null"), (4, "J @14 o=1 p=1")][..],
+        ),
+        (
+            "a window below waits for the join's `.allowed_lateness()`",
+            waits,
+            left(".window(5s).allowed_lateness(10s)") + count,
+            "@1s Order { id: 1 }\n@2s Payment { id: 1 }\n@9s Order { id: 9 }\n\
+             @9s Payment { id: 9 }\n@3s Order { id: 2 }\n@4s Payment { id: 2 }\n\
+             @40s Order { id: 7 }\n@40s Payment { id: 7 }",
+            &[
+                (2, "J @2 o=1 p=1"),
+                (4, "J @9 o=9 p=9"),
+                (6, "J @4 o=2 p=2"),
+                (8, "Count @6.999 n=2"),
+                (8, "Count @13.999 n=1"),
+                (8, "J @40 o=7 p=7"),
+                (9, "Count @44.999 n=1"),
+            ],
+        ),
+        (
+            "an order given alone has the name of the join as its type, as a pair has",
+            waits,
+            named,
+            "@0s Order { id: 1 }\n@1s Payment { id: 1 }\n@2s Order { id: 2 }\n\
+             @13s Payment { id: 9 }",
+            &[(2, "J @1 o=\"J\" p=1"), (4, "J @12 o=\"J\" p=null")],
+        ),
+        (
+            "the clock of a type read by two ways is that of the way held back least",
+            waits,
+            late("left_join(Late, Both)"),
+            of_both,
+            given,
+        ),
+        (
+            "and so it is whichever of the two comes first",
+            waits,
+            late("right_join(Both, Late)"),
+            of_both,
+            given,
+        ),
+        (
+            "where no event may wait, an order does not wait for the count above",
+            0,
+            paid,
+            "@0s Card { id: 1 }\n@1s Payment { id: 1 }\n@55s Order { id: 2 }\n\
+             @80s Payment { id: 9 }\n@81s Card { id: 9 }",
+            &[
+                (4, "J @65 o=2 p=null"),
+                (5, "Paid @59.999 id=1 n=2"),
+                (6, "Paid @139.999 id=9 n=2"),
+            ],
+        ),
+        (
+            "where no event may wait, a window below still holds for an order to come",
+            0,
+            left(".window(10s)") + count,
+            "@4s Order { id: 0 }\n@8s Order { id: 1 }\n@24500ms Order { id: 2 }\n\
+             @28500ms Order { id: 3 }",
+            &[
+                (3, "J @14 o=0 p=null"),
+                (4, "J @18 o=1 p=null"),
+                (4, "Count @18.999 n=2"),
+                (5, "J @34.5 o=2 p=null"),
+                (5, "J @38.5 o=3 p=null"),
+                (5, "Count @39.499 n=2"),
+            ],
+        ),
+    ] {
+        let mut program = compile(&vpl);
+        program.set_max_waiting(most);
+        let calls = by_call(&mut program, lines).into_iter().zip(1..);
+        let given = calls.flat_map(|(given, n)| given.into_iter().map(move |line| (n, line)));
+        let given: Vec<(usize, String)> = given.collect();
+        assert_eq!(given, at_calls(expected), "{shows}\n{vpl}");
+    }
 }

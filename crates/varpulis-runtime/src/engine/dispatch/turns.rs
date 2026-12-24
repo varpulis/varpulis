@@ -450,7 +450,8 @@ impl Seen {
     }
 }
 
-/// The type a stream waited for as it stopped waiting, with its clock then.
+/// What a stream waited for as it stopped waiting, a type or an outer join, with
+/// how far that had come ([`Engine::come_so_far`]).
 type Stopped = (String, Option<DateTime<Utc>>);
 
 /// A stream above another, which reads its results.
@@ -1490,8 +1491,8 @@ impl Engine {
         let seat = &mut turns.seats[now];
         let by_time = seat.waits || turns.end;
         seat.inbox.sort(by_time);
-        let clock_of = |ty: &String| self.source_clocks.get(ty).copied();
-        if (seat.stopped.as_ref()).is_some_and(|(ty, clock)| clock_of(ty) != *clock) {
+        let moved = |(awaited, stood): &Stopped| self.come_so_far(awaited) != *stood;
+        if seat.stopped.as_ref().is_some_and(moved) {
             seat.stopped = None;
         }
         let mut waits = seat.waits && seat.stopped.is_none() && self.max_waiting > 0;
@@ -1603,16 +1604,21 @@ impl Engine {
         if *waits {
             *waits = false;
             let holder = horizon.and_then(|owed| turns.seats[owed.by].closer);
-            let ty = holder.and_then(|idx| self.lags_behind(&closers[idx]));
+            let holder = holder.map(|idx| &closers[idx]);
+            let join = holder.filter(|closer| closer.unmatched.is_some());
+            let join = join.map(|join| join.stream.clone());
+            let awaited = join.or_else(|| self.lags_behind(holder?));
             let seat = &mut turns.seats[turns.now];
             warn!(
-                "stream '{}' has {waiting} events waiting for one of type {}: it reads them, and \
-                 each that comes, without waiting until the clock of that type moves",
+                "stream '{}' has {waiting} events waiting for one of {1}: it reads them, and each \
+                 that comes, without waiting until {1} moves on",
                 seat.name,
-                ty.as_deref().unwrap_or("?")
+                awaited.as_deref().unwrap_or("?")
             );
-            let clock = ty.as_ref().and_then(|ty| self.source_clocks.get(ty));
-            seat.stopped = ty.as_ref().map(|ty| (ty.clone(), clock.copied()));
+            seat.stopped = awaited.map(|awaited| {
+                let stood = self.come_so_far(&awaited);
+                (awaited, stood)
+            });
         }
         turns.read_early += 1;
         true
@@ -1636,23 +1642,31 @@ impl Engine {
         })
     }
 
+    /// How far what a stream waits for has come: the clock of a type, or the
+    /// first instant of an outer join, by the name of its stream.
+    fn come_so_far(&self, awaited: &str) -> Option<DateTime<Utc>> {
+        match self.streams.get(awaited).and_then(super::outer_join) {
+            Some(join) => join.earliest_unmatched(),
+            None => self.source_clocks.get(awaited).copied(),
+        }
+    }
+
     /// The type that the next close of the stream of `closer` waits for: the
     /// one furthest behind of those that can cancel or extend its waits, while
-    /// it has one, and of those feeding its windows otherwise.
+    /// it has one, and of those feeding its windows otherwise. None for an outer
+    /// join: any later event can let go of what it holds.
     fn lags_behind(&self, closer: &WindowCloser) -> Option<String> {
-        let stream = self.streams.get(&closer.stream)?;
-        let pattern = stream.sase_engine.as_ref();
+        let pattern = self.streams.get(&closer.stream)?.sase_engine.as_ref();
         let wait = pattern.and_then(crate::sase::SaseEngine::earliest_wait);
-        let (types, waits) = match (&closer.pattern_clock, &closer.unmatched) {
-            (Some(clock), _) if wait.is_some() => (&*clock.types, true),
-            (None, Some(clocks)) => (clocks.awaited(stream.join_buffer.as_ref()?), true),
-            _ => (&*closer.sources, wait.is_some()),
+        let types = match &closer.pattern_clock {
+            Some(clock) if wait.is_some() => &clock.types,
+            _ => &closer.sources,
         };
         let types = types.iter().map(|(ty, behind)| {
             let clock = self.source_clocks.get(ty).map(|at| before(*at, *behind));
             // One not read yet holds a wait back, and no window: it comes
             // before the others there, and here after.
-            (clock.is_none() != waits, clock, ty)
+            (clock.is_none() != wait.is_some(), clock, ty)
         });
         types.min().map(|(.., ty)| ty.clone())
     }

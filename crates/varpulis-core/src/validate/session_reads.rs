@@ -11,18 +11,18 @@
 //! at which another can match it.
 //!
 //! A session window with no `.aggregate()` after it passes each of its
-//! events on at its own time, once its session closes. An event out of order within the gap before a
-//! session's first event joins the session, so a chain of them takes it
-//! back as far as where the session before it closed, whatever the clock:
-//! nothing bounds how far behind the clock what such a window gives can
-//! be. A count window of more than one event with no `.aggregate()` after
-//! it, sliding or not, by key or not, passes each event it holds on at its
-//! own time when it gives a result, and a window that does not fill, or a
-//! key that gets no more events, holds its events for as long as the input
-//! goes on: nothing bounds how far behind the clock what it gives can be
-//! either. A window, a pattern or an outer join below either would count those
-//! events late, complete before them, or wait for sessions that may never
-//! close.
+//! events on at its own time, once its session closes. An event out of
+//! order within the gap before a session's first event joins the session,
+//! so a chain of them takes it back as far as where the session before it
+//! closed, whatever the clock: nothing bounds how far behind the clock what
+//! such a window gives can be. A count window of more than one event with
+//! no `.aggregate()` after it, sliding or not, by key or not, passes each
+//! event it holds on at its own time when it gives a result, and a window
+//! that does not fill, or a key that gets no more events, holds its events
+//! for as long as the input goes on: nothing bounds how far behind the
+//! clock what it gives can be either. A window, a pattern or an outer join
+//! below either would count those events late, complete before them, or
+//! wait for sessions that may never close.
 //! Such a program is refused when it loads, by this validator and by the
 //! engine. A count window of one event gives an event on only as it comes,
 //! and holds none: any stream reads it.

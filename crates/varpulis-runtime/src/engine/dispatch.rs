@@ -106,7 +106,7 @@ impl Below<'_> {
     }
 }
 
-/// The streams below a stream that hold a time window or an absence, by
+/// The streams below a stream that close on the clock ([`closes_on_time`]), by
 /// their place in close order, each with how far before the last instant of
 /// one of its closes what that close gives can reach it
 /// ([`Engine::closers_reached`]).
@@ -226,17 +226,6 @@ impl JoinClocks {
         let slowest = sources.map(|source| least_behind(&source.types));
         let newest = further(least_behind(&self.newest), self.lag);
         further(slowest.fold(newest, Duration::min), self.delay)
-    }
-
-    /// The types that the event of `join` which is to come out alone first
-    /// waits for: those feeding the other source.
-    fn awaited(&self, join: &JoinBuffer) -> &[(String, Duration)] {
-        let [first, second] = &self.sources;
-        match (join.next_unmatched(0), join.next_unmatched(1)) {
-            (Some(of_first), Some(of_second)) if of_second < of_first => &first.types,
-            (None, Some(_)) => &first.types,
-            _ => &second.types,
-        }
     }
 }
 
@@ -585,12 +574,12 @@ pub(crate) struct WindowCloser {
     /// Its own `.watermark(out_of_order: ...)`, which holds its windows
     /// that much behind the clock they close on.
     out_of_order: Option<Duration>,
-    /// The streams below it that hold a time window or an absence, by their
+    /// The streams below it that close on the clock ([`closes_on_time`]), by their
     /// place in close order: what it gives can reach them, through any chain
     /// of streams, and make a close of theirs due in the same pass
     /// ([`pass`]).
     below: Box<[usize]>,
-    /// The streams above it that hold a time window or an absence, by their
+    /// The streams above it that close on the clock ([`closes_on_time`]), by their
     /// place in close order, each with how far before the last instant of
     /// one of its closes what that close gives can reach this stream: the
     /// spans of the windows on the way whose events go on without an
@@ -1829,8 +1818,8 @@ impl Engine {
             .filter_map(|name| self.streams.get(name))
     }
 
-    /// The streams that a pass closes, those holding a time window or an
-    /// absence, but for the streams that take turns, upstream first
+    /// The streams that a pass closes, those that close on the clock
+    /// ([`closes_on_time`]) but for the streams that take turns, upstream first
     /// ([`Self::upstream_first`]), so that at one instant a pass closes a
     /// stream before the streams below it (`pass`), each with what its clock
     /// waits for and the streams above and below it (see [`WindowCloser`]).
@@ -1924,9 +1913,9 @@ impl Engine {
         order
     }
 
-    /// The streams holding a time window or an absence, of those that take
-    /// turns or of the others, upstream first, each with what its clock waits
-    /// for.
+    /// The streams that close on the clock ([`closes_on_time`]), of those that
+    /// take turns or of the others, upstream first, each with what its clock
+    /// waits for.
     fn closers(&mut self, in_turns: bool) -> Vec<WindowCloser> {
         let mut graph = self.graph();
         let streams = self.upstream_first().into_iter().enumerate();
@@ -1977,7 +1966,7 @@ impl Engine {
         closers
     }
 
-    /// The streams below `name` that hold a time window or an absence, by
+    /// The streams below `name` that close on the clock ([`closes_on_time`]), by
     /// their place in close order (`place`): its readers
     /// ([`Self::readers_of`]), and so on through any chain of streams. Each
     /// comes with how far before the last instant of a close of `name` what
@@ -1990,7 +1979,7 @@ impl Engine {
         // cycle, which the load does not let a program make, does that, and
         // so can the ways down a ladder of merges, which double at each step.
         // Below a count window of more than one event whose events go on,
-        // the load lets no stream hold a time window or an absence (E017).
+        // the load lets no stream close on the clock (E017).
         let mut reach: FxHashMap<&str, Option<Duration>> = FxHashMap::default();
         let mut visits: FxHashMap<&str, usize> = FxHashMap::default();
         let gives = |stream: &StreamDefinition, behind: Option<Duration>| {
@@ -2026,8 +2015,8 @@ impl Engine {
         below
     }
 
-    /// The input event types the clock of `stream` waits for, when it holds
-    /// a time window or an absence (see [`WindowCloser`]).
+    /// The input event types the clock of `stream` waits for, when it closes
+    /// on the clock (see [`WindowCloser`]).
     #[cfg(test)]
     pub(super) fn close_sources(&mut self, stream: &str) -> Option<Vec<String>> {
         let (one, other) = (self.window_close_order(), self.turns_close_order());

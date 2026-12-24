@@ -153,14 +153,16 @@ pub struct Engine {
     /// The time of the first input event read, and the wall-clock instant
     /// it was read at (after a restore, the latest time the snapshot had
     /// read, at the restore); kept only while an idle grace is set. A type
-    /// that can cancel an absence and has not been read is quiet from then.
+    /// that can cancel an absence, or match an event that an outer join keeps,
+    /// and has not been read is quiet from then.
     pub(super) first_read: Option<(DateTime<Utc>, std::time::Instant)>,
     /// The clock of a type not read yet, once it has been quiet past the
-    /// idle grace since [`Self::first_read`]: it releases the absences that
-    /// type would hold back. None while it holds them.
+    /// idle grace since [`Self::first_read`]: it releases the absences and the
+    /// events of outer joins that type would hold back. None while it holds
+    /// them.
     pub(super) unread_clock: Option<DateTime<Utc>>,
-    /// The streams holding a time window or an absence that a pass closes,
-    /// upstream first, with the types feeding them
+    /// The streams holding a time window or an absence, and the outer joins,
+    /// that a pass closes, upstream first, with the types feeding them
     /// (`dispatch::WindowCloser`); `None` once the streams have changed,
     /// after a restore, and once a type that streams make gets a clock
     /// (`made_unclocked`). An input type is in it before it has a clock, and
@@ -1235,7 +1237,8 @@ impl Engine {
     /// unless changed. A stream reads what it is given in time order, so an
     /// event waits for what the streams above still have to give before it.
     /// Past `max`, the stream stops waiting: it reads what it has, then each
-    /// event as it comes, until the clock of the type it waited for moves. What
+    /// event as it comes, until the clock of the type it waited for moves, or
+    /// the outer join it waited for has let go of the event it held first. What
     /// it reads so counts in [`LossCounters::events_read_early`]. With 0, no
     /// event ever waits.
     pub fn set_max_waiting(&mut self, max: usize) {
@@ -1781,7 +1784,8 @@ impl Engine {
     }
 
     /// Close every window and absence the clocks of the event types feeding
-    /// it have passed, as [`Self::process_batch_sync`] does before each event:
+    /// it have passed, and give alone each event of an outer join that they
+    /// have passed, as [`Self::process_batch_sync`] does before each event:
     /// with an idle grace set, a quiet type's clock has moved on too. What is
     /// emitted is collected like the output of a batch.
     pub fn flush_watermark_sync(&mut self) -> Result<(), error::EngineError> {
@@ -1814,7 +1818,7 @@ impl Engine {
     /// events and results its pattern reads, the results the end gives
     /// included. No `.watermark()` holds that back: nothing comes after the end
     /// of the input. A wait whose deadline is later stays open, and holds
-    /// nothing back.
+    /// nothing back. An outer join gives alone each event left in no pair.
     ///
     /// The streams take the end one after another, upstream first: each reads
     /// what the streams above it give at the end in time order, closing before

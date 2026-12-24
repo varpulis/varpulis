@@ -74,9 +74,9 @@ pub struct Read {
     pub plain: bool,
     /// Whose events the join takes for it, by their name: its own when it has
     /// operators, and otherwise those of the event type, or of the stream with
-    /// operators, that it reads itself or through others with none. Those of a
-    /// stream whose name an `event` declares can come from outside too: they go
-    /// by that name.
+    /// operators, that it reads itself or through others with none. The way
+    /// ends at a stream whose name an `event` declares: events of that name can
+    /// come from outside too.
     pub takes: String,
     /// The first stream on that way, itself included, that has an event-time
     /// setting, which would not reach the join.

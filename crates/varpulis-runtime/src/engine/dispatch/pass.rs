@@ -50,11 +50,12 @@
 //! their size before the instant that closes them. A count window of more
 //! than one event whose events go on gives them at their own times,
 //! however far back: the load refuses a stream that holds a time window or
-//! an absence below one, and an outer join (E017). A time window whose events go on holds the
-//! streams below it back to the earliest time it can still give in the
-//! pass, its open window's start ([`Engine::held_from`]). The clock that
-//! completes a wait does not move in a pass, so a wait is due from the start
-//! of the pass, or from the result that starts it, or not at all.
+//! an absence below one, and an outer join (E017). A time window whose
+//! events go on holds the streams below it back to the earliest time it can
+//! still give in the pass, its open window's start ([`Engine::held_from`]).
+//! The clock that completes a wait does not move in a pass, so a wait is
+//! due from the start of the pass, or from the result that starts it, or
+//! not at all.
 //!
 //! A pass goes through the streams upstream first, as long as their closes
 //! come in time order that way:

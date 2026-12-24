@@ -848,8 +848,8 @@ it names that type, and a host finds it in `Emit::event`.
 
 A stream that reads that type is below the stream that emits it, as when
 it reads the stream by its name. Its clock waits for the types feeding the
-stream above, and the windows and the absences above close first, so what
-they give reaches it before its own windows and absences close
+stream above, and the windows, the absences and the outer joins above close
+first, so what they give reaches it before its own windows and absences close
 ([When windows close](../reference/windows-aggregations.md#when-windows-close)).
 When events of that type also come from outside, it waits for their clock
 as well, whether the type is `T`, a type a function emits or the stream's

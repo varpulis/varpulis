@@ -484,12 +484,12 @@ time already read and moves no clock: a run takes it, and a `.not()`
 judges it, in the order it arrives.
 
 An input event is read as it comes. A step that arrives before the run that
-needs it is opened is not matched, and an absence the run has already passed is
-not cancelled by an event that arrives after. The results of a window or of
-an absence above the pattern take their place among the events by their time:
-an event waits for the results due before it, and what waits is read in time
-order, whatever order it came in
-([What a stream reads first](../reference/windows-aggregations.md#what-a-stream-reads-first)).
+needs it is opened is not matched, and an absence the run has already passed
+is not cancelled by an event that arrives after. The results of a window, of
+an absence or of an outer join above the pattern take their place among the
+events by their time: an event waits for the results due before it, and what
+waits is read in time order, whatever order it came in ([What a stream reads
+first](../reference/windows-aggregations.md#what-a-stream-reads-first)).
 An event that a run hides,
 and could have taken in a step, counts once in the
 `sequence_steps_out_of_order` loss counter; one hidden only from an

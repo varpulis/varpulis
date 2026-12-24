@@ -2859,7 +2859,7 @@ mod tests {
     /// A burst of 5,000 keys of A, B silent: once the newest clock is past
     /// them all, A's key map holds one key, and gives its room back. After
     /// a burst of 500, a map with room for 1,024 keys or fewer, it keeps
-    /// its room.
+    /// its room. A burst of A that comes out alone gives it back too.
     #[test]
     fn a_key_map_gives_room_back_after_a_burst_of_keys() {
         for (keys, gives_back) in [(5_000, true), (500, false)] {
@@ -2880,6 +2880,15 @@ mod tests {
                 assert_eq!(held.capacity(), room);
             }
         }
+        let mut join = keyed_join(1000).with_join_type(JoinType::Left);
+        for k in 0..5_000 {
+            join.add_event("A", at("A", k, Value::Int(k), k));
+        }
+        let passed = at("B", 200_000, Value::Null, 0).timestamp;
+        assert_eq!(join.take_unmatched(&[passed; 2]).len(), 5_000);
+        let held = &join.buffers["A"];
+        assert_eq!(held.len(), 0);
+        assert!(held.capacity() <= ROOM_KEPT, "{}", held.capacity());
     }
 
     /// A lag below zero, given from Rust, is zero: with a lag of -2m and a
@@ -2901,23 +2910,30 @@ mod tests {
     /// all they take, up to the cap. Once C speaks, collection lets go of
     /// what the bounds pass. Every 500 events, the join goes on restored
     /// from its snapshot. No key holds past the cap, or an event older than
-    /// its source's bound.
+    /// its source's bound. So too in a full join of two sources, which lets go
+    /// of the events it gives alone.
     #[test]
     fn a_sources_index_files_each_key_it_holds_once() {
+        index_files_each_key_once(JoinType::Inner, 3);
+        index_files_each_key_once(JoinType::Full, 2);
+    }
+
+    fn index_files_each_key_once(kind: JoinType, count: usize) {
         let new = || {
-            three_sources(Duration::seconds(1))
-                .1
-                .with_lag(Duration::hours(1))
-                .with_max_events(4)
+            let join = keyed_sources(count, Duration::seconds(1)).1;
+            let join = join.with_join_type(kind).with_lag(Duration::hours(1));
+            join.with_max_events(4)
         };
-        let (sources, _) = three_sources(Duration::seconds(1));
+        let (sources, _) = keyed_sources(count, Duration::seconds(1));
         let mut join = new();
         let events = made_up(&sources, 6_000, 0x5851_f42d_4c95_7f2d);
         for (i, (s, event)) in events.into_iter().enumerate() {
             if s == 2 && i < 3_000 {
                 continue;
             }
+            let now = event.timestamp;
             join.add_event(&sources[s], event);
+            join.take_unmatched(&[now; 2]);
             if i % 500 == 499 {
                 let cp = join.checkpoint();
                 join = new();

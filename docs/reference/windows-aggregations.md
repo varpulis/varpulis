@@ -16,9 +16,9 @@ A join is the exception: it reads a source with no operator, such as
 `stream O = Order.watermark(out_of_order: 10s)`, by its event type, through
 others with none too, so that the `.watermark()` and `.allowed_lateness()` of
 such a stream would not reach the join: they are refused when the program loads
-(E024), and written on the join they apply. A `.watermark()` on a source with an operator holds the windows
-below the join too. How far behind an event can come and still match is
-written on the join
+(E024), and written on the join they apply. A `.watermark()` on a source with
+an operator holds the windows below the join too. How far behind an event can
+come and still match is written on the join
 ([How Long a Join Waits](joins.md#how-long-a-join-waits)).
 A stream reads another by the type its results carry: the stream's name,
 the type of its `.emit as`, or a type a function emits in its `.process()`
@@ -41,7 +41,8 @@ may never happen.
   back the windows it feeds.
 - What ended before an event comes before it, in every program: the event
   moves its type's clock, every window and absence the clocks have passed
-  closes, then the streams read the event. So over `Load =
+  closes, every outer join gives the events alone that they have passed, then
+  the streams read the event. So over `Load =
   Login.window(10s).aggregate(n: count())`, `Load as l -> Login as x` pairs
   each count with the login that ended its window. With an idle grace, what
   a quiet type held back comes after the event that arrives as the grace runs
@@ -49,8 +50,8 @@ may never happen.
   reads them in time order all the same.
 - Each stream reads what it is given in time order
   ([What a stream reads first](#what-a-stream-reads-first)): an event waits
-  while a window or an absence above the stream can still give it something
-  dated before that event.
+  while a window, an absence or an outer join above the stream can still give
+  it something dated before that event.
 - Events come one at a time, as `varpulis simulate` and a Vejas detect unit
   feed them, or in batches: a batch gives what its events give one at a
   time, the same results at the same times and in the same order. The timers
@@ -80,11 +81,12 @@ may never happen.
   several `timer()`s are due. What each close gives reaches the streams
   below, and the output, before the next close. So one pass gives the
   results of `.aggregate()`s, the matches of absences and the events that outer
-  joins give alone in time order, but for two things that come after their time. A window that a `.watermark()`
-  keeps behind an absence above it closes right after the match or the
-  cancellation that lets it, unless events can wait in its stream, or in one
-  linked to it by what one gives and the other reads: it then closes in its
-  place in time ([What a stream reads first](#what-a-stream-reads-first)).
+  joins give alone in time order, but for two things that come after their time.
+  A window that a `.watermark()` keeps behind an absence above it closes right
+  after the match or the cancellation that lets it, unless events can wait in
+  its stream, or in one linked to it by what one gives and the other reads: it
+  then closes in its place in time
+  ([What a stream reads first](#what-a-stream-reads-first)).
   A window whose events go on gives them at their
   own times when it closes (below), and what they start or feed comes then.
   A join, a sequence or an absence below two windowed streams reads what they
@@ -360,10 +362,11 @@ they came in.
   late; without one, it waits until the clock of that type moves.
 - At most 10,000 events wait for one stream, unless the host sets another number
   (`Program::set_max_waiting`). Past it, the stream reads all it has, then each
-  event as it comes, until the clock of the type that lags behind moves. Each
-  event it reads so before what was due before it counts in `events_read_early`,
-  as does each that an outer join gives alone while a stream above it can still
-  give one that matches it, and a line in the log names the stream and the type.
+  event as it comes, until the clock of the type that lags behind moves, or the
+  outer join above has let go of the event it held first. Each event it reads so
+  before what was due before it counts in `events_read_early`, as does each that
+  an outer join gives alone while a stream above it can still give one that
+  matches it, and a line in the log names the stream and what it waited for.
 - The event that ends a wait has all that waited read in its call, and so has the
   one past the maximum: up to 10,000 events for each stream, each under the
   budget of its own input event. Most rules read them in a fraction of a second.
@@ -372,8 +375,8 @@ they came in.
   grace. A small event that waits takes about 1.1 KB of memory: 11 MB for a stream
   where 10,000 wait.
 - `Program::waiting` says how many events wait for each stream, since what time
-  and for which type. After a restore, it gives the type again from the next event
-  or tick on.
+  and for which type: none below an outer join, where any later event can end the
+  wait. After a restore, it gives the type again from the next event or tick on.
 
 ## Window Types
 

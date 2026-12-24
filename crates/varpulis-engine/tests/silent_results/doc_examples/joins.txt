@@ -699,7 +699,7 @@ events:
 end
 => UnpaidOrders { order: "o4", amount: 40.0 }
 
-statement: the four differences between the left join and the absence
+statement: where the left join and the absence differ
 program:
 stream ByJoin = left_join(Order, Payment)
     .on(Order.order_id == Payment.order_id)
@@ -714,31 +714,38 @@ pattern Unpaid =
 
 stream ByAbsence = Unpaid
     .emit(n: o.n)
-says: Orders without a payment, the four differences: a payment before its
-  order (1) pays it in the join alone; one payment of the orders 2 and 3 of one
-  key pays the last in the join, and ends the wait of both in the absence; the
-  order of 60 min (4) comes out of the join when an order is 10 minutes ahead,
-  and out of the absence with the next payment; the join gives the order 6 at
-  the end of the input, and the absence does not.
+says: Orders without a payment, "They differ where": a payment before its order
+  (1) pays it in the join alone; one payment of the orders 2 and 3 of one key
+  pays the last in the join, and ends the wait of both in the absence; the
+  order 7 has no key, and the order 8 comes when the newest clock is 71 min,
+  more than the lag and the window ahead: the absence alone gives them, and the
+  join counts them; the order of 60 min (4) comes out of the join when an order
+  is 10 minutes ahead, and out of the absence with the next payment; the join
+  gives the order 6 at the end of the input, and the absence does not.
 events:
 @0m Payment { order_id: "a" }
 @1m Order { order_id: "a", n: 1 }
 @2m Order { order_id: "b", n: 2 }
 @3m Order { order_id: "b", n: 3 }
 @4m Payment { order_id: "b" }
+@5m Order { n: 7 }
 @20m Payment { order_id: "z" }
 => ByAbsence { n: 1 }
 => ByJoin { n: 2 }
+=> ByAbsence { n: 7 }
 @60m Order { order_id: "c", n: 4 }
 @71m Order { order_id: "d", n: 5 }
 => ByJoin { n: 4 }
+@60m Order { order_id: "f", n: 8 }
 @77m Payment { order_id: "z" }
 => ByAbsence { n: 4 }
+=> ByAbsence { n: 8 }
 => ByAbsence { n: 5 }
 => ByJoin { n: 5 }
 @78m Order { order_id: "e", n: 6 }
 end
 => ByJoin { n: 6 }
+losses: filters_without_value 1, late_events 1
 
 example: stream UnpaidOrders = Unpaid
 says: Orders without a payment: "It emits once per order left unpaid, when

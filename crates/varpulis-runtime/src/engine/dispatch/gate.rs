@@ -2,7 +2,8 @@
 //!
 //! A batch gives what its events give one at a time: before the streams
 //! read an event, a pass closes the windows and absences that the clocks
-//! have passed, the event's time among them ([`Engine::process_batch_sync`]).
+//! have passed, the event's time among them, and gives alone the events of
+//! outer joins that they have ([`Engine::process_batch_sync`]).
 //! A pass that closes nothing gives nothing, so a batch leaves one out until
 //! a clock reaches the earliest time anything held can close
 //! ([`CloseGate`]).
@@ -57,8 +58,9 @@
 //! `.aggregate()` gives each at its own time, before the event that filled
 //! it: a pass goes before every event then ([`GateShape::every_event`]),
 //! and no stream that closes on the clock, an outer join among them, reads
-//! one, since the load refuses it (E017). A timer's event is an input event, which its host fires at its
-//! deadline; the timers due together come in one batch, in time order.
+//! one, since the load refuses it (E017). A timer's event is an input
+//! event, which its host fires at its deadline; the timers due together
+//! come in one batch, in time order.
 //!
 //! # What a pass left out leaves behind
 //!
@@ -295,7 +297,8 @@ impl Engine {
     /// The types feeding a stream's clock that have no clock yet: each type
     /// a stream holding a time window or an absence waits for, and each
     /// type that streams make and that has not come from outside yet. Only
-    /// the first event of a program's types finds any.
+    /// the first event of a program's types finds any. Those of an outer join
+    /// are left out: the first event of one can only move its clock on.
     fn unclocked_sources(&mut self) -> Vec<String> {
         let order = self.window_close_order();
         let mut unclocked: Vec<String> = Vec::new();
