@@ -1024,6 +1024,7 @@ impl Program {
         self.losses_base = self.engine.loss_counters();
         self.losses_base.times_unreadable = before.times_unreadable;
         self.losses_base.filters_without_value = before.filters_without_value;
+        self.losses_base.closure_events_unasked = before.closure_events_unasked;
         if restored.is_ok() {
             // A timer resumes its schedule: it fires next where it would
             // have, one of another period by its own from there on, and a

@@ -133,6 +133,9 @@ fn meaning(counter: &str) -> &'static str {
         }
         "events_read_early" => "events a stream read before what was due before them",
         "inputs_cut" => "events cut to the limits of an input",
+        "closure_events_unasked" => {
+            "events past the twenty that a closure lists: they wait for nothing"
+        }
         _ => "see the documentation of the engine's loss counters",
     }
 }

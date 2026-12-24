@@ -1245,11 +1245,17 @@ fn leave_closure(
 /// `closure` takes the event, in the capture of the run: whether the event
 /// is among those it lists, whatever the emission mode.
 fn take_in_closure(ctx: &Step<'_>, run: &mut Run, closure: &State) -> bool {
-    run.kleene_capture.get_or_insert_with(Box::default).take(
+    let listed = run.kleene_capture.get_or_insert_with(Box::default).take(
         ctx.event,
         closure.alias.as_deref(),
         ctx.limits.max_events,
-    )
+    );
+    if !listed {
+        if let Some(waited) = &ctx.nfa.waited {
+            waited.note_past_the_list(closure.id);
+        }
+    }
+    listed
 }
 
 /// What `closure` gives once the run has taken an event into it: under

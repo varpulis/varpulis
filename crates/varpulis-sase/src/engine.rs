@@ -20,7 +20,7 @@ use super::backpressure::{
 };
 use super::completed::{Completed, Matches};
 use super::deadlines::{ListedDeadlines, PartitionDeadlines};
-use super::each::{Asks, Look, Restored, Waited};
+use super::each::{take_unasked, Asks, Look, Restored, Waited};
 use super::event_index::EventTypeIndex;
 use super::event_parts::{rest_holds, EventParts};
 use super::event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
@@ -141,6 +141,11 @@ pub struct SaseEngine {
     /// input event's budget lasts, the count is the same with the index and
     /// without (`run_index`).
     pub total_events_without_value: u64,
+    /// Cumulative count of events that a closure took past those it lists, where a later
+    /// step, an absence, a `.not()` or a condition on the closure's event asks each: such
+    /// an event waits for nothing, and gives no match. One per event, however many runs
+    /// took it so; not kept in a checkpoint.
+    pub total_closure_events_unasked: u64,
     /// Cumulative count of events an open run hid for being stamped before
     /// the latest event it took ([`Run::hides`], H45), and could have taken
     /// in a step (`advance::could_take`): under event time, a step out of
@@ -300,6 +305,10 @@ impl std::fmt::Debug for SaseEngine {
             .field(
                 "total_events_without_value",
                 &self.total_events_without_value,
+            )
+            .field(
+                "total_closure_events_unasked",
+                &self.total_closure_events_unasked,
             )
             .field("total_steps_out_of_order", &self.total_steps_out_of_order)
             .field("total_and_events_evicted", &self.total_and_events_evicted)
@@ -1372,6 +1381,7 @@ impl SaseEngine {
             total_runs_created: 0,
             total_runs_completed: 0,
             total_events_without_value: 0,
+            total_closure_events_unasked: 0,
             total_steps_out_of_order: 0,
             total_and_events_evicted: 0,
             event_type_index,
@@ -3431,13 +3441,15 @@ impl SaseEngine {
 
     /// Run `process` for one event, and count the event in
     /// [`Self::total_events_without_value`] when a step's condition could
-    /// not judge it, and in [`Self::total_and_events_evicted`] when a run let
-    /// go of a waiting one.
+    /// not judge it, in [`Self::total_and_events_evicted`] when a run let go of a
+    /// waiting one, and in [`Self::total_closure_events_unasked`].
     fn counting<R>(&mut self, process: impl FnOnce(&mut Self) -> R) -> R {
         take_without_value();
         take_evicted();
+        take_unasked();
         let result = process(self);
         self.total_events_without_value += u64::from(take_without_value());
+        self.total_closure_events_unasked += u64::from(take_unasked());
         self.total_and_events_evicted += u64::from(take_evicted());
         result
     }

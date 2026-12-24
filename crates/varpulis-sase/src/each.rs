@@ -24,6 +24,7 @@
 //! closure is asked once for the run, as in the other emission modes:
 //! `all LoginFailed as f where user == first.user -> LoginOk where user == f.user`.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -55,6 +56,8 @@ pub(crate) struct Waited {
     /// Under `.each()`. In another mode, this is for the runs that a restore brings
     /// back from it, with events that wait no more ([`Restored`]).
     pub(crate) each: bool,
+    /// Whether something after the closure asks each of its events.
+    asks_each: bool,
     pub(crate) closure: usize,
     pub(crate) alias: Arc<str>,
     /// Where a run waits once the closure is over and before the next step has
@@ -173,6 +176,19 @@ impl Look {
         let taken = run.kleene_capture.as_deref();
         taken.is_some_and(|taken| taken.one_waiting(&waited.alias, may_fit))
     }
+}
+
+thread_local! {
+    /// Set when a closure whose events are each asked takes the event being processed
+    /// on this thread past those that it lists. The engine reads and clears it once per
+    /// event (`SaseEngine::total_closure_events_unasked`).
+    static UNASKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a closure took the event past those that it asks since the last call, and
+/// clear it.
+pub(crate) fn take_unasked() -> bool {
+    UNASKED.with(|noted| noted.replace(false))
 }
 
 /// What the runs that a restore brings back hold of the closure whose events can
@@ -313,8 +329,11 @@ impl Nfa {
         let before_clauses = clauses.iter();
         let before_clauses = before_clauses.map(|clause| look(clause.predicate.as_ref(), &all));
         let before_clauses = before_clauses.collect();
+        let of_a_clause = clauses.iter().any(|clause| clause.asks_each);
+        let gives = last.gives.is_some();
         self.waited = Some(Box::new(Waited {
             each,
+            asks_each: !steps.is_empty() || !absences.is_empty() || of_a_clause || gives,
             closure,
             alias,
             after,
@@ -381,6 +400,14 @@ impl State {
 }
 
 impl Waited {
+    /// The closure `state` took the event at hand past those that it lists: it waits for
+    /// nothing, and its match does not come.
+    pub(crate) fn note_past_the_list(&self, state: usize) {
+        if self.asks_each && state == self.closure {
+            UNASKED.with(|noted| noted.set(true));
+        }
+    }
+
     /// How many events the closure lists.
     fn listed(&self, run: &Run) -> u32 {
         let taken = run.kleene_capture.as_deref();

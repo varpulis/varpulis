@@ -673,6 +673,32 @@ fn a_closure_goes_on_past_the_events_that_it_lists() {
     let lines = format!("{taken}; @30s C {{ k: 20 }}; @31s C {{ k: 25 }}; @32s D {{ k: 0 }}");
     let of_each: Vec<String> = (1..=20).map(|k| format!("c=25 k={k} @32")).collect();
     assert_eq!(given(both, &lines), of_each);
+    // Past them an event waits for nothing: the program counts it where each is asked.
+    let lines = format!("{taken}; @30s C {{ k: 25 }}; @31s C {{ k: 3 }}");
+    let one = |own: &str, step: &str, ops: &str| {
+        format!(
+            "stream S = A as a -> all B {own} as b -> C {step} as c
+                .within(1h) {ops} .emit(k: b.k, c: c.k)"
+        )
+    };
+    let by_k = "where k == b.k";
+    for (vpl, of_the_25th, of_the_3rd, unasked) in [
+        (one("", by_k, ""), 0, 1, 5),
+        (one("", "", ".where(b.k > 0)"), 20, 0, 5),
+        (one("", "", ".not(M where k == b.k)"), 20, 0, 5),
+        (one("", "", ""), 20, 0, 0),
+        (one("", "where k == a.k + 25", ""), 20, 0, 0),
+        (one("", by_k, ".longest()"), 1, 0, 0),
+    ] {
+        let mut program = compile(&vpl);
+        let mut of = [0, 0];
+        for event in events(&lines) {
+            let of_the_third = event.data.get("k").is_some_and(|k| k.as_int() == Some(3));
+            of[usize::from(of_the_third)] += program.feed(event).unwrap().len();
+        }
+        assert_eq!(of, [of_the_25th, of_the_3rd], "{vpl}");
+        assert_eq!(program.losses().closure_events_unasked, unasked, "{vpl}");
+    }
 }
 
 /// A program can change between a snapshot and its restore ([`Program::restore`]). An
