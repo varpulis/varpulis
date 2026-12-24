@@ -2098,13 +2098,10 @@ fn test_consistent_predicate_no_postponing() {
 }
 
 #[test]
-fn test_postponed_predicate_monotonic() {
-    // SEQ(A, B+ WHERE b.val >= b.val, C) — self-referencing predicate
-    // The predicate references the Kleene alias itself → Inconsistent → postponed
-    // Events: B(5), B(3), B(4), B(6)
-    // Self-referencing CompareRef predicates are now eagerly evaluated:
-    // captured["b"] is updated to the last accepted Kleene event, so each
-    // new event is compared against the previous accepted event (sliding window).
+fn test_kleene_self_reference_monotonic() {
+    // SEQ(A, B+ WHERE b.val >= b.val, C) — self-referencing predicate:
+    // captured["b"] is the last event the closure took, so each new event is
+    // compared with it.
     // Events [5, 3, 4, 6]: 5 enters, 3 < 5 rejected, 4 < 5 rejected, 6 >= 5 accepted.
     let pattern = PatternBuilder::seq(vec![
         PatternBuilder::event("A"),
@@ -2141,7 +2138,7 @@ fn test_postponed_predicate_monotonic() {
 }
 
 #[test]
-fn test_postponed_fewer_valid_combinations() {
+fn test_kleene_self_reference_strictly_increasing() {
     // SEQ(A, B+ WHERE b.val > b.val, C) — strict greater-than self-reference.
     // With eager evaluation (sliding window): 10 enters, 5 < 10 rejected,
     // 3 < 10 rejected. Only single-element [10] remains.
@@ -2212,9 +2209,9 @@ fn test_kleene_accumulation_cap() {
 }
 
 #[test]
-fn test_kleene_deferred_predicate_enumeration_cap() {
-    // With a deferred predicate and MAX_KLEENE_EVENTS events,
-    // enumeration should not produce more than MAX_ENUMERATION_RESULTS.
+fn test_kleene_self_reference_enumeration_cap() {
+    // With a self-referencing predicate and MAX_KLEENE_EVENTS events, no more
+    // than MAX_ENUMERATION_RESULTS matches come.
     let pattern = PatternBuilder::seq(vec![
         PatternBuilder::event("A"),
         PatternBuilder::one_or_more(SasePattern::Event {
@@ -2233,9 +2230,7 @@ fn test_kleene_deferred_predicate_enumeration_cap() {
     let mut engine = SaseEngine::new(pattern).with_emission_mode(EmissionMode::Longest);
     engine.process(&make_event("A", vec![]));
 
-    // 20 monotonically increasing events → most combinations pass the
-    // deferred predicate (val >= prev.val), producing potentially
-    // many results. The cap should limit output.
+    // 20 increasing events, each taken by the closure (val >= prev.val).
     for i in 0..20 {
         engine.process(&make_event("B", vec![("val", Value::Int(i))]));
     }

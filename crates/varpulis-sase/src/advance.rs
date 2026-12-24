@@ -8,16 +8,16 @@ use varpulis_core::event::every_event_has;
 use varpulis_core::Value;
 
 use super::and_op::{AndConfig, AndOption, AndState, NegationInfo, WaitingEvent};
-use super::enumeration::enumerate_with_filter;
+use super::completed::Completed;
 use super::event_parts::{rest_holds, EventParts};
-use super::kleene::{KleeneCapture, KleeneLimits};
+use super::kleene::KleeneLimits;
 use super::negation::NegationConstraint;
 use super::nfa::{GroupKey, Nfa, State, StateType};
 use super::predicate::{
     are_equal, eval_predicate, note_without_value, predicate_references_alias, predicate_value,
     predicate_verdict, quietly, takes_after_base, WasCut,
 };
-use super::types::{CompareOp, Predicate, StackEntry};
+use super::types::{CompareOp, Predicate};
 
 /// Whether `prev` carries every field the condition reads through `alias`:
 /// a closure's first event then reads its condition with the alias bound to
@@ -453,7 +453,7 @@ fn negated((truth, _): Verdict) -> Verdict {
     (truth.map(|holds| !holds), false)
 }
 use super::run::{OrFamily, Run};
-use super::types::{EmissionMode, MatchResult, SelectionStrategy, SharedEvent};
+use super::types::{EmissionMode, SelectionStrategy, SharedEvent};
 use crate::clock::Timestamp;
 use crate::ExprEvaluator;
 
@@ -461,12 +461,10 @@ use crate::ExprEvaluator;
 #[allow(dead_code)]
 pub(crate) enum RunAdvanceResult {
     Continue,
-    Complete(MatchResult),
+    /// The run is over, and gives its matches.
+    Complete(Completed),
     /// For `Each` mode: emit a result but keep the run active for more matches
-    CompleteAndContinue(MatchResult),
-    /// The matches of a run whose closure gives several: one per event of it
-    /// (`Each`), one per subset of what it lists (`Subsets`).
-    CompleteMulti(Vec<MatchResult>),
+    CompleteAndContinue(Completed),
     /// Run finished without producing a final match. Used by `Each` mode when
     /// a terminator transitions the NFA to Accept after Kleene events were
     /// already emitted during accumulation — emitting again at the terminator
@@ -477,18 +475,18 @@ pub(crate) enum RunAdvanceResult {
     /// closure under strict contiguity by the next event. The run gives
     /// these matches (none under `.each()`, which gave them as the closure
     /// grew); the event is not in it, so under `.stnm()` it may open a run.
-    Broken(Vec<MatchResult>),
+    Broken(Option<Completed>),
     Invalidate,
     NoMatch,
 }
 
 impl RunAdvanceResult {
-    /// The matches a run that completes gives.
-    pub(crate) fn into_matches(self) -> Vec<MatchResult> {
+    /// What a run that completes gives, if anything.
+    pub(crate) fn completed(self) -> Option<Completed> {
         match self {
-            Self::Complete(m) => vec![m],
-            Self::CompleteMulti(ms) | Self::Broken(ms) => ms,
-            _ => Vec::new(),
+            Self::Complete(completed) => Some(completed),
+            Self::Broken(completed) => completed,
+            _ => None,
         }
     }
 }
@@ -686,88 +684,26 @@ pub(crate) fn advance_run(
 /// Complete a run, at an event or at the deadline of its last absence,
 /// dispatching on the engine's emission mode.
 ///
-/// - **Each**: one match per event of the closure. Those of a closure that
-///   ends the pattern were already emitted via `CompleteAndContinue` during
-///   Kleene accumulation. The terminator should not produce another match;
-///   return `Drained` so the caller drops the run silently.
-/// - **Longest**: emit a single `Complete` with the longest captured sequence.
-/// - **Subsets**: enumerate all non-empty subsets of the Kleene capture and
-///   return `CompleteMulti`. This is the SASE+ paper-correct STAM verbose
-///   output mode.
+/// - **Each**: one match per event of the last closure that a step or an
+///   absence follows. Those of a closure that ends the pattern were given as it
+///   took each event ([`grown`]): the run is `Drained`, and dropped silently.
+/// - **Longest**: one match, of all that the run took.
+/// - **Subsets**: one match per non-empty subset of what each closure lists.
 ///
-/// A deferred predicate (Expr-based cross-event constraint) forces enumeration
-/// regardless of mode, because the predicate can only be evaluated against
-/// concrete event combinations.
+/// A run that went through no closure gives one match.
 pub(crate) fn complete_run(
     run: &mut Run,
     limits: KleeneLimits,
-    evaluator: Option<&dyn ExprEvaluator>,
     mode: EmissionMode,
     nfa: &Nfa,
 ) -> RunAdvanceResult {
-    // Only a closure that ends the pattern emits while it accumulates.
-    let emitted_while_accumulating = nfa.has_final_kleene();
-    // Deferred predicate forces enumeration regardless of mode.
-    if let Some(ref kc) = run.kleene_capture {
-        if kc.deferred_predicate.is_some() {
-            return RunAdvanceResult::CompleteMulti(enumerate_with_filter(
-                run,
-                limits.max_results,
-                evaluator,
-            ));
-        }
-    }
-
-    let has_kleene_capture = run.kleene_capture.is_some();
-
-    match mode {
-        // Each mode: if a Kleene was active, matches were already emitted via
-        // CompleteAndContinue during accumulation — drain silently to avoid
-        // duplicating. If there was no Kleene (regular sequence pattern),
-        // emit the single final match normally.
-        // Only a closure that ends the pattern emits while it accumulates;
-        // after `A -> all B -> C` the match exists once C has arrived, and
-        // it is emitted then, once per closure event.
-        EmissionMode::Each if has_kleene_capture && emitted_while_accumulating => {
-            RunAdvanceResult::Drained
-        }
-        EmissionMode::Each if has_kleene_capture => {
-            RunAdvanceResult::CompleteMulti(each_closure_event(run, nfa.followed_closure_alias()))
-        }
-        EmissionMode::Each => RunAdvanceResult::Complete(MatchResult {
-            completed_at: None,
-            kleene_truncated: run.past_the_lists(),
-            unlisted: run.past_the_lists(),
-            enumeration_truncated: false,
-            captured: std::mem::take(&mut run.captured),
-            stack: std::mem::take(&mut run.stack),
-            duration: run.started_at.elapsed(),
-        }),
-        // Subsets mode: enumerate all non-empty subsets of the Kleene capture
-        // (paper-correct STAM verbose). For non-Kleene patterns, single match.
-        EmissionMode::Subsets if has_kleene_capture => RunAdvanceResult::CompleteMulti(
-            enumerate_with_filter(run, limits.max_results, evaluator),
-        ),
-        EmissionMode::Subsets => RunAdvanceResult::Complete(MatchResult {
-            completed_at: None,
-            kleene_truncated: run.past_the_lists(),
-            unlisted: run.past_the_lists(),
-            enumeration_truncated: false,
-            captured: std::mem::take(&mut run.captured),
-            stack: std::mem::take(&mut run.stack),
-            duration: run.started_at.elapsed(),
-        }),
-        // Longest mode: single emit with the last/longest captured sequence.
-        EmissionMode::Longest => RunAdvanceResult::Complete(MatchResult {
-            completed_at: None,
-            kleene_truncated: run.past_the_lists(),
-            unlisted: run.past_the_lists(),
-            enumeration_truncated: false,
-            captured: std::mem::take(&mut run.captured),
-            stack: std::mem::take(&mut run.stack),
-            duration: run.started_at.elapsed(),
-        }),
-    }
+    RunAdvanceResult::Complete(match mode {
+        _ if run.kleene_capture.is_none() => Completed::whole(run),
+        EmissionMode::Each if nfa.has_final_kleene() => return RunAdvanceResult::Drained,
+        EmissionMode::Each => Completed::each(run, nfa.followed_closure_alias()),
+        EmissionMode::Longest => Completed::whole(run),
+        EmissionMode::Subsets => Completed::subsets(run, limits.max_results),
+    })
 }
 
 /// The matches a run gives when its `within` elapses. A closure that ends
@@ -779,78 +715,15 @@ pub(crate) fn complete_at_deadline(
     nfa: &Nfa,
     run: &mut Run,
     limits: KleeneLimits,
-    evaluator: Option<&dyn ExprEvaluator>,
     mode: EmissionMode,
-) -> Vec<MatchResult> {
+) -> Option<Completed> {
     let state = &nfa.states[run.current_state];
     let final_closure =
         state.state_type == StateType::Kleene && state.self_loop && state.has_epsilon_to_accept;
     if mode == EmissionMode::Each || run.invalidated || !final_closure {
-        return Vec::new();
+        return None;
     }
-    complete_run(run, limits, evaluator, mode, nfa).into_matches()
-}
-
-/// `.each()` for a closure followed by another step (`A -> all B -> C`), or
-/// by an absence that ends the pattern (`A -> all B -> NOT C`): one match per
-/// closure event, given when the pattern completes, each with the closure as
-/// it stood at that event (so `count(b)` is 1, 2, ... n) and every step after
-/// it.
-///
-/// `closure_alias` is the closure's in the NFA. Every event of it is on the
-/// stack under that name, in a run restored from a snapshot too.
-fn each_closure_event(run: &mut Run, closure_alias: Option<&str>) -> Vec<MatchResult> {
-    let alias = closure_alias.map(str::to_string);
-    let kleene_truncated = run.past_the_lists();
-    let duration = run.started_at.elapsed();
-    let stack = std::mem::take(&mut run.stack);
-    let captured = std::mem::take(&mut run.captured);
-    let closure: Vec<usize> = match &alias {
-        Some(a) => stack
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.alias.as_deref() == Some(a.as_str()))
-            .map(|(i, _)| i)
-            .collect(),
-        None => Vec::new(),
-    };
-    let (Some(alias), false) = (alias, closure.is_empty()) else {
-        return vec![MatchResult {
-            completed_at: None,
-            kleene_truncated,
-            unlisted: kleene_truncated,
-            enumeration_truncated: false,
-            captured,
-            stack,
-            duration,
-        }];
-    };
-    // Each match has the other closures whole.
-    let closures = run.kleene_capture.iter().flat_map(|kc| kc.by_closure());
-    let others = closures.filter(|(of, ..)| *of != Some(alias.as_str()));
-    let unlisted = others.fold(0u32, |sum, (.., past)| sum.saturating_add(past));
-    closure
-        .iter()
-        .map(|&upto| {
-            let stack_upto: Vec<StackEntry> = stack
-                .iter()
-                .enumerate()
-                .filter(|(i, e)| e.alias.as_deref() != Some(alias.as_str()) || *i <= upto)
-                .map(|(_, e)| e.clone())
-                .collect();
-            let mut captured_upto = captured.clone();
-            captured_upto.insert(alias.clone(), Arc::clone(&stack[upto].event));
-            MatchResult {
-                completed_at: None,
-                kleene_truncated,
-                unlisted,
-                enumeration_truncated: false,
-                captured: captured_upto,
-                stack: stack_upto,
-                duration,
-            }
-        })
-        .collect()
+    complete_run(run, limits, mode, nfa).completed()
 }
 
 /// PERF-01: Optimized version that takes SharedEvent to avoid redundant cloning.
@@ -982,7 +855,7 @@ fn advance_inner(
             parts,
             None,
         ) {
-            AndOffer::Completed => finish_and(nfa, run, limits, evaluator, mode),
+            AndOffer::Completed => finish_and(nfa, run, limits, mode),
             AndOffer::Taken => RunAdvanceResult::Continue,
             AndOffer::Refuted => RunAdvanceResult::Invalidate,
             AndOffer::NotTaken => match strategy {
@@ -1014,7 +887,7 @@ fn advance_inner(
 
     // Check if we're at an accept state
     if current_state.state_type == StateType::Accept {
-        return complete_run(run, limits, evaluator, mode, nfa);
+        return complete_run(run, limits, mode, nfa);
     }
 
     let ctx = step();
@@ -1034,7 +907,7 @@ fn advance_inner(
         let eps_state = &nfa.states[eps_id];
 
         if eps_state.state_type == StateType::Accept {
-            return complete_run(run, limits, evaluator, mode, nfa);
+            return complete_run(run, limits, mode, nfa);
         }
 
         match follow(&ctx, run, eps_id, true, effects) {
@@ -1127,8 +1000,7 @@ fn advance_in_closure(
                 && of_the_group(closure, run, event, ctx.evaluator)
                 && !says_nothing(closure, event));
         return if ends {
-            let done = complete_run(run, ctx.limits, ctx.evaluator, ctx.mode, nfa);
-            RunAdvanceResult::Broken(done.into_matches())
+            RunAdvanceResult::Broken(complete_run(run, ctx.limits, ctx.mode, nfa).completed())
         } else {
             RunAdvanceResult::NoMatch
         };
@@ -1163,28 +1035,18 @@ fn leave_closure(
     closure: &State,
     effects: &mut OrEffects,
 ) -> Followed {
-    let mut forked = false;
-    for &exit in &closure.epsilon_transitions {
-        match follow(ctx, run, exit, true, effects) {
-            Followed::Nothing => {}
-            Followed::Forked => forked = true,
-            moved => return moved,
-        }
-    }
-    if forked {
-        Followed::Forked
-    } else {
-        Followed::Nothing
-    }
+    let exits = closure.epsilon_transitions.iter();
+    Followed::first_moved(exits.map(|&exit| follow(ctx, run, exit, true, effects)))
 }
 
 /// `closure` takes the event, in the capture of the run: whether the event
-/// is among those it lists. It is accumulated under every emission mode, for
-/// `.subsets()`, or a deferred predicate, to enumerate at completion.
+/// is among those it lists, whatever the emission mode.
 fn take_in_closure(ctx: &Step<'_>, run: &mut Run, closure: &State) -> bool {
-    run.kleene_capture
-        .get_or_insert_with(|| Box::new(KleeneCapture::entering(closure)))
-        .take(ctx.event, closure.alias.as_deref(), ctx.limits.max_events)
+    run.kleene_capture.get_or_insert_with(Box::default).take(
+        ctx.event,
+        closure.alias.as_deref(),
+        ctx.limits.max_events,
+    )
 }
 
 /// What `closure` gives once the run has taken an event into it: under
@@ -1196,15 +1058,7 @@ fn grown(ctx: &Step<'_>, run: &Run, closure: &State) -> RunAdvanceResult {
     if ctx.mode != EmissionMode::Each || !closure.has_epsilon_to_accept {
         return RunAdvanceResult::Continue;
     }
-    RunAdvanceResult::CompleteAndContinue(MatchResult {
-        completed_at: None,
-        kleene_truncated: run.past_the_lists(),
-        unlisted: run.past_the_lists(),
-        enumeration_truncated: false,
-        captured: run.captured.clone(),
-        stack: run.stack.clone(),
-        duration: run.started_at.elapsed(),
-    })
+    RunAdvanceResult::CompleteAndContinue(Completed::so_far(run))
 }
 
 /// What becomes of a run whose event went into `or` alternatives on its
@@ -1240,6 +1094,21 @@ enum Followed {
     /// The event went into `or` alternatives on copies of the run, which
     /// stays where it was.
     Forked,
+}
+
+impl Followed {
+    /// What `ways` did, each tried in turn until one moves the run.
+    fn first_moved(ways: impl Iterator<Item = Self>) -> Self {
+        let mut done = Self::Nothing;
+        for way in ways {
+            match way {
+                Self::Nothing => {}
+                Self::Forked => done = Self::Forked,
+                moved => return moved,
+            }
+        }
+        done
+    }
 }
 
 /// How a run at `split` treats the transition to `next`.
@@ -1417,24 +1286,12 @@ fn leave_absence(ctx: &Step<'_>, run: &mut Run, effects: &mut OrEffects) -> Foll
     if state.state_type == StateType::Negation {
         return follow_past_negation(ctx, run, run.current_state, effects);
     }
-    let mut forked = false;
-    for &eps_id in &state.epsilon_transitions {
-        for &next_id in &nfa.states[eps_id].transitions {
-            if nfa.states[next_id].state_type != StateType::Negation {
-                continue;
-            }
-            match past_negation_reached_by_epsilon(ctx, run, next_id, effects) {
-                Followed::Nothing => {}
-                Followed::Forked => forked = true,
-                moved => return moved,
-            }
-        }
-    }
-    if forked {
-        Followed::Forked
-    } else {
-        Followed::Nothing
-    }
+    let exits = state.epsilon_transitions.iter();
+    let next = exits.flat_map(|&exit| &nfa.states[exit].transitions);
+    let negated = next.filter(|&&next| nfa.states[next].state_type == StateType::Negation);
+    Followed::first_moved(
+        negated.map(|&next| past_negation_reached_by_epsilon(ctx, run, next, effects)),
+    )
 }
 
 /// Offer the event to the steps after the negated step `neg_id`, which is
@@ -1935,7 +1792,7 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
         ) {
             AndOffer::Completed => {
                 run.current_state = next_id;
-                Some(finish_and(nfa, run, limits, evaluator, mode))
+                Some(finish_and(nfa, run, limits, mode))
             }
             AndOffer::Taken => {
                 run.current_state = next_id;
@@ -1955,7 +1812,7 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
     run.push_at(Arc::clone(event), next_state.alias.clone(), now);
 
     if next_state.state_type == StateType::Accept {
-        return Some(complete_run(run, limits, evaluator, mode, nfa));
+        return Some(complete_run(run, limits, mode, nfa));
     }
 
     // Arrive at a negated step now rather than on the next event.
@@ -2299,11 +2156,10 @@ fn finish_and(
     nfa: &Nfa,
     run: &mut Run,
     limits: KleeneLimits,
-    evaluator: Option<&dyn ExprEvaluator>,
     mode: EmissionMode,
 ) -> RunAdvanceResult {
     if nfa.states[run.current_state].state_type == StateType::Accept {
-        return complete_run(run, limits, evaluator, mode, nfa);
+        return complete_run(run, limits, mode, nfa);
     }
     // `(A and B) -> NOT C`: the absence starts when the AND completes.
     enter_negation_if_next(nfa, run);

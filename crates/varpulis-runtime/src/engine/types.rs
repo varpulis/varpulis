@@ -908,6 +908,9 @@ pub struct StreamProcessResult {
     pub given: super::output::OutgoingEvents,
     /// The stream's results, for the streams that read it.
     pub output_events: Vec<SharedEvent>,
+    /// How many results it had that no stream reads and that do not go out:
+    /// they end with the stream.
+    pub(super) unread: usize,
 }
 
 impl StreamProcessResult {
@@ -915,6 +918,12 @@ impl StreamProcessResult {
     pub(super) fn take(&mut self, next: Self) {
         self.given.extend(next.given);
         self.output_events.extend(next.output_events);
+        self.unread += next.unread;
+    }
+
+    /// How many results the stream had.
+    pub(super) fn results(&self) -> usize {
+        self.output_events.len() + self.unread
     }
 }
 

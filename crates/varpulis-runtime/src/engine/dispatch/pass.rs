@@ -98,7 +98,7 @@ use varpulis_core::time_range;
 use super::super::types::{StreamDefinition, WindowType};
 use super::gate::{first_time_window, move_window_clock, next_close, window_due};
 use super::{before, Ahead, CloseTimes, Engine, WindowCloser};
-use crate::event::SharedEvent;
+use crate::sase::Matches;
 
 /// Where each stream of a pass stands, by its place in close order.
 pub(super) struct PassOrder {
@@ -124,7 +124,7 @@ pub(super) enum Settle {
     /// close times, and gives what that completes
     /// ([`Engine::collect_absences`]); the rest of the close runs it, then
     /// closes the stream's windows ([`Engine::close_collected`]).
-    Close(Option<(usize, Vec<SharedEvent>)>),
+    Close(Option<(usize, Matches)>),
     /// A close, the earliest due then ([`due_in`]).
     Due(DateTime<Utc>),
 }

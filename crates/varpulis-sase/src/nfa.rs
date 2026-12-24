@@ -73,8 +73,6 @@ pub struct State {
     pub and_config: Option<AndConfig>,
     /// NEG-01: For negation states - info about what to forbid
     pub negation_info: Option<NegationInfo>,
-    /// SIGMOD 2014: Inconsistent predicate postponed to enumeration phase
-    pub postponed_predicate: Option<Predicate>,
     /// PERF: Pre-computed flag — true when an epsilon transition leads to Accept.
     /// Avoids per-event iteration over epsilon_transitions in Kleene hot paths.
     pub has_epsilon_to_accept: bool,
@@ -370,7 +368,6 @@ impl State {
             timeout: None,
             and_config: None,
             negation_info: None,
-            postponed_predicate: None,
             has_epsilon_to_accept: false,
             is_greedy: false,
             trend_group: None,

@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 
-use super::nfa::State;
-use super::types::{Predicate, SharedEvent, MAX_ENUMERATION_RESULTS, MAX_KLEENE_EVENTS};
+use super::types::{SharedEvent, StackEntry, MAX_ENUMERATION_RESULTS, MAX_KLEENE_EVENTS};
 
 /// What the closures of a run took, each closure on its own.
 ///
@@ -18,8 +17,6 @@ use super::types::{Predicate, SharedEvent, MAX_ENUMERATION_RESULTS, MAX_KLEENE_E
 pub struct KleeneCapture {
     /// The closures that took an event, in the order they took their first.
     closures: Vec<Closure>,
-    /// SIGMOD 2014: Deferred predicate for postponed evaluation during enumeration
-    pub deferred_predicate: Option<Predicate>,
 }
 
 /// What one closure took.
@@ -38,15 +35,6 @@ impl KleeneCapture {
     /// What a run that no closure has given an event holds.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// What a run holds as it enters the closure of `state`, its first,
-    /// before the closure takes the event.
-    pub(crate) fn entering(state: &State) -> Self {
-        Self {
-            deferred_predicate: state.postponed_predicate.clone(),
-            ..Self::new()
-        }
     }
 
     /// The closure `alias` takes `event`: into its list, or past it when the
@@ -126,18 +114,35 @@ impl KleeneCapture {
         self
     }
 
+    /// The same closures, each with the entries of `stack` that say what the
+    /// events it lists say, under its alias and in their order: a snapshot
+    /// writes an event of a run once for its stack and once for its closure.
+    /// `None` when one is not there, or when a closure has no alias, as in a
+    /// snapshot that does not say whose its events are.
+    pub(crate) fn listed_in(&self, stack: &[StackEntry]) -> Option<Self> {
+        let mut listed = Self::new();
+        for closure in &self.closures {
+            let alias = Some(closure.alias.as_deref()?);
+            let mut named = stack.iter().filter(|entry| entry.alias.as_deref() == alias);
+            for event in &closure.events {
+                let says_the_same = |entry: &&StackEntry| {
+                    let of_the_stack = &entry.event;
+                    (
+                        &of_the_stack.event_type,
+                        of_the_stack.timestamp,
+                        &of_the_stack.data,
+                    ) == (&event.event_type, event.timestamp, &event.data)
+                };
+                listed.take(&named.find(says_the_same)?.event, alias, u32::MAX);
+            }
+        }
+        Some(listed)
+    }
+
     /// The events the closures list, one closure after the other, each in the
     /// order it took them.
     pub fn events(&self) -> impl Iterator<Item = &SharedEvent> {
         self.closures.iter().flat_map(|closure| &closure.events)
-    }
-
-    /// Number of events the closures list.
-    pub fn event_count(&self) -> usize {
-        self.closures
-            .iter()
-            .map(|closure| closure.events.len())
-            .sum()
     }
 
     /// Whether no closure took an event.
@@ -151,25 +156,6 @@ impl KleeneCapture {
         Subsets {
             of: self.closures.iter().map(listed).collect(),
         }
-    }
-
-    /// The events of `subset`, in the order the closures took them, each with
-    /// the alias of its closure.
-    pub(crate) fn taken<'c>(
-        &'c self,
-        subset: &'c Subsets,
-    ) -> impl Iterator<Item = (Option<&'c str>, &'c SharedEvent)> {
-        let closures = self.closures.iter().enumerate();
-        closures.flat_map(move |(at, closure)| {
-            let places = 0..closure.events.len() as u32;
-            let taken = places.filter(move |place| subset.takes(at, *place));
-            taken.map(|place| (closure.alias.as_deref(), &closure.events[place as usize]))
-        })
-    }
-
-    /// The alias of the closure that took its first event first.
-    pub(crate) fn first_alias(&self) -> Option<&str> {
-        self.closures.first()?.alias.as_deref()
     }
 
     /// Where `event` is, when a closure lists it: the closure, and the place
@@ -198,7 +184,6 @@ pub(crate) struct Subsets {
 
 impl Subsets {
     /// How many there are, from the first, or the most a number can say.
-    #[cfg(test)]
     pub(crate) fn count(&self) -> usize {
         let of_one = |listed| 1usize.checked_shl(listed).map_or(usize::MAX, |n| n - 1);
         self.of.iter().fold(1, |product: usize, (listed, _)| {
@@ -283,7 +268,7 @@ mod tests {
                 [(Some("b"), listed, past), (Some("c"), listed, past)]
             );
             assert_eq!(capture.truncated(), 2 * past);
-            assert_eq!(capture.event_count(), 2 * listed);
+            assert_eq!(capture.events().count(), 2 * listed);
         }
     }
 
@@ -340,7 +325,9 @@ mod tests {
                 let of_one = every(0, *n as u32).split_off(1);
                 let with = |before: &Vec<Vec<u32>>| {
                     let of_one = of_one.iter();
-                    let with: Vec<_> = of_one.map(|of| [&before[..], &[of.clone()]].concat()).collect();
+                    let with: Vec<_> = of_one
+                        .map(|of| [&before[..], &[of.clone()]].concat())
+                        .collect();
                     with
                 };
                 expected = expected.iter().flat_map(with).collect();
@@ -362,7 +349,10 @@ mod tests {
             assert_eq!(given, expected, "{listed} events");
             let count = listing(&[listed]).subsets().count();
             assert_eq!(count == usize::MAX, listed >= 64);
-            assert_eq!(listing(&[listed, listed]).subsets().count() == usize::MAX, listed > 32);
+            assert_eq!(
+                listing(&[listed, listed]).subsets().count() == usize::MAX,
+                listed > 32
+            );
         }
     }
 }

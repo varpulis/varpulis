@@ -70,16 +70,27 @@ pub struct Route {
     /// an `.emit()` or a `.process()` makes have their type, and a result has
     /// its own at the end of the pipeline.
     named: bool,
+    /// Where it stands among the ways of its stream. What the matches of one
+    /// event give goes out in this order ([`by_route`]), those of one way in
+    /// the order of the matches.
+    place: usize,
 }
 
 impl Route {
     /// The way of what `stream` gives by no `.to()`.
     pub fn without_to(stream: Arc<str>) -> Arc<Self> {
+        Self::of_results(stream, 0)
+    }
+
+    /// The way of the results of `stream` that go by no `.to()`, at `place`
+    /// among its ways.
+    fn of_results(stream: Arc<str>, place: usize) -> Arc<Self> {
         Arc::new(Self {
             stream,
             sink: None,
             topic: Vec::new(),
             named: false,
+            place,
         })
     }
 
@@ -175,6 +186,7 @@ impl To {
                 sink: Some(sink),
                 topic: computed,
                 named: false,
+                place: 0,
             }),
             last: false,
         })
@@ -185,6 +197,10 @@ impl To {
 /// give the way its results go: `None` when they do not go out, the stream
 /// having no `.emit()`, no `.process()` and no `.to()`, or when they went by
 /// the last `.to()` as they passed.
+///
+/// From an operator that takes its events one at a time on, each event goes
+/// through all that is left before the next: the ways from there have one
+/// place.
 pub fn place(stream: &Arc<str>, ops: &mut [RuntimeOp]) -> Option<Arc<Route>> {
     let last = ops.iter().rposition(|op| {
         !matches!(
@@ -192,6 +208,9 @@ pub fn place(stream: &Arc<str>, ops: &mut [RuntimeOp]) -> Option<Arc<Route>> {
             RuntimeOp::Print(_) | RuntimeOp::Log(_) | RuntimeOp::Alert(_)
         )
     });
+    let one_by_one = ops.iter().position(RuntimeOp::takes_one_at_a_time);
+    let one_by_one = one_by_one.unwrap_or(ops.len());
+    let without_to = || Route::of_results(Arc::clone(stream), one_by_one);
     let mut results = None;
     let mut named = true;
     for (i, op) in ops.iter_mut().enumerate() {
@@ -202,16 +221,18 @@ pub fn place(stream: &Arc<str>, ops: &mut [RuntimeOp]) -> Option<Arc<Route>> {
                 // pipeline: a topic that reads the type of the event is
                 // computed before they do.
                 to.last = ends && !(named && to.route.reads_the_type());
-                Arc::make_mut(&mut to.route).named = named && !to.last;
+                let route = Arc::make_mut(&mut to.route);
+                route.named = named && !to.last;
+                route.place = i.min(one_by_one);
                 results = if to.last {
                     Some(Arc::clone(&to.route))
                 } else {
-                    (!ends).then(|| Route::without_to(Arc::clone(stream)))
+                    (!ends).then(without_to)
                 };
             }
             RuntimeOp::Emit(_) | RuntimeOp::EmitExpr(_) | RuntimeOp::Process(_) => {
                 named = false;
-                results = Some(Route::without_to(Arc::clone(stream)));
+                results = Some(without_to());
             }
             // They build events of their own.
             RuntimeOp::Sequence(_)
@@ -239,6 +260,16 @@ pub fn place(stream: &Arc<str>, ops: &mut [RuntimeOp]) -> Option<Arc<Route>> {
 /// What one run of a pipeline gives the host: most of the time an event or
 /// none, held without an allocation.
 pub type OutgoingEvents = SmallVec<[Outgoing; 1]>;
+
+/// Put what the matches of one event gave one after the other in the order of
+/// the ways it goes: all of them at the first `.to()`, then all of them at the
+/// next.
+pub(super) fn by_route(given: &mut OutgoingEvents) {
+    let place = |outgoing: &Outgoing| outgoing.route.place;
+    if !given.is_sorted_by_key(place) {
+        given.sort_by_key(place);
+    }
+}
 
 /// An event on its way out of the engine.
 #[derive(Debug)]
