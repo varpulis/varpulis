@@ -6,6 +6,7 @@
 //! compiled program; each pattern runs with the index always on, never on,
 //! and in its automatic default, over the same random stream.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -386,6 +387,10 @@ fn a_restore_keeps_the_partition_indexes_and_their_order() {
     use varpulis_runtime::persistence::{shared_events, EventList};
     use varpulis_runtime::sase_persistence::SaseCheckpointExt;
 
+    let indexed = |engine: &SaseEngine| -> BTreeSet<String> {
+        let keys = engine.indexed_keys();
+        keys.map(|key| format!("{key:?}")).collect()
+    };
     for (name, pattern) in patterns() {
         let mut original = partitioned(&pattern, SelectionStrategy::SkipTillAnyMatch, Some(true));
         let mut rng = Rng(0x5EED_0003);
@@ -416,6 +421,11 @@ fn a_restore_keeps_the_partition_indexes_and_their_order() {
                 original.stats().active_runs,
                 "{name}: runs lost by the restore"
             );
+            // An index that is not forced off is on again, whatever the number
+            // of runs.
+            if index != Some(false) {
+                assert_eq!(indexed(&restored), indexed(&original), "{name} ({index:?})");
+            }
             let mut reference =
                 partitioned(&pattern, SelectionStrategy::SkipTillAnyMatch, Some(false));
             reference.restore(&checkpoint, &events);
