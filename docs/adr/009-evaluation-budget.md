@@ -401,7 +401,8 @@ the values are shared.
 A string, a list or a map is freed with the last value that holds it. A
 snapshot writes each event once, whatever holds it, and those that held it
 share it again after a restore. A value that two events hold is written whole
-in each, and a restore reads each as its own.
+in each, and a restore reads each as its own, short texts apart: those that
+come again are shared, as a decoder shares them.
 
 ### Ranges are counted through
 

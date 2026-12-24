@@ -104,9 +104,9 @@ field either way, and one that is not declared is warned about (W034).
 
 A snapshot has one list of events, and each is in it once, however many windows,
 partial matches, joins and matches hold it: they name it by its place. After a
-restore they share it, as they do in the program that took the snapshot. The
-snapshot of a window, a partial match and a join of the same thousand events is
-a third smaller, and so is what they hold after the restore.
+restore they share it, as they do in the program that took the snapshot. A
+window, a partial match and a join of the same thousand events write a thousand,
+and take as much memory after the restore as they took before the snapshot.
 
 - **An earlier version of Varpulis does not read this snapshot.** One that holds
   an event is of version 3. Before you go back to an earlier version, take the

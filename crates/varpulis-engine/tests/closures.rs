@@ -807,7 +807,6 @@ fn a_run_of_v0_11_0_goes_on_with_what_each_closure_holds() {
 /// The closures of a run of v0.11.0 have what they took, after any event, where
 /// a step beside them reads the same type and has no name either, or has the
 /// closure's: the run's list, the steps and the conditions tell which is which.
-/// One of the programs has two closures and a step so.
 #[test]
 fn a_run_of_v0_11_0_has_the_events_of_each_closure_apart() {
     for (steps, fed) in [

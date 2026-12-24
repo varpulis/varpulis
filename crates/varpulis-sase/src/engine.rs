@@ -2575,6 +2575,10 @@ impl SaseEngine {
     /// still lead where the run is; of several, the first whose condition takes
     /// the event, or the first when none does, the condition being that of
     /// another program.
+    ///
+    /// A stack with more than twenty-one events for each state is one that no
+    /// version writes. Its events are not followed to where the run is: that
+    /// goes through the whole stack for each of them.
     fn share_out_closures(&self, run: &mut Run, paths: &Paths<'_>, entries: &[usize]) {
         let listed = run.kleene_capture.take_if(|taken| {
             let mut closures = taken.by_closure();
@@ -2585,7 +2589,9 @@ impl SaseEngine {
         };
         let evaluator = self.evaluator.as_deref().map(Uncounted);
         let evaluator = evaluator.as_ref().map(|e| e as &dyn ExprEvaluator);
-        let full = listed.events().count() >= MAX_KLEENE_EVENTS as usize;
+        let twenty = MAX_KLEENE_EVENTS as usize;
+        let full = listed.events().count() >= twenty;
+        let followed = run.stack.len() <= self.nfa.states.len() * (twenty + 1);
         let mut listed = listed.events().peekable();
         let mut closures = KleeneCapture::new();
         let mut after_a_closure = false;
@@ -2602,7 +2608,7 @@ impl SaseEngine {
                 let is_first = taken.all(|(name, ..)| name != closure.alias.as_deref());
                 run.stack[at].alias.clone_from(&closure.alias);
                 (is_next || !another_step || (left_out && is_first))
-                    && self.entry_through(paths, entries, run).is_some()
+                    && (!followed || self.entry_through(paths, entries, run).is_some())
             });
             let takes = |closure: &&&State| {
                 let condition = closure.predicate.as_ref();
