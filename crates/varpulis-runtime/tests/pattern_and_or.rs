@@ -208,6 +208,39 @@ fn a_run_restored_mid_and_keeps_what_waits() {
     assert_eq!(got, ["a=Some(Int(3)),b=Some(Int(1))"]);
 }
 
+#[test]
+fn a_run_restored_mid_and_is_that_of_the_event_that_opened_it() {
+    // The run that the first B opened holds the second too, and ends with the
+    // first; the second opened one of its own.
+    let src = "pattern P = A as a and B where key == a.key as b";
+    let mut engine = engine_for(src);
+    for (id, key) in [(1, 7), (2, 8)] {
+        assert!(engine.process(&ev("B", id, key)).is_empty());
+    }
+
+    let mut engine = restored(&engine, src);
+    let mut given = |event: Event| -> Vec<String> {
+        let given = engine.process(&event);
+        given.iter().map(describe).collect()
+    };
+    assert_eq!(given(ev("A", 3, 7)), ["a=Some(Int(3)),b=Some(Int(1))"]);
+    assert_eq!(given(ev("A", 4, 8)), ["a=Some(Int(4)),b=Some(Int(2))"]);
+}
+
+#[test]
+fn what_an_and_let_wait_is_let_in_once() {
+    // The condition that B met alone, as it came, has another bound since.
+    let src = |least| format!("pattern P = A as a and B where key == a.key and id > {least} as b");
+    let mut engine = engine_for(&src(0));
+    assert!(engine.process(&ev("B", 1, 7)).is_empty());
+
+    let mut engine = restored(&engine, &src(5));
+    assert!(engine.process(&ev("B", 2, 7)).is_empty(), "too low by now");
+    let given = engine.process(&ev("A", 3, 7));
+    let given: Vec<String> = given.iter().map(describe).collect();
+    assert_eq!(given, ["a=Some(Int(3)),b=Some(Int(1))"]);
+}
+
 /// A run full of waiting events lets go of the oldest for each one that comes,
 /// and the count of them goes on across a restore.
 #[test]

@@ -869,6 +869,15 @@ fn a_run_of_v0_11_0_has_the_events_of_each_closure_apart() {
             "all B as b -> B where v == 9 as b -> D as d",
             "B1 B2 B9 D10",
         ),
+        (
+            "A as a -> all B where v < 3 as b -> B where v == 3 as b \
+             -> all B where v > 3 as b -> C as c",
+            "A0 B1 B2 B3 B4 B5 C6",
+        ),
+        (
+            "A as a -> all B where v < 9 -> D as d -> all B where v < 9 -> C as c",
+            "A0 B1 D2 B3 B4 C5",
+        ),
     ] {
         let lines = fed.split(' ').map(|event| {
             let (ty, second) = event.split_at(1);

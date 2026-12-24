@@ -636,12 +636,14 @@ fn a_match_without_an_event_of_its_steps_is_not_restored() {
         }
     }
     // Of a list of five events, the step took those at 1, 2 and 3.
-    let changes: [fn(&mut Value); 5] = [
+    let changes: [fn(&mut Value); 6] = [
         |b| b["events"][1] = json!(33),
         |b| b["events"][1] = json!(5),
         |b| b["events"] = json!([]),
         |b| b["count"] = json!(2),
         |b| b["count"] = json!(5),
+        // Without a count it is a source of a join, which gives one event.
+        |b| (b["count"], b["events"]) = (Value::Null, json!([1, 2])),
     ];
     for reader in [
         "M\n    .window(2)\n    .aggregate(n: count())\n    .emit(n: n)",

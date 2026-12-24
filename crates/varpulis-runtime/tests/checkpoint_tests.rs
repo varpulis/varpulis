@@ -675,7 +675,8 @@ fn test_what_held_an_event_shares_it_after_a_restore() {
 }
 
 /// Test that a checkpoint is refused where a part of it, whichever it is, names
-/// an event that the checkpoint does not have, with the name of its stream.
+/// an event that the checkpoint does not have, with the name of its stream and
+/// whatever version it says.
 #[test]
 fn test_a_part_that_names_an_event_that_is_not_there_is_refused() {
     let mut engine = after(HOLD, HELD);
@@ -707,10 +708,17 @@ fn test_a_part_that_names_an_event_that_is_not_there_is_refused() {
             .unwrap_or_else(|| panic!("{path}\n{cp}"));
         assert!(place.is_u64(), "{path}: {place}");
         *place = serde_json::json!(5);
-        let changed: EngineCheckpoint = serde_json::from_value(changed).unwrap();
-        let refused = engine.restore_checkpoint(&changed).unwrap_err().to_string();
-        let says = format!("stream '{stream}' holds an event that the checkpoint does not have");
-        assert!(refused.contains(&says), "{path}: {refused}");
+        let mut changed: EngineCheckpoint = serde_json::from_value(changed).unwrap();
+        for version in [2, 3] {
+            changed.version = version;
+            let refused = engine.restore_checkpoint(&changed).unwrap_err().to_string();
+            let says =
+                format!("stream '{stream}' holds an event that the checkpoint does not have");
+            assert!(
+                refused.contains(&says),
+                "{path}, version {version}: {refused}"
+            );
+        }
     }
 }
 
