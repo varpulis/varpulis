@@ -5151,5 +5151,5 @@ fn a_field_of_a_step_by_its_key_is_loaded_as_the_one_after_a_dot() {
     // `a.LEN` is how many events the step took.
     assert_ne!(loaded("of == a[\"LEN\"]"), loaded("of == a.LEN"));
     // On the event at hand, a name alone may be a constant or a parameter.
-    assert_ne!(loaded("b[\"of\"] == 1"), loaded("of == 1"));
+    assert_ne!(loaded("B[\"of\"] == 1"), loaded("of == 1"));
 }

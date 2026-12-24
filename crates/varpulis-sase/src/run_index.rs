@@ -1413,8 +1413,10 @@ fn captured_term(expr: &Expr, step: Earlier<'_>) -> Option<CapturedRef> {
         // `alias.LEN` reads a Kleene count from the event, `$` the previous
         // event, `alias.timestamp` the captured event's time and
         // `alias.event_type` its type: none is a captured field. A name no
-        // step before this one binds reads the event.
-        if member == "LEN" || every_event_has(member) || alias == "$" || !step.reads(alias) {
+        // step before this one binds reads the event. Without a member, it is
+        // the captured event itself.
+        let is_a_field = !(member.is_empty() || member == "LEN" || every_event_has(member));
+        if !is_a_field || alias == "$" || !step.reads(alias) {
             return None;
         }
         Some((alias.clone(), member.clone()))

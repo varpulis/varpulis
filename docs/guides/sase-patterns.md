@@ -63,13 +63,14 @@ decides which event completes the run, as the step's own `where` would. A
 run closes with the event that completes it, so a filter on the match would
 lose the user's transfer that follows another user's; the condition is
 judged on each transfer instead. `t.timestamp` there is the time the engine
-placed the transfer at, which the match carries too. A `.where()` that
-reads anything else (a bare name, `count(b)`, `b.LEN`, `match_count`, or a part
-of a field, `t.card.country` and `t.tags[0]`), that calls a function of the
-program or a method, that is written with `if` or `?.`, or that follows a
-closure or an operator that acts on the match, filters the match. Where such a
-condition should decide which event completes the run, write it in the step:
-`-> Transfer where same(user_id, l.user_id) as t`.
+placed the transfer at, which the match carries too. A step by its name alone,
+`l` in `.where(t.login == l)`, is read as `l.user_id` is. A `.where()` that
+reads anything else (a field by its bare name, `count(b)`, `last(b)`, `b.LEN`,
+`match_count`, or a part of a field, `t.card.country` and `t.tags[0]`), that
+calls a function of the program or a method, that is written with `if` or `?.`,
+or that follows a closure or an operator that acts on the match, filters the
+match. Where such a condition should decide which event completes the run, write
+it in the step: `-> Transfer where same(user_id, l.user_id) as t`.
 
 The same holds after a named pattern, in the stream that reads it:
 `pattern P = Login as l -> Transfer as t within 5m` read by

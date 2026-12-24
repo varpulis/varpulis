@@ -991,13 +991,26 @@ fn check_stream_ops<'p>(
                     );
                 }
                 if op_idx <= of_the_source {
+                    // A key is a field: `o.k` is the field `k` of the event read as
+                    // `o`, and `o` alone the field `o`.
+                    let of_the_event = event(v);
+                    let field = match expr {
+                        Expr::Member { expr, member } => match &**expr {
+                            Expr::Ident(of) if of_the_event.is_named(of) => Some(member),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let field = field.map(|field| Expr::Ident(field.clone()));
+                    let no_alias = HashMap::new();
                     let known = Known {
                         fields: &bare_fields,
-                        aliases: &alias_to_event,
+                        aliases: if in_sequence { &alias_to_event } else { &no_alias },
                         has_enrich,
                         event: &event,
                     };
-                    check_bare_names(v, expr, &known, ".partition_by()", op_span);
+                    let key = field.as_ref().unwrap_or(expr);
+                    check_bare_names(v, key, &known, ".partition_by()", op_span);
                 }
             }
             StreamOp::Within(expr) => {
@@ -1570,6 +1583,8 @@ impl Known<'_, '_> {
     /// a word that is something else, or refused as such (E055).
     fn has(&self, v: &Validator, name: &str) -> bool {
         self.aliases.contains_key(name)
+            // `Order`, the type of an event read as `o`.
+            || self.aliases.values().any(|event_type| event_type == name)
             || every_event_has(name)
             || self.fields.iter().any(|field| field == name)
             || v.symbols.variables.contains_key(name)

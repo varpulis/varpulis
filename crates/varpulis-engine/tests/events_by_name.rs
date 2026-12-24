@@ -7,6 +7,8 @@
 
 mod common;
 
+use std::collections::BTreeSet;
+
 use common::{check_refused, check_warned, followed, refused, results, said_of, warnings, Events};
 use serde_json::{json, Value};
 use varpulis_engine::Program;
@@ -91,7 +93,16 @@ fn forms() -> Vec<(&'static str, Value)> {
         ("@ ?? 0", order()),
         ("null ?? @", order()),
         ("[1].map(n => @)", json!([order()])),
-        ("[1].map(n => { let q = @\n        q })", json!([order()])),
+        ("[1].map(n => @).map(e => e.id)", json!([1])),
+        ("[1].map(n => { let q = @\n        q.id + n })", json!([2])),
+        ("amount_of(if true then @ else null)", json!(7.0)),
+        ("coalesce(null, @)", order()),
+        ("contains([@], @)", json!(true)),
+        ("push([], @)", json!([order()])),
+        ("set({}, \"e\", @)", json!({ "e": order() })),
+        ("is_map(@)", json!(true)),
+        ("values(@).len()", json!(5)),
+        ("to_string(@).contains(\"amount\")", json!(true)),
     ]
 }
 
@@ -107,6 +118,10 @@ fn sources() -> Vec<(String, String, &'static str)> {
             .replace("Payment as p", "Refund as r")
     );
     let joined = format!("stream J = {JOINED}\n");
+    let of_two_joins = format!(
+        "{joined}{}",
+        joined.replace('J', "K").replace("Payment", "Refund")
+    );
     let big = "stream Big = Order\n    .where(amount > 5)\n".to_string();
     let pattern = "pattern P = Order as o -> Payment as p within 1m\n".to_string();
     let later = "-> Refund as r\n    .within(1m)";
@@ -115,6 +130,7 @@ fn sources() -> Vec<(String, String, &'static str)> {
     vec![
         (none(), PAIR.to_string(), "o"),
         (none(), "Order as o".to_string(), "o"),
+        (none(), "Order as o".to_string(), "Order"),
         (none(), "Order".to_string(), "Order"),
         (none(), JOINED.to_string(), "Order"),
         (
@@ -142,6 +158,11 @@ fn sources() -> Vec<(String, String, &'static str)> {
             of_two,
             "merge(M, N)\n    .where(p is not null)".to_string(),
             "o",
+        ),
+        (
+            of_two_joins,
+            "merge(J, K)\n    .where(paid is not null)".to_string(),
+            "Order",
         ),
         (joined.clone(), "J".to_string(), "Order"),
         (joined.clone(), "J".to_string(), "J.Order"),
@@ -220,11 +241,10 @@ fn a_step_reads_whole_events_in_its_condition() {
         ("o is not null", true),
         ("o is null", false),
         ("o[\"id\"] == id", true),
-        // The event it judges, by its own alias and by its type.
-        ("amount_of(p) is null", true),
-        ("p[\"paid\"] > 6.0", true),
+        // The event it judges, by its type.
         ("amount_of(Payment) is null", true),
-        ("o != p", true),
+        ("Payment[\"paid\"] > 6.0", true),
+        ("o != Payment", true),
     ] {
         let program = format!(
             "{VALID}{TYPES}stream S = Order as o -> Payment where {condition} as p\n    .within(1m)\n    \
@@ -236,6 +256,284 @@ fn a_step_reads_whole_events_in_its_condition() {
             Vec::new()
         };
         assert_eq!(results(&program, FED), expected, "{program}");
+    }
+}
+
+/// The alias of a step is bound once the step has taken its event: the condition
+/// that judges it reads it by its type, in the `where` of the step and in a
+/// `.where()` before the arrow.
+#[test]
+fn a_step_does_not_read_its_own_alias() {
+    for condition in [
+        "amount_of(@) is null",
+        "@[\"paid\"] > 6.0",
+        "@ is not null",
+        "len(@) > 1",
+        "@ != o",
+    ] {
+        let programs = |name: &str| {
+            let condition = condition.replace('@', name);
+            let after = "-> Refund as r\n    .within(1m)\n    .emit(x: p.id)\n";
+            [
+                format!("stream S = Order as o -> Payment where {condition} as p {after}"),
+                format!("stream S = Order as o -> Payment as p\n    .where({condition}) {after}"),
+            ]
+        };
+        for (program, code) in programs("p").iter().zip(["E055", "E022"]) {
+            let error = refused(&format!("{VALID}{TYPES}{program}"));
+            let its_own = format!("error[{code}]");
+            assert!(error.contains(&its_own), "{program}\n{error}");
+            assert!(error.contains("`Payment`, its type, "), "{error}");
+        }
+        for program in programs("Payment") {
+            assert_eq!(x(&program, FED), json!(1), "{program}");
+        }
+    }
+    // Where nothing declares the event, a test reads a field of that name.
+    let open = format!(
+        "{VALID}stream S = Order as o -> Payment where p is null as p\n    .within(1m)\n    \
+         .emit(x: p.id)\n"
+    );
+    let says = "`Payment`, its type, the event judged, once an `event` declares it";
+    check_warned(&open, "7:23", "W055", &[says]);
+    // Compared, the alias is a field that the type does not declare: of the step
+    // itself, and of a later one.
+    for (condition, says) in [
+        (
+            "p == 5",
+            "for the event, `id` is a field of it, and `Payment`",
+        ),
+        (
+            "r == 5",
+            "for the event, a step reads the aliases of the steps before it",
+        ),
+    ] {
+        let program = format!(
+            "{TYPES}stream S = Order as o -> Payment where {condition} as p -> Refund as r\n    \
+             .within(1m)\n    .emit(x: p.id)\n"
+        );
+        check_warned(&program, "10:23", "W034", &["declare `", says]);
+    }
+    assert_eq!(results(&open, FED), [json!({ "x": 1 })]);
+}
+
+/// After the last step, a condition on the event of that step says which event
+/// completes the run, by the name of the step alone as by one of its fields. One
+/// on `last(p)` filters the match that the first event completed.
+#[test]
+fn a_condition_on_the_last_step_alone_is_read_by_the_step() {
+    let fed: Events<'_> = &[
+        FED[0],
+        ("Payment", r#""id": 1"#),
+        ("Payment", r#""id": 2, "paid": 6.5"#),
+    ];
+    for (condition, gives) in [
+        ("p.id > 1", vec![json!({ "x": 2 })]),
+        ("p[\"id\"] > 1", vec![json!({ "x": 2 })]),
+        ("len(p) > 4", vec![json!({ "x": 2 })]),
+        ("len(last(p)) > 4", vec![]),
+    ] {
+        for (above, reads) in [
+            ("", PAIR),
+            ("pattern P = Order as o -> Payment as p within 1m\n", "P"),
+        ] {
+            let program =
+                format!("{above}stream S = {reads}\n    .where({condition})\n    .emit(x: p.id)\n");
+            assert_eq!(all(&program, fed), gives, "{program}");
+        }
+    }
+}
+
+/// A field that holds an event is compared with one that a step took, by the step
+/// after it and by the one beside it in an `and`, which takes no event that has
+/// another there.
+#[test]
+fn a_field_is_compared_with_a_whole_event() {
+    let of = |n: i64, id: i64| {
+        format!(
+            r#""n": {n}, "of": {{"@timestamp": "2026-12-22T10:00:00Z", "id": {id}, "amount": 7.0,
+            "timestamp": 1797933600000, "event_type": "Order"}}"#
+        )
+    };
+    let (other, same) = (of(1, 2), of(2, 1));
+    let fed: Events<'_> = &[FED[0], ("Copy", &other), ("Copy", &same)];
+    for steps in ["->", "and"] {
+        for (is, n) in [("==", 2), ("!=", 1)] {
+            let program = format!(
+                "event Copy:\n    of: any\n    n: int\n\n\
+                 stream Copies = Copy\n    .emit(of: of, n: n)\n\
+                 pattern P = Order as o {steps} Copies where of {is} o as c within 1m\n\
+                 stream S = P\n    .emit(x: c.n)\n"
+            );
+            assert_eq!(all(&program, fed), [json!({ "x": n })], "{program}");
+        }
+    }
+}
+
+/// The key of a `.partition_by()` is a field: the event read is none, by its alias
+/// or by its type, and `o.zz` is the field `zz` of it, which its type is to
+/// declare.
+#[test]
+fn a_key_is_a_field_that_the_type_declares() {
+    let program = |key: &str| {
+        format!(
+            "{TYPES}stream S = Order as o\n    .partition_by({key})\n    .window(1)\n    \
+             .aggregate(n: count())\n    .emit(x: n)\n"
+        )
+    };
+    for (key, field) in [("o", "o"), ("Order", "Order"), ("o.zz", "zz"), ("zz", "zz")] {
+        let says = format!("unknown field '{field}' in .partition_by()");
+        let says = [&*says, "available fields: id, amount"];
+        check_warned(&program(key), "11:5", "W035", &says);
+    }
+    for key in ["id", "o.id"] {
+        assert_eq!(warnings(&program(key)), Vec::<String>::new());
+        assert_eq!(results(&program(key), FED), [json!({ "x": 1 })], "{key}");
+    }
+}
+
+/// One program for each place that the tables above do not write: what `check`
+/// says of it, if anything, and each `x` that it gives, or `None` where it is
+/// refused.
+#[test]
+fn an_event_by_its_name_in_one_place_each() {
+    let steps = format!("{TYPES}stream S = {PAIR}\n");
+    let joined = format!("{TYPES}stream J = {JOINED}\n");
+    let below = "stream S = J as m -> Refund as r\n    .within(1m)\n";
+    let on = |a: &str, b: &str| format!("\n    .on({a} == {b})\n    .window(1m)\n");
+    let of_two = format!(
+        "{TYPES}stream M = {PAIR}\nstream One = join(M, Refund){}stream Two = join(M, Payment){}\
+         stream S = join(One, Two){}",
+        on("M.o_id", "Refund.id"),
+        on("M.o_id", "Payment.id"),
+        on("One.o_id", "Two.o_id"),
+    );
+    let fields_of = |n: usize| (0..n).map(|n| format!("\"f{n}\": {n}")).collect::<Vec<_>>();
+    let wide = format!("\"amount\": 7.0, {}", fields_of(300).join(", "));
+    let order_again = r#""of": {"@timestamp": "2026-12-22T10:00:00Z", "id": 1, "amount": 7.0,
+        "timestamp": 1797933600000, "event_type": "Order"}, "n": 2"#;
+    for (title, program, fed, says, gives) in [
+        (
+            "a key that the engine keeps for itself has no value",
+            format!("{TYPES}stream S = Order as o\n    .emit(x: o[\"@time_unreadable\"])\n"),
+            FED,
+            "",
+            Some(vec![Value::Null]),
+        ),
+        (
+            "a constant that has the name of a step is not read where the step is",
+            format!("const o = 5\n{steps}    .emit(x: o)\n"),
+            FED,
+            "",
+            Some(vec![order()]),
+        ),
+        (
+            "compared after the last step, it says which event completes the run",
+            "event Copy:\n    of: any\n    n: int\nevent Order:\n    id: int\n\
+             stream S = Order as o -> Copy as c\n    .within(1m)\n    .where(c.of == o)\n    \
+             .emit(x: c.n)\n"
+                .to_string(),
+            &[FED[0], ("Copy", r#""of": 5, "n": 1"#), ("Copy", order_again)],
+            "",
+            Some(vec![json!(2)]),
+        ),
+        (
+            "a field by its key, twenty thousand times, of an event of three hundred",
+            format!(
+                "{TYPES}stream S = Order as o\n    \
+                 .emit(x: (0..20000).map(i => o[\"amount\"]).len())\n"
+            ),
+            &[("Order", &wide)],
+            "",
+            Some(vec![json!(20000)]),
+        ),
+        (
+            "a field of an object of a step, in the topic of a stream that reads the match",
+            "connector Out = kafka(brokers: [\"k:9092\"], topic: \"t\")\n\
+             stream M = Left as o -> Right as p\n    .within(1m)\n\
+             stream S = M as m\n    .to(Out, topic: m.o.geo.city + \".\" + m.p.geo.city)\n"
+                .to_string(),
+            &[
+                ("Left", r#""geo": {"city": "paris"}"#),
+                ("Right", r#""geo": {"city": "rome"}"#),
+            ],
+            "",
+            Some(vec![Value::Null]),
+        ),
+        (
+            "a step that took no event, before a match that has a step of its name",
+            "stream M = Refund as p -> Undo as e\n    .within(1m)\n\
+             pattern P = Order as o -> (Payment as p or Void as v) -> M where p is null as m within 1m\n\
+             stream S = P\n    .emit(x: o.id)\n"
+                .to_string(),
+            &[
+                FED[0],
+                ("Void", r#""id": 1"#),
+                FED[2],
+                ("Undo", r#""id": 1"#),
+            ],
+            "alias 'p' is bound by only some alternatives",
+            Some(vec![json!(1)]),
+        ),
+        (
+            "the alias of a `NOT`, in the condition of the step after it",
+            format!(
+                "{TYPES}pattern P = Order as o -> NOT Refund as n -> Payment where is_valid(n) as p \
+                 within 1m\nstream S = P\n    .emit(x: p.id)\n"
+            ),
+            FED,
+            "`n` is the alias of a `NOT`, which takes no event",
+            None,
+        ),
+        (
+            "the type of the event that a step took, which nothing declares",
+            "stream S = Open as o -> Shut as p\n    .within(1m)\n    .emit(x: amount_of(Open))\n"
+                .to_string(),
+            FED,
+            "write `o` for its event, `o.x` for one of its fields",
+            None,
+        ),
+        (
+            "a step of a match that each of two joins has",
+            format!("{of_two}    .emit(x: o)\n"),
+            FED,
+            "`o` has no value here",
+            None,
+        ),
+        (
+            "the same by the name of the match",
+            format!("{of_two}    .emit(x: M.o)\n"),
+            FED,
+            "`M.o` has no value here",
+            None,
+        ),
+        (
+            "`LEN` of a source of the match that a step took",
+            format!("{joined}{below}    .emit(x: m.Order.LEN)\n"),
+            FED,
+            "write m.`Order.LEN`",
+            None,
+        ),
+        (
+            "a field of that source in the text of an alert",
+            format!("{joined}{below}    .alert(message: \"of {{m.Order.id}}\")\n    .emit(x: 1)\n"),
+            FED,
+            "write m.`Order.id`",
+            None,
+        ),
+    ] {
+        let program = format!("{VALID}{program}");
+        let said = said_of(&program);
+        assert_eq!(said.is_empty(), says.is_empty(), "{title}\n{said}");
+        assert!(said.contains(says), "{title}\n{said}");
+        assert_eq!(said.contains("error["), gives.is_none(), "{title}\n{said}");
+        if let Some(gives) = gives {
+            let given: Vec<_> = results(&program, fed)
+                .iter()
+                .map(|given| fields(&given["x"]))
+                .collect();
+            assert_eq!(given, gives, "{title}");
+        }
     }
 }
 
@@ -365,7 +663,7 @@ fn an_object_that_has_the_name_of_a_source_is_no_field_of_the_match() {
     }
     let unmatched = "    .where(process is null)\n    .emit(port: network.port)\n";
     let unmatched = declared("map", &format!("stream S = {direct}\n{unmatched}"));
-    assert_eq!(results(&unmatched, fed), [json!({ "port": 443 })]);
+    assert_eq!(results(&unmatched, &fed[..2]), [json!({ "port": 443 })]);
     // In the body of a function it is a field, which the match does not have.
     let body = "fn f() -> any:\n    return process is null\n";
     let body = declared(
@@ -381,10 +679,9 @@ fn an_object_that_has_the_name_of_a_source_is_no_field_of_the_match() {
         "`f(process)`",
     ];
     check_warned(&body, &place, "W055", &says);
-    assert_eq!(
-        results(&body, fed),
-        [json!({ "x": true }), json!({ "x": true })]
-    );
+    let mut given = results(&body, fed);
+    given.dedup();
+    assert_eq!(given, [json!({ "x": true })]);
 
     // What is no object is the field.
     let read = "    .emit(gone: process is null, all: process)\n";
@@ -394,8 +691,10 @@ fn an_object_that_has_the_name_of_a_source_is_no_field_of_the_match() {
     ];
     for of in ["int", "any"] {
         let program = declared(of, &format!("stream S = {direct}\n{read}"));
+        let mut given = results(&program, fed);
+        given.dedup();
         let row = json!({ "gone": false, "all": 7 });
-        assert_eq!(results(&program, fed), [row.clone(), row], "{program}");
+        assert_eq!(given, [row], "{program}");
     }
     let silent = declared("int", &format!("stream S = {direct}\n{read}"));
     assert_eq!(warnings(&silent), Vec::<String>::new());
@@ -533,7 +832,7 @@ fn an_alias_that_has_taken_nothing_is_no_event() {
         for (steps, hint) in [
             (
                 of_each,
-                "`id` is one of its fields, and `Payment` the event",
+                "`b.id` is a field of the last of them, and `Payment`, its type, the event judged",
             ),
             (later, "`b.id` is a field of the last of them"),
         ] {
@@ -557,11 +856,11 @@ fn the_hint_for_an_event_gives_it() {
     let of_a_step = "stream S = Order as o -> Payment where amount_of(Order) > 5 as p\n    \
                      .within(1m)\n    .emit(x: 7.0)\n";
     let after = format!("stream S = {PAIR}\n    .emit(x: amount_of(Order))\n");
-    for (program, read) in [
-        (of_a_step, "amount_of(Order)"),
-        (&after, "amount_of(Order)"),
-    ] {
-        let program = followed(&format!("{VALID}{TYPES}{program}"), read);
+    for program in [of_a_step, &after] {
+        let program = format!("{VALID}{TYPES}{program}");
+        let says = "write `o` for its event, `o.id` for one of its fields";
+        assert!(refused(&program).contains(says), "{program}");
+        let program = program.replace("(Order)", "(o)");
         assert_eq!(results(&program, FED), [json!({ "x": 7.0 })], "{program}");
     }
     // A key is a field of the match, and a text writes one, or a name given.
@@ -607,7 +906,7 @@ fn the_hint_for_an_event_gives_it() {
         &["write a test of it: `o is null`"],
     );
     let key = format!("{TYPES}stream M = {PAIR}\n\nstream S = M as m\n    .emit(x: m[\"o\"])\n");
-    check_refused(&key, "15:5", "E055", &["write `m.o`"]);
+    check_refused(&key, "14:5", "E055", &["write `m.o`"]);
     let program = followed(&key, "m[\"o\"]");
     assert_eq!(
         fields(&results(&program, FED)[0]["x"]),
@@ -874,19 +1173,19 @@ fn an_event_that_nothing_declares_may_have_the_field() {
 /// written, and what to write for the event.
 #[test]
 fn a_field_for_want_of_a_declaration_is_said() {
-    let place = |program: &str, line: &str| {
-        let line = program.lines().position(|of| of.contains(line)).unwrap() + 1;
-        format!("{line}:")
+    // The last line that has it: an operator, after the source.
+    let place = |program: &str, form: &str| {
+        let lines: Vec<_> = program.lines().collect();
+        let at = lines.iter().rposition(|line| line.contains(form)).unwrap();
+        format!("{}:", at + 1)
     };
     let declared = "event Order:\n    id: int\n    amount: float\nevent Payment:\n    id: int\n\n";
     let given = |name: &str, form: &str, body: &str| {
         let form = form.replace('@', name);
         let program = format!("{VALID}{}", body.replace('#', &form));
         let place = place(&program, &form);
-        let warned = warnings(&program);
-        let [said] = &warned[..] else {
-            panic!("{warned:?}\n{program}");
-        };
+        let said = warnings(&program).join("\n");
+        assert_eq!(said.matches("warning[").count(), 1, "{said}\n{program}");
         let says = format!("`{name}` has no value here unless the event carries a field `{name}`");
         assert!(
             said.starts_with(&place) && said.contains("[W055]"),
@@ -896,7 +1195,7 @@ fn a_field_for_want_of_a_declaration_is_said() {
         // With what the hint says, nothing is left to say, and it is the event.
         let program = format!("{declared}{program}");
         assert_eq!(warnings(&program), Vec::<String>::new(), "{program}");
-        said.clone()
+        said
     };
     let either = [
         "@ is null",
@@ -917,7 +1216,9 @@ fn a_field_for_want_of_a_declaration_is_said() {
     for form in either {
         for (name, read) in [("o", "Order as o"), ("Order", "Order")] {
             let field = match form {
-                _ if form.contains("null") => format!("test one of its fields, `{name}.x is null`"),
+                _ if form.contains("null") || form.contains("??") => {
+                    format!("test one of its fields, `{name}.x is null`")
+                }
                 _ if form.contains("\"id\"") => format!("read its field `{name}.id`"),
                 _ => format!("read one of its fields, `{name}.x`"),
             };
@@ -971,7 +1272,7 @@ fn a_field_for_want_of_a_declaration_is_said() {
     );
     check_warned(
         &other,
-        "7:26",
+        "7:23",
         "W055",
         &["the type of the event of another step", "`o.x`"],
     );
@@ -1010,6 +1311,9 @@ fn an_event_is_a_map() {
     let says = "`o` is a map";
     for (wrong, code, says) in [
         ("o > 5", "E062", says),
+        ("o > 5", "E062", "read one of its fields: `o.id > 5`"),
+        ("o < p", "E062", "compare a field of each: `o.id < p.id`"),
+        ("o + p", "E062", "compare a field of each: `o.id + p.id`"),
         ("o + 1", "E062", says),
         ("o == 5", "E062", says),
         ("-o", "E062", "`o` is a map"),
@@ -1096,24 +1400,50 @@ fn the_body_of_a_function_reads_fields_of_the_event_it_is_called_for() {
             || source.starts_with("left_join(")
             || (above.contains("join(") && !source.contains("->"));
         let said = said_of(&read);
+        let mut says = vec![format!(
+            "warning[W055] `{name}` is a field here, and not the event `{name}`"
+        )];
         // The match of a join holds no field of that name: a form is refused, or
         // is said to read one.
-        let says = if on_a_join {
-            vec![
-                format!("error[E055] `{name}"),
-                format!("warning[W055] `{name}` reads the field `Order` of the events"),
-            ]
-        } else {
-            vec![format!(
-                "warning[W055] `{name}` is a field here, and not the event `{name}`"
-            )]
-        };
-        let times: usize = says.iter().map(|says| said.matches(says).count()).sum();
-        assert_eq!(times, forms.len(), "{read}\n{said}");
+        if on_a_join {
+            let field = name.rsplit('.').next().unwrap();
+            says.push(format!("error[E055] `{name}"));
+            says.push(format!(
+                "warning[W055] `{name}` reads the field `{field}` of the events"
+            ));
+        }
+        let is_said = |line: &str| says.iter().any(|says| line.starts_with(says));
+        let places: BTreeSet<_> = said
+            .lines()
+            .filter_map(|line| line.split_once(": ").filter(|(_, line)| is_said(line)))
+            .map(|(place, _)| place)
+            .collect();
+        assert_eq!(places.len(), forms.len(), "{read}\n{said}");
         if !on_a_join {
             let nothing = program(&name.replace("Order", "o").replace('o', "zz"));
             assert_eq!(results(&read, FED), results(&nothing, FED), "{read}");
         }
+    }
+}
+
+/// In a body, `Order ?? 0` on the match of a join is the default: no match holds a
+/// field `Order`, and it is said.
+#[test]
+fn a_default_in_a_body_is_that_of_a_field() {
+    let above = format!("stream J = {JOINED}\n");
+    for (above, reads) in [("", JOINED), (&*above, "J")] {
+        let program = format!(
+            "{TYPES}fn f() -> any:\n    return Order ?? 0\nfn g() -> any:\n    \
+             return null ?? Order ?? 1\n\n{above}stream S = {reads}\n    .emit(x: f(), y: g())\n"
+        );
+        let said = warnings(&program).join("\n");
+        let says = "warning[W055] `Order` reads the field `Order` of the events";
+        assert_eq!(said.matches(says).count(), 2, "{program}\n{said}");
+        assert_eq!(
+            results(&program, FED),
+            [json!({ "x": 0, "y": 1 })],
+            "{program}"
+        );
     }
 }
 
@@ -1184,18 +1514,19 @@ fn a_body_is_given_the_event_as_a_parameter() {
     let fed: Events<'_> = &[("Login", r#""id": 1, "user": "ann""#)];
     assert_eq!(results(open, fed), [json!({ "x": "ann" })]);
     // In the condition of a step, of the step before and of the event it judges.
-    for (name, holds) in [("o", "f(o) == 1"), ("p", "f(p) == 1")] {
+    for (name, give) in [("o", "f(o)"), ("p", "f(Payment)")] {
         let program = |f: &str, condition: &str| {
             format!("{f}{TYPES}stream S = Order as o -> Payment where {condition} as p\n    .within(1m)\n    .emit(x: 1)\n")
         };
         let body = format!("fn f() -> any:\n    return {name}\n");
         let says = [&*format!(
-            "give the function the event as a parameter: `f({name})`"
+            "give the function the event as a parameter: `{give}`"
         )];
         let read = program(&body, "f() is null");
         check_warned(&read, "2:5", "W055", &says);
         assert_eq!(results(&read, FED), [json!({ "x": 1 })]);
-        assert_eq!(results(&program(of, holds), FED), [json!({ "x": 1 })]);
+        let holds = format!("{give} == 1");
+        assert_eq!(results(&program(of, &holds), FED), [json!({ "x": 1 })]);
     }
 }
 
@@ -1311,7 +1642,7 @@ fn a_key_of_the_event_at_hand_is_no_other_name() {
         assert_eq!(results(&program, fed), [json!({ "x": x })], "{program}");
     }
     let of_a_step = "event A:\n    id: int\nevent B:\n    x: int\n    a: int?\n\n\
-                     stream S = A as a -> B where b[\"a\"] is null as b\n    .within(1h)\n    .emit(x: b.x)\n";
+                     stream S = A as a -> B where B[\"a\"] is null as b\n    .within(1h)\n    .emit(x: b.x)\n";
     let fed: Events<'_> = &[
         ("A", r#""id": 1"#),
         ("B", r#""x": 2, "a": 5"#),

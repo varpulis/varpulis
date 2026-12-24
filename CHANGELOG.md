@@ -17,10 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   null` holds there.
 - So is the name of a source on the match of a join, `Payment is null` in a
   `left_join`; so are the alias of the event that a stream reads and, once it is
-  declared, its type, and in the condition of a step those of the event it
-  judges. `m.Order` is the event of `Order` in the match that `m` is, and
-  `m.Order.amount` a field of it: by the name of the stream that makes the match,
-  by an alias, and by that of a step which took it.
+  declared, its type, and in the condition of a step the type of the event it
+  judges, `Payment where is_large(Payment) as p`. `m.Order` is the event of
+  `Order` in the match that `m` is, and `m.Order.amount` a field of it: by the
+  name of the stream that makes the match, by an alias, and by that of a step
+  which took it.
 - A field of the event at hand comes first: one that its type declares, that an
   operator gives, that every event has, `timestamp` and `event_type`, or that is
   the key of the pattern. An event that nothing declares may have a field of any
@@ -34,9 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.select(total: o.amount)` it is refused (E055), and `.select(o, total:
   o.amount)` gives the event too.
 - The alias of a closure is several events, and is refused alone (E055):
-  `last(b)`, `collect(b)` and `count(b)` read them, and in the condition of the
-  closure its type is the event judged. So is the alias of a `NOT`, and in the
-  condition of a step that of a later one.
+  `last(b)`, `collect(b)` and `count(b)` read them. So is the alias of a `NOT`,
+  and in the condition of a step its own, which is bound once the event is taken,
+  and that of a later step.
 - `b["x"]` is `b.x`, for a step `b`, also in the key of a trend: `g == first["g"]`
   makes a group for each `g`.
 
@@ -47,7 +48,9 @@ event read is declared, and declared without a field of that name. It is so in
 whatever takes a value: `.emit(user: user)` and `.select(user)`, `user is null`
 and `user ?? 0`, `user["id"]`, `len(user)`, `coalesce(user, 0)`, a list, a map,
 an argument, `last(user)` in an `.aggregate()`. Nothing is said of it at load:
-declare the field in the `event` if your events carry it.
+declare the field in the `event` if your events carry it. An alias that stands
+for no one event there, that of a closure, of a `NOT`, and in the condition of a
+step its own or that of a later step, is refused in these forms (E055).
 
 ```vpl
 event Login:

@@ -712,7 +712,21 @@ pub(super) fn operation(
     } else {
         format!("{written} has no value: {known}, where {}", taken_by(op))
     };
-    let hint = instead((left, on_left), op, (right, on_right));
+    // An event is compared, and computed with, by its fields.
+    let a_field = |e: &Expr| event_alone(v, e, within).map(|event| event.a_field(e));
+    let hint = match (a_field(left), a_field(right)) {
+        (None, None) => instead((left, on_left), op, (right, on_right)),
+        (l, r) => {
+            let fields = if l.is_some() && r.is_some() {
+                "compare a field of each"
+            } else {
+                "read one of its fields"
+            };
+            let l = l.unwrap_or_else(|| left.clone());
+            let test = binary(op, l, r.unwrap_or_else(|| right.clone()));
+            Some(format!("{fields}: {}", quoted(&test)))
+        }
+    };
     let hint = hint.unwrap_or_else(|| {
         if listed.is_some() {
             "compare two values of one kind".to_string()

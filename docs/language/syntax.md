@@ -950,11 +950,12 @@ parameter, as `is_large(o)` does.
 
 Other names are an event in the same way: on the match of a join, that of a
 source, `Payment is null` in a `left_join`; the alias of the event that a stream
-reads and, once it is declared, its type; in the condition of a step, those of
-the event it judges. `m.o` is the event of the step or of the source `o` in the
-match that `m` is: of the stream `m`, of one read `as m`, or of a step `m` that
-took it. `m.o.amount` is a field of it. The match `m` itself is a flat map, with
-`o_amount` and no `o`: give a function `m.o`.
+reads and, once it is declared, its type; in the condition of a step, the type
+of the event it judges, `Payment where is_large(Payment) as p`. `m.o` is the
+event of the step or of the source `o` in the match that `m` is: of the stream
+`m`, of one read `as m`, or of a step `m` that took it. `m.o.amount` is a field
+of it. The match `m` itself is a flat map, with `o_amount` and no `o`: give a
+function `m.o`.
 
 The alias stands for the event until an operator gives other fields. After
 `.select(total: o.amount)`, `o` is refused (E055): give the event there too,
@@ -963,10 +964,9 @@ The alias stands for the event until an operator gives other fields. After
 
 The alias of a closure, `all Order as o`, is several events, and is refused
 alone (E055): `last(o)` is the last of them, `collect(o)` their list and
-`count(o)` how many. In the condition of the closure, which judges each of them,
-that event is read by its type: `all Order where is_large(Order) as o`. Refused
-too are the alias of a `NOT`, which takes no event, and, in the condition of a
-step, that of a later one.
+`count(o)` how many. Refused too are the alias of a `NOT`, which takes no event,
+and, in the condition of a step, its own, which is bound once the event is
+taken, and that of a later step.
 
 A field of the event at hand comes first, where its type declares one of that
 name, an operator gives it, or every event has it, as `timestamp`. So does the

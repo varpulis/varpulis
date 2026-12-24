@@ -1857,7 +1857,8 @@ pub(super) fn extract_equality_join_key(expr: &varpulis_core::ast::Expr) -> Opti
                 },
             ) = (left.as_ref(), right.as_ref())
             {
-                if left_field == right_field {
+                // `a == b`, two events and no field of them, has no name there.
+                if left_field == right_field && !left_field.is_empty() {
                     // Ensure they're different aliases (cross-alias join)
                     if let (Expr::Ident(left_alias), Expr::Ident(right_alias)) =
                         (left_expr.as_ref(), right_expr.as_ref())

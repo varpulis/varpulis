@@ -775,7 +775,7 @@ fn an_alias_alone_is_one_event() {
     let over = "fn over(e: any) -> bool:\n    return e.v > 1\n";
     for (stream, gives) in [
         (
-            "stream S = A as a\n    .select(v)\n    .where(over(a))\n    .emit(x: v)\n",
+            "stream S = A as a\n    .select(v, whole: a)\n    .where(over(whole))\n    .emit(x: v)\n",
             json!(5.0),
         ),
         (
@@ -791,7 +791,7 @@ fn an_alias_alone_is_one_event() {
             json!(7.0),
         ),
         (
-            "stream S = A as a -> B where over(b) as b\n    .within(1m)\n    .emit(x: b.v)\n",
+            "stream S = A as a -> B where over(B) as b\n    .within(1m)\n    .emit(x: b.v)\n",
             json!(7.0),
         ),
     ] {
@@ -1248,7 +1248,7 @@ fn the_topic_of_a_to_names_fields_of_the_event() {
             of_a_match,
             "a",
             "4:5",
-            ["`a` has no value here", "`a.x` one of its fields"],
+            ["`a` has no value here", "read one of its fields: `a.x`"],
             "a_k",
             "a",
         ),
@@ -2256,8 +2256,9 @@ fn a_name_that_two_sources_read_has_no_value() {
     let declare = ", or declare the field `B` in the `event` that carries it";
     let below = "stream S = J\n";
     let step = "stream S = J as m -> C as c\n    .within(1m)\n";
+    let declared = "event B:\n    k: int\n    v: int\n    B: map\nevent C:\n    k: int\n";
     let passed_on = [
-        format!("event B:\n    k: int\n    v: int\n    B: map\nevent C:\n    k: int\n{open}"),
+        open.to_string(),
         open.replace("8)\n", "8)\n    .emit(k: k, v: v, B: B)\n"),
         closed.replacen(".select(k, v)", ".select(k, v, B)", 1),
     ];
@@ -2282,7 +2283,7 @@ fn a_name_that_two_sources_read_has_no_value() {
         let hint = format!("{write}{declare}");
         assert!(said.contains(reads) && said.contains(&hint), "{said}");
         for joined in &passed_on {
-            let program = format!("{joined}{stream}    .emit(x: {read})\n");
+            let program = format!("{declared}{joined}{stream}    .emit(x: {read})\n");
             check_reads(&program, events, &value);
         }
     }
@@ -2541,7 +2542,7 @@ fn a_body_reads_constants_and_its_own_names() {
                 "B",
                 "2:5",
                 [
-                    "`B` has no value here: alone",
+                    "`B` has no value here: it stands for an event",
                     "read one of its fields: `B.k`",
                 ],
             ),
@@ -3081,6 +3082,8 @@ fn an_event_that_is_no_match_may_hold_the_name_of_a_source() {
             let function = format!("fn f():\n    return {}\n", of("B"));
             // The matches of `J` hold `B.v`.
             let is_of_a_source = read == "@.v";
+            // Alone, the field of one of the events may be the source of another.
+            let is_either = matches!(read, "@" | "@ is null") && !merged.ends_with(&again);
             for (before, stream, read, is_held) in [
                 ("", below, of("B"), is_of_a_source),
                 (&function, below, "f()".to_string(), is_of_a_source),
@@ -3092,13 +3095,20 @@ fn an_event_that_is_no_match_may_hold_the_name_of_a_source() {
                 ("", &below_it, of("first(s).B"), false),
             ] {
                 let program = format!("{before}{merged}{stream}    .emit(x: {read})\n");
-                check_reads(&program, events, &value);
-                let times = usize::from(!is_given && !is_held);
-                for (types, times) in [(&*declared, 0), (types, times)] {
+                let last = results(&program, events).pop().unwrap();
+                assert_eq!(last["x"], value, "{program}");
+                // A body is given an event as a parameter.
+                let is_in_a_body = !before.is_empty() && !is_of_a_source;
+                for (types, is_said) in [
+                    ("", if is_given { is_either } else { is_in_a_body }),
+                    (&*declared, is_either),
+                    (types, is_either || !(is_given || is_held)),
+                ] {
                     let program = format!("{types}{program}");
                     let said = said_of(&program);
                     assert!(!said.contains("error["), "{program}\n{said}");
-                    assert_eq!(said.matches("[W055]").count(), times, "{program}\n{said}");
+                    let times = said.matches("[W055]").count();
+                    assert_eq!(times, usize::from(is_said), "{program}\n{said}");
                 }
             }
         }
@@ -3907,7 +3917,7 @@ fn a_message_names_what_is_read() {
         (
             taken.clone(),
             "m.b",
-            &["`m.b` has no value here: alone", "one of its fields: `m.b_x`"],
+            &["`m.b` has no value here: it stands for an event", "one of its fields: `m.b_x`"],
             "first(b)",
         ),
         (
@@ -4007,7 +4017,7 @@ fn a_message_names_what_is_read() {
         (
             format!("{joined}{and_a_step}"),
             "Low is null",
-            &["error[E055] `Low` has no value here: alone", "test its key: `Low.k is null`"],
+            &["error[E055] `Low` has no value here: it stands", "test its key: `Low.k is null`"],
             "first(Low)",
         ),
         (
@@ -4166,7 +4176,7 @@ fn a_message_names_what_is_read() {
         (
             on_a_key,
             "J.Low",
-            &["`Low` has no value here: alone", "`.select(low_k: Low.k, ...)`, then `J.low_k`"],
+            &["`Low` has no value here: it stands", "`.select(low_k: Low.k, ...)`, then `J.low_k`"],
             "partition_by",
         ),
     ] {
@@ -5931,7 +5941,7 @@ fn a_function_reads_the_steps_that_are_bound_where_it_is_called() {
                    stream S = P\n    .emit(x: 1)\n";
     let said = refused(negated);
     assert!(
-        said.contains("`d` has no value here: it stands for an event"),
+        said.contains("`d` has no value here: it stands for no event"),
         "{said}"
     );
     // The match of a join has no `v`, and the event that a step judges has.
