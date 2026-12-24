@@ -763,8 +763,8 @@ fn matches(of: &[MatchResult]) -> Vec<Match<'_>> {
 type Absence<'r> = (&'r str, Option<Timestamp>, Option<DateTime<Utc>>, usize);
 
 /// The branches of an `and`: those that are done, their events, those that
-/// wait, and how many of these were dropped.
-type Branches<'r> = (&'r [bool], Vec<Option<i64>>, Vec<i64>, u32);
+/// wait, and how many of these came before an event that the absence forbids.
+type Branches<'r> = (&'r [bool], Vec<Option<i64>>, Vec<i64>, Option<usize>);
 
 /// What a closure took: its alias, the events it lists, and how many it took
 /// past them.
@@ -848,7 +848,7 @@ fn a_run<'r>(run: &'r Run, families: &mut BTreeMap<u64, usize>) -> Held<'r> {
             let taken = and.branch_events.iter();
             let branches = taken.map(|e| e.as_deref().map(id)).collect();
             let waiting = and.waiting.iter().map(|w| id(&w.event)).collect();
-            (&and.completed[..], branches, waiting, and.waiting_dropped)
+            (&and.completed[..], branches, waiting, and.before_forbidden)
         }),
         and_from: and_state
             .as_ref()
@@ -907,10 +907,11 @@ fn state(engine: &SaseEngine) -> State<'_> {
         ..engine.metrics().summary()
     };
     let counts = format!(
-        "{:?} {metrics:?} without a value {} out of order {} deadline {:?}",
+        "{:?} {metrics:?} without a value {} out of order {} let go {} deadline {:?}",
         engine.extended_stats(),
         engine.total_events_without_value,
         engine.total_steps_out_of_order,
+        engine.total_and_events_evicted,
         engine.earliest_deadline(),
     );
     State { runs, counts }

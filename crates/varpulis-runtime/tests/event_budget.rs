@@ -196,9 +196,11 @@ fn a_close_has_the_patterns_of_the_program_compiled() {
             );
             let mut engine = varpulis_runtime::Engine::new_sync();
             engine.load(&parse(&source).expect("parse")).expect("load");
-            engine.set_idle_grace(Some(Duration::ZERO));
+            // Without a grace no clock moves by itself: the window stays open,
+            // however long the event takes to be read.
             let one = vec![Event::new("T").with_field("s", "abcdefgh")];
             assert!(engine.process_batch_sync_collect(one).unwrap().is_empty());
+            engine.set_idle_grace(Some(Duration::ZERO));
             std::thread::sleep(Duration::from_millis(5));
             close(&mut engine);
             let sent = engine.take_collected_outputs().len();

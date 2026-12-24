@@ -955,9 +955,11 @@ pub enum StoreError {
     },
 }
 
-/// Current checkpoint schema version: that of a checkpoint with an
-/// [`EngineCheckpoint::waiting`]. One without is written in version 2, which
-/// has no such field.
+/// Current checkpoint schema version.
+///
+/// A checkpoint is written in it when it holds what version 2 has no place for:
+/// an [`EngineCheckpoint::waiting`], or a run that
+/// `RunCheckpoint::is_of_version_3` names. Any other is written in version 2.
 pub const CHECKPOINT_VERSION: u32 = 3;
 
 /// Default version for deserialized checkpoints that lack a version field (pre-versioning).
@@ -1154,7 +1156,8 @@ impl EngineCheckpoint {
         // v1 → v2: source_offsets added. `#[serde(default)]` on the field
         // means older payloads deserialize with an empty map, so the only
         // migration step is bumping the stored version.
-        // v2 → v3: waiting added, which a v2 checkpoint has none of.
+        // v2 → v3: waiting and and_before_forbidden added, which a v2
+        // checkpoint has none of.
         if self.version < CHECKPOINT_VERSION {
             self.version = CHECKPOINT_VERSION;
         }
@@ -1233,6 +1236,7 @@ impl EngineCheckpoint {
                 watermark_ns: _,
                 max_timestamp_ns: _,
                 type_clocks_ns: _,
+                total_and_events_evicted: _,
             } = pattern;
             let partitioned = partitioned_runs.values().flatten();
             active_runs
@@ -1398,6 +1402,7 @@ fn run_within(run: &RunCheckpoint) -> Result<(), StoreError> {
         event_time_deadline_ns: _,
         closures: _,
         and_waits_for: _,
+        and_before_forbidden: _,
         late_ns: _,
     } = run;
     let stacked = stack
@@ -1476,6 +1481,19 @@ pub struct SaseCheckpoint {
     /// Always `None`, as [`Self::type_clocks_ms`].
     #[serde(default)]
     pub type_clocks_ns: Option<HashMap<String, i64>>,
+    /// Cumulative events for which a run let go of one that waited in its
+    /// `and`. Absent from older checkpoints, which restore it as 0.
+    #[serde(default)]
+    pub total_and_events_evicted: u64,
+}
+
+impl SaseCheckpoint {
+    /// Whether one of its runs is (`RunCheckpoint::is_of_version_3`).
+    pub(crate) fn is_of_version_3(&self) -> bool {
+        let partitioned = self.partitioned_runs.values().flatten();
+        let mut runs = self.active_runs.iter().chain(partitioned);
+        runs.any(RunCheckpoint::is_of_version_3)
+    }
 }
 
 /// Checkpoint for a single SASE+ run (partial match).
@@ -1621,12 +1639,34 @@ pub struct RunCheckpoint {
     /// again what the operands say of the event alone.
     #[serde(default)]
     pub and_waits_for: Vec<Vec<(usize, usize)>>,
+    /// How many of `and_waiting` had come once an event came that the absence
+    /// before the `and` forbids. Absent when none has, and from older
+    /// checkpoints.
+    #[serde(default)]
+    pub and_before_forbidden: Option<usize>,
     /// How far behind the clock of its type the latest of the run's events
     /// came, in nanoseconds, held at `u64::MAX`: the run is over that much
     /// later than its deadline. Absent for a run whose events all came in
     /// time, and from older checkpoints, whose runs are over at their deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_ns: Option<u64>,
+}
+
+impl RunCheckpoint {
+    /// Whether version 2 has no place for something the run holds: a
+    /// [`late_ns`](Self::late_ns), an
+    /// [`and_before_forbidden`](Self::and_before_forbidden), or two places in
+    /// one family. It tells the families by their number alone, and a run has
+    /// two under one number in an `or` that starts an alternative of another.
+    fn is_of_version_3(&self) -> bool {
+        let families = &self.or_families;
+        let again = |(at, own): (usize, &OrFamilyCheckpoint)| {
+            families[..at].iter().any(|m| m.family == own.family)
+        };
+        self.late_ns.is_some()
+            || self.and_before_forbidden.is_some()
+            || families.iter().enumerate().any(again)
+    }
 }
 
 /// What a closure of a run took, in a [`RunCheckpoint`].

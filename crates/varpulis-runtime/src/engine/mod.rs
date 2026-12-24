@@ -1138,6 +1138,7 @@ impl Engine {
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;
                 c.runs_evicted += sase.total_runs_evicted;
+                c.and_events_evicted += sase.total_and_events_evicted;
                 c.filters_without_value += sase.total_events_without_value;
                 c.sequence_steps_out_of_order += sase.total_steps_out_of_order;
             }
@@ -1497,11 +1498,12 @@ impl Engine {
         }
 
         EngineCheckpoint {
-            // An engine that knows nothing of what waits refuses to go on
-            // without it, and reads the rest.
-            version: match waiting {
-                Some(_) => crate::persistence::CHECKPOINT_VERSION,
-                None => 2,
+            // An engine that has no place for what waits, or for what a run
+            // holds, refuses to go on without it, and reads the rest.
+            version: if waiting.is_some() || sase_states.values().any(|s| s.is_of_version_3()) {
+                crate::persistence::CHECKPOINT_VERSION
+            } else {
+                2
             },
             window_states,
             sase_states,

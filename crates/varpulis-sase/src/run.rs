@@ -8,11 +8,13 @@ use chrono::{DateTime, TimeDelta, Utc};
 use rustc_hash::FxHashMap;
 use varpulis_core::{time_range, Value};
 
+use super::advance::OrLeft;
 use super::and_op::AndState;
 use super::event_parts::EventParts;
 use super::fingerprint::Fingerprint;
 use super::kleene::KleeneCapture;
 use super::negation::NegationConstraint;
+use super::nfa::Nfa;
 use super::types::{SharedEvent, StackEntry, TimeSemantics};
 use crate::clock::Timestamp;
 use crate::ExprEvaluator;
@@ -92,12 +94,12 @@ pub struct Run {
     /// At a trend, or waiting for it: the fingerprint of the run's group,
     /// once an event has asked for it. A checkpoint does not keep it.
     pub fingerprint: Fingerprint,
-    /// The furthest behind the clock of its own type that an event the run
-    /// took came ([`Arrival::late`]). What else the run needs can come as far
-    /// behind, so it is over that much later than its deadline says. Which
-    /// events it takes, and the date of a match that time completes, stay
-    /// those of its deadline. Zero for a run restored from a checkpoint
-    /// written without it.
+    /// The furthest behind the clock of its own type that an event of the run
+    /// came ([`Arrival::late`]), one that waits in an `and` too. What else the
+    /// run needs can come as far behind, so it is over that much later than its
+    /// deadline says. Which events it takes, and the date of a match that time
+    /// completes, stay those of its deadline. Zero for a run restored from a
+    /// checkpoint written without it.
     pub late: Duration,
 }
 
@@ -133,12 +135,15 @@ pub(crate) struct Held {
 ///
 /// The family is the run before the `or` and the copies it forked into
 /// alternatives (see [`crate::nfa::OrGroup`]). The first of them to leave
-/// the `or` ends the others.
+/// the `or` ends the others. A copy in an alternative that starts with an
+/// `or` of its own has a place in each of the two, under one number: the
+/// run before them has one in the outer `or` alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrFamily {
     /// Index of the `or` in [`crate::nfa::Nfa::or_groups`].
     pub group: usize,
-    /// Shared by the members of the family, unique in the process.
+    /// Shared by the members of the family; with the `or`, unique in the
+    /// process.
     pub family: u64,
     /// The alternatives (their first state) this run has forked into and
     /// leaves to the copy that took them. Only the run before the `or` has
@@ -167,6 +172,43 @@ impl OrFamily {
     /// restored run carries.
     pub fn reserve_past(id: u64) {
         NEXT_OR_FAMILY.fetch_max(id.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// The run numbered `seq` leaves the `or` from this place in it.
+    pub(crate) const fn left_by(&self, seq: u64) -> OrLeft {
+        OrLeft {
+            family: self.family,
+            group: self.group,
+            seq,
+            rank: self.rank,
+        }
+    }
+
+    /// Whether a member has left this `or`, by `left`.
+    pub(crate) fn is_left(&self, left: &[OrLeft]) -> bool {
+        (left.iter()).any(|l| (l.family, l.group) == (self.family, self.group))
+    }
+}
+
+impl Run {
+    /// Other members of the run's families left the `or`s of `left`. The run
+    /// ends if it is in one of them. Before an `or` whose alternative starts
+    /// with one, it starts no more alternatives of that one, and ends once
+    /// none is open to it.
+    pub(crate) fn others_left(&mut self, nfa: &Nfa, left: &[OrLeft]) {
+        if self.or_families.iter().any(|m| m.is_left(left)) {
+            self.invalidated = true;
+            return;
+        }
+        for m in (self.or_families.iter_mut()).filter(|m| !m.forked.is_empty()) {
+            for inner in left.iter().filter(|l| l.family == m.family) {
+                let closed = &nfa.or_groups[inner.group].entries;
+                m.forked.retain(|e| !closed.contains(e));
+                m.forked.extend(closed);
+                let all = &nfa.or_groups[m.group].entries;
+                self.invalidated |= m.forked.len() == all.len();
+            }
+        }
     }
 }
 
@@ -263,8 +305,10 @@ impl Run {
     /// starts at the run's latest event, and no hidden event is inside it.
     /// The parts of each forbidden event's condition that read the event
     /// alone are those the engine read once for the event (`EventParts`).
-    pub(crate) fn absence_sees_in(
-        &self,
+    /// Where an `and` holds an event that came before it, that one may have
+    /// ended the absence: it is noted, as an event that the run does not hide.
+    pub(crate) fn absence_ends_with(
+        &mut self,
         event: &varpulis_core::Event,
         evaluator: Option<&dyn ExprEvaluator>,
         parts: &EventParts,
@@ -275,19 +319,24 @@ impl Run {
                 .pending_negations
                 .iter()
                 .any(|n| n.violated_in(event, &self.captured, evaluator, parts))
+            && !(self.and_state.as_mut()).is_some_and(|and| and.note_forbidden())
     }
 
     /// Whether the earliest event the run has taken whose time was read is
     /// stamped after `event_ts`, under event time: an event stamped before
     /// the run began is not inside it, and a `.not()` clause does not cancel
     /// the run for it (H45), unless the run later takes an event stamped at
-    /// or before it ([`Run::let_pass`]). A run that holds no such event
-    /// began at no known time, and this is false. As for [`Run::hides`],
-    /// the caller asks only for an event whose time was read.
+    /// or before it ([`Run::let_pass`]). A run that has taken none yet began
+    /// at the event that opened it, which waits in an `and` and is in its
+    /// match. One that holds no such event began at no known time, and this
+    /// is false. As for [`Run::hides`], the caller asks only for an event
+    /// whose time was read.
     #[inline]
     pub fn began_after(&self, event_ts: DateTime<Utc>) -> bool {
-        self.earliest_event_time
-            .is_some_and(|first| event_ts < first)
+        let opening = || self.and_state.as_ref()?.anchor.as_ref();
+        let waits_at = || Some(opening().filter(|e| !e.time_unreadable())?.timestamp);
+        let first = self.earliest_event_time.or_else(waits_at);
+        first.is_some_and(|first| event_ts < first)
     }
 
     /// A `.not()` clause forbids an event stamped `event_ts`, which it
@@ -301,10 +350,10 @@ impl Run {
     }
 
     /// Keep how late the events the run has taken came, and the latest and the
-    /// earliest of their times. An event with no usable time was given a time already read,
-    /// or its arrival, and moves neither. An earliest time at or before an
-    /// event a `.not()` clause let pass puts that event inside the run,
-    /// which is cancelled ([`Run::let_pass`]).
+    /// earliest of their times. An event with no usable time was given a time
+    /// already read, or its arrival, and moves neither of these. An earliest
+    /// time at or before an event a `.not()` clause let pass puts that event
+    /// inside the run, which is cancelled ([`Run::let_pass`]).
     #[inline]
     fn took(&mut self, event: &SharedEvent, late: Duration) {
         self.late = self.late.max(late);
