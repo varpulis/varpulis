@@ -1057,11 +1057,10 @@ impl Engine {
         !time_range::holds(event.timestamp)
     }
 
-    /// Mark such an event as one with no usable time, at its `arrival`, for
-    /// [`Self::place`] to place.
-    fn mark_outside_the_clocks(event: &mut Event, arrival: Option<Arrival>) {
+    /// Mark such an event as one with no usable time.
+    #[cold]
+    fn mark_outside_the_clocks(event: &mut Event) {
         varpulis_core::event_time::stamp(event, varpulis_core::event_time::EventTime::Unreadable);
-        event.timestamp = arrival.map_or_else(Utc::now, |arrival| arrival.at);
     }
 
     /// Hold an owned input event to its `arrival`, when it has one
@@ -1069,11 +1068,11 @@ impl Engine {
     /// Returns whether its time was usable.
     #[inline]
     fn note_time(&mut self, event: &mut Event, arrival: Option<Arrival>) -> bool {
-        if Self::outside_the_clocks(event) {
-            Self::mark_outside_the_clocks(event, arrival);
-        }
         if let Some(arrival) = arrival {
             self.hold_to(event, arrival);
+        } else if Self::outside_the_clocks(event) {
+            Self::mark_outside_the_clocks(event);
+            event.timestamp = Utc::now();
         }
         match self.place(event) {
             Placed::AtItsTime => true,
@@ -1391,8 +1390,6 @@ impl Engine {
 
     /// [`Self::process_batch_sync`], for events that came at the time `given`,
     /// when their host says it.
-    #[allow(clippy::inline_always)] // a call of one event costs it no other
-    #[inline(always)]
     fn process(
         &mut self,
         events: Vec<Event>,

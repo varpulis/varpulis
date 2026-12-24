@@ -83,6 +83,7 @@ mod timers;
 pub use chrono::{DateTime, Utc};
 pub use timers::TimerClock;
 pub use varpulis_core::decode::EventDecoder;
+use varpulis_core::event_time::EventTime;
 pub use varpulis_core::event_time::{TimeHint, TimeTaken};
 use varpulis_core::validate::support::{check_engine_support, EngineSupport};
 pub use varpulis_core::{Event, Value};
@@ -117,9 +118,10 @@ pub enum Error {
     /// A snapshot could not be taken or put back.
     #[error("snapshot: {0}")]
     Snapshot(String),
-    /// A time the program cannot be moved to, by [`Program::fire_due`] or
-    /// [`Program::tick_at`]: outside what nanoseconds since the epoch hold in an
-    /// `i64` (years 1677 to 2262).
+    /// A time the program cannot be moved to, by [`Program::fire_due`],
+    /// [`Program::tick_at`] or the arrival of an event ([`Program::feed_at`]):
+    /// outside what nanoseconds since the epoch hold in an `i64` (years 1677 to
+    /// 2262).
     #[error("time: {0}")]
     Time(String),
 }
@@ -373,6 +375,9 @@ impl Program {
         let sinks = engine.sink_bindings();
         let timers =
             timers::Timers::new(engine.get_timers(), options.timer_clock.unwrap_or_default());
+        if timers.follows_events() {
+            engine.timers_go_by_events();
+        }
         Ok(Self {
             engine,
             streams,
@@ -724,6 +729,7 @@ impl Program {
         mut event: Event,
         arrival: DateTime<Utc>,
     ) -> Result<Vec<Emit>, Error> {
+        in_range(arrival, "clocks")?;
         // What a call that failed had given is not this one's.
         self.engine.take_outputs();
         if self.timers.follows_events() {
@@ -822,11 +828,7 @@ impl Program {
     /// come in, and the event is counted in [`LossCounters::inputs_cut`].
     /// The size of a payload is for the host to bound.
     pub fn feed_json(&mut self, default_event_type: &str, json: &[u8]) -> Result<Vec<Emit>, Error> {
-        let event = self
-            .decoder
-            .decode(default_event_type, json)
-            .map_err(|e| Error::Event(e.to_string()))?;
-        self.feed(event)
+        self.feed_json_with_time(default_event_type, json, TimeHint::None)
     }
 
     /// Decode a JSON payload that says its own type, without feeding it: for
@@ -864,8 +866,17 @@ impl Program {
             .decoder
             .decode_typed_by(json, TimeHint::None, other_event_type)
             .map_err(|e| Error::Event(e.to_string()))?;
-        let (event, _) = read.ok_or_else(|| Error::Event(NO_EVENT_TYPE_ERROR.to_string()))?;
-        Ok(event)
+        let (event, taken) = read.ok_or_else(|| Error::Event(NO_EVENT_TYPE_ERROR.to_string()))?;
+        Ok(self.stamped(event, taken))
+    }
+
+    /// `event`, read without its arrival: where its time was `taken` from
+    /// nothing, it is that of the clock that silence goes by.
+    fn stamped(&mut self, mut event: Event, taken: TimeTaken) -> Event {
+        if taken == TimeTaken::Fields(EventTime::Absent) {
+            self.engine.stamp_now(&mut event);
+        }
+        event
     }
 
     /// [`Program::feed_json`], with a time the host knows for the event:
@@ -925,6 +936,7 @@ impl Program {
             .decode_with_time(default_event_type, json, hint)
             .map_err(|e| Error::Event(e.to_string()))?;
         self.count_taken(taken);
+        let event = self.stamped(event, taken);
         self.feed(event)
     }
 
@@ -955,6 +967,7 @@ impl Program {
         hint: TimeHint,
         arrival: DateTime<Utc>,
     ) -> Result<Vec<Emit>, Error> {
+        in_range(arrival, "clocks")?;
         let (event, taken) = self
             .decoder
             .decode_at(default_event_type, json, hint, arrival)

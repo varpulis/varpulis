@@ -167,6 +167,9 @@ pub struct Engine {
     pub(super) first_read: Option<dispatch::Heard>,
     /// The silence of a snapshot restored before an idle grace was set.
     pub(super) silence_kept: Option<Box<dispatch::SilenceKept>>,
+    /// The types of the timers that the events fire
+    /// ([`Self::timers_go_by_events`]).
+    pub(super) never_silent: FxHashSet<String>,
     /// The clock of a type not read yet, once it has been quiet past the
     /// idle grace since [`Self::first_read`]: it releases the absences and the
     /// events of outer joins that type would hold back. None while it holds
@@ -311,6 +314,7 @@ impl Engine {
             source_seen: FxHashMap::default(),
             first_read: None,
             silence_kept: None,
+            never_silent: FxHashSet::default(),
             unread_clock: None,
             first_behind: FxHashMap::default(),
             window_close_order: None,

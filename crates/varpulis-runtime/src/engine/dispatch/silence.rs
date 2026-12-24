@@ -38,12 +38,11 @@ use crate::persistence::SilenceCheckpoint;
 /// drift apart by less.
 const DRIFT: TimeDelta = TimeDelta::minutes(1);
 
-/// When an input event came.
+/// When an input event came, or the time that a tick tells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Arrival {
     pub(super) at: DateTime<Utc>,
-    /// Whether the host says so. It is when the event was fed otherwise, by
-    /// [`HostClock`].
+    /// Whether the host says so. It is now otherwise, by [`HostClock`].
     pub(super) given: bool,
 }
 
@@ -54,12 +53,18 @@ impl Arrival {
         if time <= self.at {
             return time;
         }
+        time.min(self.latest())
+    }
+
+    /// The latest time of an event that came then. The host's clock is behind
+    /// the wall clock once the machine has slept or its clock was set forward,
+    /// and an event stamped by a clock that is right may be after it.
+    fn latest(self) -> DateTime<Utc> {
         if self.given {
-            return self.at;
+            self.at
+        } else {
+            self.at.max(Utc::now())
         }
-        // The host's clock is behind the wall clock once the machine has slept
-        // or its clock was set forward, and the event may be right.
-        time.min(self.at.max(Utc::now()))
     }
 }
 
@@ -90,12 +95,14 @@ impl Heard {
 
     /// Where the clock of the type stands at `now`, once it has been silent
     /// past `grace`: at the latest time read, plus the silence beyond the
-    /// grace.
+    /// grace, but never less than a grace before a time that the host tells.
     fn silent_until(
         &mut self,
-        now: DateTime<Utc>,
+        now: Arrival,
         grace: std::time::Duration,
     ) -> Option<DateTime<Utc>> {
+        let told = now.given || self.arrival.given;
+        let now = now.at;
         // Not given, it is when this process fed the event or took it from a
         // snapshot, which can be long after the time that the host tells: a
         // host that reads what came while it was down. The silence starts with
@@ -105,7 +112,11 @@ impl Heard {
         }
         let silent = (now - self.arrival.at).to_std().ok()?;
         let beyond = silent.checked_sub(grace)?;
-        Some(time_range::add_std(self.latest, beyond))
+        let clock = time_range::add_std(self.latest, beyond);
+        // An event that no arrival was given for can be stamped after the time
+        // told. It can also be stamped after the host's own clock, and be right
+        // ([`Arrival::latest`]).
+        Some(if told { clock.min(now - grace) } else { clock })
     }
 
     /// For a snapshot, in nanoseconds since the epoch, when the host gave the
@@ -187,7 +198,11 @@ impl Engine {
         let _outside = budget::begin_input(None);
         let given = Some(arrival).filter(|&at| time_range::holds(at));
         if let (Some(arrival), false) = (given, events.is_empty()) {
-            if self.advance_quiet_sources(arrival) {
+            let told = Arrival {
+                at: arrival,
+                given: true,
+            };
+            if self.advance_quiet_sources(told) {
                 self.close_windows_sync()?;
             }
             self.moved.clear();
@@ -221,39 +236,49 @@ impl Engine {
     pub(super) fn arrival(&mut self, given: Option<DateTime<Utc>>) -> Option<Arrival> {
         match given {
             Some(at) => Some(Arrival { at, given: true }),
-            None if self.idle_grace.is_some() => Some(Arrival {
-                at: self.host_now(),
-                given: false,
-            }),
+            None if self.idle_grace.is_some() => Some(self.host_now()),
             None => None,
         }
     }
 
-    /// The time on the host's own clock.
+    /// Now, on the host's own clock.
     #[inline(never)]
-    pub(in super::super) fn host_now(&mut self) -> DateTime<Utc> {
+    pub(in super::super) fn host_now(&mut self) -> Arrival {
         let clock = self.host_clock.get_or_insert_with(HostClock::start);
-        clock.now()
+        Arrival {
+            at: clock.now(),
+            given: false,
+        }
     }
 
     /// Hold `event`, fed next, to when it comes ([`Self::hold_to`]): for a
     /// host that reads its time first.
     #[doc(hidden)]
     pub fn hold_to_arrival(&mut self, event: &mut Event, given: Option<DateTime<Utc>>) {
-        let given = given.filter(|&at| time_range::holds(at));
         if let Some(arrival) = self.arrival(given) {
             self.hold_to(event, arrival);
         }
     }
 
-    /// Hold the time of `event` to its `arrival`. An event with no usable time
-    /// stands at its arrival until [`Engine::place`] places it. What a
-    /// `timer()` fires is stamped by the host, when it is due, and stays there.
+    /// Stamp `event`, which has no time and comes now: under an idle grace, by
+    /// the clock that silence goes by.
+    #[doc(hidden)]
+    pub fn stamp_now(&mut self, event: &mut Event) {
+        if let Some(arrival) = self.arrival(None) {
+            event.timestamp = arrival.latest();
+        }
+    }
+
+    /// Hold the time of `event` to its `arrival`. An event with no usable time,
+    /// as one stamped outside the clocks' range has none, stands at its arrival
+    /// until [`Engine::place`] places it. What a `timer()` fires is stamped by
+    /// the host, when it is due, and stays there.
     pub(super) fn hold_to(&mut self, event: &mut Event, arrival: Arrival) {
+        if Self::outside_the_clocks(event) {
+            Self::mark_outside_the_clocks(event);
+        }
         if event.time_unreadable() {
-            if arrival.given {
-                event.timestamp = arrival.at;
-            }
+            event.timestamp = arrival.latest();
             return;
         }
         let at = arrival.hold(event.timestamp);
@@ -333,6 +358,14 @@ impl Engine {
         self.seed_quiet_sources();
     }
 
+    /// The events that this program is fed fire its timers: the type of none is
+    /// silent, since what it has to say comes with the next event.
+    #[doc(hidden)]
+    pub fn timers_go_by_events(&mut self) {
+        let timers = self.get_timers().into_iter();
+        self.never_silent = timers.map(|(_, _, event_type)| event_type).collect();
+    }
+
     fn forget_silence(&mut self) {
         self.source_seen.clear();
         self.first_read = None;
@@ -362,13 +395,16 @@ impl Engine {
     /// its latest event time plus the silence beyond the grace, as of `now`.
     /// Whether one moved that something can wait for. None goes back, where
     /// `now` is before the last.
-    pub(in super::super) fn advance_quiet_sources(&mut self, now: DateTime<Utc>) -> bool {
+    pub(in super::super) fn advance_quiet_sources(&mut self, now: Arrival) -> bool {
         let Some(grace) = self.idle_grace else {
             return false;
         };
         self.moved.clear();
         let mut any_moved = false;
         for (source, heard) in &mut self.source_seen {
+            if self.never_silent.contains(source) {
+                continue;
+            }
             let Some(moved) = heard.silent_until(now, grace) else {
                 continue;
             };
@@ -406,7 +442,11 @@ impl Engine {
         let _running = self.enter();
         let _outside = budget::begin_input(None);
         if time_range::holds(now) {
-            self.advance_quiet_sources(now);
+            let told = Arrival {
+                at: now,
+                given: true,
+            };
+            self.advance_quiet_sources(told);
         }
         self.close_windows_sync()
     }
