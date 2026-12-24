@@ -28,9 +28,11 @@ pub fn position(at: i64, len: usize) -> Option<usize> {
 }
 
 /// The places that a slice `[start:end]` takes among `len`, from the first up to
-/// the second, which is left out. A bound below 0 counts from the end, as an
-/// index does, and one past either end stops there; a bound not written is the
-/// start or the end. A start at or past the end takes none.
+/// the second, which is left out.
+///
+/// A bound below 0 counts from the end, as an index does, and one past either
+/// end stops there; a bound not written is the start or the end. A start at or
+/// past the end takes none.
 #[inline]
 pub fn slice_bounds(start: Option<i64>, end: Option<i64>, len: usize) -> (usize, usize) {
     let last = i64::try_from(len).unwrap_or(i64::MAX);
@@ -75,7 +77,7 @@ pub fn character(text: &str, at: i64) -> Option<char> {
 }
 
 /// What an index finds.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Element<'v> {
     /// An element of a list, or what a map holds under the key.
     Held(&'v Value),
@@ -109,7 +111,7 @@ pub fn element<'v>(
 }
 
 /// What a slice takes.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slice<'v> {
     Items(&'v [Value]),
     Text(&'v str),
