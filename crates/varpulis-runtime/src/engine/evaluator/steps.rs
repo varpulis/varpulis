@@ -109,8 +109,10 @@ pub(super) fn event_of<'e>(
     let taken = match expr {
         Expr::Index { expr, index } => {
             let (part, count) = step(expr, event, ctx, bindings)?;
-            eval_ref(index, event, ctx, functions, bindings)
-                .and_then(|index| part.all()?.get(position(index.as_exact_int()?, count)?))
+            eval_ref(index, event, ctx, functions, bindings).and_then(|index| {
+                part.all()?
+                    .get(lists::position(index.as_exact_int()?, count)?)
+            })
         }
         Expr::Call { func, args } => {
             let (Expr::Ident(name), [Arg::Positional(arg) | Arg::Named(_, arg)]) =

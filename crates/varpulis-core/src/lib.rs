@@ -66,6 +66,8 @@ pub mod event_time;
 pub mod floats;
 pub mod limits;
 #[doc(hidden)]
+pub mod lists;
+#[doc(hidden)]
 pub mod math;
 pub mod partition_key;
 #[doc(hidden)]
