@@ -137,6 +137,9 @@ fn meaning(counter: &str) -> &'static str {
         "closure_events_unasked" => {
             "events past the twenty that a closure lists: they wait for nothing"
         }
+        "late_runs_cut" => {
+            "pattern runs so late that some of what the pattern read after them is gone"
+        }
         _ => "see the documentation of the engine's loss counters",
     }
 }

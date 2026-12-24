@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use varpulis_engine::{Emit, LossCounters, Program};
 use varpulis_runtime::persistence::EngineCheckpoint;
 use varpulis_runtime::{codec, Event, StreamingEventReader};
@@ -454,6 +454,32 @@ fn what_is_read_before_the_first_event_is_for_a_sequence_of_plain_steps() {
         ),
     ];
     give(rows);
+}
+
+/// A sequence keeps 10,000 events for a step. A run that starts before the last
+/// of those that left counts in `late_runs_cut`: it takes the first of the rest.
+/// Once the source of the step before has come to that time, none does.
+#[test]
+fn a_run_further_behind_than_what_its_sequence_keeps_is_counted() {
+    let vpl = format!(
+        "{THREE_LOGS}\n{}",
+        pattern("A as a -> B as b", "a: a.n, b: b.n").replace("60s", "1h")
+    );
+    let event = |ty: &str, n: i64| {
+        let mut event = Event::new(ty).with_field("n", n);
+        event.timestamp = DateTime::from_timestamp(n, 0).unwrap();
+        event
+    };
+    let mut program = compile(&vpl);
+    let read_ahead = (0..10_050).map(|n| event("B", n)).collect();
+    assert!(program.feed_batch(read_ahead).unwrap().is_empty());
+    assert_eq!(program.losses(), LossCounters::default());
+    // The second of an `A`, that of the `B` it takes, and the runs counted then.
+    for (a, b, counted) in [(20, 50, 1), (48, 50, 2), (49, 50, 2), (20, 50, 2)] {
+        let given = shown(&program.feed(event("A", a)).unwrap());
+        assert_eq!(given, [format!("Out a={a} b={b} @{b}")]);
+        assert_eq!(program.losses().late_runs_cut, counted, "A @{a}");
+    }
 }
 
 /// A run takes its events in the order they are read. So a lag changes what

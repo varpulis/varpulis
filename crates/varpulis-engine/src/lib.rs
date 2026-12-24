@@ -501,9 +501,10 @@ impl Program {
     /// the run's latest event (`sequence_steps_out_of_order`), events a
     /// stream read before what was due before them, once as many as may
     /// were waiting (`events_read_early`, see
-    /// [`Program::set_max_waiting`]), and payloads
-    /// that a limit of an input cut (`inputs_cut`, see
-    /// [`Program::feed_json`]).
+    /// [`Program::set_max_waiting`]), runs opened or moved on by an event
+    /// further behind than what their sequence has room to keep
+    /// (`late_runs_cut`), and payloads that a limit of an input cut
+    /// (`inputs_cut`, see [`Program::feed_json`]).
     /// Plain counters, cheap to read on every batch; a host publishes them,
     /// since each one is a detection that may have been missed.
     ///
@@ -1215,6 +1216,7 @@ impl Program {
         self.losses_base.times_unreadable = before.times_unreadable;
         self.losses_base.filters_without_value = before.filters_without_value;
         self.losses_base.closure_events_unasked = before.closure_events_unasked;
+        self.losses_base.late_runs_cut = before.late_runs_cut;
         if restored.is_ok() {
             // A timer resumes its schedule: it fires next where it would
             // have, one of another period by its own from there on, and a

@@ -1883,6 +1883,13 @@ impl SaseEngine {
         &self.asked
     }
 
+    /// How many times a run that takes a late event has gone on without all that
+    /// the pattern had read after it: some had made room for later ones. Not in a
+    /// snapshot.
+    pub fn late_runs_cut(&self) -> u64 {
+        self.ahead.as_ref().map_or(0, Ahead::runs_cut)
+    }
+
     /// Whether an event behind the clocks can leave, among the runs the host's
     /// passes end, one whose deadline they have passed long ago
     /// ([`Self::follow_step_clocks`]): in `A -> B -> NOT C`, a run that waited

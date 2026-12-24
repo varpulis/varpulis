@@ -63,10 +63,10 @@ pub struct EngineMetrics {
 ///
 /// On an [`crate::Engine`], the run counters, `and_events_evicted` and
 /// `sequence_steps_out_of_order` are part of a checkpoint and restoring one
-/// sets them to the checkpoint's values, while `filters_without_value` and
-/// `closure_events_unasked` are not and keep counting. `varpulis-engine`'s
-/// `Program::losses` evens this out: there all of them count since the
-/// `Program` was built, whatever is restored.
+/// sets them to the checkpoint's values, while `filters_without_value`,
+/// `closure_events_unasked` and `late_runs_cut` are not and keep counting.
+/// `varpulis-engine`'s `Program::losses` evens this out: there all of them count
+/// since the `Program` was built, whatever is restored.
 ///
 /// In event time, a program restored from a snapshot goes on as the
 /// program that never stopped: each later event adds the same to each
@@ -401,6 +401,18 @@ pub struct LossCounters {
     /// does one under `.longest()` or `.subsets()`: its matches say in
     /// `_kleene_truncated` how many came past the list.
     pub closure_events_unasked: u64,
+    /// Runs of a sequence that may miss an event, as it left before the source
+    /// they wait for came as far. A sequence whose steps each take one event keeps
+    /// what it reads for a later step until the sources of the steps before that
+    /// one have come to its time: 10,000 events for a step at most, and 100,000
+    /// for all the steps of the program, in equal parts. Past them the earliest
+    /// leave. An event stamped before one that left opens or moves on a run that
+    /// no longer finds it: its match takes a later event, or is not found.
+    ///
+    /// Counted once per run for each such event that it takes, whether one that
+    /// left was for that run or not. An event leaves uncounted once the sources of
+    /// the steps before have come to its time: none of theirs can come before it.
+    pub late_runs_cut: u64,
 }
 
 impl LossCounters {
@@ -433,6 +445,7 @@ impl LossCounters {
             events_read_early,
             inputs_cut,
             closure_events_unasked,
+            late_runs_cut,
         } = *self;
         [
             ("runs_dropped", runs_dropped),
@@ -454,6 +467,7 @@ impl LossCounters {
             ("events_read_early", events_read_early),
             ("inputs_cut", inputs_cut),
             ("closure_events_unasked", closure_events_unasked),
+            ("late_runs_cut", late_runs_cut),
         ]
         .into_iter()
     }
@@ -482,6 +496,7 @@ impl LossCounters {
             events_read_early,
             inputs_cut,
             closure_events_unasked,
+            late_runs_cut,
         } = self;
         Self {
             runs_dropped: f(runs_dropped, other.runs_dropped),
@@ -509,6 +524,7 @@ impl LossCounters {
             events_read_early: f(events_read_early, other.events_read_early),
             inputs_cut: f(inputs_cut, other.inputs_cut),
             closure_events_unasked: f(closure_events_unasked, other.closure_events_unasked),
+            late_runs_cut: f(late_runs_cut, other.late_runs_cut),
         }
     }
 }
@@ -1697,6 +1713,7 @@ mod loss_counters_tests {
             events_read_early: 17,
             inputs_cut: 18,
             closure_events_unasked: 19,
+            late_runs_cut: 20,
         }
     }
 

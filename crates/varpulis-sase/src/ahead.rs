@@ -19,10 +19,11 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::Bound::{Excluded, Unbounded};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use rustc_hash::FxHasher;
 use varpulis_core::PartitionKey;
 
@@ -104,6 +105,10 @@ pub(crate) struct Ahead {
     /// Whether some of it is after the event at hand: a run that takes that one
     /// reads on.
     reads_on: bool,
+    /// How many times a run has read on that may miss an event
+    /// ([`Awaited::cut`]), and whether the log says so.
+    runs_cut: AtomicU64,
+    told: Once,
 }
 
 /// What it holds for one of them.
@@ -126,6 +131,9 @@ struct Awaited {
     events: VecDeque<(When, SharedEvent)>,
     /// Its part of the room, while it holds more than [`OFTEN`].
     part: Option<Part>,
+    /// The latest time of an event that it let go for want of room, until these
+    /// clocks have come to it: a run that reads on from before it may miss one.
+    cut: Option<DateTime<Utc>>,
     /// How a run finds its next one. `None` until one reads on, and again once
     /// nothing is held.
     filed: Option<Filed>,
@@ -199,6 +207,9 @@ impl Awaited {
         if self.events.len() <= OFTEN {
             self.part = None;
         }
+        if self.cut.map(instant) <= self.passed {
+            self.cut = None;
+        }
         if self.events.is_empty() {
             self.filed = None;
             if self.events.capacity() > ROOM {
@@ -235,6 +246,8 @@ impl Awaited {
         if self.events.len() > OFTEN {
             let most = self.part.get_or_insert_with(|| room.part()).room();
             while self.events.len() > most {
+                let first = self.events.front().map(|(_, event)| event.timestamp);
+                self.cut = self.cut.max(first);
                 self.let_first_go();
             }
             if most == OFTEN {
@@ -341,6 +354,7 @@ impl Ahead {
                     unasked: 0,
                     events: VecDeque::new(),
                     part: None,
+                    cut: None,
                     filed: None,
                 });
             }
@@ -353,6 +367,8 @@ impl Ahead {
             room: room.clone(),
             at: (0, 0),
             reads_on: false,
+            runs_cut: AtomicU64::new(0),
+            told: Once::new(),
         })
     }
 
@@ -410,6 +426,26 @@ impl Ahead {
     #[inline]
     pub(crate) fn after_the_event(ahead: &Option<Self>) -> Option<&Self> {
         ahead.as_ref().filter(|ahead| ahead.reads_on)
+    }
+
+    /// How many times a run has read on from before what had gone for want of
+    /// room.
+    pub(crate) fn runs_cut(&self) -> u64 {
+        self.runs_cut.load(Ordering::Relaxed)
+    }
+
+    /// Count one, and say it once in the log.
+    fn note_cut(&self) {
+        self.runs_cut.fetch_add(1, Ordering::Relaxed);
+        self.told.call_once(|| {
+            tracing::warn!(
+                step = MOST,
+                program = SHARED,
+                "a run comes further behind than what its pattern has room to keep for it: at \
+                 most this many events for a step and for a program. Past them the earliest \
+                 leave: such a run counts in `late_runs_cut`, and may miss its match"
+            );
+        });
     }
 }
 
@@ -489,7 +525,12 @@ impl Offering<'_> {
             ..self.arrival
         };
         let mut parts = self.parts.for_held();
+        let mut cut = false;
         while let Some(step) = ahead.steps.iter().find(|s| s.from == run.current_state) {
+            if !cut && step.cut.map(instant) > Some(after.0) {
+                cut = true;
+                ahead.note_cut();
+            }
             let Some((when, event)) = step.next(run, self.key, after) else {
                 break;
             };

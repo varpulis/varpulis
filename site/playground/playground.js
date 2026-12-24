@@ -60,6 +60,7 @@ const LOSSES = [
   ["sequence_steps_out_of_order", "Sequence steps out of order"],
   ["events_read_early", "Events read before what was due before them"],
   ["closure_events_unasked", "Events past the twenty that a closure lists, which wait for nothing"],
+  ["late_runs_cut", "Pattern runs so late that some of what came after them is gone"],
   ["inputs_cut", "Events cut to the limits of an input"],
 ];
 const SHARED = "__shared__";

@@ -50,6 +50,7 @@ LOSSES = [
     "sequence_steps_out_of_order",
     "events_read_early",
     "closure_events_unasked",
+    "late_runs_cut",
     "inputs_cut",
 ]
 
