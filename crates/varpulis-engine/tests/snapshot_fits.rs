@@ -52,8 +52,12 @@ fn waiting() -> Value {
     read(&program)
 }
 
-/// The words `vpl` refuses `snapshot` with. A program that was handed it goes
-/// on as one that never was.
+/// What to do next, which each refusal ends with.
+const NEXT: &str =
+    ". Start without this snapshot, or feed the events again, as far back as `reach()` says";
+
+/// The words `vpl` refuses `snapshot` with, but for [`NEXT`]. A program that
+/// was handed it goes on as one that never was.
 fn refusal(vpl: &str, snapshot: &Value) -> String {
     let (mut handed, mut never) = (compile(vpl), compile(vpl));
     assert_eq!(gives(&mut handed, 0..12), gives(&mut never, 0..12));
@@ -68,7 +72,8 @@ fn refusal(vpl: &str, snapshot: &Value) -> String {
         (emits, program.losses())
     };
     assert_eq!(end(&mut handed), end(&mut never), "{refused}");
-    refused
+    let differs = refused.strip_suffix(NEXT);
+    differs.unwrap_or_else(|| panic!("{refused}")).to_string()
 }
 
 const SEQUENCE: &str = "\
@@ -315,7 +320,7 @@ stream S = A as a
     assert!(later.iter().all(|one| one["a"].as_i64() >= Some(30)));
 
     // The window has its events for another aggregate.
-    let closed = json!({ "event_type": "W", "n": 7, "last": 5 });
+    let closed = json!({ "event_type": "W", "n": 7.0, "last": 5 });
     let sum = after(WINDOW, "n: count()", "n: sum(n)", 7..10);
     assert_eq!(sum, [closed]);
     // A stream that comes with the edit starts afresh.
@@ -349,7 +354,7 @@ fn a_snapshot_changed_by_hand_is_refused() {
     };
 
     const PATTERN: &str = "\
-pattern P = (A as a and B as b) -> (B as x or C as y) -> C as c within 20s
+pattern P = (A as a and B as b) -> ((B as x -> A as d) or C as y) -> C as c within 20s
 
 stream S = P
     .emit(a: a.n, b: b.n)
@@ -403,7 +408,6 @@ stream S = P
         ),
         (SEQUENCE, "events_processed", json!(u64::MAX)),
         (TURNS, "waiting/numbers", json!(0)),
-        (TURNS, "waiting/numbers", json!(u64::MAX)),
         (
             TURNS,
             "waiting/streams/S/read_through_ns",
@@ -633,7 +637,7 @@ fn input(behind: i64, late: i64) -> Vec<(i64, &'static str, i64, i64)> {
             (second + behind, event_type, second - after, second)
         })
     };
-    let mut events: Vec<_> = (100..145).flat_map(of).collect();
+    let mut events: Vec<_> = (90..145).flat_map(of).collect();
     events.sort_by_key(|event| event.0);
     let event = |((_, event_type, key, second), nth)| (nth, event_type, key % 16, second);
     events.into_iter().zip(0..).map(event).collect()
@@ -672,8 +676,8 @@ fn a_program_has_its_state_back_from_the_events_of_its_reach() {
         let mut results = 0;
         for events in [input(0, 0), input(3, 0), input(0, 5)] {
             let whole = all(&mut compile(vpl), &events);
-            results += whole[80..].concat().len();
-            for cut in (80..events.len()).step_by(7) {
+            results += whole[120..].concat().len();
+            for cut in (120..events.len()).step_by(7) {
                 let read = ["A", "B", "C", "D"]
                     .into_iter()
                     .filter(|read| vpl.contains(read));

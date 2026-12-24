@@ -967,18 +967,19 @@ impl Program {
     /// the snapshot holds something that the program has no place for, and the
     /// error names the stream and what differs: the stream is not there; its
     /// pattern has other steps, other aliases or another key; its window is of
-    /// another length or kind; its join reads other sources, or within another
-    /// window; its timer is gone. So it is where the source was changed so, and
-    /// where another version of the engine builds a pattern another way. A
-    /// condition, a `within`, an `.emit()` or a constant can change between the
-    /// two, and a stream can come: what was begun goes on, until the deadline
-    /// it had, under the program as it is now. [`Program::reach`] says how a
-    /// host whose snapshot is refused has the state back.
+    /// another length or kind; its join is of another kind, reads other
+    /// sources, or has another window, lag or delay; its timer is gone. So it
+    /// is where the source was changed so, and where another version of the
+    /// engine builds a pattern another way. A condition, a `within`, an
+    /// `.emit()` or a constant can change between the two, and a stream can
+    /// come: what was begun goes on, until the deadline it had, under the
+    /// program as it is now. [`Program::reach`] says how a host whose snapshot
+    /// is refused has the state back.
     ///
-    /// Bytes that no snapshot has are refused too: cut or changed since, a
-    /// match without an event that a step of it took, a value or a partition
-    /// key nested past 64 levels, a float written as anything but a number,
-    /// `"NaN"`, `"inf"` or `"-inf"`.
+    /// What no program writes is refused too: a snapshot cut short, or whose
+    /// parts do not agree with one another, a match without an event that a
+    /// step of it took, a value or a partition key nested past 64 levels, a
+    /// float written as anything but a number, `"NaN"`, `"inf"` or `"-inf"`.
     pub fn restore(&mut self, snapshot: &[u8]) -> Result<(), Error> {
         let checkpoint: varpulis_runtime::persistence::EngineCheckpoint =
             varpulis_runtime::codec::deserialize(snapshot)

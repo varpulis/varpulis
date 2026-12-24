@@ -12,10 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `Program::restore` compares the whole of a snapshot with the program before it
 puts anything back. A snapshot that holds something the program has no place for
 is refused, and the program stays as it was. The error (`Error::Snapshot`) names
-the stream and what differs:
+the stream, what differs, and what to do next:
 
 ```text
-snapshot: the window of `Burst` was `Login.window(5m)` when the snapshot was taken, and is `Login.window(10m)` in this program
+snapshot: the window of `Burst` was `Login.window(5m)` when the snapshot was taken, and is `Login.window(10m)` in this program. Start without this snapshot, or feed the events again, as far back as `reach()` says
 ```
 
 - Refused: the state of a stream, or of a `timer()`, that the program does not
@@ -23,7 +23,8 @@ snapshot: the window of `Burst` was `Login.window(5m)` when the snapshot was tak
   engine builds another way; a window of another kind, length or key, or over
   another source; a join of another kind, of other sources, or with another
   window, lag or delay; an event that waits for a stream that does not read its
-  type; a snapshot that was cut, or changed since it was taken.
+  type; a snapshot that was cut short, or whose parts do not agree with one
+  another.
 - A condition, a `.within()`, an `.emit()` or a constant can change between the
   snapshot and the restore, and a stream can be added: what was begun goes on
   under the program as it is now, until the deadline it had.

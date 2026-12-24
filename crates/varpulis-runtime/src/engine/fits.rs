@@ -155,10 +155,10 @@ impl Engine {
             events,
             budgets,
             streams,
+            // It stays at the last number there is, once there.
             numbers,
             held,
         } = waiting;
-        counted(&[*numbers])?;
         let reads = self.turns.as_ref().map(|turns| turns.reads());
         let reads = reads.unwrap_or_default();
         // An input event, or a close of a stream that takes turns.

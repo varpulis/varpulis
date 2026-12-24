@@ -16,8 +16,13 @@ categories = ["science", "development-tools", "data-structures"]
 #   enum_marked_non_exhaustive
 #       `EngineError` was marked `#[non_exhaustive]`, so that adding an engine
 #       failure mode is not a breaking change again. `TraceEntry` too: a trace
-#       can then say one more kind of thing without breaking a host. And
-#       `persistence::StoreError`, for one more reason to refuse a snapshot.
+#       can then say one more kind of thing without breaking a host.
+#
+#   enum_variant_added / enum_marked_non_exhaustive
+#       `persistence::StoreError` gained `Unfit`, for a snapshot that the
+#       program has no place for, and was marked `#[non_exhaustive]` in the
+#       same change, so that one more reason to refuse a snapshot is not a
+#       breaking change again.
 #
 #   feature_missing
 #       The platform is retired (ADR-008) and the crate has one engine, the
@@ -123,6 +128,7 @@ trait_method_missing = "allow"
 struct_missing = "allow"
 struct_pub_field_missing = "allow"
 enum_missing = "allow"
+enum_variant_added = "allow"
 enum_variant_missing = "allow"
 pub_module_level_const_missing = "allow"
 function_missing = "allow"

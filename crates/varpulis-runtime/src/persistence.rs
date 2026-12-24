@@ -960,9 +960,12 @@ pub enum StoreError {
         checkpoint_version: u32,
         current_version: u32,
     },
-    /// The checkpoint holds what the program has no place for, or was changed
-    /// since it was taken: what differs, for a person to read.
-    #[error("{0}")]
+    /// The checkpoint holds what the program has no place for, or what no
+    /// program writes: what differs, and what to do next, for a person to
+    /// read.
+    #[error(
+        "{0}. Start without this snapshot, or feed the events again, as far back as `reach()` says"
+    )]
     Unfit(String),
 }
 

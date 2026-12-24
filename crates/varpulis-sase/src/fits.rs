@@ -121,14 +121,16 @@ impl<'n> Paths<'n> {
     /// [`Self::lead`] for a run opened at one of `entries`: each event taken
     /// under its alias by a step of its type the run could take it at, or by
     /// an operand of an `and`, in any order. A run that holds none was opened
-    /// by an event that waits in an `and`, and is at its entry.
+    /// by an event that waits in an `and`, and is at its entry. None is at the
+    /// end of the pattern: it was a match there.
     pub(crate) fn lead_from(
         &self,
         entries: &[usize],
         held: &[Held<'_>],
         stands: Stands<'_>,
     ) -> bool {
-        let Some(at) = self.nfa.states.get(stands.state) else {
+        let at = self.nfa.states.get(stands.state);
+        let Some(at) = at.filter(|at| at.state_type != StateType::Accept) else {
             return false;
         };
         // An `and` says of its first operands alone which have their event.
@@ -172,7 +174,7 @@ impl<'n> Paths<'n> {
                     && closure.self_loop
                     && takes(closure, event)
                 {
-                    put(place, after);
+                    self.arrive(state, after);
                 }
                 for &next in &self.next[state] {
                     self.enter(next, at, event, held, after);
@@ -622,8 +624,9 @@ mod tests {
             // One state further, or back.
             (&three, "A:a", Some("B"), None, false),
             (&three, "A:a B:b", Some("A"), None, false),
-            // Past the last one.
+            // Past the last one, or at it: it was a match there.
             (&three, "A:a", Some("Z"), None, false),
+            (&three, "A:a B:b C:c", Some("C"), None, false),
             (&three, "", Some("A"), None, false),
             (&three, "B:b", Some("B"), None, false),
             (&three, "A:a B:x", Some("B"), None, false),
@@ -673,6 +676,18 @@ mod tests {
             let lead = |text| conjunction.paths().lead(&held(text), stands);
             assert!(lead("A:a B:b") && lead("B:b A:a"));
             assert!(!lead("A:a") && !lead("A:a A:a"));
+        }
+        // The absence that follows a closure is there from its first event on.
+        let closure = P::one_or_more(step("b"));
+        let watched = SaseEngine::new(P::seq(vec![step("a"), closure, P::not(step("c"))]));
+        let mut states = watched.nfa().states.iter();
+        let state = states.position(|state| state.negation_info.is_some());
+        let stands = Stands {
+            state: state.unwrap(),
+            operands: None,
+        };
+        for (text, leads) in [("A:a", false), ("A:a B:b", true), ("A:a B:b B:b", true)] {
+            assert_eq!(watched.paths().lead(&held(text), stands), leads, "{text}");
         }
     }
 

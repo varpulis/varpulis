@@ -98,8 +98,12 @@ gives that time to a payload whose fields give none.
 bytes — open sequences with their deadlines, windows, joins — and
 `restore()` puts it back into a fresh program of the same source. A program
 that has no place for what it holds, because a step or the length of a window
-changed, refuses it, says what differs, and stays as it was; `program.reach()`
-then says how far back the events go that give the state back.
+changed, refuses it, says what differs, and stays as it was. Start it without
+the snapshot then, or give it its state back: feed it again the events you
+kept, as far back as `program.reach()` says, and drop the results that come out
+of them, which you have had already. From the next event on, the results are
+those of a program that never stopped. `reach()` is `None` where only the
+events from the first one on would do, as for a window.
 
 ## Run it on a bus
 

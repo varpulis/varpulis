@@ -752,10 +752,10 @@ fn with_a_lag_a_snapshot_at_every_cut_goes_on_as_the_join_that_never_stopped() {
     );
 }
 
-/// A snapshot does not write the lag: a restore takes the program's. A join
-/// with `lag: 5m`, A at 399 s and B 150 s behind: restored into the same
-/// program, the next B joins; restored into the join with the lag of one
-/// window, it is late.
+/// A snapshot of an earlier version does not say the lag: a restore takes the
+/// program's. A join with `lag: 5m`, A at 399 s and B 150 s behind: restored
+/// into the same program, the next B joins; restored into the join with the
+/// lag of one window, it is late. One that says the lag is refused there.
 #[test]
 fn a_restore_takes_the_lag_of_the_program_it_restores() {
     let lagged = join_of("1m, lag: 5m");
@@ -766,8 +766,13 @@ fn a_restore_takes_the_lag_of_the_program_it_restores() {
             join.feed(b((i - 150) * S, (i - 150) % 7, i));
         }
     }
-    let bytes = serialize(&join.engine.create_checkpoint(), CheckpointFormat::Json).unwrap();
-    assert!(!String::from_utf8_lossy(&bytes).contains("\"lag"));
+    let mut older = join.engine.create_checkpoint();
+    let mut other = engine(JOIN, EvalBudget::EVENT_DEFAULT);
+    let refused = other.engine.restore_checkpoint(&older).unwrap_err();
+    assert!(refused.to_string().contains("lag: 5m"), "{refused}");
+    older.join_states.get_mut("J").unwrap().shape = None;
+    let bytes = serialize(&older, CheckpointFormat::Json).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("lag"));
     for (src, gives) in [
         (lagged, (joined(&["k=5 v=306 w=400"]), late(0))),
         (JOIN.to_string(), (joined(&[]), late(1))),
