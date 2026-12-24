@@ -19,17 +19,18 @@
 //! # At the end of the input
 //!
 //! Nothing more comes, so a stream can read all it will ever read before it
-//! gives anything, and closes everything the end closes in it: every window,
-//! and every wait whose deadline the latest time its stream read has passed,
-//! the results it read at the end included ([`Engine::end_of_waits`]). The
-//! streams that take no turns while events come (below) take them in that
-//! call.
+//! gives anything, and reads it in time order, whatever gives it. It closes
+//! everything the end closes in it: every window, and every wait whose deadline
+//! the latest time its stream read has passed, the results it read at the end
+//! included ([`Engine::end_of_waits`]). The streams that take no turns while
+//! events come (below) take them in that call.
 //!
 //! # While events come
 //!
-//! A stream *holds* an open window, or a wait that time completes: it can
-//! give a result without reading anything more, and *owes* it from the
-//! earliest time that result can have ([`owed`]). The *horizon* of a stream is
+//! A stream *holds* an open window, or a wait that time completes, that of an
+//! absence or of an event that an outer join is to give alone: it can give a
+//! result without reading anything more, and *owes* it from the earliest time
+//! that result can have ([`owed`]). The *horizon* of a stream is
 //! the least of what the streams above it owe, directly or through others,
 //! each later by what the streams on the way add ([`Above::lift`]). A stream
 //! reads an item once its horizon is not before it, for nothing that comes
@@ -38,6 +39,8 @@
 //! not late for having waited. Its waits have a horizon of their own, that of
 //! the streams above whose results can cancel or extend one
 //! ([`Above::holds`]): the others can only start another, which ends later.
+//! In an outer join, each side it keeps has its own: that of what can match its
+//! events ([`Turns::limits_of_join`]).
 //!
 //! A pattern holds back what is below it by what it can still give, and by
 //! nothing else: by the deadline of each run that time completes, at the
@@ -46,11 +49,14 @@
 //! much later as it dates what it makes of it ([`lift`]).
 //!
 //! What only an event can turn into a result holds nothing: a run that waits
-//! for a step, a count window, a join. Nor does what nothing bounds, a
+//! for a step, a count window, an inner join. Nor does what nothing bounds, a
 //! session window whose events go on: the streams below take those events as
 //! they come. What waits is read in time order, the input events too,
 //! whatever order they came in; an event that comes behind what the stream
-//! has read is read as it comes.
+//! has read is read as it comes. A stream that has nothing to wait for gives
+//! in its turn what it gives in a pass (`pass`), whatever the streams below it
+//! wait for: it reads all that an event brings it as it comes, with no close in
+//! between.
 //!
 //! A stream has something to wait for when the order can change what it
 //! gives ([`order_matters`]), and what it reads can come out of order
@@ -296,6 +302,8 @@ struct Given {
     /// The time that what the stream makes of it has at the soonest, where
     /// that depends on its type ([`Reader::lift`]).
     makes: Option<DateTime<Utc>>,
+    /// Which of the stream's close times that holds back ([`Reader::holds`]).
+    holds: u8,
 }
 
 impl Given {
@@ -303,8 +311,13 @@ impl Given {
         self.event.timestamp
     }
 
-    /// The order a stream reads its items in.
-    fn order(&self, other: &Self) -> Ordering {
+    /// The order a stream reads its items in: `by_time` at the end of the
+    /// input, and where it waits for what others hold ([`Seat::waits`]); else
+    /// as they come.
+    fn order(&self, other: &Self, by_time: bool) -> Ordering {
+        if !by_time {
+            return self.turn.order(&other.turn, DateTime::<Utc>::MIN_UTC);
+        }
         let at = self.at();
         (at.cmp(&other.at())).then_with(|| self.turn.order(&other.turn, at))
     }
@@ -324,8 +337,9 @@ struct Inbox {
     items: VecDeque<Given>,
     /// The results given since the stream's last turn.
     given: Vec<Given>,
-    /// The times of [`Given::makes`] in `items`, and how many are of each.
-    makes: BTreeMap<DateTime<Utc>, usize>,
+    /// The times of [`Given::makes`] in `items`, and how many are of each, by
+    /// the close time they hold back.
+    makes: [BTreeMap<DateTime<Utc>, usize>; 2],
 }
 
 impl Inbox {
@@ -333,40 +347,40 @@ impl Inbox {
         self.items.len() + self.given.len()
     }
 
-    /// Put `given` in its place among the items: the last, for an input event
-    /// that does not lag.
-    fn put(&mut self, given: Given) {
-        if let Some(makes) = given.makes {
-            *self.makes.entry(makes).or_default() += 1;
-        }
+    /// Put `given` in its place among the items ([`Given::order`]): the last,
+    /// for an input event that does not lag.
+    fn put(&mut self, given: Given, by_time: bool) {
+        note(&mut self.makes, &given);
         let last = self.items.back();
-        if last.is_none_or(|last| last.order(&given).is_lt()) {
+        if last.is_none_or(|last| last.order(&given, by_time).is_lt()) {
             self.items.push_back(given);
         } else {
-            let before = |other: &Given| other.order(&given).is_lt();
+            let before = |other: &Given| other.order(&given, by_time).is_lt();
             let at = self.items.partition_point(before);
             self.items.insert(at, given);
         }
     }
 
     /// Put what was given since the last turn in its place.
-    fn sort(&mut self) {
+    fn sort(&mut self, by_time: bool) {
         if self.given.len() > 1 + self.items.len() / 8 {
-            for makes in self.given.iter().filter_map(|given| given.makes) {
-                *self.makes.entry(makes).or_default() += 1;
+            for given in &self.given {
+                note(&mut self.makes, given);
             }
             self.items.extend(self.given.drain(..));
-            self.items.make_contiguous().sort_by(Given::order);
+            let items = self.items.make_contiguous();
+            items.sort_by(|one, other| one.order(other, by_time));
         } else {
             while let Some(given) = self.given.pop() {
-                self.put(given);
+                self.put(given, by_time);
             }
         }
     }
 
     fn take_next(&mut self) -> Option<Given> {
         let given = self.items.pop_front()?;
-        let makes = given.makes.map(|makes| self.makes.entry(makes));
+        let of_its_side = &mut self.makes[usize::from(given.holds)];
+        let makes = given.makes.map(|makes| of_its_side.entry(makes));
         if let Some(Entry::Occupied(mut of_its_time)) = makes {
             *of_its_time.get_mut() -= 1;
             if *of_its_time.get() == 0 {
@@ -379,6 +393,19 @@ impl Inbox {
     /// The earliest time of an item in it.
     fn oldest(&self) -> Option<DateTime<Utc>> {
         self.items.front().map(Given::at)
+    }
+
+    /// The earliest time of what its items make that hold back the close time
+    /// `holds` ([`Given::makes`]).
+    fn makes_from(&self, holds: usize) -> Option<DateTime<Utc>> {
+        self.makes[holds].keys().next().copied()
+    }
+}
+
+/// Count in `makes` ([`Inbox::makes`]) what the stream makes of `given`.
+fn note(makes: &mut [BTreeMap<DateTime<Utc>, usize>; 2], given: &Given) {
+    if let Some(at) = given.makes {
+        *makes[usize::from(given.holds)].entry(at).or_default() += 1;
     }
 }
 
@@ -433,15 +460,16 @@ impl Seen {
     }
 }
 
-/// The type a stream waited for as it stopped waiting, with its clock then.
+/// What a stream waited for as it stopped waiting, a type or an outer join, with
+/// how far that had come ([`Engine::come_so_far`]).
 type Stopped = (String, Option<DateTime<Utc>>);
 
 /// A stream above another, which reads its results.
 struct Above {
     seat: usize,
-    /// What it gives can cancel or extend a wait of the stream below
-    /// ([`super::PatternClock`]), or the stream has no such wait.
-    holds: bool,
+    /// Which close times of the stream below what it gives holds back
+    /// ([`held_back`]).
+    holds: [bool; 2],
     /// How much later than what it gives the stream below dates what it
     /// makes of it, at the least, by the types that gives ([`lift`]); `None`
     /// when it makes nothing of it.
@@ -488,9 +516,13 @@ struct Reader {
     place: usize,
     /// In a pattern that ends on an absence, how much later than an item of
     /// the type it dates what it makes of it, at the least ([`lift`]), `None`
-    /// when that is nothing. `None` in every other stream: what it has yet to
-    /// read makes nothing sooner than what it waits for.
+    /// when that is nothing. In an outer join, nothing later for an item that
+    /// can match an event it is to give alone. `None` in every other stream:
+    /// what it has yet to read makes nothing sooner than what it waits for.
     lift: Option<Duration>,
+    /// Which close time of the stream it holds back: that of its waits, but in
+    /// a full join ([`held_back`]).
+    holds: u8,
 }
 
 impl Reader {
@@ -504,6 +536,7 @@ impl Reader {
             input,
             refused: None,
             makes: self.lift.map(makes),
+            holds: self.holds,
         }
     }
 }
@@ -535,6 +568,9 @@ pub(crate) struct Turns {
     /// Where what it gives of the item it read last in this turn comes out
     /// ([`Turn::out`]).
     reached: Option<(DateTime<Utc>, (usize, u64))>,
+    /// What it has read in this turn of the types with a clock of their own
+    /// ([`StepTimes::read_of_own`]).
+    read_of_own: Vec<(Arc<str>, DateTime<Utc>)>,
     /// No more input comes: these are the turns of its end.
     pub(super) end: bool,
     /// At the next event every stream has a turn, whatever its type: one of
@@ -622,7 +658,8 @@ impl Turns {
                 refused: refused.clone(),
                 ..reader.given(event, turn, input)
             };
-            self.seats[reader.seat].inbox.put(given);
+            let seat = &mut self.seats[reader.seat];
+            seat.inbox.put(given, seat.waits);
         }
     }
 
@@ -707,6 +744,15 @@ impl Turns {
         }));
     }
 
+    /// The stream whose turn it is reads an event of the type `ty`, of the time
+    /// `at` ([`Self::read_of_own`]).
+    fn note_read(&mut self, ty: &Arc<str>, at: DateTime<Utc>) {
+        match self.read_of_own.iter_mut().find(|(read, _)| read == ty) {
+            Some((_, last)) => *last = at.max(*last),
+            None => self.read_of_own.push((Arc::clone(ty), at)),
+        }
+    }
+
     /// The horizon of the stream in `seat`, once those above it have taken
     /// their turns: none at the end of the input.
     fn horizon(&self, seat: usize) -> Option<Owed> {
@@ -716,7 +762,20 @@ impl Turns {
     /// The horizon of the waits of the stream in `seat`: what else is above
     /// it can only start another, which ends no sooner.
     fn horizon_of_waits(&self, seat: usize) -> Option<Owed> {
-        self.horizon_of(seat, |above| above.holds)
+        self.horizon_of(seat, |above| above.holds[1])
+    }
+
+    /// The limits of the close times of the outer join whose turn it is: the
+    /// earliest time of what can still match an event that goes by each, in its
+    /// inbox, and from the streams above when it waits for them (`waits`). An
+    /// event that waits there to be kept in its turn holds back none.
+    fn limits_of_join(&self, waits: bool) -> [Option<DateTime<Utc>>; 2] {
+        [0, 1].map(|holds| {
+            let horizon = waits.then(|| self.horizon_of(self.now, |above| above.holds[holds]));
+            let horizon = horizon.flatten().map(|owed| owed.at);
+            let unread = self.seats[self.now].inbox.makes_from(holds);
+            horizon.into_iter().chain(unread).min()
+        })
     }
 
     fn horizon_of(&self, seat: usize, among: impl Fn(&Above) -> bool) -> Option<Owed> {
@@ -872,10 +931,11 @@ impl Turns {
                 let turn = Turn::restored(&item.turn, &places);
                 let by = item.refused_by.iter().filter_map(|name| streams.get(name));
                 let by: Arc<[usize]> = by.map(|stream| stream.declared).collect();
-                seat.inbox.put(Given {
+                let given = Given {
                     refused: (!by.is_empty()).then_some(by),
                     ..reader.given(event, turn, item.budget)
-                });
+                };
+                seat.inbox.put(given, seat.waits);
             }
         }
     }
@@ -937,7 +997,7 @@ fn order_matters(stream: &StreamDefinition) -> bool {
 
 /// Whether `stream` has a time window that bounds when it gives what it
 /// holds: not a session window whose events go on, nor the `.window()` of a
-/// join, which holds nothing.
+/// join, which says how far apart its events can be.
 fn window_bounds(stream: &StreamDefinition) -> bool {
     let Some((_, window)) = gate::first_time_window(stream) else {
         return false;
@@ -952,12 +1012,19 @@ fn window_bounds(stream: &StreamDefinition) -> bool {
 /// Whether `stream` can give a result that no event brings: what [`owed`] can
 /// find something for.
 fn holds(stream: &StreamDefinition) -> bool {
-    super::completed_by_time(stream).is_some() || window_bounds(stream)
+    super::completed_by_time(stream).is_some()
+        || super::outer_join(stream).is_some()
+        || window_bounds(stream)
 }
 
-/// Whether a close of `stream` gives events dated before those of the one
-/// before it: its events go on from a sliding window, or from one per key.
+/// Whether `stream` gives events dated before others it has given: a close of
+/// it does, when its events go on from a sliding window, or from one per key;
+/// and an outer join gives a match while an event it is to give alone at an
+/// earlier time still waits.
 fn goes_back(stream: &StreamDefinition) -> bool {
+    if super::outer_join(stream).is_some() {
+        return true;
+    }
     Engine::window_span(stream).is_some()
         && gate::first_time_window(stream).is_some_and(|(_, window)| {
             !matches!(window, WindowType::Tumbling(_) | WindowType::Session(_))
@@ -968,7 +1035,8 @@ fn goes_back(stream: &StreamDefinition) -> bool {
 /// without reading anything more, and when that is due: the last instant of
 /// the next window it has open, or the start of that window when its events
 /// go on, for it gives them at their times; and the first deadline of its
-/// waits, which date their matches.
+/// waits, which date their matches, or of the events that an outer join gives
+/// alone.
 fn owed(
     stream: &StreamDefinition,
     closer: &WindowCloser,
@@ -980,11 +1048,12 @@ fn owed(
             let last = time_range::just_before(end);
             (closer.goes_on.map_or(last, |span| before(end, span)), last)
         });
-    let pattern = stream.sase_engine.as_ref();
-    let wait = pattern
-        .filter(|_| closer.pattern_clock.is_some())
-        .and_then(crate::sase::SaseEngine::earliest_wait)
-        .map(|deadline| (deadline, deadline));
+    let wait = match &stream.sase_engine {
+        Some(sase) if closer.pattern_clock.is_some() => sase.earliest_wait(),
+        None if closer.unmatched.is_some() => super::earliest_deadline(stream),
+        _ => None,
+    };
+    let wait = wait.map(|deadline| (deadline, deadline));
     window.into_iter().chain(wait).min()
 }
 
@@ -1022,13 +1091,38 @@ fn lift(stream: &StreamDefinition, ty: &str) -> Option<Duration> {
     Some((opens - Duration::nanoseconds(1)).max(Duration::zero()))
 }
 
-/// Whether what `above` gives can cancel or extend a wait of `stream`, or
-/// `stream` has no wait that completes on what can alone.
-fn holds_waits_of(above: &StreamDefinition, stream: &StreamDefinition) -> bool {
-    super::completed_by_time(stream).is_none_or(|sase| {
+/// Which close times of `stream` ([`super::CloseTimes`]) what `above` gives
+/// holds back: that of its windows, always; and that of its waits when it can
+/// cancel or extend one, or when `stream` has no wait that completes on what
+/// can alone. Those of an outer join, when it can match an event that goes by
+/// them.
+fn held_back(above: &StreamDefinition, stream: &StreamDefinition) -> [bool; 2] {
+    let carries = above.carries.iter();
+    if super::outer_join(stream).is_some() {
+        let mut held = [false; 2];
+        for holds in carries.filter_map(|ty| matches_alone(stream, ty)) {
+            held[usize::from(holds)] = true;
+        }
+        return held;
+    }
+    let waits = super::completed_by_time(stream).is_none_or(|sase| {
         let holding = sase.holding_types();
         above.carries.iter().any(|ty| holding.contains(ty))
-    })
+    });
+    [true, waits]
+}
+
+/// Which close time of the outer join `stream` the events go by that one of
+/// type `ty` can match and that would come out alone without it: 1 for those
+/// of the first side it keeps, 0 for those of the other
+/// ([`super::JoinClocks::times`]).
+fn matches_alone(stream: &StreamDefinition, ty: &str) -> Option<u8> {
+    let join = super::outer_join(stream)?;
+    let source = stream.join_source(ty);
+    let from = join.sources().iter().position(|name| name == source)?;
+    let side = 1 - from;
+    join.keeps(side)
+        .then(|| u8::from(side == 0 || !join.keeps(0)))
 }
 
 /// The seats below those of `first`, and these, upstream first: `readers`
@@ -1163,7 +1257,7 @@ impl Engine {
                 let lifts = gives.carries.iter().filter_map(|ty| lift(stream, ty));
                 Above {
                     seat: at[above],
-                    holds: holds_waits_of(gives, stream),
+                    holds: held_back(gives, stream),
                     lift: lifts.min(),
                 }
             });
@@ -1189,11 +1283,14 @@ impl Engine {
             let read = streams.iter().enumerate();
             let read = read.filter_map(|(place, name)| {
                 let seat = *named.get(name.as_str())?;
-                let absence = self.streams.get(name).filter(|s| ends_on_absence(s));
+                let stream = self.streams.get(name)?;
+                let alone = matches_alone(stream, ty);
+                let makes = alone.is_some() || ends_on_absence(stream);
                 Some(Reader {
                     seat,
                     place,
-                    lift: absence.and_then(|stream| lift(stream, ty)),
+                    lift: makes.then(|| lift(stream, ty)).flatten(),
+                    holds: alone.unwrap_or(1),
                 })
             });
             let read: Box<[Reader]> = read.collect();
@@ -1213,6 +1310,7 @@ impl Engine {
             count: 0,
             now: 0,
             reached: None,
+            read_of_own: Vec::new(),
             end: false,
             anew: false,
             inputs: Inputs::default(),
@@ -1417,26 +1515,39 @@ impl Engine {
     ) -> Result<(), EngineError> {
         turns.now = now;
         turns.reached = None;
+        turns.read_of_own.clear();
         let horizon = turns.horizon(now);
         let seat = &mut turns.seats[now];
-        seat.inbox.sort();
-        let clock_of = |ty: &String| self.source_clocks.get(ty).copied();
-        if (seat.stopped.as_ref()).is_some_and(|(ty, clock)| clock_of(ty) != *clock) {
+        let by_time = seat.waits || turns.end;
+        seat.inbox.sort(by_time);
+        let moved = |(awaited, stood): &Stopped| self.come_so_far(awaited) != *stood;
+        if seat.stopped.as_ref().is_some_and(moved) {
             seat.stopped = None;
         }
         let mut waits = seat.waits && seat.stopped.is_none() && self.max_waiting > 0;
         let closer = seat.closer.map(|idx| &closers[idx]);
+        // What is read as it comes is all of one event: what is due closes
+        // before it, no further than the earliest, and nothing in between.
+        let as_it_comes = closer.is_some() && !by_time;
+        let earliest = as_it_comes.then(|| seat.inbox.items.iter().map(Given::at).min());
+        let earliest = earliest.flatten();
         let mut closed_to: Option<DateTime<Utc>> = None;
         while self.reads_next(closers, turns, horizon, &mut waits) {
             let Some(given) = turns.seats[now].inbox.take_next() else {
                 break;
             };
             if let Some(closer) = closer {
-                if closed_to.is_none_or(|last| last < given.at())
+                let at = earliest.unwrap_or(given.at());
+                if closed_to.is_none_or(|last| last < at)
                     && !(turns.end && given.event.time_unreadable())
                 {
-                    closed_to = Some(given.at());
-                    self.close_in_turn(closer, (closed_to, closed_to), turns, inputs)?;
+                    closed_to = Some(at);
+                    if closer.unmatched.is_some() {
+                        let waits = waits || horizon.is_none();
+                        self.close_join(closer, closed_to, waits, turns, inputs)?;
+                    } else {
+                        self.close_in_turn(closer, (closed_to, closed_to), turns, inputs)?;
+                    }
                 }
             }
             self.read_in_turn(given, turns, inputs)?;
@@ -1448,11 +1559,54 @@ impl Engine {
         };
         let limit = before(horizon);
         if let Some(closer) = closer {
-            let limits = (limit, before(turns.horizon_of_waits(now)));
-            self.close_in_turn(closer, limits, turns, inputs)?;
+            if closer.unmatched.is_some() {
+                self.close_join(closer, None, waits || horizon.is_none(), turns, inputs)?;
+            } else {
+                let waits_limit = closer.absences.then(|| turns.horizon_of_waits(now));
+                let limits = (limit, waits_limit.and_then(before));
+                self.close_in_turn(closer, limits, turns, inputs)?;
+            }
         }
         self.end_turn(closer, turns, horizon, limit);
         Ok(())
+    }
+
+    /// Close in the outer join of `closer`, whose turn it is, what is due by its
+    /// clocks and that nothing which has come can match
+    /// ([`Turns::limits_of_join`]), and `before` the item it reads next, if any.
+    /// Where it does not wait for what the streams above can still give
+    /// (`waits`), what is due by its clocks closes all the same, and each event
+    /// it gives alone so counts as one read early.
+    #[inline(never)]
+    fn close_join(
+        &mut self,
+        closer: &WindowCloser,
+        before: Option<DateTime<Utc>>,
+        waits: bool,
+        turns: &mut Turns,
+        inputs: &mut Inputs,
+    ) -> Result<(), EngineError> {
+        let limits = |turns: &Turns, waits| {
+            let limits = turns.limits_of_join(waits);
+            limits
+                .map(|limit| limit.into_iter().chain(before).min())
+                .into()
+        };
+        self.close_in_turn(closer, limits(turns, true), turns, inputs)?;
+        if waits {
+            return Ok(());
+        }
+        let left = self.left_unmatched(closer);
+        self.close_in_turn(closer, limits(turns, false), turns, inputs)?;
+        turns.read_early += left - self.left_unmatched(closer);
+        Ok(())
+    }
+
+    /// How many events the outer join of `closer` has still to give alone.
+    fn left_unmatched(&self, closer: &WindowCloser) -> u64 {
+        let stream = self.streams.get(&closer.stream);
+        let join = stream.and_then(|stream| stream.join_buffer.as_ref());
+        join.map_or(0, crate::join::JoinBuffer::unmatched_len)
     }
 
     /// Whether the stream whose turn it is reads the next item in its inbox:
@@ -1479,16 +1633,21 @@ impl Engine {
         if *waits {
             *waits = false;
             let holder = horizon.and_then(|owed| turns.seats[owed.by].closer);
-            let ty = holder.and_then(|idx| self.lags_behind(&closers[idx]));
+            let holder = holder.map(|idx| &closers[idx]);
+            let join = holder.filter(|closer| closer.unmatched.is_some());
+            let join = join.map(|join| join.stream.clone());
+            let awaited = join.or_else(|| self.lags_behind(holder?));
             let seat = &mut turns.seats[turns.now];
             warn!(
-                "stream '{}' has {waiting} events waiting for one of type {}: it reads them, and \
-                 each that comes, without waiting until the clock of that type moves",
+                "stream '{}' has {waiting} events waiting for one of {1}: it reads them, and each \
+                 that comes, without waiting until {1} moves on",
                 seat.name,
-                ty.as_deref().unwrap_or("?")
+                awaited.as_deref().unwrap_or("?")
             );
-            let clock = ty.as_ref().and_then(|ty| self.source_clocks.get(ty));
-            seat.stopped = ty.as_ref().map(|ty| (ty.clone(), clock.copied()));
+            seat.stopped = awaited.map(|awaited| {
+                let stood = self.come_so_far(&awaited);
+                (awaited, stood)
+            });
         }
         turns.read_early += 1;
         true
@@ -1512,9 +1671,19 @@ impl Engine {
         })
     }
 
+    /// How far what a stream waits for has come: the clock of a type, or the
+    /// first instant of an outer join, by the name of its stream.
+    fn come_so_far(&self, awaited: &str) -> Option<DateTime<Utc>> {
+        match self.streams.get(awaited).and_then(super::outer_join) {
+            Some(join) => join.earliest_unmatched(),
+            None => self.source_clocks.get(awaited).copied(),
+        }
+    }
+
     /// The type that the next close of the stream of `closer` waits for: the
     /// one furthest behind of those that can cancel or extend its waits, while
-    /// it has one, and of those feeding its windows otherwise.
+    /// it has one, and of those feeding its windows otherwise. None for an outer
+    /// join: any later event can let go of what it holds.
     fn lags_behind(&self, closer: &WindowCloser) -> Option<String> {
         let pattern = self.streams.get(&closer.stream)?.sase_engine.as_ref();
         let wait = pattern.and_then(crate::sase::SaseEngine::earliest_wait);
@@ -1532,9 +1701,9 @@ impl Engine {
     }
 
     /// Close in the stream of `closer`, whose turn it is, what is due by its
-    /// clocks and before the limit of its windows, then that of its waits; at
-    /// the end of the input, all that is due before them, or everything the
-    /// end closes.
+    /// clocks and before the limit of its windows, then that of its waits, or
+    /// before those of an outer join ([`Turns::limits_of_join`]); at the end of
+    /// the input, all that is due before them, or everything the end closes.
     fn close_in_turn(
         &mut self,
         closer: &WindowCloser,
@@ -1571,8 +1740,12 @@ impl Engine {
     /// earlier than the latest time read of the events the runs a restore
     /// brought back hold: a snapshot written before the engine kept its
     /// clocks holds no other. Nothing comes after the end of the input, so
-    /// no `.watermark()` holds that release back.
+    /// no `.watermark()` holds that release back. All that an outer join has to
+    /// give alone comes out: nothing can match it any more.
     fn end_of_waits(&self, closer: &WindowCloser) -> Option<DateTime<Utc>> {
+        if closer.unmatched.is_some() {
+            return Some(DateTime::<Utc>::MAX_UTC);
+        }
         let latest = closer
             .sources
             .iter()
@@ -1596,6 +1769,17 @@ impl Engine {
         // or where they stood before the call.
         let result = given.turn.from.0 > 0 || given.turn.passed > 0;
         let at = given.at();
+        // As in a pass, where nothing waits: a close's result finds them no
+        // further than the close, and what an event brings, where they stand.
+        let as_in_a_pass = !turns.end && !turns.seats[turns.now].waits;
+        let closed = (given.turn.from.0 > 0).then_some(given.turn.due);
+        let own = self.step_inputs.as_ref().map(|steps| &steps.own);
+        if as_in_a_pass
+            && own.is_some_and(|own| own.contains(&*given.event.event_type))
+            && !given.event.time_unreadable()
+        {
+            turns.note_read(&given.event.event_type, at);
+        }
         self.through.at_hand(&given.event);
         for &place in given.refused.iter().flat_map(|places| &**places) {
             self.through.refuse(place);
@@ -1610,15 +1794,17 @@ impl Engine {
             seen.through = seen.through.max(at);
         }
         let seen = seat.seen.as_ref();
+        let upto = if as_in_a_pass {
+            closed
+        } else {
+            (seen.is_some() || (result && !turns.end)).then_some(at)
+        };
         let times = StepTimes {
-            upto: if seen.is_some() || (result && !turns.end) {
-                at
-            } else {
-                DateTime::<Utc>::MAX_UTC
-            },
+            upto: upto.unwrap_or(DateTime::<Utc>::MAX_UTC),
             from: turns.end.then_some(at),
             seen,
             late,
+            read_of_own: as_in_a_pass.then_some(&*turns.read_of_own),
             ..step_times!(self)
         };
         let routed = output_routed(&self.router, stream);
@@ -1692,8 +1878,8 @@ impl Engine {
         });
         // A pattern that ends on an absence gives what it makes of what it has
         // yet to read at the deadline of the run, as it gives the others.
-        let unread = seat.inbox.makes.keys().next().zip(horizon);
-        let unread = unread.map(|(&at, horizon)| Owed {
+        let unread = seat.inbox.makes_from(1).zip(horizon);
+        let unread = unread.map(|(at, horizon)| Owed {
             at,
             due: at,
             from: seat.place + 1,

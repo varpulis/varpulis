@@ -486,12 +486,12 @@ time already read and moves no clock: a run takes it, and a `.not()`
 judges it, in the order it arrives.
 
 An input event is read as it comes. A step that arrives before the run that
-needs it is opened is not matched, and an absence the run has already passed is
-not cancelled by an event that arrives after. The results of a window or of
-an absence above the pattern take their place among the events by their time:
-an event waits for the results due before it, and what waits is read in time
-order, whatever order it came in
-([What a stream reads first](../reference/windows-aggregations.md#what-a-stream-reads-first)).
+needs it is opened is not matched, and an absence the run has already passed
+is not cancelled by an event that arrives after. The results of a window, of
+an absence or of an outer join above the pattern take their place among the
+events by their time: an event waits for the results due before it, and what
+waits is read in time order, whatever order it came in ([What a stream reads
+first](../reference/windows-aggregations.md#what-a-stream-reads-first)).
 An event that a run hides,
 and could have taken in a step, counts once in the
 `sequence_steps_out_of_order` loss counter; one hidden only from an
@@ -1030,8 +1030,8 @@ a login stamped 10:25 has been read by then.
   behind the latest login, keeps its run for eight more minutes by the clock of
   the uploads. Of the events a run holds, the one furthest behind decides.
   Whether an event is inside the `within` is still judged by its own time. What
-  a window, an absence or a timer gives comes behind nothing, and a run it
-  starts waits no longer.
+  a window, an absence or a timer gives, and an event that an outer join gives
+  alone, come behind nothing: a run that one of them starts waits no longer.
 - Where a `.watermark()` holds back every type that a run of the pattern waits
   for, whatever step it is at (`Ack` alone in `Order -> NOT Ack`), it already
   covers as much of that lag, the least of them where they differ: only what the

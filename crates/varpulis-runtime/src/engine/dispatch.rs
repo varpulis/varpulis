@@ -28,6 +28,7 @@ use super::types::{
 };
 use super::{evaluator, pipeline, Engine};
 use crate::event::{Event, SharedEvent};
+use crate::join::JoinBuffer;
 use crate::sase::StepClocks;
 use crate::sequence::SequenceContext;
 use crate::window::WindowEnd;
@@ -108,7 +109,7 @@ impl Below<'_> {
     }
 }
 
-/// The streams below a stream that hold a time window or an absence, by
+/// The streams below a stream that close on the clock ([`closes_on_time`]), by
 /// their place in close order, each with how far before the last instant of
 /// one of its closes what that close gives can reach it
 /// ([`Engine::closers_reached`]).
@@ -167,6 +168,82 @@ impl PatternClock {
             slowest = Some(slowest.map_or(clock, |slowest| slowest.min(clock)));
         }
         slowest
+    }
+}
+
+/// How far the clocks have come for the events that an outer join gives
+/// alone ([`crate::join::JoinBuffer::take_unmatched`]).
+#[derive(Debug)]
+struct JoinClocks {
+    /// The types feeding each of its two sources, each with how far behind that
+    /// type's clock what it gives can be dated, as in [`PatternClock::types`].
+    sources: [PatternClock; 2],
+    /// Those of both, each with how far the `.watermark()`s on its way hold it
+    /// back.
+    newest: Box<[(String, Duration)]>,
+    /// How far behind the latest of those clocks a source counts.
+    lag: Duration,
+    /// How far behind the clocks an event of a source can still come.
+    delay: Duration,
+    /// The sources whose events it keeps.
+    keeps: [bool; 2],
+}
+
+impl JoinClocks {
+    /// The close times of the join: the time that the events still to come
+    /// from one source start at is when those of the other that are in no pair
+    /// are due, once it is past the last instant they could match at. It is the
+    /// slowest clock of the source, that of a type not read yet counting for
+    /// nothing, or the latest clock of the join less the lag where that is
+    /// further; less the delay. The second of the two is that of the side the
+    /// join keeps, of its first source when it keeps both, and the first of the
+    /// two is that of the other then. `None` while no type has been read.
+    fn times(
+        &self,
+        clocks: &FxHashMap<String, DateTime<Utc>>,
+        unread: Option<DateTime<Utc>>,
+    ) -> Option<CloseTimes> {
+        let reached = self.newest.iter().filter_map(|(ty, behind)| {
+            let clock = clocks.get(ty.as_str()).copied().or(unread)?;
+            Some(before(clock, *behind))
+        });
+        let least = before(reached.max()?, self.lag);
+        let past = |source: &PatternClock| {
+            let slowest = source.slowest(clocks, unread);
+            before(slowest.map_or(least, |clock| clock.max(least)), self.delay)
+        };
+        let [first, second] = &self.sources;
+        let kept = past(if self.keeps[0] { second } else { first });
+        let other = if self.keeps == [true; 2] {
+            past(first)
+        } else {
+            kept
+        };
+        Some((other, Some(kept)))
+    }
+
+    /// How far the latest clock is past those times, at the least.
+    fn behind(&self) -> Duration {
+        let further = |a: Duration, b: Duration| a.checked_add(&b).unwrap_or(Duration::MAX);
+        let sources = self.sources.iter();
+        let slowest = sources.map(|source| least_behind(&source.types));
+        let newest = further(least_behind(&self.newest), self.lag);
+        further(slowest.fold(newest, Duration::min), self.delay)
+    }
+}
+
+/// The outer join `stream` is, if it is one: time completes what it gives
+/// alone, as it completes the waits of a pattern.
+fn outer_join(stream: &StreamDefinition) -> Option<&JoinBuffer> {
+    stream.join_buffer.as_ref().filter(|join| join.is_outer())
+}
+
+/// The earliest deadline of what time completes in `stream`: a wait of its
+/// pattern, or an event that an outer join is to give alone.
+fn earliest_deadline(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
+    match &stream.sase_engine {
+        Some(sase) => sase.earliest_deadline(),
+        None => stream.join_buffer.as_ref()?.earliest_unmatched(),
     }
 }
 
@@ -276,6 +353,10 @@ pub(super) struct StepTimes<'a> {
     /// stood before the call counts only as far as the stream has read since
     /// that began.
     seen: Option<&'a turns::Seen>,
+    /// For a stream that reads as things come, in its turn: the latest time it
+    /// has read in this call of each type with a clock of its own. A pass moves
+    /// such a clock as the event is read, and the turns as it is given.
+    read_of_own: Option<&'a [(Arc<str>, DateTime<Utc>)]>,
     /// How late the input event at hand came, or the one that the event at
     /// hand is made of ([`Cause::late`]).
     pub(super) late: std::time::Duration,
@@ -294,6 +375,7 @@ macro_rules! step_times {
             upto: DateTime::<Utc>::MAX_UTC,
             from: None,
             seen: None,
+            read_of_own: None,
             late: std::time::Duration::ZERO,
         }
     };
@@ -319,7 +401,13 @@ impl StepTimes<'_> {
             StepClock::Fed(clock) => clock.slowest_of(|source| self.clock_of(source)),
             StepClock::Own(ty, behind) => {
                 let made = *self.made.get(ty.as_str())?;
-                let made = self.come_to(made, || Moved::first(&self.moved.made, ty));
+                let was = || Moved::first(&self.moved.made, ty);
+                let made = match self.read_of_own {
+                    Some(read) => was().map_or(made, |was| {
+                        Moved::first(read, ty).map_or(was, |read| read.max(was))
+                    }),
+                    None => self.come_to(made, was),
+                };
                 Some(before(made, *behind))
             }
         };
@@ -365,6 +453,17 @@ pub(super) type DatedEvents = (WindowEnd, Vec<SharedEvent>);
 /// next (`Engine::closes`). Windows the clock closes past those come in the
 /// next few.
 const CLOSES_AT_ONCE: usize = 64;
+
+/// What time has completed in a stream ([`Engine::collect_absences`]).
+#[derive(Debug)]
+enum Completed {
+    /// The matches of its pattern, and the index of the op after the
+    /// pattern's, which runs on them.
+    Matches(usize, Vec<SharedEvent>),
+    /// The events that its outer join gives alone, each with its source. They
+    /// can be many: the result of each is made as its close begins.
+    Alone(Vec<(usize, SharedEvent)>),
+}
 
 /// Leave the last instant of a time window that closed, which `ended`
 /// gives, on the `.aggregate()`s among the ops of `stream` from
@@ -452,11 +551,12 @@ fn makers(streams: &FxHashMap<String, StreamDefinition>) -> FxHashMap<&str, Vec<
     makers
 }
 
-/// A stream holding a time window or an absence, and what its clock waits
-/// for: the types that feed it, through any chain of streams, and the
-/// patterns above it that time completes. A stream is above the streams
-/// that read the types its results carry: its name, the type of its
-/// `.emit as`, or those the functions its `.process()` calls emit
+/// A stream holding a time window or an absence, or an outer join, whose
+/// events in no pair time completes as it does the waits of an absence; and
+/// what its clock waits for: the types that feed it, through any chain of
+/// streams, and the patterns above it that time completes. A stream is above
+/// the streams that read the types its results carry: its name, the type of
+/// its `.emit as`, or those the functions its `.process()` calls emit
 /// ([`StreamDefinition::carries`]).
 pub(crate) struct WindowCloser {
     stream: String,
@@ -476,7 +576,7 @@ pub(crate) struct WindowCloser {
     /// `.aggregate()` holds nothing back. No session window whose events go
     /// on is above it: the load refuses that program (E017). A
     /// `.watermark(out_of_order: X)` above it holds that stream's clock X
-    /// behind.
+    /// behind. Empty for an outer join, which goes by [`Self::unmatched`].
     sources: Box<[(String, Duration)]>,
     /// Where a pass reads the clock of each type of [`Self::sources`]: its
     /// place among the types feeding the streams of the close order
@@ -490,8 +590,11 @@ pub(crate) struct WindowCloser {
     held_by: Box<[(String, Duration)]>,
     /// Time alone completes some of its pattern's matches, a negated step,
     /// or a closure that ends the pattern under `.longest()` or
-    /// `.subsets()`; or ends its runs, a negation before its last step.
+    /// `.subsets()`; or ends its runs, a negation before its last step. Or it
+    /// is an outer join.
     absences: bool,
+    /// The clocks of the events it gives alone, when it is an outer join.
+    unmatched: Option<Box<JoinClocks>>,
     /// The clock of its pattern, when time completes matches of it. A
     /// pattern whose negation comes before its last step gives a match with
     /// an event only: it has none, and its close moves it to the clock the
@@ -507,12 +610,12 @@ pub(crate) struct WindowCloser {
     /// Its own `.watermark(out_of_order: ...)`, which holds its windows
     /// that much behind the clock they close on.
     out_of_order: Option<Duration>,
-    /// The streams below it that hold a time window or an absence, by their
+    /// The streams below it that close on the clock ([`closes_on_time`]), by their
     /// place in close order: what it gives can reach them, through any chain
     /// of streams, and make a close of theirs due in the same pass
     /// ([`pass`]).
     below: Box<[usize]>,
-    /// The streams above it that hold a time window or an absence, by their
+    /// The streams above it that close on the clock ([`closes_on_time`]), by their
     /// place in close order, each with how far before the last instant of
     /// one of its closes what that close gives can reach this stream: the
     /// spans of the windows on the way whose events go on without an
@@ -570,7 +673,9 @@ fn by_deadline(mut matches: Vec<SharedEvent>) -> impl Iterator<Item = Vec<Shared
 }
 
 /// The event time a stream's windows close at, and the time its absences
-/// complete at, if it holds any and any is due ([`Engine::close_times`]).
+/// complete at, if it holds any and any is due ([`Engine::close_times`]). Of an
+/// outer join, which holds neither, those of the events it gives alone
+/// ([`JoinClocks::times`]).
 pub(crate) type CloseTimes = (DateTime<Utc>, Option<DateTime<Utc>>);
 
 /// What a pass has worked out ahead for a stream after the first in close
@@ -649,6 +754,9 @@ fn least_behind(types: &[(String, Duration)]) -> Duration {
 pub(crate) struct Upstream {
     types: Vec<(String, Duration)>,
     held_by: Vec<(String, Duration)>,
+    /// The same types, each with how far the `.watermark()`s on its way hold
+    /// it back, and nothing else, by the way that does the least.
+    newest: Vec<(String, Duration)>,
     /// A stream on the way gives its events with nothing to bound how far
     /// behind these clocks they are dated ([`gives_undated`]). No stream
     /// that closes on the clock reads one: the load refuses it (E017). A
@@ -669,6 +777,15 @@ impl Upstream {
         }
     }
 
+    /// Keep `name` at `behind`, or less far behind where another path holds
+    /// it so.
+    fn note_newest(list: &mut Vec<(String, Duration)>, name: &str, behind: Duration) {
+        match list.iter_mut().find(|(known, _)| known == name) {
+            Some((_, known)) => *known = (*known).min(behind),
+            None => list.push((name.to_string(), behind)),
+        }
+    }
+
     /// Take in what reaches `other`, held back a further `tolerance` by a
     /// `.watermark()`, and `span` by a window whose events go on.
     fn add(&mut self, other: &Self, tolerance: Duration, span: Duration) {
@@ -680,6 +797,9 @@ impl Upstream {
         }
         for (name, b) in &other.held_by {
             Self::note(&mut self.held_by, name, further(*b, behind));
+        }
+        for (name, b) in &other.newest {
+            Self::note_newest(&mut self.newest, name, further(*b, tolerance));
         }
         self.undated |= other.undated;
         self.tolerance = self.tolerance.max(further(other.tolerance, tolerance));
@@ -740,6 +860,7 @@ impl<'a> Graph<'a> {
             }
             if !made || self.clocks.contains_key(input) {
                 Upstream::note(&mut found.types, input, behind);
+                Upstream::note_newest(&mut found.newest, input, behind);
             } else if !self.unclocked.contains(&input) {
                 self.unclocked.push(input);
             }
@@ -777,6 +898,37 @@ impl<'a> Graph<'a> {
         Some(self.reaching_steps(name, holds).types)
     }
 
+    /// The clocks of the events that the stream `name` gives alone, when it is
+    /// an outer join: what reaches each of its sources. The join's own
+    /// `.watermark()` is in its delay.
+    fn join_clocks(&mut self, name: &str) -> Option<Box<JoinClocks>> {
+        let stream = self.streams.get(name)?;
+        let join = outer_join(stream)?;
+        let of = |s: usize| {
+            let source = join.sources().get(s);
+            move |ty: &str| source.is_some_and(|source| stream.join_source(ty) == source)
+        };
+        let mut newest = Vec::new();
+        let mut reaching = |s| {
+            let reaching = self.input_through(name, of(s));
+            for (ty, behind) in &reaching.newest {
+                Upstream::note_newest(&mut newest, ty, *behind);
+            }
+            PatternClock {
+                types: reaching.types.into_boxed_slice(),
+            }
+        };
+        let sources = [reaching(0), reaching(1)];
+        let (_, lag, delay) = join.spans();
+        Some(Box::new(JoinClocks {
+            sources,
+            newest: newest.into_boxed_slice(),
+            lag,
+            delay,
+            keeps: [join.keeps(0), join.keeps(1)],
+        }))
+    }
+
     /// The clock of a step of the stream `name` that takes the type `ty`,
     /// held back by the stream's own `.watermark()`.
     fn step_clock(&mut self, name: &str, ty: &str) -> StepClock {
@@ -811,7 +963,10 @@ impl<'a> Graph<'a> {
     /// input, held back by its `.watermark()` and by the span of its time
     /// window when the window's events go on without an `.aggregate()`
     /// ([`Engine::window_span`]), and the stream itself when time completes
-    /// its pattern, held back by that span: its matches go into the window.
+    /// its pattern, held back by that span: its matches go into the window. An
+    /// outer join holds it back by its `.allowed_lateness()` too, and stands
+    /// there itself: it gives an event alone once the clocks have passed the
+    /// last instant it could match at by both, and dates it at that instant.
     fn out_of(&mut self, name: &'a str) -> Upstream {
         match self.outputs.get(name) {
             Some(Some(done)) => return done.clone(),
@@ -823,8 +978,10 @@ impl<'a> Graph<'a> {
         if let Some(stream) = self.streams.get(name) {
             let span = Engine::window_span(stream).unwrap_or_default();
             let out_of_order = self.out_of_order.get(name).copied().unwrap_or_default();
+            let lateness = outer_join(stream).map_or_else(Duration::zero, JoinBuffer::lateness);
+            let tolerance = out_of_order.checked_add(&lateness);
             let input = self.input_of(name);
-            output.add(&input, out_of_order, span);
+            output.add(&input, tolerance.unwrap_or(Duration::MAX), span);
             if Engine::completes_on_time(stream) {
                 Upstream::note(&mut output.held_by, name, span);
             }
@@ -1759,8 +1916,8 @@ impl Engine {
             .filter_map(|name| self.streams.get(name))
     }
 
-    /// The streams that a pass closes, those holding a time window or an
-    /// absence, but for the streams that take turns, upstream first
+    /// The streams that a pass closes, those that close on the clock
+    /// ([`closes_on_time`]) but for the streams that take turns, upstream first
     /// ([`Self::upstream_first`]), so that at one instant a pass closes a
     /// stream before the streams below it (`pass`), each with what its clock
     /// waits for and the streams above and below it (see [`WindowCloser`]).
@@ -1854,9 +2011,9 @@ impl Engine {
         order
     }
 
-    /// The streams holding a time window or an absence, of those that take
-    /// turns or of the others, upstream first, each with what its clock waits
-    /// for.
+    /// The streams that close on the clock ([`closes_on_time`]), of those that
+    /// take turns or of the others, upstream first, each with what its clock
+    /// waits for.
     fn closers(&mut self, in_turns: bool) -> Vec<WindowCloser> {
         let mut graph = self.graph();
         let streams = self.upstream_first().into_iter().enumerate();
@@ -1874,18 +2031,25 @@ impl Engine {
                     .unwrap_or(Duration::MAX);
                 let pattern = graph.pattern_input(name);
                 let pattern_lag = pattern.as_deref().map(least_behind);
+                let unmatched = graph.join_clocks(name);
+                let lag = pattern_lag.map_or(windows_lag, |lag| lag.min(windows_lag));
+                let sources = match unmatched {
+                    Some(_) => Box::default(),
+                    None => upstream.types.into_boxed_slice(),
+                };
                 WindowCloser {
                     stream: name.to_string(),
                     place,
-                    lag: pattern_lag.map_or(windows_lag, |lag| lag.min(windows_lag)),
-                    sources: upstream.types.into_boxed_slice(),
+                    lag: unmatched.as_ref().map_or(lag, |clocks| clocks.behind()),
+                    sources,
                     clocks: Box::default(),
                     held_by: upstream.held_by.into_boxed_slice(),
                     absences: Self::completes_on_time(stream),
                     pattern_clock: pattern.map(|types| PatternClock {
                         types: types.into_boxed_slice(),
                     }),
-                    windows: gate::first_time_window(stream).is_some(),
+                    windows: unmatched.is_none() && gate::first_time_window(stream).is_some(),
+                    unmatched,
                     keyed_sessions: gate::keyed_sessions(stream),
                     out_of_order,
                     below: Box::default(),
@@ -1900,7 +2064,7 @@ impl Engine {
         closers
     }
 
-    /// The streams below `name` that hold a time window or an absence, by
+    /// The streams below `name` that close on the clock ([`closes_on_time`]), by
     /// their place in close order (`place`): its readers
     /// ([`Self::readers_of`]), and so on through any chain of streams. Each
     /// comes with how far before the last instant of a close of `name` what
@@ -1913,7 +2077,7 @@ impl Engine {
         // cycle, which the load does not let a program make, does that, and
         // so can the ways down a ladder of merges, which double at each step.
         // Below a count window of more than one event whose events go on,
-        // the load lets no stream hold a time window or an absence (E017).
+        // the load lets no stream close on the clock (E017).
         let mut reach: FxHashMap<&str, Option<Duration>> = FxHashMap::default();
         let mut visits: FxHashMap<&str, usize> = FxHashMap::default();
         let gives = |stream: &StreamDefinition, behind: Option<Duration>| {
@@ -1949,26 +2113,32 @@ impl Engine {
         below
     }
 
-    /// The input event types the clock of `stream` waits for, when it holds
-    /// a time window or an absence (see [`WindowCloser`]).
+    /// The input event types the clock of `stream` waits for, when it closes
+    /// on the clock (see [`WindowCloser`]).
     #[cfg(test)]
     pub(super) fn close_sources(&mut self, stream: &str) -> Option<Vec<String>> {
         let (one, other) = (self.window_close_order(), self.turns_close_order());
         let mut closers = one.iter().chain(&*other);
         closers
             .find(|closer| closer.stream == stream)
-            .map(|closer| closer.sources.iter().map(|(t, _)| t.clone()).collect())
+            .map(|closer| {
+                let joined = closer.unmatched.iter().flat_map(|clocks| &clocks.sources);
+                let types = closer.sources.iter();
+                let types = types.chain(joined.flat_map(|source| &*source.types));
+                types.map(|(ty, _)| ty.clone()).collect()
+            })
     }
 
     /// Whether time completes some of a stream's matches: an absence, or a
-    /// closure that ends its pattern under `.longest()` or `.subsets()`.
-    /// The validator gives the same answer on the syntax tree (E017,
-    /// `session_reads_agreement_tests`).
+    /// closure that ends its pattern under `.longest()` or `.subsets()`; or
+    /// what an outer join gives alone. The validator gives the same answer on
+    /// the syntax tree (E017, `session_reads_agreement_tests`).
     pub(super) fn completes_on_time(stream: &StreamDefinition) -> bool {
-        stream.sase_engine.as_ref().is_some_and(|sase| {
-            sase.time_semantics() == crate::sase::TimeSemantics::EventTime
-                && sase.completes_on_time()
-        })
+        outer_join(stream).is_some()
+            || stream.sase_engine.as_ref().is_some_and(|sase| {
+                sase.time_semantics() == crate::sase::TimeSemantics::EventTime
+                    && sase.completes_on_time()
+            })
     }
 
     /// How far before its stream's clock a stream may still date what it
@@ -2001,7 +2171,8 @@ impl Engine {
     /// - A join's `.window()` is how far apart the events of a match can
     ///   be, and it dates each result at the latest of its events, which
     ///   its sources' clocks have reached: a time window below the join
-    ///   waits for those clocks and no longer.
+    ///   waits for those clocks and no longer, but for what an outer join is
+    ///   to give alone ([`Graph::out_of`]).
     ///
     /// A pass takes the closes of all the streams in time order, upstream
     /// first at one instant, and a close that what a stream above gave
@@ -2211,7 +2382,7 @@ impl Engine {
     fn close_stream(
         &mut self,
         closer: &WindowCloser,
-        (wm, absences_at): CloseTimes,
+        times: CloseTimes,
         inputs: &mut Inputs,
         below: &mut Below<'_>,
     ) -> Result<(), super::error::EngineError> {
@@ -2219,11 +2390,11 @@ impl Engine {
             let Some(stream) = self.streams.get_mut(&closer.stream) else {
                 return Ok(());
             };
-            Self::collect_absences(stream, absences_at)
+            Self::collect_absences(stream, times)
         } else {
             None
         };
-        self.close_collected(closer, wm, collected, inputs, below)
+        self.close_collected(closer, times.0, collected, inputs, below)
     }
 
     /// The rest of a close of the stream of `closer` ([`Self::close_stream`])
@@ -2234,17 +2405,24 @@ impl Engine {
         &mut self,
         closer: &WindowCloser,
         wm: DateTime<Utc>,
-        collected: Option<(usize, Vec<SharedEvent>)>,
+        collected: Option<Completed>,
         inputs: &mut Inputs,
         below: &mut Below<'_>,
     ) -> Result<(), super::error::EngineError> {
-        if let Some((sequence_idx, matches)) = collected {
-            self.pass_closes += 1;
-            for matches in by_deadline(matches) {
-                let input = inputs.add();
-                let _input = inputs.lend(input);
-                self.run_closed(closer, matches, sequence_idx + 1, None, input, below)?;
+        self.pass_closes += u64::from(collected.is_some());
+        match collected {
+            Some(Completed::Matches(start_idx, matches)) => {
+                let start = (start_idx, pipeline::SkipFlags::none());
+                for matches in by_deadline(matches) {
+                    let input = inputs.add();
+                    let _input = inputs.lend(input);
+                    self.run_closed(closer, matches, start, None, input, below)?;
+                }
             }
+            Some(Completed::Alone(events)) => {
+                return self.close_alone(closer, events, inputs, below);
+            }
+            None => {}
         }
         if !closer.windows {
             return Ok(());
@@ -2266,7 +2444,8 @@ impl Engine {
             for (ended, expired) in closes.drain(..) {
                 let input = inputs.add_window(expired.len());
                 let _input = inputs.lend(input);
-                self.run_closed(closer, expired, window_idx + 1, Some(ended), input, below)?;
+                let start = (window_idx + 1, pipeline::SkipFlags::for_post_window());
+                self.run_closed(closer, expired, start, Some(ended), input, below)?;
             }
             self.closes = closes;
             if !more {
@@ -2274,6 +2453,37 @@ impl Engine {
             }
         }
         self.pass_closes += u64::from(closed);
+        Ok(())
+    }
+
+    /// The close of each of `events`, which the outer join of `closer` gives
+    /// alone, in time order: an input event of its own, as the window of one
+    /// key is, and as one that its event brings its steps to.
+    #[inline(never)]
+    fn close_alone(
+        &mut self,
+        closer: &WindowCloser,
+        events: Vec<(usize, SharedEvent)>,
+        inputs: &mut Inputs,
+        below: &mut Below<'_>,
+    ) -> Result<(), super::error::EngineError> {
+        for (source, event) in events {
+            let Some(stream) = self.streams.get(&closer.stream) else {
+                break;
+            };
+            let Some(join) = &stream.join_buffer else {
+                break;
+            };
+            let mut alone = join.alone(source, &event);
+            drop(event);
+            alone.event_type = Arc::clone(&stream.name_arc);
+            let alone = vec![pipeline::made(alone)];
+            let input = inputs.add_window(1);
+            let _input = inputs.lend(input);
+            // The pipeline of a join starts with what the join gives.
+            let start = (0, pipeline::SkipFlags::for_join());
+            self.run_closed(closer, alone, start, None, input, below)?;
+        }
         Ok(())
     }
 
@@ -2306,8 +2516,8 @@ impl Engine {
             return clock;
         }
         let held = held_by.iter().filter_map(|(pattern, behind)| {
-            let sase = self.streams.get(pattern)?.sase_engine.as_ref()?;
-            Some(before(sase.earliest_deadline()?, *behind))
+            let deadline = earliest_deadline(self.streams.get(pattern)?)?;
+            Some(before(deadline, *behind))
         });
         held.fold(clock, DateTime::min)
     }
@@ -2348,7 +2558,11 @@ impl Engine {
         } else {
             self.slowest_clock(&closer.sources, &closer.held_by)
         };
-        let wm = tolerated(closer, slowest?);
+        let Some(slowest) = slowest else {
+            let clocks = closer.unmatched.as_ref()?;
+            return clocks.times(&self.source_clocks, self.unread_clock);
+        };
+        let wm = tolerated(closer, slowest);
         if closer.pattern_clock.is_none() {
             // A pattern that time completes no match of ends its runs on the
             // clock the windows close on.
@@ -2359,16 +2573,16 @@ impl Engine {
     }
 
     /// Run `events`, what a close took from the stream of `closer`, through
-    /// the rest of its pipeline, from `start_idx`, and give what they give to
-    /// the streams `below`, under the meter in force of their input event,
-    /// `input`. `ended`: where the time window that closed ends, which gives
-    /// the last instant an `.aggregate()` dates its result at; `None` for
-    /// matches.
+    /// the rest of its pipeline, from the op at `start_idx` on but for those of
+    /// `skip_flags`, and give what they give to the streams `below`, under the
+    /// meter in force of their input event, `input`. `ended`: where the time
+    /// window that closed ends, which gives the last instant an `.aggregate()`
+    /// dates its result at; `None` for matches.
     fn run_closed(
         &mut self,
         closer: &WindowCloser,
         events: Vec<SharedEvent>,
-        start_idx: usize,
+        (start_idx, skip_flags): (usize, pipeline::SkipFlags),
         ended: Option<WindowEnd>,
         input: InputId,
         below: &mut Below<'_>,
@@ -2380,10 +2594,6 @@ impl Engine {
         let dated = date_aggregates(stream, start_idx, ended);
         // The deadline of the waits, when a pattern gave them.
         let first = events.first().map(|event| event.timestamp);
-        let skip_flags = match ended {
-            Some(_) => pipeline::SkipFlags::for_post_window(),
-            None => pipeline::SkipFlags::none(),
-        };
         let result = pipeline::execute_pipeline_sync(
             stream,
             events,
@@ -2398,7 +2608,7 @@ impl Engine {
         }
         let result = result?;
         if self.trace_collector.is_enabled() {
-            let closed = Some(start_idx - 1);
+            let closed = start_idx.checked_sub(1);
             let times = StepTimes {
                 from: first.filter(|_| !below.on_the_clock()),
                 ..step_times!(self)
@@ -2443,14 +2653,16 @@ impl Engine {
     /// whose negated step saw no forbidden event before its deadline, and
     /// each closure that ends the pattern whose `within` has passed (under
     /// `.longest()` or `.subsets()`), as the event the pattern emits for it,
-    /// in the order of the times they carry, and the index of the pattern's
-    /// op.
+    /// in the order of the times they carry. Of an outer join, what it gives
+    /// alone by then.
     fn collect_absences(
         stream: &mut StreamDefinition,
-        absences_at: Option<DateTime<Utc>>,
-    ) -> Option<(usize, Vec<SharedEvent>)> {
+        (wm, absences_at): CloseTimes,
+    ) -> Option<Completed> {
         let at = absences_at?;
-        let sase = stream.sase_engine.as_mut()?;
+        let Some(sase) = stream.sase_engine.as_mut() else {
+            return Self::collect_unmatched(stream, wm, at);
+        };
         // Where the clock has already taken it there is nothing new to
         // confirm but a wait that an event behind it started, and its
         // watermark does not move back.
@@ -2466,14 +2678,33 @@ impl Engine {
         Self::match_events(stream, &completed, at)
     }
 
+    /// The events that the outer join of `stream` gives alone by its close
+    /// times ([`JoinClocks::times`]): `kept`, that of the side it keeps, and
+    /// `other`. Its whole pipeline runs on them, as on a match.
+    #[inline(never)]
+    fn collect_unmatched(
+        stream: &mut StreamDefinition,
+        other: DateTime<Utc>,
+        kept: DateTime<Utc>,
+    ) -> Option<Completed> {
+        let join = stream.join_buffer.as_mut()?;
+        let passed = if join.keeps(0) {
+            [kept, other]
+        } else {
+            [other, kept]
+        };
+        let alone = join.take_unmatched(&passed);
+        (!alone.is_empty()).then_some(Completed::Alone(alone))
+    }
+
     /// The events the pattern of `stream` emits for the matches time
     /// `completed` by `wm`, in the order of the times they carry, and the
-    /// index of the pattern's op. `None` when there are none.
+    /// index of the op after the pattern's. `None` when there are none.
     fn match_events(
         stream: &mut StreamDefinition,
         completed: &[crate::sase::MatchResult],
         wm: DateTime<Utc>,
-    ) -> Option<(usize, Vec<SharedEvent>)> {
+    ) -> Option<Completed> {
         if completed.is_empty() {
             return None;
         }
@@ -2491,7 +2722,7 @@ impl Engine {
             .map(|m| pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false))
             .collect();
         debug_assert!(matches.is_sorted_by_key(|e| e.timestamp));
-        Some((sequence_idx, matches))
+        Some(Completed::Matches(sequence_idx + 1, matches))
     }
 
     /// Take from a stream's first time window the earliest of what event
@@ -2834,7 +3065,8 @@ impl Engine {
     }
 }
 
-/// Whether `stream` holds a time window or an absence: what a clock closes.
+/// Whether `stream` holds a time window or an absence, or is an outer join:
+/// what a clock closes.
 fn closes_on_time(stream: &StreamDefinition) -> bool {
     Engine::completes_on_time(stream) || gate::first_time_window(stream).is_some()
 }
