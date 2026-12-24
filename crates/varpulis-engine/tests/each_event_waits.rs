@@ -594,6 +594,32 @@ fn a_time_read_as_it_was_written_is_each_events_own() {
     }
 }
 
+/// The same beside a time that the program makes, by each name that a match has for it.
+#[test]
+fn a_time_of_a_match_holds_a_field_by_each_of_its_names() {
+    let made = "stream Timed = Job.select(wait: 1s * n)
+stream Pair = Timed as t -> Go as g .within(1h)
+stream Trio = Pair as q -> Go as h .within(1h)
+stream Named = Pair.select(w: t_wait)\n";
+    let events = "@1s Job { n: 5 }; @2s Go { n: 1 }; @3s Go { n: 1 }; \
+         @4s Step { id: 1, wait: \"5s\" }; @5s Step { id: 2, wait: 5000 }; \
+         @6s Done { wait: \"5s\" }; @7s Done { wait: 5000 }";
+    for (stream, name) in [
+        ("Pair", "t_wait"),
+        ("Pair", "t.wait"),
+        ("Trio", "q_t_wait"),
+        ("Named", "w"),
+    ] {
+        let vpl = format!(
+            "{made}stream S = {stream} as p -> all Step where wait == p.{name} as s
+            -> Done where wait == s.wait as d .within(1h) .emit(id: s.id)"
+        );
+        let mut of_the_steps = given(&vpl, events);
+        of_the_steps.retain(|result| result.starts_with("id="));
+        assert_eq!(of_the_steps, ["id=1 @6", "id=2 @7"], "{vpl}");
+    }
+}
+
 /// A field whose events write numbers alone holds one value, whatever its type says: the
 /// same matches come where it is declared a date, a number or nothing.
 #[test]

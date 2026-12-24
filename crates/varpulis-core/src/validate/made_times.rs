@@ -46,11 +46,11 @@ impl<'e> Reads<'e> {
         let e = e.literal();
         match e {
             Expr::Duration(_) | Expr::Timestamp(_) => self.a_time = true,
-            Expr::Ident(name) => self.names.extend(name.split('.')),
+            Expr::Ident(name) => name.split('.').for_each(|name| self.reads(name)),
             // `e["wait"]`, `get(e, "wait")`.
-            Expr::Str(name) => self.names.push(name),
+            Expr::Str(name) => self.reads(name),
             Expr::Member { member, .. } | Expr::OptionalMember { member, .. } => {
-                self.names.push(member);
+                self.reads(member);
             }
             Expr::Binary { op, .. } if is_arithmetic(*op) => self.computes = true,
             Expr::Call { func, .. } => {
@@ -61,6 +61,13 @@ impl<'e> Reads<'e> {
             _ => {}
         }
         e.each_child(&mut |part| self.add(part));
+    }
+
+    /// `name`, and those that it may be a match's name for: `a_wait` is the `wait` of `a`.
+    fn reads(&mut self, name: &'e str) {
+        self.names.push(name);
+        let after = name.match_indices('_').map(|(at, _)| &name[at + 1..]);
+        self.names.extend(after);
     }
 }
 

@@ -74,10 +74,10 @@ impl Time {
 /// that the number is declared to be. `None` where the comparison reads the two as they
 /// came: neither is a text, one writes neither a duration nor a date, or two are in the
 /// order of their dates.
-pub fn as_declared<'v>(
-    [left, right]: [&'v Value; 2],
+pub fn as_declared(
+    [left, right]: [&Value; 2],
     declared: [Option<Time>; 2],
-) -> Option<[Cow<'v, Value>; 2]> {
+) -> Option<[Cow<'_, Value>; 2]> {
     match (left, right) {
         (Value::Str(a), Value::Str(b)) if as_texts(a, b) => return None,
         (Value::Str(_), _) | (_, Value::Str(_)) => {}
