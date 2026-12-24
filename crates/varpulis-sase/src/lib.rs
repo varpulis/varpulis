@@ -153,7 +153,7 @@ pub trait ExprEvaluator: Send + Sync {
     /// Whether the stream numbered `stream`, which only filters, lets `event`
     /// through ([`Predicate::LetThrough`]). An engine asks as the event comes.
     /// Of one it held it asks when a snapshot gives it back without what it
-    /// waits for, and at no other time.
+    /// waits for, or without the closure that took it, and at no other time.
     ///
     /// The default knows no stream, and refuses the event.
     fn lets_through(&self, stream: usize, event: &Event) -> bool {

@@ -10,8 +10,8 @@
 //!
 //! A checkpoint is read no deeper than the deepest of its type
 //! ([`Snapshot`]), and one nested deeper is refused. A JSON checkpoint
-//! nested past 205 levels is refused with `a document nested deeper than
-//! 205 levels`. Otherwise, in either format, a value nested past 64 levels
+//! nested past 203 levels is refused with `a document nested deeper than
+//! 203 levels`. Otherwise, in either format, a value nested past 64 levels
 //! is refused with `a list or a map nested deeper than 64 levels`.
 
 use serde::de::DeserializeOwned;
@@ -68,14 +68,14 @@ pub trait Snapshot: DeserializeOwned {
     const MSGPACK_DEPTH: usize = Self::STRUCT_LEVELS + 2 * MAX_VALUE_DEPTH;
 }
 
-/// 12 levels: the `EngineCheckpoint`, its `sase_states`, a pattern's
+/// 10 levels, in a checkpoint of v0.11.0, which has each event where it is
+/// held: the `EngineCheckpoint`, its `sase_states`, a pattern's
 /// `SaseCheckpoint`, its `partitioned_runs`, a partition's list of runs, a
-/// `RunCheckpoint`, its `stack`, a `StackEntryCheckpoint`, its event, the
-/// list of the events that one is made of when it is a match, an event of
-/// the list and its `fields`. So its JSON nests at most 12 + 64 × 3 + 1 =
-/// 205 levels.
+/// `RunCheckpoint`, its `stack`, a `StackEntryCheckpoint`, its event and its
+/// `fields`. So its JSON nests at most 10 + 64 × 3 + 1 = 203 levels. The
+/// events of [`EngineCheckpoint::events`] have 4 levels.
 impl Snapshot for EngineCheckpoint {
-    const STRUCT_LEVELS: usize = 12;
+    const STRUCT_LEVELS: usize = 10;
 }
 
 /// Serialize a value using the specified format.
@@ -99,7 +99,7 @@ pub fn serialize<T: Serialize>(value: &T, format: CheckpointFormat) -> Result<Ve
 ///
 /// A checkpoint nested deeper than `T`'s deepest ([`Snapshot::JSON_DEPTH`],
 /// [`Snapshot::MSGPACK_DEPTH`]) is refused. A JSON one is refused with `a
-/// document nested deeper than 205 levels`. A MessagePack one holds a value
+/// document nested deeper than 203 levels`. A MessagePack one holds a value
 /// nested past 64 levels, and is refused with `a list or a map nested
 /// deeper than 64 levels`.
 pub fn deserialize<T: Snapshot>(data: &[u8]) -> Result<T, StoreError> {
@@ -242,6 +242,7 @@ mod tests {
             latest_event_time: None,
             latest_event_time_by_type: Default::default(),
             made_type_clocks: Default::default(),
+            events: Default::default(),
             waiting: None,
         };
 
@@ -274,6 +275,7 @@ mod tests {
             latest_event_time: None,
             latest_event_time_by_type: Default::default(),
             made_type_clocks: Default::default(),
+            events: Default::default(),
             waiting: None,
         };
 
@@ -321,6 +323,7 @@ mod tests {
             latest_event_time: None,
             latest_event_time_by_type: Default::default(),
             made_type_clocks: Default::default(),
+            events: Default::default(),
             waiting: None,
         };
 
@@ -351,16 +354,16 @@ mod tests {
             .unwrap()
     }
 
-    /// The JSON of a checkpoint whose deepest struct, an event that a match
-    /// in a partitioned run's stack is made of, holds `levels` maps of one
-    /// entry around a number.
+    /// The JSON of a checkpoint whose deepest struct, a whole event in a
+    /// partitioned run's stack, as v0.11.0 writes it, holds `levels` maps of
+    /// one entry around a number.
     fn deepest_document(levels: usize) -> String {
         let mut value = r#"{"Int":7}"#.to_string();
         for _ in 0..levels {
             value = format!(r#"{{"Map":[["k",{value}]]}}"#);
         }
         let run = format!(
-            r#"{{"current_state":0,"stack":[{{"event":{{"event_type":"M","timestamp_ms":0,"fields":{{}},"steps":[{{"name":"a","count":1,"events":[0]}}],"taken":[{{"event_type":"A","timestamp_ms":0,"fields":{{"deep":{value}}}}}]}},"alias":"m"}}],"captured":{{}},"invalidated":false,"pending_negation_count":0}}"#
+            r#"{{"current_state":0,"stack":[{{"event":{{"event_type":"A","timestamp_ms":0,"fields":{{"deep":{value}}}}},"alias":"a"}}],"captured":{{}},"invalidated":false,"pending_negation_count":0}}"#
         );
         format!(
             r#"{{"version":2,"window_states":{{}},"sase_states":{{"P":{{"active_runs":[],"partitioned_runs":{{"north":[{run}]}},"watermark_ms":null,"max_timestamp_ms":null,"total_runs_created":1,"total_runs_completed":0,"total_runs_dropped":0,"total_runs_evicted":0}}}},"join_states":{{}},"variables":{{}},"events_processed":1,"output_events_emitted":0}}"#
@@ -395,13 +398,13 @@ mod tests {
 
     #[test]
     fn the_deepest_document_of_each_checkpoint() {
-        assert_eq!(EngineCheckpoint::JSON_DEPTH, 205);
-        assert_eq!(EngineCheckpoint::MSGPACK_DEPTH, 140);
+        assert_eq!(EngineCheckpoint::JSON_DEPTH, 203);
+        assert_eq!(EngineCheckpoint::MSGPACK_DEPTH, 138);
         // The deepest struct holding a value nested as deep as a value
-        // goes: 205 levels.
+        // goes: 203 levels.
         let doc = deepest_document(MAX_VALUE_DEPTH);
-        assert!(!nests_deeper(doc.as_bytes(), 205));
-        assert!(nests_deeper(doc.as_bytes(), 204));
+        assert!(!nests_deeper(doc.as_bytes(), 203));
+        assert!(nests_deeper(doc.as_bytes(), 202));
     }
 
     #[test]
@@ -434,7 +437,7 @@ mod tests {
             let deep = deepest_document(MAX_VALUE_DEPTH);
             assert!(serde_json::from_str::<serde_json::Value>(&deep).is_err());
             for doc in [
-                // A scalar with no value, 205 levels down.
+                // A scalar with no value, 203 levels down.
                 deep.replacen(r#"{"Int":7}"#, r#"{"Int":}"#, 1),
                 // A byte after the document.
                 format!("{deep} x"),
@@ -458,14 +461,14 @@ mod tests {
             let err = deserialize::<EngineCheckpoint>(doc.as_bytes()).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "Serialization error: a document nested deeper than 205 levels"
+                "Serialization error: a document nested deeper than 203 levels"
             );
-            let mut doc = "[".repeat(206);
-            doc.push_str(&"]".repeat(206));
+            let mut doc = "[".repeat(204);
+            doc.push_str(&"]".repeat(204));
             let err = deserialize::<EngineCheckpoint>(doc.as_bytes()).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "Serialization error: a document nested deeper than 205 levels"
+                "Serialization error: a document nested deeper than 203 levels"
             );
         });
     }

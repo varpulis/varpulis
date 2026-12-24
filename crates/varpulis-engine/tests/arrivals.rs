@@ -1032,17 +1032,23 @@ fn a_timer_of_the_host_tells_no_silence() {
 
 /// A snapshot keeps the arrivals under an idle grace alone, where something goes
 /// by them. They ask for no later version: an engine that has no place for them
-/// counts silence from its restore.
+/// counts silence from its restore. An order that waits for its payment is an
+/// event to hold, and a snapshot that has one is of version 3.
 #[test]
 fn a_snapshot_keeps_the_arrivals_under_an_idle_grace() {
     for grace in [None, Some(Duration::from_secs(2))] {
-        let mut program = compile(BY_HOST);
-        program.set_idle_grace(grace);
-        give(&mut program, &event("Order", 0, 0, json!({ "id": 7 })));
-        let snapshot = program.snapshot().unwrap();
-        let read: EngineCheckpoint = codec::deserialize(&snapshot).unwrap();
-        assert_eq!(read.version, 2, "{grace:?}");
-        assert_eq!(read.waiting.is_some(), grace.is_some(), "{grace:?}");
+        for (ty, version) in [("Payment", 2), ("Order", 3)] {
+            let mut program = compile(BY_HOST);
+            program.set_idle_grace(grace);
+            give(&mut program, &event(ty, 0, 0, json!({ "id": 7 })));
+            let snapshot = program.snapshot().unwrap();
+            let read: EngineCheckpoint = codec::deserialize(&snapshot).unwrap();
+            assert_eq!(read.version, version, "{ty}, {grace:?}");
+            assert_eq!(read.waiting.is_some(), grace.is_some(), "{ty}, {grace:?}");
+            let mut restored = compile(BY_HOST);
+            restored.set_idle_grace(grace);
+            restored.restore(&snapshot).unwrap();
+        }
     }
 }
 

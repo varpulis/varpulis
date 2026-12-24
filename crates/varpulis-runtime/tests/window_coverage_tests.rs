@@ -19,6 +19,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use varpulis_core::{PartitionKey, Value};
 use varpulis_runtime::event::Event;
+use varpulis_runtime::persistence::{shared_events, EventList};
 use varpulis_runtime::window::*;
 
 // ============================================================================
@@ -162,10 +163,12 @@ fn partitioned_tumbling_checkpoint_restore() {
     w.add_shared(keyed("region", "east", 0));
     w.add_shared(keyed("region", "west", 1));
 
-    let cp = w.checkpoint();
+    let mut list = EventList::default();
+    let cp = w.checkpoint(&mut list);
+    let events = shared_events(list.into_events());
 
     let mut restored = PartitionedTumblingWindow::new("region".to_string(), Duration::seconds(5));
-    restored.restore(&cp);
+    restored.restore(&cp, &events);
 
     // east's window [0, 5) closes on the clock as it would have.
     restored.add_shared(keyed("region", "east", 6));
@@ -230,14 +233,16 @@ fn partitioned_sliding_checkpoint_restore() {
     w.add_shared(keyed("region", "east", 0));
     w.add_shared(keyed("region", "west", 1));
 
-    let cp = w.checkpoint();
+    let mut list = EventList::default();
+    let cp = w.checkpoint(&mut list);
+    let events = shared_events(list.into_events());
 
     let mut restored = PartitionedSlidingWindow::new(
         "region".to_string(),
         Duration::seconds(10),
         Duration::seconds(2),
     );
-    restored.restore(&cp);
+    restored.restore(&cp, &events);
 
     assert_eq!(
         sizes(restored.close_through(at(11))),
@@ -299,10 +304,12 @@ fn partitioned_session_checkpoint_restore() {
     w.add_shared(keyed("user", "A", 0));
     w.add_shared(keyed("user", "B", 1));
 
-    let cp = w.checkpoint();
+    let mut list = EventList::default();
+    let cp = w.checkpoint(&mut list);
+    let events = shared_events(list.into_events());
 
     let mut restored = PartitionedSessionWindow::new("user".to_string(), Duration::seconds(5));
-    restored.restore(&cp);
+    restored.restore(&cp, &events);
 
     // A's next event comes after the gap: A's first session closes on the
     // clock, the new event opens a second one.
@@ -695,10 +702,12 @@ fn sliding_count_window_checkpoint_restore_keeps_its_count() {
         w.add(Event::new("T").with_field("v", i as i64));
     }
 
-    let cp = w.checkpoint();
+    let mut list = EventList::default();
+    let cp = w.checkpoint(&mut list);
+    let events = shared_events(list.into_events());
 
     let mut restored = SlidingCountWindow::new(4, 2);
-    restored.restore(&cp);
+    restored.restore(&cp, &events);
 
     // The fourth event fills the window and, three events after the start,
     // is past the slide of 2: it emits as it would have without a restore.
@@ -763,10 +772,12 @@ fn sliding_window_checkpoint_restore() {
     w.add(Event::new("T").with_timestamp(at(0)));
     w.add(Event::new("T").with_timestamp(at(1)));
 
-    let cp = w.checkpoint();
+    let mut list = EventList::default();
+    let cp = w.checkpoint(&mut list);
+    let events = shared_events(list.into_events());
 
     let mut restored = SlidingWindow::new(Duration::seconds(10), Duration::seconds(2));
-    restored.restore(&cp);
+    restored.restore(&cp, &events);
 
     assert_eq!(restored.current_shared().len(), 2);
 }

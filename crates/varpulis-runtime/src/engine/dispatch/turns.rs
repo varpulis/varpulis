@@ -106,8 +106,8 @@ use super::{
 };
 use crate::event::{Event, SharedEvent};
 use crate::persistence::{
-    span_ns, SerializableEvent, StreamWaitingCheckpoint, WaitingCheckpoint, WaitingItem,
-    WaitingStart, WaitingTurn,
+    span_ns, EventList, StreamWaitingCheckpoint, WaitingCheckpoint, WaitingItem, WaitingStart,
+    WaitingTurn,
 };
 use crate::window::WindowEnd;
 
@@ -824,19 +824,19 @@ impl Turns {
         reads
     }
 
-    /// What waits, for a snapshot, and what a stream keeps of the order it
-    /// reads in: `None` while there is neither.
-    pub(in super::super) fn checkpoint(
-        &self,
+    /// What waits, for a snapshot, its events in `list`, and what a stream
+    /// keeps of the order it reads in: `None` while there is neither.
+    pub(in super::super) fn checkpoint<'a>(
+        &'a self,
         streams: &FxHashMap<String, StreamDefinition>,
         through: &Through,
+        list: &mut EventList<'a>,
     ) -> Option<WaitingCheckpoint> {
         let mut saved = WaitingCheckpoint {
             numbers: self.count,
             ..WaitingCheckpoint::default()
         };
-        // The place of each event and of each input event in the snapshot.
-        let mut events: FxHashMap<*const Event, usize> = FxHashMap::default();
+        // The place of each input event in the snapshot.
         let mut inputs: FxHashMap<InputId, usize> = FxHashMap::default();
         for seat in &self.seats {
             let inbox = &seat.inbox;
@@ -849,18 +849,13 @@ impl Turns {
             }
             let items = inbox.items.iter().chain(&inbox.given);
             let items = items.map(|given| {
-                let event = Arc::as_ptr(&given.event);
-                let event = *events.entry(event).or_insert_with(|| {
-                    saved.events.push(SerializableEvent::from(&*given.event));
-                    saved.events.len() - 1
-                });
                 let budget = *inputs.entry(given.input).or_insert_with(|| {
                     saved.budgets.push(self.inputs.left(given.input).left());
                     saved.budgets.len() - 1
                 });
                 let refused = given.refused.iter().flat_map(|places| &**places);
                 WaitingItem {
-                    event,
+                    event: list.place(&given.event),
                     budget,
                     turn: given.turn.saved(&self.seats),
                     refused_by: refused.filter_map(|&place| through.name(place)).collect(),
@@ -888,11 +883,13 @@ impl Turns {
         (!saved.streams.is_empty()).then_some(saved)
     }
 
-    /// Nothing waits but what `saved` holds: each of its input events has
-    /// what it had left of its `budget`.
+    /// Nothing waits but what `saved` holds, `events` being those of the
+    /// snapshot's list: each of its input events has what it had left of its
+    /// `budget`.
     pub(in super::super) fn restore(
         &mut self,
         saved: Option<&WaitingCheckpoint>,
+        events: &[SharedEvent],
         streams: &FxHashMap<String, StreamDefinition>,
         budget: EvalBudget,
     ) {
@@ -915,11 +912,6 @@ impl Turns {
             self.inputs.add_meter(Meter::of(budget, *left));
         }
         self.inputs_waiting = self.inputs.len();
-        let events = saved
-            .events
-            .iter()
-            .map(|event| Arc::new(event.clone().into()));
-        let events: Vec<SharedEvent> = events.collect();
         let time = DateTime::from_timestamp_nanos;
         let places = self.seats.iter();
         let places: FxHashMap<String, usize> =

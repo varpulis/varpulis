@@ -22,7 +22,7 @@ use std::sync::mpsc;
 use chrono::{DateTime, Utc};
 use common::Engine;
 use varpulis_runtime::codec::{deserialize, serialize, CheckpointFormat};
-use varpulis_runtime::persistence::{EngineCheckpoint, UnmatchedEvent};
+use varpulis_runtime::persistence::EngineCheckpoint;
 use varpulis_runtime::{EvalBudget, Event, LossCounters};
 
 const JOIN: &str = "
@@ -413,7 +413,7 @@ fn with_three_left() -> Running {
     join
 }
 
-/// A snapshot in version 2 names no event that waits to come out alone: after a
+/// A snapshot of v0.11.0 names no event that waits to come out alone: after a
 /// restore from it, those it holds are matched as any other and do not come out
 /// alone. Those that come after the restore do.
 #[test]
@@ -423,10 +423,8 @@ fn a_snapshot_that_names_no_event_left_gives_none_of_them_alone() {
     let state = cp.join_states.get_mut("J").unwrap();
     assert_eq!((cp.version, state.unmatched.len()), (3, 3));
     state.unmatched.clear();
-    cp.version = 2;
     let mut restored = engine(LEFT_JOIN, EvalBudget::EVENT_DEFAULT);
     restored.engine.restore_checkpoint(&cp).unwrap();
-    assert_eq!(restored.engine.create_checkpoint().version, 2);
 
     let gives = |join: &mut Running| {
         [b(3 * S, 1, 7), a(4 * S, 4, 4), b(200 * S, 9, 9)].map(|event| join.feed(event).0)
@@ -449,25 +447,32 @@ fn a_snapshot_that_names_no_event_left_gives_none_of_them_alone() {
     );
 }
 
-/// A snapshot whose join is to give alone an event that it does not hold is
-/// refused, and the engine stays as it was.
+/// A snapshot whose join is to give alone an event that it does not hold, one
+/// of another source, or one twice, is refused, and the engine stays as it was.
 #[test]
 fn a_snapshot_whose_event_left_is_not_held_is_refused() {
     let whole = with_three_left().engine.create_checkpoint();
     let mut join = with_three_left();
-    for (source, key, at) in [("SA", None, 1), ("SA", Some("?"), 0), ("SC", None, 0)] {
+    for (source, at, says) in [
+        (
+            "SA",
+            3,
+            "stream 'J' holds an event that the checkpoint does not have",
+        ),
+        (
+            "SC",
+            1,
+            "an event of `SC` waits in it to come out of the join `J` alone",
+        ),
+        ("SA", 0, "what `J` had to join is not as it was written"),
+    ] {
         let mut cp = whole.clone();
         let left = &mut cp.join_states.get_mut("J").unwrap().unmatched[1];
+        assert_eq!(left.event, 1);
         left.source = source.to_string();
-        left.key = key.map_or_else(|| left.key.clone(), str::to_string);
-        left.event = UnmatchedEvent::Held(at);
+        left.event = at;
         let refused = join.engine.restore_checkpoint(&cp).unwrap_err().to_string();
-        assert!(
-            refused.contains(&format!(
-                "an event of '{source}' waits in a join that does not hold it"
-            )),
-            "{refused}"
-        );
+        assert!(refused.contains(says), "{refused}");
     }
     let left = joined(&["k=1 v=1 w=-", "k=2 v=2 w=-", "k=3 v=3 w=-"]);
     assert_eq!(join.feed(b(200 * S, 9, 9)).0, left);

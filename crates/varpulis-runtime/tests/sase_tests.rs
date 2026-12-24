@@ -5,8 +5,16 @@ use std::time::Duration;
 
 use varpulis_core::Value;
 use varpulis_runtime::event::Event;
+use varpulis_runtime::persistence::{shared_events, EventList, SaseCheckpoint, SerializableEvent};
 use varpulis_runtime::sase::*;
 use varpulis_runtime::sase_persistence::{RunCheckpointExt, SaseCheckpointExt};
+
+/// What `engine` holds as a checkpoint has it, and the events of its list.
+fn saved(engine: &SaseEngine) -> (SaseCheckpoint, Vec<SerializableEvent>) {
+    let mut list = EventList::default();
+    let checkpoint = engine.checkpoint(&mut list);
+    (checkpoint, list.into_events())
+}
 
 fn make_event(event_type: &str, data: Vec<(&str, Value)>) -> Event {
     let mut event = Event::new(event_type);
@@ -1738,10 +1746,11 @@ fn test_run_checkpoint_restore() {
     run.invalidated = true;
 
     // Checkpoint the run
-    let cp = run.checkpoint();
+    let mut list = EventList::default();
+    let cp = run.checkpoint(&mut list);
 
     // Restore from checkpoint
-    let restored = Run::from_checkpoint(&cp);
+    let restored = Run::from_checkpoint(&cp, &shared_events(list.into_events()));
 
     // Verify essential fields survived the round-trip
     assert_eq!(
@@ -1785,11 +1794,11 @@ fn test_sase_engine_checkpoint_restore() {
     );
 
     // Checkpoint the engine while a run is in progress
-    let cp = engine.checkpoint();
+    let (cp, events) = saved(&engine);
 
     // Create a fresh engine with the same pattern and restore state
     let mut engine2 = SaseEngine::new(pattern2);
-    engine2.restore(&cp);
+    engine2.restore(&cp, &shared_events(events));
 
     // Process event B on the restored engine – should complete the sequence
     let results = engine2.process(&make_event("B", vec![]));
@@ -1809,7 +1818,7 @@ fn a_run_restored_from_an_untyped_snapshot_keeps_the_partition_of_its_key() {
     let keyed = |ty: &str, k: Value| make_event(ty, vec![("k", k)]);
     let mut engine = SaseEngine::new(pattern()).with_partition_by("k".to_string());
     assert!(engine.process(&keyed("A", Value::Int(7))).is_empty());
-    let mut cp = engine.checkpoint();
+    let (mut cp, mut events) = saved(&engine);
     let runs: Vec<_> = cp
         .partitioned_runs
         .drain()
@@ -1820,7 +1829,7 @@ fn a_run_restored_from_an_untyped_snapshot_keeps_the_partition_of_its_key() {
 
     let restore = || {
         let mut fresh = SaseEngine::new(pattern()).with_partition_by("k".to_string());
-        fresh.restore(&cp);
+        fresh.restore(&cp, &shared_events(events.clone()));
         fresh
     };
     let mut fresh = restore();
@@ -1833,38 +1842,17 @@ fn a_run_restored_from_an_untyped_snapshot_keeps_the_partition_of_its_key() {
     // is in no partition now.
     let mut cp_none = cp.clone();
     let runs = cp_none.partitioned_runs.remove("7").expect("the run");
-    let runs = serde_json::to_value(&runs).expect("serializes");
-    let runs = serde_json::from_value(strip_field(runs, "k")).expect("deserializes");
     cp_none.partitioned_runs.insert(String::new(), runs);
+    events[0].fields.shift_remove("k").expect("the key");
     cp_none.total_runs_dropped = 5;
     let mut fresh = SaseEngine::new(pattern()).with_partition_by("k".to_string());
-    fresh.restore(&cp_none);
-    let restored: usize = fresh
-        .checkpoint()
-        .partitioned_runs
-        .values()
-        .map(Vec::len)
-        .sum();
+    fresh.restore(&cp_none, &shared_events(events));
+    let (cp, _) = saved(&fresh);
+    let restored: usize = cp.partitioned_runs.values().map(Vec::len).sum();
     assert_eq!(restored, 0);
     // It is counted as dropped, after the ones the snapshot counted.
-    assert_eq!(fresh.checkpoint().total_runs_dropped, 6);
+    assert_eq!(cp.total_runs_dropped, 6);
     assert!(fresh.process(&make_event("B", vec![])).is_empty());
-}
-
-/// `value` with every object member `field` removed, at any depth.
-fn strip_field(value: serde_json::Value, field: &str) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => serde_json::Value::Object(
-            map.into_iter()
-                .filter(|(k, _)| k != field)
-                .map(|(k, v)| (k, strip_field(v, field)))
-                .collect(),
-        ),
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.into_iter().map(|v| strip_field(v, field)).collect())
-        }
-        other => other,
-    }
 }
 
 #[test]
@@ -1873,7 +1861,7 @@ fn test_sase_engine_checkpoint_empty() {
     let engine = SaseEngine::new(pattern).with_emission_mode(EmissionMode::Longest);
 
     // Checkpoint with no events processed – no active runs
-    let cp = engine.checkpoint();
+    let (cp, _) = saved(&engine);
 
     assert!(
         cp.active_runs.is_empty(),
