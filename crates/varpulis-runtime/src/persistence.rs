@@ -104,7 +104,7 @@ impl SerializableEvent {
         for (k, v) in self.fields {
             event
                 .data
-                .insert(names.shared(&k), serializable_to_value(v));
+                .insert(names.shared(&k), serializable_to_value(v, names));
         }
         let mut part = |step: SerializableStep| {
             let held = step.events.into_iter();
@@ -247,24 +247,26 @@ fn serializable_within(v: &varpulis_core::Value, room: usize) -> SerializableVal
     }
 }
 
-/// Convert a `SerializableValue` back to a `varpulis_core::Value`
-fn serializable_to_value(sv: SerializableValue) -> varpulis_core::Value {
+/// Convert a `SerializableValue` back to a `varpulis_core::Value`, which shares
+/// its texts and the keys of its maps with the others that `names` has seen.
+fn serializable_to_value(sv: SerializableValue, names: &mut Names) -> varpulis_core::Value {
     match sv {
         SerializableValue::Int(i) => varpulis_core::Value::Int(i),
         SerializableValue::Float(f) => varpulis_core::Value::Float(f),
         SerializableValue::Bool(b) => varpulis_core::Value::Bool(b),
-        SerializableValue::String(s) => varpulis_core::Value::Str(s.into()),
+        SerializableValue::String(s) => varpulis_core::Value::Str(names.shared(&s)),
         SerializableValue::Null => varpulis_core::Value::Null,
         SerializableValue::Timestamp(ts) => varpulis_core::Value::Timestamp(ts),
         SerializableValue::Duration(d) => varpulis_core::Value::Duration(d),
         SerializableValue::Array(arr) => {
-            varpulis_core::Value::array(arr.into_iter().map(serializable_to_value).collect())
+            let items = arr.into_iter().map(|v| serializable_to_value(v, names));
+            varpulis_core::Value::array(items.collect())
         }
         SerializableValue::Map(entries) => {
             let mut map: IndexMap<std::sync::Arc<str>, varpulis_core::Value, FxBuildHasher> =
                 IndexMap::with_hasher(FxBuildHasher);
             for (k, v) in entries {
-                map.insert(k.into(), serializable_to_value(v));
+                map.insert(names.shared(&k), serializable_to_value(v, names));
             }
             varpulis_core::Value::map(map)
         }
@@ -301,18 +303,30 @@ impl From<SerializableEvent> for Event {
     }
 }
 
-/// The names that the events of a checkpoint have in common, each once: a
-/// restore shares them between the events, as a decoder does.
+/// The names and the short texts that the events of a checkpoint have in
+/// common, a field, a status or a host, each once: a restore shares them between
+/// the events, as a decoder does.
 #[derive(Default)]
 struct Names(FxHashSet<Arc<str>>);
 
 impl Names {
+    /// How many it keeps: the texts of a checkpoint can all differ.
+    const MOST: usize = 4_096;
+
+    /// The longest it looks for, in bytes: a longer text seldom comes again.
+    const LONGEST: usize = 128;
+
     fn shared(&mut self, name: &str) -> Arc<str> {
+        if name.len() > Self::LONGEST {
+            return name.into();
+        }
         if let Some(name) = self.0.get(name) {
             return Arc::clone(name);
         }
         let name: Arc<str> = name.into();
-        self.0.insert(Arc::clone(&name));
+        if self.0.len() < Self::MOST {
+            self.0.insert(Arc::clone(&name));
+        }
         name
     }
 }
@@ -1134,7 +1148,7 @@ impl PartitionedWindowCheckpoint {
     ) -> Option<varpulis_core::PartitionKey> {
         use varpulis_core::PartitionKey;
         if let Some(key) = &self.key {
-            return Some(PartitionKey::from_value(serializable_to_value(key.clone())));
+            return Some(PartitionKey::from_value(ser_to_value(key.clone())));
         }
         match self.events.first() {
             Some(first) => {
@@ -2151,7 +2165,7 @@ pub(crate) fn value_to_ser(v: &varpulis_core::Value) -> SerializableValue {
 
 /// Convert SerializableValue to Value (pub(crate) re-export)
 pub(crate) fn ser_to_value(sv: SerializableValue) -> varpulis_core::Value {
-    serializable_to_value(sv)
+    serializable_to_value(sv, &mut Names::default())
 }
 
 #[cfg(test)]
@@ -2178,6 +2192,38 @@ mod tests {
         assert_eq!(restored.get_int("count"), Some(42));
         assert_eq!(restored.get_float("value"), Some(1.5));
         assert_eq!(restored.get_str("name"), Some("test"));
+    }
+
+    /// Restored events have the names of their fields in common, and their
+    /// short texts, the keys of a map and what it holds too.
+    #[test]
+    fn restored_events_share_their_names_and_short_texts() {
+        use varpulis_core::Value;
+        let long = "x".repeat(Names::LONGEST + 1);
+        let list = [1i64, 2].map(|id| {
+            let within = [("port".into(), Value::Int(id)), ("host".into(), "a".into())];
+            let event = Event::new("Login").with_field("status", "ok");
+            let event = event.with_field("text", long.as_str());
+            let event = event.with_field("from", Value::map(within.into_iter().collect()));
+            SerializableEvent::from(&event)
+        });
+        let events = shared_events(list.into());
+        let [first, second] = [0, 1].map(|at| &events[at].data);
+        let names = |of: &IndexMap<Arc<str>, Value, FxBuildHasher>| -> Vec<*const u8> {
+            of.keys().map(|name| name.as_ptr()).collect()
+        };
+        assert_eq!(names(first), names(second));
+        let same = |a: &Value, b: &Value| match (a, b) {
+            (Value::Str(a), Value::Str(b)) => Arc::ptr_eq(a, b),
+            other => panic!("{other:?}"),
+        };
+        assert!(same(&first["status"], &second["status"]));
+        assert!(!same(&first["text"], &second["text"]));
+        let (Value::Map(first), Value::Map(second)) = (&first["from"], &second["from"]) else {
+            panic!("{first:?} {second:?}")
+        };
+        assert_eq!(names(first), names(second));
+        assert!(same(&first["host"], &second["host"]));
     }
 
     /// A value of `levels` lists one inside another, around `leaf`.
