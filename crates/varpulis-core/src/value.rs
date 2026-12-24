@@ -290,14 +290,14 @@ impl Value {
     pub fn vpl_equals_at_once<R>(
         &self,
         other: &Self,
-        says: impl Fn(bool) -> R,
+        says: impl Fn(bool) -> R + Copy,
         walk: impl FnOnce() -> R,
         none: impl FnOnce() -> R,
     ) -> R {
-        self.eq_at_once(other, &says, walk, || {
+        self.eq_at_once(other, says, walk, || {
             beside::compared(self, other)
                 .equal()
-                .map_or_else(none, &says)
+                .map_or_else(none, says)
         })
     }
 

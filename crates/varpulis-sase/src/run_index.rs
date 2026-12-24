@@ -177,7 +177,7 @@ impl CapturedRef {
                 } else {
                     (base, &arith.literal)
                 };
-                apply_arith(arith, left, right).map(Cow::Owned)
+                apply_arith(arith, left, right)
             }
         }
     }
@@ -210,10 +210,10 @@ impl CapturedRef {
 /// float result that is not finite has no value, as in the evaluator
 /// ([`varpulis_core::arith::finite`]): the run is not filed, and its predicate
 /// judges each event.
-fn apply_arith(arith: &Arith, left: &Value, right: &Value) -> Option<Value> {
+fn apply_arith(arith: &Arith, left: &Value, right: &Value) -> Option<Cow<'static, Value>> {
     use varpulis_core::arith::finite;
     use Value::{Float, Int};
-    match (arith.op, left, right) {
+    let number = match (arith.op, left, right) {
         (ArithOp::Add, Int(a), Int(b)) => a.checked_add(*b).map(Int),
         (ArithOp::Add, Float(a), Float(b)) => finite(a + b),
         (ArithOp::Add, Int(a), Float(b)) => finite(*a as f64 + b),
@@ -230,14 +230,16 @@ fn apply_arith(arith: &Arith, left: &Value, right: &Value) -> Option<Value> {
         (ArithOp::Div, Float(a), Float(b)) if *b != 0.0 => finite(a / b),
         (ArithOp::Div, Int(a), Float(b)) if *b != 0.0 => finite(*a as f64 / b),
         (ArithOp::Div, Float(a), Int(b)) if *b != 0 => finite(a / *b as f64),
-        _ => of_another_kind(arith, left, right),
-    }
+        _ => return of_another_kind(arith, left, right),
+    };
+    number.map(Cow::Owned)
 }
 
 /// [`apply_arith`] on values that are not two numbers: a duration, a date, or a
 /// text that a field declared so holds.
 #[cold]
-fn of_another_kind(arith: &Arith, left: &Value, right: &Value) -> Option<Value> {
+#[inline(never)]
+fn of_another_kind(arith: &Arith, left: &Value, right: &Value) -> Option<Cow<'static, Value>> {
     let op = match arith.op {
         ArithOp::Add => BinOp::Add,
         ArithOp::Sub => BinOp::Sub,
@@ -246,6 +248,7 @@ fn of_another_kind(arith: &Arith, left: &Value, right: &Value) -> Option<Value> 
     };
     beside::added_as_declared(op, [left, right], arith.declared)
         .or_else(|| varpulis_core::arith::binary(op, left, right))
+        .map(Cow::Owned)
 }
 
 /// `event.field == captured`.
@@ -2027,7 +2030,7 @@ mod tests {
             literal_first: false,
             declared: [None, None],
         };
-        apply_arith(&arith, &field, &arith.literal)
+        apply_arith(&arith, &field, &arith.literal).map(Cow::into_owned)
     }
 
     /// A bound that is a sum of a duration or a date is what the evaluator adds.

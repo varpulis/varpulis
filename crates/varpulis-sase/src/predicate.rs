@@ -381,12 +381,11 @@ fn compare(
 ) -> Truth {
     let walk = || walked(left, right, op, evaluator).map_or(Truth::Cut, Truth::of);
     match op {
-        CompareOp::Eq | CompareOp::NotEq => left.vpl_equals_at_once(
-            right,
-            |equal| Truth::of(equal == (op == CompareOp::Eq)),
-            walk,
-            || Truth::Missing,
-        ),
+        CompareOp::Eq | CompareOp::NotEq => {
+            let is_equality = op == CompareOp::Eq;
+            let says = move |equal| Truth::of(equal == is_equality);
+            left.vpl_equals_at_once(right, says, walk, || Truth::Missing)
+        }
         // Two texts are read up to the end of the shorter.
         _ => match (left, right) {
             (Value::Str(a), Value::Str(b)) if a.len().min(b.len()) > LONG_TEXT => walk(),
@@ -431,7 +430,8 @@ pub(crate) fn equals(
 pub(crate) fn compare_at_once(left: &Value, right: &Value, op: CompareOp) -> Option<bool> {
     match op {
         CompareOp::Eq | CompareOp::NotEq => {
-            let says = |equal| Some(equal == (op == CompareOp::Eq));
+            let is_equality = op == CompareOp::Eq;
+            let says = move |equal| Some(equal == is_equality);
             left.vpl_equals_at_once(right, says, || None, || None)
         }
         _ if left.is_walked() && right.is_walked() => None,

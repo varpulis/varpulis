@@ -1221,20 +1221,101 @@ fn the_time_of_events_beside_a_duration_and_a_date() {
     assert_eq!(since("@2026-01-01T00:00:00Z + 30d"), 1);
 }
 
-/// A number of seconds is not read as milliseconds: the writing that compares the
-/// milliseconds is given.
+/// A number of seconds is not read as milliseconds, by whichever name the time is read:
+/// the writing that compares the milliseconds is given.
 #[test]
 fn a_number_of_seconds_beside_a_duration() {
-    let step = |test: &str| {
-        format!("stream S = A as a\n    -> B where {test} as b\n    .within(1m)\n    .emit(x: 1)")
-    };
-    let error = refused(&step("(timestamp - a.timestamp) / 1000 < 5s"));
-    assert!(
-        error.contains("E062") && error.contains("a number of seconds"),
-        "{error}"
-    );
-    assert!(error.contains("`timestamp - a.timestamp < 5s`"), "{error}");
-    let error = refused(&step("5m > (timestamp - a.timestamp) / 60000"));
-    assert!(error.contains("a number of minutes"), "{error}");
-    assert!(error.contains("`5m > timestamp - a.timestamp`"), "{error}");
+    let step = "stream S = A as a\n    -> B where {} as b\n    .within(1m)\n";
+    let pair = "stream S = A as a\n    -> B as b\n    .within(1m)\n    .where({})\n";
+    let below = "stream P = A as a\n    -> B as b\n    .within(1m)\nstream S = P\n    .where({})\n";
+    let merged = "stream P = A as a\n    -> B as b\n    .within(1m)\nstream S = merge(P, B)\n    \
+                  .where({})\n";
+    let after = "stream P = A as a\n    -> B as b\n    .within(1m)\nstream S = P as p\n    \
+                 -> B as c\n    .within(1h)\n    .where({})\n";
+    let joined = "stream S = join(A, B)\n    .on(A.k == B.k)\n    .window(1m)\n    .where({})\n";
+    let called = "fn is_short() -> bool:\n    return {}\nstream S = A\n    .where(is_short())\n";
+    for (stream, test, named, hint) in [
+        (
+            step,
+            "(timestamp - a.timestamp) / 1000 < 5s",
+            "seconds",
+            "timestamp - a.timestamp < 5s",
+        ),
+        (
+            step,
+            "5m > (timestamp - a.timestamp) / 60000",
+            "minutes",
+            "5m > timestamp - a.timestamp",
+        ),
+        (
+            pair,
+            "(b_timestamp - a_timestamp) / 1000 < 5s",
+            "seconds",
+            "b_timestamp - a_timestamp < 5s",
+        ),
+        (
+            below,
+            "(b_timestamp - a.timestamp) / 1000 < 5s",
+            "seconds",
+            "b_timestamp - a.timestamp < 5s",
+        ),
+        (
+            merged,
+            "(b_timestamp - a_timestamp) / 60000 >= 1m",
+            "minutes",
+            "b_timestamp - a_timestamp >= 1m",
+        ),
+        (
+            after,
+            "p_match_duration_ms / 1000 < 5s",
+            "seconds",
+            "p_match_duration_ms < 5s",
+        ),
+        // A field declared one of the two.
+        (
+            pair,
+            "(b.at - a_at) / 1000 < 5s",
+            "seconds",
+            "b.at - a_at < 5s",
+        ),
+        (
+            joined,
+            "(B.at - A.at) / 1000 < 5s",
+            "seconds",
+            "B.at - A.at < 5s",
+        ),
+        (called, "ring / 1000 < 5s", "seconds", "ring < 5s"),
+        (
+            step,
+            "a.at / 86400000 == @2026-01-01",
+            "days",
+            "a.at == @2026-01-01T00:00:00Z",
+        ),
+    ] {
+        let program = format!(
+            "event A:\n    k: int\n    at: timestamp\n    ring: duration\n\
+             event B:\n    k: int\n    at: timestamp\n{}    .emit(x: 1)",
+            stream.replace("{}", test)
+        );
+        let error = refused(&program);
+        for says in [
+            "E062",
+            &format!("a number of {named}"),
+            &format!("`{hint}`"),
+        ] {
+            assert!(error.contains(says), "{program}\n{error}");
+        }
+    }
+    // Half of a time is a time, and a number that nothing declares may be any.
+    for test in [
+        "(b_timestamp - a_timestamp) / 2 < 5s",
+        "b.k / 1000 < 5s",
+        "a.ring / 60 < 5s",
+    ] {
+        let program = format!(
+            "event A:\n    ring: duration\nevent B:\n    k: int\n{}    .emit(x: 1)",
+            pair.replace("{}", test)
+        );
+        assert!(Program::compile(&program).is_ok(), "{program}");
+    }
 }

@@ -108,14 +108,16 @@ impl Compared {
     #[inline(always)]
     fn holds(&self, own: Option<&Value>, base: Option<&Value>) -> Option<bool> {
         let (own, base) = (own?, base?);
-        if self.as_they_are {
+        // Of a field declared to hold a time, a text alone is read.
+        let is_text = |value: &Value| matches!(value, Value::Str(_));
+        if self.as_they_are || (self.with.is_the_field() && !is_text(own) && !is_text(base)) {
             return compare_at_once(own, base, self.op);
         }
         let base = self.with.from(base)?;
-        match self.declared {
-            [None, None] => compare_at_once(own, &base, self.op),
-            declared => compare_times_at_once((own, &base), self.op, declared),
+        if is_text(own) || is_text(&base) {
+            return compare_times_at_once((own, &base), self.op, self.declared);
         }
+        compare_at_once(own, &base, self.op)
     }
 
     /// The field of the earlier event, which `run` holds under its alias.

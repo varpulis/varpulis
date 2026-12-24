@@ -723,8 +723,9 @@ date beside `true`, a list, a map, or a text written out that writes neither, as
 - a number and a duration or a date, both written out, added or subtracted:
   `5 + 2s`. Write the number with its unit, `5s + 2s`;
 - a time that the program divides into seconds, into minutes, into hours or into
-  days, beside a duration or a date: `(b.timestamp - a.timestamp) / 1000 < 5s`.
-  Write `b.timestamp - a.timestamp < 5s`.
+  days, beside a duration or a date: `(b.timestamp - a.timestamp) / 1000 < 5s`, or
+  `ring / 1000 < 5s` for a field declared `duration`. Write
+  `b.timestamp - a.timestamp < 5s`, `ring < 5s`.
 
 A field [declared `duration` or `timestamp`](types.md#durations-and-dates-in-a-field)
 is read so by an operator whatever stands beside it.

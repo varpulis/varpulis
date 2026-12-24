@@ -773,7 +773,8 @@ pub(super) fn operation(
     }
     looked_up_in_a_range(v, e, (left, op, right), within, span);
     let (on_left, on_right) = (of(v, left, within), of(v, right, within));
-    if reads_another_unit(v, e, op, [(left, on_left), (right, on_right)], span) {
+    let sides = [(left, on_left), (right, on_right)];
+    if reads_another_unit(v, e, op, sides, within, span) {
         return;
     }
     // The values that `left` is compared with, one or those of a list. Nothing
@@ -892,28 +893,32 @@ pub(super) fn declared_times(
 }
 
 /// The time that `e` is declared to hold, when it is a field that each event that has it
-/// declares one. In the body of a function, those are the events it is called for.
+/// declares one.
 pub(super) fn declared_time(v: &Validator, e: &Expr, within: At<'_, '_>) -> Option<Time> {
-    let held = if let Some(calls) = within.calls {
-        let mut of = e;
-        while let Some((object, _)) = entry(of) {
-            of = object;
-        }
-        if matches!(of, Expr::Ident(name) if within.owns(name)) {
-            return None;
-        }
-        let mut on_each = calls
-            .each(within)
-            .filter_map(|(at, _)| declared_there(v, e, at));
-        let held = on_each.next()?;
-        on_each.all(|other| other == held).then_some(held)
-    } else {
-        declared_there(v, e, within)
-    };
-    match held? {
+    match held(v, e, within)? {
         Held::Time(time) => Some(time),
-        Held::Another => None,
+        Held::Milliseconds | Held::Another => None,
     }
+}
+
+/// What `e` is declared to hold, when it is a field that events have. In the body of a
+/// function, those are the events that it is called for.
+fn held(v: &Validator, e: &Expr, within: At<'_, '_>) -> Option<Held> {
+    let Some(calls) = within.calls else {
+        return declared_there(v, e, within);
+    };
+    let mut of = e;
+    while let Some((object, _)) = entry(of) {
+        of = object;
+    }
+    if matches!(of, Expr::Ident(name) if within.owns(name)) {
+        return None;
+    }
+    let mut on_each = calls
+        .each(within)
+        .filter_map(|(at, _)| declared_there(v, e, at));
+    let held = on_each.next()?;
+    on_each.all(|other| other == held).then_some(held)
 }
 
 /// What the events that `within` reads and that have `e` are declared to hold in it: a
@@ -932,7 +937,7 @@ fn declared_there(v: &Validator, e: &Expr, within: At<'_, '_>) -> Option<Held> {
         });
         match held {
             Some(Held::Another) => another = held,
-            Some(Held::Time(_)) => return held,
+            Some(_) => return held,
             None => {}
         }
         let Some((object, name)) = entry(field) else {
@@ -996,6 +1001,7 @@ fn reads_another_unit(
     e: &Expr,
     op: BinOp,
     sides: [(&Expr, Kinds); 2],
+    within: At<'_, '_>,
     span: Span,
 ) -> bool {
     use BinOp::{Add, Eq, Ge, Gt, Le, Lt, NotEq, Sub};
@@ -1004,8 +1010,11 @@ fn reads_another_unit(
     }
     let [left, right] = sides;
     let counts = |(number, kinds): (&Expr, Kinds), (_, other): (&Expr, Kinds)| {
-        let is_beside = kinds == Kinds::NUMBER && !other.is_never() && other.or(TIMES) == TIMES;
-        let of = unit(number).filter(|_| is_beside)?;
+        let is_beside = !other.is_never() && other.or(TIMES) == TIMES;
+        if !is_beside || !kinds.meets(Kinds::NUMBER) {
+            return None;
+        }
+        let of = unit(v, number, within)?;
         // Half of a time, or its share of 500 events, is still a time.
         let named = match of / MS {
             1_000 => "seconds",
@@ -1041,7 +1050,7 @@ fn reads_another_unit(
         quoted(&binary(op, left.clone(), right.clone()))
     };
     let hint = match (number.0, time.0.literal()) {
-        (Expr::Binary { left: ms, .. }, _) if unit(ms) == Some(MS) => {
+        (Expr::Binary { left: ms, .. }, _) if unit(v, ms, within) == Some(MS) => {
             format!("compare the milliseconds: write {}", with(ms, time.0))
         }
         (_, Expr::Duration(ns)) if ns.is_multiple_of(of) => {
@@ -1470,15 +1479,26 @@ fn written_in(e: &Expr, op: BinOp) -> Option<Expr> {
 const MS: u64 = 1_000_000;
 
 /// How long one of `e` is, in nanoseconds, when `e` is the time of an event,
-/// the time a match took, or a number made of those: a millisecond for
-/// `b.timestamp - a.timestamp`, a second for a thousandth of it.
-fn unit(e: &Expr) -> Option<u64> {
+/// the time a match took, a field declared a duration or a date, or a number made
+/// of those: a millisecond for `b.timestamp - a.timestamp`, a second for a
+/// thousandth of it.
+fn unit(v: &Validator, e: &Expr, within: At<'_, '_>) -> Option<u64> {
+    let unit = |e: &Expr| unit(v, e, within);
     let whole = |e: &Expr| u64::try_from(args::count(e)?).ok().filter(|n| *n > 0);
     match e {
         Expr::Ident(name)
         | Expr::Member { member: name, .. }
-        | Expr::OptionalMember { member: name, .. } => {
-            matches!(name.as_str(), "timestamp" | "match_duration_ms").then_some(MS)
+        | Expr::OptionalMember { member: name, .. }
+            if matches!(name.as_str(), "timestamp" | "match_duration_ms")
+                && of(v, e, within) == Kinds::NUMBER =>
+        {
+            Some(MS)
+        }
+        Expr::Ident(_) | Expr::Member { .. } | Expr::OptionalMember { .. } | Expr::Index { .. } => {
+            match held(v, e, within)? {
+                Held::Time(_) | Held::Milliseconds => Some(MS),
+                Held::Another => None,
+            }
         }
         Expr::Unary { expr, .. } => unit(expr),
         Expr::Binary { op, left, right } => match op {

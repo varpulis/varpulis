@@ -49,6 +49,8 @@ pub(super) enum Fields {
 pub(super) enum Held {
     /// Each a duration, or each a date.
     Time(Time),
+    /// Each the time of an event or the one that a match took, which the engine gives.
+    Milliseconds,
     /// Something else, or not all the same.
     Another,
 }
@@ -1377,10 +1379,18 @@ impl<'p> Shape<'p> {
         types.all(|ty| ty.is_some()).then_some(first)
     }
 
+    /// Whether `name` is the time of the event, or the one that the match took.
+    fn is_a_time(&self, name: &str) -> bool {
+        // The key of the pattern may have the name of a number of the match.
+        let of_the_match = || !self.matched.is_empty() && self.kinds(name) == Kinds::NUMBER;
+        name == TIME_KEY || (name == "match_duration_ms" && of_the_match())
+    }
+
     /// What the events that have the field `name`, read alone or as `source.name`, are
     /// declared to hold in it: the event read here, one that `source` names, of a join or
     /// of a `merge()`, and one of a step of a match, whose field `x` it has as `a_x`.
-    /// `time` is what a type is. `None` where no event is known to have it.
+    /// `time` is what a type is. `None` where no event is known to have it. The time of an
+    /// event and the one that a match took are given by the engine.
     pub(super) fn held(
         &self,
         source: Option<&str>,
@@ -1401,13 +1411,12 @@ impl<'p> Shape<'p> {
             if !seen.insert((std::ptr::from_ref(event), name.len())) {
                 continue;
             }
-            let mut types = event.fields.declared(name).flatten().peekable();
-            if types.peek().is_some() {
-                for ty in types {
-                    let one = time(ty).map_or(Held::Another, Held::Time);
-                    if *held.get_or_insert(one) != one {
-                        return Some(Held::Another);
-                    }
+            let types = event.fields.declared(name).flatten();
+            let mut types = types.map(|ty| time(ty).map_or(Held::Another, Held::Time));
+            let first = event.is_a_time(name).then_some(Held::Milliseconds);
+            if let Some(one) = first.or_else(|| types.next()) {
+                if *held.get_or_insert(one) != one || types.any(|other| other != one) {
+                    return Some(Held::Another);
                 }
                 continue;
             }
