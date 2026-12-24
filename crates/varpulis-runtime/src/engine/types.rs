@@ -352,11 +352,13 @@ pub struct LossCounters {
     /// above can still give with an earlier time: when the type that would
     /// bring them stays behind, up to 10,000 wait, unless the host set
     /// another number. Past it the stream reads them all, then each as it
-    /// comes, until the clock of that type moves; a result that comes later is
+    /// comes, until what it waited for moves on; a result that comes later is
     /// read after events it precedes, and a match, a join or a window can lack
-    /// it.
+    /// it. An outer join does not wait either then to give alone an event that
+    /// such a result could match.
     ///
-    /// Counted once per event at each stream that reads it so.
+    /// Counted once per event at each stream that reads it so, and once per
+    /// event that an outer join gives alone so.
     pub events_read_early: u64,
     /// Input events that a limit of an input cut ([`varpulis_core::limits`]):
     /// the fields of an object past the first 1,024, the end of a text past
@@ -486,8 +488,9 @@ pub struct Waiting {
     pub since: DateTime<Utc>,
     /// The type whose next events let it read on: of the types that what is
     /// due first goes by, the one whose clock is furthest behind, or one
-    /// that has not been read yet. After a restore, `None` until the next
-    /// event or tick.
+    /// that has not been read yet. `None` below an outer join, where any later
+    /// event can let it read on, and after a restore until the next event or
+    /// tick.
     pub awaits: Option<String>,
 }
 
@@ -645,6 +648,11 @@ pub struct StreamDefinition {
 }
 
 impl StreamDefinition {
+    /// The source of its join that the events of type `ty` come from.
+    pub(super) fn join_source<'a>(&'a self, ty: &'a str) -> &'a str {
+        self.event_type_to_source.get(ty).map_or(ty, String::as_str)
+    }
+
     /// Place its `.aggregate()`s from its operations. Every path that
     /// changes `operations` calls it: the load and `Engine::add_filter`.
     pub fn place_aggregates(&mut self) {

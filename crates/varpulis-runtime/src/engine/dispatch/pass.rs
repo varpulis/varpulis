@@ -1,7 +1,8 @@
 //! The order in which one pass closes what the clocks have passed.
 //!
-//! A pass closes, in every stream that holds a time window or an absence,
-//! what the clocks of the types feeding it have passed: once an input event
+//! A pass closes, in every stream that holds a time window, an absence or an
+//! event that an outer join is to give alone, what the clocks of the types
+//! feeding it have passed: once an input event
 //! has moved the clock of its type and before any stream reads the event,
 //! once more after it when it made something due itself ([`super::gate`]),
 //! when the host says so, and at an idle tick. One pass can close the
@@ -9,7 +10,8 @@
 //! jumps. It takes their closes in one order:
 //!
 //! - the earliest last instant first, an absence at its deadline, the time
-//!   its match carries;
+//!   its match carries, and an event that an outer join gives alone at the
+//!   last instant it could match at, the time it carries then;
 //! - at one instant, upstream first, then as the program declares the
 //!   streams, in close order ([`Engine::window_close_order`]); within a
 //!   stream, its absences before its windows, and its windows by key;
@@ -19,8 +21,9 @@
 //! - a close that what a stream above gave makes due takes its place in the
 //!   order then, never before the close that made it due.
 //!
-//! So the pass gives the results of `.aggregate()`s and the matches of
-//! absences in time order, but for two things that come after their time.
+//! So the pass gives the results of `.aggregate()`s, the matches of absences
+//! and what outer joins give alone in time order, but for two things that come
+//! after their time.
 //! A window that a `.watermark()` keeps behind an absence above it closes
 //! right after the match or the cancellation that lets it. A window
 //! whose events go on gives them at their own times when it closes, and
@@ -47,11 +50,12 @@
 //! their size before the instant that closes them. A count window of more
 //! than one event whose events go on gives them at their own times,
 //! however far back: the load refuses a stream that holds a time window or
-//! an absence below one (E017). A time window whose events go on holds the
-//! streams below it back to the earliest time it can still give in the
-//! pass, its open window's start ([`Engine::held_from`]). The clock that
-//! completes a wait does not move in a pass, so a wait is due from the start
-//! of the pass, or from the result that starts it, or not at all.
+//! an absence below one, and an outer join (E017). A time window whose
+//! events go on holds the streams below it back to the earliest time it can
+//! still give in the pass, its open window's start ([`Engine::held_from`]).
+//! The clock that completes a wait does not move in a pass, so a wait is
+//! due from the start of the pass, or from the result that starts it, or
+//! not at all.
 //!
 //! A pass goes through the streams upstream first, as long as their closes
 //! come in time order that way:
@@ -97,8 +101,7 @@ use varpulis_core::time_range;
 
 use super::super::types::{StreamDefinition, WindowType};
 use super::gate::{first_time_window, move_window_clock, next_close, window_due};
-use super::{before, Ahead, CloseTimes, Engine, WindowCloser};
-use crate::event::SharedEvent;
+use super::{before, Ahead, CloseTimes, Completed, Engine, WindowCloser};
 
 /// Where each stream of a pass stands, by its place in close order.
 pub(super) struct PassOrder {
@@ -124,7 +127,7 @@ pub(super) enum Settle {
     /// close times, and gives what that completes
     /// ([`Engine::collect_absences`]); the rest of the close runs it, then
     /// closes the stream's windows ([`Engine::close_collected`]).
-    Close(Option<(usize, Vec<SharedEvent>)>),
+    Close(Option<Completed>),
     /// A close, the earliest due then ([`due_in`]).
     Due(DateTime<Utc>),
 }
@@ -356,7 +359,7 @@ impl Engine {
             return Settle::Due(due);
         }
         if absences_at.is_some() {
-            return Settle::Close(Self::collect_absences(stream, absences_at));
+            return Settle::Close(Self::collect_absences(stream, (wm, absences_at)));
         }
         move_window_clock(stream, wm);
         Settle::Quiet
@@ -563,21 +566,22 @@ fn due_in(
         .flatten()
         .filter(|due| *due <= wm);
     if closer.absences {
-        pattern_due(stream, due, absences_at)
+        pattern_due(stream, due, (wm, absences_at))
     } else {
         due
     }
 }
 
 /// The earliest close `stream` has due ([`due_in`]): `windows`, the one of
-/// its windows, or what time completes in its pattern by `absences_at`.
+/// its windows, or what time completes in its pattern by `absences_at`, or
+/// what an outer join gives alone by these times.
 #[inline(never)]
 fn pattern_due(
     stream: &StreamDefinition,
     windows: Option<DateTime<Utc>>,
-    absences_at: Option<DateTime<Utc>>,
+    (wm, absences_at): CloseTimes,
 ) -> Option<DateTime<Utc>> {
-    let absences = absences_at.and_then(|at| absence_due(stream, at));
+    let absences = absences_at.and_then(|at| absence_due(stream, at, wm));
     windows.into_iter().chain(absences).min()
 }
 
@@ -586,9 +590,24 @@ fn pattern_due(
 /// deadline, which a clock must pass. A wait that an event started with a
 /// deadline the clock had passed already completes there too
 /// ([`crate::sase::SaseEngine::complete_through`]). `None` when no deadline
-/// is before `at`.
-fn absence_due(stream: &StreamDefinition, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let sase = stream.sase_engine.as_ref()?;
+/// is before `at`. The events that an outer join gives alone come due so too,
+/// those of the side it keeps by `at`, the others by `other`
+/// ([`super::JoinClocks::times`]).
+fn absence_due(
+    stream: &StreamDefinition,
+    at: DateTime<Utc>,
+    other: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let Some(sase) = stream.sase_engine.as_ref() else {
+        let join = stream.join_buffer.as_ref()?;
+        let kept = usize::from(!join.keeps(0));
+        let due = |s, by: DateTime<Utc>| join.next_unmatched(s).filter(|at| *at < by);
+        let first = due(kept, at)
+            .into_iter()
+            .chain(due(1 - kept, other))
+            .min()?;
+        return Some(time_range::add(first, Duration::nanoseconds(1)));
+    };
     if !sase.may_end_runs_by(at) {
         return None;
     }

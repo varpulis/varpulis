@@ -2,7 +2,8 @@
 //!
 //! A batch gives what its events give one at a time: before the streams
 //! read an event, a pass closes the windows and absences that the clocks
-//! have passed, the event's time among them ([`Engine::process_batch_sync`]).
+//! have passed, the event's time among them, and gives alone the events of
+//! outer joins that they have ([`Engine::process_batch_sync`]).
 //! A pass that closes nothing gives nothing, so a batch leaves one out until
 //! a clock reaches the earliest time anything held can close
 //! ([`CloseGate`]).
@@ -18,6 +19,8 @@
 //!   finds a run at the step before the wait. A pattern with an absence in
 //!   the middle has a pass too, which puts aside again the runs at a step
 //!   that the event was offered;
+//! - an event of a side that an outer join keeps, when nothing they have not
+//!   passed can match it any more: it comes out alone at once;
 //! - a window that a wait held back, once the event cancels the wait: the
 //!   clock of a wait stands still until each type that can cancel it has
 //!   been read, and the window's goes on without them. Once they are read,
@@ -39,6 +42,8 @@
 //! - a pattern's match that time completes: its deadline, which the gate
 //!   waits for, so a pass goes before the event whose clock passes it;
 //! - a join's match: the time of the latest of its events;
+//! - what an outer join gives alone: its event's time plus the window, which
+//!   the gate waits for as for a deadline;
 //! - `.select()`, `.emit()`, `.emit as`: the time of the event they take;
 //! - `.score()`: a copy of the event it takes, with the fields it adds;
 //! - a `.trend_aggregate()` result: the time of the event it runs on;
@@ -52,9 +57,10 @@
 //! goes to the output alone. A count window whose events go on without an
 //! `.aggregate()` gives each at its own time, before the event that filled
 //! it: a pass goes before every event then ([`GateShape::every_event`]),
-//! and no stream that closes on the clock reads one, since the load refuses
-//! it (E017). A timer's event is an input event, which its host fires at its
-//! deadline; the timers due together come in one batch, in time order.
+//! and no stream that closes on the clock, an outer join among them, reads
+//! one, since the load refuses it (E017). A timer's event is an input
+//! event, which its host fires at its deadline; the timers due together
+//! come in one batch, in time order.
 //!
 //! # What a pass left out leaves behind
 //!
@@ -291,7 +297,8 @@ impl Engine {
     /// The types feeding a stream's clock that have no clock yet: each type
     /// a stream holding a time window or an absence waits for, and each
     /// type that streams make and that has not come from outside yet. Only
-    /// the first event of a program's types finds any.
+    /// the first event of a program's types finds any. Those of an outer join
+    /// are left out: the first event of one can only move its clock on.
     fn unclocked_sources(&mut self) -> Vec<String> {
         let order = self.window_close_order();
         let mut unclocked: Vec<String> = Vec::new();
@@ -401,7 +408,9 @@ impl Engine {
     fn work_out_gate_shape(&mut self) -> GateShape {
         let (order, in_turns) = (self.window_close_order(), self.turns_close_order());
         let waits_unread = |closer: &WindowCloser| {
-            let types = closer.pattern_clock.iter().flat_map(|clock| &*clock.types);
+            let joined = closer.unmatched.iter().flat_map(|clocks| &clocks.sources);
+            let clocks = closer.pattern_clock.iter().chain(joined);
+            let types = clocks.flat_map(|clock| &*clock.types);
             let mut types = types.map(|(ty, _)| ty);
             types.any(|ty| !self.source_clocks.contains_key(ty))
         };
@@ -511,16 +520,17 @@ pub(super) fn window_due(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
 /// window's next close, and its pattern's earliest deadline when time
 /// completes it (`absences`).
 pub(super) fn next_close(stream: &StreamDefinition, absences: bool) -> Option<DateTime<Utc>> {
-    let deadline = absences
-        .then(|| stream.sase_engine.as_ref()?.earliest_deadline())
-        .flatten();
+    let deadline = absences.then(|| super::earliest_deadline(stream)).flatten();
     window_due(stream).into_iter().chain(deadline).min()
 }
 
 /// The shortest `within` of a stream's pattern: no run's deadline is
-/// nearer its start.
+/// nearer its start. The window of an outer join, which is as far from an event
+/// to the last instant it could match at.
 pub(super) fn shortest_within(stream: &StreamDefinition) -> Option<Duration> {
-    let sase = stream.sase_engine.as_ref()?;
+    let Some(sase) = stream.sase_engine.as_ref() else {
+        return super::outer_join(stream).map(|join| join.spans().0);
+    };
     let within = sase
         .nfa()
         .states
