@@ -146,8 +146,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A snapshot of an earlier version restores. Where it holds two windows for what
   is one key, their events go into one, in the order of their times: a count
   window that then holds its size or more gives its first events with the next one
-  of the key, and a sliding count window keeps the last events that it can hold.
-  The runs of a pattern go on in the order that they began in.
+  of the key, and a sliding count window keeps the last events that it can hold: a
+  line of the log says how many that leaves in no result, at the most. The runs of
+  a pattern go on in the order that they began in.
 
 In `varpulis-core`, `Value::vpl_eq` is this equality, `Value::vpl_cmp`, which is
 new, the order that `<` and `sort` follow, and the hash of a `Value` and of a

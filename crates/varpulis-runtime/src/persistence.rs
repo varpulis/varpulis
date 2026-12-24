@@ -949,7 +949,8 @@ impl PartitionedWindowCheckpoint {
     /// Bring in the window of a key that is this one: the events of both, in
     /// the order of their times. What comes before the end of the last window
     /// that either closed is late. A sliding window opens with the first
-    /// event held, so that each is in one.
+    /// event held, so that each is in one. A sliding count window has taken
+    /// since its last result what each of the two has.
     fn join(&mut self, other: &Self) {
         self.events.extend_from_slice(&other.events);
         self.events.sort_by_key(SerializableEvent::time);
@@ -958,7 +959,8 @@ impl PartitionedWindowCheckpoint {
             self.closed_through_ns = other.closed_through_ns;
         }
         (self.window_start_ms, self.window_start_ns) = (None, None);
-        self.since_emit = self.since_emit.max(other.since_emit);
+        let since = self.since_emit.zip(other.since_emit);
+        self.since_emit = since.map(|(a, b)| a.saturating_add(b));
     }
 
     /// This checkpoint, filed under `key`.

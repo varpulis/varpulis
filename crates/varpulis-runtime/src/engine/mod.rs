@@ -34,6 +34,7 @@ mod trend_aggregate_tests;
 mod types;
 
 // Re-export public types
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub use budget::{EvalBudget, MAX_VALUE_DEPTH};
@@ -1700,7 +1701,14 @@ impl Engine {
                     RuntimeOp::PartitionedSlidingCountWindow(pw) => {
                         let (windows, without_key) = wcp.by_key(&pw.partition_key);
                         pw.without_key += without_key;
+                        let mut in_no_result = 0;
                         let windows = windows.into_iter().map(|(key, held)| {
+                            // Two windows brought together can hold more than one
+                            // does with the next event, which fills it.
+                            if let Cow::Owned(both) = &held {
+                                let more = (both.events.len() + 1).saturating_sub(pw.window_size);
+                                in_no_result += more.min(both.since_emit.unwrap_or(0));
+                            }
                             let mut window = SlidingCountWindow::new(pw.window_size, pw.slide_size);
                             window.restore(&crate::persistence::WindowCheckpoint {
                                 since_emit: held.since_emit,
@@ -1710,6 +1718,14 @@ impl Engine {
                             (key, window)
                         });
                         pw.windows = windows.collect();
+                        if in_no_result > 0 {
+                            warn!(
+                                "stream '{name}': the snapshot holds a key of the window in two \
+                                 writings, with more events than the {} it takes: at most \
+                                 {in_no_result} are in no result",
+                                pw.window_size
+                            );
+                        }
                     }
                     _ => {}
                 }

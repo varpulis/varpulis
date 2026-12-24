@@ -1630,13 +1630,16 @@ impl SlidingCountWindow {
     }
 
     /// Restore window state from a checkpoint, with the last events of one
-    /// that holds more than a window. A snapshot written before it kept the
-    /// count since the last emission counts from the restore.
+    /// that holds more than a window, as that of two keys which are one can: its
+    /// next result comes with the next event, whatever more it counts. A snapshot
+    /// written before it kept the count since the last emission counts from the
+    /// restore.
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
         let more = cp.events.len().saturating_sub(self.window_size);
         let events = cp.events.iter().skip(more);
         self.events = events.map(|se| Arc::new(Event::from(se.clone()))).collect();
-        self.events_since_emit = cp.since_emit.unwrap_or(0);
+        let most = self.window_size.max(self.slide_size).saturating_sub(1);
+        self.events_since_emit = cp.since_emit.unwrap_or(0).min(most);
     }
 }
 

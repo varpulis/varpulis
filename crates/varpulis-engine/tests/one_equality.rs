@@ -471,6 +471,8 @@ fn two_keys_of_a_snapshot_that_are_one_are_brought_together() {
         ("3", vec![(3, 6, 1, 3)]),
         // The last three events, the next one among them.
         ("3, sliding: 2", vec![(3, 12, 3, 5)]),
+        // Each of the two had taken two events since its last result.
+        ("5, sliding: 5", vec![(5, 15, 1, 5)]),
     ];
     for (window, wanted) in rows {
         let source = format!("stream S = A\n    .partition_by(x)\n    .window({window})\n{gives}");
