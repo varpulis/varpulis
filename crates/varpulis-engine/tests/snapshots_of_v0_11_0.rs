@@ -17,6 +17,8 @@
 //! reads it, and restored as JSON; with the feature, `Program::restore`
 //! reads it.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use varpulis_engine::{DateTime, Event, Program, Utc};
 use varpulis_runtime::codec::{self, CheckpointFormat};
 use varpulis_runtime::persistence::{
@@ -130,11 +132,29 @@ fn runs(checkpoint: &EngineCheckpoint) -> Vec<&RunCheckpoint> {
         .collect()
 }
 
+/// The place in the list of its checkpoint of an event that a run holds.
+fn place(held: &HeldEvent) -> usize {
+    match held {
+        HeldEvent::At(place) => *place,
+        HeldEvent::Whole(event) => panic!("it has no place: {event:?}"),
+    }
+}
+
 /// What the stack of `run` holds, each event as `checkpoint` lists it.
 fn stack(checkpoint: &EngineCheckpoint, run: &RunCheckpoint) -> Vec<SerializableEvent> {
-    let events = run.stack.iter().map(|entry| match &entry.event {
-        HeldEvent::At(place) => checkpoint.events[*place].clone(),
-        HeldEvent::Whole(event) => panic!("it has no place: {event:?}"),
+    let places = run.stack.iter().map(|entry| place(&entry.event));
+    places.map(|at| checkpoint.events[at].clone()).collect()
+}
+
+/// The events that the runs of `checkpoint` hold, by their places.
+fn held_by_runs(checkpoint: &EngineCheckpoint) -> BTreeMap<usize, String> {
+    let held = runs(checkpoint).into_iter().flat_map(|run| {
+        let stack = run.stack.iter().map(|entry| &entry.event);
+        stack.chain(run.captured.values())
+    });
+    let events = held.map(place).map(|at| {
+        let event = serde_json::to_string(&checkpoint.events[at]);
+        (at, event.unwrap())
     });
     events.collect()
 }
@@ -212,7 +232,8 @@ fn a_message_pack_snapshot_of_v0_11_0_reads_as_its_json() {
 
 /// Each snapshot restores with its runs, and from MessagePack as from JSON:
 /// the same state, then the same results, losses and state after the rest
-/// of the events. A snapshot taken right after the restore gives the same.
+/// of the events. A snapshot taken right after the restore gives the same, and
+/// has each event of the runs once.
 #[test]
 fn each_snapshot_of_v0_11_0_restores_and_goes_on_alike_in_both_formats() {
     let events = events();
@@ -223,6 +244,10 @@ fn each_snapshot_of_v0_11_0_restores_and_goes_on_alike_in_both_formats() {
             let mut msgpack = restored(program, &format!("{program}.{cut}.msgpack"));
             let state = checkpoint(&json);
             assert!(!runs(&state).is_empty(), "{at}: no run restored");
+            // The runs share an event, however many of them hold it.
+            let held = held_by_runs(&state);
+            let different: BTreeSet<_> = held.values().collect();
+            assert_eq!(held.len(), different.len(), "{at}: {held:?}");
             assert_eq!(
                 comparable(&state),
                 comparable(&checkpoint(&msgpack)),

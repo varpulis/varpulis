@@ -899,3 +899,19 @@ fn a_run_of_v0_11_0_has_the_events_of_each_closure_apart() {
         }
     }
 }
+
+/// Two events of v0.11.0 that differ in their time alone are two, each with the
+/// run that it began.
+#[test]
+fn two_events_of_v0_11_0_that_differ_in_their_time_alone_are_two() {
+    let vpl = "stream S = A as a -> B as b .within(5m) .emit(ms: match_duration_ms)\n";
+    let input = events("@0s A { v: 1 }\n@2s A { v: 1 }\n@9s B { v: 1 }\n");
+    let mut before = compile(vpl);
+    for event in &input[..2] {
+        before.feed(event.clone()).unwrap();
+    }
+    let mut restored = compile(vpl);
+    restored.restore(&as_v0_11_0(&before)).unwrap();
+    let results = restored.feed(input[2].clone()).unwrap();
+    assert_eq!(shown(&results), ["ms=9000 @9", "ms=7000 @9"]);
+}
