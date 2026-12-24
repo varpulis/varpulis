@@ -13,7 +13,7 @@ use varpulis_core::ast::Arg;
 use varpulis_core::event::TYPE_KEY;
 use varpulis_core::parts::Part;
 use varpulis_core::validate::builtins::OVER_A_STEP;
-use varpulis_core::validate::match_conditions::{DURATION_SINCE, FIRST_READ};
+use varpulis_core::validate::match_conditions::{AS_IN_THE_FIELD, DURATION_SINCE, FIRST_READ};
 
 use super::*;
 
@@ -113,6 +113,15 @@ pub(super) fn call(
             eval_inner(arg, event, ctx, functions, bindings)
         };
         return Some(args.iter().find_map(read));
+    }
+    if name == AS_IN_THE_FIELD {
+        let [Arg::Positional(Expr::Str(of)), Arg::Positional(Expr::Str(field)), Arg::Positional(read)] =
+            args
+        else {
+            return Some(None);
+        };
+        let value = eval_inner(read, event, ctx, functions, bindings);
+        return Some(value.and_then(|value| as_in_the_field(value, of, field)));
     }
     let (Arg::Positional(of) | Arg::Named(_, of), rest) = args.split_first()?;
     if !rest.is_empty() && !matches!(name, "percentile" | "ema") {

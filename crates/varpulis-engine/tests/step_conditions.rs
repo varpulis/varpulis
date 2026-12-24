@@ -762,6 +762,10 @@ fn a_condition_after_the_pattern_reads_what_it_names() {
     let ab = |condition: &str| {
         format!("stream S = A as a -> B as b .within(1h) .where({condition}) .emit(v: b.x)")
     };
+    let held = |field: &str, condition: &str| {
+        let types = "event A:\n    x: int\nevent B:\n    x: int\n    w: {str: int}\nevent S:\n    ";
+        format!("{types}{field}\n{}", ab(condition))
+    };
     let user = |condition: &str| {
         format!(
             "stream S = A as a -> B as user .within(1h) .partition_by(user_id)\n    \
@@ -930,6 +934,31 @@ fn a_condition_after_the_pattern_reads_what_it_names() {
             "A x=0; B x=1 k={'id':1}; B x=2 k={'id':2}; C k={'id':1}",
             &[1],
             true,
+        ),
+        // A name of the match is what an `event` of the stream's name says it is.
+        (
+            held("b_x: float", "b_x / 4 > 1"),
+            "A x=0; B x=3; B x=5",
+            &[5],
+            false,
+        ),
+        (
+            held("b_x: float", "b.x / 4 > 1"),
+            "A x=0; B x=5; B x=8",
+            &[8],
+            false,
+        ),
+        (
+            held("b_w: {str: float}", "b_w.n / 4 > 1"),
+            "A x=0; B x=1 w={'n':3}; B x=2 w={'n':5}",
+            &[2],
+            false,
+        ),
+        (
+            held("match_duration_ms: float", "match_duration_ms / 4000 > 0"),
+            "A x=0; B x=1; B x=2",
+            &[1],
+            false,
         ),
         // The events of the stream above are not its matches.
         (

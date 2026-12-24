@@ -15,6 +15,7 @@
 
 use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::args::render;
 use super::builtins::OVER_A_STEP;
@@ -31,6 +32,7 @@ use crate::ast::{
 };
 use crate::constant::names;
 use crate::event::every_event_has;
+use crate::floats::Floats;
 use crate::types::Type;
 
 /// A condition that filters the match, where a run could have waited for an
@@ -46,6 +48,12 @@ pub const DURATION_SINCE: &str = "match_duration_ms'";
 /// The function that gives the first of its arguments that has a value, `null`
 /// or another: what `t_x.y` reads of a step. No program can write its name.
 pub const FIRST_READ: &str = "first_read'";
+
+/// The function that gives its third argument as a field of an event holds it.
+///
+/// The first two are the type of the event and the name of the field: where the type
+/// declares a `float`, an integer is one. No program can write its name.
+pub const AS_IN_THE_FIELD: &str = "as_in_the_field'";
 
 /// What the functions of a program read beside their arguments.
 #[derive(Debug, Default)]
@@ -291,11 +299,14 @@ struct Pattern<'p> {
     /// Whether other streams read it too.
     shared: bool,
     bodies: &'p Bodies<'p>,
+    /// Those that the matches hold, where an `event` has the name of the stream.
+    floats: &'p Floats,
 }
 
 impl<'p> Pattern<'p> {
     fn of(
         bodies: &'p Bodies<'p>,
+        floats: &'p Floats,
         stream: &'p str,
         source: &'p StreamSource,
         ops: &'p [StreamOp],
@@ -345,6 +356,7 @@ impl<'p> Pattern<'p> {
             named,
             shared: false,
             bodies,
+            floats,
         })
     }
 
@@ -668,16 +680,21 @@ impl<'p> Pattern<'p> {
     fn write_out(&self, e: &mut Expr, own: Option<&str>, bound: &mut Vec<String>) {
         let outer = bound.len();
         let written = match &*e {
-            Expr::Ident(_) => match free(e, bound).map(|name| self.named(name)) {
+            Expr::Ident(name) => match free(e, bound).map(|name| self.named(name)) {
                 Some(Read::Field(alias, field, _)) => Some(field_of(alias, field)),
                 Some(Read::Duration) => self.start().map(since),
                 _ => None,
-            },
+            }
+            .map(|read| self.as_in_the_match(name, read)),
             Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
                 match (free(expr, bound), &**expr) {
+                    // Its field `x.y`, else the entry `y` of its field `x`.
                     (Some(name), _) => match self.member(name, member) {
                         Read::Field(alias, field, Some(entry)) => {
-                            Some(in_a_field(alias, field, entry))
+                            let whole = field_of(alias, &format!("{field}.{entry}"));
+                            let whole = self.as_in_the_match(&format!("{name}.{entry}"), whole);
+                            let of = self.as_in_the_match(name, field_of(alias, field));
+                            Some(call(FIRST_READ, vec![whole, entry_of(of, entry)]))
                         }
                         _ => None,
                     },
@@ -722,6 +739,16 @@ impl<'p> Pattern<'p> {
             e => e.each_child_mut(&mut |child| self.write_out(child, own, bound)),
         }
         bound.truncate(outer);
+    }
+
+    /// What the match has under `name`, a name of its own: `read`, of a step, with the
+    /// floats that an `event` of the stream's name declares there.
+    fn as_in_the_match(&self, name: &str, read: Expr) -> Expr {
+        if !self.floats.is_in(self.stream, name) {
+            return read;
+        }
+        let [stream, name] = [self.stream, name].map(|name| Expr::Str(name.into()));
+        call(AS_IN_THE_FIELD, vec![stream, name, read])
     }
 
     /// The parts of the `.where()`s of `ops` that lose the match of another event
@@ -1285,14 +1312,6 @@ fn entry_of(of: Expr, name: &str) -> Expr {
     }
 }
 
-/// What `t_x.y` reads of the event taken as `t`, which is `alias`: its field
-/// `x.y`, else the entry `y` of its field `x` ([`FIRST_READ`]).
-fn in_a_field(alias: &str, field: &str, entry: &str) -> Expr {
-    let whole = field_of(alias, &format!("{field}.{entry}"));
-    let entry = entry_of(field_of(alias, field), entry);
-    call(FIRST_READ, vec![whole, entry])
-}
-
 /// `alias.x` in `e` made `last(alias).x`.
 fn read_the_last(e: &mut Expr, alias: &str) {
     match e {
@@ -1452,6 +1471,7 @@ pub struct Judged {
 /// the condition of the step that judges it. `None`: there is none.
 pub fn settle<'p>(
     bodies: &Bodies<'_>,
+    floats: &Floats,
     stream: &str,
     declared: &dyn Fn(&str) -> Option<Declared<'p>>,
     source: &mut StreamSource,
@@ -1460,7 +1480,7 @@ pub fn settle<'p>(
     if wheres(ops).is_empty() {
         return None;
     }
-    let pattern = Pattern::of(bodies, stream, source, ops, &|name| declared(name))?;
+    let pattern = Pattern::of(bodies, floats, stream, source, ops, &|name| declared(name))?;
     let mut conditions: Vec<Option<Expr>> = vec![None; pattern.steps.len()];
     let mut left = Vec::new();
     for condition in pattern.conditions(ops) {
@@ -1576,6 +1596,7 @@ pub(super) fn check_program(v: &mut Validator, program: &Program, filters: &Filt
         }
     }
     let bodies = Bodies::of(program);
+    let declared = Rc::clone(&v.declared);
     // How many times the streams read each stream, or the types of a pattern's
     // steps for the pattern, and how many have each name for their source.
     let reads = LazyCell::new(|| counted(stream_reads(program).0.into_values().flatten()));
@@ -1586,7 +1607,8 @@ pub(super) fn check_program(v: &mut Validator, program: &Program, filters: &Filt
         }))
     });
     let pattern = |name, (source, ops)| {
-        let mut pattern = Pattern::of(&bodies, name, source, ops, &|n| patterns.get(n).copied())?;
+        let of = |name: &str| patterns.get(name).copied();
+        let mut pattern = Pattern::of(&bodies, &declared.floats, name, source, ops, &of)?;
         if let (Some(_), StreamSource::Ident(name)) = (pattern.named, source) {
             pattern.shared = sources.get(name.as_str()).is_some_and(|times| *times > 1);
         }

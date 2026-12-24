@@ -94,7 +94,14 @@ impl Engine {
             let pattern = self.patterns.get(name)?;
             Some((&pattern.expr, pattern.partition_by.as_ref()))
         };
-        let settled = settle(&around.bodies, name, &declared, &mut source, &mut ops);
+        let settled = settle(
+            &around.bodies,
+            &self.floats,
+            name,
+            &declared,
+            &mut source,
+            &mut ops,
+        );
         let settled = settled.unwrap_or_default();
         let (source, ops) = (&source, ops.as_slice());
         // How far behind a join reads its sources' clocks: its
