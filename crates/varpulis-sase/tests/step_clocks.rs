@@ -299,6 +299,23 @@ fn a_run_before_a_final_absence_waits_for_its_step() {
     assert_eq!(all_shown(&host.end()), [""; 0]);
 }
 
+/// `A -> B -> NOT C`: the clock of the `B`s has passed the end of a run that
+/// waits for one, that of the `C`s has not. Nothing comes for the run any
+/// more: it is not open, though the engine holds it until its host ends it.
+#[test]
+fn a_run_whose_step_is_over_is_not_open() {
+    let steps = vec![step("A"), keyed("B", "b", "a"), not(step("C"))];
+    let mut host = Host::new(engine(steps, Duration::from_secs(10)), true);
+    let _ = host.feed(&ev("A", 1, 1, secs(0)));
+    let _ = host.feed(&ev("C", 2, 9, secs(1)));
+    let _ = host.feed(&ev("B", 3, 9, secs(10)));
+    assert_eq!((host.open(), host.held()), (1, 1));
+    let _ = host.feed(&ev("B", 4, 9, secs(11)));
+    assert_eq!((host.open(), host.held()), (0, 1));
+    let _ = host.feed(&ev("C", 5, 9, secs(11)));
+    assert_eq!(host.open(), 0);
+}
+
 /// An alternative that can still come keeps the run; in the middle of an
 /// `and`, the operand that is left does.
 #[test]

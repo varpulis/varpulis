@@ -164,31 +164,42 @@ pub(crate) struct Late {
     pub(crate) slot: Slot,
 }
 
+/// Which runs an event can find past their end where they were ([`Left`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PastEnd {
+    /// Those that the pattern's own clock has passed, at this time, and that
+    /// it left there.
+    Left(DateTime<Utc>),
+    /// Those at a step that are over, in a pattern that its host ends on
+    /// another clock: they wait there for that one. None ends at this time or
+    /// later.
+    Over(DateTime<Utc>),
+}
+
 /// What an event finds of the runs past their end that its pattern has left
 /// where they were ([`crate::SaseEngine::follow_step_clocks`]): those it would
 /// find here.
 pub(crate) struct Left<'a> {
     event: &'a Event,
-    /// The pattern's own clock.
-    own: DateTime<Utc>,
+    past: PastEnd,
     kept: &'a KeptRuns,
     steps: &'a Steps,
     clocks: &'a StepClocks<'a>,
 }
 
 impl<'a> Left<'a> {
-    /// `None` when the pattern leaves none, and then gives no clock, `own`.
+    /// `None` when there is none, `past`.
     pub(crate) fn to(
         event: &'a Event,
-        own: Option<DateTime<Utc>>,
+        past: Option<PastEnd>,
         kept: &'a KeptRuns,
         steps: Option<&'a Steps>,
         clocks: &'a StepClocks<'a>,
     ) -> Option<Self> {
-        let (own, steps) = own.zip(steps)?;
+        let (past, steps) = past.zip(steps)?;
         Some(Self {
             event,
-            own,
+            past,
             kept,
             steps,
             clocks,
@@ -198,7 +209,8 @@ impl<'a> Left<'a> {
     /// Whether a run that ends at `end` is past it.
     #[inline]
     pub(crate) fn is_passed(&self, end: DateTime<Utc>) -> bool {
-        self.own > end
+        let (PastEnd::Left(clock) | PastEnd::Over(clock)) = self.past;
+        clock > end
     }
 
     /// Whether `run` is past its end, and not for the event: that one is past
@@ -214,10 +226,16 @@ impl<'a> Left<'a> {
     /// next.
     #[inline]
     pub(crate) fn skips(&self, run: &Run, refuses: impl Fn(usize) -> bool) -> bool {
-        run.is_timed_out_event_time(self.own)
-            && (run.event_time_excludes(self.event.timestamp)
-                || self.kept.turns_down(run, self.event, refuses)
-                || self.steps.is_over(run, self.clocks))
+        // One that its host has not ended is open like any other: it is offered
+        // the event for all it does there.
+        let not_for_it = || {
+            matches!(self.past, PastEnd::Left(_))
+                && (run.event_time_excludes(self.event.timestamp)
+                    || self.kept.turns_down(run, self.event, refuses))
+        };
+        run.event_time_deadline
+            .is_some_and(|end| self.is_passed(end))
+            && (not_for_it() || self.steps.is_over(run, self.clocks))
     }
 }
 
@@ -501,13 +519,13 @@ impl KeptRuns {
     }
 
     /// Make room under a cap of `most` runs ([`Room`]), `before` and `over` as
-    /// for [`Self::sort_out`]. Whether any left.
+    /// for [`Self::sort_out`]. Returns the runs that left.
     pub(crate) fn make_room(
         &mut self,
         before: Option<DateTime<Utc>>,
         over: impl Fn(&Run) -> bool,
         most: usize,
-    ) -> bool {
+    ) -> Vec<Run> {
         let before = before.map(instant);
         let mut room = Room::default();
         for (slot, &turn) in self.turns.iter().enumerate() {
@@ -517,12 +535,10 @@ impl KeptRuns {
                 room.count(turn, is_over, slot);
             }
         }
-        let leave = room.leave(most);
-        for &slot in &leave {
-            self.remove(slot as Slot);
-        }
+        let leave = room.leave(most).into_iter();
+        let left = leave.map(|slot| self.remove(slot as Slot)).collect();
         self.sorted_out();
-        !leave.is_empty()
+        left
     }
 
     /// The runs left are sorted out again once a quarter as many events have
@@ -800,7 +816,7 @@ mod tests {
         assert_eq!(to_the_next(&mut kept), FEW);
         kept.sort_out(None, none);
         assert_eq!(to_the_next(&mut kept), 25);
-        assert!(kept.make_room(None, none, 100));
+        assert_eq!(kept.make_room(None, none, 100).len(), 12);
         assert_eq!(kept.len(), 88);
         assert_eq!(to_the_next(&mut kept), 22);
         kept.sort_out(Some(at(99)), |run| end_of(run) < 99);
@@ -826,29 +842,26 @@ mod tests {
         };
         let odd = |run: &Run| end_of(run) % 2 == 1;
         let mut kept = filled(&[8, 1, 4, 3, 6, 5, 2, 7]);
-        assert!(kept.make_room(Some(at(9)), odd, 24));
+        assert_eq!(kept.make_room(Some(at(9)), odd, 24).len(), 4);
         assert_eq!(ends(&kept), [2, 4, 6, 8], "four were over");
-        assert!(kept.make_room(Some(at(9)), odd, 24));
+        assert_eq!(kept.make_room(Some(at(9)), odd, 24).len(), 1);
         assert_eq!(ends(&kept), [4, 6, 8], "none was");
         let mut many = filled(&[24, 22, 20, 18, 17, 16, 14, 12, 10, 8, 6, 4, 2, 0, 26, 28]);
-        assert!(many.make_room(Some(at(29)), odd, 24));
+        assert_eq!(many.make_room(Some(at(29)), odd, 24).len(), 2);
         assert_eq!(ends(&many)[..2], [2, 4], "one was, and one more leaves");
-        assert!(kept.make_room(None, none, 1));
+        assert_eq!(kept.make_room(None, none, 1).len(), 2);
         assert_eq!(ends(&kept), [8], "the cap holds one");
         assert!(kept.reaches(at(8)) && !kept.reaches(at(9)));
 
         let mut kept = filled(&[5; 9]);
         let mut seqs: Vec<u64> = kept.runs().map(|(_, run)| run.seq).collect();
         seqs.sort_unstable();
-        assert!(kept.make_room(None, none, 9));
+        assert_eq!(kept.make_room(None, none, 9).len(), 1);
         let mut left: Vec<u64> = kept.runs().map(|(_, run)| run.seq).collect();
         left.sort_unstable();
         assert_eq!(left, seqs[1..]);
-        assert!(kept.make_room(None, none, 0) && kept.is_empty());
-        assert!(
-            !kept.make_room(None, none, 0),
-            "nothing leaves an empty store"
-        );
+        assert_eq!(kept.make_room(None, none, 0).len(), 8);
+        assert!(kept.is_empty() && kept.make_room(None, none, 0).is_empty());
     }
 
     /// The room of a burst is given back, and what stays is found as before.

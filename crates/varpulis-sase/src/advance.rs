@@ -452,9 +452,8 @@ fn either(left: Verdict, right: impl FnOnce() -> Verdict) -> Verdict {
 fn negated((truth, _): Verdict) -> Verdict {
     (truth.map(|holds| !holds), false)
 }
-use super::run::{OrFamily, Run};
+use super::run::{Arrival, OrFamily, Run};
 use super::types::{EmissionMode, MatchResult, SelectionStrategy, SharedEvent};
-use crate::clock::Timestamp;
 use crate::ExprEvaluator;
 
 #[derive(Debug)]
@@ -690,7 +689,7 @@ pub(crate) fn advance_run(
         run,
         Arc::new(event.clone()),
         limits,
-        Timestamp::now(),
+        &Arrival::in_time(),
         evaluator,
         &EventParts::default(),
         EmissionMode::Each,
@@ -887,7 +886,7 @@ pub(crate) fn advance_run_shared(
     run: &mut Run,
     event: SharedEvent,
     limits: KleeneLimits,
-    now: Timestamp,
+    arrival: &Arrival,
     evaluator: Option<&dyn ExprEvaluator>,
     parts: &EventParts,
     mode: EmissionMode,
@@ -895,7 +894,7 @@ pub(crate) fn advance_run_shared(
 ) -> RunAdvanceResult {
     let before = run.current_state;
     let result = advance_inner(
-        nfa, strategy, run, event, limits, now, evaluator, parts, mode, effects,
+        nfa, strategy, run, event, limits, arrival, evaluator, parts, mode, effects,
     );
     // The run took an event stamped at or before one a `.not()` clause let
     // pass (`Run::let_pass`): that event is inside the run, which is
@@ -936,7 +935,7 @@ fn advance_inner(
     run: &mut Run,
     event: SharedEvent,
     limits: KleeneLimits,
-    now: Timestamp,
+    arrival: &Arrival,
     evaluator: Option<&dyn ExprEvaluator>,
     parts: &EventParts,
     mode: EmissionMode,
@@ -948,7 +947,7 @@ fn advance_inner(
         nfa,
         event: &event,
         limits,
-        now,
+        arrival,
         evaluator,
         parts,
         mode,
@@ -1135,11 +1134,15 @@ fn advance_in_closure(
         if !take_in_closure(ctx, run, closure) {
             // The event is the closure's last, and past the ones it lists:
             // under `.each()` too it gives no match of its own.
-            run.take_past_the_list(Arc::clone(event), closure.alias.as_deref());
+            run.take_past_the_list(
+                Arc::clone(event),
+                closure.alias.as_deref(),
+                ctx.arrival.late,
+            );
             return RunAdvanceResult::Continue;
         }
         // PERF(Opt4): Use push_at_kleene to avoid re-allocating captured key
-        run.push_at_kleene(Arc::clone(event), &closure.alias, ctx.now);
+        run.push_at_kleene(Arc::clone(event), &closure.alias, *ctx.arrival);
         return grown(ctx, run, closure);
     }
 
@@ -1247,7 +1250,7 @@ pub(crate) struct Step<'a> {
     pub nfa: &'a Nfa,
     pub event: &'a SharedEvent,
     pub limits: KleeneLimits,
-    pub now: Timestamp,
+    pub arrival: &'a Arrival,
     pub evaluator: Option<&'a dyn ExprEvaluator>,
     /// The parts of the conditions that read the event alone, read once
     /// for it.
@@ -1937,7 +1940,7 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
         nfa,
         event,
         limits,
-        now,
+        arrival,
         evaluator,
         parts,
         mode,
@@ -1983,7 +1986,7 @@ fn enter(ctx: &Step<'_>, run: &mut Run, next_id: usize) -> Option<RunAdvanceResu
         return None;
     }
     run.current_state = next_id;
-    run.push_at(Arc::clone(event), next_state.alias.clone(), now);
+    run.push_at(Arc::clone(event), next_state.alias.clone(), *arrival);
 
     if next_state.state_type == StateType::Accept {
         return Some(complete_run(run, limits, evaluator, mode, nfa));
@@ -2069,7 +2072,7 @@ pub(crate) fn offer_to_and(
         nfa,
         event,
         limits,
-        now,
+        arrival,
         evaluator,
         parts,
         strict,
@@ -2114,7 +2117,7 @@ pub(crate) fn offer_to_and(
                 && operands.leaves_room(run, &and_state, (idx, at), event)
                 && admit_event_time(run, and_state.anchor.as_ref(), event)
             {
-                complete_and_branch(run, &mut and_state, idx, option, event, now);
+                complete_and_branch(run, &mut and_state, idx, option, event, arrival);
                 // A step has ended the absences before the `and`.
                 run.pending_negations.retain(|absence| !absence.until_next);
                 taken = true;
@@ -2134,13 +2137,17 @@ pub(crate) fn offer_to_and(
         } else {
             AndOffer::NotTaken
         };
+        if matches!(offer, AndOffer::Taken | AndOffer::Held) {
+            // The run holds it from now on.
+            run.late = run.late.max(arrival.late);
+        }
         let untouched = and_state.only_holds() && and_state.waiting.is_empty();
         run.and_state = (!untouched).then_some(and_state);
         return offer;
     }
 
     // A completed branch may be what waiting events were waiting for.
-    if operands.drain_waiting(run, &mut and_state, now) {
+    if operands.drain_waiting(run, &mut and_state, arrival) {
         return AndOffer::Refuted;
     }
 
@@ -2335,7 +2342,7 @@ impl Operands<'_> {
 
     /// Judge the waiting events whose siblings have now matched, until none
     /// can move. `true` when the run is over.
-    fn drain_waiting(&self, run: &mut Run, and_state: &mut AndState, now: Timestamp) -> bool {
+    fn drain_waiting(&self, run: &mut Run, and_state: &mut AndState, arrival: &Arrival) -> bool {
         'again: loop {
             let mut i = 0;
             while let Some(waiting) = and_state.waiting.get(i) {
@@ -2356,7 +2363,7 @@ impl Operands<'_> {
                         && admit_event_time(run, and_state.anchor.as_ref(), &waiting.event)
                     {
                         let event = and_state.leaves(i, true);
-                        complete_and_branch(run, and_state, idx, option, &event, now);
+                        complete_and_branch(run, and_state, idx, option, &event, arrival);
                         // New captures: every waiting event is judged again.
                         continue 'again;
                     }
@@ -2384,10 +2391,10 @@ fn complete_and_branch(
     idx: usize,
     option: &AndOption,
     event: &SharedEvent,
-    now: Timestamp,
+    arrival: &Arrival,
 ) {
     and_state.complete_branch(idx, Arc::clone(event));
-    run.push_at(Arc::clone(event), option.alias.clone(), now);
+    run.push_at(Arc::clone(event), option.alias.clone(), *arrival);
 }
 
 /// Whether `event` fits in the run's event-time WITHIN together with the

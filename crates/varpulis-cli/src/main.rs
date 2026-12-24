@@ -114,7 +114,7 @@ fn log_to_stderr() {
 /// words.
 fn meaning(counter: &str) -> &'static str {
     match counter {
-        "runs_dropped" => "pattern runs not opened: the pattern held all it can",
+        "runs_dropped" => "pattern runs not opened, or given up: the pattern held all it can",
         "runs_evicted" => "pattern runs closed early to make room",
         "join_events_evicted" => "events a join let go of while a match could take them",
         "and_events_evicted" => "events an `and` let go of while a match could take them",

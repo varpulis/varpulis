@@ -81,14 +81,13 @@ fn every_way_in_holds_it() {
         let mut engine = engine(half);
         engine.set_idle_grace(Some(std::time::Duration::ZERO));
         let one = vec![event("T", 0, &[("n", 1)])];
-        assert!(engine.process_batch_sync_collect(one).unwrap().is_empty());
+        // The call that brings the event closes the window itself where it
+        // lasts a millisecond.
+        let mut given = engine.process_batch_sync_collect(one).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         close(&mut engine);
-        assert_eq!(
-            xs(&engine.take_collected_outputs()),
-            [from("S", 1.0)],
-            "{i}"
-        );
+        given.extend(engine.take_collected_outputs());
+        assert_eq!(xs(&given), [from("S", 1.0)], "{i}");
     }
 }
 

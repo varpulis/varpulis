@@ -442,7 +442,8 @@ fn at_the_end_the_events_of_sessions_are_read_in_time_order() {
 /// without one. The clock of what a count window or a session passes on moves
 /// with each event that the sequence reads of it: three runs find their event in
 /// one call, and a run is over once an event past its end has come, as here the
-/// run of 73 s, whose session closes after that of 75 and 77 s.
+/// run of 73 s, whose session closes after that of 75 and 77 s. That of 22 s,
+/// which comes 24 s behind, waits as much longer and finds its event.
 #[test]
 fn a_sequence_finds_the_same_runs_whatever_stands_beside_it() {
     let follows = |first: &str| {
@@ -463,7 +464,7 @@ fn a_sequence_finds_the_same_runs_whatever_stands_beside_it() {
         (
             by_two.to_string() + &follows("B"),
             "46 B k=3 n=1\n22 B k=1 n=2",
-            vec!["J@46 l=1 m=1"],
+            vec!["J@46 l=1 m=1", "J@22 l=2 m=2"],
         ),
         (
             session.to_string() + &follows("B"),
@@ -1813,7 +1814,8 @@ stream Next = merge(Alert, Door)
 
 /// The results of a stream come out of a call in the order it gives them: here
 /// a match for a trend that ends, dated at the end of its run, then one for
-/// the mean that ends it, which comes through fewer streams.
+/// the mean that ends it, a reading past the `within`, which comes through fewer
+/// streams.
 #[test]
 fn a_stream_s_results_come_out_as_it_gives_them() {
     let vpl = "
@@ -1822,10 +1824,11 @@ stream Mean = Raw
     .aggregate(k: last(k), v: last(v))
     .emit(k: k, v: v)
 
-pattern Falling = Mean as a -> all C.decreasing(v) as b
+pattern Falling = C as a -> all Mean.decreasing(v) as b
     within 20s
 
 stream Fall = Falling
+    .watermark(out_of_order: 20s)
     .emit(k: a.k, v: count(b))
 
 stream Both = join(Mean, Fall)
@@ -1835,14 +1838,14 @@ stream Both = join(Mean, Fall)
 ";
     let mut program = Program::compile(vpl).unwrap();
     let events = "
-        50 Raw k=y v=946
-        56 Raw k=y v=950
-        58 C k=y v=910
+        50 C k=y v=999
+        50 Raw k=y v=950
+        58 Raw k=y v=910
         78 Raw k=y v=960";
     fed(&mut program, events);
     let given = fed(&mut program, "85 Raw k=y v=970");
     let both: Vec<_> = given.iter().filter(|of| of.starts_with("Both")).collect();
-    assert_eq!(both, ["Both@75- v=950", "Both@83- v=960"], "{given:?}");
+    assert_eq!(both, ["Both@70 v=910", "Both@83- v=960"], "{given:?}");
 }
 
 /// Events that come from outside under the name of a stream are read in time

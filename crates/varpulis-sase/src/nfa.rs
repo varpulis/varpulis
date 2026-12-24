@@ -380,7 +380,7 @@ impl State {
 
     /// The types of the events it takes: its own, or those of the operands of
     /// its `and`.
-    fn takes(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn takes(&self) -> impl Iterator<Item = &str> {
         let operands = self.and_config.iter().flat_map(|and| &and.branches);
         let options = operands.flat_map(|operand| &operand.options);
         let own = self.event_type.as_deref().into_iter();

@@ -1075,30 +1075,54 @@ a login stamped 10:25 has been read by then.
 
 - In `A -> B -> C`, a run that holds its A needs a B and a C: it ends once the
   clock of either has passed its deadline. One that waits for `B or C` ends once
-  both clocks have, and so does one that holds one event of `B and C`.
-- A run is given up at an event the pattern itself reads past its deadline. An
-  event out of order in its own source, read after a later one of its type, may
-  still find it when a stream on the way kept that later one from the pattern.
-  How far behind events may come is what [`.watermark(out_of_order:
+  both clocks have, and so does one that holds one event of `B and C`. In
+  `all A -> B` under `.stnm()`, an A that an open run takes opens none: the run
+  ends once the clocks of B and of A both have, so an A that comes late, but
+  inside its `within`, is still taken by it.
+- An event that comes behind another of its own type gives its run as much
+  longer as it came late: what else the run needs can lag as much, where one
+  key's events come behind another's. A login of a slow site, read eight minutes
+  behind the latest login, keeps its run for eight more minutes by the clock of
+  the uploads. Of the events a run holds, the one furthest behind decides.
+  Whether an event is inside the `within` is still judged by its own time. What
+  a window, an absence or a timer gives, and an event that an outer join gives
+  alone, come behind nothing: a run that one of them starts waits no longer.
+- Where a `.watermark()` holds back every type that a run of the pattern waits
+  for, whatever step it is at (`Ack` alone in `Order -> NOT Ack`), it already
+  covers as much of that lag, the least of them where they differ: only what the
+  events of a run lag beyond it makes the run wait longer still.
+- The lag of an event is counted from the latest event of its type that has been
+  read, so it shows short by the time since the others' latest one. Where their
+  logins come often, that is little. Where they come less often than a site is
+  behind, a login of that site can show no lag at all, and its run end before its
+  upload is read: `.watermark(out_of_order: 8m)` covers it whatever the rate.
+- A run is given up at an event the pattern itself reads past that. An event
+  that lags more than those its run holds, read after a later one of its type,
+  may still find it when a stream on the way kept that later one from the
+  pattern. How far behind events may come is what [`.watermark(out_of_order:
   ...)`](../reference/windows-aggregations.md#when-windows-close) declares.
 - A type not read yet has no clock, and ends no run. On a live stream, the idle
   grace moves the clock of a quiet type on with the wall clock, as for an
   absence.
 - A step fed through a count window, or a session window, whose events go on
   without an `.aggregate()` goes by the latest time among the events that reach
-  it, less what a `.watermark()` on the way holds back. Nothing bounds how far
-  behind their sources those events are dated, so no source says when they have
-  all come, and no idle grace moves that clock.
+  it, less what a `.watermark()` on the way holds back, and one of these events
+  comes late by that time. Nothing bounds how far behind their sources those
+  events are dated, so no source says when they have all come, and no idle grace
+  moves that clock.
 - Runs that wait for a rare type stay open, and count against the pattern's
   maximum of [10,000](../language/syntax.md#conditions-without-a-value). Those
   that wait for a type never read do too, up to that maximum, on a live stream
   without an idle grace. Where a new run would go past it, room is made among
   the runs that wait for a step and whose deadline the latest time read of any
   type, less the pattern's `.watermark()`, has passed: an eighth of them go at
-  a time, the earliest deadlines first. With `partition by`, each key has a
-  maximum of its own, and the runs whose deadline that time has passed are at
-  most as many over all the keys: past that, those with the earliest deadlines
-  go.
+  a time, the earliest deadlines first. Before them go the waits of an absence,
+  or of a closure that ends the pattern, whose deadline the clock has passed and
+  that wait on for a slow key: each gives its match then. With `partition by`,
+  each key has a maximum of its own. Over all the keys, the runs that wait for a
+  step past their deadline are at most as many, and so are the waits that wait on
+  past theirs: beyond that, those with the earliest deadlines go, these with
+  their match.
 
 A run takes its events in the order they are read ([Sequence](#sequence)): a
 step read before the run that needs it is not matched. So where the log of an
@@ -1119,8 +1143,8 @@ other matches than the same events in time order:
 - An `and` that starts the pattern takes the first partner read, though it may be
   stamped before the run's own first event, and has no room for the next one.
 - Under `.stnm()`, a pattern that starts with a closure holds one run at a time.
-  An event of the closure read once the run it belongs to is over opens the
-  next one, sooner than in time order.
+  An event of the closure that lags behind others of its own type, read once the
+  run it belongs to is over, opens the next one, sooner than in time order.
 
 Two runs are matches when their `within` passes:
 
@@ -1197,7 +1221,7 @@ A trend lasts to its own first fall, however many points it has. Past the twenty
 4. **An event that says nothing about the trend** opens no run in a group that has one, and neither moves the base, continues, ends nor dips the trend: an event of the trend's type that its condition does not take and that lacks a value the trend compares through the closure's own alias (no such field, or `null` there: the field of `.increasing()` and `.decreasing()` among them), and, on the events' time, an event stamped before the latest event of the group's run, which is hidden from that run (see [Sequence](#sequence)). An event the condition takes is in the trend, whatever it lacks: `where temperature > rising.temperature or alarm == true` takes a reading without `temperature` whose `alarm` is `true`. In a group that has no run, such an event is read as any other.
 5. **An event of another group** goes to its group's run, or opens one.
 6. **At most one run per group is past its anchor step inside its `within`,** and it stays until it completes, its `within` passes or the run cap drops it. Runs inside the anchor step and in the steps before it follow the selection and its bounds (`within`, the clock, the run cap), as in a pattern without a trend. A run's `within` starts at its first event: a run that takes another's place starts its own.
-7. **A run past its `within` ends at its group's next event.** An event stamped past the `within` of its group's run ends that run, as the clock passing its deadline would, and so does an event so stamped that completes the anchor step for a run of the group: a trend that ends the pattern gives its match, dated at the end of the `within`. The event then counts as if the group had no run, and may open the next one. A run waiting for its trend, or a trend followed by a step, is over for that event in the same way, but stays open for the events it still needs, while they can come ([Timeout Handling](#timeout-handling)). Under a `.watermark()` that lets events arrive late, an event that comes after, stamped inside the ended run's window, is stamped before the group's new run, which hides it (point 4).
+7. **A run past its `within` ends at its group's next event.** An event stamped past the `within` of its group's run counts as if the group had no run, and may open the next one; so does an event so stamped that completes the anchor step for a run of the group. A trend that ends the pattern gives its match at such an event of the trend's type, dated at the end of the `within`, or once the clock of that type has passed it. An event of another type does not end it: a login, say, can be read before the readings that precede it, and a reading that comes late, but inside the `within`, goes on with the trend. A match that an event completes comes at once, and a forbidden event read after it cancels nothing; one that time completes waits for the clock of each type that can still cancel it or cut the trend short (that of a `.not()`, or under `.strict()` any the pattern reads). A trend that an absence follows waits for time, and for the clock of the type that the absence forbids. A run waiting for its trend, or a trend followed by a step, is over for that event in the same way, but stays open for the events it still needs, while they can come ([Timeout Handling](#timeout-handling)). Under a `.watermark()` that lets events arrive late, an event that comes after, stamped inside the ended run's window, is stamped before the group's new run, which hides it (point 4).
 
 A step before the anchor step follows the selection. In `Start -> TempReading as first -> all TempReading.increasing(temperature) as rising`, each `Start` opens a run, as under the default selection: each such run is a group of its own, and moves its anchor in place until its trend's first point.
 

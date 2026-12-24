@@ -155,6 +155,8 @@ impl Timers {
 
     pub(crate) fn checkpoint(&self) -> Option<TimerCheckpoint> {
         let clock_ns = self.clock_ns?;
+        let timers = self.list.iter();
+        let every = timers.map(|t| (t.event_type.clone(), t.interval_ns));
         Some(TimerCheckpoint {
             clock_ns,
             next_fire_ns: self
@@ -162,11 +164,13 @@ impl Timers {
                 .iter()
                 .filter_map(|t| t.next_ns.map(|n| (t.event_type.clone(), n)))
                 .collect::<HashMap<_, _>>(),
+            every_ns: every.collect(),
         })
     }
 
-    /// Put back a checkpoint's schedules. A timer the checkpoint does not
-    /// name starts its schedule at the checkpoint's clock.
+    /// Put back a checkpoint's schedules. A timer that the checkpoint does not
+    /// name, or names with another period, starts its schedule at the
+    /// checkpoint's clock; one that the program does not have is left out.
     pub(crate) fn restore(&mut self, cp: Option<&TimerCheckpoint>) {
         let Some(cp) = cp else {
             self.clock_ns = None;
@@ -177,9 +181,12 @@ impl Timers {
         };
         self.clock_ns = Some(cp.clock_ns);
         for t in &mut self.list {
+            let was = cp.every_ns.get(&t.event_type);
+            let same = was.is_none_or(|every| *every == t.interval_ns);
             t.next_ns = Some(
                 cp.next_fire_ns
                     .get(&t.event_type)
+                    .filter(|_| same)
                     .copied()
                     .unwrap_or_else(|| {
                         cp.clock_ns

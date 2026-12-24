@@ -72,12 +72,33 @@ also tries a rule from a script, in any language.
   them take is published twice. It is `None` for a result that goes by no
   `.to()`: the host decides where that one goes, if anywhere.
 - **`Program::end_of_input`** — close open windows, for bounded input.
+- **`Program::snapshot` / `restore` / `reach`**: the state as bytes, and put
+  back in a program compiled from the same source. All of a snapshot is put
+  back, or nothing: one that holds something the program has no place for, a
+  match of a pattern that has other steps, an event of a window of another
+  length, of a join by another key or of a stream that is not there, is refused.
+  The error names the stream, and says of a window or of a join what it was and
+  what it is. What can change between the two: a condition, a `.not()`, an
+  `.emit()`, an aggregate, a constant, the selection mode of a pattern
+  (`.strict()`, `.stnm()`, `.stam()`) or its emission mode (`.each()`,
+  `.longest()`, `.subsets()`), a `.within()`, the period of a timer, the
+  `.watermark()` or the `.allowed_lateness()` of a pattern or of a window, a
+  stream added, a rule that holds nothing, removed or changed; what has been let
+  in, and what a stream has given, stays as it was. What was begun goes on,
+  until the deadline it had, under the program as it is now; a match that holds
+  an event which a `.where()` after the pattern refuses is dropped. `reach()` is
+  how far back the events go that the program can still need, where they come in
+  order within their type, or late by no more than the `.watermark()`. A host
+  whose snapshot is refused, or lost, feeds again what it kept of that length,
+  and of how much later its events can come, drops what comes out of it, and has
+  the state back.
 - **`Program::set_trace` / `take_trace`**: the streams that read each event,
   whether each gave a result, the open runs of its pattern and what it emits,
   for a host that explains a rule.
 - **`Program::losses`** — what the program let go of without an error:
-  pattern runs not opened because a pattern was at its cap
-  (`runs_dropped`), events a join let go of at 1,000 of a key, while a match
+  pattern runs not opened, or given up while only the lag of their events kept
+  them open, because a pattern was at its cap (`runs_dropped`), events a join
+  let go of at 1,000 of a key, while a match
   could still take them (`join_events_evicted`), events an `and` let go of
   at 20 waiting in a run, while an operand could still take them
   (`and_events_evicted`), events a `.where()`
@@ -150,7 +171,9 @@ also tries a rule from a script, in any language.
   deadline reached, and counts the others in `losses().timer_periods_skipped`;
   the next deadline stays on the schedule, so a late host never makes it
   drift. A timer's event is never late for a `.watermark()`. A snapshot
-  keeps the timers' clock and each one's next deadline. `fire_due` refuses a
+  keeps the timers' clock, and the period and the next deadline of each: a
+  timer that has another period in the program that restores it starts its
+  schedule at that clock. `fire_due` refuses a
   time outside the years 1677 to 2262 (`Error::Time`), and a timer whose next
   deadline would be past 2262 does not fire again. An event fed with a time
   outside those years, from its payload or stamped by the host, has no usable

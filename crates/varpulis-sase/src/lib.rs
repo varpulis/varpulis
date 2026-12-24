@@ -33,6 +33,7 @@ mod event_index;
 mod event_parts;
 mod event_time;
 mod fingerprint;
+mod fits;
 mod interval_tree;
 mod kept;
 mod kleene;
@@ -60,13 +61,15 @@ pub use engine::{SaseEngine, INDEX_OFF_RUNS, INDEX_ON_RUNS};
 pub use event_index::EventTypeIndex;
 pub use event_time::{EventTimeConfig, EventTimeManager, EventTimeResult};
 pub use fingerprint::Fingerprint;
+#[doc(hidden)]
+pub use fits::{Held, Paths, Stands};
 pub use kleene::KleeneCapture;
 pub use metrics::{LatencyHistogram, MetricsSummary, SaseMetrics};
 pub use negation::NegationConstraint;
 pub use nfa::{is_unnamed_closure, Nfa, NfaCompiler, OrGroup, State, StateType, UNNAMED_CLOSURE};
 pub use partition::Partition;
 pub use predicate::{classify_predicate, PredicateClass};
-pub use run::{OrFamily, Run};
+pub use run::{Arrival, OrFamily, Run};
 // ---------------------------------------------------------------------------
 // Expression evaluator trait (abstraction for engine dependency)
 // ---------------------------------------------------------------------------

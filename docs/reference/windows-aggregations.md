@@ -249,11 +249,20 @@ judged in event time alone, and gives the same alerts however fast it runs.
 A snapshot keeps every time window: its events, the windows it has given
 and its stream's clock, each time to the nanosecond. It keeps the events that
 wait to be read too, and a version of Varpulis that does not read those
-refuses it. In event time, a
-program restored from a snapshot gives what the program that never
-stopped gives: the same results, in the same order, and the same counts,
-whether it was just compiled or went on past the snapshot. This holds for
-the snapshots this version writes. One written by an earlier version
+refuses it.
+
+It is put back in a program whose window reads the same source, by the same
+key, with the same length and slide, or the same gap or number of events. A
+program with another window refuses it while the window holds an event, and says
+which it was and which it is. The source is the type behind the streams that
+only filter: a condition above the window can change, and the events that it let
+in before stay. A snapshot written by an earlier version does not say which
+window it was: the restore goes by the key and the number of events alone.
+
+In event time, a program restored from a snapshot gives what the program that
+never stopped gives: the same results, in the same order, and the same counts,
+whether it was just compiled or went on past the snapshot. This holds for the
+snapshots this version writes. One written by an earlier version
 keeps the end of the windows given, the clock and a sliding window's next
 start to the millisecond. One older still keeps its events' times to the
 millisecond too, and neither the end of the windows given nor the clock.
@@ -278,19 +287,24 @@ for the slowest clock of the input types feeding it, held back as the clock
 of a window below it is: by the `.watermark()` of each stream on the way,
 and by the length of a window whose events go on. A type not read yet holds
 them too, since its first event may still come stamped before a deadline. A
-type's clock is the latest time read of it across all keys: where keys lag
-differently, `.watermark(out_of_order: 30s)` holds each deadline 30 seconds
-longer. The idle grace releases a quiet type live, and a type not read yet
-from the first event the program read. The end of the input releases the
-quiet types, and those not read yet, to the latest time read of the types
-feeding the pattern, or of the events and results the pattern reads, those
-the end of the input gives included. No `.watermark()` holds that back,
-since nothing comes after the end of the input. An absence or a closure
-whose deadline that time has passed completes, and one whose deadline is
-later does not. Each is dated at its deadline, so a stream below the pattern
-keeps its clock behind the earliest deadline of the runs still open: at the
-end of the input, a window below takes the match a later result completes
-before it closes.
+type's clock is the latest time read of it across all keys. A run that an
+event behind that clock starts waits as much longer as the event came late
+([Absence](../language/operators.md#absence-not-b)). The lag of an event is
+counted from the latest event of its type that has been read, so it shows short
+by the time since the others' latest one: a key whose events all lag alike loses
+little where theirs come often. Where they come less often than it is behind, or
+where a key's events lag each by another time, `.watermark(out_of_order: 30s)`
+holds each deadline 30 seconds longer, whatever the rate. The idle grace
+releases a quiet type live, and a type not read yet from the first event the
+program read. The end of the input releases the quiet types, and those not read
+yet, to the latest time read of the types feeding the pattern, or of the events
+and results the pattern reads, those the end of the input gives included. No
+`.watermark()` holds that back, since nothing comes after the end of the input.
+An absence or a closure whose deadline that time has passed completes, and one
+whose deadline is later does not. Each is dated at its deadline, so a stream
+below the pattern keeps its clock behind the earliest deadline of the runs still
+open: at the end of the input, a window below takes the match a later result
+completes before it closes.
 
 ### What a stream reads first
 
