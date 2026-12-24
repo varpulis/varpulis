@@ -313,12 +313,6 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "3:5:",
         "`.emit()` after the last step reads `B.`: `B` is an event type",
     ),
-    (
-        "stream S = A as a\n    .where(A.x > 1)\n    -> B as b\n    .within(10s)\n    \
-         .emit(ak: a.k)\n",
-        "2:5:",
-        "the `.where()` after step 'A' reads `A.`: `A` is an event type",
-    ),
     // M5: the sequence compiler takes no `merge()` as a first step, and
     // dropped the `->`: the stream never fired.
     (

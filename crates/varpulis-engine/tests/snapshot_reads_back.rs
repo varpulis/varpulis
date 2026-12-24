@@ -342,9 +342,9 @@ stream W = D
     });
 }
 
-/// The deepest document a snapshot makes: a value of 64 maps held in an
-/// event of the match that opened a partitioned run, 205 levels of JSON. It
-/// comes back, and the run goes on.
+/// The deepest document a snapshot makes: a value of 64 maps in an event,
+/// here one of the match that opened a partitioned run, 197 levels of JSON
+/// wherever the event is held. It comes back, and the run goes on.
 #[test]
 fn the_deepest_snapshot_comes_back() {
     on_small_stack(|| {
@@ -383,7 +383,7 @@ stream Threes = Again
         let (expected, got, snapshot) = across_a_snapshot(SOURCE, &events, 2);
         assert_eq!(expected.iter().map(Vec::len).sum::<usize>(), 1);
         assert_eq!(got, expected);
-        assert_eq!(json_depth(json_of(&snapshot).as_bytes()), 205);
+        assert_eq!(json_depth(json_of(&snapshot).as_bytes()), 197);
     });
 }
 
@@ -503,7 +503,7 @@ fn a_document_nested_ten_thousand_levels_deep_is_refused() {
         let err = program.restore(document.as_bytes()).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "snapshot: Serialization error: a document nested deeper than 205 levels"
+            "snapshot: Serialization error: a document nested deeper than 203 levels"
         );
         let events = [d(1, 1), d(2, 2), d(3, 3)];
         assert_eq!(outputs(&mut program, &events), outputs(&mut fresh, &events));

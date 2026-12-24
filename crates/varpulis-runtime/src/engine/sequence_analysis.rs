@@ -54,10 +54,12 @@ pub(super) fn read_whole(program: &Program) -> FxHashSet<&str> {
     names
 }
 
-/// Add to `names` the name of which `expr` may be the events: `b`, or `s.b`
-/// by the alias `s` of a source.
+/// Add to `names` the name of which `expr` may be the events: `b`, or `m.b`
+/// by the alias `m` of a source, or of a step that took the match.
 fn insert<'e>(expr: &'e Expr, names: &mut FxHashSet<&'e str>) {
     match expr {
+        // `m.b` as an event, which the load writes `m.b.`.
+        Expr::Member { expr, member } if member.is_empty() => insert(expr, names),
         Expr::Member { expr: of, member } | Expr::OptionalMember { expr: of, member }
             if matches!(**of, Expr::Ident(_)) =>
         {

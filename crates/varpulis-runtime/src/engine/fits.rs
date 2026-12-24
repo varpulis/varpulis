@@ -22,7 +22,7 @@
 //! field added to one does not compile until it says here what it needs of
 //! the program.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::Duration;
 use varpulis_core::ast::JoinType;
@@ -32,23 +32,21 @@ use super::types::{RuntimeOp, RuntimeSource, StreamDefinition, WindowType};
 use super::Engine;
 use crate::join::JoinBuffer;
 use crate::persistence::{
-    ClosureCheckpoint, EngineCheckpoint, JoinCheckpoint, OrFamilyCheckpoint,
-    PartitionedWindowCheckpoint, RunCheckpoint, SaseCheckpoint, StackEntryCheckpoint, StoreError,
-    StreamWaitingCheckpoint, UnmatchedCheckpoint, UnmatchedEvent, WaitingCheckpoint, WaitingItem,
-    WaitingStart, WaitingTurn, WindowCheckpoint,
+    in_order, ClosureCheckpoint, EngineCheckpoint, HeldEvent, JoinCheckpoint, OrFamilyCheckpoint,
+    PartitionedWindowCheckpoint, RunCheckpoint, SaseCheckpoint, SerializableEvent,
+    StackEntryCheckpoint, StoreError, StreamWaitingCheckpoint, UnmatchedCheckpoint,
+    WaitingCheckpoint, WaitingItem, WaitingStart, WaitingTurn, WindowCheckpoint,
 };
 use crate::sase::{Held, Paths, SaseEngine, Stands};
 
 type Fits = Result<(), StoreError>;
 
+/// Of the streams that a match comes through, how many the program may not
+/// have: rules that held nothing when the snapshot was taken can be gone since.
+const STREAMS_GONE: usize = 100;
+
 fn unfit<T>(why: String) -> Result<T, StoreError> {
     Err(StoreError::Unfit(why))
-}
-
-/// By name, so that a snapshot is refused with the same words each time.
-fn in_order<V>(parts: &HashMap<String, V>) -> BTreeMap<&str, &V> {
-    let parts = parts.iter();
-    parts.map(|(name, part)| (name.as_str(), part)).collect()
 }
 
 /// `span` as VPL writes it. Snapshots hold it: the text of a length stays the
@@ -114,9 +112,12 @@ impl Engine {
             // Schedules alone, which the host keeps: that of a timer the
             // program does not have, or has with another period, is left out.
             timers: _,
+            events,
             waiting,
         } = cp;
         counted(&[*events_processed, *output_events_emitted])?;
+        self.chains_fit(events)?;
+        self.drop_runs_that_are_over(sase_states, events);
         let pattern = |name: &str, pattern: &SaseCheckpoint| {
             let Some(here) = &self.stream_of(name)?.sase_engine else {
                 return unfit(format!(
@@ -124,7 +125,7 @@ impl Engine {
                      this program"
                 ));
             };
-            pattern_fits(name, here, pattern)
+            pattern_fits(name, here, pattern, events)
         };
         let join = |name: &str, join: &JoinCheckpoint| {
             let Some(here) = &self.stream_of(name)?.join_buffer else {
@@ -133,7 +134,7 @@ impl Engine {
                      in this program"
                 ));
             };
-            join_fits(name, here, self.join_written(here), join)
+            join_fits(name, here, self.join_written(here), join, events)
         };
         let window = |name: &str, window: &WindowCheckpoint| {
             let stream = self.stream_of(name)?;
@@ -161,7 +162,7 @@ impl Engine {
         windows.retain(|name| !sase_states.contains_key(name) && !join_states.contains_key(name));
         anew.extend(windows);
         match waiting {
-            Some(waiting) => self.waiting_fits(waiting, &anew),
+            Some(waiting) => self.waiting_fits(waiting, &anew, events),
             None => Ok(()),
         }
     }
@@ -207,6 +208,57 @@ impl Engine {
         text
     }
 
+    /// Take out the runs of an earlier version that are over
+    /// ([`Paths::is_over`]): like one that was cancelled, such a run needs no
+    /// place. Those of a snapshot that says its layout are of this version.
+    fn drop_runs_that_are_over(
+        &self,
+        patterns: &mut HashMap<String, SaseCheckpoint>,
+        events: &[SerializableEvent],
+    ) {
+        for (name, pattern) in patterns {
+            let here = self.streams.get(name);
+            let Some(here) = here.and_then(|stream| stream.sase_engine.as_ref()) else {
+                continue;
+            };
+            if pattern.layout.is_none() {
+                let paths = here.paths();
+                let goes_on = |run: &RunCheckpoint| {
+                    let (held, stands) = stacked(run, events);
+                    !paths.is_over(&held, stands)
+                };
+                pattern.active_runs.retain(goes_on);
+                let partitions = pattern.partitioned_runs.values_mut();
+                partitions.for_each(|runs| runs.retain(goes_on));
+            }
+        }
+    }
+
+    /// Refuses a match that comes through more streams than the program has, and
+    /// [`STREAMS_GONE`] more. A match is of another stream than each match it is
+    /// made of, and than those in them: the load lets no stream read itself
+    /// through others. A program lets go of a match and of those in it one call
+    /// inside another, and a snapshot changed by hand can chain any number.
+    fn chains_fit(&self, events: &[SerializableEvent]) -> Fits {
+        let here = self.streams.len();
+        // An event comes after those it is made of.
+        let mut through: Vec<usize> = Vec::with_capacity(events.len());
+        for event in events {
+            let made_of = event.steps.iter().flat_map(|step| &step.events);
+            let most = made_of.map(|place| through[*place]).max().unwrap_or(0);
+            let streams = most + usize::from(!event.steps.is_empty());
+            if streams > here + STREAMS_GONE {
+                return unfit(format!(
+                    "a match of `{}` in it comes through {streams} streams, each reading the one \
+                     before it, and this program has {here}",
+                    event.event_type
+                ));
+            }
+            through.push(streams);
+        }
+        Ok(())
+    }
+
     fn stream_of(&self, name: &str) -> Result<&StreamDefinition, StoreError> {
         self.streams.get(name).map_or_else(
             || {
@@ -222,9 +274,13 @@ impl Engine {
     /// turn, and nothing of it is left out. Where nothing waits for a stream,
     /// how far it had read is left out when nothing can wait for it, or when
     /// it starts `anew`.
-    fn waiting_fits(&self, waiting: &mut WaitingCheckpoint, anew: &BTreeSet<String>) -> Fits {
+    fn waiting_fits(
+        &self,
+        waiting: &mut WaitingCheckpoint,
+        anew: &BTreeSet<String>,
+        events: &[SerializableEvent],
+    ) -> Fits {
         let WaitingCheckpoint {
-            events,
             budgets,
             streams,
             // It stays at the last number there is, once there.
@@ -262,7 +318,6 @@ impl Engine {
             };
             numbered(start) && after.as_ref().is_none_or(numbered)
         };
-        let mut unread = vec![true; events.len()];
         let mut unspent = vec![true; budgets.len()];
         for (name, stream) in in_order(streams) {
             self.stream_of(name)?;
@@ -287,8 +342,8 @@ impl Engine {
                     turn,
                     refused_by,
                 } = item;
-                // `check_contents` refuses a number past the end.
-                unread[*event] = false;
+                // `EngineCheckpoint::validate_and_migrate` refuses a place past
+                // the end.
                 unspent[*budget] = false;
                 let event = &events[*event];
                 if !types.contains(&event.event_type.as_str()) {
@@ -318,9 +373,7 @@ impl Engine {
                 return not_as_written(name, "has yet to read");
             }
         }
-        let left_out = held.is_some_and(|held| held != held_here)
-            || unread.contains(&true)
-            || unspent.contains(&true);
+        let left_out = held.is_some_and(|held| held != held_here) || unspent.contains(&true);
         if left_out {
             return unfit(
                 "it is not whole: some of the events that wait to be read in it wait for no \
@@ -543,8 +596,15 @@ fn window_fits(
     }
 }
 
-/// `written`: the join `here` as its program writes it.
-fn join_fits(name: &str, here: &JoinBuffer, written: String, join: &JoinCheckpoint) -> Fits {
+/// `written`: the join `here` as its program writes it. `events`: those of the
+/// snapshot's list.
+fn join_fits(
+    name: &str,
+    here: &JoinBuffer,
+    written: String,
+    join: &JoinCheckpoint,
+    events: &[SerializableEvent],
+) -> Fits {
     let JoinCheckpoint {
         buffers,
         sources,
@@ -581,24 +641,19 @@ fn join_fits(name: &str, here: &JoinBuffer, written: String, join: &JoinCheckpoi
     }
     let read = |source: &String| here.sources().contains(source);
     let held = buffers.values().flat_map(HashMap::values).flatten();
-    let held = held.map(|(_, event)| event);
-    let let_go = unmatched.iter().filter_map(|waiting| {
-        let UnmatchedCheckpoint {
-            // Below.
-            source: _,
-            // Read already, and the place of one held, in
-            // `EngineCheckpoint::check_contents`.
-            key: _,
-            event,
-        } = waiting;
-        match event {
-            UnmatchedEvent::Held(_) => None,
-            UnmatchedEvent::LetGo(event) => Some(&**event),
-        }
+    let held = held.map(|(_, event)| event.place());
+    let alone = unmatched.iter().map(|waiting| {
+        let UnmatchedCheckpoint { source, event } = waiting;
+        (source, *event)
     });
-    // One that no date holds would be left out.
-    let dated = held.chain(let_go).all(|event| event.time().is_some());
-    if !same_keys || !dated || !buffers.keys().all(read) {
+    // One that no date holds would be left out, and one of a source that waits
+    // twice would come out once.
+    let mut once = HashSet::new();
+    let dated = |place: usize| events[place].time().is_some();
+    let whole = held.into_iter().all(dated)
+        && alone.clone().all(|(_, place)| dated(place))
+        && alone.into_iter().all(|waiting| once.insert(waiting));
+    if !same_keys || !whole || !buffers.keys().all(read) {
         return not_as_written(name, "had to join");
     }
     // An older snapshot does not say which kind of join it was.
@@ -619,7 +674,13 @@ fn join_fits(name: &str, here: &JoinBuffer, written: String, join: &JoinCheckpoi
     }
 }
 
-fn pattern_fits(name: &str, here: &SaseEngine, pattern: &SaseCheckpoint) -> Fits {
+/// `events`: those of the snapshot's list.
+fn pattern_fits(
+    name: &str,
+    here: &SaseEngine,
+    pattern: &SaseCheckpoint,
+    events: &[SerializableEvent],
+) -> Fits {
     let SaseCheckpoint {
         active_runs,
         partitioned_runs,
@@ -670,7 +731,7 @@ fn pattern_fits(name: &str, here: &SaseEngine, pattern: &SaseCheckpoint) -> Fits
     if active_runs
         .iter()
         .chain(partitions)
-        .all(|run| run_fits(&paths, run))
+        .all(|run| run_fits(&paths, run, events))
     {
         return Ok(());
     }
@@ -680,21 +741,46 @@ fn pattern_fits(name: &str, here: &SaseEngine, pattern: &SaseCheckpoint) -> Fits
     ))
 }
 
+/// The events that `run` took, those of the snapshot's list being `events`, and
+/// where it says it is.
+fn stacked<'a>(
+    run: &'a RunCheckpoint,
+    events: &'a [SerializableEvent],
+) -> (Vec<Held<'a>>, Stands<'a>) {
+    let held = run
+        .stack
+        .iter()
+        .map(|StackEntryCheckpoint { event, alias }| Held {
+            event_type: &events[event.place()].event_type,
+            alias: alias.as_deref(),
+            by_a_closure: None,
+        });
+    // One in which an event waits alone has none of its operands.
+    let waits = (!run.and_waiting.is_empty()).then_some(&[][..]);
+    let stands = Stands {
+        state: run.current_state,
+        operands: run.and_completed.as_deref().or(waits),
+    };
+    (held.collect(), stands)
+}
+
 /// Whether the pattern of `paths` can go on with `run`: what it says by number
-/// is there, and its events lead where it is.
-fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint) -> bool {
+/// is there, and its events, those of the snapshot's list being `events`, lead
+/// where it is.
+fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]) -> bool {
     let RunCheckpoint {
         current_state,
         stack,
         captured,
         kleene_events,
         closures,
-        and_completed,
         and_waiting,
         and_anchored,
         and_waits_for,
         and_before_forbidden,
         or_families,
+        // Says where it is (`stacked`).
+        and_completed: _,
         // The key of its partition; what it watches is its step's.
         partition_key: _,
         invalidated: _,
@@ -715,19 +801,8 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint) -> bool {
         event_time_deadline_ns: _,
         late_ns: _,
     } = run;
-    let held = stack
-        .iter()
-        .map(|StackEntryCheckpoint { event, alias }| Held {
-            event_type: &event.event_type,
-            alias: alias.as_deref(),
-        });
-    let held: Vec<Held<'_>> = held.collect();
-    // One in which an event waits alone has none of its operands.
-    let waits = (!and_waiting.is_empty()).then_some(&[][..]);
-    let stands = Stands {
-        state: *current_state,
-        operands: and_completed.as_deref().or(waits),
-    };
+    let type_of = |event: &HeldEvent| &*events[event.place()].event_type;
+    let (held, stands) = stacked(run, events);
     if !paths.lead(&held, stands) {
         return false;
     }
@@ -735,37 +810,45 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint) -> bool {
     let under = |alias: &str| held.iter().rfind(|held| held.alias == Some(alias));
     let captured_fits = captured
         .iter()
-        .all(|(alias, event)| under(alias).is_some_and(|held| held.event_type == event.event_type))
+        .all(|(alias, event)| under(alias).is_some_and(|held| held.event_type == type_of(event)))
         // An alias of two steps can have lost its first event.
         && (held.iter().filter_map(|held| held.alias))
             .all(|alias| captured.contains_key(alias) || paths.steps_under(alias) > 1);
 
-    let listed = closures.iter().map(|closure| {
+    // Each lists its first event at the least, of those that the stack has
+    // under its alias, in their order.
+    let closures_fit = closures.iter().all(|closure| {
         let ClosureCheckpoint {
             alias,
-            listed,
+            events,
             truncated: _,
             gone,
         } = closure;
-        let fits = alias.as_deref().is_none_or(|alias| {
-            let of_it = held.iter().filter(|held| held.alias == Some(alias));
-            paths.is_closure(alias) && *listed <= of_it.count()
-        });
-        let is_listed = |place: &u32| usize::try_from(*place).is_ok_and(|place| place < *listed);
-        (fits && gone.iter().all(is_listed)).then_some(*listed)
+        let of_it = stack.iter().filter(|entry| entry.alias == *alias);
+        let mut of_it = of_it.map(|entry| entry.event.place());
+        // In order, and of the events listed.
+        let gone_fit = gone.is_sorted_by(|one, next| one < next)
+            && gone
+                .last()
+                .is_none_or(|&last| (last as usize) < events.len());
+        gone_fit
+            && alias
+                .as_deref()
+                .is_some_and(|alias| paths.is_closure(alias))
+            && !events.is_empty()
+            && events
+                .iter()
+                .all(|event| of_it.any(|place| place == event.place()))
     });
-    // An older snapshot does not say whose its events are.
-    let closures_fit = closures.is_empty()
-        || listed
-            .sum::<Option<usize>>()
-            .is_some_and(|listed| listed == kleene_events.as_ref().map_or(0, Vec::len));
+    // An older snapshot does not say whose its events are, and has them alone.
+    let closures_fit = closures_fit && (closures.is_empty() || kleene_events.is_none());
 
     let waiting_fits = and_waits_for.len() <= and_waiting.len()
         && (!*and_anchored || !and_waiting.is_empty())
         && and_before_forbidden.is_none_or(|before| (1..=and_waiting.len()).contains(&before))
         && and_waiting.iter().enumerate().all(|(at, event)| {
             let operands = and_waits_for.get(at).map_or(&[][..], Vec::as_slice);
-            paths.wait(*current_state, &event.event_type, operands)
+            paths.wait(*current_state, type_of(event), operands)
         });
 
     let families_fit = or_families.iter().all(|membership| {

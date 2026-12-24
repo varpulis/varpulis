@@ -983,6 +983,95 @@ fn a_list_named_as_its_event_is_read_once_declared() {
     check_gives(&format!("{DECLARED}{step}"), &json!(5.0));
 }
 
+/// In the condition of a step too, a name of the event judged is no list, alone: what the
+/// step is written with, and the type that its stream filters. Nor is a number of it by
+/// that name. Each is refused once, as in the `.where()` of a stream, where the type of
+/// the event is declared, with no field of that name.
+#[test]
+fn an_aggregate_over_the_event_a_step_judges_is_refused_by_each_name_of_it() {
+    let types = "event B:\n    v: int\nevent A:\n    v: int\nstream F = B\n    .where(v > 0)\n";
+    let places = [
+        (
+            "stream S = # where % as b -> A as a\n    .within(1m)\n",
+            "7:1",
+        ),
+        (
+            "stream S = A as a -> all # where % as b -> A as c\n    .within(1m)\n",
+            "7:19",
+        ),
+        (
+            "stream S = A as a -> # as b\n    .where(%)\n    -> A as c\n    .within(1m)\n",
+            "8:5",
+        ),
+        (
+            "stream S = A as a -> A as b\n    .within(1m)\n    .not(# where %)\n",
+            "9:5",
+        ),
+        (
+            "pattern P = (# where % as b and A as a) within 1m\nstream S = P\n",
+            "7:1",
+        ),
+        ("stream S = #\n    .where(%)\n", "8:5"),
+    ];
+    let read = "in the `.aggregate()` of a window, `$(@.x)` is computed from a field of its events";
+    let count = "count the events of a window in its `.aggregate()` and read the name";
+    for (step, name) in [("B", "B"), ("F", "F"), ("F", "B")] {
+        for function in ["count", "sum", "avg", "min", "max", "first", "last"] {
+            for (text, place) in places {
+                // The stream of a filter has its own name for its events.
+                if step != name && !text.contains("within") {
+                    continue;
+                }
+                let program = |read: &str| {
+                    let condition = format!("{function}({read}) == 1");
+                    let text = text.replace('#', step).replace('%', &condition);
+                    format!("{types}{text}    .emit(x: 1)\n")
+                };
+                let hint = if function == "count" { count } else { read };
+                let hint = hint.replace('$', function).replace('@', name);
+                let event =
+                    format!("`{function}({name})` has no value: `{name}` stands for an event");
+                let number = format!("{name}.v` is declared `int`");
+                let a_closure = text.contains("all #") && step == name;
+                for (read, says) in [
+                    (name.to_string(), [&*event, &*hint]),
+                    (format!("{name}.v"), ["has no value here", &*number]),
+                ] {
+                    // In a closure, `B.v` is of two events too (E039).
+                    if read != name && a_closure {
+                        continue;
+                    }
+                    let program = program(&read);
+                    check_refused(&program, place, "E053", &says);
+                    let error = refused(&program);
+                    assert_eq!(error.matches("error[").count(), 1, "{program}\n{error}");
+                    assert!(!error.contains("[W034]"), "{program}\n{error}");
+                }
+            }
+        }
+    }
+    // Where no type is declared, or a field is under that name, the name alone is the list
+    // that the event may carry.
+    let carried: Events<'_> = &[
+        ("B", r#""v": 1, "F": [1], "B": [1]"#),
+        ("B", r#""v": 2, "F": [3, 4], "B": [3, 4]"#),
+        ("A", r#""v": 9"#),
+    ];
+    let declared = types.replacen("v: int\n", "v: int\n    F: [int]\n    B: [int]\n", 1);
+    for types in [&types[types.find("stream").unwrap()..], &*declared] {
+        for (step, name) in [("B", "B"), ("F", "F"), ("F", "B")] {
+            for function in ["count", "sum", "avg", "min", "max", "first", "last"] {
+                for (text, _) in [places[0], places[4]] {
+                    let condition = format!("{function}({name}) == 1");
+                    let text = text.replace('#', step).replace('%', &condition);
+                    let program = format!("{types}{text}    .emit(x: b.v)\n");
+                    assert_eq!(results(&program, carried), [json!({ "x": 1 })], "{program}");
+                }
+            }
+        }
+    }
+}
+
 /// A method is called on a value: the alias of the source is the event
 /// before a `.`, also where a field of the event has its name.
 #[test]
@@ -1298,6 +1387,63 @@ fn a_call_on_a_step_is_read_through_the_alias_of_the_source() {
     let key = ["`m.b` has no value here", "hint: write `m.b.v`"];
     check_refused(&on("m.b[\"v\"]"), "5:5", "E055", &key);
     check_gives(&on("m.b.v"), &json!(9.0));
+}
+
+/// By another name of its match, `m.b` is the step `b` too: a step that took the
+/// match, or the stream that makes it.
+#[test]
+fn a_call_on_a_step_is_read_by_the_name_of_its_match() {
+    let pattern = "A as a -> all B as b -> C as c\n    .within(1m)\n    .longest()\n";
+    let above = format!("stream M = {pattern}\n");
+    for (stream, of) in [
+        (format!("stream S = {pattern}"), "S"),
+        (format!("{above}stream S = M\n"), "M"),
+        (
+            format!("{above}stream S = M as m -> D as d\n    .within(1m)\n"),
+            "m",
+        ),
+    ] {
+        for (call, says) in [
+            (
+                "count(@.b.v)",
+                [
+                    "`count(@.b.v)` counts no event: `@.b.v` is a field of one event that `@.b` took",
+                    "`count(@.b)` counts the events `@.b` took",
+                ],
+            ),
+            (
+                "stddev(@.a.v)",
+                [
+                    "has no value: the step `a` takes one event, and a deviation is that of two",
+                    "`@.a.v` reads the field of its event",
+                ],
+            ),
+        ] {
+            let program = format!("{stream}    .emit(x: {})\n", call.replace('@', of));
+            let place = format!("{}:5", program.lines().count());
+            let says = says.map(|text| text.replace('@', of));
+            check_refused(&program, &place, "E053", &[&*says[0], &*says[1]]);
+        }
+    }
+    // In the condition of a step, an event of `m.b` and their number are of their kind.
+    for (condition, code, says) in [
+        (
+            "sum(m.b[0].v) > 0",
+            "E053",
+            "`m.b[0].v` is a field of one of the events `b` took",
+        ),
+        (
+            "m.b.LEN",
+            "E060",
+            "`m.b.LEN` is a number, neither true nor false",
+        ),
+    ] {
+        let program = format!(
+            "{above}stream S = M as m -> D where {condition} as d\n    .within(1m)\n    \
+             .emit(x: d.v)\n"
+        );
+        check_refused(&program, "5:19", code, &[says]);
+    }
 }
 
 // ---------------------------------------------------------------------------

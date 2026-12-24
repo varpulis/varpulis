@@ -24,8 +24,8 @@ use std::rc::Rc;
 use super::args::render;
 use super::builtins::OVER_A_STEP;
 use super::called::bound;
-use super::filters::Filters;
-use super::names::stream_reads;
+use super::filters::{Filter, Filters};
+use super::names::{beside_each, events_named, stream_reads, Beside, Written};
 use super::results::calls;
 use super::session_reads::{is_closure, is_step_closure, Closure, Compiled};
 use super::shapes::OF_A_MATCH;
@@ -129,8 +129,23 @@ struct Step<'p> {
     takes: Takes,
     /// Its place in the pattern: the steps of an `and` or an `or` share one.
     rank: usize,
+    beside: Beside,
     /// Whether its event may come after the one that starts the run.
     waited_for: bool,
+}
+
+impl<'s> From<&'s Step<'_>> for Written<'s> {
+    fn from(step: &'s Step<'_>) -> Self {
+        Self {
+            event_type: step.event_type,
+            alias: step.alias,
+            closure: step.takes.is_a_closure(),
+            negated: step.takes == Takes::Nothing,
+            // Of a `.not()` alone, which is no step here.
+            ends_run: false,
+            beside: &step.beside,
+        }
+    }
 }
 
 impl Step<'_> {
@@ -343,6 +358,7 @@ impl<'p> Pattern<'p> {
                         monotonic: clause.monotonic.as_ref(),
                         takes: Takes::of(&compiled, closure, None),
                         rank: steps.len(),
+                        beside: Rc::from([]),
                         waited_for: true,
                     });
                 }
@@ -351,6 +367,9 @@ impl<'p> Pattern<'p> {
                 named = Some(*expr);
                 key = key.or(declared(name)?.1);
                 of_a_pattern(expr, &compiled, None, false, &mut steps);
+                for (step, beside) in steps.iter_mut().zip(beside_each(expr)) {
+                    step.beside = beside;
+                }
             }
         }
         let subsets = StreamOp::EmissionMode(EmissionMode::Subsets);
@@ -378,6 +397,22 @@ impl<'p> Pattern<'p> {
             floats,
             filters,
         })
+    }
+
+    /// The field that `e` reads of the event judged, in the condition of the step at
+    /// `at`: `x`, or `T.x` by a name that is of this event alone ([`events_named`]).
+    fn own_field<'e>(&self, at: usize, e: &'e Expr) -> Option<&'e String> {
+        let (name, field) = match e {
+            Expr::Ident(field) => return Some(field),
+            Expr::Member { expr, member } => match &**expr {
+                Expr::Ident(name) => (name, member),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let source = self.filters.source(self.steps[at].event_type);
+        let named = events_named(&self.steps, at, source, |_| false, name);
+        (named.judged && !named.is_of_several()).then_some(field)
     }
 
     /// The last step whose event is taken as `alias`.
@@ -806,8 +841,8 @@ impl<'p> Pattern<'p> {
             return Vec::new();
         };
         let tied = self.tied(at);
-        let later = self.steps[at + 1..].iter();
-        let losses = later.filter_map(|step| {
+        let later = self.steps.iter().enumerate().skip(at + 1);
+        let losses = later.filter_map(|(later, step)| {
             let Takes::OneOf(word) = step.takes else {
                 return None;
             };
@@ -824,8 +859,9 @@ impl<'p> Pattern<'p> {
                 } = operand.as_written()
                 {
                     let is_it = |e: &Expr| member_of(e, Some(alias)) == Some(&field);
-                    by_equality |= is_it(left) && matches!(**right, Expr::Ident(_))
-                        || is_it(right) && matches!(**left, Expr::Ident(_));
+                    let is_its_own = |e: &Expr| self.own_field(later, e).is_some();
+                    by_equality |=
+                        is_it(left) && is_its_own(right) || is_it(right) && is_its_own(left);
                 }
             });
             let read = match field.as_str() {
@@ -867,7 +903,8 @@ impl<'p> Pattern<'p> {
     fn tied(&self, at: usize) -> Vec<String> {
         let (before, step) = (&self.steps[..at], &self.steps[at]);
         let mut tied: Vec<String> = self.key.into_iter().map(str::to_string).collect();
-        let mut read = |condition: &Expr, source: Option<&str>, before: &[Step<'_>]| {
+        // `through`: the stream that has the condition, else the closure has it.
+        let mut read = |condition: &Expr, through: Option<&Filter<'_>>| {
             each_operand(condition, &mut |operand| {
                 let Expr::Binary {
                     op: BinOp::Eq,
@@ -878,15 +915,17 @@ impl<'p> Pattern<'p> {
                     return;
                 };
                 for (own, with) in [(left, right), (right, left)] {
-                    let own = match &**own {
-                        Expr::Ident(field) => Some(field),
-                        own => member_of(own, source),
+                    let field = match (through, &**own) {
+                        (None, own) => self.own_field(at, own),
+                        (Some(_), Expr::Ident(field)) => Some(field),
+                        (Some(stream), own) => member_of(own, stream.alias),
                     };
-                    let Some(own) = own else {
+                    let Some(own) = field else {
                         continue;
                     };
+                    let before = if through.is_none() { before } else { &[] };
                     // Itself, in the closure's event before.
-                    let itself = source.is_none() && member_of(with, step.alias) == Some(own);
+                    let itself = through.is_none() && member_of(with, step.alias) == Some(own);
                     if itself || has_one_value(with, step.alias, before) {
                         tied.push(own.clone());
                     }
@@ -894,11 +933,11 @@ impl<'p> Pattern<'p> {
             });
         };
         if let Some(own) = step.filter {
-            read(own, None, before);
+            read(own, None);
         }
         for stream in self.filters.way(step.event_type) {
             for condition in &stream.conditions {
-                read(condition, stream.alias, &[]);
+                read(condition, Some(stream));
             }
         }
         tied
@@ -1179,6 +1218,7 @@ fn of_the_source<'p>(source: &'p StreamSource, steps: &mut Vec<Step<'p>>) {
                 monotonic: None,
                 takes: Takes::One,
                 rank: at,
+                beside: Rc::from([]),
                 waited_for: at > 0,
             }));
             return;
@@ -1205,6 +1245,7 @@ fn of_the_source<'p>(source: &'p StreamSource, steps: &mut Vec<Step<'p>>) {
         monotonic: None,
         takes,
         rank: 0,
+        beside: Rc::from([]),
         waited_for: false,
     });
 }
@@ -1234,6 +1275,7 @@ fn of_a_pattern<'p>(
                         None => Takes::of(compiled, closure, group.map(|(word, _)| word)),
                     },
                     rank: group.map_or(steps.len(), |(_, rank)| rank),
+                    beside: Rc::from([]),
                     waited_for: after || at > 0,
                 });
             }

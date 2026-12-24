@@ -288,6 +288,9 @@ fn a_count_window_holds_the_keys_of_the_events_it_holds() {
     let mut emptied = taken(&mut p);
     let windows = &mut emptied["window_states"]["W"]["partitions"];
     windows["\u{1}n1"]["events"] = Json::Array(Vec::new());
+    // Without an event, it is of version 2.
+    emptied["events"] = Json::Array(Vec::new());
+    emptied["version"] = 2.into();
     let mut back = compile(src);
     back.restore(emptied.to_string().as_bytes()).unwrap();
     assert!(keys(&taken(&mut back)).is_empty());

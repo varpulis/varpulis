@@ -139,7 +139,15 @@ filters it: `Login.where(country != "FR") -> Transfer as t` is
 `-> Transfer where amount > 5000 as t -> Logout`. It reads the step's own
 fields bare, and the aliases of the steps before it, as the step's own
 `where` does: `Login as l -> Transfer as t .where(user_id == l.user_id)` is
-`Login as l -> Transfer where user_id == l.user_id as t`. One that reads the
+`Login as l -> Transfer where user_id == l.user_id as t`. Both read the event
+that they judge by its type too, `Transfer.amount`, as the `.where()` of a stream
+on `Transfer` does, where no other event that they can read is written with that
+name. After a step on `Transfer`, and in a closure on it, which reads the last event
+it took, the name is of two events and is refused (E039): there `amount` is of the
+event judged, and an alias gives the other, `t.amount`. In a `.not()`, a step after
+it counts too. The alias of a step comes before the type of another. In a
+sequence, one that reads the type of the event of another step is refused (E039):
+that event is read by the alias of its step. One that reads the
 step's own alias, or a later step's, is refused (E022): the step is judged
 before its event is bound to its alias, and before a later step binds its
 event. A condition on a later step goes in that step's `where` or in a
@@ -201,7 +209,9 @@ stream Guessed = Login where ok == false as f1
   and every step that names it, in any rule, goes by that. Its conditions read
   the event by the names that they read in the stream: over `Failed`, the
   condition of `Failed.where(Failed.hour > 20)` reads the hour of the login, and
-  `Login.hour` has no value there.
+  `Login.hour` has no value there. The `where` of a step reads a field of the login
+  by both names, `Failed where Failed.hour > 20 as f` or `Login.hour > 20`; where the
+  stream filters matches, it reads a step `b` of the match as `b.x`.
 - One event is then one event of the pattern: it takes one step of a match, and
   does not start a run and cancel it.
 - The event a step took is the one of the source: `f1.event_type` is `Login`,
@@ -1377,7 +1387,10 @@ cardinality, or many orders waiting under the same key), that partition files
 them in its own predicate index once it holds 8 runs, and lets them go under
 4, as the non-partitioned runs do: an event then visits the runs it can
 advance, and those for which one of the step's comparisons with an earlier
-event has no value, not every run of its partition. A partition of a run or
+event has no value, not every run of its partition. It finds them by a field
+written alone, `order_id == a.order_id`: written `Refund.order_id == a.order_id`,
+the comparison is read by
+[each run](../language/syntax.md#conditions-without-a-value). A partition of a run or
 two never builds one. A snapshot records which indexes were on, and a restore
 puts them back. In event time, a program restored from a snapshot this
 version writes gives what the program that never stopped gives, under any

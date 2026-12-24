@@ -8,10 +8,9 @@
 //! 0 to 4 events of [`feed`], in a build of `varpulis-engine` alone.
 //!
 //! Then snapshots that hold the events of a step by the name of the stream it
-//! reads them through ([`OVER_A_FILTER`]).
-//!
-//! And snapshots whose runs hold events of a closure that a `.where()` refuses
-//! ([`CLOSURES`]).
+//! reads them through ([`OVER_A_FILTER`]), some that give a session window per
+//! key no clock ([`SESSIONS`]), and some whose runs hold events of a closure
+//! that a `.where()` refuses ([`JUDGED`]).
 
 use varpulis_engine::{CompileOptions, Program, TimerClock};
 
@@ -313,16 +312,23 @@ const FED_OVER_A_FILTER: [(&str, i64, i64); 5] = [
 fn snapshots_over_a_filter() -> Vec<(&'static str, usize, &'static str, Vec<Out>)> {
     let events = events_over_a_filter();
     let fixture = include_str!("fixtures/snapshots_of_steps_over_a_filter_at_589425e7.txt");
-    let lines = fixture.lines().filter(|line| !line.starts_with('#'));
-    let snapshots = lines.map(|line| {
-        let [name, cut, snapshot] = line.splitn(3, ' ').collect::<Vec<_>>()[..] else {
-            panic!("{line}");
-        };
-        let cut = cut.parse().unwrap();
+    let snapshots = snapshots_in(fixture).map(|(name, cut, snapshot)| {
         let whole = run(&mut compile(&over_a_filter(name), false), &events);
         (name, cut, snapshot, whole[cut..].to_vec())
     });
     snapshots.collect()
+}
+
+/// The lines of a fixture: the name of a program, how many events it read, and
+/// its snapshot then.
+fn snapshots_in(fixture: &str) -> impl Iterator<Item = (&str, usize, &str)> {
+    let lines = fixture.lines().filter(|line| !line.starts_with('#'));
+    lines.map(|line| {
+        let [name, cut, snapshot] = line.splitn(3, ' ').collect::<Vec<_>>()[..] else {
+            panic!("{line}");
+        };
+        (name, cut.parse().unwrap(), snapshot)
+    })
 }
 
 fn events_over_a_filter() -> Vec<(&'static str, String)> {
@@ -406,10 +412,187 @@ fn a_run_of_v0_11_0_starts_at_the_earliest_event_of_an_and_over_a_filter() {
     assert_eq!(restored_count, 2);
 }
 
-/// The programs whose snapshots are in `fixtures/snapshots_of_closures_at_7c1b29bc.txt`.
-/// Their `.where()` says which events of the closure wait, and for what. Where the
-/// snapshots were written it filtered the matches, and the runs hold every event.
-const CLOSURES: [(&str, &str); 2] = [
+/// A session window per key, in a stream that reads its events at once and in
+/// one that takes turns with the window above it, and how many events its first
+/// session holds: `fixtures/session_windows_at_1cb201b6.txt` has their
+/// snapshots.
+const SESSIONS: [(&str, &str, i64); 2] = [
+    (
+        "at_once",
+        "
+stream S = A
+    .partition_by(k)
+    .window(session: 5m)
+    .aggregate(k: last(k), n: count())
+    .emit(k: k, n: n)
+",
+        3,
+    ),
+    (
+        "in_turns",
+        "
+stream Ten = B
+    .partition_by(k)
+    .window(10s)
+    .aggregate(k: last(k), n: count())
+    .emit(k: k, n: n)
+stream S = merge(Ten, A)
+    .partition_by(k)
+    .window(session: 5m)
+    .aggregate(k: last(k), n: count())
+    .emit(k: k, n: n)
+",
+        5,
+    ),
+];
+
+/// A session window per key that a snapshot gives no clock goes on at the clocks
+/// of its types. An event of another key, an hour behind them, comes too late:
+/// it opens no session, as in the program that did not stop.
+#[test]
+fn a_session_window_restored_without_a_clock_goes_on_at_those_of_its_types() {
+    let fed = [
+        ("B", at(10, 0, 0, "x")),
+        ("A", at(10, 0, 1, "x")),
+        ("B", at(10, 1, 0, "x")),
+        ("A", at(10, 1, 0, "x")),
+        ("A", at(9, 0, 0, "y")),
+        ("A", at(10, 2, 0, "x")),
+        ("B", at(10, 30, 0, "x")),
+        ("A", at(10, 30, 0, "x")),
+    ];
+    let fixture = include_str!("fixtures/session_windows_at_1cb201b6.txt");
+    let snapshots: Vec<_> = snapshots_in(fixture).collect();
+    assert_eq!(snapshots.len(), SESSIONS.len());
+    for ((name, source, held), (of, cut, snapshot)) in SESSIONS.iter().zip(snapshots) {
+        assert_eq!(*name, of);
+        assert!(!snapshot.contains("clock_ms"), "{name}");
+        let whole = run(&mut compile(source, false), &fed);
+        // And one of this version, of a window that it has given none yet.
+        let mut own = compile(source, false);
+        for (event_type, event) in &fed[..cut] {
+            own.feed_json(event_type, event.as_bytes()).unwrap();
+        }
+        let mut own: serde_json::Value = serde_json::from_slice(&own.snapshot().unwrap()).unwrap();
+        let window = &mut own["window_states"]["S"];
+        assert!(window["shape"].is_string() && window["clock_ms"].is_i64());
+        window["clock_ms"] = serde_json::Value::Null;
+        window["clock_ns"] = serde_json::Value::Null;
+        for snapshot in [snapshot.to_owned(), own.to_string()] {
+            let mut restored = compile(source, false);
+            restored.restore(snapshot.as_bytes()).unwrap();
+            let resumed = run(&mut restored, &fed[cut..]);
+            assert_eq!(resumed, whole[cut..], "{name}");
+            let sessions = resumed.iter().flatten().filter(|(of, ..)| of == "S");
+            let mut sessions = sessions.map(|(.., s)| (s["k"].as_str(), s["n"].as_i64()));
+            assert_eq!(sessions.next(), Some((Some("x"), Some(*held))), "{name}");
+            assert!(sessions.all(|(key, _)| key == Some("x")), "{name}");
+        }
+    }
+}
+
+/// So does a session window that the snapshot does not have, its stream being
+/// one that was added since.
+#[test]
+fn a_session_window_added_since_the_snapshot_starts_at_the_clocks_of_its_types() {
+    let before = "stream T = A\n    .emit(k: k)\n";
+    let mut program = compile(before, false);
+    let (event_type, event) = ("A", at(10, 0, 0, "x"));
+    program.feed_json(event_type, event.as_bytes()).unwrap();
+    let snapshot = program.snapshot().unwrap();
+
+    let mut restored = compile(&format!("{before}{}", SESSIONS[0].1), false);
+    restored.restore(&snapshot).unwrap();
+    let fed = [
+        ("A", at(9, 0, 0, "y")),
+        ("A", at(10, 1, 0, "x")),
+        ("A", at(10, 20, 0, "x")),
+    ];
+    let given = run(&mut restored, &fed).into_iter().map(|out| {
+        let sessions = out.into_iter().filter(|(of, ..)| of == "S");
+        sessions.map(|(.., s)| (s["k"].clone(), s["n"].clone()))
+    });
+    let given: Vec<Vec<_>> = given.map(Iterator::collect).collect();
+    let one = || vec![("x".into(), 1.into())];
+    assert_eq!(given, [vec![], vec![], one(), one()]);
+}
+
+/// Three patterns with a closure right before an absence, beside a sequence and
+/// a window: `fixtures/closures_before_an_absence_at_1cb201b6.txt` has their
+/// snapshots, one where the absence is over, and one where the step after it has
+/// its event too.
+const CLOSURES: &str = "
+pattern Alone = all A as a -> NOT B within 10s
+pattern Silent = A as a -> all D as d -> NOT B within 10s
+pattern Between = all A as a -> NOT B -> C as c within 10s partition by k
+
+stream Ends = Alone
+    .emit(n: count(a))
+stream After = Silent
+    .emit(n: count(d))
+stream Then = Between
+    .emit(n: count(a))
+stream Beside = A as a -> C as c
+    .within(10s)
+    .emit(n: match_count)
+stream Three = A
+    .window(3)
+    .aggregate(n: count())
+    .emit(n: n)
+";
+
+/// A run can hold the first event that a closure right before an absence did not
+/// take: it is over, as one that was cancelled is. What the snapshot holds
+/// beside it goes on, and so do the runs of the same patterns that are at their
+/// closure.
+#[test]
+fn a_run_past_a_closure_before_an_absence_is_over() {
+    let fed = [
+        ("A", 0),
+        ("A", 1),
+        ("D", 2),
+        ("B", 3),
+        ("C", 4),
+        ("A", 5),
+        ("C", 6),
+        ("D", 7),
+        ("B", 30),
+        ("A", 31),
+    ];
+    let fed = fed.map(|(event_type, second)| (event_type, at(10, 0, second, "x")));
+    let mut never = compile(CLOSURES, false);
+    let whole = run(&mut never, &fed);
+    let last = whole[7..].iter().flatten().map(|(of, ..)| of.as_str());
+    assert_eq!(last.collect::<Vec<_>>(), ["Ends", "After"]);
+    let own: serde_json::Value = serde_json::from_slice(&never.snapshot().unwrap()).unwrap();
+
+    let fixture = include_str!("fixtures/closures_before_an_absence_at_1cb201b6.txt");
+    let mut cuts = Vec::new();
+    for (_, cut, snapshot) in snapshots_in(fixture) {
+        let mut restored = compile(CLOSURES, false);
+        restored.restore(snapshot.as_bytes()).unwrap();
+        let resumed = run(&mut restored, &fed[cut..]);
+        assert_eq!(resumed, whole[cut..], "after {cut} events");
+        cuts.push(cut);
+
+        // No run is so in a snapshot that says how its patterns are built.
+        let mut said: serde_json::Value = serde_json::from_str(snapshot).unwrap();
+        for (name, pattern) in said["sase_states"].as_object_mut().unwrap() {
+            pattern["layout"] = own["sase_states"][name]["layout"].clone();
+            assert!(pattern["layout"].is_u64(), "{name}");
+        }
+        let refused = compile(CLOSURES, false).restore(said.to_string().as_bytes());
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("a match that had begun has no place in it"));
+    }
+    assert_eq!(cuts, [4, 7]);
+}
+
+/// The programs whose snapshots are in `fixtures/closures_judged_at_v0.11.0.txt`, and
+/// in that of 1cb201b6. Their `.where()` says which events of the closure wait, and for
+/// what. Where the snapshots were written it filtered the matches, and the runs hold
+/// every event.
+const JUDGED: [(&str, &str); 2] = [
     (
         "closure",
         "
@@ -451,27 +634,27 @@ fn the_events_of_a_closure_that_an_older_snapshot_holds_are_judged() {
             (ty, format!(r#"{{"timestamp": {at}, {fields}}}"#))
         })
         .collect();
-    let fixture = include_str!("fixtures/snapshots_of_closures_at_7c1b29bc.txt");
-    let mut read = 0;
-    for line in fixture.lines().filter(|line| !line.starts_with('#')) {
-        let [name, cut, snapshot] = line.splitn(3, ' ').collect::<Vec<_>>()[..] else {
-            panic!("{line}");
-        };
-        let cut: usize = cut.parse().unwrap();
-        let (_, vpl) = CLOSURES.iter().find(|(known, _)| *known == name).unwrap();
+    let fixtures = [
+        include_str!("fixtures/closures_judged_at_v0.11.0.txt"),
+        include_str!("fixtures/closures_judged_at_1cb201b6.txt"),
+    ];
+    for (name, cut, snapshot) in fixtures.into_iter().flat_map(snapshots_in) {
+        let (_, vpl) = JUDGED.iter().find(|(known, _)| *known == name).unwrap();
         let vpl = format!("{}{vpl}", declared.concat());
         let whole = run(&mut compile(&vpl, false), &events);
         let mut restored = compile(&vpl, false);
         restored.restore(snapshot.as_bytes()).unwrap();
         let resumed = run(&mut restored, &events[cut..]);
         assert_eq!(resumed, whole[cut..], "{name} after {cut} events");
-        let orders: Vec<_> = resumed
-            .iter()
-            .flatten()
-            .map(|(.., e)| &e["order"])
-            .collect();
-        assert_eq!(orders, ["o2"], "{name} after {cut} events");
-        read += 1;
+        let orders = resumed.iter().flatten().map(|(.., e)| &e["order"]);
+        assert_eq!(
+            orders.collect::<Vec<_>>(),
+            ["o2"],
+            "{name} after {cut} events"
+        );
     }
-    assert_eq!(read, 4);
+    assert_eq!(
+        fixtures.map(|fixture| snapshots_in(fixture).count()),
+        [4, 4]
+    );
 }

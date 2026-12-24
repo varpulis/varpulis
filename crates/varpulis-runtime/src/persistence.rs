@@ -8,13 +8,16 @@
 //! bytes are kept is the host's.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::sync::Arc;
 
 use indexmap::map::Entry;
 use indexmap::IndexMap;
-use rustc_hash::{FxBuildHasher, FxHashMap};
-use serde::{Deserialize, Serialize};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use varpulis_core::parts::Part;
 
 use crate::event::{Event, SharedEvent};
@@ -22,10 +25,6 @@ use crate::event::{Event, SharedEvent};
 /// Serializable representation of an event for persistence
 ///
 /// Its fields are written, and read back, in the event's order.
-///
-/// A match is written with the events it is made of. Its [`Self::taken`]
-/// holds each of them once, in one list however the matches are made one of
-/// another, so that a document nests no deeper for a longer chain of them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SerializableEvent {
     pub event_type: String,
@@ -42,11 +41,6 @@ pub struct SerializableEvent {
     /// other event, and from the checkpoints of v0.11.0.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<SerializableStep>,
-    /// The events the match is made of, and those that a match among them is
-    /// made of, each before the matches that took it. Absent of an event
-    /// that is in such a list itself.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub taken: Vec<Self>,
 }
 
 /// A step of a sequence's match, or a source of a join's, as a checkpoint
@@ -61,8 +55,9 @@ pub struct SerializableStep {
     /// The other name of a source.
     pub second: Option<String>,
     /// The events of it that the match holds, in their order: their places
-    /// in [`SerializableEvent::taken`]. The last one is not in the count
-    /// when a closure took more events than it lists.
+    /// in [`EngineCheckpoint::events`], each before that of the match. The
+    /// last one is not in the count when a closure took more events than it
+    /// lists.
     pub events: Vec<usize>,
 }
 
@@ -85,7 +80,7 @@ impl SerializableStep {
 }
 
 impl SerializableEvent {
-    /// `event`, its steps' events at `places`, without the list of them.
+    /// `event`, the events of its steps at `places`.
     fn of(event: &Event, places: &FxHashMap<*const Event, usize>) -> Self {
         let step = |part: &Part| SerializableStep {
             name: part.name().to_string(),
@@ -98,36 +93,35 @@ impl SerializableEvent {
                 .collect(),
         };
         Self {
-            event_type: event.event_type.to_string(),
-            timestamp_ms: event.timestamp.timestamp_millis(),
-            fields: event
-                .data
-                .iter()
-                .map(|(k, v)| (k.to_string(), value_to_serializable(v)))
-                .collect(),
-            timestamp_ns: event.timestamp.timestamp_nanos_opt(),
             steps: event.parts().iter().map(step).collect(),
-            taken: Vec::new(),
+            ..Self::from(event)
         }
     }
 
-    /// The event, its steps' events among `taken`.
-    fn event(self, taken: &[SharedEvent]) -> Event {
+    /// The event, those of its steps among `events`, which come before it.
+    fn event(self, events: &[SharedEvent], names: &mut Names) -> Event {
         let timestamp = self.time().unwrap_or_else(chrono::Utc::now);
-        let mut event = Event::with_capacity_at(self.event_type, self.fields.len(), timestamp);
+        let event_type = names.shared(&self.event_type);
+        let mut event = Event::with_capacity_at(event_type, self.fields.len(), timestamp);
         for (k, v) in self.fields {
-            event.data.insert(k.into(), serializable_to_value(v));
+            event
+                .data
+                .insert(names.shared(&k), serializable_to_value(v, names));
         }
-        let part = |step: SerializableStep| {
+        let mut part = |step: SerializableStep| {
             let held = step.events.into_iter();
-            let mut held = held.filter_map(|place| taken.get(place).cloned());
-            let name = step.name.into();
+            let mut held = held.filter_map(|place| events.get(place).cloned());
+            let name = names.shared(&step.name);
             match step.count {
                 Some(count) => Part::restored(name, count, held.collect()),
-                None => Part::source(name, step.second.map(Into::into), held.next()),
+                None => {
+                    let second = step.second.map(|second| names.shared(&second));
+                    Part::source(name, second, held.next())
+                }
             }
         };
-        event.made_of(self.steps.into_iter().map(part).collect())
+        let parts = self.steps.into_iter().map(&mut part).collect();
+        event.made_of(parts)
     }
 
     /// The event's time: to the nanosecond when the checkpoint holds it,
@@ -157,6 +151,36 @@ impl SerializableEvent {
         );
         self.time()
             .filter(|&time| !unreadable && varpulis_core::time_range::holds(time))
+    }
+
+    /// What tells it from another event: its type, its time and its fields, in
+    /// no order. v0.11.0 can write the fields of one event in one order in a
+    /// run's stack and in another in what the run captured. No value is nested
+    /// deeper than [`EngineCheckpoint::check_contents`] allows.
+    pub(crate) fn key(&self) -> String {
+        let fields = self.fields.iter();
+        let mut fields: Vec<_> = fields.map(|(n, v)| (n, in_key_order(v))).collect();
+        fields.sort_by(|a, b| a.0.cmp(b.0));
+        let time = (self.timestamp_ms, self.timestamp_ns);
+        format!("{:?}", (&self.event_type, time, fields))
+    }
+}
+
+/// `value` with the entries of its maps, at every level, in the order of
+/// their keys.
+fn in_key_order(value: &SerializableValue) -> SerializableValue {
+    use SerializableValue as V;
+    match value {
+        V::Array(items) => V::Array(items.iter().map(in_key_order).collect()),
+        V::Map(entries) => {
+            let entries = entries.iter();
+            let mut entries: Vec<_> = entries
+                .map(|(key, value)| (key.clone(), in_key_order(value)))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            V::Map(entries)
+        }
+        other => other.clone(),
     }
 }
 
@@ -225,74 +249,245 @@ fn serializable_within(v: &varpulis_core::Value, room: usize) -> SerializableVal
     }
 }
 
-/// Convert a `SerializableValue` back to a `varpulis_core::Value`
-fn serializable_to_value(sv: SerializableValue) -> varpulis_core::Value {
+/// Convert a `SerializableValue` back to a `varpulis_core::Value`, which shares
+/// its texts and the keys of its maps with the others that `names` has seen.
+fn serializable_to_value(sv: SerializableValue, names: &mut Names) -> varpulis_core::Value {
     match sv {
         SerializableValue::Int(i) => varpulis_core::Value::Int(i),
         SerializableValue::Float(f) => varpulis_core::Value::Float(f),
         SerializableValue::Bool(b) => varpulis_core::Value::Bool(b),
-        SerializableValue::String(s) => varpulis_core::Value::Str(s.into()),
+        SerializableValue::String(s) => varpulis_core::Value::Str(names.shared(&s)),
         SerializableValue::Null => varpulis_core::Value::Null,
         SerializableValue::Timestamp(ts) => varpulis_core::Value::Timestamp(ts),
         SerializableValue::Duration(d) => varpulis_core::Value::Duration(d),
         SerializableValue::Array(arr) => {
-            varpulis_core::Value::array(arr.into_iter().map(serializable_to_value).collect())
+            let items = arr.into_iter().map(|v| serializable_to_value(v, names));
+            varpulis_core::Value::array(items.collect())
         }
         SerializableValue::Map(entries) => {
             let mut map: IndexMap<std::sync::Arc<str>, varpulis_core::Value, FxBuildHasher> =
                 IndexMap::with_hasher(FxBuildHasher);
             for (k, v) in entries {
-                map.insert(k.into(), serializable_to_value(v));
+                map.insert(names.shared(&k), serializable_to_value(v, names));
             }
             varpulis_core::Value::map(map)
         }
     }
 }
 
+/// The event alone: of a match, what it gives out, without the events it is
+/// made of, which are others in the list of a checkpoint
+/// ([`EngineCheckpoint::events`]).
 impl From<&Event> for SerializableEvent {
     fn from(event: &Event) -> Self {
-        /// The events `event` is made of.
-        fn held(event: &Event) -> impl Iterator<Item = &SharedEvent> {
-            event
-                .parts()
+        Self {
+            event_type: event.event_type.to_string(),
+            timestamp_ms: event.timestamp.timestamp_millis(),
+            fields: event
+                .data
                 .iter()
-                .rev()
-                .flat_map(|part| part.held().iter().rev())
+                .map(|(k, v)| (k.to_string(), value_to_serializable(v)))
+                .collect(),
+            timestamp_ns: event.timestamp.timestamp_nanos_opt(),
+            steps: Vec::new(),
         }
-        // Each event once those it is made of have their places, with no
-        // call inside another: a chain of matches is as long as the
-        // program's chain of streams.
-        let mut places = FxHashMap::default();
-        let mut taken = Vec::new();
+    }
+}
+
+/// The event alone, as the other way.
+impl From<SerializableEvent> for Event {
+    fn from(se: SerializableEvent) -> Self {
+        let alone = SerializableEvent {
+            steps: Vec::new(),
+            ..se
+        };
+        alone.event(&[], &mut Names::default())
+    }
+}
+
+/// The names and the short texts that the events of a checkpoint have in
+/// common, a field, a status or a host, each once: a restore shares them between
+/// the events, as a decoder does.
+#[derive(Default)]
+struct Names(FxHashSet<Arc<str>>);
+
+impl Names {
+    /// How many it keeps: the texts of a checkpoint can all differ.
+    const MOST: usize = 4_096;
+
+    /// The longest it looks for, in bytes: a longer text seldom comes again.
+    const LONGEST: usize = 128;
+
+    fn shared(&mut self, name: &str) -> Arc<str> {
+        if name.len() > Self::LONGEST {
+            return name.into();
+        }
+        if let Some(name) = self.0.get(name) {
+            return Arc::clone(name);
+        }
+        let name: Arc<str> = name.into();
+        if self.0.len() < Self::MOST {
+            self.0.insert(Arc::clone(&name));
+        }
+        name
+    }
+}
+
+/// The events that the parts of a checkpoint hold, as it is taken: each once,
+/// whatever the number of windows, runs, joins and matches that hold it.
+///
+/// Each part gives it the events it holds, and names each by its place
+/// ([`HeldEvent::At`]). An event comes before the matches made of it.
+#[derive(Debug, Default)]
+pub struct EventList<'a> {
+    events: Vec<SerializableEvent>,
+    /// The place of each event that another part, or a match, can hold too, by
+    /// its address: it is held for as long as the list is written.
+    places: FxHashMap<*const Event, usize>,
+    held: std::marker::PhantomData<&'a Event>,
+}
+
+impl<'a> EventList<'a> {
+    /// The place of `event` in the list, which takes it, after the events it
+    /// is made of, when nothing had it so far.
+    pub fn place(&mut self, event: &'a SharedEvent) -> usize {
+        // What holds an event that nothing else does names it once.
+        let shared = Arc::strong_count(event) > 1;
+        if shared {
+            if let Some(place) = self.places.get(&Arc::as_ptr(event)) {
+                return *place;
+            }
+        }
+        self.place_parts(event);
+        let place = self.write(event);
+        if shared {
+            self.places.insert(Arc::as_ptr(event), place);
+        }
+        place
+    }
+
+    /// Give a place to each event that `event` is made of, once those it is
+    /// made of itself have theirs. No call is inside another: a chain of
+    /// matches is as long as the program's chain of streams.
+    fn place_parts(&mut self, event: &'a SharedEvent) {
+        fn held(event: &Event) -> impl Iterator<Item = &SharedEvent> {
+            let parts = event.parts().iter().rev();
+            parts.flat_map(|part| part.held().iter().rev())
+        }
         let mut waiting: Vec<(&SharedEvent, bool)> = held(event).map(|e| (e, false)).collect();
         while let Some((next, opened)) = waiting.pop() {
-            if places.contains_key(&Arc::as_ptr(next)) {
+            if self.places.contains_key(&Arc::as_ptr(next)) {
                 continue;
             }
             if opened || next.parts().is_empty() {
-                let written = Self::of(next, &places);
-                places.insert(Arc::as_ptr(next), taken.len());
-                taken.push(written);
+                let place = self.write(next);
+                self.places.insert(Arc::as_ptr(next), place);
             } else {
                 waiting.push((next, true));
                 waiting.extend(held(next).map(|e| (e, false)));
             }
         }
-        Self {
-            taken,
-            ..Self::of(event, &places)
+    }
+
+    fn write(&mut self, event: &Event) -> usize {
+        self.events.push(SerializableEvent::of(event, &self.places));
+        self.events.len() - 1
+    }
+
+    /// What [`EngineCheckpoint::events`] holds.
+    pub fn into_events(self) -> Vec<SerializableEvent> {
+        self.events
+    }
+}
+
+/// The events of a checkpoint's list as a restore puts them back, one for each
+/// place: all that name a place share the event there.
+pub fn shared_events(list: Vec<SerializableEvent>) -> Vec<SharedEvent> {
+    let mut names = Names::default();
+    let mut events = Vec::with_capacity(list.len());
+    for event in list {
+        let event = event.event(&events, &mut names);
+        events.push(Arc::new(event));
+    }
+    events
+}
+
+/// An event that a part of a checkpoint holds.
+///
+/// Written as its place, a number. A reader takes a whole event too, as a
+/// checkpoint of v0.11.0 has one wherever it holds it.
+#[derive(Debug, Clone)]
+pub enum HeldEvent {
+    /// The one at this place in [`EngineCheckpoint::events`].
+    At(usize),
+    /// The event itself: [`EngineCheckpoint::validate_and_migrate`] gives it a
+    /// place in the list.
+    Whole(Box<SerializableEvent>),
+}
+
+impl HeldEvent {
+    /// Its place in the list: past any for a whole event, which has none yet.
+    pub(crate) const fn place(&self) -> usize {
+        match self {
+            Self::At(place) => *place,
+            Self::Whole(_) => usize::MAX,
+        }
+    }
+
+    /// Name an event that is whole by the place that `list` gives it.
+    fn take_place(&mut self, list: impl FnOnce(SerializableEvent) -> usize) {
+        *self = match std::mem::replace(self, Self::At(usize::MAX)) {
+            Self::Whole(event) => Self::At(list(*event)),
+            named => named,
+        };
+    }
+
+    /// The event, `events` being those of the list, which has its place.
+    pub(crate) fn of(&self, events: &[SharedEvent]) -> SharedEvent {
+        match self {
+            Self::At(place) => Arc::clone(&events[*place]),
+            Self::Whole(event) => Arc::new(Event::from((**event).clone())),
         }
     }
 }
 
-impl From<SerializableEvent> for Event {
-    fn from(mut se: SerializableEvent) -> Self {
-        let mut taken: Vec<SharedEvent> = Vec::with_capacity(se.taken.len());
-        for event in std::mem::take(&mut se.taken) {
-            let event = event.event(&taken);
-            taken.push(Arc::new(event));
+impl Serialize for HeldEvent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::At(place) => place.serialize(serializer),
+            Self::Whole(event) => event.serialize(serializer),
         }
-        se.event(&taken)
+    }
+}
+
+impl<'de> Deserialize<'de> for HeldEvent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PlaceOrEvent;
+
+        impl<'de> Visitor<'de> for PlaceOrEvent {
+            type Value = HeldEvent;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("the place of an event, or an event")
+            }
+
+            fn visit_u64<E: de::Error>(self, place: u64) -> Result<HeldEvent, E> {
+                usize::try_from(place).map(HeldEvent::At).map_err(E::custom)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, fields: A) -> Result<HeldEvent, A::Error> {
+                let event = Deserialize::deserialize(MapAccessDeserializer::new(fields))?;
+                Ok(HeldEvent::Whole(event))
+            }
+
+            // A binary format writes a struct as the list of its fields.
+            fn visit_seq<A: SeqAccess<'de>>(self, fields: A) -> Result<HeldEvent, A::Error> {
+                let event = Deserialize::deserialize(SeqAccessDeserializer::new(fields))?;
+                Ok(HeldEvent::Whole(event))
+            }
+        }
+
+        deserializer.deserialize_any(PlaceOrEvent)
     }
 }
 
@@ -622,7 +817,9 @@ mod value_format {
         }
     }
 
-    /// Reads a float: a number, or `"NaN"`, `"inf"` or `"-inf"`.
+    /// Reads a float: a number, or `"NaN"`, `"inf"` or `"-inf"`. An earlier
+    /// version writes a null for the three of them, in JSON, and does not say
+    /// which: it reads as a NaN, which is above no number and below none.
     struct FloatSeed;
 
     impl<'de> DeserializeSeed<'de> for FloatSeed {
@@ -692,6 +889,10 @@ mod value_format {
                 "-inf" => Ok(f64::NEG_INFINITY),
                 _ => Err(E::invalid_value(Unexpected::Str(v), &self)),
             }
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<f64, E> {
+            Ok(f64::NAN)
         }
 
         /// A number as serde_json hands it over with `arbitrary_precision`
@@ -792,7 +993,7 @@ type WindowsByKey<'a> =
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WindowCheckpoint {
     /// Events currently in the window
-    pub events: Vec<SerializableEvent>,
+    pub events: Vec<HeldEvent>,
     /// The start of a sliding window's next window. Written before the
     /// windows were judged in event time: the start of the open window.
     pub window_start_ms: Option<i64>,
@@ -851,20 +1052,22 @@ impl WindowCheckpoint {
         }
     }
 
-    /// The window of each value of `field`, and how many events are in none.
+    /// The window of each value of `field`, and how many events are in none,
+    /// `events` being those of the checkpoint's list.
     ///
     /// Two partitions of a snapshot can be of one key: `[7]` and `[7.0]` were
     /// two. Their windows are brought together, in the order of their texts
     /// ([`PartitionedWindowCheckpoint::join`]).
-    pub(crate) fn by_key(&self, field: &str) -> (WindowsByKey<'_>, u64) {
+    pub(crate) fn by_key(&self, field: &str, events: &[SharedEvent]) -> (WindowsByKey<'_>, u64) {
         let mut without_key = self.events.len() as u64;
         let mut partitions: Vec<_> = self.partitions.iter().collect();
         partitions.sort_unstable_by_key(|(text, _)| *text);
         let mut windows = WindowsByKey::default();
         for (text, window) in partitions {
-            match window.key(field, text).map(|key| windows.entry(key)) {
+            let key = window.key(field, text, events);
+            match key.map(|key| windows.entry(key)) {
                 Some(Entry::Vacant(entry)) => _ = entry.insert(Cow::Borrowed(window)),
-                Some(Entry::Occupied(mut entry)) => entry.get_mut().to_mut().join(window),
+                Some(Entry::Occupied(mut entry)) => entry.get_mut().to_mut().join(window, events),
                 None => without_key += window.events.len() as u64,
             }
         }
@@ -876,6 +1079,12 @@ impl WindowCheckpoint {
     pub(crate) fn holds_nothing(&self) -> bool {
         let mut partitions = self.partitions.values();
         self.events.is_empty() && partitions.all(|partition| partition.events.is_empty())
+    }
+
+    fn held_mut(&mut self) -> impl Iterator<Item = &mut HeldEvent> {
+        let partitions = self.partitions.values_mut();
+        let by_key = partitions.flat_map(|partition| &mut partition.events);
+        self.events.iter_mut().chain(by_key)
     }
 
     /// The window's clock: to the nanosecond, or to the millisecond in a
@@ -910,7 +1119,7 @@ fn time_of(ns: Option<i64>, ms: Option<i64>) -> Option<chrono::DateTime<chrono::
 /// Checkpoint for partitioned window
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PartitionedWindowCheckpoint {
-    pub events: Vec<SerializableEvent>,
+    pub events: Vec<HeldEvent>,
     /// See [`WindowCheckpoint::window_start_ms`].
     pub window_start_ms: Option<i64>,
     /// See [`WindowCheckpoint::closed_through_ms`].
@@ -947,13 +1156,15 @@ impl PartitionedWindowCheckpoint {
     }
 
     /// Bring in the window of a key that is this one: the events of both, in
-    /// the order of their times. What comes before the end of the last window
-    /// that either closed is late. A sliding window opens with the first
-    /// event held, so that each is in one. A sliding count window has taken
-    /// since its last result what each of the two has.
-    fn join(&mut self, other: &Self) {
+    /// the order of their times, `events` being those of the checkpoint's list.
+    /// What comes before the end of the last window that either closed is late.
+    /// A sliding window opens with the first event held, so that each is in one.
+    /// A sliding count window has taken since its last result what each of the
+    /// two has.
+    fn join(&mut self, other: &Self, events: &[SharedEvent]) {
         self.events.extend_from_slice(&other.events);
-        self.events.sort_by_key(SerializableEvent::time);
+        let time = |held: &HeldEvent| held.of(events).timestamp;
+        self.events.sort_by_cached_key(time);
         if other.closed_through() > self.closed_through() {
             self.closed_through_ms = other.closed_through_ms;
             self.closed_through_ns = other.closed_through_ns;
@@ -972,8 +1183,9 @@ impl PartitionedWindowCheckpoint {
     }
 
     /// The key of the partition a snapshot filed under `text`, for a window
-    /// keyed by `field`. A snapshot written before keys had a kind filed a
-    /// number and a string of the same text under one text, and the events
+    /// keyed by `field`, `events` being those of the snapshot's list. A
+    /// snapshot written before keys had a kind filed a number and a string of
+    /// the same text under one text, and the events
     /// without the key under `"default"`: the key of the partition's first
     /// event stands in for it, and `None` says its events carry no key. A
     /// partition with no event and no key takes the one its text names;
@@ -981,16 +1193,22 @@ impl PartitionedWindowCheckpoint {
     /// [`EngineCheckpoint::check_partition_texts`] refuses first.
     ///
     /// [`MAX_VALUE_DEPTH`]: crate::MAX_VALUE_DEPTH
-    pub(crate) fn key(&self, field: &str, text: &str) -> Option<varpulis_core::PartitionKey> {
+    pub(crate) fn key(
+        &self,
+        field: &str,
+        text: &str,
+        events: &[SharedEvent],
+    ) -> Option<varpulis_core::PartitionKey> {
         use varpulis_core::PartitionKey;
         if let Some(key) = &self.key {
-            return Some(PartitionKey::from_value(serializable_to_value(key.clone())));
+            return Some(PartitionKey::from_value(ser_to_value(key.clone())));
         }
         match self.events.first() {
-            Some(event) => event
-                .fields
-                .get(field)
-                .map(|value| PartitionKey::from_value(serializable_to_value(value.clone()))),
+            Some(first) => {
+                let first = first.of(events);
+                let value = first.data.get(field)?;
+                Some(PartitionKey::from_value(value.clone()))
+            }
             None => partition_key_from_text(text).ok(),
         }
     }
@@ -1024,9 +1242,8 @@ pub enum StoreError {
 /// Current checkpoint schema version.
 ///
 /// A checkpoint is written in it when it holds what version 2 has no place for:
-/// an [`EngineCheckpoint::waiting`], a [`JoinCheckpoint::unmatched`], or a run
-/// that `RunCheckpoint::is_of_version_3` names. Any other is written in
-/// version 2.
+/// an event, in [`EngineCheckpoint::events`], or an
+/// [`EngineCheckpoint::waiting`]. Any other is written in version 2.
 pub const CHECKPOINT_VERSION: u32 = 3;
 
 /// Default version for deserialized checkpoints that lack a version field (pre-versioning).
@@ -1100,9 +1317,17 @@ pub struct EngineCheckpoint {
     /// event, and ends no run until then.
     #[serde(default)]
     pub made_type_clocks: HashMap<String, i64>,
+    /// The events that the windows, the runs, the joins, the matches and what
+    /// waits hold, each once, before the matches made of it: they name it by
+    /// its place here. Absent from the checkpoints of v0.11.0, which hold each
+    /// event whole wherever they hold it ([`HeldEvent::Whole`]).
+    #[serde(default)]
+    pub events: Vec<SerializableEvent>,
     /// What the streams have yet to read, what they keep of the order they read
     /// in, how late what a silence left comes, and how long each type had been
-    /// silent: `None` while there is none of it.
+    /// silent: `None` while there is none of it. It stays the last field: left
+    /// out when there is none, it would shift those after it in a binary
+    /// checkpoint, which is positional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<WaitingCheckpoint>,
 }
@@ -1111,11 +1336,8 @@ pub struct EngineCheckpoint {
 /// still to come.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WaitingCheckpoint {
-    /// The events and results that wait, each once, whatever the number of
-    /// streams that have yet to read it.
-    pub(crate) events: Vec<SerializableEvent>,
-    /// What each input event that one of them is or comes from has left of
-    /// its budget: steps, then bytes.
+    /// What each input event that something waiting is or comes from has left
+    /// of its budget: steps, then bytes.
     pub(crate) budgets: Vec<(u64, u64)>,
     /// The streams that have something to read, or that are below one, by
     /// name.
@@ -1176,7 +1398,7 @@ pub(crate) struct StreamWaitingCheckpoint {
 /// the others.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WaitingItem {
-    /// Its place in [`WaitingCheckpoint::events`].
+    /// Its place in [`EngineCheckpoint::events`].
     pub(crate) event: usize,
     /// The place of its input event in [`WaitingCheckpoint::budgets`].
     pub(crate) budget: usize,
@@ -1239,50 +1461,80 @@ impl EngineCheckpoint {
     /// all it holds. One that says a later version has lost what that version
     /// is for.
     pub(crate) fn version_needed(&self) -> u32 {
-        let mut patterns = self.sase_states.values();
-        let mut joins = self.join_states.values();
-        let of_version_3 = (self.waiting.as_ref()).is_some_and(WaitingCheckpoint::is_of_version_3)
-            || patterns.any(SaseCheckpoint::is_of_version_3)
-            || joins.any(|join| !join.unmatched.is_empty());
-        if of_version_3 {
-            3
-        } else {
+        let waiting = self.waiting.as_ref();
+        let of_version_3 = waiting.is_some_and(WaitingCheckpoint::is_of_version_3);
+        if self.events.is_empty() && !of_version_3 {
             2
+        } else {
+            3
         }
     }
 
     /// Validate and migrate a checkpoint to the current schema version.
     ///
     /// Returns `Err` if the checkpoint is from a future version that this
-    /// binary does not understand (forward-incompatible). A restore calls it
-    /// on a copy of its own: a checkpoint keeps the version it was written
-    /// with, which says whether it can hold what waits.
-    pub const fn validate_and_migrate(&mut self) -> Result<(), StoreError> {
+    /// binary does not understand (forward-incompatible), or if it does not
+    /// hold together: a part names an event that the checkpoint does not have, a
+    /// match lacks one that a step of it took, nothing holds an event, or a list
+    /// or a map, in a value or in the text of a key, is nested deeper than
+    /// [`MAX_VALUE_DEPTH`](crate::MAX_VALUE_DEPTH). A restore calls it before it
+    /// changes anything, on a copy of its own: a checkpoint keeps the version it
+    /// was written with, which says whether it can hold what waits.
+    pub fn validate_and_migrate(&mut self) -> Result<(), StoreError> {
         if self.version > CHECKPOINT_VERSION {
             return Err(StoreError::IncompatibleVersion {
                 checkpoint_version: self.version,
                 current_version: CHECKPOINT_VERSION,
             });
         }
+        self.check_partition_texts()?;
+        self.check_contents()?;
 
         // Apply sequential migrations: v1 → v2 → … → CHECKPOINT_VERSION
         // v1 → v2: source_offsets added. `#[serde(default)]` on the field
         // means older payloads deserialize with an empty map, so the only
         // migration step is bumping the stored version.
-        // v2 → v3: waiting, unmatched, and_before_forbidden and late_ns added,
-        // which a v2 checkpoint has none of.
-        if self.version < CHECKPOINT_VERSION {
-            self.version = CHECKPOINT_VERSION;
-        }
-
+        // v2 → v3: each event has a place in one list, and what holds it names
+        // the place.
+        self.list_whole_events();
+        self.version = CHECKPOINT_VERSION;
         Ok(())
+    }
+
+    /// Give a place in the list to each event that a window, a run or a join
+    /// has whole. A run of v0.11.0 has one event whole wherever it holds it: in
+    /// its stack, as the last of a step and in the list of its closures. Those
+    /// of the runs that say the same take one place.
+    fn list_whole_events(&mut self) {
+        let Self {
+            window_states,
+            sase_states,
+            join_states,
+            events,
+            ..
+        } = self;
+        let mut list = |event| {
+            events.push(event);
+            events.len() - 1
+        };
+        let windows = window_states.values_mut();
+        let windows = windows.flat_map(WindowCheckpoint::held_mut);
+        let joins = join_states.values_mut();
+        let joins = joins.flat_map(|join| join.buffers.values_mut());
+        let joins = joins.flat_map(HashMap::values_mut).flatten();
+        for held in windows.chain(joins.map(|(_, held)| held)) {
+            held.take_place(&mut list);
+        }
+        let mut of_runs = FxHashMap::default();
+        for held in sase_states.values_mut().flat_map(SaseCheckpoint::held_mut) {
+            held.take_place(|event| *of_runs.entry(event.key()).or_insert_with(|| list(event)));
+        }
     }
 
     /// Refuses a checkpoint that files a partition, of a window, a pattern
     /// or a join, under a text that names a key nested deeper than
-    /// [`MAX_VALUE_DEPTH`](crate::MAX_VALUE_DEPTH). A restore calls it
-    /// before it changes anything.
-    pub fn check_partition_texts(&self) -> Result<(), StoreError> {
+    /// [`MAX_VALUE_DEPTH`](crate::MAX_VALUE_DEPTH).
+    fn check_partition_texts(&self) -> Result<(), StoreError> {
         let windows = self
             .window_states
             .values()
@@ -1296,8 +1548,6 @@ impl EngineCheckpoint {
             .values()
             .flat_map(|join| join.buffers.values())
             .flat_map(HashMap::keys);
-        let unmatched = self.join_states.values().flat_map(|join| &join.unmatched);
-        let joins = joins.chain(unmatched.map(|event| &event.key));
         for text in windows.chain(patterns).chain(joins) {
             partition_key_from_text(text)?;
         }
@@ -1305,13 +1555,12 @@ impl EngineCheckpoint {
     }
 
     /// Refuses a checkpoint that holds a match without an event that a step
-    /// of it took; an event waiting that it does not hold; or a list or a map
-    /// nested deeper than
+    /// of it took; a part that names an event by a place the list does not
+    /// have; an event that nothing holds; or a list or a map nested deeper than
     /// [`MAX_VALUE_DEPTH`](crate::MAX_VALUE_DEPTH) levels, with the error
     /// writing it gives: one read from bytes holds none, as reading refuses
-    /// them, and one made in memory can. A restore calls it before it
-    /// changes anything.
-    pub(crate) fn check_contents(&self) -> Result<(), StoreError> {
+    /// them, and one made in memory can.
+    fn check_contents(&self) -> Result<(), StoreError> {
         // Every field is named, so that a field added to hold values is
         // checked here or said to hold none.
         let Self {
@@ -1331,10 +1580,20 @@ impl EngineCheckpoint {
             latest_event_time: _,
             latest_event_time_by_type: _,
             made_type_clocks: _,
+            events,
             waiting,
         } = self;
-        window_states.values().try_for_each(window_within)?;
-        for pattern in sase_states.values() {
+        let mut listed = Listed(vec![false; events.len()]);
+        for (place, event) in events.iter().enumerate() {
+            event_within(place, event)?;
+            for held in event.steps.iter().flat_map(|step| &step.events) {
+                listed.0[*held] = true;
+            }
+        }
+        for (name, window) in in_order(window_states) {
+            window_within(name, window, &mut listed)?;
+        }
+        for (name, pattern) in in_order(sase_states) {
             let SaseCheckpoint {
                 active_runs,
                 partitioned_runs,
@@ -1358,9 +1617,9 @@ impl EngineCheckpoint {
             active_runs
                 .iter()
                 .chain(partitioned)
-                .try_for_each(run_within)?;
+                .try_for_each(|run| run_within(name, run, &mut listed))?;
         }
-        for join in join_states.values() {
+        for (name, join) in in_order(join_states) {
             let JoinCheckpoint {
                 buffers,
                 sources: _,
@@ -1370,26 +1629,21 @@ impl EngineCheckpoint {
                 shape: _,
                 unmatched,
             } = join;
-            let mut events = buffers.values().flat_map(HashMap::values).flatten();
-            events.try_for_each(|(_, event)| event_within(event))?;
-            for UnmatchedCheckpoint { source, key, event } in unmatched {
-                match event {
-                    UnmatchedEvent::LetGo(event) => event_within(event)?,
-                    UnmatchedEvent::Held(at) => {
-                        let held = buffers.get(source).and_then(|keyed| keyed.get(key));
-                        if held.is_none_or(|events| *at >= events.len()) {
-                            return Err(StoreError::SerializationError(format!(
-                                "an event of '{source}' waits in a join that does not hold it"
-                            )));
-                        }
-                    }
-                }
-            }
+            let held = buffers.values().flat_map(HashMap::values).flatten();
+            listed.hold_each(name, held.map(|(_, event)| event))?;
+            let mut alone = unmatched.iter();
+            alone.try_for_each(|waiting| listed.hold(name, waiting.event))?;
         }
         if let Some(waiting) = waiting {
-            waiting.within()?;
+            waiting.within(&mut listed)?;
         }
-        variables.values().try_for_each(value_within)
+        variables.values().try_for_each(value_within)?;
+        if listed.0.contains(&false) {
+            return Err(StoreError::Unfit(
+                "it is not whole: it has events that nothing in it holds".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1399,7 +1653,6 @@ impl WaitingCheckpoint {
     /// restore.
     pub(crate) fn is_of_version_3(&self) -> bool {
         let Self {
-            events,
             budgets: _,
             streams,
             numbers: _,
@@ -1407,13 +1660,12 @@ impl WaitingCheckpoint {
             held: _,
             silence: _,
         } = self;
-        !events.is_empty() || !streams.is_empty() || !first_behind_ns.is_empty()
+        !streams.is_empty() || !first_behind_ns.is_empty()
     }
 
     /// [`EngineCheckpoint::check_contents`]'s test for what waits.
-    fn within(&self) -> Result<(), StoreError> {
+    fn within(&self, listed: &mut Listed) -> Result<(), StoreError> {
         let Self {
-            events,
             budgets,
             streams,
             numbers: _,
@@ -1421,20 +1673,61 @@ impl WaitingCheckpoint {
             held: _,
             silence: _,
         } = self;
-        events.iter().try_for_each(event_within)?;
-        let mut items = streams.iter().flat_map(|(name, stream)| {
-            let items = stream.items.iter();
-            items.map(move |item| (name, item))
-        });
-        let lost =
-            items.find(|(_, item)| item.event >= events.len() || item.budget >= budgets.len());
-        match lost {
-            Some((stream, _)) => Err(StoreError::SerializationError(format!(
-                "stream '{stream}' waits for an event that the checkpoint does not hold"
-            ))),
-            None => Ok(()),
+        let mut budgets = Listed(vec![false; budgets.len()]);
+        for (name, stream) in in_order(streams) {
+            for item in &stream.items {
+                listed.hold(name, item.event)?;
+                budgets.hold(name, item.budget)?;
+            }
         }
+        Ok(())
     }
+}
+
+/// [`EngineCheckpoint::check_contents`]'s test for what names the events of a
+/// checkpoint's list: for each place, whether something does.
+struct Listed(Vec<bool>);
+
+impl Listed {
+    /// The stream `name` holds the event at `place`.
+    fn hold(&mut self, name: &str, place: usize) -> Result<(), StoreError> {
+        let held = self.0.get_mut(place).ok_or_else(|| {
+            let why = format!("stream '{name}' holds an event that the checkpoint does not have");
+            StoreError::SerializationError(why)
+        })?;
+        *held = true;
+        Ok(())
+    }
+
+    /// The same for each of those that a part of the stream `name` holds.
+    fn hold_each<'a>(
+        &mut self,
+        name: &str,
+        held: impl IntoIterator<Item = &'a HeldEvent>,
+    ) -> Result<(), StoreError> {
+        held.into_iter().try_for_each(|held| match held {
+            HeldEvent::At(place) => self.hold(name, *place),
+            // None comes before it, for a match to be made of.
+            HeldEvent::Whole(event) => event_within(0, event),
+        })
+    }
+}
+
+/// By name, so that a snapshot is refused with the same words each time.
+pub(crate) fn in_order<V>(parts: &HashMap<String, V>) -> BTreeMap<&str, &V> {
+    let parts = parts.iter();
+    parts.map(|(name, part)| (name.as_str(), part)).collect()
+}
+
+/// By the text of its key, so that the events of a snapshot have the same
+/// places each time.
+pub(crate) fn by_key_text<V>(
+    parts: &FxHashMap<varpulis_core::PartitionKey, V>,
+) -> BTreeMap<String, (&varpulis_core::PartitionKey, &V)> {
+    let parts = parts.iter();
+    parts
+        .map(|(key, part)| (key.snapshot_text(), (key, part)))
+        .collect()
 }
 
 /// Whether `value` nests at most `room` levels of lists and maps (a list of
@@ -1466,29 +1759,31 @@ fn value_within(value: &SerializableValue) -> Result<(), StoreError> {
     }
 }
 
-fn event_within(event: &SerializableEvent) -> Result<(), StoreError> {
-    // No event in the list has a list of its own.
-    for (place, event) in event.taken.iter().chain([event]).enumerate() {
-        let SerializableEvent {
-            event_type: _,
-            timestamp_ms: _,
-            fields,
-            timestamp_ns: _,
-            steps,
-            taken: _,
-        } = event;
-        fields.values().try_for_each(value_within)?;
-        if let Some(step) = steps.iter().find(|step| !step.is_held(place)) {
-            return Err(StoreError::SerializationError(format!(
-                "a match without an event that its step '{}' took",
-                step.name
-            )));
-        }
+/// The same for the event at `place` in the list.
+fn event_within(place: usize, event: &SerializableEvent) -> Result<(), StoreError> {
+    let SerializableEvent {
+        event_type,
+        timestamp_ms: _,
+        fields,
+        timestamp_ns: _,
+        steps,
+    } = event;
+    fields.values().try_for_each(value_within)?;
+    match steps.iter().find(|step| !step.is_held(place)) {
+        // A match has the name of its stream.
+        Some(step) => Err(StoreError::SerializationError(format!(
+            "a match of '{event_type}' without an event that its step '{}' took",
+            step.name
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-fn window_within(window: &WindowCheckpoint) -> Result<(), StoreError> {
+fn window_within(
+    name: &str,
+    window: &WindowCheckpoint,
+    listed: &mut Listed,
+) -> Result<(), StoreError> {
     let WindowCheckpoint {
         events,
         window_start_ms: _,
@@ -1502,7 +1797,7 @@ fn window_within(window: &WindowCheckpoint) -> Result<(), StoreError> {
         window_start_ns: _,
         shape: _,
     } = window;
-    events.iter().try_for_each(event_within)?;
+    listed.hold_each(name, events)?;
     partitions.values().try_for_each(|partition| {
         let PartitionedWindowCheckpoint {
             events,
@@ -1513,7 +1808,7 @@ fn window_within(window: &WindowCheckpoint) -> Result<(), StoreError> {
             closed_through_ns: _,
             window_start_ns: _,
         } = partition;
-        events.iter().try_for_each(event_within)?;
+        listed.hold_each(name, events)?;
         key.iter().try_for_each(value_within)
     })
 }
@@ -1523,7 +1818,7 @@ pub(crate) fn span_ns(span: std::time::Duration) -> u64 {
     u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
 }
 
-fn run_within(run: &RunCheckpoint) -> Result<(), StoreError> {
+fn run_within(name: &str, run: &RunCheckpoint, listed: &mut Listed) -> Result<(), StoreError> {
     let RunCheckpoint {
         current_state: _,
         stack,
@@ -1549,7 +1844,7 @@ fn run_within(run: &RunCheckpoint) -> Result<(), StoreError> {
         event_time_within_ns: _,
         event_time_started_at_ns: _,
         event_time_deadline_ns: _,
-        closures: _,
+        closures,
         and_waits_for: _,
         and_before_forbidden: _,
         late_ns: _,
@@ -1557,11 +1852,13 @@ fn run_within(run: &RunCheckpoint) -> Result<(), StoreError> {
     let stacked = stack
         .iter()
         .map(|StackEntryCheckpoint { event, alias: _ }| event);
-    stacked
+    let listed_by_closures = closures.iter().flat_map(|closure| &closure.events);
+    let held = stacked
         .chain(captured.values())
         .chain(kleene_events.iter().flatten())
-        .chain(and_waiting)
-        .try_for_each(event_within)?;
+        .chain(listed_by_closures)
+        .chain(and_waiting);
+    listed.hold_each(name, held)?;
     partition_key.iter().try_for_each(value_within)
 }
 
@@ -1643,19 +1940,26 @@ pub struct SaseCheckpoint {
 }
 
 impl SaseCheckpoint {
-    fn runs(&self) -> impl Iterator<Item = &RunCheckpoint> {
-        let partitioned = self.partitioned_runs.values().flatten();
-        self.active_runs.iter().chain(partitioned)
-    }
-
-    /// Whether one of its runs is (`RunCheckpoint::is_of_version_3`).
-    pub(crate) fn is_of_version_3(&self) -> bool {
-        self.runs().any(RunCheckpoint::is_of_version_3)
-    }
-
     /// Whether no match had begun.
     pub(crate) fn holds_nothing(&self) -> bool {
-        self.runs().next().is_none()
+        let mut partitioned = self.partitioned_runs.values();
+        self.active_runs.is_empty() && partitioned.all(Vec::is_empty)
+    }
+
+    /// The events that its runs hold: taken, the last of a step, listed by a
+    /// closure or waiting in an `and`.
+    pub(crate) fn held_mut(&mut self) -> impl Iterator<Item = &mut HeldEvent> {
+        let partitioned = self.partitioned_runs.values_mut().flatten();
+        let runs = self.active_runs.iter_mut().chain(partitioned);
+        runs.flat_map(|run| {
+            let closures = run.closures.iter_mut();
+            let stacked = run.stack.iter_mut().map(|entry| &mut entry.event);
+            stacked
+                .chain(run.captured.values_mut())
+                .chain(run.kleene_events.iter_mut().flatten())
+                .chain(closures.flat_map(|closure| &mut closure.events))
+                .chain(&mut run.and_waiting)
+        })
     }
 }
 
@@ -1676,8 +1980,8 @@ pub struct RunCheckpoint {
     pub current_state: usize,
     /// Stack of matched events
     pub stack: Vec<StackEntryCheckpoint>,
-    /// Captured events by alias, written and read back in the run's order
-    pub captured: IndexMap<String, SerializableEvent, FxBuildHasher>,
+    /// Captured events, by alias
+    pub captured: IndexMap<String, HeldEvent, FxBuildHasher>,
     /// Event-time when this run started (ms since epoch)
     pub event_time_started_at_ms: Option<i64>,
     /// Event-time deadline (ms since epoch)
@@ -1688,9 +1992,11 @@ pub struct RunCheckpoint {
     pub invalidated: bool,
     /// Number of pending negation constraints
     pub pending_negation_count: usize,
-    /// The events the run's closures list, one closure after the other (the
-    /// combinations of them are rebuilt on restore)
-    pub kleene_events: Option<Vec<SerializableEvent>>,
+    /// The events that the run's closures list, one closure after the other,
+    /// in a checkpoint that does not say whose they are, as those of v0.11.0.
+    /// `None` in any other ([`Self::closures`]): the field keeps the place of
+    /// those after it, a binary checkpoint being positional.
+    pub kleene_events: Option<Vec<HeldEvent>>,
     // The fields above are the ones v0.11.0 writes, in its order.
     /// Wall-clock WITHIN deadline (ms since epoch) of a run under processing
     /// time. `None` under event time, or when the pattern carries no WITHIN.
@@ -1712,7 +2018,7 @@ pub struct RunCheckpoint {
     /// Events of an `and` operand waiting for the operand whose alias their
     /// `where` reads, oldest first.
     #[serde(default)]
-    pub and_waiting: Vec<SerializableEvent>,
+    pub and_waiting: Vec<HeldEvent>,
     /// Whether the first of `and_waiting` is the event that opened the run.
     #[serde(default)]
     pub and_anchored: bool,
@@ -1786,8 +2092,8 @@ pub struct RunCheckpoint {
     #[serde(default)]
     pub event_time_deadline_ns: Option<i64>,
     /// What each closure of the run took, in the order they took their first
-    /// event. Absent from older checkpoints, whose restore reads whose the
-    /// events are from their aliases in `stack`.
+    /// event. Absent from older checkpoints ([`Self::kleene_events`]), whose
+    /// restore reads whose the events are from their aliases in `stack`.
     #[serde(default)]
     pub closures: Vec<ClosureCheckpoint>,
     /// The operands that each event of `and_waiting` waits for, in its order:
@@ -1809,34 +2115,16 @@ pub struct RunCheckpoint {
     pub late_ns: Option<u64>,
 }
 
-impl RunCheckpoint {
-    /// Whether version 2 has no place for something the run holds: a
-    /// [`late_ns`](Self::late_ns), an
-    /// [`and_before_forbidden`](Self::and_before_forbidden), an event of a closure
-    /// that waits no more ([`ClosureCheckpoint::gone`]), or two places in one
-    /// family. It tells the families by their number alone, and a run has
-    /// two under one number in an `or` that starts an alternative of another.
-    fn is_of_version_3(&self) -> bool {
-        let families = &self.or_families;
-        let again = |(at, own): (usize, &OrFamilyCheckpoint)| {
-            families[..at].iter().any(|m| m.family == own.family)
-        };
-        self.late_ns.is_some()
-            || self.and_before_forbidden.is_some()
-            || self.closures.iter().any(|closure| !closure.gone.is_empty())
-            || families.iter().enumerate().any(again)
-    }
-}
-
 /// What a closure of a run took, in a [`RunCheckpoint`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ClosureCheckpoint {
     /// Its alias, or the name the engine gives a closure written without one.
     pub alias: Option<String>,
-    /// How many events it lists: those of [`RunCheckpoint::kleene_events`]
-    /// after those of the closures before it.
-    pub listed: usize,
+    /// The events it lists, in their order: some of those that
+    /// [`RunCheckpoint::stack`] has under its alias, all of them unless another
+    /// step has that alias too.
+    pub events: Vec<HeldEvent>,
     /// How many events it took past them. The last of these is the one
     /// [`RunCheckpoint::captured`] holds under its alias.
     pub truncated: u32,
@@ -1870,7 +2158,7 @@ pub struct OrFamilyCheckpoint {
 /// Checkpoint for a stack entry in a SASE+ run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StackEntryCheckpoint {
-    pub event: SerializableEvent,
+    pub event: HeldEvent,
     pub alias: Option<String>,
 }
 
@@ -1881,7 +2169,7 @@ pub struct JoinCheckpoint {
     /// order the join took them). The first of each pair is the event's
     /// time in milliseconds, for older readers: a restore reads the time
     /// the event carries.
-    pub buffers: HashMap<String, HashMap<String, Vec<(i64, SerializableEvent)>>>,
+    pub buffers: HashMap<String, HashMap<String, Vec<(i64, HeldEvent)>>>,
     /// Source stream names
     pub sources: Vec<String>,
     /// The field that each source is keyed by. A restore in a program that
@@ -1925,19 +2213,9 @@ impl JoinCheckpoint {
 pub struct UnmatchedCheckpoint {
     /// The source that gave it.
     pub source: String,
-    /// The text of its key, as in [`JoinCheckpoint::buffers`].
-    pub key: String,
-    pub event: UnmatchedEvent,
-}
-
-/// Where the event of an [`UnmatchedCheckpoint`] is.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum UnmatchedEvent {
-    /// Among those the join holds for a match: at this place in the list of
-    /// its key.
-    Held(usize),
-    /// Here: the join has let go of it.
-    LetGo(Box<SerializableEvent>),
+    /// Its place in [`EngineCheckpoint::events`], that of an event of the
+    /// buffers as long as the join holds it for a match too.
+    pub event: usize,
 }
 
 /// Checkpoint for per-source watermark tracking.
@@ -1983,7 +2261,7 @@ pub(crate) fn value_to_ser(v: &varpulis_core::Value) -> SerializableValue {
 
 /// Convert SerializableValue to Value (pub(crate) re-export)
 pub(crate) fn ser_to_value(sv: SerializableValue) -> varpulis_core::Value {
-    serializable_to_value(sv)
+    serializable_to_value(sv, &mut Names::default())
 }
 
 #[cfg(test)]
@@ -2010,6 +2288,38 @@ mod tests {
         assert_eq!(restored.get_int("count"), Some(42));
         assert_eq!(restored.get_float("value"), Some(1.5));
         assert_eq!(restored.get_str("name"), Some("test"));
+    }
+
+    /// Restored events have the names of their fields in common, and their
+    /// short texts, the keys of a map and what it holds too.
+    #[test]
+    fn restored_events_share_their_names_and_short_texts() {
+        use varpulis_core::Value;
+        let long = "x".repeat(Names::LONGEST + 1);
+        let list = [1i64, 2].map(|id| {
+            let within = [("port".into(), Value::Int(id)), ("host".into(), "a".into())];
+            let event = Event::new("Login").with_field("status", "ok");
+            let event = event.with_field("text", long.as_str());
+            let event = event.with_field("from", Value::map(within.into_iter().collect()));
+            SerializableEvent::from(&event)
+        });
+        let events = shared_events(list.into());
+        let [first, second] = [0, 1].map(|at| &events[at].data);
+        let names = |of: &IndexMap<Arc<str>, Value, FxBuildHasher>| -> Vec<*const u8> {
+            of.keys().map(|name| name.as_ptr()).collect()
+        };
+        assert_eq!(names(first), names(second));
+        let same = |a: &Value, b: &Value| match (a, b) {
+            (Value::Str(a), Value::Str(b)) => Arc::ptr_eq(a, b),
+            other => panic!("{other:?}"),
+        };
+        assert!(same(&first["status"], &second["status"]));
+        assert!(!same(&first["text"], &second["text"]));
+        let (Value::Map(first), Value::Map(second)) = (&first["from"], &second["from"]) else {
+            panic!("{first:?} {second:?}")
+        };
+        assert_eq!(names(first), names(second));
+        assert!(same(&first["host"], &second["host"]));
     }
 
     /// A value of `levels` lists one inside another, around `leaf`.
@@ -2096,7 +2406,8 @@ mod tests {
 
     /// A float reads from a number, an integer too, or from "NaN", "inf"
     /// or "-inf", in JSON and, with `binary-codec`, in MessagePack. Any
-    /// other string is refused.
+    /// other string is refused. A null, which an earlier version writes for the
+    /// three, reads as a NaN, at any level of a value.
     #[test]
     fn a_float_reads_from_a_number_or_one_of_three_strings() {
         let float = |value: SerializableValue| match value {
@@ -2126,8 +2437,23 @@ mod tests {
                 "{text}: {err}"
             );
         }
-        assert!(read(r#"{"Float":null}"#).is_err());
+        for text in [
+            r#"{"Float":null}"#,
+            r#"{"Array":[{"Float":null}]}"#,
+            r#"{"Map":[["k",{"Float":null}]]}"#,
+        ] {
+            let mut value = read(text).unwrap();
+            while let SerializableValue::Array(_) | SerializableValue::Map(_) = value {
+                value = match value {
+                    SerializableValue::Array(mut items) => items.remove(0),
+                    SerializableValue::Map(mut entries) => entries.remove(0).1,
+                    other => other,
+                };
+            }
+            assert!(float(value).is_nan(), "{text}");
+        }
         assert!(read(r#"{"Float":true}"#).is_err());
+        assert!(read(r#"{"Int":null}"#).is_err());
         #[cfg(feature = "binary-codec")]
         {
             // A map of one entry, the variant's name, then the string.

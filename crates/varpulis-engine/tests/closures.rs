@@ -16,7 +16,7 @@
 //! fed in one batch ([`at_once`]).
 
 use varpulis_engine::{Emit, Program};
-use varpulis_runtime::persistence::{EngineCheckpoint, RunCheckpoint};
+use varpulis_runtime::persistence::{EngineCheckpoint, HeldEvent, StackEntryCheckpoint};
 use varpulis_runtime::{codec, Event, StreamingEventReader};
 
 /// The events of an event file's lines, `@60s Order { id: 1 }`.
@@ -709,24 +709,62 @@ fn a_closure_at_its_edges_gives_what_the_guide_says() {
     }
 }
 
-/// The checkpoint of a program, changed by `change` in each of its runs.
-fn with_runs(program: &Program, change: impl Fn(&mut RunCheckpoint)) -> Vec<u8> {
+/// The checkpoint of a program, with its runs as v0.11.0 writes them: each event
+/// whole wherever a run holds it, the first twenty that its closures took in one
+/// list, without the one that brought the run from a closure into the next, and
+/// no name for a closure written without one.
+fn as_v0_11_0(program: &Program) -> Vec<u8> {
     let snapshot = program.snapshot().unwrap();
     let mut checkpoint: EngineCheckpoint = codec::deserialize(&snapshot).unwrap();
+    let events = std::mem::take(&mut checkpoint.events);
+    let whole = |held: &mut HeldEvent| {
+        if let HeldEvent::At(place) = held {
+            *held = HeldEvent::Whole(Box::new(events[*place].clone()));
+        }
+    };
+    checkpoint.version = 2;
     for sase in checkpoint.sase_states.values_mut() {
         let partitions = sase.partitioned_runs.values_mut().flatten();
-        sase.active_runs
-            .iter_mut()
-            .chain(partitions)
-            .for_each(&change);
+        for run in sase.active_runs.iter_mut().chain(partitions) {
+            let closures = std::mem::take(&mut run.closures);
+            // What a closure took: its place among them, and the event's type.
+            let taken = |entry: &StackEntryCheckpoint| {
+                let HeldEvent::At(place) = entry.event else {
+                    unreachable!("a place, in a checkpoint just taken")
+                };
+                let mut each = closures.iter().map(|closure| closure.events.iter());
+                let took = |held: &HeldEvent| matches!(held, HeldEvent::At(at) if *at == place);
+                let closure = each.position(|mut held| held.any(took));
+                closure.map(|closure| (closure, &events[place].event_type))
+            };
+            let mut listed = Vec::new();
+            let mut before = None;
+            for entry in &run.stack {
+                let by = taken(entry);
+                let from_a_closure = before.is_some() && before != by;
+                if by.is_some() && !from_a_closure && listed.len() < 20 {
+                    listed.push(entry.event.clone());
+                }
+                before = by;
+            }
+            run.captured.retain(|alias, _| !alias.starts_with('#'));
+            for entry in &mut run.stack {
+                entry.alias = entry.alias.take().filter(|alias| !alias.starts_with('#'));
+                whole(&mut entry.event);
+            }
+            let held = run.captured.values_mut().chain(&mut listed);
+            held.for_each(whole);
+            run.kleene_events = Some(listed);
+        }
     }
     codec::serialize(&checkpoint, codec::CheckpointFormat::active()).unwrap()
 }
 
 /// A checkpoint of v0.11.0 says which events a run holds and under which
 /// alias, not what each of its closures took. It lists the first twenty that
-/// its closures took, a second closure's first event past them on the stack
-/// alone, and gives no name to the events of a closure written without one.
+/// its closures took, has the first event of a closure that follows another on
+/// the stack alone, and gives no name to the events of a closure written without
+/// one.
 #[test]
 fn a_run_of_v0_11_0_goes_on_with_what_each_closure_holds() {
     let lines = |b, c| {
@@ -756,20 +794,158 @@ fn a_run_of_v0_11_0_goes_on_with_what_each_closure_holds() {
         for event in events(&lines(20, 1)) {
             assert!(written.feed(event).unwrap().is_empty());
         }
-        let snapshot = with_runs(&written, |run| {
-            run.closures.clear();
-            run.kleene_events.as_mut().unwrap().truncate(20);
-            run.captured.retain(|alias, _| !alias.starts_with('#'));
-            for entry in &mut run.stack {
-                entry.alias = entry.alias.take().filter(|alias| !alias.starts_with('#'));
-            }
-        });
         let mut restored = compile(&vpl);
-        restored.restore(&snapshot).unwrap();
+        restored.restore(&as_v0_11_0(&written)).unwrap();
         let mut out = Vec::new();
         for event in events(&(risen("C", 102, 2) + "@200s D { v: 0 }\n")) {
             out.extend(shown(&restored.feed(event).unwrap()));
         }
         assert_eq!(out, matches, "{vpl}");
     }
+}
+
+/// A program whose closure reads one key is put back with a run of v0.11.0 that
+/// took others: each event waits for its own, as in a run of this version.
+#[test]
+fn a_run_of_v0_11_0_in_a_program_that_changed_has_each_event_wait_for_its_own() {
+    let reading = |condition: &str| {
+        format!(
+            "stream S = A as a -> all B{condition} as b -> C where k == b.k as c .within(5m) .each()
+                .emit(v: b.v, c: c.v)\n"
+        )
+    };
+    let (any, one) = (reading(""), reading(" where k == a.k"));
+    let mut before = compile(&any);
+    let held = "@0s A { k: 1, v: 0 }\n@1s B { k: 1, v: 1 }\n@2s B { k: 2, v: 2 }\n";
+    for event in events(held) {
+        assert!(before.feed(event).unwrap().is_empty());
+    }
+    let [own, of_v0_11_0] = [before.snapshot().unwrap(), as_v0_11_0(&before)].map(|snapshot| {
+        let mut restored = compile(&one);
+        restored.restore(&snapshot).unwrap();
+        let rest = events("@3s C { k: 2, v: 3 }\n@4s C { k: 1, v: 4 }\n").into_iter();
+        let given = rest.map(|event| shown(&restored.feed(event).unwrap()));
+        given.collect::<Vec<_>>()
+    });
+    assert_eq!(own, [["c=3 v=2 @3"], ["c=4 v=1 @4"]]);
+    assert_eq!(of_v0_11_0, own);
+}
+
+/// The step before a closure can read its type under its name, or under none
+/// either: its event is not the closure's once the list of the run is full, nor
+/// before. Of what a closure read past its list, a run of v0.11.0 says nothing,
+/// and the `match_count` of the longest match has not that.
+#[test]
+fn a_run_of_v0_11_0_with_a_full_list_has_the_event_of_the_step_before_apart() {
+    for (read, each) in [(20, 190), (21, 210), (25, 290)] {
+        for (mode, results) in [("", each), (".each()", each), (".longest()", read - 1)] {
+            let said = mode != ".longest()" || read <= 21;
+            let count = if said { "match_count" } else { "0" };
+            for (name, emit) in [(" as b", "of: collect(b.v), n: "), ("", "n: ")] {
+                let vpl = format!(
+                    "stream S = B{name} -> all B{name} -> C as c .within(5m) {mode}
+                        .emit({emit}{count})\n"
+                );
+                let mut never = compile(&vpl);
+                for event in events(&risen("B", 1, read)) {
+                    assert!(never.feed(event).unwrap().is_empty());
+                }
+                let mut restored = compile(&vpl);
+                restored.restore(&as_v0_11_0(&never)).unwrap();
+                let last = &events("@200s C { v: 0 }\n")[0];
+                let ends = |program: &mut Program| shown(&program.feed(last.clone()).unwrap());
+                let given = ends(&mut never);
+                assert_eq!(given.len(), results, "{read} events\n{vpl}");
+                assert_eq!(ends(&mut restored), given, "{read} events\n{vpl}");
+            }
+        }
+    }
+}
+
+/// The closures of a run of v0.11.0 have what they took, after any event, where
+/// a step beside them reads the same type and has no name either, or has the
+/// closure's: the run's list, the steps and the conditions tell which is which.
+#[test]
+fn a_run_of_v0_11_0_has_the_events_of_each_closure_apart() {
+    for (steps, fed) in [
+        (
+            "A as a -> all B where v < 9 -> B where v == 9 -> C as c",
+            "A0 B1 B2 B3 B9 C10",
+        ),
+        (
+            "A as a -> all B where v < 5 -> all B where v >= 5 -> C as c",
+            "A0 B1 B2 B7 B8 C9",
+        ),
+        (
+            "A as a -> all B where v < 5 -> all B where v >= 5 and v < 9 \
+             -> B where v == 9 -> C as c",
+            "A0 B1 B2 B7 B8 B9 C10",
+        ),
+        ("all B as b -> C as b -> D as d", "B1 B2 C3 D4"),
+        ("C as b -> all B as b -> D as d", "C1 B2 B3 D4"),
+        (
+            "all A as a -> B as b -> all B as b -> C as c",
+            "A0 A1 B2 B3 B4 C5",
+        ),
+        (
+            "A as a -> (B as b or B as b -> B as b) -> all B as b -> C as c",
+            "A0 B1 B2 B3 B4 C5",
+        ),
+        (
+            "all B as b -> B where v == 9 as b -> D as d",
+            "B1 B2 B9 D10",
+        ),
+        (
+            "A as a -> all B where v < 3 -> B where v == 3 -> all B where v > 3 -> C as c",
+            "A0 B1 B2 B3 B4 B5 C6",
+        ),
+        (
+            "A as a -> all B where v < 9 -> D as d -> all B where v < 9 -> C as c",
+            "A0 B1 D2 B3 B4 C5",
+        ),
+    ] {
+        let lines = fed.split(' ').map(|event| {
+            let (ty, second) = event.split_at(1);
+            format!("@{second}s {ty} {{ v: {second} }}\n")
+        });
+        let input = events(&lines.collect::<String>());
+        for mode in [".each()", ".longest()", ".subsets()"] {
+            let emit = if steps.contains(" as b") {
+                "n: match_count, of_b: count(b), last: b.v"
+            } else {
+                "n: match_count"
+            };
+            let vpl = &written(steps, "5m", &format!("{mode} .emit({emit})"))[0];
+            let feed = |program: &mut Program, events: &[Event]| -> Vec<_> {
+                let each = events.iter().map(|event| program.feed(event.clone()));
+                each.map(|results| shown(&results.unwrap())).collect()
+            };
+            let whole = feed(&mut compile(vpl), &input);
+            assert!(!whole.last().unwrap().is_empty(), "{vpl}");
+            for cut in 1..input.len() {
+                let mut before = compile(vpl);
+                feed(&mut before, &input[..cut]);
+                let mut restored = compile(vpl);
+                restored.restore(&as_v0_11_0(&before)).unwrap();
+                let rest = feed(&mut restored, &input[cut..]);
+                assert_eq!(rest, whole[cut..], "after {cut} events\n{vpl}");
+            }
+        }
+    }
+}
+
+/// Two events of v0.11.0 that differ in their time alone are two, each with the
+/// run that it began.
+#[test]
+fn two_events_of_v0_11_0_that_differ_in_their_time_alone_are_two() {
+    let vpl = "stream S = A as a -> B as b .within(5m) .emit(ms: match_duration_ms)\n";
+    let input = events("@0s A { v: 1 }\n@2s A { v: 1 }\n@9s B { v: 1 }\n");
+    let mut before = compile(vpl);
+    for event in &input[..2] {
+        before.feed(event.clone()).unwrap();
+    }
+    let mut restored = compile(vpl);
+    restored.restore(&as_v0_11_0(&before)).unwrap();
+    let results = restored.feed(input[2].clone()).unwrap();
+    assert_eq!(shown(&results), ["ms=9000 @9", "ms=7000 @9"]);
 }

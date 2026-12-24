@@ -668,6 +668,280 @@ fn a_condition_keeps_the_same_events_wherever_it_is_written() {
     assert_eq!((some, all), (conditions.len(), 0));
 }
 
+/// In the condition of a step on `T`, `T.x` is read of the event that it judges, as
+/// in the `.where()` of a stream on `T`: its field `x`, else the entry `x` of an
+/// object `T` that it carries, which `T.T.x` always is. So it is by the name `B` of
+/// the stream that the step is written with, and by the type `T` that `B` filters, also
+/// where the step has that name for its alias, in a sequence and between two operands. A
+/// closure has its last event by what it is written with (`events_by_name.rs`).
+#[test]
+fn a_step_reads_the_event_it_judges_by_its_type() {
+    const EVENTS: [&str; 8] = [
+        r#""x": 1"#,
+        r#""x": 2"#,
+        r#""@": {"x": 1}"#,
+        r#""x": 2, "@": {"x": 1}"#,
+        r#""x": 1, "@": {"x": 2}"#,
+        r#""@": 5"#,
+        r#""x": 1.0, "@": {"x": 1.0}"#,
+        r#""o": {"x": 1}, "xs": [1, 2]"#,
+    ];
+    // Each condition, `@` for the name, with the events it keeps.
+    let conditions: [(&str, &[usize]); 11] = [
+        ("@.x == 1", &[0, 2, 4, 6]),
+        ("1 == @?.x", &[0, 2, 4, 6]),
+        ("is_one(@.x)", &[0, 2, 4, 6]),
+        ("[1, 3].contains(@.x)", &[0, 2, 4, 6]),
+        ("body()", &[0, 2, 4, 6]),
+        ("not (@.x == 1)", &[1, 3, 5, 7]),
+        ("@.@.x == 1", &[2, 3, 6]),
+        ("@.@.x == @.x", &[2, 6]),
+        ("@.x == 1 or @.@.x == 1", &[0, 2, 3, 4, 6]),
+        ("@.o.x == 1 and @.xs.len() == 2", &[7]),
+        ("x == @.x", &[0, 1, 3, 4, 6]),
+    ];
+    // What the step is written with, the name that its condition reads the event
+    // by, and the streams above.
+    let of_b = "stream B = T\n    .where(i >= 0)\n";
+    let of_c = format!("{of_b}stream C = B\n    .where(i < 100)\n");
+    let ways = [
+        ("T", "T", ""),
+        ("B", "T", of_b),
+        ("C", "T", &*of_c),
+        ("B", "B", of_b),
+    ];
+    let declarations = [
+        "",
+        "event T:\n    i: int\n    x: any\n    T: any\n    o: any\n    xs: any\n",
+        "event T:\n    i: int\n",
+    ];
+    let places = [
+        "stream S = * where % as t -> D where i == t.i as d\n    .within(1h)\n    .emit(i: t.i)\n",
+        "stream S = * as t\n    .where(%)\n    -> D where i == t.i as d\n    .within(1h)\n    \
+         .emit(i: t.i)\n",
+        "stream S = * where % -> D as d\n    .partition_by(i)\n    .within(1h)\n    \
+         .emit(i: d.i)\n",
+        "stream S = sequence(t: * where %, d: D where i == t.i)\n    .within(1h)\n    \
+         .emit(i: t.i)\n",
+        "stream S = A as a -> * where i == a.i and (%) as t\n    .within(1h)\n    .emit(i: t.i)\n",
+        "stream S = A as a -> * where @.i == a.i and (%) as t\n    .within(1h)\n    \
+         .emit(i: t.i)\n",
+        "stream S = A as a -> * where (%) and a.i == @.i as t\n    .within(1h)\n    \
+         .emit(i: t.i)\n",
+        "stream S = A as a -> all * where i == a.i and (%) as t -> D where i == a.i as d\n    \
+         .within(1h)\n    .emit(i: t.i)\n",
+        "pattern P = (* where % as t and D where i == t.i as d) within 1h\nstream S = P\n    \
+         .emit(i: t.i)\n",
+        "pattern P = A as a -> (* where i == a.i and (%) as t or A where i < 0 as o) within 1h\n\
+         stream S = P\n    .emit(i: t.i)\n",
+        "stream S = A as a -> D where i == a.i as d\n    .not(* where i == a.i and (%))\n    \
+         .within(1h)\n    .emit(i: d.i)\n",
+        "stream S = A as a -> * where i == a.i and (%) as @ -> D where i == a.i as d\n    \
+         .within(1h)\n    .emit(i: @.i)\n",
+        "pattern P = (* where % as @ and D where i == @.i as d) within 1h\nstream S = P\n    \
+         .emit(i: @.i)\n",
+        "pattern P = (* where % as @ or A where i < 0 as o) within 1h\nstream S = P\n    \
+         .emit(i: @.i)\n",
+        "pattern P = A as a -> (* where i == a.i and (%) as @ or A where i < 0 as o) within 1h\n\
+         stream S = P\n    .emit(i: @.i)\n",
+    ];
+    let compile =
+        |program: &str| Program::compile(program).unwrap_or_else(|e| panic!("{program}\n{e}"));
+    let kept = |loaded: &mut Program, events: &[(&str, String)]| -> Vec<usize> {
+        let out = run(loaded, "S", events);
+        let mut kept: Vec<_> = out.iter().map(|emit| emit["i"].as_u64().unwrap()).collect();
+        kept.sort_unstable();
+        kept.into_iter()
+            .map(|i| usize::try_from(i).unwrap())
+            .collect()
+    };
+    let codes = |loaded: &Program| -> Vec<String> {
+        let code = |text: &String| text.split(['[', ']']).nth(1).map(str::to_string);
+        // Left out: what a closure lists (W003), a stream above that nothing else reads
+        // (W004), and a field that the type is declared without (W034, and W035 for a
+        // bare name), which is said of an operator and not of the `where` of a step.
+        let mut codes: Vec<_> = loaded.warnings().iter().filter_map(code).collect();
+        codes.retain(|code| !["W003", "W004", "W034", "W035"].contains(&code.as_str()));
+        codes.sort_unstable();
+        codes.dedup();
+        codes
+    };
+    for (step, name, above) in ways {
+        // Each event is in a run of its own, one run after the other or, for the runs
+        // to be found by what they wait for, all of them at once.
+        let one = |ty: &'static str, second: usize, i: usize| {
+            let fields = if ty == "T" {
+                EVENTS[i].replace('@', name)
+            } else {
+                String::new()
+            };
+            let comma = if fields.is_empty() { "" } else { ", " };
+            (
+                ty,
+                at(second as u32, &format!(r#""i": {i}{comma}{fields}"#)),
+            )
+        };
+        let n = EVENTS.len();
+        let in_turn = (0..n)
+            .flat_map(|i| ["A", "T", "D"].map(|ty| (ty, i)))
+            .enumerate();
+        let in_turn: Vec<_> = in_turn.map(|(at, (ty, i))| one(ty, at, i)).collect();
+        let at_once = ["A", "T", "D"]
+            .into_iter()
+            .flat_map(|ty| (0..n).map(move |i| (ty, i)));
+        let at_once: Vec<_> = at_once
+            .enumerate()
+            .map(|(at, (ty, i))| one(ty, at, i))
+            .collect();
+        for declared in declarations {
+            let head = format!("{declared}fn is_one(v: any) -> bool:\n    return v == 1\n{above}");
+            let head = if declared.is_empty() {
+                head
+            } else {
+                format!("event A:\n    i: int\nevent D:\n    i: int\n{head}")
+            };
+            for (condition, meant) in &conditions {
+                // The body of a function reads the type of the event, and not a
+                // stream's name.
+                if *condition == "body()" && name == "B" {
+                    continue;
+                }
+                let head = if *condition == "body()" {
+                    format!("{head}fn body() -> bool:\n    return T.x == 1\n")
+                } else {
+                    head.clone()
+                };
+                let written = condition.replace('@', name);
+                let read = if name == "B" { "B" } else { "T" };
+                let alone =
+                    format!("{head}stream S = {read}\n    .where({written})\n    .emit(i: i)\n");
+                let mut loaded = compile(&alone);
+                assert_eq!(kept(&mut loaded, &in_turn), *meant, "{alone}");
+                let said = codes(&loaded);
+                for place in places {
+                    // Nor does it read an event by the alias of a step.
+                    let of_the_last = step == name && place.contains("all *");
+                    if of_the_last || (*condition == "body()" && place.contains("as @")) {
+                        continue;
+                    }
+                    let program = place
+                        .replace('*', step)
+                        .replace('%', &written)
+                        .replace('@', name);
+                    let program = format!("{head}{program}");
+                    let others: Vec<_> = (0..n).filter(|i| !meant.contains(i)).collect();
+                    let meant = if place.contains(".not(") {
+                        &*others
+                    } else {
+                        meant
+                    };
+                    let mut loaded = compile(&program);
+                    assert_eq!(codes(&loaded), said, "{program}");
+                    assert_eq!(kept(&mut loaded, &in_turn), meant, "{program}");
+                    let at_once = kept(&mut compile(&program), &at_once);
+                    assert_eq!(at_once, meant, "at once\n{program}");
+                }
+            }
+        }
+    }
+}
+
+/// `T.event_type` in the condition of a step is the type of the event that it judges, as
+/// `event_type` alone is: a type that this event never has is warned of, by each name.
+#[test]
+fn a_type_that_the_event_of_a_step_never_has_is_warned_of_by_its_type_too() {
+    let head = "event T:\n    i: int\nevent D:\n    i: int\nstream B = T\n    .where(i >= 0)\n";
+    let events = [("T", at(0, r#""i": 1"#)), ("D", at(1, r#""i": 1"#))];
+    for (step, read) in [
+        ("T", "event_type"),
+        ("T", "T.event_type"),
+        ("B", "T.event_type"),
+        ("B", "B.event_type"),
+    ] {
+        let program = |ty: &str| {
+            format!(
+                "{head}stream S = {step} where {read} == \"{ty}\" as t -> D where i == t.i as d\n    \
+                 .within(1h)\n    .emit(i: t.i)\n"
+            )
+        };
+        let never = format!("`{read}` is never \"D\": the step takes events of type \"T\"");
+        let is_said = |ty: &str| {
+            let said = Program::check_with_warnings(&program(ty)).unwrap();
+            said.iter()
+                .any(|said| said.contains("W065") && said.contains(&never))
+        };
+        assert!(is_said("D") && !is_said("T"), "{}", program("D"));
+        let out = run(&mut compile(&program("T")), "S", &events);
+        assert_eq!(out.len(), 1, "{}", program("T"));
+    }
+}
+
+/// The alias of a closure may be the type of its events. Alone, the name is the event
+/// that the condition judges, declared or not; before a dot, the last that the closure
+/// took.
+#[test]
+fn the_type_of_a_closure_alone_is_the_event_judged_also_as_its_alias() {
+    let events = [
+        ("A", at(0, r#""k": 0"#)),
+        ("B", at(1, r#""k": 1, "x": 1"#)),
+        ("B", at(2, r#""k": 2, "x": 5"#)),
+        ("B", at(3, r#""k": 3, "x": 1"#)),
+        ("C", at(4, r#""k": 4"#)),
+    ];
+    let declared = "event A:\n    k: int\nevent B:\n    k: int\n    x: int\nevent C:\n    k: int\n";
+    for declared in ["", declared] {
+        let program = format!(
+            "{declared}fn is_one(e: any) -> bool:\n    return e.x == 1\n\
+             stream S = A as a -> all B where is_one(B) as B -> C as c\n    .within(1m)\n    \
+             .emit(k: B.k, n: count(B))\n"
+        );
+        let out = run(&mut compile(&program), "S", &events);
+        let out: Vec<_> = out
+            .iter()
+            .map(|e| (e["k"].clone(), e["n"].clone()))
+            .collect();
+        assert_eq!(
+            out,
+            [(1.into(), 1.into()), (3.into(), 2.into())],
+            "{program}"
+        );
+    }
+}
+
+/// Between the operands of an `and` or an `or` that a pattern starts with, no step
+/// comes before another: `C.x` in the condition of `B` is of an object `C` that this
+/// event carries, also where `C` is the type of the other operand.
+#[test]
+fn an_object_of_the_event_has_its_name_beside_an_operand_of_that_type() {
+    let events = [
+        ("B", at(0, r#""k": 1, "x": 5, "C": {"x": 1}"#)),
+        ("B", at(1, r#""k": 2, "x": 1"#)),
+        ("C", at(2, r#""k": 3, "x": 1"#)),
+    ];
+    let declared = "event B:\n    k: int\n    x: int\nevent C:\n    k: int\n    x: int\n";
+    let null = serde_json::Value::Null;
+    for declared in ["", declared] {
+        for (op, meant) in [
+            ("and", vec![(1.into(), 3.into())]),
+            (
+                "or",
+                vec![(1.into(), null.clone()), (null.clone(), 3.into())],
+            ),
+        ] {
+            let program = format!(
+                "{declared}pattern P = (B where C.x == 1 as b {op} C as c) within 1m\n\
+                 stream S = P\n    .emit(b: b.k, c: c.k)\n"
+            );
+            let out = run(&mut compile(&program), "S", &events);
+            let out: Vec<_> = out
+                .iter()
+                .map(|e| (e["b"].clone(), e["c"].clone()))
+                .collect();
+            assert_eq!(out, meant, "{program}");
+        }
+    }
+}
+
 /// A condition after the last step decides which event completes the run, as
 /// the `where` of the step does, whether it compares, looks a value up in a
 /// range or in a constant, or gives a default. The transfer of another user,
