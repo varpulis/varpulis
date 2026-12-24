@@ -248,9 +248,10 @@ impl Declared {
     fn events(&self, of: &str, with: &str) -> String {
         let ty = |is: bool| if is { self.ty } else { "any" };
         let (l, r) = (ty(self.left), ty(self.right));
-        match of == with {
-            true => format!("event {of}:\n    l: {l}\n    r: {r}\n"),
-            false => format!("event {of}:\n    l: {l}\nevent {with}:\n    r: {r}\n"),
+        if of == with {
+            format!("event {of}:\n    l: {l}\n    r: {r}\n")
+        } else {
+            format!("event {of}:\n    l: {l}\nevent {with}:\n    r: {r}\n")
         }
     }
 }
