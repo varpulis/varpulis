@@ -75,7 +75,7 @@ impl<'p> Called<'p> {
     /// The place `at`, in the body, on each event and in each condition of a step
     /// that the function is called for.
     pub(super) fn each<'a>(&'a self, at: At<'a, 'p>) -> impl Iterator<Item = At<'a, 'p>> {
-        let events = self.events.iter().map(|(event, _)| Mode::Event(&**event));
+        let events = self.events.iter().map(|(event, _)| Mode::Event(event));
         let steps = self.conditions.iter().map(Mode::Step);
         events.chain(steps).map(move |mode| at.reading(mode))
     }

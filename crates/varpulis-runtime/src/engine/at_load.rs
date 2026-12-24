@@ -329,7 +329,10 @@ fn read_alias_as_event(e: &mut Expr, alias: &str) {
 fn of_the_event(field: String) -> Expr {
     if field.is_empty() {
         let expr = Box::new(Expr::Ident(field.clone()));
-        return Expr::Member { expr, member: field };
+        return Expr::Member {
+            expr,
+            member: field,
+        };
     }
     Expr::Ident(field)
 }

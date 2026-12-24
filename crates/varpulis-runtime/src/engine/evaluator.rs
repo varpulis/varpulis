@@ -2303,7 +2303,14 @@ fn topic_part<'e>(part: &TopicPart, event: &'e Event) -> Option<Cow<'e, Value>> 
                 pay_steps(1)?;
                 pay_walk(name.len())?;
             }
-            event.path(names.iter().map(|name| &**name))
+            let each = names.iter().map(|name| &**name);
+            match &**names {
+                // `m.o.x`, written `m.o..x` where `m.o` is an event.
+                [of, name, alone, ..] if alone.is_empty() => {
+                    event.path_in([of, name], each.skip(3))
+                }
+                _ => event.path(each),
+            }
         }
     }
 }

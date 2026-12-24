@@ -3115,6 +3115,7 @@ fn an_event_that_is_no_match_may_hold_the_name_of_a_source() {
         ("B", r#""k": 1, "v": 9"#),
         ("D", r#""k": 1"#),
         ("Alert", r#""k": 1"#),
+        ("B", r#""k": 1, "v": 9"#),
     ];
     let closed = format!("{LOW_HIGH}stream J = {OF_STREAMS}stream Last = D\n    .emit(k: k)\n");
     for (program, of) in [
@@ -3140,7 +3141,7 @@ fn an_event_that_is_no_match_may_hold_the_name_of_a_source() {
             (step, "n.@ is null", json!(false)),
             (step, "n.@.k", json!(1)),
         ] {
-            let of_one_name = read.contains("n.").then_some("n.").unwrap_or_default();
+            let of_one_name = if read.contains("n.") { "n." } else { "" };
             let read = read.replace('@', of);
             let program =
                 format!("{program}{stream}    .emit(x: {read}, k: {of_one_name}`{of}.k`)\n");
@@ -4508,13 +4509,6 @@ fn what_a_hint_writes_has_a_value() {
         ),
         (
             &at,
-            "m.A.timestamp",
-            [time, "m.at - m.at"],
-            "name the time in `J`, `.select(at: A.timestamp, ...)`, and read `m.at`",
-            json!(0),
-        ),
-        (
-            &at,
             "A.timestamp",
             [time, "m.at - m.at"],
             "name the time in `J`, `.select(at: A.timestamp, ...)`, and read `m.at`",
@@ -4522,7 +4516,7 @@ fn what_a_hint_writes_has_a_value() {
         ),
         (
             &at,
-            "m.A.event_type",
+            "A.event_type",
             [kind, "m.kind"],
             "name the type in `J`, `.select(kind: A.event_type, ...)`, and read `m.kind`",
             json!("A"),
@@ -4536,9 +4530,16 @@ fn what_a_hint_writes_has_a_value() {
         ),
     ] {
         let said = said_of(&program.replace('@', "").replace('#', read));
-        assert!(said.contains(hint), "{said}");
+        assert!(said.contains(hint), "{read}: {said}\n{program}");
         let program = program.replace('@', give).replace('#', write);
         check_reads(&program, &later, &value);
+    }
+    // The event of a source, in the match that a step took, has its own.
+    for (read, value) in [
+        ("m.A.timestamp", json!(1_797_933_600_000_i64)),
+        ("m.A.event_type", json!("A")),
+    ] {
+        check_reads(&at.replace('@', "").replace('#', read), &later, &value);
     }
 }
 

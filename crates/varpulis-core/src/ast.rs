@@ -428,7 +428,10 @@ impl SasePatternExpr {
     /// it.
     fn each_filter_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
         match self {
-            Self::Seq(items) => items.iter_mut().filter_map(|i| i.filter.as_mut()).for_each(f),
+            Self::Seq(items) => items
+                .iter_mut()
+                .filter_map(|i| i.filter.as_mut())
+                .for_each(f),
             Self::FollowedBy(parts) | Self::And(parts) | Self::Or(parts) => {
                 for part in parts {
                     part.each_filter_mut(f);

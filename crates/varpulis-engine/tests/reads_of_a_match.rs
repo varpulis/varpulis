@@ -176,7 +176,11 @@ fn fields(reads: &Named<'_>, each: impl Fn(&str) -> String) -> String {
 /// The stream that reads `@` by windows, `window`, and gives the last value
 /// each read has there.
 fn aggregated(window: &str, reads: &Named<'_>) -> String {
-    let last = fields(reads, |read| format!("last({read})"));
+    // In an `.aggregate()`, `last(a)` is over the matches: of each, `last(a)`.
+    let last = fields(reads, |read| match read {
+        "a" | "c" => format!("last(last({read}))"),
+        read => format!("last({read})"),
+    });
     let named = reads.iter().map(|(name, ..)| format!("{name}: {name}"));
     let named = named.collect::<Vec<_>>().join(", ");
     format!("stream S = @\n    .window({window})\n    .aggregate({last})\n    .emit({named})\n")

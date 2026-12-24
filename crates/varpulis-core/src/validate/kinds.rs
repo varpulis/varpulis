@@ -599,7 +599,7 @@ fn meant(
 /// Whether the value read where `at` says is tested: it is a condition, or
 /// an operand of one.
 fn is_tested(at: At<'_, '_>) -> bool {
-    matches!(at.used, Use::Read)
+    matches!(at.used, Use::Read | Use::Taken)
         && match at.held {
             None => true,
             Some((Expr::Binary { op, .. }, _)) => matches!(op, BinOp::And | BinOp::Or),

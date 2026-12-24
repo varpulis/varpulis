@@ -49,7 +49,6 @@ use std::rc::Rc;
 
 use super::alone::Read;
 use super::args::{self, render, TopicPart};
-use super::builtins;
 use super::called::CalledFor;
 use super::calls::{values_given, At, Bind, Mode, Use};
 use super::checks::{
@@ -59,7 +58,7 @@ use super::join::{free_name, JOIN_ON};
 use super::kinds::{self, Kinds};
 use super::shapes::{is_no_string, By, Given, Key, Names, Reads, Shape, Taken, Under, OF_A_MATCH};
 use super::suggest::suggest;
-use super::{constants, RelatedSpan, Severity, Validator};
+use super::{builtins, constants, RelatedSpan, Severity, Validator};
 use crate::ast::{Arg, BinOp, ConnectorParam, Expr};
 use crate::constant;
 use crate::event::{every_event_has, TIME_KEY};
@@ -504,7 +503,7 @@ enum Around<'e> {
     /// It is computed with, or compared.
     Operand,
     /// A function of the engine that reads a map is given it, or is called on
-    /// it.
+    /// it; or it is a branch of what a function is given, or what a lambda gives.
     Called,
     /// The same of one that reads none, `upper(x)`.
     OfNoMap,
@@ -532,7 +531,8 @@ fn around<'e>(v: &Validator, at: At<'e, '_>, name: &str) -> Around<'e> {
         Use::Read => Around::Operand,
         Use::Given(Some(given)) if given == name => Around::Field,
         Use::Given(_) => Around::Value,
-        Use::Field => Around::Text,
+        Use::Taken => Around::Called,
+        Use::Field | Use::Text => Around::Text,
     };
     // A step of the match that is read, or of one that it joins: by its name,
     // or by the alias of the source and its name, `m.b`.
@@ -802,12 +802,19 @@ impl EventAlone<'_, '_, '_> {
 }
 
 /// The event that `e` is, where it is one, read by its name alone: `o`, or
-/// `m.o`, by what names the match that has it.
+/// `m.o`, by what names the match that has it. Before a dot, `m.o.x`, it is read
+/// with what comes after ([`field_of_one`]).
 pub(super) fn event_alone<'e, 'a, 'p>(
     v: &Validator,
     e: &'e Expr,
     at: At<'a, 'p>,
 ) -> Option<EventAlone<'e, 'a, 'p>> {
+    if matches!(
+        at.held,
+        Some((Expr::Member { .. } | Expr::OptionalMember { .. }, _))
+    ) {
+        return None;
+    }
     let (name, event, stood) = match e {
         Expr::Ident(name) => {
             let (event, stood) = (at.event()?, stands_for(at, name)?);
@@ -877,6 +884,7 @@ fn field_of_one<'e: 'a, 'a, 'p>(
     };
     let (name, event, stood) = of_a_match(v, of, at)?;
     if field == "LEN"
+        || matches!(at.used, Use::Text)
         || at.event().is_some_and(|at_hand| {
             at_hand.alias.is_some_and(|alias| {
                 matches!(of, Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. }
@@ -2082,7 +2090,7 @@ pub(super) fn check_text(v: &mut Validator, text: &str, at: At<'_, '_>, span: Sp
                 continue;
             }
         }
-        super::values::expr(v, &path(name), at.using(Use::Field), span);
+        super::values::expr(v, &path(name), at.using(Use::Text), span);
     }
 }
 
@@ -2152,10 +2160,13 @@ pub(super) fn check_topic(
             written_at(v),
         );
     };
+    // The names as the program holds them, where the marks are kept.
+    let mut in_the_program = args::names_in(&topic.value).into_iter();
     for part in &parts {
         let Some(read) = part.read() else {
             continue;
         };
+        let written = in_the_program.next();
         let (name, last) = match part {
             TopicPart::Path(names) => (&names[0], &names[names.len() - 1]),
             TopicPart::Name(name) | TopicPart::Text(name) => (name, name),
@@ -2200,7 +2211,7 @@ pub(super) fn check_topic(
             refuse(v, &why, hint);
             continue;
         }
-        super::values::expr(v, &read, at.using(used), span);
+        super::values::expr(v, written.unwrap_or(&read), at.using(used), span);
     }
 }
 

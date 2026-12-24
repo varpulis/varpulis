@@ -75,6 +75,11 @@ fn forms() -> Vec<(&'static str, Value)> {
         ("type_of(@)", json!("map")),
         ("keys(@).filter(k => k == \"amount\").len()", json!(1)),
         ("contains(@, \"amount\")", json!(true)),
+        // `id`, `amount`, `@timestamp`, `timestamp` and `event_type`.
+        ("len(@)", json!(5)),
+        ("@.len()", json!(5)),
+        ("@.keys().contains(\"amount\")", json!(true)),
+        ("@.get(\"amount\")", json!(7.0)),
         ("@[\"amount\"]", json!(7.0)),
         ("@[\"event_type\"]", json!("Order")),
         ("get(@, \"amount\")", json!(7.0)),
@@ -93,7 +98,7 @@ fn sources() -> Vec<(String, String, &'static str)> {
     let pair = format!("stream M = {PAIR}\n");
     let of_two = format!(
         "{pair}{}",
-        pair.replace("M", "N")
+        pair.replace('M', "N")
             .replace("Payment as p", "Refund as r")
     );
     let joined = format!("stream J = {JOINED}\n");

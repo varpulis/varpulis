@@ -280,10 +280,19 @@ impl Event {
         let Some(member) = names.next() else {
             return self.read(first);
         };
-        names.try_fold(self.member(first, member)?, |value, name| match value {
-            Cow::Borrowed(Value::Map(entries)) => entries.get(name).map(Cow::Borrowed),
-            _ => None,
-        })
+        inside(self.member(first, member)?, names)
+    }
+
+    /// What `names` read in the event `of.name`: its field first, and each after
+    /// it in the map read so far.
+    #[doc(hidden)]
+    pub fn path_in<'n>(
+        &self,
+        [of, name]: [&str; 2],
+        mut names: impl Iterator<Item = &'n str>,
+    ) -> Option<Cow<'_, Value>> {
+        let event = self.named(of)?.named(name)?;
+        inside(event.read(names.next()?)?, names)
     }
 
     /// The field `name.member`.
@@ -291,6 +300,17 @@ impl Event {
     fn field_of(&self, name: &str, member: &str) -> Option<Cow<'_, Value>> {
         self.get(&[name, ".", member].concat()).map(Cow::Borrowed)
     }
+}
+
+/// What `names` read in `value`, each in the map that those before it read.
+fn inside<'e, 'n>(
+    value: Cow<'e, Value>,
+    mut names: impl Iterator<Item = &'n str>,
+) -> Option<Cow<'e, Value>> {
+    names.try_fold(value, |value, name| match value {
+        Cow::Borrowed(Value::Map(entries)) => entries.get(name).map(Cow::Borrowed),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

@@ -940,12 +940,12 @@ condition of a step the alias of a later one.
 A field of the event at hand comes first: one that its type declares, one that
 an operator gave, and the key of the pattern. An event that nothing declares may
 have a field of any name: compared, computed with, tested for null, read by a
-key or given under its own name, the name is that field, and given to a
-function, or as a value under another name, it is the event. In
-`Login as user -> Action where user is null as a`, with no declaration of
-`Action`, `user` is the field of the action, and `varpulis check` says that it
-could be the step (W055). Give the step another alias, or write `last(user)`, to
-read the event.
+key or by a built-in function, `len(o)`, or given under its own name, the name is
+that field. Given to a function of the program, or as a value under another name,
+it is the event. In `Login as user -> Action where user is null as a`, with no
+declaration of `Action`, `user` is the field of the action, and `varpulis check`
+says that it could be the step (W055). Give the step another alias, or write
+`last(user)`, to read the event.
 
 Before a dot the alias comes first. `user.id` is the first of these that there
 is, in every expression:
@@ -1797,7 +1797,7 @@ concatenation a part of the program that is not a string (`topic: "shard-" + N`
 where `N` is a constant of 3: write `const N = "3"`). So is a name that the
 event does not [hold](#the-names-an-event-holds) where the `.to()` stands
 (E055): after `.emit(n: n)`, `topic: region` reads a field that is no longer
-there.
+there. So is a whole event, `topic: o` for `Order as o`, which is no text.
 
 Nor does a concatenation join a name that holds no string (E061). Where
 `shard` is declared `int`, `float` or `bool`, or as a list, a tuple or a map,

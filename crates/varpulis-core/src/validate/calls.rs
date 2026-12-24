@@ -130,8 +130,15 @@ pub(super) enum Use<'a> {
     Read,
     /// It is given as it is, under this name in `.emit(k: v)`, or shown.
     Given(Option<&'a str>),
-    /// It is a name in the text of an alert, or a topic, which write fields.
+    /// A function takes it, or a list: a branch of an argument, `f(if a then x
+    /// else y)`, and what a lambda gives, `.map(n => x)`.
+    Taken,
+    /// It is a topic, which writes a field.
     Field,
+    /// It is a name in the text of an alert, which writes one: the engine reads
+    /// it in the text, where no name is written as an event
+    /// ([`super::alone`]).
+    Text,
 }
 
 /// [`Reads`], borrowed.
@@ -308,6 +315,13 @@ impl<'a, 'p> At<'a, 'p> {
                 Expr::Array(_) | Expr::Map(_) => Use::Given(None),
                 // A branch is what the whole is.
                 Expr::If { .. } => self.used,
+                Expr::Member { .. } | Expr::OptionalMember { .. }
+                    if matches!(self.used, Use::Text) =>
+                {
+                    Use::Text
+                }
+                Expr::Call { func, args } if self.takes_an_event(v, func, args) => Use::Taken,
+                Expr::Lambda { .. } if self.condition_of_a_lambda().is_none() => Use::Taken,
                 _ => Use::Read,
             },
             counted: matches!(
@@ -338,6 +352,19 @@ impl<'a, 'p> At<'a, 'p> {
             };
         }
         at
+    }
+
+    /// Whether the function that is called here takes an event whole: one of the
+    /// program, one that reads a map, one of the window over values of any kind.
+    fn takes_an_event(self, v: &Validator, func: &Expr, args: &[Arg]) -> bool {
+        let (Expr::Ident(name) | Expr::Member { member: name, .. }) = func else {
+            return false;
+        };
+        let of_the_window = matches!(self.mode, Mode::Item(_)) && builtins::is_of_any_value(name);
+        let mut places = 0..values_given(func, args).count();
+        v.symbols.functions.contains_key(name)
+            || of_the_window
+            || places.any(|at| builtins::takes_a_map(name, at))
     }
 
     /// Whether it is an argument of a call of the window's, `x` in
@@ -1151,7 +1178,12 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 return;
             }
             if let Some(alias) = self.the_source(receiver) {
-                return self.of_the_source(call, name, alias, args);
+                // The event is a map, which `len` and `keys` read.
+                let within = self.at.within(self.v, call, false);
+                if super::given::event_alone(self.v, receiver, within).is_none() {
+                    self.of_the_source(call, name, alias, args);
+                }
+                return;
             }
             let aggregate = builtins::is_aggregate_function(name) || name == "variance";
             match receiver {
@@ -1592,9 +1624,9 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
         (event.alias == Some(name.as_str()) && !self.at.binds(name)).then_some(name.as_str())
     }
 
-    /// A method of the alias of the source, `a.len()`. Before a `.`, that
-    /// name is the event and never a field it holds under it: the method is
-    /// called on nothing.
+    /// A method of the alias of the source that reads no map, `a.sum()`, or one
+    /// where the event may have a field of that name. Before a `.`, the name is
+    /// the event and never that field: the method is called on nothing.
     fn of_the_source(&mut self, call: &Expr, name: &str, alias: &str, args: &[Arg]) {
         let written = render(call);
         let of_a_list = matches!(name, "len" | "filter" | "map") || OF_A_LIST.contains(&name);

@@ -28,7 +28,7 @@ function's body.
 | `round(x, decimals: 2)` | A built-in reads no name (E051) | `round(x, 2)` |
 | `area(h: x, w: 3)` for `fn area(w, h)` | A function of the program reads its arguments in order, and each that is named has the name of the parameter at its place (E051) | `area(w: 3, h: x)`, `area(3, x)` |
 | `xs.filter(y > 2)` | `.filter()` and `.map()` take one lambda (E051) | `xs.filter(x => x > 2)` |
-| `a.upper()`, `a.len()` for `A as a` | The alias of the source is the event, and a method is called on a value (E051; E053 for a function of lists) | `a.name.upper()`, `a.items.len()` |
+| `a.upper()`, `a.sum()` for `A as a` | The alias of the source is the event, a map, which these do not read (E051; E053 for a function of lists). `a.len()` reads it where `A` is declared, and is refused where `a` may be a field too | `a.name.upper()`, `a.items.sum()` |
 | `regex_match(s, '(?=a)')` | The pattern does not compile (E052, [below](#regular-expressions)) | |
 | `.having(count() > 2)` | An aggregate outside an `.aggregate()` (E053, [below](#aggregates-outside-an-aggregate)) | `.aggregate(n: count()).having(n > 2)` |
 | `-> B where count(a) > 2` | The events of a step, read in the condition of a step (E054, [below](#kleene-aggregate-functions-implemented)) | `.where(count(a) > 2)` after the last step |

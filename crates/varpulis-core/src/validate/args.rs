@@ -260,6 +260,26 @@ fn joined(e: &Expr, parts: &mut Vec<TopicPart>) -> Result<(), String> {
     Ok(())
 }
 
+/// The names and the paths that `topic` joins, where the program holds each as
+/// an expression, in the order of [`topic_parts`].
+pub(super) fn names_in(topic: &ConfigValue) -> Vec<&Expr> {
+    fn each<'e>(e: &'e Expr, names: &mut Vec<&'e Expr>) {
+        match e {
+            Expr::Binary { left, right, .. } => {
+                each(left, names);
+                each(right, names);
+            }
+            Expr::Str(_) => {}
+            name => names.push(name),
+        }
+    }
+    let mut names = Vec::new();
+    if let ConfigValue::Expr(e) = topic {
+        each(e, &mut names);
+    }
+    names
+}
+
 /// The names of the path `e`: `Order` and `region` for `Order.region`.
 pub(super) fn path(e: &Expr) -> Option<Vec<Box<str>>> {
     match e {
