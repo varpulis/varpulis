@@ -754,21 +754,29 @@ six orders.
 - **A run holds at most 20 waiting events**, the Kleene cap: past it the oldest
   leaves, but for the one that opened the run, and may miss its match. The log
   says so once for each `and`, and the `and_events_evicted` loss counter counts
-  the events that come to a full run. Where the `and` starts the pattern, an
-  event of another key does not wait: with `B where id == a.id` and
-  `C where id == a.id`, a run that a B opened holds the Cs of its `id` alone.
-  After a step, or where the operands read different siblings or fields,
-  `partition by` keeps the events of other keys out.
+  the events that come to a full run. An event that cannot be in the run's
+  match does not wait: with `B where id == a.id` and `C where id == b.id`, a run
+  that one of the three opened holds the events of its `id` alone. After a step,
+  a run holds those of every `id` until an operand takes one: `partition by`, or
+  a `where` that reads the step, keeps the others out from the start.
 - **Each operand takes a different event.** `A as x and A as y` needs two As.
   An event takes the first operand, in source order, that it satisfies.
 - **The window** counts from the earliest of the events, whichever came first.
   Under event time an operand may arrive after a later-stamped sibling and
   still match, as long as all the events fit in the `within`.
 - **Each run completes once**, with the first partner read after it, and its
-  match holds the event that opened it. A partner that would leave that event
-  without an operand is left to the other runs. Where one
-  of the logs lags behind the other, that one can be stamped before the event
-  that opened the run ([Timeout Handling](#timeout-handling)).
+  match holds the event that opened it. A run keeps out, as it comes, a partner
+  that makes a condition of that event false, or that the equalities rule out,
+  through any number of siblings: `C where id == b.id` and `B where id == a.id`
+  say that the C and the A have one `id`, as `C where id == a.id and id == b.id`
+  does of the A and the B, for the operands have no order. It is left to the
+  other runs. One without the field that an equality reads is in no match, and
+  counts in `filters_without_value`. A partner
+  that only another comparison would rule out, through a sibling still to come,
+  is taken, and that match is lost: with `B where n > a.n` and `C where n > b.n`,
+  a run that a C opened takes an A whose `n` is above the C's. Where one of the
+  logs lags behind the other, that one can be stamped before the event that
+  opened the run ([Timeout Handling](#timeout-handling)).
   Under the default `.stam()` every `DocumentA` and every `DocumentB` opens a
   run, so A1, A2, B gives two matches, (A1, B) and (A2, B); A, B1, B2 gives
   one, (A, B1), as `A -> B` does. `.stnm()` and `.strict()` behave as they do

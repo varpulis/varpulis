@@ -18,9 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one that opened the run, and may miss its match. The log says so once for each
   `and` of a program, and `and_events_evicted`, a new count of `LossCounters`,
   counts each event that comes to a full run, once at each pattern: `Program::losses`
-  gives it, and `varpulis simulate` a line at the end. An event of another key does
-  not wait: in `Login as l and Badge where user == l.user as b and Copy where user ==
-  l.user as c`, a run that a badge opened holds the copies of its `user` alone.
+  gives it, and `varpulis simulate` a line at the end.
+- An event that cannot be in a run's match is not taken by the run and does not wait
+  in it. In `Login as l and Badge where user == l.user as b and Copy where user ==
+  b.user as c`, a run that a copy opened takes the logins of its `user` alone: what
+  the conditions have equal follows through any number of siblings. Another condition
+  is judged as soon as what it reads is there. An event without a field that such an
+  equality reads is in no match, and counts in `filters_without_value`.
 - An event that waits in an `and` is not taken until an operand takes it. In
   `Order as o -> NOT Cancel where id == o.id -> (Invoice where id == o.id as i and
   Shipment where invoice == i.no as s)`, a shipment of another invoice does not

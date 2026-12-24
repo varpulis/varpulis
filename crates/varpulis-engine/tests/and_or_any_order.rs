@@ -181,6 +181,154 @@ fn an_event_of_another_key_does_not_wait_in_the_run() {
     }
 }
 
+/// What the conditions have equal follows through any number of siblings:
+/// `c.u == b.u` and `b.u == v.u` give `c.u == v.u`. So an event of another
+/// user takes no operand of a run that one of the first user's opened, and
+/// waits in none, wherever it comes.
+#[test]
+fn an_equality_follows_through_any_number_of_siblings() {
+    for (pattern, kinds) in [
+        ("Vpn as v and Badge where u == v.u as b and Copy where u == b.u as c", 3),
+        ("Vpn where u == b.u as v and Badge where u == c.u as b and Copy as c", 3),
+        ("Vpn as v and Badge as b and Copy where u == v.u and u == b.u as c", 3),
+        ("Vpn as v and (Badge where u == v.u as b or Other where u == v.u as b) and Copy where u == b.u as c", 3),
+        ("Vpn as v and Badge where u == v.u as b and (Copy where u == b.u as c or Other as c)", 3),
+        ("Vpn as v and Badge where u == v.u as b and Copy where u == b.u as c and Print where u == c.u as p", 4),
+        ("Order as o -> (Vpn as v and Badge where u == v.u as b and Copy where u == b.u and u == o.u as c)", 3),
+    ] {
+        let kinds = &["Vpn", "Badge", "Copy", "Print"][..kinds];
+        let mut all = orders(kinds);
+        if kinds.len() == 4 {
+            all.retain(|order| order[0] == "Print");
+        }
+        let mut cases = Vec::new();
+        for order in all {
+            for other in kinds {
+                cases.extend((0..=order.len()).map(|at| (order.clone(), *other, at)));
+            }
+        }
+        // One arrangement after the other, each with users of its own.
+        let names = (0..cases.len()).map(|n| (format!("ann {n}"), format!("bob {n}")));
+        let names: Vec<(String, String)> = names.collect();
+        let mut of = Vec::new();
+        for ((order, other, place), (ann, bob)) in cases.iter().zip(&names) {
+            if pattern.starts_with("Order") {
+                of.push(("Order", ann.as_str(), 0));
+            }
+            let mut arranged: Vec<_> = order.iter().map(|kind| (*kind, ann.as_str(), 1)).collect();
+            arranged.insert(*place, (*other, bob.as_str(), 2));
+            of.extend(arranged);
+        }
+        let given = gives(&program(pattern, "", "u: v.u, v: v.n, b: b.n, c: c.n"), &of);
+        for ((order, other, place), (ann, _)) in cases.iter().zip(&names) {
+            let of_ann: Vec<_> = given.iter().filter(|m| m["u"] == ann.as_str()).collect();
+            let expected = json!({"u": ann, "v": 1, "b": 1, "c": 1});
+            assert_eq!(of_ann, [&expected], "{pattern}\n{order:?}, {other} of another user at {place}");
+        }
+        assert_eq!(given.len(), cases.len(), "{pattern}");
+    }
+}
+
+/// An event that makes false a condition of the one that opened the run, or
+/// one of its own, is left out as it comes, whatever the siblings still to
+/// come will be: the run waits for another, and holds no place for it.
+#[test]
+fn an_event_that_makes_a_condition_false_is_left_out_as_it_comes() {
+    let copy = |condition: &str| {
+        let pattern = format!(
+            "Vpn as v and Badge where u == v.u as b and Copy where {condition} and u == b.u as c"
+        );
+        program(&pattern, "", "v: v.n, b: b.n, c: c.n")
+    };
+    for (condition, n) in [("n > v.n", 9), ("n != v.n", 5)] {
+        let of = [
+            ("Copy", "ann", 5),
+            ("Vpn", "ann", n),
+            ("Vpn", "ann", 3),
+            ("Badge", "ann", 1),
+        ];
+        let expected = [json!({"v": 3, "b": 1, "c": 5})];
+        assert_eq!(gives(&copy(condition), &of), expected, "{condition}");
+    }
+
+    let pattern = "Vpn as v and Badge where n > c.n and u == v.u as b and Copy where u == v.u as c";
+    let mut of = vec![("Badge", "ann", 5)];
+    of.extend([("Copy", "ann", 9); 25]);
+    of.extend([("Copy", "ann", 3), ("Vpn", "ann", 1)]);
+    let expected = [json!({"v": 1, "b": 5, "c": 3})];
+    assert_eq!(
+        gives(&program(pattern, "", "v: v.n, b: b.n, c: c.n"), &of),
+        expected
+    );
+
+    // Its own, on the step before the `and`.
+    for condition in ["n > o.n", "n == o.n + 4"] {
+        let pattern =
+            format!("Order as o -> (Vpn as v and Badge where {condition} and u == v.u as b)");
+        let mut of = vec![("Order", "ann", 5), ("Badge", "ann", 9)];
+        of.extend([("Badge", "ann", 3); 25]);
+        of.push(("Vpn", "ann", 1));
+        let expected = [json!({"v": 1, "b": 9})];
+        let vpl = program(&pattern, "", "v: v.n, b: b.n");
+        assert_eq!(gives(&vpl, &of), expected, "{condition}");
+    }
+}
+
+/// After a step nothing says whose events an `and` waits for, until an operand
+/// takes one: those of others leave then, and no more of them wait.
+#[test]
+fn events_that_can_no_longer_be_taken_leave_their_place() {
+    let users: Vec<String> = (0..30).map(|n| format!("user {n}")).collect();
+    let others =
+        |of: std::ops::Range<usize>| users[of].iter().map(|user| ("Copy", user.as_str(), 0));
+    let pattern =
+        "Order as o -> (Vpn as v and Badge where u == v.u as b and Copy where u == b.u as c)";
+    let mut of = vec![("Order", "ann", 0)];
+    of.extend(others(0..15));
+    of.push(("Vpn", "ann", 1));
+    of.extend(others(15..30));
+    of.extend([("Copy", "ann", 3), ("Badge", "ann", 2)]);
+    let expected = [json!({"v": 1, "b": 2, "c": 3})];
+    assert_eq!(
+        gives(&program(pattern, "", "v: v.n, b: b.n, c: c.n"), &of),
+        expected
+    );
+}
+
+/// No match has an event without a field that an equality needs. It is left out
+/// as it comes, before or after what it is compared with, takes the place of no
+/// other, and counts.
+#[test]
+fn an_event_without_a_field_that_is_compared_is_left_out() {
+    let (ann, none) = (r#""u": "ann""#, r#""n": 0"#);
+    for (pattern, of) in [
+        (
+            "Order as o -> (Vpn as v and Badge where u == v.u as b)",
+            [("Order", ann), ("Vpn", none), ("Vpn", ann), ("Badge", ann)],
+        ),
+        (
+            "Vpn as v and Badge where u == v.u as b",
+            [
+                ("Badge", none),
+                ("Badge", ann),
+                ("Vpn", ann),
+                ("Other", ann),
+            ],
+        ),
+    ] {
+        let vpl = program(pattern, "", "v: v.u, b: b.u");
+        let mut loaded = Program::compile(&vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"));
+        let mut out = Vec::new();
+        for (kind, fields) in of {
+            let json = format!(r#"{{"@timestamp": "2026-12-22T10:00:00Z", {fields}}}"#);
+            out.extend(loaded.feed_json(kind, json.as_bytes()).unwrap());
+        }
+        let out: Vec<Value> = out.iter().map(fields_of).collect();
+        assert_eq!(out, [json!({"v": "ann", "b": "ann"})], "{pattern}");
+        assert_eq!(loaded.losses().filters_without_value, 1, "{pattern}");
+    }
+}
+
 /// The key is compared as the operands compare it: a float is equal to an
 /// integer, and to two that differ past what a float tells apart.
 #[test]

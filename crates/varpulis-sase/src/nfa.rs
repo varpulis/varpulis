@@ -856,13 +856,7 @@ impl NfaCompiler {
                 // `or` of events is one branch with an option per event.
                 let mut branches = Vec::new();
                 collect_and_branches(pattern, &mut branches);
-                let aliases: Vec<Vec<String>> = branches
-                    .iter()
-                    .map(|b| {
-                        let aliases = b.options.iter().filter_map(|o| o.alias.as_deref());
-                        aliases.map(str::to_string).collect()
-                    })
-                    .collect();
+                let aliases = operand_aliases(&branches);
                 for (idx, branch) in branches.iter_mut().enumerate() {
                     for option in &mut branch.options {
                         option.sibling_refs =
@@ -1125,7 +1119,11 @@ fn collect_or_alternatives<'p>(pattern: &'p SasePattern, out: &mut Vec<&'p SaseP
 
 /// The other branches of the same AND whose alias `predicate` reads. An
 /// option can only be judged once those have matched.
-fn sibling_refs(predicate: Option<&Predicate>, aliases: &[Vec<String>], own: usize) -> Vec<usize> {
+pub(crate) fn sibling_refs(
+    predicate: Option<&Predicate>,
+    aliases: &[Vec<String>],
+    own: usize,
+) -> Vec<usize> {
     let Some(predicate) = predicate else {
         return Vec::new();
     };
@@ -1277,28 +1275,28 @@ impl Nfa {
 /// options read earlier events: the aliases of the steps before the `and`
 /// (`before`), and those of its other operands, which an option waits for.
 pub(crate) fn operand_names(before: &[String], config: &AndConfig) -> Vec<Vec<String>> {
-    let operands: Vec<Vec<&str>> = config
-        .branches
-        .iter()
-        .map(|branch| {
-            branch
-                .options
-                .iter()
-                .filter_map(|o| o.alias.as_deref())
-                .collect()
-        })
-        .collect();
+    let operands = operand_aliases(&config.branches);
     (0..operands.len())
         .map(|at| {
             let mut names = before.to_vec();
             for (other, aliases) in operands.iter().enumerate() {
                 if other != at {
-                    names.extend(aliases.iter().map(|alias| (*alias).to_string()));
+                    names.extend_from_slice(aliases);
                 }
             }
             names
         })
         .collect()
+}
+
+/// For each of `branches`, the operands of an `and`, the aliases its options
+/// give their event.
+pub(crate) fn operand_aliases(branches: &[AndBranch]) -> Vec<Vec<String>> {
+    let aliases = |branch: &AndBranch| {
+        let aliases = branch.options.iter().filter_map(|o| o.alias.as_deref());
+        aliases.map(str::to_string).collect()
+    };
+    branches.iter().map(aliases).collect()
 }
 
 /// Extract alias from a pattern

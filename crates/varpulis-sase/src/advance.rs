@@ -1994,11 +1994,15 @@ pub(crate) enum AndOffer {
 ///
 /// A run that an AND at the start of the pattern opened with a waiting event
 /// is anchored on it: its match holds that event. An event that would leave
-/// the anchor no branch is not the run's, whether it comes or waited; and one
-/// that no branch but the anchor's could take, or of another key
-/// ([`EventParts::of_one_match`]), does not wait. It opens a run of its own,
-/// under the default selection. So a match comes from the run of its first
-/// event, and from no other.
+/// the anchor no branch is not the run's, whether it comes or waited. It opens
+/// a run of its own, under the default selection. So a match comes from the
+/// run of its first event, and from no other.
+///
+/// An event that cannot be in one match with those the run holds for certain,
+/// the ones it took and its anchor, is not taken and does not wait. That is
+/// judged as it comes, by the conditions that read no sibling still to come,
+/// and by what the equalities say of fields through any number of siblings
+/// ([`crate::and_op::EqualFields`]).
 ///
 /// An event that waits is not taken. An absence before the AND goes on until
 /// a branch takes one ([`AndState::before_forbidden`]); under strict
@@ -2066,7 +2070,8 @@ pub(crate) fn offer_to_and(
                 continue;
             }
             if rest_holds(reading, event, &run.captured, evaluator)
-                && !operands.refute_anchor(run, &and_state, idx, option, event)
+                && operands.has_its_fields(run, &and_state, (idx, at), event)
+                && operands.leaves_room(run, &and_state, (idx, at), event)
                 && admit_event_time(run, and_state.anchor.as_ref(), event)
             {
                 complete_and_branch(run, &mut and_state, idx, option, event, now);
@@ -2080,7 +2085,7 @@ pub(crate) fn offer_to_and(
 
     if !taken {
         let holds = !waits.is_empty()
-            && operands.leave_room_for(&and_state, event, &waits)
+            && (waits.iter()).any(|&its| operands.can_wait(run, &and_state, its, event))
             && fits_event_time(run, and_state.anchor.as_ref(), event)
             && !closure
                 .is_some_and(|c| step_matches(event, c, &run.captured, evaluator, parts, true));
@@ -2123,21 +2128,97 @@ struct Operands<'a> {
 }
 
 impl Operands<'_> {
-    /// Whether `event`, which `options` may take, can be in the run beside its
-    /// anchor: in an operand each, and of one key.
-    fn leave_room_for(
+    /// Whether `event`, taken by the option `its`, has the fields equal that
+    /// the run's match has, to those of the events the run took.
+    fn has_its_fields(
         &self,
+        run: &Run,
         and_state: &AndState,
+        its: (usize, usize),
         event: &SharedEvent,
-        options: &[(usize, usize)],
     ) -> bool {
-        and_state.waiting_anchor().is_none_or(|anchor| {
-            anchor.options.iter().any(|&its| {
-                let mut others = options.iter().filter(|other| other.0 != its.0);
-                let parts = self.parts;
-                others.any(|&other| parts.of_one_match(self.id, [its, other], &anchor.event, event))
-            })
+        let equal = self.parts.equal(self.id);
+        equal.with_the_taken(its, event, &run.captured, |branch| {
+            and_state.is_branch_completed(branch)
         })
+    }
+
+    /// Whether the option `its` holds for `event` in the conditions that it
+    /// can read now: those that read no sibling still to come and, with
+    /// `beside`, an event that another option takes, only those that read it.
+    fn holds_so_far(
+        &self,
+        run: &Run,
+        and_state: &AndState,
+        its: (usize, usize),
+        event: &SharedEvent,
+        beside: Option<(&SharedEvent, (usize, usize))>,
+    ) -> bool {
+        let mut with_it = None;
+        let taken = beside.map(|(_, (branch, _))| branch);
+        let mut conditions = self.parts.conditions(self.id, its).iter();
+        conditions.all(|(siblings, condition)| {
+            let there = |&s: &usize| Some(s) == taken || and_state.is_branch_completed(s);
+            let reads_it = taken.is_none_or(|branch| siblings.contains(&branch));
+            if !(reads_it && siblings.iter().all(there)) {
+                return true;
+            }
+            let captured = match beside {
+                None => &run.captured,
+                Some((beside, (branch, at))) => with_it.get_or_insert_with(|| {
+                    let mut captured = run.captured.clone();
+                    if let Some(alias) = &self.config.branches[branch].options[at].alias {
+                        captured.insert(alias.to_string(), Arc::clone(beside));
+                    }
+                    captured
+                }),
+            };
+            eval_predicate(condition, event, captured, self.evaluator)
+        })
+    }
+
+    /// Whether `event` can wait for the option `its`: what the run holds for
+    /// certain does not keep it out of the match.
+    fn can_wait(
+        &self,
+        run: &Run,
+        and_state: &AndState,
+        its: (usize, usize),
+        event: &SharedEvent,
+    ) -> bool {
+        self.has_its_fields(run, and_state, its, event)
+            && self.holds_so_far(run, and_state, its, event, None)
+            && self.leaves_room(run, and_state, its, event)
+    }
+
+    /// Whether the run's anchor (the waiting event that opened it) still has
+    /// an operand once the option `its` takes `event`: one that can take it
+    /// beside that event and those the run took.
+    fn leaves_room(
+        &self,
+        run: &Run,
+        and_state: &AndState,
+        its: (usize, usize),
+        event: &SharedEvent,
+    ) -> bool {
+        let Some(WaitingEvent {
+            event: anchor,
+            options,
+        }) = and_state.waiting_anchor()
+        else {
+            return true;
+        };
+        let equal = self.parts.equal(self.id);
+        Arc::ptr_eq(anchor, event)
+            || options.iter().any(|&own| {
+                own.0 != its.0
+                    && !and_state.is_branch_completed(own.0)
+                    && equal.between((anchor, own), (event, its))
+                    && self.has_its_fields(run, and_state, own, anchor)
+                    && self.holds_so_far(run, and_state, own, anchor, None)
+                    && self.holds_so_far(run, and_state, own, anchor, Some((event, its)))
+                    && self.holds_so_far(run, and_state, its, event, Some((anchor, own)))
+            })
     }
 
     /// Keep `event`, which `options` may take, until the siblings they read
@@ -2217,50 +2298,6 @@ impl Operands<'_> {
             .is_none_or(|rest| eval_predicate(rest, event, captured, self.evaluator))
     }
 
-    /// Whether taking `event` into branch `idx` (as `option`) would make the
-    /// run's anchor (the waiting event that opened it) fail: the anchor's
-    /// branch would then be judged, against this event, and refuse it. Such an
-    /// event is left for other runs; this one keeps waiting for a sibling its
-    /// anchor accepts.
-    fn refute_anchor(
-        &self,
-        run: &Run,
-        and_state: &AndState,
-        idx: usize,
-        option: &AndOption,
-        event: &SharedEvent,
-    ) -> bool {
-        let Some(anchor) = and_state.waiting_anchor() else {
-            return false;
-        };
-        if Arc::ptr_eq(&anchor.event, event) {
-            return false;
-        }
-        let completed_after = |i: usize| i == idx || and_state.is_branch_completed(i);
-        let mut captured = None;
-        for &(branch, at) in &anchor.options {
-            if completed_after(branch) {
-                continue;
-            }
-            let candidate = &self.config.branches[branch].options[at];
-            if !candidate.sibling_refs.iter().all(|&r| completed_after(r)) {
-                // Still waiting after this event: nothing is decided yet.
-                return false;
-            }
-            let captured = captured.get_or_insert_with(|| {
-                let mut c = run.captured.clone();
-                if let Some(alias) = &option.alias {
-                    c.insert(alias.to_string(), Arc::clone(event));
-                }
-                c
-            });
-            if self.take((branch, at), &anchor.event, captured) {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Judge the waiting events whose siblings have now matched, until none
     /// can move. `true` when the run is over.
     fn drain_waiting(&self, run: &mut Run, and_state: &mut AndState, now: Timestamp) -> bool {
@@ -2274,11 +2311,13 @@ impl Operands<'_> {
                     }
                     let option = &self.config.branches[idx].options[at];
                     if !and_state.siblings_matched(option) {
-                        pending = true;
+                        pending =
+                            pending || self.can_wait(run, and_state, (idx, at), &waiting.event);
                         continue;
                     }
                     if self.take((idx, at), &waiting.event, &run.captured)
-                        && !self.refute_anchor(run, and_state, idx, option, &waiting.event)
+                        && self.has_its_fields(run, and_state, (idx, at), &waiting.event)
+                        && self.leaves_room(run, and_state, (idx, at), &waiting.event)
                         && admit_event_time(run, and_state.anchor.as_ref(), &waiting.event)
                     {
                         let event = and_state.leaves(i, true);
@@ -2291,7 +2330,8 @@ impl Operands<'_> {
                     i += 1;
                     continue;
                 }
-                // Every branch it could take is judged and refuses it.
+                // Every branch it could take refuses it, or would: another event
+                // has made that sure before the siblings it waits for.
                 let anchor = and_state.is_anchor(&waiting.event);
                 and_state.leaves(i, false);
                 if anchor || self.is_over(and_state) {
