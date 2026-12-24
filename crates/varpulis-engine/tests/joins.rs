@@ -1547,6 +1547,40 @@ fn what_reads_an_outer_join_reads_it_in_time_order() {
     same_however_fed(&vpl, &lines);
 }
 
+/// Past the number of events that may wait, a join reads the orders that come
+/// before the count above it that a payment has opened, and gives alone an order
+/// which that count matches: each counts as read early.
+#[test]
+fn an_order_given_alone_before_the_count_that_matches_it_counts_as_read_early() {
+    let vpl = "stream Counted = Payment.partition_by(id)\n    .window(1m)\n    \
+               .aggregate(id: last(id), n: count())\n    .emit(id: id, n: n)\n\
+               stream J = left_join(Order, Counted)\n    .on(Order.id == Counted.id)\n    \
+               .window(5m)\n    .emit(id: Order.id, n: Counted.n)\n";
+    let lines = "@0s Order { id: 1 }\n@230s Payment { id: 1 }\n@700s Order { id: 2 }\n\
+                 @701s Order { id: 3 }\n@702s Order { id: 4 }";
+    let alone = "J @300 id=1";
+    for (most, calls) in [
+        (10_000, [(None, 0), (None, 0), (None, 0)]),
+        (2, [(None, 0), (None, 0), (Some(alone), 4)]),
+        (0, [(Some(alone), 2), (None, 3), (None, 4)]),
+    ] {
+        let mut program = compile(vpl);
+        program.set_max_waiting(most);
+        let mut feed = |event| {
+            let given = shown(&program.feed(event).unwrap());
+            (given, program.losses().events_read_early)
+        };
+        let mut events = events(lines);
+        for event in events.drain(..2) {
+            assert_eq!(feed(event), (Vec::new(), 0), "{most}");
+        }
+        for (event, (gives, early)) in events.into_iter().zip(calls) {
+            let gives: Vec<String> = gives.into_iter().map(String::from).collect();
+            assert_eq!(feed(event), (gives, early), "{most}");
+        }
+    }
+}
+
 /// On a live host, the clock of a quiet type moves on with the wall clock past
 /// the idle grace: an event comes out alone at a tick then, that of a type never
 /// read too.

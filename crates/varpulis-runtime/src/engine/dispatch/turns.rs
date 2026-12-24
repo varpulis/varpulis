@@ -1498,7 +1498,12 @@ impl Engine {
                     && !(turns.end && given.event.time_unreadable())
                 {
                     closed_to = Some(at);
-                    self.close_in_turn(closer, (closed_to, closed_to), turns, inputs)?;
+                    if closer.unmatched.is_some() {
+                        let waits = waits || horizon.is_none();
+                        self.close_join(closer, closed_to, waits, turns, inputs)?;
+                    } else {
+                        self.close_in_turn(closer, (closed_to, closed_to), turns, inputs)?;
+                    }
                 }
             }
             self.read_in_turn(given, turns, inputs)?;
@@ -1511,7 +1516,7 @@ impl Engine {
         let limit = before(horizon);
         if let Some(closer) = closer {
             if closer.unmatched.is_some() {
-                self.close_join(closer, waits || horizon.is_none(), turns, inputs)?;
+                self.close_join(closer, None, waits || horizon.is_none(), turns, inputs)?;
             } else {
                 let waits_limit = closer.absences.then(|| turns.horizon_of_waits(now));
                 let limits = (limit, waits_limit.and_then(before));
@@ -1524,25 +1529,31 @@ impl Engine {
 
     /// Close in the outer join of `closer`, whose turn it is, what is due by its
     /// clocks and that nothing which has come can match
-    /// ([`Turns::limits_of_join`]). Where it does not wait for what the streams
-    /// above can still give (`waits`), what is due by its clocks closes all the
-    /// same, and each event it gives alone so counts as one read early.
+    /// ([`Turns::limits_of_join`]), and `before` the item it reads next, if any.
+    /// Where it does not wait for what the streams above can still give
+    /// (`waits`), what is due by its clocks closes all the same, and each event
+    /// it gives alone so counts as one read early.
     #[inline(never)]
     fn close_join(
         &mut self,
         closer: &WindowCloser,
+        before: Option<DateTime<Utc>>,
         waits: bool,
         turns: &mut Turns,
         inputs: &mut Inputs,
     ) -> Result<(), EngineError> {
-        let limits = turns.limits_of_join(true).into();
-        self.close_in_turn(closer, limits, turns, inputs)?;
+        let limits = |turns: &Turns, waits| {
+            let limits = turns.limits_of_join(waits);
+            limits
+                .map(|limit| limit.into_iter().chain(before).min())
+                .into()
+        };
+        self.close_in_turn(closer, limits(turns, true), turns, inputs)?;
         if waits {
             return Ok(());
         }
         let left = self.left_unmatched(closer);
-        let limits = turns.limits_of_join(false).into();
-        self.close_in_turn(closer, limits, turns, inputs)?;
+        self.close_in_turn(closer, limits(turns, false), turns, inputs)?;
         turns.read_early += left - self.left_unmatched(closer);
         Ok(())
     }
