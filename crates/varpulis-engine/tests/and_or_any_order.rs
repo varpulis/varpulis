@@ -2,8 +2,8 @@
 //!
 //! An event of an operand that reads a sibling (`B where id == a.id` beside
 //! `A as a`) waits for it, in the run it opened and in every run that is open
-//! by then. It is taken once an operand takes it, not before: until then an
-//! absence before the `and` goes on, and under `.stnm()` it opens a run.
+//! by then. While it waits it is in no operand yet: an absence before the `and`
+//! goes on, and under `.stnm()` it opens a run.
 
 use serde_json::{json, Value};
 use varpulis_engine::{CompileOptions, Program, TimerClock};
@@ -700,4 +700,246 @@ fn the_first_complete_alternative_of_an_inner_or_ends_the_others() {
     let of = [badge(1), badge(2), badge(3), print, badge(5), print];
     let expected = [(1, 2), (3, 5)].map(|(s, x)| json!({"s": s, "x": x, "p": 8}));
     assert_eq!(gives(&vpl, &of), expected);
+}
+
+/// What each program shows, its pattern, what its stream says of it if it does,
+/// the events, and what comes: a match by the places of its events, or a count.
+///
+/// `B.7.5` is a B whose `k` is 7 and whose `v` is 5: 1 and 0 when left out. An
+/// event comes a second after the one before, `B+2` two seconds after, `B@20` at
+/// second 20; `20*B` is twenty of them.
+const PROGRAMS: &str = "
+The B that fits the A came after an N: that another N follows it changes nothing.
+    X as x -> NOT N -> (A as a and B where k == a.k as b) within 1h
+    X B.9 N B.1 N A.1
+    nothing
+
+What the operands take came after the N: a C that waited before it fits neither.
+    X as x -> NOT N -> (A as a and B where k == a.k as b and C where k == b.k as c) within 1h
+    X C.1 N B.7 A.7 C.7
+    nothing
+
+An N read once an operand has taken an event changes nothing.
+    X as x -> NOT N -> (A as a and B where k == a.k as b and C as c) within 1h
+    X B.1 A.1 N C
+    a3 b2 c5 x1
+
+The event that waits is the forbidden one.
+    X as x -> NOT B where v == 5 -> (A as a and B where k == a.k as b) within 1h
+    X B.9.5 B.1 A.1
+    nothing
+
+It is, and comes while another waits.
+    X as x -> NOT B where v == 5 -> (A as a and B where k == a.k as b) within 1h
+    X B.8 B.9.5 B.1 A.1
+    nothing
+
+It is, in an alternative.
+    X as x -> NOT B where v == 5 -> ((A as a and B where k == a.k as b) or C as c) within 1h
+    X B.9.5 B.1 A.1
+    nothing
+
+The only event that came before the N leaves a full run: the run is over.
+    X as x -> NOT N -> (A as a and B where k == a.k as b) within 1h
+    X B.9 N 20*B.8 B.1 A.1
+    and_events_evicted=1
+
+Two absences before the `and`: the first one watches what waits too.
+    X as x -> NOT N -> NOT D -> (A as a and B where k == a.k as b) within 1h
+    X B.9 N B.1 A.1
+    nothing
+
+A B that waits is not taken: it opens a run.
+    B as s -> (A as a and B where k == a.k as b) within 1h
+    .stnm()
+    B.1 B.2 A.2 B.2
+    a3 b2 s1, a3 b4 s2
+
+So does one that waits in an alternative.
+    B as s -> ((A as a and B where k == a.k as b) or C as c) within 1h
+    .stnm()
+    B.1 B.2 A.2 B.2
+    a3 b2 s1, a3 b4 s2
+
+An event that a copy takes opens no run, though the `.not()` reads it too.
+    A as s -> ((A as a -> B as b) or C as c) within 1h
+    .stnm().not(A where k == a.k)
+    A.1 A.2 C
+    c3 s1
+
+An event that a copy takes opens no run, though it ends the run that was copied.
+    B as p -> NOT B -> (C where v == p.v as c or (B where v < p.v as w -> D as d)) within 1h
+    .stnm()
+    B.1.4 B.1.3 D C.1.3
+    d3 p1 w2
+
+The same with a key.
+    B as p -> NOT B -> (C where v == p.v as c or (B where v < p.v as w -> D as d)) within 1h partition by k
+    .stnm()
+    B.1.4 B.1.3 D C.1.3
+    d3 p1 w2
+
+Of two events that wait for one operand, the first is taken.
+    X as x -> (A as a and B where k == a.k as b) within 1h
+    X B.1 B.1 A.1
+    a4 b2 x1
+
+The window counts the event that waits: the C at 5 is too long before it.
+    A as a and C as c and B where k == c.k as b within 10s
+    B@20 A@12 C@5 C@13
+    a2 b1 c4
+
+An event that waited is too long before the A.
+    A as a and B where k == a.k as b and C where k == a.k as c within 10s
+    C@10 B@5 A@16 B@17
+    a3 b4 c1
+
+Events that do not fit in the window take no place.
+    A as a and B where k == a.k as b and C where k == a.k as c within 10s
+    B@20 C@15 20*C@5 A@21
+    a23 b1 c2
+
+An event that the window has passed leaves without being counted.
+    D as d and A as a and B where k == a.k as b and C where k == a.k as c within 10s
+    B@20 19*C@15 D@28 C@22 C@22
+    nothing
+
+The C at 5, too long before the B that waits, is hidden: it does not end the run.
+    A as a and C as c and B where k == c.k as b within 10s
+    .strict()
+    B@20 A@12 C@5 C@13
+    a2 b1 c4
+
+An event of another key does not wait.
+    A as a and B where k == a.k as b and C where k == a.k as c within 1h
+    B.1 C.2 C.1 A.1
+    a4 b1 c3
+
+An alternative of the inner `or` is complete: the other is over, though it is the run's own.
+    X as x -> ((((A as a -> B as b) or (C as c -> D as d)) -> Y where k == d.k as y) or (N as e -> Z as z)) within 1h
+    X A N C B D Y
+    nothing
+
+One event completes an alternative of each: the leftmost of the outer `or` counts first.
+    X as x -> ((A as a -> (N as q or (B as b -> Y as y))) or (D as d -> (Y as z or N as r))) within 1h
+    X A D B Y
+    a2 b4 x1 y5
+
+One event completes two alternatives of the inner `or`: the leftmost alone goes on.
+    X as x -> (((A as a or A where v == 5 as b) -> B where k == b.k as c) or (N as e -> Z as z)) within 1h
+    X A.1.5 B.1
+    nothing
+
+A log lags: once an alternative is complete, the run takes no other. The runs
+that the last thirty opened could have taken the C, had it come in order.
+    X as x -> ((A as a -> B as b) or (C as c -> D as d)) within 10s
+    X@0 A@1 X@100 29*X+2 B@2 C@3 D@4
+    a2 b33 x1, sequence_steps_out_of_order=1
+
+A log lags: once the inner `or` is complete, the outer one is still open, as it
+is to the last thirty, which could have taken the N.
+    X as x -> ((((A as a -> B as b) or C as c) -> Y as y) or (N as e -> Z as z)) within 10s
+    X@0 A@1 X@100 29*X+2 B@2 N@3 Z@4
+    e34 x1 z35, sequence_steps_out_of_order=1
+
+Each run that an alternative opens ends by itself.
+    A as p or (A as q and B as b and D as d) within 1h
+    B B A D
+    p3, b1 d4 q3, b2 d4 q3
+
+An event out of order that only a started alternative could have taken is not counted.
+    X as x -> ((B as b -> C as c) or N as d) within 1h
+    X@100 B@101 B@95
+    nothing
+
+One that would have waited is.
+    X as x -> (A as a and B where k == a.k as b) within 1h
+    X@100 B@95
+    sequence_steps_out_of_order=1
+";
+
+/// Each of [`PROGRAMS`] gives what it says.
+#[test]
+fn each_program_gives_what_it_says() {
+    let mut wrong = Vec::new();
+    let programs: Vec<&str> = PROGRAMS.trim().split("\n\n").collect();
+    assert_eq!(programs.len(), 28);
+    for text in programs {
+        let (says, lines) = text.split_once("\n    ").unwrap();
+        let lines: Vec<&str> = lines.lines().map(str::trim).collect();
+        let (pattern, more, events, expected) = match lines[..] {
+            [pattern, events, expected] => (pattern, "", events, expected),
+            [pattern, more, events, expected] => (pattern, more, events, expected),
+            _ => panic!("{text}"),
+        };
+        let aliases = pattern.split(" as ").skip(1);
+        let mut aliases: Vec<&str> = aliases.map(|rest| &rest[..1]).collect();
+        aliases.sort_unstable();
+        let emit: Vec<String> = aliases.iter().map(|a| format!("{a}: {a}.n")).collect();
+        let vpl = format!(
+            "{}pattern P = {pattern}\nstream S = P{more}.emit({})\n",
+            ["A", "B", "C", "D", "N", "X", "Y", "Z"]
+                .map(|t| format!("event {t}:\n    k: int\n    v: int\n    n: int\n"))
+                .concat(),
+            emit.join(", ")
+        );
+        let mut loaded = Program::compile(&vpl).unwrap_or_else(|e| panic!("{says}\n{e}"));
+        let mut out = Vec::new();
+        for (kind, json) in read_events(events) {
+            out.extend(loaded.feed_json(&kind, json.as_bytes()).unwrap());
+        }
+        out.extend(loaded.end_of_input().unwrap());
+        let of_match = |emit: &varpulis_engine::Emit| {
+            let fields = fields_of(emit);
+            let of = |a: &&str| fields.get(*a).map(|n| format!("{a}{n}"));
+            let events: Vec<String> = aliases.iter().filter_map(of).collect();
+            events.join(" ")
+        };
+        let mut given: Vec<String> = out.iter().map(of_match).collect();
+        let losses = loaded.losses();
+        for (name, count) in [
+            ("and_events_evicted", losses.and_events_evicted),
+            (
+                "sequence_steps_out_of_order",
+                losses.sequence_steps_out_of_order,
+            ),
+        ] {
+            given.extend((count > 0).then(|| format!("{name}={count}")));
+        }
+        let given = if given.is_empty() {
+            "nothing".to_string()
+        } else {
+            given.join(", ")
+        };
+        if given != expected {
+            wrong.push(format!("{says} {expected} expected, {given} given"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The events that a line of [`PROGRAMS`] names: the type of each and its
+/// fields, `n` being its place.
+fn read_events(line: &str) -> Vec<(String, String)> {
+    let start = chrono::DateTime::from_timestamp(1_600_000_000, 0).unwrap();
+    let (mut events, mut last) = (Vec::new(), -1);
+    for word in line.split(' ') {
+        let (times, word) = word.split_once('*').unwrap_or(("1", word));
+        for _ in 0..times.parse::<usize>().unwrap() {
+            let (event, second) = match (word.split_once('@'), word.split_once('+')) {
+                (Some((event, second)), _) => (event, second.parse::<i64>().unwrap()),
+                (_, Some((event, later))) => (event, last + later.parse::<i64>().unwrap()),
+                _ => (word, last + 1),
+            };
+            last = second;
+            let mut parts = event.split('.');
+            let kind = parts.next().unwrap().to_string();
+            let (k, v) = (parts.next().unwrap_or("1"), parts.next().unwrap_or("0"));
+            let time = (start + chrono::Duration::seconds(second)).to_rfc3339();
+            let n = events.len() + 1;
+            let json = format!(r#"{{"@timestamp": "{time}", "k": {k}, "v": {v}, "n": {n}}}"#);
+            events.push((kind, json));
+        }
+    }
+    events
 }
