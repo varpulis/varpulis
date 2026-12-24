@@ -609,7 +609,7 @@ fn an_aggregate_of_a_step_takes_its_alias_or_a_field_of_it() {
         (
             "count(b.v)",
             [
-                "`count(b.v)` counts no event: `b.v` is a field of the last event `b` took",
+                "`count(b.v)` counts no event: `b.v` is a field of one event that `b` took",
                 "`count(b)` counts the events `b` took",
             ],
         ),

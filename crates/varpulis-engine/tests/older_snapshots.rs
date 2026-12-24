@@ -8,8 +8,9 @@
 //! 0 to 4 events of [`feed`], in a build of `varpulis-engine` alone.
 //!
 //! Then snapshots that hold the events of a step by the name of the stream it
-//! reads them through ([`OVER_A_FILTER`]), and some that give a session window
-//! per key no clock ([`SESSIONS`]).
+//! reads them through ([`OVER_A_FILTER`]), some that give a session window per
+//! key no clock ([`SESSIONS`]), and some whose runs hold events of a closure
+//! that a `.where()` refuses ([`JUDGED`]).
 
 use varpulis_engine::{CompileOptions, Program, TimerClock};
 
@@ -585,4 +586,75 @@ fn a_run_past_a_closure_before_an_absence_is_over() {
         assert!(refused.contains("a match that had begun has no place in it"));
     }
     assert_eq!(cuts, [4, 7]);
+}
+
+/// The programs whose snapshots are in `fixtures/closures_judged_at_v0.11.0.txt`, and
+/// in that of 1cb201b6. Their `.where()` says which events of the closure wait, and for
+/// what. Where the snapshots were written it filtered the matches, and the runs hold
+/// every event.
+const JUDGED: [(&str, &str); 2] = [
+    (
+        "closure",
+        "
+stream S = Login as l -> all Purchase as p -> Refund as r
+    .within(1h)
+    .where(p.amount > 100)
+    .emit(order: p.order)
+",
+    ),
+    (
+        "step",
+        "
+stream S = Login as l -> all Purchase as p -> Refund as r -> Logout
+    .within(1h)
+    .where(r.order == p.order)
+    .emit(order: p.order)
+",
+    ),
+];
+
+/// A run that an older snapshot holds is judged event by event: those that fail the
+/// condition wait no more, in the closure and past the step that reads them. The run
+/// goes on as the one that never stopped, and gives no match for them.
+#[test]
+fn the_events_of_a_closure_that_an_older_snapshot_holds_are_judged() {
+    let declared = ["Login", "Purchase", "Refund", "Logout"]
+        .map(|ty| format!("event {ty}:\n    order: str\n    amount: int\n"));
+    let fed = [
+        ("Login", r#""order": "", "amount": 0"#),
+        ("Purchase", r#""order": "o1", "amount": 50"#),
+        ("Purchase", r#""order": "o2", "amount": 500"#),
+        ("Refund", r#""order": "o2", "amount": 0"#),
+        ("Logout", r#""order": "", "amount": 0"#),
+    ];
+    let events: Vec<(&str, String)> = (1..)
+        .zip(fed)
+        .map(|(n, (ty, fields))| {
+            let at = 1_764_583_200_000_i64 + 1000 * n;
+            (ty, format!(r#"{{"timestamp": {at}, {fields}}}"#))
+        })
+        .collect();
+    let fixtures = [
+        include_str!("fixtures/closures_judged_at_v0.11.0.txt"),
+        include_str!("fixtures/closures_judged_at_1cb201b6.txt"),
+    ];
+    for (name, cut, snapshot) in fixtures.into_iter().flat_map(snapshots_in) {
+        let (_, vpl) = JUDGED.iter().find(|(known, _)| *known == name).unwrap();
+        let vpl = format!("{}{vpl}", declared.concat());
+        let whole = run(&mut compile(&vpl, false), &events);
+        let mut restored = compile(&vpl, false);
+        restored.restore(snapshot.as_bytes()).unwrap();
+        let resumed = run(&mut restored, &events[cut..]);
+        assert_eq!(resumed, whole[cut..], "{name} after {cut} events");
+        let orders = resumed.iter().flatten().map(|(.., e)| &e["order"]);
+        assert_eq!(
+            orders.collect::<Vec<_>>(),
+            ["o2"],
+            "{name} after {cut} events"
+        );
+    }
+    assert_eq!(
+        fixtures.map(|fixture| snapshots_in(fixture).count()),
+        [4, 4]
+    );
 }

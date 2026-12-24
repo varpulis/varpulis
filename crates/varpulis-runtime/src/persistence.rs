@@ -2128,6 +2128,11 @@ pub struct ClosureCheckpoint {
     /// How many events it took past them. The last of these is the one
     /// [`RunCheckpoint::captured`] holds under its alias.
     pub truncated: u32,
+    /// The places in its list of the events that wait no more for what comes
+    /// after it, and give no match, in order. Absent when each waits, and from
+    /// older checkpoints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<u32>,
 }
 
 /// [`RunCheckpoint::absences_from_ns`] of a run that watches its absences

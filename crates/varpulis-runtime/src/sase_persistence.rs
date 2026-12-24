@@ -118,15 +118,16 @@ impl RunCheckpointExt for Run {
 
         let closures = self.kleene_capture.as_deref().into_iter();
         let closures =
-            closures
-                .flat_map(KleeneCapture::by_closure)
-                .map(
-                    |(alias, events, truncated)| persistence::ClosureCheckpoint {
-                        alias: alias.map(str::to_string),
-                        events: events.iter().map(&mut held).collect(),
-                        truncated,
-                    },
-                );
+            closures.flat_map(|taken| taken.by_closure().map(move |closure| (taken, closure)));
+        let closures =
+            closures.map(
+                |(taken, (alias, events, truncated))| persistence::ClosureCheckpoint {
+                    alias: alias.map(str::to_string),
+                    events: events.iter().map(&mut held).collect(),
+                    truncated,
+                    gone: taken.gone(alias).to_vec(),
+                },
+            );
         let closures = closures.collect();
 
         // By alias, so that what a closure took past its list has the same
@@ -200,17 +201,21 @@ impl RunCheckpointExt for Run {
 
         let closures = rc.closures.iter().map(|closure| {
             let alias = closure.alias.as_deref();
-            (alias, &closure.events, closure.truncated)
+            (alias, &closure.events, closure.truncated, &closure.gone[..])
         });
         // Whose these are, `SaseEngine::resume_after_restore` finds.
-        let of_any = rc.kleene_events.iter().map(|events| (None, events, 0));
+        let of_any = rc
+            .kleene_events
+            .iter()
+            .map(|events| (None, events, 0, &[][..]));
         let mut taken = KleeneCapture::new();
-        for (alias, listed, truncated) in closures.chain(of_any) {
+        for (alias, listed, truncated, gone) in closures.chain(of_any) {
             taken.put_back(
                 alias,
                 listed.iter().map(|event| event.of(events)),
                 truncated,
             );
+            taken.put_back_gone(alias, gone);
         }
         // A checkpoint written before the fields: the latest and the
         // earliest of its events whose time was read, to the millisecond.

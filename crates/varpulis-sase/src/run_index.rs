@@ -95,7 +95,7 @@ use crate::clock::Timestamp;
 use crate::interval_tree::{IntervalTree, Slot};
 use crate::kept::Left;
 use crate::nfa::{Nfa, StateType};
-use crate::predicate::compare_values;
+use crate::predicate::{compare_values, predicate_references_alias};
 use crate::run::Run;
 use crate::types::{CompareOp, Predicate};
 
@@ -121,7 +121,7 @@ struct Arith {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CapturedRef {
     pub(crate) alias: String,
-    field: String,
+    pub(crate) field: String,
     arith: Option<Arith>,
 }
 
@@ -154,7 +154,18 @@ impl CapturedRef {
 
     /// [`CapturedRef::value`] where `event` is the one under the alias.
     pub(crate) fn of<'e>(&self, event: &'e Event) -> Option<Cow<'e, Value>> {
-        let base = event.get(&self.field)?;
+        self.from(event.get(&self.field)?)
+    }
+
+    /// Whether the value is that of the field as it is.
+    #[inline]
+    pub(crate) const fn is_the_field(&self) -> bool {
+        self.arith.is_none()
+    }
+
+    /// The value, `base` being that of the field.
+    #[inline]
+    pub(crate) fn from<'e>(&self, base: &'e Value) -> Option<Cow<'e, Value>> {
         match &self.arith {
             None => Some(Cow::Borrowed(base)),
             Some(arith) => {
@@ -164,6 +175,28 @@ impl CapturedRef {
                     (base, &arith.literal)
                 };
                 apply_arith(arith.op, left, right).map(Cow::Owned)
+            }
+        }
+    }
+
+    /// The field in `event`, one of several of a type. Their fields come most often in one
+    /// order, under names that they share: `last` is where the event before has it, if
+    /// one does, and its name there.
+    #[inline]
+    pub(crate) fn field_of_the_next<'e>(
+        &self,
+        event: &'e Event,
+        last: &mut (usize, &'e str),
+    ) -> Option<&'e Value> {
+        let (place, same) = *last;
+        match event.data.get_index(place) {
+            Some((name, value)) if std::ptr::eq(name.as_ref(), same) || **name == *self.field => {
+                Some(value)
+            }
+            _ => {
+                let (place, name, value) = event.data.get_full(self.field.as_str())?;
+                *last = (place, name);
+                Some(value)
             }
         }
     }
@@ -1348,6 +1381,44 @@ pub(crate) fn exclude_each_other(one: &Predicate, other: &Predicate, step: Earli
     })
 }
 
+/// Whether `condition` reads of the event under `alias` nothing but `fields` of
+/// it, each compared as it is with a field of the event at hand. It holds then for
+/// an event whichever of those that have the same `fields` is under the alias.
+pub(crate) fn compares_only(condition: &Predicate, alias: &str, fields: &[&str]) -> bool {
+    let mut parts = Vec::new();
+    collect_conjuncts(condition, &mut parts);
+    let before = &[alias.to_string()];
+    parts.retain(|part| predicate_references_alias(part, alias));
+    parts.into_iter().all(|part| {
+        comparison(part, Earlier { before }).is_some_and(|Comparison { captured, .. }| {
+            captured.arith.is_none() && fields.contains(&captured.field.as_str())
+        })
+    })
+}
+
+/// Whether `condition` reads of the event under `alias` nothing but `fields` of it, in
+/// whatever form: it says one thing of all the events that have the same `fields`.
+pub(crate) fn reads_only(condition: &Predicate, alias: &str, fields: &[&str]) -> bool {
+    match condition {
+        Predicate::CompareRef {
+            ref_alias,
+            ref_field,
+            ..
+        } => ref_alias != alias || fields.contains(&ref_field.as_str()),
+        Predicate::And(left, right) | Predicate::Or(left, right) => {
+            reads_only(left, alias, fields) && reads_only(right, alias, fields)
+        }
+        Predicate::Not(inner) => reads_only(inner, alias, fields),
+        Predicate::Expr(expr) => {
+            let mut only = true;
+            let mut of = |field: Option<&str>| only &= field.is_some_and(|f| fields.contains(&f));
+            expr.alias_reads(alias, &mut of);
+            only
+        }
+        Predicate::Compare { .. } | Predicate::LetThrough(_) => true,
+    }
+}
+
 /// The comparisons of `condition` with fields of earlier events (`step`): each
 /// field of the event they compare, how, and what with. `expressions` as for
 /// [`IndexPlan::new`].
@@ -1360,6 +1431,24 @@ pub(crate) fn compared_with<'p>(
     collect_conjuncts(condition, &mut parts);
     parts.retain(|part| expressions || !matches!(part, Predicate::Expr(_)));
     let compared = parts.into_iter().filter_map(|part| comparison(part, step));
+    compared.map(|c| (c.field, c.op, c.captured)).collect()
+}
+
+/// [`compared_with`], up to the first part that is no such comparison, but for the
+/// answer of the stream that the step names: what a condition in its reading order
+/// ([`in_reading_order`]) reads of a run first.
+pub(crate) fn compared_first<'p>(
+    condition: &'p Predicate,
+    step: Earlier<'_>,
+    expressions: bool,
+) -> Vec<(&'p str, CompareOp, CapturedRef)> {
+    let mut parts = Vec::new();
+    collect_conjuncts(condition, &mut parts);
+    parts.retain(|part| !matches!(part, Predicate::LetThrough(_)));
+    let compared = parts.into_iter().map_while(|part| {
+        let read = expressions || !matches!(part, Predicate::Expr(_));
+        read.then(|| comparison(part, step)).flatten()
+    });
     compared.map(|c| (c.field, c.op, c.captured)).collect()
 }
 

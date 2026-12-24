@@ -856,7 +856,6 @@ fn a_run_of_v0_11_0_has_the_events_of_each_closure_apart() {
         ),
         ("all B as b -> C as b -> D as d", "B1 B2 C3 D4"),
         ("C as b -> all B as b -> D as d", "C1 B2 B3 D4"),
-        ("all B as b -> all C as b -> D as d", "B1 B2 C3 C4 D5"),
         (
             "all A as a -> B as b -> all B as b -> C as c",
             "A0 A1 B2 B3 B4 C5",
@@ -870,8 +869,7 @@ fn a_run_of_v0_11_0_has_the_events_of_each_closure_apart() {
             "B1 B2 B9 D10",
         ),
         (
-            "A as a -> all B where v < 3 as b -> B where v == 3 as b \
-             -> all B where v > 3 as b -> C as c",
+            "A as a -> all B where v < 3 -> B where v == 3 -> all B where v > 3 -> C as c",
             "A0 B1 B2 B3 B4 B5 C6",
         ),
         (

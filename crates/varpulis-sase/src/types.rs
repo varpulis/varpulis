@@ -233,6 +233,11 @@ pub struct GlobalNegation {
     pub event_type: String,
     /// Optional predicate (with access to captured events)
     pub predicate: Option<Predicate>,
+    /// Whether it is asked of each event of the last closure that waits: it ends
+    /// the wait of those that it fits, and the run once none waits. None waits in a
+    /// closure that ends the pattern: it ends the run where it holds whatever the
+    /// closure takes.
+    pub(crate) asks_each: bool,
 }
 
 /// Time semantics for the engine

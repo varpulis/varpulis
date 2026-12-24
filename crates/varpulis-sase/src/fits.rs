@@ -46,6 +46,9 @@ pub struct Paths<'n> {
     /// For each state, those the next event can take a run at it into
     /// ([`Nfa::steps_after`]).
     next: Vec<Vec<usize>>,
+    /// The closure whose events can wait apart, and where a run waits for them once it
+    /// is over ([`Nfa::waits_apart`]).
+    waits: Option<(usize, usize)>,
 }
 
 /// Where the events a run took so far can have left it.
@@ -66,6 +69,7 @@ impl<'n> Paths<'n> {
             nfa,
             entries,
             next: next.collect(),
+            waits: (nfa.waits_apart()).map(|(closure, _, after)| (closure, after)),
         }
     }
 
@@ -263,9 +267,14 @@ impl<'n> Paths<'n> {
     }
 
     /// A run arrives at `state`: it is there, or at the negated step right
-    /// after it, which it enters at once.
+    /// after it, which it enters at once, or past the closure it is at, some of
+    /// whose events wait there ([`super::each`]): whatever the pattern asks of them,
+    /// and in every mode, for it may have asked another thing when the run was taken.
     fn arrive(&self, state: usize, after: &mut Vec<Place>) {
         put(Place::At(state), after);
+        if let Some((_, past)) = self.waits.filter(|(closure, _)| *closure == state) {
+            put(Place::At(past), after);
+        }
         for next in self.absences_after(state) {
             put(Place::At(next), after);
         }
@@ -441,6 +450,9 @@ fn listing(nfa: &Nfa, key: Option<&str>) -> String {
             is_greedy,
             trend_group: _,
             excludes_next: _,
+            // A condition, and what the conditions make of it.
+            asks: _,
+            gives: _,
         } = state;
         let kind = match state_type {
             StateType::Start => "start",
@@ -483,6 +495,7 @@ fn listing(nfa: &Nfa, key: Option<&str>) -> String {
             predicate: _,
             continue_state,
             ends_pattern: _,
+            asks_each: _,
         }) = negation_info
         {
             let _ = write!(

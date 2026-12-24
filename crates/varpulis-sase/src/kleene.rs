@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
+
 use super::types::{SharedEvent, StackEntry, MAX_ENUMERATION_RESULTS, MAX_KLEENE_EVENTS};
 
 /// What the closures of a run took, each closure on its own.
@@ -29,6 +31,27 @@ struct Closure {
     events: Vec<SharedEvent>,
     /// How many events it took past those it lists.
     truncated: u32,
+    /// The places in the list of the events that wait no more for what comes
+    /// after the closure ([`KleeneCapture::ask`]), in order. They give no match,
+    /// and stay in those of the events after them.
+    gone: Vec<u32>,
+}
+
+impl Closure {
+    /// The events that wait, each with its place in the list.
+    fn waiting(&self) -> impl Iterator<Item = (u32, &SharedEvent)> {
+        let listed = (0..).zip(&self.events);
+        listed.filter(|(place, _)| !self.gone.contains(place))
+    }
+}
+
+/// What the events of a closure that wait say to one question.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Answers {
+    /// The places of those that say yes, in order.
+    pub(crate) yes: Vec<u32>,
+    /// Whether another says no.
+    pub(crate) others: bool,
 }
 
 impl KleeneCapture {
@@ -85,12 +108,23 @@ impl KleeneCapture {
         closure.truncated = closure.truncated.saturating_add(past);
     }
 
+    /// The events at `gone` in the list of the closure `alias` of a run put back
+    /// from a checkpoint wait no more ([`Self::gone`]).
+    #[doc(hidden)]
+    pub fn put_back_gone(&mut self, alias: Option<&str>, gone: &[u32]) {
+        if let Some(at) = self.position(alias) {
+            let closure = &mut self.closures[at];
+            closure.gone.extend(gone);
+        }
+    }
+
     /// The closure `alias` takes its first event: its place.
     fn open(&mut self, alias: Option<&str>) -> usize {
         self.closures.push(Closure {
             alias: alias.map(str::to_string),
             events: Vec::new(),
             truncated: 0,
+            gone: Vec::new(),
         });
         self.closures.len() - 1
     }
@@ -125,6 +159,154 @@ impl KleeneCapture {
             let alias = closure.alias.as_deref();
             (alias, closure.events.as_slice(), closure.truncated)
         })
+    }
+
+    /// The places, in the list of the closure `alias`, of its events that wait no
+    /// more for what comes after it: they give no match.
+    pub fn gone(&self, alias: Option<&str>) -> &[u32] {
+        self.position(alias)
+            .map_or(&[], |at| &self.closures[at].gone)
+    }
+
+    /// The closure `alias`.
+    fn named(&self, alias: &str) -> Option<&Closure> {
+        self.position(Some(alias)).map(|at| &self.closures[at])
+    }
+
+    /// Ask `holds` of each event of the closure `alias` that waits, with that
+    /// event under the alias in `captured`, where the closure's last is put back
+    /// after. `None` when the run went through no such closure.
+    pub(crate) fn ask(
+        &self,
+        alias: &str,
+        captured: &mut FxHashMap<String, SharedEvent>,
+        mut holds: impl FnMut(&SharedEvent, &FxHashMap<String, SharedEvent>) -> bool,
+    ) -> Option<Answers> {
+        let closure = self.named(alias)?;
+        let last = Arc::clone(captured.get(alias)?);
+        let mut answers = Answers::default();
+        for (place, event) in closure.waiting() {
+            if let Some(held) = captured.get_mut(alias) {
+                *held = Arc::clone(event);
+            }
+            if holds(event, captured) {
+                answers.yes.push(place);
+            } else {
+                answers.others = true;
+            }
+        }
+        if let Some(held) = captured.get_mut(alias) {
+            *held = last;
+        }
+        Some(answers)
+    }
+
+    /// Whether `holds` says yes of an event of the closure `alias` that waits.
+    pub(crate) fn one_waiting<'r>(
+        &'r self,
+        alias: &str,
+        mut holds: impl FnMut(&'r SharedEvent) -> bool,
+    ) -> bool {
+        let closure = self.named(alias);
+        closure.is_some_and(|closure| closure.waiting().any(|(_, event)| holds(event)))
+    }
+
+    /// The last event of the closure `alias` that waits. `None` too when the
+    /// run went through no such closure.
+    pub(crate) fn last_waiting(&self, alias: &str) -> Option<&SharedEvent> {
+        let closure = self.named(alias)?;
+        let mut listed = closure.events.iter().enumerate().rev();
+        let last = listed.find(|(place, _)| !closure.gone.contains(&(*place as u32)))?;
+        Some(last.1)
+    }
+
+    /// How many events the closure `alias` took past those it lists.
+    pub(crate) fn past(&self, alias: &str) -> u32 {
+        self.named(alias).map_or(0, |closure| closure.truncated)
+    }
+
+    /// Take out of the list of the closure `alias` the events that wait no more: `all`
+    /// of them, or those after the last that waits, unless the closure took others
+    /// past its list. Returns those taken out.
+    pub(crate) fn take_out_gone(&mut self, alias: &str, all: bool) -> Vec<SharedEvent> {
+        let Some(closure) = self.position(Some(alias)).map(|at| &mut self.closures[at]) else {
+            return Vec::new();
+        };
+        if closure.gone.is_empty() || (!all && closure.truncated > 0) {
+            return Vec::new();
+        }
+        let last = closure.waiting().last().map(|(place, _)| place);
+        let goes = |place: u32| all || last.is_none_or(|last| place > last);
+        let gone = std::mem::take(&mut closure.gone);
+        let (out, stay): (Vec<u32>, Vec<u32>) = gone.into_iter().partition(|&place| goes(place));
+        closure.gone = stay;
+        let mut left_out = Vec::with_capacity(out.len());
+        let mut place = 0;
+        closure.events.retain(|event| {
+            let goes = out.contains(&place);
+            place += 1;
+            if goes {
+                left_out.push(Arc::clone(event));
+            }
+            !goes
+        });
+        left_out
+    }
+
+    /// Whether the run went through the closure `alias`.
+    pub(crate) fn lists(&self, alias: &str) -> bool {
+        self.position(Some(alias)).is_some()
+    }
+
+    /// The place of `event` in the list of the closure `alias`, when it is the
+    /// last there.
+    pub(crate) fn place_of(&self, alias: Option<&str>, event: &SharedEvent) -> Option<u32> {
+        let events = &self.closures[self.position(alias)?].events;
+        events.last().filter(|last| Arc::ptr_eq(last, event))?;
+        u32::try_from(events.len() - 1).ok()
+    }
+
+    /// The events that the closure `alias` lists.
+    pub(crate) fn listed(&self, alias: &str) -> &[SharedEvent] {
+        self.named(alias).map_or(&[], |closure| &closure.events)
+    }
+
+    /// The places of those that wait, in the list of the closure `alias`.
+    pub(crate) fn waiting_places(&self, alias: &str) -> Vec<u32> {
+        let waiting = self.named(alias).into_iter().flat_map(Closure::waiting);
+        waiting.map(|(place, _)| place).collect()
+    }
+
+    /// How many events the closure `alias` lists.
+    pub(crate) fn len_of(&self, alias: &str) -> u32 {
+        self.named(alias)
+            .map_or(0, |closure| closure.events.len() as u32)
+    }
+
+    /// How many events of the closure `alias` wait.
+    pub(crate) fn how_many_wait(&self, alias: &str) -> usize {
+        self.named(alias)
+            .map_or(0, |closure| closure.events.len() - closure.gone.len())
+    }
+
+    /// The events at `places` in the list of the closure `alias` wait no more.
+    pub(crate) fn let_go(&mut self, alias: &str, places: &[u32]) {
+        if let Some(at) = self.position(Some(alias)) {
+            let gone = &mut self.closures[at].gone;
+            gone.extend(places);
+            gone.sort_unstable();
+            gone.dedup();
+        }
+    }
+
+    /// No event of the closure `alias` waits any more but those at `places`,
+    /// which wait.
+    pub(crate) fn let_the_others_go(&mut self, alias: &str, places: &[u32]) {
+        if let Some(closure) = self.named(alias) {
+            let waiting = closure.waiting().map(|(place, _)| place);
+            let others: Vec<u32> = waiting.filter(|place| !places.contains(place)).collect();
+            self.let_go(alias, &others);
+        }
     }
 
     /// The events the closures list, one closure after the other, each in the

@@ -1171,6 +1171,7 @@ impl Engine {
                 c.runs_evicted += sase.total_runs_evicted;
                 c.and_events_evicted += sase.total_and_events_evicted;
                 c.filters_without_value += sase.total_events_without_value;
+                c.closure_events_unasked += sase.total_closure_events_unasked;
                 c.sequence_steps_out_of_order += sase.total_steps_out_of_order;
             }
             for op in &stream.operations {

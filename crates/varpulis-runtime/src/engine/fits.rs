@@ -822,12 +822,19 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
             alias,
             events,
             truncated: _,
+            gone,
         } = closure;
         let of_it = stack.iter().filter(|entry| entry.alias == *alias);
         let mut of_it = of_it.map(|entry| entry.event.place());
-        alias
-            .as_deref()
-            .is_some_and(|alias| paths.is_closure(alias))
+        // In order, and of the events listed.
+        let gone_fit = gone.is_sorted_by(|one, next| one < next)
+            && gone
+                .last()
+                .is_none_or(|&last| (last as usize) < events.len());
+        gone_fit
+            && alias
+                .as_deref()
+                .is_some_and(|alias| paths.is_closure(alias))
             && !events.is_empty()
             && events
                 .iter()
