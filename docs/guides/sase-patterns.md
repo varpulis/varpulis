@@ -349,7 +349,9 @@ The closure ends at the first event that the step takes for one of its events, a
 - An absence is each event's own: `Login as l -> all Purchase as p -> NOT Refund where order == p.order` gives, when the `within` passes, the match of each purchase that no refund answered. So is a `.not()`. An event that both the absence and the closure name is asked of the absence first, for the events before it, then the closure takes it.
 - An absence, or a `.not()`, that says the same of all the events of the closure ends the run, closure included. It reads none of them, or a field that has one value in all of them. The key of `partition by` has one. So has a field that an `==` holds equal to a constant, to a value of an earlier step or to itself in the event before, alone or joined by `and`, in the closure's own `where` or in the filter of the stream that it names. With `user in ["ann"]`, `not (user != l.user)` or a function, each event is asked. `Login as l -> all Fail where user == l.user as f -> NOT Ok where user == f.user` gives nothing once that user has an `Ok`.
 - A `.not()` that fits whatever the closure takes ends the run too: `.not(Cancel where kind == "all" or order == p.order)`, at a `Cancel` of kind `all`, ends the purchases to come with those that wait, since it comes between their start and their end. An absence begins after the purchase: there the purchases to come go on.
+- A closure that ends the pattern gives a match as each of its events comes, so none waits: there a `.not()` ends the run where it fits whatever the closure takes, or says the same of all its events. `Login as l -> all Purchase as p .within(1h).not(Refund where order == p.order)` gives every purchase, and `.not(Refund)` those that come before the refund.
 - A `.where()` on the closure's event, `.where(p.amount > 100)`, says which purchases give a match. The others are in the closure, and in `count(p)`, and wait for nothing: a refund that no purchase waits for is not taken.
+- A step that takes its event for some of the purchases leaves the others in a run of their own, which counts among the [10,000](../language/syntax.md#conditions-without-a-value) that a pattern holds open: past them a run that would begin does not, and `runs_dropped` counts it.
 - The closure lists its first twenty events ([the Kleene event cap](../language/operators.md#the-kleene-event-cap)), and it is those that wait. One past them waits for nothing: the match that it would have given does not come, and the program counts it in `closure_events_unasked`.
 - In a pattern with two closures it is each event of the second that waits. The first is over by then, and `b` alone names its last event.
 - An `and` or an `or` after the closure reads its last event, and `check` warns (W039) where another of its events would have another answer. Compare with an event before the closure there, `l.user`, and write `where user == l.user` in the closure.
@@ -415,7 +417,8 @@ values. In `A -> all B -> NOT C` the same 7 come out at the deadline. A
 pattern with two closures gives a match for each pair of subsets, one of each.
 
 A step, an absence or a `.not()` that reads the event of a closure is refused under
-`.subsets()` (E056): a subset has several events, and the step takes one. Write
+`.subsets()` (E056): a subset has several events, and the step takes one. It may read a
+field that has [one value in all of them](#each-event-waits-for-its-own). Write
 `.each()`, `.longest()`, or the condition in a `.where()` after the last step, which
 filters each match by the last event of its subset.
 

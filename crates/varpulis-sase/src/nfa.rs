@@ -530,9 +530,7 @@ impl Nfa {
     /// (`Compiled::ends_on_closure` in `varpulis_core::validate::session_reads`,
     /// for E017 and E045).
     pub fn has_final_kleene(&self) -> bool {
-        self.states
-            .iter()
-            .any(|s| s.state_type == StateType::Kleene && s.self_loop && s.has_epsilon_to_accept)
+        self.states.iter().any(State::is_final_kleene)
     }
 
     /// Whether the pattern has a negated step (`-> NOT B`), the one step that

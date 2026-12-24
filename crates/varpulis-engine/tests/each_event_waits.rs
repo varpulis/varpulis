@@ -498,6 +498,22 @@ fn what_has_two_meanings_is_refused() {
             }
         }
     }
+    // A field that has one value in all the events of the closure has one in a subset.
+    for (own, ops) in [("where user == l.user", ""), ("", ".partition_by(user)")] {
+        let vpl = format!(
+            "stream S = Login as l -> all Transfer {own} as t -> Logout where user == t.user as o
+                .within(1h) {ops} .subsets() .emit(n: count(t), last: t.k)"
+        );
+        let lines = "@1s Login { user: \"x\" }; @2s Transfer { user: \"x\", k: 1 }; \
+             @3s Transfer { user: \"x\", k: 2 }; @4s Logout { user: \"x\" }";
+        let mut subsets = given(&vpl, lines);
+        subsets.sort();
+        assert_eq!(
+            subsets,
+            ["last=1 n=1 @4", "last=2 n=1 @4", "last=2 n=2 @4"],
+            "{vpl}"
+        );
+    }
     // The first transfer, the second, and both.
     let vpl = "stream S = Login as l -> all Transfer as t -> Logout as o
         .within(1h).subsets().where(o.user == t.user).emit(n: count(t))";
@@ -552,6 +568,56 @@ fn a_not_ends_a_run_when_it_fits_whatever_the_closure_takes() {
             "{condition}"
         );
     }
+}
+
+/// Under `.each()` a closure that ends the pattern gives a match as each of its events
+/// comes. None waits, so a `.not()` that reads the event ends the run only where it fits
+/// whatever the closure takes, or where the events have one value in the field it reads.
+#[test]
+fn a_not_on_a_closure_that_ends_the_pattern_leaves_the_events_to_come() {
+    let bought = |own: &str, ops: &str, refund: &str| {
+        let vpl = format!(
+            "stream Paid = Login as l -> all Purchase {own} as p
+                .within(1h) {ops} .emit(order: p.order)"
+        );
+        let lines = format!(
+            "@1s Login {{ user: \"u\" }}; @2s Purchase {{ user: \"u\", order: 1 }}; \
+             @3s Purchase {{ user: \"u\", order: 2 }}; @4s Refund {{ {refund} }}; \
+             @5s Purchase {{ user: \"u\", order: 3 }}; @7200s Login {{ user: \"z\" }}"
+        );
+        given(&vpl, &lines)
+    };
+    let (first, all) = (
+        ["order=1 @2", "order=2 @3"],
+        ["order=1 @2", "order=2 @3", "order=3 @5"],
+    );
+    let by_order = ".not(Refund where order == p.order)";
+    for order in 1..=3 {
+        assert_eq!(bought("", by_order, &format!("order: {order}")), all);
+    }
+    let not_the_same = ".not(Refund where not (order != p.order))";
+    assert_eq!(bought("", not_the_same, "order: 2"), all);
+    let by_key = &format!(".partition_by(user) {by_order}");
+    assert_eq!(bought("", by_key, "user: \"u\", order: 2"), all);
+    // What reads nothing of the event, or fits whatever it is, ends the run.
+    let kind = ".not(Refund where kind == \"all\" or order == p.order)";
+    for (own, ops, refund) in [
+        ("", ".not(Refund)", "order: 2"),
+        ("", ".not(Refund where user == l.user)", "user: \"u\""),
+        ("", kind, "kind: \"all\", order: 9"),
+        (
+            "where user == l.user",
+            ".not(Refund where user == p.user)",
+            "user: \"u\"",
+        ),
+    ] {
+        assert_eq!(bought(own, ops, refund), first, "{ops}");
+    }
+    assert_eq!(bought("", kind, "kind: \"one\", order: 2"), all);
+    // The events of one match are given together: the last says for them all.
+    let together = &format!(".longest() {by_order}");
+    assert_eq!(bought("", together, "order: 2"), Vec::<String>::new());
+    assert_eq!(bought("", together, "order: 1"), ["order=3 @3601"]);
 }
 
 /// `where user == first.user` in the closure gives all its events one user: what

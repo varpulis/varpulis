@@ -5797,7 +5797,10 @@ impl SaseEngine {
             let judge = |run: &mut Run| {
                 let waited = nfa.waited.as_deref().filter(|_| negation.asks_each);
                 match waited.filter(|_| nfa.waited_in(run).is_some()) {
-                    None => judge_not(run, rest, event, ordered, evaluator),
+                    None => {
+                        let closure = nfa.final_closure_of(run).filter(|_| negation.asks_each);
+                        judge_not(run, rest, event, ordered, evaluator, closure);
+                    }
                     Some(waited) => {
                         let look = waited.before_clause(clause);
                         judge_not_of_each(
@@ -5910,7 +5913,10 @@ fn key_of(
 /// that can cancel it. Under event time (`ordered`, H45) one stamped before
 /// the run's earliest event is not inside it either, unless the run takes
 /// an event stamped at or before it later: the run lets it pass and keeps
-/// its time ([`Run::let_pass`]). Known limit: an event that arrives while the run is
+/// its time ([`Run::let_pass`]). `closure` is the alias of the closure that ends the
+/// pattern, when the clause reads its event and the run is in it: each event has
+/// given its match as it came, so the clause cancels the run only when it holds
+/// whatever the closure takes. Known limit: an event that arrives while the run is
 /// open, stamped after the event that ends the run, still cancels it, as it
 /// did before H45.
 fn judge_not(
@@ -5919,11 +5925,16 @@ fn judge_not(
     event: &varpulis_core::Event,
     ordered: bool,
     evaluator: Option<&dyn ExprEvaluator>,
+    closure: Option<&str>,
 ) {
     if run.event_time_excludes(event.timestamp) {
         return;
     }
-    let forbids = rest_holds(Some(rest), event, &run.captured, evaluator);
+    let captured = &run.captured;
+    let forbids = match closure {
+        None => rest_holds(Some(rest), event, captured, evaluator),
+        Some(alias) => fits_whatever_is_taken(rest, event, captured, alias, evaluator),
+    };
     if !forbids {
         return;
     }
@@ -5932,6 +5943,22 @@ fn judge_not(
     } else {
         run.invalidated = true;
     }
+}
+
+/// Whether `rest`, what is left of the `where` of a `.not()`, holds of `event` whatever
+/// the closure `alias` takes. Nothing is counted: the clause is asked again.
+fn fits_whatever_is_taken(
+    rest: Option<&Predicate>,
+    event: &varpulis_core::Event,
+    captured: &FxHashMap<String, SharedEvent>,
+    alias: &str,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    rest.is_none_or(|rest| {
+        let uncounted = evaluator.map(Uncounted);
+        let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
+        quietly(|| holds_whatever_is_taken(rest, event, captured, alias, evaluator))
+    })
 }
 
 /// [`judge_not`] for a clause that is asked of each event of the closure `waited`
@@ -5960,14 +5987,9 @@ fn judge_not_of_each(
     }
     if waited.is_open(run)
         && !look.is_some_and(Look::reads_the_closure)
-        && rest.is_none_or(|rest| {
-            let uncounted = evaluator.map(Uncounted);
-            let evaluator = uncounted.as_ref().map(|e| e as &dyn ExprEvaluator);
-            let (alias, captured) = (&waited.alias, &run.captured);
-            quietly(|| holds_whatever_is_taken(rest, event, captured, alias, evaluator))
-        })
+        && fits_whatever_is_taken(rest, event, &run.captured, &waited.alias, evaluator)
     {
-        judge_not(run, None, event, ordered, evaluator);
+        judge_not(run, None, event, ordered, evaluator, None);
         return;
     }
     if look.is_none_or(|look| look.may_fit(waited, run, event)) {

@@ -28,14 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one, and so has a field that an `==` holds equal to a constant, to a value of an
   earlier step or to itself in the event before, in the closure's own `where` or in the
   filter of the stream that it names. A `.not()` that fits whatever the closure takes
-  ends the run too.
+  ends the run too. In a closure that ends the pattern, which gives a match as each of
+  its events comes, a `.not()` that reads the event ends the run only then.
 - An event past the twenty that a closure lists waits for nothing. Where what comes
   after the closure asks each of its events, `losses().closure_events_unasked` counts
   those past the list.
 - The matches of one event, and those of one deadline, come in the order their runs
   started.
 - Under `.subsets()`, a step, an absence or a `.not()` that reads the event of a
-  closure is refused (E056). Write `.each()`, `.longest()`, or the condition in a
+  closure, in a field that does not have one value in all of them, is refused (E056). Write `.each()`, `.longest()`, or the condition in a
   `.where()` after the last step.
 - Two closures under one alias are refused (E057). Give each its own.
 - `varpulis check` warns (W039) about an operand of an `and` or an `or` after a closure

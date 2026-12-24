@@ -250,6 +250,15 @@ impl Nfa {
             clause.asks_each = false;
         }
         self.waited = None;
+        if each {
+            let last = self.states.iter().filter(|state| state.is_final_kleene());
+            for alias in last.filter_map(|state| state.alias.as_deref()) {
+                for clause in clauses.iter_mut() {
+                    let condition = clause.predicate.as_ref();
+                    clause.asks_each |= condition.is_some_and(|c| !reads_only(c, alias, tied));
+                }
+            }
+        }
         if !each && !some_are_gone {
             return;
         }
@@ -347,6 +356,12 @@ impl Nfa {
         }
     }
 
+    /// The alias of the closure that ends the pattern, when `run` is in it.
+    pub(crate) fn final_closure_of(&self, run: &Run) -> Option<&str> {
+        let at = self.states.get(run.current_state)?;
+        at.alias.as_deref().filter(|_| at.is_final_kleene())
+    }
+
     /// How many numbers a run takes, `most` being how many events a closure lists.
     pub(crate) fn numbers_a_run(&self, most: u32) -> u32 {
         self.waited.as_ref().map_or(1, |_| most.max(1))
@@ -366,6 +381,11 @@ fn takes_the_alias(state: &State, alias: &str) -> bool {
 }
 
 impl State {
+    /// Whether this is a closure that ends the pattern ([`Nfa::has_final_kleene`]).
+    pub(crate) fn is_final_kleene(&self) -> bool {
+        self.state_type == StateType::Kleene && self.self_loop && self.has_epsilon_to_accept
+    }
+
     /// The closure has just taken `event`, which gives a match only if it meets
     /// [`State::gives`]: it waits no more when it does not. One past those that the
     /// closure lists does not wait.

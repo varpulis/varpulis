@@ -1250,7 +1250,8 @@ fn of_a_pattern<'p>(
 
 /// E056: under `.subsets()`, a step, an absence or a `.not()` of `pattern` that reads
 /// the event of a closure before it. A match has any of the closure's events, and one
-/// answer would have to do for all the matches.
+/// answer would have to do for all the matches: it does where the field that is read has
+/// one value in all of them ([`Pattern::tied`]).
 fn check_subsets(v: &mut Validator, pattern: &Pattern<'_>, ops: &[StreamOp], span: Span) {
     if pattern.mode != EmissionMode::Subsets {
         return;
@@ -1273,13 +1274,15 @@ fn check_subsets(v: &mut Validator, pattern: &Pattern<'_>, ops: &[StreamOp], spa
         let Some(condition) = condition else { continue };
         // An alias is that of the last step that takes it.
         let mut named = HashSet::new();
-        let mut before = steps[..at].iter().rev().filter_map(|step| {
+        let before = steps[..at].iter().enumerate().rev();
+        let mut before = before.filter_map(|(closure, step)| {
             let alias = step.alias.filter(|_| step.takes != Takes::Nothing)?;
-            (named.insert(alias) && step.takes.is_a_closure()).then_some(alias)
+            (named.insert(alias) && step.takes.is_a_closure()).then_some((closure, alias))
         });
-        let read = before.find_map(|alias| {
-            let field = fields_read(condition, alias).into_iter().next()?;
-            Some((alias, field))
+        let read = before.find_map(|(closure, alias)| {
+            let tied = pattern.tied(closure);
+            let mut read = fields_read(condition, alias).into_iter();
+            Some((alias, read.find(|field| !tied.contains(field))?))
         });
         if let Some((alias, field)) = read {
             let read = match field.as_str() {
