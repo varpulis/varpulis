@@ -1335,7 +1335,7 @@ impl Expr {
         }
     }
 
-    /// [`Expr::each_child`], to change them.
+    /// [`each_child`](Self::each_child), to change them.
     #[doc(hidden)]
     pub fn each_child_mut(&mut self, f: &mut dyn FnMut(&mut Self)) {
         match self {

@@ -2331,8 +2331,9 @@ fn warn_of_the_list_of_a_closure(v: &mut Validator, event_type: &str, span: Span
         ),
         "a longer closure goes on, and `b.x` reads the last event it took, but \
          `count(b)`, `collect(b.x)` and the aggregates over it stop at those it \
-         lists, and so do the matches of .each(); the match carries \
-         `_kleene_truncated` with how many came after them"
+         lists, and so do the matches of .each(); under .longest(), `match_count` \
+         counts every event of the match; the match carries `_kleene_truncated` \
+         with how many came after those listed"
             .to_string(),
     );
 }

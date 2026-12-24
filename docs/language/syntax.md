@@ -560,7 +560,9 @@ start, their deadline and the time of each event they hold to the nanosecond.
 A window keeps its times to the nanosecond too, and a join the clock of each
 source and each key's events in the order it took them. This holds for the
 snapshots this version writes: one written by an earlier version keeps some
-of these times to the millisecond. Under processing time
+of these times to the millisecond, and a run it holds goes where it took an
+event that a condition written after the pattern refuses, since it can give no
+match that meets the condition. Under processing time
 (`VARPULIS_SASE_TIME=processing`), a deadline follows the wall clock,
 which goes on while the program is stopped, so a restore can give other
 matches.
