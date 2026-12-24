@@ -1032,8 +1032,8 @@ other matches than the same events in time order:
 - An `and` that starts the pattern takes the first partner read, though it may be
   stamped before the run's own first event, and has no room for the next one.
 - Under `.stnm()`, a pattern that starts with a closure holds one run at a time.
-  An event of the closure read once the run it belongs to is over opens the
-  next one, sooner than in time order.
+  An event of the closure that lags behind others of its own type, read once the
+  run it belongs to is over, opens the next one, sooner than in time order.
 
 Two runs are matches when their `within` passes:
 

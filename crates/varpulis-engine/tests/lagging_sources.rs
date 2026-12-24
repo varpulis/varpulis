@@ -426,6 +426,7 @@ fn the_forms_where_a_lag_changes_what_is_found() {
             &[
                 ("A", 0, 1),
                 ("C", 11, 2),
+                ("A", 11, 2),
                 ("A", 8, 1),
                 ("A", 12, 1),
                 ("C", 20, 1),
@@ -613,6 +614,14 @@ fn a_run_opened_late_takes_what_comes_with_its_first_event() {
     // What the two logins give, each at its deadline: they come an hour late,
     // so their runs wait an hour longer, to the end of the input here.
     let both = ["end: Out user=\"ann\" @670", "end: Out user=\"ann\" @700"];
+    // Either half of an `and` opens a run: the upload does, and the activity
+    // that the first login makes, which the second one completes.
+    let each_pair = [
+        "end: Out user=\"ann\" @640",
+        "end: Out user=\"ann\" @670",
+        "end: Out user=\"ann\" @670",
+        "end: Out user=\"ann\" @700",
+    ];
     for (above, steps, tail, expected) in [
         (
             activity,
@@ -637,7 +646,7 @@ fn a_run_opened_late_takes_what_comes_with_its_first_event() {
             activity,
             "(Login as l and Activity as a) -> NOT Logout",
             "",
-            &both,
+            &each_pair,
         ),
         (
             activity,

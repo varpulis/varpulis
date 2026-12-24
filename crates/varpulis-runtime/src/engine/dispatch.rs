@@ -1369,13 +1369,26 @@ impl Engine {
 
     /// How far the clock of the type of `event`, an input event, was past its
     /// time as it was read ([`crate::sase::StepClocks::late_by`]), once
-    /// [`Self::judge_then_move_clock`] has moved that clock. An event no
-    /// stream reads has none, nor does one with no usable time; and a
-    /// `timer()` fire is not read from a source. A type read for the first
-    /// time had the clock that an idle grace gives those not read yet, if any,
-    /// and what follows of it is late by that one too, until its own has passed
-    /// it (`Engine::first_behind`).
+    /// [`Self::judge_then_move_clock`] has moved that clock. An event in time
+    /// order costs no more than these comparisons.
+    #[inline]
     fn late_by(&mut self, event: &SharedEvent) -> std::time::Duration {
+        let first = self.clock_was == DateTime::<Utc>::MIN_UTC;
+        let silence = !self.first_behind.is_empty() || (first && self.unread_clock.is_some());
+        if self.clock_was <= event.timestamp && !silence {
+            return std::time::Duration::ZERO;
+        }
+        self.behind_by(event)
+    }
+
+    /// [`Self::late_by`] for an event behind its type, or one that a silence
+    /// may have left behind. An event no stream reads is behind nothing, nor is
+    /// one with no usable time; and a `timer()` fire is not read from a source.
+    /// A type read for the first time had the clock that an idle grace gives
+    /// those not read yet, if any, and what follows of it is late by that one
+    /// too, until its own has passed it (`Engine::first_behind`).
+    #[inline(never)]
+    fn behind_by(&mut self, event: &SharedEvent) -> std::time::Duration {
         if self.is_timer_event(&event.event_type) {
             return std::time::Duration::ZERO;
         }

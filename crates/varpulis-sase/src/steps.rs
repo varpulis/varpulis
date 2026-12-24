@@ -437,9 +437,11 @@ mod tests {
     fn a_run_that_takes_what_would_open_others_waits_for_it() {
         let clocks = [("A", 3), ("B", 8), ("C", 5)];
         let first = within(vec![all("A"), step("B")]);
-        assert_eq!(over_when(&first, false, false, &clocks), [Some(8)]);
-        assert_eq!(over_when(&first, false, true, &clocks), [Some(3)]);
-        assert_eq!(over_when(&first, false, true, &clocks[1..]), [None]);
+        // In the closure, and past it.
+        let over = |takes_starts, clocks| over_when(&first, false, takes_starts, clocks);
+        assert_eq!(over(false, &clocks), [Some(8), Some(8)]);
+        assert_eq!(over(true, &clocks), [Some(3), Some(8)]);
+        assert_eq!(over(true, &clocks[1..]), [None, Some(8)]);
         let later = within(vec![step("A"), all("B"), step("C")]);
         let either = over_when(&later, false, false, &clocks);
         assert_eq!(over_when(&later, false, true, &clocks), either);
