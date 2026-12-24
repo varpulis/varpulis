@@ -804,6 +804,37 @@ fn a_run_of_v0_11_0_goes_on_with_what_each_closure_holds() {
     }
 }
 
+/// The step before a closure can read its type under its name, or under none
+/// either: its event is not the closure's once the list of the run is full, nor
+/// before. Of what a closure read past its list, a run of v0.11.0 says nothing,
+/// and the `match_count` of the longest match has not that.
+#[test]
+fn a_run_of_v0_11_0_with_a_full_list_has_the_event_of_the_step_before_apart() {
+    for (read, each) in [(20, 190), (21, 210), (25, 290)] {
+        for (mode, results) in [("", each), (".each()", each), (".longest()", read - 1)] {
+            let said = mode != ".longest()" || read <= 21;
+            let count = if said { "match_count" } else { "0" };
+            for (name, emit) in [(" as b", "of: collect(b.v), n: "), ("", "n: ")] {
+                let vpl = format!(
+                    "stream S = B{name} -> all B{name} -> C as c .within(5m) {mode}
+                        .emit({emit}{count})\n"
+                );
+                let mut never = compile(&vpl);
+                for event in events(&risen("B", 1, read)) {
+                    assert!(never.feed(event).unwrap().is_empty());
+                }
+                let mut restored = compile(&vpl);
+                restored.restore(&as_v0_11_0(&never)).unwrap();
+                let last = &events("@200s C { v: 0 }\n")[0];
+                let ends = |program: &mut Program| shown(&program.feed(last.clone()).unwrap());
+                let given = ends(&mut never);
+                assert_eq!(given.len(), results, "{read} events\n{vpl}");
+                assert_eq!(ends(&mut restored), given, "{read} events\n{vpl}");
+            }
+        }
+    }
+}
+
 /// The closures of a run of v0.11.0 have what they took, after any event, where
 /// a step beside them reads the same type and has no name either, or has the
 /// closure's: the run's list, the steps and the conditions tell which is which.
@@ -826,6 +857,14 @@ fn a_run_of_v0_11_0_has_the_events_of_each_closure_apart() {
         ("all B as b -> C as b -> D as d", "B1 B2 C3 D4"),
         ("C as b -> all B as b -> D as d", "C1 B2 B3 D4"),
         ("all B as b -> all C as b -> D as d", "B1 B2 C3 C4 D5"),
+        (
+            "all A as a -> B as b -> all B as b -> C as c",
+            "A0 A1 B2 B3 B4 C5",
+        ),
+        (
+            "A as a -> (B as b -> all B as b or all B as b) -> C as c",
+            "A0 B1 B2 B3 C4",
+        ),
         (
             "all B as b -> B where v == 9 as b -> D as d",
             "B1 B2 B9 D10",

@@ -20,6 +20,9 @@ use super::nfa::{is_unnamed_closure, Nfa, OrGroup, State, StateType};
 pub struct Held<'a> {
     pub event_type: &'a str,
     pub alias: Option<&'a str>,
+    /// Whether a closure took it, or another step: `None` when the run does not
+    /// say.
+    pub by_a_closure: Option<bool>,
 }
 
 /// Where a run says it is.
@@ -69,6 +72,26 @@ impl<'n> Paths<'n> {
     /// Whether a run that took `held`, in order, can be where it `stands`.
     pub fn lead(&self, held: &[Held<'_>], stands: Stands<'_>) -> bool {
         self.lead_from(&self.entries, held, stands)
+    }
+
+    /// Whether a run that took `held`, and is where it `stands`, is over: a
+    /// closure right before an absence took all of them but the last, which is
+    /// at the negated step, under no alias. A run of an earlier version can be
+    /// there, and takes no event any more.
+    pub fn is_over(&self, held: &[Held<'_>], stands: Stands<'_>) -> bool {
+        let Some((last, before)) = held.split_last() else {
+            return false;
+        };
+        let ends_at = |closure: usize| {
+            let at_the_closure = Stands {
+                state: closure,
+                ..stands
+            };
+            self.nfa.states[closure].state_type == StateType::Kleene
+                && self.absences_after(closure).any(|at| at == stands.state)
+                && self.lead(before, at_the_closure)
+        };
+        last.alias.is_none() && (0..self.nfa.states.len()).any(ends_at)
     }
 
     /// How many steps are under `alias`.
@@ -243,14 +266,18 @@ impl<'n> Paths<'n> {
     /// after it, which it enters at once.
     fn arrive(&self, state: usize, after: &mut Vec<Place>) {
         put(Place::At(state), after);
-        let arrived = &self.nfa.states[state];
-        let steps = arrived.epsilon_transitions.iter();
-        let steps = steps.flat_map(|&then| &self.nfa.states[then].transitions);
-        for &next in arrived.transitions.iter().chain(steps) {
-            if self.nfa.states[next].negation_info.is_some() {
-                put(Place::At(next), after);
-            }
+        for next in self.absences_after(state) {
+            put(Place::At(next), after);
         }
+    }
+
+    /// The negated steps right after `state`.
+    fn absences_after(&self, state: usize) -> impl Iterator<Item = usize> + '_ {
+        let states = &self.nfa.states;
+        let then = states[state].epsilon_transitions.iter();
+        let then = then.flat_map(|&then| &states[then].transitions);
+        let next = states[state].transitions.iter().chain(then).copied();
+        next.filter(|&next| states[next].negation_info.is_some())
     }
 
     /// Whether a run that took `held`, and is at `place`, is where it
@@ -299,7 +326,9 @@ fn takes(state: &State, held: &Held<'_>) -> bool {
         (Some(alias), None) => is_unnamed_closure(alias),
         (alias, held) => alias == held,
     };
+    let by_a_closure = state.state_type == StateType::Kleene;
     named
+        && held.by_a_closure.is_none_or(|by| by == by_a_closure)
         && !matches!(state.state_type, StateType::Negation | StateType::And)
         && state
             .event_type
@@ -309,7 +338,9 @@ fn takes(state: &State, held: &Held<'_>) -> bool {
 
 /// [`takes`] for an operand of an `and`.
 fn option_takes(option: &AndOption, held: &Held<'_>) -> bool {
-    option.event_type == held.event_type && option.alias.as_deref() == held.alias
+    held.by_a_closure != Some(true)
+        && option.event_type == held.event_type
+        && option.alias.as_deref() == held.alias
 }
 
 /// Whether each of `events` can be that of an operand of `and` of its own,
@@ -530,7 +561,11 @@ mod tests {
                 Some((event_type, alias)) => (event_type, Some(alias)),
                 None => (event, None),
             };
-            Held { event_type, alias }
+            Held {
+                event_type,
+                alias,
+                by_a_closure: None,
+            }
         });
         events.collect()
     }
@@ -753,6 +788,87 @@ mod tests {
         };
         for (text, leads) in [("A:a", false), ("A:a B:b", true), ("A:a B:b B:b", true)] {
             assert_eq!(watched.paths().lead(&held(text), stands), leads, "{text}");
+        }
+        // A run of an earlier version is over there, with an event more, which
+        // has no alias.
+        for (text, over) in [
+            ("A:a B:b C", true),
+            ("A:a B:b B:b D", true),
+            ("A:a B:b", false),
+            ("A:a B:b C:b", false),
+            ("A:a C", false),
+            ("A:a B:b C C", false),
+            ("", false),
+        ] {
+            assert_eq!(watched.paths().is_over(&held(text), stands), over, "{text}");
+            let at_the_closure = Stands {
+                state: at(&watched, Some("B")),
+                ..stands
+            };
+            assert!(!watched.paths().is_over(&held(text), at_the_closure));
+        }
+        // Past a step that is no closure, no version leaves one.
+        let one = SaseEngine::new(P::seq(vec![step("a"), P::not(step("c"))]));
+        let mut states = one.nfa().states.iter();
+        let stands = Stands {
+            state: states.position(|s| s.negation_info.is_some()).unwrap(),
+            operands: None,
+        };
+        assert!(one.paths().lead(&held("A:a"), stands));
+        assert!(!one.paths().is_over(&held("A:a C"), stands));
+    }
+
+    /// A step and a closure of one type can share a name: which of them took an
+    /// event changes where a run is.
+    #[test]
+    fn a_run_is_where_its_closures_and_its_steps_lead() {
+        let all_c = || P::one_or_more(step("c"));
+        let pattern = P::seq(vec![all_c(), step("c"), all_c(), step("d")]);
+        let engine = SaseEngine::new(pattern);
+        // The states of the two closures, and of the step between them.
+        let of_c = |closure: bool| -> Vec<usize> {
+            let states = engine.nfa().states.iter().enumerate();
+            let states = states.filter(|(_, state)| {
+                let is_closure = state.state_type == StateType::Kleene;
+                state.event_type.as_deref() == Some("C") && is_closure == closure
+            });
+            states.map(|(at, _)| at).collect()
+        };
+        let (closures, steps) = (of_c(true), of_c(false));
+        let ([first, last], [step]) = (&closures[..], &steps[..]) else {
+            panic!("{closures:?} {steps:?}");
+        };
+        for (state, by, leads) in [
+            (first, [true, true, true], true),
+            (first, [true, true, false], false),
+            (step, [true, true, false], true),
+            (step, [true, false, false], false),
+            (last, [true, false, true], true),
+            (last, [true, true, true], false),
+            (last, [false, true, true], false),
+        ] {
+            let mut held = held("C:c C:c C:c");
+            let stands = Stands {
+                state: *state,
+                operands: None,
+            };
+            assert!(engine.paths().lead(&held, stands));
+            for (event, by) in held.iter_mut().zip(by) {
+                event.by_a_closure = Some(by);
+            }
+            assert_eq!(engine.paths().lead(&held, stands), leads, "{state} {by:?}");
+        }
+        let and = conjunction();
+        let taken = |by_a_closure| Held {
+            by_a_closure,
+            ..held("A:a")[0]
+        };
+        let stands = Stands {
+            state: at(&and, None),
+            operands: None,
+        };
+        for (by, leads) in [(None, true), (Some(false), true), (Some(true), false)] {
+            assert_eq!(and.paths().lead(&[taken(by)], stands), leads, "{by:?}");
         }
     }
 

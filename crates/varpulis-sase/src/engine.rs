@@ -2568,13 +2568,13 @@ impl SaseEngine {
     /// none: they take the name the engine gives it.
     ///
     /// An event of the stack is a closure's when it is the next of the list, or
-    /// when no other step takes its type under its alias. Where one does, a
-    /// closure has the event if the list leaves it out as v0.11.0 does: it is
-    /// the first that this closure took, right after another closure or once
-    /// the list had its twenty. The closure is one from which the run's events
-    /// still lead where the run is; of several, the first whose condition takes
-    /// the event, or the first when none does, the condition being that of
-    /// another program.
+    /// when no other step can have taken it. Where one can, a closure has the
+    /// event if the list leaves it out as v0.11.0 does: it is the first that this
+    /// closure took, right after another closure or after all of a list that is
+    /// full. A step, or a closure, can have taken an event of its type under its
+    /// alias when the run's events still lead where the run is; of several
+    /// closures, it is the first whose condition takes the event, or the first
+    /// when none does, the condition being that of another program.
     ///
     /// A stack with more than twenty-one events for each state is one that no
     /// version writes. Its events are not followed to where the run is: that
@@ -2593,22 +2593,30 @@ impl SaseEngine {
         let full = listed.events().count() >= twenty;
         let followed = run.stack.len() <= self.nfa.states.len() * (twenty + 1);
         let mut listed = listed.events().peekable();
+        let leads = |run: &Run, by_a_closure: &[bool]| {
+            !followed || (self.entry_through(paths, entries, run, by_a_closure)).is_some()
+        };
         let mut closures = KleeneCapture::new();
-        let mut after_a_closure = false;
+        // Of the events so far, those that a closure took.
+        let mut by_a_closure: Vec<bool> = Vec::with_capacity(run.stack.len());
         for at in 0..run.stack.len() {
             let StackEntry { event, alias, .. } = run.stack[at].clone();
             let (mut taken_by, another_step) = paths.taken_by(&Held {
                 event_type: &event.event_type,
                 alias: alias.as_deref(),
+                by_a_closure: None,
             });
+            let after_a_closure = by_a_closure.last() == Some(&true);
+            by_a_closure.push(false);
+            let another_step = another_step && leads(run, &by_a_closure);
+            by_a_closure[at] = true;
             let is_next = listed.peek().is_some_and(|next| Arc::ptr_eq(next, &event));
-            let left_out = after_a_closure || full;
+            let left_out = after_a_closure || (full && listed.peek().is_none());
             taken_by.retain(|closure| {
                 let mut taken = closures.by_closure();
                 let is_first = taken.all(|(name, ..)| name != closure.alias.as_deref());
                 run.stack[at].alias.clone_from(&closure.alias);
-                (is_next || !another_step || (left_out && is_first))
-                    && (!followed || self.entry_through(paths, entries, run).is_some())
+                (is_next || !another_step || (left_out && is_first)) && leads(run, &by_a_closure)
             });
             let takes = |closure: &&&State| {
                 let condition = closure.predicate.as_ref();
@@ -2621,9 +2629,8 @@ impl SaseEngine {
                 0 | 1 => first,
                 _ => taken_by.iter().find(takes).or(first),
             };
-            let name = closure.and_then(|closure| closure.alias.clone());
-            after_a_closure = name.is_some();
-            let Some(name) = name else {
+            let Some(name) = closure.and_then(|closure| closure.alias.clone()) else {
+                by_a_closure[at] = false;
                 run.stack[at].alias = alias;
                 continue;
             };
@@ -2706,7 +2713,7 @@ impl SaseEngine {
         else {
             return;
         };
-        let entry = self.entry_through(paths, entries, run);
+        let entry = self.entry_through(paths, entries, run, &[]);
         let within = match entry {
             Some(entry) => self.within_at(entry),
             // The run's events lead to its state from no entry of the
@@ -2773,10 +2780,20 @@ impl SaseEngine {
     /// Conditions are left out: the run is the snapshot's, whatever this
     /// program's conditions say of its events. `None` when they lead there
     /// from no entry, as for a run of a pattern that compiled otherwise.
-    fn entry_through(&self, paths: &Paths<'_>, entries: &[usize], run: &Run) -> Option<usize> {
-        let held = run.stack.iter().map(|entry| Held {
+    ///
+    /// `by_a_closure` says of the first of these events whether a closure took
+    /// each, or another step.
+    fn entry_through(
+        &self,
+        paths: &Paths<'_>,
+        entries: &[usize],
+        run: &Run,
+        by_a_closure: &[bool],
+    ) -> Option<usize> {
+        let held = run.stack.iter().enumerate().map(|(at, entry)| Held {
             event_type: &entry.event.event_type,
             alias: entry.alias.as_deref(),
+            by_a_closure: by_a_closure.get(at).copied(),
         });
         let held: Vec<Held<'_>> = held.collect();
         let stands = Stands {

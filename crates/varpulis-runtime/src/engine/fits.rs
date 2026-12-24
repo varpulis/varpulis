@@ -112,6 +112,7 @@ impl Engine {
             waiting,
         } = cp;
         counted(&[*events_processed, *output_events_emitted])?;
+        self.drop_runs_that_are_over(sase_states, events);
         let pattern = |name: &str, pattern: &SaseCheckpoint| {
             let Some(here) = &self.stream_of(name)?.sase_engine else {
                 return unfit(format!(
@@ -200,6 +201,32 @@ impl Engine {
             text = format!("{text} with {} of lateness", duration_text(late));
         }
         text
+    }
+
+    /// Take out the runs of an earlier version that are over
+    /// ([`Paths::is_over`]): like one that was cancelled, such a run needs no
+    /// place. Those of a snapshot that says its layout are of this version.
+    fn drop_runs_that_are_over(
+        &self,
+        patterns: &mut HashMap<String, SaseCheckpoint>,
+        events: &[SerializableEvent],
+    ) {
+        for (name, pattern) in patterns {
+            let here = self.streams.get(name);
+            let Some(here) = here.and_then(|stream| stream.sase_engine.as_ref()) else {
+                continue;
+            };
+            if pattern.layout.is_none() {
+                let paths = here.paths();
+                let goes_on = |run: &RunCheckpoint| {
+                    let (held, stands) = stacked(run, events);
+                    !paths.is_over(&held, stands)
+                };
+                pattern.active_runs.retain(goes_on);
+                let partitions = pattern.partitioned_runs.values_mut();
+                partitions.for_each(|runs| runs.retain(goes_on));
+            }
+        }
     }
 
     fn stream_of(&self, name: &str) -> Result<&StreamDefinition, StoreError> {
@@ -683,6 +710,29 @@ fn pattern_fits(
     ))
 }
 
+/// The events that `run` took, those of the snapshot's list being `events`, and
+/// where it says it is.
+fn stacked<'a>(
+    run: &'a RunCheckpoint,
+    events: &'a [SerializableEvent],
+) -> (Vec<Held<'a>>, Stands<'a>) {
+    let held = run
+        .stack
+        .iter()
+        .map(|StackEntryCheckpoint { event, alias }| Held {
+            event_type: &events[event.place()].event_type,
+            alias: alias.as_deref(),
+            by_a_closure: None,
+        });
+    // One in which an event waits alone has none of its operands.
+    let waits = (!run.and_waiting.is_empty()).then_some(&[][..]);
+    let stands = Stands {
+        state: run.current_state,
+        operands: run.and_completed.as_deref().or(waits),
+    };
+    (held.collect(), stands)
+}
+
 /// Whether the pattern of `paths` can go on with `run`: what it says by number
 /// is there, and its events, those of the snapshot's list being `events`, lead
 /// where it is.
@@ -693,12 +743,13 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
         captured,
         kleene_events,
         closures,
-        and_completed,
         and_waiting,
         and_anchored,
         and_waits_for,
         and_before_forbidden,
         or_families,
+        // Says where it is (`stacked`).
+        and_completed: _,
         // The key of its partition; what it watches is its step's.
         partition_key: _,
         invalidated: _,
@@ -720,19 +771,7 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint, events: &[SerializableEvent]
         late_ns: _,
     } = run;
     let type_of = |event: &HeldEvent| &*events[event.place()].event_type;
-    let held = stack
-        .iter()
-        .map(|StackEntryCheckpoint { event, alias }| Held {
-            event_type: type_of(event),
-            alias: alias.as_deref(),
-        });
-    let held: Vec<Held<'_>> = held.collect();
-    // One in which an event waits alone has none of its operands.
-    let waits = (!and_waiting.is_empty()).then_some(&[][..]);
-    let stands = Stands {
-        state: *current_state,
-        operands: and_completed.as_deref().or(waits),
-    };
+    let (held, stands) = stacked(run, events);
     if !paths.lead(&held, stands) {
         return false;
     }

@@ -195,6 +195,9 @@ and take as much memory after the restore as they took before the snapshot.
   A partial match in it has one list for all its closures: the names, the steps
   that read their type and the closures' conditions tell which closure took each
   event, also where a closure has no name, or has that of the step beside it.
+- A partial match that stands at an absence right after a closure, with an event
+  that the closure did not take, is over: an earlier version can write one, which
+  a restore drops, and puts back all the rest.
 - A snapshot that names an event it does not have, or that has one which nothing
   in it holds, is refused.
 - A session window by key that a snapshot gives no clock, as one of an earlier

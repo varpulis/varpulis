@@ -515,3 +515,74 @@ fn a_session_window_added_since_the_snapshot_starts_at_the_clocks_of_its_types()
     let one = || vec![("x".into(), 1.into())];
     assert_eq!(given, [vec![], vec![], one(), one()]);
 }
+
+/// Three patterns with a closure right before an absence, beside a sequence and
+/// a window: `fixtures/closures_before_an_absence_at_1cb201b6.txt` has their
+/// snapshots, one where the absence is over, and one where the step after it has
+/// its event too.
+const CLOSURES: &str = "
+pattern Alone = all A as a -> NOT B within 10s
+pattern Silent = A as a -> all D as d -> NOT B within 10s
+pattern Between = all A as a -> NOT B -> C as c within 10s partition by k
+
+stream Ends = Alone
+    .emit(n: count(a))
+stream After = Silent
+    .emit(n: count(d))
+stream Then = Between
+    .emit(n: count(a))
+stream Beside = A as a -> C as c
+    .within(10s)
+    .emit(n: match_count)
+stream Three = A
+    .window(3)
+    .aggregate(n: count())
+    .emit(n: n)
+";
+
+/// A run can hold the first event that a closure right before an absence did not
+/// take: it is over, as one that was cancelled is. What the snapshot holds
+/// beside it goes on, and so do the runs of the same patterns that are at their
+/// closure.
+#[test]
+fn a_run_past_a_closure_before_an_absence_is_over() {
+    let fed = [
+        ("A", 0),
+        ("A", 1),
+        ("D", 2),
+        ("B", 3),
+        ("C", 4),
+        ("A", 5),
+        ("C", 6),
+        ("D", 7),
+        ("B", 30),
+        ("A", 31),
+    ];
+    let fed = fed.map(|(event_type, second)| (event_type, at(10, 0, second, "x")));
+    let mut never = compile(CLOSURES, false);
+    let whole = run(&mut never, &fed);
+    let last = whole[7..].iter().flatten().map(|(of, ..)| of.as_str());
+    assert_eq!(last.collect::<Vec<_>>(), ["Ends", "After"]);
+    let own: serde_json::Value = serde_json::from_slice(&never.snapshot().unwrap()).unwrap();
+
+    let fixture = include_str!("fixtures/closures_before_an_absence_at_1cb201b6.txt");
+    let mut cuts = Vec::new();
+    for (_, cut, snapshot) in snapshots_in(fixture) {
+        let mut restored = compile(CLOSURES, false);
+        restored.restore(snapshot.as_bytes()).unwrap();
+        let resumed = run(&mut restored, &fed[cut..]);
+        assert_eq!(resumed, whole[cut..], "after {cut} events");
+        cuts.push(cut);
+
+        // No run is so in a snapshot that says how its patterns are built.
+        let mut said: serde_json::Value = serde_json::from_str(snapshot).unwrap();
+        for (name, pattern) in said["sase_states"].as_object_mut().unwrap() {
+            pattern["layout"] = own["sase_states"][name]["layout"].clone();
+            assert!(pattern["layout"].is_u64(), "{name}");
+        }
+        let refused = compile(CLOSURES, false).restore(said.to_string().as_bytes());
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("a match that had begun has no place in it"));
+    }
+    assert_eq!(cuts, [4, 7]);
+}
