@@ -212,7 +212,7 @@ fn an_event_gives_the_matches_that_its_bytes_hold() {
             "\nstream T = S\n    .partition_by(a_k)\n    .window(1)\n    .aggregate(n: max(a_n), s: last(a_s))\n    .to(Out)\n",
             &events,
             one_each,
-            36,
+            31,
         ),
     ];
     let (mut held, mut wanted) = (Vec::new(), Vec::new());

@@ -53,17 +53,29 @@ pub(crate) fn keep_name(text: usize) -> bool {
     budget::keep(NAME.saturating_add(text as u64))
 }
 
-/// `event`, which a join has just made of the events it matches, or an
-/// `.aggregate()` of those of a window, pays as the matches of a pattern do.
-/// `None` when its input event has too little left: the result goes no further,
-/// and counts in [`super::calls_cut`].
-///
-/// It pays for its names beside: they may have been made for it alone.
+/// `event`, which a join has just made of the events it matches, pays as the
+/// matches of a pattern do. `None` when its input event has too little left: the
+/// result goes no further, and counts in [`super::calls_cut`].
 pub(crate) fn hold_joined(event: Event) -> Option<Event> {
-    let events = event.parts().len();
+    let held = hold_match(event.data.len(), event.parts().len(), event.parts());
+    paying(event, held)
+}
+
+/// `event`, which an `.aggregate()` has just made of the events of a window,
+/// pays the bytes that the result of a join does ([`hold_joined`]), and no
+/// step: a window gives a result at most for each of its events, and those
+/// brought their steps, or paid for them as the matches that they are. So once
+/// the steps have run out, it is given still, its fields without a value.
+pub(crate) fn hold_aggregated(event: Event) -> Option<Event> {
+    let held = budget::lend(0, emitted_size(event.data.len()));
+    paying(event, held)
+}
+
+/// `event`, which pays `held`, and for its names beside: they may have been made
+/// for it alone.
+fn paying(event: Event, held: Result<Held, Cut>) -> Option<Event> {
     let names = event.data.keys().map(|name| name.len() as u64);
     let names = names.fold(names_counts(event.data.len()), u64::saturating_add);
-    let held = hold_match(event.data.len(), events, event.parts());
     match held {
         Ok(held) if budget::lend_more(&held, names) => Some(event.paying(held)),
         _ => {
@@ -253,5 +265,14 @@ mod tests {
             assert!(hold_joined(long(100)).is_some());
         };
         assert_eq!(taken(joined), (4, 0, 1));
+        // What an aggregate gives takes its bytes, and none of the steps: there
+        // are none left.
+        let aggregated = || {
+            assert!(budget::spend(BUDGET.steps()));
+            assert!(hold_joined(long(100)).is_none());
+            assert!(hold_aggregated(long(100)).is_some());
+            assert!(hold_aggregated(long(9_900)).is_none());
+        };
+        assert_eq!(taken(aggregated), (1_000, 0, 2));
     }
 }

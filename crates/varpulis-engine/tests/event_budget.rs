@@ -817,25 +817,34 @@ fn the_close_of_a_window_has_steps_for_each_event_the_window_gives() {
 
 /// A window gives a result for each of its keys, and each of its events may have
 /// one of its own: they bring the bytes of as many results, whichever of the
-/// window and of `.partition_by()` comes first.
+/// window and of `.partition_by()` comes first. What the aggregate makes for a
+/// key is let go of as the `.emit()` makes its event of it.
 #[test]
 fn a_window_whose_events_each_have_a_key_gives_a_result_for_each() {
     on_stack(2, || {
-        // The budget alone holds little more than half of them.
+        // The budget alone holds little more than half of the results of three
+        // fields. With what the events bring, it holds those of twelve, but not
+        // what the aggregate makes for all the keys beside them.
         let keys = 6_000;
+        let sums = |fields: std::ops::Range<usize>, of: fn(usize) -> String| {
+            fields.map(of).collect::<Vec<_>>().join(", ")
+        };
         let budget = EvalBudget::new(
             EvalBudget::EVENT_DEFAULT.steps(),
             EvalBudget::EVENT_DEFAULT.bytes() / 100,
         );
-        for window in [
-            ".window(1h)\n    .partition_by(k)",
-            ".partition_by(k)\n    .window(1h)",
-            ".window(session: 1h)\n    .partition_by(k)",
-            ".window(6000)\n    .partition_by(k)",
-            ".window(6000, sliding: 1)\n    .partition_by(k)",
+        for (window, fields) in [
+            (".window(1h)\n    .partition_by(k)", 3),
+            (".window(1h)\n    .partition_by(k)", 12),
+            (".partition_by(k)\n    .window(1h)", 3),
+            (".window(session: 1h)\n    .partition_by(k)", 3),
+            (".window(6000)\n    .partition_by(k)", 3),
+            (".window(6000, sliding: 1)\n    .partition_by(k)", 12),
         ] {
-            let rest = ".aggregate(k: last(k), c: count(), s: sum(n))\n    .emit(k: k, c: c, s: s)";
-            let mut program = compile_with(&windowed(window, rest), &per_event(budget));
+            let computed = sums(1..fields, |i| format!("s{i}: sum(n)"));
+            let given = sums(1..fields, |i| format!("s{i}: s{i}"));
+            let rest = format!(".aggregate(k: last(k), {computed})\n    .emit(k: k, {given})");
+            let mut program = compile_with(&windowed(window, &rest), &per_event(budget));
             let event = |i: usize| {
                 let json = format!(
                     r#"{{"@timestamp": "2026-12-12T10:00:{:02}Z", "k": "{i}", "n": 1}}"#,
@@ -846,7 +855,7 @@ fn a_window_whose_events_each_have_a_key_gives_a_result_for_each() {
             let mut given = program.feed_batch((0..keys).map(event).collect()).unwrap();
             given.extend(program.end_of_input().unwrap());
             let had = (given.len(), program.losses().calls_cut);
-            assert_eq!(had, (keys, 0), "{window}");
+            assert_eq!(had, (keys, 0), "{fields} fields, {window}");
         }
     });
 }

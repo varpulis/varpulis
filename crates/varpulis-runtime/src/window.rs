@@ -2094,11 +2094,13 @@ mod tests {
     /// that one for the first time.
     #[test]
     fn a_count_window_tells_the_events_of_the_input_event_that_fills_it() {
-        /// Both, for each window that events put `by` these input events fill.
+        /// How many events of others a window gives, and how many of them anew.
+        type Others = (usize, usize);
+        /// Those of each window that events put `by` these input events fill.
         fn of_others(
             by: &[u64],
             mut put: impl FnMut(SharedEvent, u64) -> Option<Filled>,
-        ) -> Vec<(usize, usize)> {
+        ) -> Vec<Others> {
             let events = by.iter().map(|&by| (Arc::new(Event::new("A")), by));
             let filled = events.filter_map(|(event, by)| put(event, by));
             filled
@@ -2118,7 +2120,7 @@ mod tests {
             let wanted: Vec<_> = wanted.iter().map(|&others| (others, others)).collect();
             assert_eq!(of_others(by, |event, by| window.put(event, by)), wanted);
         }
-        let sliding: [(&[u64], &[(usize, usize)]); 4] = [
+        let sliding: [(&[u64], &[Others]); 4] = [
             (&[1, 2, 3, 4, 5], &[(2, 2), (2, 2), (2, 2)]),
             (&[1, 1, 1, 1, 1], &[(0, 0), (0, 0), (0, 0)]),
             (

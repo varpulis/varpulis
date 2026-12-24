@@ -204,7 +204,9 @@ neither does the event that an `.aggregate()` makes for a window or for a group:
 
 - its **steps** do not come back: one for itself, one for each field that it can
   have, one for each event that it is made of. They bound how many matches one
-  event gives;
+  event gives. What an `.aggregate()` makes takes none: there is one at most for
+  each event of the window, which brought its own steps (below), or is a match
+  that paid for them;
 - its **bytes** come back when nothing holds it any more: the event and its
   table of fields, as an emitted event is paid for, and the list of the events
   that it is made of. It shares its values with these events, and its names with

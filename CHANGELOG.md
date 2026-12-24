@@ -15,14 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not how many matches it has. The results are the same, in the same order, as
   long as no budget runs out; the lines that a `.print()` and the `.log()` after
   it write come match by match.
-- A match, and the result of a join or of an `.aggregate()`, takes from the
-  budget of its input event ([ADR-009](docs/adr/009-evaluation-budget.md)): a
-  step for each field and for each event that it is made of, and its bytes for
-  as long as something holds it. Where it stays past the event, in a pattern, a
-  join or a window below, or goes out as it is, by a `.to()`, it takes the size
-  of its names and values too, written out in full. One that finds too few bytes
-  left is not given, and counts in `calls_cut`; so does each one left once the
-  steps have run out. The pattern itself goes on as after any other match.
+- A match, and the result of a join, takes from the budget of its input event
+  ([ADR-009](docs/adr/009-evaluation-budget.md)): a step for each field and for
+  each event that it is made of, and its bytes for as long as something holds
+  it. The result of an `.aggregate()` takes its bytes, and no step. Where one
+  stays past the event, in a pattern, a join or a window below, or goes out as
+  it is, by a `.to()`, it takes the size of its names and values too, written
+  out in full. One that finds too few bytes left is not given, and counts in
+  `calls_cut`; so does each one left once the steps have run out. The pattern
+  itself goes on as after any other match.
 - A closure and a step before or after it under one alias,
   `all A as a -> B as a`: each match has the events of both, and there is one
   for each event, or each subset, of the closure alone.

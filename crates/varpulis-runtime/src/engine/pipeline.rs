@@ -319,15 +319,20 @@ pub(super) fn sequence_match_event(
     Ok(made(seq_event.made_of(parts).paying(held)))
 }
 
-/// What `make` makes of each event. An event it makes nothing of goes no
-/// further.
+/// Put what `make` makes of each event in its place, and let go of the event:
+/// what it paid while it was held pays for the next one. An event it makes
+/// nothing of goes no further.
 fn made_of(
-    events: &[SharedEvent],
-    make: impl FnMut(&SharedEvent) -> Option<SharedEvent>,
-) -> Vec<SharedEvent> {
-    let mut made = Vec::with_capacity(events.len());
-    made.extend(events.iter().filter_map(make));
-    made
+    events: &mut Vec<SharedEvent>,
+    mut make: impl FnMut(&SharedEvent) -> Option<SharedEvent>,
+) {
+    events.retain_mut(|event| match make(event) {
+        Some(made) => {
+            *event = made;
+            true
+        }
+        None => false,
+    });
 }
 
 /// What an `.aggregate()` knows of the events that reach it, beside them.
@@ -492,9 +497,9 @@ fn execute_op_sync(
             for (key, value) in result {
                 agg_event.data.insert(key.into(), value);
             }
-            // It pays as the result of a join does: past what its input event
-            // has left, it goes no further.
-            *current_events = matches::hold_joined(agg_event)
+            // It pays for its bytes: past what its input event has left, it goes
+            // no further.
+            *current_events = matches::hold_aggregated(agg_event)
                 .map(made)
                 .into_iter()
                 .collect();
@@ -534,13 +539,13 @@ fn execute_op_sync(
                     for (key, value) in result {
                         agg_event.data.insert(key.into(), value);
                     }
-                    matches::hold_joined(agg_event).map(made)
+                    matches::hold_aggregated(agg_event).map(made)
                 })
                 .collect();
         }
 
         RuntimeOp::Select(config) => {
-            *current_events = made_of(current_events, |event| {
+            made_of(current_events, |event| {
                 let mut new_event = Event::with_capacity_at(
                     event.event_type.clone(),
                     config.fields.len(),
@@ -586,7 +591,7 @@ fn execute_op_sync(
             // done, its values included, which it shares with the event it
             // reads and with the program; past the bytes that input event has
             // left, it is not emitted, and counts in `calls_cut`.
-            *current_events = made_of(current_events, |event| {
+            made_of(current_events, |event| {
                 let mut new_event = Event::with_capacity_at(
                     Arc::clone(&event_type),
                     config.fields.len(),
@@ -627,7 +632,7 @@ fn execute_op_sync(
         RuntimeOp::EmitExpr(config) => {
             // An `.emit()` of field names and literals alone compiles to
             // `RuntimeOp::Emit`, so this op always has a field to compute.
-            *current_events = made_of(current_events, |event| {
+            made_of(current_events, |event| {
                 let mut new_event = Event::with_capacity_at(
                     config
                         .event_type

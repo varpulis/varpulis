@@ -79,7 +79,9 @@
 //! it: they come back then ([`lend`]), since the matches of an event are made
 //! one at a time. The names that these give to their fields are made once an
 //! input event, and stay paid ([`number`]). What an `.aggregate()` makes pays
-//! as the result of a join does. All of it is in `evaluator/matches.rs`.
+//! the bytes that the result of a join does, and no step: there is one at most
+//! for each event of a window, which brought its steps (below), or is a match
+//! that paid for its own. All of it is in `evaluator/matches.rs`.
 //!
 //! To compare two values, or to hash one, is to walk through a list, a map or
 //! a long text. A walk that the engine makes outside an expression, for a
