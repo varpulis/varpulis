@@ -1433,7 +1433,7 @@ fn what_stands_below_a_stream_changes_nothing_to_what_it_gives() {
     let counted = "stream Rows = merge(Raw, Priced)\nstream J = Rows\n    .window(2)\n    \
                    .aggregate(x: first(n), y: last(n))\n    .emit(x: x, y: y)\n";
     let streams = ["join", "left_join", "right_join", "full_join"].map(joined);
-    let counted = (counted.to_string(), vec!["J @3 x=80 y=8"]);
+    let counted = (counted.to_string(), vec!["J @1 x=80 y=8"]);
     let lines = "@3s B { k: 1 }\n@5s A { k: 1, n: 7 }\n@1s A { k: 1, n: 8 }";
     for (stream, gives) in streams.into_iter().chain([counted]) {
         for below in &below {

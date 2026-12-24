@@ -19,11 +19,11 @@
 //! # At the end of the input
 //!
 //! Nothing more comes, so a stream can read all it will ever read before it
-//! gives anything, and closes everything the end closes in it: every window,
-//! and every wait whose deadline the latest time its stream read has passed,
-//! the results it read at the end included ([`Engine::end_of_waits`]). The
-//! streams that take no turns while events come (below) take them in that
-//! call.
+//! gives anything, and reads it in time order, whatever gives it. It closes
+//! everything the end closes in it: every window, and every wait whose deadline
+//! the latest time its stream read has passed, the results it read at the end
+//! included ([`Engine::end_of_waits`]). The streams that take no turns while
+//! events come (below) take them in that call.
 //!
 //! # While events come
 //!
@@ -299,10 +299,11 @@ impl Given {
         self.event.timestamp
     }
 
-    /// The order a stream reads its items in: by their times where it waits
-    /// for what others hold ([`Seat::waits`]), and else as they come.
-    fn order(&self, other: &Self, waits: bool) -> Ordering {
-        if !waits {
+    /// The order a stream reads its items in: `by_time` at the end of the
+    /// input, and where it waits for what others hold ([`Seat::waits`]); else
+    /// as they come.
+    fn order(&self, other: &Self, by_time: bool) -> Ordering {
+        if !by_time {
             return self.turn.order(&other.turn, DateTime::<Utc>::MIN_UTC);
         }
         let at = self.at();
@@ -336,30 +337,30 @@ impl Inbox {
 
     /// Put `given` in its place among the items ([`Given::order`]): the last,
     /// for an input event that does not lag.
-    fn put(&mut self, given: Given, waits: bool) {
+    fn put(&mut self, given: Given, by_time: bool) {
         note(&mut self.makes, &given);
         let last = self.items.back();
-        if last.is_none_or(|last| last.order(&given, waits).is_lt()) {
+        if last.is_none_or(|last| last.order(&given, by_time).is_lt()) {
             self.items.push_back(given);
         } else {
-            let before = |other: &Given| other.order(&given, waits).is_lt();
+            let before = |other: &Given| other.order(&given, by_time).is_lt();
             let at = self.items.partition_point(before);
             self.items.insert(at, given);
         }
     }
 
     /// Put what was given since the last turn in its place.
-    fn sort(&mut self, waits: bool) {
+    fn sort(&mut self, by_time: bool) {
         if self.given.len() > 1 + self.items.len() / 8 {
             for given in &self.given {
                 note(&mut self.makes, given);
             }
             self.items.extend(self.given.drain(..));
             let items = self.items.make_contiguous();
-            items.sort_by(|one, other| one.order(other, waits));
+            items.sort_by(|one, other| one.order(other, by_time));
         } else {
             while let Some(given) = self.given.pop() {
-                self.put(given, waits);
+                self.put(given, by_time);
             }
         }
     }
@@ -1471,7 +1472,7 @@ impl Engine {
         turns.reached = None;
         let horizon = turns.horizon(now);
         let seat = &mut turns.seats[now];
-        seat.inbox.sort(seat.waits);
+        seat.inbox.sort(seat.waits || turns.end);
         let clock_of = |ty: &String| self.source_clocks.get(ty).copied();
         if (seat.stopped.as_ref()).is_some_and(|(ty, clock)| clock_of(ty) != *clock) {
             seat.stopped = None;

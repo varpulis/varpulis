@@ -403,6 +403,41 @@ stream Below = Above as a
     }
 }
 
+/// At the end of the input a stream reads in time order what the windows above
+/// it pass on, one session after another, where nothing bounds how far back
+/// those events lie.
+#[test]
+fn at_the_end_the_events_of_sessions_are_read_in_time_order() {
+    let sessions = |logins: u32, moves: u32, below: &str| {
+        format!(
+            "stream Logins = Login\n    .partition_by(user)\n    .window(session: {logins}s)\n\
+             stream Moves = Move\n    .partition_by(user)\n    .window(session: {moves}s)\n{below}"
+        )
+    };
+    let follows = "stream Read = Logins as l -> Moves as m\n    .where(l.user == m.user)\n    \
+                   .within(1m)\n    .emit(l: l.n, m: m.n)\n";
+    let joined = "stream Read = join(Logins, Moves)\n    .on(Logins.user == Moves.user)\n    \
+                  .window(1m)\n    .emit(l: Logins.n, m: Moves.n)\n";
+    let by_two =
+        "\n    .window(2)\n    .aggregate(l: first(n), m: last(n))\n    .emit(l: l, m: m)\n";
+    let of_both = format!("stream All = merge(Logins, Moves)\nstream Read = All{by_two}");
+    let of_logins = format!("stream Read = Logins{by_two}");
+    let one_user = "1 Login user=u n=1\n2 Move user=u n=2\n3 Login user=u n=3\n4 Move user=u n=4";
+    let two_users =
+        "1 Login user=u n=1\n2 Login user=v n=2\n3 Login user=u n=3\n4 Login user=v n=4";
+    let pairs = ["Read@2 l=1 m=2", "Read@4 l=3 m=4"];
+    let of_the_join = ["Read@2 l=1 m=2", "Read@3 l=3 m=2", "Read@4 l=3 m=4"];
+    for (program, events, gives) in [
+        (sessions(20, 10, follows), one_user, &pairs[..]),
+        (sessions(10, 20, follows), one_user, &pairs),
+        (sessions(20, 10, joined), one_user, &of_the_join),
+        (sessions(20, 10, &of_both), one_user, &pairs),
+        (sessions(20, 10, &of_logins), two_users, &pairs),
+    ] {
+        assert_eq!(given(&program, events, &["Read"]), gives, "{program}");
+    }
+}
+
 /// Past the number of events that may wait, a stream reads them all, then
 /// each as it comes, until the clock of the type it waits for moves. Each event
 /// read before what was due before it counts.
