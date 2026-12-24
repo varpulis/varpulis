@@ -343,6 +343,83 @@ fn a_match_that_its_events_give_in_two_ways_is_put_back() {
     }
 }
 
+/// An outer join holds, with its events, which of them it is to give alone.
+#[test]
+fn an_outer_join_is_put_back_with_what_it_is_to_give_alone() {
+    let of_kind = |kind: &str| JOIN.replace("join(", &format!("{kind}("));
+    let written = |kind: &str| format!("`{kind}(A, B).on(A.k == B.k).window(7s)`");
+    let left = of_kind("left_join");
+    // The `B` is that of the last `A`.
+    let events = [("A", 0, 0), ("A", 1, 1), ("B", 2, 2)];
+    let after = [("B", 3, 3), ("A", 4, 4), ("B", 30, 30)];
+    let waits = taken_after(&left, &events);
+    assert_eq!(waits["version"], 3);
+    let mut never = compile(&left);
+    feed_each(&mut never, &events);
+    let given = feed_each(&mut restored(&left, &waits), &after);
+    assert_eq!(given, feed_each(&mut never, &after));
+    let is_alone = |given: &[String]| given.iter().any(|one| one.contains("\"a\":0"));
+    assert!(is_alone(&given), "{given:?}");
+
+    for kind in ["join", "right_join", "full_join"] {
+        assert_eq!(
+            refusal(&of_kind(kind), &waits),
+            format!(
+                "the join `J` was {} when it was taken, and is {} in this program",
+                written("left_join"),
+                written(kind)
+            )
+        );
+    }
+    // One without a shape says which side its join kept, by what it was to give
+    // alone.
+    let mut no_shape = waits.clone();
+    no_shape["join_states"]["J"]["shape"] = json!(null);
+    let of_side = |source: &str, kind: &str| {
+        format!(
+            "an event of `{source}` waits in it to come out of the join `J` alone, and `J` is {} \
+             in this program",
+            written(kind)
+        )
+    };
+    for kind in ["join", "right_join"] {
+        assert_eq!(refusal(&of_kind(kind), &no_shape), of_side("A", kind));
+    }
+    let given = feed_each(&mut restored(&of_kind("full_join"), &no_shape), &after);
+    assert!(is_alone(&given), "{given:?}");
+
+    // An event that the join has let go of, and holds for this alone.
+    let mut let_go = waits.clone();
+    let join = &mut let_go["join_states"]["J"];
+    let key = join["unmatched"][0]["key"].as_str().unwrap().to_string();
+    let event = join["buffers"]["A"][&key][0][1].take();
+    join["unmatched"][0]["event"] = json!({ "LetGo": event });
+    join["buffers"] = json!({});
+    let given = feed_each(&mut restored(&left, &let_go), &after[2..]);
+    assert!(is_alone(&given), "{given:?}");
+    assert_eq!(
+        refusal(SEQUENCE, &let_go),
+        "it holds the state of a stream `J`, which this program does not have"
+    );
+    let mut undated = let_go.clone();
+    let event = &mut undated["join_states"]["J"]["unmatched"][0]["event"]["LetGo"];
+    event["timestamp_ns"] = json!(null);
+    event["timestamp_ms"] = json!(i64::MAX);
+    assert_eq!(
+        refusal(&left, &undated),
+        "it was changed since it was taken: what `J` had to join is not as it was written"
+    );
+    let_go["join_states"]["J"]["unmatched"][0]["source"] = json!("B");
+    assert_eq!(refusal(&left, &let_go), of_side("B", "left_join"));
+
+    let mut lost = waits;
+    lost["join_states"]["J"]["unmatched"] = json!([]);
+    assert_eq!(
+        refusal(&left, &lost),
+        "it is not whole: it is of version 3, and holds nothing that version is for"
+    );
+}
+
 /// A rule that holds nothing as the snapshot is taken is removed, or changed:
 /// what the others hold is put back, and it starts as one that is added does.
 /// Once it holds an event it is refused.
@@ -399,6 +476,7 @@ fn a_rule_that_holds_nothing_can_be_removed_or_changed() {
         ),
         (join.to_string(), "9s", "20s", &[]),
         (join.to_string(), "Y.k", "Y.n", &[]),
+        (join.replace("join(", "left_join("), "left_", "full_", &[]),
     ] {
         let with = |rule: &str| format!("{kept}\n{rule}");
         let (before, gone) = (with(&rule), kept.clone());
@@ -1127,8 +1205,11 @@ const REACHES: &[(&str, Option<i64>)] = &[
     ("stream S = join(A, B).on(A.k == B.k).window(9s, lag: 2s).emit(a: A.n, b: B.n)", Some(9)),
     ("stream S = join(A, B).on(A.k == B.k).window(9s).watermark(out_of_order: 5s).emit(a: A.n, b: B.n)", Some(14)),
     ("stream S = join(A, B).on(A.k == B.k).window(9s).watermark(out_of_order: 5s).allowed_lateness(2s).emit(a: A.n, b: B.n)", Some(16)),
-    ("stream S = left_join(A, B).on(A.k == B.k).window(9s).emit(a: A.n, b: B.n)", Some(9)),
     ("stream S = join(A, B, C).on(A.k == B.k and B.k == C.k).window(9s).emit(a: A.n, b: B.n, c: C.n)", Some(9)),
+    // An outer join: the event that matched one can be a window before it.
+    ("stream S = left_join(A, B).on(A.k == B.k).window(9s).emit(a: A.n, b: B.n)", Some(18)),
+    ("stream F = B.where(n % 8 > 3)\nstream S = full_join(A, F).on(A.k == F.k).window(9s).watermark(out_of_order: 5s).emit(a: A.n, b: F.n)", Some(23)),
+    ("stream F = B.where(n % 8 > 3)\nstream S = left_join(A, F).on(A.k == F.k).window(9s).emit(k: A.k, n: A.n, b: F.n)\nstream T = S as s -> D as d .partition_by(k).within(4s).emit(s: s.n, b: s.b, d: d.n)", Some(22)),
     // Side by side, the longest.
     ("stream S = A as a -> B as b .partition_by(k).within(9s).emit(a: a.n, b: b.n)\nstream T = B as b -> D as d .within(4s).emit(b: b.n, d: d.n)", Some(9)),
     // One that reads another has its own on top.

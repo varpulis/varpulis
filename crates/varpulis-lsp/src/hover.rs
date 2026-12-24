@@ -433,7 +433,7 @@ An event is matched with the event of its key that each other source gave last, 
         "left_join",
         r"## left_join()
 
-Left outer join: emits each event of the left source at once, with the right source's key `null` and none of its other fields, and again when its match arrives: `left_join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. Test the missing side with `is null`.
+Left outer join: emits the pairs of the inner join, and each event of the left source that is in none, once, when nothing can match it any more: `left_join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. An event alone is dated at its time plus the window, with the right source's key `null` and none of its other fields. Test the missing side with `is null`.
 
 An outer join has two sources. A third is joined to the result: `left_join(Paid, Shipment)`.",
     ),
@@ -441,7 +441,7 @@ An outer join has two sources. A third is joined to the result: `left_join(Paid,
         "right_join",
         r"## right_join()
 
-Right outer join: emits each event of the right source at once, with the left source's key `null` and none of its other fields, and again when its match arrives: `right_join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. Test the missing side with `is null`.
+Right outer join: emits the pairs of the inner join, and each event of the right source that is in none, once, when nothing can match it any more: `right_join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. An event alone is dated at its time plus the window, with the left source's key `null` and none of its other fields. Test the missing side with `is null`.
 
 An outer join has two sources. A third is joined to the result: `right_join(Paid, Shipment)`.",
     ),
@@ -449,7 +449,7 @@ An outer join has two sources. A third is joined to the result: `right_join(Paid
         "full_join",
         r"## full_join()
 
-Full outer join: emits each event of either side at once, with the other side's key `null` and none of its other fields, and again when its match arrives: `full_join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. Test the missing side with `is null`.
+Full outer join: emits the pairs of the inner join, and each event of either side that is in none, once, when nothing can match it any more: `full_join(Order, Payment).on(Order.order_id == Payment.order_id).window(5m)`. An event alone is dated at its time plus the window, with the other side's key `null` and none of its other fields. Test the missing side with `is null`.
 
 An outer join has two sources. A third is joined to the result: `full_join(Paid, Shipment)`.",
     ),

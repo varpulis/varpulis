@@ -532,9 +532,9 @@ impl Program {
 
     /// What each input event may spend across the evaluations it causes:
     /// each event fed, each event a timer fires, each window or session time
-    /// closes. [`EvalBudget::EVENT_DEFAULT`] unless
-    /// [`CompileOptions::event_budget`] or [`Program::set_event_budget`]
-    /// changed it.
+    /// closes, each event an outer join gives alone.
+    /// [`EvalBudget::EVENT_DEFAULT`] unless [`CompileOptions::event_budget`]
+    /// or [`Program::set_event_budget`] changed it.
     pub fn event_budget(&self) -> EvalBudget {
         self.engine.event_budget()
     }
@@ -572,12 +572,12 @@ impl Program {
 
     /// The streams that have events to read, upstream first: for each, how
     /// many wait, since what time, and the type whose next events let it
-    /// read on. Empty when nothing waits.
+    /// read on ([`Waiting::awaits`]). Empty when nothing waits.
     ///
     /// A stream reads what it is given in time order: an event waits while a
-    /// window or an absence above the stream can still give it something
-    /// dated before that event, which it can until the clocks it goes by
-    /// have passed its end. A type that stays quiet holds back what waits
+    /// window, an absence or an outer join above the stream can still give it
+    /// something dated before that event, which it can until the clocks it goes
+    /// by have passed its end. A type that stays quiet holds back what waits
     /// for it, but for the idle grace ([`Program::set_idle_grace`]) and for
     /// the number of events that may wait ([`Program::set_max_waiting`]). A
     /// host publishes these figures as it does [`Program::losses`]: an alert
@@ -594,9 +594,10 @@ impl Program {
 
     /// Change [`Program::max_waiting`]. A stream that has more events to read
     /// stops waiting: it reads them all, then each as it comes, until the
-    /// clock of the type it waited for moves. What it reads so counts in
+    /// clock of the type it waited for moves, or the outer join it waited for
+    /// has let go of the event it held first. What it reads so counts in
     /// [`LossCounters::events_read_early`], and a line in the log names the
-    /// stream and the type as it stops. With 0, no event waits.
+    /// stream and what it waited for as it stops. With 0, no event waits.
     ///
     /// The event that ends a wait has all that waited read in its call, and so
     /// has the one that makes them too many: up to this number of events for
@@ -871,16 +872,17 @@ impl Program {
     /// grace, so the windows it feeds close even when it has nothing more to
     /// say. A brute force on a sparse source is then raised about a grace
     /// after its window ends, instead of whenever the source speaks again.
-    /// A type not read yet that can cancel an absence is quiet from the
-    /// first event the program read: where it never comes, the absence is
-    /// raised about a grace after its deadline.
+    /// A type not read yet that can cancel an absence, or match an event that
+    /// an outer join keeps, is quiet from the first event the program read:
+    /// where it never comes, the absence is raised, or that event given alone,
+    /// about a grace after it is due.
     ///
     /// A live host needs a grace wherever a type can stay quiet. A stream
     /// reads what it is given in time order, so an event waits while a
-    /// window or an absence above the stream can still give it something
-    /// dated before ([`Program::waiting`]): with a grace, what waits for a
-    /// quiet type is read about a grace late, and without one, once the clock
-    /// of that type moves.
+    /// window, an absence or an outer join above the stream can still give it
+    /// something dated before ([`Program::waiting`]): with a grace, what
+    /// waits for a quiet type is read about a grace late, and without one,
+    /// once the clock of that type moves.
     ///
     /// `None`, the default, judges the program in event time alone, as a
     /// replay needs: the same events give the same alerts however fast they
@@ -902,8 +904,9 @@ impl Program {
         Ok(route(self.engine.take_outputs()))
     }
 
-    /// Close every open window as if no further event will ever arrive, and
-    /// return what that emits.
+    /// Close every open window as if no further event will ever arrive, give
+    /// alone each event of an outer join that is in no pair, and return what
+    /// that emits.
     ///
     /// Every absence, and every closure that ends its pattern under
     /// `.longest()` or `.subsets()`, completes where the latest time read of
@@ -1040,9 +1043,10 @@ impl Program {
     /// ([`Program::set_idle_grace`]), a type that is quiet, or never came, is
     /// at the wall clock less the grace.
     ///
-    /// It is the longest `.within()` or join window of the program, each with
-    /// its `.watermark()`, and that of a join with its `.allowed_lateness()`
-    /// too. Those of a stream and of the streams it reads add up.
+    /// It is the longest `.within()` or join window of the program, or twice
+    /// the window of an outer join, each with its `.watermark()`, and that of a
+    /// join with its `.allowed_lateness()` too. Those of a stream and of the
+    /// streams it reads add up.
     ///
     /// ```
     /// use std::time::Duration;

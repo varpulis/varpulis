@@ -325,6 +325,7 @@ impl TumblingWindow {
     /// [`Self::close_through_dated`] onto the end of `closed`, a list the
     /// engine keeps from one close to the next, `most` windows at most: the
     /// earliest of those `wm` has closed.
+    #[inline]
     pub(crate) fn close_onto(
         &mut self,
         wm: DateTime<Utc>,

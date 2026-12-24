@@ -917,7 +917,8 @@ fn a_step_on_a_stream_reads_one_type_in_its_condition_and_on_the_match() {
 }
 
 /// A join reads the results of a source, under the name of its stream. One
-/// with no operator, wherever it is declared, gives the events it reads.
+/// with no operator, wherever it is declared, gives the events it reads, and so
+/// does one that reads another such stream.
 #[test]
 fn a_join_reads_the_type_its_source_gives() {
     let join = "stream S = join(A, F)\n    .on(A.k == F.k)\n    .window(1m)\n    \
@@ -928,8 +929,9 @@ fn a_join_reads_the_type_its_source_gives() {
         ("stream F = merge(B, C)\n\n@", "F"),
         ("@\nstream F = B\n", "B"),
         ("stream F = B\n\n@", "B"),
-        ("stream G = B\n\nstream F = G\n\n@", "G"),
-        ("@\nstream F = G\n\nstream G = B\n", "G"),
+        ("stream G = B\n\nstream F = G\n\n@", "B"),
+        ("@\nstream F = G\n\nstream G = B\n", "B"),
+        ("stream G = B\n    .where(v > 0)\n\nstream F = G\n\n@", "G"),
     ] {
         let vpl = streams.replace('@', join);
         let a = format!(r#""k": 1, "next": "{of}""#);

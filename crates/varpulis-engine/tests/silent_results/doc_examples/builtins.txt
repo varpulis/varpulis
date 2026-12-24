@@ -3,13 +3,13 @@ page: docs/language/builtins.md
 
 example: stream MACD = join(EMA12, EMA26)
 says: Join Operations: the comments
-  "Inner join (default)" and "Left outer join: each order at once, and again
-  when its payment arrives". joins.md: "When an event comes, it is matched
+  "Inner join (default)" and "Left outer join: each order with its payment, or
+  alone when none can come any more". joins.md: "When an event comes, it is matched
   with the event of each other source that has the same key value and that
   the join took last, among those the join holds within its window"; Window
-  Interaction: "stamped at most that far apart, either way"; Outer Joins: "An
-  unmatched event comes out at once ... An `.emit()` that reads
-  `Payment.paid` leaves it out". EMA12 and EMA26 have no `.emit()` and send
+  Interaction: "stamped at most that far apart, either way"; Outer Joins: "It
+  gives each event of a side it keeps that is in no pair once, alone"; "An
+  `.emit()` that reads `Payment.paid` leaves it out". EMA12 and EMA26 have no `.emit()` and send
   nothing themselves (W004). The last Ema12Event is 2m50s after the AAPL
   Ema26Event.
 events:
@@ -18,14 +18,15 @@ events:
 @20s Ema26Event { symbol: "MSFT", ema_26: 300.0 }
 @30s Ema12Event { symbol: "AAPL", ema_12: 102.0 }
 @40s Order { order_id: "o1" }
+@50s Order { order_id: "o2" }
 @1m Payment { order_id: "o1", amount: 25.0 }
 @2m Payment { order_id: "o9", amount: 5.0 }
 @3m Ema12Event { symbol: "AAPL", ema_12: 103.0 }
 expect:
 MACD { symbol: "AAPL", macd_line: 1.5 }
 MACD { symbol: "AAPL", macd_line: 2.0 }
-Enriched { order_id: "o1" }
 Enriched { order_id: "o1", paid: 25.0 }
+Enriched { order_id: "o2" }
 
 example: stream Busy = Login
 says: Aggregates outside an `.aggregate()`: "Name the aggregate in the

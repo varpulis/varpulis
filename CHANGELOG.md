@@ -42,12 +42,12 @@ snapshot: the window of `Burst` was `Login.window(5m)` when it was taken, and is
   It is judged by what it holds, and a program of the same source takes it back.
 - `Program::reach` says how far back the events go that a program can still
   need, where they come in order within their type, or late by no more than the
-  `.watermark()`: its longest `.within()` or join window, with that
-  `.watermark()`, and along the streams that read one another, their sum. A host
-  whose snapshot is refused, or lost, feeds again what it kept of that length,
-  and of how much later its events can come, drops what comes out of it, and has
-  the state back. It is `None` where no length is enough, as for a window, which
-  opens where the one before it ended.
+  `.watermark()`: its longest `.within()` or join window, or twice the window of
+  an outer join, with that `.watermark()`, and along the streams that read one
+  another, their sum. A host whose snapshot is refused, or lost, feeds again
+  what it kept of that length, and of how much later its events can come, drops
+  what comes out of it, and has the state back. It is `None` where no length is
+  enough, as for a window, which opens where the one before it ended.
 - A restore builds what a closure took once, however many events that is.
 - `StoreError` has a variant `Unfit`, and is `#[non_exhaustive]`.
   `WindowCheckpoint` and `JoinCheckpoint` have a field `shape`,
@@ -58,6 +58,31 @@ snapshot: the window of `Burst` was `Login.window(5m)` when it was taken, and is
 The name that a message suggests in the place of an unknown one is the closest
 by the number of characters that change, whatever bytes they take: `duree`
 suggests `durée`.
+
+### Changed (breaking): an outer join gives an event that nothing matched once, alone, when nothing can match it any more
+
+A `left_join`, a `right_join` and a `full_join` give the pairs that the `join`
+gives, and each event of a side they keep that is in no pair, once, alone
+([Outer Joins](docs/reference/joins.md#outer-joins)). So
+`.where(Payment.order_id is null)` after `left_join(Order, Payment)` gives the
+orders that no payment matched, and nothing for one that a payment matched.
+
+- An event alone is dated at the last instant another could match it, its time
+  plus the `.window()` of the join. It comes out once the clock of the other
+  source has passed that instant, or the newest clock has by more than the join's
+  lag, and at the end of the input
+  ([When an Event Comes Out Alone](docs/reference/joins.md#when-an-event-comes-out-alone)).
+  An alert on it comes the window of the join later than its event.
+- It waits for the join's `.watermark()` and `.allowed_lateness()` too. An event
+  that comes later still, once the other one has been given alone, does not match
+  it.
+- The streams below read it in its place in time: a window below an outer join
+  stays open while such an event can still come dated in it.
+- An outer join closes on the clock, so it reads no session window and no count
+  window whose events go on, through any chain of streams (E017). Give that
+  window an `.aggregate()`.
+- A snapshot keeps the events still to come out alone. Those that one of an
+  earlier version holds are matched as any other, and do not come out alone.
 
 ### Changed (breaking): an `and` and an `or` take their events in whatever order they come
 
@@ -166,10 +191,10 @@ gives and the other reads wait for one another.
   that ends a wait has all that waited read in its call.
   `Program::waiting` gives, for each stream, how many events wait, since what
   time and for which type.
-- A snapshot taken while an event waits is of version 3, which an earlier
-  version of Varpulis refuses. So is one that holds a run of the two kinds named
-  at the end of the entry on `and` and `or`. Any other is of version 2, which it
-  reads.
+- A snapshot taken while an event waits, or while an outer join has one still to
+  give alone, is of version 3, which an earlier version of Varpulis refuses. So
+  is one that holds a run of the two kinds named at the end of the entry on `and`
+  and `or`. Any other is of version 2, which it reads.
 - A stream that gives events of the type of a `timer()`, and reads that timer,
   directly or through others, is in a circle, and the program is refused (E042).
 - Where events also come from outside under the name of a stream, declare that
@@ -1158,11 +1183,14 @@ function, another declaration and the parameters of a connector. See
 - A stream with no operator, `stream Paid = Payment`, gives a join the events
   it reads as they come, whether it is declared above the join or below it:
   moving it in the program changes neither the join's results nor when they
-  come. `Paid.event_type` is `Payment` in both places.
-- Two sources that read one event type with no operator, `join(Payment,
-  Paid)`, are refused at load (E016) wherever they are declared. To correlate
-  two events of one type, write a sequence:
+  come. `Paid.event_type` is `Payment` in both places. So does a stream that
+  reads such a stream, `stream Recent = Paid`, however long the chain.
+- Two sources that read one event type with no operator, `join(Payment, Paid)`
+  or `join(Paid, Recent)`, are refused at load (E016) wherever they are
+  declared. To correlate two events of one type, write a sequence:
   `Payment as a -> Payment as b .where(a.id == b.id).within(10m)`.
+- A `.watermark()` or an `.allowed_lateness()` on any stream of that chain is
+  refused (E024), since the join would not apply it: write it on the join.
 - A key in an `.on()` that the declared type of its source does not have gets
   its warning (W035) wherever that source is declared.
 

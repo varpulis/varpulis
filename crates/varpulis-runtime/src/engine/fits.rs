@@ -32,8 +32,8 @@ use crate::join::JoinBuffer;
 use crate::persistence::{
     ClosureCheckpoint, EngineCheckpoint, JoinCheckpoint, OrFamilyCheckpoint,
     PartitionedWindowCheckpoint, RunCheckpoint, SaseCheckpoint, StackEntryCheckpoint, StoreError,
-    StreamWaitingCheckpoint, WaitingCheckpoint, WaitingItem, WaitingStart, WaitingTurn,
-    WindowCheckpoint,
+    StreamWaitingCheckpoint, UnmatchedCheckpoint, UnmatchedEvent, WaitingCheckpoint, WaitingItem,
+    WaitingStart, WaitingTurn, WindowCheckpoint,
 };
 use crate::sase::{Held, Paths, SaseEngine, Stands};
 
@@ -182,7 +182,7 @@ impl Engine {
             JoinType::Right => "right_join",
             JoinType::Full => "full_join",
         };
-        let sources = join.source_names().iter();
+        let sources = join.sources().iter();
         let sources = sources.map(|source| match self.type_behind(source) {
             Some(read) => format!("stream {source} = {read}"),
             None => source.clone(),
@@ -191,7 +191,7 @@ impl Engine {
         let mut text = format!(
             "{kind}({}){}.window({}",
             sources.collect::<Vec<_>>().join(", "),
-            on_written(join.source_names(), |source| join.join_keys().get(source)),
+            on_written(join.sources(), |source| join.join_keys().get(source)),
             duration_text(window)
         );
         if join.lag() != window {
@@ -542,6 +542,7 @@ fn join_fits(name: &str, here: &JoinBuffer, written: String, join: &JoinCheckpoi
         // A source that it does not name takes the latest time of its events.
         source_latest_ns: _,
         shape,
+        unmatched,
     } = join;
     // A join keeps no event without the key it reads: one by another key can
     // lack some that this program needs. A snapshot of v0.11.0 can leave the
@@ -553,7 +554,7 @@ fn join_fits(name: &str, here: &JoinBuffer, written: String, join: &JoinCheckpoi
         None => {
             let window = Duration::try_milliseconds(*window_duration_ms).unwrap_or(Duration::MAX);
             let same = same_keys
-                && sources[..] == *here.source_names()
+                && sources[..] == *here.sources()
                 && *window_duration_ms == here.window().num_milliseconds();
             (!same).then(|| {
                 let on = on_written(sources, |source| join_keys.get(source));
@@ -567,14 +568,44 @@ fn join_fits(name: &str, here: &JoinBuffer, written: String, join: &JoinCheckpoi
             "the join `{name}` was `{was}` when it was taken, and is `{written}` in this program"
         ));
     }
-    let read = |source: &String| here.source_names().contains(source);
-    let mut held = buffers.values().flat_map(HashMap::values).flatten();
+    let read = |source: &String| here.sources().contains(source);
+    let held = buffers.values().flat_map(HashMap::values).flatten();
+    let held = held.map(|(_, event)| event);
+    let let_go = unmatched.iter().filter_map(|waiting| {
+        let UnmatchedCheckpoint {
+            // Below.
+            source: _,
+            // Read already, and the place of one held, in
+            // `EngineCheckpoint::check_contents`.
+            key: _,
+            event,
+        } = waiting;
+        match event {
+            UnmatchedEvent::Held(_) => None,
+            UnmatchedEvent::LetGo(event) => Some(&**event),
+        }
+    });
     // One that no date holds would be left out.
-    let dated = held.all(|(_, event)| event.time().is_some());
-    if same_keys && dated && buffers.keys().all(read) {
-        return Ok(());
+    let dated = held.chain(let_go).all(|event| event.time().is_some());
+    if !same_keys || !dated || !buffers.keys().all(read) {
+        return not_as_written(name, "had to join");
     }
-    not_as_written(name, "had to join")
+    // An older snapshot does not say which kind of join it was.
+    let gives_alone = |source: &String| {
+        let at = here.sources().iter().position(|name| name == source);
+        at.is_some_and(|at| here.keeps(at))
+    };
+    match unmatched
+        .iter()
+        .find(|waiting| !gives_alone(&waiting.source))
+    {
+        Some(waiting) => unfit(format!(
+            "an event of `{}` waits in it to come out of the join `{name}` alone, and `{name}` \
+             is `{written}` in this program",
+            waiting.source
+        )),
+        None => Ok(()),
+    }
 }
 
 fn pattern_fits(name: &str, here: &SaseEngine, pattern: &SaseCheckpoint) -> Fits {
