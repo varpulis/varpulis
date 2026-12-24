@@ -691,7 +691,7 @@ fn a_step_reads_the_event_it_judges_by_its_type() {
         ("is_one(@.x)", &[0, 2, 4, 6]),
         ("[1, 3].contains(@.x)", &[0, 2, 4, 6]),
         ("body()", &[0, 2, 4, 6]),
-        ("not (@.x == 1)", &[1, 3]),
+        ("not (@.x == 1)", &[1, 3, 5, 7]),
         ("@.@.x == 1", &[2, 3, 6]),
         ("@.@.x == @.x", &[2, 6]),
         ("@.x == 1 or @.@.x == 1", &[0, 2, 3, 4, 6]),
@@ -824,6 +824,102 @@ fn a_step_reads_the_event_it_judges_by_its_type() {
                     assert_eq!(codes(&program), codes(&alone), "{program}");
                 }
             }
+        }
+    }
+}
+
+/// `T.event_type` in the condition of a step is the type of the event that it judges, as
+/// `event_type` alone is: a type that this event never has is warned of, by each name.
+#[test]
+fn a_type_that_the_event_of_a_step_never_has_is_warned_of_by_its_type_too() {
+    let head = "event T:\n    i: int\nevent D:\n    i: int\nstream B = T\n    .where(i >= 0)\n";
+    let events = [("T", at(0, r#""i": 1"#)), ("D", at(1, r#""i": 1"#))];
+    for (step, read) in [
+        ("T", "event_type"),
+        ("T", "T.event_type"),
+        ("B", "T.event_type"),
+        ("B", "B.event_type"),
+    ] {
+        let program = |ty: &str| {
+            format!(
+                "{head}stream S = {step} where {read} == \"{ty}\" as t -> D where i == t.i as d\n    \
+                 .within(1h)\n    .emit(i: t.i)\n"
+            )
+        };
+        let never = format!("`{read}` is never \"D\": the step takes events of type \"T\"");
+        let is_said = |ty: &str| {
+            let said = Program::check_with_warnings(&program(ty)).unwrap();
+            said.iter()
+                .any(|said| said.contains("W065") && said.contains(&never))
+        };
+        assert!(is_said("D") && !is_said("T"), "{}", program("D"));
+        let out = run(&mut compile(&program("T")), "S", &events);
+        assert_eq!(out.len(), 1, "{}", program("T"));
+    }
+}
+
+/// The alias of a closure may be the type of its events. Alone, the name is the event
+/// that the condition judges, declared or not; before a dot, the last that the closure
+/// took.
+#[test]
+fn the_type_of_a_closure_alone_is_the_event_judged_also_as_its_alias() {
+    let events = [
+        ("A", at(0, r#""k": 0"#)),
+        ("B", at(1, r#""k": 1, "x": 1"#)),
+        ("B", at(2, r#""k": 2, "x": 5"#)),
+        ("B", at(3, r#""k": 3, "x": 1"#)),
+        ("C", at(4, r#""k": 4"#)),
+    ];
+    let declared = "event A:\n    k: int\nevent B:\n    k: int\n    x: int\nevent C:\n    k: int\n";
+    for declared in ["", declared] {
+        let program = format!(
+            "{declared}fn is_one(e: any) -> bool:\n    return e.x == 1\n\
+             stream S = A as a -> all B where is_one(B) as B -> C as c\n    .within(1m)\n    \
+             .emit(k: B.k, n: count(B))\n"
+        );
+        let out = run(&mut compile(&program), "S", &events);
+        let out: Vec<_> = out
+            .iter()
+            .map(|e| (e["k"].clone(), e["n"].clone()))
+            .collect();
+        assert_eq!(
+            out,
+            [(1.into(), 1.into()), (3.into(), 2.into())],
+            "{program}"
+        );
+    }
+}
+
+/// Between the operands of an `and` or an `or` that a pattern starts with, no step
+/// comes before another: `C.x` in the condition of `B` is of an object `C` that this
+/// event carries, also where `C` is the type of the other operand.
+#[test]
+fn an_object_of_the_event_has_its_name_beside_an_operand_of_that_type() {
+    let events = [
+        ("B", at(0, r#""k": 1, "x": 5, "C": {"x": 1}"#)),
+        ("B", at(1, r#""k": 2, "x": 1"#)),
+        ("C", at(2, r#""k": 3, "x": 1"#)),
+    ];
+    let declared = "event B:\n    k: int\n    x: int\nevent C:\n    k: int\n    x: int\n";
+    let null = serde_json::Value::Null;
+    for declared in ["", declared] {
+        for (op, meant) in [
+            ("and", vec![(1.into(), 3.into())]),
+            (
+                "or",
+                vec![(1.into(), null.clone()), (null.clone(), 3.into())],
+            ),
+        ] {
+            let program = format!(
+                "{declared}pattern P = (B where C.x == 1 as b {op} C as c) within 1m\n\
+                 stream S = P\n    .emit(b: b.k, c: c.k)\n"
+            );
+            let out = run(&mut compile(&program), "S", &events);
+            let out: Vec<_> = out
+                .iter()
+                .map(|e| (e["b"].clone(), e["c"].clone()))
+                .collect();
+            assert_eq!(out, meant, "{program}");
         }
     }
 }

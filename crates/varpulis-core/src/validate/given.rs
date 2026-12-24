@@ -54,7 +54,9 @@ use super::checks::{bare_in_an_aggregate, of_a_constant, one_name, undeclared_fi
 use super::join::{free_name, JOIN_ON};
 use super::kinds::{self, Kinds};
 use super::names::UNBOUND_ALIAS;
-use super::shapes::{is_no_string, By, Given, Key, Names, Reads, Shape, Taken, Under, OF_A_MATCH};
+use super::shapes::{
+    is_a_number, is_no_string, By, Given, Key, Names, Reads, Shape, Taken, Under, OF_A_MATCH,
+};
 use super::suggest::suggest;
 use super::{builtins, constants, Diagnostic, RelatedSpan, Severity, Validator};
 use crate::ast::{Arg, BinOp, ConnectorParam, Expr};
@@ -814,9 +816,10 @@ fn would_stand_for<'a, 'p>(at: At<'a, 'p>, name: &str) -> Option<Stood<'a, 'p>> 
             step: Some(step),
             judged: is_judged,
             // The alias of a step is bound once it has taken its event, which its
-            // condition judges.
+            // condition judges. Alone, a name that is the type of the step too is
+            // that event, also where it is the alias of a closure.
             taken: if is_judged {
-                is_the_event
+                is_the_event || step.event_type == name
             } else {
                 !step.negated
                     && !matches!(at.mode, Mode::Step(reads) if reads.refused_elsewhere(name, true))
@@ -1090,6 +1093,18 @@ pub(super) fn field_by_two_names<'e, 'a, 'p>(
     at: At<'a, 'p>,
 ) -> Option<(&'a Shape<'p>, &'e str)> {
     member_of_one(v, e, at).map(|(_, field, of)| (of.event, field))
+}
+
+/// Whether `e` is `m.o.x`, a field of the one event of a source `o` of the join
+/// whose match `m` is, declared with a type whose values are numbers.
+pub(super) fn a_number_of_a_source(v: &Validator, e: &Expr, at: At<'_, '_>) -> bool {
+    let (Expr::Member { expr: of, member } | Expr::OptionalMember { expr: of, member }) = e else {
+        return false;
+    };
+    of_a_match(v, of, at).is_some_and(|(_, _, stood)| {
+        let declared = stood.one().fields.declared_as(member, is_a_number);
+        stood.source.is_some() && declared.is_some()
+    })
 }
 
 /// W055 on the name `e` alone, in the body of a function with these `calls`,
@@ -2362,6 +2377,11 @@ fn check_member(v: &mut Validator, object: &str, member: &str, at: At<'_, '_>, s
                 && steps.any(|step| step.event_type == object)
                 && !is_held()
             {
+                // Between the operands of an `and` or an `or`, no step comes before
+                // another: an object that the event carries has the name.
+                if !reads.in_order {
+                    return;
+                }
                 let message = format!(
                     "{} reads `{object}.`: `{object}` is an event type, and a step is read \
                      through its alias",

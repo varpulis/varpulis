@@ -497,6 +497,15 @@ fn reads_alias(steps: &[Step<'_>], i: usize, root: &str) -> bool {
         || (step.closure && step.alias == Some(root))
 }
 
+/// Whether `root` is the event that the condition of step `i` judges: what the step
+/// is written with, a type or a stream, or the type at the source of that stream,
+/// unless another step has that name for its alias.
+fn judges(filters: &Filters<'_>, steps: &[Step<'_>], i: usize, root: &str) -> bool {
+    let ty = steps[i].event_type;
+    let mut others = steps.iter().enumerate().filter(|(at, _)| *at != i);
+    (root == ty || root == filters.source(ty)) && !others.any(|(_, step)| step.binds(root))
+}
+
 /// The aliases of a stream's sequence, or of the named pattern it reads,
 /// each the name of a step's event. Empty for a stream with neither.
 pub(super) fn step_names<'a>(
@@ -660,10 +669,7 @@ fn check_condition(
     for root in sorted_roots(condition) {
         let is_field = v.declared.field(event, root).is_some();
         let ends_run = |s: &Step<'_>| s.binds(root) && s.ends_run;
-        let mut others = steps.iter().enumerate().filter(|(at, _)| *at != i);
-        let judged =
-            (root == step.event_type || root == event) && !others.any(|(_, s)| s.binds(root));
-        if is_field || judged || reads_alias(steps, i, root) {
+        if is_field || judges(filters, steps, i, root) || reads_alias(steps, i, root) {
             continue;
         }
         if moved && steps.iter().any(|s| s.binds(root)) {
@@ -744,7 +750,7 @@ fn check_condition(
 /// W065 on each comparison, in `expr`, of the type of the event that a step
 /// takes with a text that is never its type: a step reads a stream that only
 /// filters at its source. `at_hand` is the step whose event is judged, which
-/// `event_type` alone reads.
+/// `event_type` alone reads, and `T.event_type` by its type.
 fn check_types_compared(
     v: &mut Validator,
     filters: &Filters<'_>,
@@ -769,7 +775,8 @@ fn check_types_compared(
     let is_read = |i: usize, step: &Step<'_>| match read {
         Expr::Ident(name) => name == TYPE_KEY && at_hand == Some(i),
         Expr::Member { expr, member } if member == TYPE_KEY => {
-            matches!(&**expr, Expr::Ident(alias) if step.binds(alias))
+            let is_judged = |name| at_hand == Some(i) && judges(filters, steps, i, name);
+            matches!(&**expr, Expr::Ident(name) if step.binds(name) || is_judged(name))
         }
         _ => false,
     };

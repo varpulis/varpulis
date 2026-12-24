@@ -118,6 +118,16 @@ impl Fields {
     }
 }
 
+/// Whether each value of the type is a number for the engine: a time and a duration
+/// are.
+pub(super) fn is_a_number(ty: &Type) -> bool {
+    match ty {
+        Type::Timestamp | Type::Duration => true,
+        Type::Optional(ty) => is_a_number(ty),
+        ty => ty.is_numeric(),
+    }
+}
+
 /// Whether a value of type `ty` may be a list. A named type may be an alias
 /// of one.
 pub(super) fn may_be_a_list(ty: &Type) -> bool {

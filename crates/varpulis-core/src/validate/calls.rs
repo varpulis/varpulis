@@ -1648,6 +1648,12 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             };
             return self.refuse(NOT_AGGREGATED, message, hint);
         }
+        // The event of a source of a join is one, as that of a step: `m.Order.x`.
+        if matches!(name, "sum" | "avg" | "min" | "max")
+            && given::a_number_of_a_source(self.v, of, self.at)
+        {
+            return;
+        }
         if let Some(why) = self.never_a_list(of, true) {
             self.no_list(call, name, of, &why);
         }

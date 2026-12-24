@@ -1489,6 +1489,55 @@ fn a_field_by_two_names_is_of_its_kind() {
     }
 }
 
+/// The event of a source is one, whose number `sum()` and the others give, and a time
+/// and a duration are numbers, declared or not. A field declared with another type has
+/// none: it is refused by the two names.
+#[test]
+fn the_sum_of_a_source_is_the_number_of_its_event() {
+    let types = "event Order:\n    id: int\n    amount: float?\n    at: timestamp\n    \
+                 took: duration\n    to: str\nevent Payment:\n    id: int\nevent Refund:\n    \
+                 id: int\n\n";
+    let fed: Events<'_> = &[
+        (
+            "Order",
+            r#""id": 1, "amount": 7.5, "at": 1797933601000, "took": 5000, "to": "a""#,
+        ),
+        ("Payment", r#""id": 1"#),
+        ("Refund", r#""id": 1"#),
+    ];
+    let joined = format!("stream M = {JOINED}\n");
+    let refund = "M as m -> Refund as r\n    .within(1m)";
+    for (above, reads, of) in [
+        ("", JOINED, "Order"),
+        ("", JOINED, "S.Order"),
+        (&*joined, "M as m", "m.Order"),
+        (&joined, "M", "M.Order"),
+        (&joined, refund, "m.Order"),
+    ] {
+        let program = |types: &str, read: &str| {
+            format!("{types}{above}stream S = {reads}\n    .emit(x: {read})\n")
+        };
+        for types in ["", types] {
+            for name in ["sum", "avg", "min", "max"] {
+                for (field, gives) in [
+                    ("id", json!(1.0)),
+                    ("amount", json!(7.5)),
+                    ("at", json!(1797933601000.0)),
+                    ("took", json!(5000.0)),
+                ] {
+                    let program = program(types, &format!("{name}({of}.{field})"));
+                    assert_eq!(x(&program, fed), gives, "{program}");
+                }
+            }
+        }
+        if of.contains('.') && reads != "M as m" {
+            let wrong = program(types, &format!("sum({of}.to)"));
+            let place = format!("{}:5", wrong.lines().count());
+            check_refused(&wrong, &place, "E053", &["has no value", "declared `str`"]);
+        }
+    }
+}
+
 /// The body of a function reads the fields of the event that it is called for,
 /// under a name alone too: a name of nothing gives the same, in every form. It is
 /// said that the name is an event's, and on the match of a join, which holds no
