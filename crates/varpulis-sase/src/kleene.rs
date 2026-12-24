@@ -326,7 +326,7 @@ mod tests {
                 let with = |before: &Vec<Vec<u32>>| {
                     let of_one = of_one.iter();
                     let with: Vec<_> = of_one
-                        .map(|of| [&before[..], &[of.clone()]].concat())
+                        .map(|of| [&before[..], std::slice::from_ref(of)].concat())
                         .collect();
                     with
                 };
