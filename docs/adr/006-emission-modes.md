@@ -190,6 +190,15 @@ trend:
    then counts as if the group had no run. Under a watermark that lets
    events arrive late, an event that comes after, stamped inside the ended
    run's window, is hidden from the group's new run (point 4).
+   *Amended (2026-12-24):* a trend that ends the pattern ends at such an
+   event of its own type, or by the clock of that type. An event of another
+   type leaves it open, past its `within`, for the readings that come late,
+   and still counts as if the group had no run. A match that an event
+   completes comes at once, and a forbidden event read after it cancels
+   nothing. One that time completes waits for the clock of each type that can
+   still cancel it or cut the trend short: that of a `.not()`, or under
+   `.strict()` any the pattern reads. A trend that an absence follows waits
+   for time, and for the clock of the type the absence forbids.
 
 Past the pattern's first step, an anchor step that is an `and`, or that
 holds a sequence, keeps the event that completed it first as the base. To

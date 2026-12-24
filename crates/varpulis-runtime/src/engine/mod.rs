@@ -153,14 +153,20 @@ pub struct Engine {
     /// The time of the first input event read, and the wall-clock instant
     /// it was read at (after a restore, the latest time the snapshot had
     /// read, at the restore); kept only while an idle grace is set. A type
-    /// that can cancel an absence and has not been read is quiet from then.
+    /// that can cancel an absence, or match an event that an outer join keeps,
+    /// and has not been read is quiet from then.
     pub(super) first_read: Option<(DateTime<Utc>, std::time::Instant)>,
     /// The clock of a type not read yet, once it has been quiet past the
-    /// idle grace since [`Self::first_read`]: it releases the absences that
-    /// type would hold back. None while it holds them.
+    /// idle grace since [`Self::first_read`]: it releases the absences and the
+    /// events of outer joins that type would hold back. None while it holds
+    /// them.
     pub(super) unread_clock: Option<DateTime<Utc>>,
-    /// The streams holding a time window or an absence that a pass closes,
-    /// upstream first, with the types feeding them
+    /// The types whose first event came behind [`Self::unread_clock`], as what
+    /// happened in a silence does at its end, each with that clock, until its
+    /// own has passed it: their events are late by it ([`Self::late_by`]).
+    pub(super) first_behind: FxHashMap<String, DateTime<Utc>>,
+    /// The streams holding a time window or an absence, and the outer joins,
+    /// that a pass closes, upstream first, with the types feeding them
     /// (`dispatch::WindowCloser`); `None` once the streams have changed,
     /// after a restore, and once a type that streams make gets a clock
     /// (`made_unclocked`). An input type is in it before it has a clock, and
@@ -209,6 +215,10 @@ pub struct Engine {
     /// The clock of the last input event's type before that event moved it:
     /// the first time there is when it had none.
     pub(super) clock_was: DateTime<Utc>,
+    /// Whether a pattern can have a wait that is over later than its deadline
+    /// says (`Engine::end_lateness`): one had one as it read an event, or a
+    /// restore brought its runs back, since a pass found none.
+    pub(super) late_waits: bool,
     /// The clocks that the pass or the turns in progress follow, as they
     /// stood before (`dispatch::StepTimes`). Empty between two of them.
     pub(super) moved: dispatch::Moved,
@@ -289,6 +299,7 @@ impl Engine {
             source_seen: FxHashMap::default(),
             first_read: None,
             unread_clock: None,
+            first_behind: FxHashMap::default(),
             window_close_order: None,
             turns_close_order: None,
             batch_gate_shape: None,
@@ -301,6 +312,7 @@ impl Engine {
             step_inputs: None,
             made_type_clocks: FxHashMap::default(),
             clock_was: DateTime::<Utc>::MIN_UTC,
+            late_waits: false,
             moved: dispatch::Moved::default(),
             turns: None,
             max_waiting: DEFAULT_MAX_WAITING,
@@ -748,7 +760,9 @@ impl Engine {
         let around = compilation::Around {
             program,
             filters: varpulis_core::validate::filters::Filters::of(program, &self.floats),
+            bodies: varpulis_core::validate::match_conditions::Bodies::of(program),
             carried_names: &carried_names,
+            reads: varpulis_core::validate::join::Reads::of(program),
             topics: declared,
             read_whole: sequence_analysis::read_whole(program),
         };
@@ -1128,6 +1142,7 @@ impl Engine {
             if let Some(sase) = &stream.sase_engine {
                 c.runs_dropped += sase.total_runs_dropped;
                 c.runs_evicted += sase.total_runs_evicted;
+                c.and_events_evicted += sase.total_and_events_evicted;
                 c.filters_without_value += sase.total_events_without_value;
                 c.sequence_steps_out_of_order += sase.total_steps_out_of_order;
             }
@@ -1235,7 +1250,8 @@ impl Engine {
     /// unless changed. A stream reads what it is given in time order, so an
     /// event waits for what the streams above still have to give before it.
     /// Past `max`, the stream stops waiting: it reads what it has, then each
-    /// event as it comes, until the clock of the type it waited for moves. What
+    /// event as it comes, until the clock of the type it waited for moves, or
+    /// the outer join it waited for has let go of the event it held first. What
     /// it reads so counts in [`LossCounters::events_read_early`]. With 0, no
     /// event ever waits.
     pub fn set_max_waiting(&mut self, max: usize) {
@@ -1480,14 +1496,25 @@ impl Engine {
 
         let watermark_state = self.watermark_tracker.as_ref().map(|t| t.checkpoint());
         let waiting = self.turns.as_ref();
-        let waiting = waiting.and_then(|turns| turns.checkpoint(&self.streams, &self.through));
+        let mut waiting = waiting.and_then(|turns| turns.checkpoint(&self.streams, &self.through));
+        if !self.first_behind.is_empty() {
+            let clocks = self.first_behind.iter();
+            let clocks = clocks.map(|(ty, at)| (ty.clone(), time_range::nanos(*at)));
+            waiting.get_or_insert_default().first_behind_ns = clocks.collect();
+        }
+
+        // An engine that has no place for what waits, for what a run holds or
+        // for what an outer join has still to give alone refuses to go on
+        // without it, and reads the rest.
+        let of_version_3 = waiting.is_some()
+            || sase_states.values().any(|sase| sase.is_of_version_3())
+            || join_states.values().any(|join| !join.unmatched.is_empty());
 
         EngineCheckpoint {
-            // An engine that knows nothing of what waits refuses to go on
-            // without it, and reads the rest.
-            version: match waiting {
-                Some(_) => crate::persistence::CHECKPOINT_VERSION,
-                None => 2,
+            version: if of_version_3 {
+                crate::persistence::CHECKPOINT_VERSION
+            } else {
+                2
             },
             window_states,
             sase_states,
@@ -1575,6 +1602,9 @@ impl Engine {
         migrated.validate_and_migrate()?;
         cp.check_partition_texts()?;
         cp.check_contents()?;
+        // The runs it brings back answer to conditions of their steps.
+        let _running = self.enter();
+        let _outside = budget::begin_input(None);
         self.read_at_the_source(&mut migrated);
         let cp = &migrated;
 
@@ -1683,6 +1713,8 @@ impl Engine {
             }
         }
 
+        self.late_waits = true;
+
         match (&cp.watermark_state, &mut self.watermark_tracker) {
             (Some(wcp), tracker) => tracker
                 .get_or_insert_with(PerSourceWatermarkTracker::new)
@@ -1709,6 +1741,11 @@ impl Engine {
         self.first_read = None;
         self.unread_clock = None;
         self.seed_quiet_sources();
+        let behind = cp.waiting.iter().flat_map(|saved| &saved.first_behind_ns);
+        self.first_behind = behind
+            .filter(|(source, _)| self.router.get_routes(source).is_some())
+            .map(|(source, ns)| (source.clone(), DateTime::from_timestamp_nanos(*ns)))
+            .collect();
 
         // Where an event with no usable time goes: the times the snapshot
         // had read, of the types this program reads. A snapshot written
@@ -1777,7 +1814,8 @@ impl Engine {
     }
 
     /// Close every window and absence the clocks of the event types feeding
-    /// it have passed, as [`Self::process_batch_sync`] does before each event:
+    /// it have passed, and give alone each event of an outer join that they
+    /// have passed, as [`Self::process_batch_sync`] does before each event:
     /// with an idle grace set, a quiet type's clock has moved on too. What is
     /// emitted is collected like the output of a batch.
     pub fn flush_watermark_sync(&mut self) -> Result<(), error::EngineError> {
@@ -1810,7 +1848,7 @@ impl Engine {
     /// events and results its pattern reads, the results the end gives
     /// included. No `.watermark()` holds that back: nothing comes after the end
     /// of the input. A wait whose deadline is later stays open, and holds
-    /// nothing back.
+    /// nothing back. An outer join gives alone each event left in no pair.
     ///
     /// The streams take the end one after another, upstream first: each reads
     /// what the streams above it give at the end in time order, closing before

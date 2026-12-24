@@ -273,13 +273,13 @@ impl RunCheckpointExt for Run {
                 self.absences_from
                     .map_or(persistence::ABSENCES_FROM_NO_TIME, time_range::nanos),
             ),
-            event_time_within_ns: self
-                .event_time_within
-                .map(|within| u64::try_from(within.as_nanos()).unwrap_or(u64::MAX)),
+            event_time_within_ns: self.event_time_within.map(persistence::span_ns),
             event_time_started_at_ns: self.event_time_started_at.map(time_range::nanos),
             event_time_deadline_ns: self.event_time_deadline.map(time_range::nanos),
             closures,
             and_waits_for: waiting.iter().map(|w| w.options.clone()).collect(),
+            and_before_forbidden: self.and_state.as_ref().and_then(|and| and.before_forbidden),
+            late_ns: (!self.late.is_zero()).then(|| persistence::span_ns(self.late)),
         }
     }
 
@@ -434,6 +434,7 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
         absences_from,
         // Taken again at the first event that asks for it.
         fingerprint: Fingerprint::default(),
+        late: std::time::Duration::from_nanos(rc.late_ns.unwrap_or(0)),
     }
 }
 
@@ -459,6 +460,7 @@ fn restore_and_state(
         and_state.anchor = and_state.waiting.first().map(|w| Arc::clone(&w.event));
     }
     and_state.after = rc.and_after_ns.map(DateTime::from_timestamp_nanos);
+    and_state.before_forbidden = rc.and_before_forbidden;
     Some(Box::new(and_state))
 }
 
@@ -522,6 +524,7 @@ impl SaseCheckpointExt for SaseEngine {
             watermark_ns: self.watermark.map(time_range::nanos),
             max_timestamp_ns: self.max_timestamp.map(time_range::nanos),
             type_clocks_ns: None,
+            total_and_events_evicted: self.total_and_events_evicted,
         }
     }
 
@@ -614,6 +617,7 @@ pub(crate) fn restore_placing(
     engine.total_runs_dropped = cp.total_runs_dropped.saturating_add(dropped);
     engine.total_runs_evicted = cp.total_runs_evicted;
     engine.total_steps_out_of_order = cp.total_steps_out_of_order;
+    engine.total_and_events_evicted = cp.total_and_events_evicted;
     // Not in the checkpoint: rebuilt from the runs.
     engine.resume_after_restore();
     // Each index on or off as it was, whatever the number of runs now.

@@ -10,11 +10,11 @@ states nothing: the program declares only a named pattern, which no stream
   reads", Reference Comparisons).
 
 example: stream FraudAlert = login as l
-says: Inline Stream Patterns: the `.where()` after the last step "decides
-  which event completes the run, as the step's own `where` would";
-  Per-Transition Constraints: the `within` "bounds the whole sequence,
-  counted from its first event". Each user's first transfer decides here,
-  so filtering the match would give the same (known doubt 1).
+says: Inline Stream Patterns: "A condition after the last step says which
+  event the run takes, as the `where` of that step does"; Per-Transition
+  Constraints: the `within` "bounds the whole sequence, counted from its first
+  event". Each user's first transfer decides here, so filtering the match
+  would give the same (known doubt 1).
 events:
 @0s login { user_id: 1 }
 @60s transfer { user_id: 1, amount: 6000 }
@@ -27,9 +27,8 @@ end
 
 example: stream FraudAlert = login as l
 says: Inline Stream Patterns, the page's rule for this example (known doubt
-  1): "A run closes with the event that completes it, so a filter on the
-  match would lose the user's transfer that follows another user's; the
-  condition is judged on each transfer instead."
+  1): "judged on the match, the condition of `FraudAlert` above would lose the
+  user's transfer that follows another user's".
 events:
 @0s login { user_id: 1 }
 @10s login { user_id: 2 }
@@ -38,6 +37,21 @@ events:
 @25s transfer { user_id: 1, amount: 100 }
 @30s transfer { user_id: 1, amount: 6000 }
 => FraudAlert { alert: "Suspicious transfer", user: 1 }
+end
+
+example: fn is_large(amount: float) -> bool:
+says: Inline Stream Patterns: "each purchase is judged on the four parts, and
+  the run waits for the first that passes them all": one too soon, one of
+  another user, a small one and one at home do not end the run.
+events:
+@0s {"event_type": "Login", "user": 1, "country": "BE"}
+@1s {"event_type": "Purchase", "user": 1, "amount": 2000.0, "card": {"country": "FR"}}
+@3s {"event_type": "Purchase", "user": 2, "amount": 3000.0, "card": {"country": "FR"}}
+@4s {"event_type": "Purchase", "user": 1, "amount": 40.0, "card": {"country": "FR"}}
+@5s {"event_type": "Purchase", "user": 1, "amount": 5000.0, "card": {"country": "BE"}}
+@6s {"event_type": "Purchase", "user": 1, "amount": 6000.0, "card": {"country": "FR"}}
+=> Abroad { user: 1, amount: 6000.0 }
+@7s {"event_type": "Purchase", "user": 1, "amount": 7000.0, "card": {"country": "FR"}}
 end
 
 example: stream Failed = Login.where(ok == false)
@@ -721,20 +735,42 @@ events:
 @12m B { id: 1 }
 end
 
-example: stream Complete = BothDocs
-says: Both, in any order: "A then B for one case, or B then A, fires
-  `Complete`; a case with only one of the two fires nothing"; "a
-  `DocumentB` that comes first waits, and is judged when a `DocumentA`
-  arrives"; "Each run completes once, with the first partner that comes
-  after it". The cases are more than the `within` apart.
+example: stream CopiesOnSite = CopyOnSite
+says: Both, in any order: "Three events of one user fire `CopiesOnSite` once,
+  whichever comes last, and events of several users never do"; "When one of
+  the events comes twice, for one user", "login 1, login 2, badge, copy"
+  fires "twice: with login 1, with login 2", "login, badge 1, badge 2, copy"
+  "once, with badge 1", and "badge 1, login, badge 2, copy" "twice: with
+  badge 1, with badge 2". The cases are more than the `within` apart.
 events:
-@0m DocumentA { case_id: 1 }
-@10m DocumentB { case_id: 1 }
-=> Complete { case_id: 1 }
-@120m DocumentB { case_id: 2 }
-@140m DocumentA { case_id: 2 }
-=> Complete { case_id: 2 }
-@240m DocumentA { case_id: 3 }
+@0m Login { user: 1 }
+@1m Badge { user: 1, door: 10 }
+@2m Copy { user: 1, file: 100 }
+=> CopiesOnSite { user: 1, door: 10, file: 100 }
+@120m Badge { user: 1, door: 20 }
+@121m Copy { user: 1, file: 200 }
+@122m Login { user: 1 }
+=> CopiesOnSite { user: 1, door: 20, file: 200 }
+@240m Login { user: 1 }
+@241m Login { user: 1 }
+@242m Badge { user: 1, door: 30 }
+@243m Copy { user: 1, file: 300 }
+=> CopiesOnSite { user: 1, door: 30, file: 300 }
+=> CopiesOnSite { user: 1, door: 30, file: 300 }
+@360m Login { user: 1 }
+@361m Badge { user: 1, door: 40 }
+@362m Badge { user: 1, door: 41 }
+@363m Copy { user: 1, file: 400 }
+=> CopiesOnSite { user: 1, door: 40, file: 400 }
+@480m Badge { user: 1, door: 50 }
+@481m Login { user: 1 }
+@482m Badge { user: 1, door: 51 }
+@483m Copy { user: 1, file: 500 }
+=> CopiesOnSite { user: 1, door: 50, file: 500 }
+=> CopiesOnSite { user: 1, door: 51, file: 500 }
+@600m Login { user: 1 }
+@601m Badge { user: 1, door: 60 }
+@602m Copy { user: 2, file: 600 }
 end
 
 statement: and, a run per event under skip-till-any-match
@@ -742,10 +778,10 @@ program:
 pattern Both = A as a and B as b within 1h
 stream S = Both
     .emit(a: a.id, b: b.id)
-says: Both, in any order: "Each run completes once, with the first partner
-  that comes after it. Under the default `.stam()` every `DocumentA` and
-  every `DocumentB` opens a run, so A1, A2, B gives two matches, (A1, B) and
-  (A2, B); A, B1, B2 gives one, (A, B1), as `A -> B` does."
+says: Both, in any order: "**Each run completes once**, with the first
+  partner read after it, and its match holds the event that opened it, as
+  `A -> B` does: A1, A2, B gives two matches, (A1, B) and (A2, B); A, B1, B2
+  gives one, (A, B1)."
 events:
 @0m A { id: "a1" }
 @1m A { id: "a2" }
@@ -766,11 +802,55 @@ stream S = TwoA
 says: Both, in any order: "**Each operand takes a different event.** `A as
   x and A as y` needs two As. An event takes the first operand, in source
   order, that it satisfies"; a run "completes once, with the first partner
-  that comes after it".
+  read after it".
 events:
 @0s A { id: "a1" }
 @10s A { id: "a2" }
 => S { x: "a1", y: "a2" }
+end
+
+statement: and, an equality through a sibling
+program:
+pattern P =
+    Login as l
+    and Badge where user == l.user as b
+    and Copy where user == b.user as c
+    within 1h
+stream S = P
+    .emit(l: l.id, b: b.id, c: c.id)
+says: Both, in any order: "With `Badge where user == l.user` and `Copy where
+  user == b.user`, a run that a copy opened takes the logins of its user
+  alone."
+events:
+@0m Copy { user: 1, id: "c1" }
+@1m Login { user: 2, id: "l2" }
+@2m Login { user: 1, id: "l1" }
+@3m Badge { user: 1, id: "b1" }
+=> S { l: "l1", b: "b1", c: "c1" }
+end
+
+statement: and, another comparison through a sibling still to come
+program:
+pattern Two = A as a and B where n > a.n as b and C where n > b.n as c within 1h
+pattern Three =
+    A as a
+    and B where n > a.n as b
+    and C where n > b.n and n > a.n as c
+    within 1h
+stream WithTwo = Two
+    .emit(a: a.n, b: b.n, c: c.n)
+stream WithThree = Three
+    .emit(a: a.n, b: b.n, c: c.n)
+says: Both, in any order: "With `B where n > a.n` and `C where n > b.n`, a
+  run that a C opened takes an A whose `n` is above the C's, and no B
+  completes it. Write what follows from the two as well, `C where n > b.n
+  and n > a.n`, and the run leaves that A to the others."
+events:
+@0m C { n: 5 }
+@1m A { n: 9 }
+@2m A { n: 1 }
+@3m B { n: 3 }
+=> WithThree { a: 1, b: 3, c: 5 }
 end
 
 example: stream SettledOrders = Settled

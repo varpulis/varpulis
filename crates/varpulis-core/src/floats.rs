@@ -320,6 +320,28 @@ impl Floats {
         }
     }
 
+    /// Whether an event of type `event_type` holds a float in its field `name`.
+    pub fn is_in(&self, event_type: &str, name: &str) -> bool {
+        self.in_field(event_type, name).is_some()
+    }
+
+    /// [`Self::hold`], for the `value` that an event of type `event_type` has in
+    /// its field `name`.
+    pub fn hold_field(
+        &self,
+        value: &mut Value,
+        event_type: &str,
+        name: &str,
+        ask: Ask<'_>,
+    ) -> Option<()> {
+        let held = self.in_field(event_type, name);
+        held.map_or(Some(()), |held| self.walk(value, held, ask))
+    }
+
+    fn in_field(&self, event_type: &str, name: &str) -> Option<&Held> {
+        self.events.get(event_type)?.get(name).map(|held| &**held)
+    }
+
     /// Make a float of what `value` holds where `ty`, the type it is declared
     /// with, says `float`. A list or a map that something else holds is
     /// copied for the first of its values that changes, and stays shared

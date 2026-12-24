@@ -2,10 +2,14 @@
 //!
 //! A batch gives what its events give one at a time: before the streams
 //! read an event, a pass closes the windows and absences that the clocks
-//! have passed, the event's time among them ([`Engine::process_batch_sync`]).
+//! have passed, the event's time among them, and gives alone the events of
+//! outer joins that they have ([`Engine::process_batch_sync`]).
 //! A pass that closes nothing gives nothing, so a batch leaves one out until
 //! a clock reaches the earliest time anything held can close
-//! ([`CloseGate`]).
+//! ([`CloseGate`]). From the deadline of a wait that is over later than that
+//! says, a pass goes before every event: its pattern counts it under its maximum
+//! of open runs as soon as its clock has passed it
+//! ([`SaseEngine::end_lateness`]).
 //!
 //! # What an event makes due
 //!
@@ -18,10 +22,14 @@
 //!   finds a run at the step before the wait. A pattern with an absence in
 //!   the middle has a pass too, which puts aside again the runs at a step
 //!   that the event was offered;
+//! - an event of a side that an outer join keeps, when nothing they have not
+//!   passed can match it any more: it comes out alone at once;
 //! - a window that a wait held back, once the event cancels the wait: the
 //!   clock of a wait stands still until each type that can cancel it has
 //!   been read, and the window's goes on without them. Once they are read,
-//!   no wait left open is due before the clock of a window it holds back.
+//!   no wait left open is due before the clock of a window it holds back, but
+//!   for one that is over later than its deadline says, since an event behind
+//!   its type started it ([`SaseEngine::has_late_waits`]).
 //!
 //! It opens no window that the clocks have passed: it comes late for one.
 //!
@@ -39,6 +47,8 @@
 //! - a pattern's match that time completes: its deadline, which the gate
 //!   waits for, so a pass goes before the event whose clock passes it;
 //! - a join's match: the time of the latest of its events;
+//! - what an outer join gives alone: its event's time plus the window, which
+//!   the gate waits for as for a deadline;
 //! - `.select()`, `.emit()`, `.emit as`: the time of the event they take;
 //! - `.score()`: a copy of the event it takes, with the fields it adds;
 //! - a `.trend_aggregate()` result: the time of the event it runs on;
@@ -52,9 +62,10 @@
 //! goes to the output alone. A count window whose events go on without an
 //! `.aggregate()` gives each at its own time, before the event that filled
 //! it: a pass goes before every event then ([`GateShape::every_event`]),
-//! and no stream that closes on the clock reads one, since the load refuses
-//! it (E017). A timer's event is an input event, which its host fires at its
-//! deadline; the timers due together come in one batch, in time order.
+//! and no stream that closes on the clock, an outer join among them, reads
+//! one, since the load refuses it (E017). A timer's event is an input
+//! event, which its host fires at its deadline; the timers due together
+//! come in one batch, in time order.
 //!
 //! # What a pass left out leaves behind
 //!
@@ -96,6 +107,7 @@ use chrono::{DateTime, Duration, Utc};
 
 use super::super::types::{RuntimeOp, StreamDefinition, WindowType};
 use super::{before, Engine, WindowCloser};
+use crate::sase::SaseEngine;
 
 /// What an event can make due, and which passes a batch may leave out,
 /// worked out once for the streams, what their clocks wait for and which
@@ -111,7 +123,7 @@ pub(crate) struct GateShape {
     /// patterns that time completes matches of, or ends runs of, with how
     /// far behind the latest clock theirs stay (`WindowCloser::lag`); that
     /// alone when the event can find a run whose deadline the clocks can have
-    /// passed long ago ([`crate::sase::SaseEngine::leaves_runs_due`]). `None`
+    /// passed long ago ([`SaseEngine::leaves_runs_due`]). `None`
     /// without such a pattern.
     starts: Option<Duration>,
     /// A wait goes by the clock of a type not read yet, which an idle grace
@@ -285,13 +297,30 @@ impl Engine {
             let latest = latest.or_else(|| self.latest_clock());
             latest.is_some_and(|latest| before(latest, by) > at)
         };
-        shape.holds || shape.starts.is_some_and(behind)
+        shape.holds
+            || shape.starts.is_some_and(behind)
+            || (self.late_waits && self.let_a_window_go())
+    }
+
+    /// Whether what the streams have read since the last pass ended a late
+    /// wait that held back a window, or an absence, of its stream or of one
+    /// below.
+    #[inline(never)]
+    fn let_a_window_go(&mut self) -> bool {
+        let order = self.window_close_order();
+        let holds = |closer: &&WindowCloser| closer.windows || !closer.below.is_empty();
+        order.iter().filter(holds).any(|closer| {
+            let stream = self.streams.get(&closer.stream);
+            let sase = stream.and_then(|stream| stream.sase_engine.as_ref());
+            sase.is_some_and(SaseEngine::let_a_late_wait_go)
+        })
     }
 
     /// The types feeding a stream's clock that have no clock yet: each type
     /// a stream holding a time window or an absence waits for, and each
     /// type that streams make and that has not come from outside yet. Only
-    /// the first event of a program's types finds any.
+    /// the first event of a program's types finds any. Those of an outer join
+    /// are left out: the first event of one can only move its clock on.
     fn unclocked_sources(&mut self) -> Vec<String> {
         let order = self.window_close_order();
         let mut unclocked: Vec<String> = Vec::new();
@@ -330,6 +359,9 @@ impl Engine {
     /// window. It is worked out here when that pass was left out (`owed`).
     pub(super) fn move_session_clocks(&mut self, owed: bool) {
         let order = self.window_close_order();
+        // One that the event started holds the stream back from now on, not
+        // from the pass before it.
+        let late_waits = self.late_waits;
         for closer in order.iter().filter(|closer| closer.keyed_sessions) {
             let at = (owed || cfg!(debug_assertions))
                 .then(|| self.close_times::<false>(closer))
@@ -341,7 +373,10 @@ impl Engine {
                 if let Some(wm) = at.filter(|_| owed) {
                     window.put_off(wm);
                 }
-                debug_assert!(window.catches_up_with(at), "the pass left another time");
+                debug_assert!(
+                    window.catches_up_with(at) || late_waits,
+                    "the pass left another time"
+                );
                 window.catch_up();
             }
         }
@@ -361,7 +396,7 @@ impl Engine {
             .iter()
             .filter_map(|closer| {
                 let stream = self.streams.get(&closer.stream)?;
-                let at = next_close(stream, closer.absences)?;
+                let at = earliest(stream, closer.absences, super::earliest_deadline)?;
                 Some(if closer.lag.is_zero() {
                     at
                 } else {
@@ -401,7 +436,9 @@ impl Engine {
     fn work_out_gate_shape(&mut self) -> GateShape {
         let (order, in_turns) = (self.window_close_order(), self.turns_close_order());
         let waits_unread = |closer: &WindowCloser| {
-            let types = closer.pattern_clock.iter().flat_map(|clock| &*clock.types);
+            let joined = closer.unmatched.iter().flat_map(|clocks| &clocks.sources);
+            let clocks = closer.pattern_clock.iter().chain(joined);
+            let types = clocks.flat_map(|clock| &*clock.types);
             let mut types = types.map(|(ty, _)| ty);
             types.any(|ty| !self.source_clocks.contains_key(ty))
         };
@@ -427,7 +464,7 @@ impl Engine {
             let least = |a: Option<Duration>, b: Duration| Some(a.map_or(b, |a| a.min(b)));
             if let Some(within) = within {
                 let sase = stream.sase_engine.as_ref();
-                let after = if sase.is_some_and(crate::sase::SaseEngine::leaves_runs_due) {
+                let after = if sase.is_some_and(SaseEngine::leaves_runs_due) {
                     Duration::zero()
                 } else {
                     within
@@ -508,19 +545,34 @@ pub(super) fn window_due(stream: &StreamDefinition) -> Option<DateTime<Utc>> {
 }
 
 /// The earliest time a close takes something from `stream`: its first time
-/// window's next close, and its pattern's earliest deadline when time
-/// completes it (`absences`).
+/// window's next close, and the earliest end of a run of its pattern, or the
+/// first event that an outer join gives alone, when time completes them
+/// (`absences`).
 pub(super) fn next_close(stream: &StreamDefinition, absences: bool) -> Option<DateTime<Utc>> {
-    let deadline = absences
-        .then(|| stream.sase_engine.as_ref()?.earliest_deadline())
-        .flatten();
-    window_due(stream).into_iter().chain(deadline).min()
+    earliest(stream, absences, |stream| match &stream.sase_engine {
+        Some(sase) => sase.earliest_end(),
+        None => stream.join_buffer.as_ref()?.earliest_unmatched(),
+    })
+}
+
+/// The earlier of the next close of the first time window of `stream` and of
+/// what time completes in it first (`absences`), as `of` gives it.
+fn earliest(
+    stream: &StreamDefinition,
+    absences: bool,
+    of: impl Fn(&StreamDefinition) -> Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    let first = absences.then(|| of(stream)).flatten();
+    window_due(stream).into_iter().chain(first).min()
 }
 
 /// The shortest `within` of a stream's pattern: no run's deadline is
-/// nearer its start.
+/// nearer its start. The window of an outer join, which is as far from an event
+/// to the last instant it could match at.
 pub(super) fn shortest_within(stream: &StreamDefinition) -> Option<Duration> {
-    let sase = stream.sase_engine.as_ref()?;
+    let Some(sase) = stream.sase_engine.as_ref() else {
+        return super::outer_join(stream).map(|join| join.spans().0);
+    };
     let within = sase
         .nfa()
         .states

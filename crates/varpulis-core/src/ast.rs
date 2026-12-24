@@ -721,14 +721,16 @@ pub struct InlineStreamDecl {
 /// Join type for stream correlation
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JoinType {
-    /// Inner join (default) — emit only when all sources match
+    /// Inner join (default): the matches, one event of each source.
     #[default]
     Inner,
-    /// Left join — emit when left source has an event, fill nulls for missing right
+    /// Left join: the matches, and each event of the first source that is in
+    /// none, once, alone.
     Left,
-    /// Right join — emit when right source has an event, fill nulls for missing left
+    /// Right join: the matches, and each event of the second source that is in
+    /// none.
     Right,
-    /// Full outer join — emit for either side, fill nulls for missing sources
+    /// Full join: the matches, and each event of either source that is in none.
     Full,
 }
 
@@ -1235,6 +1237,70 @@ impl Expr {
             | Self::Ident(_) => {}
             Self::Array(items) => items.iter().for_each(f),
             Self::Map(entries) => entries.iter().for_each(|(_, value)| f(value)),
+            Self::Binary { left, right, .. } => {
+                f(left);
+                f(right);
+            }
+            Self::Unary { expr, .. }
+            | Self::Member { expr, .. }
+            | Self::OptionalMember { expr, .. } => f(expr),
+            Self::Index { expr, index } => {
+                f(expr);
+                f(index);
+            }
+            Self::Slice { expr, start, end } => {
+                f(expr);
+                for bound in [start, end].into_iter().flatten() {
+                    f(bound);
+                }
+            }
+            Self::Call { func, args } => {
+                f(func);
+                for Arg::Positional(arg) | Arg::Named(_, arg) in args {
+                    f(arg);
+                }
+            }
+            Self::Lambda { body, .. } => f(body),
+            Self::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                f(cond);
+                f(then_branch);
+                f(else_branch);
+            }
+            Self::Coalesce { expr, default } => {
+                f(expr);
+                f(default);
+            }
+            Self::Range { start, end, .. } => {
+                f(start);
+                f(end);
+            }
+            Self::Block { stmts, result } => {
+                for (_, _, value, _) in stmts {
+                    f(value);
+                }
+                f(result);
+            }
+        }
+    }
+
+    /// [`each_child`](Self::each_child), to change them.
+    #[doc(hidden)]
+    pub fn each_child_mut(&mut self, f: &mut dyn FnMut(&mut Self)) {
+        match self {
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(_)
+            | Self::Str(_)
+            | Self::Duration(_)
+            | Self::Timestamp(_)
+            | Self::Ident(_) => {}
+            Self::Array(items) => items.iter_mut().for_each(f),
+            Self::Map(entries) => entries.iter_mut().for_each(|(_, value)| f(value)),
             Self::Binary { left, right, .. } => {
                 f(left);
                 f(right);

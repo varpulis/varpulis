@@ -38,6 +38,7 @@ LOSSES = [
     "runs_dropped",
     "runs_evicted",
     "join_events_evicted",
+    "and_events_evicted",
     "filters_without_value",
     "timer_periods_skipped",
     "calls_cut",

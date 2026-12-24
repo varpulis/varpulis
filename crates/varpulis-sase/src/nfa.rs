@@ -1,6 +1,6 @@
 //! NFA state machine and compiler
 
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use varpulis_core::event::every_event_has;
@@ -377,7 +377,7 @@ impl State {
 
     /// The types of the events it takes: its own, or those of the operands of
     /// its `and`.
-    fn takes(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn takes(&self) -> impl Iterator<Item = &str> {
         let operands = self.and_config.iter().flat_map(|and| &and.branches);
         let options = operands.flat_map(|operand| &operand.options);
         let own = self.event_type.as_deref().into_iter();
@@ -598,9 +598,36 @@ impl Nfa {
     /// is one of the states its alternatives follow and `next` the first
     /// state of one of them.
     pub fn or_split(&self, split: usize, next: usize) -> Option<usize> {
-        self.or_groups
-            .iter()
-            .position(|g| g.entries.contains(&next) && g.prevs.contains(&split))
+        self.or_splits(split, next).next()
+    }
+
+    /// Every `or` that `next` enters from `split`, outermost first: several
+    /// where an `or` starts an alternative of another
+    /// (`((A or (B -> C)) -> D) or E`).
+    pub(crate) fn or_splits(&self, split: usize, next: usize) -> impl Iterator<Item = usize> + '_ {
+        let enters = move |g: &OrGroup| g.entries.contains(&next) && g.prevs.contains(&split);
+        (0..self.or_groups.len()).filter(move |&g| enters(&self.or_groups[g]))
+    }
+
+    /// The negated steps in the middle of the pattern that lead to `step`, right
+    /// before it or before each other (`X -> NOT N -> NOT M -> step`).
+    pub(crate) fn absences_before(&self, step: usize) -> Vec<usize> {
+        let mut found = Vec::new();
+        let mut next = vec![step];
+        while let Some(to) = next.pop() {
+            for (id, state) in self.states.iter().enumerate() {
+                let Some(info) = state.negation_info.as_ref().filter(|i| !i.ends_pattern) else {
+                    continue;
+                };
+                if self.states[info.continue_state].transitions.contains(&to)
+                    && !found.contains(&id)
+                {
+                    found.push(id);
+                    next.push(id);
+                }
+            }
+        }
+        found
     }
 
     /// The states an event can take a run at `state` into, as the run
@@ -826,13 +853,7 @@ impl NfaCompiler {
                 // `or` of events is one branch with an option per event.
                 let mut branches = Vec::new();
                 collect_and_branches(pattern, &mut branches);
-                let aliases: Vec<Vec<String>> = branches
-                    .iter()
-                    .map(|b| {
-                        let aliases = b.options.iter().filter_map(|o| o.alias.as_deref());
-                        aliases.map(str::to_string).collect()
-                    })
-                    .collect();
+                let aliases = operand_aliases(&branches);
                 for (idx, branch) in branches.iter_mut().enumerate() {
                     for option in &mut branch.options {
                         option.sibling_refs =
@@ -847,6 +868,7 @@ impl NfaCompiler {
                 and_state.and_config = Some(AndConfig {
                     branches,
                     join_state: join,
+                    cap_told: Arc::new(Once::new()),
                 });
 
                 let and_state_id = self.nfa.add_state(and_state);
@@ -1094,7 +1116,11 @@ fn collect_or_alternatives<'p>(pattern: &'p SasePattern, out: &mut Vec<&'p SaseP
 
 /// The other branches of the same AND whose alias `predicate` reads. An
 /// option can only be judged once those have matched.
-fn sibling_refs(predicate: Option<&Predicate>, aliases: &[Vec<String>], own: usize) -> Vec<usize> {
+pub(crate) fn sibling_refs(
+    predicate: Option<&Predicate>,
+    aliases: &[Vec<String>],
+    own: usize,
+) -> Vec<usize> {
     let Some(predicate) = predicate else {
         return Vec::new();
     };
@@ -1246,28 +1272,28 @@ impl Nfa {
 /// options read earlier events: the aliases of the steps before the `and`
 /// (`before`), and those of its other operands, which an option waits for.
 pub(crate) fn operand_names(before: &[String], config: &AndConfig) -> Vec<Vec<String>> {
-    let operands: Vec<Vec<&str>> = config
-        .branches
-        .iter()
-        .map(|branch| {
-            branch
-                .options
-                .iter()
-                .filter_map(|o| o.alias.as_deref())
-                .collect()
-        })
-        .collect();
+    let operands = operand_aliases(&config.branches);
     (0..operands.len())
         .map(|at| {
             let mut names = before.to_vec();
             for (other, aliases) in operands.iter().enumerate() {
                 if other != at {
-                    names.extend(aliases.iter().map(|alias| (*alias).to_string()));
+                    names.extend_from_slice(aliases);
                 }
             }
             names
         })
         .collect()
+}
+
+/// For each of `branches`, the operands of an `and`, the aliases its options
+/// give their event.
+pub(crate) fn operand_aliases(branches: &[AndBranch]) -> Vec<Vec<String>> {
+    let aliases = |branch: &AndBranch| {
+        let aliases = branch.options.iter().filter_map(|o| o.alias.as_deref());
+        aliases.map(str::to_string).collect()
+    };
+    branches.iter().map(aliases).collect()
 }
 
 /// Extract alias from a pattern

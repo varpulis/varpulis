@@ -33,6 +33,164 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   condition is judged as an event reaches its step. The crate has no dependency
   on `varpulis-zdd`.
 
+### Changed (breaking): what starts behind the clock waits as long as what starts in time
+
+A partial match that an event of a slow key opens, behind the latest of its type,
+waits as much longer as that event came late: it ends, or its absence completes,
+once the clock it waits for has passed its deadline by that much
+([Absence](docs/language/operators.md#absence-not-b), [Timeout
+Handling](docs/guides/sase-patterns.md#timeout-handling)). Where every event of a
+site comes ten minutes behind those of another, its sequences find their steps
+and its acknowledgements cancel its alerts, with no `.watermark()`, while those of
+the other keep coming. Which events join or cancel a partial match is still
+judged by their own time against the `within`. An input in time order gives the
+same results at the same calls.
+
+- The lag of an event is counted from the latest event of its type that has been
+  read, so it shows short by the time since the others' latest one: not at all
+  where theirs come less often than the lag is long.
+  `.watermark(out_of_order: 10m)` covers it whatever the rate.
+- The alert of an absence that started late comes later, still dated at its
+  deadline: after the alerts of other keys whose deadline is later. A window, in
+  its stream or in one below, waits for it, once an event of the type that can
+  cancel it has been read.
+- One event stamped far ahead takes the clock of its type with it, and what the
+  type starts after it waits that much longer. At the maximum of open runs
+  (`Program::set_max_runs`), an absence whose deadline the clock has passed gives
+  its alert, the earliest first; with `partition by`, at most as many stay open
+  past theirs over all the keys.
+- An event that lags more than the events before it in its partial match can
+  still find it given up: `.watermark(out_of_order: ...)` covers that lag. On
+  every type that a partial match of the pattern waits for, whatever step it is
+  at, it covers as much of the wait too: only the rest of a lag makes one wait
+  longer still.
+- In a pattern that ends with an absence, a partial match that waits for a step
+  is given up once the clock of that step has passed its deadline, as in any
+  other.
+- Under `.stnm()`, a partial match that starts with a closure lasts until the
+  closure's own type has passed its deadline too: a failed login that comes late
+  goes on with the attempts it belongs to, and starts no others.
+- At the maximum of open runs, a partial match past its deadline that waits for a
+  step gives its place to a new one. Where only the lag of its events kept it
+  open, its match could still come, and it counts in `runs_dropped`.
+- A snapshot is of version 3 while a partial match holds an event that came
+  behind its type: an earlier version of Varpulis would end it at its deadline.
+- `RunCheckpoint` has a field `late_ns`. In `varpulis-sase`, `Run` has a field
+  `late`, and `Run::push_at` and `push_at_kleene` take an `Arrival`, when the
+  event was read and how far behind its type it came. A host says the latter with
+  `StepClocks::late_by`, and ends with `SaseEngine::end_lateness` what its clock
+  has passed: `earliest_end` is the first time at which something is over,
+  `has_late_waits` says whether something is over later than its deadline, and
+  `let_a_late_wait_go` whether the last event ended such a wait.
+
+### Changed (breaking): a trend past its `within` ends by its own readings
+
+A trend (`.increasing()`, `.decreasing()`, a closure whose condition reads its
+own alias) that ends the pattern, once its `within` has passed, gives its match
+at its group's next event of the trend's type, or when the clock of that type has
+passed its end. An event of another type does not end it: a reading that comes
+late, but inside the `within`, goes on with the trend. A match that an event
+completes comes at once, and a forbidden event read after it cancels nothing;
+one that time completes waits for the clock of the types that can cancel it, that
+of a `.not()` or of an absence after the trend, or under `.strict()` any the
+pattern reads ([One run per
+trend](docs/guides/sase-patterns.md#one-run-per-trend)).
+
+- Over an input in time order too, some matches come at a later call, with the
+  same date: in `Login as l -> all Reading.increasing(v) as r`, at the next
+  `Reading` past the `within`, whatever `Login` comes first; with `-> NOT Reset`
+  after the trend, once a `Reset` past it has been read, or at the end of the
+  input. Until then the trend counts among the open runs.
+
+### Changed (breaking): a condition after a pattern says which event the run takes
+
+A `.where()` after the last step of a pattern is split at its `and`s, and each part
+is judged on the last step it reads, as the `where` of that step is: the run waits for
+the first event that passes. What no step can answer filters the match, and holds back
+no other part ([Inline Stream Patterns](docs/guides/sase-patterns.md#inline-stream-patterns)).
+`varpulis check` warns (W039) where a filter can lose the match of another event.
+
+With `stream S = Login as l -> Transfer as t .within(1h) .where(is_large(t.amount))`, a
+small transfer does not end the run: the first large one gives the match. For a rule
+about the first transfer, whatever it is, say that no small one comes before:
+`.not(Transfer where not is_large(amount))`. The run waits until its `.within()`, so more
+runs are held: a pattern holds 10,000 at most, a new login then opens none, and
+`runs_dropped` counts it. `.partition_by(user)` gives each user a maximum of their own.
+A run restored from a snapshot of an earlier version goes if it holds an event that the
+condition refuses.
+
+### Changed (breaking): an outer join gives an event that nothing matched once, alone, when nothing can match it any more
+
+A `left_join`, a `right_join` and a `full_join` give the pairs that the `join`
+gives, and each event of a side they keep that is in no pair, once, alone
+([Outer Joins](docs/reference/joins.md#outer-joins)). So
+`.where(Payment.order_id is null)` after `left_join(Order, Payment)` gives the
+orders that no payment matched, and nothing for one that a payment matched.
+
+- An event alone is dated at the last instant another could match it, its time
+  plus the `.window()` of the join. It comes out once the clock of the other
+  source has passed that instant, or the newest clock has by more than the join's
+  lag, and at the end of the input
+  ([When an Event Comes Out Alone](docs/reference/joins.md#when-an-event-comes-out-alone)).
+  An alert on it comes the window of the join later than its event.
+- It waits for the join's `.watermark()` and `.allowed_lateness()` too. An event
+  that comes later still, once the other one has been given alone, does not match
+  it.
+- The streams below read it in its place in time: a window below an outer join
+  stays open while such an event can still come dated in it.
+- An outer join closes on the clock, so it reads no session window and no count
+  window whose events go on, through any chain of streams (E017). Give that
+  window an `.aggregate()`.
+- A snapshot keeps the events still to come out alone. Those that one of an
+  earlier version holds are matched as any other, and do not come out alone.
+
+### Changed (breaking): an `and` and an `or` take their events in whatever order they come
+
+- `A and B and C` matches in each of its six orders, also when `B` and `C` read
+  `A` and `A` comes last. An event that waits for a sibling waits in the run it
+  opens and in those already open. A match comes once, from the run that its
+  first event opened, and that event is always in it ([Both, in any
+  order](docs/guides/sase-patterns.md#both-in-any-order-and)).
+- A run holds at most 20 events that wait; past that the oldest leaves, but for the
+  one that opened the run, and may miss its match. The log says so once for each
+  `and` of a program, and `and_events_evicted`, a new count of `LossCounters`,
+  counts each event that comes to a full run, once for each stream that reads the
+  pattern: `Program::losses` gives it, and `varpulis simulate` a line at the end.
+- An event that cannot be in a run's match is not taken by the run and does not wait
+  in it. In `Login as l and Badge where user == l.user as b and Copy where user ==
+  b.user as c`, a run that a copy opened takes the logins of its `user` alone: what
+  the conditions have equal follows through any number of siblings. Another condition
+  is judged as soon as what it reads is there. An event without a field that such an
+  equality reads is in no match, and counts in `filters_without_value`. An option of
+  an `or` that does not bind the alias a sibling compares with takes no event.
+- An event that waits in an `and` is not taken until an operand takes it. In
+  `Order as o -> NOT Cancel where id == o.id -> (Invoice where id == o.id as i and
+  Shipment where invoice == i.no as s)`, a shipment of another invoice does not
+  end the absence: the order cancelled after it gives no match. A cancellation that
+  is read late, stamped before what waits, is judged alike. Under
+  `.strict()`, an event that waited and that no operand takes ends the run. Under
+  `.stnm()`, an event that waits opens a run.
+- A `.not()` lets pass an event stamped before the one that opened the run, also
+  while that one waits in an `and`. It cancels the run if an operand stamped at or
+  before it comes later.
+- Under `.strict()`, an event stamped more than the `within` before those that a
+  starting `and` holds is hidden from the run, as an event out of order is.
+- An `or` inside an `or` gives its match when one event completes two of its
+  alternatives: that of the leftmost. The first of its alternatives to be
+  complete ends its others, where it starts an alternative of the outer `or` too:
+  in `((A or (A -> B)) -> C) or D`, an A ends the inner `or`, and a C is next.
+- Under `.stnm()`, an event that starts an alternative of an `or` opens no run,
+  though an absence before the `or` forbids it to the other alternatives.
+- Under processing time, an absence gives its match at the first event that the
+  pattern reads after its deadline, however busy the stream. With `partition by`,
+  events of other keys can leave it up to 100 ms more.
+- `sequence_steps_out_of_order` counts an event out of order that a step, an
+  operand or an alternative not started yet could have taken. One for which only a
+  started alternative has a place is not counted.
+- A snapshot is of version 3 too while a run is in an `or` that starts an
+  alternative of another, or holds in an `and` an event that came before one that
+  the absence forbids.
+
 ### Changed (breaking): a string, a list and a map are shared
 
 - To keep a value that is already there, a string, a list or a map, counts one
@@ -93,9 +251,11 @@ gives and the other reads wait for one another.
   that ends a wait has all that waited read in its call.
   `Program::waiting` gives, for each stream, how many events wait, since what
   time and for which type.
-- A snapshot taken while an event waits is of version 3, which an earlier
-  version of Varpulis refuses. A program where nothing can come out of order
-  always writes version 2, which it reads.
+- A snapshot taken while an event waits, or while an outer join has one still to
+  give alone, is of version 3, which an earlier version of Varpulis refuses. So
+  is one that holds a run with an event that came behind its type, or a run of the
+  two kinds named at the end of the entry on `and` and `or`. Any other is of
+  version 2, which it reads.
 - A stream that gives events of the type of a `timer()`, and reads that timer,
   directly or through others, is in a circle, and the program is refused (E042).
 - Where events also come from outside under the name of a stream, declare that
@@ -1084,11 +1244,14 @@ function, another declaration and the parameters of a connector. See
 - A stream with no operator, `stream Paid = Payment`, gives a join the events
   it reads as they come, whether it is declared above the join or below it:
   moving it in the program changes neither the join's results nor when they
-  come. `Paid.event_type` is `Payment` in both places.
-- Two sources that read one event type with no operator, `join(Payment,
-  Paid)`, are refused at load (E016) wherever they are declared. To correlate
-  two events of one type, write a sequence:
+  come. `Paid.event_type` is `Payment` in both places. So does a stream that
+  reads such a stream, `stream Recent = Paid`, however long the chain.
+- Two sources that read one event type with no operator, `join(Payment, Paid)`
+  or `join(Paid, Recent)`, are refused at load (E016) wherever they are
+  declared. To correlate two events of one type, write a sequence:
   `Payment as a -> Payment as b .where(a.id == b.id).within(10m)`.
+- A `.watermark()` or an `.allowed_lateness()` on any stream of that chain is
+  refused (E024), since the join would not apply it: write it on the join.
 - A key in an `.on()` that the declared type of its source does not have gets
   its warning (W035) wherever that source is declared.
 

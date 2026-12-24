@@ -155,22 +155,35 @@ impl Drop for EnteredTypes {
 fn as_declared(mut value: Value, ty: Option<&Type>) -> Option<Value> {
     use Type::{Array, Float, Map, Named, Optional, Tuple};
     if let Some(ty @ (Float | Optional(_) | Array(_) | Map(..) | Tuple(_) | Named(_))) = ty {
-        let mut values = 0_u64;
-        let mut ask = |asks| match asks {
-            Asks::Values(more) => {
-                let paid = values / 4;
-                values = values.saturating_add(more);
-                pay_steps(values / 4 - paid)
-            }
-            Asks::List(len) => pay_items(len, 0),
-            Asks::Map(len) => {
-                pay_steps(len as u64)?;
-                pay_map(len)
-            }
-        };
+        let mut values = 0;
+        let mut ask = |asks| pay_for(asks, &mut values);
         FLOATS.with_borrow(|floats| floats.hold(&mut value, ty, &mut ask))?;
     }
     Some(value)
+}
+
+/// [`as_declared`], of the field `name` of the events of type `event_type`.
+fn as_in_the_field(mut value: Value, event_type: &str, name: &str) -> Option<Value> {
+    let mut values = 0;
+    let mut ask = |asks| pay_for(asks, &mut values);
+    FLOATS.with_borrow(|floats| floats.hold_field(&mut value, event_type, name, &mut ask))?;
+    Some(value)
+}
+
+/// Pays for what a walk through a value is about to do, `values` gone through.
+fn pay_for(asks: Asks, values: &mut u64) -> Option<()> {
+    match asks {
+        Asks::Values(more) => {
+            let paid = *values / 4;
+            *values = values.saturating_add(more);
+            pay_steps(*values / 4 - paid)
+        }
+        Asks::List(len) => pay_items(len, 0),
+        Asks::Map(len) => {
+            pay_steps(len as u64)?;
+            pay_map(len)
+        }
+    }
 }
 
 /// Hold the fields of `event`, which a stream or a function has just given
@@ -3658,7 +3671,7 @@ fn eval_inner(
                 if let Some(taken) = steps::event_of(expr, event, ctx, functions, bindings) {
                     return steps::map(taken?, MAX_VALUE_DEPTH - 1);
                 }
-                if let Some(value) = steps::call(func_name, args, event, ctx, bindings) {
+                if let Some(value) = steps::call(func_name, args, event, ctx, functions, bindings) {
                     return value;
                 }
 
@@ -4275,9 +4288,12 @@ pub(super) fn calls_only_builtins(
 ) -> bool {
     use varpulis_core::ast::Arg;
     use varpulis_core::validate::builtins::{BUILTIN_FUNCTIONS, OVER_A_STEP};
+    use varpulis_core::validate::match_conditions::{AS_IN_THE_FIELD, FIRST_READ};
     let walk = |e: &Expr| calls_only_builtins(e, functions);
     let builtin = |name: &str| {
-        (BUILTIN_FUNCTIONS.contains(&name) || OVER_A_STEP.contains(&name))
+        (BUILTIN_FUNCTIONS.contains(&name)
+            || OVER_A_STEP.contains(&name)
+            || [AS_IN_THE_FIELD, FIRST_READ].contains(&name))
             && !functions.contains_key(name)
     };
     match expr {

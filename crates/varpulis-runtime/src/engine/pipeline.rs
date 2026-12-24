@@ -1122,7 +1122,8 @@ fn matches_by(
     let left_out = evaluator::values_left_out();
     let statements = evaluator::statements_without_value();
     let clock_of = |step| times?.of(&stream.name_arc, step);
-    let clocks = StepClocks::new(&clock_of);
+    let late = times.map(|times| times.late_for(&stream.name_arc));
+    let clocks = StepClocks::new(&clock_of).late_by(late.unwrap_or_default());
     let completed = matches::offer(event, |event| sase.process_shared_by(event, &clocks));
     // However many runs the event is offered to, a cut counts it once, as a
     // condition without a value does.

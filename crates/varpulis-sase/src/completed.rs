@@ -212,6 +212,11 @@ impl Completed {
         self.seq
     }
 
+    /// Its matches come in the place of those of the run of this number.
+    pub(crate) const fn comes_with(&mut self, seq: u64) {
+        self.seq = seq;
+    }
+
     /// Completed by time, at `deadline`, which each of its matches says.
     pub(crate) fn at(mut self, deadline: Option<DateTime<Utc>>) -> Self {
         self.ready.completed_at = deadline;

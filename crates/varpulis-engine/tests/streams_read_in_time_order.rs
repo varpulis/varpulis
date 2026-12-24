@@ -403,6 +403,95 @@ stream Below = Above as a
     }
 }
 
+/// At the end of the input a stream reads in time order what the windows above
+/// it pass on, one session after another, where nothing bounds how far back
+/// those events lie.
+#[test]
+fn at_the_end_the_events_of_sessions_are_read_in_time_order() {
+    let sessions = |logins: u32, moves: u32, below: &str| {
+        format!(
+            "stream Logins = Login\n    .partition_by(user)\n    .window(session: {logins}s)\n\
+             stream Moves = Move\n    .partition_by(user)\n    .window(session: {moves}s)\n{below}"
+        )
+    };
+    let follows = "stream Read = Logins as l -> Moves as m\n    .where(l.user == m.user)\n    \
+                   .within(1m)\n    .emit(l: l.n, m: m.n)\n";
+    let joined = "stream Read = join(Logins, Moves)\n    .on(Logins.user == Moves.user)\n    \
+                  .window(1m)\n    .emit(l: Logins.n, m: Moves.n)\n";
+    let by_two =
+        "\n    .window(2)\n    .aggregate(l: first(n), m: last(n))\n    .emit(l: l, m: m)\n";
+    let of_both = format!("stream All = merge(Logins, Moves)\nstream Read = All{by_two}");
+    let of_logins = format!("stream Read = Logins{by_two}");
+    let one_user = "1 Login user=u n=1\n2 Move user=u n=2\n3 Login user=u n=3\n4 Move user=u n=4";
+    let two_users =
+        "1 Login user=u n=1\n2 Login user=v n=2\n3 Login user=u n=3\n4 Login user=v n=4";
+    let pairs = ["Read@2 l=1 m=2", "Read@4 l=3 m=4"];
+    let of_the_join = ["Read@2 l=1 m=2", "Read@3 l=3 m=2", "Read@4 l=3 m=4"];
+    for (program, events, gives) in [
+        (sessions(20, 10, follows), one_user, &pairs[..]),
+        (sessions(10, 20, follows), one_user, &pairs),
+        (sessions(20, 10, joined), one_user, &of_the_join),
+        (sessions(20, 10, &of_both), one_user, &pairs),
+        (sessions(20, 10, &of_logins), two_users, &pairs),
+    ] {
+        assert_eq!(given(&program, events, &["Read"]), gives, "{program}");
+    }
+}
+
+/// A sequence finds the same runs with a stream beside it that waits and
+/// without one. The clock of what a count window or a session passes on moves
+/// with each event that the sequence reads of it: three runs find their event in
+/// one call, and a run is over once an event past its end has come, as here the
+/// run of 73 s, whose session closes after that of 75 and 77 s. That of 22 s,
+/// which comes 24 s behind, waits as much longer and finds its event.
+#[test]
+fn a_sequence_finds_the_same_runs_whatever_stands_beside_it() {
+    let follows = |first: &str| {
+        format!(
+            "stream J = {first} as l -> Q as m\n    .where(l.k == m.k)\n    .within(2s)\n    \
+             .emit(l: l.n, m: m.n)\n"
+        )
+    };
+    let by_three = "stream P = B\n    .window(3)\nstream Q = B\n    .window(3)\n";
+    let by_two = "stream Q = B\n    .window(2)\n";
+    let session = "stream Q = B\n    .partition_by(k)\n    .window(session: 10s)\n";
+    let streams = [
+        (
+            by_three.to_string() + &follows("P"),
+            "1 B k=1 n=1\n25 B k=2 n=2\n70 B k=3 n=3",
+            vec!["J@1 l=1 m=1", "J@25 l=2 m=2", "J@70 l=3 m=3"],
+        ),
+        (
+            by_two.to_string() + &follows("B"),
+            "46 B k=3 n=1\n22 B k=1 n=2",
+            vec!["J@46 l=1 m=1", "J@22 l=2 m=2"],
+        ),
+        (
+            session.to_string() + &follows("B"),
+            "73 B k=2 n=1\n75 B k=1 n=2\n77 B k=1 n=3\n82 B k=2 n=4\n107 B k=3 n=5",
+            vec![
+                "J@75 l=2 m=2",
+                "J@77 l=3 m=3",
+                "J@82 l=4 m=4",
+                "J@107 l=5 m=5",
+            ],
+        ),
+    ];
+    let quiet = "pattern Quiet = C as c -> NOT D where k == c.k within 3s\n\
+                 stream Alert = Quiet\n    .emit(k: c.k)\n";
+    let others = |of: &str| {
+        format!(
+            "{quiet}stream Low = {of} as a -> Alert as b\n    .within(20s)\n    .emit(b: b.k)\n"
+        )
+    };
+    for (stream, events, gives) in &streams {
+        for others in ["", &others("J"), &others("Q")] {
+            let program = format!("{stream}{others}");
+            assert_eq!(given(&program, events, &["J"]), *gives, "{program}");
+        }
+    }
+}
+
 /// Past the number of events that may wait, a stream reads them all, then
 /// each as it comes, until the clock of the type it waits for moves. Each event
 /// read before what was due before it counts.
@@ -1725,7 +1814,8 @@ stream Next = merge(Alert, Door)
 
 /// The results of a stream come out of a call in the order it gives them: here
 /// a match for a trend that ends, dated at the end of its run, then one for
-/// the mean that ends it, which comes through fewer streams.
+/// the mean that ends it, a reading past the `within`, which comes through fewer
+/// streams.
 #[test]
 fn a_stream_s_results_come_out_as_it_gives_them() {
     let vpl = "
@@ -1734,10 +1824,11 @@ stream Mean = Raw
     .aggregate(k: last(k), v: last(v))
     .emit(k: k, v: v)
 
-pattern Falling = Mean as a -> all C.decreasing(v) as b
+pattern Falling = C as a -> all Mean.decreasing(v) as b
     within 20s
 
 stream Fall = Falling
+    .watermark(out_of_order: 20s)
     .emit(k: a.k, v: count(b))
 
 stream Both = join(Mean, Fall)
@@ -1747,14 +1838,14 @@ stream Both = join(Mean, Fall)
 ";
     let mut program = Program::compile(vpl).unwrap();
     let events = "
-        50 Raw k=y v=946
-        56 Raw k=y v=950
-        58 C k=y v=910
+        50 C k=y v=999
+        50 Raw k=y v=950
+        58 Raw k=y v=910
         78 Raw k=y v=960";
     fed(&mut program, events);
     let given = fed(&mut program, "85 Raw k=y v=970");
     let both: Vec<_> = given.iter().filter(|of| of.starts_with("Both")).collect();
-    assert_eq!(both, ["Both@75- v=950", "Both@83- v=960"], "{given:?}");
+    assert_eq!(both, ["Both@70 v=910", "Both@83- v=960"], "{given:?}");
 }
 
 /// Events that come from outside under the name of a stream are read in time
@@ -1892,7 +1983,8 @@ stream Paid = Pair
         assert_eq!(given(&vpl, events, &["Settled"]), ["Settled@600 k=x v=7"]);
     }
 
-    // The order alone, then with its payment, both dated as the order.
+    // An outer join gives the order in its pair, dated as the order, and not
+    // alone.
     let orders = "
 stream Orders = left_join(Order, Payment)
     .on(Order.k == Payment.k)
@@ -1905,7 +1997,7 @@ stream Seen = Burst as b
     .emit(k: o.k, v: o.v)
 ";
     let vpl = beside_a_burst(orders);
-    assert_eq!(given(&vpl, events, &["Seen"]), ["Seen@600 k=x v=0"]);
+    assert_eq!(given(&vpl, events, &["Seen"]), ["Seen@600 k=x v=7"]);
 }
 
 /// What a window gives late is no other: joined to an order that came before
@@ -1963,6 +2055,9 @@ stream Known = left_join(Both, Name)
 ";
     let events = "
         0 Failed k=a v=1
+        0 Name k=all v=1
+        596 Name k=x v=1
+        597 Name k=y v=1
         597 Order k=x v=1
         598 Payment k=x v=3
         600 Order k=y v=1

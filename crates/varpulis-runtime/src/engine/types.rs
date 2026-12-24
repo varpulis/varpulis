@@ -60,7 +60,7 @@ pub struct EngineMetrics {
 /// Each number is a detection the engine may have missed, so a host
 /// publishes them: before these counters, every one of them was silent.
 ///
-/// On an [`crate::Engine`], the run counters and
+/// On an [`crate::Engine`], the run counters, `and_events_evicted` and
 /// `sequence_steps_out_of_order` are part of a checkpoint and restoring one
 /// sets them to the checkpoint's values, while `filters_without_value` is
 /// not and keeps counting. `varpulis-engine`'s
@@ -84,7 +84,9 @@ pub struct EngineMetrics {
 pub struct LossCounters {
     /// Pattern runs that were never opened because the pattern already held
     /// its maximum of concurrent runs (see [`crate::Engine::set_max_runs`]).
-    /// Each is a match the pattern could not find.
+    /// Each is a match the pattern could not find. A run past its deadline that
+    /// gives its place to a new one counts too, where it waits for a step and
+    /// only the lag of its events kept it open: its match could still come.
     pub runs_dropped: u64,
     /// Open pattern runs closed early to make room for a new one, under an
     /// eviction backpressure strategy. Not used by the default strategy.
@@ -99,6 +101,17 @@ pub struct LossCounters {
     /// event that the join's clocks have passed, which no event to come can
     /// match, is not counted when the join lets go of it.
     pub join_events_evicted: u64,
+    /// Events an `and` let go of while an operand could still take them. An
+    /// event of an operand that reads a sibling (`B where id == a.id` beside
+    /// `A as a`) waits for it in each run it may be in the match of, and a run
+    /// holds at most 20 that wait: past them it lets go of the oldest for each
+    /// one it takes, but for the one that opened it. The match that one would
+    /// have been in takes another event of its operand, or is not found.
+    ///
+    /// Counted once for each event that finds a run full, at each stream that
+    /// reads the pattern, however many of its runs let one go. An event of
+    /// another key does not wait, and is not counted.
+    pub and_events_evicted: u64,
     /// Events discarded because a condition had no true/false value: a
     /// missing field, a type mismatch, a failed call. The event was treated
     /// as not matching.
@@ -348,11 +361,13 @@ pub struct LossCounters {
     /// above can still give with an earlier time: when the type that would
     /// bring them stays behind, up to 10,000 wait, unless the host set
     /// another number. Past it the stream reads them all, then each as it
-    /// comes, until the clock of that type moves; a result that comes later is
+    /// comes, until what it waited for moves on; a result that comes later is
     /// read after events it precedes, and a match, a join or a window can lack
-    /// it.
+    /// it. An outer join does not wait either then to give alone an event that
+    /// such a result could match.
     ///
-    /// Counted once per event at each stream that reads it so.
+    /// Counted once per event at each stream that reads it so, and once per
+    /// event that an outer join gives alone so.
     pub events_read_early: u64,
     /// Input events that a limit of an input cut ([`varpulis_core::limits`]):
     /// the fields of an object past the first 1,024, the end of a text past
@@ -382,6 +397,7 @@ impl LossCounters {
             runs_dropped,
             runs_evicted,
             join_events_evicted,
+            and_events_evicted,
             filters_without_value,
             timer_periods_skipped,
             calls_cut,
@@ -400,6 +416,7 @@ impl LossCounters {
             ("runs_dropped", runs_dropped),
             ("runs_evicted", runs_evicted),
             ("join_events_evicted", join_events_evicted),
+            ("and_events_evicted", and_events_evicted),
             ("filters_without_value", filters_without_value),
             ("timer_periods_skipped", timer_periods_skipped),
             ("calls_cut", calls_cut),
@@ -425,6 +442,7 @@ impl LossCounters {
             runs_dropped,
             runs_evicted,
             join_events_evicted,
+            and_events_evicted,
             filters_without_value,
             timer_periods_skipped,
             calls_cut,
@@ -443,6 +461,7 @@ impl LossCounters {
             runs_dropped: f(runs_dropped, other.runs_dropped),
             runs_evicted: f(runs_evicted, other.runs_evicted),
             join_events_evicted: f(join_events_evicted, other.join_events_evicted),
+            and_events_evicted: f(and_events_evicted, other.and_events_evicted),
             filters_without_value: f(filters_without_value, other.filters_without_value),
             timer_periods_skipped: f(timer_periods_skipped, other.timer_periods_skipped),
             calls_cut: f(calls_cut, other.calls_cut),
@@ -478,8 +497,9 @@ pub struct Waiting {
     pub since: DateTime<Utc>,
     /// The type whose next events let it read on: of the types that what is
     /// due first goes by, the one whose clock is furthest behind, or one
-    /// that has not been read yet. After a restore, `None` until the next
-    /// event or tick.
+    /// that has not been read yet. `None` below an outer join, where any later
+    /// event can let it read on, and after a restore until the next event or
+    /// tick.
     pub awaits: Option<String>,
 }
 
@@ -637,6 +657,11 @@ pub struct StreamDefinition {
 }
 
 impl StreamDefinition {
+    /// The source of its join that the events of type `ty` come from.
+    pub(super) fn join_source<'a>(&'a self, ty: &'a str) -> &'a str {
+        self.event_type_to_source.get(ty).map_or(ty, String::as_str)
+    }
+
     /// Place its `.aggregate()`s from its operations. Every path that
     /// changes `operations` calls it: the load and `Engine::add_filter`.
     pub fn place_aggregates(&mut self) {
@@ -1606,19 +1631,20 @@ mod loss_counters_tests {
             runs_dropped: 1,
             runs_evicted: 2,
             join_events_evicted: 3,
-            filters_without_value: 4,
-            timer_periods_skipped: 5,
-            calls_cut: 6,
-            values_left_out: 7,
-            outputs_without_topic: 8,
-            statements_without_value: 9,
-            times_unreadable: 10,
-            times_unreadable_replaced: 11,
-            late_events: 12,
-            streams_reset: 13,
-            sequence_steps_out_of_order: 14,
-            events_read_early: 15,
-            inputs_cut: 16,
+            and_events_evicted: 4,
+            filters_without_value: 5,
+            timer_periods_skipped: 6,
+            calls_cut: 7,
+            values_left_out: 8,
+            outputs_without_topic: 9,
+            statements_without_value: 10,
+            times_unreadable: 11,
+            times_unreadable_replaced: 12,
+            late_events: 13,
+            streams_reset: 14,
+            sequence_steps_out_of_order: 15,
+            events_read_early: 16,
+            inputs_cut: 17,
         }
     }
 
@@ -1639,9 +1665,9 @@ mod loss_counters_tests {
         }
         assert_eq!(kinds.len(), debug.matches(": ").count(), "{debug}");
         let counts: Vec<u64> = kinds.iter().map(|(_, count)| *count).collect();
-        assert_eq!(counts, (1..=16).collect::<Vec<u64>>());
+        assert_eq!(counts, (1..=17).collect::<Vec<u64>>());
         assert!(LossCounters::default().iter().all(|(_, count)| count == 0));
-        assert_eq!(LossCounters::default().iter().count(), 16);
+        assert_eq!(LossCounters::default().iter().count(), 17);
     }
 
     /// `zip_with` combines two counters kind by kind.
@@ -1653,14 +1679,14 @@ mod loss_counters_tests {
             assert_eq!(twice, 2 * once, "{name}");
         }
         let base = LossCounters {
-            late_events: 12,
+            late_events: 13,
             calls_cut: 2,
             ..LossCounters::default()
         };
         let since = counters.zip_with(base, u64::saturating_sub);
         assert_eq!(
             since.iter().map(|(_, count)| count).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 4, 7, 8, 9, 10, 11, 0, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 5, 8, 9, 10, 11, 12, 0, 14, 15, 16, 17]
         );
     }
 }

@@ -442,6 +442,83 @@ fn test_checkpoint_without_anything_waiting_is_of_version_2() {
     assert!(cp.waiting.is_none());
 }
 
+/// Test that a checkpoint is written in version 3 while a run holds what
+/// version 2 has no place for, and that the run goes on from it: two places in
+/// one family, in an `or` that starts an alternative of another, or an event
+/// that waits in an `and` since before one that the absence forbids. A run in
+/// an `or` further in an alternative, or in an `and` alone, is of version 2.
+#[test]
+fn test_checkpoint_of_a_run_that_version_2_has_no_place_for_is_of_version_3() {
+    let nested = "X as x -> (((A as a or (Z as z -> B as b)) -> C as c) or D as d)";
+    let further = "X as x -> ((A as a -> ((B as b -> Y as y) or C as c)) or D as d)";
+    let absence = "X as x -> NOT N -> (A as a and B where v == a.v as b)";
+    for (pattern, events, versions, matches) in [
+        (nested, "X Z B C", [2, 3, 2, 2], 1),
+        (further, "X A B Y", [2, 2, 2, 2], 1),
+        (absence, "X B N A", [2, 2, 3, 2], 1),
+        (absence, "X N B A", [2, 2, 2, 2], 0),
+    ] {
+        for by in ["", "partition by k"] {
+            let program =
+                format!("pattern P = {pattern} within 1h {by}\nstream S = P.emit(x: x.v)\n");
+            let program = parse(&program).expect("Failed to parse");
+            let mut engine = varpulis_runtime::Engine::new_sync();
+            engine.load(&program).expect("Failed to load");
+            let mut given = 0;
+            for (at, (kind, version)) in events.split(' ').zip(versions).enumerate() {
+                let time = chrono::DateTime::from_timestamp(1_600_000_000 + at as i64, 0);
+                let event = Event::new(kind).with_field("k", 1i64).with_field("v", 1i64);
+                let event = event.with_timestamp(time.unwrap());
+                engine.process_batch_sync(vec![event]).unwrap();
+                given += engine.take_collected_outputs().len();
+                let cp = engine.create_checkpoint();
+                assert_eq!(cp.version, version, "{pattern} {by}, after {kind}");
+                engine = varpulis_runtime::Engine::new_sync();
+                engine.load(&program).expect("Failed to load");
+                engine.restore_checkpoint(&cp).unwrap();
+            }
+            assert_eq!(given, matches, "{pattern} {by}, {events}");
+        }
+    }
+}
+
+/// Test that a checkpoint is written in version 3 while a run holds an event
+/// that came behind the clock of its type: an engine that reads no further than
+/// version 2 would end the run at its deadline. So it is when the event waits
+/// in an `and`.
+#[test]
+fn test_checkpoint_of_a_run_that_came_late_is_of_version_3() {
+    let absence = "A as a -> NOT B where k == a.k";
+    let waits = "(A as a and B where k == a.k as b) -> NOT C where k == a.k";
+    for (pattern, late, end) in [(absence, "A", "B"), (waits, "B", "C")] {
+        let program = format!("pattern P = {pattern} within 10s\n\nstream S = P.emit(k: a.k)\n");
+        let program = parse(&program).expect("Failed to parse");
+        let mut engine = varpulis_runtime::Engine::new_sync();
+        engine.load(&program).expect("Failed to load");
+        let mut given = 0;
+        // A run of key 2 opens 8 s behind another of the same type.
+        let mut read = vec![(late, 1i64, 20, 2), (late, 2, 12, 3)];
+        if late == "B" {
+            read.push(("A", 2, 13, 3));
+        }
+        // Key 1 goes on, and key 2 cancels its own.
+        read.extend([(end, 1, 21, 3), (end, 2, 14, 2)]);
+        for (kind, k, secs, version) in read {
+            let time = chrono::DateTime::from_timestamp(1_600_000_000 + secs, 0);
+            let event = Event::new(kind).with_field("k", k);
+            let event = event.with_timestamp(time.unwrap());
+            engine.process_batch_sync(vec![event]).unwrap();
+            given += engine.take_collected_outputs().len();
+            let cp = engine.create_checkpoint();
+            assert_eq!(cp.version, version, "{pattern}, after {kind} of {k}");
+            engine = varpulis_runtime::Engine::new_sync();
+            engine.load(&program).expect("Failed to load");
+            engine.restore_checkpoint(&cp).unwrap();
+        }
+        assert_eq!(given, 0, "{pattern}");
+    }
+}
+
 /// Test that a checkpoint in which an event waits is written in version 3,
 /// which an engine that reads no further than version 2 refuses, and that
 /// one whose events are lost is refused.
