@@ -367,6 +367,7 @@ fn every_counter_of_the_engine_comes_out_under_its_name() {
         &mut counters.runs_dropped,
         &mut counters.runs_evicted,
         &mut counters.join_events_evicted,
+        &mut counters.and_events_evicted,
         &mut counters.filters_without_value,
         &mut counters.timer_periods_skipped,
         &mut counters.calls_cut,

@@ -33,6 +33,7 @@ use chrono::{DateTime, Utc};
 use rustc_hash::FxHasher;
 use varpulis_core::{Event, PartitionKey};
 
+use super::advance::OrLeft;
 use super::interval_tree::Slot;
 use super::nfa::Nfa;
 use super::run::Run;
@@ -537,17 +538,23 @@ impl KeptRuns {
         self.due = (self.len / VISITS).max(FEW);
     }
 
-    /// Drop the members of `families`, of each of which another member has
-    /// left its `or`.
-    pub(crate) fn end_families(&mut self, families: impl IntoIterator<Item = u64>) {
+    /// Settle the families of the `or`s of `left`, which another member has
+    /// left ([`Run::others_left`]), and drop the runs that this ends.
+    pub(crate) fn end_families(&mut self, nfa: &Nfa, left: &[OrLeft]) {
         if self.families.is_empty() {
             return;
         }
-        for family in families {
+        for &OrLeft { family, .. } in left {
             let members = self.families.range((family, 0)..=(family, Slot::MAX));
             let members: Vec<Slot> = members.map(|&(_, slot)| slot).collect();
             for slot in members {
-                self.remove(slot);
+                let kept = self.slots[slot as usize].as_mut();
+                if kept.is_some_and(|kept| {
+                    kept.run.others_left(nfa, left);
+                    kept.run.invalidated
+                }) {
+                    self.remove(slot);
+                }
             }
         }
     }
@@ -770,7 +777,13 @@ mod tests {
         for (family, end) in [(3, 30), (4, 40), (4, 41), (5, 50)] {
             kept.insert(member(&nfa, family, end), None);
         }
-        kept.end_families([4, 9]);
+        let left = [4, 9].map(|family| OrLeft {
+            family,
+            group: 0,
+            seq: 0,
+            rank: 0,
+        });
+        kept.end_families(&nfa, &left);
         assert_eq!(ends(&kept), [30, 50]);
     }
 

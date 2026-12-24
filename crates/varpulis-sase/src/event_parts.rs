@@ -30,20 +30,27 @@ use rustc_hash::FxHashMap;
 use varpulis_core::Event;
 
 use crate::advance::{waits_at, Uncounted, Waiting};
+use crate::and_op::{AndBranch, AndOption, EqualFields};
 use crate::clock::Timestamp;
 use crate::kept::{Late, Left};
-use crate::nfa::{aliases_before, all_aliases, operand_names, Nfa, StateType};
+use crate::nfa::{
+    aliases_before, all_aliases, operand_aliases, operand_names, sibling_refs, Nfa, StateType,
+};
 use crate::predicate::{quietly, takes};
 use crate::run::Run;
 use crate::run_index::{collect_conjuncts, RunIndex};
 use crate::types::{GlobalNegation, Predicate, SharedEvent};
+use crate::ExprEvaluator;
 
 /// What a run reads of a condition for the event being processed: `None`
 /// when the parts read once per event do not hold, and neither does the
 /// condition; else what is left to read (`None`: nothing, it holds).
 #[allow(clippy::option_option)] // refused, or what is left if anything
 pub(crate) type Reading<'a> = Option<Option<&'a Predicate>>;
-use crate::ExprEvaluator;
+
+/// A condition of an option of an `and` that reads an earlier event, after the
+/// siblings that match before it is read.
+pub(crate) type LeftToRead = (Vec<usize>, Predicate);
 
 /// A condition with parts that read the event alone.
 #[derive(Debug)]
@@ -85,6 +92,11 @@ pub(crate) struct EventParts {
     absence: Vec<Option<usize>>,
     /// By AND state, branch and option: the site of the option's `where`.
     options: Vec<Vec<Vec<Option<usize>>>>,
+    /// By AND state, branch and option: the conditions of the option's `where`
+    /// that read an earlier event.
+    conditions: Vec<Vec<Vec<Vec<LeftToRead>>>>,
+    /// By AND state: the fields that its match has equal.
+    equal: Vec<EqualFields>,
     /// By `.not()` clause, in the order they were added.
     clauses: Vec<Option<usize>>,
     /// The event being processed, counted from 1; 0 never matches.
@@ -125,6 +137,8 @@ impl EventParts {
             step: vec![None; states],
             absence: vec![None; states],
             options: vec![Vec::new(); states],
+            conditions: vec![Vec::new(); states],
+            equal: vec![EqualFields::default(); states],
             walked: vec![0; states],
             generation: 1,
             ..Self::default()
@@ -163,6 +177,8 @@ impl EventParts {
             }
             if let Some(config) = &state.and_config {
                 let names = operand_names(&before[id], config);
+                let expressions = evaluator.is_some_and(|e| e.indexable_comparisons());
+                parts.equal[id] = EqualFields::new(config, &before[id], expressions);
                 parts.options[id] = config
                     .branches
                     .iter()
@@ -185,6 +201,16 @@ impl EventParts {
                             .collect()
                     })
                     .collect();
+                let aliases = operand_aliases(&config.branches);
+                let conditions = |(idx, branch): (usize, &AndBranch)| {
+                    let options = branch.options.iter().enumerate();
+                    let of = |(at, option)| {
+                        parts.left_to_read((id, idx, at), option, &aliases, evaluator)
+                    };
+                    options.map(of).collect()
+                };
+                let branches = config.branches.iter().enumerate();
+                parts.conditions[id] = branches.map(conditions).collect();
             }
         }
         // A `.not()` clause judges a run wherever it waits.
@@ -567,6 +593,45 @@ impl EventParts {
             let parts = &self.sites[site].event;
             quietly(|| takes(parts, event, &FxHashMap::default(), evaluator))
         })
+    }
+
+    /// What is left to read of the `where` of `option`, the one at `(state,
+    /// branch, option)`, condition by condition, each with the siblings that
+    /// match before it is read: those it reads, or all that the option waits
+    /// for where it calls what may give another value later. `aliases`: those
+    /// of each operand.
+    fn left_to_read(
+        &self,
+        (state, branch, at): (usize, usize, usize),
+        option: &AndOption,
+        aliases: &[Vec<String>],
+        evaluator: Option<&dyn ExprEvaluator>,
+    ) -> Vec<LeftToRead> {
+        let mut conditions = Vec::new();
+        if let Some(rest) = self.rest_of_option(state, branch, at, option.predicate.as_ref()) {
+            collect_conjuncts(rest, &mut conditions);
+        }
+        let siblings = |condition| {
+            if reads_event_alone(condition, &[], evaluator) {
+                sibling_refs(Some(condition), aliases, branch)
+            } else {
+                option.sibling_refs.clone()
+            }
+        };
+        let conditions = conditions.into_iter();
+        conditions.map(|c| (siblings(c), c.clone())).collect()
+    }
+
+    /// The conditions of an option of the AND state `state` that are left to
+    /// read for an event it did not refuse as it came, each with the siblings
+    /// that match before it is read.
+    pub(crate) fn conditions(&self, state: usize, (branch, at): (usize, usize)) -> &[LeftToRead] {
+        &self.conditions[state][branch][at]
+    }
+
+    /// The fields that a match of the AND state `state` has equal.
+    pub(crate) fn equal(&self, state: usize) -> &EqualFields {
+        &self.equal[state]
     }
 
     /// [`EventParts::reading`] of the condition of the negated step whose
