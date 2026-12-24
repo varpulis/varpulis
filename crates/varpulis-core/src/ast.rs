@@ -1519,7 +1519,7 @@ impl Expr {
     /// engine does (E017).
     pub fn reads_alias(&self, alias: &str) -> bool {
         let mut found = false;
-        self.alias_reads(alias, &mut |_| found = true);
+        self.alias_reads_of_times(alias, &mut |_, _| found = true);
         found
     }
 

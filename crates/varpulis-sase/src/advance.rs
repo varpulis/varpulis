@@ -47,7 +47,7 @@ fn prev_event_has_referenced_fields(
         // a time and a type.
         Predicate::Expr(expr) => {
             let mut present = true;
-            expr.alias_reads(alias, &mut |field| {
+            expr.alias_reads_of_times(alias, &mut |field, _| {
                 if let Some(field) = field {
                     present &= every_event_has(field) || prev.get(field).is_some();
                 }
