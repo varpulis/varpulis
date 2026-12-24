@@ -21,22 +21,25 @@ snapshot: the window of `Burst` was `Login.window(5m)` when the snapshot was tak
 - Refused: the state of a stream, or of a `timer()`, that the program does not
   have; a pattern with other steps, other aliases or another key, or that the
   engine builds another way; a window of another kind, length or key, or over
-  another source; a join of another kind, of other sources, or with another
-  window, lag or delay; an event that waits for a stream that does not read its
-  type; a snapshot that was cut short, or whose parts do not agree with one
-  another.
+  another type; a join of another kind, of other sources or by other keys, or
+  with another window, lag or delay; an event that waits for a stream that does
+  not read its type; a snapshot that was cut short, or whose parts do not agree
+  with one another.
 - A condition, a `.within()`, an `.emit()` or a constant can change between the
   snapshot and the restore, and a stream can be added: what was begun goes on
-  under the program as it is now, until the deadline it had.
+  under the program as it is now, until the deadline it had. What has been let
+  in, and what a stream has given, stays as it was.
 - A snapshot of an earlier version does not say how its patterns are built, nor
   the lag and the delay of its joins. It is judged by what it holds, and a
   program of the same source takes it back.
 - `Program::reach` says how far back the events go that a program can still
-  need: its longest `.within()` or join window, with what a `.watermark()` adds,
-  and along the streams that read one another, their sum. A host whose snapshot
-  is refused, or lost, feeds again what it kept of that length, drops what comes
-  out of it, and has the state back. It is `None` where no length is enough, as
-  for a window, which opens where the one before it ended.
+  need, where they come in order within their type, or late by no more than the
+  `.watermark()`: its longest `.within()` or join window, with that
+  `.watermark()`, and along the streams that read one another, their sum. A host
+  whose snapshot is refused, or lost, feeds again what it kept of that length,
+  and of how much later its events can come, drops what comes out of it, and has
+  the state back. It is `None` where no length is enough, as for a window, which
+  opens where the one before it ended.
 - A restore builds what a closure took once, however many events that is.
 - `StoreError` has a variant `Unfit`, and is `#[non_exhaustive]`.
   `WindowCheckpoint` and `JoinCheckpoint` have a field `shape`, and

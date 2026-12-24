@@ -40,7 +40,6 @@ pub use budget::{EvalBudget, MAX_VALUE_DEPTH};
 use chrono::{DateTime, Duration, Utc};
 // Re-export evaluator for use by other modules (e.g., SASE+)
 pub use evaluator::eval_filter_expr;
-pub(crate) use fits::duration_text;
 #[doc(hidden)]
 pub use output::Output;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1467,7 +1466,7 @@ impl Engine {
             }
 
             if let Some(window) = window_states.get_mut(name) {
-                window.shape = fits::window_written(stream);
+                window.shape = self.window_written(stream);
             }
 
             if let Some(ref sase) = stream.sase_engine {
@@ -1475,7 +1474,9 @@ impl Engine {
             }
 
             if let Some(ref jb) = stream.join_buffer {
-                join_states.insert(name.clone(), jb.checkpoint());
+                let mut join = jb.checkpoint();
+                join.shape = Some(self.join_written(jb));
+                join_states.insert(name.clone(), join);
             }
         }
 
@@ -1539,11 +1540,16 @@ impl Engine {
         self.through.none_at_hand();
         let patterns = cp.sase_states.values_mut();
         for event in patterns.flat_map(crate::sase_persistence::held_events_mut) {
-            let stream = self.streams.get(&event.event_type);
-            if let Some(source) = stream.and_then(|s| self.through.source(s.declared)) {
+            if let Some(source) = self.type_behind(&event.event_type) {
                 event.event_type = source.to_string();
             }
         }
+    }
+
+    /// The type of the events of the stream `name` at their source, if it
+    /// only filters. A step that names it is compiled with that type.
+    fn type_behind(&self, name: &str) -> Option<&str> {
+        self.through.source(self.streams.get(name)?.declared)
     }
 
     /// Restore engine state from a checkpoint.

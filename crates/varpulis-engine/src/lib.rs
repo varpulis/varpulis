@@ -967,14 +967,16 @@ impl Program {
     /// the snapshot holds something that the program has no place for, and the
     /// error names the stream and what differs: the stream is not there; its
     /// pattern has other steps, other aliases or another key; its window is of
-    /// another length or kind; its join is of another kind, reads other
-    /// sources, or has another window, lag or delay; its timer is gone. So it
-    /// is where the source was changed so, and where another version of the
-    /// engine builds a pattern another way. A condition, a `within`, an
-    /// `.emit()` or a constant can change between the two, and a stream can
-    /// come: what was begun goes on, until the deadline it had, under the
-    /// program as it is now. [`Program::reach`] says how a host whose snapshot
-    /// is refused has the state back.
+    /// another length or kind, by another key, or over another type; its join
+    /// is of another kind, has other sources or other keys, or has another
+    /// window, lag or delay; its timer is gone. So it is where the source was
+    /// changed so, and where another version of the engine builds a pattern
+    /// another way. A condition, a `within`, an `.emit()` or a constant can
+    /// change between the two, and a stream can come: what was begun goes on,
+    /// until the deadline it had, under the program as it is now. What has been
+    /// let in, and what a stream has given, stays as it was.
+    /// [`Program::reach`] says how a host whose snapshot is refused has the
+    /// state back.
     ///
     /// What no program writes is refused too: a snapshot cut short, or whose
     /// parts do not agree with one another, a match without an event that a
@@ -1007,15 +1009,18 @@ impl Program {
         restored
     }
 
-    /// How far back the events go that what the program gives next depends on.
+    /// How far back the events go that what the program gives next depends on,
+    /// where they come in order within their type, or late by no more than the
+    /// `.watermark()` of what reads them.
     ///
     /// A host whose snapshot is lost, or refused ([`Program::restore`]), has
     /// the state back from the events themselves. It takes the latest time of
     /// each type that the program reads, and goes back this much from the
-    /// earliest of these; it feeds a program just compiled all the events from
-    /// the first one dated since, in the order they came, and drops what comes
-    /// out, which it has had already. From the next event on, the results are
-    /// those of a program that never stopped.
+    /// earliest of these, and by how much more its events can be late where
+    /// they can come later than that; it feeds a program just compiled all the
+    /// events from the first one dated since, in the order they came, and
+    /// drops what comes out, which it has had already. From the next event on,
+    /// the results are those of a program that never stopped.
     ///
     /// A type that never came has no time, and what waits for it has since the
     /// first event: the host then feeds all of them. Under an idle grace

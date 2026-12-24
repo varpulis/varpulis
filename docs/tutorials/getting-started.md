@@ -100,10 +100,12 @@ bytes — open sequences with their deadlines, windows, joins — and
 that has no place for what it holds, because a step or the length of a window
 changed, refuses it, says what differs, and stays as it was. Start it without
 the snapshot then, or give it its state back: feed it again the events you
-kept, as far back as `program.reach()` says, and drop the results that come out
-of them, which you have had already. From the next event on, the results are
-those of a program that never stopped. `reach()` is `None` where only the
-events from the first one on would do, as for a window.
+kept, as far back as `program.reach()` says where they come in order within
+their type, or late by no more than the `.watermark()`, and by how much more
+where yours can come later. Drop the results that come out of them, which you
+have had already: from the next event on, the results are those of a program
+that never stopped. `reach()` is `None` where only the events from the first
+one on would do, as for a window.
 
 ## Run it on a bus
 

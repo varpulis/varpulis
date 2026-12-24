@@ -129,9 +129,10 @@ fn a_snapshot_that_the_program_has_no_place_for_is_refused_with_what_differs() {
              program"
         )
     };
-    let join = |was: &str, now: &str| {
+    let join = |now: &str| {
         format!(
-            "the join `J` was `{was}` when the snapshot was taken, and is `{now}` in this program"
+            "the join `J` was `join(A, B).on(A.k == B.k).window(7s)` when the snapshot was taken, \
+             and is `{now}` in this program"
         )
     };
     let not_there = |name: &str| {
@@ -166,9 +167,11 @@ fn a_snapshot_that_the_program_has_no_place_for_is_refused_with_what_differs() {
             "",
             "the snapshot holds the window of `W`, and `W` has none in this program".to_string(),
         ),
-        (JOIN, "7s", "9s", join("join(A, B).window(7s)", "join(A, B).window(9s)")),
-        (JOIN, "7s", "7s, lag: 1m", join("join(A, B).window(7s)", "join(A, B).window(7s, lag: 1m)")),
-        (JOIN, "join(", "left_join(", join("join(A, B).window(7s)", "left_join(A, B).window(7s)")),
+        (JOIN, "7s", "9s", join("join(A, B).on(A.k == B.k).window(9s)")),
+        (JOIN, "7s", "7s, lag: 1m", join("join(A, B).on(A.k == B.k).window(7s, lag: 1m)")),
+        (JOIN, "join(", "left_join(", join("left_join(A, B).on(A.k == B.k).window(7s)")),
+        // It keeps no event without its key: some that have the new one alone.
+        (JOIN, "B.k", "B.n", join("join(A, B).on(A.k == B.n).window(7s)")),
         (TIMER, "Beat", "Tick", "the snapshot says when the timer `Beat` fires next, and this program has no such timer".to_string()),
     ] {
         assert!(program.contains(edited), "{edited}");
@@ -179,8 +182,28 @@ fn a_snapshot_that_the_program_has_no_place_for_is_refused_with_what_differs() {
     let snapshot = taken(JOIN, 12);
     assert_eq!(
         refusal(&JOIN.replace('B', "C"), &snapshot),
-        join("join(A, B).window(7s)", "join(A, C).window(7s)")
+        join("join(A, C).on(A.k == C.k).window(7s)")
     );
+    // What a stream that only filters reads is another type.
+    let filter = |program: String| format!("stream F = A\n    .where(n >= 0)\n\n{program}");
+    for (program, says) in [
+        (
+            filter(SEQUENCE.replace("S = A as a", "S = F as a")),
+            PATTERN.to_string(),
+        ),
+        (
+            filter(WINDOW.replace("W = A", "W = F")),
+            window("A.window(7s)", "C.window(7s)"),
+        ),
+        (
+            filter(JOIN.replace('A', "F")),
+            join("join(stream F = C, B).on(F.k == B.k).window(7s)")
+                .replace("join(A, B).on(A.k", "join(stream F = A, B).on(F.k"),
+        ),
+    ] {
+        let edited = program.replace("F = A", "F = C");
+        assert_eq!(refusal(&edited, &taken(&program, 12)), says);
+    }
     // Its name is there, and what it does is another thing.
     for (then, now, says) in [
         (
@@ -231,6 +254,12 @@ fn an_older_snapshot_is_judged_by_what_it_holds() {
         }
         snapshot
     };
+    let goes_on = |vpl: &str, snapshot: &Value| {
+        let (mut never, mut back) = (compile(vpl), compile(vpl));
+        gives(&mut never, 0..12);
+        back.restore(snapshot.to_string().as_bytes()).unwrap();
+        assert_eq!(gives(&mut back, 12..40), gives(&mut never, 12..40));
+    };
     let keyed = SEQUENCE.replace("    .within", "    .partition_by(k)\n    .within");
     let count = WINDOW.replace("7s", "7");
     let by_key = WINDOW.replace("    .window", "    .partition_by(k)\n    .window");
@@ -264,17 +293,25 @@ fn an_older_snapshot_is_judged_by_what_it_holds() {
         (
             JOIN,
             &*JOIN.replace("7s", "9s"),
-            "the join `J` was `join(A, B).window(7s)` when the snapshot was taken, and is \
-             `join(A, B).window(9s)` in this program",
+            "the join `J` was `join(A, B).on(A.k == B.k).window(7s)` when the snapshot was taken, \
+             and is `join(A, B).on(A.k == B.k).window(9s)` in this program",
+        ),
+        (
+            JOIN,
+            &*JOIN.replace("B.k", "B.n"),
+            "the join `J` was `join(A, B).on(A.k == B.k).window(7s)` when the snapshot was taken, \
+             and is `join(A, B).on(A.k == B.n).window(7s)` in this program",
         ),
     ] {
         assert_eq!(refusal(now, &older(then)), says, "{now}");
         // And the program it was taken with goes on from it.
-        let (mut never, mut back) = (compile(then), compile(then));
-        gives(&mut never, 0..12);
-        back.restore(older(then).to_string().as_bytes()).unwrap();
-        assert_eq!(gives(&mut back, 12..40), gives(&mut never, 12..40));
+        goes_on(then, &older(then));
     }
+
+    // v0.11.0 can leave out the key of a source.
+    let mut one_key = older(JOIN);
+    one_key["join_states"]["J"]["join_keys"] = json!({ "B": "k" });
+    goes_on(JOIN, &one_key);
 }
 
 /// What a rule does with its events can change between the snapshot and the
@@ -318,6 +355,28 @@ stream S = A as a
     let later = after(THREE, "20s", "1m", 30..45);
     assert!(!later.is_empty());
     assert!(later.iter().all(|one| one["a"].as_i64() >= Some(30)));
+
+    // An `.on()` says the same whichever side comes first.
+    let joined = after(JOIN, "A.k == B.k", "A.k == B.k", 7..10);
+    assert!(!joined.is_empty());
+    assert_eq!(after(JOIN, "A.k == B.k", "B.k == A.k", 7..10), joined);
+
+    // What has been let in, and what a stream has given, stays as it was.
+    let over = WINDOW.replace("W = A", "W = F");
+    let filter = format!("stream F = A\n    .where(n >= 0)\n\n{over}");
+    let select = format!("stream F = A\n    .select(k: k, n: n)\n\n{over}");
+    for (program, edited, edit) in [
+        (&filter, "n >= 0", "n > 5"),
+        (&select, "n: n)\n\n", "n: n * 2)\n\n"),
+        // The window reads the events of `A`, by any name of what filters them.
+        (&filter, "F", "G"),
+    ] {
+        assert_eq!(
+            after(program, edited, edit, 7..10),
+            [json!({ "event_type": "W", "n": 3, "last": 5 })],
+            "{edit}"
+        );
+    }
 
     // The window has its events for another aggregate.
     let closed = json!({ "event_type": "W", "n": 7.0, "last": 5 });
@@ -401,6 +460,11 @@ stream S = P
     for (vpl, path, to) in [
         (count, "window_states/W/since_emit", json!(5)),
         (JOIN, "join_states/J/buffers", json!({ "Z": {} })),
+        (
+            JOIN,
+            "join_states/J/join_keys",
+            json!({ "A": "k", "B": "n" }),
+        ),
         (
             SEQUENCE,
             "sase_states/S/total_runs_created",
@@ -487,6 +551,18 @@ fn no_event_that_waits_is_left_out() {
 /// the same text from one to the next.
 #[test]
 fn a_snapshot_says_what_its_windows_and_its_joins_are() {
+    // `F` and `G` only filter, `G` what `F` lets through; `H` gives its own.
+    const ABOVE: &str = "\
+stream F = A
+    .where(n > 1)
+
+stream G = F
+    .where(n > 2)
+
+stream H = F
+    .select(k: k, n: n)
+
+";
     let aggregate = "\n    .aggregate(n: count())\n    .emit(n: n)\n";
     for (source, shape) in [
         ("A\n    .window(5m)", "A.window(5m)"),
@@ -523,40 +599,46 @@ fn a_snapshot_says_what_its_windows_and_its_joins_are() {
             "A.partition_by(k).window(100, sliding: 10)",
         ),
         ("merge(A, B)\n    .window(5m)", "merge(A, B).window(5m)"),
+        ("G\n    .window(5m)", "A.window(5m)"),
+        ("merge(G, H)\n    .window(5m)", "merge(A, H).window(5m)"),
         // A pattern has its layout, and its window reads its matches.
         (
             "A as a\n    -> B as b\n    .within(1m)\n    .window(5m)",
             ".window(5m)",
         ),
     ] {
-        let program = compile(&format!("stream S = {source}{aggregate}"));
+        let program = compile(&format!("{ABOVE}stream S = {source}{aggregate}"));
         let snapshot = read(&program);
         assert_eq!(snapshot["window_states"]["S"]["shape"], shape, "{source}");
     }
     for (source, shape) in [
         (
             "join(A, B)\n    .on(A.k == B.k)\n    .window(5m)",
-            "join(A, B).window(5m)",
+            "join(A, B).on(A.k == B.k).window(5m)",
         ),
         (
             "left_join(A, B)\n    .on(A.k == B.k)\n    .window(5m, lag: 5m)",
-            "left_join(A, B).window(5m)",
+            "left_join(A, B).on(A.k == B.k).window(5m)",
         ),
         (
             "right_join(A, B)\n    .on(A.k == B.k)\n    .window(5m, lag: 1h)",
-            "right_join(A, B).window(5m, lag: 1h)",
+            "right_join(A, B).on(A.k == B.k).window(5m, lag: 1h)",
         ),
         (
             "full_join(A, B)\n    .on(A.k == B.k)\n    .window(5m)\n    \
              .watermark(out_of_order: 10s)\n    .allowed_lateness(20s)",
-            "full_join(A, B).window(5m) with 30s of lateness",
+            "full_join(A, B).on(A.k == B.k).window(5m) with 30s of lateness",
         ),
         (
-            "join(A, B, C)\n    .on(A.k == B.k and B.k == C.k)\n    .window(5m)",
-            "join(A, B, C).window(5m)",
+            "join(A, B, C)\n    .on(C.id == A.k and B.k == A.k)\n    .window(5m)",
+            "join(A, B, C).on(A.k == B.k and B.k == C.id).window(5m)",
+        ),
+        (
+            "join(G, H, B)\n    .on(G.k == H.k and H.k == B.k)\n    .window(5m)",
+            "join(stream G = A, H, B).on(G.k == H.k and H.k == B.k).window(5m)",
         ),
     ] {
-        let program = compile(&format!("stream S = {source}\n    .emit(n: A.n)\n"));
+        let program = compile(&format!("{ABOVE}stream S = {source}\n    .emit(n: B.n)\n"));
         let snapshot = read(&program);
         assert_eq!(snapshot["join_states"]["S"]["shape"], shape, "{source}");
         assert_eq!(snapshot["window_states"]["S"]["shape"], Value::Null);
@@ -668,13 +750,19 @@ fn a_program_says_how_far_back_it_needs_its_events() {
 }
 
 /// Fed again the events of its reach, and those alone, a program goes on as
-/// one that never stopped.
+/// one that never stopped; where events come later in their type than its
+/// `.watermark()` says, those of so much more.
 #[test]
 fn a_program_has_its_state_back_from_the_events_of_its_reach() {
     for (vpl, reach) in REACHES {
         let Some(reach) = reach else { continue };
+        let watermark = vpl.split_once("out_of_order: ");
+        let watermark = watermark.and_then(|(_, text)| text.split_once('s'));
+        let watermark = watermark.map_or(0, |(seconds, _)| seconds.parse().unwrap());
         let mut results = 0;
-        for events in [input(0, 0), input(3, 0), input(0, 5)] {
+        for (behind, late) in [(0, 0), (3, 0), (0, 5)] {
+            let events = input(behind, late);
+            let later = (late - watermark).max(0);
             let whole = all(&mut compile(vpl), &events);
             results += whole[120..].concat().len();
             for cut in (120..events.len()).step_by(7) {
@@ -685,7 +773,7 @@ fn a_program_has_its_state_back_from_the_events_of_its_reach() {
                     let of_it = events[..cut].iter().filter(|event| event.1 == read);
                     of_it.map(|event| event.3).max().unwrap()
                 });
-                let since = clocks.min().unwrap() - reach;
+                let since = clocks.min().unwrap() - reach - later;
                 let from = events.iter().position(|event| event.3 >= since).unwrap();
                 assert!(from > 0, "{vpl}");
                 let again = all(&mut compile(vpl), &events[from..]);
@@ -697,6 +785,53 @@ fn a_program_has_its_state_back_from_the_events_of_its_reach() {
             }
         }
         assert!(results > 20, "{vpl}: {results}");
+    }
+}
+
+/// A join holds an order for a payment that comes half a second behind another,
+/// which its filter kept out: the host adds that half second to the reach.
+#[test]
+fn an_event_later_than_the_watermark_adds_to_the_reach() {
+    let vpl = "\
+stream Payments = Payment
+    .where(status == \"settled\")
+
+stream Paid = join(Order, Payments)
+    .on(Order.id == Payments.order)
+    .window(5m)
+    .emit(id: Order.id)
+";
+    let payment = |order: i64, status: &str, at: i64| {
+        let payment = json!({ "order": order, "status": status, "timestamp": at });
+        ("Payment", at, payment.to_string())
+    };
+    let order = |id: i64, at: i64| {
+        let order = json!({ "id": id, "timestamp": at });
+        ("Order", at, order.to_string())
+    };
+    let events = [
+        order(3, 9_000),
+        order(1, 10_000),
+        payment(2, "pending", 310_400),
+        order(2, 310_500),
+        payment(1, "settled", 309_900),
+    ];
+    let reach = compile(vpl).reach().unwrap().as_millis() as i64;
+    // The latest payment is earlier than the latest order.
+    let since = 310_400 - reach - 500;
+    let from = events.iter().position(|(_, at, _)| *at >= since);
+    assert_eq!(from, Some(1));
+    for fed in [&events[..], &events[1..]] {
+        let mut program = compile(vpl);
+        let feed = |(event_type, _, event): &(&str, i64, String)| {
+            program.feed_json(event_type, event.as_bytes()).unwrap()
+        };
+        let results: Vec<_> = fed.iter().flat_map(feed).collect();
+        let ids: Vec<_> = results
+            .iter()
+            .map(|paid| paid.to_json()["id"].clone())
+            .collect();
+        assert_eq!(ids, [json!(1)]);
     }
 }
 

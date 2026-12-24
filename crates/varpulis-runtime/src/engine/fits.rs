@@ -5,11 +5,12 @@
 //! as it was.
 //!
 //! What the program has no place for is refused, with what differs: the state
-//! of a stream it does not have, a window of another length, a match whose
-//! events do not lead where it says it is. What a snapshot does not name
-//! starts afresh, and one that says less, as those of earlier versions do, is
-//! judged by what it says. A condition, a `within` or a mode that changed
-//! refuses nothing: what was begun goes on under those of the program.
+//! of a stream it does not have, a window of another length, a join by another
+//! key, a match whose events do not lead where it says it is. What a snapshot
+//! does not name starts afresh, and one that says less, as those of earlier
+//! versions do, is judged by what it says. A condition, a `within` or a mode
+//! that changed refuses nothing: what was begun goes on under those of the
+//! program, with what the former ones let in.
 //!
 //! Each part of the snapshot is taken apart by the names of its fields: a
 //! field added to one does not compile until it says here what it needs of
@@ -18,6 +19,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::Duration;
+use varpulis_core::ast::JoinType;
 use varpulis_core::validate::args::format_duration;
 
 use super::types::{RuntimeOp, RuntimeSource, StreamDefinition, WindowType};
@@ -45,7 +47,7 @@ fn in_order<V>(parts: &HashMap<String, V>) -> BTreeMap<&str, &V> {
 
 /// `span` as VPL writes it. Snapshots hold it: the text of a length stays the
 /// same from one version to the next.
-pub(crate) fn duration_text(span: Duration) -> String {
+fn duration_text(span: Duration) -> String {
     let ns = span.num_nanoseconds();
     format_duration(ns.map_or(u64::MAX, |ns| ns.unsigned_abs()))
 }
@@ -79,7 +81,8 @@ impl Engine {
         } = cp;
         counted(&[*events_processed, *output_events_emitted])?;
         for (name, window) in in_order(window_states) {
-            window_fits(name, self.stream_of(name)?, window)?;
+            let stream = self.stream_of(name)?;
+            window_fits(name, stream, Window::of(stream, self), window)?;
         }
         for (name, pattern) in in_order(sase_states) {
             match &self.stream_of(name)?.sase_engine {
@@ -94,7 +97,7 @@ impl Engine {
         }
         for (name, join) in in_order(join_states) {
             match &self.stream_of(name)?.join_buffer {
-                Some(here) => join_fits(name, here, join)?,
+                Some(here) => join_fits(name, here, self.join_written(here), join)?,
                 None => {
                     return unfit(format!(
                         "the snapshot holds the events that the join `{name}` kept, and `{name}` \
@@ -115,6 +118,47 @@ impl Engine {
             ),
             None => Ok(()),
         }
+    }
+
+    /// The window of `stream` as its program writes it, for a snapshot
+    /// ([`WindowCheckpoint::shape`]): the text stays the same from one version
+    /// to the next.
+    pub(super) fn window_written(&self, stream: &StreamDefinition) -> Option<String> {
+        Window::of(stream, self).map(|window| window.written())
+    }
+
+    /// `join` as its program writes it, for a snapshot
+    /// ([`JoinCheckpoint::shape`]), a source that only filters with the type it
+    /// reads: `join(Order, stream Paid = Payment)`. The text stays the same
+    /// from one version to the next.
+    pub(super) fn join_written(&self, join: &JoinBuffer) -> String {
+        let kind = match join.join_type() {
+            JoinType::Inner => "join",
+            JoinType::Left => "left_join",
+            JoinType::Right => "right_join",
+            JoinType::Full => "full_join",
+        };
+        let sources = join.source_names().iter();
+        let sources = sources.map(|source| match self.type_behind(source) {
+            Some(read) => format!("stream {source} = {read}"),
+            None => source.clone(),
+        });
+        let window = join.window();
+        let mut text = format!(
+            "{kind}({}){}.window({}",
+            sources.collect::<Vec<_>>().join(", "),
+            on_written(join.source_names(), |source| join.join_keys().get(source)),
+            duration_text(window)
+        );
+        if join.lag() != window {
+            text = format!("{text}, lag: {}", duration_text(join.lag()));
+        }
+        text.push(')');
+        let late = join.reach() - window;
+        if !late.is_zero() {
+            text = format!("{text} with {} of lateness", duration_text(late));
+        }
+        text
     }
 
     fn stream_of(&self, name: &str) -> Result<&StreamDefinition, StoreError> {
@@ -277,7 +321,8 @@ fn counted(counts: &[u64]) -> Fits {
 
 /// The window of a stream.
 struct Window<'a> {
-    /// What it reads: the source of the stream, or the matches of its
+    /// What it reads: the source of the stream, by its type where it only
+    /// filters, as a step of a pattern reads it, or the matches of its
     /// pattern.
     of: String,
     key: Option<&'a str>,
@@ -290,16 +335,17 @@ struct Window<'a> {
 
 impl<'a> Window<'a> {
     /// That of `stream`, if it holds one: the `.window()` of a join does not.
-    fn of(stream: &'a StreamDefinition) -> Option<Self> {
+    fn of(stream: &'a StreamDefinition, engine: &Engine) -> Option<Self> {
         if stream.join_buffer.is_some() {
             return None;
         }
+        let read = |name: &str| engine.type_behind(name).unwrap_or(name).to_string();
         let of = match &stream.source {
             _ if stream.sase_engine.is_some() => String::new(),
-            RuntimeSource::EventType(name) | RuntimeSource::Stream(name) => name.clone(),
+            RuntimeSource::EventType(name) | RuntimeSource::Stream(name) => read(name),
             RuntimeSource::Join(sources) => format!("join({})", sources.join(", ")),
             RuntimeSource::Merge(sources) => {
-                let types = sources.iter().map(|source| source.event_type.as_str());
+                let types = sources.iter().map(|source| read(&source.event_type));
                 format!("merge({})", types.collect::<Vec<_>>().join(", "))
             }
             RuntimeSource::Timer(_) => "timer()".to_string(),
@@ -365,14 +411,29 @@ impl<'a> Window<'a> {
     }
 }
 
-/// The window of `stream` as its program writes it, for a snapshot
-/// ([`WindowCheckpoint::shape`]): the text stays the same from one version to
-/// the next.
-pub(super) fn window_written(stream: &StreamDefinition) -> Option<String> {
-    Window::of(stream).map(|window| window.written())
+/// The `.on()` of a join of `sources`, each keyed by the `field` it has, in
+/// the order of the sources: `.on(A.k == B.j and B.j == C.k)`, however the
+/// program links them. A source without a field is left out, and nothing is
+/// written for fewer than two.
+fn on_written<'a>(sources: &[String], field: impl Fn(&str) -> Option<&'a String>) -> String {
+    let keys = sources
+        .iter()
+        .filter_map(|source| Some(format!("{source}.{}", field(source)?)));
+    let keys: Vec<String> = keys.collect();
+    let links: Vec<String> = keys.windows(2).map(|link| link.join(" == ")).collect();
+    if links.is_empty() {
+        return String::new();
+    }
+    format!(".on({})", links.join(" and "))
 }
 
-fn window_fits(name: &str, stream: &StreamDefinition, window: &WindowCheckpoint) -> Fits {
+/// `here`: the window of `stream`.
+fn window_fits(
+    name: &str,
+    stream: &StreamDefinition,
+    here: Option<Window<'_>>,
+    window: &WindowCheckpoint,
+) -> Fits {
     let WindowCheckpoint {
         events,
         partitions,
@@ -386,7 +447,7 @@ fn window_fits(name: &str, stream: &StreamDefinition, window: &WindowCheckpoint)
         clock_ns: _,
         window_start_ns: _,
     } = window;
-    let Some(here) = Window::of(stream) else {
+    let Some(here) = here else {
         // The `.window()` of a join holds nothing, and says nothing.
         if shape.is_none() && events.is_empty() && partitions.is_empty() {
             return Ok(());
@@ -440,27 +501,33 @@ fn window_fits(name: &str, stream: &StreamDefinition, window: &WindowCheckpoint)
     }
 }
 
-fn join_fits(name: &str, here: &JoinBuffer, join: &JoinCheckpoint) -> Fits {
+/// `written`: the join `here` as its program writes it.
+fn join_fits(name: &str, here: &JoinBuffer, written: String, join: &JoinCheckpoint) -> Fits {
     let JoinCheckpoint {
         buffers,
         sources,
-        // The events go under the key the program gives them now.
-        join_keys: _,
+        join_keys,
         window_duration_ms,
         // A source that it does not name takes the latest time of its events.
         source_latest_ns: _,
         shape,
     } = join;
-    let written = here.written();
+    // A join keeps no event without the key it reads: one by another key can
+    // lack some that this program needs. A snapshot of v0.11.0 can leave the
+    // key of a source out: the others say.
+    let mut keys = here.join_keys().iter();
+    let same_keys = keys.all(|(source, key)| join_keys.get(source).is_none_or(|was| was == key));
     let differs = match shape {
         Some(was) => (*was != written).then(|| was.clone()),
         None => {
             let window = Duration::try_milliseconds(*window_duration_ms).unwrap_or(Duration::MAX);
-            let same = sources[..] == *here.source_names()
+            let same = same_keys
+                && sources[..] == *here.source_names()
                 && *window_duration_ms == here.window().num_milliseconds();
             (!same).then(|| {
+                let on = on_written(sources, |source| join_keys.get(source));
                 let sources = sources.join(", ");
-                format!("join({sources}).window({})", duration_text(window))
+                format!("join({sources}){on}.window({})", duration_text(window))
             })
         }
     };
@@ -470,11 +537,11 @@ fn join_fits(name: &str, here: &JoinBuffer, join: &JoinCheckpoint) -> Fits {
              this program"
         ));
     }
-    let read = |source: &&str| here.source_names().iter().any(|name| name == source);
-    match in_order(buffers).into_keys().find(|source| !read(source)) {
-        Some(_) => not_as_written(name, "had to join"),
-        None => Ok(()),
+    let read = |source: &String| here.source_names().contains(source);
+    if same_keys && buffers.keys().all(read) {
+        return Ok(());
     }
+    not_as_written(name, "had to join")
 }
 
 fn pattern_fits(name: &str, here: &SaseEngine, pattern: &SaseCheckpoint) -> Fits {

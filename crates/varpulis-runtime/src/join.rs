@@ -762,7 +762,6 @@ impl JoinBuffer {
     }
 
     /// The field each source is keyed by.
-    #[cfg(test)]
     pub(crate) const fn join_keys(&self) -> &FxHashMap<String, String> {
         &self.join_keys
     }
@@ -838,7 +837,8 @@ impl JoinBuffer {
                 .zip(&self.clocks)
                 .filter_map(|(source, clock)| Some((source.clone(), time_range::nanos((*clock)?))))
                 .collect(),
-            shape: Some(self.written()),
+            // The engine's to say: it knows what its sources read.
+            shape: None,
         }
     }
 
@@ -857,34 +857,14 @@ impl JoinBuffer {
         self.reach
     }
 
-    /// The join as its program writes it, but for its key: its kind, its
-    /// sources, its window with its lag, and how late an event can come,
-    /// where it says one. A snapshot holds this text
-    /// ([`JoinCheckpoint::shape`](crate::persistence::JoinCheckpoint::shape)):
-    /// it stays the same from one version to the next.
-    pub(crate) fn written(&self) -> String {
-        let kind = match self.join_type {
-            JoinType::Inner => "join",
-            JoinType::Left => "left_join",
-            JoinType::Right => "right_join",
-            JoinType::Full => "full_join",
-        };
-        let duration = crate::engine::duration_text;
-        let window = self.window_duration;
-        let mut text = format!(
-            "{kind}({}).window({}",
-            self.sources.join(", "),
-            duration(window)
-        );
-        if self.lag != window {
-            text = format!("{text}, lag: {}", duration(self.lag));
-        }
-        text.push(')');
-        let late = self.reach - window;
-        if !late.is_zero() {
-            text = format!("{text} with {} of lateness", duration(late));
-        }
-        text
+    /// Which events it gives alone: the kind of join it is.
+    pub(crate) const fn join_type(&self) -> JoinType {
+        self.join_type
+    }
+
+    /// How far behind the newest clock a source's clock is taken to be.
+    pub(crate) const fn lag(&self) -> Duration {
+        self.lag
     }
 
     /// Restore join buffer state from a checkpoint.

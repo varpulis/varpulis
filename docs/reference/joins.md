@@ -552,11 +552,13 @@ One older still keeps each event's time to the millisecond, and the restore
 reads it so. A key that such a snapshot filed under two texts holds its
 events in time order.
 
-A snapshot names the kind of the join, its sources, its window, its lag and its
-delay, and a program where one of them is another refuses it: it can lack events
-that the join of this program still needs. A snapshot written by an earlier
-version names the sources and the window alone, and the restore takes the lag
-and the delay of the program.
+A snapshot names the kind of the join, its sources, the key of each, its window,
+its lag and its delay, and a program where one of them is another refuses it: it
+can lack events that the join of this program still needs. So does a program
+where a source that only filters reads another type; its condition can change,
+and the events that it let in before stay. A snapshot written by an earlier
+version names the sources, their keys and the window alone, and the restore
+takes the lag and the delay of the program.
 
 ### Window Time
 

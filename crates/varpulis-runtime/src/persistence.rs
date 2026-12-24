@@ -819,7 +819,8 @@ pub struct WindowCheckpoint {
     #[serde(default)]
     pub window_start_ns: Option<i64>,
     /// What the window reads, its key and its size, as the program writes
-    /// them (`Reading.partition_by(room).window(5m)`): a restore in a program
+    /// them (`Reading.partition_by(room).window(5m)`), but for a stream that
+    /// only filters, which is its type at the source: a restore in a program
     /// that writes another is refused. Absent from older snapshots, which are
     /// judged by what they hold.
     #[serde(default)]
@@ -1683,7 +1684,8 @@ pub struct JoinCheckpoint {
     pub buffers: HashMap<String, HashMap<String, Vec<(i64, SerializableEvent)>>>,
     /// Source stream names
     pub sources: Vec<String>,
-    /// Join key field per source
+    /// The field that each source is keyed by. A restore in a program that
+    /// keys one by another is refused.
     pub join_keys: HashMap<String, String>,
     /// Window duration in milliseconds
     pub window_duration_ms: i64,
@@ -1693,10 +1695,12 @@ pub struct JoinCheckpoint {
     /// time of its events the snapshot holds.
     #[serde(default)]
     pub source_latest_ns: HashMap<String, i64>,
-    /// The kind of join and its bounds, as the program writes them
-    /// (`left_join(A, B).window(5m, lag: 1h)`): a restore in a program that
-    /// writes another is refused. Absent from older snapshots, which are
-    /// judged by their sources and their window.
+    /// The kind of join, its keys and its bounds, as the program writes them
+    /// (`left_join(A, B).on(A.k == B.k).window(5m, lag: 1h)`), with what each
+    /// source that only filters reads (`stream F = A` in the place of `F`): a
+    /// restore in a program that writes another is refused. Absent from older
+    /// snapshots, which are judged by their sources, their keys and their
+    /// window.
     #[serde(default)]
     pub shape: Option<String>,
 }
