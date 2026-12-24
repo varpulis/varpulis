@@ -605,7 +605,7 @@ mod tests {
     use varpulis_core::{Event, Value};
 
     use super::super::types::{CompareOp, EmissionMode, MatchResult, SasePattern};
-    use super::super::{PatternBuilder as P, SaseEngine};
+    use super::super::{BackpressureStrategy, PatternBuilder as P, SaseEngine};
     use super::*;
 
     fn step(event_type: &str, alias: &str, predicate: Option<Predicate>) -> SasePattern {
@@ -802,7 +802,19 @@ mod tests {
             assert_eq!(given[6].0, second, "{max} runs");
             assert_eq!(engine.total_runs_dropped, dropped, "{max} runs");
         }
+        // It does not take the place of the run that it is cut from.
+        for strategy in [
+            BackpressureStrategy::EvictOldest,
+            BackpressureStrategy::EvictLeastProgress,
+        ] {
+            let engine = SaseEngine::new(pattern()).with_max_runs(1);
+            let mut engine = engine.with_backpressure(strategy);
+            assert_eq!(given(&mut engine, lines)[4].0, [(10, 1)]);
+            let lost = (engine.total_runs_dropped, engine.total_runs_evicted);
+            assert_eq!(lost, (1, 0));
+        }
     }
+
     /// A look at a run, before its events are asked, says no only where each of them
     /// would, with nothing counted: the engine gives the same matches, holds the same
     /// runs and counts the same events without it.

@@ -40,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Write `.each()`, `.longest()`, or the condition in a `.where()` after the last step.
 - Two closures under one alias are refused (E057). Give each its own.
 - `varpulis check` warns (W039) about an operand of an `and` or an `or` after a closure
-  that reads its event: the operand reads the last one.
+  that reads its event: the operand reads the last one that waits.
 - A snapshot in which events of one closure wait apart is of version 3, which an
   earlier release refuses. One that an earlier release wrote is read, and the runs
   in it go on by these rules, for the events that come after the restore. Put back in a

@@ -354,7 +354,7 @@ The closure ends at the first event that the step takes for one of its events, a
 - A step that takes its event for some of the purchases leaves the others in a run of their own, which counts among the [10,000](../language/syntax.md#conditions-without-a-value) that a pattern holds open. When there is no place for it, those purchases wait no more, and `runs_dropped` counts it.
 - The closure lists its first twenty events ([the Kleene event cap](../language/operators.md#the-kleene-event-cap)), and it is those that wait. One past them waits for nothing: the match that it would have given does not come, and the program counts it in `closure_events_unasked`.
 - In a pattern with two closures it is each event of the second that waits. The first is over by then, and `b` alone names its last event.
-- An `and` or an `or` after the closure reads its last event, and `check` warns (W039) where another of its events would have another answer. Compare with an event before the closure there, `l.user`, and write `where user == l.user` in the closure.
+- An `and` or an `or` after the closure reads one of its events, the last that waits, and `check` warns (W039) where another would have another answer. Compare with an event before the closure there, `l.user`, and write `where user == l.user` in the closure.
 
 What asks each event costs by their number: an event of the step's type is compared with each event of each run that waits for one. Give the pattern a key (`partition by`), or write an equality with an earlier step beside the condition: with `user == l.user and order == p.order`, the runs of the other users are passed over before their events are asked.
 

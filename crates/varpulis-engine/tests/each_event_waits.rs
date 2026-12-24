@@ -1206,4 +1206,16 @@ fn a_snapshot_with_an_event_that_waits_no_more_is_of_version_3() {
             (2, vec![]),
         ]
     );
+    // It is refused where the closure lists no event at that place.
+    let mut program = compile(vpl);
+    for event in events(lines).into_iter().take(4) {
+        program.feed(event).unwrap();
+    }
+    for (place, fits) in [(0, true), (1, true), (2, false)] {
+        let mut edited = checkpoint(&program);
+        let sase = edited.sase_states.values_mut().next().unwrap();
+        sase.active_runs[0].closures[0].gone = vec![place];
+        let edited = codec::serialize(&edited, codec::CheckpointFormat::active()).unwrap();
+        assert_eq!(compile(vpl).restore(&edited).is_ok(), fits, "{place}");
+    }
 }
