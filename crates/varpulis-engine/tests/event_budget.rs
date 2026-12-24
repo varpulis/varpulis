@@ -721,10 +721,13 @@ fn given(program: &mut Program, events: &[String], batch: bool) -> Vec<serde_jso
     emits.iter().map(|e| e.to_json()).collect()
 }
 
-/// The windows of each form, as [`twenty_then_one`] closes them: the steps of
-/// the budget of an input event, how many of the twenty each window holds, and
-/// whether it holds the last event too.
-const WINDOWS: [(&str, i64, &[(i64, bool)]); 11] = [
+/// How many of the twenty events of [`twenty_then_one`] a window holds, and
+/// whether it holds the last one too.
+type Holds = (i64, bool);
+
+/// The windows of each form, as [`twenty_then_one`] closes them, and the steps
+/// of the budget of an input event.
+const WINDOWS: [(&str, i64, &[Holds]); 11] = [
     (".window(1m)", OWN, &[(20, false)]),
     (
         ".window(20s, sliding: 10s)",

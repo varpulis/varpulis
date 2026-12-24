@@ -960,6 +960,23 @@ fn test_extended_stats() {
     assert!(stats.utilization < 0.1);
 }
 
+/// A run that gives several matches as it completes counts each of them.
+#[test]
+fn every_match_of_a_run_counts_as_completed() {
+    let pattern = PatternBuilder::seq(vec![
+        PatternBuilder::event("A"),
+        PatternBuilder::one_or_more(PatternBuilder::event("B")),
+        PatternBuilder::event("C"),
+    ]);
+    let mut engine = SaseEngine::new(pattern).with_emission_mode(EmissionMode::Subsets);
+    for event_type in ["A", "B", "B", "B"] {
+        assert!(engine.process(&make_event(event_type, vec![])).is_empty());
+    }
+    // One for each subset of the three.
+    assert_eq!(engine.process(&make_event("C", vec![])).len(), 7);
+    assert_eq!(engine.extended_stats().total_runs_completed, 7);
+}
+
 // =========================================================================
 // IDX-01: Event Type Indexing Tests
 // =========================================================================

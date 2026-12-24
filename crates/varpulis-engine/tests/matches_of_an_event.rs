@@ -91,6 +91,14 @@ fn field(given: &[Emit], name: &str) -> Vec<i64> {
     ints.unwrap_or_else(|| panic!("`{name}` in {given:?}"))
 }
 
+/// What `emit` is: its stream, the topic it goes to, and its field `n`.
+fn told(emit: &Emit) -> String {
+    let topic = emit.sink.as_ref().and_then(|sink| sink.topic.as_deref());
+    let topic = topic.map(|topic| format!(" {topic}")).unwrap_or_default();
+    let n = field(std::slice::from_ref(emit), "n")[0];
+    format!("{}{topic} {n}", emit.stream)
+}
+
 const PAIRS: &str = "stream S = A as a\n    -> B as b\n    .within(1h)\n";
 
 /// Hundreds of matches of more than a kilobyte go through what follows their
@@ -155,59 +163,68 @@ fn a_match_let_go_of_gives_its_bytes_back() {
 fn an_event_gives_the_matches_that_its_bytes_hold() {
     let events = opened(100, 1000);
     let with_c = [events.clone(), vec![at(101, "C", r#""k": 1"#)]].concat();
-    // What reads the matches, their events, and how many matches it says it
-    // had, by what it gives.
+    // What reads the matches, their events, how many matches it says it had, by
+    // what it gives, and how many 64 KiB hold.
     type Had = fn(&[Emit]) -> usize;
     let one_each: Had = <[Emit]>::len;
     let counted: Had = |given| field(given, "n").iter().sum::<i64>() as usize;
-    let readers: [(&str, &[Event], Had); 9] = [
-        ("    .to(Out)\n", &events, one_each),
-        ("    .emit(n: a.n, s: a.s)\n", &events, one_each),
+    let readers: [(&str, &[Event], Had, usize); 9] = [
+        ("    .to(Out)\n", &events, one_each, 20),
+        ("    .emit(n: a.n, s: a.s)\n", &events, one_each, 37),
         (
             "\nstream T = S as s\n    -> C as c\n    .within(1h)\n    .emit(n: s.a_n)\n",
             &with_c,
             one_each,
+            20,
         ),
         (
             "\nstream T = S\n    .window(1h)\n    .aggregate(n: count())\n    .emit(n: n)\n",
             &events,
             counted,
+            20,
         ),
         (
             "\nstream T = S\n    .emit(n: a_n, s: a_s)\n",
             &events,
             one_each,
+            36,
         ),
         (
             "\nstream T = S\n    .where(a_k == 1)\n    .to(Out)\n",
             &events,
             one_each,
+            20,
         ),
         // The result of an aggregate pays as a match does.
         (
             "    .window(1)\n    .aggregate(n: max(a_n), s: last(a_s))\n    .to(Out)\n",
             &events,
             one_each,
+            35,
         ),
         (
             "    .window(1)\n    .aggregate(n: max(a_n), s: last(a_s))\n\nstream T = S as s\n    -> C as c\n    .within(1h)\n    .emit(n: s.n)\n",
             &with_c,
             one_each,
+            37,
         ),
         (
             "\nstream T = S\n    .partition_by(a_k)\n    .window(1)\n    .aggregate(n: max(a_n), s: last(a_s))\n    .to(Out)\n",
             &events,
             one_each,
+            36,
         ),
     ];
-    for (reader, events, had) in readers {
+    let (mut held, mut wanted) = (Vec::new(), Vec::new());
+    for (reader, events, had, row) in readers {
         let source = format!("{PAIRS}{reader}");
         let (whole, cuts) = given(&source, events, EvalBudget::EVENT_DEFAULT, Fed::Alone);
         assert_eq!((had(&whole), cuts), (100, 0), "{source}");
         let (alone, cuts) = given(&source, events, bytes(64 << 10), Fed::Alone);
         let n = had(&alone);
-        assert!((10..60).contains(&n), "{n}\n{source}");
         assert_eq!(n + cuts as usize, 100, "{source}");
+        held.push(n);
+        wanted.push(row);
         let json = |given: &[Emit]| given.iter().map(Emit::to_json).collect::<Vec<_>>();
         for fed in FED {
             let (again, same) = given(&source, events, bytes(64 << 10), fed);
@@ -215,6 +232,135 @@ fn an_event_gives_the_matches_that_its_bytes_hold() {
             assert_eq!(same, cuts, "{fed:?}\n{source}");
         }
     }
+    assert_eq!(held, wanted);
+}
+
+/// The matches of an event are made one at a time, and what they give comes in
+/// the order of the program all the same: by `.to()`, by deadline, and as each
+/// closure grows.
+#[test]
+fn what_the_matches_of_an_event_give_comes_in_the_order_of_the_program() {
+    let all = "stream S = A as a\n    -> all B as b\n    .within(1h)\n";
+    let then_c = "stream S = A as a\n    -> all B as b\n    -> C as c\n    .within(1h)\n";
+    let outs = ".to(Out, topic: \"x\")\n    .to(Out, topic: \"y\")\n";
+    let k = |i, ty| at(i, ty, &format!(r#""k": {i}"#));
+    let two = vec![k(1, "A"), k(2, "A"), k(3, "B")];
+    let of_each = (3..=22).map(|n| format!("S {n}")).collect::<Vec<_>>();
+    let rows = [
+        // All that goes by the first `.to()`, then all that goes by the second.
+        (
+            format!("{all}    .emit(n: a.k)\n    {outs}"),
+            two.clone(),
+            "S x 1, S x 2, S y 1, S y 2".to_string(),
+        ),
+        // A count window takes its events one at a time, and what comes after
+        // it is done for each.
+        (
+            format!("{all}    .window(1)\n    .aggregate(n: last(a.k))\n    {outs}"),
+            two,
+            "S x 1, S y 1, S x 2, S y 2".to_string(),
+        ),
+        // The deadline of `S` is a second before that of `W`, which `T` reads.
+        (
+            "stream S = A as a\n    -> all B as b\n    .within(7s)\n    .longest()\n    .emit(n: match_count)\n\nstream W = A as a\n    -> all B as b\n    .within(8s)\n    .longest()\n\nstream T = W as w\n    -> B as d\n    .within(1h)\n    .emit(n: match_count)\n"
+                .to_string(),
+            vec![k(0, "A"), k(1, "B"), k(30, "B")],
+            "S 2, T 2".to_string(),
+        ),
+        // Of 25 events a closure lists twenty: each match of `.each()` has it up
+        // to one of them, and counts no other.
+        (
+            format!("{then_c}    .each()\n    .emit(n: match_count)\n"),
+            closure(25),
+            of_each.join(", "),
+        ),
+        // So does each match of `.subsets()`. Of the first ten thousand, fourteen
+        // have one event of the closure.
+        (
+            format!("{then_c}    .subsets()\n    .where(count(b) < 2)\n    .emit(n: match_count)\n"),
+            closure(25),
+            ["S 3"; 14].join(", "),
+        ),
+    ];
+    for (source, events, wanted) in rows {
+        for fed in FED {
+            let (given, cuts) = given(&source, &events, EvalBudget::EVENT_DEFAULT, fed);
+            let given: Vec<_> = given.iter().map(told).collect();
+            assert_eq!(
+                (given.join(", "), cuts),
+                (wanted.clone(), 0),
+                "{fed:?}\n{source}"
+            );
+        }
+    }
+}
+
+/// Each thing that a match takes comes off the budget of its input event,
+/// wherever something holds it: these programs give as many results, and count
+/// as many cuts, as their budget has room for.
+#[test]
+fn what_a_match_takes_is_paid_for_wherever_it_is() {
+    let subsets =
+        "stream S = A as a\n    -> all B as b\n    -> C as c\n    .within(1h)\n    .subsets()\n";
+    // `T` waits for the matches of `S`, which a deadline completes, and reads
+    // them in its turn with the events that came meanwhile.
+    let in_turns = "stream S = A as a\n    -> all B as b\n    .within(5s)\n    .subsets()\n\nstream T = B as d\n    -> all S as s\n    .within(1h)\n";
+    let n = |i, ty, n| at(i, ty, &format!(r#""n": {n}"#));
+    let mut waits = vec![n(0, "B", 1), n(1, "A", 1)];
+    waits.extend((0..5).map(|_| n(2, "B", 1)));
+    waits.extend([n(60, "A", 2), n(60, "B", 2), n(61, "B", 2)]);
+    let one_key = (0..5).map(|i| at(i, "A", &format!(r#""k": 1, "i": {i}"#)));
+    let one_key = one_key.chain([at(5, "B", r#""k": 1"#)]).collect();
+    let steps = |steps| EvalBudget::new(steps, EvalBudget::EVENT_DEFAULT.bytes());
+    let rows = [
+        // What a match lists for each step, beside its event.
+        (
+            format!("{subsets}\nstream T = S\n    .emit(n: match_count)\n"),
+            closure(8),
+            bytes(100_000),
+            (51, 204),
+        ),
+        // The names and the values of those that a window holds.
+        (
+            format!("{subsets}    .window(5000)\n    .aggregate(n: count())\n    .emit(n: n)\n"),
+            closure(8),
+            bytes(100_000),
+            (0, 216),
+        ),
+        // Those that the window of a stream in turns let go of stay paid: a
+        // snapshot can come between two turns.
+        (
+            format!("{in_turns}    .window(2)\n    .aggregate(n: count())\n    .emit(n: n)\n"),
+            waits.clone(),
+            bytes(100_000),
+            (5, 110),
+        ),
+        // So do those that wait for the turn of another.
+        (
+            format!("{in_turns}\nstream U = B as e\n    -> all T as t\n    .within(1h)\n    .emit(n: match_count)\n"),
+            waits,
+            bytes(100_000),
+            (0, 175),
+        ),
+        // A step for each event that the result of a join is made of.
+        (
+            "stream S = join(A, B)\n    .on(A.k == B.k)\n    .window(1h)\n    .emit(n: A.k)\n".to_string(),
+            one_key,
+            steps(11),
+            (0, 1),
+        ),
+    ];
+    let (mut seen, mut wanted) = (Vec::new(), Vec::new());
+    for (source, events, budget, row) in rows {
+        let [alone, others @ ..] = FED.map(|fed| {
+            let (given, cuts) = given(&source, &events, budget, fed);
+            (given.len(), cuts)
+        });
+        assert_eq!(others, [alone; 2], "in a batch, then restored\n{source}");
+        seen.push(alone);
+        wanted.push(row);
+    }
+    assert_eq!(seen, wanted);
 }
 
 /// Whatever the bytes of an event are, they run out at the same match however
@@ -417,6 +563,8 @@ fn a_match_cut_changes_nothing_of_what_the_next_events_give() {
         "pattern Alone = A as a -> NOT B within 2s\n\nstream S = Alone",
         "stream S = join(A, B)\n    .on(A.k == B.k)\n    .window(1m)",
         "stream S = left_join(A, B)\n    .on(A.k == B.k)\n    .window(1m)",
+        // Two `A`s that no `B` met leave its window alone at one event.
+        "stream S = left_join(A, B)\n    .on(A.k == B.k)\n    .window(1s)",
         "stream S = join(A, B, C)\n    .on(A.k == B.k and B.k == C.k)\n    .window(1m)",
     ];
     let types = [
