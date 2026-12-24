@@ -557,9 +557,8 @@ its lag and its delay. A program where one of them is another refuses it while
 the join holds an event: it can lack some that the join of this program still
 needs. So does a program where a source that only filters reads another type; its
 condition can change, and the events that it let in before stay. A snapshot
-written by an earlier
-version names the sources, their keys and the window alone, and the restore
-takes the lag and the delay of the program.
+written by an earlier version names the sources, their keys and the window
+alone, and the restore takes the lag and the delay of the program.
 
 ### Window Time
 

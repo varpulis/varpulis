@@ -568,7 +568,10 @@ fn join_fits(name: &str, here: &JoinBuffer, written: String, join: &JoinCheckpoi
         ));
     }
     let read = |source: &String| here.source_names().contains(source);
-    if same_keys && buffers.keys().all(read) {
+    let mut held = buffers.values().flat_map(HashMap::values).flatten();
+    // One that no date holds would be left out.
+    let dated = held.all(|(_, event)| event.time().is_some());
+    if same_keys && dated && buffers.keys().all(read) {
         return Ok(());
     }
     not_as_written(name, "had to join")

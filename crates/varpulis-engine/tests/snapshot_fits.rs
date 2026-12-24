@@ -776,6 +776,7 @@ stream S = P
         (SEQUENCE, 2, "captured/a/event_type", json!("C")),
         (SEQUENCE, 2, "captured", json!({})),
         (SEQUENCE, 2, "and_completed", json!([true])),
+        (SEQUENCE, 2, "and_completed", json!([])),
         (SEQUENCE, 2, "and_anchored", json!(true)),
         (
             SEQUENCE,
@@ -820,6 +821,20 @@ stream S = P
     let run = &mut runs.unwrap().values_mut().next().unwrap()[0];
     run["current_state"] = json!(3);
     assert!(refusal(&keyed, &elsewhere).contains(RUN));
+
+    // Where an event waits, a run that says of no operand has none.
+    let any_order = "pattern P = (A as a and B as b and C where n > b.n as c) -> D as d within \
+        60s\n\nstream S = P\n    .emit(a: a.n, b: b.n, c: c.n, d: d.n)\n";
+    let mut silent = taken_after(any_order, &[("A", 0, 0), ("C", 1, 5)]);
+    let given = feed_each(
+        &mut restored(any_order, &silent),
+        &[("B", 2, 2), ("D", 3, 3)],
+    );
+    assert_eq!(given.len(), 1);
+    let run = &mut silent["sase_states"]["S"]["active_runs"][0];
+    assert_eq!(run["and_waiting"].as_array().unwrap().len(), 1);
+    assert_eq!(run["and_completed"].take(), json!([true]));
+    assert!(refusal(any_order, &silent).contains(RUN));
 
     // Of the events that wait in the `and`, how many came before a `D`.
     let absence = "pattern P = A as a -> NOT D -> (B as b and C where n > b.n as c) within 60s\n\n\
@@ -884,9 +899,16 @@ stream S = P
         assert!(refused.contains(CHANGED), "{path}: {refused}");
     }
     let mut renamed = taken(JOIN, 9);
+    let mut undated = renamed.clone();
     let kept = &mut renamed["join_states"]["J"]["buffers"];
     *kept = json!({ "Z": kept["A"] });
     assert!(refusal(JOIN, &renamed).contains(CHANGED));
+    // The event is at a count of milliseconds that no date has.
+    let kept = &mut undated["join_states"]["J"]["buffers"]["A"];
+    let kept = kept.as_object_mut().unwrap().values_mut().next().unwrap();
+    kept[0][1]["timestamp_ns"] = json!(null);
+    kept[0][1]["timestamp_ms"] = json!(i64::MAX);
+    assert!(refusal(JOIN, &undated).contains(CHANGED));
 
     // A clock of a type, or the place of an event among those of its instant,
     // by the name of a stream or of a type that the program does not have.

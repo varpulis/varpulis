@@ -323,7 +323,8 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
 
     // What its closures took: how many past those they list, and the events
     // of a closure whose stack names none. Those of the others are on the
-    // stack, where `SaseEngine::resume_after_restore` finds them.
+    // stack, where `SaseEngine::resume_after_restore` finds them: read here
+    // too, each would be built twice.
     let kleene_capture = rc.kleene_events.as_ref().map(|events| {
         let mut taken = KleeneCapture::new();
         let mut events = events.as_slice();
@@ -337,7 +338,8 @@ fn restored_run(rc: &persistence::RunCheckpoint, placement: &Placement) -> Run {
             let listed = listed.map(|se| Arc::new(restored_event(se, placement)));
             taken.put_back(alias, listed, closure.truncated);
         }
-        // An older checkpoint does not say whose its events are.
+        // Those left are of an older checkpoint, which does not say whose they
+        // are. With none left, no closure opens.
         if !events.is_empty() {
             let events = events.iter();
             let events = events.map(|se| Arc::new(restored_event(se, placement)));

@@ -251,11 +251,10 @@ only filter: a condition above the window can change, and the events that it let
 in before stay. A snapshot written by an earlier version does not say which
 window it was: the restore goes by the key and the number of events alone.
 
-In event time, a
-program restored from a snapshot gives what the program that never
-stopped gives: the same results, in the same order, and the same counts,
-whether it was just compiled or went on past the snapshot. This holds for
-the snapshots this version writes. One written by an earlier version
+In event time, a program restored from a snapshot gives what the program that
+never stopped gives: the same results, in the same order, and the same counts,
+whether it was just compiled or went on past the snapshot. This holds for the
+snapshots this version writes. One written by an earlier version
 keeps the end of the windows given, the clock and a sliding window's next
 start to the millisecond. One older still keeps its events' times to the
 millisecond too, and neither the end of the windows given nor the clock.

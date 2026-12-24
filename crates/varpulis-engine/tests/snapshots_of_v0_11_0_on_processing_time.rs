@@ -91,7 +91,7 @@ fn runs(checkpoint: &EngineCheckpoint) -> Vec<&RunCheckpoint> {
 fn a_program_on_processing_time_has_no_reach() {
     let source = "stream S = A as a\n    -> B as b\n    .within(1h)\n    .emit(v: b.v)\n";
     let reach = |time| compile_on(time, source).reach();
-    assert_eq!(reach(Time::Event), Some(Duration::from_secs(3600)));
+    assert_eq!(reach(Time::Event), Some(Duration::from_hours(1)));
     assert_eq!(reach(Time::Processing), None);
 }
 

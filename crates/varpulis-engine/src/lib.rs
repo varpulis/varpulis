@@ -979,15 +979,16 @@ impl Program {
     /// of a join what it was and what it is. [`Program::reach`] says how a host
     /// whose snapshot is refused has the state back.
     ///
-    /// What can change between the two: a condition, an `.emit()`, an
-    /// aggregate, a constant, a mode, a `.within()`, the period of a timer, the
-    /// `.watermark()` or the `.allowed_lateness()` of a pattern or of a window,
-    /// a stream added, a rule that holds nothing, removed or changed; what has
-    /// been let in, and what a stream has given, stays as it was. What was
-    /// begun goes on, until the deadline it had, under the program as it is
-    /// now. A rule that held nothing and changed starts as one that is added
-    /// does, and a timer that has another period starts its schedule at the
-    /// time of the snapshot.
+    /// What can change between the two: a condition, a `.not()`, an `.emit()`,
+    /// an aggregate, a constant, the selection mode of a pattern (`.strict()`,
+    /// `.stnm()`, `.stam()`) or its emission mode (`.each()`, `.longest()`,
+    /// `.subsets()`), a `.within()`, the period of a timer, the `.watermark()`
+    /// or the `.allowed_lateness()` of a pattern or of a window, a stream added,
+    /// a rule that holds nothing, removed or changed; what has been let in, and
+    /// what a stream has given, stays as it was. What was begun goes on, until
+    /// the deadline it had, under the program as it is now. A rule that held
+    /// nothing and changed starts as one that is added does, and a timer that
+    /// has another period starts its schedule at the time of the snapshot.
     ///
     /// What no program writes is refused too: a snapshot cut short, or whose
     /// parts do not agree with one another, a match without an event that a
