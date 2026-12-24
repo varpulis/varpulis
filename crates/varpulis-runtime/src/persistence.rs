@@ -817,7 +817,9 @@ mod value_format {
         }
     }
 
-    /// Reads a float: a number, or `"NaN"`, `"inf"` or `"-inf"`.
+    /// Reads a float: a number, or `"NaN"`, `"inf"` or `"-inf"`. An earlier
+    /// version writes a null for the three of them, in JSON, and does not say
+    /// which: it reads as a NaN, which is above no number and below none.
     struct FloatSeed;
 
     impl<'de> DeserializeSeed<'de> for FloatSeed {
@@ -887,6 +889,10 @@ mod value_format {
                 "-inf" => Ok(f64::NEG_INFINITY),
                 _ => Err(E::invalid_value(Unexpected::Str(v), &self)),
             }
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<f64, E> {
+            Ok(f64::NAN)
         }
 
         /// A number as serde_json hands it over with `arbitrary_precision`
@@ -1936,7 +1942,7 @@ pub struct RunCheckpoint {
     pub current_state: usize,
     /// Stack of matched events
     pub stack: Vec<StackEntryCheckpoint>,
-    /// Captured events by alias, written and read back in the run's order
+    /// Captured events, by alias
     pub captured: IndexMap<String, HeldEvent, FxBuildHasher>,
     /// Event-time when this run started (ms since epoch)
     pub event_time_started_at_ms: Option<i64>,
@@ -2357,7 +2363,8 @@ mod tests {
 
     /// A float reads from a number, an integer too, or from "NaN", "inf"
     /// or "-inf", in JSON and, with `binary-codec`, in MessagePack. Any
-    /// other string is refused.
+    /// other string is refused. A null, which an earlier version writes for the
+    /// three, reads as a NaN, at any level of a value.
     #[test]
     fn a_float_reads_from_a_number_or_one_of_three_strings() {
         let float = |value: SerializableValue| match value {
@@ -2387,8 +2394,23 @@ mod tests {
                 "{text}: {err}"
             );
         }
-        assert!(read(r#"{"Float":null}"#).is_err());
+        for text in [
+            r#"{"Float":null}"#,
+            r#"{"Array":[{"Float":null}]}"#,
+            r#"{"Map":[["k",{"Float":null}]]}"#,
+        ] {
+            let mut value = read(text).unwrap();
+            while let SerializableValue::Array(_) | SerializableValue::Map(_) = value {
+                value = match value {
+                    SerializableValue::Array(mut items) => items.remove(0),
+                    SerializableValue::Map(mut entries) => entries.remove(0).1,
+                    other => other,
+                };
+            }
+            assert!(float(value).is_nan(), "{text}");
+        }
         assert!(read(r#"{"Float":true}"#).is_err());
+        assert!(read(r#"{"Int":null}"#).is_err());
         #[cfg(feature = "binary-codec")]
         {
             // A map of one entry, the variant's name, then the string.

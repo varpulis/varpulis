@@ -2246,17 +2246,19 @@ depth error (below), and the engine is left as it was.
 
 - In JSON, a float that is not finite is written as the string `"NaN"`,
   `"inf"` or `"-inf"`; MessagePack (`binary-codec`) writes it as a float.
-  The reader takes a number or one of the three strings, in either format,
-  and refuses anything else. A build where serde_json has its
-  `arbitrary_precision` feature, which Cargo turns on for every crate once
-  one crate asks for it, hands a number it does not read as a 64-bit
-  integer over as a map holding its text: the reader reads it as the
-  number, and refuses one past the floats, such as `1e400`, as a build
-  without the feature does. Every float reads back bit for bit, but a NaN
-  written as `"NaN"`, which reads back as `f64::NAN`. The engine treats
-  every NaN as one value: `==`, hashing, partition keys, the aggregates
-  (which skip a NaN), `sort()` (which has no value for a list holding one),
-  the predicate index, `min` and `max`, display and JSON output.
+  The reader takes a number or one of the three strings, in either
+  format, and a null, which an earlier version writes for all three in
+  JSON and which reads as a NaN. It refuses anything else. A build where
+  serde_json has its `arbitrary_precision` feature, which Cargo turns on
+  for every crate once one crate asks for it, hands a number it does not
+  read as a 64-bit integer over as a map holding its text: the reader
+  reads it as the number, and refuses one past the floats, such as
+  `1e400`, as a build without the feature does. Every float reads back
+  bit for bit, but a NaN written as `"NaN"`, which reads back as
+  `f64::NAN`. The engine treats every NaN as one value: `==`, hashing,
+  partition keys, the aggregates (which skip a NaN), `sort()` (which has
+  no value for a list holding one), the predicate index, `min` and `max`,
+  display and JSON output.
 - serde_json's `float_roundtrip` feature is on in the workspace: every JSON
   number Varpulis reads is read correctly rounded, in event payloads, in
   `Emit::to_json` and in snapshots, and so is every number a host's build
