@@ -1031,8 +1031,9 @@ pub struct EngineCheckpoint {
     /// event, and ends no run until then.
     #[serde(default)]
     pub made_type_clocks: HashMap<String, i64>,
-    /// What the streams have yet to read, and what they keep of the order
-    /// they read in: `None` while there is neither.
+    /// What the streams have yet to read, what they keep of the order they read
+    /// in, and how late what a silence left comes: `None` while there is none of
+    /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<WaitingCheckpoint>,
 }
@@ -1052,6 +1053,12 @@ pub struct WaitingCheckpoint {
     pub(crate) streams: HashMap<String, StreamWaitingCheckpoint>,
     /// How many input events and closes have a number so far.
     pub(crate) numbers: u64,
+    /// The types whose first event came behind the clock that an idle grace
+    /// gave those not read yet, each with that clock, in nanoseconds since the
+    /// epoch, while its own has not passed it: what comes of them is late by
+    /// it.
+    #[serde(default)]
+    pub(crate) first_behind_ns: HashMap<String, i64>,
 }
 
 /// What one stream has yet to read ([`WaitingCheckpoint`]).
@@ -1259,6 +1266,7 @@ impl WaitingCheckpoint {
             budgets,
             streams,
             numbers: _,
+            first_behind_ns: _,
         } = self;
         events.iter().try_for_each(event_within)?;
         let mut items = streams.iter().flat_map(|(name, stream)| {

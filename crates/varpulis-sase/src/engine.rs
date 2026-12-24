@@ -1723,7 +1723,10 @@ impl SaseEngine {
         if self.time_semantics == TimeSemantics::EventTime {
             self.release_kept();
             let closure_waits = self.resolved_emission_mode() != EmissionMode::Each;
-            self.steps = Steps::new(&self.nfa, closure_waits);
+            // A trend ends by group ([`Trends`]).
+            let takes_starts =
+                self.strategy == SelectionStrategy::SkipTillNextMatch && !self.trends.any();
+            self.steps = Steps::new(&self.nfa, closure_waits, takes_starts);
             let states = self.wait_states();
             self.partition_deadlines.time_completes(Arc::clone(&states));
             self.listed_deadlines.time_completes(states);
@@ -2158,8 +2161,9 @@ impl SaseEngine {
     /// Which runs the event at hand can find past their end where they were:
     /// those the pattern leaves there ([`Self::leaves_the_passed`]). In a
     /// pattern whose host ends its runs, those are the runs at a step that are
-    /// over before the clock of the host has passed them: only an event that
-    /// comes behind its type is stamped inside one.
+    /// over, the pattern having read past them, before the clock of the host
+    /// has passed them: only an event that comes behind its type is stamped
+    /// inside one.
     #[inline]
     fn past_end(&self, clocks: &StepClocks<'_>) -> Option<PastEnd> {
         if let Some(own) = self.leaves_the_passed(clocks) {
@@ -2172,15 +2176,19 @@ impl SaseEngine {
     }
 
     /// In a pattern whose host ends its runs, none that waits for a step and
-    /// that ends at this time or later is over. `None` when none is over at all
-    /// before the host's clock has passed it.
+    /// that ends at this time or later is over: the latest time the pattern
+    /// has read, less its `.watermark()`, has not passed it, or the clocks of
+    /// its step have not. `None` when none is over at all before the host's
+    /// clock has passed it.
     #[inline]
     fn over_at_a_step(&self, clocks: &StepClocks<'_>) -> Option<DateTime<Utc>> {
         if !clocks.are_known() || self.trends.any() {
             return None;
         }
         let steps = self.steps.as_ref().filter(|steps| steps.on_time)?;
-        steps.over_before(clocks)
+        let read =
+            varpulis_core::time_range::sub_std(self.max_timestamp?, self.max_out_of_orderness);
+        Some(steps.over_before(clocks)?.min(read))
     }
 
     /// Every [`SWEEP`] events, end the runs that are over in a pattern that

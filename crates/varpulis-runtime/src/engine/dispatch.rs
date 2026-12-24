@@ -176,8 +176,15 @@ pub(crate) struct StepInputs {
     /// By stream, the clock of each type its pattern's steps take, in the
     /// order of [`crate::sase::SaseEngine::step_types`].
     by_stream: FxHashMap<String, Box<[StepClock]>>,
-    /// The types that have a clock of their own ([`StepClock::Own`]).
+    /// The types that a pattern reads and that have a clock of their own
+    /// ([`StepClock::Own`]): what comes late of them does by that clock.
     own: FxHashSet<String>,
+    /// By stream, how far back the clock of each type that the runs of its
+    /// pattern wait for is held at the least, by the `.watermark()`s and the
+    /// windows on the way. A run already waits that much longer than its
+    /// deadline says. Left out for a pattern that waits for a type held back
+    /// by none.
+    held_back: FxHashMap<String, std::time::Duration>,
 }
 
 /// The clock of a type that a step takes.
@@ -190,6 +197,17 @@ enum StepClock {
     /// bound how far behind its inputs that is ([`gives_undated`]), so no
     /// clock of theirs says that the events of a time have all come.
     Own(String, Duration),
+}
+
+impl StepClock {
+    /// How far back it is held behind each type it goes by.
+    fn held_back(&self) -> impl Iterator<Item = Duration> + '_ {
+        let (fed, own) = match self {
+            Self::Fed(clock) => (&*clock.types, None),
+            Self::Own(_, behind) => (&[][..], Some(*behind)),
+        };
+        fed.iter().map(|(_, behind)| *behind).chain(own)
+    }
 }
 
 /// The clocks a pass follows, as they stood before what moved them: the input
@@ -283,6 +301,17 @@ macro_rules! step_times {
 use step_times;
 
 impl StepTimes<'_> {
+    /// How late the event at hand comes for the pattern of `stream`: by more
+    /// than what holds back the clocks its runs wait for, which covers the
+    /// rest ([`StepInputs::held_back`]).
+    pub(super) fn late_for(&self, stream: &str) -> std::time::Duration {
+        if self.late.is_zero() {
+            return self.late;
+        }
+        let held = self.steps.and_then(|steps| steps.held_back.get(stream));
+        held.map_or(self.late, |held| self.late.saturating_sub(*held))
+    }
+
     /// The clock of the `step`th type the runs of the pattern of `stream`
     /// wait for. `None` while a type feeding it has none: it ends no run.
     pub(super) fn of(&self, stream: &str, step: usize) -> Option<DateTime<Utc>> {
@@ -758,6 +787,14 @@ impl<'a> Graph<'a> {
         })
     }
 
+    /// The types that the pattern of the stream `name` reads and that have a
+    /// clock of their own ([`StepClock::Own`]).
+    fn undated_input(&mut self, name: &str) -> Vec<String> {
+        let mut read = self.inputs.get(name).cloned().unwrap_or_default();
+        read.retain(|ty| self.input_through(name, |input| input == *ty).undated);
+        read.into_iter().map(str::to_string).collect()
+    }
+
     /// What reaches the pattern of the stream `name` through the types that
     /// are `among` those it reads, held back by the stream's `.watermark()`.
     fn reaching_steps(&mut self, name: &str, among: impl Fn(&str) -> bool) -> Upstream {
@@ -1081,17 +1118,20 @@ impl Engine {
         let mut graph = self.graph();
         let mut inputs = StepInputs::default();
         for (name, stream) in &self.streams {
-            let steps = stream
-                .sase_engine
-                .as_ref()
-                .map_or(&[][..], |s| s.step_types());
-            if !steps.is_empty() {
-                let of: Box<[_]> = steps.iter().map(|ty| graph.step_clock(name, ty)).collect();
-                let own = of.iter().filter_map(|clock| match clock {
-                    StepClock::Own(ty, _) => Some(ty.clone()),
-                    StepClock::Fed(_) => None,
-                });
-                inputs.own.extend(own);
+            let Some(sase) = &stream.sase_engine else {
+                continue;
+            };
+            let steps = sase.step_types().iter();
+            let of: Box<[_]> = steps.map(|ty| graph.step_clock(name, ty)).collect();
+            inputs.own.extend(graph.undated_input(name));
+            let waits = graph.pattern_input(name).unwrap_or_default();
+            let steps = of.iter().flat_map(StepClock::held_back);
+            let held = steps.chain(waits.iter().map(|(_, behind)| *behind)).min();
+            let held = held.and_then(|held| held.to_std().ok());
+            if let Some(held) = held.filter(|held| !held.is_zero()) {
+                inputs.held_back.insert(name.clone(), held);
+            }
+            if !of.is_empty() {
                 inputs.by_stream.insert(name.clone(), of);
             }
         }
@@ -1332,13 +1372,26 @@ impl Engine {
     /// [`Self::judge_then_move_clock`] has moved that clock. An event no
     /// stream reads has none, nor does one with no usable time; and a
     /// `timer()` fire is not read from a source. A type read for the first
-    /// time had the clock that an idle grace gives those not read yet, if any.
-    fn late_by(&self, event: &SharedEvent) -> std::time::Duration {
-        let first = self.clock_was == DateTime::<Utc>::MIN_UTC;
-        let unread = self.unread_clock.filter(|_| first);
-        let was = unread.unwrap_or(self.clock_was);
-        if was <= event.timestamp || self.is_timer_event(&event.event_type) {
+    /// time had the clock that an idle grace gives those not read yet, if any,
+    /// and what follows of it is late by that one too, until its own has passed
+    /// it (`Engine::first_behind`).
+    fn late_by(&mut self, event: &SharedEvent) -> std::time::Duration {
+        if self.is_timer_event(&event.event_type) {
             return std::time::Duration::ZERO;
+        }
+        let mut was = self.clock_was;
+        if was == DateTime::<Utc>::MIN_UTC {
+            if let Some(unread) = self.unread_clock.filter(|at| *at > event.timestamp) {
+                self.first_behind
+                    .insert(event.event_type.to_string(), unread);
+                was = unread;
+            }
+        } else if let Some(unread) = self.first_behind.get(&*event.event_type) {
+            if *unread > was {
+                was = *unread;
+            } else {
+                self.first_behind.remove(&*event.event_type);
+            }
         }
         (was - event.timestamp).to_std().unwrap_or_default()
     }
@@ -2459,17 +2512,19 @@ impl Engine {
             self.work_out_step_inputs();
         }
         let own = self.step_inputs.as_ref().map(|steps| &steps.own);
-        if own.is_some_and(|own| own.contains(&*event.event_type)) {
-            self.move_made_clock(event);
-        }
-        let times = if self.may_wait_for_steps() || !cause.late.is_zero() {
+        let lag = if own.is_some_and(|own| own.contains(&*event.event_type)) {
+            self.move_made_clock(event)
+        } else {
+            cause.late
+        };
+        let times = if self.may_wait_for_steps() || !lag.is_zero() {
             let upto = match cause.from {
                 (0, _) => DateTime::<Utc>::MAX_UTC,
                 _ => cause.due,
             };
             Some(StepTimes {
                 upto,
-                late: cause.late,
+                late: lag,
                 ..step_times!(self)
             })
         } else {
@@ -2560,20 +2615,22 @@ impl Engine {
     }
 
     /// Take in the time of `event`, of a type whose clock is its own
-    /// ([`StepClock::Own`]): one a stream made, or an input event.
+    /// ([`StepClock::Own`]): one a stream made, or an input event. How late it
+    /// comes by that clock, as an input event does by that of its type
+    /// ([`Self::late_by`]).
     #[cold]
-    fn move_made_clock(&mut self, event: &Event) {
+    fn move_made_clock(&mut self, event: &Event) -> std::time::Duration {
         if event.time_unreadable() {
-            return;
+            return std::time::Duration::ZERO;
         }
         let at = event.timestamp;
-        match self.made_type_clocks.get_mut(&*event.event_type) {
-            Some(clock) => *clock = at.max(*clock),
-            None => {
-                self.made_type_clocks
-                    .insert(event.event_type.to_string(), at);
-            }
-        }
+        let Some(clock) = self.made_type_clocks.get_mut(&*event.event_type) else {
+            self.made_type_clocks
+                .insert(event.event_type.to_string(), at);
+            return std::time::Duration::ZERO;
+        };
+        let was = std::mem::replace(clock, at.max(*clock));
+        (was - at).to_std().unwrap_or_default()
     }
 
     /// Run one event through a stream: past the filter of its source in a

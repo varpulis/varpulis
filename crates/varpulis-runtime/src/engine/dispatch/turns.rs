@@ -655,11 +655,18 @@ impl Turns {
     /// stream that reads its type: each comes after the stream that gave it,
     /// whose results carry no type but those the load saw
     /// ([`StreamDefinition::carries`]).
-    fn give(&mut self, event: &SharedEvent, index: usize, source: &Source) {
+    fn give(
+        &mut self,
+        event: &SharedEvent,
+        index: usize,
+        source: &Source,
+        late: Option<std::time::Duration>,
+    ) {
         let Some(readers) = self.readers(&event.event_type) else {
             return;
         };
-        let turn = self.turn_of(event, index, source);
+        let mut turn = self.turn_of(event, index, source);
+        turn.late = late.unwrap_or(turn.late);
         for reader in &readers.seats {
             let seat = reader.seat;
             debug_assert!(seat > self.now, "a stream reads what comes after it");
@@ -1248,7 +1255,7 @@ impl Engine {
         if self.step_inputs.is_none() {
             self.work_out_step_inputs();
         }
-        self.note_made(event);
+        let late = self.note_made(event).unwrap_or(late);
         let late_for = late_for.as_deref();
         let refused = late_for.and_then(|late| self.refused(event, late));
         if let Some(turns) = &mut self.turns {
@@ -1328,14 +1335,16 @@ impl Engine {
     }
 
     /// Move the clock of the type of `event`, when it has one of its own that
-    /// a step goes by ([`super::StepClock::Own`]).
-    fn note_made(&mut self, event: &SharedEvent) {
-        let own = self.step_inputs.as_ref().map(|steps| &steps.own);
-        if own.is_some_and(|own| own.contains(&*event.event_type)) {
-            let was = self.made_type_clocks.get(&*event.event_type).copied();
-            self.moved.note_made(&event.event_type, was);
-            self.move_made_clock(event);
+    /// a pattern goes by ([`super::StepClock::Own`]). How late the event comes
+    /// by it.
+    fn note_made(&mut self, event: &SharedEvent) -> Option<std::time::Duration> {
+        let own = self.step_inputs.as_ref().map(|steps| &steps.own)?;
+        if !own.contains(&*event.event_type) {
+            return None;
         }
+        let was = self.made_type_clocks.get(&*event.event_type).copied();
+        self.moved.note_made(&event.event_type, was);
+        Some(self.move_made_clock(event))
     }
 
     /// The end of the input: a turn for each stream, in which it reads all it
@@ -1642,10 +1651,12 @@ impl Engine {
         }
         if routed {
             for (i, event) in result.output_events.iter().enumerate() {
-                if !turns.end {
-                    self.note_made(event);
-                }
-                turns.give(event, i, source);
+                let late = if turns.end {
+                    None
+                } else {
+                    self.note_made(event)
+                };
+                turns.give(event, i, source, late);
             }
         }
     }

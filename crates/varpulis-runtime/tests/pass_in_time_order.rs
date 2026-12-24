@@ -637,14 +637,14 @@ fn a_wait_an_event_behind_the_patterns_clock_starts_waits_as_much_longer() {
     let calls = calls(&one_by_one, &types);
     // The pass before the event at 1,301 s, and none sooner.
     assert!(calls[..6].iter().all(Vec::is_empty), "{calls:?}");
-    let given = ["Q@600000000000 u=\"e\"", "W@629999999999 c=1"];
-    assert_eq!(calls[6], given, "{calls:?}");
-    // `X` takes the event at 300 s as late.
-    assert_eq!(one_by_one.late, 1, "{calls:?}");
+    assert_eq!(calls[6], ["Q@600000000000 u=\"e\""], "{calls:?}");
+    assert!(calls[7..].iter().all(Vec::is_empty), "{calls:?}");
+    // `X` takes the event at 300 s as late, and `W` the match.
+    assert_eq!(one_by_one.late, 2, "{calls:?}");
     for feed in FEEDS {
         let run = run_sync(&src, &input, feed);
         assert_eq!(run.of(&types), one_by_one.of(&types), "{feed:?}");
-        assert_eq!(run.late, 1, "{feed:?}");
+        assert_eq!(run.late, 2, "{feed:?}");
     }
 }
 

@@ -975,13 +975,17 @@ a login stamped 10:25 has been read by then.
 
 - In `A -> B -> C`, a run that holds its A needs a B and a C: it ends once the
   clock of either has passed its deadline. One that waits for `B or C` ends once
-  both clocks have, and so does one that holds one event of `B and C`.
+  both clocks have, and so does one that holds one event of `B and C`. In
+  `all A -> B` under `.stnm()`, an A that an open run takes opens none: the run
+  ends once the clocks of B and of A both have, so an A that comes late, but
+  inside its `within`, is still taken by it.
 - An event that comes behind another of its own type gives its run as much
   longer as it came late: what else the run needs can lag as much, where one
   key's events come behind another's. A login of a slow site, read eight minutes
   behind the latest login, keeps its run for eight more minutes by the clock of
   the uploads. Of the events a run holds, the one furthest behind decides.
-  Whether an event is inside the `within` is still judged by its own time.
+  Whether an event is inside the `within` is still judged by its own time. What
+  a `.watermark()` holds back already covers as much of that lag.
 - A run is given up at an event the pattern itself reads past that. An event
   that lags more than those its run holds, read after a later one of its type,
   may still find it when a stream on the way kept that later one from the
@@ -992,9 +996,10 @@ a login stamped 10:25 has been read by then.
   absence.
 - A step fed through a count window, or a session window, whose events go on
   without an `.aggregate()` goes by the latest time among the events that reach
-  it, less what a `.watermark()` on the way holds back. Nothing bounds how far
-  behind their sources those events are dated, so no source says when they have
-  all come, and no idle grace moves that clock.
+  it, less what a `.watermark()` on the way holds back, and one of these events
+  comes late by that time. Nothing bounds how far behind their sources those
+  events are dated, so no source says when they have all come, and no idle grace
+  moves that clock.
 - Runs that wait for a rare type stay open, and count against the pattern's
   maximum of [10,000](../language/syntax.md#conditions-without-a-value). Those
   that wait for a type never read do too, up to that maximum, on a live stream

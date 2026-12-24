@@ -27,9 +27,14 @@ join or cancel a partial match is still judged by their own time against the
   (`Program::set_max_runs`), an absence whose deadline the clock has passed gives
   its alert, the earliest first.
 - An event that lags more than the events before it in its partial match can
-  still find it given up: `.watermark(out_of_order: ...)` covers that lag.
+  still find it given up: `.watermark(out_of_order: ...)` covers that lag. What
+  it holds back covers as much of the wait: only the rest of a lag makes a
+  partial match wait longer still.
 - In a pattern that ends with an absence, a partial match that waits for a step is
   given up once the clock of that step has passed its deadline, as in any other.
+- Under `.stnm()`, a partial match that starts with a closure lasts until the
+  closure's own type has passed its deadline too: a failed login that comes late
+  goes on with the attempts it belongs to, and starts no others.
 
 ### Changed (breaking): a trend past its `within` ends by its own readings
 

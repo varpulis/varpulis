@@ -632,7 +632,7 @@ fn a_run_opened_late_takes_what_comes_with_its_first_event() {
             "",
             &both[..1],
         ),
-        (two, "Login as l -> Two as t -> NOT Logout", "", &both[1..]),
+        (two, "Login as l -> Two as t -> NOT Logout", "", &both),
         (
             activity,
             "(Login as l and Activity as a) -> NOT Logout",
@@ -1272,63 +1272,72 @@ stream Alert = P
 /// wall clock took through it, whether a type was read before or not. A run opens
 /// as late, so its next step finds it, and so does what cancels it, though the
 /// clock is past its deadline. Its alert comes later than its deadline by as much,
-/// whether the `within` is shorter than the silence or longer.
+/// whether the `within` is shorter than the silence or longer, and all the same
+/// where the program restarts at each of these events.
 #[test]
 fn the_runs_of_a_silence_find_the_rest_of_its_events() {
-    let shorter = ("10s", ["@1149s", "@1160s"], "1160: Alert user=\"ann\" @70");
-    let longer = (
-        "30m",
-        ["@2939s", "@2950s"],
-        "2950: Alert user=\"ann\" @1860",
-    );
-    let forms = [shorter, longer].into_iter().flat_map(|times| {
-        let by_key = ["", "\n    partition by user"].into_iter();
-        by_key.flat_map(move |by_key| [(times, by_key, true), (times, by_key, false)])
-    });
-    for ((within, last, alert), by_key, login) in forms {
-        let vpl = format!(
-            "pattern P = Login as l
-    -> Upload where user == l.user as u
+    let before = "@0s Logout { user: \"eve\" }
+@0s Login { user: \"eve\" }
+@0s Upload { user: \"eve\" }
+@1s Logout { user: \"eve\" }
+";
+    let after = "@60s Login { user: \"ann\" }
+@61s Upload { user: \"ann\" }
+@62s Login { user: \"bob\" }
+@63s Upload { user: \"bob\" }
+@65s Login { user: \"cat\" }
+@66s Upload { user: \"cat\" }
+@80s Logout { user: \"eve\" }
+@64s Logout { user: \"bob\" }
+";
+    for (within, still, past, [ann, cat]) in [
+        ("10s", 1149, 1160, [70, 75]),
+        ("30m", 2939, 2950, [1860, 1865]),
+    ] {
+        let alerts = [("ann", ann), ("cat", cat)]
+            .map(|(user, due)| format!("{past}: Alert user=\"{user}\" @{due}"));
+        let last =
+            format!("@{still}s Logout {{ user: \"eve\" }}\n@{past}s Logout {{ user: \"eve\" }}\n");
+        let upload = "\n    -> Upload where user == l.user as u";
+        let by_user = "\n    partition by user";
+        for (step, by_key) in [(upload, ""), (upload, by_user), ("", ""), ("", by_user)] {
+            let vpl = format!(
+                "pattern P = Login as l{step}
     -> NOT Logout where user == l.user
     within {within}{by_key}
 
 stream Alert = P
     .emit(user: l.user)
 "
-        );
-        let mut program = compile(&vpl);
-        program.set_idle_grace(Some(Duration::from_mins(1)));
-        let before = "@0s Logout { user: \"eve\" }
-@0s Login { user: \"eve\" }
-@0s Upload { user: \"eve\" }
-@1s Logout { user: \"eve\" }
-";
-        for event in events(before) {
-            if login || *event.event_type != *"Login" {
-                assert!(program.feed(event).unwrap().is_empty());
+            );
+            let started = || {
+                let mut program = compile(&vpl);
+                program.set_idle_grace(Some(Duration::from_mins(1)));
+                program
+            };
+            for (login, restarts) in [(true, false), (false, false), (true, true), (false, true)] {
+                let mut program = started();
+                for event in events(before) {
+                    if login || *event.event_type != *"Login" {
+                        assert!(program.feed(event).unwrap().is_empty());
+                    }
+                }
+                let later = Instant::now() + Duration::from_mins(20);
+                assert!(program.tick_at(later).unwrap().is_empty());
+                let mut given = Vec::new();
+                for event in events(&format!("{after}{last}")) {
+                    let call = event.timestamp.timestamp();
+                    let results = shown(&program.feed(event).unwrap());
+                    given.extend(results.iter().map(|result| format!("{call}: {result}")));
+                    if restarts {
+                        let snapshot = program.snapshot().unwrap();
+                        program = started();
+                        program.restore(&snapshot).unwrap();
+                    }
+                }
+                assert_eq!(given, alerts, "a login before: {login}, {restarts}, {vpl}");
             }
         }
-        let later = Instant::now() + Duration::from_mins(20);
-        assert!(program.tick_at(later).unwrap().is_empty());
-        let [still, past] = last;
-        let after = format!(
-            "@60s Login {{ user: \"ann\" }}
-@61s Upload {{ user: \"ann\" }}
-@62s Login {{ user: \"bob\" }}
-@63s Upload {{ user: \"bob\" }}
-@80s Logout {{ user: \"eve\" }}
-@64s Logout {{ user: \"bob\" }}
-{still} Logout {{ user: \"eve\" }}
-{past} Logout {{ user: \"eve\" }}
-"
-        );
-        let mut given = Vec::new();
-        for event in events(&after) {
-            let call = event.timestamp.timestamp();
-            let results = shown(&program.feed(event).unwrap());
-            given.extend(results.iter().map(|result| format!("{call}: {result}")));
-        }
-        assert_eq!(given, [alert], "a login before: {login}, {vpl}");
     }
 }
 
@@ -1886,6 +1895,79 @@ stream Win = C.window(5s).aggregate(n: count()).emit(n: n)
     assert_eq!(last, ["Late", "Win", "Late"], "{calls:?}");
 }
 
+/// Under `.stnm()`, a failed login that comes late goes on with the attempts it
+/// belongs to, though the login of another user has passed their end: it starts
+/// no others, so the next ones are found as in time order.
+#[test]
+fn a_run_of_a_first_closure_takes_what_comes_late_inside_it() {
+    let input = events(
+        "@0s Failed { user: \"ann\" }
+@480s Failed { user: \"ann\" }
+@630s Success { user: \"bob\" }
+@720s Failed { user: \"ann\" }
+@1200s Success { user: \"ann\" }
+",
+    );
+    for by_key in ["", "\n    partition by user"] {
+        let vpl = format!(
+            "pattern Guess = all Failed as f
+    -> Success where user == f.user as s
+    within 10m{by_key}
+
+stream Alert = Guess
+    .stnm()
+    .longest()
+    .emit(user: s.user, failures: count(f))
+"
+        );
+        for lag in [0, 156, 400] {
+            let input = lagging(&input, &[("Failed", lag)]);
+            let alert = ["Alert failures=1 user=\"ann\" @1200"];
+            assert_eq!(
+                found(&vpl, &input, "Alert"),
+                alert,
+                "{lag} s behind{by_key}"
+            );
+        }
+    }
+}
+
+/// What a `.watermark()` holds back, wherever it is declared, covers as much of
+/// the lag of a run's events: the run waits longer only for the rest.
+#[test]
+fn a_tolerance_covers_as_much_of_the_lag() {
+    let lines = "@20s Order { id: 1, ok: true }
+@21s Ack { id: 1, ok: true }
+@12s Order { id: 2, ok: true }
+";
+    for (tolerance, still) in [("", 25), ("5s", 25), ("8s", 25), ("30s", 47)] {
+        let holds = match tolerance {
+            "" => String::new(),
+            tolerance => format!(".watermark(out_of_order: {tolerance})"),
+        };
+        for (above, own) in [(holds.as_str(), ""), ("", holds.as_str())] {
+            let vpl = format!(
+                "stream Good = Ack{above}.where(ok == true)
+
+pattern Late = Order as o -> NOT Good where id == o.id within 5s
+
+stream Alert = Late{own}.emit(id: o.id)
+"
+            );
+            let past = still + 1;
+            let acks = format!(
+                "@{still}s Ack {{ id: 9, ok: true }}\n@{past}s Ack {{ id: 9, ok: true }}\n"
+            );
+            let alert = format!("{past}: Alert id=2 @17");
+            assert_eq!(
+                given(&vpl, &format!("{lines}{acks}"), "Alert"),
+                [alert],
+                "{vpl}"
+            );
+        }
+    }
+}
+
 /// Three keys send half a `within`, three and a hundred behind a fourth, whose
 /// own acks come one `within` behind its orders. What time completes is what it
 /// is with every event in time.
@@ -1914,7 +1996,7 @@ stream Out = P.emit(k: a.k, a: a.n)
         closure(""),
         closure("\n    .partition_by(k)"),
     ];
-    let of_the_keys = three_logs(0xACED, 40);
+    let of_the_keys = three_logs(3374, 40);
     let last = of_the_keys.last().unwrap().timestamp.timestamp() + 100;
     // The clocks go on while a key sends, on time or 6000 s behind.
     let beats = |ty: &str| {

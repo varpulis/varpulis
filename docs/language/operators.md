@@ -480,7 +480,9 @@ later one. What a window, an absence or a timer gives comes behind nothing, and
 a run it starts waits no longer. An `Ack` that lags more than the events of its
 run did can still come after the wait has ended, and it cancels nothing.
 `.watermark(out_of_order: 30s)` on the stream holds every deadline 30 seconds
-longer, so a lag within that bound still cancels.
+longer, so a lag within that bound still cancels. It covers as much of the lag
+of a run's events: where every type the run waits for is held back, only what
+its events lag beyond the least of these bounds makes it wait longer still.
 
 One event stamped far ahead, from a machine whose clock is a day fast, takes the
 clock of its type with it: the others of that type then come a day behind, and

@@ -687,7 +687,9 @@ fn execute_op_sync(
 
             if let Some(ref mut sase) = sase_engine {
                 let clock_of = |step| times?.of(stream_name, step);
-                let late = times.map_or(std::time::Duration::ZERO, |times| times.late);
+                let late = times.map_or(std::time::Duration::ZERO, |times| {
+                    times.late_for(stream_name)
+                });
                 let clocks = StepClocks::new(&clock_of).late_by(late);
                 for event in current_events.iter() {
                     // However many runs the event is offered to, a cut

@@ -915,7 +915,8 @@ stream Alert = Alone.emit(n: b.n)
 
 /// A wait of no length is over once the acks are past its start: an ack of
 /// the same instant still cancels it, and one behind an ack already read is
-/// over as it starts, in the call of its order.
+/// over as it starts, in the call of its order. Where the order comes a second
+/// behind another, the wait lasts a second.
 #[test]
 fn a_wait_of_no_length_ends_once_the_acks_are_past_its_start() {
     let rule = format!(
@@ -930,13 +931,19 @@ stream Alert = Unacked.emit(id: o.id)
         ("Ack", 1.0, "id:o1 ok:true"),
         ("Order", 2.0, "id:o2"),
         ("Ack", 5.0, "id:o9 ok:true"),
-        ("Order", 5.0, "id:o3"),
         ("Order", 4.0, "id:o4"),
+        ("Order", 5.0, "id:o3"),
+        ("Order", 4.0, "id:o5"),
         ("Ack", 6.0, "id:o9 ok:true"),
     ];
     assert_eq!(
         given(&rule, &input, &["Alert"]),
-        ["5: Alert o2 @2", "4: Alert o4 @4", "6: Alert o3 @5"]
+        [
+            "5: Alert o2 @2",
+            "4: Alert o4 @4",
+            "6: Alert o5 @4",
+            "6: Alert o3 @5"
+        ]
     );
 }
 
