@@ -653,13 +653,14 @@ impl JoinBuffer {
     /// The events of an outer join that come out alone, once no event of a
     /// time before `passed[s]` can match one of source `s`: each event of the
     /// source in no pair whose last instant, its own time plus the window, is
-    /// before that time. Each is dated at that instant, and they come in the
-    /// order of theirs, then in the order the join took them. The join lets go
-    /// of them: nothing matches them any more.
+    /// before that time, with its source. They come in the order of that
+    /// instant, then in the order the join took them. The join lets go of them:
+    /// nothing matches them any more, and [`Self::alone`] makes the result of
+    /// each.
     ///
     /// The clocks are those of the join's host: `passed` is where the events
     /// still to come from the other source start.
-    pub fn take_unmatched(&mut self, passed: &[DateTime<Utc>]) -> Vec<Event> {
+    pub fn take_unmatched(&mut self, passed: &[DateTime<Utc>]) -> Vec<(usize, SharedEvent)> {
         let mut alone = Vec::new();
         for (s, passed) in passed.iter().enumerate().take(self.unmatched.len()) {
             while self.next_unmatched(s).is_some_and(|at| at < *passed) {
@@ -671,14 +672,13 @@ impl JoinBuffer {
             }
         }
         alone.sort_by_key(|(_, waiting)| (waiting.event.timestamp, waiting.number));
-        let alone = alone.iter();
-        alone
-            .map(|(s, waiting)| self.alone(*s, &waiting.event))
-            .collect()
+        let alone = alone.into_iter();
+        alone.map(|(s, waiting)| (s, waiting.event)).collect()
     }
 
-    /// `event` of source `s`, with no event of the other sources.
-    fn alone(&self, s: usize, event: &SharedEvent) -> Event {
+    /// The result an outer join gives of `event` of source `s` alone: with no
+    /// event of the other sources, and dated at its last instant.
+    pub fn alone(&self, s: usize, event: &SharedEvent) -> Event {
         let mut events = vec![None; self.sources.len()];
         events[s] = Some(event);
         let mut result = self.result_of(&events);
@@ -1253,6 +1253,12 @@ mod tests {
             .with_field("value", value)
     }
 
+    /// What `join` gives alone once no event before the times `passed` can come.
+    fn let_out(join: &mut JoinBuffer, passed: &[DateTime<Utc>]) -> Vec<Event> {
+        let taken = join.take_unmatched(passed).into_iter();
+        taken.map(|(s, event)| join.alone(s, &event)).collect()
+    }
+
     #[test]
     fn test_join_buffer_correlates_matching_events() {
         let sources = vec!["A".to_string(), "B".to_string()];
@@ -1733,14 +1739,14 @@ mod tests {
 
         // At that instant an event of B can still match it.
         let never = DateTime::<Utc>::MIN_UTC;
-        assert!(buffer.take_unmatched(&[last_instant, never]).is_empty());
+        assert!(let_out(&mut buffer, &[last_instant, never]).is_empty());
         let past = last_instant + Duration::nanoseconds(1);
-        let alone = buffer.take_unmatched(&[past, never]);
+        let alone = let_out(&mut buffer, &[past, never]);
         assert_eq!(alone.len(), 1);
         assert_eq!(alone[0].timestamp, last_instant);
         assert_eq!(alone[0].get("A.value"), Some(&Value::Float(100.0)));
         assert_eq!(alone[0].get("B.symbol"), Some(&Value::Null));
-        assert!(buffer.take_unmatched(&[past, never]).is_empty(), "once");
+        assert!(let_out(&mut buffer, &[past, never]).is_empty(), "once");
         assert_eq!(buffer.stats().total_events, 0, "the join lets go of it");
     }
 
@@ -1796,7 +1802,7 @@ mod tests {
         assert!(buffer.add_event("B", event_b).is_none(), "it waits");
 
         let ended = DateTime::<Utc>::MAX_UTC;
-        let alone = buffer.take_unmatched(&[DateTime::<Utc>::MIN_UTC, ended]);
+        let alone = let_out(&mut buffer, &[DateTime::<Utc>::MIN_UTC, ended]);
         assert_eq!(alone.len(), 1);
         assert_eq!(alone[0].get("B.value"), Some(&Value::Float(200.0)));
         assert_eq!(alone[0].get("A.symbol"), Some(&Value::Null));
@@ -1843,7 +1849,7 @@ mod tests {
         // Neither comes out alone; one that finds no match does.
         buffer.add_event("B", create_event("B", "ETH", 300.0));
         let ended = DateTime::<Utc>::MAX_UTC;
-        let alone = buffer.take_unmatched(&[ended, ended]);
+        let alone = let_out(&mut buffer, &[ended, ended]);
         assert_eq!(alone.len(), 1);
         assert_eq!(alone[0].get("B.symbol"), Some(&Value::Str("ETH".into())));
         assert_eq!(alone[0].get("A.symbol"), Some(&Value::Null));
@@ -2247,7 +2253,7 @@ mod tests {
                 assert_eq!(given, want, "{what}");
             }
             alone.sort_by_key(|(t, _)| *t);
-            let left = join.take_unmatched(&vec![DateTime::<Utc>::MAX_UTC; count]);
+            let left = let_out(&mut join, &vec![DateTime::<Utc>::MAX_UTC; count]);
             let left = left.iter().map(|event| {
                 let mut x = sources.iter().filter_map(|s| event.get(&format!("{s}.x")));
                 let x = x.next().and_then(Value::as_int).unwrap();
@@ -2482,7 +2488,7 @@ mod tests {
         let paired = held().add_shared("B", Arc::clone(&b)).unwrap();
         let after = restored().add_shared("B", Arc::clone(&b)).unwrap();
         let alone = |mut join: JoinBuffer| {
-            let mut alone = join.take_unmatched(&[DateTime::<Utc>::MAX_UTC; 2]);
+            let mut alone = let_out(&mut join, &[DateTime::<Utc>::MAX_UTC; 2]);
             assert_eq!(alone.len(), 1);
             alone.remove(0)
         };
@@ -2549,8 +2555,7 @@ mod tests {
             let with_value = event.with_field(name, 6i64);
             [with_object, with_value].map(|event| {
                 assert!(join.add_event("A", event).is_none());
-                join.take_unmatched(&[DateTime::<Utc>::MAX_UTC; 2])
-                    .remove(0)
+                let_out(&mut join, &[DateTime::<Utc>::MAX_UTC; 2]).remove(0)
             })
         };
         for (name, bare) in [

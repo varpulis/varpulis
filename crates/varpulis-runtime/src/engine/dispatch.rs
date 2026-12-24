@@ -418,6 +418,17 @@ pub(super) type DatedEvents = (WindowEnd, Vec<SharedEvent>);
 /// next few.
 const CLOSES_AT_ONCE: usize = 64;
 
+/// What time has completed in a stream ([`Engine::collect_absences`]).
+#[derive(Debug)]
+enum Completed {
+    /// The matches of its pattern, and the index of the op after the
+    /// pattern's, which runs on them.
+    Matches(usize, Vec<SharedEvent>),
+    /// The events that its outer join gives alone, each with its source. They
+    /// can be many: the result of each is made as its close begins.
+    Alone(Vec<(usize, SharedEvent)>),
+}
+
 /// Leave the last instant of a time window that closed, which `ended`
 /// gives, on the `.aggregate()`s among the ops of `stream` from
 /// `start_idx`, which run on what the window gave: each gives it its
@@ -2257,22 +2268,24 @@ impl Engine {
         &mut self,
         closer: &WindowCloser,
         wm: DateTime<Utc>,
-        collected: Option<(usize, Vec<SharedEvent>)>,
+        collected: Option<Completed>,
         inputs: &mut Inputs,
         below: &mut Below<'_>,
     ) -> Result<(), super::error::EngineError> {
-        if let Some((start_idx, matches)) = collected {
-            self.pass_closes += 1;
-            // The pipeline of a join starts with what the join gives.
-            if start_idx == 0 {
-                return self.close_alone(closer, matches, inputs, below);
+        self.pass_closes += u64::from(collected.is_some());
+        match collected {
+            Some(Completed::Matches(start_idx, matches)) => {
+                let start = (start_idx, pipeline::SkipFlags::none());
+                for matches in by_deadline(matches) {
+                    let input = inputs.add();
+                    let _input = inputs.lend(input);
+                    self.run_closed(closer, matches, start, None, input, below)?;
+                }
             }
-            let start = (start_idx, pipeline::SkipFlags::none());
-            for matches in by_deadline(matches) {
-                let input = inputs.add();
-                let _input = inputs.lend(input);
-                self.run_closed(closer, matches, start, None, input, below)?;
+            Some(Completed::Alone(events)) => {
+                return self.close_alone(closer, events, inputs, below);
             }
+            None => {}
         }
         if !closer.windows {
             return Ok(());
@@ -2313,15 +2326,26 @@ impl Engine {
     fn close_alone(
         &mut self,
         closer: &WindowCloser,
-        events: Vec<SharedEvent>,
+        events: Vec<(usize, SharedEvent)>,
         inputs: &mut Inputs,
         below: &mut Below<'_>,
     ) -> Result<(), super::error::EngineError> {
-        for event in events {
+        for (source, event) in events {
+            let Some(stream) = self.streams.get(&closer.stream) else {
+                break;
+            };
+            let Some(join) = &stream.join_buffer else {
+                break;
+            };
+            let mut alone = join.alone(source, &event);
+            drop(event);
+            alone.event_type = Arc::clone(&stream.name_arc);
+            let alone = vec![pipeline::made(alone)];
             let input = inputs.add_window(1);
             let _input = inputs.lend(input);
+            // The pipeline of a join starts with what the join gives.
             let start = (0, pipeline::SkipFlags::for_join());
-            self.run_closed(closer, vec![event], start, None, input, below)?;
+            self.run_closed(closer, alone, start, None, input, below)?;
         }
         Ok(())
     }
@@ -2491,13 +2515,12 @@ impl Engine {
     /// whose negated step saw no forbidden event before its deadline, and
     /// each closure that ends the pattern whose `within` has passed (under
     /// `.longest()` or `.subsets()`), as the event the pattern emits for it,
-    /// in the order of the times they carry, and the index of the op after
-    /// the pattern's, which runs on them. Of an outer join, what it gives alone
-    /// by then.
+    /// in the order of the times they carry. Of an outer join, what it gives
+    /// alone by then.
     fn collect_absences(
         stream: &mut StreamDefinition,
         (wm, absences_at): CloseTimes,
-    ) -> Option<(usize, Vec<SharedEvent>)> {
+    ) -> Option<Completed> {
         let at = absences_at?;
         let Some(sase) = stream.sase_engine.as_mut() else {
             return Self::collect_unmatched(stream, wm, at);
@@ -2525,20 +2548,15 @@ impl Engine {
         stream: &mut StreamDefinition,
         other: DateTime<Utc>,
         kept: DateTime<Utc>,
-    ) -> Option<(usize, Vec<SharedEvent>)> {
+    ) -> Option<Completed> {
         let join = stream.join_buffer.as_mut()?;
         let passed = if join.keeps(0) {
             [kept, other]
         } else {
             [other, kept]
         };
-        let alone = join.take_unmatched(&passed).into_iter();
-        let alone = alone.map(|mut event| {
-            event.event_type = Arc::clone(&stream.name_arc);
-            pipeline::made(event)
-        });
-        let alone: Vec<SharedEvent> = alone.collect();
-        (!alone.is_empty()).then_some((0, alone))
+        let alone = join.take_unmatched(&passed);
+        (!alone.is_empty()).then_some(Completed::Alone(alone))
     }
 
     /// The events the pattern of `stream` emits for the matches time
@@ -2548,7 +2566,7 @@ impl Engine {
         stream: &mut StreamDefinition,
         completed: &[crate::sase::MatchResult],
         wm: DateTime<Utc>,
-    ) -> Option<(usize, Vec<SharedEvent>)> {
+    ) -> Option<Completed> {
         if completed.is_empty() {
             return None;
         }
@@ -2566,7 +2584,7 @@ impl Engine {
             .map(|m| pipeline::sequence_match_event(&stream.name_arc, seq_cfg, m, wm, false))
             .collect();
         debug_assert!(matches.is_sorted_by_key(|e| e.timestamp));
-        Some((sequence_idx + 1, matches))
+        Some(Completed::Matches(sequence_idx + 1, matches))
     }
 
     /// Take from a stream's first time window the earliest of what event
