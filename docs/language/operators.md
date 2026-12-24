@@ -60,12 +60,14 @@ are (see [What a condition is](syntax.md#what-a-condition-is)).
 | `is null` | Null test: holds when the value is null or the event does not carry it | `a is null` |
 | `is not null` | Holds when the value is not null and the event carries it | `a is not null` |
 
-All six widen `int` to `float` when the two sides differ in numeric type, so
+An `int` and a `float` are compared as the numbers they are, so
 `DestinationPort == 445` holds whether the port arrived as `445` or `445.0`, and
-`.having(total == 100)` can be satisfied by an aggregate — every numeric
-aggregate returns a `float`. The same rule applies inside a `->` sequence step
-as in `.where()`. Two strings compare in code point order (`"2026-01-15" <
-"2026-02-01"`, and `"Z" < "a"`), two timestamps or two durations in time.
+`.having(total == 100)` can be satisfied by an aggregate, since every numeric
+aggregate returns a `float`. This holds past 2^53 too, where a `float` no longer
+holds every integer: `9007199254740993` is greater than `9007199254740992.0`.
+The same rule applies inside a `->` sequence step as in `.where()`. Two strings
+compare in code point order (`"2026-01-15" < "2026-02-01"`, and `"Z" < "a"`),
+two timestamps or two durations in time.
 
 `==` and `!=` have a value for any two values: values of different types are
 unequal, so `"5" == 5` is false and `"5" != 5` is true. Where the program says
@@ -77,6 +79,20 @@ different types (a string and an int, say): the predicate is neither true nor
 false, does not match, and counts in `filters_without_value`. A field the event
 does not carry has no value with any of the six (see
 [Conditions without a value](syntax.md#conditions-without-a-value)).
+
+### What is equal is one value
+
+Two lists are equal when they are of one length and each element is equal to
+the one in its place, and two maps or two structs when they have the same names,
+each with an equal value, in any order: `[7] == [7.0]` holds, as `7 == 7.0`
+does. A NaN is equal to a NaN, and to nothing else.
+
+What `==` holds equal is one everywhere, in a list or a map as alone:
+
+- one value for `==`, `!=`, `in`, `contains` and a step's condition;
+- one key for `.partition_by()`, `partition by` and a join's `.on()`;
+- one element for `unique`, `count_distinct`, `count(distinct())` and
+  `distinct_count`.
 
 `is` always has a value: `y is null` holds for an event without `y`, and for
 a `y` that is null. It takes `null` on its right and nothing else (E063): to

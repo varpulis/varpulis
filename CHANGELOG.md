@@ -41,6 +41,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `b["x"]` is `b.x`, for a step `b`, also in the key of a trend: `g == first["g"]`
   makes a group for each `g`.
 
+### Changed (breaking): what `==` holds equal is one value, one key, one element
+
+- An integer and a float are compared as the numbers they are at every level of
+  a list, a map or a struct, as they are alone: `[7] == [7.0]` holds, and so
+  does `{"a": 7} == {"a": 7.0}`. This is one rule for `==` and `!=`, `in`,
+  `contains`, `unique`, the condition of a step, the key of a `.partition_by()`,
+  of a `partition by` and of a join's `.on()`, `count_distinct`,
+  `count(distinct())` and `distinct_count`
+  ([What is equal is one value](docs/language/operators.md#what-is-equal-is-one-value)).
+- A rule keyed by a list or a map that carries one number now as `7`, now as
+  `7.0`, has one key for the two: one window, one set of runs or one side of a
+  join, whose results count the events of both. Such a rule gives fewer results,
+  each over more events, and a sequence or a join also matches across the two. A
+  rule keyed by a number or a text keeps its keys.
+- Past 2^53, where a float no longer holds every integer, `==`, `!=`, `<`, `<=`,
+  `>`, `>=` and `sort` compare the exact numbers: `9007199254740993` is greater
+  than `9007199254740992.0`, and equal to no float.
+- A null is no element for `count_distinct` and `distinct_count`, over a window
+  as over a step, and the count of nothing is 0 under each of their names, for a
+  field that no event has too: `distinct_count(b.nope)` is 0.
+- A count window by key, `.partition_by(k)` with `.window(3)`, forgets a key once
+  its window has given its result and holds nothing, and a count window takes
+  memory for the events it holds, whatever its size.
+- A snapshot of an earlier version restores. Where it holds two windows for what
+  is one key, their events go into one, in the order of their times.
+
+In `varpulis-core`, `Value::vpl_eq` is this equality, `Value::vpl_cmp`, which is
+new, the order that `<` and `sort` follow, and the hash of a `Value` and of a
+`PartitionKey` agrees with both. Rust's `==` between two `Value`s still tells `7`
+from `7.0`.
+
 ### Changed (breaking): a name alone is the event whose type is declared without it
 
 An alias, or the name of a type or of a source of a join, is the event where the
