@@ -6,10 +6,9 @@ says: VPL syntax: "The `all` keyword before an event type enables Kleene
   plus (`+`) semantics"; Core: "runs that reach the accept state produce
   output events". sase-patterns.md: under `.each()` (the default) a closure
   followed by a step gives "one per B, all emitted when C arrives", each
-  match binding the alias to its own B (Comparison Table, `.each()`); "A
-  `.where()` that reads anything else [than the last step's event with the
-  steps before it], or that follows a closure [...], filters the match"
-  (Inline Stream Patterns). Countries are numbers here (33 FR, 1 US, 49
+  match binding the alias to its own B (Comparison Table, `.each()`); a part
+  of a `.where()` on "the event of a closure" filters the match (Inline
+  Stream Patterns). Countries are numbers here (33 FR, 1 US, 49
   DE); the output is the same whether the `.where()` filters the matches or
   the closure (known doubt 1).
 events:

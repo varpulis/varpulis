@@ -10,11 +10,11 @@ states nothing: the program declares only a named pattern, which no stream
   reads", Reference Comparisons).
 
 example: stream FraudAlert = login as l
-says: Inline Stream Patterns: the `.where()` after the last step "decides
-  which event completes the run, as the step's own `where` would";
-  Per-Transition Constraints: the `within` "bounds the whole sequence,
-  counted from its first event". Each user's first transfer decides here,
-  so filtering the match would give the same (known doubt 1).
+says: Inline Stream Patterns: "A condition after the last step says which
+  event the run takes, as the `where` of that step does"; Per-Transition
+  Constraints: the `within` "bounds the whole sequence, counted from its first
+  event". Each user's first transfer decides here, so filtering the match
+  would give the same (known doubt 1).
 events:
 @0s login { user_id: 1 }
 @60s transfer { user_id: 1, amount: 6000 }
@@ -27,9 +27,8 @@ end
 
 example: stream FraudAlert = login as l
 says: Inline Stream Patterns, the page's rule for this example (known doubt
-  1): "A run closes with the event that completes it, so a filter on the
-  match would lose the user's transfer that follows another user's; the
-  condition is judged on each transfer instead."
+  1): "judged on the match, the condition of `FraudAlert` above would lose the
+  user's transfer that follows another user's".
 events:
 @0s login { user_id: 1 }
 @10s login { user_id: 2 }
@@ -38,6 +37,21 @@ events:
 @25s transfer { user_id: 1, amount: 100 }
 @30s transfer { user_id: 1, amount: 6000 }
 => FraudAlert { alert: "Suspicious transfer", user: 1 }
+end
+
+example: fn is_large(amount: float) -> bool:
+says: Inline Stream Patterns: "each purchase is judged on the four parts, and
+  the run waits for the first that passes them all": one too soon, one of
+  another user, a small one and one at home do not end the run.
+events:
+@0s {"event_type": "Login", "user": 1, "country": "BE"}
+@1s {"event_type": "Purchase", "user": 1, "amount": 2000.0, "card": {"country": "FR"}}
+@3s {"event_type": "Purchase", "user": 2, "amount": 3000.0, "card": {"country": "FR"}}
+@4s {"event_type": "Purchase", "user": 1, "amount": 40.0, "card": {"country": "FR"}}
+@5s {"event_type": "Purchase", "user": 1, "amount": 5000.0, "card": {"country": "BE"}}
+@6s {"event_type": "Purchase", "user": 1, "amount": 6000.0, "card": {"country": "FR"}}
+=> Abroad { user: 1, amount: 6000.0 }
+@7s {"event_type": "Purchase", "user": 1, "amount": 7000.0, "card": {"country": "FR"}}
 end
 
 example: stream Failed = Login.where(ok == false)
