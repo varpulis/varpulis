@@ -458,11 +458,11 @@ fn each_of_many_runs_waits_for_its_own_event() {
     }
 }
 
-/// A closure's event is the last of its match, which a run holds when a later
-/// step takes its own: under `.longest()`, as in a trend. Where each event of the
-/// closure has a match, what a field of it holds is read on that match.
+/// Under `.longest()`, as in a trend, a later step is compared with the last event of
+/// the closure, which the match has. Under `.each()`, it is with each event of it, and
+/// each has its match at the first event that fits it.
 #[test]
-fn a_later_step_is_compared_with_the_last_event_of_a_closure() {
+fn a_later_step_is_compared_with_the_events_of_a_closure_that_have_a_match() {
     let events = [
         ("A", r#""k": {"id": 0}, "v": 0"#),
         ("B", r#""k": {"id": 1}, "v": 1"#),
@@ -486,9 +486,15 @@ fn a_later_step_is_compared_with_the_last_event_of_a_closure() {
         assert_eq!(given, (vec![json!([2, 2])], false), "{condition}");
         let given = with("B.increasing(v) as b", ".longest()", condition);
         assert_eq!(given, (vec![json!([2, 2])], false), "{condition}");
+        let mut each = vec![json!([1, 1]), json!([2, 2])];
+        if condition.contains("count") {
+            each.remove(0);
+        }
+        for closure in ["all B as b", "B.increasing(v) as b"] {
+            let given = with(closure, ".each()", condition);
+            assert_eq!(given, (each.clone(), false), "{closure}, {condition}");
+        }
     }
-    let given = with("all B as b", ".each()", "c.k.id == b.k.id");
-    assert_eq!(given, (vec![json!([1, 1])], true));
 }
 
 /// The match of a run under `.longest()` has the last event of each closure. The step
@@ -871,19 +877,59 @@ fn a_name_that_a_condition_binds_is_not_that_of_a_step() {
 }
 
 /// What `check` says of a condition on an event of a closure, where the match of one
-/// that passes is lost, and what each writing that it names gives.
+/// that passes is lost, and what each writing that it names gives. Under `.each()`,
+/// none is: such a condition says which events of the closure have a match.
 #[test]
 fn check_warns_of_a_condition_on_an_event_of_a_closure() {
     const LARGE: (&str, &str) = ("Transfer", r#""user": "ann", "amount": 5000"#);
     const SMALL: (&str, &str) = ("Transfer", r#""user": "bob", "amount": 50"#);
     let login = "stream S = Login as l";
     let end = "\n    .within(1h)";
+    let subsets = format!("{end}\n    .subsets()");
     let warnings = |program: &str| compile(program).warnings().join("\n");
+    // Where the condition comes after an operator that acts on each match, and in a
+    // stream that reads the matches.
+    let elsewhere = |written: &str, emit: &str| {
+        let (pattern, condition) = written.rsplit_once("\n    .where").unwrap();
+        let below = pattern.replace("stream S", "stream M");
+        [
+            format!("{pattern}\n    .print(\"seen\")\n    .where{condition}{emit}"),
+            format!("{below}\nstream S = M\n    .where{condition}{emit}"),
+        ]
+    };
+    let emit = "\n    .emit(a: [t.amount, count(t)])\n";
+    let closure = format!("{login} -> all Transfer as t -> Logout as o{end}");
+    for (condition, events, meant) in [
+        (
+            "t.amount > 1000",
+            vec![ANN, SMALL, LOGOUT, LARGE, LOGOUT],
+            json!([5000, 2]),
+        ),
+        (
+            "t.user == l.user and o.user == l.user",
+            vec![ANN, LARGE, SMALL, LOGOUT],
+            json!([5000, 1]),
+        ),
+        (
+            "o.user == t.user and count(t) > 0",
+            vec![ANN, LARGE, ("Logout", r#""user": "bob""#), LOGOUT],
+            json!([5000, 1]),
+        ),
+    ] {
+        let written = format!("{closure}\n    .where({condition})");
+        let program = format!("{written}{emit}");
+        assert_eq!(run(&program, &events), [meant], "{program}");
+        assert!(!is_warned_about(&program), "{program}");
+        for program in elsewhere(&written, emit) {
+            assert!(is_warned_about(&program), "{program}");
+        }
+    }
     for (written, events, says, followed) in [
         // The first logout ends the closure.
         (
             format!(
-                "{login} -> all Transfer as t -> Logout as o{end}\n    .where(t.amount > 1000)"
+                "{login} -> all Transfer as t -> Logout as o{subsets}\n    \
+                 .where(t.amount > 1000)"
             ),
             vec![ANN, SMALL, LOGOUT, LARGE, LOGOUT],
             vec![
@@ -892,23 +938,7 @@ fn check_warns_of_a_condition_on_an_event_of_a_closure() {
                 "`count(t)` is of those alone",
             ],
             vec![format!(
-                "{login} -> all Transfer where amount > 1000 as t -> Logout as o{end}"
-            )],
-        ),
-        // The logout is one that the last transfer lets through.
-        (
-            format!(
-                "{login} -> all Transfer as t -> Logout as o{end}\n    \
-                 .where(t.user == l.user and o.user == l.user)"
-            ),
-            vec![ANN, LARGE, SMALL, LOGOUT],
-            vec![
-                "it is judged on a later step, on the last one alone",
-                "`all Transfer where user == l.user as t`",
-            ],
-            vec![format!(
-                "{login} -> all Transfer where user == l.user as t \
-                 -> Logout where user == l.user as o{end}"
+                "{login} -> all Transfer where amount > 1000 as t -> Logout as o{subsets}"
             )],
         ),
         (
@@ -937,27 +967,27 @@ fn check_warns_of_a_condition_on_an_event_of_a_closure() {
                  .longest()"
             )],
         ),
-        // The later step reads the closure's last event.
+        // Which logout is that of a subset's last transfer.
         (
             format!(
-                "{login} -> all Transfer as t -> Logout as o{end}\n    \
+                "{login} -> all Transfer as t -> Logout as o{subsets}\n    \
                  .where(o.user == t.user and count(t) > 0)"
             ),
             vec![ANN, LARGE, ("Logout", r#""user": "bob""#), LOGOUT],
             vec![
-                "each event of the closure `t` has a match",
-                "`Logout where user == t.user as o`",
+                "each subset of the events of `t` has a match",
+                "write `.each()`, where each event of `t` waits for its own, or `.longest()`",
             ],
-            vec![
-                format!("{login} -> all Transfer as t -> Logout where user == t.user as o{end}"),
-                format!(
-                    "{login} -> all Transfer as t -> Logout where user == t.user as o{end}\n    \
-                     .where(count(t) > 0)"
-                ),
-            ],
+            [".each()", ".longest()"]
+                .map(|mode| {
+                    format!(
+                        "{login} -> all Transfer as t -> Logout as o{end}\n    {mode}\n    \
+                         .where(o.user == t.user and count(t) > 0)"
+                    )
+                })
+                .to_vec(),
         ),
     ] {
-        let emit = "\n    .emit(a: [t.amount, count(t)])\n";
         let program = format!("{written}{emit}");
         assert_eq!(run(&program, &events), Vec::<Value>::new(), "{program}");
         let warned = warnings(&program);
@@ -970,11 +1000,7 @@ fn check_warns_of_a_condition_on_an_event_of_a_closure() {
             assert!(!is_warned_about(&followed), "{followed}");
         }
         // Wherever it filters the match.
-        let (pattern, condition) = written.rsplit_once("\n    .where").unwrap();
-        let printed = format!("{pattern}\n    .print(\"seen\")\n    .where{condition}{emit}");
-        let below = pattern.replace("stream S", "stream M");
-        let below = format!("{below}\nstream S = M\n    .where{condition}{emit}");
-        for program in [printed, below] {
+        for program in elsewhere(&written, emit) {
             assert!(is_warned_about(&program), "{program}");
         }
     }

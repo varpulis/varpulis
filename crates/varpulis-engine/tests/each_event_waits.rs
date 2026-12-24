@@ -134,6 +134,56 @@ fn each_event_of_a_closure_waits_for_its_own() {
             vec!["failures=3 user=\"root\" @5"],
         ),
         (
+            "in one `.where()` with it",
+            format!(
+                "{}\n.emit(failures: count(fails) + 1, user: ok.user)",
+                failures.replace("fails.user)", "fails.user and count(fails) >= 2)")
+            ),
+            logins.to_string(),
+            vec!["failures=3 user=\"root\" @5"],
+        ),
+        (
+            "which events of the closure give a match",
+            "stream S = Login as l -> all Transfer as t -> Logout as o
+                .within(1h)
+                .where(t.amount > 1000)
+                .emit(amount: t.amount, n: count(t), out: o.n)"
+                .to_string(),
+            format!(
+                "@1s Login {{ user: \"root\" }}; @2s Transfer {{ amount: 50 }}; \
+                 @3s Logout {{ n: 1 }}; @4s Transfer {{ amount: 5000 }}; @5s Logout {{ n: 2 }}; \
+                 {ends}"
+            ),
+            vec!["amount=5000 n=2 out=2 @5"],
+        ),
+        (
+            "which of them, by what came before, and each with its own step",
+            "stream S = Login as l -> all Purchase as p -> Refund as r
+                .within(1h)
+                .where(p.amount > l.least and r.order == p.order)
+                .emit(bought: p.amount, n: count(p), order: r.order)"
+                .to_string(),
+            format!(
+                "@1s Login {{ least: 20 }}; @2s Purchase {{ order: \"o1\", amount: 10 }}; \
+                 @3s Purchase {{ order: \"o2\", amount: 90 }}; @4s Refund {{ order: \"o1\" }}; \
+                 @5s Purchase {{ order: \"o3\", amount: 30 }}; @6s Refund {{ order: \"o3\" }}; \
+                 @7s Refund {{ order: \"o2\" }}; {ends}"
+            ),
+            vec![
+                "bought=30 n=3 order=\"o3\" @6",
+                "bought=90 n=2 order=\"o2\" @7",
+            ],
+        ),
+        (
+            "which of them give a match when no event has come",
+            "pattern Unanswered = Login as l -> all Purchase as p
+                -> NOT Refund where order == p.order within 1h
+             stream S = Unanswered.where(p.amount > 20).emit(n: count(p), order: p.order)"
+                .to_string(),
+            format!("{bought}@5s Refund {{ order: \"o2\" }}; {ends}"),
+            vec!["n=3 order=\"o3\" @3601"],
+        ),
+        (
             "a step with its condition",
             "stream S = Login as l -> all Purchase as p -> Refund where order == p.order as r
                 .within(1h)

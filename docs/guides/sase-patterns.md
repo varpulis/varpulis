@@ -333,6 +333,25 @@ stream FailedAttempts = LoginFailed as first
 
 For `Start -> all B as b -> End` with 5 Bs, `.each()` emits **5 matches** when `End` arrives, one per B: each binds `b` to its own B and holds the closure as it stood at that B. If `End` never arrives, there is no match. An absence completes a closure as a step does: `Start -> all B as b -> NOT End` gives the 5 matches when the `within` passes without an `End`, each dated at the deadline. In a pattern with two closures the matches are one per event of the second, each with the first closure whole. A closure that ends the pattern (`Start -> all B as b`, no step after it) is the case that emits as it grows: one match each time it takes a B. Like any step, it skips the Bs its condition refuses and the events of other types, a new `Start` included, so the run goes on until its `within` passes; under `.strict()` the first event it refuses ends it. Without a `.within()` such a run would never close, and past the run cap each new `Start` would be dropped: a program that writes one is refused at load (E045), in every emission mode, unless something else ends the closure (below, under `.longest()`). A closure written without an alias (`A -> all B -> C`) gives the same matches as one with an alias.
 
+##### Each event waits for its own
+
+What comes after the closure and reads `b` is asked of each B:
+
+```vpl
+# One alert per purchase, at the first refund of its order
+stream Refunded = Login as l
+    -> all Purchase as p
+    -> Refund where order == p.order as r
+    .within(1h)
+    .emit(user: l.user, order: r.order, amount: p.amount)
+```
+
+The closure ends at the first event that the step takes for one of its events, and the others wait on for theirs, until the `within`: with purchases of orders 1 and 2, a refund of order 2 gives the match of the second purchase, and a later refund of order 1 that of the first. It is the same whether the condition stands in the step or in a `.where()` after the pattern (`.where(r.order == p.order)`).
+
+- An absence is each event's own: `Login as l -> all Purchase as p -> NOT Refund where order == p.order` gives, when the `within` passes, the match of each purchase that no refund answered. So is a `.not()`.
+- A `.where()` on the closure's event, `.where(p.amount > 100)`, says which purchases give a match. The others are in the closure, and in `count(p)`, and wait for nothing: a refund that no purchase waits for is not taken.
+- In a pattern with two closures it is each event of the second that waits. The first is over by then, and `b` alone names its last event.
+
 #### `.longest()` — Emit Once at Completion
 
 Emit **one consolidated match** when the pattern completes: when the step after the closure arrives, when the deadline of an absence after it passes, or, for a closure that ends the pattern, when the closure ends (below). The match contains the longest captured sequence; the alias is bound to the **last** captured event of that sequence.
@@ -422,7 +441,7 @@ stream X = Start -> all Reading as b -> End
 
 | Expression | Meaning |
 |---|---|
-| `b.id` | Field of the **last** captured B (ergonomic shortcut) |
+| `b.id` | Field of the B of the match: each B in turn under `.each()`, the last one under `.longest()` (ergonomic shortcut) |
 | `b.LEN` or `count(b)` | Number of captured Bs |
 | `b[i].field` | Field of the i-th captured B (zero-indexed) |
 | `b[0].field` / `first(b).field` | First captured B's field |
@@ -432,7 +451,7 @@ stream X = Start -> all Reading as b -> End
 | `distinct_count(b.field)` | Number of distinct values for `field` |
 | `stddev(b.field)`, `median(b.field)`, `count_distinct(b.field)`, the percentiles, `ema(b.field, n)` | The window aggregate of that name over the captured Bs |
 
-**Note**: `b.field` (without `.LEN` or indexing) returns the **last** captured event's field. This is a Varpulis-specific ergonomic shortcut. To get a specific element, use `b[i].field`. To get a list, use `collect(b.field)`. `first()` and `last()` take the closure: write `first(b).field`. Of a field, `first(b.xs)` is the first element of the list that the last B holds in `xs`: it is refused where `xs` is declared as no list (E046), and warned about where nothing declares it (W055).
+**Note**: `b.field` (without `.LEN` or indexing) returns the field of the B that the match is for, the last that it holds. This is a Varpulis-specific ergonomic shortcut. To get a specific element, use `b[i].field`. To get a list, use `collect(b.field)`. `first()` and `last()` take the closure: write `first(b).field`. Of a field, `first(b.xs)` is the first element of the list that the last B holds in `xs`: it is refused where `xs` is declared as no list (E046), and warned about where nothing declares it (W055).
 
 **Past twenty events.** The array holds the first twenty events a closure took ([the Kleene event cap](../language/operators.md#the-kleene-event-cap)), and the closure goes on. `b.LEN`, `count(b)`, `b[i]`, `collect()` and the aggregates read the array. `b.field` and `last(b).field` read the last event the closure took: after 25 Bs, `b.field` is the 25th's, `count(b)` is 20 and `b[b.LEN - 1].field` is the 20th's. The match then carries `_kleene_truncated: 5`. `match_count` is the number of events of the match, which has the 25 Bs under `.longest()`, and `match_rate` is that number per second of `match_duration_ms`.
 

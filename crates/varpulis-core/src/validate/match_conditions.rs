@@ -5,8 +5,11 @@
 //! choice: the event that meets it may be the next one, which completes
 //! nothing. So a `.where()` after a pattern is split at its `and`s, and each
 //! part is judged on the last step whose event it reads, as the `where` of that
-//! step is: it says which event the step takes. One on the last event of a closure
-//! is judged on the step after it. What no step can answer filters the match.
+//! step is: it says which event the step takes. One on the event of a closure is
+//! judged on the closure where each of its events waits for its own (`.each()`):
+//! it says which of them give a match. Where the match has the last event of the
+//! closure alone, it is judged on the step after it. What no step can answer
+//! filters the match.
 //!
 //! One function says which is which (`Pattern::conditions`). The engine makes the
 //! parts the conditions of their steps by it ([`settle`]), and the validator warns
@@ -289,9 +292,9 @@ struct Pattern<'p> {
     /// The name of the stream, which is the type of its matches.
     stream: &'p str,
     steps: Vec<Step<'p>>,
-    /// Whether a run gives one match, with the last event of each closure
-    /// (`.longest()`): the one that the steps after the closure read.
-    one_match: bool,
+    /// What a run gives: a match for each event of its last closure, one match, or
+    /// one for each subset.
+    mode: EmissionMode,
     selection: Option<SelectionMode>,
     key: Option<&'p str>,
     /// The named pattern that the stream reads, if it reads one.
@@ -341,10 +344,15 @@ impl<'p> Pattern<'p> {
             }
         }
         let subsets = StreamOp::EmissionMode(EmissionMode::Subsets);
+        let mode = match compiled.emits_at_end(ops) {
+            false => EmissionMode::Each,
+            true if ops.contains(&subsets) => EmissionMode::Subsets,
+            true => EmissionMode::Longest,
+        };
         Some(Self {
             stream,
             steps,
-            one_match: compiled.emits_at_end(ops) && !ops.contains(&subsets),
+            mode,
             selection: ops.iter().find_map(|op| match op {
                 StreamOp::SelectionMode(mode) => Some(*mode),
                 _ => None,
@@ -370,6 +378,30 @@ impl<'p> Pattern<'p> {
     fn ending(&self) -> Option<usize> {
         let takes = |step: &Step<'_>| step.takes != Takes::Nothing;
         self.steps.iter().rposition(takes)
+    }
+
+    /// The closure whose events each wait for their own: the last one, under
+    /// `.each()`, where a step or an absence follows it. A run may go past one that
+    /// is in an `or`, so no part is judged there.
+    fn waited(&self) -> Option<usize> {
+        let closure = |step: &Step<'_>| step.takes.is_a_closure();
+        let last = self.steps.iter().rposition(closure)?;
+        let mut others = self.steps[..last].iter().chain(&self.steps[last + 1..]);
+        let alone = !others.any(|step| step.rank == self.steps[last].rank);
+        let waits = self.mode == EmissionMode::Each && last + 1 < self.steps.len();
+        (waits && alone).then_some(last)
+    }
+
+    /// Whether the matches have the last event of the closure at `at`, and none of
+    /// the others, under its alias: those of `.longest()`, and those of `.each()`
+    /// where another closure comes after.
+    fn has_the_last(&self, at: usize) -> bool {
+        let mut later = self.steps[at + 1..].iter();
+        match self.mode {
+            EmissionMode::Longest => true,
+            EmissionMode::Each => later.any(|step| step.takes.is_a_closure()),
+            EmissionMode::Subsets => false,
+        }
     }
 
     /// What `name` stands for, alone or before a `.`.
@@ -486,25 +518,27 @@ impl<'p> Pattern<'p> {
     }
 
     /// The operand `condition` of a condition after the pattern, and the step that
-    /// judges it: the last one that it reads, where that step takes one event. After
-    /// a closure, whose last event the match has, it is the next one.
-    ///
-    /// `beside`: a part of the last step is beside it, in the forms of
-    /// [`Self::is_plain`]. That step then judges what reads a trend, or a closure
-    /// each of whose events has a match, by the last event of it.
-    fn part<'e>(&'e self, condition: &'e Expr, beside: bool) -> Part<'e> {
+    /// judges it: the last one that it reads. That is the closure where each of its
+    /// events waits for its own ([`Self::waited`]), and the step after a closure
+    /// whose last event the match has.
+    fn part<'e>(&'e self, condition: &'e Expr) -> Part<'e> {
         let mut found = Vec::new();
         self.reads(condition, &mut Vec::new(), &mut found);
+        let waited = self.waited();
         let (mut last, mut of_the_match) = (None::<(usize, Found<'_>)>, None);
         for read in found {
             let (at, of_a_step) = match read.read {
                 Read::Field(alias, ..) => {
                     let at = self.taken_as(alias);
                     let closure = at.is_some_and(|at| self.steps[at].takes.is_a_closure());
-                    (at, self.one_match || beside || !closure)
+                    (at, !closure || self.mode != EmissionMode::Subsets)
                 }
                 Read::Events(alias) => (self.taken_as(alias), false),
-                Read::Duration => (self.ending(), self.start().is_some()),
+                // One that an absence ends is over with the match.
+                Read::Duration => {
+                    let end = self.ending();
+                    (end, self.start().is_some() && end != waited)
+                }
                 Read::Time => (self.ending(), false),
                 Read::Count | Read::Other => (None, false),
             };
@@ -518,14 +552,14 @@ impl<'p> Pattern<'p> {
         }
         let of_the_steps = last.filter(|_| of_the_match.is_none());
         let judge = of_the_steps.and_then(|(at, _)| match self.steps[at].takes {
-            Takes::One => Some(at),
-            Takes::Several if self.one_match => self.next(at),
-            Takes::Several | Takes::Trend if beside => self.ending(),
+            _ if waited == Some(at) => waited,
+            Takes::One => Some(at).filter(|at| self.takes_conditions(*at)),
+            Takes::Several => self.next(at).filter(|at| self.takes_conditions(*at)),
             _ => None,
         });
         Part {
             condition,
-            judge: judge.filter(|at| self.takes_conditions(*at)),
+            judge,
             last,
             of_the_match,
         }
@@ -553,14 +587,9 @@ impl<'p> Pattern<'p> {
     }
 
     /// The step whose event `part` reads last, and what reads it, where it loses the
-    /// match of another event that a run could have taken. `judge`: the step that
-    /// judges it, where one does.
-    fn loses<'e>(&self, part: &Part<'e>, judge: Option<usize>) -> Option<(usize, Found<'e>)> {
+    /// match of another event that a run could have taken: `part` filters the match.
+    fn loses<'e>(&self, part: &Part<'e>) -> Option<(usize, Found<'e>)> {
         let (at, read) = part.last?;
-        // With the one match of a run, or on the step it reads, it picks the event.
-        if judge.is_some_and(|judge| judge == at || self.one_match) {
-            return None;
-        }
         let step = &self.steps[at];
         let closure = step.takes.is_a_closure();
         let of_one_event = match read.read {
@@ -590,10 +619,10 @@ impl<'p> Pattern<'p> {
             // The last event, where a run gives one match. Else each has its own,
             // up to the event of the next step, which ends the closure.
             Takes::Several | Takes::Trend if self.next(at).is_none() => {
-                self.one_match || step.takes == Takes::Trend
+                self.mode == EmissionMode::Longest || step.takes == Takes::Trend
             }
             Takes::Several | Takes::Trend => {
-                passes_over && (self.one_match || step.waited_for || judge.is_some())
+                passes_over && (self.mode == EmissionMode::Longest || step.waited_for)
             }
         };
         (of_one_event && has_a_choice).then_some((at, read))
@@ -608,17 +637,9 @@ impl<'p> Pattern<'p> {
 
     /// The `.where()`s of `ops` that read the match as the pattern gives it.
     fn conditions<'e>(&'e self, ops: &'e [StreamOp]) -> Vec<Condition<'e>> {
-        let ends = self.steps.last().filter(|step| step.takes == Takes::One);
-        let ends = ends.and_then(|step| step.alias);
-        // Up to the first `.where()` in other forms than those of `is_plain`.
-        let mut plain = true;
         let conditions = wheres(ops).into_iter().map(|(op, written, follows)| {
-            let reads_the_end = ends.is_some_and(|alias| written.mentions_name(alias));
-            plain = plain && (!reads_the_end || self.is_plain(written));
             let mut parts = Vec::new();
-            each_operand(written, &mut |operand| {
-                parts.push(self.part(operand, reads_the_end && plain));
-            });
+            each_operand(written, &mut |operand| parts.push(self.part(operand)));
             Condition {
                 op,
                 written,
@@ -627,37 +648,6 @@ impl<'p> Pattern<'p> {
             }
         });
         conditions.collect()
-    }
-
-    /// Whether `e` is written with fields of the steps, constants, operators
-    /// and functions of one value.
-    fn is_plain(&self, e: &Expr) -> bool {
-        let is_a_field =
-            |alias: &str, member: &str| self.taken_as(alias).is_some() && member != "LEN";
-        let mut plain = match e {
-            Expr::Ident(name) => name.split_once('.').is_some_and(|(a, f)| is_a_field(a, f)),
-            Expr::Member { expr, member } => {
-                return matches!(&**expr, Expr::Ident(alias) if is_a_field(alias, member));
-            }
-            Expr::Call { func, args } => {
-                let of_values = |name: &str| {
-                    OF_VALUES.contains(&name) || matches!(name, "min" | "max") && args.len() > 1
-                };
-                return matches!(&**func, Expr::Ident(name) if of_values(name))
-                    && args
-                        .iter()
-                        .all(|arg| matches!(arg, Arg::Positional(e) if self.is_plain(e)));
-            }
-            Expr::Index { expr, .. } => matches!(**expr, Expr::Array(_) | Expr::Map(_)),
-            Expr::Slice { .. }
-            | Expr::OptionalMember { .. }
-            | Expr::If { .. }
-            | Expr::Lambda { .. }
-            | Expr::Block { .. } => false,
-            _ => true,
-        };
-        e.each_child(&mut |child| plain = plain && self.is_plain(child));
-        plain
     }
 
     /// The condition `e` as the step at `at` reads it: the fields of its own
@@ -771,8 +761,10 @@ impl<'p> Pattern<'p> {
         let mut losses = Vec::new();
         for condition in self.conditions(ops) {
             for part in &condition.parts {
-                let judge = condition.judge(part);
-                let Some((at, read)) = self.loses(part, judge) else {
+                if condition.judge(part).is_some() {
+                    continue;
+                }
+                let Some((at, read)) = self.loses(part) else {
                     continue;
                 };
                 let (why, hint) = match condition.follows {
@@ -782,13 +774,9 @@ impl<'p> Pattern<'p> {
                     ),
                     _ => self.why(part, at, read),
                 };
-                let does = match judge {
-                    None => "filters the match",
-                    Some(_) => "is judged on a later step, on the last one alone",
-                };
                 losses.push(Loss {
                     op: Some(condition.op),
-                    message: format!("`.where()` {why}: it {does}, {}", self.lost(at, judge)),
+                    message: format!("`.where()` {why}: it filters the match, {}", self.lost(at)),
                     hint,
                 });
             }
@@ -801,8 +789,8 @@ impl<'p> Pattern<'p> {
     fn losses_below(&self, op: Option<usize>, condition: &Expr) -> Vec<Loss> {
         let mut losses = Vec::new();
         each_operand(condition, &mut |operand| {
-            let part = self.part(operand, false);
-            losses.extend(self.loses(&part, None).map(|(at, read)| {
+            let part = self.part(operand);
+            losses.extend(self.loses(&part).map(|(at, read)| {
                 let (stream, written) = (self.stream, render(operand));
                 let hint = match part.judge {
                     Some(_) => {
@@ -810,7 +798,7 @@ impl<'p> Pattern<'p> {
                     }
                     None => self.why(&part, at, read).1,
                 };
-                let lost = self.lost(at, None);
+                let lost = self.lost(at);
                 Loss {
                     op,
                     message: format!("`{written}` filters the matches of `{stream}`, {lost}"),
@@ -821,9 +809,8 @@ impl<'p> Pattern<'p> {
         losses
     }
 
-    /// What a condition on the event of the step at `at` loses, judged on the match
-    /// or on the later step `judge`.
-    fn lost(&self, at: usize, judge: Option<usize>) -> String {
+    /// What a condition on the event of the step at `at` loses, judged on the match.
+    fn lost(&self, at: usize) -> String {
         let step = &self.steps[at];
         let event = step.event_type;
         let first = |step: &Step<'_>| match step.takes {
@@ -831,8 +818,7 @@ impl<'p> Pattern<'p> {
             _ => format!("the first `{}` that fits its step", step.event_type),
         };
         if step.takes.is_a_closure() {
-            let each_has_one = !self.one_match && judge.is_none();
-            return match self.next(at).filter(|_| each_has_one) {
+            return match self.next(at).filter(|_| !self.has_the_last(at)) {
                 Some(next) => format!(
                     "and {} ends the closure, so a `{event}` that passes the condition after it \
                      gives no match",
@@ -937,8 +923,8 @@ impl<'p> Pattern<'p> {
                 format!("write {}: each event of the match has the key", its(&by))
             }
             Read::Field(closure, ..) => format!(
-                "{}: there, `{closure}` is the last event of the closure",
-                self.in_its_where(at, part.condition)
+                "write `.each()`, where each event of `{closure}` waits for its own, or \
+                 `.longest()`, where the last one does"
             ),
             _ => format!(
                 "say in that step's `where` which `{}` the run waits for, where it is not the \
@@ -948,7 +934,7 @@ impl<'p> Pattern<'p> {
         };
         let why = match found.read {
             Read::Field(closure, ..) => {
-                format!("each event of the closure `{closure}` has a match")
+                format!("each subset of the events of `{closure}` has a match")
             }
             _ => "only the match has it".to_string(),
         };
@@ -1018,7 +1004,7 @@ impl<'p> Pattern<'p> {
                      `last({closure}).timestamp`"
                 ),
             ),
-            Read::Field(_, field, _) if self.one_match || step.takes == Takes::Trend => {
+            Read::Field(_, field, _) if self.has_the_last(at) || step.takes == Takes::Trend => {
                 let mut last = part.condition.clone();
                 self.write_out(&mut last, None, &mut Vec::new());
                 read_the_last(&mut last, closure);
@@ -1053,37 +1039,6 @@ struct Loss {
     message: String,
     hint: String,
 }
-
-/// The functions of one value, whatever the event or the match.
-const OF_VALUES: &[&str] = &[
-    "abs",
-    "sqrt",
-    "floor",
-    "ceil",
-    "round",
-    "log",
-    "log10",
-    "exp",
-    "pow",
-    "clamp",
-    "len",
-    "trim",
-    "lower",
-    "lowercase",
-    "upper",
-    "uppercase",
-    "contains",
-    "starts_with",
-    "ends_with",
-    "regex_match",
-    "replace",
-    "substring",
-    "to_string",
-    "to_int",
-    "to_float",
-    "is_null",
-    "coalesce",
-];
 
 /// Adds the steps that the source of a sequence written in a stream makes.
 fn of_the_source<'p>(source: &'p StreamSource, steps: &mut Vec<Step<'p>>) {
@@ -1485,10 +1440,13 @@ pub struct Settled {
     /// The named pattern that the stream reads, with the conditions of this
     /// stream, which runs it in the place of the one declared.
     pub named: Option<SasePatternExpr>,
+    /// What an event of the last closure has to meet to give a match, as a step
+    /// reads it, where each of its events waits for its own.
+    pub gives: Option<Expr>,
     pub judged: Vec<Judged>,
 }
 
-/// What a step judges of the `.where()`s after its pattern.
+/// What a step, or a closure, judges of the `.where()`s after its pattern.
 #[derive(Debug, Clone)]
 pub struct Judged {
     /// The step, by how many come before it that wait for an event of their own:
@@ -1500,7 +1458,8 @@ pub struct Judged {
 }
 
 /// Makes each part of the `.where()`s after the pattern of a stream, in `ops`,
-/// the condition of the step that judges it. `None`: there is none.
+/// the condition of the step that judges it, or [`Settled::gives`] where that is a
+/// closure. `None`: there is none.
 pub fn settle<'p>(
     bodies: &Bodies<'_>,
     floats: &Floats,
@@ -1545,6 +1504,8 @@ pub fn settle<'p>(
             step += 1;
         }
     }
+    // It says nothing of what the closure takes, as a condition of its own does.
+    let gives = pattern.waited().and_then(|at| conditions[at].take());
     for (op, of_the_match) in left.into_iter().rev() {
         match of_the_match {
             Some(condition) => ops[op] = StreamOp::Where(condition),
@@ -1577,7 +1538,11 @@ pub fn settle<'p>(
             *own = Some(and(own.take(), condition));
         }
     }
-    Some(Settled { named, judged })
+    Some(Settled {
+        named,
+        gives,
+        judged,
+    })
 }
 
 /// Adds the condition of each step of `pattern`, in the order of
