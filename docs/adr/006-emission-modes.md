@@ -50,7 +50,7 @@ The default is **overridden to `Longest`** for monotonic patterns (`.increasing(
 
 `.subsets()` is the only mode that produces exponential output. We keep it available because:
 - It's the SASE+ paper's formal semantics — users doing spec compliance or research need it
-- The ZDD enumeration was already implemented; not exposing it would waste existing infrastructure
+- The enumeration of the subsets was already implemented; not exposing it would waste existing infrastructure
 
 It's capped at `MAX_ENUMERATION_RESULTS = 10_000` and documented prominently as "expert mode".
 
@@ -274,4 +274,4 @@ Users on v0.10.0 or earlier with patterns like `Start -> all B as b -> End` shou
 - `crates/varpulis-sase/src/engine.rs::resolved_emission_mode` — auto-resolution
 - `crates/varpulis-runtime/tests/sase_spec_compliance.rs` — oracle tests
 - `docs/guides/sase-patterns.md` — user guide with mode tables and examples
-- ADR-004: SASE+ Semantics (predecessor — established the NFA + ZDD architecture this ADR builds on)
+- ADR-004: SASE+ Semantics (predecessor — established the NFA architecture and the enumeration this ADR builds on)

@@ -44,6 +44,8 @@ Reaching `MAX_KLEENE_EVENTS` is reported rather than absorbed: the validator war
 
 The ZDD representation is the key insight: 100 Kleene events produce ~100 ZDD nodes rather than 2^100 explicit subsets. The subsets are materialized lazily only at enumeration time, and only those passing the filter are emitted.
 
+*Amended (2026-12-24):* every subset of what the closures list is a match, since no condition is put off to the enumeration (see below): there is nothing to filter, and nothing for a diagram to share. The subsets are counted off instead. A number for each closure says which of its events a match takes, the last one listed in the lowest bit; counted up from 1, the last closure's first, the numbers give each subset once, in one order, and each match is made when the one before it is done with ([ADR-009](009-evaluation-budget.md)). A run holds the events that its closures took and nothing else, and `varpulis-sase` does not use `varpulis-zdd`.
+
 ### Extension 2: Predicate classification (SIGMOD 2014 §5.2)
 
 Predicates on Kleene events are classified at compile time:
@@ -54,6 +56,8 @@ Predicates on Kleene events are classified at compile time:
 The `classify_predicate` function assigns each predicate to `PredicateClass::Contiguous` or `PredicateClass::Inconsistent`. Postponed predicates are stored in `state.postponed_predicate` on the Kleene NFA state.
 
 *Amended (2026-11-29):* the compiler no longer postpones a closure's condition. Inside a step, the evaluator reads `alias.field` from the last event the closure took (`push_at_kleene()` keeps it in `captured`), so a condition that references the closure's own alias is judged on each event as it arrives, written as a plain comparison (`v > x.v`) or inside an expression (`v > x.v * 1.1`), and both forms give the same matches. The enumeration of `state.postponed_predicate` remains for a condition set there through the Rust API, and it does not decide as the judgment on each event does: it judges each event of a combination against the one before it in that combination, so never a combination's first event, and it gives a match for every combination of the closure's events that passes, where the judgment on each event gives one.
+
+*Amended (2026-12-24):* a condition is judged as an event reaches its step, and no other time. A state of the NFA holds no postponed condition, and a run none to judge at its end. `classify_predicate` still says of a condition which of the two classes it is in.
 
 ### Extension 3: Temporal negation
 
@@ -144,6 +148,7 @@ Rejected because rule-based engines cannot express temporally-ordered patterns (
 - **SASE+ / Postponed Predicates (SIGMOD 2014)**: Mei and Madden. "ZStream: A Cost-based Query Processor for Adaptively Detecting Composite Events." *Related work on predicate classification and postponement for Kleene closures in CEP.*
 - **ZDD (BDD variant)**: Minato, S. "Zero-Suppressed BDDs for Set Manipulation in Combinatorial Problems." DAC 1993. The data structure used for Kleene closure enumeration.
 - `crates/varpulis-runtime/src/sase.rs` — SASE+ NFA implementation
-- `crates/varpulis-zdd/` — ZDD library for Kleene enumeration
+- `crates/varpulis-sase/src/kleene.rs`, `completed.rs` — what the closures of a run hold, and the matches made of it one at a time
+- `crates/varpulis-zdd/` — ZDD library, for the shared trends of several queries (`varpulis-runtime`, `zdd_unified/`)
 - `docs/guides/sase-patterns.md` — User-facing SASE pattern documentation
 - `crates/varpulis-runtime/src/pst/markov_chain.rs` — Pattern Markov Chain, which consumes the NFA for forecasting

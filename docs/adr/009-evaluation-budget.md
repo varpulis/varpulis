@@ -4,7 +4,7 @@
 **Date:** 2026-12-11
 **Amended:** 2026-12-12, a budget per input event; 2026-12-23, what a
 regular expression pays, values that are shared, the walks through them, and
-what waits to be read
+what waits to be read; 2026-12-24, what a match pays
 **Authors:** Varpulis Team
 
 ## Context
@@ -38,7 +38,8 @@ An evaluation pays for what it allocates, before it allocates it, and nothing
 for a value that it shares; the events that it emits take at most its bytes all
 together, written out in full, as if they shared nothing. An input event pays
 for each event that the engine emits or copies while it handles it, at that
-same size.
+same size. It pays for each match too, of a pattern or of a join, for as long as
+something holds it.
 
 ### A budget per evaluation
 
@@ -192,6 +193,43 @@ the input, is an input event of its own, however many close at once, and so
 are the matches a pattern's absences complete at one deadline. Each starts
 with its whole budget; two engines on one thread each handle theirs under
 their own.
+
+**A match pays for as long as it is held.** The matches that an event completes,
+or that one deadline does, are made one at a time: each goes through the
+operators after its pattern before the next one is made. What holds one soon
+lets go of it: a `.where()` refuses it, an `.emit()` makes an event of its own
+from it, the streams below have read it. So a match, of a pattern or of a join,
+does not pay as an emitted event does, until the input event is done:
+
+- its **steps** do not come back: one for itself, one for each field that it can
+  have, one for each event that it is made of. They bound how many matches one
+  event gives;
+- its **bytes** come back when nothing holds it any more: the event and its
+  table of fields, as an emitted event is paid for, the list of the events that
+  it is made of, and the names of its fields that the matches before it, of the
+  same input event, did not have. It shares the other names with them, and its
+  values with the events that it is made of. A stream keeps up to 64 KiB of
+  names for each step of its pattern; a match has those past them to itself;
+- **its names and its values, written out in full**, come beside, where it stays
+  or goes out, which is how a snapshot and an output write it. In a run of the
+  pattern of a stream below, in a join or in a window, it pays for them as long
+  as it is held there. In the output, or where it waits for the turn of a stream
+  (below), they do not come back, nor do its other bytes. To size it takes a
+  step for each element of its lists and maps, and for each 256 bytes of its
+  texts and names.
+
+A match that finds too few bytes left is not made, or does not go to what would
+hold it, and counts in `calls_cut`. The next one may be smaller, or find the
+bytes that another gave back. Once the input event has no steps left, none is
+made, and each match that it still completes counts. The pattern goes on as after
+any other: a match that is cut changes nothing of what the next events give.
+
+So what one event holds follows what it gives, not how many matches it has. A
+stream that ends in an `.emit()` holds one match at a time, and the events that
+it emits. A stream that another reads gives it the matches of an event all
+together, and they wait there until each has been read: about 2,800 bytes each
+where the steps of the pattern have seven fields, so that 256 MiB hold 96,000 of
+them.
 
 **What waits keeps the budget of its input event.** An event that a stream has
 yet to read, because something due before it can still come
@@ -569,9 +607,16 @@ fields, paid for the same way.
   streams in the order they read the event, the runs of a pattern in the
   order they were opened.
 - The input event's bytes count the events that an `emit` statement, an
-  `.emit()` or a `.select()` emits, with their values, and the copies of
-  events the engine holds until the input event is done. The events an
-  aggregate, a join or a sequence match makes are not counted against them.
+  `.emit()` or a `.select()` emits, with their values, the copies of events
+  the engine holds until the input event is done, and the matches held at
+  once. The events that an aggregate makes, one for each window or group, are
+  not counted against them.
+- What the runs of a pattern hold while they wait is no input event's, and has
+  no budget of its own: up to `max_runs` of them (10,000 unless the host sets
+  another number), each with the twenty events that a closure lists, for each
+  closure, and one for each other step. The runs share the events that several
+  took. When each has its own, as under a key, that is 10,000 times twenty
+  events of a closure: 200 MB for events of a kilobyte.
 - A list or map nested past 64 levels cannot be built in VPL, although the
   parser accepts expressions nested up to 256 levels.
 - A loop that copies a growing list on each pass (`xs := push(xs, v)`)
