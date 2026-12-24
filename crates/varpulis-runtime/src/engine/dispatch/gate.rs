@@ -21,7 +21,9 @@
 //! - a window that a wait held back, once the event cancels the wait: the
 //!   clock of a wait stands still until each type that can cancel it has
 //!   been read, and the window's goes on without them. Once they are read,
-//!   no wait left open is due before the clock of a window it holds back.
+//!   no wait left open is due before the clock of a window it holds back, but
+//!   for one that is over later than its deadline says, since an event behind
+//!   its type started it ([`crate::sase::SaseEngine::has_late_waits`]).
 //!
 //! It opens no window that the clocks have passed: it comes late for one.
 //!
@@ -285,7 +287,23 @@ impl Engine {
             let latest = latest.or_else(|| self.latest_clock());
             latest.is_some_and(|latest| before(latest, by) > at)
         };
-        shape.holds || shape.starts.is_some_and(behind)
+        shape.holds
+            || shape.starts.is_some_and(behind)
+            || (self.late_waits && self.let_a_window_go())
+    }
+
+    /// Whether what the streams have read since the last pass ended a late
+    /// wait that held back a window, or an absence, of its stream or of one
+    /// below.
+    #[inline(never)]
+    fn let_a_window_go(&mut self) -> bool {
+        let order = self.window_close_order();
+        let holds = |closer: &&WindowCloser| closer.windows || !closer.below.is_empty();
+        order.iter().filter(holds).any(|closer| {
+            let stream = self.streams.get(&closer.stream);
+            let sase = stream.and_then(|stream| stream.sase_engine.as_ref());
+            sase.is_some_and(crate::sase::SaseEngine::let_a_late_wait_go)
+        })
     }
 
     /// The types feeding a stream's clock that have no clock yet: each type
@@ -330,6 +348,9 @@ impl Engine {
     /// window. It is worked out here when that pass was left out (`owed`).
     pub(super) fn move_session_clocks(&mut self, owed: bool) {
         let order = self.window_close_order();
+        // One that the event started holds the stream back from now on, not
+        // from the pass before it.
+        let late_waits = self.late_waits;
         for closer in order.iter().filter(|closer| closer.keyed_sessions) {
             let at = (owed || cfg!(debug_assertions))
                 .then(|| self.close_times::<false>(closer))
@@ -341,7 +362,10 @@ impl Engine {
                 if let Some(wm) = at.filter(|_| owed) {
                     window.put_off(wm);
                 }
-                debug_assert!(window.catches_up_with(at), "the pass left another time");
+                debug_assert!(
+                    window.catches_up_with(at) || late_waits,
+                    "the pass left another time"
+                );
                 window.catch_up();
             }
         }

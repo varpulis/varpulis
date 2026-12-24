@@ -153,6 +153,9 @@ struct LateWaits {
     ends: BTreeMap<LateEnd, u32>,
     /// Their deadlines, which their matches are dated at.
     deadlines: BTreeMap<DateTime<Utc>, u32>,
+    /// An event has ended one, or moved it, since the clock was last asked to
+    /// ([`Self::over_by`]).
+    let_go: bool,
 }
 
 impl LateWaits {
@@ -177,6 +180,7 @@ impl LateWaits {
     ) {
         tally(&mut self.ends, (end, key.cloned()), more);
         tally(&mut self.deadlines, deadline, more);
+        self.let_go |= !more;
     }
 
     fn first_end(&self) -> Option<DateTime<Utc>> {
@@ -192,6 +196,7 @@ impl LateWaits {
     /// ([`Self::no_longer_late`]).
     #[inline]
     fn over_by(&mut self, clock: DateTime<Utc>) -> Option<(LateEnd, u32)> {
+        self.let_go = false;
         let ((end, _), _) = self.ends.first_key_value()?;
         if *end >= clock {
             return None;
@@ -399,6 +404,12 @@ impl PartitionDeadlines {
     /// Whether a wait is late.
     pub(crate) fn has_late(&self) -> bool {
         !self.late.ends.is_empty()
+    }
+
+    /// Whether an event has ended or moved a late wait since the clock last
+    /// looked at them.
+    pub(crate) fn let_a_late_one_go(&self) -> bool {
+        self.late.let_go
     }
 
     /// `runs` runs less hold `deadline`.
@@ -632,6 +643,12 @@ impl ListedDeadlines {
     /// Whether a wait is late.
     pub(crate) fn has_late(&self) -> bool {
         !self.late.ends.is_empty()
+    }
+
+    /// Whether an event has ended or moved a late wait since the clock last
+    /// looked at them.
+    pub(crate) fn let_a_late_one_go(&self) -> bool {
+        self.late.let_go
     }
 
     /// How many are before `at`.

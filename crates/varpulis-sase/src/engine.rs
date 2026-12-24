@@ -1991,6 +1991,13 @@ impl SaseEngine {
         self.partition_deadlines.has_late() || self.listed_deadlines.has_late()
     }
 
+    /// Whether what the pattern has read since [`Self::end_lateness`] ended one
+    /// of those, or moved it: [`Self::earliest_deadline`] can have gone on with
+    /// no clock moving.
+    pub fn let_a_late_wait_go(&self) -> bool {
+        self.partition_deadlines.let_a_late_one_go() || self.listed_deadlines.let_a_late_one_go()
+    }
+
     /// The pattern's clock has come to `clock`: the runs that time completes
     /// and that it finds over ([`Self::earliest_end`]) are late no more. Each
     /// is due at its deadline from now on, among the others

@@ -2130,6 +2130,132 @@ stream Late = Unacked.emit(id: o.id)
     assert_eq!(losses.runs_dropped + losses.runs_evicted, 0);
 }
 
+/// A window waits for an alert that comes late, in the stream of the pattern as
+/// in one below: it gives what it gives of the same events in time order, and
+/// none is late for it.
+#[test]
+fn a_window_waits_for_an_alert_that_comes_late() {
+    let absence = "Order as o -> NOT Ack where site == o.site";
+    let closure = "Order as o -> all Ack where site == o.site as a";
+    let rows = [
+        (absence, "", ""),
+        (absence, " partition by site", ""),
+        (closure, "", "\n    .longest()"),
+        (closure, " partition by site", "\n    .longest()"),
+        (
+            "Order as o -> all Ack.increasing(n) as a",
+            " partition by site",
+            "",
+        ),
+    ];
+    let windows = [
+        ".window(1s)",
+        ".window(2s, sliding: 1s)",
+        ".window(session: 1s)",
+        ".watermark(out_of_order: 1s)\n    .window(1s)",
+        ".partition_by(site)\n    .window(1s)",
+        ".partition_by(site)\n    .window(2s, sliding: 1s)",
+        ".partition_by(site)\n    .window(session: 1s)",
+    ];
+    // Site b's events come 3 s behind those of the others. Its match is due at
+    // 22 s, and its `Ack` is for a closure.
+    let read = |acked: bool| {
+        let acked = if acked {
+            "@18s Ack { site: \"b\", n: 1 }"
+        } else {
+            ""
+        };
+        events(&format!(
+            "@20s Order {{ site: \"a\" }}
+@20s Ack {{ site: \"a\", n: 1 }}
+@17s Order {{ site: \"b\" }}
+{acked}
+@24s Order {{ site: \"a\" }}
+@24s Ack {{ site: \"a\", n: 1 }}
+@40s Order {{ site: \"a\" }}
+@40s Ack {{ site: \"a\", n: 1 }}
+"
+        ))
+    };
+    for (steps, by, clause) in rows {
+        let input = read(steps != absence);
+        let mut in_time = input.clone();
+        in_time.sort_by_key(|event| event.timestamp);
+        for window in windows {
+            let pattern = format!("pattern P = {steps} within 5s{by}\n");
+            let count = format!("    {window}\n    .aggregate(n: count())\n    .emit(n: n)\n");
+            let own = format!("stream Seen = P{clause}\n    .select(site: o.site)\n{count}");
+            let below = format!(
+                "stream Late = P{clause}\n    .emit(site: o.site)\n\nstream Seen = Late\n{count}"
+            );
+            for streams in [own, below] {
+                let vpl = format!("{pattern}\n{streams}");
+                let wanted = found(&vpl, &in_time, "Seen");
+                assert!(!wanted.is_empty(), "{vpl}");
+                assert_eq!(found(&vpl, &input, "Seen"), wanted, "{vpl}");
+                let (_, losses) = calls_at_most(None, &vpl, &input);
+                assert_eq!(losses.late_events, 0, "{vpl}");
+            }
+        }
+    }
+}
+
+/// The window that a late wait holds back closes with the event that ends the
+/// wait, however it ends it, in the stream of the pattern as in one below.
+#[test]
+fn a_window_goes_on_with_the_event_that_ends_a_late_wait() {
+    // Site c's alert opens the window of 21.5 s, which ends at 31.5 s. Site b's
+    // order comes 9.5 s behind: it is due at 28.5 s, once `Ack` is past 38 s.
+    let before = "@16s Cancel { site: \"z\" }
+@16500ms Order { site: \"c\" }
+@23s Order { site: \"a\" }
+@23s Ack { site: \"a\" }
+@33s Order { site: \"a\" }
+@23500ms Order { site: \"b\" }
+@33s Ack { site: \"a\" }
+@33s Cancel { site: \"z\" }
+";
+    let rows = [
+        // Cancelled by its own `Ack`, then by the `.not()`.
+        (
+            "@28200ms Ack { site: \"b\" }",
+            None,
+            "28.2: Seen n=1 @31.499999",
+        ),
+        (
+            "@28300ms Cancel { site: \"b\" }",
+            None,
+            "28.3: Seen n=1 @31.499999",
+        ),
+        // It gives its alert at the maximum of open runs, and by the clock.
+        (
+            "@34s Order { site: \"d\" }\n@35s Order { site: \"e\" }\n@36s Order { site: \"f\" }",
+            Some(3),
+            "36: Seen n=2 @31.499999",
+        ),
+        (
+            "@38500ms Cancel { site: \"z\" }\n@39s Ack { site: \"a\" }",
+            None,
+            "39: Seen n=2 @31.499999",
+        ),
+    ];
+    let pattern = "pattern P = Order as o -> NOT Ack where site == o.site within 5s\n";
+    let not = "\n    .not(Cancel where site == o.site)";
+    let count = "    .window(10s)\n    .aggregate(n: count())\n    .emit(n: n)\n";
+    let own = format!("stream Seen = P{not}\n{count}");
+    let below =
+        format!("stream Late = P{not}\n    .emit(site: o.site)\n\nstream Seen = Late\n{count}");
+    for streams in [own, below] {
+        let vpl = format!("{pattern}\n{streams}");
+        for (last, max_runs, wanted) in rows {
+            let lines = format!("{before}{last}\n");
+            let (given, losses) = given_at_most(max_runs, &vpl, &lines, "Seen");
+            assert_eq!(given[0], wanted, "{last}\n{vpl}");
+            assert_eq!(losses.late_events, 0, "{last}\n{vpl}");
+        }
+    }
+}
+
 /// A rule over three logs, by key, where each key sends its events a constant
 /// time behind, up to twenty-five times the `within`, and one sends every five
 /// seconds in time: each form finds what it finds of the same events in time.
