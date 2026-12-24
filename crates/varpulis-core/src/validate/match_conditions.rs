@@ -567,9 +567,13 @@ impl<'p> Pattern<'p> {
             Takes::Nothing => false,
             // Several streams of one pattern may sort its matches by its last `or`.
             Takes::OneOf("or") if self.shared && self.next(at).is_none() => false,
-            // Each event that starts a run has its own, but for one run a trend.
+            Takes::One | Takes::OneOf(_) if step.waited_for => {
+                self.is_before_a_trend(at) || passes_over
+            }
+            // Each event that starts a run has its own, but for one run a trend, and
+            // for `.stnm()`, where one that a run takes starts none.
             Takes::One | Takes::OneOf(_) => {
-                self.is_before_a_trend(at) || step.waited_for && passes_over
+                self.is_before_a_trend(at) || self.selection == Some(SelectionMode::Stnm)
             }
             // The last event, where a run gives one match. Else each has its own,
             // up to the event of the next step, which ends the closure.
@@ -928,8 +932,9 @@ impl<'p> Pattern<'p> {
                     if step.alias == Some(alias) && self.taken_as(field).is_some() =>
                 {
                     return format!(
-                        "give the step `{field}` another name, which hides the field `{field}`, and \
-                         write it in that step's `where`"
+                        "give the step `{field}`, which hides the field `{field}`, another name, \
+                         and write it in the `where` of `{}`",
+                        step.event_type
                     );
                 }
                 _ => {}
@@ -975,12 +980,15 @@ impl<'p> Pattern<'p> {
                 let mut last = part.condition.clone();
                 self.write_out(&mut last, None, &mut Vec::new());
                 read_the_last(&mut last, closure);
-                let last = to_copy(&last).unwrap_or_else(|| format!("last({closure}).{field}"));
+                let last = to_copy(&last).map_or_else(
+                    || format!("read `last({closure}).{field}`"),
+                    |last| format!("write `{last}`"),
+                );
                 (
                     format!("reads `{by}` of the last event of the closure `{closure}`"),
                     format!(
                         "for a closure of those that pass it, {written}; for the last of all, \
-                         write `{last}`"
+                         {last}"
                     ),
                 )
             }
@@ -1535,6 +1543,15 @@ fn conditions_of<'e>(pattern: &'e mut SasePatternExpr, steps: &mut Vec<&'e mut O
     }
 }
 
+/// How many times each of `names` comes.
+fn counted<'n>(names: impl Iterator<Item = &'n str>) -> HashMap<&'n str, usize> {
+    let mut times = HashMap::new();
+    for name in names {
+        *times.entry(name).or_insert(0) += 1;
+    }
+    times
+}
+
 /// W039: a condition after a pattern that filters the match, where a run could
 /// have waited for an event that meets it. The stream that reads a pattern's
 /// matches from another stream, alone, filters them so too.
@@ -1559,22 +1576,20 @@ pub(super) fn check_program(v: &mut Validator, program: &Program, filters: &Filt
         }
     }
     let bodies = Bodies::of(program);
-    // How many times the streams read each name.
-    let reads = LazyCell::new(|| {
-        let mut reads = HashMap::new();
-        for name in stream_reads(program).0.into_values().flatten() {
-            *reads.entry(name).or_insert(0_usize) += 1;
-        }
-        reads
+    // How many times the streams read each stream, or the types of a pattern's
+    // steps for the pattern, and how many have each name for their source.
+    let reads = LazyCell::new(|| counted(stream_reads(program).0.into_values().flatten()));
+    let sources = LazyCell::new(|| {
+        counted(streams.values().filter_map(|(source, _)| match source {
+            StreamSource::Ident(name) => Some(name.as_str()),
+            _ => None,
+        }))
     });
-    let times = |name: &str| reads.get(name).copied().unwrap_or(0);
     let pattern = |name, (source, ops)| {
         let mut pattern = Pattern::of(&bodies, name, source, ops, &|n| patterns.get(n).copied())?;
-        let read = |source: &StreamSource| match source {
-            StreamSource::Ident(read) => times(read),
-            _ => 0,
-        };
-        pattern.shared = pattern.named.is_some() && read(source) > 1;
+        if let (Some(_), StreamSource::Ident(name)) = (pattern.named, source) {
+            pattern.shared = sources.get(name.as_str()).is_some_and(|times| *times > 1);
+        }
         Some(pattern)
     };
     for stmt in &program.statements {
@@ -1608,7 +1623,8 @@ pub(super) fn check_program(v: &mut Validator, program: &Program, filters: &Filt
                 matches!(op, StreamOp::FollowedBy(_) | StreamOp::Where(_)) || says_how_to_match(op)
             };
             let Some(pattern) = pattern(stream, (of, above)).filter(|_| {
-                above.iter().all(gives_its_matches) && times(stream) == 1 && times(name) == 1
+                let once = |name: &str| reads.get(name) == Some(&1);
+                above.iter().all(gives_its_matches) && once(stream) && once(name)
             }) else {
                 return Vec::new();
             };

@@ -735,101 +735,106 @@ fn a_condition_after_the_last_step_picks_the_event_whatever_it_is_written_with()
     }
 }
 
+/// The events that `written` lists, a second apart: `A x=1; B xs=[2] s='ok'`.
+fn a_second_apart(written: &str) -> Vec<(&str, String)> {
+    let events = written.split("; ").enumerate().map(|(second, event)| {
+        let (event_type, fields) = event.split_once(' ').unwrap();
+        let fields = fields.split(' ').map(|field| {
+            let (name, value) = field.split_once('=').unwrap();
+            format!("\"{name}\": {}", value.replace('\'', "\""))
+        });
+        let fields = fields.collect::<Vec<_>>().join(", ");
+        // One that says its own time is at no other.
+        let json = if fields.contains("timestamp") {
+            format!("{{{fields}}}")
+        } else {
+            at(second as u32, &fields)
+        };
+        (event_type, json)
+    });
+    events.collect()
+}
+
 /// A condition after the pattern reads what it names, on the step as on the match,
 /// and `check` says once that it filters the match where it does (W039).
 #[test]
 fn a_condition_after_the_pattern_reads_what_it_names() {
     let ab = |condition: &str| {
-        format!(
-            "stream S = A as a -> B as b\n    .within(1h)\n    .where({condition})\n    \
-             .emit(v: b.x)\n"
-        )
+        format!("stream S = A as a -> B as b .within(1h) .where({condition}) .emit(v: b.x)")
     };
-    let keyed = |condition: &str| {
+    let user = |condition: &str| {
         format!(
-            "stream S = A as a -> B as user\n    .within(1h)\n    .partition_by(user_id)\n    \
-             .where({condition})\n    .emit(v: user.x)\n"
+            "stream S = A as a -> B as user .within(1h) .partition_by(user_id)\n    \
+             .where({condition}) .emit(v: user.x)"
         )
     };
     let closure = |mode: &str, condition: &str, gives: &str| {
         format!(
-            "stream S = A as a -> all B as b -> C as c\n    .within(1h)\n    .{mode}()\n    \
-             .where({condition})\n    .emit(v: {gives})\n"
+            "stream S = A as a -> all B as b -> C as c .within(1h) .{mode}()\n    \
+             .where({condition}) .emit(v: {gives})"
         )
     };
-    for (program, events, gives, warned) in [
+    let given = |rest: &str| format!("stream S = {rest}");
+    let events_of_two_users = "A user_id=4; B user_id=4 id=7 x=1";
+    let rows: Vec<(String, &str, &[i64], bool)> = vec![
         // The step has a condition of its own: it keeps it.
         (
-            "stream S = A as a -> B where x > 5 as b\n    .within(1h)\n    .where(b.y > 1)\n    \
-             .emit(v: b.x)\n"
-                .to_string(),
-            vec![
-                ("A", 0, "'x': 0"),
-                ("B", 1000, "'x': 1, 'y': 9"),
-                ("B", 2000, "'x': 9, 'y': 1"),
-                ("B", 3000, "'x': 8, 'y': 9"),
-            ],
-            vec![8],
+            given("A as a -> B where x > 5 as b .within(1h) .where(b.y > 1) .emit(v: b.x)"),
+            "A x=0; B x=1 y=9; B x=9 y=1; B x=8 y=9",
+            &[8],
             false,
         ),
         // `t` is the event of the last step of that name.
         (
-            "stream S = A as a -> B as t -> C as t\n    .within(1h)\n    .where(t.x > 5)\n    \
-             .emit(v: t.x)\n"
-                .to_string(),
-            vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 1"), ("C", 2000, "'x': 1"), ("C", 3000, "'x': 9")],
-            vec![9],
+            given("A as a -> B as t -> C as t .within(1h) .where(t.x > 5) .emit(v: t.x)"),
+            "A x=0; B x=1; C x=1; C x=9",
+            &[9],
             false,
         ),
         // The key of the stream, not the field `id` of the step `user`.
-        (keyed("user_id == 4"), vec![("A", 0, "'user_id': 4"), ("B", 1000, "'user_id': 4, 'id': 7, 'x': 1")], vec![1], false),
-        (keyed("user_id == 7"), vec![("A", 0, "'user_id': 4"), ("B", 1000, "'user_id': 4, 'id': 7, 'x': 1")], vec![], false),
+        (user("user_id == 4"), events_of_two_users, &[1], false),
+        (user("user_id == 7"), events_of_two_users, &[], false),
         (
-            "pattern P = A as a -> B as user within 1h partition by user_id\nstream S = P\n    \
-             .where(user_id == 4)\n    .emit(v: user.x)\n"
+            "pattern P = A as a -> B as user within 1h partition by user_id\n\
+             stream S = P .where(user_id == 4) .emit(v: user.x)"
                 .to_string(),
-            vec![("A", 0, "'user_id': 4"), ("B", 1000, "'user_id': 4, 'id': 7, 'x': 1")],
-            vec![1],
+            events_of_two_users,
+            &[1],
             false,
         ),
         // From the first event, whose alias another step takes: the match alone has it.
         (
-            "stream S = A as a -> B as a -> C as c\n    .within(1h)\n    \
-             .where(match_duration_ms > 1500)\n    .emit(v: c.x)\n"
-                .to_string(),
-            vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 0"), ("C", 2000, "'x': 1"), ("C", 2600, "'x': 2")],
-            vec![1],
+            given(
+                "A as a -> B as a -> C as c .within(1h) .where(match_duration_ms > 1500) \
+                 .emit(v: c.x)",
+            ),
+            "A x=0; B x=0; C x=1; C x=2",
+            &[1],
             true,
         ),
-        (ab("match_duration_ms is null"), vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 1, 'timestamp': 'none'")], vec![1], false),
+        (
+            ab("match_duration_ms is null"),
+            "A x=0; B x=1 timestamp='none'",
+            &[1],
+            false,
+        ),
         // Each part on its own step, and none on the operand of an `and`.
         (
-            "pattern P = A as a -> B as b -> (C as c and D as d) within 1h\nstream S = P\n    \
-             .where(b.x == a.x and c.y > 1)\n    .emit(v: b.x)\n"
+            "pattern P = A as a -> B as b -> (C as c and D as d) within 1h\n\
+             stream S = P .where(b.x == a.x and c.y > 1) .emit(v: b.x)"
                 .to_string(),
-            vec![
-                ("A", 0, "'x': 1"),
-                ("B", 500, "'x': 2"),
-                ("B", 1000, "'x': 1"),
-                ("C", 2000, "'y': 5"),
-                ("D", 3000, "'x': 0"),
-            ],
-            vec![1],
+            "A x=1; B x=2; B x=1; C y=5; D x=0",
+            &[1],
             true,
         ),
         // A condition between two steps is that of the step before it.
         (
-            "stream S = A as a -> B as b .where(x > 5) -> C as c\n    .within(1h)\n    \
-             .where(c.x > b.x)\n    .emit(v: c.x)\n"
-                .to_string(),
-            vec![
-                ("A", 0, "'x': 0"),
-                ("B", 1000, "'x': 1"),
-                ("B", 2000, "'x': 6"),
-                ("C", 3000, "'x': 2"),
-                ("C", 4000, "'x': 8"),
-            ],
-            vec![8],
+            given(
+                "A as a -> B as b .where(x > 5) -> C as c .within(1h) .where(c.x > b.x) \
+                 .emit(v: c.x)",
+            ),
+            "A x=0; B x=1; B x=6; C x=2; C x=8",
+            &[8],
             false,
         ),
         // What a function reads by name, or one that it calls, and what it binds.
@@ -838,110 +843,130 @@ fn a_condition_after_the_pattern_reads_what_it_names() {
              return inner() and v > 0\n"
                 .to_string()
                 + &ab("outer(b.x)"),
-            vec![("A", 0, "'x': 1"), ("B", 1000, "'x': 1")],
-            vec![1],
+            "A x=1; B x=1",
+            &[1],
             true,
         ),
         (
             "fn far(v: int) -> bool:\n    let limit = 5\n    return v > limit\n".to_string()
                 + &ab("far(b.x)"),
-            vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 1"), ("B", 2000, "'x': 9")],
-            vec![9],
+            "A x=0; B x=1; B x=9",
+            &[9],
             false,
         ),
         // A lambda's parameter and a `let` that have the name of a field.
         (
             ab("b.xs.filter(b_x => b_x > 5).len() > 0"),
-            vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 9, 'xs': [1]"), ("B", 2000, "'x': 1, 'xs': [9]")],
-            vec![1],
+            "A x=0; B x=9 xs=[1]; B x=1 xs=[9]",
+            &[1],
             false,
         ),
         (
             ab("b.xs.map(e => { let x = 1 b.x > 5 })[0]"),
-            vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 1, 'xs': [0]"), ("B", 2000, "'x': 9, 'xs': [0]")],
-            vec![9],
+            "A x=0; B x=1 xs=[0]; B x=9 xs=[0]",
+            &[9],
             false,
         ),
         // A field that has the name of a step.
         (
-            "stream S = A as user -> B as b\n    .within(1h)\n    .where(b.user.id == user.id)\n    \
-             .emit(v: b.x)\n"
-                .to_string(),
-            vec![
-                ("A", 0, "'id': 7"),
-                ("B", 1000, "'x': 1, 'user': {'id': 5}"),
-                ("B", 2000, "'x': 2, 'user': {'id': 7}"),
-            ],
-            vec![2],
+            given("A as user -> B as b .within(1h) .where(b.user.id == user.id) .emit(v: b.x)"),
+            "A id=7; B x=1 user={'id':5}; B x=2 user={'id':7}",
+            &[2],
             false,
         ),
         // `event_type` is that of the match, whatever a step `event` holds.
         (
-            "stream S = A as a -> B as event\n    .within(1h)\n    .where(event_type == \"S\")\n    \
-             .emit(v: event.x)\n"
-                .to_string(),
-            vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 1")],
-            vec![1],
+            given("A as a -> B as event .within(1h) .where(event_type == \"S\") .emit(v: event.x)"),
+            "A x=0; B x=1",
+            &[1],
             false,
         ),
         // The greater of two values, and a method of a field by either name.
-        (ab("max(b.x, 1) > 5"), vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 1"), ("B", 2000, "'x': 9")], vec![9], false),
-        (ab("b_s.upper() == \"OK\""), vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 1, 's': 'no'"), ("B", 2000, "'x': 2, 's': 'ok'")], vec![2], false),
-        (ab("b.s.upper() == \"OK\""), vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 1, 's': 'no'"), ("B", 2000, "'x': 2, 's': 'ok'")], vec![2], false),
+        (ab("max(b.x, 1) > 5"), "A x=0; B x=1; B x=9", &[9], false),
+        (
+            ab("b_s.upper() == \"OK\""),
+            "A x=0; B x=1 s='no'; B x=2 s='ok'",
+            &[2],
+            false,
+        ),
+        (
+            ab("b.s.upper() == \"OK\""),
+            "A x=0; B x=1 s='no'; B x=2 s='ok'",
+            &[2],
+            false,
+        ),
         // A field named `LEN`; `b.LEN` is how many events the step took.
-        (ab("b_LEN == a_LEN"), vec![("A", 0, "'LEN': 5"), ("B", 1000, "'x': 1, 'LEN': 1"), ("B", 2000, "'x': 2, 'LEN': 5")], vec![2], false),
-        (ab("b.LEN == 1"), vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 1, 'LEN': 7")], vec![1], false),
+        (
+            ab("b_LEN == a_LEN"),
+            "A LEN=5; B x=1 LEN=1; B x=2 LEN=5",
+            &[2],
+            false,
+        ),
+        (ab("b.LEN == 1"), "A x=0; B x=1 LEN=7", &[1], false),
         // Two parts of which there is one thing to say.
-        (ab("first(b).x > 1 and first(b).x < 9"), vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 5")], vec![5], true),
+        (
+            ab("first(b).x > 1 and first(b).x < 9"),
+            "A x=0; B x=5",
+            &[5],
+            true,
+        ),
         // Under `.strict()`, a closure passes over what the step after it refuses.
-        (closure("strict", "first(c).x > 5", "c.x"), vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 1"), ("C", 2000, "'x': 9")], vec![9], true),
+        (
+            closure("strict", "first(c).x > 5", "c.x"),
+            "A x=0; B x=1; C x=9",
+            &[9],
+            true,
+        ),
         // Field by field a step reads the last event of the closure, and otherwise each
         // event has its match.
         (
             closure("each", "c.k == b.k", "c.x"),
-            vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 1, 'k': 1"), ("C", 2000, "'x': 1, 'k': 2"), ("C", 3000, "'x': 2, 'k': 1")],
-            vec![2],
+            "A x=0; B x=1 k=1; C x=1 k=2; C x=2 k=1",
+            &[2],
             false,
         ),
         (
             closure("subsets", "c.k.id == b.k.id", "b.x"),
-            vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 1, 'k': {'id': 1}"), ("B", 2000, "'x': 2, 'k': {'id': 2}"), ("C", 3000, "'k': {'id': 1}")],
-            vec![1],
+            "A x=0; B x=1 k={'id':1}; B x=2 k={'id':2}; C k={'id':1}",
+            &[1],
             true,
         ),
         // The events of the stream above are not its matches.
         (
-            "stream M = A as a -> B as b\n    .within(1h)\n    .emit(b_x: b.x)\nstream S = M\n    \
-             .where(b_x > 5)\n    .emit(v: b_x)\n"
+            "stream M = A as a -> B as b .within(1h) .emit(b_x: b.x)\n\
+             stream S = M .where(b_x > 5) .emit(v: b_x)"
                 .to_string(),
-            vec![("A", 0, "'x': 0"), ("B", 1000, "'x': 9")],
-            vec![9],
+            "A x=0; B x=9",
+            &[9],
             false,
         ),
         // The first step, of a type that a later one reads through a filter.
         (
-            "stream F = A\n    .where(x > 0)\nstream S = A as a -> all F as f -> C as c\n    \
-             .within(1h)\n    .longest()\n    .stnm()\n    .where(a.x > 5)\n    .emit(v: f.x)\n"
+            "stream F = A .where(x > 0)\n\
+             stream S = A as a -> all F as f -> C as c .within(1h) .longest() .stnm()\n    \
+             .where(a.x > 5) .emit(v: f.x)"
                 .to_string(),
-            vec![("A", 0, "'x': 1"), ("A", 1000, "'x': 9"), ("A", 2000, "'x': 3"), ("C", 3000, "'x': 0")],
-            vec![3],
+            "A x=1; A x=9; A x=3; C x=0",
+            &[3],
             false,
         ),
-    ] {
+    ];
+    for (program, events, gives, warned) in rows {
+        let program = program + "\n";
         let mut read = compile(&program);
-        let events: Vec<(&str, String)> = events
-            .into_iter()
-            .map(|(event_type, ms, fields): (&str, u64, &str)| {
-                let time = format!("'timestamp': {}, ", 1_796_000_000_000 + ms);
-                let time = if fields.contains("'timestamp'") { "" } else { &time };
-                (event_type, format!("{{{time}{fields}}}").replace('\'', "\""))
-            })
+        let given = run(&mut read, "S", &a_second_apart(events));
+        let given: Vec<i64> = given
+            .iter()
+            .map(|emit| emit["v"].as_i64().unwrap())
             .collect();
-        let given = run(&mut read, "S", &events);
-        let given: Vec<i64> = given.iter().map(|emit| emit["v"].as_i64().unwrap()).collect();
         assert_eq!(given, gives, "{program}");
-        let warnings = read.warnings().iter().filter(|w| w.contains("W039")).count();
-        assert_eq!(warnings, usize::from(warned), "{program}{:?}", read.warnings());
+        let warnings = read.warnings().iter().filter(|w| w.contains("W039"));
+        assert_eq!(
+            warnings.count(),
+            usize::from(warned),
+            "{program}{:?}",
+            read.warnings()
+        );
     }
 }
 

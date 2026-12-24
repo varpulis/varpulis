@@ -4266,9 +4266,10 @@ pub(super) fn calls_only_builtins(
 ) -> bool {
     use varpulis_core::ast::Arg;
     use varpulis_core::validate::builtins::{BUILTIN_FUNCTIONS, OVER_A_STEP};
+    use varpulis_core::validate::match_conditions::FIRST_READ;
     let walk = |e: &Expr| calls_only_builtins(e, functions);
     let builtin = |name: &str| {
-        (BUILTIN_FUNCTIONS.contains(&name) || OVER_A_STEP.contains(&name))
+        (BUILTIN_FUNCTIONS.contains(&name) || OVER_A_STEP.contains(&name) || name == FIRST_READ)
             && !functions.contains_key(name)
     };
     match expr {

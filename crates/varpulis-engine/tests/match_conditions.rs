@@ -37,8 +37,8 @@ fn feed(program: &mut Program, kind: &str, ms: u64, fields: &str) -> Vec<Value> 
         .collect()
 }
 
-/// The `a` of each result, for `events` a second apart, and an alarm two hours
-/// later: what waits for the end of an hour has come.
+/// The `a` of each result, for `events` a second apart, and an alarm and a login
+/// two hours later: what waits for the end of an hour has come.
 fn run(vpl: &str, events: &[(&str, &str)]) -> Vec<Value> {
     go_on(&mut compile(vpl), events, 0)
 }
@@ -46,7 +46,8 @@ fn run(vpl: &str, events: &[(&str, &str)]) -> Vec<Value> {
 /// As [`run`], for a program that has read the first `from` of `events`.
 fn go_on(program: &mut Program, events: &[(&str, &str)], from: usize) -> Vec<Value> {
     let at = (0..).step_by(1000).zip(events.iter().copied()).skip(from);
-    at.chain([(7_200_000, ("Alarm", "\"n\": 0"))])
+    let later = ["Alarm", "Login"].map(|kind| (7_200_000, (kind, "\"n\": 0")));
+    at.chain(later)
         .flat_map(|(ms, (kind, fields))| feed(program, kind, ms, fields))
         .collect()
 }
@@ -304,6 +305,16 @@ fn a_condition_on_the_first_event_starts_no_run_for_another() {
                 assert_eq!(open_runs(&program), 1, "{vpl}");
             }
         }
+    }
+    // After a `.print()` each failure starts its run, but for one that a run takes
+    // under `.stnm()`.
+    for (mode, given) in [("", vec![json!([2, 1])]), ("    .stnm()\n", Vec::new())] {
+        let vpl = format!(
+            "stream S = Failed as f -> {rest}\n    .within(1h)\n    .longest()\n{mode}    \
+             .print(\"seen\")\n    .where(f.ip == \"theirs\")\n    .emit(a: [f.n, count(more)])\n"
+        );
+        assert_eq!(run(&vpl, &events), given, "{vpl}");
+        assert_eq!(is_warned_about(&vpl), given.is_empty(), "{vpl}");
     }
 }
 
@@ -639,14 +650,17 @@ fn a_hint_followed_picks_the_event() {
         // In the step's `where`, `who.id` is that of the login.
         (
             format!("{}\n    .where(t.who.id == \"ann\")", pattern.replace("as l", "as who")),
-            "give the step `who` another name, which hides the field `who`, and write it in that \
-             step's `where`, in the pattern",
+            "give the step `who`, which hides the field `who`, another name, and write it in the \
+             `where` of `Transfer`, in the pattern",
             "pattern P = Login as l -> (Transfer where who.id == \"ann\" as t or Logout as o) \
              within 1h\nstream S = P"
                 .to_string(),
         ),
     ] {
-        let of = |program: &str| format!("{HEAD}{program}\n    .emit(a: {})\n", if program.contains("as m") { "m.t.amount" } else { "t.amount" });
+        let of = |program: &str| {
+            let t = if program.contains("as m") { "m.t" } else { "t" };
+            format!("{HEAD}{program}\n    .emit(a: {t}.amount)\n")
+        };
         let events = [
             ("Login", r#""user": "ann", "who": {"id": "ann"}, "lim": 100"#),
             (
@@ -826,7 +840,7 @@ fn a_name_that_a_condition_binds_is_not_that_of_a_step() {
     for condition in [
         "t.tags.filter(t => t == \"x\" and t_user == l_user).len() == 1",
         "t.tags.map(t => { let l = t t_user == l_user })[0]",
-        "{ let t = l.user t == \"ann\" and t_user == t }",
+        "[l].map(x => { let t = l.user t == \"ann\" and t_user == t })[0]",
     ] {
         let program = |place: &str| {
             format!(

@@ -156,20 +156,15 @@ pub fn diagnostic_position(source: &str, position: usize) -> (usize, usize) {
 
 /// Convert byte offset to 1-indexed line:column.
 fn position_to_line_col(source: &str, position: usize) -> (usize, usize) {
-    let mut line = 1;
-    let mut col = 1;
-    for (i, ch) in source.char_indices() {
-        if i >= position {
-            break;
-        }
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else if (i, ch) != (0, '\u{feff}') {
-            col += 1;
-        }
+    let mut end = position.min(source.len());
+    while !source.is_char_boundary(end) {
+        end += 1;
     }
-    (line, col)
+    let before = &source[..end];
+    let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let start = before.rfind('\n').map_or(0, |at| at + 1);
+    let mark = usize::from(line == 1 && before.starts_with('\u{feff}'));
+    (line, before[start..].chars().count() - mark + 1)
 }
 
 /// Functions the host that runs a program registered from Rust, and
