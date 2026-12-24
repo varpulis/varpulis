@@ -3,8 +3,11 @@
 //! Each test constructs a VPL program string, parses it, and runs validation
 //! to verify that the correct diagnostic codes are emitted.
 
+use varpulis_core::span::Span;
 use varpulis_core::validate::support::check_sync_engine_support;
-use varpulis_core::validate::{diagnostic_position, validate, Severity};
+use varpulis_core::validate::{
+    diagnostic_position, validate, Diagnostic, Severity, ValidationResult,
+};
 use varpulis_parser::parse;
 
 // =============================================================================
@@ -1461,6 +1464,33 @@ fn validation_result_format_includes_codes() {
         formatted.contains("duplicate"),
         "Formatted output should contain 'duplicate': {formatted}"
     );
+}
+
+#[test]
+fn each_diagnostic_is_written_at_its_place_whatever_comes_before_it() {
+    let source = "\u{feff}\u{e9} = 1\n\nb\u{1d11e} = 2\r\nc";
+    let ends = source.char_indices().map(|(at, _)| at);
+    let places: Vec<usize> = ends.chain([source.len()]).collect();
+    let warning = |at: usize| Diagnostic {
+        severity: Severity::Warning,
+        span: Span { start: at, end: at },
+        message: String::new(),
+        code: None,
+        hint: None,
+        related: Vec::new(),
+    };
+    for first in &places {
+        for second in &places {
+            let diagnostics = vec![warning(*first), warning(*second)];
+            let written = [first, second].map(|at| {
+                let (line, column) = diagnostic_position(source, *at);
+                format!("{line}:{column}: warning\n")
+            });
+            let result = ValidationResult { diagnostics };
+            assert_eq!(result.format(source), written.concat());
+        }
+    }
+    assert_eq!(diagnostic_position(source, source.len()), (4, 2));
 }
 
 #[test]

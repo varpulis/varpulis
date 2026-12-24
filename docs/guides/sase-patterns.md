@@ -121,7 +121,9 @@ and could have taken one that passes. `check` warns about each such part (W039),
 says what to write. It says nothing of a count: the first event of the next step ends
 the closure, whatever it has taken. With `.where(count(b) >= 3)`, two failures, a
 success, a failure and a success raise no alert, since a success starts the count
-again.
+again. Nor does it of a trend compared the way it goes, `b.temp > 80` where `b` rises
+by `temp`: its last event is its highest, and the first fall ends it, whatever it has
+reached.
 
 The same holds after a `sequence(...)`, and after a named pattern in the stream
 that reads it: `pattern P = Login as l -> Transfer as t within 5m` read by
