@@ -1,9 +1,11 @@
 //! Predicate evaluation and classification
 
 use std::cell::{Cell, OnceCell};
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
+use varpulis_core::value::LONG_TEXT;
 use varpulis_core::{Event, Value};
 
 #[cfg(test)]
@@ -174,6 +176,11 @@ enum Truth {
     Missing,
     /// A value that is not a boolean, which `not` cannot negate (`not 5`).
     NotBool,
+    /// Cut: reading it takes more than there is left to spend
+    /// ([`ExprEvaluator::was_cut`]). What it would be worth is not known, so
+    /// neither is what its `not` is worth. An `or` holds by its other
+    /// operand.
+    Cut,
 }
 
 impl Truth {
@@ -185,12 +192,21 @@ impl Truth {
         }
     }
 
-    /// What an expression's value is worth as a condition.
-    fn of_value(value: Option<Value>) -> Self {
+    /// What an expression that `eval` has just read is worth as a condition.
+    fn of_value(value: Option<Value>, eval: &dyn ExprEvaluator) -> Self {
         match value {
             Some(Value::Bool(b)) => Self::of(b),
+            None if eval.was_cut() => Self::Cut,
             None | Some(Value::Null) => Self::Missing,
             Some(_) => Self::NotBool,
+        }
+    }
+
+    /// As an operand of `and` or `or`, which counts as false without a value.
+    const fn decided(self) -> Self {
+        match self {
+            Self::True | Self::Cut => self,
+            Self::False | Self::Missing | Self::NotBool => Self::False,
         }
     }
 }
@@ -207,7 +223,7 @@ fn truth<H: Held>(
 ) -> Truth {
     match predicate {
         Predicate::Compare { field, op, value } => match event.get(field) {
-            Some(ev) => compare(ev, value, *op),
+            Some(ev) => compare(ev, value, *op, evaluator),
             None => Truth::Missing,
         },
         Predicate::CompareRef {
@@ -219,27 +235,31 @@ fn truth<H: Held>(
             let event_value = event.get(field);
             let ref_value = captured.under(ref_alias).and_then(|e| e.get(ref_field));
             match (event_value, ref_value) {
-                (Some(ev), Some(rv)) => compare(ev, rv, *op),
+                (Some(ev), Some(rv)) => compare(ev, rv, *op, evaluator),
                 _ => Truth::Missing,
             }
         }
-        Predicate::And(left, right) => Truth::of(
-            truth(left, event, captured, evaluator) == Truth::True
-                && truth(right, event, captured, evaluator) == Truth::True,
-        ),
-        Predicate::Or(left, right) => Truth::of(
-            truth(left, event, captured, evaluator) == Truth::True
-                || truth(right, event, captured, evaluator) == Truth::True,
-        ),
+        Predicate::And(left, right) => match truth(left, event, captured, evaluator) {
+            Truth::True => truth(right, event, captured, evaluator).decided(),
+            left => left.decided(),
+        },
+        Predicate::Or(left, right) => match truth(left, event, captured, evaluator) {
+            Truth::True => Truth::True,
+            left => match truth(right, event, captured, evaluator).decided() {
+                Truth::False => left.decided(),
+                right => right,
+            },
+        },
         Predicate::Not(inner) => match truth(inner, event, captured, evaluator) {
             Truth::True => Truth::False,
             Truth::False | Truth::Missing => Truth::True,
             Truth::NotBool => Truth::Missing,
+            Truth::Cut => Truth::Cut,
         },
         Predicate::Expr(expr) => match (expr.as_ref(), evaluator) {
             // A literal needs no evaluator.
             (varpulis_core::ast::Expr::Bool(b), _) => Truth::of(*b),
-            (_, Some(eval)) => Truth::of_value(eval.eval(expr, event, captured.all())),
+            (_, Some(eval)) => Truth::of_value(eval.eval(expr, event, captured.all()), eval),
             // Without an evaluator an expression has no value.
             (_, None) => Truth::Missing,
         },
@@ -254,7 +274,8 @@ fn truth<H: Held>(
 /// (the runtime's `filter_verdict`). `and` and `or` stop at the operand that
 /// decides; an operand that decides against the event for want of a value
 /// makes the event one dropped for want of a value. A stream that does not let
-/// the event through ([`Predicate::LetThrough`]) never does: it counts it.
+/// the event through ([`Predicate::LetThrough`]) never does: it counts it. Nor
+/// does an operand that is cut, which its evaluator counts.
 pub(crate) fn predicate_verdict<H: Held>(
     predicate: &Predicate,
     event: &Event,
@@ -284,7 +305,7 @@ pub(crate) fn predicate_verdict<H: Held>(
         },
         _ => match truth(predicate, event, captured, evaluator) {
             Truth::True => (true, false),
-            Truth::False => (false, false),
+            Truth::False | Truth::Cut => (false, false),
             Truth::Missing | Truth::NotBool => (false, true),
         },
     }
@@ -303,34 +324,83 @@ pub(crate) fn eval_predicate(
 /// The value of `predicate`, as the evaluator reads an `if`'s condition:
 /// `true` or `false`, and `None` for any other value or none. `and`, `or`
 /// and `not` are two-valued there: `flag > 0 and v > 0.0` is false for an
-/// event without `flag`, where `flag > 0` alone has no value.
+/// event without `flag`, where `flag > 0` alone has no value. `Err` when it
+/// was cut.
 pub(crate) fn predicate_value(
     predicate: &Predicate,
     event: &Event,
     captured: &FxHashMap<String, SharedEvent>,
     evaluator: Option<&dyn ExprEvaluator>,
-) -> Option<bool> {
-    match truth(predicate, event, captured, evaluator) {
+) -> Result<Option<bool>, WasCut> {
+    Ok(match truth(predicate, event, captured, evaluator) {
         Truth::True => Some(true),
         Truth::False => Some(false),
         Truth::Missing | Truth::NotBool => None,
-    }
+        Truth::Cut => return Err(WasCut),
+    })
 }
+
+/// A condition was cut: whether it holds is not known.
+pub(crate) struct WasCut;
 
 /// A comparison as the evaluator makes it: `==` and `!=` always have a
 /// value (`Value::vpl_eq`), an ordering only between values that compare;
 /// a NaN is a number, and compares false with every number.
-fn compare(left: &Value, right: &Value, op: CompareOp) -> Truth {
+///
+/// One that walks through two lists, two maps or two long texts is made by
+/// the evaluator ([`ExprEvaluator::compare`]): any other takes nothing.
+#[inline]
+fn compare(
+    left: &Value,
+    right: &Value,
+    op: CompareOp,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> Truth {
     let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
+    let walk = || walked(left, right, op, evaluator).map_or(Truth::Cut, Truth::of);
     match op {
-        CompareOp::Eq => Truth::of(values_equal(left, right)),
-        CompareOp::NotEq => Truth::of(!values_equal(left, right)),
-        _ => match values_compare(left, right) {
-            Some(_) => Truth::of(compare_values(left, right, op)),
-            None if number(left) && number(right) => Truth::False,
-            None => Truth::Missing,
+        CompareOp::Eq | CompareOp::NotEq => match left.vpl_eq_at_once(right) {
+            Some(equal) => Truth::of(equal == (op == CompareOp::Eq)),
+            None => walk(),
+        },
+        // Two texts are read up to the end of the shorter.
+        _ => match (left, right) {
+            (Value::Str(a), Value::Str(b)) if a.len().min(b.len()) > LONG_TEXT => walk(),
+            _ => match values_compare(left, right) {
+                Some(order) => Truth::of(orders(order, op)),
+                None if number(left) && number(right) => Truth::False,
+                None => Truth::Missing,
+            },
         },
     }
+}
+
+/// `left op right`, a walk ([`Value::is_walked`]), made by `evaluator`:
+/// `None` when it was cut.
+#[cold]
+fn walked(
+    left: &Value,
+    right: &Value,
+    op: CompareOp,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> Option<bool> {
+    match evaluator {
+        Some(eval) => eval.compare(left, right, op, true),
+        None => Some(compare_values(left, right, op)),
+    }
+}
+
+/// Whether `left == right`, for two values that the engine compares outside a
+/// condition: a walk is `evaluator`'s to make, as in [`compare`], and one that
+/// is cut finds them different.
+pub(crate) fn are_equal(
+    left: &Value,
+    right: &Value,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
+    left.vpl_eq_at_once(right)
+        .or_else(|| walked(left, right, CompareOp::Eq, evaluator))
+        .unwrap_or(false)
 }
 
 // ============================================================================
@@ -341,16 +411,19 @@ pub(crate) fn compare_values(left: &Value, right: &Value, op: CompareOp) -> bool
     match op {
         CompareOp::Eq => values_equal(left, right),
         CompareOp::NotEq => !values_equal(left, right),
-        CompareOp::Lt => values_compare(left, right) == Some(std::cmp::Ordering::Less),
-        CompareOp::Le => matches!(
-            values_compare(left, right),
-            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-        ),
-        CompareOp::Gt => values_compare(left, right) == Some(std::cmp::Ordering::Greater),
-        CompareOp::Ge => matches!(
-            values_compare(left, right),
-            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-        ),
+        _ => values_compare(left, right).is_some_and(|order| orders(order, op)),
+    }
+}
+
+/// Whether `op` holds between two values in this `order`.
+const fn orders(order: Ordering, op: CompareOp) -> bool {
+    match op {
+        CompareOp::Eq => order.is_eq(),
+        CompareOp::NotEq => order.is_ne(),
+        CompareOp::Lt => order.is_lt(),
+        CompareOp::Le => order.is_le(),
+        CompareOp::Gt => order.is_gt(),
+        CompareOp::Ge => order.is_ge(),
     }
 }
 
@@ -370,7 +443,7 @@ fn values_equal(left: &Value, right: &Value) -> bool {
 /// (integers widened to `f64` against floats), strings, timestamps and
 /// durations, as the expression evaluator orders them. `None` between
 /// values that do not compare, and for a NaN.
-fn values_compare(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
+fn values_compare(left: &Value, right: &Value) -> Option<Ordering> {
     match (left, right) {
         (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
         (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),

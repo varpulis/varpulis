@@ -280,7 +280,7 @@ fn predicate_field_eq_float() {
 
 #[test]
 fn predicate_field_eq_str() {
-    let expr = binary(BinOp::Eq, ident("status"), Expr::Str("active".to_string()));
+    let expr = binary(BinOp::Eq, ident("status"), Expr::Str("active".into()));
     let pred = expr_to_sase_predicate(&expr).unwrap();
     match pred {
         Predicate::Compare { field, op, value } => {
@@ -336,7 +336,7 @@ fn predicate_all_comparison_operators() {
 fn predicate_and_logical() {
     // temperature > 50 and status == "active"
     let left = binary(BinOp::Gt, ident("temperature"), Expr::Int(50));
-    let right = binary(BinOp::Eq, ident("status"), Expr::Str("active".to_string()));
+    let right = binary(BinOp::Eq, ident("status"), Expr::Str("active".into()));
     let expr = binary(BinOp::And, left, right);
     let pred = expr_to_sase_predicate(&expr).unwrap();
     match pred {
@@ -363,8 +363,8 @@ fn predicate_and_logical() {
 #[test]
 fn predicate_or_logical() {
     // status == "error" or status == "warning"
-    let left = binary(BinOp::Eq, ident("status"), Expr::Str("error".to_string()));
-    let right = binary(BinOp::Eq, ident("status"), Expr::Str("warning".to_string()));
+    let left = binary(BinOp::Eq, ident("status"), Expr::Str("error".into()));
+    let right = binary(BinOp::Eq, ident("status"), Expr::Str("warning".into()));
     let expr = binary(BinOp::Or, left, right);
     let pred = expr_to_sase_predicate(&expr).unwrap();
     match pred {
@@ -1205,7 +1205,7 @@ fn resolver_followed_by_with_derived_stream_combines_predicates() {
         filter: Some(binary(
             BinOp::Eq,
             ident("exchange"),
-            Expr::Str("NYSE".to_string()),
+            Expr::Str("NYSE".into()),
         )),
         alias: Some("hp".to_string()),
         match_all: false,
@@ -1256,7 +1256,7 @@ fn resolver_unsupported_source_returns_none() {
 
 #[test]
 fn resolver_sequence_with_filter_on_step() {
-    let filter = binary(BinOp::Eq, ident("user_id"), Expr::Str("abc".to_string()));
+    let filter = binary(BinOp::Eq, ident("user_id"), Expr::Str("abc".into()));
     let decl = SequenceDecl {
         match_all: false,
         timeout: None,

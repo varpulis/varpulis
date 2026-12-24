@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking): a string, a list and a map are shared
+
+- To keep a value that is already there, a string, a list or a map, counts one
+  more holder of it, whatever its size: a field that a match, a join, a window
+  or an `.emit()` passes on, an element, a literal, an argument, what a
+  function returns. A match, a join and a window of events that carry a large
+  value take no more time or memory than those of events that carry a small
+  one, where no result gives that value: one that does is measured and written
+  whole.
+- An evaluation takes a step for each element of a list that it builds, and one
+  for each element of a list that it emits: with a list that it keeps, it may
+  give up to twice as many events as with one that it builds each time. What it
+  gives to an event, to a top-level variable or to an aggregate counts whole, as
+  it is written ([ADR-009](docs/adr/009-evaluation-budget.md)): the names of a
+  map at their length, wherever the map stands, and a step for each element.
+  `sliding_pairs` of 350 000 numbers gives as many lists of two, past the
+  1 000 000 steps that a variable or an aggregate may take.
+- The decoder keeps a few short strings, of up to 64 bytes, that come again
+  and again, and shares them: the events that a window or a pattern holds
+  have one copy of the same status or of the same host. It is the decoder of a
+  `Program`, in `feed_json` and `read_json`: `event_from_json` reads each payload
+  with one of its own, and shares nothing between two events.
+- A list or a map of more than 256 elements that is the key of a
+  `.partition_by()` or of a join is walked through once, to be hashed. Where
+  results come by key, those of windows that end together or of the groups of
+  one window, those of such keys come after those of the shorter lists and
+  maps, in an order that is the same at each run and is not that of their
+  elements.
+- `Value::Str` holds an `Arc<str>`, `Value::Array` an `Arc<Vec<Value>>` and
+  `Value::Map` an `Arc` of its map. A host builds them with `Value::str`,
+  `Value::array` and `Value::map`, and `Value::from` takes an `Arc<str>` as it
+  is. One that changes a list or a map in place takes it through
+  `Arc::make_mut`, which copies it first when something else holds it:
+  `Arc::make_mut(&mut items).push(value)`. `Expr::Str` of `varpulis-core` holds
+  an `Arc<str>` too: `Expr::Str("a".into())`.
+
 ### Changed (breaking): each stream reads what it is given in time order
 
 A stream that reads the results of a window or of an absence, and other events
@@ -1722,16 +1758,21 @@ evaluations it causes.
   key, an emitted event the size it takes once emitted, each allocation a
   list, a map or a text grows into, the line `.print()` writes and the text
   `.log()` writes, and the scratch space of `unique`, `sort` and the functions
-  that read a list's numbers. A value it reads and keeps is copied, and pays
-  for the copy. The defaults are 1 000 000 steps and 64 MiB per evaluation
+  that read a list's numbers. A value it reads and keeps is shared, and costs
+  no byte. What it gives takes at most its bytes too, written out in full, each
+  name of a field or of a map at its length: the events it emits, all together,
+  and each list or map for a top-level variable or for an aggregate.
+  The defaults are 1 000 000 steps and 64 MiB per evaluation
   (`EvalBudget::DEFAULT`). Over the repository's tests, examples and
   documented programs, run on the inputs the tests use, the most one
   evaluation took is 247 911 steps, for a pattern that an event brings, and
-  about 470 KB.
+  about 520 KB.
 - Each input event runs under a budget of its own across the evaluations it
   causes, in every stream, stage and run of a pattern it reaches: their
   steps come off its steps, and the events they emit, held until it is done,
-  off its bytes, each at its whole size, the values in its fields included.
+  off its bytes, each at its size written out in full, the names and the
+  values in it included, whatever they share with another event or with the
+  program.
   So do the copies of events the engine makes and holds until it is done: an
   event a stream passes on under its own name, the output's copy of an event
   that something else still holds, the copy an `.enrich()` or a `.score()`
@@ -1749,8 +1790,15 @@ evaluations it causes.
   (`EvalBudget::EVENT_DEFAULT`), and 5 000 steps more for each event that a
   window gives while it is handled. Over the repository's tests, examples and
   documented programs, the most one input event took is 1 004 500 steps and
-  237 140 bytes of emitted events and of the copies it held, their values
+  6 800 000 bytes of emitted events and of the copies it held, their values
   included.
+- A comparison or a hash that walks through a list, a map or a text of more
+  than 256 bytes takes its steps wherever the engine makes it, an expression
+  aside too: two fields that a sequence's step compares, the key of a
+  `.partition_by()` and of a join's `.on()`, each value that `count_distinct`
+  counts, the fields of the events that a `.pattern()` reads. When it is cut,
+  the comparison does not hold, and neither does its `not`; the event has no
+  key, and is dropped as one that lacks the field; the count has no value.
 - An evaluation that goes past its budget, or past what its input event has
   left, is cut, as one whose calls nest too deep is: it has no value, the
   `.where()` and the `.select()` drop their event, a text `.log()` writes is
@@ -1773,7 +1821,7 @@ evaluations it causes.
 - `for` over `a..b`, `a..=b`, `range(a, b)` or an integer counts through it
   without building a list. A range used as a value pays its steps and its
   bytes before it is built.
-- `filter` and `map` copy the names their lambda reads once per list, and
+- `filter` and `map` give their lambda the names it reads once per list, and
   `unique` hashes the values it keeps (the first of each group of equal
   values, in order): each takes time in proportion to its list.
 - An `.alert()` message puts each field's text in place of its `{field}` in

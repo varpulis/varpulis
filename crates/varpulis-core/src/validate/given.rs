@@ -127,11 +127,11 @@ fn check_read(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) -> bool {
             return true;
         }
         Expr::Member { expr, member } | Expr::OptionalMember { expr, member } => {
-            (expr.as_ref(), member)
+            (expr.as_ref(), member.as_str())
         }
         // `b[0]["x"]` is `b[0].x`. A step, `b` or `m.b`, has no key.
         Expr::Index { expr, index } => match index.as_ref() {
-            Expr::Str(key) if !is_a_step(expr) => (expr.as_ref(), key),
+            Expr::Str(key) if !is_a_step(expr) => (expr.as_ref(), &**key),
             _ => return false,
         },
         _ => return false,

@@ -1,6 +1,7 @@
 //! Run advancement logic (hot path)
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::sync::Arc;
 
 use varpulis_core::event::every_event_has;
@@ -13,8 +14,8 @@ use super::kleene::{KleeneCapture, KleeneLimits};
 use super::negation::NegationConstraint;
 use super::nfa::{GroupKey, Nfa, State, StateType};
 use super::predicate::{
-    eval_predicate, note_without_value, predicate_references_alias, predicate_value,
-    predicate_verdict, quietly, takes_after_base,
+    are_equal, eval_predicate, note_without_value, predicate_references_alias, predicate_value,
+    predicate_verdict, quietly, takes_after_base, WasCut,
 };
 use super::types::{CompareOp, Predicate, StackEntry};
 
@@ -66,12 +67,20 @@ pub(crate) fn takes_on_first_entry(
     alias: &str,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> bool {
-    let (truth, without_value) =
-        first_entry_verdict(pred, event, captured, alias, evaluator, Reading::Condition);
+    let cut = Cell::new(false);
+    let (truth, without_value) = first_entry_verdict(
+        pred,
+        event,
+        captured,
+        alias,
+        evaluator,
+        Reading::Condition,
+        &cut,
+    );
     if without_value {
         note_without_value();
     }
-    truth != Some(false)
+    truth != Some(false) && !cut.get()
 }
 
 /// The value `event` holds at `path`, as the evaluator reads the path
@@ -128,33 +137,47 @@ pub(crate) fn holder<'r>(
 /// the event holds the value the run's event under the key's alias holds,
 /// or both hold none (`null` or no value). A trend without keys has one
 /// group (per partition).
-pub(crate) fn of_the_group(trend: &State, run: &Run, event: &varpulis_core::Event) -> bool {
+pub(crate) fn of_the_group(
+    trend: &State,
+    run: &Run,
+    event: &varpulis_core::Event,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
     let Some(group) = &trend.trend_group else {
         return true;
     };
     group.keys.iter().all(|key| {
         let held = holder(trend, run, key).and_then(|h| read_in_held(h, &key.path));
-        same_value(read_in_event(event, &key.path).as_deref(), held)
+        same_value(read_in_event(event, &key.path).as_deref(), held, evaluator)
     })
 }
 
 /// Whether two runs at the trend `trend`, or waiting for its first point,
 /// hold the same value under each key, or both none: the same group, in
 /// the same partition ([`of_the_group`]).
-pub(crate) fn same_group(trend: &State, one: &Run, other: &Run) -> bool {
+pub(crate) fn same_group(
+    trend: &State,
+    one: &Run,
+    other: &Run,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
     let Some(group) = &trend.trend_group else {
         return true;
     };
     group.keys.iter().all(|key| {
         let value = |run| holder(trend, run, key).and_then(|h| read_in_held(h, &key.path));
-        same_value(value(one), value(other))
+        same_value(value(one), value(other), evaluator)
     })
 }
 
 /// Two values of a key: equal, or both none.
-fn same_value(one: Option<&Value>, other: Option<&Value>) -> bool {
+fn same_value(
+    one: Option<&Value>,
+    other: Option<&Value>,
+    evaluator: Option<&dyn ExprEvaluator>,
+) -> bool {
     match (one, other) {
-        (Some(one), Some(other)) => one.vpl_eq(other),
+        (Some(one), Some(other)) => are_equal(one, other, evaluator),
         (None, None) => true,
         _ => false,
     }
@@ -217,6 +240,9 @@ enum Reading {
 /// their value: a condition true or false picks its branch, one without a
 /// value gives the `if` none, and under an unknown one the `if` is what both
 /// branches are when they agree, and unknown otherwise.
+///
+/// `cut` is set when a part read for its value was cut: what a `not` of it
+/// is worth is not known, and the event is not taken.
 fn first_entry_verdict(
     pred: &Predicate,
     event: &varpulis_core::Event,
@@ -224,6 +250,7 @@ fn first_entry_verdict(
     alias: &str,
     evaluator: Option<&dyn ExprEvaluator>,
     reading: Reading,
+    cut: &Cell<bool>,
 ) -> Verdict {
     use varpulis_core::ast::{BinOp, Expr, UnaryOp};
     if !predicate_references_alias(pred, alias) {
@@ -233,11 +260,16 @@ fn first_entry_verdict(
                 (Some(holds), without_value)
             }
             Reading::Value => predicate_value(pred, event, captured, evaluator)
+                .unwrap_or_else(|WasCut| {
+                    cut.set(true);
+                    None
+                })
                 .map_or(WITHOUT_VALUE, |holds| (Some(holds), false)),
         };
     }
-    let part =
-        |p: &Predicate, reading| first_entry_verdict(p, event, captured, alias, evaluator, reading);
+    let part = |p: &Predicate, reading| {
+        first_entry_verdict(p, event, captured, alias, evaluator, reading, cut)
+    };
     let sub = |e: &Expr, reading| part(&Predicate::Expr(Box::new(e.clone())), reading);
     // Read for its value, an `and` or an `or` has one.
     let logical = |(truth, without_value): Verdict| match reading {
@@ -1091,7 +1123,7 @@ fn advance_in_closure(
         let ends = strict
             || (closure.is_greedy
                 && !other_type(closure, event)
-                && of_the_group(closure, run, event)
+                && of_the_group(closure, run, event, ctx.evaluator)
                 && !says_nothing(closure, event));
         return if ends {
             let done = complete_run(run, ctx.limits, ctx.evaluator, ctx.mode, nfa);
@@ -1669,6 +1701,14 @@ impl ExprEvaluator for Uncounted<'_> {
         self.0.lets_through(stream, event)
     }
 
+    fn was_cut(&self) -> bool {
+        self.0.was_cut()
+    }
+
+    fn compare(&self, left: &Value, right: &Value, op: CompareOp, _: bool) -> Option<bool> {
+        self.0.compare(left, right, op, false)
+    }
+
     fn indexable_comparisons(&self) -> bool {
         self.0.indexable_comparisons()
     }
@@ -1854,7 +1894,7 @@ fn step_takes(
             takes_after_base(predicate, event, &run.captured, alias, prev, evaluator)
         }
         prev => {
-            (prev.is_none() || of_the_group(state, run, event))
+            (prev.is_none() || of_the_group(state, run, event, evaluator))
                 && takes_on_first_entry(predicate, event, &run.captured, alias, evaluator)
         }
     }

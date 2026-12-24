@@ -219,19 +219,7 @@ impl Event {
     /// field looks like it, and so has a source.
     #[doc(hidden)]
     pub fn member(&self, name: &str, member: &str) -> Option<Cow<'_, Value>> {
-        self.member_with(name, member, |ty| Some(Value::str(ty)))
-    }
-
-    /// [`Self::member`], the text of an event's type built by `text`
-    /// ([`Event::read_with`]).
-    #[doc(hidden)]
-    pub fn member_with(
-        &self,
-        name: &str,
-        member: &str,
-        text: impl Fn(&str) -> Option<Value>,
-    ) -> Option<Cow<'_, Value>> {
-        let value = self.member_of_a_part(name, member, &text);
+        let value = self.member_of_a_part(name, member);
         if value.is_some() || self.part(name).is_some() {
             return value;
         }
@@ -239,7 +227,7 @@ impl Event {
             return Some(value);
         }
         if *name == *self.event_type {
-            if let Some(value) = self.read_with(member, text) {
+            if let Some(value) = self.read(member) {
                 return Some(value);
             }
         }
@@ -252,21 +240,16 @@ impl Event {
     /// What the step or the source `name` of this match gives for `member`, or
     /// what the first of its sources does, in whose match a step or a source
     /// has the name.
-    fn member_of_a_part(
-        &self,
-        name: &str,
-        member: &str,
-        text: &impl Fn(&str) -> Option<Value>,
-    ) -> Option<Cow<'_, Value>> {
+    fn member_of_a_part(&self, name: &str, member: &str) -> Option<Cow<'_, Value>> {
         let Some(part) = self.own_part(name) else {
             let mut matches = self.of_the_sources();
-            return matches.find_map(|event| event.member_of_a_part(name, member, text));
+            return matches.find_map(|event| event.member_of_a_part(name, member));
         };
         match (&part.kind, part.last()) {
             (Kind::Step(count), _) if member == "LEN" => {
                 Some(Cow::Owned(Value::Int(*count as i64)))
             }
-            (_, Some(event)) => event.read_with(member, text),
+            (_, Some(event)) => event.read(member),
             (Kind::Step(_), None) => None,
             (Kind::Source(_), None) => self.field_of(name, member),
         }
@@ -277,29 +260,15 @@ impl Event {
     /// [`read`](Self::read) does, the first two as [`member`](Self::member)
     /// does, and each after them in the map read so far.
     #[doc(hidden)]
-    pub fn path<'n>(&self, names: impl Iterator<Item = &'n str>) -> Option<Cow<'_, Value>> {
-        self.path_with(names, |ty| Some(Value::str(ty)))
-    }
-
-    /// [`Self::path`], the text of an event's type built by `text`
-    /// ([`Event::read_with`]).
-    #[doc(hidden)]
-    pub fn path_with<'n>(
-        &self,
-        mut names: impl Iterator<Item = &'n str>,
-        text: impl Fn(&str) -> Option<Value>,
-    ) -> Option<Cow<'_, Value>> {
+    pub fn path<'n>(&self, mut names: impl Iterator<Item = &'n str>) -> Option<Cow<'_, Value>> {
         let first = names.next()?;
         let Some(member) = names.next() else {
-            return self.read_with(first, text);
+            return self.read(first);
         };
-        names.try_fold(
-            self.member_with(first, member, text)?,
-            |value, name| match value {
-                Cow::Borrowed(Value::Map(entries)) => entries.get(name).map(Cow::Borrowed),
-                _ => None,
-            },
-        )
+        names.try_fold(self.member(first, member)?, |value, name| match value {
+            Cow::Borrowed(Value::Map(entries)) => entries.get(name).map(Cow::Borrowed),
+            _ => None,
+        })
     }
 
     /// The field `name.member`.

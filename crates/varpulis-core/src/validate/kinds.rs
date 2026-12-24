@@ -519,7 +519,7 @@ fn test_of(e: &Expr, kinds: Kinds, holds: bool) -> String {
             (e.clone(), BinOp::Gt, BinOp::Le, some)
         }
         _ => {
-            let some = Expr::Str("...".to_string());
+            let some = Expr::Str("...".into());
             (e.clone(), BinOp::Eq, BinOp::NotEq, some)
         }
     };

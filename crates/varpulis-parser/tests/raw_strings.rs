@@ -19,7 +19,7 @@ fn const_value(src: &str) -> Expr {
 
 fn string_of(literal: &str) -> String {
     match const_value(&format!("const S = {literal}")) {
-        Expr::Str(s) => s,
+        Expr::Str(s) => s.to_string(),
         other => panic!("{literal} is not a string: {other:?}"),
     }
 }

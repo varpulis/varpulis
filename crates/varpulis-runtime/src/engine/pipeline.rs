@@ -92,7 +92,7 @@ pub(super) fn made(mut event: Event) -> SharedEvent {
 /// `event` passed on under the name of the stream, `name`: itself when the
 /// stream made it ([`made`]), as it has that name; taken out of its `Arc`
 /// when nothing else holds it, and copied otherwise, the copy held until its
-/// input event is done (see [`evaluator::hold_copy`]). `None` past the bytes
+/// input event is done (see [`evaluator::hold_event`]). `None` past the bytes
 /// that input event has left: the event goes no further, and counts in
 /// `calls_cut`.
 fn renamed(event: SharedEvent, name: &Arc<str>) -> Option<SharedEvent> {
@@ -107,11 +107,11 @@ fn renamed(event: SharedEvent, name: &Arc<str>) -> Option<SharedEvent> {
     Some(made(owned))
 }
 
-/// A copy of `event`, held until its input event is done (see
-/// [`evaluator::hold_copy`]): `None`, counted in `calls_cut`, past the
-/// bytes that input event has left.
+/// A copy of `event`, which shares its values, held until its input event is
+/// done (see [`evaluator::hold_event`]): `None`, counted in `calls_cut`, past
+/// the bytes that input event has left.
 pub(super) fn copied(event: &Event) -> Option<Event> {
-    evaluator::hold_copy(event).then(|| event.clone())
+    evaluator::hold_event(event).then(|| event.clone())
 }
 
 /// A copy of `event` with the fields of `added`, as a `.score()` passes it
@@ -119,7 +119,7 @@ pub(super) fn copied(event: &Event) -> Option<Event> {
 #[cfg(feature = "onnx")]
 fn copied_with(event: &Event, added: Vec<(Arc<str>, Value)>) -> Option<Event> {
     let fields = added.iter().map(|(name, value)| (name, value));
-    if !evaluator::hold_copy_of(&event.event_type, event.data.iter().chain(fields)) {
+    if !evaluator::hold_fields(&event.event_type, event.data.iter().chain(fields)) {
         return None;
     }
     let mut copy = event.clone();
@@ -172,7 +172,8 @@ const fn should_skip_op(op: &RuntimeOp, flags: SkipFlags) -> bool {
 /// then, for each step that has a name, `a_x` for each field of the last
 /// event it took, `a_timestamp` and `a_event_type`, then the pattern's key.
 /// Beside them it is made of the events themselves
-/// ([`varpulis_core::parts`]), which the expressions read.
+/// ([`varpulis_core::parts`]), which the expressions read. It shares their
+/// values with them.
 pub(super) fn sequence_match_event(
     stream_name: &Arc<str>,
     seq_cfg: &SequenceMatchConfig,
@@ -195,7 +196,31 @@ pub(super) fn sequence_match_event(
     let timestamp = events()
         .map(|event| event.timestamp)
         .fold(timestamp, std::cmp::max);
-    let mut seq_event = Event::new_at(Arc::clone(stream_name), timestamp);
+
+    // What each step took, in their order. A step without a name, a closure
+    // among them, is no part of the match that a program reads.
+    let mut parts: Vec<Part> = seq_cfg
+        .steps
+        .iter()
+        .map(|step| Part::step(Arc::clone(&step.alias)))
+        .collect();
+    for entry in stack {
+        let named = |step: &NamedStep| entry.alias.as_deref() == Some(&*step.alias);
+        if let Some(at) = seq_cfg.steps.iter().position(named) {
+            parts[at].take(Arc::clone(&entry.event), seq_cfg.steps[at].whole);
+        }
+    }
+    for part in &mut parts {
+        if let Some(last) = last_of.and_then(|last_of| last_of.get(&**part.name())) {
+            part.ends_at(last);
+        }
+    }
+
+    // Room for the match's own fields and its key, and for those of each
+    // step: the last event's, its time and its type.
+    let of_the_steps = parts.iter().filter_map(Part::last);
+    let room = of_the_steps.map(|last| last.data.len() + 2).sum::<usize>() + 5;
+    let mut seq_event = Event::with_capacity_at(Arc::clone(stream_name), room, timestamp);
     if time_unreadable || events().any(|event| event.time_unreadable()) {
         varpulis_core::event_time::stamp(
             &mut seq_event,
@@ -203,7 +228,7 @@ pub(super) fn sequence_match_event(
         );
     }
     let fields = &mut seq_event.data;
-    fields.insert("stream".into(), Value::str(stream_name.as_ref()));
+    fields.insert("stream".into(), Value::from(Arc::clone(stream_name)));
 
     // The duration is that of the events, not of the wall clock: none when
     // either end, the first event the run took or the last, has no usable
@@ -248,31 +273,14 @@ pub(super) fn sequence_match_event(
         fields.insert("match_rate".into(), Value::Float(rate));
     }
 
-    // What each step took, in their order. A step without a name, a closure
-    // among them, is no part of the match that a program reads.
-    let mut parts: Vec<Part> = seq_cfg
-        .steps
-        .iter()
-        .map(|step| Part::step(Arc::clone(&step.alias)))
-        .collect();
-    for entry in stack {
-        let named = |step: &NamedStep| entry.alias.as_deref() == Some(&*step.alias);
-        if let Some(at) = seq_cfg.steps.iter().position(named) {
-            parts[at].take(Arc::clone(&entry.event), seq_cfg.steps[at].whole);
-        }
-    }
-    for part in &mut parts {
-        if let Some(last) = last_of.and_then(|last_of| last_of.get(&**part.name())) {
-            part.ends_at(last);
-        }
-    }
     for (part, step) in parts.iter().zip(&*seq_cfg.steps) {
         let Some(last) = part.last() else {
             continue;
         };
-        for (name, value) in &last.data {
-            if !varpulis_core::event_time::is_reserved(name) {
-                fields.insert([&*step.alias, "_", name].concat().into(), value.clone());
+        let mut name = step.fields.names(last);
+        for (at, (field, value)) in last.data.iter().enumerate() {
+            if !varpulis_core::event_time::is_reserved(field) {
+                fields.insert(name(at, field), value.clone());
             }
         }
         // As `a.timestamp` and `a.event_type` read: the event's time, not a
@@ -282,7 +290,7 @@ pub(super) fn sequence_match_event(
             None => fields.shift_remove(&step.time),
         };
         if last.get(TYPE_KEY).is_none() {
-            fields.insert(Arc::clone(&step.ty), Value::str(&last.event_type));
+            fields.insert(Arc::clone(&step.ty), Arc::clone(&last.event_type).into());
         }
     }
 
@@ -561,32 +569,17 @@ fn execute_op_sync(
                 .as_ref()
                 .map_or_else(|| Arc::clone(stream_name), Arc::clone);
             // Each event is held until the input event that caused it is
-            // done, its values included; past the bytes that input event has
-            // left, it is not emitted, and counts in `calls_cut`. Its size as
-            // an emitted event and its literals' are the same for each event.
-            let (names, literals) = config.fields.iter().fold(
-                (event_type.len(), 0u64),
-                |(names, literals), (name, source)| {
-                    let literal = match source {
-                        crate::engine::types::EmitSource::Literal(v) => evaluator::literal_bytes(v),
-                        crate::engine::types::EmitSource::Field(_) => 0,
-                    };
-                    (
-                        names.saturating_add(name.len()),
-                        literals.saturating_add(literal),
-                    )
-                },
-            );
-            let shell =
-                evaluator::emitted_size(config.fields.len(), names).saturating_add(literals);
+            // done, its values included, which it shares with the event it
+            // reads and with the program; past the bytes that input event has
+            // left, it is not emitted, and counts in `calls_cut`.
             *current_events = made_of(current_events, |event| {
-                let mut held = evaluator::Held::start(shell)?;
                 let mut new_event = Event::with_capacity_at(
                     Arc::clone(&event_type),
                     config.fields.len(),
                     event.timestamp,
                 );
                 varpulis_core::event_time::inherit(&mut new_event, event);
+                let inherited = new_event.data.len();
                 let mut left_out = 0;
                 for (out_name, source) in &config.fields {
                     let value = match source {
@@ -594,11 +587,9 @@ fn execute_op_sync(
                         // field, so `.emit(severity: "critical")` cannot be
                         // replaced by the value of a field named `critical`.
                         crate::engine::types::EmitSource::Literal(v) => Some(v.clone()),
-                        // Held before it is copied.
-                        crate::engine::types::EmitSource::Field(name) => match event.read(name) {
-                            Some(value) if !held.add(&value) => return None,
-                            found => found.map(Cow::into_owned),
-                        },
+                        crate::engine::types::EmitSource::Field(name) => {
+                            event.read(name).map(Cow::into_owned)
+                        }
                     };
                     // A field reference that finds nothing emits nothing, as
                     // a field `EmitExpr` cannot evaluate does: on an event
@@ -609,6 +600,10 @@ fn execute_op_sync(
                         }
                         None => left_out += 1,
                     }
+                }
+                let emitted = new_event.data.iter().skip(inherited);
+                if !evaluator::hold_fields(&event_type, emitted) {
+                    return None;
                 }
                 evaluator::count_left_out(left_out);
                 Some(made(new_event))
@@ -779,7 +774,7 @@ fn execute_op_sync(
                         varpulis_core::event_time::inherit(&mut trend_event, event);
                         trend_event
                             .data
-                            .insert("stream".into(), Value::str(stream_name.as_ref()));
+                            .insert("stream".into(), Arc::clone(stream_name).into());
                         trend_event
                             .data
                             .insert("query_id".into(), Value::Int(agg_result.query_id as i64));
@@ -1118,15 +1113,15 @@ mod tests {
 
     #[test]
     fn a_print_whose_text_passes_the_byte_budget_writes_null_and_is_counted() {
-        // A hundred floats of 309 digits: the copy of the list takes about
-        // 2.5 KB, its text 31 KB, measured and paid at its length. Its
-        // fields as `{:?}` writes them take about 1.5 KB.
+        // A hundred floats of 309 digits: the text of the list takes 31 KB,
+        // measured and paid at its length. Its fields as `{:?}` writes them
+        // take about 1.5 KB.
         let xs = Value::array((0..100).map(|_| Value::Float(1e308)).collect());
         let event = Event::new("T").with_field("xs", xs);
         let exprs = [Expr::Ident("xs".to_string())];
         let cuts = evaluator::calls_cut();
         {
-            let _budget = super::super::budget::enter(EvalBudget::new(1_000_000, 32 << 10));
+            let _budget = super::super::budget::enter(EvalBudget::new(1_000_000, 30 << 10));
             assert_eq!(print_line(&exprs, "S", &event), "null");
             assert_eq!(evaluator::calls_cut(), cuts + 1);
         }
@@ -1150,10 +1145,9 @@ mod tests {
 
     #[test]
     fn a_print_of_several_values_writes_its_line_in_one_evaluation() {
-        // Each value copies a string of 2 000 bytes, then writes its text
-        // into the line, which grows to twice its room as it fills. One
-        // value takes about 4 KB of an evaluation's 16 KiB: it fits alone,
-        // and eight do not.
+        // The text of each value, 2 002 bytes, is written into the line, which
+        // grows to twice its room as it fills. One value takes about 2 KB of
+        // an evaluation's 16 KiB: it fits alone, and eight do not.
         let event = Event::new("T").with_field("s", "x".repeat(2000));
         let text = format!("\"{}\"", "x".repeat(2000));
         let eight = vec![Expr::Ident("s".to_string()); 8];
@@ -1162,12 +1156,12 @@ mod tests {
         let cuts = evaluator::calls_cut();
         assert_eq!(print_line(&eight[..1], "S", &event), text);
         assert_eq!(evaluator::calls_cut(), cuts);
-        // Two values are written. The third is cut, where the line would
-        // grow to 8 KB: it reads `null`, as does each after it, and the cut
+        // Four values are written. The fifth is cut, where the line would
+        // grow to 16 KB: it reads `null`, as does each after it, and the cut
         // counts once.
         let line = print_line(&eight, "S", &event);
-        let nulls = ["null"; 6].join(" ");
-        assert_eq!(line, format!("{text} {text} {nulls}"));
+        let nulls = ["null"; 4].join(" ");
+        assert_eq!(line, format!("{text} {text} {text} {text} {nulls}"));
         assert_eq!(evaluator::calls_cut(), cuts + 1);
         assert!(line.len() as u64 <= budget.bytes());
         // Under 2 KiB, the first value is cut: each reads `null`.

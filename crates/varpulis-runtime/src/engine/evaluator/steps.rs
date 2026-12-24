@@ -166,7 +166,7 @@ pub(super) fn call(
 /// [`values_left_out`].
 pub(super) fn map(event: &Event, levels: usize) -> Option<Value> {
     let [time, ty] = &*TIME_AND_TYPE;
-    pay_entries_with_room(&event.data, 2)?;
+    pay_entries(&event.data, 2)?;
     let mut map = IndexMap::with_capacity_and_hasher(event.data.len() + 2, FxBuildHasher);
     let at = event.time_millis().map(Value::Int);
     for (name, value) in &event.data {
@@ -174,8 +174,8 @@ pub(super) fn map(event: &Event, levels: usize) -> Option<Value> {
             at.clone()
         } else if varpulis_core::event_time::is_reserved(name) {
             None
-        } else if nests_at_most(value, levels) {
-            Some(copy_within(value, levels)?)
+        } else if nests_at_most(value, levels)? {
+            Some(value.clone())
         } else {
             count_left_out(1);
             None
@@ -188,7 +188,7 @@ pub(super) fn map(event: &Event, levels: usize) -> Option<Value> {
         map.insert(Arc::clone(time), at);
     }
     if event.get(ty).is_none() {
-        map.insert(Arc::clone(ty), type_text(&event.event_type)?);
+        map.insert(Arc::clone(ty), super::read(event, ty)?.into_owned());
     }
     Some(Value::map(map))
 }
@@ -211,33 +211,14 @@ fn collect(events: &[SharedEvent], field: &str) -> Option<Value> {
     pay_list(events.len())?;
     let mut values = Vec::with_capacity(events.len());
     for event in events {
-        match read(event, field) {
-            Some(Cow::Borrowed(value)) if nests_at_most(value, MAX_VALUE_DEPTH - 1) => {
-                values.push(copy_within(value, MAX_VALUE_DEPTH - 1)?);
+        if let Some(value) = read(event, field) {
+            if nests_at_most(&value, MAX_VALUE_DEPTH - 1)? {
+                values.push(value.into_owned());
             }
-            Some(Cow::Owned(value)) => values.push(value),
-            _ => {}
         }
-    }
-    if is_cut() {
-        return None;
     }
     count_left_out((events.len() - values.len()) as u64);
     Some(Value::array(values))
-}
-
-/// Whether `value` nests at most `levels` lists and maps, a list of numbers
-/// being one.
-fn nests_at_most(value: &Value, levels: usize) -> bool {
-    match value {
-        Value::Array(items) => {
-            levels > 0 && items.iter().all(|item| nests_at_most(item, levels - 1))
-        }
-        Value::Map(entries) => {
-            levels > 0 && entries.values().all(|item| nests_at_most(item, levels - 1))
-        }
-        _ => true,
-    }
 }
 
 /// `sum`, `avg`, `min` or `max` of the numbers of `field` over `events`. As
@@ -299,15 +280,6 @@ fn over_a_window(name: &str, events: &[SharedEvent], field: &str, rest: &[Arg]) 
     // log2(n) levels a sort goes through.
     if matches!(name, "median" | "p50" | "p95" | "p99" | "percentile") {
         pay_steps(n.saturating_mul(u64::from(n.max(1).ilog2())))?;
-    }
-    // A distinct count hashes each value whole.
-    if name == "count_distinct" {
-        for value in events.iter().filter_map(|event| event.get(field)) {
-            match value {
-                Value::Str(text) => pay_walk(text.len())?,
-                value => nests_within(value, MAX_VALUE_DEPTH)?,
-            }
-        }
     }
     // The aggregate's scratch, at most: a list of the events, and their
     // numbers or a table of their hashes.
