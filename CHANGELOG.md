@@ -92,7 +92,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rule keyed by a number or a text keeps its keys.
 - Past 2^53, where a float no longer holds every integer, `==`, `!=`, `<`, `<=`,
   `>`, `>=` and `sort` compare the exact numbers: `9007199254740993` is greater
-  than `9007199254740992.0`, and equal to no float.
+  than `9007199254740992.0`, and equal to no float. `sort` leaves two equal
+  numbers in the order of the list, `0.0` and `-0.0` too.
 - For `count_distinct` and `distinct_count`, over a window as over a step, `7` and
   `7.0` are one element, alone as in a list, and a null is none. The count of
   nothing is 0 under each of their names, for a field that no event has too:
@@ -101,7 +102,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its window has given its result and holds nothing, and a count window takes
   memory for the events it holds, whatever its size.
 - A snapshot of an earlier version restores. Where it holds two windows for what
-  is one key, their events go into one, in the order of their times.
+  is one key, their events go into one, in the order of their times: a count
+  window that then holds its size or more gives its first events with the next one
+  of the key, and a sliding count window keeps the last events that it can hold.
+  The runs of a pattern go on in the order that they began in.
 
 In `varpulis-core`, `Value::vpl_eq` is this equality, `Value::vpl_cmp`, which is
 new, the order that `<` and `sort` follow, and the hash of a `Value` and of a

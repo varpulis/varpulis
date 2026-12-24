@@ -191,7 +191,8 @@ impl Value {
     /// How a program's `<`, `<=`, `>` and `>=` order two values: two numbers
     /// by what they are, as [`Self::vpl_eq`] compares them, two texts, two
     /// times or two durations. `None` for a NaN, and for any other two.
-    #[inline]
+    #[allow(clippy::inline_always)] // a comparison costs no call of its own
+    #[inline(always)]
     #[must_use]
     pub fn vpl_cmp(&self, other: &Self) -> Option<Ordering> {
         match (self, other) {

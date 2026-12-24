@@ -440,14 +440,26 @@ fn one_order_with_the_equality() {
     assert_eq!(out[0].event.get("sorted"), Some(&wanted));
 }
 
+/// The snapshot of a program that read `events`, those of the key `[7.5]` under
+/// `[7.0]`: a key apart from `[7]`, as the two were.
+fn with_two_keys(program: &mut Program, events: impl IntoIterator<Item = Event>) -> String {
+    assert_eq!(feed(program, events).len(), 0);
+    let snapshot = String::from_utf8(program.snapshot().unwrap()).unwrap();
+    let two_keys = snapshot.replace("7.5", "7.0");
+    assert_ne!(snapshot, two_keys);
+    two_keys
+}
+
+/// An event of `event_type` at the second `k`, of the key `[of]`.
+fn keyed(event_type: &str, k: i64, of: Value) -> Event {
+    event(event_type, k, 0, &list(&[of])).with_field("k", Value::Int(k))
+}
+
 /// The windows of two keys that a snapshot told apart, `[7]` and `[7.0]`, are
 /// brought together when it is restored: each event counts once, in order of
 /// time, and none is left out.
 #[test]
 fn two_keys_of_a_snapshot_that_are_one_are_brought_together() {
-    // `x` is the key, `k` the second.
-    let event = |k: i64, x: Value| event("A", k, 0, &x).with_field("k", Value::Int(k));
-    let (int_key, float_key) = (list(&[Value::Int(7)]), |f: f64| list(&[Value::Float(f)]));
     let gives = "    .aggregate(n: count(), ks: sum(k), first: first(k), last: last(k))\n    .emit(n: n, ks: ks, first: first, last: last)\n";
     let rows = [
         // Both windows are open: one, over the five events.
@@ -462,18 +474,13 @@ fn two_keys_of_a_snapshot_that_are_one_are_brought_together() {
     ];
     for (window, wanted) in rows {
         let source = format!("stream S = A\n    .partition_by(x)\n    .window({window})\n{gives}");
-        let mut before = program(&source);
-        // A key apart, written as `[7.0]` was once the snapshot is taken.
         let events = [
-            event(1, int_key.clone()),
-            event(2, float_key(7.5)),
-            event(3, float_key(7.5)),
-            event(4, int_key.clone()),
+            keyed("A", 1, Value::Int(7)),
+            keyed("A", 2, Value::Float(7.5)),
+            keyed("A", 3, Value::Float(7.5)),
+            keyed("A", 4, Value::Int(7)),
         ];
-        assert_eq!(feed(&mut before, events).len(), 0, "{window}");
-        let snapshot = String::from_utf8(before.snapshot().unwrap()).unwrap();
-        let two_keys = snapshot.replace("7.5", "7.0");
-        assert_ne!(snapshot, two_keys);
+        let two_keys = with_two_keys(&mut program(&source), events);
 
         let mut after = program(&source);
         after.restore(two_keys.as_bytes()).unwrap();
@@ -483,7 +490,7 @@ fn two_keys_of_a_snapshot_that_are_one_are_brought_together() {
         after.restore(&again).unwrap();
         let out = feed(
             &mut after,
-            [event(5, int_key.clone()), event(3600, text("end"))],
+            [keyed("A", 5, Value::Int(7)), keyed("A", 3600, text("end"))],
         );
         let found = |e: &Emit| (int(e, "n"), int(e, "ks"), int(e, "first"), int(e, "last"));
         assert_eq!(
@@ -491,5 +498,34 @@ fn two_keys_of_a_snapshot_that_are_one_are_brought_together() {
             wanted,
             "{window}"
         );
+    }
+}
+
+/// The runs that a snapshot holds under two keys which are one go on in the
+/// order that they began in, as those of a program that read every event, each
+/// time that it is restored.
+#[test]
+fn the_runs_of_two_keys_of_a_snapshot_go_on_in_their_order() {
+    let (one, two) = (Value::Int(7), Value::Float(7.5));
+    for steps in [
+        "A as a -> D as d",
+        "A as a -> (C as c and D as d)",
+        "A as a -> ((C as c -> D as d) or E as e)",
+    ] {
+        let source = format!(
+            "pattern P = {steps}\n    within 1h\n    partition by x\n\n\
+             stream S = P\n    .emit(k: a.k)\n"
+        );
+        let opens = [&one, &two, &two, &one, &two];
+        let opens = (1..).zip(opens).map(|(k, x)| keyed("A", k, x.clone()));
+        let goes_on = [&one, &two].map(|x| keyed("C", 6, x.clone()));
+        let two_keys = with_two_keys(&mut program(&source), opens.chain(goes_on));
+        for _ in 0..20 {
+            let mut after = program(&source);
+            after.restore(two_keys.as_bytes()).unwrap();
+            let out = feed(&mut after, [keyed("D", 7, one.clone())]);
+            let ks: Vec<_> = out.iter().map(|e| int(e, "k")).collect();
+            assert_eq!(ks, [1, 2, 3, 4, 5], "{steps}");
+        }
     }
 }

@@ -21,6 +21,7 @@ pub(super) mod regex;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::hash::BuildHasher;
 use std::sync::Arc;
@@ -1416,6 +1417,25 @@ fn equal(a: &Value, b: &Value) -> Option<bool> {
     })
 }
 
+/// Whether the order of two values is one that `holds` takes. Two strings pay a
+/// step for each 256 bytes of the shorter. No value for two that have no order,
+/// but for a NaN: it is a number, in no order with another.
+fn ordered(a: &Value, b: &Value, holds: impl Fn(Ordering) -> bool) -> Option<Value> {
+    let order = match (a, b) {
+        // The pair that most comparisons are between comes first.
+        (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+        (Value::Str(a), Value::Str(b)) => {
+            pay_walk(a.len().min(b.len()))?;
+            Some(a.cmp(b))
+        }
+        _ => a.vpl_cmp(b),
+    };
+    match order {
+        Some(order) => Some(Value::Bool(holds(order))),
+        None => a.as_float().and(b.as_float()).map(|_| Value::Bool(false)),
+    }
+}
+
 /// Whether `items` holds `value`, as `==` compares: a step per element.
 fn contains_value(items: &[Value], value: &Value) -> Option<bool> {
     for item in items {
@@ -2618,7 +2638,7 @@ fn eval_builtin_function(func_name: &str, args: Vec<Cow<'_, Value>>) -> Option<V
             pay_bytes(n.saturating_mul(SLOT).saturating_add(ALLOC))?;
             let mut list = list.into_owned();
             let items = own_items(&mut list, 0)?;
-            items.sort_by(|a, b| a.vpl_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            items.sort_by(|a, b| a.vpl_cmp(b).unwrap_or(Ordering::Equal));
             Some(list)
         }
         "contains" if args.len() == 2 => match (a?, b?) {
@@ -3873,23 +3893,10 @@ fn binary(op: varpulis_core::ast::BinOp, left_val: &Value, right_val: &Value) ->
         }
         BinOp::Eq => Some(Value::Bool(equal(left_val, right_val)?)),
         BinOp::NotEq => Some(Value::Bool(!equal(left_val, right_val)?)),
-        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            // Two strings compare at most the shorter's bytes.
-            if let (Value::Str(a), Value::Str(b)) = (left_val, right_val) {
-                pay_walk(a.len().min(b.len()))?;
-            }
-            let Some(order) = left_val.vpl_cmp(right_val) else {
-                // A NaN is a number, in no order with another.
-                left_val.as_float().and(right_val.as_float())?;
-                return Some(Value::Bool(false));
-            };
-            Some(Value::Bool(match op {
-                BinOp::Lt => order.is_lt(),
-                BinOp::Le => order.is_le(),
-                BinOp::Gt => order.is_gt(),
-                _ => order.is_ge(),
-            }))
-        }
+        BinOp::Lt => ordered(left_val, right_val, Ordering::is_lt),
+        BinOp::Le => ordered(left_val, right_val, Ordering::is_le),
+        BinOp::Gt => ordered(left_val, right_val, Ordering::is_gt),
+        BinOp::Ge => ordered(left_val, right_val, Ordering::is_ge),
         // As `==` compares: `3 in [3.0]` holds.
         BinOp::In | BinOp::NotIn => {
             let found = match (left_val, right_val) {
