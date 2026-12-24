@@ -47,7 +47,7 @@ const ROOM: usize = 64;
 const OFTEN: usize = 16;
 
 /// The time of an event ([`instant`]), then its place among those the pattern
-/// has held: the order in which a run reads them.
+/// has read: the order in which a run reads on.
 type When = (u64, u64);
 
 /// What the pattern holds for the steps after its first.
@@ -55,8 +55,8 @@ type When = (u64, u64);
 pub(crate) struct Ahead {
     /// In the order of the steps.
     steps: Box<[Awaited]>,
-    /// How many events it has read that it could hold.
-    held: u64,
+    /// The event at hand: its time, and its place among those read.
+    at: When,
     /// Whether some of it is after the event at hand: a run that takes that one
     /// reads on.
     reads_on: bool,
@@ -282,7 +282,7 @@ impl Ahead {
         let whole = nfa.states[from].transitions.is_empty() && states == nfa.states.len();
         (whole && !steps.is_empty()).then(|| Self {
             steps: steps.into_boxed_slice(),
-            held: 0,
+            at: (0, 0),
             reads_on: false,
         })
     }
@@ -300,6 +300,7 @@ impl Ahead {
         evaluator: Option<&dyn ExprEvaluator>,
     ) {
         let at = instant(event.timestamp);
+        self.at = (at, self.at.1 + 1);
         self.reads_on = false;
         for step in &mut self.steps {
             // In time order, nothing is.
@@ -326,17 +327,15 @@ impl Ahead {
         clocks: &StepClocks<'_>,
         may_take: impl Fn(usize) -> bool,
     ) {
-        self.held += 1;
         for step in &mut self.steps {
-            if *step.ty != *event.event_type || event.time_unreadable() {
+            if *step.ty != *event.event_type {
                 continue;
             }
-            let at = instant(event.timestamp);
             if step.unasked >= OFTEN {
                 step.let_go(clocks);
             }
-            if step.passed < Some(at) && may_take(step.step) {
-                step.hold((at, self.held), event);
+            if step.passed < Some(self.at.0) && may_take(step.step) {
+                step.hold(self.at, event);
             }
         }
     }
@@ -432,6 +431,9 @@ impl Offering<'_> {
                 break;
             }
             after = *when;
+            if event.time_unreadable() {
+                continue;
+            }
             parts.hold(step.step);
             let advanced = self.advance(run, event, &arrival, &parts, effects);
             if !matches!(
