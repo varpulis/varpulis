@@ -627,14 +627,16 @@ struct Held {
 ///    `or` of single steps) moves the waiting run's anchor in place; an
 ///    `and`, or an `or` that holds a sequence, keeps its first completion;
 /// B. an event of a run's group stamped past its `within`, or one so
-///    stamped that completes the anchor step for a run of the group, ends
-///    the run as the clock would: a trend that ends the pattern gives its
-///    match, a waiting run or a trend followed by a step is dropped; the
-///    event then counts as if the group had no run;
+///    stamped that completes the anchor step for a run of the group, counts
+///    as if the group had no run, and ends the run: a waiting run or a trend
+///    followed by a step is dropped. A trend that ends the pattern ends at a
+///    T1 so stamped, or as the clock ends it, and gives its match: an event
+///    of another type leaves it open for a T1 that comes late;
 /// D. a T1 that the trend's condition does not take and that lacks `v`
 ///    says nothing about the trend; one it takes is in the trend;
-/// E. so a group holds at most one run past its anchor step. Runs inside
-///    the anchor step and before it follow the selection.
+/// E. so a group holds at most one run past its anchor step and inside its
+///    `within`. Runs inside the anchor step and before it follow the
+///    selection.
 ///
 /// A trend takes what it can before the step after it does. A T1 of the
 /// group that does not continue a trend ends a trend that ends the pattern
@@ -840,6 +842,11 @@ impl<'a> Model<'a> {
                 && r.points.len() == 1)
     }
 
+    /// The run is a trend that ends the pattern: time completes it.
+    fn is_due(&self, r: &Held) -> bool {
+        r.pos == Pos::InTrend && !self.waiting_like(r) && self.shape.after == After::Nothing
+    }
+
     fn new_run(&mut self, e: &Point, partition: &'static str) -> Held {
         Held {
             seq: self.seq(),
@@ -937,13 +944,13 @@ impl<'a> Model<'a> {
                 self.runs[at] = r;
                 continue;
             }
-            // B: past its `within`, a run ends at an event of its group.
+            // B: past its `within`, a run ends at an event of its group, at a
+            // T1 when time completes it.
             if r.deadline.is_some_and(|d| e.secs > d) {
-                if matches!(r.pos, Pos::Waiting | Pos::InTrend) && self.of_group(&r, e) {
-                    if r.pos == Pos::InTrend
-                        && !self.waiting_like(&r)
-                        && self.shape.after == After::Nothing
-                    {
+                let due = self.is_due(&r);
+                let of_group = matches!(r.pos, Pos::Waiting | Pos::InTrend) && self.of_group(&r, e);
+                if of_group && (!due || e.kind == Kind::T1) {
+                    if due {
                         self.found(&r, None);
                     }
                     gone.insert(r.seq);
@@ -1151,11 +1158,11 @@ impl<'a> Model<'a> {
                     })
                     .collect();
                 // B: the event is of the group; its run past its `within`
-                // ends first.
+                // counts no more, and ends first.
                 let mut expired = Vec::new();
                 others.retain(|r| {
                     let past = r.deadline.is_some_and(|d| e.secs > d);
-                    if past {
+                    if past && (!self.is_due(r) || e.kind == Kind::T1) {
                         expired.push((*r).clone());
                     }
                     !past
@@ -1173,10 +1180,7 @@ impl<'a> Model<'a> {
                     leaving.extend(mine.iter().filter(|seq| Some(**seq) != last));
                 }
                 for r in expired {
-                    if r.pos == Pos::InTrend
-                        && !self.waiting_like(&r)
-                        && self.shape.after == After::Nothing
-                    {
+                    if self.is_due(&r) {
                         self.found(&r, None);
                     }
                     leaving.push(r.seq);
@@ -1196,28 +1200,25 @@ impl<'a> Model<'a> {
     fn end(&mut self) {
         let runs = std::mem::take(&mut self.runs);
         for r in &runs {
-            if r.deadline.is_some_and(|d| self.latest_read > d)
-                && r.pos == Pos::InTrend
-                && !self.waiting_like(r)
-                && self.shape.after == After::Nothing
-            {
+            if r.deadline.is_some_and(|d| self.latest_read > d) && self.is_due(r) {
                 self.found(r, None);
             }
         }
         self.runs = runs;
     }
 
-    /// The runs past their anchor step.
+    /// The runs past their anchor step and inside their `within`.
     fn past_anchor(&self) -> usize {
         self.runs
             .iter()
             .filter(|r| matches!(r.pos, Pos::Waiting | Pos::InTrend))
+            .filter(|r| r.deadline.is_none_or(|d| d >= self.latest_read))
             .count()
     }
 }
 
 /// The matches of `shape` over `input`, by the model, and the runs past
-/// the anchor step it holds after each event.
+/// the anchor step and inside their `within` that it holds after each event.
 fn model(shape: &Shape, input: &[Point]) -> (Vec<Found>, Vec<usize>) {
     let mut model = Model::new(shape);
     let mut past = Vec::new();

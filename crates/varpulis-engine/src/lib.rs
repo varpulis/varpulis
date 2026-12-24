@@ -1036,9 +1036,11 @@ impl Program {
     /// each type that the program reads, and goes back this much from the
     /// earliest of these, and by how much more its events can be late where
     /// they can come later than that; it feeds a program just compiled all the
-    /// events from the first one dated since, in the order they came, and
-    /// drops what comes out, which it has had already. From the next event on,
-    /// the results are those of a program that never stopped.
+    /// events from the first one dated since, in the order they came, and drops
+    /// what comes out, which it has had already. From the next event on, the
+    /// results are those of a program that never stopped. An event that comes
+    /// further behind its type keeps its match open that much longer, so a host
+    /// whose sources lag goes as much further back.
     ///
     /// A type that never came has no time, and what waits for it has since the
     /// first event: the host then feeds all of them. Under an idle grace

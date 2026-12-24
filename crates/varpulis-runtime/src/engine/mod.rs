@@ -164,6 +164,10 @@ pub struct Engine {
     /// events of outer joins that type would hold back. None while it holds
     /// them.
     pub(super) unread_clock: Option<DateTime<Utc>>,
+    /// The types whose first event came behind [`Self::unread_clock`], as what
+    /// happened in a silence does at its end, each with that clock, until its
+    /// own has passed it: their events are late by it ([`Self::late_by`]).
+    pub(super) first_behind: FxHashMap<String, DateTime<Utc>>,
     /// The streams holding a time window or an absence, and the outer joins,
     /// that a pass closes, upstream first, with the types feeding them
     /// (`dispatch::WindowCloser`); `None` once the streams have changed,
@@ -214,6 +218,10 @@ pub struct Engine {
     /// The clock of the last input event's type before that event moved it:
     /// the first time there is when it had none.
     pub(super) clock_was: DateTime<Utc>,
+    /// Whether a pattern can have a wait that is over later than its deadline
+    /// says (`Engine::end_lateness`): one had one as it read an event, or a
+    /// restore brought its runs back, since a pass found none.
+    pub(super) late_waits: bool,
     /// The clocks that the pass or the turns in progress follow, as they
     /// stood before (`dispatch::StepTimes`). Empty between two of them.
     pub(super) moved: dispatch::Moved,
@@ -294,6 +302,7 @@ impl Engine {
             source_seen: FxHashMap::default(),
             first_read: None,
             unread_clock: None,
+            first_behind: FxHashMap::default(),
             window_close_order: None,
             turns_close_order: None,
             batch_gate_shape: None,
@@ -306,6 +315,7 @@ impl Engine {
             step_inputs: None,
             made_type_clocks: FxHashMap::default(),
             clock_was: DateTime::<Utc>::MIN_UTC,
+            late_waits: false,
             moved: dispatch::Moved::default(),
             turns: None,
             max_waiting: DEFAULT_MAX_WAITING,
@@ -1494,7 +1504,12 @@ impl Engine {
 
         let watermark_state = self.watermark_tracker.as_ref().map(|t| t.checkpoint());
         let waiting = self.turns.as_ref();
-        let waiting = waiting.and_then(|turns| turns.checkpoint(&self.streams, &self.through));
+        let mut waiting = waiting.and_then(|turns| turns.checkpoint(&self.streams, &self.through));
+        if !self.first_behind.is_empty() {
+            let clocks = self.first_behind.iter();
+            let clocks = clocks.map(|(ty, at)| (ty.clone(), time_range::nanos(*at)));
+            waiting.get_or_insert_default().first_behind_ns = clocks.collect();
+        }
 
         let mut cp = EngineCheckpoint {
             version: crate::persistence::CHECKPOINT_VERSION,
@@ -1714,6 +1729,8 @@ impl Engine {
             }
         }
 
+        self.late_waits = true;
+
         match (&cp.watermark_state, &mut self.watermark_tracker) {
             (Some(wcp), tracker) => tracker
                 .get_or_insert_with(PerSourceWatermarkTracker::new)
@@ -1740,6 +1757,11 @@ impl Engine {
         self.first_read = None;
         self.unread_clock = None;
         self.seed_quiet_sources();
+        let behind = cp.waiting.iter().flat_map(|saved| &saved.first_behind_ns);
+        self.first_behind = behind
+            .filter(|(source, _)| self.router.get_routes(source).is_some())
+            .map(|(source, ns)| (source.clone(), DateTime::from_timestamp_nanos(*ns)))
+            .collect();
 
         // Where an event with no usable time goes: the times the snapshot
         // had read, of the types this program reads. A snapshot written

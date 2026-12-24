@@ -96,8 +96,9 @@ also tries a rule from a script, in any language.
   whether each gave a result, the open runs of its pattern and what it emits,
   for a host that explains a rule.
 - **`Program::losses`** — what the program let go of without an error:
-  pattern runs not opened because a pattern was at its cap
-  (`runs_dropped`), events a join let go of at 1,000 of a key, while a match
+  pattern runs not opened, or given up while only the lag of their events kept
+  them open, because a pattern was at its cap (`runs_dropped`), events a join
+  let go of at 1,000 of a key, while a match
   could still take them (`join_events_evicted`), events an `and` let go of
   at 20 waiting in a run, while an operand could still take them
   (`and_events_evicted`), events a `.where()`

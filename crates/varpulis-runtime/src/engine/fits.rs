@@ -229,6 +229,8 @@ impl Engine {
             streams,
             // It stays at the last number there is, once there.
             numbers,
+            // Clocks by type: those of a type nobody reads are left out.
+            first_behind_ns: _,
             held,
         } = waiting;
         let items = streams.values().map(|stream| stream.items.len());
@@ -246,6 +248,8 @@ impl Engine {
                 index: _,
                 way: _,
                 after,
+                // Its lag is its own.
+                late_ns: _,
             } = turn;
             let numbered = |start: &WaitingStart| {
                 let WaitingStart {
@@ -704,6 +708,7 @@ fn run_fits(paths: &Paths<'_>, run: &RunCheckpoint) -> bool {
         event_time_within_ns: _,
         event_time_started_at_ns: _,
         event_time_deadline_ns: _,
+        late_ns: _,
     } = run;
     let held = stack
         .iter()

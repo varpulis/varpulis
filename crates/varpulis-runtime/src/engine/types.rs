@@ -84,7 +84,9 @@ pub struct EngineMetrics {
 pub struct LossCounters {
     /// Pattern runs that were never opened because the pattern already held
     /// its maximum of concurrent runs (see [`crate::Engine::set_max_runs`]).
-    /// Each is a match the pattern could not find.
+    /// Each is a match the pattern could not find. A run past its deadline that
+    /// gives its place to a new one counts too, where it waits for a step and
+    /// only the lag of its events kept it open: its match could still come.
     pub runs_dropped: u64,
     /// Open pattern runs closed early to make room for a new one, under an
     /// eviction backpressure strategy. Not used by the default strategy.

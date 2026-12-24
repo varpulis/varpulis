@@ -69,7 +69,7 @@ pub use negation::NegationConstraint;
 pub use nfa::{is_unnamed_closure, Nfa, NfaCompiler, OrGroup, State, StateType, UNNAMED_CLOSURE};
 pub use partition::Partition;
 pub use predicate::{classify_predicate, PredicateClass};
-pub use run::{OrFamily, Run};
+pub use run::{Arrival, OrFamily, Run};
 // ---------------------------------------------------------------------------
 // Expression evaluator trait (abstraction for engine dependency)
 // ---------------------------------------------------------------------------

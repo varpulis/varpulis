@@ -1428,6 +1428,43 @@ stream Paid = join(Order, Payments)
     }
 }
 
+/// The events of `x` come 9 and 13 seconds behind those of `y`, and its match
+/// waits for them as much longer: the host adds as much to the reach.
+#[test]
+fn a_match_that_waits_for_late_events_adds_to_the_reach() {
+    let vpl = "\
+stream S = A as a
+    -> B as b
+    -> C as c
+    .partition_by(k)
+    .within(10s)
+    .emit(k: a.k)
+";
+    let events = [
+        ("B", 1, "y"),
+        ("A", 10, "x"),
+        ("B", 13, "y"),
+        ("B", 20, "y"),
+        ("B", 11, "x"),
+        ("C", 21, "y"),
+        ("A", 28, "y"),
+        ("B", 28, "y"),
+        ("C", 28, "y"),
+        ("C", 15, "x"),
+    ];
+    let reach = compile(vpl).reach().unwrap().as_secs() as i64;
+    for (since, matches) in [(0, 1), (28 - reach, 0), (28 - reach - 13, 1)] {
+        let from = events.iter().position(|(_, at, _)| *at >= since);
+        let mut program = compile(vpl);
+        let feed = |(event_type, at, k): &(&str, i64, &str)| {
+            let event = json!({ "k": k, "timestamp": 1000 * at }).to_string();
+            program.feed_json(event_type, event.as_bytes()).unwrap()
+        };
+        let last = events[from.unwrap()..].iter().map(feed).last();
+        assert_eq!(last.unwrap().len(), matches, "since {since}");
+    }
+}
+
 /// A program takes back the snapshot it gave, wherever it stopped.
 #[test]
 fn a_program_takes_its_own_snapshot_back() {

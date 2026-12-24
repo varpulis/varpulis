@@ -287,19 +287,24 @@ for the slowest clock of the input types feeding it, held back as the clock
 of a window below it is: by the `.watermark()` of each stream on the way,
 and by the length of a window whose events go on. A type not read yet holds
 them too, since its first event may still come stamped before a deadline. A
-type's clock is the latest time read of it across all keys: where keys lag
-differently, `.watermark(out_of_order: 30s)` holds each deadline 30 seconds
-longer. The idle grace releases a quiet type live, and a type not read yet
-from the first event the program read. The end of the input releases the
-quiet types, and those not read yet, to the latest time read of the types
-feeding the pattern, or of the events and results the pattern reads, those
-the end of the input gives included. No `.watermark()` holds that back,
-since nothing comes after the end of the input. An absence or a closure
-whose deadline that time has passed completes, and one whose deadline is
-later does not. Each is dated at its deadline, so a stream below the pattern
-keeps its clock behind the earliest deadline of the runs still open: at the
-end of the input, a window below takes the match a later result completes
-before it closes.
+type's clock is the latest time read of it across all keys. A run that an
+event behind that clock starts waits as much longer as the event came late
+([Absence](../language/operators.md#absence-not-b)). The lag of an event is
+counted from the latest event of its type that has been read, so it shows short
+by the time since the others' latest one: a key whose events all lag alike loses
+little where theirs come often. Where they come less often than it is behind, or
+where a key's events lag each by another time, `.watermark(out_of_order: 30s)`
+holds each deadline 30 seconds longer, whatever the rate. The idle grace
+releases a quiet type live, and a type not read yet from the first event the
+program read. The end of the input releases the quiet types, and those not read
+yet, to the latest time read of the types feeding the pattern, or of the events
+and results the pattern reads, those the end of the input gives included. No
+`.watermark()` holds that back, since nothing comes after the end of the input.
+An absence or a closure whose deadline that time has passed completes, and one
+whose deadline is later does not. Each is dated at its deadline, so a stream
+below the pattern keeps its clock behind the earliest deadline of the runs still
+open: at the end of the input, a window below takes the match a later result
+completes before it closes.
 
 ### What a stream reads first
 
