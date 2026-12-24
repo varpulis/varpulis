@@ -396,10 +396,15 @@ impl<'p> Pattern<'p> {
     /// The closure whose events each wait for their own: the last one, under
     /// `.each()`, where a step or an absence follows it.
     fn waited(&self) -> Option<usize> {
-        let closure = |step: &Step<'_>| step.takes.is_a_closure();
-        let last = self.steps.iter().rposition(closure)?;
+        let last = self.last_closure()?;
         let waits = self.mode == EmissionMode::Each && last + 1 < self.steps.len();
         waits.then_some(last)
+    }
+
+    /// The last closure.
+    fn last_closure(&self) -> Option<usize> {
+        let closure = |step: &Step<'_>| step.takes.is_a_closure();
+        self.steps.iter().rposition(closure)
     }
 
     /// Whether the matches have the last event of the closure at `at`, and none of
@@ -1690,7 +1695,7 @@ pub fn settle<'p>(
     let Some(pattern) = Pattern::of(bodies, floats, filters, stream, source, ops, &of) else {
         return Settled::default();
     };
-    let tied = pattern.waited().map(|at| pattern.tied(at));
+    let tied = pattern.last_closure().map(|at| pattern.tied(at));
     let as_it_is = Settled {
         tied: tied.unwrap_or_default(),
         ..Settled::default()

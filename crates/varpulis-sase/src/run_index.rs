@@ -184,7 +184,7 @@ impl CapturedRef {
     ) -> Option<&'e Value> {
         let (place, same) = *last;
         match event.data.get_index(place) {
-            Some((name, value)) if std::ptr::eq(&**name, same) || **name == *self.field => {
+            Some((name, value)) if std::ptr::eq(name.as_ref(), same) || **name == *self.field => {
                 Some(value)
             }
             _ => {
