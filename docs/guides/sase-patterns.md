@@ -770,13 +770,14 @@ six orders.
   through any number of siblings: `C where id == b.id` and `B where id == a.id`
   say that the C and the A have one `id`, as `C where id == a.id and id == b.id`
   does of the A and the B, for the operands have no order. It is left to the
-  other runs. One without the field that an equality reads is in no match, and
-  counts in `filters_without_value`. A partner
-  that only another comparison would rule out, through a sibling still to come,
-  is taken, and that match is lost: with `B where n > a.n` and `C where n > b.n`,
-  a run that a C opened takes an A whose `n` is above the C's. Where one of the
-  logs lags behind the other, that one can be stamped before the event that
-  opened the run ([Timeout Handling](#timeout-handling)).
+  other runs. An event without the field that an equality reads is in no match,
+  and counts in `filters_without_value`; an option of an `or` that does not bind
+  the alias it reads takes none. A partner that only another comparison would
+  rule out, through a sibling still to come, is taken, and that match is lost:
+  with `B where n > a.n` and `C where n > b.n`, a run that a C opened takes an A
+  whose `n` is above the C's. Where one of the logs lags behind the other, that
+  one can be stamped before the event that opened the run ([Timeout
+  Handling](#timeout-handling)).
   Under the default `.stam()` every `DocumentA` and every `DocumentB` opens a
   run, so A1, A2, B gives two matches, (A1, B) and (A2, B); A, B1, B2 gives
   one, (A, B1), as `A -> B` does. `.stnm()` and `.strict()` behave as they do

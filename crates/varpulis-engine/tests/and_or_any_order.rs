@@ -356,6 +356,58 @@ fn an_event_without_a_field_that_is_compared_is_left_out() {
     }
 }
 
+/// An option of an `or` that does not bind the alias that a sibling's equality
+/// reads is in no match: it takes no event, and the run waits for another. One
+/// that the sibling can do without takes it.
+#[test]
+fn an_option_that_a_sibling_cannot_read_takes_no_event() {
+    let of = [
+        ("Order", "ann", 0),
+        ("Vpn", "ann", 1),
+        ("Vpn", "ann", 7),
+        ("Badge", "ann", 2),
+        ("Copy", "ann", 3),
+    ];
+    let vpn = "Order as o -> ((Vpn where n > 5 as v or Vpn as w)";
+    for (badge, expected) in [
+        ("Badge where u == v.u as b", json!({"v": 7, "b": 2})),
+        (
+            "(Badge where u == v.u as b or Badge where u == w.u as b)",
+            json!({"w": 1, "b": 2}),
+        ),
+        (
+            "(Badge where u == v.u as b or Copy as c)",
+            json!({"w": 1, "c": 3}),
+        ),
+    ] {
+        let copy = if badge.contains("Copy") {
+            ", c: c.n"
+        } else {
+            ""
+        };
+        let vpl = program(
+            &format!("{vpn} and {badge})"),
+            "",
+            &format!("v: v.n, w: w.n, b: b.n{copy}"),
+        );
+        let given = gives(&vpl, &of);
+        let given: Vec<Value> = given
+            .iter()
+            .map(|m| {
+                let there = m
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, value)| !value.is_null());
+                there
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(given, [expected], "{badge}");
+    }
+}
+
 /// The key is compared as the operands compare it: a float is equal to an
 /// integer, and to two that differ past what a float tells apart.
 #[test]

@@ -81,8 +81,10 @@ type Compared = (Option<usize>, CapturedRef);
 /// of its own option: nothing follows from it for the other operands.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EqualFields {
-    /// By branch and option: those of the event it takes.
-    own: Vec<Vec<Vec<OwnField>>>,
+    /// By branch and option: those of the event it takes. `None` for an option
+    /// that no match has, as it does not bind the alias by which another
+    /// operand, whichever option that one takes, reads its event.
+    own: Vec<Vec<Option<Vec<OwnField>>>>,
     /// Those of the events a run has taken: of an operand's, once it has
     /// matched, and of an earlier step's.
     taken: Vec<(Compared, usize)>,
@@ -112,13 +114,15 @@ impl EqualFields {
             let one = has.next().is_none() && !(operand.is_some() && before.contains(alias));
             one.then_some(operand)
         };
-        let compared = |idx: usize, option: &AndOption| -> Vec<[Compared; 2]> {
+        // Each with the alias that the option reads.
+        let compared = |idx: usize, option: &AndOption| -> Vec<(String, [Compared; 2])> {
             let (conditions, before) = (option.predicate.iter(), &names[idx]);
             let equal = conditions.flat_map(|c| equalities(c, Earlier { before }, expressions));
             let equal = equal.filter_map(|(field, with)| {
                 let operand = whose(&with.alias)?;
-                let with = operand.map_or(with.clone(), |_| with.under(""));
-                Some([(Some(idx), CapturedRef::own(field)), (operand, with)])
+                let same = operand.map_or(with.clone(), |_| with.under(""));
+                let pair = [(Some(idx), CapturedRef::own(field)), (operand, same)];
+                Some((with.alias, pair))
             });
             equal.collect()
         };
@@ -130,16 +134,17 @@ impl EqualFields {
         // Fields that are equal whichever options are taken, together.
         let mut classes: Vec<Vec<Compared>> = Vec::new();
         let of = |classes: &[Vec<Compared>], field| classes.iter().position(|c| c.contains(field));
-        for field in equal.iter().flatten().flatten().flatten() {
+        for field in equal.iter().flatten().flatten().flat_map(|(_, pair)| pair) {
             if of(&classes, field).is_none() {
                 classes.push(vec![field.clone()]);
             }
         }
         for options in &equal {
-            for pair in options.iter().flatten() {
+            for (_, pair) in options.iter().flatten() {
                 let [one, other] = pair.each_ref().map(|field| of(&classes, field));
                 if let (Some(one), Some(other)) = (one, other) {
-                    if one != other && options.iter().all(|all| all.contains(pair)) {
+                    let has = |all: &Vec<(String, _)>| all.iter().any(|(_, same)| same == pair);
+                    if one != other && options.iter().all(has) {
                         let same = std::mem::take(&mut classes[other]);
                         classes[one].extend(same);
                     }
@@ -152,21 +157,32 @@ impl EqualFields {
             fields.filter(move |((of, _), _)| *of == operand)
         };
 
+        let is_read = |alias: &String| {
+            let reads = |equal: &Vec<(String, _)>| equal.iter().any(|(with, _)| with == alias);
+            equal.iter().any(|options| options.iter().all(reads))
+        };
         let own = equal.iter().enumerate().map(|(idx, options)| {
-            let own = options.iter().map(|equal| {
+            let own = options.iter().enumerate().map(|(at, equal)| {
+                let binds = config.branches[idx].options[at].alias.as_deref();
+                if aliases[idx]
+                    .iter()
+                    .any(|alias| binds != Some(alias.as_str()) && is_read(alias))
+                {
+                    return None;
+                }
                 let fields = numbered(Some(idx)).map(|((_, field), number)| OwnField {
                     field: field.clone(),
                     number,
                     needed: classes[number].len() > 1,
                 });
-                let of_its_own = equal.iter().filter_map(|[(_, field), with]| {
+                let of_its_own = equal.iter().filter_map(|(_, [(_, field), with])| {
                     Some(OwnField {
                         field: field.clone(),
                         number: of(&classes, with)?,
                         needed: true,
                     })
                 });
-                fields.chain(of_its_own).collect()
+                Some(fields.chain(of_its_own).collect())
             });
             own.collect()
         });
@@ -199,7 +215,10 @@ impl EqualFields {
         captured: &FxHashMap<String, SharedEvent>,
         matched: impl Fn(usize) -> bool,
     ) -> bool {
-        self.own[branch][at].iter().all(|own| {
+        let Some(own) = &self.own[branch][at] else {
+            return false;
+        };
+        own.iter().all(|own| {
             let value = own.field.of(event);
             if own.needed && value.is_none() {
                 note_without_value();
@@ -221,10 +240,12 @@ impl EqualFields {
         (one, (branch, at)): (&Event, (usize, usize)),
         (other, (its, place)): (&Event, (usize, usize)),
     ) -> bool {
-        self.own[branch][at].iter().all(|own| {
+        let (Some(own), Some(fields)) = (&self.own[branch][at], &self.own[its][place]) else {
+            return false;
+        };
+        own.iter().all(|own| {
             let value = own.field.of(one);
-            let fields = self.own[its][place].iter();
-            let mut equal = fields.filter(|with| with.number == own.number);
+            let mut equal = fields.iter().filter(|with| with.number == own.number);
             equal.all(|with| can_be_equal(value.as_deref(), with.field.of(other).as_deref()))
         })
     }
