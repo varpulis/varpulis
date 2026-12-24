@@ -3022,6 +3022,22 @@ stream Rise = P.emit(q: p.n, n: count(t))
 ";
     let rises = ["13: Rise n=2 q=1 @10", "40: Rise n=1 q=2 @15"];
     assert_eq!(given(either, lines, "Rise"), rises);
+    let both = "pattern P = (Q as p and X as x) -> all T.increasing(v) as t within 10s
+
+stream Rise = P.emit(q: p.n, n: count(t))
+";
+    let lines = "@0s Q { n: 1 }
+@0s X { v: 1 }
+@1s T { v: 1 }
+@2s T { v: 2 }
+@5s Q { n: 2 }
+@12s X { v: 1 }
+@8s T { v: 3 }
+@13s T { v: 4 }
+@40s T { v: 0 }
+";
+    let rises = ["13: Rise n=3 q=1 @10", "40: Rise n=1 q=2 @15"];
+    assert_eq!(given(both, lines, "Rise"), rises);
 
     // Under `.strict()` a `Q` that comes late, inside the `within`, ends the
     // rise where it is stamped, unless a reading past the `within` has.
