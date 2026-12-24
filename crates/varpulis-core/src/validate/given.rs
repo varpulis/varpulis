@@ -53,6 +53,7 @@ use super::calls::{values_given, At, Bind, Mode, Use};
 use super::checks::{bare_in_an_aggregate, of_a_constant, one_name, undeclared_field};
 use super::join::{free_name, JOIN_ON};
 use super::kinds::{self, Kinds};
+use super::names::UNBOUND_ALIAS;
 use super::shapes::{is_no_string, By, Given, Key, Names, Reads, Shape, Taken, Under, OF_A_MATCH};
 use super::suggest::suggest;
 use super::{builtins, constants, Diagnostic, RelatedSpan, Severity, Validator};
@@ -119,8 +120,25 @@ pub(super) fn check(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) -> 
     check_read(v, e, at, span)
 }
 
+/// The name before the first dot of `e`, `B` in `B.x` and in `B.o.x`.
+fn before_the_dots(e: &Expr) -> Option<&String> {
+    let (Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. }) = e else {
+        return None;
+    };
+    match &**expr {
+        Expr::Ident(name) => Some(name),
+        expr => before_the_dots(expr),
+    }
+}
+
 /// [`check`] of `e`, on what the event read there holds.
 fn check_read(v: &mut Validator, e: &Expr, at: At<'_, '_>, span: Span) -> bool {
+    // The engine finds the event by its type, and not by the name of a stream.
+    if let (Some(name), Mode::Step(reads)) = (before_the_dots(e), at.mode) {
+        if reads.judges_through(name) && !at.binds(name) {
+            v.alone.keep(name, Read::AtHandBy);
+        }
+    }
     if let Some(alone) = event_alone(v, e, at) {
         alone.keep(v);
         return true;
@@ -782,9 +800,10 @@ fn would_stand_for<'a, 'p>(at: At<'a, 'p>, name: &str) -> Option<Stood<'a, 'p>> 
             undeclared: false,
         });
     }
+    let is_the_event = matches!(at.mode, Mode::Step(reads) if reads.judges(name));
     let by_type = || {
         let of_the_type = |step: &&Taken<'_>| by_a_type && step.event_type == name;
-        let judged = judged.filter(of_the_type);
+        let judged = judged.filter(|_| by_a_type && is_the_event);
         judged.or_else(|| steps.iter().find(of_the_type))
     };
     if let Some(step) = aliased.or_else(by_type) {
@@ -797,7 +816,7 @@ fn would_stand_for<'a, 'p>(at: At<'a, 'p>, name: &str) -> Option<Stood<'a, 'p>> 
             // The alias of a step is bound once it has taken its event, which its
             // condition judges.
             taken: if is_judged {
-                step.event_type == name
+                is_the_event
             } else {
                 !step.negated
                     && !matches!(at.mode, Mode::Step(reads) if reads.refused_elsewhere(name, true))
@@ -1079,8 +1098,21 @@ pub(super) fn field_by_two_names<'e, 'a, 'p>(
 /// event is given to it.
 fn named_where_called(v: &mut Validator, e: &Expr, at: At<'_, '_>, calls: &Called<'_>, span: Span) {
     let mut each = calls.each(at);
-    let named = each.find_map(|(at, call)| Some((named_there(v, e, at)?, call)));
-    let Some((there, call)) = named else {
+    let named = each.find_map(|(at, call)| {
+        // `B.x`, where a step that reads the stream `B` at its source calls the
+        // function: its event has another type, and `B` is no name of it.
+        let through = match (e, at.mode) {
+            (Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. }, Mode::Step(reads))
+                if matches!(&**expr, Expr::Ident(name) if reads.judges_through(name)) =>
+            {
+                Some(expr)
+            }
+            _ => None,
+        };
+        let (e, at) = through.map_or((e, at), |of| (&**of, at.within(v, e, false)));
+        Some((e, named_there(v, e, at)?, call))
+    });
+    let Some((e, there, call)) = named else {
         return;
     };
     let read = quoted(&render(e));
@@ -2307,16 +2339,36 @@ fn check_member(v: &mut Validator, object: &str, member: &str, at: At<'_, '_>, s
         None => {}
     }
     let read = format!("{object}.{member}");
+    let judged = matches!(at.mode, Mode::Step(reads) if reads.judges(object));
     let (event, step) = match at.mode {
         Mode::Step(reads) => {
+            // An alias that is not bound yet is refused as such (E039, E022).
+            if reads.refused_elsewhere(object, true) {
+                return;
+            }
             // A step of the pattern, or of the match that this one takes.
             let step = reads.alias(object).map(|(_, step)| step);
             let step = step.or_else(|| reads.event.step(object));
-            // A step read by the type of its event, or by an alias that is
-            // not bound yet, is refused as such (E039, E022).
-            let by_type = || reads.steps.iter().any(|step| step.event_type == object);
-            if reads.refused_elsewhere(object, true) || (step.is_none() && by_type()) {
-                return;
+            // The type of another step is no event here, unless the one that is
+            // judged holds something under the name: the event of a source of a
+            // join, a field that it declares.
+            let is_held = || {
+                let event = &reads.event;
+                event.under(object).is_some() || event.fields.declares(object)
+            };
+            let mut steps = reads.steps.iter();
+            if step.is_none()
+                && !judged
+                && steps.any(|step| step.event_type == object)
+                && !is_held()
+            {
+                let message = format!(
+                    "{} reads `{object}.`: `{object}` is an event type, and a step is read \
+                     through its alias",
+                    reads.place()
+                );
+                let hint = format!("end that step with `as x` and read `x.field`: `{object} as x`");
+                return say(v, Severity::Error, UNBOUND_ALIAS, message, hint, span);
             }
             (&*reads.event, step)
         }
@@ -2340,7 +2392,7 @@ fn check_member(v: &mut Validator, object: &str, member: &str, at: At<'_, '_>, s
     // it. One of another branch may hold a map under that name.
     let branch = event.branch(object);
     let of = branch.unwrap_or(event);
-    let itself = of.is_of_type(object);
+    let itself = judged || of.is_of_type(object);
     if itself
         && (is_a_source(v, (object, member), Way::TwoNames, of, at, span)
             || is_in_one_name(v, (object, member), of, at, span))

@@ -111,6 +111,17 @@ pub(super) fn is_alone(e: &Expr) -> Option<&Expr> {
     }
 }
 
+/// The name `B` by which `named`, a name alone, is the event at hand, which has
+/// another type: `.B`, as the load writes it.
+pub(super) fn at_hand_by(named: &Expr) -> Option<&str> {
+    match named {
+        Expr::Member { expr, member } if matches!(&**expr, Expr::Ident(of) if of.is_empty()) => {
+            Some(member)
+        }
+        _ => None,
+    }
+}
+
 /// The event that `named`, a name alone, is: in this order, the event at hand by
 /// the alias of the stream's source, the one a run holds under an alias of the
 /// pattern, and what the event at hand has under the name ([`Event::named`]).

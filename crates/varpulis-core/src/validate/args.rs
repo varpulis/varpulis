@@ -477,6 +477,10 @@ pub fn render(expr: &Expr) -> String {
         Expr::Ident(name) => name_literal(name),
         // An event, read by its name alone ([`super::alone`]).
         Expr::Member { expr, member } if member.is_empty() => render(expr),
+        // `B`, by which the event at hand is read (`validate/alone.rs`).
+        Expr::Member { expr, member } if matches!(&**expr, Expr::Ident(e) if e.is_empty()) => {
+            member.clone()
+        }
         Expr::Member { expr, member } => {
             format!("{}.{}", operand(expr, ATOM), name_literal(member))
         }

@@ -453,6 +453,9 @@ pub(super) const MATCH_NUMBERS: [&str; 3] = ["match_count", "match_duration_ms",
 #[derive(Debug, Clone)]
 pub(super) struct Taken<'p> {
     pub(super) event_type: &'p str,
+    /// The type of its event as its condition judges it: `event_type`, or that at
+    /// the source of a stream which only filters ([`Filters::source`]).
+    pub(super) source: &'p str,
     /// `None` for a step without one, and for a `.not()` clause.
     pub(super) alias: Option<&'p str>,
     /// `all B as b`: it takes several events, and `b.x` is the last one's.
@@ -1629,10 +1632,29 @@ impl<'p> StepReads<'p> {
         bound.filter_map(|(_, step)| step.alias)
     }
 
+    /// Whether `name` is the event that the condition judges: what its step is
+    /// written with, a type or a stream, or the type of the event at the source of
+    /// that stream. The alias of another step comes before, and that of a closure,
+    /// which is the last event that it took.
+    pub(super) fn judges(&self, name: &str) -> bool {
+        let judged = &self.steps[self.at];
+        let is_its_type = judged.event_type == name || judged.source == name;
+        let is_an_alias = |(i, step): (usize, &Taken<'_>)| {
+            step.alias == Some(name) && (step.closure || i != self.at) && !step.negated
+        };
+        is_its_type && !self.steps.iter().enumerate().any(is_an_alias)
+    }
+
+    /// Whether `name` is the event judged by the name of a stream which only
+    /// filters. The step reads the event at its source, which has another type.
+    pub(super) fn judges_through(&self, name: &str) -> bool {
+        self.steps[self.at].source != name && self.judges(name)
+    }
+
     /// Whether another check refuses the read of `alias` in the condition:
     /// of one of its fields (`field`), or of the alias alone.
     pub(super) fn refused_elsewhere(&self, alias: &str, field: bool) -> bool {
-        let Some((i, step)) = self.alias(alias) else {
+        let Some((i, step)) = self.alias(alias).filter(|_| !self.judges(alias)) else {
             return false;
         };
         if self.moved {
@@ -1953,6 +1975,7 @@ impl<'p> Shapes<'p> {
     fn step(&self, event_type: &'p str, alias: Option<&'p str>) -> Taken<'p> {
         Taken {
             event_type,
+            source: self.filters.source(event_type),
             alias,
             closure: false,
             negated: false,
@@ -2035,7 +2058,7 @@ impl<'p> Shapes<'p> {
             .enumerate()
             .filter_map(|(at, item)| {
                 let reads = Reads::Step(StepReads {
-                    event: self.event(steps[at].event_type),
+                    event: self.event(steps[at].source),
                     steps: Rc::clone(&steps),
                     at,
                     moved: false,
@@ -2066,7 +2089,7 @@ impl<'p> Shapes<'p> {
         });
         let judged = |at: usize, moved: bool| {
             Reads::Step(StepReads {
-                event: self.event(steps[at].event_type),
+                event: self.event(steps[at].source),
                 steps: Rc::clone(&steps),
                 at,
                 moved,

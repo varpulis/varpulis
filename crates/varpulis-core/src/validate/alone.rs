@@ -10,6 +10,10 @@
 //! the checks and the engine go by one rule, and all that looks for the steps
 //! an expression reads by `o.x` finds a whole event as it finds a field. It
 //! finds `o["x"]` too, which is written `o.x`.
+//!
+//! A step that reads its source through a stream `B` judges an event of another
+//! type, which the engine finds under no name `B`: `B.x` is written so too, with
+//! the event at hand before the name, `.B.` and then `x`.
 
 use std::collections::HashMap;
 
@@ -31,6 +35,9 @@ pub(super) enum Read {
     Named,
     /// The event at hand.
     AtHand,
+    /// The event at hand before a dot, by a name that is not that of its type: `B`
+    /// in `B.x`, where a step reads the stream `B` at its source.
+    AtHandBy,
 }
 
 /// The place of a name of the program. It takes a `String`, which owns its text:
@@ -114,8 +121,17 @@ impl Alone {
         let Some(read) = self.of(name) else {
             return false;
         };
+        let at_hand = Expr::Ident(String::new());
         let named = match read {
-            Read::AtHand => Expr::Ident(String::new()),
+            Read::AtHand => at_hand,
+            // `.B`, of which `x` is read as of an event of the type `B`.
+            Read::AtHandBy => {
+                let Expr::Ident(name) = e else {
+                    return false;
+                };
+                let (expr, member) = (Box::new(at_hand), std::mem::take(name));
+                Expr::Member { expr, member }
+            }
             Read::Taken | Read::Named => std::mem::replace(e, Expr::Null),
         };
         let (expr, member) = (Box::new(named), String::new());

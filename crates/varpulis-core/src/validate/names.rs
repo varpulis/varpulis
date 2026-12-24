@@ -36,7 +36,7 @@ use crate::types::Type;
 
 /// A step's `where`, a `.not()` clause or an operator after the steps reads
 /// an alias it cannot have.
-const UNBOUND_ALIAS: &str = "E039";
+pub(super) const UNBOUND_ALIAS: &str = "E039";
 /// A name read as `z.k` that is neither an alias nor a field its declared
 /// event lists (as `check_expr_field_refs` warns for `alias.field`).
 const UNDECLARED_FIELD: &str = "W034";
@@ -631,7 +631,9 @@ fn roots_read_as_fields<'a>(steps: &[Step<'a>]) -> Vec<&'a str> {
 /// What a condition of step `i` may read as `z.k`: an alias an earlier step
 /// binds, its own alias in a closure, or a field `z` of its own event.
 /// Refused: the step's own alias elsewhere (never bound while the step is
-/// judged), an alias a later step binds, and an event type of the stream.
+/// judged), an alias a later step binds, and the type of the event of another
+/// step. That of its own is the event it judges, unless another step has it for
+/// alias.
 /// A `.not()` clause is judged against the aliases of the steps written
 /// before it, the step that ends the match excepted: it cancels a run in
 /// flight, and that step's alias is bound only as the run ends. Any other
@@ -658,7 +660,10 @@ fn check_condition(
     for root in sorted_roots(condition) {
         let is_field = v.declared.field(event, root).is_some();
         let ends_run = |s: &Step<'_>| s.binds(root) && s.ends_run;
-        if is_field || reads_alias(steps, i, root) {
+        let mut others = steps.iter().enumerate().filter(|(at, _)| *at != i);
+        let judged =
+            (root == step.event_type || root == event) && !others.any(|(_, s)| s.binds(root));
+        if is_field || judged || reads_alias(steps, i, root) {
             continue;
         }
         if moved && steps.iter().any(|s| s.binds(root)) {
@@ -701,12 +706,9 @@ fn check_condition(
                 },
             )
         } else if steps.iter().any(|s| s.event_type == root) {
-            (
-                Severity::Error,
-                UNBOUND_ALIAS,
-                format!("`{root}` is an event type, and a step is read through its alias"),
-                format!("end that step with `as x` and read `x.field`: `{root} as x`"),
-            )
+            // Where the event holds nothing under the name, it is refused
+            // ([`super::given`]).
+            continue;
         } else if v.symbols.variables.contains_key(root) {
             continue;
         } else if declared {

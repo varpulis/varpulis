@@ -668,6 +668,166 @@ fn a_condition_keeps_the_same_events_wherever_it_is_written() {
     assert_eq!((some, all), (conditions.len(), 0));
 }
 
+/// In the condition of a step on `T`, `T.x` is read of the event that it judges, as
+/// in the `.where()` of a stream on `T`: its field `x`, else the entry `x` of an
+/// object `T` that it carries, which `T.T.x` always is. So it is by the name `B` of
+/// the stream that the step is written with, and by the type `T` that `B` filters.
+#[test]
+fn a_step_reads_the_event_it_judges_by_its_type() {
+    const EVENTS: [&str; 8] = [
+        r#""x": 1"#,
+        r#""x": 2"#,
+        r#""@": {"x": 1}"#,
+        r#""x": 2, "@": {"x": 1}"#,
+        r#""x": 1, "@": {"x": 2}"#,
+        r#""@": 5"#,
+        r#""x": 1.0, "@": {"x": 1.0}"#,
+        r#""o": {"x": 1}, "xs": [1, 2]"#,
+    ];
+    // Each condition, `@` for the name, with the events it keeps.
+    let conditions: [(&str, &[usize]); 11] = [
+        ("@.x == 1", &[0, 2, 4, 6]),
+        ("1 == @?.x", &[0, 2, 4, 6]),
+        ("is_one(@.x)", &[0, 2, 4, 6]),
+        ("[1, 3].contains(@.x)", &[0, 2, 4, 6]),
+        ("body()", &[0, 2, 4, 6]),
+        ("not (@.x == 1)", &[1, 3]),
+        ("@.@.x == 1", &[2, 3, 6]),
+        ("@.@.x == @.x", &[2, 6]),
+        ("@.x == 1 or @.@.x == 1", &[0, 2, 3, 4, 6]),
+        ("@.o.x == 1 and @.xs.len() == 2", &[7]),
+        ("x == @.x", &[0, 1, 3, 4, 6]),
+    ];
+    // What the step is written with, the name that its condition reads the event
+    // by, and the streams above.
+    let of_b = "stream B = T\n    .where(i >= 0)\n";
+    let of_c = format!("{of_b}stream C = B\n    .where(i < 100)\n");
+    let ways = [
+        ("T", "T", ""),
+        ("B", "T", of_b),
+        ("C", "T", &*of_c),
+        ("B", "B", of_b),
+    ];
+    let declarations = [
+        "",
+        "event T:\n    i: int\n    x: any\n    @: any\n    o: any\n    xs: any\n",
+        "event T:\n    i: int\n",
+    ];
+    let places = [
+        "stream S = * where % as t -> D where i == t.i as d\n    .within(1h)\n    .emit(i: t.i)\n",
+        "stream S = * as t\n    .where(%)\n    -> D where i == t.i as d\n    .within(1h)\n    \
+         .emit(i: t.i)\n",
+        "stream S = * where % -> D as d\n    .partition_by(i)\n    .within(1h)\n    \
+         .emit(i: d.i)\n",
+        "stream S = sequence(t: * where %, d: D where i == t.i)\n    .within(1h)\n    \
+         .emit(i: t.i)\n",
+        "stream S = A as a -> * where i == a.i and (%) as t\n    .within(1h)\n    .emit(i: t.i)\n",
+        "stream S = A as a -> * where @.i == a.i and (%) as t\n    .within(1h)\n    \
+         .emit(i: t.i)\n",
+        "stream S = A as a -> * where (%) and a.i == @.i as t\n    .within(1h)\n    \
+         .emit(i: t.i)\n",
+        "stream S = A as a -> all * where i == a.i and (%) as t -> D where i == a.i as d\n    \
+         .within(1h)\n    .emit(i: t.i)\n",
+        "pattern P = (* where % as t and D where i == t.i as d) within 1h\nstream S = P\n    \
+         .emit(i: t.i)\n",
+        "pattern P = A as a -> (* where i == a.i and (%) as t or A where i < 0 as o) within 1h\n\
+         stream S = P\n    .emit(i: t.i)\n",
+        "stream S = A as a -> D where i == a.i as d\n    .not(* where i == a.i and (%))\n    \
+         .within(1h)\n    .emit(i: d.i)\n",
+    ];
+    let kept = |program: &str, events: &[(&str, String)]| -> Vec<usize> {
+        let out = run(&mut compile(program), "S", events);
+        let mut kept: Vec<_> = out.iter().map(|emit| emit["i"].as_u64().unwrap()).collect();
+        kept.sort_unstable();
+        kept.into_iter()
+            .map(|i| usize::try_from(i).unwrap())
+            .collect()
+    };
+    let codes = |program: &str| -> Vec<String> {
+        let said =
+            Program::check_with_warnings(program).unwrap_or_else(|e| panic!("{program}\n{e}"));
+        let code = |text: &String| text.split(['[', ']']).nth(1).map(str::to_string);
+        // What a closure lists (W003), and a stream above that nothing else reads (W004).
+        let mut codes: Vec<_> = said.iter().filter_map(code).collect();
+        codes.retain(|code| code != "W003" && code != "W004");
+        codes.sort_unstable();
+        codes.dedup();
+        codes
+    };
+    for (step, name, above) in ways {
+        // Each event is in a run of its own, one run after the other or, for the runs
+        // to be found by what they wait for, all of them at once.
+        let one = |ty: &'static str, second: usize, i: usize| {
+            let fields = if ty == "T" {
+                EVENTS[i].replace('@', name)
+            } else {
+                String::new()
+            };
+            let comma = if fields.is_empty() { "" } else { ", " };
+            (
+                ty,
+                at(second as u32, &format!(r#""i": {i}{comma}{fields}"#)),
+            )
+        };
+        let n = EVENTS.len();
+        let in_turn = (0..n)
+            .flat_map(|i| ["A", "T", "D"].map(|ty| (ty, i)))
+            .enumerate();
+        let in_turn: Vec<_> = in_turn.map(|(at, (ty, i))| one(ty, at, i)).collect();
+        let at_once = ["A", "T", "D"]
+            .into_iter()
+            .flat_map(|ty| (0..n).map(move |i| (ty, i)));
+        let at_once: Vec<_> = at_once
+            .enumerate()
+            .map(|(at, (ty, i))| one(ty, at, i))
+            .collect();
+        for declared in declarations {
+            let head = format!(
+                "{}fn is_one(v: any) -> bool:\n    return v == 1\n{above}",
+                declared.replace('@', if name == "B" { "B" } else { "T" }),
+            );
+            let head = if declared.is_empty() {
+                head
+            } else {
+                format!("event A:\n    i: int\nevent D:\n    i: int\n{head}")
+            };
+            for (condition, meant) in &conditions {
+                // The body of a function reads the type of the event, and not a
+                // stream's name.
+                if *condition == "body()" && name == "B" {
+                    continue;
+                }
+                let head = if *condition == "body()" {
+                    format!("{head}fn body() -> bool:\n    return T.x == 1\n")
+                } else {
+                    head.clone()
+                };
+                let written = condition.replace('@', name);
+                let read = if name == "B" { "B" } else { "T" };
+                let alone =
+                    format!("{head}stream S = {read}\n    .where({written})\n    .emit(i: i)\n");
+                assert_eq!(kept(&alone, &in_turn), *meant, "{alone}");
+                for place in places {
+                    let program = place
+                        .replace('*', step)
+                        .replace('%', &written)
+                        .replace('@', name);
+                    let program = format!("{head}{program}");
+                    let others: Vec<_> = (0..n).filter(|i| !meant.contains(i)).collect();
+                    let meant = if place.contains(".not(") {
+                        &*others
+                    } else {
+                        meant
+                    };
+                    assert_eq!(kept(&program, &in_turn), meant, "{program}");
+                    assert_eq!(kept(&program, &at_once), meant, "at once\n{program}");
+                    assert_eq!(codes(&program), codes(&alone), "{program}");
+                }
+            }
+        }
+    }
+}
+
 /// A condition after the last step decides which event completes the run, as
 /// the `where` of the step does, whether it compares, looks a value up in a
 /// range or in a constant, or gives a default. The transfer of another user,

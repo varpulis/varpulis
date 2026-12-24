@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: the condition of a step reads its event by its type
+
+- In the `where` of a step on `Transfer`, `Transfer.amount` is the `amount` of the
+  event that the step judges, as in the `.where()` of a stream on `Transfer`, and
+  `Transfer.Transfer.x` the entry `x` of an object `Transfer` that it carries. So it
+  is in a `.not()`, in an `and` and an `or`, in a closure and in a `.where()` after a
+  step. A step on a stream that only filters reads its event by the name of the
+  stream and by the type at its source. Where another step has that name for its
+  alias, the name is the event of that step.
+- The `where` of a step on the matches of a join reads the event of a source by the
+  name of that source, `J where Payment.id == 1 as m`, whatever the types of the
+  other steps are.
+
 ### Added: a step is read by the name of its match and its own
 
 - `m.b` is the step `b` of the match that `m` is, wherever a step is read by its

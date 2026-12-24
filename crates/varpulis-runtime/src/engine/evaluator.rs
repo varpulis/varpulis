@@ -3902,7 +3902,9 @@ fn read_by_the_alias<'e>(
 /// `s.b.x`, by the alias `s` of the source, is `b.x` of the event at hand.
 /// `first(b).x`, `last(b).x` and `b[0].x` read that event of the step `b`, and
 /// `m.b.x`, where `m.b` is an event, the event it names ([`steps::alone`]);
-/// `m.b.LEN` is how many the step `b` of the match `m` took.
+/// `m.b.LEN` is how many the step `b` of the match `m` took. In the condition of a
+/// step, `B.x` by the name of the stream `B` that it reads its source through is read
+/// of the event at hand as of one of the type `B` ([`steps::at_hand_by`]).
 /// Any other object is evaluated, and an entry of its map is read. A step,
 /// and one for each 256 bytes of the names looked up.
 fn member_of(
@@ -3933,6 +3935,10 @@ fn member_of(
         pay_walk(name.len())?;
         name
     } else if let Some(named) = steps::is_alone(object) {
+        if let Some(name) = steps::at_hand_by(named) {
+            pay_walk(name.len())?;
+            return event.member_by::<true>(name, member).map(Cow::into_owned);
+        }
         if member == "LEN" {
             if let Some(count) = steps::count_by_two_names(object, event, ctx, bindings) {
                 return count;

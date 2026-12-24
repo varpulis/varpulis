@@ -648,9 +648,10 @@ impl<'a, 'p> At<'a, 'p> {
                 Names::Match(step)
             };
         }
+        let is_judged = field && matches!(self.mode, Mode::Step(reads) if reads.judges(name));
         if !event.known {
             Names::Unknown
-        } else if !bound && event.is_itself(name, field) {
+        } else if !bound && (is_judged || event.is_itself(name, field)) {
             Names::Event
         } else {
             Names::None
