@@ -1424,6 +1424,25 @@ mod tests {
         assert!(e.timestamp < far);
     }
 
+    /// A payload with no usable time is placed at its arrival, and one whose
+    /// arrival the engine's clocks cannot hold at the time it is read.
+    #[test]
+    fn an_arrival_outside_the_clocks_range_is_none() {
+        let came = chrono::DateTime::from_timestamp_millis(2000).unwrap();
+        let far = chrono::DateTime::<Utc>::MAX_UTC;
+        for payload in [r#"{"k": 1}"#, r#"{"timestamp": "yesterday"}"#] {
+            let read_at = |arrival| {
+                let mut decoder = EventDecoder::new();
+                let read = decoder.decode_at("T", payload.as_bytes(), TimeHint::None, arrival);
+                read.unwrap().0.timestamp
+            };
+            assert_eq!(read_at(came), came, "{payload}");
+            let before = Utc::now();
+            let read = read_at(far);
+            assert!(before <= read && read <= Utc::now(), "{payload}: {read}");
+        }
+    }
+
     #[test]
     fn interning_reuses_keys_and_types() {
         let mut dec = EventDecoder::new();

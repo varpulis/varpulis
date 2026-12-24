@@ -507,10 +507,9 @@ seconds, an order 40 seconds behind makes its run wait 10 seconds more.
 An event stamped far ahead, by a machine whose clock is a day fast, is read when
 it came, where the host tells the engine when that was or sets an idle grace
 ([The time of an event](syntax.md#the-time-of-an-event)): it moves the clock of
-its type no further than an event of a machine that is right. A replay has only
-the times of the events. There it takes the clock of its type a day ahead: the
-others of that type then come a day behind, and the waits they start end a day
-later, or at the [maximum of open
+its type no further than that. A replay has only the times of the events. There
+it takes the clock of its type a day ahead: the others of that type then come a
+day behind, and the waits they start end a day later, or at the [maximum of open
 runs](../guides/sase-patterns.md#timeout-handling), until the type catches up.
 
 - On a live stream that goes silent after the trigger, the alert comes all
@@ -520,8 +519,10 @@ runs](../guides/sase-patterns.md#timeout-handling), until the type catches up.
   about a grace after the four hours, with nothing arriving at all. A type not
   read yet moves on the same way from the first event the program read, so
   where no `Ack` ever comes each alert is raised about a grace after its
-  deadline. Without a grace (`varpulis simulate`, a replay) only events move
-  time.
+  deadline. It comes later still by as long as the last `Ack` took to come, or,
+  where none ever came, the first event that the program read: an hour later,
+  for one that came an hour late. Without a grace (`varpulis simulate`, a
+  replay) only events move time.
 - Silence is counted between arrivals, those the host gives with its events. A
   backlog read at once, after an outage, then gives what the live run would have
   given: an `Ack` that came in time cancels its alert, and an alert that was due

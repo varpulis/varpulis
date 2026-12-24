@@ -60,10 +60,11 @@ also tries a rule from a script, in any language.
   the fields hold. The hint costs no second reading.
 - **`Program::feed_json_at` / `feed_at` / `tick_at`**: for a live host, which
   knows when each event came: when its bus stored it, say. An event is never
-  read at a time later than its arrival, so a machine whose clock is a day ahead
-  closes nobody's windows; one more than a minute ahead counts in
-  `losses().times_ahead`. An event with no time takes its arrival. Under an idle
-  grace, silence is counted on the arrivals (see [A live host](#a-live-host)).
+  read at a time later than its arrival, whatever clock stamped it ([The time of
+  an event](../../docs/language/syntax.md#the-time-of-an-event)); one more than a
+  minute ahead counts in `losses().times_ahead`. An event with no time takes its
+  arrival. Under an idle grace, silence is counted on the arrivals (see [A live
+  host](#a-live-host)).
 - **`Program::read_json`**: the event of a payload that says its own type,
   for a host that has no type to give, or that feeds several payloads
   together with `feed_batch`. It feeds nothing. The events that a program reads,
@@ -97,8 +98,8 @@ also tries a rule from a script, in any language.
   order within their type, or late by no more than the `.watermark()`. A host
   whose snapshot is refused, or lost, feeds again what it kept of that length,
   and of how much later its events can come, each event with the arrival it had;
-  under an idle grace, the last event of a quiet type too, however far back. It
-  drops what comes out of them, and has the state back.
+  under an idle grace, the last event that each type gave before those too,
+  however far back. It drops what comes out of them, and has the state back.
 - **`Program::set_trace` / `take_trace`**: the streams that read each event,
   whether each gave a result, the open runs of its pattern and what it emits,
   for a host that explains a rule.
@@ -209,8 +210,9 @@ loop {
     let emits = match my_bus.next_message(Duration::from_secs(1)) {
         // When it came: the time the bus stored it.
         Some(m) => program.feed_json_at(&m.event_type, &m.payload, TimeHint::None, m.stored)?,
-        // Nothing is left to read: the time it is.
-        None => program.tick_at(Utc::now())?,
+        // The bus says that nothing is left to read: the time it is.
+        None if my_bus.pending()? == 0 => program.tick_at(Utc::now())?,
+        None => continue,
     };
     publish(emits);
 }
@@ -223,10 +225,15 @@ loop {
   event, to that of the event at hand. What the silence has closed by then comes
   out before the event is read. So a backlog, read at once after an outage, gives
   what the live run would have given, and a program restored from its snapshot,
-  which keeps the arrivals, goes on with each silence where it stood.
+  which keeps the arrivals, goes on with each silence where it stood. The arrivals
+  are all on one clock, that of the bus or of the host, never on the sender's: a
+  Kafka record carries its producer's time, unless its topic is set to
+  `LogAppendTime`.
 - **A tick when nothing comes**, with the time on the clock of the arrivals, once
-  every event that came before is fed. How often changes when a result comes
-  out, and nothing else.
+  every event that came before is fed: the bus says that nothing waits. None
+  while the bus is away, nor after a restart before what came meanwhile is read:
+  a type with an event left to read is silent for the program. How often changes
+  when a result comes out, and nothing else.
 
 Give every event with its arrival, in the order they came. Where the bus has
 partitions, merge them by arrival: a program that reads one to its end is told
@@ -251,9 +258,9 @@ compile time with a code instead of being loaded and skipped:
 | `.alert(webhook: ...)` | E104 |
 
 Not in the language either: `wait`/`at` timers, a `match` expression,
-`try`/`catch`. A sequence is `A -> B`, an absence is `-> NOT B .within()`,
-and `A and B` (both, in either order) or `A or B` (either) combine the steps
-of a `pattern` declaration.
+`try`/`catch`. A sequence is `A -> B`. An absence is `A -> NOT B`, with
+`within 5s` on the line below, in a `pattern` declaration, where `A and B`
+(both, in either order) and `A or B` (either) combine steps too.
 
 ## What you do not get
 

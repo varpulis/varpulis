@@ -15,21 +15,21 @@ event](docs/language/syntax.md#the-time-of-an-event), [A live
 host](crates/varpulis-engine/README.md#a-live-host)).
 
 - An event is never read at a time later than its arrival. One that a machine
-  whose clock is ahead has stamped is read when it came: it closes no window of
-  the others, and makes none of them late. It counts in `losses().times_ahead`
-  when it is ahead by more than a minute. An event with no time takes its
-  arrival.
+  whose clock is ahead has stamped is read when it came, and takes the clock of
+  its type no further. It counts in `losses().times_ahead` when it is ahead by
+  more than a minute. An event with no time takes its arrival.
 - Under an idle grace, a type is silent from the arrival of its last event to
   that of the event at hand, and what the silence has closed by then comes out
   before that event is read. A backlog read at once gives what the live run
   gives, however often the host ticks, and so does a program stopped anywhere
-  and restored: a snapshot keeps the arrivals.
+  and restored: a snapshot keeps the arrivals. The type of a `timer()` that the
+  events fire is never silent.
 - `Program::tick_at` and `Engine::tick_sync_at` take the time, a `DateTime<Utc>`
-  on the clock of the arrivals, in place of an `Instant`. A time outside years
-  1677 to 2262 is refused (`Error::Time`), and one before the last moves nothing
-  back. `Program::tick` goes by the clock of the machine as the program first
-  read it, then by the time that has gone by since: a clock that is set closes
-  nothing.
+  on the clock of the arrivals, in place of an `Instant`; one before the last
+  moves nothing back. `Program` refuses a tick or an arrival outside years 1677
+  to 2262 (`Error::Time`). `Program::tick` goes by the clock of the machine as
+  the program first read it, then by the time that has gone by since: a clock
+  that is set closes nothing.
 - A host that gives no arrival and sets an idle grace has its events come as it
   feeds them: one stamped later than the clock of the machine shows is read at
   that clock's time. With neither, the clock of the machine counts only for an

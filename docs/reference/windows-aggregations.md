@@ -256,8 +256,7 @@ many ticks or with none, and by a program that was stopped: its snapshot keeps
 the arrivals. Only the call that gives a result differs, and so its place among
 those of other calls: what one call closes comes in time order. The
 [time of an event](../language/syntax.md#the-time-of-an-event) is never later
-than its arrival either, so a source whose clock is ahead closes no window of
-the others.
+than its arrival either, whatever clock stamped it.
 
 A host that gives no arrival counts silence on the clock of the machine: from
 when it feeds an event, and from the restore of a snapshot. It calls

@@ -490,7 +490,7 @@ pattern UnconfirmedOrder =
 The deadline is judged in event time, on the clock of the type that can cancel
 the run: the alert comes out with the first `PaymentComplete` stamped past it,
 of any payment, later for a payment read behind others, or, in a live host with
-an idle grace, once the type has been silent for as long and a grace more;
+an idle grace, about a grace after the deadline where the type has gone silent;
 see [Absence](../language/operators.md#absence-not-b).
 
 ### Both, in Any Order

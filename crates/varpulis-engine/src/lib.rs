@@ -42,13 +42,12 @@
 //!   give none, or the time whatever they hold ([`TimeHint`]).
 //! - **A live host says when each event came.** [`Program::feed_json_at`] and
 //!   [`Program::feed_at`] take the arrival of an event: when the bus stored it,
-//!   say. An event with no time takes it, and none is read at a later time, so
-//!   that a source whose clock is ahead closes nobody's windows. With
-//!   [`Program::set_idle_grace`], a type that has gone silent holds back
-//!   nothing past the grace. Silence is counted on the arrivals, up to that of
-//!   the event at hand, or to the time [`Program::tick_at`] tells while nothing
-//!   comes: a backlog read at once, and a program stopped and restored, give
-//!   what the live run gives.
+//!   say. An event with no time takes it, and none is read at a later time,
+//!   whatever clock stamped it. With [`Program::set_idle_grace`], a type that
+//!   has gone silent holds back nothing past the grace. Silence is counted on
+//!   the arrivals, up to that of the event at hand, or to the time
+//!   [`Program::tick_at`] tells while nothing comes: a backlog read at once, and
+//!   a program stopped and restored, give what the live run gives.
 //! - **`connector`, `.from()` and `.to()` are declarations, not
 //!   connections.** They are reported through [`Program::connectors`],
 //!   [`Program::sources`] and [`Program::sinks`] for the host to honour, and
@@ -684,11 +683,11 @@ impl Program {
     /// each time it is.
     ///
     /// - Nothing happens after it has come. An event stamped later than
-    ///   `arrival`, by a clock that is ahead, is read at `arrival`: it closes no
-    ///   window before its time, and makes no other event late. Stamped more than
-    ///   a minute later, it counts in [`LossCounters::times_ahead`], and the log
-    ///   says so of the first, the second, the fourth, and so on. An earlier time
-    ///   stands, however far back: an event can come late.
+    ///   `arrival`, by a clock that is ahead, is read at `arrival`, and takes the
+    ///   clock of its type no further. Stamped more than a minute later, it counts
+    ///   in [`LossCounters::times_ahead`], and the log says so of the first, the
+    ///   second, the fourth, and so on. An earlier time stands, however far back:
+    ///   an event can come late.
     /// - With an idle grace ([`Program::set_idle_grace`]), silence is counted on
     ///   the arrivals: a type is silent from the arrival of its last event, and
     ///   one not read yet from that of the first event read. What the silence
@@ -705,7 +704,8 @@ impl Program {
     /// meanwhile, so it merges them by arrival.
     ///
     /// The clock of the machine counts for nothing. An arrival outside the range
-    /// the clocks hold (years 1677 to 2262) is none, as with [`Program::feed`].
+    /// the clocks hold (years 1677 to 2262) is an [`Error::Time`], and nothing of
+    /// the event is read.
     ///
     /// ```
     /// use std::time::Duration;
@@ -946,7 +946,12 @@ impl Program {
     /// [`Program::feed_json_with_time`], for a payload whose host knows when it
     /// came, as [`Program::feed_at`] takes an event: an event with no time
     /// otherwise takes `arrival`, and one that the hint or its fields give a
-    /// later time is read at `arrival`.
+    /// later time is read at `arrival`. An arrival outside the range the clocks
+    /// hold is an [`Error::Time`], and nothing of the payload is read.
+    ///
+    /// The arrivals are all on one clock, that of the bus or of the host, never on
+    /// the sender's: a Kafka record carries its producer's time, unless its topic
+    /// is set to `LogAppendTime`.
     ///
     /// An event whose time fields hold no time in an accepted form keeps the
     /// mark `@time_unreadable`, and its fields to mend: it is placed at the
@@ -1031,7 +1036,7 @@ impl Program {
     /// For a host that gives no arrival, an event comes when it is fed. The
     /// time that goes by is that of the machine, and [`Program::tick`] tells it.
     /// Under a grace, an event stamped later than the clock of the machine is
-    /// read at the time that clock shows, and counts in
+    /// read at the time that clock shows, as one with no time is, and counts in
     /// [`LossCounters::times_ahead`] when it is ahead by more than a minute. A
     /// backlog has come when it is read: what a silence closes in it comes that
     /// much later. And silence counts from a restore, since the host may have
@@ -1059,12 +1064,11 @@ impl Program {
     /// [`Program::tick`] at the time `now`, on the clock of the arrivals that
     /// the host gives ([`Program::feed_at`]).
     ///
-    /// The host calls it once it has fed every event that came before `now`: a
-    /// type with one left to feed is silent for the program, and what the
-    /// silence closes does not wait for that event. A `now` before the last one,
-    /// or before the last arrival, moves nothing back. One outside the range the
-    /// clocks hold (years 1677 to 2262) is an [`Error::Time`], and nothing
-    /// moves.
+    /// Who tells `now` says that every event that came before it has been fed: a
+    /// type with one left to feed is silent for the program, and what the silence
+    /// closes does not wait for that event. A `now` before the last one, or
+    /// before the last arrival, moves nothing back. One outside the range the
+    /// clocks hold (years 1677 to 2262) is an [`Error::Time`], and nothing moves.
     pub fn tick_at(&mut self, now: DateTime<Utc>) -> Result<Vec<Emit>, Error> {
         in_range(now, "clocks")?;
         self.engine.tick_sync_at(now)?;
@@ -1225,12 +1229,13 @@ impl Program {
     /// ([`Program::set_idle_grace`]), a type that is quiet, or never came, is
     /// at the time that goes by, less the grace and less what its events take to
     /// come. Its silence counts from its last event, or from the first of all
-    /// where it never came: the host feeds that one again too, however far back
-    /// it is. The time that goes by is the latest arrival, or that of the last
-    /// tick, which the host tells again once it has fed the events
-    /// ([`Program::tick_at`]). For a host that gives neither it is the clock of
-    /// the machine, and each silence starts again with the events fed again. The
-    /// length is one of the events' own times: it counts no arrival.
+    /// where it never came: the host feeds again too the last event that each
+    /// type gave before those, or the first of all for one that gave none,
+    /// however far back it is. The time that goes by is the latest arrival, or
+    /// that of the last tick, which the host tells again once it has fed the
+    /// events ([`Program::tick_at`]). For a host that gives neither it is the
+    /// clock of the machine, and each silence starts again with the events fed
+    /// again. The length is one of the events' own times: it counts no arrival.
     ///
     /// It is the longest `.within()` or join window of the program, or twice
     /// the window of an outer join, each with its `.watermark()`, and that of a

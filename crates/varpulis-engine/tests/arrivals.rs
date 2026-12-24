@@ -28,8 +28,14 @@ fn ms(n: i64) -> TimeDelta {
     TimeDelta::milliseconds(n)
 }
 
+/// `vpl`, whose timers, when it has some, `clock` moves.
+fn compile_by(clock: TimerClock, vpl: &str) -> Program {
+    let options = CompileOptions::new().timer_clock(clock);
+    Program::compile_with(vpl, &options).unwrap_or_else(|e| panic!("{vpl}\n{e}"))
+}
+
 fn compile(vpl: &str) -> Program {
-    Program::compile(vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"))
+    compile_by(TimerClock::Host, vpl)
 }
 
 /// The counters that are not at 0.
@@ -234,8 +240,7 @@ impl Row {
 
 /// The time of an event is that of its hint or of its fields, as without an
 /// arrival, but never later than its arrival, and its arrival when it has none.
-/// An event more than a minute ahead counts. An arrival past the range of the
-/// clocks is none: nothing is held to it.
+/// An event more than a minute ahead counts.
 #[test]
 fn an_event_is_read_no_later_than_it_came() {
     for row in ROWS {
@@ -256,21 +261,12 @@ fn an_event_is_read_no_later_than_it_came() {
             }
         }
         for (way, grace) in [(1, None), (2, Some(Duration::from_secs(5)))] {
-            for out_of_range in [
-                None,
-                Some("1677-01-01T00:00:00Z"),
-                Some("2263-01-01T00:00:00Z"),
-            ] {
-                let mut program = compile(READ);
-                program.set_idle_grace(grace);
-                let now = Utc::now();
-                let (json, hint) = (row.payload(now).to_string(), row.hint(now));
-                let emits = match out_of_range {
-                    None => program.feed_json_with_time("E", json.as_bytes(), hint),
-                    Some(came) => program.feed_json_at("E", json.as_bytes(), hint, at(came)),
-                };
-                row.check(way, &emits.unwrap(), [now, Utc::now()], &program);
-            }
+            let mut program = compile(READ);
+            program.set_idle_grace(grace);
+            let now = Utc::now();
+            let (json, hint) = (row.payload(now).to_string(), row.hint(now));
+            let emits = program.feed_json_with_time("E", json.as_bytes(), hint);
+            row.check(way, &emits.unwrap(), [now, Utc::now()], &program);
         }
     }
 }
@@ -291,6 +287,47 @@ fn an_event_the_host_built_is_held_to_its_arrival() {
         let emits = program.feed_at(event, t0()).unwrap();
         assert_eq!(shown(&emits, t0()), [format!("Read @{read} n=1")]);
         assert_eq!(program.losses().times_ahead, ahead, "{stamped}");
+    }
+}
+
+/// An event that its host stamps outside the range of the clocks has no usable
+/// time, nor has one that it marks so: it is read when it came, also where the
+/// timers of the program read its time first.
+#[test]
+fn an_event_that_the_host_stamps_outside_the_clocks_has_no_usable_time() {
+    let beside_a_timer = format!("{READ}\nstream Beat = timer(1h)\n    .emit(beat: true)\n");
+    let stamped = |time| Event::new("E").with_field("n", 1i64).with_timestamp(time);
+    let year_1000 = stamped(at("1000-01-01T00:00:00Z"));
+    let year_3000 = stamped(at("3000-01-01T00:00:00Z"));
+    let marked = stamped(t0() - ms(DAY)).with_field("@time_unreadable", true);
+    for vpl in [READ, &beside_a_timer] {
+        for grace in [None, Some(Duration::from_secs(5))] {
+            for (event, told) in [
+                (&year_1000, true),
+                (&year_3000, true),
+                (&marked, true),
+                (&year_1000, false),
+                (&year_3000, false),
+            ] {
+                let mut program = compile_by(TimerClock::EventTime, vpl);
+                program.set_idle_grace(grace);
+                let now = Utc::now();
+                let (emits, came) = if told {
+                    (program.feed_at(event.clone(), t0()), [t0(); 2])
+                } else {
+                    (program.feed(event.clone()), [now, Utc::now()])
+                };
+                let read = &emits.unwrap()[0].event;
+                let says = format!("{grace:?}, {told}, {event:?}: {read:?}");
+                assert!(
+                    came[0] <= read.timestamp && read.timestamp <= came[1],
+                    "{says}"
+                );
+                assert!(read.data.contains_key("@time_unreadable"), "{says}");
+                let losses = counted(&program.losses());
+                assert_eq!(losses, BTreeMap::from([("times_unreadable", 1)]), "{says}");
+            }
+        }
     }
 }
 
@@ -359,8 +396,14 @@ fn a_rule_reads_the_time_that_an_event_was_held_to() {
 enum Step {
     /// An event of a type comes: its payload.
     Feed(&'static str, Value),
+    /// One comes, and the host does not say when.
+    Untold(&'static str, Value),
     /// Nothing came until then.
     Tick,
+    /// The host fires its timers.
+    Fire,
+    /// The program stops, and a new one goes on from its snapshot.
+    Stop,
 }
 
 type Input = Vec<(DateTime<Utc>, Step)>;
@@ -385,7 +428,13 @@ fn give(program: &mut Program, (at, step): &(DateTime<Utc>, Step)) -> Vec<Emit> 
             let given = program.feed_json_at(ty, json.as_bytes(), TimeHint::None, *at);
             given.unwrap()
         }
+        Step::Untold(ty, payload) => {
+            let json = payload.to_string();
+            program.feed_json(ty, json.as_bytes()).unwrap()
+        }
         Step::Tick => program.tick_at(*at).unwrap(),
+        Step::Fire => program.fire_due(*at).unwrap(),
+        Step::Stop => unreachable!("done by `go_on`"),
     }
 }
 
@@ -400,9 +449,13 @@ fn by_step(program: &mut Program, input: &Input) -> Vec<Vec<String>> {
 /// `input` one step after another, stopped after each: a new program, or the one
 /// stopped the time before, goes on from the snapshot, its idle grace set
 /// before the restore or after it.
-fn stopped_at_every_cut(vpl: &str, grace: Duration, input: &Input) -> Vec<Vec<String>> {
+fn stopped_at_every_cut(
+    (clock, vpl): (TimerClock, &str),
+    grace: Duration,
+    input: &Input,
+) -> Vec<Vec<String>> {
     let fresh = || {
-        let mut program = compile(vpl);
+        let mut program = compile_by(clock, vpl);
         program.set_idle_grace(Some(grace));
         program
     };
@@ -498,9 +551,8 @@ fn a_clock_a_day_ahead_changes_no_result() {
 fn a_clock_ahead_fires_no_timer_early() {
     let vpl =
         "stream Beat = timer(1h)\n    .emit(at: timestamp)\nstream Read = E\n    .emit(n: n)\n";
-    let options = CompileOptions::new().timer_clock(TimerClock::EventTime);
     for grace in [None, Some(Duration::from_secs(10))] {
-        let mut program = Program::compile_with(vpl, &options).unwrap();
+        let mut program = compile_by(TimerClock::EventTime, vpl);
         program.set_idle_grace(grace);
         let input = vec![
             event("E", 0, 0, json!({ "n": 1 })),
@@ -564,7 +616,7 @@ fn an_absence_comes_a_grace_after_its_deadline() {
         assert_eq!(given, expected, "{input:?}");
         // Stopped after each step, whatever comes first of the restore and the
         // grace, it goes on.
-        let mut stopped = stopped_at_every_cut(BY_HOST, grace, &input);
+        let mut stopped = stopped_at_every_cut((TimerClock::Host, BY_HOST), grace, &input);
         for given in &mut stopped {
             given.retain(|line| line.starts_with("Unpaid"));
         }
@@ -624,22 +676,320 @@ fn an_arrival_before_the_last_moves_nothing_back() {
     assert_eq!(losses, BTreeMap::from([("late_events", 1)]));
 }
 
-/// A tick outside the range of the clocks is refused, and moves nothing.
+/// A tick or an arrival outside the range of the clocks is refused: nothing
+/// moves, and nothing of the event is read.
 #[test]
-fn a_tick_outside_the_range_of_the_clocks_is_refused() {
+fn a_time_outside_the_range_of_the_clocks_is_refused() {
     let mut program = compile(BY_HOST);
     program.set_idle_grace(Some(Duration::from_secs(2)));
     give(&mut program, &event("Order", 0, 0, json!({ "id": 7 })));
-    for now in [
+    let payment = Event::new("Payment").with_field("id", 7i64);
+    let payment = payment.with_timestamp(t0());
+    let too_long = json!({ "id": 7, "note": "x".repeat(300_000) }).to_string();
+    for out in [
         DateTime::<Utc>::MAX_UTC,
         DateTime::<Utc>::MIN_UTC,
+        at("1677-01-01T00:00:00Z"),
         at("2263-01-01T00:00:00Z"),
     ] {
-        let refused = program.tick_at(now).unwrap_err();
-        assert!(matches!(refused, Error::Time(_)), "{refused}");
+        for refused in [
+            program.tick_at(out),
+            program.feed_at(payment.clone(), out),
+            program.feed_json_at("Payment", too_long.as_bytes(), TimeHint::None, out),
+        ] {
+            let refused = refused.unwrap_err();
+            assert!(matches!(refused, Error::Time(_)), "{refused}");
+        }
     }
+    assert_eq!(counted(&program.losses()), BTreeMap::new());
     let given = by_step(&mut program, &vec![tick(12_000), tick(12_001)]);
     assert_eq!(given, [vec![], vec!["Unpaid @10000 id=7".to_string()]]);
+}
+
+/// An order that no payment follows within 10 s, and the beats of a minute.
+const WATCHED: &str = "\
+pattern Open = Order as o -> NOT Payment where id == o.id
+    within 10s
+
+stream Unpaid = Open
+    .emit(id: o.id)
+
+stream Logins = Login
+    .where(id < 0)
+    .emit(id: id)
+
+stream Beat = timer(5s)
+
+stream Beats = Beat
+    .window(1m)
+    .aggregate(n: count())
+    .emit(n: n)
+";
+
+/// A script, a step a line: a type, when its event came, and the time that is
+/// stamped on it where that is another; then, after a colon, what the step
+/// gives. Times are in seconds after [`t0`], and `?` is an arrival that the
+/// host does not say.
+fn script(text: &'static str) -> (Input, Vec<Vec<String>>) {
+    let secs = |word: &str| {
+        let secs: f64 = word.parse().unwrap_or_else(|e| panic!("{word}: {e}"));
+        TimeDelta::microseconds((secs * 1e6).round() as i64).num_milliseconds()
+    };
+    let step = |line: &'static str| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let of = |ty, came, stamped| event(ty, came, stamped, json!({ "id": 7 }));
+        match words[..] {
+            ["stop"] => (t0(), Step::Stop),
+            ["tick", at] => tick(secs(at)),
+            ["fire", at] => (t0() + ms(secs(at)), Step::Fire),
+            [ty, "?", stamped] => match of(ty, 0, secs(stamped)) {
+                (at, Step::Feed(ty, payload)) => (at, Step::Untold(ty, payload)),
+                _ => unreachable!(),
+            },
+            [ty, came] => of(ty, secs(came), secs(came)),
+            [ty, came, stamped] => of(ty, secs(came), secs(stamped)),
+            _ => panic!("{line}"),
+        }
+    };
+    let gives = |line: &str| {
+        let words = line.split(' ').map(|word| match word.strip_prefix('@') {
+            Some(at) => format!("@{}", secs(at)),
+            None => word.to_string(),
+        });
+        words.collect::<Vec<_>>().join(" ")
+    };
+    let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let lines = lines.map(|line| match line.split_once(": ") {
+        Some((line, given)) => (step(line), given.split(", ").map(gives).collect()),
+        None => (step(line), Vec::new()),
+    });
+    lines.unzip()
+}
+
+/// Each script gives what it says, under a grace of 2 s, and no event of it is
+/// late. Where the host says when each event came, so does the program that is
+/// stopped after each step.
+fn play(scripts: &[(&str, &'static str)]) {
+    let grace = Duration::from_secs(2);
+    for (says, text) in scripts {
+        let (input, expected) = script(text);
+        let fresh = || {
+            let mut program = compile(WATCHED);
+            program.set_idle_grace(Some(grace));
+            program
+        };
+        let mut program = fresh();
+        let mut given = Vec::new();
+        for step in &input {
+            given.push(match step.1 {
+                Step::Stop => {
+                    let snapshot = program.snapshot().unwrap();
+                    program = fresh();
+                    program.restore(&snapshot).unwrap();
+                    Vec::new()
+                }
+                _ => shown(&give(&mut program, step), t0()),
+            });
+        }
+        assert_eq!(given, expected, "{says}");
+        assert_eq!(program.losses().late_events, 0, "{says}");
+        let all_told = |(_, step): &(_, Step)| matches!(step, Step::Feed(..) | Step::Tick);
+        if input.iter().all(all_told) {
+            let stopped = stopped_at_every_cut((TimerClock::Host, WATCHED), grace, &input);
+            assert_eq!(stopped, expected, "{says}, stopped");
+        }
+    }
+}
+
+/// Where the host does not say when an event came, or a snapshot does not, the
+/// silence of its type begins with the first time told after it, and takes no
+/// clock past the time told, less the grace: what comes in time is not late.
+#[test]
+fn what_came_without_its_arrival_takes_no_clock_ahead() {
+    play(&[
+        (
+            "a timer fires before the first event of a backlog",
+            "fire 10800
+             fire 10805
+             Login 0
+             Login 7200
+             fire 10810
+             fire 10860
+             tick 10870: Beats @10864.999 n=3",
+        ),
+        (
+            "an event comes without its arrival, then a backlog with them",
+            "Payment ? 1800
+             Login 0
+             Login 2100
+             Order 2101
+             Payment 2103
+             tick 2200",
+        ),
+        (
+            "what came before a snapshot without arrivals comes again with them",
+            "Payment ? 0
+             Payment ? 600
+             stop
+             Payment 0
+             Login 540
+             Payment 600
+             Order 605
+             Payment 608
+             tick 700",
+        ),
+        (
+            "a timer fires at a time before the arrivals",
+            "fire 0
+             fire 5
+             Login 100
+             fire 10
+             tick 72: Beats @64.999 n=2",
+        ),
+        (
+            "one event of a type comes without its arrival, after another",
+            "Payment 0
+             Payment ? 5
+             Order 90
+             tick 180
+             tick 188: Unpaid @100 id=7",
+        ),
+    ]);
+}
+
+/// A type not read yet is silent since the first event of all came, whether a
+/// stream reads its type or not, and a silence of less than the grace moves no
+/// clock.
+#[test]
+fn a_type_not_read_yet_is_silent_since_the_first_event() {
+    play(&[
+        (
+            "the first event is of a type that no stream reads, and came late",
+            "Noise 5 0
+             Order 6
+             tick 23
+             tick 24: Unpaid @16 id=7",
+        ),
+        (
+            "an order comes later than its payment was to come",
+            "Payment 60 58
+             Order 60 10: Unpaid @20 id=7",
+        ),
+    ]);
+}
+
+/// A time told before the last one moves nothing back, neither the clock of a
+/// type nor that of the types not read yet. An order that comes behind it waits
+/// as much longer.
+#[test]
+fn a_time_told_before_the_last_moves_no_clock_back() {
+    play(&[
+        (
+            "an order that came before the last payment",
+            "Order 0
+             Payment 20: Unpaid @10 id=7
+             Order 10 0
+             tick 25
+             tick 40: Unpaid @10 id=7",
+        ),
+        (
+            "an order that came before the last tick, and no payment ever",
+            "Login 0
+             tick 40
+             Order 20
+             tick 50
+             tick 51: Unpaid @30 id=7",
+        ),
+    ]);
+}
+
+/// A silence is that of the arrivals that the program holds: one that it holds
+/// no more, for a snapshot put back since, an event read or a grace taken away,
+/// does not come back with the grace.
+#[test]
+fn a_silence_that_a_program_holds_no_more_does_not_come_back() {
+    let grace = Some(Duration::from_secs(2));
+    let paid = |told: bool| {
+        let mut program = compile(WATCHED);
+        program.set_idle_grace(grace);
+        let (mut input, _) = script("Payment 0\nPayment ? 0");
+        give(&mut program, &input.swap_remove(usize::from(!told)));
+        program
+    };
+    let [told, untold] = [true, false].map(|told| paid(told).snapshot().unwrap());
+    // Two snapshots, or one, put back before the grace is set.
+    let restored = |snapshots: &[&Vec<u8>]| {
+        let mut program = compile(WATCHED);
+        for snapshot in snapshots {
+            program.restore(snapshot).unwrap();
+        }
+        program
+    };
+    let mut again = paid(true);
+    again.restore(&untold).unwrap();
+    let mut read_since = restored(&[&told]);
+    give(&mut read_since, &script("Login 1").0[0]);
+    let mut without = paid(true);
+    without.set_idle_grace(None);
+    for (says, mut program, kept) in [
+        ("the program that was told", paid(true), true),
+        ("its snapshot", restored(&[&told]), true),
+        ("another snapshot in its place", again, false),
+        ("a second snapshot", restored(&[&told, &untold]), false),
+        ("an event read since", read_since, false),
+        ("a grace taken away", without, false),
+    ] {
+        program.set_idle_grace(grace);
+        let (input, _) = script("Order 100\ntick 113\ntick 212\ntick 213");
+        let given = by_step(&mut program, &input);
+        let at = given.iter().position(|given| !given.is_empty());
+        assert_eq!(at, Some(if kept { 1 } else { 3 }), "{says}: {given:?}");
+    }
+}
+
+/// What a `timer()` fires is stamped when it is due, however far from the clock
+/// of the machine, and where the host says of no event when it came, its type is
+/// silent by that clock from when it fired.
+#[test]
+fn a_timer_of_the_host_is_held_to_no_other_clock() {
+    let vpl = format!("{WATCHED}\nstream Seen = Beat\n    .emit(beat: true)\n");
+    for from in [t0(), at("2100-01-01T00:00:00Z")] {
+        let mut program = compile(&vpl);
+        program.set_idle_grace(Some(Duration::from_mins(1)));
+        program.fire_due(from).unwrap();
+        let beat = program.fire_due(from + ms(5_000)).unwrap();
+        assert_eq!(shown(&beat, from), ["Seen @5000 beat=true"]);
+        assert_eq!(program.tick().unwrap().len(), 0, "{from}");
+        assert_eq!(counted(&program.losses()), BTreeMap::new());
+    }
+}
+
+/// The type of a timer that the events fire is never silent: its next event
+/// comes with one of theirs, and none is late, whatever the ticks and the stops
+/// in between.
+#[test]
+fn a_timer_that_the_events_fire_is_never_silent() {
+    let vpl = "stream Beat = timer(1m)\n\nstream Beats = Beat\n    .window(5s)\n    \
+               .aggregate(n: count())\n    .emit(n: n)\n\nstream Logins = Login\n    \
+               .where(id < 0)\n    .emit(id: id)\n";
+    let grace = Duration::from_secs(10);
+    let logins = (0..10).map(|i| event("Login", i * 75_000, i * 75_000, json!({ "id": 7 })));
+    let ticked = logins
+        .clone()
+        .zip((0..10).map(|i| tick(i * 75_000 + 60_000)));
+    let ticked = ticked.flat_map(<[_; 2]>::from).collect();
+    for input in [logins.collect(), ticked] {
+        let mut program = compile_by(TimerClock::EventTime, vpl);
+        program.set_idle_grace(Some(grace));
+        let given = by_step(&mut program, &input);
+        let stopped = stopped_at_every_cut((TimerClock::EventTime, vpl), grace, &input);
+        assert_eq!(stopped, given);
+        let last = shown(&program.end_of_input().unwrap(), t0());
+        let beats = [given.concat(), last].concat();
+        assert_eq!(beats.len(), 9, "{beats:?}");
+        assert!(beats.iter().all(|beat| beat.ends_with(" n=1")), "{beats:?}");
+        assert_eq!(program.losses().late_events, 0);
+    }
 }
 
 /// The events that a timer of the host's clock gives tell nothing of the
@@ -648,8 +998,7 @@ fn a_tick_outside_the_range_of_the_clocks_is_refused() {
 #[test]
 fn a_timer_of_the_host_tells_no_silence() {
     let vpl = format!("{BY_HOST}\nstream Beat = timer(1h)\n    .emit(beat: true)\n");
-    let options = CompileOptions::new().timer_clock(TimerClock::Host);
-    let mut program = Program::compile_with(&vpl, &options).unwrap();
+    let mut program = compile(&vpl);
     program.set_idle_grace(Some(Duration::from_secs(2)));
     program.fire_due(t0()).unwrap();
     give(&mut program, &event("Order", 0, 0, json!({ "id": 7 })));
@@ -918,7 +1267,7 @@ fn a_backlog_a_live_run_and_a_restarted_one_give_the_same() {
             let says = || format!("{what}, seed {seed}:\n{vpl}\n{live:#?}");
             assert_eq!(results(&as_it_came), results(&backlog), "{}", says());
             assert_eq!(lost_live, lost, "{}", says());
-            let stopped = stopped_at_every_cut(vpl, grace, &live);
+            let stopped = stopped_at_every_cut((TimerClock::Host, vpl), grace, &live);
             assert_eq!(stopped, as_it_came, "{}", says());
             *given_in_all.entry(what).or_insert(0) += results(&backlog).len();
         }

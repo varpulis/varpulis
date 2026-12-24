@@ -734,12 +734,21 @@ same however late the message is read.
 | The event's fields and its host give | With an arrival | Without |
 |---|---|---|
 | a time before the arrival, however far back | that time | that time |
-| a time after it, from a clock that is ahead | the arrival | that time |
+| a time after it, from a clock that is ahead | the arrival | that time, or now under an idle grace |
 | no time | the arrival | now |
 | none in an accepted form | as above, and never after the arrival | as above |
 
 That time is the event's from then on, and `timestamp` reads it. The arrival is
-no field: no rule reads it.
+no field: no rule reads it. The fields stay as they came: an event that a program
+passes on whole has the time it was read at under `timestamp`, and its own
+`@timestamp` beside it, a day ahead still, which whatever reads it next takes
+first.
+
+What a machine whose clock is ahead sends is read when it comes, and what the
+others send at its own time, which is before it comes. So an event of theirs that
+is still on its way as the first one is read comes behind it, and can come too
+late, by no more than the time it takes to come. `.watermark(out_of_order: 5s)`
+covers that, as it does any event out of order.
 
 An event stamped more than a minute after it came counts in the `times_ahead`
 loss counter: the clock of what stamped it is ahead, or the field is not when

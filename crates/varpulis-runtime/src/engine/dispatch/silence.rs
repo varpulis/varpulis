@@ -96,11 +96,7 @@ impl Heard {
     /// Where the clock of the type stands at `now`, once it has been silent
     /// past `grace`: at the latest time read, plus the silence beyond the
     /// grace, but never less than a grace before a time that the host tells.
-    fn silent_until(
-        &mut self,
-        now: Arrival,
-        grace: std::time::Duration,
-    ) -> Option<DateTime<Utc>> {
+    fn silent_until(&mut self, now: Arrival, grace: std::time::Duration) -> Option<DateTime<Utc>> {
         let told = now.given || self.arrival.given;
         let now = now.at;
         // Not given, it is when this process fed the event or took it from a
@@ -495,5 +491,145 @@ impl Engine {
             .collect();
         self.first_read = saved.first.map(Heard::restored);
         self.unread_clock = saved.unread.map(DateTime::from_timestamp_nanos);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GRACE: std::time::Duration = std::time::Duration::from_mins(1);
+
+    /// An engine that is told no arrival, under a grace of a minute, on a
+    /// machine whose wall clock was set since it started, or that has slept: the
+    /// wall clock is so many hours ahead of the engine's own.
+    fn engine(hours_ahead: i64) -> Engine {
+        let program = varpulis_parser::parse(
+            "pattern Open = Order as o -> NOT Payment
+    within 10s
+
+stream Unpaid = Open
+    .emit(order: o.id)
+
+stream Read = E
+    .emit(n: n)
+",
+        )
+        .unwrap();
+        let mut engine = Engine::new_sync();
+        engine.load(&program).unwrap();
+        engine.set_idle_grace(Some(GRACE));
+        let mut clock = HostClock::start();
+        clock.from -= TimeDelta::hours(hours_ahead);
+        engine.host_clock = Some(clock);
+        engine
+    }
+
+    /// Each output, and how many seconds after `from` it is dated.
+    fn given(engine: &mut Engine, from: DateTime<Utc>) -> Vec<(String, i64)> {
+        let given = engine.take_outputs().into_iter().map(Output::into_event);
+        let dated = given.map(|event| {
+            let after = event.timestamp - from;
+            (event.event_type.to_string(), after.num_seconds())
+        });
+        dated.collect()
+    }
+
+    /// Where the host says of no event when it came, an event that is ahead, or
+    /// that has no time, is read now: by the engine's own clock, or by the wall
+    /// clock where that is later. An event before then keeps its time.
+    #[test]
+    fn an_event_that_no_arrival_was_told_for_is_read_no_later_than_now() {
+        let hours = TimeDelta::hours;
+        let minute = TimeDelta::minutes(1);
+        for (hours_ahead, now) in [(0, 0), (1, 0), (-1, 1)] {
+            // How long after the wall clock's now an event is stamped, if it is,
+            // and whether it keeps that time.
+            for (stamped, keeps) in [
+                (Some(hours(-24)), true),
+                (Some(hours(now) - minute), true),
+                (Some(hours(24)), false),
+                (None, false),
+            ] {
+                for unreadable in [false, true] {
+                    let mut engine = engine(hours_ahead);
+                    let from = Utc::now();
+                    let mut event = Event::new("E").with_field("n", 1i64);
+                    match stamped {
+                        Some(after) => event.timestamp = from + after,
+                        None => engine.stamp_now(&mut event),
+                    }
+                    if unreadable {
+                        event = event.with_field("@time_unreadable", true);
+                    }
+                    let stamp = event.timestamp;
+                    engine.process_batch_sync(vec![event]).unwrap();
+                    let read = engine.take_outputs().into_iter().map(Output::into_event);
+                    let read: Vec<_> = read.map(|event| event.timestamp).collect();
+                    let says = format!("{hours_ahead} h, {stamped:?}, {unreadable}: {read:?}");
+                    let [read] = read[..] else { panic!("{says}") };
+                    if keeps && !unreadable {
+                        assert_eq!(read, stamp, "{says}");
+                    } else {
+                        assert!((read - from - hours(now)).abs() < minute, "{says}");
+                    }
+                    let ahead = u64::from(!unreadable && stamped == Some(hours(24)));
+                    assert_eq!(engine.loss_counters().times_ahead, ahead, "{says}");
+                }
+            }
+        }
+    }
+
+    /// Silence is counted on the engine's own clock, wherever the wall clock
+    /// stands: what a type that has gone silent holds back comes a grace after
+    /// its time, no sooner and no later.
+    #[test]
+    fn a_silence_that_no_arrival_was_told_for_goes_by_the_clock_of_the_engine() {
+        for hours_ahead in [0, 1, -1] {
+            let mut engine = engine(hours_ahead);
+            let from = Utc::now();
+            for (event_type, after) in [("Payment", -1), ("Order", 0)] {
+                let event = Event::new(event_type).with_field("id", 7i64);
+                let event = event.with_timestamp(from + TimeDelta::seconds(after));
+                engine.process_batch_sync(vec![event]).unwrap();
+            }
+            for (gone_by, comes) in [(0, false), (69, false), (3, true)] {
+                let clock = engine.host_clock.as_mut().unwrap();
+                clock.from += TimeDelta::seconds(gone_by);
+                engine.flush_watermark_sync().unwrap();
+                let expected = comes.then(|| ("Unpaid".to_string(), 10));
+                let given = given(&mut engine, from);
+                assert_eq!(
+                    given,
+                    Vec::from_iter(expected),
+                    "{hours_ahead} h, {gone_by} s"
+                );
+            }
+        }
+    }
+
+    /// A time outside the range of the clocks tells nothing: a tick moves no
+    /// clock, and an event is read as if no arrival was told for it.
+    #[test]
+    fn a_time_outside_the_range_of_the_clocks_tells_nothing() {
+        let from = DateTime::from_timestamp(1_764_583_200, 0).unwrap();
+        let event = |event_type: &str| {
+            let event = Event::new(event_type).with_field("id", 7i64);
+            vec![event.with_timestamp(from)]
+        };
+        for out in [DateTime::<Utc>::MAX_UTC, DateTime::<Utc>::MIN_UTC] {
+            let mut engine = engine(0);
+            engine.process_batch_sync_at(event("Order"), from).unwrap();
+            engine.tick_sync_at(out).unwrap();
+            assert_eq!(given(&mut engine, from), []);
+            let told = from + TimeDelta::seconds(71);
+            engine.tick_sync_at(told).unwrap();
+            assert_eq!(given(&mut engine, from), [("Unpaid".to_string(), 10)]);
+            // Without a grace, an event that no arrival is told for keeps its time.
+            engine.set_idle_grace(None);
+            engine.process_batch_sync_at(event("E"), out).unwrap();
+            assert_eq!(given(&mut engine, from), [("Read".to_string(), 0)]);
+            assert_eq!(engine.loss_counters().times_ahead, 0);
+        }
     }
 }
