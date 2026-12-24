@@ -197,6 +197,9 @@ and take as much memory after the restore as they took before the snapshot.
   event, also where a closure has no name, or has that of the step beside it.
 - A snapshot that names an event it does not have, or that has one which nothing
   in it holds, is refused.
+- A session window by key that a snapshot gives no clock, as one of an earlier
+  version does not, or as its stream was added since, starts at the clocks of the
+  types that feed it: an event that comes too late by them opens no session.
 - In `varpulis-runtime`, `EngineCheckpoint` has a field `events`, and what held a
   `SerializableEvent` holds a `HeldEvent`: a place in that list, or the event, as
   v0.11.0 wrote it. `checkpoint()` of a window, of a join, of `RunCheckpointExt`
