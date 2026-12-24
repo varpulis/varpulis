@@ -165,7 +165,26 @@ pub(super) fn of(v: &Validator, e: &Expr, at: At<'_, '_>) -> Kinds {
         Expr::Binary { op, left, right } => {
             // `and`, `==`: true or false whatever the operands are.
             match of_operation(*op, Kinds::NEVER, Kinds::NEVER) {
-                Kinds::NEVER => of_operands(*op, (left, inner(left)), (right, inner(right))),
+                Kinds::NEVER => {
+                    let sides = [left, right].map(|side| (&**side, inner(side)));
+                    // Beside a number, a field declared one is a number. A field that
+                    // nothing declares may be a date, and so is the sum then.
+                    let is_a_number = |(side, kinds): &(&Expr, Kinds)| {
+                        let of_a_number =
+                            |ty: &Type| matches!(v.declared.followed(ty), Type::Int | Type::Float);
+                        let is_declared = || {
+                            let at = at.within(v, e, false);
+                            at.declared_as(v, side.literal(), of_a_number).is_some()
+                        };
+                        *kinds == Kinds::NUMBER || (kinds.meets(Kinds::NUMBER) && is_declared())
+                    };
+                    let is_a_sum = matches!(op, BinOp::Add | BinOp::Sub);
+                    if is_a_sum && sides.iter().all(is_a_number) {
+                        Kinds::NUMBER
+                    } else {
+                        of_operands(*op, sides[0], sides[1])
+                    }
+                }
                 kinds => kinds,
             }
         }

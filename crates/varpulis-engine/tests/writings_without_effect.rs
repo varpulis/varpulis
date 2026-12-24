@@ -280,6 +280,22 @@ fn a_message_names_the_kind_of_the_value() {
     }
 }
 
+/// The sum and the difference of two numbers are a number, and a field declared one is a
+/// number there: a string beside it gives nothing. Of a field that nothing declares, the
+/// sum may be a date.
+#[test]
+fn a_sum_of_two_numbers_is_a_number() {
+    let declared = "type Port = int?\nevent A:\n    s: str\n    n: int\n    x: float\n    \
+                    port: Port\n\n";
+    let program = |sum: &str| format!("stream S = A\n    .emit(x: \"to \" + lower(s) + ({sum}))\n");
+    for sum in ["1 + n", "x - n", "port + 1", "n + x - 1", "len(s) + n"] {
+        let says = format!("`{sum}` is a number, where `+` takes");
+        let program = format!("{declared}{}", program(sum));
+        check_refused(&program, "9:5", NO_VALUE, &[&says]);
+    }
+    Program::compile(&program("1 + n")).unwrap();
+}
+
 /// Each place where a condition is written: a program with `@` for it, the
 /// place of its error, how the message names it, and what the program gives
 /// when the condition is on a list that is there.
