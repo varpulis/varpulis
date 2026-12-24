@@ -143,7 +143,11 @@ fields bare, and the aliases of the steps before it, as the step's own
 `where` does: `Login as l -> Transfer as t .where(user_id == l.user_id)` is
 `Login as l -> Transfer where user_id == l.user_id as t`. Both read the event
 that they judge by its type too, `Transfer.amount`, as the `.where()` of a stream
-on `Transfer` does, unless another step has that name for its alias. In a
+on `Transfer` does, where no other event that they can read is written with that
+name. After a step on `Transfer`, and in a closure on it, which reads the last event
+it took, the name is of two events and is refused (E039): there `amount` is of the
+event judged, and an alias gives the other, `t.amount`. In a `.not()`, a step after
+it counts too. The alias of a step comes before the type of another. In a
 sequence, one that reads the type of the event of another step is refused (E039):
 that event is read by the alias of its step. One that reads the
 step's own alias, or a later step's, is refused (E022): the step is judged
@@ -207,8 +211,9 @@ stream Guessed = Login where ok == false as f1
   and every step that names it, in any rule, goes by that. Its conditions read
   the event by the names that they read in the stream: over `Failed`, the
   condition of `Failed.where(Failed.hour > 20)` reads the hour of the login, and
-  `Login.hour` has no value there. The `where` of a step reads it by both:
-  `Failed where Failed.hour > 20 as f`, or `Login.hour > 20`.
+  `Login.hour` has no value there. The `where` of a step reads a field of the login
+  by both names, `Failed where Failed.hour > 20 as f` or `Login.hour > 20`; where the
+  stream filters matches, it reads a step `b` of the match as `b.x`.
 - One event is then one event of the pattern: it takes one step of a match, and
   does not start a run and cancel it.
 - The event a step took is the one of the source: `f1.event_type` is `Login`,
