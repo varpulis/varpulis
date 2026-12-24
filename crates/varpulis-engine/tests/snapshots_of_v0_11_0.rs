@@ -549,3 +549,37 @@ fn an_event_of_v0_11_0_outside_the_clocks_is_placed_by_its_type() {
         assert_eq!(resumed.losses().times_unreadable, counted, "{at}");
     }
 }
+
+/// A condition after the pattern is asked of the events that a restored run took, as
+/// their steps ask it. The snapshot of `placed` holds the A of w, with 0, and its B,
+/// with 1.
+#[test]
+fn a_run_of_v0_11_0_goes_with_an_event_that_a_condition_refuses() {
+    let at = "2026-11-29T10:30:00Z";
+    let ending = Event::new_at("C", at.parse::<DateTime<Utc>>().unwrap());
+    let ending = [ending.with_field("k", "w").with_field("v", 9_i64)];
+    let alert = format!(r#"Triples {{"event_type":"Triples","timestamp":"{at}","k":"w","to":9}}"#);
+    for (condition, met) in [
+        ("b.v == 1", true),
+        ("a.v < b.v and c.v == 9", true),
+        ("b.v > 1000", false),
+        ("c.v == 9 and b_v + 0 > 1000", false),
+        ("a.v > 0", false),
+    ] {
+        let named = "stream Triples = Triple\n";
+        let conditioned = format!("{named}    .where({condition})\n");
+        let program = source("placed").replacen(named, &conditioned, 1);
+        for format in ["json", "msgpack"] {
+            let mut restored = Program::compile(&program).unwrap();
+            let snapshot = restorable(&format!("placed.4.{format}"));
+            restored.restore(&snapshot).unwrap();
+            let given = calls(&mut restored, &ending).concat();
+            let found: &[String] = if met {
+                std::slice::from_ref(&alert)
+            } else {
+                &[]
+            };
+            assert_eq!(given, found, "{condition}, {format}");
+        }
+    }
+}

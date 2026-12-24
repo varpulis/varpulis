@@ -18,6 +18,8 @@ pub mod filters;
 mod given;
 pub mod join;
 mod kinds;
+#[doc(hidden)]
+pub mod match_conditions;
 pub mod names;
 mod outputs;
 mod patterns;
@@ -124,8 +126,9 @@ impl ValidationResult {
     /// Format all diagnostics into a human-readable string.
     pub fn format(&self, source: &str) -> String {
         let mut out = String::new();
+        let mut places = Places::of(source);
         for d in &self.diagnostics {
-            let (line, col) = position_to_line_col(source, d.span.start);
+            let (line, col) = places.place(d.span.start);
             let prefix = match d.severity {
                 Severity::Error => "error",
                 Severity::Warning => "warning",
@@ -139,7 +142,7 @@ impl ValidationResult {
                 out.push_str(&format!("  hint: {hint}\n"));
             }
             for rel in &d.related {
-                let (rl, rc) = position_to_line_col(source, rel.span.start);
+                let (rl, rc) = places.place(rel.span.start);
                 out.push_str(&format!("  {}:{}: {}\n", rl, rc, rel.message));
             }
         }
@@ -150,25 +153,47 @@ impl ValidationResult {
 /// Convert byte offset to 1-indexed line:column. A byte order mark at the start
 /// of the source takes no column.
 pub fn diagnostic_position(source: &str, position: usize) -> (usize, usize) {
-    position_to_line_col(source, position)
+    Places::of(source).place(position)
 }
 
-/// Convert byte offset to 1-indexed line:column.
-fn position_to_line_col(source: &str, position: usize) -> (usize, usize) {
-    let mut line = 1;
-    let mut col = 1;
-    for (i, ch) in source.char_indices() {
-        if i >= position {
-            break;
-        }
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else if (i, ch) != (0, '\u{feff}') {
-            col += 1;
+/// Where the byte offsets of a source are, one after the other: each is counted from
+/// the one before, or from the start of the source when it is behind it.
+struct Places<'s> {
+    source: &'s str,
+    at: usize,
+    line: usize,
+    col: usize,
+}
+
+impl<'s> Places<'s> {
+    fn of(source: &'s str) -> Self {
+        let (at, line, col) = (0, 1, 1);
+        Self {
+            source,
+            at,
+            line,
+            col,
         }
     }
-    (line, col)
+
+    fn place(&mut self, position: usize) -> (usize, usize) {
+        if position < self.at {
+            *self = Self::of(self.source);
+        }
+        for ch in self.source[self.at..].chars() {
+            if self.at >= position {
+                break;
+            }
+            if ch == '\n' {
+                self.line += 1;
+                self.col = 1;
+            } else if (self.at, ch) != (0, '\u{feff}') {
+                self.col += 1;
+            }
+            self.at += ch.len_utf8();
+        }
+        (self.line, self.col)
+    }
 }
 
 /// Functions the host that runs a program registered from Rust, and
@@ -293,8 +318,7 @@ pub fn validate(source: &str, program: &Program) -> ValidationResult {
 
 /// [`validate`], for a host that registered functions of its own.
 pub fn validate_hosted(source: &str, program: &Program, host: &HostFunctions) -> ValidationResult {
-    let diagnostics = validate_inner(source, program, host).diagnostics;
-    ValidationResult { diagnostics }
+    validate_to_load(source, program, host).0
 }
 
 /// [`validate_hosted`], and `program` as the engine runs it: each name that is
@@ -307,9 +331,7 @@ pub fn validate_to_load(
     host: &HostFunctions,
 ) -> (ValidationResult, Program) {
     let mut program = program.clone();
-    let validator = validate_inner(source, &program, host);
-    validator.alone.write(&mut program);
-    let diagnostics = validator.diagnostics;
+    let diagnostics = validate_inner(source, &mut program, host).diagnostics;
     (ValidationResult { diagnostics }, program)
 }
 
@@ -320,12 +342,13 @@ pub fn validate_with_symbols(
     source: &str,
     program: &Program,
 ) -> (ValidationResult, scope::SymbolTable) {
-    let validator = validate_inner(source, program, &HostFunctions::default());
+    let validator = validate_inner(source, &mut program.clone(), &HostFunctions::default());
     let diagnostics = validator.diagnostics;
     (ValidationResult { diagnostics }, validator.symbols)
 }
 
-fn validate_inner(source: &str, program: &Program, host: &HostFunctions) -> Validator {
+/// The checks of `program`, which is left as the engine runs it.
+fn validate_inner(source: &str, program: &mut Program, host: &HostFunctions) -> Validator {
     let mut v = Validator::new(source, host);
     v.made_types = results::stream_results(program)
         .into_values()
@@ -349,6 +372,10 @@ fn validate_inner(source: &str, program: &Program, host: &HostFunctions) -> Vali
     values::check_program(&mut v, program, &shapes, &emitting);
     outputs::check_program(&mut v, program);
     patterns::check_program(&mut v, program);
+
+    // As the engine reads it: which step judges a condition, and which does not.
+    v.alone.write(program);
+    match_conditions::check_program(&mut v, program);
 
     cut_what_is_quoted(&mut v.diagnostics);
     v

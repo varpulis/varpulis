@@ -2114,9 +2114,12 @@ fn a_source_of_a_join_alone_is_its_event() {
     let says = ["`High > 1` has no value: `High` is a map and `1` is a number"];
     let program = format!("{streams}    .where(High > 1)\n    .emit(x: High.high)\n");
     check_refused(&program, "8:5", "E062", &says);
-    // The orders that nobody has paid.
+    // The orders that nobody has paid: that of `EVENTS` has been, and one of
+    // another key has not.
     let unpaid = format!("stream S = left_{OF_TYPES}    .where(B is null)\n    .emit(x: A.v)\n");
-    assert_eq!(results(&unpaid, EVENTS), [json!({ "x": 5.0 })], "{unpaid}");
+    let unmatched = ("A", r#""k": "z", "v": 3.0"#);
+    let events = [&[unmatched], EVENTS].concat();
+    assert_eq!(results(&unpaid, &events), [json!({ "x": 3.0 })], "{unpaid}");
     // `==` and `!=` with `null`, once, and by the same key.
     let step = format!("stream J = {OF_TYPES}stream S = J as m -> C as c\n    .within(1m)\n");
     let in_a_function = format!("fn f():\n    return B == null\n{types}");

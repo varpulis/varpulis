@@ -509,6 +509,26 @@ fn e017_and_the_engine_follow_a_relay_and_an_emit_as() {
     }
 }
 
+/// E017 refuses an outer join that reads the session window by one source or
+/// the other, and no inner one: the engine gives events alone, once nothing can
+/// match them, in the first and not in the second.
+#[test]
+fn e017_refuses_a_join_exactly_when_the_engine_gives_its_events_alone() {
+    for kind in ["join", "left_join", "right_join", "full_join"] {
+        for (one, other) in [("Visits", "Tap"), ("Tap", "Visits")] {
+            let vpl = format!(
+                "{SESSION}stream R = {kind}({one}, {other})\n    .on({one}.x == {other}.x)\n    \
+                 .window(1m)\n    .emit(x: {one}.x)\n"
+            );
+            let closes_on_the_clock = kind != "join";
+            let agrees = Outcome::Agrees {
+                closes_on_the_clock,
+            };
+            assert_eq!(judge(&vpl, true), agrees, "{vpl}");
+        }
+    }
+}
+
 /// Streams the steps of [`strict_programs`] name, declared above the
 /// reader: one that does nothing but read `Visits`, and one that filters
 /// it. The engine reads a step that names one as a step of `Visits`, through

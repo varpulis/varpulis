@@ -317,29 +317,122 @@ fn a_step_does_not_read_its_own_alias() {
     assert_eq!(results(&open, FED), [json!({ "x": 1 })]);
 }
 
-/// After the last step, a condition on the event of that step says which event
-/// completes the run, by the name of the step alone as by one of its fields. One
-/// on `last(p)` filters the match that the first event completed.
+/// After a pattern, a condition on a step by its name alone is read by that step, as
+/// one on a field of it is: it says which event the run takes. Where it filters the
+/// match, `check` says so, and what to write for the step to read it (W039).
 #[test]
-fn a_condition_on_the_last_step_alone_is_read_by_the_step() {
+fn a_condition_on_a_step_alone_is_read_by_the_step() {
     let fed: Events<'_> = &[
         FED[0],
         ("Payment", r#""id": 1"#),
         ("Payment", r#""id": 2, "paid": 6.5"#),
     ];
-    for (condition, gives) in [
-        ("p.id > 1", vec![json!({ "x": 2 })]),
-        ("p[\"id\"] > 1", vec![json!({ "x": 2 })]),
-        ("len(p) > 4", vec![json!({ "x": 2 })]),
-        ("len(last(p)) > 4", vec![]),
+    let given = |program: &str| {
+        let program = format!("{VALID}{TYPES}{program}\n    .emit(x: p.id)\n");
+        (results(&program, fed), warnings(&program).join("\n"))
+    };
+    let second = vec![json!({ "x": 2 })];
+    let inline = format!("stream S = {PAIR}");
+    let named = |steps: &str| format!("pattern P = {steps} within 1m\nstream S = P");
+    for condition in [
+        "p.id > 1",
+        "p[\"id\"] > 1",
+        "len(p) > 4",
+        "keys(p).contains(\"paid\")",
+        "is_valid(o) and [p].map(e => e.id > 1)[0]",
+        "if p is null then false else p.id > o.id",
     ] {
-        for (above, reads) in [
-            ("", PAIR),
-            ("pattern P = Order as o -> Payment as p within 1m\n", "P"),
-        ] {
-            let program =
-                format!("{above}stream S = {reads}\n    .where({condition})\n    .emit(x: p.id)\n");
-            assert_eq!(all(&program, fed), gives, "{program}");
+        for pattern in [&*inline, &named("Order as o -> Payment as p")] {
+            let program = format!("{pattern}\n    .where({condition})");
+            let picks = (second.clone(), String::new());
+            assert_eq!(given(&program), picks, "{program}");
+        }
+    }
+    let on = |pattern: &str, condition: &str| format!("{pattern}\n    .where({condition})");
+    let above = format!("stream M = {PAIR}");
+    let judged = format!("{}\nstream S = M", on(&above, "len(p) > 4"));
+    for (filters, hint, picks) in [
+        (
+            on(&inline, "len(last(p)) > 4"),
+            "read a field of it, `p.x`, or the event, `p`",
+            on(&inline, "len(p) > 4"),
+        ),
+        (
+            on(&format!("{above}\nstream S = M"), "len(p) > 4"),
+            "write it in `M`, after its last step: `.where(len(p) > 4)`",
+            judged.clone(),
+        ),
+        (
+            on(&format!("{above}\nstream S = M as m"), "len(m.p) > 4"),
+            "write it in `M`, after its last step: `.where(len(p) > 4)`",
+            judged,
+        ),
+        (
+            on(&named("Order as o and Payment as p"), "len(p) > 4"),
+            "write it in that step, `Payment where len(Payment) > 4 as p`, in the pattern",
+            named("Order as o and Payment where len(Payment) > 4 as p"),
+        ),
+    ] {
+        let (results, said) = given(&filters);
+        assert_eq!(results, Vec::<Value>::new(), "{filters}");
+        assert_eq!(said.matches("warning[").count(), 1, "{filters}\n{said}");
+        assert!(
+            said.contains("[W039]") && said.contains(hint),
+            "{filters}\n{said}"
+        );
+        assert_eq!(given(&picks), (second.clone(), String::new()), "{picks}");
+    }
+}
+
+/// So is a condition on an event of the match that a step took, whatever the name of
+/// that event is in the pattern that reads the match. In an `and` it filters the match,
+/// and `check` says what to write in the `where` of the step, by the name it has there.
+#[test]
+fn a_condition_on_an_event_of_a_match_is_read_by_the_step_that_took_it() {
+    let fed: Events<'_> = &[
+        ("Login", "\"k\": 9"),
+        ("Order", r#""id": 1, "amount": 1.0"#),
+        ("Payment", r#""id": 1, "paid": 1.0"#),
+        ("Order", r#""id": 9, "amount": 7.0"#),
+        ("Payment", r#""id": 9, "paid": 6.5"#),
+    ];
+    for (matches, order) in [(PAIR, "o"), (JOINED, "Order")] {
+        let given = |program: &str| {
+            let program = format!(
+                "{VALID}{TYPES}event Login:\n    k: int\n\nstream M = {matches}\n\
+                 {program}\n    .emit(x: m.{order}.id)\n"
+            );
+            (results(&program, fed), warnings(&program).join("\n"))
+        };
+        let second = (vec![json!({ "x": 9 })], String::new());
+        for first in ["l", order] {
+            for condition in [
+                format!("m.{order}.id == {first}.k"),
+                format!("m.{order}[\"id\"] > 1"),
+                format!("is_valid(m.{order})"),
+                format!("[m.{order}].map(e => e.id > 1)[0]"),
+            ] {
+                let program = format!(
+                    "stream S = Login as {first} -> M as m\n    .within(1h)\n    .where({condition})"
+                );
+                assert_eq!(given(&program), second, "{program}");
+            }
+        }
+        for condition in ["@.id > 1", "is_valid(@)"] {
+            let after = condition.replace('@', &format!("m.{order}"));
+            let filters = format!(
+                "pattern P = Login as l and M as m within 1h\nstream S = P\n    .where({after})"
+            );
+            let (results, said) = given(&filters);
+            assert_eq!(results, Vec::<Value>::new(), "{filters}");
+            let step = format!("M where {} as m", condition.replace('@', order));
+            let hint = format!("write it in that step, `{step}`, in the pattern");
+            assert!(
+                said.contains("[W039]") && said.contains(&hint),
+                "{filters}\n{said}"
+            );
+            let picks = format!("pattern P = Login as l and {step} within 1h\nstream S = P");
+            assert_eq!(given(&picks), second, "{picks}");
         }
     }
 }

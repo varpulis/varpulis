@@ -930,8 +930,8 @@ U@1000 k=a region=us
   S@1000 > Bus:U k=a
   S@1000 > Log:1796115600000 k=a
 
-# in an outer join, by a field of the side that has no event: that topic has
-# no value, and what follows gets the match
+# in an outer join, by a field of the side that has no event: for an event
+# that comes out alone, that topic has no value, and what follows gets it
 stream S = left_join(T, U)
     .on(T.k == U.k)
     .window(10s)
@@ -940,9 +940,11 @@ stream S = left_join(T, U)
     .to(Log)
 --
 T@0 k=a
-  S@0 > Log T.k=a U.k=null k=a
-U@1000 k=a rate=low
-  S@1000 > Bus:rate.low T.k=a U.k=a U.rate=low k=a rate=low
+T@500 k=b
+U@1000 k=b rate=low
+  S@1000 > Bus:rate.low T.k=b U.k=b U.rate=low k=b rate=low
+U@10001 k=c rate=high
+  S@10000 > Log T.k=a U.k=null k=a
 without topic: 1
 "#;
 

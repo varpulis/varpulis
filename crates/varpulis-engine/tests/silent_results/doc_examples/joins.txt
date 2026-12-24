@@ -101,8 +101,8 @@ says: Writing a Join: "`Payment.amount` is the field of a payment and of
   nothing else: a match without one has none, whatever its order carries".
 events:
 @0s Order { order_id: "o1", Payment_paid: 99.0, paid: 98.0 }
-=> Paid { order: "o1" }
 end
+=> Paid { order: "o1" }
 losses: values_left_out 1
 
 statement: an object of an order that has the name of the other source
@@ -117,10 +117,11 @@ says: Writing a Join: "whatever its order carries, an object `Payment` with an
   goes as it is: in the streams below".
 events:
 @0s {"event_type": "Order", "order_id": "o1", "Payment": {"amount": 99.0}}
-=> Paid { order: "o1", own: 99.0 }
+@0s {"event_type": "Order", "order_id": "o2", "Payment": {"amount": 98.0}}
 @1s Payment { order_id: "o1", amount: 5.0 }
 => Paid { order: "o1", paid: 5.0, own: 99.0 }
 end
+=> Paid { order: "o2", own: 98.0 }
 losses: values_left_out 1
 
 statement: what a raw match carries in a `.to()`
@@ -267,10 +268,11 @@ says: The Times of a Match: "A side with no event, in an outer join, has no
   result: an output carries one only where an `.emit()` names it."
 events:
 @1s Order { order_id: "o1" }
-=> Paid { order: "o1", waiting: true }
+@2s Order { order_id: "o2" }
 @3s Payment { order_id: "o1" }
 => Paid { order: "o1", waiting: false }
 end
+=> Paid { order: "o2", waiting: true }
 losses: none
 
 example: stream Left = LeftEvent
@@ -383,22 +385,66 @@ losses: filters_without_value 1
 
 example: unpaid: Payment.order_id is null
 says: Outer Joins, the table of what each join emits, column
-  `left_join`; "An unmatched event comes out at once, with the other side's
-  key field `null` and none of the other side's fields ... It is not held
-  until the window closes. An `.emit()` that reads `Payment.paid` leaves it
-  out, and counts it in `values_left_out`."
+  `left_join`; "An event alone has the other side's key field `null` and none
+  of the other side's fields ... An `.emit()` that reads `Payment.paid` leaves
+  it out, and counts it in `values_left_out`"; "or at the end of the input".
 events:
 @0ms Order { order_id: "o1", amount: 10.0 }
-=> Paid { order: "o1", payment: null, unpaid: true }
 @10ms Order { order_id: "o2", amount: 20.0 }
-=> Paid { order: "o2", payment: null, unpaid: true }
 @20ms Payment { order_id: "o1", paid: 10.0 }
 => Paid { order: "o1", payment: "o1", paid: 10.0, unpaid: false }
 @30ms Payment { order_id: "o3", paid: 5.0 }
 @40ms Payment { order_id: "o1", paid: 11.0 }
 => Paid { order: "o1", payment: "o1", paid: 11.0, unpaid: false }
 end
-losses: values_left_out 2
+=> Paid { order: "o2", payment: null, unpaid: true }
+losses: values_left_out 1
+
+example: unpaid: Payment.order_id is null
+says: Outer Joins: "It comes out once the other source's clock has passed that
+  instant ... o2 at the first payment stamped after 1 min 10 ms, whatever its
+  order". A payment of 1 min 10 ms can still match it, one of a millisecond
+  later lets it out.
+events:
+@0ms Order { order_id: "o1", amount: 10.0 }
+@10ms Order { order_id: "o2", amount: 20.0 }
+@20ms Payment { order_id: "o1", paid: 10.0 }
+=> Paid { order: "o1", payment: "o1", paid: 10.0, unpaid: false }
+@30ms Payment { order_id: "o3", paid: 5.0 }
+@40ms Payment { order_id: "o1", paid: 11.0 }
+=> Paid { order: "o1", payment: "o1", paid: 11.0, unpaid: false }
+@60010ms Payment { order_id: "o4", paid: 6.0 }
+@60011ms Payment { order_id: "o5", paid: 7.0 }
+=> Paid { order: "o2", payment: null, unpaid: true }
+end
+losses: values_left_out 1
+
+statement: of two orders of one key and one payment, the first comes out alone
+program:
+stream Paid = left_join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(1m)
+    .emit(n: Order.n, payment: Payment.order_id)
+
+stream Large = left_join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(1m)
+    .where(Payment.paid > 100.0)
+    .emit(n: Order.n)
+says: Outer Joins: "Of two orders of one key, then one payment, the payment
+  takes the last order, and the first comes out alone. A match that a
+  `.where()` after the join drops is a pair all the same: its events do not
+  come out alone." The `.where()` reads `Payment.paid`, which the order alone
+  does not have: it drops it too, and counts it (syntax.md).
+events:
+@0s Order { order_id: "o1", n: 1 }
+@1s Order { order_id: "o1", n: 2 }
+@2s Payment { order_id: "o1", paid: 5.0 }
+=> Paid { n: 2, payment: "o1" }
+@2m Payment { order_id: "o9", paid: 5.0 }
+=> Paid { n: 1, payment: null }
+end
+losses: filters_without_value 1
 
 statement: the measured table of Outer Joins, column `join`
 program:
@@ -437,18 +483,39 @@ stream Paid = right_join(Order, Payment)
         unpaid: Payment.order_id is null
     )
 says: Outer Joins, the table of what each join emits, column
-  `right_join`: nothing at 0 and 10 ms, "o1, o1, paid 10.0" at 20 ms, "order
-  `null`, o3, paid 5.0" at 30 ms, "o1, o1, paid 11.0" at 40 ms; Join Types:
-  "Right ... Left key `null`".
+  `right_join`: "o1, o1, paid 10.0" at 20 ms, "o1, o1, paid 11.0" at 40 ms,
+  "order `null`, o3, paid 5.0" at 1 min 30 ms, here at the end of the input;
+  Join Types: "Right ... Left key `null`".
 events:
 @0ms Order { order_id: "o1", amount: 10.0 }
 @10ms Order { order_id: "o2", amount: 20.0 }
 @20ms Payment { order_id: "o1", paid: 10.0 }
 => Paid { order: "o1", payment: "o1", paid: 10.0, unpaid: false }
 @30ms Payment { order_id: "o3", paid: 5.0 }
-=> Paid { order: null, payment: "o3", paid: 5.0, unpaid: false }
 @40ms Payment { order_id: "o1", paid: 11.0 }
 => Paid { order: "o1", payment: "o1", paid: 11.0, unpaid: false }
+end
+=> Paid { order: null, payment: "o3", paid: 5.0, unpaid: false }
+losses: none
+
+statement: a right join reads a bare name from the first source written
+program:
+stream Right = right_join(A, B)
+    .on(A.k == B.k)
+    .window(5s)
+    .emit(v: v)
+stream Left = left_join(B, A)
+    .on(A.k == B.k)
+    .window(5s)
+    .emit(v: v)
+says: Outer Joins: "`right_join(A, B)` is `left_join(B, A)` with the roles of
+  the sources swapped. A field read by its bare name is still that of the first
+  source written, `A` here, that carries it".
+events:
+@0s A { k: 1, v: 10 }
+@1s B { k: 1, v: 20 }
+=> Right { v: 10 }
+=> Left { v: 20 }
 end
 losses: none
 
@@ -464,27 +531,225 @@ stream Paid = full_join(Order, Payment)
         unpaid: Payment.order_id is null
     )
 says: Outer Joins, the table of what each join emits, column
-  `full_join`: "o1, payment `null`, no `paid`, unpaid" at 0 ms, the same for
-  o2 at 10 ms, "o1, o1, paid 10.0" at 20 ms, "order `null`, o3, paid 5.0" at
-  30 ms, "o1, o1, paid 11.0" at 40 ms; `paid` left out counts in
+  `full_join`: "o1, o1, paid 10.0" at 20 ms, "o1, o1, paid 11.0" at 40 ms, "o2,
+  payment `null`, no `paid`, unpaid" at 1 min 10 ms, "order `null`, o3, paid
+  5.0" at 1 min 30 ms, here at the end of the input; `paid` left out counts in
   `values_left_out`.
 events:
 @0ms Order { order_id: "o1", amount: 10.0 }
-=> Paid { order: "o1", payment: null, unpaid: true }
 @10ms Order { order_id: "o2", amount: 20.0 }
-=> Paid { order: "o2", payment: null, unpaid: true }
 @20ms Payment { order_id: "o1", paid: 10.0 }
 => Paid { order: "o1", payment: "o1", paid: 10.0, unpaid: false }
 @30ms Payment { order_id: "o3", paid: 5.0 }
-=> Paid { order: null, payment: "o3", paid: 5.0, unpaid: false }
 @40ms Payment { order_id: "o1", paid: 11.0 }
 => Paid { order: "o1", payment: "o1", paid: 11.0, unpaid: false }
 end
-losses: values_left_out 2
+=> Paid { order: "o2", payment: null, unpaid: true }
+=> Paid { order: null, payment: "o3", paid: 5.0, unpaid: false }
+losses: values_left_out 1
+
+statement: when an order comes out alone, by the clock of the payments
+program:
+stream Unpaid = left_join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(5m)
+    .where(Payment.order_id is null)
+    .emit(order: Order.order_id)
+
+stream Large = Payment
+    .where(amount > 100)
+
+stream NoLarge = left_join(Order, Large)
+    .on(Order.order_id == Large.order_id)
+    .window(5m)
+    .where(Large.order_id is null)
+    .emit(order: Order.order_id)
+says: When an Event Comes Out Alone: "an order of 9:00 can match a payment
+  stamped 9:05 at the latest. If none has, the order comes out alone, dated
+  9:05, once no such payment can come any more"; "Each event of those types
+  moves it, whatever its key, and those that a filter of the source stops
+  too". 9:00 is 0 here, and no payment is above 100.
+events:
+@0m Order { order_id: "o1" }
+@5m Payment { order_id: "o8", amount: 1 }
+@301s Payment { order_id: "o9", amount: 1 }
+=> Unpaid { order: "o1" }
+=> NoLarge { order: "o1" }
+end
+losses: none
+
+statement: a type that has not been read yet holds an event alone
+program:
+stream Paid = merge(Card, Transfer)
+
+stream Unpaid = left_join(Order, Paid)
+    .on(Order.order_id == Paid.order_id)
+    .window(5m)
+    .where(Paid.order_id is null)
+    .emit(order: Order.order_id)
+says: When an Event Comes Out Alone: "with `stream Paid = merge(Card,
+  Transfer)` as the other source and no transfer yet, a card payment of 9:06
+  does not let the order out"; the first transfer after 9:05 does, the clock of
+  the payments being the slowest of the two.
+events:
+@0m Order { order_id: "o1" }
+@6m Card { order_id: "o8" }
+@301s Transfer { order_id: "o9" }
+=> Unpaid { order: "o1" }
+end
+losses: none
+
+statement: when an order comes out alone, by the newest clock less the lag
+program:
+stream Unpaid = left_join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(5m)
+    .where(Payment.order_id is null)
+    .emit(order: Order.order_id)
+
+stream Sooner = left_join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(5m, lag: 1m)
+    .where(Payment.order_id is null)
+    .emit(order: Order.order_id)
+
+stream Later = left_join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(5m)
+    .watermark(out_of_order: 30s)
+    .where(Payment.order_id is null)
+    .emit(order: Order.order_id)
+says: When an Event Comes Out Alone: "The lag is one window unless `lag:` sets
+  it ... so when no payment comes at all, the order comes out at the first order
+  stamped after 9:10"; "with `.watermark(out_of_order: 30s)` or
+  `.allowed_lateness(30s)`, a clock has to be 30 seconds further"; "At the end
+  of the input, each order left comes out".
+events:
+@0m Order { order_id: "o1" }
+@6m Order { order_id: "o2" }
+@361s Order { order_id: "o3" }
+=> Sooner { order: "o1" }
+@10m Order { order_id: "o4" }
+@601s Order { order_id: "o5" }
+=> Unpaid { order: "o1" }
+@630s Order { order_id: "o6" }
+@631s Order { order_id: "o7" }
+=> Later { order: "o1" }
+end
+=> Sooner { order: "o2" }
+=> Sooner { order: "o3" }
+=> Sooner { order: "o4" }
+=> Sooner { order: "o5" }
+=> Sooner { order: "o6" }
+=> Sooner { order: "o7" }
+=> Unpaid { order: "o2" }
+=> Unpaid { order: "o3" }
+=> Unpaid { order: "o4" }
+=> Unpaid { order: "o5" }
+=> Unpaid { order: "o6" }
+=> Unpaid { order: "o7" }
+=> Later { order: "o2" }
+=> Later { order: "o3" }
+=> Later { order: "o4" }
+=> Later { order: "o5" }
+=> Later { order: "o6" }
+=> Later { order: "o7" }
+losses: none
+
+statement: an event waits for the count of a payment that has come
+program:
+stream PerMinute = Payment
+    .partition_by(order_id)
+    .window(1m)
+    .aggregate(order_id: last(order_id), n: count())
+
+stream Counted = left_join(Order, PerMinute)
+    .on(Order.order_id == PerMinute.order_id)
+    .window(5m)
+    .emit(order: Order.order_id, n: PerMinute.n)
+says: When an Event Comes Out Alone: "With payments counted by the minute, the
+  count that a payment of 9:03:50 opens is dated 9:04:49.999999999 and comes
+  with the first payment of 9:04:50 or later: until then the order waits for it,
+  however far the orders have gone."
+events:
+@0s Order { order_id: "o1" }
+@230s Payment { order_id: "o1" }
+@30m Order { order_id: "o2" }
+@289s Payment { order_id: "o9" }
+@290s Payment { order_id: "o9" }
+=> Counted { order: "o1", n: 1 }
+end
+=> Counted { order: "o2" }
+losses: values_left_out 1
+
+example: stream UnpaidOrders = left_join(Order, Payment)
+says: Orders without a payment: "A left join gives each order that no payment
+  matched, once its 5 minutes have passed"; "the input ends: the join gives
+  every order left". The events of the table, then a payment of another
+  order at 6m and an order at 7m.
+events:
+@0ms Order { order_id: "o1", amount: 10.0 }
+@10ms Order { order_id: "o2", amount: 20.0 }
+@20ms Payment { order_id: "o1", paid: 10.0 }
+@30ms Payment { order_id: "o3", paid: 5.0 }
+@40ms Payment { order_id: "o1", paid: 11.0 }
+@6m Payment { order_id: "o9", paid: 1.0 }
+=> UnpaidOrders { order: "o2", amount: 20.0 }
+@7m Order { order_id: "o4", amount: 40.0 }
+end
+=> UnpaidOrders { order: "o4", amount: 40.0 }
+
+statement: where the left join and the absence differ
+program:
+stream ByJoin = left_join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(5m)
+    .where(Payment.order_id is null)
+    .emit(n: Order.n)
+
+pattern Unpaid =
+    Order as o
+    -> NOT Payment where order_id == o.order_id
+    within 5m
+
+stream ByAbsence = Unpaid
+    .emit(n: o.n)
+says: Orders without a payment, "They differ where": a payment before its order
+  (1) pays it in the join alone; one payment of the orders 2 and 3 of one key
+  pays the last in the join, and ends the wait of both in the absence; the
+  order 7 has no key, and the order 8 comes when the newest clock is 71 min,
+  more than the lag and the window ahead: the absence alone gives them, and the
+  join counts them; the order of 60 min (4) comes out of the join when an order
+  is 10 minutes ahead, and out of the absence with the next payment; the join
+  gives the order 6 at the end of the input, and the absence does not.
+events:
+@0m Payment { order_id: "a" }
+@1m Order { order_id: "a", n: 1 }
+@2m Order { order_id: "b", n: 2 }
+@3m Order { order_id: "b", n: 3 }
+@4m Payment { order_id: "b" }
+@5m Order { n: 7 }
+@20m Payment { order_id: "z" }
+=> ByAbsence { n: 1 }
+=> ByJoin { n: 2 }
+=> ByAbsence { n: 7 }
+@60m Order { order_id: "c", n: 4 }
+@71m Order { order_id: "d", n: 5 }
+=> ByJoin { n: 4 }
+@60m Order { order_id: "f", n: 8 }
+@77m Payment { order_id: "z" }
+=> ByAbsence { n: 4 }
+=> ByAbsence { n: 8 }
+=> ByAbsence { n: 5 }
+=> ByJoin { n: 5 }
+@78m Order { order_id: "e", n: 6 }
+end
+=> ByJoin { n: 6 }
+losses: filters_without_value 1, late_events 1
 
 example: stream UnpaidOrders = Unpaid
-says: Orders without a payment: "It emits once per order left unpaid, when
-  its 5 minutes have passed"; operators.md, Absence: "It waits for the clock
+says: Orders without a payment: "An absence says it of the payments that come
+  after the order"; operators.md, Absence: "It waits for the clock
   of the type that can cancel it ... the alert comes with the first event
   that takes that type's event time past the deadline". The measured events,
   then a Payment of another order at 6m.
@@ -499,8 +764,8 @@ events:
 end
 
 example: stream UnpaidOrders = Unpaid
-says: Orders without a payment: "once per order left unpaid, when its 5
-  minutes have passed"; operators.md, Absence: "A faster type does not
+says: Orders without a payment: "The absence waits for the clock of the
+  payments, however far the orders have gone"; operators.md, Absence: "A faster type does not
   decide it"; "The end of a replayed file releases the quiet types ... to the
   latest time read of the types feeding the pattern: an absence whose
   deadline that time has passed is raised, one whose deadline is later is
@@ -631,47 +896,61 @@ says: Multi-Source Joins: "A `full_join` keeps the events of both its sides, so
   key".
 events:
 @0m Order { id: "o1" }
-=> Billed { id: "o1" }
-=> All { id: "o1" }
 @1m Payment { order: "o2", paid: 5.0 }
-=> Billed { id: "o2", paid: 5.0 }
-=> All { id: "o2", paid: 5.0 }
 @2m Shipment { order: "o2", carrier: "DHL" }
-=> All { id: "o2", paid: 5.0, carrier: "DHL" }
 @3m Shipment { order: "o3", carrier: "UPS" }
-=> All { id: "o3", carrier: "UPS" }
 end
-losses: values_left_out 5
+=> Billed { id: "o1" }
+=> Billed { id: "o2", paid: 5.0 }
+=> All { id: "o2", paid: 5.0, carrier: "DHL" }
+=> All { id: "o3", carrier: "UPS" }
+=> All { id: "o1" }
+losses: values_left_out 4
 
 example: stream Status = left_join(Paid, Shipment)
-says: Multi-Source Joins: "Each part comes out when it arrives, the shipment
-  of an order nobody has paid included", and its table: "o1, no `paid`, no
-  `carrier`" at 0 min, "o1, no `paid`, carrier DHL" at 10 min, "o1, paid
-  10.0, carrier DHL" at 20 min.
+says: Multi-Source Joins: "Each order comes out once, with what it has", and its
+  table: "o1, paid 10.0, carrier DHL" at 20 min, "o2, no `paid`, carrier UPS"
+  at 65 min, here at the end of the input.
 events:
 @0m Order { order_id: "o1" }
-=> Paid { order_id: "o1" }
-=> Status { order: "o1" }
+@5m Order { order_id: "o2" }
 @10m Shipment { order_id: "o1", carrier: "DHL" }
-=> Status { order: "o1", carrier: "DHL" }
+@15m Shipment { order_id: "o2", carrier: "UPS" }
 @20m Payment { order_id: "o1", paid: 10.0 }
 => Paid { order_id: "o1", paid: 10.0 }
 => Status { order: "o1", paid: 10.0, carrier: "DHL" }
 end
-losses: values_left_out 4
+=> Paid { order_id: "o2" }
+=> Status { order: "o2", carrier: "UPS" }
+losses: values_left_out 2
+
+example: stream Status = left_join(Paid, Shipment)
+says: Multi-Source Joins: "`Paid` gives o2 alone, dated an hour after the order";
+  "An order with neither comes out of `Status` two hours after it was placed."
+  `Paid` gives it at the first payment after an hour, `Status` at the first
+  shipment after two.
+events:
+@0m Order { order_id: "o3" }
+@61m Payment { order_id: "o8", paid: 1.0 }
+=> Paid { order_id: "o3" }
+@120m Shipment { order_id: "o9", carrier: "DHL" }
+@121m Shipment { order_id: "o9", carrier: "DHL" }
+=> Status { order: "o3" }
+end
+losses: values_left_out 3
 
 example: stream Unknown = left_join(network, process)
-says: Outer Joins: "`Unknown` gives each connection from a host of which no
-  `process` came in the minute before, whatever its own object `process` holds:
-  that is `network.process` on the match".
+says: Outer Joins: "`Unknown` gives, once, each connection from a host of which
+  no `process` came in the minute before it or after it, whatever its own object
+  `process` holds: that is `network.process` on the match".
 events:
 @0s process { host: "a", name: "sshd" }
 @1s {"event_type": "network", "host": "a", "port": 22, "process": {"name": "sshd"}}
 @2s {"event_type": "network", "host": "b", "port": 53, "process": {"name": "dnsmasq"}}
-=> Unknown { host: "b", port: 53, by: "dnsmasq" }
 @3s network { host: "c", port: 80 }
-=> Unknown { host: "c", port: 80 }
-@4s process { host: "b", name: "dnsmasq" }
+@4s process { host: "c", name: "nginx" }
+@63s process { host: "a", name: "sshd" }
+=> Unknown { host: "b", port: 53, by: "dnsmasq" }
 end
 
 statement: an event without its key in an outer join
@@ -681,9 +960,11 @@ stream Paid = left_join(Order, Payment)
     .window(1m)
     .emit(order: Order.order_id, amount: Order.amount)
 says: Window Interaction: "An event without its key field joins nothing, gives
-  nothing in an outer join either and moves no clock; it counts in
-  `filters_without_value`." Had the one of 10 minutes moved the clock, the
-  order of 0 s would be late.
+  nothing in an outer join either and moves no clock of the pairs; it counts in
+  `filters_without_value`." Had the one of 10 minutes moved that clock, the
+  order of 0 s would be late. It moves the clock of the orders, by which one of
+  0 s comes out alone (Clocks and Bounds: "those without a key included"): with
+  no payment within the lag of 1 minute, at once.
 events:
 @10m Order { amount: 1.0 }
 @0s Order { order_id: "o1", amount: 2.0 }
@@ -715,6 +996,50 @@ events:
 @10m Order { order_id: "a", first: false }
 end
 losses: join_events_evicted 1
+
+statement: a source whose types come one behind the other
+program:
+stream Paid = merge(Card, Transfer)
+stream Orders = left_join(Order, Paid)
+    .on(Order.order_id == Paid.order_id)
+    .window(5m)
+    .emit(order: Order.order_id, paid: Paid.amount)
+says: Clocks and Bounds: "For the pairs, a source that reads several types,
+  `stream Paid = merge(Card, Transfer)`, is as far as the one that is ahead.
+  With `.window(5m)`, a card payment of 9:06 lets the order of 9:00 go from the
+  pairs, and a transfer of 9:04 that comes after it does not match the order".
+  The order waits for both types all the same, and comes out alone when the
+  slower one has passed 9:05.
+events:
+@0s Order { order_id: "a1" }
+@6m Card { order_id: "b2", amount: 20.0 }
+@4m Transfer { order_id: "a1", amount: 10.0 }
+@20m Transfer { order_id: "c3", amount: 1.0 }
+=> Orders { order: "a1" }
+@20m Card { order_id: "c3", amount: 1.0 }
+end
+losses: values_left_out 1
+
+statement: the same, with the lag of one type in the `.watermark()` of the join
+program:
+stream Paid = merge(Card, Transfer)
+stream Orders = left_join(Order, Paid)
+    .on(Order.order_id == Paid.order_id)
+    .window(5m)
+    .watermark(out_of_order: 2m)
+    .emit(order: Order.order_id, paid: Paid.amount)
+says: Clocks and Bounds: "Write how far the payments come behind one another in
+  the `.watermark()` of the join: with `.watermark(out_of_order: 2m)`, that
+  transfer matches the order".
+events:
+@0s Order { order_id: "a1" }
+@6m Card { order_id: "b2", amount: 20.0 }
+@4m Transfer { order_id: "a1", amount: 10.0 }
+=> Orders { order: "a1", paid: 10.0 }
+@20m Transfer { order_id: "c3", amount: 1.0 }
+@20m Card { order_id: "c3", amount: 1.0 }
+end
+losses: none
 
 statement: how long a join waits, row 1: a longer `.window()`
 program:
@@ -816,8 +1141,8 @@ stream PerMinute = Paid
     .window(1m)
     .aggregate(n: count())
     .emit(n: n)
-says: How Long a Join Waits: "events out of order, with nothing below waiting
-  | `.allowed_lateness(30s)` | the join holds more events, and a match dated
+says: How Long a Join Waits: "events out of order, with nothing below an inner
+  join waiting | `.allowed_lateness(30s)` | the join holds more events, and a match dated
   in a window that has closed below counts there in `late_events`": the
   window [10s, 70s) closes when both clocks reach 75s, before the match of
   21s.

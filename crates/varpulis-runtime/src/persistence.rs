@@ -955,9 +955,12 @@ pub enum StoreError {
     },
 }
 
-/// Current checkpoint schema version: that of a checkpoint with an
-/// [`EngineCheckpoint::waiting`]. One without is written in version 2, which
-/// has no such field.
+/// Current checkpoint schema version.
+///
+/// A checkpoint is written in it when it holds what version 2 has no place for:
+/// an [`EngineCheckpoint::waiting`], a [`JoinCheckpoint::unmatched`], or a run
+/// that `RunCheckpoint::is_of_version_3` names. Any other is written in
+/// version 2.
 pub const CHECKPOINT_VERSION: u32 = 3;
 
 /// Default version for deserialized checkpoints that lack a version field (pre-versioning).
@@ -1142,7 +1145,8 @@ impl EngineCheckpoint {
         // v1 → v2: source_offsets added. `#[serde(default)]` on the field
         // means older payloads deserialize with an empty map, so the only
         // migration step is bumping the stored version.
-        // v2 → v3: waiting added, which a v2 checkpoint has none of.
+        // v2 → v3: waiting, unmatched and and_before_forbidden added, which a
+        // v2 checkpoint has none of.
         if self.version < CHECKPOINT_VERSION {
             self.version = CHECKPOINT_VERSION;
         }
@@ -1168,6 +1172,8 @@ impl EngineCheckpoint {
             .values()
             .flat_map(|join| join.buffers.values())
             .flat_map(HashMap::keys);
+        let unmatched = self.join_states.values().flat_map(|join| &join.unmatched);
+        let joins = joins.chain(unmatched.map(|event| &event.key));
         for text in windows.chain(patterns).chain(joins) {
             partition_key_from_text(text)?;
         }
@@ -1221,6 +1227,7 @@ impl EngineCheckpoint {
                 watermark_ns: _,
                 max_timestamp_ns: _,
                 type_clocks_ns: _,
+                total_and_events_evicted: _,
             } = pattern;
             let partitioned = partitioned_runs.values().flatten();
             active_runs
@@ -1235,9 +1242,23 @@ impl EngineCheckpoint {
                 join_keys: _,
                 window_duration_ms: _,
                 source_latest_ns: _,
+                unmatched,
             } = join;
             let mut events = buffers.values().flat_map(HashMap::values).flatten();
             events.try_for_each(|(_, event)| event_within(event))?;
+            for UnmatchedCheckpoint { source, key, event } in unmatched {
+                match event {
+                    UnmatchedEvent::LetGo(event) => event_within(event)?,
+                    UnmatchedEvent::Held(at) => {
+                        let held = buffers.get(source).and_then(|keyed| keyed.get(key));
+                        if held.is_none_or(|events| *at >= events.len()) {
+                            return Err(StoreError::SerializationError(format!(
+                                "an event of '{source}' waits in a join that does not hold it"
+                            )));
+                        }
+                    }
+                }
+            }
         }
         if let Some(waiting) = waiting {
             waiting.within()?;
@@ -1380,6 +1401,7 @@ fn run_within(run: &RunCheckpoint) -> Result<(), StoreError> {
         event_time_deadline_ns: _,
         closures: _,
         and_waits_for: _,
+        and_before_forbidden: _,
     } = run;
     let stacked = stack
         .iter()
@@ -1457,6 +1479,19 @@ pub struct SaseCheckpoint {
     /// Always `None`, as [`Self::type_clocks_ms`].
     #[serde(default)]
     pub type_clocks_ns: Option<HashMap<String, i64>>,
+    /// Cumulative events for which a run let go of one that waited in its
+    /// `and`. Absent from older checkpoints, which restore it as 0.
+    #[serde(default)]
+    pub total_and_events_evicted: u64,
+}
+
+impl SaseCheckpoint {
+    /// Whether one of its runs is (`RunCheckpoint::is_of_version_3`).
+    pub(crate) fn is_of_version_3(&self) -> bool {
+        let partitioned = self.partitioned_runs.values().flatten();
+        let mut runs = self.active_runs.iter().chain(partitioned);
+        runs.any(RunCheckpoint::is_of_version_3)
+    }
 }
 
 /// Checkpoint for a single SASE+ run (partial match).
@@ -1602,6 +1637,25 @@ pub struct RunCheckpoint {
     /// again what the operands say of the event alone.
     #[serde(default)]
     pub and_waits_for: Vec<Vec<(usize, usize)>>,
+    /// How many of `and_waiting` had come once an event came that the absence
+    /// before the `and` forbids. Absent when none has, and from older
+    /// checkpoints.
+    #[serde(default)]
+    pub and_before_forbidden: Option<usize>,
+}
+
+impl RunCheckpoint {
+    /// Whether version 2 has no place for something the run holds: an
+    /// [`and_before_forbidden`](Self::and_before_forbidden), or two places in
+    /// one family. It tells the families by their number alone, and a run has
+    /// two under one number in an `or` that starts an alternative of another.
+    fn is_of_version_3(&self) -> bool {
+        let families = &self.or_families;
+        let again = |(at, own): (usize, &OrFamilyCheckpoint)| {
+            families[..at].iter().any(|m| m.family == own.family)
+        };
+        self.and_before_forbidden.is_some() || families.iter().enumerate().any(again)
+    }
 }
 
 /// What a closure of a run took, in a [`RunCheckpoint`].
@@ -1665,6 +1719,33 @@ pub struct JoinCheckpoint {
     /// time of its events the snapshot holds.
     #[serde(default)]
     pub source_latest_ns: HashMap<String, i64>,
+    /// The events of an outer join that are in no pair and still to come out
+    /// alone, in the order they came. None in a snapshot written before they
+    /// waited: the version that wrote it gave each as it came. It stays the
+    /// last field: left out when empty, it would shift those after it in a
+    /// binary snapshot, which is positional.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmatched: Vec<UnmatchedCheckpoint>,
+}
+
+/// An event of an outer join still to come out alone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnmatchedCheckpoint {
+    /// The source that gave it.
+    pub source: String,
+    /// The text of its key, as in [`JoinCheckpoint::buffers`].
+    pub key: String,
+    pub event: UnmatchedEvent,
+}
+
+/// Where the event of an [`UnmatchedCheckpoint`] is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum UnmatchedEvent {
+    /// Among those the join holds for a match: at this place in the list of
+    /// its key.
+    Held(usize),
+    /// Here: the join has let go of it.
+    LetGo(Box<SerializableEvent>),
 }
 
 /// Checkpoint for per-source watermark tracking.

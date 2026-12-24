@@ -65,6 +65,95 @@ With `user: str`, `Logins` gives the field `user` of each login; without that
 line, the login itself. Compared or computed with, `user == "ann"`, it is the
 field either way, and one that is not declared is warned about (W034).
 
+### Changed (breaking): a condition after a pattern says which event the run takes
+
+A `.where()` after the last step of a pattern is split at its `and`s, and each part
+is judged on the last step it reads, as the `where` of that step is: the run waits for
+the first event that passes. What no step can answer filters the match, and holds back
+no other part ([Inline Stream Patterns](docs/guides/sase-patterns.md#inline-stream-patterns)).
+`varpulis check` warns (W039) where a filter can lose the match of another event.
+
+With `stream S = Login as l -> Transfer as t .within(1h) .where(is_large(t.amount))`, a
+small transfer does not end the run: the first large one gives the match. For a rule
+about the first transfer, whatever it is, say that no small one comes before:
+`.not(Transfer where not is_large(amount))`. The run waits until its `.within()`, so more
+runs are held: a pattern holds 10,000 at most, a new login then opens none, and
+`runs_dropped` counts it. `.partition_by(user)` gives each user a maximum of their own.
+A run restored from a snapshot of an earlier version goes if it holds an event that the
+condition refuses.
+
+### Changed (breaking): an outer join gives an event that nothing matched once, alone, when nothing can match it any more
+
+A `left_join`, a `right_join` and a `full_join` give the pairs that the `join`
+gives, and each event of a side they keep that is in no pair, once, alone
+([Outer Joins](docs/reference/joins.md#outer-joins)). So
+`.where(Payment.order_id is null)` after `left_join(Order, Payment)` gives the
+orders that no payment matched, and nothing for one that a payment matched.
+
+- An event alone is dated at the last instant another could match it, its time
+  plus the `.window()` of the join. It comes out once the clock of the other
+  source has passed that instant, or the newest clock has by more than the join's
+  lag, and at the end of the input
+  ([When an Event Comes Out Alone](docs/reference/joins.md#when-an-event-comes-out-alone)).
+  An alert on it comes the window of the join later than its event.
+- It waits for the join's `.watermark()` and `.allowed_lateness()` too. An event
+  that comes later still, once the other one has been given alone, does not match
+  it.
+- The streams below read it in its place in time: a window below an outer join
+  stays open while such an event can still come dated in it.
+- An outer join closes on the clock, so it reads no session window and no count
+  window whose events go on, through any chain of streams (E017). Give that
+  window an `.aggregate()`.
+- A snapshot keeps the events still to come out alone. Those that one of an
+  earlier version holds are matched as any other, and do not come out alone.
+
+### Changed (breaking): an `and` and an `or` take their events in whatever order they come
+
+- `A and B and C` matches in each of its six orders, also when `B` and `C` read
+  `A` and `A` comes last. An event that waits for a sibling waits in the run it
+  opens and in those already open. A match comes once, from the run that its
+  first event opened, and that event is always in it ([Both, in any
+  order](docs/guides/sase-patterns.md#both-in-any-order-and)).
+- A run holds at most 20 events that wait; past that the oldest leaves, but for the
+  one that opened the run, and may miss its match. The log says so once for each
+  `and` of a program, and `and_events_evicted`, a new count of `LossCounters`,
+  counts each event that comes to a full run, once for each stream that reads the
+  pattern: `Program::losses` gives it, and `varpulis simulate` a line at the end.
+- An event that cannot be in a run's match is not taken by the run and does not wait
+  in it. In `Login as l and Badge where user == l.user as b and Copy where user ==
+  b.user as c`, a run that a copy opened takes the logins of its `user` alone: what
+  the conditions have equal follows through any number of siblings. Another condition
+  is judged as soon as what it reads is there. An event without a field that such an
+  equality reads is in no match, and counts in `filters_without_value`. An option of
+  an `or` that does not bind the alias a sibling compares with takes no event.
+- An event that waits in an `and` is not taken until an operand takes it. In
+  `Order as o -> NOT Cancel where id == o.id -> (Invoice where id == o.id as i and
+  Shipment where invoice == i.no as s)`, a shipment of another invoice does not
+  end the absence: the order cancelled after it gives no match. A cancellation that
+  is read late, stamped before what waits, is judged alike. Under
+  `.strict()`, an event that waited and that no operand takes ends the run. Under
+  `.stnm()`, an event that waits opens a run.
+- A `.not()` lets pass an event stamped before the one that opened the run, also
+  while that one waits in an `and`. It cancels the run if an operand stamped at or
+  before it comes later.
+- Under `.strict()`, an event stamped more than the `within` before those that a
+  starting `and` holds is hidden from the run, as an event out of order is.
+- An `or` inside an `or` gives its match when one event completes two of its
+  alternatives: that of the leftmost. The first of its alternatives to be
+  complete ends its others, where it starts an alternative of the outer `or` too:
+  in `((A or (A -> B)) -> C) or D`, an A ends the inner `or`, and a C is next.
+- Under `.stnm()`, an event that starts an alternative of an `or` opens no run,
+  though an absence before the `or` forbids it to the other alternatives.
+- Under processing time, an absence gives its match at the first event that the
+  pattern reads after its deadline, however busy the stream. With `partition by`,
+  events of other keys can leave it up to 100 ms more.
+- `sequence_steps_out_of_order` counts an event out of order that a step, an
+  operand or an alternative not started yet could have taken. One for which only a
+  started alternative has a place is not counted.
+- A snapshot is of version 3 too while a run is in an `or` that starts an
+  alternative of another, or holds in an `and` an event that came before one that
+  the absence forbids.
+
 ### Changed (breaking): a string, a list and a map are shared
 
 - To keep a value that is already there, a string, a list or a map, counts one
@@ -125,9 +214,10 @@ gives and the other reads wait for one another.
   that ends a wait has all that waited read in its call.
   `Program::waiting` gives, for each stream, how many events wait, since what
   time and for which type.
-- A snapshot taken while an event waits is of version 3, which an earlier
-  version of Varpulis refuses. A program where nothing can come out of order
-  always writes version 2, which it reads.
+- A snapshot taken while an event waits, or while an outer join has one still to
+  give alone, is of version 3, which an earlier version of Varpulis refuses. So
+  is one that holds a run of the two kinds named at the end of the entry on `and`
+  and `or`. Any other is of version 2, which it reads.
 - A stream that gives events of the type of a `timer()`, and reads that timer,
   directly or through others, is in a circle, and the program is refused (E042).
 - Where events also come from outside under the name of a stream, declare that
@@ -1116,11 +1206,14 @@ function, another declaration and the parameters of a connector. See
 - A stream with no operator, `stream Paid = Payment`, gives a join the events
   it reads as they come, whether it is declared above the join or below it:
   moving it in the program changes neither the join's results nor when they
-  come. `Paid.event_type` is `Payment` in both places.
-- Two sources that read one event type with no operator, `join(Payment,
-  Paid)`, are refused at load (E016) wherever they are declared. To correlate
-  two events of one type, write a sequence:
+  come. `Paid.event_type` is `Payment` in both places. So does a stream that
+  reads such a stream, `stream Recent = Paid`, however long the chain.
+- Two sources that read one event type with no operator, `join(Payment, Paid)`
+  or `join(Paid, Recent)`, are refused at load (E016) wherever they are
+  declared. To correlate two events of one type, write a sequence:
   `Payment as a -> Payment as b .where(a.id == b.id).within(10m)`.
+- A `.watermark()` or an `.allowed_lateness()` on any stream of that chain is
+  refused (E024), since the join would not apply it: write it on the join.
 - A key in an `.on()` that the declared type of its source does not have gets
   its warning (W035) wherever that source is declared.
 
@@ -1539,13 +1632,22 @@ at load, with the line, the construct as written and what is accepted.
 - A name that no match of a join gives (E055), in the join, in the streams
   below that read its matches as they are and in the functions they call:
   `Paymnt.amount`, where no source is `Paymnt`; `Payment.amount`, where two
-  sources read `Payment`; and a field that a source does not give, in the
-  `.on()` too. An event from outside may carry an object `Paymnt` or `Payment`:
-  where a source is one, the first two load, and are warned about (W055) where
-  they look like a mistake. `varpulis check` warns about a
+  sources read `Payment`; a field that a source does not give, in the `.on()`
+  too; and `m.Payment.amount` in a step that takes the matches as `m`: write
+  ``m.`Payment.amount` ``. An event from outside may carry an object `Paymnt`
+  or `Payment`: where a source is one, the first two load, and are warned
+  about (W055) where they look like a mistake. `varpulis check` warns about a
   field that a source is not declared with (W034) in the operators of the join
   and in those of a stream below it, and about a bare name in the `.where()` of
   a join (W035) only where every source is declared.
+- An alias read alone, or the name of an event's type, of a stream or of a
+  source of a join (E055): `is_valid(o)`, `a == b`, `p is null`,
+  `.emit(order: o)`, `Payment is null`. It stands for the event, which is no
+  value: give a function the fields it reads, compare a field of each, after a
+  sequence read the event whole as `first(p)`, and on a join test the key of
+  the source, `Payment.id is null`. An event from outside may carry a field
+  with the name of its alias: declare it where it is given or passed to a
+  function.
 - A `var` read in a stream, where the event holds no field of that name (E055):
   a stream reads none, since its value can change. Declare it `let limit = 5`.
   On an event from outside that is not declared with the field, it is warned
@@ -2807,8 +2909,7 @@ is refused on its closing brace, and so is `x => {}`: braces right after
   of a step before it (`sensor_id == first.sensor_id`,
   `meta.site == first.meta.site`, either side). A key inside a function,
   under `or` or `not`, between two different fields or paths, or reached
-  through a place in a list (`tags[0]`) makes no group: it is a condition like
-  any other.
+  through an index makes no group: it is a condition like any other.
 - At most one run per group is past its anchor step, waiting for the
   trend's first point or in the trend. Runs inside the anchor step and in
   the steps before it follow the selection and its bounds, as in a

@@ -3,7 +3,7 @@
 //! The JoinBuffer maintains events from multiple source streams and correlates
 //! those that share a join key and are within a time window of one another.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -29,6 +29,39 @@ type ExpiryIndex = BTreeSet<(DateTime<Utc>, PartitionKey)>;
 /// A name of a source, and what a result puts before the names of its fields:
 /// `Order.`.
 type Name = (Arc<str>, Prefix);
+
+/// What the join looks for when an event comes, set as it is made: an event
+/// costs an inner join nothing for the outer ones.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    /// An inner join of two sources.
+    Two,
+    /// An inner join of more.
+    More,
+    /// An outer join.
+    Outer,
+}
+
+/// The events of a source an outer join keeps that are in no pair, by
+/// [`place_of`] them: each comes out alone unless a match takes it first.
+type Unmatched = BTreeMap<(DateTime<Utc>, usize), Waiting>;
+
+/// Such an event.
+#[derive(Debug)]
+struct Waiting {
+    /// How many had come to wait, with it: those of one instant come out in
+    /// this order.
+    number: u64,
+    /// Its key, which files it among the events a match can take.
+    key: PartitionKey,
+    event: SharedEvent,
+}
+
+/// Where `event` is in [`Unmatched`]: at its time and its address, which no
+/// other event has while it is held there.
+fn place_of(event: &SharedEvent) -> (DateTime<Utc>, usize) {
+    (event.timestamp, Arc::as_ptr(event).addr())
+}
 
 fn source_name(name: &str) -> Name {
     (name.into(), Prefix::new(format!("{name}.")))
@@ -87,6 +120,21 @@ impl KeyEvents {
             if lows.len() == self.events.len() {
                 self.lows = None;
             }
+        }
+    }
+
+    /// Let go of `event`, one of those held.
+    fn remove(&mut self, event: &SharedEvent) {
+        let held = |(_, held): &(DateTime<Utc>, SharedEvent)| Arc::ptr_eq(held, event);
+        match self.events.iter().position(held) {
+            Some(0) => self.remove_first(),
+            Some(at) => {
+                self.events.remove(at);
+                if self.lows.is_some() {
+                    self.find_lows();
+                }
+            }
+            None => {}
         }
     }
 
@@ -172,6 +220,11 @@ fn push_low(lows: &mut VecDeque<DateTime<Utc>>, at: DateTime<Utc>) {
 /// Every clock is read the join's delay behind, there and where the join
 /// judges an event late: none unless [`Self::with_delay`] sets it, as
 /// `.watermark(out_of_order: 30s)` and `.allowed_lateness(30s)` do.
+///
+/// An outer join gives the pairs an inner join gives. An event of a side it
+/// keeps that finds no match waits for one, apart from the events the join
+/// holds for later matches, and comes out alone when the clocks of its host
+/// say that none can come ([`Self::take_unmatched`]).
 #[derive(Debug)]
 pub struct JoinBuffer {
     /// Events by source name, keyed by join key value, each key's in the
@@ -191,6 +244,8 @@ pub struct JoinBuffer {
     /// How far behind the clocks an event can be and still join: the
     /// window, and the join's delay.
     reach: Duration,
+    /// What the join's `.allowed_lateness()` is of its delay.
+    lateness: Duration,
     /// Maximum events to keep per source/key (prevents unbounded growth)
     max_events_per_key: usize,
     /// Per source, in the order of `sources`: each key the source holds
@@ -201,6 +256,12 @@ pub struct JoinBuffer {
     bounds: Vec<DateTime<Utc>>,
     /// Join type (Inner, Left, Right, Full)
     join_type: JoinType,
+    kind: Kind,
+    /// Per source, in the order of `sources`: its events in no pair, in an
+    /// outer join that keeps its side.
+    unmatched: Vec<Unmatched>,
+    /// How many events have come to wait there.
+    waited: u64,
     /// Events dropped for want of their join key field, and those a
     /// restore dropped as their field gave no key, nor the text a snapshot
     /// filed them under.
@@ -243,6 +304,12 @@ impl JoinBuffer {
         }
 
         let expiry = sources.iter().map(|_| BTreeSet::new()).collect();
+        let unmatched = sources.iter().map(|_| BTreeMap::new()).collect();
+        let kind = if sources.len() > 2 {
+            Kind::More
+        } else {
+            Kind::Two
+        };
         let bounds = vec![time_range::FIRST; sources.len()];
         let clocks = vec![None; sources.len()];
         let names = sources.iter().map(|name| (source_name(name), None));
@@ -255,10 +322,14 @@ impl JoinBuffer {
             window_duration,
             lag: window_duration,
             reach: window_duration,
+            lateness: Duration::zero(),
             max_events_per_key: 1000, // Default limit
             expiry,
             bounds,
             join_type: JoinType::Inner,
+            kind,
+            unmatched,
+            waited: 0,
             without_key: 0,
             keys_cut: 0,
             names,
@@ -272,6 +343,9 @@ impl JoinBuffer {
     /// Set the join type (Inner, Left, Right, Full)
     pub const fn with_join_type(mut self, join_type: JoinType) -> Self {
         self.join_type = join_type;
+        if !matches!(join_type, JoinType::Inner) {
+            self.kind = Kind::Outer;
+        }
         self
     }
 
@@ -325,6 +399,13 @@ impl JoinBuffer {
         self
     }
 
+    /// Set how much of the delay is the join's `.allowed_lateness()`, which
+    /// holds back no stream below a join but what an outer join gives alone.
+    pub(crate) const fn with_lateness(mut self, lateness: Duration) -> Self {
+        self.lateness = lateness;
+        self
+    }
+
     /// Add an event from a source stream and attempt to correlate:
     /// [`Self::add_shared`], for an event nothing else holds.
     pub fn add_event(&mut self, source_name: &str, event: Event) -> Option<Event> {
@@ -338,10 +419,9 @@ impl JoinBuffer {
     /// * `event` - The event to add
     ///
     /// # Returns
-    /// The result the event gives, if any: in an inner join, one event of
-    /// its key from every other source; in an outer join, the event of the
-    /// other source, or the event alone with the other side's key
-    /// `Value::Null`.
+    /// The match the event completes, if any: with one event of its key from
+    /// every other source. Without one, an event of a side an outer join
+    /// keeps waits to come out alone ([`Self::take_unmatched`]).
     ///
     /// An event is late when it is older than its source's clock less the
     /// window, or than the newest clock less the lag less the window, each
@@ -403,7 +483,11 @@ impl JoinBuffer {
             self.collect();
         }
 
-        let result = self.correlate(s, &key_value, &event);
+        let result = match self.kind {
+            Kind::Two => self.correlate::<false>(s, &key_value, &event),
+            Kind::More => self.correlate::<true>(s, &key_value, &event),
+            Kind::Outer => self.pair_or_wait(s, &key_value, &event),
+        };
         if at >= self.bounds[s] {
             self.hold(s, key_value, event);
         }
@@ -446,18 +530,22 @@ impl JoinBuffer {
         time_range::sub(lowest, self.reach)
     }
 
-    /// What an event of source `s` gives, if anything.
+    /// The match an event of source `s` completes, if any.
     ///
     /// The event stands for its own source. Each other source gives the
     /// event of the key it took last among those it holds that are at most a
-    /// window before or after the event. An inner join needs one from every
-    /// source. An outer join has two, and gives an event the other has none
-    /// for when it keeps the event's side.
+    /// window before or after the event: a match needs one from every source.
     ///
-    /// Two sources need no more. With more, two of these events can be
-    /// further apart than the window: each other source then gives the event
-    /// it took last in the span [`Self::latest_span`] finds, if there is one.
-    fn correlate(&self, s: usize, key_value: &PartitionKey, event: &SharedEvent) -> Option<Event> {
+    /// Two sources need no more. With more (`MORE`), two of these events can
+    /// be further apart than the window: each other source then gives the
+    /// event it took last in the span [`Self::latest_span`] finds, if there is
+    /// one.
+    fn correlate<const MORE: bool>(
+        &self,
+        s: usize,
+        key_value: &PartitionKey,
+        event: &SharedEvent,
+    ) -> Option<Event> {
         let at = event.timestamp;
         let earliest = time_range::sub(at, self.window_duration);
         let latest = time_range::add(at, self.window_duration);
@@ -475,20 +563,12 @@ impl JoinBuffer {
                     source,
                     key_value
                 );
-                let kept = match self.join_type {
-                    JoinType::Inner => false,
-                    JoinType::Left => s == 0,
-                    JoinType::Right => s == 1,
-                    JoinType::Full => true,
-                };
-                if !kept {
-                    return None;
-                }
+                return None;
             }
             events.push(partner);
         }
 
-        if self.sources.len() > 2 {
+        if MORE {
             let times = events.iter().flatten().map(|event| event.timestamp);
             let (first, last) = (times.clone().min()?, times.max()?);
             if first < time_range::sub(last, self.window_duration) {
@@ -507,6 +587,128 @@ impl JoinBuffer {
             self.join_type, key_value, self.sources[s]
         );
         Some(self.result_of(&events))
+    }
+
+    /// [`Self::correlate`] in an outer join: the events of the match wait no
+    /// more, and an event of a side the join keeps that finds none does.
+    #[inline(never)]
+    fn pair_or_wait(
+        &mut self,
+        s: usize,
+        key_value: &PartitionKey,
+        event: &SharedEvent,
+    ) -> Option<Event> {
+        let pair = self.correlate::<true>(s, key_value, event);
+        if let Some(pair) = &pair {
+            for (unmatched, part) in self.unmatched.iter_mut().zip(pair.parts()) {
+                if let Some(event) = part.first() {
+                    unmatched.remove(&place_of(event));
+                }
+            }
+        } else if self.keeps(s) {
+            self.wait(s, key_value.clone(), event);
+        }
+        pair
+    }
+
+    /// Whether the join gives the events of source `s` that are in no pair.
+    pub(crate) fn keeps(&self, s: usize) -> bool {
+        match self.join_type {
+            JoinType::Inner => false,
+            JoinType::Left => s == 0,
+            JoinType::Right => s == 1,
+            JoinType::Full => true,
+        }
+    }
+
+    /// `event` of source `s`, in no pair, waits after the others.
+    fn wait(&mut self, s: usize, key: PartitionKey, event: &SharedEvent) {
+        self.waited += 1;
+        let waiting = Waiting {
+            number: self.waited,
+            key,
+            event: Arc::clone(event),
+        };
+        self.unmatched[s].insert(place_of(event), waiting);
+    }
+
+    /// The last instant a match of an event of source `s` could have, for the
+    /// first of those that wait to come out alone.
+    pub(crate) fn next_unmatched(&self, s: usize) -> Option<DateTime<Utc>> {
+        let ((at, _), _) = self.unmatched.get(s)?.first_key_value()?;
+        Some(self.last_instant(*at))
+    }
+
+    /// [`Self::next_unmatched`] of all the sources.
+    pub(crate) fn earliest_unmatched(&self) -> Option<DateTime<Utc>> {
+        let sources = 0..self.unmatched.len();
+        sources.filter_map(|s| self.next_unmatched(s)).min()
+    }
+
+    /// How many events wait to come out alone.
+    pub(crate) fn unmatched_len(&self) -> u64 {
+        self.unmatched.iter().map(|side| side.len() as u64).sum()
+    }
+
+    /// The last instant a match of an event of the time `at` can have.
+    fn last_instant(&self, at: DateTime<Utc>) -> DateTime<Utc> {
+        time_range::add(at, self.window_duration)
+    }
+
+    /// The events of an outer join that come out alone, once no event of a
+    /// time before `passed[s]` can match one of source `s`: each event of the
+    /// source in no pair whose last instant, its own time plus the window, is
+    /// before that time, with its source. They come in the order of that
+    /// instant, then in the order the join took them. The join lets go of them:
+    /// nothing matches them any more, and [`Self::alone`] makes the result of
+    /// each.
+    ///
+    /// The clocks are those of the join's host: `passed` is where the events
+    /// still to come from the other source start.
+    pub fn take_unmatched(&mut self, passed: &[DateTime<Utc>]) -> Vec<(usize, SharedEvent)> {
+        let mut alone = Vec::new();
+        for (s, passed) in passed.iter().enumerate().take(self.unmatched.len()) {
+            while self.next_unmatched(s).is_some_and(|at| at < *passed) {
+                let Some((_, waiting)) = self.unmatched[s].pop_first() else {
+                    break;
+                };
+                self.let_go_of(s, &waiting);
+                alone.push((s, waiting));
+            }
+        }
+        alone.sort_by_key(|(_, waiting)| (waiting.event.timestamp, waiting.number));
+        let alone = alone.into_iter();
+        alone.map(|(s, waiting)| (s, waiting.event)).collect()
+    }
+
+    /// The result an outer join gives of `event` of source `s` alone: with no
+    /// event of the other sources, and dated at its last instant.
+    pub fn alone(&self, s: usize, event: &SharedEvent) -> Event {
+        let mut events = vec![None; self.sources.len()];
+        events[s] = Some(event);
+        let mut result = self.result_of(&events);
+        result.timestamp = self.last_instant(event.timestamp);
+        result
+    }
+
+    /// Let go of an event of source `s` that comes out alone, where the join
+    /// still holds it for a match.
+    fn let_go_of(&mut self, s: usize, waiting: &Waiting) {
+        let Some(source_buffer) = self.buffers.get_mut(&self.sources[s]) else {
+            return;
+        };
+        let Some(key_events) = source_buffer.get_mut(&waiting.key) else {
+            return;
+        };
+        key_events.remove(&waiting.event);
+        if key_events.len() > 0 {
+            return;
+        }
+        if let Some(filed) = key_events.filed {
+            self.expiry[s].remove(&(filed, waiting.key.clone()));
+        }
+        source_buffer.remove(&waiting.key);
+        give_room_back(source_buffer);
     }
 
     /// The events of the key that source `r` holds.
@@ -744,6 +946,28 @@ impl JoinBuffer {
         }
     }
 
+    /// The window, the lag, and the delay ([`Self::with_delay`]).
+    pub(crate) fn spans(&self) -> (Duration, Duration, Duration) {
+        let delay = self.reach - self.window_duration;
+        (self.window_duration, self.lag, delay)
+    }
+
+    /// Its `.allowed_lateness()`: how far behind the clocks, past its
+    /// `.watermark()`, the events an outer join gives alone are dated.
+    pub(crate) const fn lateness(&self) -> Duration {
+        self.lateness
+    }
+
+    /// The names of the sources, in the order the join declares them.
+    pub(crate) fn sources(&self) -> &[String] {
+        &self.sources
+    }
+
+    /// Whether it is an outer join.
+    pub(crate) const fn is_outer(&self) -> bool {
+        matches!(self.kind, Kind::Outer)
+    }
+
     /// Events dropped for coming too late: older, when they came, than
     /// their source's clock less the window, or than the newest clock less
     /// the lag less the window, each clock read the delay behind. Each
@@ -806,13 +1030,29 @@ impl JoinBuffer {
 
 impl JoinBuffer {
     /// Create a checkpoint of the join buffer state: each source's clock,
-    /// and each key's events the join holds, in the order it took them.
+    /// each key's events the join holds, in the order it took them, and those
+    /// of an outer join that wait to come out alone.
     pub fn checkpoint(&self) -> crate::persistence::JoinCheckpoint {
-        use crate::persistence::SerializableEvent;
+        use crate::persistence::{SerializableEvent, UnmatchedCheckpoint, UnmatchedEvent};
         let mut buffers = HashMap::new();
-        for source in &self.sources {
+        let mut unmatched: Vec<(u64, UnmatchedCheckpoint)> = Vec::new();
+        for (source, waiting) in self.sources.iter().zip(&self.unmatched) {
             let mut keyed = HashMap::new();
+            // Most of those that wait are among the events held, and are
+            // written once.
+            let mut let_go: BTreeMap<_, _> = waiting.iter().collect();
+            let mut wrote = |waiting: &Waiting, event: UnmatchedEvent| {
+                let (source, key) = (source.clone(), waiting.key.snapshot_text());
+                unmatched.push((waiting.number, UnmatchedCheckpoint { source, key, event }));
+            };
             for (key, events) in self.buffers.get(source).into_iter().flatten() {
+                if !let_go.is_empty() {
+                    for (at, (_, event)) in events.events.iter().enumerate() {
+                        if let Some(waiting) = let_go.remove(&place_of(event)) {
+                            wrote(waiting, UnmatchedEvent::Held(at));
+                        }
+                    }
+                }
                 let serialized: Vec<(i64, SerializableEvent)> = events
                     .events
                     .iter()
@@ -820,11 +1060,17 @@ impl JoinBuffer {
                     .collect();
                 keyed.insert(key.snapshot_text(), serialized);
             }
+            for waiting in let_go.into_values() {
+                let event = Box::new(SerializableEvent::from(&*waiting.event));
+                wrote(waiting, UnmatchedEvent::LetGo(event));
+            }
             buffers.insert(source.clone(), keyed);
         }
+        unmatched.sort_by_key(|(number, _)| *number);
 
         crate::persistence::JoinCheckpoint {
             buffers,
+            unmatched: unmatched.into_iter().map(|(_, event)| event).collect(),
             sources: self.sources.clone(),
             join_keys: self
                 .join_keys
@@ -856,10 +1102,26 @@ impl JoinBuffer {
     /// each key lets go of its events older than its source's bound, then,
     /// past the cap, of the first it took, which count in
     /// [`Self::events_evicted`].
+    ///
+    /// The events of an outer join that wait to come out alone still do,
+    /// where the join keeps their side. A snapshot written before they waited
+    /// has none: the version that wrote it gave each as it came.
     pub fn restore(&mut self, cp: &crate::persistence::JoinCheckpoint) {
+        use crate::persistence::UnmatchedEvent;
         self.buffers.clear();
         for index in &mut self.expiry {
             index.clear();
+        }
+        for unmatched in &mut self.unmatched {
+            unmatched.clear();
+        }
+        self.waited = cp.unmatched.len() as u64;
+        // Those among the events held, each with its number.
+        let mut held: FxHashMap<(&str, &str, usize), u64> = FxHashMap::default();
+        for (number, waiting) in (1..).zip(&cp.unmatched) {
+            if let UnmatchedEvent::Held(at) = waiting.event {
+                held.insert((&waiting.source, &waiting.key, at), number);
+            }
         }
 
         // Each event is filed under the key its own join field gives: a
@@ -874,16 +1136,11 @@ impl JoinBuffer {
             let mut text_of: FxHashMap<PartitionKey, &str> = FxHashMap::default();
             let mut under_two: Vec<PartitionKey> = Vec::new();
             for (text, events) in texts {
-                for (_, se) in events {
-                    let Some(ts) = se
-                        .timestamp_ns
-                        .map(DateTime::from_timestamp_nanos)
-                        .or_else(|| DateTime::from_timestamp_millis(se.timestamp_ms))
-                    else {
+                for (at, (_, se)) in events.iter().enumerate() {
+                    let Some(event) = restored(se) else {
                         continue;
                     };
-                    let mut event = Event::from(se.clone());
-                    event.timestamp = ts;
+                    let ts = event.timestamp;
                     // `EngineCheckpoint::check_partition_texts` refuses a
                     // text naming a key nested too deep before a restore.
                     let Some(key) = field
@@ -905,8 +1162,19 @@ impl JoinBuffer {
                         }
                         Some(_) => {}
                     }
+                    let event = Arc::new(event);
+                    if let Some(number) = held.get(&(source.as_str(), text.as_str(), at)) {
+                        if self.keeps(s) {
+                            let waiting = Waiting {
+                                number: *number,
+                                key: key.clone(),
+                                event: Arc::clone(&event),
+                            };
+                            self.unmatched[s].insert(place_of(&event), waiting);
+                        }
+                    }
                     let events = keyed_buffer.entry(key).or_default();
-                    events.push(ts, Arc::new(event));
+                    events.push(ts, event);
                 }
             }
             // A stable sort: one time keeps the order of the texts.
@@ -919,6 +1187,21 @@ impl JoinBuffer {
                 Some(ns) => Some(DateTime::from_timestamp_nanos(*ns)),
                 None => held_latest,
             };
+            // Those the join had let go of wait apart from the others.
+            let kept = self.keeps(s);
+            let waiting = (1..).zip(&cp.unmatched);
+            let waiting = waiting.filter(|(_, waiting)| kept && waiting.source == *source);
+            for (number, waiting) in waiting {
+                let UnmatchedEvent::LetGo(event) = &waiting.event else {
+                    continue;
+                };
+                let key = crate::persistence::partition_key_from_text(&waiting.key);
+                if let (Some(event), Ok(key)) = (restored(event), key) {
+                    let event = Arc::new(event);
+                    let waiting = Waiting { number, key, event };
+                    self.unmatched[s].insert(place_of(&waiting.event), waiting);
+                }
+            }
             self.buffers.insert(source.clone(), keyed_buffer);
         }
         // The clocks are back, and the bounds with them. Each key lets go
@@ -951,6 +1234,18 @@ impl JoinBuffer {
     }
 }
 
+/// The event `saved` in a snapshot, at the time it carries; `None` when that
+/// is no time.
+fn restored(saved: &crate::persistence::SerializableEvent) -> Option<Event> {
+    let at = saved
+        .timestamp_ns
+        .map(DateTime::from_timestamp_nanos)
+        .or_else(|| DateTime::from_timestamp_millis(saved.timestamp_ms))?;
+    let mut event = Event::from(saved.clone());
+    event.timestamp = at;
+    Some(event)
+}
+
 /// Statistics about the JoinBuffer state
 #[derive(Debug)]
 pub struct JoinBufferStats {
@@ -970,6 +1265,12 @@ mod tests {
         Event::new(event_type)
             .with_field("symbol", symbol)
             .with_field("value", value)
+    }
+
+    /// What `join` gives alone once no event before the times `passed` can come.
+    fn let_out(join: &mut JoinBuffer, passed: &[DateTime<Utc>]) -> Vec<Event> {
+        let taken = join.take_unmatched(passed).into_iter();
+        taken.map(|(s, event)| join.alone(s, &event)).collect()
     }
 
     #[test]
@@ -1267,6 +1568,7 @@ mod tests {
             sources: vec!["A".to_string()],
             join_keys: std::iter::once(("A".to_string(), "k".to_string())).collect(),
             window_duration_ms: 3_600_000,
+            unmatched: Vec::new(),
             source_latest_ns: HashMap::new(),
         };
         let mut join_keys = FxHashMap::default();
@@ -1436,7 +1738,7 @@ mod tests {
     // ==========================================================================
 
     #[test]
-    fn test_left_join_emits_on_left_without_right() {
+    fn a_left_join_gives_a_left_event_alone_once_none_can_match_it() {
         let sources = vec!["A".to_string(), "B".to_string()];
         let mut join_keys = FxHashMap::default();
         join_keys.insert("A".to_string(), "symbol".to_string());
@@ -1445,15 +1747,21 @@ mod tests {
         let mut buffer = JoinBuffer::new(sources, join_keys, Duration::minutes(1))
             .with_join_type(JoinType::Left);
 
-        // Add event from left source A — should emit even without B
         let event_a = create_event("A", "BTC", 100.0);
-        let result = buffer.add_event("A", event_a);
-        assert!(result.is_some(), "Left join should emit on left event");
+        let last_instant = event_a.timestamp + Duration::minutes(1);
+        assert!(buffer.add_event("A", event_a).is_none(), "it waits");
 
-        let correlated = result.unwrap();
-        assert_eq!(correlated.get("A.value"), Some(&Value::Float(100.0)));
-        // B fields should be null
-        assert_eq!(correlated.get("B.symbol"), Some(&Value::Null));
+        // At that instant an event of B can still match it.
+        let never = DateTime::<Utc>::MIN_UTC;
+        assert!(let_out(&mut buffer, &[last_instant, never]).is_empty());
+        let past = last_instant + Duration::nanoseconds(1);
+        let alone = let_out(&mut buffer, &[past, never]);
+        assert_eq!(alone.len(), 1);
+        assert_eq!(alone[0].timestamp, last_instant);
+        assert_eq!(alone[0].get("A.value"), Some(&Value::Float(100.0)));
+        assert_eq!(alone[0].get("B.symbol"), Some(&Value::Null));
+        assert!(let_out(&mut buffer, &[past, never]).is_empty(), "once");
+        assert_eq!(buffer.stats().total_events, 0, "the join lets go of it");
     }
 
     #[test]
@@ -1495,7 +1803,7 @@ mod tests {
     }
 
     #[test]
-    fn test_right_join_emits_on_right_without_left() {
+    fn a_right_join_gives_a_right_event_alone_once_none_can_match_it() {
         let sources = vec!["A".to_string(), "B".to_string()];
         let mut join_keys = FxHashMap::default();
         join_keys.insert("A".to_string(), "symbol".to_string());
@@ -1504,14 +1812,14 @@ mod tests {
         let mut buffer = JoinBuffer::new(sources, join_keys, Duration::minutes(1))
             .with_join_type(JoinType::Right);
 
-        // Add event from right source B — should emit even without A
         let event_b = create_event("B", "BTC", 200.0);
-        let result = buffer.add_event("B", event_b);
-        assert!(result.is_some(), "Right join should emit on right event");
+        assert!(buffer.add_event("B", event_b).is_none(), "it waits");
 
-        let correlated = result.unwrap();
-        assert_eq!(correlated.get("B.value"), Some(&Value::Float(200.0)));
-        assert_eq!(correlated.get("A.symbol"), Some(&Value::Null));
+        let ended = DateTime::<Utc>::MAX_UTC;
+        let alone = let_out(&mut buffer, &[DateTime::<Utc>::MIN_UTC, ended]);
+        assert_eq!(alone.len(), 1);
+        assert_eq!(alone[0].get("B.value"), Some(&Value::Float(200.0)));
+        assert_eq!(alone[0].get("A.symbol"), Some(&Value::Null));
     }
 
     #[test]
@@ -1533,7 +1841,7 @@ mod tests {
     }
 
     #[test]
-    fn test_full_join_emits_on_either_side() {
+    fn a_full_join_gives_the_events_of_a_match_once() {
         let sources = vec!["A".to_string(), "B".to_string()];
         let mut join_keys = FxHashMap::default();
         join_keys.insert("A".to_string(), "symbol".to_string());
@@ -1542,19 +1850,23 @@ mod tests {
         let mut buffer = JoinBuffer::new(sources, join_keys, Duration::minutes(1))
             .with_join_type(JoinType::Full);
 
-        // Left source arrives — should emit
+        // The event of the left source waits for a match.
         let result = buffer.add_event("A", create_event("A", "BTC", 100.0));
-        assert!(result.is_some(), "Full join should emit on left event");
-        let correlated = result.unwrap();
-        assert_eq!(correlated.get("A.value"), Some(&Value::Float(100.0)));
-        assert_eq!(correlated.get("B.symbol"), Some(&Value::Null));
+        assert!(result.is_none(), "it waits");
 
-        // Right source arrives — should emit with both
+        // That of the right source makes one with it.
         let result = buffer.add_event("B", create_event("B", "BTC", 200.0));
-        assert!(result.is_some(), "Full join should emit on right event");
         let correlated = result.unwrap();
         assert_eq!(correlated.get("A.value"), Some(&Value::Float(100.0)));
         assert_eq!(correlated.get("B.value"), Some(&Value::Float(200.0)));
+
+        // Neither comes out alone; one that finds no match does.
+        buffer.add_event("B", create_event("B", "ETH", 300.0));
+        let ended = DateTime::<Utc>::MAX_UTC;
+        let alone = let_out(&mut buffer, &[ended, ended]);
+        assert_eq!(alone.len(), 1);
+        assert_eq!(alone[0].get("B.symbol"), Some(&Value::Str("ETH".into())));
+        assert_eq!(alone[0].get("A.symbol"), Some(&Value::Null));
     }
 
     #[test]
@@ -1887,7 +2199,7 @@ mod tests {
     /// against that rule and [`by_the_rule`] over made-up events, out of
     /// order: an inner join of three sources and of four, which gives a
     /// result once each has an event that fits, and a full join of two, which
-    /// gives one for each event.
+    /// gives the same and has the others left at the end, each once.
     #[test]
     fn with_a_lag_of_0_the_join_has_one_clock() {
         for (kind, count, delay) in [
@@ -1905,6 +2217,8 @@ mod tests {
                 .with_join_type(kind);
             let mut latest: Option<i64> = None;
             let mut taken: FxHashMap<(usize, i64), Vec<(i64, i64)>> = FxHashMap::default();
+            // The time and the number of each event in no pair, as they came.
+            let mut alone: Vec<(i64, i64)> = Vec::new();
             let (mut late, mut results, mut looked_back) = (0, 0, 0);
             for (s, event) in made_up(&sources, 1_200, 0x9e37_79b9_7f4a_7c15) {
                 let t = event.timestamp.timestamp_millis();
@@ -1935,21 +2249,32 @@ mod tests {
                     .collect();
                 taken.entry((s, k)).or_default().push((t, x));
                 let want = by_the_rule(&held, t, 1_000);
-                if kind == JoinType::Inner && want.is_none() {
+                let Some((xs, back)) = want else {
                     assert!(got.is_none(), "{what}: no event of each source fits");
+                    if kind != JoinType::Inner {
+                        alone.push((t, x));
+                    }
                     continue;
-                }
+                };
                 results += 1;
+                looked_back += u64::from(back);
+                alone.retain(|(_, x)| !xs.contains(x));
                 let got = got.unwrap_or_else(|| panic!("{what}: a result"));
                 let x_of = |r: usize| got.get(&format!("{}.x", sources[r])).cloned();
                 assert_eq!(x_of(s), Some(Value::Int(x)), "{what}");
-                let given: Option<Vec<Value>> = others.iter().map(|r| x_of(*r)).collect();
-                let want = want.map(|(xs, back)| {
-                    looked_back += u64::from(back);
-                    xs.into_iter().map(Value::Int).collect::<Vec<_>>()
-                });
+                let given: Vec<_> = others.iter().map(|r| x_of(*r)).collect();
+                let want: Vec<_> = xs.into_iter().map(|x| Some(Value::Int(x))).collect();
                 assert_eq!(given, want, "{what}");
             }
+            alone.sort_by_key(|(t, _)| *t);
+            let left = let_out(&mut join, &vec![DateTime::<Utc>::MAX_UTC; count]);
+            let left = left.iter().map(|event| {
+                let mut x = sources.iter().filter_map(|s| event.get(&format!("{s}.x")));
+                let x = x.next().and_then(Value::as_int).unwrap();
+                (event.timestamp.timestamp_millis() - 1_000, x)
+            });
+            assert_eq!(left.collect::<Vec<_>>(), alone, "{kind:?}, {delay} ms");
+            assert_eq!(alone.len() > 50, kind == JoinType::Full, "{}", alone.len());
             // With no delay, the events held are within one window: any of
             // them fit together.
             let looks_back = count > 2 && delay > 0;
@@ -2164,15 +2489,32 @@ mod tests {
             let event = at(source, ms, Value::Int(1), 1);
             Arc::new(event.with_field("LEN", ms))
         });
-        let mut join = new();
-        let alone = join.add_shared("A", Arc::clone(&a)).unwrap();
-        let mut restored = new();
-        restored.restore(&join.checkpoint());
-        let paired = join.add_shared("B", Arc::clone(&b)).unwrap();
-        let after = restored.add_shared("B", Arc::clone(&b)).unwrap();
+        let held = || {
+            let mut join = new();
+            assert!(join.add_shared("A", Arc::clone(&a)).is_none());
+            join
+        };
+        let restored = || {
+            let mut restored = new();
+            restored.restore(&held().checkpoint());
+            restored
+        };
+        let paired = held().add_shared("B", Arc::clone(&b)).unwrap();
+        let after = restored().add_shared("B", Arc::clone(&b)).unwrap();
+        let alone = |mut join: JoinBuffer| {
+            let mut alone = let_out(&mut join, &[DateTime::<Utc>::MAX_UTC; 2]);
+            assert_eq!(alone.len(), 1);
+            alone.remove(0)
+        };
+        let (left, left_after) = (alone(held()), alone(restored()));
 
         let ptr = |event: Option<&SharedEvent>| event.map(Arc::as_ptr);
-        for (result, held) in [(&alone, None), (&paired, Some(&b)), (&after, Some(&b))] {
+        for (result, held) in [
+            (&left, None),
+            (&left_after, None),
+            (&paired, Some(&b)),
+            (&after, Some(&b)),
+        ] {
             assert_eq!(result.parts().len(), 2);
             for name in ["B", "Payment"] {
                 let part = result.part(name).unwrap();
@@ -2187,11 +2529,13 @@ mod tests {
                 assert_eq!(read("k"), Some(key));
             }
         }
-        for result in [&alone, &paired] {
+        for result in [&left, &paired] {
             assert_eq!(ptr(result.part("A").and_then(Part::last)), ptr(Some(&a)));
         }
-        let held = after.part("A").and_then(Part::last).unwrap();
-        assert_eq!((held.timestamp, &held.data), (a.timestamp, &a.data));
+        for result in [&left_after, &after] {
+            let held = result.part("A").and_then(Part::last).unwrap();
+            assert_eq!((held.timestamp, &held.data), (a.timestamp, &a.data));
+        }
     }
 
     /// A field that would read as another source's keeps its own source's
@@ -2223,7 +2567,10 @@ mod tests {
                 .with_field("@timestamp", 7i64);
             let with_object = event.clone().with_field(name, object());
             let with_value = event.with_field(name, 6i64);
-            [with_object, with_value].map(|event| join.add_event("A", event).unwrap())
+            [with_object, with_value].map(|event| {
+                assert!(join.add_event("A", event).is_none());
+                let_out(&mut join, &[DateTime::<Utc>::MAX_UTC; 2]).remove(0)
+            })
         };
         for (name, bare) in [
             ("A", false),
@@ -2512,7 +2859,7 @@ mod tests {
     /// A burst of 5,000 keys of A, B silent: once the newest clock is past
     /// them all, A's key map holds one key, and gives its room back. After
     /// a burst of 500, a map with room for 1,024 keys or fewer, it keeps
-    /// its room.
+    /// its room. A burst of A that comes out alone gives it back too.
     #[test]
     fn a_key_map_gives_room_back_after_a_burst_of_keys() {
         for (keys, gives_back) in [(5_000, true), (500, false)] {
@@ -2533,6 +2880,15 @@ mod tests {
                 assert_eq!(held.capacity(), room);
             }
         }
+        let mut join = keyed_join(1000).with_join_type(JoinType::Left);
+        for k in 0..5_000 {
+            join.add_event("A", at("A", k, Value::Int(k), k));
+        }
+        let passed = at("B", 200_000, Value::Null, 0).timestamp;
+        assert_eq!(join.take_unmatched(&[passed; 2]).len(), 5_000);
+        let held = &join.buffers["A"];
+        assert_eq!(held.len(), 0);
+        assert!(held.capacity() <= ROOM_KEPT, "{}", held.capacity());
     }
 
     /// A lag below zero, given from Rust, is zero: with a lag of -2m and a
@@ -2554,23 +2910,30 @@ mod tests {
     /// all they take, up to the cap. Once C speaks, collection lets go of
     /// what the bounds pass. Every 500 events, the join goes on restored
     /// from its snapshot. No key holds past the cap, or an event older than
-    /// its source's bound.
+    /// its source's bound. So too in a full join of two sources, which lets go
+    /// of the events it gives alone.
     #[test]
     fn a_sources_index_files_each_key_it_holds_once() {
+        index_files_each_key_once(JoinType::Inner, 3);
+        index_files_each_key_once(JoinType::Full, 2);
+    }
+
+    fn index_files_each_key_once(kind: JoinType, count: usize) {
         let new = || {
-            three_sources(Duration::seconds(1))
-                .1
-                .with_lag(Duration::hours(1))
-                .with_max_events(4)
+            let join = keyed_sources(count, Duration::seconds(1)).1;
+            let join = join.with_join_type(kind).with_lag(Duration::hours(1));
+            join.with_max_events(4)
         };
-        let (sources, _) = three_sources(Duration::seconds(1));
+        let (sources, _) = keyed_sources(count, Duration::seconds(1));
         let mut join = new();
         let events = made_up(&sources, 6_000, 0x5851_f42d_4c95_7f2d);
         for (i, (s, event)) in events.into_iter().enumerate() {
             if s == 2 && i < 3_000 {
                 continue;
             }
+            let now = event.timestamp;
             join.add_event(&sources[s], event);
+            join.take_unmatched(&[now; 2]);
             if i % 500 == 499 {
                 let cp = join.checkpoint();
                 join = new();

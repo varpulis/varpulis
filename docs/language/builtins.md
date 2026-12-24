@@ -163,7 +163,7 @@ stream MACD = join(EMA12, EMA26)
     .window(1m)
     .emit(symbol: EMA12.symbol, macd_line: EMA12.ema_12 - EMA26.ema_26)
 
-# Left outer join: each order at once, and again when its payment arrives
+# Left outer join: each order with its payment, or alone when none can come any more
 stream Enriched = left_join(Order, Payment)
     .on(Order.order_id == Payment.order_id)
     .window(5m)

@@ -535,12 +535,12 @@ EnrichedOrders { order_id: "o1", customer_name: "Alice", amount: 50.0 }
 EnrichedOrders { order_id: "o2", customer_name: "Bob", amount: 20.0 }
 
 example: stream WithPayments = left_join(OrderEvent, PaymentEvent)
-says: Outer Joins: "LEFT JOIN: every order, at once, and again when its
-  payment arrives"; "RIGHT JOIN: every payment, at once, and again when its
-  order arrives"; "FULL JOIN: the events of both sides"; "A side with no match
-  gives its key as `null` and none of its other fields". joins.md, Outer
-  Joins: "An unmatched event comes out at once ... An `.emit()` that reads
-  `Payment.paid` leaves it out", and its table, whose events these are.
+says: Outer Joins: "LEFT JOIN: every order, with its payment, or alone when none
+  can come any more"; "RIGHT JOIN: every payment, with its order, or alone when
+  none can come any more"; "FULL JOIN: the events of both sides, in pairs or
+  alone"; "The side with no match gives its key as `null` and none of its other
+  fields". joins.md, Outer Joins: "An `.emit()` that reads `Payment.paid` leaves
+  it out", and its table, whose events these are.
 events:
 @0ms OrderEvent { order_id: "o1", amount: 10.0 }
 @10ms OrderEvent { order_id: "o2", amount: 20.0 }
@@ -548,18 +548,16 @@ events:
 @30ms PaymentEvent { order_id: "o3", amount: 5.0 }
 @40ms PaymentEvent { order_id: "o1", amount: 11.0 }
 expect:
-WithPayments { order_id: "o1" }
-WithPayments { order_id: "o2" }
 WithPayments { order_id: "o1", paid: 10.0 }
 WithPayments { order_id: "o1", paid: 11.0 }
+WithPayments { order_id: "o2" }
+AllPayments { order_id: "o1", order_amount: 10.0 }
 AllPayments { order_id: "o1", order_amount: 10.0 }
 AllPayments { order_id: "o3" }
-AllPayments { order_id: "o1", order_amount: 10.0 }
-Reconciliation { order_id: "o1", payment_ref: null }
+Reconciliation { order_id: "o1", payment_ref: "o1" }
+Reconciliation { order_id: "o1", payment_ref: "o1" }
 Reconciliation { order_id: "o2", payment_ref: null }
-Reconciliation { order_id: "o1", payment_ref: "o1" }
 Reconciliation { order_id: null, payment_ref: "o3" }
-Reconciliation { order_id: "o1", payment_ref: "o1" }
 
 statement: a constant declared below the stream, folded, beside a field of its name
 program:

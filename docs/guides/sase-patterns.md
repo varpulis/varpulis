@@ -56,30 +56,82 @@ stream BruteForce = LoginFailed as f
     .emit(failures: count(fails) + 1)
 ```
 
-The operators written after the steps act on the match, with one case
-read as the rule means it: a `.where()` after the last step that compares
-that step's event with the steps before it, as `FraudAlert` above does,
-decides which event completes the run, as the step's own `where` would. A
-run closes with the event that completes it, so a filter on the match would
-lose the user's transfer that follows another user's; the condition is
-judged on each transfer instead. `t.timestamp` there is the time the engine
-placed the transfer at, which the match carries too. A step by its name alone,
-`l` in `.where(t.login == l)`, is read as `l.user_id` is. A `.where()` that
-reads anything else (a field by its bare name, `count(b)`, `last(b)`, `b.LEN`,
-`match_count`, or a part of a field, `t.card.country` and `t.tags[0]`), that
-calls a function of the program or a method, that is written with `if` or `?.`,
-or that follows a closure or an operator that acts on the match, filters the
-match. Where such a condition should decide which event completes the run, write
-it in the step: `-> Transfer where same(user_id, l.user_id) as t`.
+A condition after the last step says which event the run takes, as the
+`where` of that step does. A run takes the first event that fits each step, and
+closes with the one that completes it: judged on the match, the condition
+of `FraudAlert` above would lose the user's transfer that follows another user's.
+So a `.where()` there is split at its `and`s, and each part is judged on the
+events of the last step it reads:
 
-The same holds after a named pattern, in the stream that reads it:
-`pattern P = Login as l -> Transfer as t within 5m` read by
+```vpl
+fn is_large(amount: float) -> bool:
+    return amount > 1000
+
+stream Abroad = Login as l -> Purchase as p
+    .within(1h)
+    .where(p.user == l.user and is_large(p.amount))
+    .where(p.card.country != l.country and match_duration_ms > 2000)
+    .emit(user: l.user, amount: p.amount)
+```
+
+Here each purchase is judged on the four parts, and the run waits for the first
+that passes them all. The form of a part does not matter: a comparison, a
+function of the program or a method, the event of a step by its name
+(`is_abroad(p, l)`), what a field holds (`p.card.country`, `p.tags[0]`), an `if`,
+an `or`. One that compares two steps before the last is judged on the later of the
+two, and one that reads the first step alone on that step: an event that it refuses
+starts no run. `match_duration_ms` is the time from the first event to the one at
+hand, when the first step takes one event and has a name; `p.timestamp` is the time
+the engine placed the purchase at, as in the match.
+
+Until a purchase passes, the run waits, up to its `within`. A pattern holds at most
+[10,000 runs](../language/syntax.md#conditions-without-a-value): past that, a new
+login opens none, and counts in `runs_dropped`. `p.user == l.user` keeps the
+matches of two users apart, and the runs of all of them count towards the one
+maximum. With `.partition_by(user)`, each user has a maximum of their own.
+
+What no single event answers filters the match, and holds back no other part:
+
+- the events of a step, all of them or one by its place: `count(b)`, `b.LEN`,
+  `first(b)`, `last(b)`, `b[0]`, `sum(b.x)`;
+- what the match alone has: `match_count`, `match_rate`, `timestamp`, the key of
+  `.partition_by()`, and what a function reads of the match in its body
+  (give it `p` or `p.amount` as an argument instead);
+- the event of a step in an `and` or an `or`, and of the step that a trend goes
+  from;
+- the event of a closure, `b.x`, where each has its match (`.each()`, `.subsets()`),
+  and the last event of a trend;
+- everything after a `.print()`, `.log()`, `.alert()` or `.to()`, which act on
+  each match, and after a `.select()`, where a `.where()` reads the values that it
+  gives.
+
+Under `.longest()` the match has the last event of each closure. The step after the
+closure judges a part that reads `b.x`: the run closes when the last event passes.
+
+Where each event of a closure has its match, the first event of the next step ends the
+closure, and one that would pass after it gives no match. For a closure of the events
+that pass, write the condition in its own step: `all Transfer where amount > 1000 as b`.
+Write a comparison of `b.x` with a later step in that step's `where`, which reads the
+last event of the closure. A part on `b.x`, or on the event of a trend, that an `and`
+joins to a comparison of fields of the last step is judged with it there, by the last
+event.
+
+A part that reads one event can lose a match, where the run took one that fails it
+and could have taken one that passes. `check` warns about each such part (W039), and
+says what to write. It says nothing of a count: the first event of the next step ends
+the closure, whatever it has taken. With `.where(count(b) >= 3)`, two failures, a
+success, a failure and a success raise no alert, since a success starts the count
+again. Nor does it of a trend compared the way it goes, `b.temp > 80` where `b` rises
+by `temp`: its last event is its highest, and the first fall ends it, whatever it has
+reached.
+
+The same holds after a `sequence(...)`, and after a named pattern in the stream
+that reads it: `pattern P = Login as l -> Transfer as t within 5m` read by
 `stream S = P .where(t.user_id == l.user_id)` judges the condition on each
-transfer, for `S` only; another stream that reads `P` is not affected. A
-pattern that ends with an `and` or an `or` has no last step. There the
-`.where()` filters the match, and a run ends with the first events that
-complete the group, so `check` warns about one that reads an event of the
-group (W039): write the condition in that step's `where`, in the pattern.
+transfer, for `S` only; another stream that reads `P` is not affected. A stream
+that reads the matches of another filters them: `check` warns (W039) about a
+condition that would choose an event in the stream above, when nothing else
+reads that stream.
 
 A `.where()`
 written after a step and before the next `->` reads that step's events, and
@@ -218,11 +270,13 @@ stream Strict = AdjacentAB.strict().emit(...)
 
 If events arrive `A, X, B` and `X` is of a type the pattern names but does not match the step, it breaks contiguity and the run fails. Useful for parsing log lines, network protocol parsing, DNA sequence matching.
 
+An event that the run hides as [out of order](#sequence) breaks nothing. In an [`and`](#both-in-any-order-and) that starts the pattern, that is one stamped more than the `within` before those that the run holds.
+
 In a closure, the event that breaks contiguity is the first that neither the closure nor the step after it takes. Where an absence ends the pattern after the closure (`A -> all B where v > 0 -> NOT C`), that event ends the closure alone: the run holds the Bs it took and waits for the deadline, as `A -> B -> NOT C` does.
 
 #### `.stnm()` — Skip-Till-Next-Match
 
-An event that a run takes, to extend it or to complete it, does **not also open a new run**. That is the only difference from the default. Runs that were already open can still take the same later event: with `A -> B` and events A1, A2, B1, both runs complete with B1 and give two matches.
+An event that a run takes, to extend it or to complete it, does **not also open a new run**, whichever alternative of an `or` takes it. That is the only difference from the default. An event that [waits in an `and`](#both-in-any-order-and) is not taken yet, and opens one. Runs that were already open can still take the same later event: with `A -> B` and events A1, A2, B1, both runs complete with B1 and give two matches.
 
 It matters when one event type both starts and extends a pattern, as failed logins do in a brute-force rule. Under the default every failure also opens a run of its own; under `.stnm()` a failure that a run takes does not, so with `.longest()` an attack gives one alert:
 
@@ -476,21 +530,21 @@ of an `and` come in any order, all at or after the step before the `and`.
 An absence after a closure is watched from the closure's first event, and
 a `.not()` from the run's earliest event: a forbidden event stamped inside
 the run cancels it, even when it arrives after a later step. One stamped
-before the run's earliest event is let pass, and cancels the run if an
-operand of an `and` that starts the pattern, stamped at or before it,
-comes later. A forbidden event that arrives while the run is open, stamped
+before the run's earliest event, one that waits in an `and` included, is let
+pass, and cancels the run if an operand of an `and` that starts the pattern,
+stamped at or before it, comes later. A forbidden event that arrives while the run is open, stamped
 after the event that will end the run, still cancels it: that event has
 not arrived to tell. An event whose time could not be read was placed at a
 time already read and moves no clock: a run takes it, and a `.not()`
 judges it, in the order it arrives.
 
 An input event is read as it comes. A step that arrives before the run that
-needs it is opened is not matched, and an absence the run has already passed is
-not cancelled by an event that arrives after. The results of a window or of
-an absence above the pattern take their place among the events by their time:
-an event waits for the results due before it, and what waits is read in time
-order, whatever order it came in
-([What a stream reads first](../reference/windows-aggregations.md#what-a-stream-reads-first)).
+needs it is opened is not matched, and an absence the run has already passed
+is not cancelled by an event that arrives after. The results of a window, of
+an absence or of an outer join above the pattern take their place among the
+events by their time: an event waits for the results due before it, and what
+waits is read in time order, whatever order it came in ([What a stream reads
+first](../reference/windows-aggregations.md#what-a-stream-reads-first)).
 An event that a run hides,
 and could have taken in a step, counts once in the
 `sequence_steps_out_of_order` loss counter; one hidden only from an
@@ -669,6 +723,11 @@ stream Unconfirmed = UnconfirmedOrder
 A pattern that ends with `NOT X` and has no `within` would never succeed, and
 is refused when the program loads (E045).
 
+An event whose `where` runs out of [what an evaluation may
+spend](../language/syntax.md#what-an-evaluation-may-spend) is one that the
+`where` does not hold for, in a `NOT` as in a step or a `.where()`: the absence
+holds, its match comes out, and `calls_cut` counts the event.
+
 The timeout is judged in event time, on the clock of the type that can cancel
 the run. Orders o1 at 10:00 and o2 at 10:05, a confirmation for o2 at 10:10,
 another order at 11:30, then its confirmation at 11:31: the alert for o1 comes
@@ -702,8 +761,10 @@ pattern ShippedUnpaid =
 Two absences in a row forbid both until the next step. After a closure
 (`A -> all X -> NOT B -> C`) the absence is watched from the closure's
 first event; before an `or` or an `and` it ends with the first event of
-the alternative or operand the run takes. A pattern that starts with
-`NOT B`, and `all NOT B`, are refused (E038).
+the alternative or operand the run takes. An event that an `and` holds until
+a sibling comes ([below](#both-in-any-order-and)) ends it if an operand takes it
+then: a B read after it cancels the run when none does. A pattern that starts
+with `NOT B`, and `all NOT B`, are refused (E038).
 
 **Implementation:** See `NegationInfo` in `crates/varpulis-sase/src/and_op.rs`
 and `follow_past_negation` in `crates/varpulis-sase/src/advance.rs`
@@ -711,22 +772,31 @@ and `follow_past_negation` in `crates/varpulis-sase/src/advance.rs`
 ### Both, in any order (`and`)
 
 `A and B` matches when both events have come, in either order, within the
-pattern's `within`. It is written in a `pattern` declaration:
+pattern's `within`, and `A and B and C` when all three have, in any of the six
+orders. It is written in a `pattern` declaration:
 
 ```vpl
-# Both documents for the same case, in either order
-pattern BothDocs =
-    DocumentA as a
-    and DocumentB where case_id == a.case_id as b
+# A login, a badge and a copy by one user within the hour, in any order
+pattern CopyOnSite =
+    Login as l
+    and Badge where user == l.user as b
+    and Copy where user == l.user as c
     within 1h
 
-stream Complete = BothDocs
-    .emit(case_id: a.case_id)
+stream CopiesOnSite = CopyOnSite
+    .emit(user: l.user, door: b.door, file: c.file)
 ```
 
-A then B for one case, or B then A, fires `Complete`; a case with only one of
-the two fires nothing. `A and B and C` waits for three events, in any of the
-six orders.
+In a `where`, `user` is a field of the event itself and `l.user` one of the
+login. Three events of one user fire `CopiesOnSite` once, whichever comes last,
+and events of several users never do. As in a sequence, every event opens a run,
+and a run fires once at most. When one of the events comes twice, for one user:
+
+| The events, as they come | `CopiesOnSite` fires |
+|---|---|
+| login 1, login 2, badge, copy | twice: with login 1, with login 2 |
+| login, badge 1, badge 2, copy | once, with badge 1 |
+| badge 1, login, badge 2, copy | twice: with badge 1, with badge 2 |
 
 - **The operands are single events**, each with its own `where` and alias,
   or an `or` of single events: `(A as e or B as e) and C` waits for C and for
@@ -734,25 +804,50 @@ six orders.
   and do not go inside an `and` (E035); neither does a sequence, nor an `or`
   with a sequence or an `and` among its alternatives: write
   `(A and B) -> C`, not `(A -> C) and B`.
-- **A `where` may read a sibling's alias**, as `b`'s does above. Such an
-  operand is judged once the sibling has matched: a `DocumentB` that comes
-  first waits, and is judged when a `DocumentA` arrives. What its `where` says
+- **A `where` may read a sibling's alias**, as those of the badge and the copy
+  do above. Such an operand is judged once the sibling has its event: a badge
+  that comes first waits, and is judged when a login comes. What its `where` says
   of the event alone is read as the event comes, as the filter of a stream is:
-  with `where pages > 1 and case_id == a.case_id`, a `DocumentB` of one page
-  does not wait. The engine keeps at most 20 waiting events per run, the Kleene
-  cap. Two operands that read each other cannot be judged in any order (E037).
+  with `where door == "lab" and user == l.user`, a badge at another door does not
+  wait. Two operands that read each other cannot be judged in any order (E037).
+  In a pattern that has a step before the `and` or after it, an operand can read
+  only the siblings written before it (E039).
+- **An event waits in the run it opens and in those already open**, so the
+  three match also when the login, which the two others read, comes last. An
+  event that waits is in no operand yet: an absence before the `and` goes on,
+  and under `.stnm()` the event opens a run of its own.
+- **A run holds at most 20 waiting events.** Past that the oldest leaves, but
+  for the one that opened the run, and may miss its match. The log says so once
+  for each `and`, and [`and_events_evicted`](../language/syntax.md#conditions-without-a-value)
+  counts the events that come to a full run. An event that cannot be in the run's
+  match takes no place: a run that a badge opened holds the events of its user
+  alone. After a step, a run holds those of every user until an operand takes one:
+  `partition by`, or a `where` that reads the step, keeps the others out from the
+  start.
 - **Each operand takes a different event.** `A as x and A as y` needs two As.
   An event takes the first operand, in source order, that it satisfies.
 - **The window** counts from the earliest of the events, whichever came first.
   Under event time an operand may arrive after a later-stamped sibling and
-  still match, as long as all the events fit in the `within`.
-- **Each run completes once**, with the first partner read after it. Where one
-  of the logs lags behind the other, that one can be stamped before the event
-  that opened the run ([Timeout Handling](#timeout-handling)).
-  Under the default `.stam()` every `DocumentA` and every `DocumentB` opens a
-  run, so A1, A2, B gives two matches, (A1, B) and (A2, B); A, B1, B2 gives
-  one, (A, B1), as `A -> B` does. `.stnm()` and `.strict()` behave as they do
-  for a sequence.
+  still match, as long as all the events fit in the `within`. Where one log
+  lags behind another, an event may be stamped before the one that opened the
+  run ([Timeout Handling](#timeout-handling)).
+- **Each run completes once**, with the first partner read after it, and its
+  match holds the event that opened it, as `A -> B` does: A1, A2, B gives two
+  matches, (A1, B) and (A2, B); A, B1, B2 gives one, (A, B1). `.stnm()` and
+  `.strict()` behave as they do for a sequence: under `.strict()`, an event that
+  waited and that no operand takes ends the run.
+- **A run leaves to the others an event that cannot be in its match**: one that
+  makes a condition of an event it holds false, or that the equalities rule out,
+  through any number of siblings. With `Badge where user == l.user` and
+  `Copy where user == b.user`, a run that a copy opened takes the logins of its
+  user alone. An event without a field that an equality reads is in no match, and
+  counts in `filters_without_value`. An option of an `or` that does not bind the
+  alias a sibling compares with takes no event.
+- **Another comparison is not followed through a sibling still to come**, and a
+  match can be lost. With `B where n > a.n` and `C where n > b.n`, a run that a
+  C opened takes an A whose `n` is above the C's, and no B completes it. Write
+  what follows from the two as well, `C where n > b.n and n > a.n`, and the run
+  leaves that A to the others.
 
 An `and` can sit anywhere in a sequence, and an absence can follow it. The
 absence is watched from the moment the `and` completes to the pattern's
@@ -814,7 +909,9 @@ stream Delivered = Paid
   the others, so a run gives at most one match through an `or`; with
   `X -> ((B -> C) or (B -> D))`, X, B, D matches through the second. When
   one event completes several alternatives at once, the leftmost in the
-  source wins. After a closure (`X -> all B -> ((B where v > 5 -> C) or D)`),
+  source wins. An `or` inside an `or` goes by the same two rules, and the
+  outer one stays open: in `X -> (((B or (B -> C)) -> E) or D)`, a B ends the
+  inner `or`, and an E or a D is next. After a closure (`X -> all B -> ((B where v > 5 -> C) or D)`),
   a B with `v: 7` starts the first alternative on the copy, and is in the
   closure of the run that waits for D.
 - **Under `.strict()`** the event that forks the run is the run's next
@@ -1041,6 +1138,10 @@ deadlines; those of one deadline by partition key, as windows that end at
 one instant do, and those of one key, or with no `partition by`, in the
 order their runs started. A run that completed or was cancelled before its
 deadline holds none, and a window below the pattern does not wait for it.
+
+Under processing time (`VARPULIS_SASE_TIME=processing`), the match of an absence
+comes out at the first event the pattern reads after the deadline. With
+`partition by`, events of other keys can leave it up to 100 ms more.
 
 ---
 
