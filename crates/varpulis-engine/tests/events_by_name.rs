@@ -1447,8 +1447,8 @@ fn an_event_is_a_map() {
 
 /// By the two names, `m.o.amount` is of the kind that `o.amount` is, and is
 /// refused where that has no value: it is no list, and its time is a number.
-/// `m.o` is one event, and has none at a place; on the match of a join, `m.Order`
-/// is a field there.
+/// `m.o` is the step `o`: `sum()` reads its events, and it has one at a place. The
+/// match of a join has a field `Order` there.
 #[test]
 fn a_field_by_two_names_is_of_its_kind() {
     let steps = format!("stream M = {PAIR}\n");
@@ -1467,18 +1467,11 @@ fn a_field_by_two_names_is_of_its_kind() {
         };
         let of_a_join = of.ends_with("Order");
         for (wrong, code) in [
-            ("sum(@.amount)", "E053"),
             ("count(@.amount)", "E053"),
             ("last(@.amount)", "E053"),
             ("@.amount.sum()", "E053"),
             ("@.timestamp + \"a\"", "E062"),
-            ("@[0]", "E055"),
-            ("@[0].amount", "E055"),
-            ("@[-1]", "E055"),
         ] {
-            if of_a_join && code == "E055" {
-                continue;
-            }
             let wrong = format!("{TYPES}{}", program(wrong));
             let place = format!("{}:5", wrong.lines().count());
             check_refused(&wrong, &place, code, &["has no value"]);
@@ -1486,8 +1479,12 @@ fn a_field_by_two_names_is_of_its_kind() {
         for (right, gives) in [
             ("@.amount + 1", json!(8.0)),
             ("max(@.amount, 9.0)", json!(9.0)),
+            ("sum(@.amount)", json!(7.0)),
+            ("@[0].amount + @[-1].amount", json!(14.0)),
         ] {
-            assert_eq!(x(&program(right), FED), gives, "{right} {of}");
+            if !(of_a_join && right.contains('[')) {
+                assert_eq!(x(&program(right), FED), gives, "{right} {of}");
+            }
         }
     }
 }

@@ -1300,6 +1300,44 @@ fn a_call_on_a_step_is_read_through_the_alias_of_the_source() {
     check_gives(&on("m.b.v"), &json!(9.0));
 }
 
+/// By another name of its match, `m.b` is the step `b` too: a step that took the
+/// match, or the stream that makes it.
+#[test]
+fn a_call_on_a_step_is_read_by_the_name_of_its_match() {
+    let pattern = "A as a -> all B as b -> C as c\n    .within(1m)\n    .longest()\n";
+    let above = format!("stream M = {pattern}\n");
+    for (stream, of) in [
+        (format!("stream S = {pattern}"), "S"),
+        (format!("{above}stream S = M\n"), "M"),
+        (
+            format!("{above}stream S = M as m -> D as d\n    .within(1m)\n"),
+            "m",
+        ),
+    ] {
+        for (call, says) in [
+            (
+                "count(@.b.v)",
+                [
+                    "`count(@.b.v)` counts no event: `@.b.v` is a field of the last event `@.b`",
+                    "`count(@.b)` counts the events `@.b` took",
+                ],
+            ),
+            (
+                "stddev(@.a.v)",
+                [
+                    "has no value: the step `a` takes one event, and a deviation is that of two",
+                    "`@.a.v` reads the field of its event",
+                ],
+            ),
+        ] {
+            let program = format!("{stream}    .emit(x: {})\n", call.replace('@', of));
+            let place = format!("{}:5", program.lines().count());
+            let says = says.map(|text| text.replace('@', of));
+            check_refused(&program, &place, "E053", &[&*says[0], &*says[1]]);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The events of a step, in the condition of a step (E054)
 // ---------------------------------------------------------------------------

@@ -1502,11 +1502,11 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
             match names {
                 Names::Unknown if !is_a_step() => return,
                 Names::Match(_) | Names::Unknown => {
-                    let of = match of {
+                    let step = match of {
                         Expr::Member { expr, .. } | Expr::OptionalMember { expr, .. } => expr,
-                        of => of,
+                        step => step,
                     };
-                    let of_another = given::step_by_two_names(self.v, of, self.at);
+                    let of_another = given::step_by_two_names(self.v, step, self.at);
                     let its_match = of_another.map(|(_, its_match, _)| its_match);
                     let several = its_match
                         .or_else(|| self.event())
@@ -1579,8 +1579,17 @@ impl<'a, 'p> Check<'_, 'a, 'p> {
                 }
             }
             Expr::Member { expr, member } => {
-                if let Expr::Ident(alias) = expr.as_ref() {
-                    match self.names(alias, true) {
+                // `b.x`, and `m.b.x` by the name of the match that has the step.
+                let named = match &**expr {
+                    Expr::Ident(alias) => Some((alias.clone(), self.names(alias, true))),
+                    of => {
+                        let step = given::step_by_two_names(self.v, of, self.at);
+                        step.map(|(_, _, step)| (render(of), Names::Match(step)))
+                    }
+                };
+                if let Some((alias, names)) = named {
+                    let alias = alias.as_str();
+                    match names {
                         Names::Match(step) => {
                             let one = !step.closure || step.event.fields.declares_a_list(member);
                             match name {

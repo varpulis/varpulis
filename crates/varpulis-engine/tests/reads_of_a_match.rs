@@ -912,7 +912,7 @@ fn a_step_is_read_by_the_name_of_its_match_and_its_own() {
         ("avg(@.b.v)", json!(3.0)),
         ("min(@.b.v)", json!(2.0)),
         ("max(@.b.v)", json!(4.0)),
-        ("max(@.b.v, 3)", json!(3.0)),
+        ("max(@.b.v, 3)", json!(3)),
         ("max(@.b.timestamp) - min(@.b.timestamp)", json!(3000.0)),
         ("sum(@.b?.v) + @.b?.v", json!(12.0)),
         ("sum(@.b.v) / @.b.LEN", json!(3.0)),
@@ -937,11 +937,12 @@ fn a_step_is_read_by_the_name_of_its_match_and_its_own() {
         ("percentile(@.b.v, 0.5)", json!(3.0)),
         ("if @.b.v > 2 then sum(@.b.v) else 0", json!(9.0)),
     ];
-    let above = format!("{TYPES}event D:\n    k: str\n\nstream M = {MATCH}\n\n");
+    let above = format!("stream M = {MATCH}\n\n");
     let of_m = "M as m -> D as d\n    .within(1m)";
     let ways = [
         ("S", format!("stream S = {MATCH}\n")),
         ("M", format!("{above}stream S = M\n")),
+        ("m", format!("{above}stream S = M as m\n")),
         ("m", format!("{above}stream S = {of_m}\n")),
         ("m", format!("{above}stream S = all {of_m}\n")),
         ("m", format!("{above}stream N = {of_m}\n\nstream S = N\n")),
@@ -973,8 +974,11 @@ fn a_step_is_read_by_the_name_of_its_match_and_its_own() {
         format!("{above}stream S = {judged}    .emit(x: true)\n"),
         held,
     ));
+    // With and without a declaration of the types.
     on_threads(&programs, |(vpl, gives)| {
-        check_given(vpl, &events(), std::slice::from_ref(gives));
+        let gives = std::slice::from_ref(gives);
+        check_given(vpl, &events(), gives);
+        check_given(&format!("{TYPES}{vpl}"), &events(), gives);
     });
 }
 
@@ -988,7 +992,7 @@ fn a_source_of_a_join_is_one_event() {
         ("min(@Payments.v)", json!(5.0)),
         ("max(@Payment.v)", json!(5.0)),
         ("sum(@Order.xs)", json!(6.0)),
-        ("max(@Order.v, 100)", json!(100.0)),
+        ("max(@Order.v, 100)", json!(100)),
     ];
     let of_j = "J as m -> D as d\n    .within(1m)";
     let above = format!("{PAYMENTS}stream J = {JOIN}\n\n");

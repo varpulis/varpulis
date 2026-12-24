@@ -47,10 +47,13 @@ fn in_a_match<'e, 'n>(
     ctx: &'e SequenceContext,
     bindings: &FxHashMap<String, Value>,
 ) -> Option<(&'e Event, &'n str)> {
-    if let Some((of, name)) = is_alone(expr).and_then(two_names) {
+    let named = is_alone(expr);
+    if let Some((of, name)) = named.and_then(two_names) {
         pay_walk(name.len())?;
         return Some((alone(of, event, ctx)?, name));
     }
+    // `m.b["x"]` is written so, by the alias `m` of the source.
+    let expr = named.unwrap_or(expr);
     if event.parts().is_empty() {
         return None;
     }
