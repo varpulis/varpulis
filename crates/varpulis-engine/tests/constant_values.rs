@@ -1176,6 +1176,12 @@ fn a_quantile_keeps_its_fraction() {
         ("", "1 - 50 / 100", "`50 / 100` is 0", "50 / 100.0"),
         ("const Q = 50 / 100\n", "Q", "`50 / 100` is 0", "50 / 100.0"),
         (
+            "const Q: float = 50 / 100\n",
+            "Q",
+            "`50 / 100` is 0",
+            "50 / 100.0",
+        ),
+        (
             "const PCT = 50\nconst Q = PCT / 100\n",
             "Q",
             "`PCT / 100` is 0",

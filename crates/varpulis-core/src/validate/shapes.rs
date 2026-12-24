@@ -409,11 +409,12 @@ pub(super) enum Emitted<'p> {
 }
 
 impl<'p> Emitted<'p> {
-    /// The type, or the place of the expression.
-    fn by(&self) -> (&'p str, *const Expr) {
+    /// The type; none for the functions of a `.process()`, whose stream alone has
+    /// them.
+    const fn by(&self) -> Option<&'p str> {
         match *self {
-            Self::As(event_type) => (event_type, std::ptr::null()),
-            Self::By(e) => ("", e),
+            Self::As(event_type) => Some(event_type),
+            Self::By(_) => None,
         }
     }
 }

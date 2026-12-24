@@ -23,7 +23,7 @@ use super::checks::{self, one_name};
 use super::declared::Declared;
 use super::results::{self, Body};
 use super::shapes::{By, Emitted, Given, Shape, Shapes, Taken, OF_A_MATCH};
-use super::{constants, names, Diagnostic, HostFunctions, RelatedSpan, Severity, Validator};
+use super::{constants, Diagnostic, HostFunctions, RelatedSpan, Severity, Validator};
 use crate::ast::{
     Arg, ConfigValue, ConnectorParam, Expr, NamedArg, Program, SelectItem, Stmt, StreamOp,
 };
@@ -551,7 +551,6 @@ pub fn put_by_place(program: &mut Program) {
         else {
             continue;
         };
-        let bound = names::of_the_events(source, ops);
         let reads = shapes.stream(&v, name, source, ops);
         for (i, (op, event)) in ops.iter().zip(reads.gets).enumerate() {
             let StreamOp::Select(items) = op else {
@@ -564,10 +563,7 @@ pub fn put_by_place(program: &mut Program) {
                 let Some(held) = v.constants.get(name).map(|constant| &constant.held) else {
                     continue;
                 };
-                let is_a_field = bound.contains(name.as_str())
-                    || clashes.declared.contains(name.as_str())
-                    || clashes.is_a_field(&v, Rc::clone(&event), name, held.literal());
-                if !is_a_field {
+                if !clashes.is_a_field(&v, Rc::clone(&event), name, held.literal()) {
                     let read = held.written_as(Expr::Ident(name.clone()));
                     constants.push(((place, i, j), Arc::new(read)));
                 }

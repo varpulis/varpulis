@@ -560,7 +560,9 @@ U@1000 n=2 region=us
 without topic: 2
 
 # the fields of each step, the last event of one that takes several, in a
-# topic at the end and in one before other operators
+# topic at the end and in one before other operators; `a` is the step there
+const a = {host: "h0"}
+
 stream S = A as a
     -> all B as b
     -> C as c

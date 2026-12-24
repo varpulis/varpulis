@@ -223,7 +223,7 @@ impl Constants {
         let Some(mut constant) = Constant::new(literal) else {
             return Ok(None);
         };
-        if of_floats.is_none() && !is_literal {
+        if !is_literal {
             constant = constant.written_as(declared.clone());
         }
         let constant = Arc::new(constant);
@@ -345,11 +345,6 @@ impl Constants {
             // The name of a field.
             StreamOp::PartitionBy(_) => {}
             StreamOp::To { params, .. } => self.put_in_parameters(params, Some(bound)),
-            StreamOp::Fork(paths) => {
-                for op in paths.iter_mut().flat_map(|path| &mut path.ops) {
-                    self.operator(op, bound)?;
-                }
-            }
             op => {
                 for e in op.expressions_mut() {
                     self.put(e, bound);

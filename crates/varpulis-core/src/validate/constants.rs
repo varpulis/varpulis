@@ -86,8 +86,7 @@ pub(super) fn declare(v: &mut Validator, name: &str, value: &Expr, span: Span) {
             let held = match value {
                 Expr::Constant(held) => Some(Arc::clone(held)),
                 // One that a `var` has the name of too.
-                value => constant::Constant::new(literal.into_owned())
-                    .map(|held| Arc::new(held.written_as(value.clone()))),
+                _ => constant::Constant::new(literal.into_owned()).map(Arc::new),
             };
             if let Some(held) = held {
                 v.constants

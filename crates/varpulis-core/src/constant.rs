@@ -211,7 +211,7 @@ fn is_number(e: &Expr) -> bool {
 
 /// The integer that the literal `e` is, if it is one: `5`, `-5`.
 pub(crate) fn integer(e: &Expr) -> Option<i64> {
-    match e.literal() {
+    match e {
         Expr::Int(n) => Some(*n),
         Expr::Unary {
             op: UnaryOp::Neg,
@@ -634,12 +634,13 @@ pub fn at<'e>(of: &'e Expr, key: &Value) -> Option<&'e Expr> {
         Expr::Array(items) => items.get(position(key, items.len())?),
         Expr::Map(entries) => {
             let key = key.as_str()?;
-            let place = match of {
-                // A constant knows the place of each of its keys.
-                Expr::Constant(constant) => match &constant.value {
-                    Some(Value::Map(map)) if map.len() == entries.len() => map.get_index_of(key),
-                    _ => entries.iter().rposition(|(name, _)| name == key),
-                },
+            let held = match of {
+                Expr::Constant(constant) => constant.value(),
+                _ => None,
+            };
+            let place = match held {
+                // The value has the keys in the same order, and finds one at once.
+                Some(Value::Map(map)) => map.get_index_of(key),
                 _ => entries.iter().rposition(|(name, _)| name == key),
             };
             Some(&entries[place?].1)
