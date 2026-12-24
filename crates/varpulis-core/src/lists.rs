@@ -227,7 +227,7 @@ mod tests {
     #[test]
     fn a_text_is_paid_for_before_it_is_read() {
         let (text, key) = (Value::str("abc"), Value::str("b"));
-        let map = Value::map([("b".into(), Value::Int(1))].into_iter().collect());
+        let map = Value::map(std::iter::once(("b".into(), Value::Int(1))).collect());
         let equal = |a: &Value, b: &Value| Some(a.vpl_eq(b));
         let at_most = |most| move |bytes| (bytes <= most).then_some(());
         assert_eq!(is_in(&key, &text, equal, at_most(4)), Some(true));
