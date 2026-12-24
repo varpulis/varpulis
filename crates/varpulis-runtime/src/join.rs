@@ -1531,10 +1531,11 @@ mod tests {
         assert_eq!(joined.get("A.k"), Some(&Value::Int(7)));
     }
 
-    /// `[7]` and `[7.0]` are two keys that print alike. A snapshot filed
-    /// each under the printed key, so a restore kept one of them (R3).
+    /// `[7]` and `[7.0]` are one key. A snapshot written when they were two
+    /// holds their events under two texts: a restore files them all under the
+    /// key, in the order of their times.
     #[test]
-    fn a_snapshot_keeps_two_keys_that_print_alike() {
+    fn a_key_that_a_snapshot_holds_under_two_texts_is_one() {
         let sources = vec!["A".to_string(), "B".to_string()];
         let mut join_keys = FxHashMap::default();
         join_keys.insert("A".to_string(), "k".to_string());
@@ -1542,21 +1543,33 @@ mod tests {
         let mut buffer = JoinBuffer::new(sources.clone(), join_keys.clone(), Duration::minutes(1));
         let keyed = |ty: &str, seven: Value, x: i64| {
             Event::new(ty)
+                .with_timestamp(DateTime::from_timestamp(1_795_946_401 + x, 0).unwrap())
                 .with_field("k", Value::array(vec![seven]))
                 .with_field("x", x)
         };
-        buffer.add_event("A", keyed("A", Value::Int(7), 1));
+        for x in [1, 3, 4] {
+            buffer.add_event("A", keyed("A", Value::Int(7), x));
+        }
         buffer.add_event("A", keyed("A", Value::Float(7.0), 2));
-        let cp = buffer.checkpoint();
-        assert_eq!(cp.buffers["A"].len(), 2, "two keys, two entries");
+        let mut cp = buffer.checkpoint();
+        let side = cp.buffers.get_mut("A").unwrap();
+        assert_eq!(side.len(), 1, "one key, one entry");
+        let (text, mut events) = side.drain().next().unwrap();
+        let of_the_floats = events.remove(1);
+        side.insert(text.replace("i7;", "f7.0;"), vec![of_the_floats]);
+        side.insert(text, events);
 
-        let mut restored = JoinBuffer::new(sources, join_keys, Duration::minutes(1));
-        restored.restore(&cp);
-        for (seven, x) in [(Value::Int(7), 1), (Value::Float(7.0), 2)] {
-            let joined = restored
-                .add_event("B", keyed("B", seven.clone(), 0))
-                .unwrap_or_else(|| panic!("{seven:?} joins"));
-            assert_eq!(joined.get("A.x"), Some(&Value::Int(x)), "{seven:?}");
+        for seven in [Value::Int(7), Value::Float(7.0)] {
+            let mut restored =
+                JoinBuffer::new(sources.clone(), join_keys.clone(), Duration::minutes(1));
+            restored.restore(&cp);
+            let again = restored.checkpoint();
+            let xs = again.buffers["A"].values().next().unwrap().iter();
+            let xs = xs.map(|(_, event)| Event::from(event.clone()).get_int("x"));
+            assert_eq!(xs.collect::<Vec<_>>(), [1, 2, 3, 4].map(Some));
+            let joined = restored.add_event("B", keyed("B", seven.clone(), 5));
+            let joined = joined.unwrap_or_else(|| panic!("{seven:?} joins"));
+            assert_eq!(joined.get("A.x"), Some(&Value::Int(4)), "{seven:?}");
         }
     }
 

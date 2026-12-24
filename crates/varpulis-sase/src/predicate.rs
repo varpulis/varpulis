@@ -356,7 +356,6 @@ fn compare(
     op: CompareOp,
     evaluator: Option<&dyn ExprEvaluator>,
 ) -> Truth {
-    let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
     let walk = || walked(left, right, op, evaluator).map_or(Truth::Cut, Truth::of);
     match op {
         CompareOp::Eq | CompareOp::NotEq => match left.vpl_eq_at_once(right) {
@@ -366,9 +365,9 @@ fn compare(
         // Two texts are read up to the end of the shorter.
         _ => match (left, right) {
             (Value::Str(a), Value::Str(b)) if a.len().min(b.len()) > LONG_TEXT => walk(),
-            _ => match values_compare(left, right) {
+            _ => match left.vpl_cmp(right) {
                 Some(order) => Truth::of(orders(order, op)),
-                None if number(left) && number(right) => Truth::False,
+                None if left.as_float().and(right.as_float()).is_some() => Truth::False,
                 None => Truth::Missing,
             },
         },
@@ -409,9 +408,9 @@ pub(crate) fn are_equal(
 
 pub(crate) fn compare_values(left: &Value, right: &Value, op: CompareOp) -> bool {
     match op {
-        CompareOp::Eq => values_equal(left, right),
-        CompareOp::NotEq => !values_equal(left, right),
-        _ => values_compare(left, right).is_some_and(|order| orders(order, op)),
+        CompareOp::Eq => left.vpl_eq(right),
+        CompareOp::NotEq => !left.vpl_eq(right),
+        _ => left.vpl_cmp(right).is_some_and(|order| orders(order, op)),
     }
 }
 
@@ -424,35 +423,6 @@ const fn orders(order: Ordering, op: CompareOp) -> bool {
         CompareOp::Le => order.is_le(),
         CompareOp::Gt => order.is_gt(),
         CompareOp::Ge => order.is_ge(),
-    }
-}
-
-/// Equality for SASE+ predicates.
-///
-/// Delegates to [`Value::vpl_eq`] so a `->` sequence step and a `.where()`
-/// clause cannot disagree about the same predicate. This used to be a private
-/// re-implementation that coerced int/float (where the expression evaluator did
-/// not) and returned `false` for every non-scalar type (where the expression
-/// evaluator compared them structurally) — two engines, two answers, for
-/// predicates that appear in shipped detections in both forms.
-fn values_equal(left: &Value, right: &Value) -> bool {
-    left.vpl_eq(right)
-}
-
-/// The order between two values, for `<`, `<=`, `>` and `>=`: numbers
-/// (integers widened to `f64` against floats), strings, timestamps and
-/// durations, as the expression evaluator orders them. `None` between
-/// values that do not compare, and for a NaN.
-fn values_compare(left: &Value, right: &Value) -> Option<Ordering> {
-    match (left, right) {
-        (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
-        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
-        (Value::Int(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
-        (Value::Float(a), Value::Int(b)) => a.partial_cmp(&(*b as f64)),
-        (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
-        (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(b)),
-        (Value::Duration(a), Value::Duration(b)) => Some(a.cmp(b)),
-        _ => None,
     }
 }
 

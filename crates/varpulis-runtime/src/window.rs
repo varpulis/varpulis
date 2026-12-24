@@ -1283,14 +1283,11 @@ impl<W: EventTimeWindow> Partitioned<W> {
         self.windows.clear();
         self.due.clear();
         self.empty.clear();
-        self.without_key += cp.events.len() as u64;
-        for (text, pcp) in &cp.partitions {
-            let Some(key) = pcp.key(&self.partition_key, text) else {
-                self.without_key += pcp.events.len() as u64;
-                continue;
-            };
+        let (windows, without_key) = cp.by_key(&self.partition_key);
+        self.without_key += without_key;
+        for (key, held) in windows {
             let mut window = self.template.fresh();
-            window.restore_partition(pcp);
+            window.restore_partition(&held);
             if let Some(at) = window.wake_at() {
                 let filed = if window.is_empty() {
                     &mut self.empty
@@ -1415,11 +1412,15 @@ impl CountWindow {
         }
     }
 
-    /// Add a shared event, returning completed window if count reached.
+    /// Add a shared event, returning completed window if count reached: its
+    /// first events, when a restore left it more than one window.
     pub fn add_shared(&mut self, event: SharedEvent) -> Option<Vec<SharedEvent>> {
         self.events.push(event);
-
-        (self.events.len() >= self.count).then(|| std::mem::take(&mut self.events))
+        if self.events.len() < self.count {
+            return None;
+        }
+        let rest = self.events.split_off(self.count.max(1));
+        Some(std::mem::replace(&mut self.events, rest))
     }
 
     /// Add an event (wraps in Arc).
@@ -1559,15 +1560,13 @@ impl SlidingCountWindow {
         }
     }
 
-    /// Restore window state from a checkpoint. A snapshot written before it
-    /// kept the count since the last emission counts from the restore.
+    /// Restore window state from a checkpoint, with the last events of one
+    /// that holds more than a window. A snapshot written before it kept the
+    /// count since the last emission counts from the restore.
     pub fn restore(&mut self, cp: &WindowCheckpoint) {
-        self.events = cp
-            .events
-            .iter()
-            .map(|se| Arc::new(Event::from(se.clone())))
-            .collect::<Vec<_>>()
-            .into();
+        let more = cp.events.len().saturating_sub(self.window_size);
+        let events = cp.events.iter().skip(more);
+        self.events = events.map(|se| Arc::new(Event::from(se.clone()))).collect();
         self.events_since_emit = cp.since_emit.unwrap_or(0);
     }
 }

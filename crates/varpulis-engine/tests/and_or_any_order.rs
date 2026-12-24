@@ -426,26 +426,29 @@ fn an_option_that_a_sibling_cannot_read_takes_no_event() {
     assert_eq!(gives(&vpl, &of), expected);
 }
 
-/// The key is compared as the operands compare it: a float is equal to an
-/// integer, and to two that differ past what a float tells apart.
+/// The key is compared as the operands compare it: a float is equal to the
+/// integer that it is, past 2^53 too, and to no other.
 #[test]
-fn a_key_is_one_that_a_sibling_can_be_equal_to() {
+fn a_key_is_one_that_a_sibling_is_equal_to() {
     let vpl = "event A:\n    k: float\nevent B:\n    k: int\nevent C:\n    k: int\n\
                pattern P = A as a and B where k == a.k as b and C where k == a.k as c\n    \
                within 1h\nstream S = P\n    .emit(b: b.k, c: c.k)\n";
-    let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"));
-    let (one, next) = (1_i64 << 53, (1_i64 << 53) + 1);
-    let mut out = Vec::new();
-    for (kind, k) in [
-        ("B", next.to_string()),
-        ("C", one.to_string()),
-        ("A", format!("{one}.0")),
-    ] {
-        let json = format!(r#"{{"@timestamp": "2026-12-22T10:00:00Z", "k": {k}}}"#);
-        out.extend(program.feed_json(kind, json.as_bytes()).unwrap());
+    let one = 1_i64 << 53;
+    for (b, matched) in [(one, true), (one + 1, false)] {
+        let mut program = Program::compile(vpl).unwrap_or_else(|e| panic!("{vpl}\n{e}"));
+        let mut out = Vec::new();
+        for (kind, k) in [
+            ("B", b.to_string()),
+            ("C", one.to_string()),
+            ("A", format!("{one}.0")),
+        ] {
+            let json = format!(r#"{{"@timestamp": "2026-12-22T10:00:00Z", "k": {k}}}"#);
+            out.extend(program.feed_json(kind, json.as_bytes()).unwrap());
+        }
+        let out: Vec<Value> = out.iter().map(fields_of).collect();
+        let wanted = matched.then(|| json!({"b": b, "c": one}));
+        assert_eq!(out, Vec::from_iter(wanted), "{b}");
     }
-    let out: Vec<Value> = out.iter().map(fields_of).collect();
-    assert_eq!(out, [json!({"b": next, "c": one})]);
 }
 
 /// Twenty events wait in a run at most: past it the oldest leaves, and the

@@ -624,13 +624,13 @@ pub(crate) fn restore_placing(
     // Not in the checkpoint: rebuilt from the runs.
     engine.resume_after_restore();
     // Each index on or off as it was, whatever the number of runs now.
-    let indexed: Option<rustc_hash::FxHashSet<&str>> = cp
-        .indexed_partitions
-        .as_ref()
-        .map(|texts| texts.iter().map(String::as_str).collect());
+    let indexed: Option<rustc_hash::FxHashSet<_>> = cp.indexed_partitions.as_ref().map(|texts| {
+        let keys = texts
+            .iter()
+            .map(|text| persistence::partition_key_from_text(text));
+        keys.filter_map(Result::ok).collect()
+    });
     engine.restore_predicate_indexes(cp.run_index_on, |key| {
-        indexed
-            .as_ref()
-            .map(|texts| texts.contains(key.snapshot_text().as_str()))
+        indexed.as_ref().map(|keys| keys.contains(key))
     });
 }

@@ -29,6 +29,8 @@
 //!   duration, which is a float.
 //! - Two strings: `+` joins them.
 
+use std::cmp::Ordering;
+
 use crate::ast::BinOp;
 use crate::validate::args::MAX_DURATION_NS;
 use crate::value::joined;
@@ -163,32 +165,29 @@ pub const fn whole(f: f64) -> Option<i64> {
 /// It is when `==` holds with one of them: 3 and 3.0 are in `1..5`, 3.5 and
 /// `"3"` are not. The two ends are read, however far apart they are.
 pub fn in_range(value: &Value, (start, end, inclusive): (i64, i64, bool)) -> bool {
-    match *value {
-        Value::Int(n) => start <= n && (n < end || (inclusive && n == end)),
-        // `==` compares an integer as the float nearest to it, which keeps the
-        // order of the integers past 2^53 too.
-        Value::Float(f) => {
-            let last = if inclusive {
-                Some(end)
-            } else {
-                end.checked_sub(1)
-            };
-            f.fract() == 0.0
-                && last
-                    .is_some_and(|last| start <= last && (start as f64..=last as f64).contains(&f))
-        }
-        _ => false,
-    }
+    let within = |n| start <= n && (n < end || (inclusive && n == end));
+    value.as_exact_int().is_some_and(within)
 }
 
 /// The integer a float equals, when it has no fraction and an `i64` holds it.
 /// [`whole`] truncates.
 #[inline]
 pub(crate) fn integral(f: f64) -> Option<i64> {
-    // Every i64 lies in [-2^63, 2^63), and every float in that range with
-    // no fraction converts to one exactly.
-    (f.fract() == 0.0 && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f))
-        .then_some(f as i64)
+    // Truncated, and held within the integers: 2^63, the float nearest to the
+    // largest of them, is no integer.
+    let n = f as i64;
+    (n as f64 == f && f < 9_223_372_036_854_775_808.0).then_some(n)
+}
+
+/// How an integer and a float are ordered, by the numbers they are, with no
+/// rounding: `Equal` when they are one. `None` for a NaN.
+#[inline]
+pub(crate) fn order(n: i64, f: f64) -> Option<Ordering> {
+    // The float nearest to `n` is `f`, or is on the side of `f` that `n` is on.
+    match (n as f64).partial_cmp(&f)? {
+        Ordering::Equal => Some(integral(f).map_or(Ordering::Less, |whole| n.cmp(&whole))),
+        side => Some(side),
+    }
 }
 
 #[inline]
