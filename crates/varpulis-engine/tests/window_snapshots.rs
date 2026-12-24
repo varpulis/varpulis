@@ -274,11 +274,11 @@ fn a_count_window_holds_the_keys_of_the_events_it_holds() {
     };
     let mut p = compile(src);
     let events: [(i64, &[&str], &[&str]); 5] = [
-        (1, &[], &["i1;"]),
-        (2, &[], &["i1;", "i2;"]),
-        (1, &["k=1 n=2"], &["i2;"]),
-        (1, &[], &["i1;", "i2;"]),
-        (2, &["k=2 n=2"], &["i1;"]),
+        (1, &[], &["n1"]),
+        (2, &[], &["n1", "n2"]),
+        (1, &["k=1 n=2"], &["n2"]),
+        (1, &[], &["n1", "n2"]),
+        (2, &["k=2 n=2"], &["n1"]),
     ];
     for (k, given, held) in events {
         assert_eq!(feed(&mut p, k, "00"), gives(given, 0));
@@ -287,7 +287,7 @@ fn a_count_window_holds_the_keys_of_the_events_it_holds() {
 
     let mut emptied = taken(&mut p);
     let windows = &mut emptied["window_states"]["W"]["partitions"];
-    windows["\u{1}i1;"]["events"] = Json::Array(Vec::new());
+    windows["\u{1}n1"]["events"] = Json::Array(Vec::new());
     let mut back = compile(src);
     back.restore(emptied.to_string().as_bytes()).unwrap();
     assert!(keys(&taken(&mut back)).is_empty());

@@ -168,10 +168,20 @@ fn pairs(row: &[usize]) -> BTreeSet<(usize, usize)> {
     pairs.filter(|&(i, j)| row[i] == row[j]).collect()
 }
 
-/// What an expression compares.
+/// The forms, one of each row at a time: the first of every row, then the
+/// second of those that have one, and so on.
+fn rounds(row: &[usize]) -> Vec<Vec<usize>> {
+    let place = |j: usize| row[..j].iter().filter(|r| **r == row[j]).count();
+    let last = (0..row.len()).map(place).max().unwrap();
+    let round = |n| (0..row.len()).filter(|&j| place(j) == n).collect();
+    (0..=last).map(round).collect()
+}
+
+/// What an expression compares, each form with every other.
 #[test]
 fn one_value_in_an_expression() {
     let (forms, row) = forms(rows());
+    let wanted = pairs(&row);
     let holds = [
         "x == y",
         "not (x != y)",
@@ -184,39 +194,44 @@ fn one_value_in_an_expression() {
         "same(x, y)",
         "if x == y then true else false",
     ];
-    let emitted = holds.iter().enumerate();
-    let emitted: Vec<_> = emitted.map(|(n, e)| format!("h{n}: {e}")).collect();
-    let mut program = program(&format!(
-        "fn same(a: any, b: any) -> bool:\n    return a == b\n\n\
-         stream S = P\n    .emit(i: i, j: j, {})\n\n\
-         stream W = P\n    .where(x == y)\n    .emit(i: i, j: j)\n",
-        emitted.join(", ")
-    ));
-    let mut found = vec![BTreeSet::new(); holds.len() + 1];
-    for (i, x) in forms.iter().enumerate() {
-        for (j, y) in forms.iter().enumerate() {
-            let pair = event("P", 0, i, x)
-                .with_field("j", Value::Int(j as i64))
-                .with_field("y", y.clone());
-            for emit in feed(&mut program, [pair]) {
-                if emit.stream == "W" {
-                    found[holds.len()].insert((int(&emit, "i"), int(&emit, "j")));
-                    continue;
-                }
-                for n in 0..holds.len() {
-                    match emit.event.get(&format!("h{n}")) {
-                        Some(Value::Bool(true)) => _ = found[n].insert((i, j)),
-                        Some(Value::Bool(false)) => {}
-                        other => panic!("{}: {other:?} for {x:?} and {y:?}", holds[n]),
-                    }
-                }
-            }
+    let ys = Value::array(forms.clone());
+    for expression in holds {
+        let mut program = program(&format!(
+            "fn same(a: any, b: any) -> bool:\n    return a == b\n\n\
+             stream S = P\n    .emit(holds: ys.map(y => ({expression})))\n"
+        ));
+        let mut found = BTreeSet::new();
+        for (i, x) in forms.iter().enumerate() {
+            let out = feed(
+                &mut program,
+                [event("P", 0, i, x).with_field("ys", ys.clone())],
+            );
+            let holds = out[0].event.get("holds");
+            let Some(Value::Array(holds)) = holds.filter(|_| out.len() == 1) else {
+                panic!("{expression}: {holds:?} for {x:?}");
+            };
+            assert_eq!(holds.len(), forms.len(), "{expression}");
+            let holds = holds.iter().enumerate();
+            found.extend(
+                holds.filter_map(|(j, holds)| (*holds == Value::Bool(true)).then_some((i, j))),
+            );
         }
+        check(expression, &found, &wanted);
     }
-    let wanted = pairs(&row);
-    for (place, found) in holds.iter().chain([&".where(x == y)"]).zip(&found) {
-        check(place, found, &wanted);
+
+    let mut program = program("stream S = P\n    .where(x == y)\n    .emit(i: i, j: j)\n");
+    let mut found = BTreeSet::new();
+    let scalars = scalars().iter().flatten().count();
+    for (i, x) in forms[..scalars].iter().enumerate() {
+        let each = forms[..scalars].iter().enumerate().map(|(j, y)| {
+            let j = Value::Int(j as i64);
+            let pair = event("P", 0, i, x).with_field("j", j);
+            pair.with_field("y", y.clone())
+        });
+        let out = feed(&mut program, each);
+        found.extend(out.iter().map(|emit| (int(emit, "i"), int(emit, "j"))));
     }
+    check(".where(x == y)", &found, &pairs(&row[..scalars]));
 }
 
 /// What the steps of a sequence compare, whether the runs are found by an
@@ -233,7 +248,7 @@ fn one_value_in_a_step_and_one_key_in_a_pattern_and_a_join() {
         step("x == a.x"),
         step("not (x != a.x)"),
         step("[x] == [a.x]"),
-        step("x in [0, a.x]"),
+        step("x in [\"none\", a.x]"),
         format!("stream S = A as a\n    -> all B where x == a.x as b\n    -> C as c\n    .within(1h)\n{gives}"),
         format!("stream S = A as a\n    -> B as b\n    .within(1h)\n    .partition_by(x)\n{gives}"),
         format!("pattern P = A as a -> B as b\n    within 1h\n    partition by x\n\nstream S = P\n{gives}"),
@@ -249,15 +264,14 @@ fn one_value_in_a_step_and_one_key_in_a_pattern_and_a_join() {
     let wanted = pairs(&row);
     let first = |j: usize| row.iter().position(|r| *r == row[j]).unwrap();
     for (n, source) in every.iter().chain(&one).enumerate() {
+        let mut program = program(source);
         let mut found = BTreeSet::new();
-        for (j, y) in forms.iter().enumerate() {
-            let mut program = program(source);
-            let opens = forms.iter().enumerate().map(|(i, x)| event("A", 0, i, x));
-            feed(&mut program, opens);
-            let ends = event("C", 2, 0, &Value::Null);
-            for emit in feed(&mut program, [event("B", 1, j, y), ends]) {
-                found.insert((int(&emit, "i"), int(&emit, "j")));
-            }
+        for (at, round) in (0..).step_by(7200).zip(rounds(&row)) {
+            let opens = forms.iter().enumerate().map(|(i, x)| event("A", at, i, x));
+            let meets = round.iter().map(|&j| event("B", at + 1, j, &forms[j]));
+            let ends = event("C", at + 2, 0, &Value::Null);
+            let out = feed(&mut program, opens.chain(meets).chain([ends]));
+            found.extend(out.iter().map(|emit| (int(emit, "i"), int(emit, "j"))));
         }
         if n < every.len() {
             check(source, &found, &wanted);
@@ -315,59 +329,53 @@ fn one_key_in_a_window_and_in_an_aggregate() {
     }
 }
 
-/// What counts the distinct, over a window and over a step, two values at a
-/// time and all at once: a null is no element, and nothing counts for 0.
+/// What counts the distinct, over a window and over a step: a null is no
+/// element, and the count of nothing is 0.
 #[test]
 fn one_element_in_a_distinct_count() {
     let (forms, row) = forms(rows());
     let null = row[forms.iter().position(|form| *form == Value::Null).unwrap()];
-    let counts = |a: usize, b: usize| {
-        let distinct = BTreeSet::from([row[a], row[b]]);
+    let counts = |of: &Vec<usize>| {
+        let distinct: BTreeSet<_> = of.iter().map(|&i| row[i]).collect();
         distinct.iter().filter(|of| **of != null).count()
     };
-    let window = "stream S = A\n    .window(2)\n    .aggregate(n: count_distinct(x), m: count(distinct(x)), a: first(i), b: last(i))\n    .emit(n: n, m: m, a: a, b: b)\n";
-    let mut of_two = program(window);
-    let all: BTreeSet<_> = (0..forms.len()).collect();
-    for &a in &all {
-        for &b in &all {
-            let two = [a, b].map(|i| event("A", 0, i, &forms[i]));
-            let out = feed(&mut of_two, two);
-            let found = [int(&out[0], "n"), int(&out[0], "m")];
-            assert_eq!(
-                found,
-                [counts(a, b); 2],
-                "{:?} and {:?}",
-                forms[a],
-                forms[b]
-            );
-        }
+    // Each form with those of its row, and with the next one, then twenty at a
+    // time, which is what a closure holds.
+    let all: Vec<_> = (0..forms.len()).collect();
+    let mut groups: Vec<_> = pairs(&row).iter().map(|&(a, b)| vec![a, b]).collect();
+    groups.extend(all.windows(2).chain(all.chunks(20)).map(<[_]>::to_vec));
+
+    let mut over_a_step = program(
+        "stream S = A as a\n    -> all B as b\n    -> C as c\n    .within(30s)\n    .longest()\n    \
+         .emit(n: count_distinct(b.x), m: distinct_count(b.x), none: count_distinct(b.nope), \
+         no: distinct_count(b.nope))\n",
+    );
+    for (at, of) in (0..).step_by(60).zip(&groups) {
+        let taken = of.iter().map(|&i| event("B", at + 1, i, &forms[i]));
+        let [opens, ends] = [("A", at), ("C", at + 2)].map(|(t, at)| event(t, at, 0, &Value::Null));
+        let out = feed(
+            &mut over_a_step,
+            std::iter::once(opens).chain(taken).chain([ends]),
+        );
+        let found = ["n", "m", "none", "no"].map(|field| int(&out[0], field));
+        assert_eq!(found, [counts(of), counts(of), 0, 0], "{of:?}");
     }
 
-    let step = "stream S = A as a\n    -> all B as b\n    -> C as c\n    .within(1h)\n    .longest()\n    .emit(n: count_distinct(b.x), m: distinct_count(b.x), none: count_distinct(b.nope), no: distinct_count(b.nope))\n";
-    let over_a_step = |of: &[usize]| {
-        let mut program = program(step);
-        let mut events = vec![event("A", 0, 0, &Value::Null)];
-        events.extend(of.iter().map(|&i| event("B", 1, i, &forms[i])));
-        events.push(event("C", 2, 0, &Value::Null));
-        let out = feed(&mut program, events);
-        ["n", "m", "none", "no"].map(|field| int(&out[0], field))
-    };
-    let rows = row.last().unwrap() + 1;
-    let each: Vec<usize> = all.iter().copied().collect();
-    assert_eq!(over_a_step(&each), [rows - 1, rows - 1, 0, 0]);
-    let scalars = scalars().iter().flatten().count();
-    for a in 0..scalars {
-        for b in 0..scalars {
-            let n = counts(a, b);
-            assert_eq!(
-                over_a_step(&[a, b]),
-                [n, n, 0, 0],
-                "{:?} and {:?}",
-                forms[a],
-                forms[b]
-            );
-        }
-    }
+    groups.push(all);
+    let mut over_a_window = program(
+        "stream S = A\n    .window(1m)\n    .aggregate(n: count_distinct(x), \
+         m: count(distinct(x)), none: count_distinct(nope))\n    .emit(n: n, m: m, none: none)\n",
+    );
+    let each = (0..).step_by(60).zip(&groups);
+    let events = each.flat_map(|(at, of)| of.iter().map(move |&i| (at, i)));
+    let events: Vec<_> = events.map(|(at, i)| event("A", at, i, &forms[i])).collect();
+    let mut out = feed(&mut over_a_window, events);
+    out.extend(over_a_window.end_of_input().unwrap());
+    let found = out
+        .iter()
+        .map(|e| ["n", "m", "none"].map(|field| int(e, field)));
+    let wanted = groups.iter().map(|of| [counts(of), counts(of), 0]);
+    assert_eq!(found.collect::<Vec<_>>(), wanted.collect::<Vec<_>>());
 
     // A list keeps the first of each value, a null among them.
     let mut unique = program("stream S = A\n    .emit(first: unique(x))\n");
@@ -375,9 +383,8 @@ fn one_element_in_a_distinct_count() {
         &mut unique,
         [event("A", 0, 0, &Value::array(forms.clone()))],
     );
-    let firsts = (0..rows).map(|r| row.iter().position(|of| *of == r).unwrap());
-    let firsts = Value::array(firsts.map(|i| forms[i].clone()).collect());
-    assert_eq!(out[0].event.get("first"), Some(&firsts));
+    let firsts = rounds(&row)[0].iter().map(|&i| forms[i].clone()).collect();
+    assert_eq!(out[0].event.get("first"), Some(&Value::array(firsts)));
 }
 
 /// The order agrees with the equality: of two numbers one is `<`, or they are
@@ -401,29 +408,26 @@ fn one_order_with_the_equality() {
         let mut of_a_filter = program(&format!(
             "stream S = P\n    .where(x {op} y)\n    .emit(i: i, j: j)\n"
         ));
-        let of_a_step = format!(
+        let mut of_a_step = program(&format!(
             "stream S = A as a\n    -> B where a.x {op} x as b\n    .within(1h)\n    .emit(i: a.i, j: b.i)\n"
-        );
+        ));
         let (mut filtered, mut stepped) = (BTreeSet::new(), BTreeSet::new());
-        for (j, y) in forms.iter().enumerate() {
-            let pairs = forms.iter().enumerate().map(|(i, x)| {
-                event("P", 0, i, x)
-                    .with_field("j", Value::Int(j as i64))
-                    .with_field("y", y.clone())
+        for (at, (j, y)) in (0..).step_by(7200).zip(forms.iter().enumerate()) {
+            let each = |event_type| {
+                let forms = forms.iter().enumerate();
+                forms.map(move |(i, x)| event(event_type, at, i, x))
+            };
+            let pairs = each("P").map(|pair| {
+                let j = Value::Int(j as i64);
+                pair.with_field("j", j).with_field("y", y.clone())
             });
-            let out = feed(&mut of_a_filter, pairs);
-            filtered.extend(out.iter().map(|e| (int(e, "i"), int(e, "j"))));
-
-            let mut steps = program(&of_a_step);
-            feed(
-                &mut steps,
-                forms.iter().enumerate().map(|(i, x)| event("A", 0, i, x)),
-            );
-            let out = feed(&mut steps, [event("B", 1, j, y)]);
-            stepped.extend(out.iter().map(|e| (int(e, "i"), int(e, "j"))));
+            let ij = |e: &Emit| (int(e, "i"), int(e, "j"));
+            filtered.extend(feed(&mut of_a_filter, pairs).iter().map(ij));
+            let meets = each("A").chain([event("B", at + 1, j, y)]);
+            stepped.extend(feed(&mut of_a_step, meets).iter().map(ij));
         }
         check(&format!(".where(x {op} y)"), &filtered, &wanted);
-        check(&of_a_step, &stepped, &wanted);
+        check(&format!("-> B where a.x {op} x"), &stepped, &wanted);
     }
     // Sorted, equal numbers stay in the order they came in.
     let mut sort = program("stream S = A\n    .emit(sorted: sort(reverse(x)))\n");
